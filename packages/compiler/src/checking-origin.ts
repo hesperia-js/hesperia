@@ -187,6 +187,11 @@ export function nativePopulation(
     return undefined;
   }
 }
+/** Identify project modules that also need executable analysis. */
+export function isExecutableCheckedModule(filename: string): boolean {
+  return /\.(?:ts|tsx|mts)$/u.test(filename) && !/\.d\.(?:ts|mts)$/u.test(filename);
+}
+
 /**
  * Constructor-only issuer, called in createCheckingSession after successful native checking and
  * before returning the session. It captures fixed result/session baselines once.
@@ -233,7 +238,7 @@ export function issueNativeCheckingOrigin(
 
     if (!view || view.source !== finalFiles.get(module.nativeKey)) return refuse;
 
-    if (!/\.(?:ts|tsx|mts)$/u.test(module.filename)) continue;
+    if (!isExecutableCheckedModule(module.filename)) continue;
     expectedAnalysisNames.push(module.filename);
     const analysis = analyses.get(module.filename);
 
@@ -435,7 +440,7 @@ function issueDiagnosticCheckingSession(
         }),
       );
 
-      if (!/\.(?:ts|tsx|mts)$/u.test(module.filename)) continue;
+      if (!isExecutableCheckedModule(module.filename)) continue;
       expectedAnalysisNames.push(module.filename);
       const analysis = analyses.get(module.filename);
       const fingerprint = analysis && analysisFingerprint(analysis);

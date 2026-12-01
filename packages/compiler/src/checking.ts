@@ -30,6 +30,7 @@ import {
   captureCheckingModules,
   checkedSourceOrigin,
   diagnosticCheckingSessionGuard,
+  isExecutableCheckedModule,
   issueNativeCheckingOrigin,
   nativeCheckingSessionGuard,
   nativePopulation,
@@ -253,7 +254,7 @@ async function createCheckingSession(
             resolution,
           )
         : undefined;
-    const analysis = /\.(?:ts|tsx|mts)$/u.test(module.filename)
+    const analysis = isExecutableCheckedModule(module.filename)
       ? analyzeModule(module.source, {
           filename: module.filename,
           allowUnsafeHTML: options.allowUnsafeHTML,
