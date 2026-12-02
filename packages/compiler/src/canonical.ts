@@ -2947,7 +2947,12 @@ function jsxElement(
     };
   }
 
-  validateParserShape(name, input, diagnostics, elementContext, markers.documentShell);
+  const scalarText =
+    elementContext.namespace === "html" &&
+    name.toLowerCase() === "textarea" &&
+    children.every(isScalarTextChild);
+
+  validateParserShape(name, input, diagnostics, elementContext, markers.documentShell, scalarText);
 
   if (["iframe", "embed", "object"].includes(name.toLowerCase()))
     diagnostic(
@@ -2962,6 +2967,7 @@ function jsxElement(
     occurrence: "",
     tag: name,
     namespace: elementContext.namespace,
+    ...(scalarText ? { contentMode: "scalar" as const } : {}),
     attributes,
     children,
     span: span(input),
@@ -3037,12 +3043,19 @@ function jsxChildren(
   });
 }
 
+function isScalarTextChild(child: CanonicalChild): boolean {
+  if (child.kind === "text" || child.kind === "dynamic-child") return true;
+
+  return child.kind === "fragment" && child.children.every(isScalarTextChild);
+}
+
 function validateParserShape(
   name: string,
   input: AstNode,
   diagnostics: CompilerDiagnostic[],
   context: NamespaceContext,
   documentShell = false,
+  scalarText = false,
 ): void {
   // parse5 is used only as a browser-tree oracle during lowering. The emitted
   // program still creates native nodes directly and never embeds this string.
@@ -3057,7 +3070,7 @@ function validateParserShape(
   if (
     (!documentShell || !shellIntrinsic) &&
     ((!parserVoidElements.has(normalized) && fragment.childNodes.length !== 1) ||
-      (!svgTitle && parserSensitive(name)) ||
+      (!scalarText && !svgTitle && parserSensitive(name)) ||
       !paragraphSafe)
   ) {
     diagnostic(

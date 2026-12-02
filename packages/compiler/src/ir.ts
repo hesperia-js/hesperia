@@ -396,6 +396,8 @@ export interface CanonicalElement {
   /** Native tag spelling; namespace determines which DOM creation operation is used. */
   readonly tag: string;
   readonly namespace: "html" | "svg" | "mathml";
+  /** Text-only HTML content lowered without structural child ranges. */
+  readonly contentMode?: "scalar";
   /** Attribute, property, binding, and listener operations in source order. */
   readonly attributes: readonly CanonicalAttribute[];
   /** Children in rendered order, including structural regions. */

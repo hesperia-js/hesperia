@@ -7,6 +7,7 @@ export {
   defineComponent,
   dynamic,
   element,
+  scalarElement,
   mount,
   region,
   text,

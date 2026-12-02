@@ -1200,6 +1200,26 @@ function generateChild(
         options.source,
       )
     : object([], child.span, options.source);
+
+  if (child.contentMode === "scalar")
+    return call(
+      optionsRuntime(options),
+      "scalarElement",
+      [
+        owner,
+        literal(child.tag, child.span, options.source),
+        props,
+        arrow(
+          [],
+          array(scalarTextParts(child.children, options), child.span, options.source),
+          child.span,
+          options.source,
+        ),
+      ],
+      child.span,
+      options.source,
+    );
+
   const childOptions: IndexedGeneratedOptions = {
     ...options,
     nativeContextTag: child.tag,
@@ -1234,6 +1254,29 @@ function generateChild(
     );
 
   return call(optionsRuntime(options), "element", args, child.span, options.source);
+}
+
+function scalarTextParts(
+  children: readonly CanonicalChild[],
+  options: IndexedGeneratedOptions,
+): GeneratedNode[] {
+  return children.flatMap((child) => {
+    if (child.kind === "fragment") return scalarTextParts(child.children, options);
+
+    if (child.kind === "text") return [literal(child.value, child.span, options.source)];
+
+    if (child.kind !== "dynamic-child") throw new Error("Expected canonical scalar text");
+
+    return [
+      call(
+        optionsRuntime(options),
+        "dynamic",
+        [arrow([], generateExpression(child.expression, options), child.span, options.source)],
+        child.span,
+        options.source,
+      ),
+    ];
+  });
 }
 
 function componentProps(

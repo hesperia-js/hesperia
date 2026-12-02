@@ -127,6 +127,42 @@ test("compiled typed native bindings, namespaces, scalar attributes and events a
 
   await expect(nativeText).toBeEmpty();
 
+  const textarea = page.locator("#native-textarea");
+
+  expect(
+    await textarea.evaluate((node: HTMLTextAreaElement) => ({
+      value: node.value,
+      defaultValue: node.defaultValue,
+      childKinds: Array.from(node.childNodes, (child) => child.nodeType),
+    })),
+  ).toEqual({ value: "\n<seed>&", defaultValue: "\n<seed>&", childKinds: [3] });
+
+  const originalTextarea = await textarea.elementHandle();
+
+  await textarea.fill("Edited before update");
+  await textarea.evaluate((node: HTMLTextAreaElement) => node.setSelectionRange(2, 7));
+  await page.locator("#native-textarea-update").click();
+
+  expect(
+    await textarea.evaluate(
+      (node: HTMLTextAreaElement, original) => ({
+        same: node === original,
+        value: node.value,
+        defaultValue: node.defaultValue,
+        selection: [node.selectionStart, node.selectionEnd],
+      }),
+      originalTextarea,
+    ),
+  ).toEqual({
+    same: true,
+    value: "Edited before update",
+    defaultValue: "next default",
+    selection: [2, 7],
+  });
+
+  await page.locator("#native-textarea-reset").click();
+  await expect(textarea).toHaveValue("next default");
+
   await page.locator("#native-click").dispatchEvent("click", { clientX: 23 });
 
   await expect(page.locator("#event-result")).toHaveText("BUTTON:23");
