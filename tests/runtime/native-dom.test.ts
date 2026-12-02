@@ -86,6 +86,72 @@ test("ARIA values and native attribute aliases retain their DOM semantics", asyn
   }
 });
 
+test("native textContent replaces DOM children without retiring their component owner", async () => {
+  const target = container();
+  let text!: State<string | null>;
+  let section!: HTMLElement;
+  let button!: HTMLButtonElement;
+  let releases = 0;
+  let clicks = 0;
+  const Child = defineComponent((owner) => {
+    owner.onRelease(() => {
+      releases++;
+    });
+
+    button = element(
+      owner,
+      "button",
+      {
+        "on:click": () => {
+          clicks++;
+        },
+      },
+      ["child"],
+    );
+
+    return button;
+  });
+  const App = defineComponent((owner) => {
+    text = createClient(owner).state<string | null>("prefix-");
+    section = element(owner, "section", { textContent: dynamic(text) }, [
+      component(owner, Child, {}, "text-content-child"),
+    ]);
+
+    return section;
+  });
+  const app = mount(target, App, {});
+
+  try {
+    expect(section.textContent).toBe("prefix-child");
+    expect(section.firstChild?.nodeValue).toBe("prefix-");
+    expect(section.querySelector("button")).toBe(button);
+    expect(section.hasAttribute("textcontent")).toBe(false);
+
+    text.set("replacement");
+
+    expect(section.textContent).toBe("replacement");
+    expect(button.isConnected).toBe(false);
+    expect(releases).toBe(0);
+
+    button.click();
+
+    expect(clicks).toBe(1);
+
+    text.set(null);
+
+    expect(section.childNodes).toHaveLength(0);
+    expect(section.hasAttribute("textcontent")).toBe(false);
+  } finally {
+    await app.dispose();
+  }
+
+  expect(releases).toBe(1);
+
+  button.click();
+
+  expect(clicks).toBe(1);
+});
+
 test("native event callbacks receive the element and are released with its owner", () => {
   const target = container();
   const errors: unknown[] = [];

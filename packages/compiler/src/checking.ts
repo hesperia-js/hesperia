@@ -1030,7 +1030,8 @@ declare global {
     [name: string]: unknown;
     bind?: import("hesperia/runtime").Binding<E | undefined>;
     key?: string | number;
-  } & HesperiaEventAttributes<E> & Omit<HesperiaNativeProperties<E>, "src" | "poster" | "srcset"> & HesperiaSourceAttributes<E>;
+    textContent?: Node["textContent"];
+  } & HesperiaEventAttributes<E> & Omit<HesperiaNativeProperties<E>, "src" | "poster" | "srcset" | "textContent"> & HesperiaSourceAttributes<E>;
   function __hesperia_fragment(children: readonly unknown[]): DocumentFragment;
   function __hesperia_child(read: () => unknown): Node;
   function __hesperia_component(definition: typeof import("hesperia").AsyncBoundary, props: import("hesperia").AsyncBoundaryProps & { readonly key?: string | number }): Node;
