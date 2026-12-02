@@ -506,6 +506,12 @@ function setAttribute(node: Element, name: string, value: unknown): void {
   )
     name = "for";
 
+  if (name === "textContent") {
+    node.textContent = value as string | null;
+
+    return;
+  }
+
   const attributeName = html ? name.toLowerCase() : name;
 
   if (attributeName.startsWith("aria-")) {

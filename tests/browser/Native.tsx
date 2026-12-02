@@ -68,6 +68,7 @@ export default function Native() {
   const bindings = state("");
   const eventResult = state("");
   const optionalValue = state("");
+  const nativeText = state<string | null>("Prefix: ");
   let recursiveOnceCalls = 0;
   const sharedOnce = client.events.once(function (this: HTMLButtonElement, event: MouseEvent) {
     optionEvents.push(`once:${this.id}:${event.currentTarget === this}`);
@@ -191,6 +192,15 @@ export default function Native() {
         })}
       >
         Fault
+      </button>
+      <div id="native-text-content" textContent={nativeText()}>
+        <span id="native-text-content-child">child</span>
+      </div>
+      <button id="native-text-content-replace" on:click={() => nativeText.set("Replaced")}>
+        Replace content
+      </button>
+      <button id="native-text-content-clear" on:click={() => nativeText.set(null)}>
+        Clear content
       </button>
       <output id="binding-result">{bindings()}</output>
       <output id="event-result">{eventResult()}</output>

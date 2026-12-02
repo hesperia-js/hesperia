@@ -112,6 +112,21 @@ test("compiled typed native bindings, namespaces, scalar attributes and events a
     "http://www.w3.org/1999/xhtml",
   );
 
+  const nativeText = page.locator("#native-text-content");
+
+  await expect(nativeText).toHaveText("Prefix: child");
+
+  expect(await nativeText.getAttribute("textcontent")).toBeNull();
+
+  await page.locator("#native-text-content-replace").click();
+
+  await expect(nativeText).toHaveText("Replaced");
+  await expect(page.locator("#native-text-content-child")).toHaveCount(0);
+
+  await page.locator("#native-text-content-clear").click();
+
+  await expect(nativeText).toBeEmpty();
+
   await page.locator("#native-click").dispatchEvent("click", { clientX: 23 });
 
   await expect(page.locator("#event-result")).toHaveText("BUTTON:23");
