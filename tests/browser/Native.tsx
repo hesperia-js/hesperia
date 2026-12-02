@@ -69,6 +69,7 @@ export default function Native() {
   const eventResult = state("");
   const optionalValue = state("");
   const nativeText = state<string | null>("Prefix: ");
+  const textareaDefault = state("\n<seed>&");
   let recursiveOnceCalls = 0;
   const sharedOnce = client.events.once(function (this: HTMLButtonElement, event: MouseEvent) {
     optionEvents.push(`once:${this.id}:${event.currentTarget === this}`);
@@ -202,6 +203,19 @@ export default function Native() {
       <button id="native-text-content-clear" on:click={() => nativeText.set(null)}>
         Clear content
       </button>
+      <form id="native-textarea-form">
+        <textarea id="native-textarea">{textareaDefault()}</textarea>
+        <button
+          type="button"
+          id="native-textarea-update"
+          on:click={() => textareaDefault.set("next default")}
+        >
+          Change textarea default
+        </button>
+        <button type="reset" id="native-textarea-reset">
+          Reset textarea
+        </button>
+      </form>
       <output id="binding-result">{bindings()}</output>
       <output id="event-result">{eventResult()}</output>
       <span id="optional-native" bind={optional}>

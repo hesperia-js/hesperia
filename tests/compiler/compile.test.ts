@@ -228,6 +228,24 @@ export function Counter() {
     expect(result.diagnostics.some((item) => item.code === "HES-HTML-CONTEXT")).toBe(true);
   });
 
+  test("accepts scalar textarea content and rejects nested native elements", async () => {
+    const scalar = await compile(
+      "export function App() { return <textarea>{<>seed {3}{null}</>}</textarea>; }",
+      { filename: "textarea.tsx" },
+    );
+
+    expect(scalar.diagnostics).toEqual([]);
+    expect(scalar.code).not.toBe("");
+
+    const nested = await compile(
+      "export function App() { return <textarea><span>nested</span></textarea>; }",
+      { filename: "textarea-nested.tsx" },
+    );
+
+    expect(nested.code).toBe("");
+    expect(nested.diagnostics.some((item) => item.code === "HES-HTML-CONTEXT")).toBe(true);
+  });
+
   test("accepts parser-safe paragraph markup", async () => {
     const result = await compile(
       "export function EmptyState() { return <p>No todos found.</p>; }",

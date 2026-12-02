@@ -28,6 +28,7 @@ import { isNonArrayObject, isNonNullObject } from "../utils.ts";
 declare const __HESPERIA_DEV__: boolean;
 
 const HTML_NAMESPACE = "http://www.w3.org/1999/xhtml";
+const scalarTextContentWriters = new WeakMap<Element, () => void>();
 const EMBEDDED_DOCUMENT_TAGS = new Set(["iframe", "embed", "object"]);
 const EVENT_OPTION_NAMES = new Set(["capture", "once", "passive"]);
 
@@ -509,6 +510,8 @@ function setAttribute(node: Element, name: string, value: unknown): void {
   if (name === "textContent") {
     node.textContent = value as string | null;
 
+    scalarTextContentWriters.get(node)?.();
+
     return;
   }
 
@@ -595,6 +598,81 @@ export function element(
   }
 
   for (const child of children) append(node, child, owner.context.document);
+
+  return node;
+}
+
+/**
+ * Create a textarea whose generated scalar children update native default text.
+ * The browser retains authority over the live value, selection and form reset.
+ * @internal
+ * @param owner - Owner of the element, its text and reactive reads.
+ * @param tag - The HTML textarea context selected by the Compiler.
+ * @param props - Native properties and listeners in authored order.
+ * @param readParts - Generated text and reactive scalar parts.
+ * @returns The native textarea.
+ */
+export function scalarElement(
+  owner: Owner,
+  tag: "textarea",
+  props: Record<string, unknown>,
+  readParts: () => readonly unknown[],
+): HTMLTextAreaElement {
+  let textarea: HTMLTextAreaElement | undefined;
+  let anchor: Text | undefined;
+  let prefix: ChildNode | null = null;
+  let contents = "";
+  let replaced = false;
+
+  const write = (): void => {
+    if (!textarea || replaced) return;
+
+    if (anchor) {
+      anchor.data = contents;
+
+      return;
+    }
+
+    if (contents === "" || textarea.firstChild !== prefix) return;
+
+    anchor = textarea.ownerDocument.createTextNode(contents);
+
+    owner.nodes.add(anchor);
+    textarea.appendChild(anchor);
+  };
+
+  owner.context.scheduler.render(owner, () => {
+    let next = "";
+
+    for (const part of readParts()) {
+      const value = isDynamic(part) ? part.read() : part;
+
+      if (value === null || value === undefined || typeof value === "boolean") continue;
+
+      if (typeof value !== "string" && typeof value !== "number")
+        throw new RenderFault("render-value", "Textarea children must be scalar text values");
+
+      next += String(value);
+    }
+
+    contents = next;
+
+    write();
+  });
+
+  const node = element(owner, tag, props);
+
+  textarea = node;
+  prefix = node.firstChild;
+
+  write();
+
+  scalarTextContentWriters.set(node, () => {
+    replaced = true;
+  });
+  owner.onRelease(() => {
+    scalarTextContentWriters.delete(node);
+  });
 
   return node;
 }
