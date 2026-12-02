@@ -496,7 +496,24 @@ function needsOwnedSourceAttribute(node: Element, name: string, value: unknown):
 }
 
 function setAttribute(node: Element, name: string, value: unknown): void {
+  const html = node.namespaceURI === HTML_NAMESPACE;
+
   if (name === "className") name = "class";
+  else if (
+    html &&
+    name === "htmlFor" &&
+    (node.localName === "label" || node.localName === "output")
+  )
+    name = "for";
+
+  const attributeName = html ? name.toLowerCase() : name;
+
+  if (attributeName.startsWith("aria-")) {
+    if (value === null || value === undefined) node.removeAttribute(attributeName);
+    else node.setAttribute(attributeName, String(value));
+
+    return;
+  }
 
   if (name === "value" || name === "checked" || name === "selected" || name === "muted") {
     Reflect.set(node, name, value ?? (name === "value" ? "" : false));

@@ -38,6 +38,9 @@ function NativeForm() {
         form.dispatchEvent(new CustomEvent("profile-ready", { detail: address.pathname }));
       }}
     >
+      <label id="constructor-label" htmlFor="constructor-name">
+        Name
+      </label>
       <input id="constructor-name" name="name" value="Ada" />
       <button id="constructor-submit" type="submit">
         Read form
@@ -86,8 +89,9 @@ export default function Native() {
   });
 
   const content = (
-    <section id="native" style="color: rgb(255, 0, 0)">
+    <section id="native" style="color: rgb(255, 0, 0)" aria-busy={false}>
       <svg viewBox="0 0 10 10">
+        <title id="native-svg-title">Native graphic</title>
         <a id="svg-link" href="#native">
           <circle id="circle" bind={circle} r={3} cx={5} cy={5} />
         </a>
