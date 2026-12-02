@@ -1,4 +1,4 @@
-import { parseSync } from "oxc-parser";
+import { parseSync, Visitor, type JSXElement, type Program } from "oxc-parser";
 import { transformSync } from "oxc-transform";
 import remapping from "@jridgewell/remapping";
 import { originalPositionFor, TraceMap, type SourceMapInput } from "@jridgewell/trace-mapping";
@@ -131,9 +131,30 @@ export function analyzeModule(source: string, options: CompileOptions = {}): Mod
   if (diagnostics.some((item) => item.severity === "error"))
     return { result: failedResult(filename, diagnostics) };
 
-  const ir = canonicalize(parsed.program, filename, { documentShell: options.documentShell });
+  const program = parsed.program;
+  const ir = canonicalize(program, filename, { documentShell: options.documentShell });
+  let htmlRanges: ReadonlyMap<CompilerDiagnostic, SourceSpan> | undefined;
 
-  diagnostics.push(...ir.diagnostics.map((item) => mapDiagnostic(item, authoredOffset)));
+  diagnostics.push(
+    ...ir.diagnostics.map((item) => {
+      if (item.code === "HES-HTML-CONTEXT" && item.span) {
+        htmlRanges ??= authoredHtmlContextRanges(
+          filename,
+          source,
+          normalized.code,
+          program,
+          ir.diagnostics,
+          authoredOffset,
+        );
+
+        const span = htmlRanges.get(item);
+
+        if (span) return { ...item, span };
+      }
+
+      return mapDiagnostic(item, authoredOffset);
+    }),
+  );
 
   diagnostics.push(
     ...validateComponentBindingReads(ir).map((item) => mapDiagnostic(item, authoredOffset)),
@@ -599,6 +620,85 @@ function mapDiagnostic(
         span: mapAuthoredSpan(diagnostic.span, mapOffset),
       }
     : diagnostic;
+}
+
+function authoredHtmlContextRanges(
+  filename: string,
+  source: string,
+  normalized: string,
+  program: Program,
+  diagnostics: readonly CompilerDiagnostic[],
+  mapOffset: (offset: number) => number,
+): ReadonlyMap<CompilerDiagnostic, SourceSpan> {
+  const ranges = new Map<CompilerDiagnostic, SourceSpan>();
+  const normalizedElements = new Map<number, JSXElement>();
+
+  new Visitor({
+    JSXElement(element) {
+      normalizedElements.set(element.start, element);
+    },
+  }).visit(program);
+
+  const authored = parseSync(filename, source, {
+    lang: filename.endsWith(".tsx") ? "tsx" : "ts",
+    range: true,
+    sourceType: "module",
+  });
+
+  if (authored.errors.length !== 0) return ranges;
+
+  const authoredElements = new Map<number, JSXElement>();
+
+  new Visitor({
+    JSXElement(element) {
+      authoredElements.set(element.start, element);
+    },
+  }).visit(authored.program);
+
+  for (const diagnostic of diagnostics) {
+    const span = diagnostic.span;
+
+    if (diagnostic.code !== "HES-HTML-CONTEXT" || !span) continue;
+
+    const element = normalizedElements.get(span.start);
+
+    if (!element || element.end !== span.end) continue;
+
+    const original = authoredElements.get(mapOffset(element.start));
+
+    if (!original || !sameMappedElement(original, element, source, normalized, mapOffset)) continue;
+
+    ranges.set(diagnostic, { start: original.start, end: original.end });
+  }
+
+  return ranges;
+}
+
+function sameMappedElement(
+  authored: JSXElement,
+  normalized: JSXElement,
+  source: string,
+  generated: string,
+  mapOffset: (offset: number) => number,
+): boolean {
+  const authoredName = authored.openingElement.name;
+  const generatedName = normalized.openingElement.name;
+
+  if (
+    authoredName.start !== mapOffset(generatedName.start) ||
+    source.slice(authoredName.start, authoredName.end) !==
+      generated.slice(generatedName.start, generatedName.end)
+  )
+    return false;
+
+  const authoredClose = authored.closingElement?.name;
+  const generatedClose = normalized.closingElement?.name;
+
+  // Oxc maps tag names, while the marker for the final `>` can be absent.
+  if (authoredClose && generatedClose)
+    return authoredClose.start === mapOffset(generatedClose.start);
+
+  return !authoredClose && !generatedClose;
 }
 
 function mapAuthoredSpan(span: SourceSpan, mapOffset: (offset: number) => number): SourceSpan {

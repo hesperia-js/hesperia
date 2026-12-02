@@ -10,11 +10,16 @@ test("checking and editor snapshots report compiler rejection at authored positi
   const source =
     'const label: string = "🐈";\r\nexport function App() { return <table><tr><td>{label}</td></tr></table>; }';
   const compiled = await compile(source, { filename });
-  const expected = compiled.diagnostics.find((item) => item.code === "HES-HTML-CONTEXT");
+  const expected = compiled.diagnostics.find(
+    (item) => item.code === "HES-HTML-CONTEXT" && item.message.startsWith("<table>"),
+  );
 
   if (!expected) throw new Error("The compiler accepted a parser-sensitive table tree");
 
-  expect(expected?.severity).toBe("error");
+  expect(expected).toMatchObject({
+    severity: "error",
+    span: { start: source.indexOf("<table>"), end: source.indexOf("</table>") + "</table>".length },
+  });
 
   expect(compiled.code).toBe("");
 
