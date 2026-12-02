@@ -2947,7 +2947,7 @@ function jsxElement(
     };
   }
 
-  validateParserShape(name, input, diagnostics, markers.documentShell);
+  validateParserShape(name, input, diagnostics, elementContext, markers.documentShell);
 
   if (["iframe", "embed", "object"].includes(name.toLowerCase()))
     diagnostic(
@@ -3041,20 +3041,23 @@ function validateParserShape(
   name: string,
   input: AstNode,
   diagnostics: CompilerDiagnostic[],
+  context: NamespaceContext,
   documentShell = false,
 ): void {
   // parse5 is used only as a browser-tree oracle during lowering. The emitted
   // program still creates native nodes directly and never embeds this string.
   const fragment = parseFragment(`<${name}></${name}>`);
-  const shellIntrinsic = new Set(["html", "head", "body", "meta", "title", "link"]).has(
-    name.toLowerCase(),
-  );
-  const paragraphSafe = name.toLowerCase() !== "p" || parserShapeMatches(name, input);
+  const normalized = name.toLowerCase();
+  const shellIntrinsic =
+    context.namespace === "html" &&
+    ["html", "head", "body", "meta", "title", "link"].includes(normalized);
+  const svgTitle = context.namespace === "svg" && normalized === "title";
+  const paragraphSafe = normalized !== "p" || parserShapeMatches(name, input);
 
   if (
     (!documentShell || !shellIntrinsic) &&
-    ((!parserVoidElements.has(name.toLowerCase()) && fragment.childNodes.length !== 1) ||
-      parserSensitive(name) ||
+    ((!parserVoidElements.has(normalized) && fragment.childNodes.length !== 1) ||
+      (!svgTitle && parserSensitive(name)) ||
       !paragraphSafe)
   ) {
     diagnostic(
@@ -3217,7 +3220,7 @@ function validateDocumentShell(module: CanonicalModule): CanonicalModule {
   visit(module.body, null);
 
   const htmlRoots = defaultRenderRoots(module).filter(
-    (element) => element.tag.toLowerCase() === "html",
+    (element) => element.namespace === "html" && element.tag.toLowerCase() === "html",
   );
 
   if (htmlRoots.length === 0) {
@@ -3256,8 +3259,12 @@ function validateDocumentShell(module: CanonicalModule): CanonicalModule {
         child.span,
       );
 
-  const heads = directChildren.filter((element) => element.tag.toLowerCase() === "head");
-  const bodies = directChildren.filter((element) => element.tag.toLowerCase() === "body");
+  const heads = directChildren.filter(
+    (element) => element.namespace === "html" && element.tag.toLowerCase() === "head",
+  );
+  const bodies = directChildren.filter(
+    (element) => element.namespace === "html" && element.tag.toLowerCase() === "body",
+  );
 
   if (heads.length !== 1)
     add(
@@ -3288,7 +3295,7 @@ function validateDocumentShell(module: CanonicalModule): CanonicalModule {
   for (const element of directChildren) {
     const tag = element.tag.toLowerCase();
 
-    if (tag !== "head" && tag !== "body")
+    if (element.namespace !== "html" || (tag !== "head" && tag !== "body"))
       add(
         "HES-DOCUMENT-SHELL",
         `Only direct <head> and <body> children are allowed under <html>; found <${element.tag}>.`,
@@ -3299,6 +3306,8 @@ function validateDocumentShell(module: CanonicalModule): CanonicalModule {
   if (heads.length === 1) validateDocumentHead(heads[0]!, add);
 
   for (const [element, parent] of parents) {
+    if (element.namespace !== "html") continue;
+
     const tag = element.tag.toLowerCase();
 
     if (tag === "html" && element !== root)
@@ -3356,7 +3365,8 @@ function validateDocumentHead(
   add: (code: string, message: string, sourceSpan: SourceSpan | undefined) => void,
 ): void {
   const titles = head.children.filter(
-    (child): child is CanonicalElement => isElement(child) && child.tag.toLowerCase() === "title",
+    (child): child is CanonicalElement =>
+      isElement(child) && child.namespace === "html" && child.tag.toLowerCase() === "title",
   );
 
   for (const title of titles.slice(1))
@@ -3375,14 +3385,14 @@ function validateDocumentHead(
 
     const tag = child.tag.toLowerCase();
 
-    if (!["meta", "title", "link"].includes(tag))
+    if (child.namespace !== "html" || !["meta", "title", "link"].includes(tag))
       add(
         "HES-DOCUMENT-SHELL",
         `Unsupported <${child.tag}> in document <head>; use <meta>, <title>, or <link>.`,
         child.span,
       );
 
-    if ((tag === "meta" || tag === "link") && child.children.length)
+    if (child.namespace === "html" && (tag === "meta" || tag === "link") && child.children.length)
       add(
         "HES-DOCUMENT-SHELL",
         `<${tag}> cannot contain children in document-shell mode.`,
@@ -3390,6 +3400,7 @@ function validateDocumentHead(
       );
 
     if (
+      child.namespace === "html" &&
       tag === "title" &&
       child.children.some((nested) => nested.kind !== "text" && nested.kind !== "dynamic-child")
     )

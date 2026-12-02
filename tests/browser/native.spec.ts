@@ -36,6 +36,8 @@ test("compiled browser constructors read native form state and release an aborta
 
   if (!form || !field) throw new Error("The native form was not mounted");
 
+  await expect(page.getByLabel("Name", { exact: true })).toHaveAttribute("id", "constructor-name");
+
   await page.locator("#constructor-name").fill("Grace Hopper");
 
   await page.locator("#constructor-submit").click();
@@ -91,6 +93,16 @@ test("compiled typed native bindings, namespaces, scalar attributes and events a
   );
 
   await expect(page.locator("#native")).toHaveCSS("color", "rgb(255, 0, 0)");
+
+  await expect(page.locator("#native")).toHaveAttribute("aria-busy", "false");
+
+  const svgTitle = page.locator("#native-svg-title");
+
+  await expect(svgTitle).toHaveText("Native graphic");
+
+  expect(await svgTitle.evaluate((element) => element.namespaceURI)).toBe(
+    "http://www.w3.org/2000/svg",
+  );
 
   expect(await page.locator("#svg-link").evaluate((element) => element.namespaceURI)).toBe(
     "http://www.w3.org/2000/svg",
