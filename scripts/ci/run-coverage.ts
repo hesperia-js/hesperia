@@ -22,6 +22,7 @@ import {
   snapshotCoverageOwnerHits,
 } from "./coverage-owner-launcher.ts";
 import type { WorkerCoverageOutput, WorkerCoverageSourceOutput } from "./coverage-worker-build.ts";
+import { installedCliSiblingModules, installedCliSiblingSource } from "./coverage-installed-cli.ts";
 import {
   inventoryCoverageSources,
   mergeCoverageArtifacts,
@@ -419,32 +420,63 @@ function assertBootstrapCapture(hits: readonly CoverageArtifact[]): void {
   }
 }
 
-function assertInstalledCliCapture(hits: readonly CoverageArtifact[]): void {
-  const authoredPaths = [installedCliSource, installedCliChildSource].map((source) =>
-    canonicalPath(resolve(repoPath, source.replaceAll("/", sep))),
+function assertInstalledCliCapture(artifacts: RunArtifacts, runId: string): void {
+  const requiredPaths = [
+    installedCliSource,
+    installedCliChildSource,
+    installedCliSiblingSource("check"),
+  ].map((source) => canonicalPath(resolve(repoPath, source)));
+  const allowedPaths = new Set([
+    ...requiredPaths,
+    ...installedCliSiblingModules.map((module) =>
+      canonicalPath(resolve(repoPath, installedCliSiblingSource(module))),
+    ),
+  ]);
+  const prefix = runId + "-bun-tests-installed-cli-";
+  const uuid = "[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}";
+  const pattern = new RegExp(
+    "^" +
+      escapeRegularExpression(prefix) +
+      "([1-5])-" +
+      uuid +
+      "-hits-\\d+-\\d+-" +
+      uuid +
+      "\\.json$",
+    "u",
   );
-  const captures = hits.filter((artifact) => {
-    if (artifact.ownerId !== ownerId) return false;
+  const captures = artifacts.namedArtifacts.filter(({ name }) => name.startsWith(prefix));
+  const ordinals = new Set<number>();
 
+  for (const { name, artifact } of captures) {
+    const ordinal = Number(pattern.exec(name)?.[1]);
     const entries = Object.entries(artifact.coverage);
-    const entryPaths = entries.map(([path]) => canonicalPath(path));
+    const paths = new Set(entries.map(([path]) => canonicalPath(path)));
 
-    return (
-      entries.length === authoredPaths.length &&
-      new Set(entryPaths).size === authoredPaths.length &&
-      authoredPaths.every((path) => entryPaths.includes(path)) &&
-      entries.every(
+    if (
+      !Number.isInteger(ordinal) ||
+      ordinals.has(ordinal) ||
+      artifact.kind !== "hits" ||
+      artifact.ownerId !== ownerId ||
+      artifact.runId !== runId ||
+      paths.size !== entries.length ||
+      requiredPaths.some((path) => !paths.has(path)) ||
+      entries.some(
         ([path, coverage]) =>
-          canonicalPath(coverage.path) === canonicalPath(path) && hasCoverageHits(coverage),
+          !allowedPaths.has(canonicalPath(path)) ||
+          canonicalPath(path) !== canonicalPath(coverage.path) ||
+          !hasCoverageHits(coverage),
       )
-    );
-  });
+    )
+      throw new Error("Installed CLI child coverage fragment is foreign or incomplete: " + name);
 
-  if (captures.length !== 5) {
-    throw new Error(
-      `Installed CLI coverage expected five genuine child fragments with CLI and helper hits; found ${captures.length}`,
-    );
+    ordinals.add(ordinal);
   }
+
+  if (ordinals.size !== 5)
+    throw new Error(
+      "Installed CLI expected five genuine child fragments with check, CLI and helper hits; found " +
+        ordinals.size,
+    );
 }
 
 function assertConfiguredPluginBuildCapture(
@@ -533,7 +565,6 @@ function assertConfiguredPluginBuildCapture(
     throw new Error("Configured plugin CLI expected two distinct ordered child groups");
   }
 
-  const configuredArtifacts = new Set(configuredGroups.map(({ artifact }) => artifact));
   const sourcePairArtifacts = artifacts.hits.filter((artifact) => {
     if (artifact.ownerId !== ownerId) return false;
 
@@ -546,7 +577,7 @@ function assertConfiguredPluginBuildCapture(
     );
   });
 
-  if (sourcePairArtifacts.length !== 2 + (installedCliMode ? 5 : 0)) {
+  if (sourcePairArtifacts.length !== 2) {
     throw new Error("Configured plugin CLI found missing or foreign CLI/helper hit groups");
   }
 
@@ -554,11 +585,7 @@ function assertConfiguredPluginBuildCapture(
     throw new Error("Configured plugin CLI group has an unexpected authored-source set");
   }
 
-  const installedArtifacts = sourcePairArtifacts.filter(
-    (artifact) => !configuredArtifacts.has(artifact),
-  );
-
-  if (installedCliMode) assertInstalledCliCapture(installedArtifacts);
+  if (installedCliMode) assertInstalledCliCapture(artifacts, runId);
 
   for (const { artifact } of configuredGroups) {
     if (
@@ -1463,7 +1490,7 @@ function validateRunResultsBeforeSnapshot(
       installedCliMode,
     );
   } else if (installedCliMode) {
-    assertInstalledCliCapture(artifacts.hits);
+    assertInstalledCliCapture(artifacts, runId);
   }
 
   if (creatorCliMode) {
@@ -1612,7 +1639,14 @@ async function main(): Promise<void> {
         directory: workerBuildDirectory,
         sources: expectedSources,
         ...(installedCliMode || configuredPluginMode
-          ? { exposePreparedSourcePaths: [installedCliSource] }
+          ? {
+              exposePreparedSourcePaths: [
+                installedCliSource,
+                ...(installedCliMode
+                  ? installedCliSiblingModules.map(installedCliSiblingSource)
+                  : []),
+              ],
+            }
           : {}),
         ...(workerMode || installedCliMode || configuredPluginMode
           ? {
@@ -1894,8 +1928,26 @@ async function main(): Promise<void> {
 
       childEnvironment.HESPERIA_COVERAGE_WORKER_TEMPLATE = workerTemplatePath!;
       childEnvironment.HESPERIA_COVERAGE_WORKER_OUTPUT_MAP = workerOutputMapPath!;
+      const siblings = Object.fromEntries(
+        installedCliSiblingModules.map((module) => {
+          const path = canonicalPath(resolve(repoPath, installedCliSiblingSource(module)));
+          const prepared = workerGraph!.preparedCoverageSources?.find(
+            (source) => canonicalPath(source.path) === path,
+          );
+
+          if (!prepared?.bootstrapHash)
+            throw new Error("Installed CLI graph omitted sibling runtime identity: " + module);
+
+          return [
+            module,
+            { hash: prepared.bootstrapHash, schema: preparedRuntimeSchema(prepared) },
+          ];
+        }),
+      );
+
       childEnvironment.HESPERIA_COVERAGE_INSTALLED_CLI_RUNTIME = JSON.stringify({
         hash: preparedCliSource.bootstrapHash,
+        siblings,
         schema: preparedRuntimeSchema(preparedCliSource),
         helperHash: installedCliHelperSource.bootstrapHash,
         helperSchema: preparedRuntimeSchema(installedCliHelperSource),
@@ -2045,7 +2097,7 @@ async function main(): Promise<void> {
         installedCliMode,
       );
     } else if (installedCliMode && !installedCliCaptureValidatedBeforeSnapshot) {
-      assertInstalledCliCapture(artifacts.hits);
+      assertInstalledCliCapture(artifacts, runId);
     }
 
     if (creatorCliMode && !creatorCliCaptureValidatedBeforeSnapshot) {
