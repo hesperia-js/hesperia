@@ -1,63 +1,21 @@
 import { expect, test } from "bun:test";
 import { readPinnedAeoliaVersion } from "./package-manifest.ts";
-import { suppliedReleaseArchive } from "./release-candidate.ts";
-import { createRequire } from "node:module";
 import {
-  copyFile,
-  mkdir,
-  mkdtemp,
-  readFile,
-  readdir,
-  realpath,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+  expectFileDiagnostic,
+  packageRoot,
+  pack,
+  resolveInstalledCheckDependencies,
+  run,
+  runResult,
+  type CommandResult,
+} from "./installed-check-fixture.ts";
+import { createRequire } from "node:module";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const packageRoot = resolve(
-  process.env.HESPERIA_PACKAGE_TEST_ROOT ?? resolve(import.meta.dir, "../.."),
-);
-
 const isolatedToolingFixture = join(import.meta.dir, "fixtures/applications/isolated-tooling");
-
-interface CommandResult {
-  readonly status: number;
-  readonly stdout: string;
-  readonly stderr: string;
-}
-
-async function expectFileDiagnostic(
-  stderr: string,
-  filename: string,
-  diagnostic: string,
-): Promise<void> {
-  const suffix = `: ${diagnostic}`;
-  const reportedPaths = stderr
-    .split(/\r?\n/u)
-    .filter((line) => line.endsWith(suffix))
-    .map((line) => line.slice(0, -suffix.length));
-  const reportedFiles = await Promise.all(reportedPaths.map((path) => realpath(path)));
-
-  expect(reportedFiles).toContain(await realpath(filename));
-}
-
-async function runResult(cwd: string, ...args: string[]): Promise<CommandResult> {
-  const child = Bun.spawn([process.execPath, ...args], {
-    cwd,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-
-  const [status, stdout, stderr] = await Promise.all([
-    child.exited,
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-  ]);
-
-  return { status, stdout, stderr };
-}
 
 async function runInstalledCliResult(
   cwd: string,
@@ -79,35 +37,6 @@ async function runInstalledCliResult(
   return adapter.runInstalledCli({ cwd, execPath: process.execPath, args: [cli, ...args] });
 }
 
-async function run(cwd: string, ...args: string[]): Promise<string> {
-  const result = await runResult(cwd, ...args);
-
-  if (result.status !== 0)
-    throw new Error(
-      `${args.join(" ")} failed (${result.status})\n${result.stdout}\n${result.stderr}`,
-    );
-
-  return result.stdout;
-}
-
-async function pack(workspace: string, root: string): Promise<string> {
-  const supplied = await suppliedReleaseArchive(root);
-
-  if (supplied) return supplied;
-
-  const before = new Set(await readdir(workspace));
-
-  await run(root, "pm", "pack", "--destination", workspace, "--ignore-scripts", "--quiet");
-
-  const [name] = (await readdir(workspace)).filter(
-    (item) => item.endsWith(".tgz") && !before.has(item),
-  );
-
-  if (!name) throw new Error(`Packing ${root} produced no new tarball`);
-
-  return join(workspace, name).replaceAll("\\", "/");
-}
-
 function digest(source: string): string {
   return new Bun.CryptoHasher("sha256").update(source).digest("hex");
 }
@@ -118,34 +47,9 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
   const application = join(workspace, "external app");
 
   try {
-    const tarballs = {
-      hesperia: await pack(workspace, resolve(packageRoot, "packages/hesperia")),
-      compiler: await pack(workspace, resolve(packageRoot, "packages/compiler")),
-      hosting: await pack(workspace, resolve(packageRoot, "packages/hosting")),
-      languageServer: await pack(workspace, resolve(packageRoot, "packages/language-server")),
-      postcss: await pack(workspace, resolve(packageRoot, "packages/postcss")),
-      stylex: await pack(workspace, resolve(packageRoot, "packages/stylex")),
-      tailwind: await pack(workspace, resolve(packageRoot, "packages/tailwind")),
-      tooling: await pack(workspace, resolve(packageRoot, "packages/tooling")),
-      creator: await pack(workspace, resolve(packageRoot, "packages/create-hesperia")),
-    };
+    const dependencies = await resolveInstalledCheckDependencies(workspace);
 
     await mkdir(join(application, "src", "routes"), { recursive: true });
-
-    const dependencies = {
-      aeolia: await readPinnedAeoliaVersion(packageRoot),
-      hesperia: tarballs.hesperia,
-      "@hesperia/compiler": tarballs.compiler,
-      "@hesperia/hosting": tarballs.hosting,
-      "@hesperia/language-server": tarballs.languageServer,
-      "@hesperia/postcss": tarballs.postcss,
-      "@hesperia/stylex": tarballs.stylex,
-      "@hesperia/tailwind": tarballs.tailwind,
-      "@hesperia/tooling": tarballs.tooling,
-      "create-hesperia": tarballs.creator,
-      postcss: "8.5.28",
-      "@stylexjs/stylex": "0.19.1",
-    };
 
     await writeFile(
       join(application, "package.json"),
