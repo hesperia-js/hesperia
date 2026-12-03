@@ -11,6 +11,9 @@ import type { Plugin } from "./plugins.ts";
 import { projectPublicValues, type PublicValue } from "./public-values.ts";
 import { isMissingFile, isNonArrayObject } from "./utils.ts";
 
+/** Linter selected for the CLI check command. */
+export type ProjectLintEngine = "oxlint" | "eslint";
+
 /** Settings authored in exactly one TypeScript or JSON project configuration file. */
 export interface ProjectConfigurationInput<
   Plugins extends readonly Plugin<any>[] = readonly Plugin<any>[],
@@ -31,6 +34,8 @@ export interface ProjectConfigurationInput<
   readonly plugins?: Plugins;
   /** Explicit fixed values copied into `hesperia/config/public` during a build. */
   readonly public?: Readonly<Record<string, PublicValue>>;
+  /** Linter for check commands. Omit to use Oxlint. */
+  readonly lint?: { readonly engine?: ProjectLintEngine };
 }
 
 /** Preserve the types of heterogeneous plugin instances in a TypeScript configuration. */
@@ -58,6 +63,8 @@ export interface ProjectConfiguration {
   readonly plugins?: readonly Plugin<any>[];
   /** Validated, fixed public values. */
   readonly public?: Readonly<Record<string, PublicValue>>;
+  /** Validated linter choice when explicitly configured. */
+  readonly lintEngine?: ProjectLintEngine;
 }
 
 interface ProjectConfigurationPathObservation {
@@ -201,10 +208,16 @@ export async function readConfiguration(root: string): Promise<ProjectConfigurat
     }
   }
 
+  const lintEngine = readLintEngine(value, filename);
   const entries: [string, unknown][] = [];
 
   for (const name of Reflect.ownKeys(value)) {
-    if (typeof name === "string" && name !== "serverDataBinding" && name !== "target") {
+    if (
+      typeof name === "string" &&
+      name !== "serverDataBinding" &&
+      name !== "target" &&
+      name !== "lint"
+    ) {
       const descriptor = Reflect.getOwnPropertyDescriptor(value, name);
 
       if (descriptor?.enumerable) entries.push([name, Reflect.get(value, name)]);
@@ -262,6 +275,7 @@ export async function readConfiguration(root: string): Promise<ProjectConfigurat
     resolutionOverrides: { browser: Object.freeze({ ...overrides }) },
     ...(plugins ? { plugins: Object.freeze([...plugins]) } : {}),
     ...(publicValues ? { public: publicValues } : {}),
+    ...(lintEngine === undefined ? {} : { lintEngine }),
   });
 
   configurationSourceCaptures.set(
@@ -309,6 +323,45 @@ async function configurationPathsMatch(
 
 function sameBytes(left: Uint8Array, right: Uint8Array): boolean {
   return left.byteLength === right.byteLength && left.every((byte, index) => byte === right[index]);
+}
+
+function readLintEngine(value: object, filename: string): ProjectLintEngine | undefined {
+  const lint = Reflect.getOwnPropertyDescriptor(value, "lint");
+
+  if (!lint) return undefined;
+
+  if (!("value" in lint)) throw new TypeError(`lint in ${filename} must be an own data property`);
+
+  const settings: unknown = lint.value;
+
+  if (settings === undefined) return undefined;
+
+  if (!isNonArrayObject(settings))
+    throw new TypeError(`lint in ${filename} must be a plain object`);
+
+  const prototype = Reflect.getPrototypeOf(settings);
+
+  if (prototype !== Object.prototype && prototype !== null)
+    throw new TypeError(`lint in ${filename} must be a plain object`);
+
+  const unknownKey = Reflect.ownKeys(settings).find((key) => key !== "engine");
+
+  if (unknownKey !== undefined)
+    throw new TypeError(`Unknown lint option ${String(unknownKey)} in ${filename}`);
+
+  const engine = Reflect.getOwnPropertyDescriptor(settings, "engine");
+
+  if (!engine) return undefined;
+
+  if (!("value" in engine))
+    throw new TypeError(`lint.engine in ${filename} must be an own data property`);
+
+  const selected: unknown = engine.value;
+
+  if (selected !== undefined && selected !== "oxlint" && selected !== "eslint")
+    throw new TypeError(`lint.engine in ${filename} must be "oxlint" or "eslint"`);
+
+  return selected;
 }
 
 function validatePlugins(value: unknown): asserts value is readonly Plugin<any>[] {

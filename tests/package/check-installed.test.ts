@@ -131,6 +131,7 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
           private: true,
           type: "module",
           dependencies,
+          devDependencies: { eslint: "10.16.0" },
           overrides: dependencies,
         },
         null,
@@ -210,6 +211,13 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
       ),
     );
 
+    const eslintConfig = join(application, "eslint.config.mjs");
+
+    await writeFile(
+      eslintConfig,
+      'export default [{ ignores: ["**/*.ts", "**/*.tsx"] }, { files: ["src/native-lint.js"], rules: { "object-shorthand": "error", "no-debugger": "warn" } }];\n',
+    );
+
     const check = await runInstalledCliResult(application, cli, "check");
 
     const checkText = `${check.stdout}\n${check.stderr}`;
@@ -217,6 +225,8 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
     expect(check.status).toBe(1);
 
     expect(checkText).toContain("eslint(prefer-const)");
+
+    expect(check.stdout).not.toContain("ESLint 10.16.0 (Node.js ");
 
     expect(checkText).toContain("OXFMT");
 
@@ -262,14 +272,81 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
       ),
     );
 
-    const passing = await runInstalledCliResult(application, cli, "check");
+    const lintSource = join(application, "src", "native-lint.js");
+    const api = join(application, "api.ts");
+    const checkedApi = await readFile(api, "utf8");
+    const unfixedNativeSource = [
+      "let label='native';",
+      "",
+      "export function describe() {",
+      "  return { label: label };",
+      "}",
+      "",
+      "debugger;",
+      "",
+    ].join("\n");
 
-    if (passing.status !== 0)
+    await writeFile(
+      join(application, "hesperia.config.ts"),
+      'export default { lint: { engine: "eslint" } };\n',
+    );
+
+    await writeFile(lintSource, unfixedNativeSource);
+
+    await writeFile(api, `${checkedApi}export const invalidNative: string = 1;\n`);
+
+    const nativeCheck = await runInstalledCliResult(application, cli, "check");
+
+    expect(nativeCheck.status).toBe(1);
+
+    expect(nativeCheck.stdout).toContain("ESLint 10.16.0 (Node.js ");
+
+    expect(nativeCheck.stderr).toContain(
+      `${lintSource}: object-shorthand: 4:12: Expected property shorthand.`,
+    );
+
+    expect(nativeCheck.stderr).toContain(`${lintSource}: OXFMT:`);
+
+    expect(nativeCheck.stderr).toContain("TS2322");
+
+    expect(await readFile(lintSource, "utf8")).toBe(unfixedNativeSource);
+
+    await writeFile(api, checkedApi);
+
+    const nativeFix = await runInstalledCliResult(application, cli, "check", "--fix");
+
+    if (nativeFix.status !== 0)
       throw new Error(
-        `Final installed check failed (${passing.status})\n${passing.stdout}\n${passing.stderr}`,
+        `Installed ESLint fix and recheck failed (${nativeFix.status})\n${nativeFix.stdout}\n${nativeFix.stderr}`,
       );
 
-    expect(passing.stdout).toContain("Hesperia checking passed");
+    expect(nativeFix.stdout).toContain("ESLint 10.16.0 (Node.js ");
+
+    expect(nativeFix.stdout).toContain("Hesperia checking passed");
+
+    expect(nativeFix.stderr).toContain(
+      `${lintSource}: no-debugger: 7:1: Unexpected 'debugger' statement.`,
+    );
+
+    const fixedNativeSource = [
+      'let label = "native";',
+      "",
+      "export function describe() {",
+      "  return { label };",
+      "}",
+      "",
+      "debugger;",
+      "",
+    ].join("\n");
+
+    expect(await readFile(lintSource, "utf8")).toBe(fixedNativeSource);
+
+    expect(await readFile(api, "utf8")).toBe(checkedApi);
+
+    await writeFile(
+      eslintConfig,
+      'import "@hesperia-installed-check/missing-eslint-plugin";\nexport default [];\n',
+    );
 
     await writeFile(
       join(application, "api.ts"),
@@ -287,6 +364,14 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
     expect(toolFailureText).toContain("TS2322");
 
     expect(toolFailureText).toContain("OXFMT");
+
+    expect(toolFailureText).toContain("ESLINT: eslint failed:");
+
+    expect(toolFailureText).toContain("ERR_MODULE_NOT_FOUND");
+
+    expect(toolFailureText).toContain("@hesperia-installed-check/missing-eslint-plugin");
+
+    expect(await readFile(lintSource, "utf8")).toBe(fixedNativeSource);
   } finally {
     await rm(workspace, { recursive: true, force: true });
   }

@@ -55,6 +55,7 @@ import {
   readConfiguration,
   verifyProjectConfigurationSourceCapture,
   type ProjectConfiguration,
+  type ProjectLintEngine,
 } from "./configuration.ts";
 import {
   buildRouteGuards,
@@ -371,12 +372,70 @@ export async function checkProjectLocal(root: string): Promise<readonly ProjectD
   root = resolve(root);
   const sources = await readProject(root);
   const configuration = await readConfiguration(root);
+  return checkProjectAndWriteTypes(sources, root, configuration);
+}
+
+async function checkProjectAndWriteTypes(
+  sources: ReadonlyMap<string, string>,
+  root: string,
+  configuration: ProjectConfiguration,
+): Promise<readonly ProjectDiagnostic[]> {
   const diagnostics = await checkSources(sources, root, configuration);
 
   if (!diagnostics.some((item) => item.code === "HES-ROUTE-SCAN"))
     await writeProjectTypes(root, sources, configuration);
 
   return diagnostics;
+}
+
+export interface ProjectCheckCommandResult {
+  readonly engine: ProjectLintEngine;
+  readonly diagnostics: readonly ProjectDiagnostic[];
+  readonly error?: string;
+}
+
+export async function checkProjectCommand(root: string): Promise<ProjectCheckCommandResult> {
+  root = resolve(root);
+
+  if (existsSync(join(root, "hesperia.config.ts"))) {
+    const { checkCommandInProjectProcess } = await import("./project-worker-client.ts");
+    return checkCommandInProjectProcess(root);
+  }
+
+  return checkProjectCommandLocal(root);
+}
+
+export async function checkProjectCommandLocal(root: string): Promise<ProjectCheckCommandResult> {
+  root = resolve(root);
+  const sources = await readProject(root);
+  const configuration = await readConfiguration(root);
+  const engine = configuration.lintEngine ?? "oxlint";
+
+  try {
+    return { engine, diagnostics: await checkProjectAndWriteTypes(sources, root, configuration) };
+  } catch (error) {
+    return {
+      engine,
+      diagnostics: error instanceof ProjectError ? error.diagnostics : [],
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+export async function readProjectLintEngine(root: string): Promise<ProjectLintEngine> {
+  root = resolve(root);
+
+  if (existsSync(join(root, "hesperia.config.ts"))) {
+    const { readLintEngineInProjectProcess } = await import("./project-worker-client.ts");
+    return readLintEngineInProjectProcess(root);
+  }
+
+  return readProjectLintEngineLocal(root);
+}
+
+export async function readProjectLintEngineLocal(root: string): Promise<ProjectLintEngine> {
+  const configuration = await readConfiguration(root);
+  return configuration.lintEngine ?? "oxlint";
 }
 
 /** Checked plugin projections and offset translation for the language server's current revision. */
