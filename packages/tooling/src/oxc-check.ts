@@ -77,15 +77,33 @@ function eslintFailed(output: ToolOutput): boolean {
   return output.code !== 0 && output.code !== 1;
 }
 
+function readEslintReport(root: string, output: ToolOutput): ProjectDiagnostic[] {
+  if (output.report === undefined) throw new Error("ESLint did not write its JSON report");
+
+  return parseEslintOutput(root, output.report);
+}
+
+function eslintFixCompletionDiagnostic(
+  root: string,
+  output: ToolOutput,
+): ProjectDiagnostic | undefined {
+  try {
+    const diagnostics = readEslintReport(root, output);
+
+    if (output.code === 1 && !diagnostics.some((item) => item.severity === "error"))
+      return toolDiagnostic(root, "eslint", "The fix CLI exited 1 without an error diagnostic");
+  } catch (error) {
+    return toolDiagnostic(root, "eslint", error instanceof Error ? error.message : String(error));
+  }
+}
+
 function eslintCheckDiagnostics(root: string, output: ToolOutput): ProjectDiagnostic[] {
   const native = output.stderr.trim();
   const failed = eslintFailed(output);
   let diagnostics: ProjectDiagnostic[];
 
   try {
-    if (output.report === undefined) throw new Error("ESLint did not write its JSON report");
-
-    diagnostics = parseEslintOutput(root, output.report);
+    diagnostics = readEslintReport(root, output);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
 
@@ -613,13 +631,18 @@ export async function checkProjectTools(
     if (eslint) {
       const command = [eslint.node, eslint.bin];
 
-      if (fix) return runToolBatches(root, command, ["--fix", "--format", "json", "--"], lintFiles);
-
       const directory = await mkdtemp(resolve(tmpdir(), "hesperia-eslint-report-"));
 
       try {
         const reportPath = join(directory, "report.json");
-        const args = ["--format", "json", "--output-file", reportPath, "--"];
+        const args = [
+          ...(fix ? ["--fix"] : []),
+          "--format",
+          "json",
+          "--output-file",
+          reportPath,
+          "--",
+        ];
 
         return await runToolBatches(root, command, args, lintFiles, reportPath);
       } finally {
@@ -683,8 +706,17 @@ export async function checkProjectTools(
             );
 
             failed = true;
-          } else if (tool === "eslint" && output.stderr.trim()) {
-            diagnostics.push(nativeEslintWarning(root, output.stderr.trim()));
+          } else if (tool === "eslint") {
+            const native = output.stderr.trim();
+
+            if (native) diagnostics.push(nativeEslintWarning(root, native));
+
+            const incomplete = eslintFixCompletionDiagnostic(root, output);
+
+            if (incomplete) {
+              diagnostics.push(incomplete);
+              failed = true;
+            }
           }
         }
       } catch (error) {
