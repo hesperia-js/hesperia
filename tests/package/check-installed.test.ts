@@ -28,6 +28,21 @@ interface CommandResult {
   readonly stderr: string;
 }
 
+async function expectFileDiagnostic(
+  stderr: string,
+  filename: string,
+  diagnostic: string,
+): Promise<void> {
+  const suffix = `: ${diagnostic}`;
+  const reportedPaths = stderr
+    .split(/\r?\n/u)
+    .filter((line) => line.endsWith(suffix))
+    .map((line) => line.slice(0, -suffix.length));
+  const reportedFiles = await Promise.all(reportedPaths.map((path) => realpath(path)));
+
+  expect(reportedFiles).toContain(await realpath(filename));
+}
+
 async function runResult(cwd: string, ...args: string[]): Promise<CommandResult> {
   const child = Bun.spawn([process.execPath, ...args], {
     cwd,
@@ -302,8 +317,6 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
 
     await writeFile(lintSource, unfixedNativeSource);
 
-    const lintDiagnosticSource = await realpath(lintSource);
-
     await writeFile(api, `${checkedApi}export const invalidNative: string = 1;\n`);
 
     const nativeCheck = await runInstalledCliResult(application, cli, "check");
@@ -312,11 +325,13 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
 
     expect(nativeCheck.stdout).toContain("ESLint 10.16.0 (Node.js ");
 
-    expect(nativeCheck.stderr).toContain(
-      `${lintDiagnosticSource}: object-shorthand: 4:12: Expected property shorthand.`,
+    await expectFileDiagnostic(
+      nativeCheck.stderr,
+      lintSource,
+      "object-shorthand: 4:12: Expected property shorthand.",
     );
 
-    expect(nativeCheck.stderr).toContain(`${lintDiagnosticSource}: OXFMT:`);
+    await expectFileDiagnostic(nativeCheck.stderr, lintSource, "OXFMT: File is not formatted.");
 
     expect(nativeCheck.stderr).toContain("TS2322");
 
@@ -335,8 +350,10 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
 
     expect(nativeFix.stdout).toContain("Hesperia checking passed");
 
-    expect(nativeFix.stderr).toContain(
-      `${lintDiagnosticSource}: no-debugger: 7:1: Unexpected 'debugger' statement.`,
+    await expectFileDiagnostic(
+      nativeFix.stderr,
+      lintSource,
+      "no-debugger: 7:1: Unexpected 'debugger' statement.",
     );
 
     const fixedNativeSource = [
