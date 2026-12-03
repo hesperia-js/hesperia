@@ -440,9 +440,9 @@ function assertInstalledCliCapture(hits: readonly CoverageArtifact[]): void {
     );
   });
 
-  if (captures.length !== 4) {
+  if (captures.length !== 5) {
     throw new Error(
-      `Installed CLI coverage expected four genuine child fragments with CLI and helper hits; found ${captures.length}`,
+      `Installed CLI coverage expected five genuine child fragments with CLI and helper hits; found ${captures.length}`,
     );
   }
 }
@@ -546,7 +546,7 @@ function assertConfiguredPluginBuildCapture(
     );
   });
 
-  if (sourcePairArtifacts.length !== 2 + (installedCliMode ? 4 : 0)) {
+  if (sourcePairArtifacts.length !== 2 + (installedCliMode ? 5 : 0)) {
     throw new Error("Configured plugin CLI found missing or foreign CLI/helper hit groups");
   }
 

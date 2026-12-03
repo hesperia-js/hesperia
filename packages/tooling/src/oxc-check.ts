@@ -39,6 +39,7 @@ interface ToolOutput {
   readonly code: number;
   readonly stdout: string;
   readonly stderr: string;
+  readonly report?: string;
 }
 
 type ToolBatchResult =
@@ -82,7 +83,9 @@ function eslintCheckDiagnostics(root: string, output: ToolOutput): ProjectDiagno
   let diagnostics: ProjectDiagnostic[];
 
   try {
-    diagnostics = parseEslintOutput(root, output.stdout);
+    if (output.report === undefined) throw new Error("ESLint did not write its JSON report");
+
+    diagnostics = parseEslintOutput(root, output.report);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
 
@@ -445,16 +448,21 @@ async function runToolBatches(
   command: readonly string[],
   args: readonly string[],
   files: readonly string[],
+  reportPath?: string,
 ): Promise<ToolBatchResult[]> {
   const batches = splitToolFileBatches([...command, ...args], files);
   const results: ToolBatchResult[] = [];
 
   for (const batch of batches) {
     try {
-      results.push({
-        files: batch,
-        output: await runTool(root, command, [...args, ...batch]),
-      });
+      if (reportPath) await rm(reportPath, { force: true });
+
+      const output = await runTool(root, command, [...args, ...batch]);
+      const reportFile = reportPath ? Bun.file(reportPath) : undefined;
+      const report =
+        reportFile && (await reportFile.exists()) ? await reportFile.text() : undefined;
+
+      results.push({ files: batch, output: report === undefined ? output : { ...output, report } });
     } catch (error) {
       results.push({ files: batch, error });
     }
@@ -603,9 +611,20 @@ export async function checkProjectTools(
     if (!lintFiles.length) return [];
 
     if (eslint) {
-      const args = [...(fix ? ["--fix"] : []), "--format", "json", "--"];
+      const command = [eslint.node, eslint.bin];
 
-      return runToolBatches(root, [eslint.node, eslint.bin], args, lintFiles);
+      if (fix) return runToolBatches(root, command, ["--fix", "--format", "json", "--"], lintFiles);
+
+      const directory = await mkdtemp(resolve(tmpdir(), "hesperia-eslint-report-"));
+
+      try {
+        const reportPath = join(directory, "report.json");
+        const args = ["--format", "json", "--output-file", reportPath, "--"];
+
+        return await runToolBatches(root, command, args, lintFiles, reportPath);
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
     }
 
     return options.engine === "oxlint"

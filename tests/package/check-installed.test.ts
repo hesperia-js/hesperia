@@ -2,7 +2,16 @@ import { expect, test } from "bun:test";
 import { readPinnedAeoliaVersion } from "./package-manifest.ts";
 import { suppliedReleaseArchive } from "./release-candidate.ts";
 import { createRequire } from "node:module";
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import {
+  copyFile,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -215,7 +224,7 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
 
     await writeFile(
       eslintConfig,
-      'export default [{ ignores: ["**/*.ts", "**/*.tsx"] }, { files: ["src/native-lint.js"], rules: { "object-shorthand": "error", "no-debugger": "warn" } }];\n',
+      'console.log("HESPERIA_D310_STDOUT_CONTROL");\nexport default [{ ignores: ["**/*.ts", "**/*.tsx"] }, { files: ["src/native-lint.js"], rules: { "object-shorthand": "error", "no-debugger": "warn" } }];\n',
     );
 
     const check = await runInstalledCliResult(application, cli, "check");
@@ -293,6 +302,8 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
 
     await writeFile(lintSource, unfixedNativeSource);
 
+    const lintDiagnosticSource = await realpath(lintSource);
+
     await writeFile(api, `${checkedApi}export const invalidNative: string = 1;\n`);
 
     const nativeCheck = await runInstalledCliResult(application, cli, "check");
@@ -302,10 +313,10 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
     expect(nativeCheck.stdout).toContain("ESLint 10.16.0 (Node.js ");
 
     expect(nativeCheck.stderr).toContain(
-      `${lintSource}: object-shorthand: 4:12: Expected property shorthand.`,
+      `${lintDiagnosticSource}: object-shorthand: 4:12: Expected property shorthand.`,
     );
 
-    expect(nativeCheck.stderr).toContain(`${lintSource}: OXFMT:`);
+    expect(nativeCheck.stderr).toContain(`${lintDiagnosticSource}: OXFMT:`);
 
     expect(nativeCheck.stderr).toContain("TS2322");
 
@@ -325,7 +336,7 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
     expect(nativeFix.stdout).toContain("Hesperia checking passed");
 
     expect(nativeFix.stderr).toContain(
-      `${lintSource}: no-debugger: 7:1: Unexpected 'debugger' statement.`,
+      `${lintDiagnosticSource}: no-debugger: 7:1: Unexpected 'debugger' statement.`,
     );
 
     const fixedNativeSource = [
