@@ -465,7 +465,11 @@ def role_for(
     ):
         return "extension-host"
 
-    if any(normalized(value) == expected["languageServerEntry"] for value in argv if os.path.isabs(value)):
+    if (
+        host_generation is not None
+        and proc.get("ppid") == host_generation[0]
+        and any(normalized(value) == expected["languageServerEntry"] for value in argv if os.path.isabs(value))
+    ):
         return "hesperia-language-server"
 
     if expected.get("nativeRole") == "oxlint-language-server":
@@ -846,6 +850,46 @@ def observe_roles(
     observer.remember_tid_groups(tid_groups, generations)
 
 
+def require_unique_hesperia_exec(
+    observer: Any,
+    trace: dict[str, Any],
+    expected_entry: str,
+    host_pid: int,
+    selected_pid: int,
+    host_exec_completion_ns: int,
+    host_terminal_ns: int,
+) -> dict[str, Any]:
+    matches = [
+        (observer.raw_trace_tgid(tid, trace), event)
+        for tid, events in trace["execs"].items()
+        for event in events
+        if any(os.path.isabs(value) and normalized(value) == expected_entry for value in event["argv"])
+    ]
+
+    if len(matches) != 1 or matches[0][0] != selected_pid:
+        raise observer.CaptureError("The installed Hesperia server exec was not unique")
+
+    creators = trace["creations"].get(selected_pid, [])
+
+    if (
+        len(creators) != 1
+        or creators[0]["thread"]
+        or observer.raw_trace_tgid(creators[0]["parentTid"], trace) != host_pid
+    ):
+        raise observer.CaptureError("The installed Hesperia server has no direct marked host creator")
+
+    creator_start_ns = creators[0]["startNs"]
+
+    if (
+        creator_start_ns <= host_exec_completion_ns
+        or creator_start_ns >= host_terminal_ns
+        or matches[0][1]["startNs"] < creator_start_ns
+    ):
+        raise observer.CaptureError("The installed Hesperia server exec has impossible creator timing")
+
+    return matches[0][1]
+
+
 def traced_code_gui_pids(
     observer: Any,
     trace: dict[str, Any],
@@ -1206,6 +1250,31 @@ def run_traced(
                     )
                 ):
                     raise observer.CaptureError("Oxlint live and traced Node entry do not match the selected --lsp invocation")
+
+            hesperia_pid = roles["hesperia-language-server"]
+            hesperia_generation = generations[hesperia_pid]
+            _, host_terminal_ns = observer.raw_process_group_closure(host["pid"], trace, tid_groups)
+            hesperia_event = require_unique_hesperia_exec(
+                observer, trace, expected_roles["languageServerEntry"], host["pid"], hesperia_pid,
+                latest_host_exec["completionNs"], host_terminal_ns,
+            )
+            hesperia_exec = observer.latest_native_exec(
+                hesperia_pid, trace, tid_groups, generations, expected_roles["codeExecutable"]
+            )
+            hesperia = owner_processes["hesperia-language-server"]
+
+            if (
+                hesperia_generation.ppid != host["pid"]
+                or hesperia_exec is None
+                or hesperia_exec["trace"] != hesperia_event["trace"]
+                or hesperia_exec["resolvedPath"] != hesperia["executablePath"]
+                or role_for(
+                    {"executablePath": hesperia["executablePath"], "argv": hesperia["procArgv"], "ppid": host["pid"]},
+                    expected_roles,
+                    (retained_host.pid, retained_host.start_ticks),
+                ) != "hesperia-language-server"
+            ):
+                raise observer.CaptureError("The selected Hesperia server did not retain its unique traced exec")
 
             observer.require_traced_ancestor(host["pid"], code_gui_pid, trace, tid_groups)
             for role in ("hesperia-language-server", native_role):

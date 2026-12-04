@@ -2917,6 +2917,54 @@ os.waitpid(anchor, 0)
                 self.assertEqual(libc.prctl(36, previous_subreaper.value, 0, 0, 0), 0)
 
 
+class InstalledHesperiaRoleTests(unittest.TestCase):
+    def test_inherited_server_argv_requires_the_marked_direct_parent(self) -> None:
+        expected = {
+            "codeExecutable": "/editor/code",
+            "codeCliScript": "/editor/cli.js",
+            "languageServerEntry": "/app/node_modules/@hesperia/language-server/dist/cli.js",
+            "nativeRole": "oxlint-language-server",
+            "oxlintNodeExecutable": "/node",
+            "oxlintBin": "/app/node_modules/oxlint/bin/oxlint",
+        }
+        process = {"executablePath": "/bun", "argv": ["/bun", expected["languageServerEntry"]], "ppid": 3292}
+
+        self.assertEqual(installed_eslint.role_for(process, expected, (3292, 6803)), "hesperia-language-server")
+        self.assertIsNone(installed_eslint.role_for(process, expected, None))
+        self.assertIsNone(installed_eslint.role_for({**process, "ppid": 3366}, expected, (3292, 6803)))
+
+    def test_raw_server_exec_is_unique_and_created_by_marked_host(self) -> None:
+        entry = "/app/node_modules/@hesperia/language-server/dist/cli.js"
+        event = {"path": "/bun", "argv": ["/bun", entry], "trace": {"file": "trace.3366"}, "startNs": 120, "completionNs": 125}
+        creator = {"parentTid": 3292, "thread": False, "startNs": 110, "completionNs": 130}
+        trace = {
+            "execs": {3366: [event], 3420: [{"path": "/tsc", "argv": ["/tsc", "--api"]}]},
+            "creations": {3366: [creator], 3420: [{"parentTid": 3366, "thread": False}]},
+        }
+
+        # The child's exec may complete before a vfork-style creator returns.
+        self.assertIs(installed_eslint.require_unique_hesperia_exec(observer, trace, entry, 3292, 3366, 100, 200), event)
+
+        with self.assertRaisesRegex(observer.CaptureError, "direct marked host"):
+            installed_eslint.require_unique_hesperia_exec(observer, trace, entry, 4000, 3366, 100, 200)
+
+        duplicate = {**trace, "execs": {**trace["execs"], 3500: [event]}}
+
+        with self.assertRaisesRegex(observer.CaptureError, "not unique"):
+            installed_eslint.require_unique_hesperia_exec(observer, duplicate, entry, 3292, 3366, 100, 200)
+
+        for bad_event, host_exec_end, host_end in (
+            ({**event, "startNs": 109}, 100, 200),
+            (event, 110, 200),
+            (event, 100, 110),
+        ):
+            with self.subTest(bad_event=bad_event, host_exec_end=host_exec_end, host_end=host_end):
+                wrong = {**trace, "execs": {**trace["execs"], 3366: [bad_event]}}
+
+                with self.assertRaisesRegex(observer.CaptureError, "impossible creator timing"):
+                    installed_eslint.require_unique_hesperia_exec(observer, wrong, entry, 3292, 3366, host_exec_end, host_end)
+
+
 class TracedFilesTests(unittest.TestCase):
     def test_same_lexical_path_repeated_by_one_glob_is_one_pid(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
