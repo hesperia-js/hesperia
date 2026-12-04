@@ -839,7 +839,7 @@ jobs:
           OXC_VSIX_SHA256: 71ee8da00a2d4c5d6ee6f17387c4a59b383a3c865c8003eb31ce88b07ecc85d0
         run: |
           $archive = Join-Path $env:RUNNER_TEMP 'oxc.oxc-vscode-1.64.1.vsix'
-          $curl = (Get-Command curl -CommandType Application).Source
+          $curl = (Get-Command curl -CommandType Application | Select-Object -First 1).Source
           & $curl --fail --silent --show-error --location --compressed --retry 3 --retry-all-errors --output $archive $env:OXC_VSIX_URL
 
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
