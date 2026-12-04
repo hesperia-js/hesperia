@@ -12,7 +12,7 @@ import {
 import { createRequire } from "node:module";
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const isolatedToolingFixture = join(import.meta.dir, "fixtures/applications/isolated-tooling");
@@ -80,6 +80,24 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
     expect(require.resolve("oxlint")).toContain(join("node_modules", "oxlint"));
 
     expect(require.resolve("oxfmt")).toContain(join("node_modules", "oxfmt"));
+
+    const toolingRequire = createRequire(require.resolve("@hesperia/tooling"));
+    const oxcVersion = async (name: "oxlint" | "oxfmt"): Promise<string> => {
+      const entry = toolingRequire.resolve(name);
+      const manifest = JSON.parse(
+        await readFile(join(dirname(dirname(entry)), "package.json"), "utf8"),
+      ) as {
+        name: string;
+        version: string;
+      };
+
+      expect(manifest.name).toBe(name);
+      expect(manifest.version).not.toBe("");
+
+      return manifest.version;
+    };
+    const oxlintVersion = await oxcVersion("oxlint");
+    const oxfmtVersion = await oxcVersion("oxfmt");
 
     await writeFile(
       join(application, "app.tsx"),
@@ -155,6 +173,8 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
     expect(checkText).toContain("eslint(prefer-const)");
 
     expect(check.stdout).not.toContain("ESLint 10.16.0 (Node.js ");
+    expect(check.stdout).toContain(`Oxlint ${oxlintVersion}`);
+    expect(check.stdout).toContain(`Oxfmt ${oxfmtVersion}`);
 
     expect(checkText).toContain("OXFMT");
 
@@ -177,6 +197,8 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
     expect(fixedText).not.toContain("OXFMT");
 
     expect(fixedText).not.toContain("eslint(prefer-const)");
+    expect(fixedWithCompilerError.stdout.split(`Oxlint ${oxlintVersion}`).length).toBe(2);
+    expect(fixedWithCompilerError.stdout.split(`Oxfmt ${oxfmtVersion}`).length).toBe(2);
 
     const fixedApi = await readFile(join(application, "api.ts"), "utf8");
 
@@ -228,6 +250,9 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
     expect(nativeCheck.status).toBe(1);
 
     expect(nativeCheck.stdout).toContain("ESLint 10.16.0 (Node.js ");
+    expect(nativeCheck.stdout).toContain(`Oxfmt ${oxfmtVersion}`);
+    expect(nativeCheck.stdout).not.toContain("Oxlint ");
+    expect(nativeCheck.stderr).not.toContain("eslint(prefer-const)");
 
     await expectFileDiagnostic(
       nativeCheck.stderr,
@@ -253,6 +278,8 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
     expect(nativeFix.stdout).toContain("ESLint 10.16.0 (Node.js ");
 
     expect(nativeFix.stdout).toContain("Hesperia checking passed");
+    expect(nativeFix.stdout.split(`Oxfmt ${oxfmtVersion}`).length).toBe(2);
+    expect(nativeFix.stdout).not.toContain("Oxlint ");
 
     await expectFileDiagnostic(
       nativeFix.stderr,

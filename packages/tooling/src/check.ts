@@ -45,6 +45,10 @@ export async function checkApplication(
           message: `ESLint ${result.eslint.version} (Node.js ${result.eslint.nodeVersion})`,
         });
 
+      if (result.oxlint) report({ kind: "tool", message: `Oxlint ${result.oxlint}` });
+
+      if (result.oxfmt) report({ kind: "tool", message: `Oxfmt ${result.oxfmt}` });
+
       report({ kind: "diagnostics", items: result.diagnostics });
 
       failed ||= result.failed;

@@ -160,7 +160,7 @@ console.log(SITE_NAME, FLAGS.search);
 }
 ```
 
-Declare `eslint` in the application's `package.json` and install the project dependencies. Put a version of Node.js supported by the installed ESLint package on `PATH`. The command uses your ESLint config, including its parsers, plugins, and ignores. Invalid lint settings, missing tools, and native config errors fail the command.
+Declare `eslint` in the application's `package.json` and install the project dependencies. Put a version of Node.js supported by the installed ESLint package on `PATH`. The command uses your ESLint config, including its parsers, plugins, and ignores. Invalid lint settings, missing tools, and native config errors fail the command. The check reports the versions of the tools it runs.
 
 The lint set includes `app.tsx`, `app.config.ts`, `hesperia.config.ts`, and JavaScript and TypeScript files under `src`. It also includes their relative JavaScript and TypeScript imports, including modules outside `src`. Oxfmt also checks CSS under `src`, imported CSS, and supported root configuration and package files. The tools read their config and ignore files from the application root.
 
