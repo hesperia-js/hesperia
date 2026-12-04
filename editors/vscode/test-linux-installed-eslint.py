@@ -1713,7 +1713,9 @@ def main() -> int:
 
 if __name__ == "__main__":
     try:
-        raise SystemExit(main())
+        result = main()
     except BaseException as error:
         print(f"Linux installed native ESLint failed: {error}", file=sys.stderr)
         raise SystemExit(1)
+    else:
+        raise SystemExit(result)
