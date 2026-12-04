@@ -6,6 +6,12 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
+import {
+  completeInstalledEditorCoverage,
+  recordInstalledEditorChild,
+  startInstalledEditorCoverage,
+  type InstalledEditorCoverage,
+} from "./coverage-installed-editor.ts";
 import { packedFile, type ReleaseCandidate } from "./release-candidate.ts";
 import { readEditorCandidate, type EditorCandidate } from "./editor-package.ts";
 import { verifyReleaseCandidate } from "./verify-release-candidate.ts";
@@ -117,10 +123,12 @@ async function installApplication(
   project: string,
   manifest: ConsumerManifest,
   evidenceDirectory: string,
+  coverage: InstalledEditorCoverage | undefined,
 ): Promise<void> {
   await writeFile(join(project, "package.json"), `${JSON.stringify(manifest, null, 2)}\n`);
 
-  const child = Bun.spawn([process.execPath, "install", "--ignore-scripts"], {
+  const argv = [process.execPath, "install", "--ignore-scripts"];
+  const child = Bun.spawn(argv, {
     cwd: project,
     stdout: "pipe",
     stderr: "pipe",
@@ -134,6 +142,14 @@ async function installApplication(
   await writeFile(join(evidenceDirectory, "application-install.stdout.log"), stdout);
   await writeFile(join(evidenceDirectory, "application-install.stderr.log"), stderr);
 
+  recordInstalledEditorChild(
+    coverage,
+    "install-native-eslint-project",
+    argv,
+    project,
+    child.pid,
+    status,
+  );
   assert.equal(status, 0, `Installed ESLint application dependencies failed with exit ${status}`);
 }
 
@@ -170,6 +186,7 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
   assert.equal(process.platform, "linux", "Installed Linux editor acceptance requires Linux");
 
   const options = parseLinuxInstalledOptions(args);
+  const coverage = await startInstalledEditorCoverage("scripts/ci/test-editor-package-linux.ts");
   const workspaceRoot = resolve(import.meta.dir, "../..");
   const packageDirectory = resolve(options.candidateDirectory);
   const editorDirectory = resolve(options.editorCandidateDirectory);
@@ -298,7 +315,7 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
       overrides: Object.fromEntries(archives),
     } satisfies ConsumerManifest;
 
-    await installApplication(project, fixtureManifest, evidenceDirectory);
+    await installApplication(project, fixtureManifest, evidenceDirectory, coverage);
 
     const modules = join(project, "node_modules");
     const languageServerRoot = await readFixturePackage(
@@ -375,46 +392,53 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
       `${JSON.stringify(appDependencies, null, 2)}\n`,
     );
 
-    const python = Bun.spawn(
-      [
-        "python3",
-        "-B",
-        join(workspaceRoot, "editors/vscode/test-linux-installed-eslint.py"),
-        "--code-launcher",
-        codePath,
-        "--code-version",
-        codeVersion,
-        "--code-commit",
-        codeCommit,
-        "--code-archive-sha256",
-        codeArchiveSha256,
-        "--application",
-        project,
-        "--hesperia-vsix",
-        join(editorDirectory, editor.file),
-        "--hesperia-id",
-        `${editor.publisher}.${editor.name}`,
-        "--hesperia-version",
-        editor.version,
-        "--hesperia-vsix-sha256",
-        editor.sha256,
-        "--eslint-vsix",
-        eslintVsix,
-        "--host",
-        hostPath,
-        "--fixture-root",
-        fixtureRoot,
-        "--evidence-dir",
-        evidenceDirectory,
-      ],
-      {
-        cwd: workspaceRoot,
-        stdout: "inherit",
-        stderr: "inherit",
-      },
-    );
+    const pythonArguments = [
+      "python3",
+      "-B",
+      join(workspaceRoot, "editors/vscode/test-linux-installed-eslint.py"),
+      "--code-launcher",
+      codePath,
+      "--code-version",
+      codeVersion,
+      "--code-commit",
+      codeCommit,
+      "--code-archive-sha256",
+      codeArchiveSha256,
+      "--application",
+      project,
+      "--hesperia-vsix",
+      join(editorDirectory, editor.file),
+      "--hesperia-id",
+      `${editor.publisher}.${editor.name}`,
+      "--hesperia-version",
+      editor.version,
+      "--hesperia-vsix-sha256",
+      editor.sha256,
+      "--eslint-vsix",
+      eslintVsix,
+      "--host",
+      hostPath,
+      "--fixture-root",
+      fixtureRoot,
+      "--evidence-dir",
+      evidenceDirectory,
+    ];
+    const python = Bun.spawn(pythonArguments, {
+      cwd: workspaceRoot,
+      stdout: "inherit",
+      stderr: "inherit",
+    });
+    const editorExit = await python.exited;
 
-    assert.equal(await python.exited, 0, "Installed Linux native ESLint editor acceptance failed");
+    recordInstalledEditorChild(
+      coverage,
+      "native-eslint-editor",
+      pythonArguments,
+      workspaceRoot,
+      python.pid,
+      editorExit,
+    );
+    assert.equal(editorExit, 0, "Installed Linux native ESLint editor acceptance failed");
 
     const result: unknown = JSON.parse(
       await readFile(join(evidenceDirectory, "linux-installed-native-eslint.json"), "utf8"),
@@ -431,6 +455,8 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
     if (passed) await rm(project, { recursive: true, force: true });
     else console.error(`Installed Linux ESLint application retained at ${project}`);
   }
+
+  await completeInstalledEditorCoverage(coverage, evidenceDirectory);
 }
 
 if (import.meta.main) await main();

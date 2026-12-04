@@ -480,6 +480,9 @@ def run_traced(
             ):
                 raise observer.CaptureError("The retired Code GUI image no longer matched the isolated launch")
 
+            if gui["outcome"] != {"kind": "exit", "status": 0}:
+                raise observer.CaptureError("The retired Code GUI did not exit successfully")
+
             host = owner_processes["extension-host"]
             host_pid_file = pathlib.Path(expected_roles["hostPidFile"])
             retained_host = generations[host["pid"]]
@@ -1026,6 +1029,8 @@ def main() -> int:
             "--skip-welcome",
             "--skip-release-notes",
             "--new-window",
+            # Keep the launcher alive so xvfb-run holds the display for the test.
+            "--wait",
             str(app),
         ]
         editor_phase = run_traced(
