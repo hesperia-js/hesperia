@@ -475,9 +475,65 @@ def defer_installed_role_zombie(
     generation: Any,
     error: Any,
     stage: str,
+    role: str,
+    host_generation: tuple[int, int] | None,
+    roles: dict[str, int],
+    generations: dict[int, Any],
 ) -> dict[str, Any]:
     if not isinstance(error, observer.ZombieProcSample):
         raise observer.CaptureError("Installed role terminal sample is not a verified zombie")
+
+    matching_roles = [name for name, pid in roles.items() if pid == generation.pid]
+
+    if len(matching_roles) != 1 or matching_roles[0] != role or generations.get(generation.pid) is not generation:
+        raise observer.CaptureError(
+            f"Installed process {generation.pid} zombie has no unique retained role"
+        )
+
+    accepted_parent_pid = generation.ppid
+
+    if role == "extension-host":
+        if host_generation != (generation.pid, generation.start_ticks):
+            raise observer.CaptureError(
+                f"Installed Extension Host zombie does not match its generation marker: {generation.pid}"
+            )
+    elif role in ("hesperia-language-server", "eslint-language-server"):
+        host_pid = roles.get("extension-host")
+        host = generations.get(host_pid) if host_pid is not None else None
+
+        if (
+            host is None
+            or host.pid != host_pid
+            or host_generation != (host.pid, host.start_ticks)
+            or generation.ppid != host.pid
+        ):
+            raise observer.CaptureError(
+                f"Installed process {generation.pid} zombie has no marked original host parent"
+            )
+
+        if generation.parent_transitions:
+            transition = generation.parent_transitions[0]
+
+            if (
+                role != "eslint-language-server"
+                or len(generation.parent_transitions) != 1
+                or transition.get("childPid") != generation.pid
+                or transition.get("childStartTicks") != generation.start_ticks
+                or transition.get("originalParentPid") != generation.ppid
+                or transition.get("newParentPid") != 1
+            ):
+                raise observer.CaptureError(
+                    f"Installed process {generation.pid} zombie has an unsupported parent transition"
+                )
+
+            accepted_parent_pid = transition["newParentPid"]
+    elif role == "code-gui":
+        if generation.parent_transitions:
+            raise observer.CaptureError(
+                f"Installed Code GUI zombie has an unsupported parent transition: {generation.pid}"
+            )
+    else:
+        raise observer.CaptureError(f"Installed process {generation.pid} has an unsupported role: {role}")
 
     prior_sample = generation._complete_sample() or generation._terminal_sample
 
@@ -490,9 +546,10 @@ def defer_installed_role_zombie(
     latest = generation.executions[-1] if generation.executions else None
 
     if (
-        prior_proc.get("ppid") != generation.ppid
+        prior_proc.get("ppid") != accepted_parent_pid
         or not generation.parents
         or generation.parents[0].get("pid") != generation.ppid
+        or generation.parents[-1].get("pid") != accepted_parent_pid
         or latest is None
         or latest.get("executablePath") != prior_proc.get("executablePath")
         or latest.get("argv") != prior_proc.get("argv")
@@ -504,6 +561,8 @@ def defer_installed_role_zombie(
     observer.defer_verified_zombie(generation, error.proc, prior_proc, stage)
     evidence = {
         "stage": stage,
+        "role": role,
+        "acceptedParentPid": accepted_parent_pid,
         "identity": {
             key: error.proc[key]
             for key in ("pid", "tgid", "startTicks", "ppid", "state")
@@ -585,19 +644,22 @@ def observe_roles(
                 else:
                     generation.observe(proc, started_ns, finished_ns)
             except observer.ZombieProcSample as error:
-                if (
-                    roles.get("extension-host") == pid
-                    and host_generation == (generation.pid, generation.start_ticks)
-                ):
+                matching_roles = [name for name, role_pid in roles.items() if role_pid == pid]
+
+                if len(matching_roles) == 1:
                     defer_installed_role_zombie(
                         observer,
                         generation,
                         error,
-                        "marked extension host process resample",
+                        "retained installed process role resample",
+                        matching_roles[0],
+                        host_generation,
+                        roles,
+                        generations,
                     )
                 elif not generation.check_exit():
                     raise observer.CaptureError(
-                        f"Installed editor process {pid} lost identity before pidfd readiness "
+                        f"Installed editor process {pid} zombie has no unique retained role before pidfd readiness "
                         f"({type(error).__name__}: {error})"
                     ) from error
             except (FileNotFoundError, ProcessLookupError) as error:

@@ -502,7 +502,13 @@ class RetainedGenerationTests(unittest.TestCase):
             with self.subTest(exit_stage=exit_stage):
                 self.check_zombie_leader_invalidates_image_until_pidfd_is_ready(exit_stage)
 
-    def check_zombie_leader_invalidates_image_until_pidfd_is_ready(self, exit_stage: str) -> None:
+        self.check_zombie_leader_invalidates_image_until_pidfd_is_ready(
+            "before-sample", "hesperia-language-server"
+        )
+
+    def check_zombie_leader_invalidates_image_until_pidfd_is_ready(
+        self, exit_stage: str, installed_role: str = "extension-host"
+    ) -> None:
         worker_read_fd, worker_release_fd = os.pipe()
         child_script = r'''import ctypes, os, sys
 libc = ctypes.CDLL(None)
@@ -544,10 +550,21 @@ libc.pthread_exit(None)
         child_read_fd_open = True
         argv_protection_requested = False
         argv_restored = False
+        fixture_host_generation = None
+        fixture_directory = tempfile.TemporaryDirectory()
+        language_server_entry = pathlib.Path(fixture_directory.name) / "language-server.js"
+        language_server_entry.write_bytes(b"fixture entry\n")
 
         try:
             process = subprocess.Popen(
-                [sys.executable, "-c", child_script, str(worker_read_fd), exit_stage],
+                [
+                    sys.executable,
+                    "-c",
+                    child_script,
+                    str(worker_read_fd),
+                    exit_stage,
+                    str(language_server_entry),
+                ],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -718,10 +735,41 @@ libc.pthread_exit(None)
                 with tempfile.TemporaryDirectory() as temporary:
                     root = pathlib.Path(temporary)
                     host_marker = root / "host-generation.txt"
-                    host_marker.write_text(
-                        f"{pid} {generation.start_ticks}\n",
-                        encoding="ascii",
-                    )
+                    if installed_role == "extension-host":
+                        host_pid = pid
+                        host_start_ticks = generation.start_ticks
+                        host_identity = (host_pid, host_start_ticks)
+                        roles = {"extension-host": pid}
+                        generations = {pid: generation}
+                    else:
+                        host_pid = os.getpid()
+                        host_proc, host_started_ns, host_finished_ns = observer.sample_proc(
+                            host_pid, "installed role zombie fixture marked parent"
+                        )
+                        host_start_ticks = int(host_proc["startTicks"])
+                        host_identity = (host_pid, host_start_ticks)
+                        host_pidfd = os.pidfd_open(host_pid, 0)
+                        fixture_host_generation = observer.Generation(
+                            host_pid,
+                            int(host_proc["ppid"]),
+                            host_start_ticks,
+                            host_pidfd,
+                            observer.utc_now(),
+                        )
+                        fixture_host_generation.observe(
+                            host_proc, host_started_ns, host_finished_ns
+                        )
+                        roles = {
+                            "extension-host": host_pid,
+                            installed_role: pid,
+                        }
+                        generations = {
+                            pid: generation,
+                            host_pid: fixture_host_generation,
+                        }
+
+                    host_marker.write_text(f"{host_pid} {host_start_ticks}\n", encoding="ascii")
+
                     expected_roles = {
                         "hostPidFile": str(host_marker),
                         "codeExecutable": os.path.realpath(sys.executable),
@@ -730,41 +778,37 @@ libc.pthread_exit(None)
                         "host": str(root / "host.js"),
                         "userData": str(root / "user-data"),
                         "extensions": str(root / "extensions"),
-                        "languageServerEntry": str(root / "language-server.js"),
+                        "languageServerEntry": str(language_server_entry),
                         "eslintServerEntry": str(root / "eslintServer.js"),
                     }
+
                     retained_sample = generation._terminal_sample
                     self.assertIsNotNone(retained_sample)
-                    host_identity = (pid, generation.start_ticks)
 
                     self.assertEqual(
                         installed_eslint.role_for(retained_sample[0], expected_roles, host_identity),
-                        "extension-host",
+                        installed_role,
                     )
 
-                    roles = {"extension-host": pid}
-                    generations = {pid: generation}
                     installed_eslint.observe_roles(
                         observer, expected_roles, generations, roles, {}
                     )
-                    self.assertEqual(roles, {"extension-host": pid})
+                    self.assertEqual(roles[installed_role], pid)
                     self.assertEqual(generation.installedZombieSample["identity"]["state"], "Z")
                     self.assertIn("priorSampleAt", generation.installedZombieSample)
+                    self.assertEqual(generation.installedZombieSample["role"], installed_role)
 
                     host_marker.write_text(
-                        f"{pid} {generation.start_ticks + 1}\n",
+                        f"{host_pid} {host_start_ticks + 1}\n",
                         encoding="ascii",
                     )
 
-                    with self.assertRaisesRegex(observer.CaptureError, "ZombieProcSample"):
+                    with self.assertRaisesRegex(observer.CaptureError, "marked|marker"):
                         installed_eslint.observe_roles(
                             observer, expected_roles, generations, roles, {}
                         )
 
-                    host_marker.write_text(
-                        f"{pid} {generation.start_ticks}\n",
-                        encoding="ascii",
-                    )
+                    host_marker.write_text(f"{host_pid} {host_start_ticks}\n", encoding="ascii")
                     original_sample_proc = observer.sample_proc
 
                     def lose_target_proc(target: int, stage: str = "native process observation"):
@@ -786,6 +830,16 @@ libc.pthread_exit(None)
                                 observer, expected_roles, generations, roles, {}
                             )
 
+                    if installed_role == "hesperia-language-server":
+                        with self.assertRaisesRegex(observer.CaptureError, "no unique retained role"):
+                            installed_eslint.observe_roles(
+                                observer,
+                                expected_roles,
+                                generations,
+                                {"extension-host": host_pid},
+                                {},
+                            )
+
                 wrong_generation = observer.ZombieProcSample(
                     pid,
                     "installed role zombie wrong-generation control",
@@ -801,6 +855,10 @@ libc.pthread_exit(None)
                         generation,
                         wrong_generation,
                         "installed role zombie wrong-generation control",
+                        installed_role,
+                        host_identity,
+                        roles,
+                        generations,
                     )
 
                 wrong_parent = observer.ZombieProcSample(
@@ -818,6 +876,10 @@ libc.pthread_exit(None)
                         generation,
                         wrong_parent,
                         "installed role zombie wrong-parent control",
+                        installed_role,
+                        host_identity,
+                        roles,
+                        generations,
                     )
 
                 missing_image = observer.Generation(
@@ -828,13 +890,22 @@ libc.pthread_exit(None)
                     generation.attached_at,
                 )
 
+                retained_generation = generations[generation.pid]
+                generations[generation.pid] = missing_image
+
                 with self.assertRaisesRegex(observer.CaptureError, "without a complete prior image"):
                     installed_eslint.defer_installed_role_zombie(
                         observer,
                         missing_image,
                         observed_zombie,
                         "installed role zombie missing-image control",
+                        installed_role,
+                        host_identity,
+                        roles,
+                        generations,
                     )
+
+                generations[generation.pid] = retained_generation
 
             generation.start_ticks += 1
             with self.assertRaises(observer.CaptureError):
@@ -861,6 +932,11 @@ libc.pthread_exit(None)
 
             self.assertFalse(generation.qualify_after_exec(transition))
         finally:
+            if fixture_host_generation is not None:
+                os.close(fixture_host_generation.pidfd)
+
+            fixture_directory.cleanup()
+
             if argv_protection_requested and not argv_restored and process is not None and process.poll() is None:
                 process.kill()
 
