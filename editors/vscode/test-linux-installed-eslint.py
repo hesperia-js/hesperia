@@ -130,6 +130,30 @@ def read_host_generation(path: pathlib.Path) -> tuple[int, int] | None:
     return int(pid), int(start_ticks)
 
 
+def has_installed_editor_flags(argv: list[str], expected: dict[str, str]) -> bool:
+    return all(
+        arg_value(argv, flag) == expected[key]
+        for flag, key in (
+            ("extensionDevelopmentPath", "acceptanceDriver"),
+            ("extensionTestsPath", "host"),
+            ("user-data-dir", "userData"),
+            ("extensions-dir", "extensions"),
+        )
+    )
+
+
+def is_waiting_code_cli(executable: str, argv: list[str], expected: dict[str, str]) -> bool:
+    return (
+        normalized(executable) == expected["codeExecutable"]
+        and "--wait" in argv
+        and has_installed_editor_flags(argv, expected)
+        and any(
+            os.path.isabs(value) and normalized(value) == expected["codeCliScript"]
+            for value in argv[1:]
+        )
+    )
+
+
 def role_for(
     proc: dict[str, Any], expected: dict[str, str], host_generation: tuple[int, int] | None
 ) -> str | None:
@@ -143,10 +167,7 @@ def role_for(
             os.path.isabs(value) and normalized(value) == expected["codeCliScript"]
             for value in argv[1:]
         )
-        and arg_value(argv, "extensionDevelopmentPath") == expected["acceptanceDriver"]
-        and arg_value(argv, "extensionTestsPath") == expected["host"]
-        and arg_value(argv, "user-data-dir") == expected["userData"]
-        and arg_value(argv, "extensions-dir") == expected["extensions"]
+        and has_installed_editor_flags(argv, expected)
         and arg_value(argv, "type") in (None, "browser")
     ):
         return "code-gui"
@@ -226,11 +247,21 @@ def observe_roles(
         if role is None:
             continue
 
+        if role == "code-gui":
+            # A forked helper can temporarily carry the browser's executable and arguments.
+            try:
+                parent, _, _ = observer.sample_proc(proc["ppid"], "installed Code GUI launcher")
+            except (FileNotFoundError, ProcessLookupError, observer.CaptureError):
+                continue
+
+            if not is_waiting_code_cli(parent["executablePath"], parent["argv"], expected):
+                continue
+
         prior = roles.get(role)
 
         if prior is not None and prior != pid:
             raise observer.CaptureError(
-                f"More than one {role} generation matched the isolated editor session"
+                f"More than one {role} generation matched the isolated editor session: PIDs {prior} and {pid}"
             )
 
         try:
@@ -262,6 +293,36 @@ def observe_roles(
             raise
 
     observer.remember_tid_groups(tid_groups, generations)
+
+
+def traced_code_gui_pids(
+    observer: Any,
+    trace: dict[str, Any],
+    tid_groups: dict[int, int],
+    generations: dict[int, Any],
+    expected: dict[str, str],
+) -> set[int]:
+    code_executable = expected["codeExecutable"]
+    candidates = {
+        observer.raw_trace_tgid(tid, trace)
+        for tid, events in trace["execs"].items()
+        if any(
+            has_installed_editor_flags(event["argv"], expected)
+            and (event["path"] == "/proc/self/exe" or normalized(event["path"]) == code_executable)
+            for event in events
+        )
+    }
+    return {
+        pid
+        for pid in candidates
+        if any(
+            role_for({"executablePath": event["resolvedPath"], "argv": event["argv"]}, expected, None)
+            == "code-gui"
+            for event in observer.native_execs_for_generation(
+                pid, trace, tid_groups, generations, code_executable
+            )
+        )
+    }
 
 
 def run_traced(
@@ -475,6 +536,20 @@ def run_traced(
             }
             receipt["ownerProcesses"] = owner_processes
             gui = owner_processes["code-gui"]
+            gui_parent_pid = generations[code_gui_pid].ppid
+            gui_creators = trace["creations"].get(code_gui_pid, [])
+            cli_exec = observer.latest_native_exec(
+                gui_parent_pid, trace, tid_groups, generations, expected_roles["codeExecutable"]
+            )
+            if (
+                cli_exec is None
+                or not is_waiting_code_cli(cli_exec["resolvedPath"], cli_exec["argv"], expected_roles)
+                or len(gui_creators) != 1
+                or observer.raw_trace_tgid(gui_creators[0]["parentTid"], trace) != gui_parent_pid
+                or cli_exec["completionNs"] >= gui_creators[0]["startNs"]
+            ):
+                raise observer.CaptureError("The installed Code GUI has no original waiting CLI creator")
+
             gui_exec = observer.latest_native_exec(
                 code_gui_pid, trace, tid_groups, generations, expected_roles["codeExecutable"]
             )
@@ -487,6 +562,13 @@ def run_traced(
                 )
             ):
                 raise observer.CaptureError("The retired Code GUI image no longer matched the isolated launch")
+
+            traced_gui_pids = traced_code_gui_pids(observer, trace, tid_groups, generations, expected_roles)
+            if traced_gui_pids != {code_gui_pid}:
+                raise observer.CaptureError(
+                    f"The installed editor trace does not uniquely select the live Code GUI PID {code_gui_pid}: "
+                    f"{sorted(traced_gui_pids)}"
+                )
 
             if gui["outcome"] != {"kind": "exit", "status": 0}:
                 raise observer.CaptureError("The retired Code GUI did not exit successfully")

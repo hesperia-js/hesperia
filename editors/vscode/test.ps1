@@ -8,6 +8,17 @@ param(
   [string]$ReceiptPath = ''
 )
 $ErrorActionPreference = 'Stop'
+function Get-FileSha256([string]$Path) {
+  $stream = [System.IO.File]::OpenRead($Path)
+  $hasher = [System.Security.Cryptography.SHA256]::Create()
+
+  try {
+    return [BitConverter]::ToString($hasher.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
+  } finally {
+    $stream.Dispose()
+    $hasher.Dispose()
+  }
+}
 
 if (-not (Test-Path -LiteralPath $CodePath)) { throw 'VS Code is required. Supply its Code.exe path with -CodePath.' }
 
@@ -1165,7 +1176,7 @@ try {
 
     if ($nativeEslintMode) {
       $nativeEslintArchivePath = [System.IO.Path]::GetFullPath($NativeEslintVsixPath)
-      $nativeEslintVsixHash = (Get-FileHash -LiteralPath $nativeEslintArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+      $nativeEslintVsixHash = Get-FileSha256 -Path $nativeEslintArchivePath
 
       if ($nativeEslintVsixHash -ne 'ca708f1739dee184b858d8d04a61a4cbe7b621a13748bc63e859232b22cf700b') {
         throw 'The cold native case requires the pinned Marketplace ESLint 3.0.34 VSIX.'
@@ -1246,7 +1257,7 @@ try {
       foreach ($member in $nativeEslintMembers.Keys) {
         $installedMember = Join-Path $nativeEslintInstalled.FullName ($member.Substring('extension/'.Length).Replace('/', '\'))
 
-        if ((Get-FileHash -LiteralPath $installedMember -Algorithm SHA256).Hash.ToLowerInvariant() -ne $nativeEslintMembers[$member]) {
+        if ((Get-FileSha256 -Path $installedMember) -ne $nativeEslintMembers[$member]) {
           throw ('Installed native ESLint member does not match its pinned VSIX bytes: ' + $member)
         }
       }
@@ -1258,15 +1269,7 @@ try {
 
     [System.IO.File]::WriteAllText((Join-Path $testExtensionRoot 'package.json'), '{"name":"hesperia-acceptance-driver","publisher":"hesperia-tests","version":"0.0.0","engines":{"vscode":"*"}}', [System.Text.UTF8Encoding]::new($false))
 
-    $vsixStream = [System.IO.File]::OpenRead([System.IO.Path]::GetFullPath($VsixPath))
-    $vsixHasher = [System.Security.Cryptography.SHA256]::Create()
-
-    try {
-      $vsixHash = [BitConverter]::ToString($vsixHasher.ComputeHash($vsixStream)).Replace('-', '').ToLowerInvariant()
-    } finally {
-      $vsixStream.Dispose()
-      $vsixHasher.Dispose()
-    }
+    $vsixHash = Get-FileSha256 -Path ([System.IO.Path]::GetFullPath($VsixPath))
 
     $expectation = @{
       extensionPath = $installedExtensions[0].FullName
@@ -1362,15 +1365,15 @@ try {
       eslint = @{
         path = $nativeEslintInstalled.FullName
         version = '3.0.34'
-        manifestSha256 = (Get-FileHash -LiteralPath $nativeEslintManifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        manifestSha256 = (Get-FileSha256 -Path $nativeEslintManifestPath)
       }
       hesperia = @{
         path = $installedExtensions[0].FullName
         version = [string]$vsixPackage.version
-        manifestSha256 = (Get-FileHash -LiteralPath $hesperiaManifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        manifestSha256 = (Get-FileSha256 -Path $hesperiaManifestPath)
       }
-      beforeSha256 = (Get-FileHash -LiteralPath $nativeRoute -Algorithm SHA256).Hash.ToLowerInvariant()
-      afterSha256 = (Get-FileHash -LiteralPath $nativeRouteAfter -Algorithm SHA256).Hash.ToLowerInvariant()
+      beforeSha256 = (Get-FileSha256 -Path $nativeRoute)
+      afterSha256 = (Get-FileSha256 -Path $nativeRouteAfter)
       receipt = $nativeHostReceiptPath
     }
     [System.IO.File]::WriteAllText($nativeExpectationPath, ($nativeExpectation | ConvertTo-Json -Depth 6), [System.Text.UTF8Encoding]::new($false))
@@ -1531,17 +1534,17 @@ try {
       loadedEslint = [pscustomobject]@{
         version = [string]$loadedEslintPackage.version
         path = $loadedEslintPath
-        sha256 = (Get-FileHash -LiteralPath $loadedEslintPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        sha256 = (Get-FileSha256 -Path $loadedEslintPath)
       }
       host = $nativeHostReceipt
       evidence = [pscustomobject]@{
         hostReceipt = [pscustomobject]@{
           path = $persistedHostReceipt
-          sha256 = (Get-FileHash -LiteralPath $persistedHostReceipt -Algorithm SHA256).Hash.ToLowerInvariant()
+          sha256 = (Get-FileSha256 -Path $persistedHostReceipt)
         }
         eslintLog = [pscustomobject]@{
           path = $persistedEslintLog
-          sha256 = (Get-FileHash -LiteralPath $persistedEslintLog -Algorithm SHA256).Hash.ToLowerInvariant()
+          sha256 = (Get-FileSha256 -Path $persistedEslintLog)
         }
       }
     }
