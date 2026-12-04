@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import hashlib
 from dataclasses import replace
 import importlib.util
 import io
@@ -31,6 +32,21 @@ observer = importlib.util.module_from_spec(OBSERVER_SPEC)
 sys.modules[OBSERVER_SPEC.name] = observer
 
 OBSERVER_SPEC.loader.exec_module(observer)
+
+INSTALLED_ESLINT_PATH = pathlib.Path(__file__).parents[1] / "test-linux-installed-eslint.py"
+INSTALLED_ESLINT_SPEC = importlib.util.spec_from_file_location(
+    "hesperia_test_linux_installed_eslint", INSTALLED_ESLINT_PATH
+)
+
+if INSTALLED_ESLINT_SPEC is None or INSTALLED_ESLINT_SPEC.loader is None:
+    raise RuntimeError(f"Could not load the installed Linux ESLint observer at {INSTALLED_ESLINT_PATH}")
+
+installed_eslint = importlib.util.module_from_spec(INSTALLED_ESLINT_SPEC)
+sys.modules[INSTALLED_ESLINT_SPEC.name] = installed_eslint
+INSTALLED_ESLINT_SPEC.loader.exec_module(installed_eslint)
+
+if hashlib.sha256(OBSERVER_PATH.read_bytes()).hexdigest() != installed_eslint.OBSERVER_SHA256:
+    raise RuntimeError("The installed Linux ESLint observer does not pin the tested core observer")
 
 
 class NodeServiceProcHistoryTests(unittest.TestCase):
@@ -692,6 +708,133 @@ libc.pthread_exit(None)
             self.assertFalse(generation.qualify_after_exec(transition))
 
             self.assertFalse(generation.check_exit())
+
+            if exit_stage == "before-sample":
+                observed_zombie = observer.ZombieProcSample(
+                    pid,
+                    "installed role zombie fixture",
+                    zombie_identities[0],
+                )
+                with tempfile.TemporaryDirectory() as temporary:
+                    root = pathlib.Path(temporary)
+                    host_marker = root / "host-generation.txt"
+                    host_marker.write_text(
+                        f"{pid} {generation.start_ticks}\n",
+                        encoding="ascii",
+                    )
+                    expected_roles = {
+                        "hostPidFile": str(host_marker),
+                        "codeExecutable": os.path.realpath(sys.executable),
+                        "codeCliScript": str(root / "no-code-cli.js"),
+                        "acceptanceDriver": str(root / "driver"),
+                        "host": str(root / "host.js"),
+                        "userData": str(root / "user-data"),
+                        "extensions": str(root / "extensions"),
+                        "languageServerEntry": str(root / "language-server.js"),
+                        "eslintServerEntry": str(root / "eslintServer.js"),
+                    }
+                    retained_sample = generation._terminal_sample
+                    self.assertIsNotNone(retained_sample)
+                    host_identity = (pid, generation.start_ticks)
+
+                    self.assertEqual(
+                        installed_eslint.role_for(retained_sample[0], expected_roles, host_identity),
+                        "extension-host",
+                    )
+
+                    roles = {"extension-host": pid}
+                    generations = {pid: generation}
+                    installed_eslint.observe_roles(
+                        observer, expected_roles, generations, roles, {}
+                    )
+                    self.assertEqual(roles, {"extension-host": pid})
+                    self.assertEqual(generation.installedZombieSample["identity"]["state"], "Z")
+                    self.assertIn("priorSampleAt", generation.installedZombieSample)
+
+                    host_marker.write_text(
+                        f"{pid} {generation.start_ticks + 1}\n",
+                        encoding="ascii",
+                    )
+
+                    with self.assertRaisesRegex(observer.CaptureError, "ZombieProcSample"):
+                        installed_eslint.observe_roles(
+                            observer, expected_roles, generations, roles, {}
+                        )
+
+                    host_marker.write_text(
+                        f"{pid} {generation.start_ticks}\n",
+                        encoding="ascii",
+                    )
+                    original_sample_proc = observer.sample_proc
+
+                    def lose_target_proc(target: int, stage: str = "native process observation"):
+                        if target == pid:
+                            raise FileNotFoundError(
+                                errno.ENOENT,
+                                "fixture lost /proc/cmdline",
+                                f"/proc/{pid}/cmdline",
+                            )
+
+                        return original_sample_proc(target, stage)
+
+                    with mock.patch.object(observer, "sample_proc", side_effect=lose_target_proc):
+                        with self.assertRaisesRegex(
+                            observer.CaptureError,
+                            r"FileNotFoundError: \[Errno 2\] fixture lost /proc/cmdline",
+                        ):
+                            installed_eslint.observe_roles(
+                                observer, expected_roles, generations, roles, {}
+                            )
+
+                wrong_generation = observer.ZombieProcSample(
+                    pid,
+                    "installed role zombie wrong-generation control",
+                    {**zombie_identities[0], "startTicks": int(zombie_identities[0]["startTicks"]) + 1},
+                )
+
+                with self.assertRaisesRegex(
+                    observer.CaptureError,
+                    "PID generation changed while its pidfd was retained",
+                ):
+                    installed_eslint.defer_installed_role_zombie(
+                        observer,
+                        generation,
+                        wrong_generation,
+                        "installed role zombie wrong-generation control",
+                    )
+
+                wrong_parent = observer.ZombieProcSample(
+                    pid,
+                    "installed role zombie wrong-parent control",
+                    {**zombie_identities[0], "ppid": int(zombie_identities[0]["ppid"]) + 1},
+                )
+
+                with self.assertRaisesRegex(
+                    observer.CaptureError,
+                    "Retained process parent changed during zombie verification",
+                ):
+                    installed_eslint.defer_installed_role_zombie(
+                        observer,
+                        generation,
+                        wrong_parent,
+                        "installed role zombie wrong-parent control",
+                    )
+
+                missing_image = observer.Generation(
+                    generation.pid,
+                    generation.ppid,
+                    generation.start_ticks,
+                    generation.pidfd,
+                    generation.attached_at,
+                )
+
+                with self.assertRaisesRegex(observer.CaptureError, "without a complete prior image"):
+                    installed_eslint.defer_installed_role_zombie(
+                        observer,
+                        missing_image,
+                        observed_zombie,
+                        "installed role zombie missing-image control",
+                    )
 
             generation.start_ticks += 1
             with self.assertRaises(observer.CaptureError):

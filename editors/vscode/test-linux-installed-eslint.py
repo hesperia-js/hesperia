@@ -470,6 +470,53 @@ def role_for(
     return None
 
 
+def defer_installed_role_zombie(
+    observer: Any,
+    generation: Any,
+    error: Any,
+    stage: str,
+) -> dict[str, Any]:
+    if not isinstance(error, observer.ZombieProcSample):
+        raise observer.CaptureError("Installed role terminal sample is not a verified zombie")
+
+    prior_sample = generation._complete_sample() or generation._terminal_sample
+
+    if prior_sample is None:
+        raise observer.CaptureError(
+            f"Installed process {generation.pid} became a zombie without a complete prior image"
+        )
+
+    prior_proc, prior_started_ns, _ = prior_sample
+    latest = generation.executions[-1] if generation.executions else None
+
+    if (
+        prior_proc.get("ppid") != generation.ppid
+        or not generation.parents
+        or generation.parents[0].get("pid") != generation.ppid
+        or latest is None
+        or latest.get("executablePath") != prior_proc.get("executablePath")
+        or latest.get("argv") != prior_proc.get("argv")
+    ):
+        raise observer.CaptureError(
+            f"Installed process {generation.pid} zombie has no matching original parent and complete image"
+        )
+
+    observer.defer_verified_zombie(generation, error.proc, prior_proc, stage)
+    evidence = {
+        "stage": stage,
+        "identity": {
+            key: error.proc[key]
+            for key in ("pid", "tgid", "startTicks", "ppid", "state")
+        },
+        "priorSampleAt": observer.utc_at_ns(prior_started_ns),
+    }
+
+    if getattr(generation, "installedZombieSample", None) is None:
+        generation.installedZombieSample = evidence
+
+    return evidence
+
+
 def observe_roles(
     observer: Any,
     expected: dict[str, str],
@@ -537,11 +584,28 @@ def observe_roles(
                     )
                 else:
                     generation.observe(proc, started_ns, finished_ns)
-            except (FileNotFoundError, ProcessLookupError):
+            except observer.ZombieProcSample as error:
+                if (
+                    roles.get("extension-host") == pid
+                    and host_generation == (generation.pid, generation.start_ticks)
+                ):
+                    defer_installed_role_zombie(
+                        observer,
+                        generation,
+                        error,
+                        "marked extension host process resample",
+                    )
+                elif not generation.check_exit():
+                    raise observer.CaptureError(
+                        f"Installed editor process {pid} lost identity before pidfd readiness "
+                        f"({type(error).__name__}: {error})"
+                    ) from error
+            except (FileNotFoundError, ProcessLookupError) as error:
                 if not generation.check_exit():
                     raise observer.CaptureError(
-                        f"Installed editor process {pid} lost identity before pidfd readiness"
-                    )
+                        f"Installed editor process {pid} lost identity before pidfd readiness "
+                        f"({type(error).__name__}: {error})"
+                    ) from error
 
             continue
 
@@ -849,6 +913,12 @@ def run_traced(
                 )
                 for role, pid in sorted(roles.items())
             }
+            for role, pid in roles.items():
+                zombie_sample = getattr(generations[pid], "installedZombieSample", None)
+
+                if zombie_sample is not None:
+                    owner_processes[role]["verifiedZombieSample"] = zombie_sample
+
             receipt["ownerProcesses"] = owner_processes
             eslint_generation = generations[roles["eslint-language-server"]]
 
