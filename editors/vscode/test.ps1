@@ -4,6 +4,7 @@ param(
   [string]$TestHostPath = '',
   [string]$VsixPath = '',
   [string]$InstalledProjectPath = '',
+  [string]$NativeEslintVsixPath = '',
   [string]$ReceiptPath = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -22,8 +23,15 @@ if (-not $testRoot.StartsWith($temporaryBase, [StringComparison]::OrdinalIgnoreC
 
 $coverageEnabled = -not [string]::IsNullOrWhiteSpace($env:HESPERIA_EDITOR_COVERAGE_CONFIG)
 $installedMode = -not [string]::IsNullOrWhiteSpace($VsixPath)
+$nativeEslintMode = -not [string]::IsNullOrWhiteSpace($NativeEslintVsixPath)
 
 if ($installedMode -ne (-not [string]::IsNullOrWhiteSpace($InstalledProjectPath))) { throw 'Supply both -VsixPath and -InstalledProjectPath for installed-artifact acceptance.' }
+
+if ($nativeEslintMode -and (-not $installedMode -or -not $TestHostPath)) { throw 'The native ESLint cold case requires an installed Hesperia VSIX and its mode-specific host.' }
+
+if ($nativeEslintMode -and [string]::IsNullOrWhiteSpace($ReceiptPath)) { throw 'The native ESLint cold case requires an independent receipt path.' }
+
+if ($nativeEslintMode -and -not ([System.IO.Path]::GetFullPath($TestHostPath)).Equals([System.IO.Path]::GetFullPath((Join-Path $extensionRoot 'tests\native-eslint-host.cjs')), [StringComparison]::OrdinalIgnoreCase)) { throw 'The native ESLint cold case requires the pinned mode-specific Hesperia test host.' }
 
 if ($installedMode -and ($coverageEnabled -or $ExtensionPath)) { throw 'Installed-artifact acceptance requires the ordinary host and cannot use an extension development override or coverage instrumentation.' }
 
@@ -1152,6 +1160,98 @@ try {
 
     if ($installedExtensions.Count -ne 1) { throw 'The exact VSIX identity/version was not installed once in the isolated extensions directory.' }
 
+    $nativeEslintInstalled = $null
+    $nativeEslintVsixHash = $null
+
+    if ($nativeEslintMode) {
+      $nativeEslintArchivePath = [System.IO.Path]::GetFullPath($NativeEslintVsixPath)
+      $nativeEslintVsixHash = (Get-FileHash -LiteralPath $nativeEslintArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+
+      if ($nativeEslintVsixHash -ne 'ca708f1739dee184b858d8d04a61a4cbe7b621a13748bc63e859232b22cf700b') {
+        throw 'The cold native case requires the pinned Marketplace ESLint 3.0.34 VSIX.'
+      }
+
+      Add-Type -AssemblyName System.IO.Compression.FileSystem
+      $nativeEslintArchive = [System.IO.Compression.ZipFile]::OpenRead($nativeEslintArchivePath)
+
+      try {
+        $nativeManifestEntry = $nativeEslintArchive.GetEntry('extension/package.json')
+
+        if ($null -eq $nativeManifestEntry) { throw 'The native ESLint VSIX has no extension/package.json.' }
+
+        $nativeManifestReader = [System.IO.StreamReader]::new($nativeManifestEntry.Open())
+
+        try { $nativeEslintPackage = $nativeManifestReader.ReadToEnd() | ConvertFrom-Json } finally { $nativeManifestReader.Dispose() }
+
+        if ($nativeEslintPackage.publisher -ne 'dbaeumer' -or $nativeEslintPackage.name -ne 'vscode-eslint' -or $nativeEslintPackage.version -ne '3.0.34') {
+          throw 'The native ESLint VSIX identity does not match dbaeumer.vscode-eslint@3.0.34.'
+        }
+
+        $nativeEslintMembers = @{
+          'extension/client/out/extension.js' = 'f469d381f799033c679a59513165916ba051c17a4db6052d76c093be39a0710b'
+          'extension/server/out/eslintServer.js' = 'baf39a57d3e04d63140a1d606b76042ccca304309846b2b0374c60d1caacbdb2'
+        }
+
+        foreach ($member in $nativeEslintMembers.Keys) {
+          $entry = $nativeEslintArchive.GetEntry($member)
+
+          if ($null -eq $entry) { throw ('Pinned native ESLint VSIX member is missing: ' + $member) }
+
+          $stream = $entry.Open()
+          $hasher = [System.Security.Cryptography.SHA256]::Create()
+
+          try { $memberHash = [BitConverter]::ToString($hasher.ComputeHash($stream)).Replace('-', '').ToLowerInvariant() } finally { $stream.Dispose(); $hasher.Dispose() }
+
+          if ($memberHash -ne $nativeEslintMembers[$member]) { throw ('Pinned native ESLint VSIX member hash changed: ' + $member) }
+        }
+      } finally { $nativeEslintArchive.Dispose() }
+
+      $nativeEslintInstallStdout = Join-Path $testRoot 'native-eslint.install.stdout.log'
+      $nativeEslintInstallStderr = Join-Path $testRoot 'native-eslint.install.stderr.log'
+      $nativeEslintInstallArguments = @(
+        ('"' + $cliPath + '"'),
+        ('--install-extension="' + $nativeEslintArchivePath + '"'), '--force',
+        ('--user-data-dir="' + (Join-Path $testRoot 'user-data') + '"'),
+        ('--extensions-dir="' + $extensionsDirectory + '"')
+      )
+      $previousElectronRunAsNode = $env:ELECTRON_RUN_AS_NODE
+
+      try {
+        $env:ELECTRON_RUN_AS_NODE = '1'
+        $nativeEslintInstaller = Start-Process -FilePath $CodePath -ArgumentList $nativeEslintInstallArguments -WindowStyle Hidden -PassThru -RedirectStandardOutput $nativeEslintInstallStdout -RedirectStandardError $nativeEslintInstallStderr
+        $null = $nativeEslintInstaller.Handle
+      } finally { $env:ELECTRON_RUN_AS_NODE = $previousElectronRunAsNode }
+
+      if (-not $nativeEslintInstaller.WaitForExit(60000)) {
+        $nativeEslintInstaller.Kill()
+
+        throw 'Native ESLint VSIX installation exceeded 60 seconds.'
+      }
+
+      if ($nativeEslintInstaller.ExitCode -ne 0) { throw ('Native ESLint VSIX installation failed with exit code ' + $nativeEslintInstaller.ExitCode) }
+
+      $nativeEslintExtensions = @(Get-ChildItem -LiteralPath $extensionsDirectory -Directory | Where-Object {
+        $manifestPath = Join-Path $_.FullName 'package.json'
+
+        if (Test-Path -LiteralPath $manifestPath) {
+          $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+          $manifest.publisher -eq 'dbaeumer' -and $manifest.name -eq 'vscode-eslint' -and $manifest.version -eq '3.0.34'
+        }
+      })
+
+      if ($nativeEslintExtensions.Count -ne 1) { throw 'The exact native ESLint extension was not installed once in the isolated extensions directory.' }
+
+      $nativeEslintInstalled = $nativeEslintExtensions[0]
+
+      foreach ($member in $nativeEslintMembers.Keys) {
+        $installedMember = Join-Path $nativeEslintInstalled.FullName ($member.Substring('extension/'.Length).Replace('/', '\'))
+
+        if ((Get-FileHash -LiteralPath $installedMember -Algorithm SHA256).Hash.ToLowerInvariant() -ne $nativeEslintMembers[$member]) {
+          throw ('Installed native ESLint member does not match its pinned VSIX bytes: ' + $member)
+        }
+      }
+    }
+
     $testExtensionRoot = Join-Path $testRoot 'acceptance-driver'
 
     New-Item -ItemType Directory -Path $testExtensionRoot | Out-Null
@@ -1182,11 +1282,42 @@ try {
     New-Item -ItemType Junction -Path (Join-Path $testRoot 'node_modules\@hesperia\language-server') -Target (Join-Path $packageRoot 'packages\language-server') | Out-Null
   }
 
-  Set-Content -LiteralPath (Join-Path $testRoot 'package.json') -Encoding UTF8 -Value '{"name":"hesperia-editor-test","private":true,"type":"module"}'
+  if ($nativeEslintMode) {
+    $workspaceManifest = [ordered]@{
+      name = 'hesperia-editor-test'
+      private = $true
+      type = 'module'
+      devDependencies = [ordered]@{
+        '@typescript-eslint/parser' = '8.71.2'
+        eslint = '10.16.0'
+        typescript = '6.0.3'
+      }
+    }
+    [System.IO.File]::WriteAllText((Join-Path $testRoot 'package.json'), ($workspaceManifest | ConvertTo-Json -Depth 5), [System.Text.UTF8Encoding]::new($false))
+  } else {
+    Set-Content -LiteralPath (Join-Path $testRoot 'package.json') -Encoding UTF8 -Value '{"name":"hesperia-editor-test","private":true,"type":"module"}'
+  }
 
   New-Item -ItemType Directory -Path (Join-Path $testRoot '.vscode') | Out-Null
 
-  Set-Content -LiteralPath (Join-Path $testRoot '.vscode\settings.json') -Encoding UTF8 -Value '{"js/ts.tsserver.automaticTypeAcquisition.enabled":false}'
+  if ($nativeEslintMode) {
+    $workspaceSettings = [ordered]@{
+      'js/ts.tsserver.automaticTypeAcquisition.enabled' = $false
+      'editor.formatOnSave' = $false
+      'editor.codeActionsOnSave' = [ordered]@{
+        'source.fixAll' = 'never'
+        'source.fixAll.eslint' = 'never'
+        'source.organizeImports' = 'never'
+      }
+      'eslint.validate' = @('hesperia-tsx')
+      'files.associations' = [ordered]@{
+        '**/src/routes/+page.tsx' = 'hesperia-tsx'
+      }
+    }
+    [System.IO.File]::WriteAllText((Join-Path $testRoot '.vscode\settings.json'), ($workspaceSettings | ConvertTo-Json -Depth 5), [System.Text.UTF8Encoding]::new($false))
+  } else {
+    Set-Content -LiteralPath (Join-Path $testRoot '.vscode\settings.json') -Encoding UTF8 -Value '{"js/ts.tsserver.automaticTypeAcquisition.enabled":false}'
+  }
 
   [System.IO.File]::WriteAllText((Join-Path $testRoot 'hesperia.config.json'), '')
 
@@ -1203,6 +1334,48 @@ try {
 
   Set-Content -LiteralPath (Join-Path $testRoot 'src\App.tsx') -Encoding UTF8 -Value $source
 
+  if ($nativeEslintMode) {
+    $nativeFixtureRoot = Join-Path $extensionRoot 'tests\fixtures\installed-eslint-cold'
+    $nativeRouteDirectory = Join-Path $testRoot 'src\routes'
+    New-Item -ItemType Directory -Path $nativeRouteDirectory | Out-Null
+    Copy-Item -LiteralPath (Join-Path $nativeFixtureRoot 'page.before.tsx') -Destination (Join-Path $nativeRouteDirectory '+page.tsx')
+    Copy-Item -LiteralPath (Join-Path $nativeFixtureRoot 'eslint.config.mjs') -Destination (Join-Path $testRoot 'eslint.config.mjs')
+
+    $userSettingsDirectory = Join-Path $testRoot 'user-data\User'
+    New-Item -ItemType Directory -Path $userSettingsDirectory -Force | Out-Null
+    $userSettings = [ordered]@{
+      'extensions.autoCheckUpdates' = $false
+      'extensions.autoUpdate' = 'off'
+      'window.restoreWindows' = 'none'
+      'workbench.startupEditor' = 'none'
+    }
+    [System.IO.File]::WriteAllText((Join-Path $userSettingsDirectory 'settings.json'), ($userSettings | ConvertTo-Json -Depth 5), [System.Text.UTF8Encoding]::new($false))
+
+    $nativeRoute = Join-Path $nativeRouteDirectory '+page.tsx'
+    $nativeRouteAfter = Join-Path $nativeFixtureRoot 'page.after.tsx'
+    $nativeExpectationPath = Join-Path $testRoot 'cold-eslint-expectation.json'
+    $nativeHostReceiptPath = Join-Path $testRoot 'cold-eslint-host-receipt.json'
+    $nativeEslintManifestPath = Join-Path $nativeEslintInstalled.FullName 'package.json'
+    $hesperiaManifestPath = Join-Path $installedExtensions[0].FullName 'package.json'
+    $nativeExpectation = @{
+      app = $testRoot
+      eslint = @{
+        path = $nativeEslintInstalled.FullName
+        version = '3.0.34'
+        manifestSha256 = (Get-FileHash -LiteralPath $nativeEslintManifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+      }
+      hesperia = @{
+        path = $installedExtensions[0].FullName
+        version = [string]$vsixPackage.version
+        manifestSha256 = (Get-FileHash -LiteralPath $hesperiaManifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+      }
+      beforeSha256 = (Get-FileHash -LiteralPath $nativeRoute -Algorithm SHA256).Hash.ToLowerInvariant()
+      afterSha256 = (Get-FileHash -LiteralPath $nativeRouteAfter -Algorithm SHA256).Hash.ToLowerInvariant()
+      receipt = $nativeHostReceiptPath
+    }
+    [System.IO.File]::WriteAllText($nativeExpectationPath, ($nativeExpectation | ConvertTo-Json -Depth 6), [System.Text.UTF8Encoding]::new($false))
+  }
+
   $arguments = @(
     ('--extensionDevelopmentPath="' + $testExtensionRoot + '"'),
     ('--extensionTestsPath="' + $testHost + '"'),
@@ -1218,7 +1391,15 @@ try {
     $env:HESPERIA_EDITOR_COVERAGE_ADMISSION_DEADLINE = ([DateTimeOffset]$deadline).ToUnixTimeMilliseconds().ToString([Globalization.CultureInfo]::InvariantCulture)
   }
 
-  $testProcess = Start-Process -FilePath $CodePath -ArgumentList $arguments -WindowStyle Hidden -PassThru
+  $previousNativeEslintExpectation = $env:HESPERIA_COLD_ESLINT_EXPECTATION
+
+  if ($nativeEslintMode) { $env:HESPERIA_COLD_ESLINT_EXPECTATION = $nativeExpectationPath }
+
+  try { $testProcess = Start-Process -FilePath $CodePath -ArgumentList $arguments -WindowStyle Hidden -PassThru } finally {
+    if ($null -eq $previousNativeEslintExpectation) { Remove-Item Env:HESPERIA_COLD_ESLINT_EXPECTATION -ErrorAction SilentlyContinue }
+    else { $env:HESPERIA_COLD_ESLINT_EXPECTATION = $previousNativeEslintExpectation }
+  }
+
   $codeLaunchPid = $testProcess.Id
   $null = $testProcess.Handle
 
@@ -1291,15 +1472,98 @@ try {
 
   $resultPath = Join-Path $testRoot 'editor-result.json'
 
-  if (-not (Test-Path -LiteralPath $resultPath)) {
-    throw ('VS Code exited without the existing editor result report (exit ' + $testProcess.ExitCode + '); isolated logs remain under ' + (Join-Path $testRoot 'user-data\logs'))
-  }
+  if ($nativeEslintMode) {
+    $nativeHostReceiptPath = Join-Path $testRoot 'cold-eslint-host-receipt.json'
 
-  $result = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json
+    if (-not (Test-Path -LiteralPath $nativeHostReceiptPath -PathType Leaf)) {
+      throw ('VS Code exited without the native ESLint host receipt (exit ' + $testProcess.ExitCode + '); isolated logs remain under ' + (Join-Path $testRoot 'user-data\logs'))
+    }
+
+    $nativeHostReceipt = Get-Content -LiteralPath $nativeHostReceiptPath -Raw | ConvertFrom-Json
+
+    if ($nativeHostReceipt.state -ne 'native-eslint-cold-passed') { throw 'Native ESLint host did not record its complete assertions.' }
+
+    $eslintLogs = @(Get-ChildItem -LiteralPath (Join-Path $testRoot 'user-data\logs') -Filter 'ESLint.log' -File -Recurse | Where-Object { $_.FullName -match 'dbaeumer\.vscode-eslint' })
+
+    if ($eslintLogs.Count -ne 1) { throw 'The isolated VS Code profile did not produce exactly one external ESLint log.' }
+
+    $eslintLogText = Get-Content -LiteralPath $eslintLogs[0].FullName -Raw
+    $loadedMatch = [regex]::Match($eslintLogText, '(?im)^.*ESLint library loaded from:\s*(?<path>.+?)\s*$')
+
+    if (-not $loadedMatch.Success) { throw 'External ESLint did not report the loaded library path.' }
+
+    $loadedEslintPath = [System.IO.Path]::GetFullPath($loadedMatch.Groups['path'].Value)
+    $nodeModulesRoot = [System.IO.Path]::GetFullPath((Join-Path $testRoot 'node_modules')).TrimEnd('\') + '\'
+
+    if (-not $loadedEslintPath.StartsWith($nodeModulesRoot, [StringComparison]::OrdinalIgnoreCase)) {
+      throw ('ESLint resolved outside the installed application node_modules: ' + $loadedEslintPath)
+    }
+
+    if (-not (Test-Path -LiteralPath $loadedEslintPath -PathType Leaf)) { throw 'The reported local ESLint module file is missing.' }
+
+    $loadedEslintPackageRoot = Split-Path -Parent (Split-Path -Parent $loadedEslintPath)
+    $loadedEslintPackage = Get-Content -LiteralPath (Join-Path $loadedEslintPackageRoot 'package.json') -Raw | ConvertFrom-Json
+
+    if ($loadedEslintPackage.name -ne 'eslint' -or $loadedEslintPackage.version -ne '10.16.0') { throw 'The native ESLint extension did not load the pinned application ESLint package.' }
+
+    $nativeEvidenceDirectory = Join-Path (Split-Path -Parent ([System.IO.Path]::GetFullPath($ReceiptPath))) 'native-eslint-cold-evidence'
+    New-Item -ItemType Directory -Path $nativeEvidenceDirectory -Force | Out-Null
+    $persistedHostReceipt = Join-Path $nativeEvidenceDirectory 'cold-eslint-host-receipt.json'
+    $persistedEslintLog = Join-Path $nativeEvidenceDirectory 'ESLint.log'
+    Copy-Item -LiteralPath $nativeHostReceiptPath -Destination $persistedHostReceipt -Force
+    Copy-Item -LiteralPath $eslintLogs[0].FullName -Destination $persistedEslintLog -Force
+
+    $result = [pscustomobject]@{
+      state = 'cold-native-eslint-installed-passed'
+      passed = $true
+      checks = @('Hesperia TSX cold ESLint diagnostics, native fix and Compiler ownership')
+      installedArtifact = [pscustomobject]@{
+        id = 'hesperia.hesperia-vscode'
+        version = [string]$vsixPackage.version
+        vsixSha256 = $vsixHash
+      }
+      eslint = [pscustomobject]@{
+        id = 'dbaeumer.vscode-eslint'
+        version = [string]$nativeEslintPackage.version
+        vsixSha256 = $nativeEslintVsixHash
+        extensionPath = $nativeEslintInstalled.FullName
+      }
+      loadedEslint = [pscustomobject]@{
+        version = [string]$loadedEslintPackage.version
+        path = $loadedEslintPath
+        sha256 = (Get-FileHash -LiteralPath $loadedEslintPath -Algorithm SHA256).Hash.ToLowerInvariant()
+      }
+      host = $nativeHostReceipt
+      evidence = [pscustomobject]@{
+        hostReceipt = [pscustomobject]@{
+          path = $persistedHostReceipt
+          sha256 = (Get-FileHash -LiteralPath $persistedHostReceipt -Algorithm SHA256).Hash.ToLowerInvariant()
+        }
+        eslintLog = [pscustomobject]@{
+          path = $persistedEslintLog
+          sha256 = (Get-FileHash -LiteralPath $persistedEslintLog -Algorithm SHA256).Hash.ToLowerInvariant()
+        }
+      }
+    }
+
+    [System.IO.File]::WriteAllText($resultPath, ($result | ConvertTo-Json -Depth 10), [System.Text.UTF8Encoding]::new($false))
+  } else {
+    if (-not (Test-Path -LiteralPath $resultPath)) {
+      throw ('VS Code exited without the existing editor result report (exit ' + $testProcess.ExitCode + '); isolated logs remain under ' + (Join-Path $testRoot 'user-data\logs'))
+    }
+
+    $result = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json
+  }
 
   if (-not $result.passed) { throw $result.error }
 
-  if ($installedMode -and ($null -eq $result.installedArtifact -or @($result.checks).Count -ne 19)) { throw 'Installed acceptance did not produce all nineteen checks and artifact identity evidence.' }
+  if ($installedMode) {
+    if ($null -eq $result.installedArtifact) { throw 'Installed acceptance has no Hesperia artifact identity evidence.' }
+
+    if ($nativeEslintMode) {
+      if ($result.state -ne 'cold-native-eslint-installed-passed' -or @($result.checks).Count -ne 1) { throw 'Native ESLint acceptance did not record the one cold check.' }
+    } elseif (@($result.checks).Count -ne 19) { throw 'Installed acceptance did not produce all nineteen checks.' }
+  }
 
   if ($ReceiptPath) {
     Copy-Item -LiteralPath $resultPath -Destination ([System.IO.Path]::GetFullPath($ReceiptPath))
@@ -1342,7 +1606,7 @@ try {
 
       [System.IO.File]::WriteAllText((Join-Path $failureEvidence 'failure.txt'), $testFailureMessage, [System.Text.UTF8Encoding]::new($false))
 
-      foreach ($relativePath in @('install.stdout.log', 'install.stderr.log', 'editor-result.json', 'installed-editor-expectation.json', 'user-data\logs')) {
+      foreach ($relativePath in @('install.stdout.log', 'install.stderr.log', 'native-eslint.install.stdout.log', 'native-eslint.install.stderr.log', 'editor-result.json', 'installed-editor-expectation.json', 'cold-eslint-expectation.json', 'cold-eslint-host-receipt.json', 'user-data\logs')) {
         $sourcePath = Join-Path $testRoot $relativePath
 
         if (Test-Path -LiteralPath $sourcePath) { Copy-Item -LiteralPath $sourcePath -Destination $failureEvidence -Recurse }

@@ -1,10 +1,58 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { readEditorCandidate } from "./editor-package.ts";
+import { packedFile } from "./release-candidate.ts";
 import { verifyReleaseCandidate } from "./verify-release-candidate.ts";
+
+const nativeEslintVsixSha256 = "ca708f1739dee184b858d8d04a61a4cbe7b621a13748bc63e859232b22cf700b";
+const nativeEslintVersion = "3.0.34";
+const nativeEslintPackageVersion = "10.16.0";
+
+function sha256(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+async function installEditorFixture(project: string, manifest: object): Promise<void> {
+  await writeFile(
+    join(project, "package.json"),
+    `${JSON.stringify(manifest, null, 2)}
+`,
+  );
+  const install = Bun.spawn([process.execPath, "install", "--ignore-scripts"], {
+    cwd: project,
+    stdout: "inherit",
+    stderr: "inherit",
+  });
+
+  assert.equal(await install.exited, 0, "Candidate npm installation failed");
+}
+
+async function readFixturePackage(
+  project: string,
+  directory: string,
+  name: string,
+  version: string,
+): Promise<string> {
+  const installedRoot = await realpath(directory);
+  const local = relative(project, installedRoot);
+
+  assert.ok(
+    local !== "" && local !== ".." && !local.startsWith(`..${sep}`) && !isAbsolute(local),
+    `${name} escaped the installed fixture`,
+  );
+
+  const installed = JSON.parse(await readFile(join(installedRoot, "package.json"), "utf8"));
+
+  assert.equal(installed.name, name);
+  assert.equal(installed.version, version);
+
+  return installedRoot;
+}
 
 /** Install the candidate packages and run the real editor against the exact candidate VSIX. */
 async function testEditorPackage() {
@@ -16,6 +64,7 @@ async function testEditorPackage() {
       "candidate-dir": { type: "string", default: ".hesperia/release-candidate" },
       "editor-candidate-dir": { type: "string", default: ".hesperia/editor-candidate" },
       "evidence-dir": { type: "string", default: ".hesperia/editor-package-evidence" },
+      "native-eslint-vsix": { type: "string" },
       "code-path": { type: "string" },
     },
     strict: true,
@@ -25,8 +74,19 @@ async function testEditorPackage() {
   const packageDirectory = resolve(values["candidate-dir"]!);
   const editorDirectory = resolve(values["editor-candidate-dir"]!);
   const evidenceDirectory = resolve(values["evidence-dir"]!);
+  const nativeEslintVsix = values["native-eslint-vsix"]
+    ? resolve(values["native-eslint-vsix"])
+    : undefined;
   const candidate = await verifyReleaseCandidate(workspaceRoot, packageDirectory);
   const editor = await readEditorCandidate(editorDirectory);
+
+  if (nativeEslintVsix) {
+    assert.equal(
+      sha256(await readFile(nativeEslintVsix)),
+      nativeEslintVsixSha256,
+      "The native ESLint test requires the retained Marketplace ESLint 3.0.34 VSIX",
+    );
+  }
 
   assert.equal(
     editor.commit,
@@ -44,41 +104,33 @@ async function testEditorPackage() {
   const project = await realpath(
     await mkdtemp(join(tmpdir(), "hesperia-installed-editor-packages-")),
   );
+  const fixtureManifest = {
+    name: "hesperia-installed-editor-consumer",
+    private: true,
+    type: "module",
+    dependencies: {
+      hesperia: archives.hesperia,
+      "@hesperia/language-server": archives["@hesperia/language-server"],
+      aeolia: rootManifest.devDependencies.aeolia,
+    },
+    overrides: archives,
+  };
+
+  let nativeProject: string | undefined;
   let passed = false;
 
   try {
     await mkdir(evidenceDirectory, { recursive: true });
 
-    for (const file of ["editor-result.json", "candidate.json"]) {
+    for (const file of [
+      "editor-result.json",
+      "candidate.json",
+      ...(nativeEslintVsix ? ["native-eslint-cold-editor-result.json"] : []),
+    ]) {
       await rm(join(evidenceDirectory, file), { force: true });
     }
 
-    await writeFile(
-      join(project, "package.json"),
-      `${JSON.stringify(
-        {
-          name: "hesperia-installed-editor-consumer",
-          private: true,
-          type: "module",
-          dependencies: {
-            hesperia: archives.hesperia,
-            "@hesperia/language-server": archives["@hesperia/language-server"],
-            aeolia: rootManifest.devDependencies.aeolia,
-          },
-          overrides: archives,
-        },
-        null,
-        2,
-      )}\n`,
-    );
-
-    const install = Bun.spawn([process.execPath, "install", "--ignore-scripts"], {
-      cwd: project,
-      stdout: "inherit",
-      stderr: "inherit",
-    });
-
-    assert.equal(await install.exited, 0, "Candidate npm installation failed");
+    await installEditorFixture(project, fixtureManifest);
 
     for (const name of [
       "hesperia",
@@ -86,19 +138,12 @@ async function testEditorPackage() {
       "@hesperia/compiler",
       "@hesperia/tooling",
     ]) {
-      const installedRoot = await realpath(join(project, "node_modules", name));
-      const local = relative(project, installedRoot);
-
-      assert.ok(
-        local !== ".." && !local.startsWith(`..${sep}`) && !isAbsolute(local),
-        `${name} escaped the installed fixture`,
+      await readFixturePackage(
+        project,
+        join(project, "node_modules", name),
+        name,
+        candidate.version,
       );
-
-      const installed = JSON.parse(await readFile(join(installedRoot, "package.json"), "utf8"));
-
-      assert.equal(installed.name, name);
-
-      assert.equal(installed.version, candidate.version);
     }
 
     const arguments_ = [
@@ -141,6 +186,162 @@ async function testEditorPackage() {
 
     assert.equal(receipt.checks?.length, 19);
 
+    if (nativeEslintVsix) {
+      nativeProject = await realpath(
+        await mkdtemp(join(tmpdir(), "hesperia-native-eslint-editor-packages-")),
+      );
+      await installEditorFixture(nativeProject, {
+        ...fixtureManifest,
+        devDependencies: {
+          "@typescript-eslint/parser": "8.71.2",
+          eslint: nativeEslintPackageVersion,
+          typescript: "6.0.3",
+        },
+      });
+
+      const modules = join(nativeProject, "node_modules");
+      const serverRoot = await readFixturePackage(
+        nativeProject,
+        join(modules, "@hesperia/language-server"),
+        "@hesperia/language-server",
+        candidate.version,
+      );
+      const parserRoot = await readFixturePackage(
+        nativeProject,
+        join(modules, "@typescript-eslint/parser"),
+        "@typescript-eslint/parser",
+        "8.71.2",
+      );
+
+      await readFixturePackage(
+        nativeProject,
+        join(modules, "hesperia"),
+        "hesperia",
+        candidate.version,
+      );
+      await readFixturePackage(
+        nativeProject,
+        join(modules, "eslint"),
+        "eslint",
+        nativeEslintPackageVersion,
+      );
+
+      const fromServer = createRequire(join(serverRoot, "package.json"));
+      const fromParser = createRequire(join(parserRoot, "package.json"));
+      const typescriptFrom = async (issuer: ReturnType<typeof createRequire>, version: string) =>
+        readFixturePackage(
+          nativeProject!,
+          dirname(issuer.resolve("typescript/package.json")),
+          "typescript",
+          version,
+        );
+      const serverTypeScript = await typescriptFrom(fromServer, "7.0.2");
+      const parserTypeScript = await typescriptFrom(fromParser, "6.0.3");
+      const serverModules = [];
+
+      for (const [name, specifier, entry] of [
+        ["@hesperia/compiler", "@hesperia/compiler", "dist/index.js"],
+        ["@hesperia/tooling", "@hesperia/tooling/project-service", "dist/project-service.js"],
+      ] as const) {
+        const filename = await realpath(fromServer.resolve(specifier));
+        const installedRoot = await readFixturePackage(
+          nativeProject,
+          dirname(dirname(filename)),
+          name,
+          candidate.version,
+        );
+        const digest = sha256(await readFile(filename));
+        const archive = archives[name];
+
+        assert.ok(archive, `${name} is missing from the verified package archives`);
+        assert.equal(relative(installedRoot, filename).replaceAll("\\", "/"), entry);
+        assert.equal(
+          digest,
+          sha256(await packedFile(archive, entry)),
+          `${name} server module differs from its verified archive`,
+        );
+        const typescriptRoot = await typescriptFrom(createRequire(filename), "7.0.2");
+
+        serverModules.push({ name, filename, sha256: digest, typescriptRoot });
+      }
+
+      const nativeLock = await readFile(join(nativeProject, "bun.lock"));
+
+      await writeFile(join(evidenceDirectory, "native-eslint-consumer.bun.lock"), nativeLock);
+      await writeFile(
+        join(evidenceDirectory, "native-eslint-consumer-dependencies.json"),
+        JSON.stringify(
+          { serverTypeScript, parserTypeScript, serverModules, lockSha256: sha256(nativeLock) },
+          null,
+          2,
+        ),
+      );
+
+      const nativeReceiptPath = join(evidenceDirectory, "native-eslint-cold-editor-result.json");
+      const nativeArguments = [
+        "powershell",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        join(workspaceRoot, "editors/vscode/test.ps1"),
+        "-VsixPath",
+        join(editorDirectory, editor.file),
+        "-InstalledProjectPath",
+        nativeProject,
+        "-ReceiptPath",
+        nativeReceiptPath,
+        "-TestHostPath",
+        join(workspaceRoot, "editors/vscode/tests/native-eslint-host.cjs"),
+        "-NativeEslintVsixPath",
+        nativeEslintVsix,
+      ];
+
+      if (codePath) nativeArguments.push("-CodePath", codePath);
+
+      const nativeTest = Bun.spawn(nativeArguments, {
+        cwd: workspaceRoot,
+        stdout: "inherit",
+        stderr: "inherit",
+      });
+
+      assert.equal(await nativeTest.exited, 0, "Installed native ESLint cold editor case failed");
+
+      const nativeReceipt = JSON.parse(await readFile(nativeReceiptPath, "utf8"));
+
+      assert.equal(nativeReceipt.state, "cold-native-eslint-installed-passed");
+      assert.equal(nativeReceipt.eslint.version, nativeEslintVersion);
+      assert.equal(nativeReceipt.eslint.vsixSha256, nativeEslintVsixSha256);
+      assert.equal(nativeReceipt.loadedEslint.version, nativeEslintPackageVersion);
+      assert.equal(nativeReceipt.host.openedLanguage, "hesperia-tsx");
+      assert.equal(nativeReceipt.host.fix.observedExactEdit, true);
+      assert.equal(nativeReceipt.host.navigation, true);
+      assert(
+        nativeReceipt.host.beforeFix.some(
+          (row: { source: string; code: string }) =>
+            row.source === "eslint" && row.code === "object-shorthand",
+        ),
+      );
+      assert(
+        nativeReceipt.host.beforeFix.some(
+          (row: { source: string; code: string }) =>
+            row.source === "hesperia" && row.code === "TS2322",
+        ),
+      );
+      assert(
+        nativeReceipt.host.afterFix.some(
+          (row: { source: string; code: string }) =>
+            row.source === "hesperia" && row.code === "TS2322",
+        ),
+      );
+      assert(
+        !nativeReceipt.host.afterFix.some(
+          (row: { source: string; code: string }) =>
+            row.source === "eslint" && row.code === "object-shorthand",
+        ),
+      );
+    }
+
     await writeFile(
       join(evidenceDirectory, "candidate.json"),
       `${JSON.stringify({ editor, packages: candidate, verifiedAt: new Date().toISOString() }, null, 2)}\n`,
@@ -152,8 +353,15 @@ async function testEditorPackage() {
       `Installed VSIX accepted: ${editor.publisher}.${editor.name}@${editor.version} (${editor.sha256})`,
     );
   } finally {
-    if (passed) await rm(project, { recursive: true, force: true });
-    else console.error(`Installed npm fixture retained at ${project}`);
+    if (passed) {
+      await rm(project, { recursive: true, force: true });
+
+      if (nativeProject) await rm(nativeProject, { recursive: true, force: true });
+    } else {
+      console.error(`Installed npm fixture retained at ${project}`);
+
+      if (nativeProject) console.error(`Native ESLint npm fixture retained at ${nativeProject}`);
+    }
   }
 }
 

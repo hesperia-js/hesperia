@@ -1,0 +1,1049 @@
+#!/usr/bin/env python3
+"""Run installed Linux VS Code and native ESLint acceptance in isolated profiles."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+import pathlib
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+import zipfile
+from datetime import datetime, timezone
+from typing import Any
+
+ESLINT_VSIX_SHA256 = "ca708f1739dee184b858d8d04a61a4cbe7b621a13748bc63e859232b22cf700b"
+ESLINT_VERSION = "3.0.34"
+ESLINT_MANIFEST_SHA256 = "68ef0bc333860faf5de164c0dbf3934b6fffd62a15246ad849411d8e30f263f4"
+ESLINT_CLIENT_SHA256 = "f469d381f799033c679a59513165916ba051c17a4db6052d76c093be39a0710b"
+ESLINT_SERVER_SHA256 = "baf39a57d3e04d63140a1d606b76042ccca304309846b2b0374c60d1caacbdb2"
+COLD_HOST_SHA256 = "ec37972bd01aaaa0657a3ebe0e6f8d30ea9a8c3290ef2e79b0f79d71b108c241"
+PAGE_BEFORE_SHA256 = "02a1ff39c54db3d07af65389d14fceda08fec00cd2269a02d9f97534cd50d7f7"
+PAGE_AFTER_SHA256 = "2d7caf8104734e502bd33cbaea1252e436a331ff5833172ecda5902115a37ba5"
+ESLINT_CONFIG_SHA256 = "77e9af6851fadbb4f05a9a1569410c3b011af83c0e5b0ac2943cf93208d315a4"
+OBSERVER_SHA256 = "2cf4d021bec1bedad07d5bbad2e492178fdbe74114e02c41f5eef0ea155a5a2d"
+TRACE_PREFIX = "installed-native-eslint-trace"
+INSTALL_TIMEOUT_SECONDS = 60
+EDITOR_TIMEOUT_SECONDS = 120
+POLL_SECONDS = 0.02
+
+
+def sha256_bytes(contents: bytes) -> str:
+    return hashlib.sha256(contents).hexdigest()
+
+
+def sha256_file(path: pathlib.Path) -> str:
+    digest = hashlib.sha256()
+
+    with path.open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+
+    return digest.hexdigest()
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def read_json(path: pathlib.Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def write_json(path: pathlib.Path, value: object) -> None:
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def import_linux_observer(root: pathlib.Path) -> Any:
+    source = root / "editors" / "vscode" / "test-linux.py"
+
+    if sha256_file(source) != OBSERVER_SHA256:
+        raise RuntimeError("Unexpected retained Linux process observer source")
+
+    spec = importlib.util.spec_from_file_location("hesperia_test_linux_observer", source)
+
+    if spec is None or spec.loader is None:
+        raise RuntimeError("Could not load the retained Linux process observer")
+
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+
+    return module
+
+
+def normalized(path: str | pathlib.Path) -> str:
+    return os.path.realpath(os.fspath(path))
+
+
+def arg_value(argv: list[str], key: str) -> str | None:
+    prefix = f"--{key}="
+
+    for index, value in enumerate(argv):
+        if value.startswith(prefix):
+            return value[len(prefix) :]
+
+        if value == f"--{key}" and index + 1 < len(argv):
+            return argv[index + 1]
+
+    return None
+
+
+def process_cmdline(pid: int) -> list[str] | None:
+    try:
+        raw = (pathlib.Path("/proc") / str(pid) / "cmdline").read_bytes()
+    except OSError:
+        return None
+
+    parts = raw.split(b"\0") if raw else []
+
+    if parts and not parts[-1]:
+        parts.pop()
+
+    return [os.fsdecode(part) for part in parts]
+
+
+def role_for(proc: dict[str, Any], expected: dict[str, str]) -> str | None:
+    argv = proc["argv"]
+    executable = normalized(proc["executablePath"])
+    code_executable = expected["codeExecutable"]
+
+    if (
+        executable == code_executable
+        and arg_value(argv, "extensionDevelopmentPath") == expected["acceptanceDriver"]
+        and arg_value(argv, "extensionTestsPath") == expected["host"]
+        and arg_value(argv, "user-data-dir") == expected["userData"]
+        and arg_value(argv, "extensions-dir") == expected["extensions"]
+        and arg_value(argv, "type") in (None, "browser")
+    ):
+        return "code-gui"
+
+    if executable == code_executable and arg_value(argv, "type") == "extensionHost":
+        return "extension-host"
+
+    if any(normalized(value) == expected["languageServerEntry"] for value in argv if os.path.isabs(value)):
+        return "hesperia-language-server"
+
+    if any(normalized(value) == expected["eslintServerEntry"] for value in argv if os.path.isabs(value)):
+        return "eslint-language-server"
+
+    return None
+
+
+def observe_roles(
+    observer: Any,
+    expected: dict[str, str],
+    generations: dict[int, Any],
+    roles: dict[str, int],
+    tid_groups: dict[int, int],
+) -> None:
+    for item in os.scandir("/proc"):
+        if not item.name.isdigit():
+            continue
+
+        pid = int(item.name)
+
+        if pid in generations:
+            generation = generations[pid]
+
+            if generation.check_exit():
+                continue
+
+            try:
+                proc, started_ns, finished_ns = observer.sample_proc(
+                    pid, "installed ESLint process resample"
+                )
+                observer.validate_retained_generation(
+                    proc, pid, generation.start_ticks, "installed ESLint process resample"
+                )
+                if proc["ppid"] != generation.ppid:
+                    raise observer.CaptureError(f"Installed editor process {pid} changed parent")
+                generation.observe(proc, started_ns, finished_ns)
+            except (FileNotFoundError, ProcessLookupError):
+                if not generation.check_exit():
+                    raise observer.CaptureError(
+                        f"Installed editor process {pid} lost identity before pidfd readiness"
+                    )
+
+            continue
+
+        argv = process_cmdline(pid)
+
+        if not argv:
+            continue
+
+        try:
+            proc, started_ns, finished_ns = observer.sample_proc(
+                pid, "installed ESLint process admission"
+            )
+        except (FileNotFoundError, ProcessLookupError, observer.CaptureError):
+            continue
+
+        role = role_for(proc, expected)
+
+        if role is None:
+            continue
+
+        prior = roles.get(role)
+
+        if prior is not None and prior != pid:
+            raise observer.CaptureError(
+                f"More than one {role} generation matched the isolated editor session"
+            )
+
+        try:
+            pidfd = os.pidfd_open(pid, 0)
+        except OSError as error:
+            raise observer.CaptureError(f"Could not retain PIDFD for {role} PID {pid}: {error}") from error
+
+        try:
+            kernel = observer.read_proc_kernel_identity(pid, f"{role} PIDFD admission")
+            observer.validate_retained_generation(
+                kernel, pid, int(proc["startTicks"]), f"{role} PIDFD admission"
+            )
+
+            if kernel["ppid"] != proc["ppid"]:
+                raise observer.CaptureError(f"{role} parent changed between process samples")
+
+            generation = observer.Generation(
+                pid=pid,
+                ppid=int(proc["ppid"]),
+                start_ticks=int(proc["startTicks"]),
+                pidfd=pidfd,
+                attached_at=utc_now(),
+            )
+            generation.observe(proc, started_ns, finished_ns)
+            generations[pid] = generation
+            roles[role] = pid
+        except BaseException:
+            os.close(pidfd)
+            raise
+
+    observer.remember_tid_groups(tid_groups, generations)
+
+
+def run_traced(
+    observer: Any,
+    output: pathlib.Path,
+    phase: str,
+    command: list[str],
+    environment: dict[str, str],
+    timeout_seconds: int,
+    *,
+    expected_roles: dict[str, str] | None = None,
+    code_executable: str | None = None,
+) -> dict[str, Any]:
+    phase_directory = output / phase
+    phase_directory.mkdir(parents=True, exist_ok=False)
+    trace_directory = phase_directory / "trace"
+    trace_directory.mkdir()
+    trace_prefix = str(trace_directory / TRACE_PREFIX)
+    stdout_path = phase_directory / "stdout.log"
+    stderr_path = phase_directory / "stderr.log"
+    strace = shutil.which("strace")
+
+    if not strace:
+        raise observer.CaptureError("The official Linux editor setup did not provide strace")
+
+    strace = os.path.realpath(strace)
+    timeout = shutil.which("timeout")
+
+    if not timeout:
+        raise observer.CaptureError("The Linux installed editor requires GNU timeout")
+
+    version = subprocess.run(
+        [strace, "--version"], check=True, capture_output=True, text=True
+    ).stdout.splitlines()
+
+    if not version or not version[0].startswith("strace -- version "):
+        raise observer.CaptureError("Could not identify the installed strace version")
+
+    strace_command = [
+        strace,
+        "-ff",
+        "-ttt",
+        "-v",
+        "-s",
+        "8192",
+        "-e",
+        "trace=%process",
+        "-o",
+        trace_prefix,
+        "--",
+        os.path.realpath(timeout),
+        "--signal=TERM",
+        "--kill-after=5s",
+        f"{timeout_seconds}s",
+        *command,
+    ]
+    generations: dict[int, Any] = {}
+    roles: dict[str, int] = {}
+    tid_groups: dict[int, int] = {}
+    forced: list[int] = []
+    started_at = utc_now()
+    started_monotonic = time.monotonic()
+
+    with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
+        process = subprocess.Popen(
+            strace_command,
+            env=environment,
+            stdout=stdout,
+            stderr=stderr,
+            start_new_session=True,
+        )
+        supervisor_pidfd = os.pidfd_open(process.pid, 0)
+        supervisor_proc, sample_started_ns, sample_finished_ns = observer.sample_proc(
+            process.pid, f"{phase} strace supervisor"
+        )
+        supervisor = observer.Generation(
+            pid=process.pid,
+            ppid=supervisor_proc["ppid"],
+            start_ticks=supervisor_proc["startTicks"],
+            pidfd=supervisor_pidfd,
+            attached_at=utc_now(),
+        )
+        supervisor.observe(supervisor_proc, sample_started_ns, sample_finished_ns)
+        deadline = time.monotonic() + timeout_seconds + 15
+        timed_out = False
+
+        while process.poll() is None and time.monotonic() < deadline:
+            if expected_roles is not None:
+                observe_roles(observer, expected_roles, generations, roles, tid_groups)
+
+            try:
+                process.wait(timeout=POLL_SECONDS)
+            except subprocess.TimeoutExpired:
+                pass
+
+        if process.poll() is None:
+            timed_out = True
+
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                forced.append(process.pid)
+
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+                process.wait(timeout=5)
+
+        timed_out = timed_out or process.returncode in (124, 137)
+
+    if not supervisor.check_exit():
+        raise observer.CaptureError(f"{phase} strace supervisor did not retire through its PIDFD")
+
+    trace = observer.scan_trace(trace_directory, TRACE_PREFIX, final=True)
+    trace_files, raw_files = observer.trace_files_manifest(trace_directory, TRACE_PREFIX)
+    process_tree_root = observer.validate_complete_raw_process_tree(trace)
+    receipt: dict[str, Any] = {
+        "format": "hesperia-linux-installed-editor-process-phase",
+        "version": 1,
+        "phase": phase,
+        "startedAt": started_at,
+        "finishedAt": utc_now(),
+        "elapsedSeconds": time.monotonic() - started_monotonic,
+        "command": command,
+        "straceCommand": strace_command,
+        "straceExecutable": strace,
+        "straceVersion": version[0],
+        "supervisor": {
+            **supervisor.identity(),
+            "exitCode": process.returncode,
+            "pidfdReady": supervisor.check_exit(),
+        },
+        "processTreeRootPid": process_tree_root,
+        "traceFiles": trace_files,
+        "traceFileCount": len(trace_files),
+        "tracePendingSyscalls": trace["pendingSyscalls"],
+        "traceCancelledSyscalls": trace["cancelledSyscalls"],
+        "stdout": {"path": str(stdout_path), "sha256": sha256_file(stdout_path)},
+        "stderr": {"path": str(stderr_path), "sha256": sha256_file(stderr_path)},
+        "timedOut": timed_out,
+        "forcedPids": forced,
+    }
+
+    if timed_out or forced or process.returncode != 0:
+        write_json(phase_directory / "process-phase.json", receipt)
+        os.close(supervisor_pidfd)
+        raise observer.CaptureError(f"{phase} failed or required forced cleanup: {json.dumps(receipt)}")
+
+    if expected_roles is not None:
+        required = {
+            "code-gui",
+            "extension-host",
+            "hesperia-language-server",
+            "eslint-language-server",
+        }
+
+        if set(roles) != required:
+            write_json(phase_directory / "process-phase.json", receipt)
+            os.close(supervisor_pidfd)
+            raise observer.CaptureError(
+                f"Installed editor omitted required process roles: {sorted(required - set(roles))}"
+            )
+
+        code_gui_pid = roles["code-gui"]
+
+        for role, pid in roles.items():
+            generation = generations[pid]
+
+            if not observer.confirm_traced_exit(generation, trace, tid_groups):
+                write_json(phase_directory / "process-phase.json", receipt)
+                os.close(supervisor_pidfd)
+                raise observer.CaptureError(f"{role} has no complete raw exit plus retained PIDFD readiness")
+
+        receipt["ownerProcesses"] = {
+            role: observer.process_event(
+                generations[pid],
+                trace,
+                tid_groups,
+                raw_files,
+                generations,
+                code_executable or "",
+                code_gui_pid,
+            )
+            for role, pid in sorted(roles.items())
+        }
+
+    write_json(phase_directory / "process-phase.json", receipt)
+    os.close(supervisor_pidfd)
+
+    return receipt
+
+
+def read_vsix(
+    path: pathlib.Path, digest: str, extension_id: str, version: str
+) -> dict[str, Any]:
+    if sha256_file(path) != digest:
+        raise RuntimeError(f"VSIX archive hash mismatch: {path}")
+
+    with zipfile.ZipFile(path) as archive:
+        manifest_bytes = archive.read("extension/package.json")
+        manifest = json.loads(manifest_bytes)
+
+        if f"{manifest.get('publisher')}.{manifest.get('name')}" != extension_id:
+            raise RuntimeError(f"VSIX identity mismatch: {path}")
+
+        if manifest.get("version") != version:
+            raise RuntimeError(f"VSIX version mismatch: {path}")
+
+        main = manifest.get("main")
+
+        if not isinstance(main, str) or not main.startswith("./"):
+            raise RuntimeError(f"VSIX has no package-owned main entry: {path}")
+
+        main_stem = "extension/" + main[2:]
+        member_names = set(archive.namelist())
+        main_candidates = (
+            main_stem,
+            main_stem + ".js",
+            main_stem + ".cjs",
+            main_stem + ".mjs",
+            main_stem.rstrip("/") + "/index.js",
+        )
+        main_members = [candidate for candidate in main_candidates if candidate in member_names]
+
+        if len(main_members) != 1:
+            raise RuntimeError(f"VSIX main does not resolve to one staged file: {path}")
+
+        main_relative = main_members[0].removeprefix("extension/")
+        main_bytes = archive.read(main_members[0])
+        selected_members = {}
+
+        for member in (
+            "extension/client/out/extension.js",
+            "extension/server/out/eslintServer.js",
+        ):
+            if member in archive.namelist():
+                selected_members[member] = sha256_bytes(archive.read(member))
+
+        return {
+            "id": extension_id,
+            "version": version,
+            "sha256": digest,
+            "manifestSha256": sha256_bytes(manifest_bytes),
+            "main": main,
+            "mainRelative": main_relative,
+            "mainSha256": sha256_bytes(main_bytes),
+            "members": selected_members,
+            "manifest": manifest,
+        }
+
+
+def find_installed_extension(
+    extensions: pathlib.Path, expected: dict[str, Any]
+) -> dict[str, Any]:
+    matches = []
+
+    for child in extensions.iterdir():
+        manifest_path = child / "package.json"
+
+        if not manifest_path.is_file():
+            continue
+
+        manifest_bytes = manifest_path.read_bytes()
+        manifest = json.loads(manifest_bytes)
+
+        if (
+            f"{manifest.get('publisher')}.{manifest.get('name')}" == expected["id"]
+            and manifest.get("version") == expected["version"]
+        ):
+            matches.append((child, manifest_bytes, manifest))
+
+    if len(matches) != 1:
+        raise RuntimeError(
+            f"Expected one installed {expected['id']} extension, found {len(matches)}"
+        )
+
+    root, manifest_bytes, manifest = matches[0]
+
+    main_path = root / expected["mainRelative"]
+
+    if not main_path.is_file() or sha256_file(main_path) != expected["mainSha256"]:
+        raise RuntimeError(f"Installed {expected['id']} main entry differs from its VSIX")
+
+    for member, expected_hash in expected["members"].items():
+        relative_path = member.removeprefix("extension/")
+        installed_member = root / relative_path
+
+        if not installed_member.is_file() or sha256_file(installed_member) != expected_hash:
+            raise RuntimeError(f"Installed {expected['id']} payload differs from its VSIX: {member}")
+
+    return {
+        "path": root.resolve(strict=True),
+        "manifestSha256": sha256_bytes(manifest_bytes),
+        "mainPath": main_path.resolve(strict=True),
+        "mainSha256": sha256_file(main_path),
+    }
+
+
+def extract_code_identity(args: argparse.Namespace, scratch: pathlib.Path) -> dict[str, Any]:
+    launcher = pathlib.Path(args.code_launcher).resolve(strict=True)
+    code_root = None
+
+    for ancestor in (launcher.parent, *launcher.parents):
+        if (ancestor / "code").is_file() and (
+            ancestor / "resources" / "app" / "package.json"
+        ).is_file():
+            code_root = ancestor
+            break
+
+    if code_root is None:
+        raise RuntimeError("Official setup-editor Code installation has an unexpected Linux layout")
+
+    executable = (code_root / "code").resolve(strict=True)
+    package_json = code_root / "resources" / "app" / "package.json"
+    product_json = code_root / "resources" / "app" / "product.json"
+    package = read_json(package_json)
+    product = read_json(product_json)
+
+    if package.get("version") != args.code_version or product.get("commit") != args.code_commit:
+        raise RuntimeError("Installed Code version or product commit differs from setup-editor metadata")
+
+    owner = subprocess.run(
+        ["dpkg-query", "-S", str(launcher)], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+    if not owner.startswith("code:"):
+        raise RuntimeError("Code launcher is not owned by the official code package")
+
+    package_version = subprocess.run(
+        ["dpkg-query", "-W", "-f=${Version}", "code"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    architecture = subprocess.run(
+        ["dpkg-query", "-W", "-f=${Architecture}", "code"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+    if package_version != args.code_version and not package_version.startswith(
+        args.code_version + "-"
+    ):
+        raise RuntimeError("Installed Code package version differs from setup-editor metadata")
+
+    if architecture != "amd64":
+        raise RuntimeError("Installed Code package architecture is not amd64")
+
+    output = subprocess.run(
+        [
+            str(launcher),
+            "--no-sandbox",
+            f"--user-data-dir={scratch}",
+            "--version",
+        ],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "DONT_PROMPT_WSL_INSTALL": "1"},
+        check=True,
+    ).stdout.splitlines()
+
+    if output[:3] != [args.code_version, args.code_commit, "x64"]:
+        raise RuntimeError("Code --version differs from official setup-editor metadata")
+
+    return {
+        "launcherPath": str(launcher),
+        "launcherDpkgOwner": owner,
+        "packageVersion": package_version,
+        "packageArchitecture": architecture,
+        "executablePath": str(executable),
+        "executableSha256": sha256_file(executable),
+        "packageVersion": package["version"],
+        "productCommit": product["commit"],
+        "officialArchiveSha256": args.code_archive_sha256,
+        "versionOutput": output,
+    }
+
+
+def validate_host_result(
+    host: dict[str, Any],
+    app: pathlib.Path,
+    user_data: pathlib.Path,
+    host_receipt: pathlib.Path,
+) -> dict[str, Any]:
+    if host.get("state") != "native-eslint-cold-passed":
+        raise RuntimeError("Installed extension host did not complete its assertions")
+
+    before_open = host.get("beforeOpen")
+    if not isinstance(before_open, dict) or before_open.get("visibleEditors") != 0:
+        raise RuntimeError("Installed extension host did not prove a cold visible-editor start")
+
+    documents = before_open.get("documents")
+    if not isinstance(documents, list):
+        raise RuntimeError("Installed extension host omitted its pre-open document list")
+
+    forbidden = {"hesperia-tsx", "javascript", "javascriptreact", "typescript", "typescriptreact"}
+    if any(
+        not isinstance(item, dict)
+        or item.get("scheme") == "file"
+        or item.get("language") in forbidden
+        for item in documents
+    ):
+        raise RuntimeError("An authored or ESLint-eligible source was open before the custom route")
+
+    if host.get("openedLanguage") != "hesperia-tsx" or host.get("navigation") is not True:
+        raise RuntimeError("Installed host did not open the custom route and complete navigation")
+
+    if not isinstance(host.get("fix"), dict) or host["fix"].get("observedExactEdit") is not True:
+        raise RuntimeError("Native ESLint did not apply the exact expected edit")
+
+    before_rows = host.get("beforeFix")
+    after_rows = host.get("afterFix")
+    if not isinstance(before_rows, list) or not isinstance(after_rows, list):
+        raise RuntimeError("Installed host omitted native and Compiler diagnostic rows")
+
+    def has(rows: list[dict[str, Any]], source: str, code: str) -> bool:
+        return any(row.get("source") == source and row.get("code") == code for row in rows)
+
+    if not has(before_rows, "eslint", "object-shorthand"):
+        raise RuntimeError("Native ESLint shorthand diagnostic was absent")
+
+    if not has(before_rows, "hesperia", "TS2322") or not has(after_rows, "hesperia", "TS2322"):
+        raise RuntimeError("Hesperia Compiler TS2322 did not persist after native fix")
+
+    if has(after_rows, "eslint", "object-shorthand"):
+        raise RuntimeError("Native ESLint diagnostic remained after the exact fix")
+
+    route = app / "src" / "routes" / "+page.tsx"
+    if sha256_file(route) != PAGE_AFTER_SHA256:
+        raise RuntimeError("Installed host did not persist the expected route bytes")
+
+    logs = [
+        path
+        for path in (user_data / "logs").rglob("ESLint.log")
+        if "dbaeumer.vscode-eslint" in str(path)
+    ]
+    if len(logs) != 1:
+        raise RuntimeError(f"Expected one external ESLint log, found {len(logs)}")
+
+    log_bytes = logs[0].read_bytes()
+    loaded_paths = re.findall(
+        r"(?im)^.*ESLint library loaded from:\s*(.+?)\s*$",
+        log_bytes.decode("utf-8", errors="replace"),
+    )
+    if len(loaded_paths) != 1:
+        raise RuntimeError("External ESLint log has no unique loaded library path")
+
+    loaded = pathlib.Path(loaded_paths[0]).resolve(strict=True)
+    node_modules = (app / "node_modules").resolve(strict=True)
+    if os.path.commonpath([str(node_modules), str(loaded)]) != str(node_modules):
+        raise RuntimeError("ESLint resolved outside the staged application's node_modules")
+
+    eslint_root = loaded.parent.parent
+    eslint_package = read_json(eslint_root / "package.json")
+    if eslint_package.get("name") != "eslint" or eslint_package.get("version") != "10.16.0":
+        raise RuntimeError("Default ESLint resolution selected the wrong installed package")
+
+    return {
+        "state": host["state"],
+        "openedLanguage": host["openedLanguage"],
+        "beforeOpen": before_open,
+        "beforeFix": before_rows,
+        "afterFix": after_rows,
+        "fix": host["fix"],
+        "navigation": host["navigation"],
+        "hostReceipt": {
+            "path": str(host_receipt),
+            "sha256": sha256_file(host_receipt),
+        },
+        "eslintLog": {"path": str(logs[0]), "sha256": sha256_bytes(log_bytes)},
+        "loadedEslint": {
+            "path": str(loaded),
+            "sha256": sha256_file(loaded),
+            "packageRoot": str(eslint_root),
+            "version": eslint_package["version"],
+        },
+        "routeSha256": sha256_file(route),
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--code-launcher", required=True)
+    parser.add_argument("--code-version", required=True)
+    parser.add_argument("--code-commit", required=True)
+    parser.add_argument("--code-archive-sha256", required=True)
+    parser.add_argument("--application", required=True)
+    parser.add_argument("--hesperia-vsix", required=True)
+    parser.add_argument("--hesperia-id", required=True)
+    parser.add_argument("--hesperia-version", required=True)
+    parser.add_argument("--hesperia-vsix-sha256", required=True)
+    parser.add_argument("--eslint-vsix", required=True)
+    parser.add_argument("--host", required=True)
+    parser.add_argument("--fixture-root", required=True)
+    parser.add_argument("--evidence-dir", required=True)
+    args = parser.parse_args()
+    source_root = pathlib.Path(__file__).resolve().parents[2]
+    observer = import_linux_observer(source_root)
+    app = pathlib.Path(args.application).resolve(strict=True)
+    evidence = pathlib.Path(args.evidence_dir).resolve(strict=True)
+    host = pathlib.Path(args.host).resolve(strict=True)
+    fixture = pathlib.Path(args.fixture_root).resolve(strict=True)
+    hesperia_vsix = pathlib.Path(args.hesperia_vsix).resolve(strict=True)
+    eslint_vsix = pathlib.Path(args.eslint_vsix).resolve(strict=True)
+    started_at = utc_now()
+    temporary_root = pathlib.Path(tempfile.mkdtemp(prefix="hesperia-vscode-native-eslint-"))
+    code_scratch = temporary_root / "code-version-user-data"
+    user_data = temporary_root / "user-data"
+    extensions = temporary_root / "extensions"
+    driver = temporary_root / "acceptance-driver"
+
+    try:
+        if sha256_file(host) != COLD_HOST_SHA256:
+            raise RuntimeError("Use the corrected immutable r3 Linux-compatible native host")
+
+        for name, expected in (
+            ("page.before.tsx", PAGE_BEFORE_SHA256),
+            ("page.after.tsx", PAGE_AFTER_SHA256),
+            ("eslint.config.mjs", ESLINT_CONFIG_SHA256),
+        ):
+            if sha256_file(fixture / name) != expected:
+                raise RuntimeError(f"Installed ESLint fixture bytes changed: {name}")
+
+        if (evidence / "linux-installed-native-eslint.json").exists():
+            raise RuntimeError("Installed Linux ESLint receipt already exists")
+
+        for directory in (code_scratch, user_data, extensions, driver):
+            directory.mkdir(parents=True, exist_ok=False)
+
+        user_settings = user_data / "User" / "settings.json"
+        user_settings.parent.mkdir(parents=True)
+        write_json(
+            user_settings,
+            {
+                "extensions.autoCheckUpdates": False,
+                "extensions.autoUpdate": "off",
+                "window.restoreWindows": "none",
+                "workbench.startupEditor": "none",
+            },
+        )
+        (driver / "package.json").write_text(
+            json.dumps(
+                {
+                    "name": "hesperia-acceptance-driver",
+                    "publisher": "hesperia-tests",
+                    "version": "0.0.0",
+                    "engines": {"vscode": "*"},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        route_dir = app / "src" / "routes"
+        route_dir.mkdir(parents=True, exist_ok=True)
+        route = route_dir / "+page.tsx"
+        shutil.copyfile(fixture / "page.before.tsx", route)
+        shutil.copyfile(fixture / "eslint.config.mjs", app / "eslint.config.mjs")
+        (app / "hesperia.config.json").write_text("", encoding="utf-8")
+        (app / "tsconfig.json").write_text(
+            '{"compilerOptions":{"strict":true,"skipLibCheck":true,"lib":["ESNext","DOM"],"target":"ESNext","module":"ESNext","moduleResolution":"Bundler","types":[]}}',
+            encoding="utf-8",
+        )
+        (app / "api.ts").write_text('export const message = "ready";', encoding="utf-8")
+        (app / "app.tsx").write_text(
+            'import { message } from "./api";\nexport default function App(){ return <html><head><title>Shell</title></head><body><main>{message}</main></body></html>; }',
+            encoding="utf-8",
+        )
+        (app / "src" / "App.tsx").write_text(
+            'import { message } from "../api"; export function App(){\n const emoji = "🐈"; const field = <input />;\n return <div title={field.value}>{message}{field.missing()}</div>;\n}',
+            encoding="utf-8",
+        )
+        vscode_dir = app / ".vscode"
+        vscode_dir.mkdir(parents=True, exist_ok=True)
+        write_json(
+            vscode_dir / "settings.json",
+            {
+                "js/ts.tsserver.automaticTypeAcquisition.enabled": False,
+                "editor.formatOnSave": False,
+                "editor.codeActionsOnSave": {
+                    "source.fixAll": "never",
+                    "source.fixAll.eslint": "never",
+                    "source.organizeImports": "never",
+                },
+                "eslint.validate": ["hesperia-tsx"],
+                "files.associations": {"**/src/routes/+page.tsx": "hesperia-tsx"},
+            },
+        )
+
+        if sha256_file(route) != PAGE_BEFORE_SHA256:
+            raise RuntimeError("Staged custom-language route differs from the pinned before bytes")
+
+        code_identity = extract_code_identity(args, code_scratch)
+        eslint_artifact = read_vsix(
+            eslint_vsix, ESLINT_VSIX_SHA256, "dbaeumer.vscode-eslint", ESLINT_VERSION
+        )
+        if (
+            eslint_artifact["manifestSha256"] != ESLINT_MANIFEST_SHA256
+            or eslint_artifact["members"].get("extension/client/out/extension.js")
+            != ESLINT_CLIENT_SHA256
+            or eslint_artifact["members"].get("extension/server/out/eslintServer.js")
+            != ESLINT_SERVER_SHA256
+        ):
+            raise RuntimeError("Marketplace ESLint manifest or selected host payload changed")
+        hesperia_artifact = read_vsix(
+            hesperia_vsix,
+            args.hesperia_vsix_sha256,
+            args.hesperia_id,
+            args.hesperia_version,
+        )
+        install_phases = []
+        installed_extensions = {}
+
+        for phase_name, archive, artifact in (
+            ("install-hesperia-vsix", hesperia_vsix, hesperia_artifact),
+            ("install-eslint-vsix", eslint_vsix, eslint_artifact),
+        ):
+            install = [
+                args.code_launcher,
+                "--no-sandbox",
+                f"--user-data-dir={user_data}",
+                f"--extensions-dir={extensions}",
+                f"--install-extension={archive}",
+            ]
+            phase = run_traced(
+                observer,
+                evidence,
+                phase_name,
+                install,
+                {**os.environ, "DONT_PROMPT_WSL_INSTALL": "1"},
+                INSTALL_TIMEOUT_SECONDS,
+            )
+            installed = find_installed_extension(extensions, artifact)
+            installed_extensions[artifact["id"]] = installed
+            phase["installedExtensionRoot"] = str(installed["path"])
+            phase["installedManifestSha256"] = installed["manifestSha256"]
+            install_phases.append(phase)
+
+        host_receipt = temporary_root / "cold-eslint-host-receipt.json"
+        expectation = temporary_root / "cold-eslint-expectation.json"
+        write_json(
+            expectation,
+            {
+                "app": str(app),
+                "eslint": {
+                    "path": str(installed_extensions["dbaeumer.vscode-eslint"]["path"]),
+                    "version": ESLINT_VERSION,
+                    "manifestSha256": installed_extensions["dbaeumer.vscode-eslint"]["manifestSha256"],
+                },
+                "hesperia": {
+                    "path": str(installed_extensions[args.hesperia_id]["path"]),
+                    "version": args.hesperia_version,
+                    "manifestSha256": installed_extensions[args.hesperia_id]["manifestSha256"],
+                },
+                "beforeSha256": PAGE_BEFORE_SHA256,
+                "afterSha256": PAGE_AFTER_SHA256,
+                "receipt": str(host_receipt),
+            },
+        )
+        code_executable = code_identity["executablePath"]
+        language_server_entry = normalized(
+            app / "node_modules" / "@hesperia" / "language-server" / "dist" / "cli.js"
+        )
+        eslint_server_entry = normalized(
+            installed_extensions["dbaeumer.vscode-eslint"]["path"]
+            / "server"
+            / "out"
+            / "eslintServer.js"
+        )
+        expected_roles = {
+            "codeExecutable": code_executable,
+            "acceptanceDriver": normalized(driver),
+            "host": normalized(host),
+            "userData": normalized(user_data),
+            "extensions": normalized(extensions),
+            "languageServerEntry": language_server_entry,
+            "eslintServerEntry": eslint_server_entry,
+        }
+        editor_command = [
+            "xvfb-run",
+            "--auto-servernum",
+            "--server-args=-screen 0 1280x800x24",
+            args.code_launcher,
+            "--no-sandbox",
+            f"--extensionDevelopmentPath={driver}",
+            f"--extensionTestsPath={host}",
+            f"--user-data-dir={user_data}",
+            f"--extensions-dir={extensions}",
+            "--disable-workspace-trust",
+            "--disable-gpu",
+            "--skip-welcome",
+            "--skip-release-notes",
+            "--new-window",
+            str(app),
+        ]
+        editor_phase = run_traced(
+            observer,
+            evidence,
+            "installed-eslint-editor-host",
+            editor_command,
+            {
+                **os.environ,
+                "DONT_PROMPT_WSL_INSTALL": "1",
+                "HESPERIA_COLD_ESLINT_EXPECTATION": str(expectation),
+            },
+            EDITOR_TIMEOUT_SECONDS,
+            expected_roles=expected_roles,
+            code_executable=code_executable,
+        )
+
+        if not host_receipt.is_file():
+            raise RuntimeError("Code exited without the native ESLint host receipt")
+
+        host_result = read_json(host_receipt)
+        host_evidence = validate_host_result(host_result, app, user_data, host_receipt)
+        installed_logs = evidence / "user-data-logs"
+        source_log = pathlib.Path(host_evidence["eslintLog"]["path"])
+        relative_log = source_log.relative_to(user_data / "logs")
+        shutil.copytree(user_data / "logs", installed_logs)
+        retained_host = evidence / "cold-eslint-host-receipt.json"
+        shutil.copyfile(host_receipt, retained_host)
+        host_evidence["hostReceipt"]["path"] = str(retained_host)
+        host_evidence["eslintLog"]["path"] = str(installed_logs / relative_log)
+        retained_expectation = evidence / "cold-eslint-expectation.json"
+        shutil.copyfile(expectation, retained_expectation)
+        retained_route = evidence / "page.after.tsx"
+        shutil.copyfile(route, retained_route)
+        retained_settings = evidence / "settings.json"
+        shutil.copyfile(app / ".vscode" / "settings.json", retained_settings)
+        retained_eslint_config = evidence / "eslint.config.mjs"
+        shutil.copyfile(app / "eslint.config.mjs", retained_eslint_config)
+        application_inputs = {
+            "app": str(app),
+            "routePath": "src/routes/+page.tsx",
+            "routeBeforeSha256": PAGE_BEFORE_SHA256,
+            "routeAfterSha256": sha256_file(retained_route),
+            "workspaceSettingsSha256": sha256_file(retained_settings),
+            "eslintConfigSha256": sha256_file(retained_eslint_config),
+            "hostReceiptSha256": sha256_file(retained_host),
+            "expectationSha256": sha256_file(retained_expectation),
+        }
+        write_json(evidence / "application-inputs.json", application_inputs)
+        dependencies = evidence / "native-eslint-consumer-dependencies.json"
+
+        if not dependencies.is_file():
+            raise RuntimeError("Installed app dependency receipt is missing")
+
+        result = {
+            "format": "hesperia-linux-installed-native-eslint",
+            "version": 1,
+            "state": "installed-linux-native-eslint-passed",
+            "runId": str(uuid.uuid4()),
+            "startedAt": started_at,
+            "finishedAt": utc_now(),
+            "checkout": {
+                "version": args.code_version,
+                "commit": args.code_commit,
+                "archiveSha256": args.code_archive_sha256,
+            },
+            "code": code_identity,
+            "application": {
+                "path": str(app),
+                "packageJsonSha256": sha256_file(app / "package.json"),
+                "bunLockSha256": sha256_file(app / "bun.lock"),
+            },
+            "hesperiaVsix": {
+                **{key: value for key, value in hesperia_artifact.items() if key != "manifest"},
+                "path": str(hesperia_vsix),
+                "installedRoot": str(installed_extensions[args.hesperia_id]["path"]),
+                "installedManifestSha256": installed_extensions[args.hesperia_id]["manifestSha256"],
+            },
+            "externalEslint": {
+                **{key: value for key, value in eslint_artifact.items() if key != "manifest"},
+                "path": str(eslint_vsix),
+                "installedRoot": str(installed_extensions["dbaeumer.vscode-eslint"]["path"]),
+                "installedManifestSha256": installed_extensions["dbaeumer.vscode-eslint"]["manifestSha256"],
+            },
+            "host": host_evidence,
+            "applicationInputs": application_inputs,
+            "processPhases": install_phases + [editor_phase],
+            "dependencyReceiptSha256": sha256_file(dependencies),
+            "retainedHostReceiptSha256": sha256_file(retained_host),
+            "retainedLogDirectory": str(installed_logs),
+        }
+        write_json(evidence / "linux-installed-native-eslint.json", result)
+        shutil.rmtree(temporary_root)
+
+        return 0
+    except BaseException as error:
+        failure = {
+            "format": "hesperia-linux-installed-native-eslint-failure",
+            "version": 1,
+            "observedAt": utc_now(),
+            "error": f"{type(error).__name__}: {error}",
+            "temporaryRootRetained": str(temporary_root),
+        }
+        try:
+            write_json(evidence / "linux-installed-native-eslint-failure.json", failure)
+        except BaseException:
+            pass
+        print(f"Linux installed native ESLint failed: {failure['error']}", file=sys.stderr)
+        print(f"Linux editor fixture retained at {temporary_root}", file=sys.stderr)
+        raise
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except BaseException as error:
+        print(f"Linux installed native ESLint failed: {error}", file=sys.stderr)
+        raise SystemExit(1)
