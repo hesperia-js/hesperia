@@ -37,6 +37,7 @@ export interface InstalledEditorCoverage {
   readonly outputDirectory: string;
   readonly execution: ReturnType<typeof coverageExecution>;
   readonly populationFingerprint: string;
+  readonly childEnvironment: NodeJS.ProcessEnv;
   readonly children: ChildReceipt[];
 }
 
@@ -85,10 +86,16 @@ export async function startInstalledEditorCoverage(
 
   assert.ok(runId && /^[a-f0-9-]{36}$/u.test(runId), "Missing installed editor launch identity");
 
-  // The preload belongs to this driver. Its fixture installs and editors use
-  // their original, uninstrumented launch environment.
-  delete process.env.BUN_OPTIONS;
-  delete process.env.HESPERIA_COVERAGE_OWNER_LAUNCHED;
+  // Bun's default spawn environment can retain startup options even after process.env changes.
+  const childEnvironment = { ...process.env };
+
+  for (const name of Object.keys(childEnvironment)) {
+    const key = name.toUpperCase();
+
+    if (key === "BUN_OPTIONS" || key === "HESPERIA_COVERAGE_OWNER_LAUNCHED") {
+      delete childEnvironment[name];
+    }
+  }
 
   const execution = coverageExecution();
   const revision = spawnSync("git", ["rev-parse", "HEAD"], {
@@ -112,6 +119,7 @@ export async function startInstalledEditorCoverage(
     outputDirectory,
     execution,
     populationFingerprint: population.fingerprint,
+    childEnvironment,
     children: [],
   };
 }

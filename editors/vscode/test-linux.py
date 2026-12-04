@@ -2531,11 +2531,15 @@ def terminal_image_after_exec(
     transition: dict[str, Any],
     trace: dict[str, Any],
     tid_groups: dict[int, int],
-) -> dict[str, Any] | None:
+) -> dict[str, Any]:
+    failure = f"Language server has no complete /proc sample after its latest successful exec (PID {generation.pid})"
     sample = generation._complete_sample() or generation._terminal_sample
 
-    if sample is None or not generation.executions:
-        return None
+    if sample is None:
+        raise CaptureError(f"{failure}: no complete current or terminal sample was retained")
+
+    if not generation.executions:
+        raise CaptureError(f"{failure}: no execution history was retained")
 
     proc, started_ns, finished_ns = sample
     latest = generation.executions[-1]
@@ -2545,26 +2549,41 @@ def terminal_image_after_exec(
         or proc["tgid"] != generation.pid
         or proc["startTicks"] != generation.start_ticks
         or proc["ppid"] != generation.ppid
-        or started_ns <= transition["completionNs"]
-        or finished_ns < started_ns
-        or proc["executablePath"] != transition["resolvedPath"]
+    ):
+        raise CaptureError(f"{failure}: retained sample belongs to a different generation or parent")
+
+    if (
+        proc["executablePath"] != transition["resolvedPath"]
         or latest["executablePath"] != proc["executablePath"]
         or latest["argv"] != proc["argv"]
-        or utc_time_ns(latest["observedAt"]) > started_ns
     ):
-        return None
+        raise CaptureError(f"{failure}: retained sample disagrees with the raw exec or execution history")
+
+    exec_ns = transition["completionNs"]
+    history_ns = utc_time_ns(latest["observedAt"])
+
+    if started_ns <= exec_ns or finished_ns < started_ns or history_ns > started_ns:
+        raise CaptureError(
+            f"{failure}: invalid sample interval [{started_ns}, {finished_ns}] "
+            f"for exec {exec_ns} and history {history_ns}"
+        )
 
     closure = raw_process_group_if_complete(generation.pid, trace, tid_groups)
     leader = trace["exits"].get(generation.pid)
 
-    if (
-        closure is None
-        or leader is None
-        or finished_ns >= trace_time_ns(leader["line"])
-        or any(trace["exits"][tid]["outcome"] != {"kind": "exit", "status": 0} for tid in closure[0])
-        or not confirm_traced_exit(generation, trace, tid_groups)
-    ):
-        return None
+    if closure is None or leader is None:
+        raise CaptureError(f"{failure}: no complete raw leader and thread closure")
+
+    leader_exit_ns = trace_time_ns(leader["line"])
+
+    if finished_ns >= leader_exit_ns:
+        raise CaptureError(f"{failure}: sample ended at {finished_ns}, at or after raw leader exit {leader_exit_ns}")
+
+    if any(trace["exits"][tid]["outcome"] != {"kind": "exit", "status": 0} for tid in closure[0]):
+        raise CaptureError(f"{failure}: raw leader or thread exited unsuccessfully")
+
+    if not confirm_traced_exit(generation, trace, tid_groups):
+        raise CaptureError(f"{failure}: retained PIDFD did not confirm raw terminal closure")
 
     if utc_time_ns(latest["observedAt"]) <= transition["completionNs"]:
         generation.executions.append({
@@ -3902,9 +3921,6 @@ def native_ack(
         raise CaptureError("Extension Host has no complete current /proc sample after its latest successful exec")
 
     server_proc_image = terminal_image_after_exec(server_generation, server_exec, trace, tid_groups)
-
-    if server_proc_image is None:
-        raise CaptureError("Language server has no complete /proc sample after its latest successful exec")
 
     if not has_node_service_proc_history(host_generation, host_path, host_exec):
         raise CaptureError("Extension Host has no NodeService /proc image sampled after its latest native exec")

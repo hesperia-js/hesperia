@@ -37,6 +37,7 @@ async function installEditorFixture(
   const argv = [process.execPath, "install", "--ignore-scripts"];
   const install = Bun.spawn(argv, {
     cwd: project,
+    env: coverage?.childEnvironment,
     stdout: "inherit",
     stderr: "inherit",
   });
@@ -187,6 +188,7 @@ async function testEditorPackage() {
 
     const test = Bun.spawn(arguments_, {
       cwd: workspaceRoot,
+      env: coverage?.childEnvironment,
       stdout: "inherit",
       stderr: "inherit",
     });
@@ -330,6 +332,7 @@ async function testEditorPackage() {
 
       const nativeTest = Bun.spawn(nativeArguments, {
         cwd: workspaceRoot,
+        env: coverage?.childEnvironment,
         stdout: "inherit",
         stderr: "inherit",
       });

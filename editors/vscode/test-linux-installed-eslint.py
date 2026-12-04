@@ -30,7 +30,7 @@ COLD_HOST_SHA256 = "d069d005952886a60ab68368ac1e065831ce954501e4571163cc5e198079
 PAGE_BEFORE_SHA256 = "02a1ff39c54db3d07af65389d14fceda08fec00cd2269a02d9f97534cd50d7f7"
 PAGE_AFTER_SHA256 = "2d7caf8104734e502bd33cbaea1252e436a331ff5833172ecda5902115a37ba5"
 ESLINT_CONFIG_SHA256 = "77e9af6851fadbb4f05a9a1569410c3b011af83c0e5b0ac2943cf93208d315a4"
-OBSERVER_SHA256 = "2cf4d021bec1bedad07d5bbad2e492178fdbe74114e02c41f5eef0ea155a5a2d"
+OBSERVER_SHA256 = "5b31b568dba8feb1aad21f79b3c19a484e1966eae0ac573520c9d241a9b24013"
 TRACE_PREFIX = "installed-native-eslint-trace"
 INSTALL_TIMEOUT_SECONDS = 60
 EDITOR_TIMEOUT_SECONDS = 120
@@ -387,9 +387,17 @@ def run_traced(
     if not supervisor.check_exit():
         raise observer.CaptureError(f"{phase} strace supervisor did not retire through its PIDFD")
 
-    trace = observer.scan_trace(trace_directory, TRACE_PREFIX, final=True)
-    trace_files, raw_files = observer.trace_files_manifest(trace_directory, TRACE_PREFIX)
-    process_tree_root = observer.validate_complete_raw_process_tree(trace)
+    try:
+        trace = observer.scan_trace(trace_directory, TRACE_PREFIX, final=True)
+        trace_files, raw_files = observer.trace_files_manifest(trace_directory, TRACE_PREFIX)
+        process_tree_root = observer.validate_complete_raw_process_tree(trace)
+    except (observer.CaptureError, OSError) as trace_error:
+        os.close(supervisor_pidfd)
+        if observation_error is not None:
+            raise observer.CaptureError(
+                f"{phase} failed: {observation_error}; final trace validation: {trace_error}"
+            ) from trace_error
+        raise
     receipt: dict[str, Any] = {
         "format": "hesperia-linux-installed-editor-process-phase",
         "version": 1,

@@ -130,6 +130,7 @@ async function installApplication(
   const argv = [process.execPath, "install", "--ignore-scripts"];
   const child = Bun.spawn(argv, {
     cwd: project,
+    env: coverage?.childEnvironment,
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -425,6 +426,7 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
     ];
     const python = Bun.spawn(pythonArguments, {
       cwd: workspaceRoot,
+      env: coverage?.childEnvironment,
       stdout: "inherit",
       stderr: "inherit",
     });
