@@ -196,6 +196,25 @@ def parse_proc(pid: int, stage: str = "native process observation") -> dict[str,
     raw_tgid = status.get("Tgid")
     raw_ppid = status.get("PPid")
 
+    def pid_vector(name: str) -> list[int] | None:
+        value = status.get(name)
+
+        if value is None:
+            return None
+
+        try:
+            result = [int(item) for item in value.split()]
+        except ValueError:
+            return None
+
+        if not result or any(item <= 0 for item in result):
+            return None
+
+        return result
+
+    nspid = pid_vector("NSpid")
+    nstgid = pid_vector("NStgid")
+
     try:
         tgid = int(raw_tgid or "0")
         ppid = int(raw_ppid or "0")
@@ -319,6 +338,8 @@ def parse_proc(pid: int, stage: str = "native process observation") -> dict[str,
         "ppid": ppid,
         "tgid": tgid,
         "startTicks": start_ticks,
+        "nspid": nspid,
+        "nstgid": nstgid,
         "executablePath": executable,
         "argv": argv,
     }
@@ -422,6 +443,7 @@ class Generation:
     attached_at: str
     executions: list[dict[str, Any]] = field(default_factory=list)
     parents: list[dict[str, Any]] = field(default_factory=list)
+    parent_transitions: list[dict[str, Any]] = field(default_factory=list)
     ready_at: str | None = None
     current_image_complete: bool = False
     sample_started_ns: int | None = None
@@ -2453,6 +2475,190 @@ def raw_process_group_closure(
 
     terminal_ns = max(trace_time_ns(trace["exits"][tid]["line"]) for tid in exit_tids)
     return members, terminal_ns
+
+
+def require_late_parent_sample_if_needed(
+    generation: Generation,
+    original_parent: Generation,
+    trace: dict[str, Any],
+    tid_groups: dict[int, int],
+) -> None:
+    validate_complete_raw_process_tree(trace)
+    creator_edges = trace["creations"].get(generation.pid, [])
+
+    if (
+        len(creator_edges) != 1
+        or creator_edges[0]["thread"]
+        or raw_trace_tgid(creator_edges[0]["parentTid"], trace) != original_parent.pid
+    ):
+        raise CaptureError(f"Retained process {generation.pid} has no unique original host creator")
+
+    _, parent_terminal_ns = raw_process_group_closure(original_parent.pid, trace, tid_groups)
+    _, child_terminal_ns = raw_process_group_closure(generation.pid, trace, tid_groups)
+
+    if parent_terminal_ns < child_terminal_ns and not generation.parent_transitions:
+        raise CaptureError(
+            f"Retained process {generation.pid} has no live PPID sample after its original host retired: "
+            + json.dumps(
+                {
+                    "childPid": generation.pid,
+                    "childStartTicks": generation.start_ticks,
+                    "originalParentPid": original_parent.pid,
+                    "creatorGroupTerminalNs": parent_terminal_ns,
+                    "childGroupTerminalNs": child_terminal_ns,
+                    "parentSamples": generation.parents,
+                    "pidfdReadyAt": generation.ready_at,
+                },
+                separators=(",", ":"),
+            )
+        )
+
+
+def validate_late_parent_transition(
+    generation: Generation,
+    original_parent: Generation,
+    transition: dict[str, Any] | None,
+    trace: dict[str, Any],
+    tid_groups: dict[int, int],
+    raw_files: dict[int, dict[str, Any]],
+) -> dict[str, Any]:
+    if transition is None or generation.parent_transitions != [transition]:
+        raise CaptureError(f"Retained process {generation.pid} has no unique late parent transition sample")
+
+    required = {
+        "childPid", "childStartTicks", "originalParentPid", "newParentPid",
+        "sampleStartedAt", "sampleFinishedAt", "before", "after",
+        "newParentIdentitySamples", "pidNamespace",
+    }
+
+    if set(transition) != required:
+        raise CaptureError(f"Retained process {generation.pid} late parent sample has an invalid shape")
+
+    before = transition["before"]
+    after = transition["after"]
+    new_parent_samples = transition["newParentIdentitySamples"]
+    new_parent = new_parent_samples[0] if isinstance(new_parent_samples, list) and new_parent_samples else None
+    pid_namespace = transition["pidNamespace"]
+
+    if (
+        not isinstance(before, dict)
+        or set(before) != {"pid", "tgid", "startTicks", "ppid", "nspid", "nstgid"}
+        or not isinstance(after, dict)
+        or set(after) != {"pid", "tgid", "startTicks", "ppid", "nspid", "nstgid"}
+        or not isinstance(new_parent_samples, list)
+        or len(new_parent_samples) != 2
+        or any(
+            not isinstance(sample, dict)
+            or set(sample) != {"pid", "tgid", "startTicks", "ppid", "nspid", "nstgid", "state"}
+            or sample["state"] in {"Z", "X", "x"}
+            for sample in new_parent_samples
+        )
+        or any(
+            new_parent_samples[0][key] != new_parent_samples[1][key]
+            for key in ("pid", "tgid", "startTicks", "ppid")
+        )
+        or not isinstance(new_parent, dict)
+        or not isinstance(pid_namespace, dict)
+        or set(pid_namespace) != {
+            "observerPid", "observerNspid", "observerNstgid",
+            "initNspid", "initNstgid", "initStartTicks",
+        }
+    ):
+        raise CaptureError(f"Retained process {generation.pid} late parent sample is malformed")
+
+    try:
+        sample_started_ns = utc_time_ns(transition["sampleStartedAt"])
+        sample_finished_ns = utc_time_ns(transition["sampleFinishedAt"])
+    except (KeyError, TypeError) as error:
+        raise CaptureError(f"Retained process {generation.pid} late parent sample has invalid times") from error
+
+    if (
+        transition["childPid"] != generation.pid
+        or transition["childStartTicks"] != generation.start_ticks
+        or transition["originalParentPid"] != generation.ppid
+        or transition["originalParentPid"] != original_parent.pid
+        or transition["newParentPid"] <= 0
+        or before != {
+            "pid": generation.pid,
+            "tgid": generation.pid,
+            "startTicks": generation.start_ticks,
+            "ppid": original_parent.pid,
+            "nspid": [generation.pid],
+            "nstgid": [generation.pid],
+        }
+        or after != {
+            "pid": generation.pid,
+            "tgid": generation.pid,
+            "startTicks": generation.start_ticks,
+            "ppid": transition["newParentPid"],
+            "nspid": [generation.pid],
+            "nstgid": [generation.pid],
+        }
+        or new_parent["pid"] != transition["newParentPid"]
+        or new_parent["tgid"] != transition["newParentPid"]
+        or new_parent["nspid"] != [transition["newParentPid"]]
+        or new_parent["nstgid"] != [transition["newParentPid"]]
+        or new_parent["startTicks"] <= 0
+        or pid_namespace["observerPid"] != os.getpid()
+        or pid_namespace["observerNspid"] != [pid_namespace["observerPid"]]
+        or pid_namespace["observerNstgid"] != [pid_namespace["observerPid"]]
+        or pid_namespace["initNspid"] != [1]
+        or pid_namespace["initNstgid"] != [1]
+        or pid_namespace["initStartTicks"] <= 0
+        or sample_started_ns <= 0
+        or sample_finished_ns < sample_started_ns
+        or len(generation.parents) != 2
+        or generation.parents[0]["pid"] != original_parent.pid
+        or generation.parents[1]["pid"] != transition["newParentPid"]
+        or utc_time_ns(generation.parents[1]["observedAt"]) < sample_started_ns
+        or utc_time_ns(generation.parents[1]["observedAt"]) > sample_finished_ns
+        or original_parent.start_ticks <= 0
+        or original_parent.ready_at is None
+        or generation.ready_at is None
+    ):
+        raise CaptureError(
+            f"Retained process {generation.pid} late parent sample disagrees with its retained generations"
+        )
+
+    validate_complete_raw_process_tree(trace)
+    creator_edges = trace["creations"].get(generation.pid, [])
+
+    if (
+        len(creator_edges) != 1
+        or creator_edges[0]["thread"]
+        or raw_trace_tgid(creator_edges[0]["parentTid"], trace) != original_parent.pid
+        or not raw_process_creation_is_supported(creator_edges[0])
+    ):
+        raise CaptureError(f"Retained process {generation.pid} has no unique supported original host creator")
+
+    parent_members, parent_terminal_ns = raw_process_group_closure(original_parent.pid, trace, tid_groups)
+    child_members, child_terminal_ns = raw_process_group_closure(generation.pid, trace, tid_groups)
+
+    if (
+        any(tid not in raw_files for tid in parent_members | child_members)
+        or any(trace["exits"][tid]["outcome"]["kind"] != "exit" for tid in parent_members)
+        or any(trace["exits"][tid]["outcome"]["kind"] != "exit" for tid in child_members)
+        or creator_edges[0]["completionNs"] >= parent_terminal_ns
+        or parent_terminal_ns >= sample_started_ns
+        or child_terminal_ns <= sample_finished_ns
+        or utc_time_ns(original_parent.ready_at) < parent_terminal_ns
+        or utc_time_ns(generation.ready_at) < child_terminal_ns
+    ):
+        raise CaptureError(
+            f"Retained process {generation.pid} late parent sample is not bounded by natural creator and child closure"
+        )
+
+    return {
+        **transition,
+        "creator": {
+            "parentPid": original_parent.pid,
+            "parentTid": creator_edges[0]["parentTid"],
+            "trace": creator_edges[0]["trace"],
+            "completionNs": creator_edges[0]["completionNs"],
+        },
+        "creatorGroup": {"members": sorted(parent_members), "terminalNs": parent_terminal_ns},
+        "childGroup": {"members": sorted(child_members), "terminalNs": child_terminal_ns},
+    }
 
 
 def raw_process_group_if_complete(

@@ -30,7 +30,7 @@ COLD_HOST_SHA256 = "d069d005952886a60ab68368ac1e065831ce954501e4571163cc5e198079
 PAGE_BEFORE_SHA256 = "02a1ff39c54db3d07af65389d14fceda08fec00cd2269a02d9f97534cd50d7f7"
 PAGE_AFTER_SHA256 = "2d7caf8104734e502bd33cbaea1252e436a331ff5833172ecda5902115a37ba5"
 ESLINT_CONFIG_SHA256 = "77e9af6851fadbb4f05a9a1569410c3b011af83c0e5b0ac2943cf93208d315a4"
-OBSERVER_SHA256 = "5b31b568dba8feb1aad21f79b3c19a484e1966eae0ac573520c9d241a9b24013"
+OBSERVER_SHA256 = "bdebae4f794516987ecb6183b208f89316a91ba82b3a3b76d7586463263b205f"
 TRACE_PREFIX = "installed-native-eslint-trace"
 INSTALL_TIMEOUT_SECONDS = 60
 EDITOR_TIMEOUT_SECONDS = 120
@@ -130,6 +130,288 @@ def read_host_generation(path: pathlib.Path) -> tuple[int, int] | None:
     return int(pid), int(start_ticks)
 
 
+def read_namespace_init(observer: Any) -> dict[str, Any]:
+    def read_status(path: pathlib.Path, stage: str) -> dict[str, Any]:
+        fields = {}
+
+        for line in path.read_text(encoding="utf-8").splitlines():
+            key, separator, value = line.partition(":")
+
+            if separator:
+                fields[key] = value.strip()
+
+        try:
+            identity = {
+                "pid": int(fields["Pid"]),
+                "tgid": int(fields["Tgid"]),
+                "ppid": int(fields["PPid"]),
+                "nspid": [int(value) for value in fields["NSpid"].split()],
+                "nstgid": [int(value) for value in fields["NStgid"].split()],
+            }
+        except (KeyError, ValueError) as error:
+            raise observer.CaptureError(
+                f"{stage} lacks complete PID namespace status fields: "
+                + json.dumps(
+                    {
+                        key: fields.get(key)
+                        for key in ("Pid", "Tgid", "PPid", "NSpid", "NStgid")
+                    },
+                    separators=(",", ":"),
+                )
+            ) from error
+
+        if (
+            identity["pid"] <= 0
+            or identity["tgid"] <= 0
+            or not identity["nspid"]
+            or not identity["nstgid"]
+            or any(value <= 0 for value in (*identity["nspid"], *identity["nstgid"]))
+        ):
+            raise observer.CaptureError(
+                f"{stage} has invalid PID namespace status fields: "
+                + json.dumps(identity, separators=(",", ":"))
+            )
+
+        return identity
+
+    def read_identity() -> dict[str, Any]:
+        root = pathlib.Path("/proc/1")
+        stat_text = (root / "stat").read_text(encoding="utf-8")
+        close = stat_text.rfind(")")
+
+        if close < 0:
+            raise observer.CaptureError("Namespace init has a malformed /proc stat identity")
+
+        prefix = stat_text[: stat_text.find(" ")]
+        fields = stat_text[close + 1 :].split()
+
+        try:
+            pid = int(prefix)
+            state = fields[0]
+            start_ticks = int(fields[19])
+            status = read_status(root / "status", "PID namespace init")
+        except (IndexError, OSError, ValueError) as error:
+            raise observer.CaptureError("Namespace init has an incomplete /proc identity") from error
+
+        if (
+            pid != 1
+            or status["pid"] != 1
+            or status["tgid"] != 1
+            or status["nspid"] != [1]
+            or status["nstgid"] != [1]
+            or start_ticks <= 0
+            or state in {"Z", "X", "x"}
+        ):
+            raise observer.CaptureError(
+                "PID 1 is not a live leader in the process's visible PID namespace: "
+                + json.dumps(
+                    {"procPid": pid, "startTicks": start_ticks, "state": state, "status": status},
+                    separators=(",", ":"),
+                )
+            )
+
+        return {
+            "pid": 1,
+            "tgid": 1,
+            "startTicks": start_ticks,
+            "ppid": status["ppid"],
+            "nspid": status["nspid"],
+            "nstgid": status["nstgid"],
+            "state": state,
+        }
+
+    current_pid = os.getpid()
+    self_before = read_status(pathlib.Path("/proc/self/status"), "Observer process")
+    first = read_identity()
+    second = read_identity()
+    self_after = read_status(pathlib.Path("/proc/self/status"), "Observer process")
+    stable_keys = ("pid", "tgid", "startTicks", "ppid", "nspid", "nstgid")
+
+    if (
+        self_before["pid"] != current_pid
+        or self_before["tgid"] != current_pid
+        or self_before["nspid"] != [current_pid]
+        or self_before["nstgid"] != [current_pid]
+        or any(self_before[key] != self_after[key] for key in ("pid", "tgid", "nspid", "nstgid"))
+        or any(first[key] != second[key] for key in stable_keys)
+    ):
+        raise observer.CaptureError(
+            "PID 1 was not read-stable as this process's visible namespace init: "
+            + json.dumps(
+                {
+                    "observerPid": current_pid,
+                    "observerBefore": self_before,
+                    "observerAfter": self_after,
+                    "initBefore": first,
+                    "initAfter": second,
+                },
+                separators=(",", ":"),
+            )
+        )
+
+    return {
+        **first,
+        "identitySamples": [first, second],
+        "pidNamespace": {
+            "observerPid": current_pid,
+            "observerNspid": self_before["nspid"],
+            "observerNstgid": self_before["nstgid"],
+            "initNspid": first["nspid"],
+            "initNstgid": first["nstgid"],
+            "initStartTicks": first["startTicks"],
+        },
+    }
+
+def record_late_eslint_parent_transition(
+    observer: Any,
+    generation: Any,
+    roles: dict[str, int],
+    generations: dict[int, Any],
+    host_marker: tuple[int, int] | None,
+    observed_proc: dict[str, Any],
+) -> dict[str, Any]:
+    previous = generation.current_proc
+    host_pid = roles.get("extension-host")
+    host = generations.get(host_pid) if host_pid is not None else None
+    facts: dict[str, Any] = {
+        "child": {
+            "pid": generation.pid,
+            "startTicks": generation.start_ticks,
+            "originalParentPid": generation.ppid,
+            "previousSample": previous,
+            "observedSample": observed_proc,
+        },
+        "hostMarker": host_marker,
+        "hostPid": host_pid,
+        "retainedHost": (
+            {
+                "pid": host.pid,
+                "startTicks": host.start_ticks,
+                "pidfdReadyAt": host.ready_at,
+            }
+            if host is not None
+            else None
+        ),
+        "namespaceInit": None,
+    }
+
+    def refuse(reason: str) -> None:
+        raise observer.CaptureError(
+            f"Installed ESLint process {generation.pid} changed parent without supported live evidence: "
+            + json.dumps({"reason": reason, **facts}, separators=(",", ":"), default=str)
+        )
+
+    if (
+        roles.get("eslint-language-server") != generation.pid
+        or previous is None
+        or generation.parent_transitions
+        or previous.get("pid") != generation.pid
+        or previous.get("tgid") != generation.pid
+        or previous.get("startTicks") != generation.start_ticks
+        or previous.get("ppid") != generation.ppid
+        or previous.get("nspid") != [generation.pid]
+        or previous.get("nstgid") != [generation.pid]
+        or observed_proc.get("pid") != generation.pid
+        or observed_proc.get("tgid") != generation.pid
+        or observed_proc.get("startTicks") != generation.start_ticks
+        or observed_proc.get("ppid") != 1
+        or observed_proc.get("nspid") != [generation.pid]
+        or observed_proc.get("nstgid") != [generation.pid]
+        or host_pid != generation.ppid
+        or host is None
+        or host.pid != generation.ppid
+        or host_marker != (host.pid, host.start_ticks)
+    ):
+        refuse("transition is outside the one retained ESLint child from the marked extension host to PID 1")
+
+    if host.check_exit() is not True or host.ready_at is None or generation.check_exit():
+        refuse("original host was not retired or the same ESLint PIDFD was not live at the transition")
+
+    try:
+        capture_started_ns = time.time_ns()
+        namespace_before = read_namespace_init(observer)
+        first_proc, _, _ = observer.sample_proc(
+            generation.pid, "installed ESLint late parent first stable sample"
+        )
+        after_proc, after_started_ns, after_finished_ns = observer.sample_proc(
+            generation.pid, "installed ESLint late parent second stable sample"
+        )
+        namespace_after = read_namespace_init(observer)
+        capture_finished_ns = time.time_ns()
+    except (OSError, observer.CaptureError) as error:
+        facts["sampleError"] = f"{type(error).__name__}: {error}"
+        refuse("PID 1 namespace identity or stable child samples were unavailable")
+
+    namespace_init = namespace_before
+    facts["namespaceInit"] = namespace_init
+    facts["stableChildSamples"] = [first_proc, after_proc]
+
+    if (
+        any(
+            namespace_before[key] != namespace_after[key]
+            for key in ("pid", "tgid", "startTicks", "ppid", "pidNamespace")
+        )
+        or any(
+            namespace_before["identitySamples"][index][key]
+            != namespace_after["identitySamples"][index][key]
+            for index in range(2)
+            for key in ("pid", "tgid", "startTicks", "ppid", "nspid", "nstgid")
+        )
+        or namespace_init["pid"] != 1
+        or namespace_init["tgid"] != 1
+        or namespace_init["pidNamespace"]["observerPid"] != os.getpid()
+        or namespace_init["pidNamespace"]["observerNspid"] != [os.getpid()]
+        or namespace_init["pidNamespace"]["observerNstgid"] != [os.getpid()]
+        or namespace_init["pidNamespace"]["initNspid"] != [1]
+        or namespace_init["pidNamespace"]["initNstgid"] != [1]
+        or any(
+            first_proc.get(key) != after_proc.get(key)
+            or first_proc.get(key) != observed_proc.get(key)
+            for key in ("pid", "tgid", "startTicks", "ppid")
+        )
+        or first_proc["ppid"] != 1
+        or generation.check_exit()
+    ):
+        refuse("child or namespace init identity changed during the live parent sample")
+
+    transition = {
+        "childPid": generation.pid,
+        "childStartTicks": generation.start_ticks,
+        "originalParentPid": generation.ppid,
+        "newParentPid": 1,
+        "sampleStartedAt": observer.utc_at_ns(capture_started_ns),
+        "sampleFinishedAt": observer.utc_at_ns(capture_finished_ns),
+        "before": {
+            "pid": previous["pid"],
+            "tgid": previous["tgid"],
+            "startTicks": previous["startTicks"],
+            "ppid": previous["ppid"],
+            "nspid": previous["nspid"],
+            "nstgid": previous["nstgid"],
+        },
+        "after": {
+            "pid": after_proc["pid"],
+            "tgid": after_proc["tgid"],
+            "startTicks": after_proc["startTicks"],
+            "ppid": after_proc["ppid"],
+            "nspid": after_proc["nspid"],
+            "nstgid": after_proc["nstgid"],
+        },
+        "newParentIdentitySamples": [
+            {
+                key: namespace_init[key]
+                for key in ("pid", "tgid", "startTicks", "ppid", "nspid", "nstgid", "state")
+            }
+            for namespace_init in namespace_init["identitySamples"]
+        ],
+        "pidNamespace": namespace_init["pidNamespace"],
+    }
+    generation.observe(after_proc, after_started_ns, after_finished_ns)
+    generation.parent_transitions.append(transition)
+
+    return transition
+
+
 def has_installed_editor_flags(argv: list[str], expected: dict[str, str]) -> bool:
     return all(
         arg_value(argv, flag) == expected[key]
@@ -219,9 +501,42 @@ def observe_roles(
                 observer.validate_retained_generation(
                     proc, pid, generation.start_ticks, "installed ESLint process resample"
                 )
-                if proc["ppid"] != generation.ppid:
-                    raise observer.CaptureError(f"Installed editor process {pid} changed parent")
-                generation.observe(proc, started_ns, finished_ns)
+                late_transitions = generation.parent_transitions
+
+                if late_transitions:
+                    transition = late_transitions[0]
+
+                    if (
+                        roles.get("eslint-language-server") != pid
+                        or proc["ppid"] != transition["newParentPid"]
+                    ):
+                        raise observer.CaptureError(
+                            f"Installed ESLint process {pid} changed parent again: "
+                            + json.dumps(
+                                {
+                                    "originalParentPid": generation.ppid,
+                                    "acceptedParentPid": transition["newParentPid"],
+                                    "observed": {
+                                        key: proc.get(key)
+                                        for key in ("pid", "tgid", "startTicks", "ppid")
+                                    },
+                                },
+                                separators=(",", ":"),
+                            )
+                        )
+
+                    generation.observe(proc, started_ns, finished_ns)
+                elif proc["ppid"] != generation.ppid:
+                    record_late_eslint_parent_transition(
+                        observer,
+                        generation,
+                        roles,
+                        generations,
+                        host_generation,
+                        proc,
+                    )
+                else:
+                    generation.observe(proc, started_ns, finished_ns)
             except (FileNotFoundError, ProcessLookupError):
                 if not generation.check_exit():
                     raise observer.CaptureError(
@@ -535,6 +850,37 @@ def run_traced(
                 for role, pid in sorted(roles.items())
             }
             receipt["ownerProcesses"] = owner_processes
+            eslint_generation = generations[roles["eslint-language-server"]]
+
+            retained_host = generations[roles["extension-host"]]
+            eslint_creator = owner_processes["eslint-language-server"]["creator"]
+
+            if eslint_creator is not None and eslint_creator["parentPid"] == retained_host.pid:
+                if eslint_generation.parent_transitions:
+                    if read_host_generation(pathlib.Path(expected_roles["hostPidFile"])) != (
+                        retained_host.pid,
+                        retained_host.start_ticks,
+                    ):
+                        raise observer.CaptureError("Installed ESLint late parent proof lost the exact host marker")
+
+                    owner_processes["eslint-language-server"]["lateParentTransition"] = (
+                        observer.validate_late_parent_transition(
+                            eslint_generation,
+                            retained_host,
+                            eslint_generation.parent_transitions[0],
+                            trace,
+                            tid_groups,
+                            raw_files,
+                        )
+                    )
+                else:
+                    observer.require_late_parent_sample_if_needed(
+                        eslint_generation,
+                        retained_host,
+                        trace,
+                        tid_groups,
+                    )
+
             gui = owner_processes["code-gui"]
             gui_parent_pid = generations[code_gui_pid].ppid
             gui_creators = trace["creations"].get(code_gui_pid, [])

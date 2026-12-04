@@ -578,8 +578,36 @@ function readArtifacts(
   return artifacts;
 }
 
-function readAggregateArtifacts(runId: string, outputDirectory: string): CoverageArtifact[] {
-  const entries = readdirSync(outputDirectory, { withFileTypes: true });
+function readAggregateArtifacts(
+  runId: string,
+  outputDirectory: string,
+  installedEditorRunId?: string,
+): CoverageArtifact[] {
+  let entries = readdirSync(outputDirectory, { withFileTypes: true });
+
+  if (installedEditorRunId !== undefined) {
+    const installedEditor = entries.find((entry) => entry.name === "installed-editor");
+
+    if (!installedEditor?.isDirectory() || installedEditor.isSymbolicLink()) {
+      throw new Error("Final coverage output is missing its installed editor evidence directory");
+    }
+
+    const installedRuns = readdirSync(join(outputDirectory, installedEditor.name), {
+      withFileTypes: true,
+    });
+    const [installedRun] = installedRuns;
+
+    if (
+      installedRuns.length !== 1 ||
+      installedRun?.name !== installedEditorRunId ||
+      !installedRun.isDirectory() ||
+      installedRun.isSymbolicLink()
+    ) {
+      throw new Error("Final coverage output contains foreign installed editor evidence");
+    }
+
+    entries = entries.filter((entry) => entry !== installedEditor);
+  }
 
   if (entries.length === 0 || entries.some((entry) => !entry.isFile())) {
     throw new Error("Final coverage output is empty or contains a non-file entry");
@@ -1331,7 +1359,11 @@ async function main(): Promise<void> {
 
         snapshotCoverageOwnerHits("driver");
 
-        const artifacts = readAggregateArtifacts(runId!, outputDirectory!);
+        const artifacts = readAggregateArtifacts(
+          runId!,
+          outputDirectory!,
+          preparedInstalledEditor?.evidence.runId,
+        );
 
         return {
           family: "final-aggregate",
