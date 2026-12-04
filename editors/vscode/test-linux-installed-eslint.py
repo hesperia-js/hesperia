@@ -26,7 +26,11 @@ ESLINT_VERSION = "3.0.34"
 ESLINT_MANIFEST_SHA256 = "68ef0bc333860faf5de164c0dbf3934b6fffd62a15246ad849411d8e30f263f4"
 ESLINT_CLIENT_SHA256 = "f469d381f799033c679a59513165916ba051c17a4db6052d76c093be39a0710b"
 ESLINT_SERVER_SHA256 = "baf39a57d3e04d63140a1d606b76042ccca304309846b2b0374c60d1caacbdb2"
-COLD_HOST_SHA256 = "d069d005952886a60ab68368ac1e065831ce954501e4571163cc5e198079fc8a"
+OXC_VSIX_SHA256 = "71ee8da00a2d4c5d6ee6f17387c4a59b383a3c865c8003eb31ce88b07ecc85d0"
+OXC_VERSION = "1.64.1"
+OXC_MANIFEST_SHA256 = "1eecde58f77df8c4b44f1442613742e02e61e6d9f84f334f9dd7a9ea78ea9d31"
+OXC_CLIENT_SHA256 = "5f3c096e099dd7854358b2278bf0dc7bc64d74296cc6812999294fff2a1930ef"
+COLD_HOST_SHA256 = "a78167d37f3289a0bc0e55715cd2ca7cfb36d7ae60e377ec68aaaff181d0c3ed"
 PAGE_BEFORE_SHA256 = "02a1ff39c54db3d07af65389d14fceda08fec00cd2269a02d9f97534cd50d7f7"
 PAGE_AFTER_SHA256 = "2d7caf8104734e502bd33cbaea1252e436a331ff5833172ecda5902115a37ba5"
 ESLINT_CONFIG_SHA256 = "77e9af6851fadbb4f05a9a1569410c3b011af83c0e5b0ac2943cf93208d315a4"
@@ -302,7 +306,7 @@ def record_late_eslint_parent_transition(
         )
 
     if (
-        roles.get("eslint-language-server") != generation.pid
+        roles.get("eslint-language-server", roles.get("oxlint-language-server")) != generation.pid
         or previous is None
         or generation.parent_transitions
         or previous.get("pid") != generation.pid
@@ -464,7 +468,14 @@ def role_for(
     if any(normalized(value) == expected["languageServerEntry"] for value in argv if os.path.isabs(value)):
         return "hesperia-language-server"
 
-    if any(normalized(value) == expected["eslintServerEntry"] for value in argv if os.path.isabs(value)):
+    if expected.get("nativeRole") == "oxlint-language-server":
+        if (
+            executable == expected["oxlintNodeExecutable"]
+            and any(os.path.isabs(value) and normalized(value) == expected["oxlintBin"] for value in argv[1:])
+            and "--lsp" in argv[1:]
+        ):
+            return "oxlint-language-server"
+    elif any(normalized(value) == expected["eslintServerEntry"] for value in argv if os.path.isabs(value)):
         return "eslint-language-server"
 
     return None
@@ -497,7 +508,7 @@ def defer_installed_role_zombie(
             raise observer.CaptureError(
                 f"Installed Extension Host zombie does not match its generation marker: {generation.pid}"
             )
-    elif role in ("hesperia-language-server", "eslint-language-server"):
+    elif role in ("hesperia-language-server", "eslint-language-server", "oxlint-language-server"):
         host_pid = roles.get("extension-host")
         host = generations.get(host_pid) if host_pid is not None else None
 
@@ -515,7 +526,7 @@ def defer_installed_role_zombie(
             transition = generation.parent_transitions[0]
 
             if (
-                role != "eslint-language-server"
+                role not in ("eslint-language-server", "oxlint-language-server")
                 or len(generation.parent_transitions) != 1
                 or transition.get("childPid") != generation.pid
                 or transition.get("childStartTicks") != generation.start_ticks
@@ -576,6 +587,68 @@ def defer_installed_role_zombie(
     return evidence
 
 
+def installed_oxlint_identity(app: pathlib.Path) -> dict[str, str]:
+    modules = (app / "node_modules").resolve(strict=True)
+    package = (modules / "oxlint").resolve(strict=True)
+    native = (modules / "@oxlint" / "binding-linux-x64-gnu").resolve(strict=True)
+    for directory in (package, native):
+        if os.path.commonpath((str(modules), str(directory))) != str(modules):
+            raise RuntimeError("Oxlint package escaped this installed application's node_modules")
+    for directory, name in ((package, "oxlint"), (native, "@oxlint/binding-linux-x64-gnu")):
+        manifest = read_json(directory / "package.json")
+        if manifest.get("name") != name or manifest.get("version") != "1.82.0":
+            raise RuntimeError("Installed Oxlint package identity differs from the pinned version")
+    files = {
+        "bin": (package / "bin" / "oxlint", "ecab4e2f1bebaab1a3306620bee562ec16e8cb83dd5fb739b94a5aae3c9e34bd"),
+        "cli": (package / "dist" / "cli.js", "d07f5e241742b952d436bac99ba2b22010ce56fcc6b47f22a70d3317d8d78400"),
+        "binding": (native / "oxlint.linux-x64-gnu.node", "956f76f478667f1bacf5b84c33ee8dd0bd030395ff1b8fab279584d39f169e62"),
+    }
+    result = {}
+    for label, (file, digest) in files.items():
+        resolved = file.resolve(strict=True)
+        if os.path.commonpath((str(modules), str(resolved))) != str(modules) or sha256_file(resolved) != digest:
+            raise RuntimeError(f"Installed Oxlint {label} bytes or path differ from the pinned package")
+        result[label] = str(resolved)
+        result[label + "Sha256"] = digest
+    node = shutil.which("node")
+    if node is None:
+        raise RuntimeError("The native Oxlint Node interpreter is unavailable")
+    result["node"] = normalized(node)
+    result["nodeSha256"] = sha256_file(pathlib.Path(result["node"]))
+    return result
+
+
+def sample_oxlint_binding(pid: int, expected: dict[str, str]) -> dict[str, Any] | None:
+    """Read only a mapping of the selected installed addon in the live lint process."""
+    binding = pathlib.Path(expected["oxlintBinding"]).resolve(strict=True)
+    before = binding.stat()
+    try:
+        maps = (pathlib.Path("/proc") / str(pid) / "maps").read_bytes()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    for raw_line in maps.splitlines():
+        fields = raw_line.split(maxsplit=5)
+        if len(fields) != 6:
+            continue
+        try:
+            major, minor = (int(part, 16) for part in fields[3].split(b":"))
+            inode = int(fields[4])
+            mapped = pathlib.Path(os.fsdecode(fields[5])).resolve(strict=True)
+        except (OSError, ValueError):
+            continue
+        if (mapped == binding and inode == before.st_ino
+                and major == os.major(before.st_dev) and minor == os.minor(before.st_dev)):
+            digest = sha256_file(binding)
+            after = binding.stat()
+            if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
+                after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns
+            ) or digest != expected["oxlintBindingSha256"]:
+                raise RuntimeError("Oxlint mapped addon changed or differs from the pinned package")
+            return {"path": str(binding), "sha256": digest, "device": before.st_dev,
+                    "inode": before.st_ino, "mapsSha256": sha256_bytes(maps), "observedAt": utc_now()}
+    return None
+
+
 def observe_roles(
     observer: Any,
     expected: dict[str, str],
@@ -607,13 +680,23 @@ def observe_roles(
                 observer.validate_retained_generation(
                     proc, pid, generation.start_ticks, "installed ESLint process resample"
                 )
+                if roles.get("oxlint-language-server") == pid and not hasattr(generation, "oxlintBindingSample"):
+                    binding = sample_oxlint_binding(pid, expected)
+                    if binding is not None:
+                        after_binding, _, _ = observer.sample_proc(pid, "Oxlint binding mapping recheck")
+                        observer.validate_retained_generation(
+                            after_binding, pid, generation.start_ticks, "Oxlint binding mapping recheck"
+                        )
+                        if generation.check_exit():
+                            raise observer.CaptureError("Oxlint exited during native binding observation")
+                        generation.oxlintBindingSample = binding
                 late_transitions = generation.parent_transitions
 
                 if late_transitions:
                     transition = late_transitions[0]
 
                     if (
-                        roles.get("eslint-language-server") != pid
+                        roles.get("eslint-language-server", roles.get("oxlint-language-server")) != pid
                         or proc["ppid"] != transition["newParentPid"]
                     ):
                         raise observer.CaptureError(
@@ -938,12 +1021,10 @@ def run_traced(
         )
 
     if expected_roles is not None:
-        required = {
-            "code-gui",
-            "extension-host",
-            "hesperia-language-server",
-            "eslint-language-server",
-        }
+        native_role = expected_roles.get("nativeRole", "eslint-language-server")
+        if native_role not in ("eslint-language-server", "oxlint-language-server"):
+            raise observer.CaptureError("Unsupported installed native lint role")
+        required = {"code-gui", "extension-host", "hesperia-language-server", native_role}
 
         if set(roles) != required:
             write_json(phase_directory / "process-phase.json", receipt)
@@ -982,10 +1063,10 @@ def run_traced(
                     owner_processes[role]["verifiedZombieSample"] = zombie_sample
 
             receipt["ownerProcesses"] = owner_processes
-            eslint_generation = generations[roles["eslint-language-server"]]
+            eslint_generation = generations[roles[native_role]]
 
             retained_host = generations[roles["extension-host"]]
-            eslint_creator = owner_processes["eslint-language-server"]["creator"]
+            eslint_creator = owner_processes[native_role]["creator"]
 
             if eslint_creator is not None and eslint_creator["parentPid"] == retained_host.pid:
                 if eslint_generation.parent_transitions:
@@ -995,7 +1076,7 @@ def run_traced(
                     ):
                         raise observer.CaptureError("Installed ESLint late parent proof lost the exact host marker")
 
-                    owner_processes["eslint-language-server"]["lateParentTransition"] = (
+                    owner_processes[native_role]["lateParentTransition"] = (
                         observer.validate_late_parent_transition(
                             eslint_generation,
                             retained_host,
@@ -1073,8 +1154,27 @@ def run_traced(
             if not observer.is_node_service_argv(host["procArgv"]) and host["procArgv"] != [native_title]:
                 raise observer.CaptureError("The retained Extension Host image did not match its native role")
 
+            if native_role == "oxlint-language-server":
+                native = owner_processes[native_role]
+                binding_sample = getattr(generations[roles[native_role]], "oxlintBindingSample", None)
+                if binding_sample is None:
+                    raise observer.CaptureError("No live mapping of the pinned Oxlint native binding was observed")
+                native["nativeBindingSample"] = binding_sample
+                native_exec = observer.latest_native_exec(
+                    roles[native_role], trace, tid_groups, generations,
+                    expected_roles["oxlintNodeExecutable"],
+                )
+                if native_exec is None or any(
+                    role_for({"executablePath": executable, "argv": argv}, expected_roles, None) != native_role
+                    for executable, argv in (
+                        (native["executablePath"], native["procArgv"]),
+                        (native_exec["resolvedPath"], native_exec["argv"]),
+                    )
+                ):
+                    raise observer.CaptureError("Oxlint live and traced Node entry do not match the selected --lsp invocation")
+
             observer.require_traced_ancestor(host["pid"], code_gui_pid, trace, tid_groups)
-            for role in ("hesperia-language-server", "eslint-language-server"):
+            for role in ("hesperia-language-server", native_role):
                 observer.require_traced_ancestor(roles[role], host["pid"], trace, tid_groups)
             receipt["extensionHostPidFile"] = {
                 "path": str(host_pid_file),
@@ -1284,13 +1384,19 @@ def validate_host_result(
     app: pathlib.Path,
     user_data: pathlib.Path,
     host_receipt: pathlib.Path,
+    engine: str = "eslint",
 ) -> dict[str, Any]:
-    if host.get("state") != "native-eslint-cold-passed":
+    use_oxlint = engine == "oxlint"
+    source, code = ("oxc", "eslint(object-shorthand)") if use_oxlint else ("eslint", "object-shorthand")
+    fix_command = "oxc.applyAllFixesFile" if use_oxlint else "eslint.executeAutofix"
+    if host.get("state") != f"native-{engine}-cold-passed":
         raise RuntimeError("Installed extension host did not complete its assertions")
 
     before_open = host.get("beforeOpen")
     if not isinstance(before_open, dict) or before_open.get("visibleEditors") != 0:
         raise RuntimeError("Installed extension host did not prove a cold visible-editor start")
+    if use_oxlint and before_open.get("nativeActive") is not False:
+        raise RuntimeError("Oxc was already active before the cold route open")
 
     documents = before_open.get("documents")
     if not isinstance(documents, list):
@@ -1303,13 +1409,14 @@ def validate_host_result(
         or item.get("language") in forbidden
         for item in documents
     ):
-        raise RuntimeError("An authored or ESLint-eligible source was open before the custom route")
+        raise RuntimeError("An authored or native-lint-eligible source was open before the custom route")
 
     if host.get("openedLanguage") != "hesperia-tsx" or host.get("navigation") is not True:
         raise RuntimeError("Installed host did not open the custom route and complete navigation")
 
-    if not isinstance(host.get("fix"), dict) or host["fix"].get("observedExactEdit") is not True:
-        raise RuntimeError("Native ESLint did not apply the exact expected edit")
+    if (host.get("fixCommand") != fix_command or not isinstance(host.get("fix"), dict)
+            or host["fix"].get("observedExactEdit") is not True):
+        raise RuntimeError(f"Native {engine} did not apply the exact expected edit")
 
     before_rows = host.get("beforeFix")
     after_rows = host.get("afterFix")
@@ -1319,18 +1426,32 @@ def validate_host_result(
     def has(rows: list[dict[str, Any]], source: str, code: str) -> bool:
         return any(row.get("source") == source and row.get("code") == code for row in rows)
 
-    if not has(before_rows, "eslint", "object-shorthand"):
-        raise RuntimeError("Native ESLint shorthand diagnostic was absent")
+    if not has(before_rows, source, code):
+        raise RuntimeError(f"Native {engine} shorthand diagnostic was absent")
 
     if not has(before_rows, "hesperia", "TS2322") or not has(after_rows, "hesperia", "TS2322"):
         raise RuntimeError("Hesperia Compiler TS2322 did not persist after native fix")
 
-    if has(after_rows, "eslint", "object-shorthand"):
-        raise RuntimeError("Native ESLint diagnostic remained after the exact fix")
+    if has(after_rows, source, code):
+        raise RuntimeError(f"Native {engine} diagnostic remained after the exact fix")
 
     route = app / "src" / "routes" / "+page.tsx"
     if sha256_file(route) != PAGE_AFTER_SHA256:
         raise RuntimeError("Installed host did not persist the expected route bytes")
+
+    common = {
+        "state": host["state"],
+        "openedLanguage": host["openedLanguage"],
+        "beforeOpen": before_open,
+        "beforeFix": before_rows,
+        "afterFix": after_rows,
+        "fix": host["fix"],
+        "navigation": host["navigation"],
+        "hostReceipt": {"path": str(host_receipt), "sha256": sha256_file(host_receipt)},
+        "routeSha256": sha256_file(route),
+    }
+    if use_oxlint:
+        return common
 
     logs = [
         path
@@ -1359,17 +1480,7 @@ def validate_host_result(
         raise RuntimeError("Default ESLint resolution selected the wrong installed package")
 
     return {
-        "state": host["state"],
-        "openedLanguage": host["openedLanguage"],
-        "beforeOpen": before_open,
-        "beforeFix": before_rows,
-        "afterFix": after_rows,
-        "fix": host["fix"],
-        "navigation": host["navigation"],
-        "hostReceipt": {
-            "path": str(host_receipt),
-            "sha256": sha256_file(host_receipt),
-        },
+        **common,
         "eslintLog": {"path": str(logs[0]), "sha256": sha256_bytes(log_bytes)},
         "loadedEslint": {
             "path": str(loaded),
@@ -1377,7 +1488,6 @@ def validate_host_result(
             "packageRoot": str(eslint_root),
             "version": eslint_package["version"],
         },
-        "routeSha256": sha256_file(route),
     }
 
 
@@ -1392,7 +1502,9 @@ def main() -> int:
     parser.add_argument("--hesperia-id", required=True)
     parser.add_argument("--hesperia-version", required=True)
     parser.add_argument("--hesperia-vsix-sha256", required=True)
-    parser.add_argument("--eslint-vsix", required=True)
+    native_vsix = parser.add_mutually_exclusive_group(required=True)
+    native_vsix.add_argument("--eslint-vsix")
+    native_vsix.add_argument("--oxlint-vsix")
     parser.add_argument("--host", required=True)
     parser.add_argument("--fixture-root", required=True)
     parser.add_argument("--evidence-dir", required=True)
@@ -1404,9 +1516,14 @@ def main() -> int:
     host = pathlib.Path(args.host).resolve(strict=True)
     fixture = pathlib.Path(args.fixture_root).resolve(strict=True)
     hesperia_vsix = pathlib.Path(args.hesperia_vsix).resolve(strict=True)
-    eslint_vsix = pathlib.Path(args.eslint_vsix).resolve(strict=True)
+    use_oxlint = args.oxlint_vsix is not None
+    engine = "oxlint" if use_oxlint else "eslint"
+    linter_id = "oxc.oxc-vscode" if use_oxlint else "dbaeumer.vscode-eslint"
+    linter_version = OXC_VERSION if use_oxlint else ESLINT_VERSION
+    linter_hash = OXC_VSIX_SHA256 if use_oxlint else ESLINT_VSIX_SHA256
+    linter_vsix = pathlib.Path(args.oxlint_vsix or args.eslint_vsix).resolve(strict=True)
     started_at = utc_now()
-    temporary_root = pathlib.Path(tempfile.mkdtemp(prefix="hesperia-vscode-native-eslint-"))
+    temporary_root = pathlib.Path(tempfile.mkdtemp(prefix=f"hesperia-vscode-native-{engine}-"))
     code_scratch = temporary_root / "code-version-user-data"
     user_data = temporary_root / "user-data"
     extensions = temporary_root / "extensions"
@@ -1424,8 +1541,8 @@ def main() -> int:
             if sha256_file(fixture / name) != expected:
                 raise RuntimeError(f"Installed ESLint fixture bytes changed: {name}")
 
-        if (evidence / "linux-installed-native-eslint.json").exists():
-            raise RuntimeError("Installed Linux ESLint receipt already exists")
+        if (evidence / f"linux-installed-native-{engine}.json").exists():
+            raise RuntimeError(f"Installed Linux {engine} receipt already exists")
 
         for directory in (code_scratch, user_data, extensions, driver):
             directory.mkdir(parents=True, exist_ok=False)
@@ -1457,8 +1574,12 @@ def main() -> int:
         route_dir.mkdir(parents=True, exist_ok=True)
         route = route_dir / "+page.tsx"
         shutil.copyfile(fixture / "page.before.tsx", route)
-        shutil.copyfile(fixture / "eslint.config.mjs", app / "eslint.config.mjs")
-        (app / "hesperia.config.json").write_text("", encoding="utf-8")
+        config_name = ".oxlintrc.json" if use_oxlint else "eslint.config.mjs"
+        if use_oxlint:
+            write_json(app / config_name, {"rules": {"object-shorthand": "warn"}})
+        else:
+            shutil.copyfile(fixture / config_name, app / config_name)
+        (app / "hesperia.config.json").write_text("{}" if use_oxlint else "", encoding="utf-8")
         (app / "tsconfig.json").write_text(
             '{"compilerOptions":{"strict":true,"skipLibCheck":true,"lib":["ESNext","DOM"],"target":"ESNext","module":"ESNext","moduleResolution":"Bundler","types":[]}}',
             encoding="utf-8",
@@ -1474,33 +1595,39 @@ def main() -> int:
         )
         vscode_dir = app / ".vscode"
         vscode_dir.mkdir(parents=True, exist_ok=True)
-        write_json(
-            vscode_dir / "settings.json",
-            {
-                "js/ts.tsserver.automaticTypeAcquisition.enabled": False,
-                "editor.formatOnSave": False,
-                "editor.codeActionsOnSave": {
-                    "source.fixAll": "never",
-                    "source.fixAll.eslint": "never",
-                    "source.organizeImports": "never",
-                },
+        settings = {
+            "js/ts.tsserver.automaticTypeAcquisition.enabled": False,
+            "editor.formatOnSave": False,
+            "editor.codeActionsOnSave": {
+                "source.fixAll": "never",
+                f"source.fixAll.{'oxc' if use_oxlint else 'eslint'}": "never",
+                "source.organizeImports": "never",
+            },
+        }
+        if use_oxlint:
+            settings.update({"oxc.enable.oxlint": True, "oxc.enable.oxfmt": False})
+        else:
+            settings.update({
                 "eslint.validate": ["hesperia-tsx"],
                 "files.associations": {"**/src/routes/+page.tsx": "hesperia-tsx"},
-            },
-        )
+            })
+        write_json(vscode_dir / "settings.json", settings)
 
         if sha256_file(route) != PAGE_BEFORE_SHA256:
             raise RuntimeError("Staged custom-language route differs from the pinned before bytes")
 
         code_identity = extract_code_identity(args, code_scratch)
-        eslint_artifact = read_vsix(
-            eslint_vsix, ESLINT_VSIX_SHA256, "dbaeumer.vscode-eslint", ESLINT_VERSION
-        )
-        if (
-            eslint_artifact["manifestSha256"] != ESLINT_MANIFEST_SHA256
-            or eslint_artifact["members"].get("extension/client/out/extension.js")
+        linter_artifact = read_vsix(linter_vsix, linter_hash, linter_id, linter_version)
+        if use_oxlint:
+            if (linter_artifact["manifestSha256"] != OXC_MANIFEST_SHA256
+                    or linter_artifact["mainRelative"] != "out/main.js"
+                    or linter_artifact["mainSha256"] != OXC_CLIENT_SHA256):
+                raise RuntimeError("Marketplace Oxc manifest or client payload changed")
+        elif (
+            linter_artifact["manifestSha256"] != ESLINT_MANIFEST_SHA256
+            or linter_artifact["members"].get("extension/client/out/extension.js")
             != ESLINT_CLIENT_SHA256
-            or eslint_artifact["members"].get("extension/server/out/eslintServer.js")
+            or linter_artifact["members"].get("extension/server/out/eslintServer.js")
             != ESLINT_SERVER_SHA256
         ):
             raise RuntimeError("Marketplace ESLint manifest or selected host payload changed")
@@ -1515,7 +1642,7 @@ def main() -> int:
 
         for phase_name, archive, artifact in (
             ("install-hesperia-vsix", hesperia_vsix, hesperia_artifact),
-            ("install-eslint-vsix", eslint_vsix, eslint_artifact),
+            (f"install-{engine}-vsix", linter_vsix, linter_artifact),
         ):
             install = [
                 args.code_launcher,
@@ -1538,17 +1665,17 @@ def main() -> int:
             phase["installedManifestSha256"] = installed["manifestSha256"]
             install_phases.append(phase)
 
-        host_receipt = temporary_root / "cold-eslint-host-receipt.json"
-        host_pid_file = evidence / "cold-eslint-host-pid.txt"
-        expectation = temporary_root / "cold-eslint-expectation.json"
+        host_receipt = temporary_root / f"cold-{engine}-host-receipt.json"
+        host_pid_file = evidence / f"cold-{engine}-host-pid.txt"
+        expectation = temporary_root / f"cold-{engine}-expectation.json"
         write_json(
             expectation,
             {
                 "app": str(app),
-                "eslint": {
-                    "path": str(installed_extensions["dbaeumer.vscode-eslint"]["path"]),
-                    "version": ESLINT_VERSION,
-                    "manifestSha256": installed_extensions["dbaeumer.vscode-eslint"]["manifestSha256"],
+                engine: {
+                    "path": str(installed_extensions[linter_id]["path"]),
+                    "version": linter_version,
+                    "manifestSha256": installed_extensions[linter_id]["manifestSha256"],
                 },
                 "hesperia": {
                     "path": str(installed_extensions[args.hesperia_id]["path"]),
@@ -1565,12 +1692,6 @@ def main() -> int:
         language_server_entry = normalized(
             app / "node_modules" / "@hesperia" / "language-server" / "dist" / "cli.js"
         )
-        eslint_server_entry = normalized(
-            installed_extensions["dbaeumer.vscode-eslint"]["path"]
-            / "server"
-            / "out"
-            / "eslintServer.js"
-        )
         expected_roles = {
             "codeExecutable": code_executable,
             "codeCliScript": normalized(pathlib.Path(code_executable).parent / "resources/app/out/cli.js"),
@@ -1580,8 +1701,20 @@ def main() -> int:
             "extensions": normalized(extensions),
             "hostPidFile": str(host_pid_file),
             "languageServerEntry": language_server_entry,
-            "eslintServerEntry": eslint_server_entry,
         }
+        oxlint_identity = installed_oxlint_identity(app) if use_oxlint else None
+        if oxlint_identity is not None:
+            expected_roles.update({
+                "nativeRole": "oxlint-language-server",
+                "oxlintBin": oxlint_identity["bin"],
+                "oxlintNodeExecutable": oxlint_identity["node"],
+                "oxlintBinding": oxlint_identity["binding"],
+                "oxlintBindingSha256": oxlint_identity["bindingSha256"],
+            })
+        else:
+            expected_roles["eslintServerEntry"] = normalized(
+                installed_extensions[linter_id]["path"] / "server" / "out" / "eslintServer.js"
+            )
         editor_command = [
             "xvfb-run",
             "--auto-servernum",
@@ -1604,12 +1737,12 @@ def main() -> int:
         editor_phase = run_traced(
             observer,
             evidence,
-            "installed-eslint-editor-host",
+            f"installed-{engine}-editor-host",
             editor_command,
             {
                 **os.environ,
                 "DONT_PROMPT_WSL_INSTALL": "1",
-                "HESPERIA_COLD_ESLINT_EXPECTATION": str(expectation),
+                f"HESPERIA_COLD_{engine.upper()}_EXPECTATION": str(expectation),
             },
             EDITOR_TIMEOUT_SECONDS,
             expected_roles=expected_roles,
@@ -1617,46 +1750,49 @@ def main() -> int:
         )
 
         if not host_receipt.is_file():
-            raise RuntimeError("Code exited without the native ESLint host receipt")
+            raise RuntimeError(f"Code exited without the native {engine} host receipt")
 
         host_result = read_json(host_receipt)
-        host_evidence = validate_host_result(host_result, app, user_data, host_receipt)
+        host_evidence = validate_host_result(host_result, app, user_data, host_receipt, engine)
         installed_logs = evidence / "user-data-logs"
-        source_log = pathlib.Path(host_evidence["eslintLog"]["path"])
-        relative_log = source_log.relative_to(user_data / "logs")
         shutil.copytree(user_data / "logs", installed_logs)
-        retained_host = evidence / "cold-eslint-host-receipt.json"
+        if use_oxlint:
+            host_evidence["loadedOxlint"] = oxlint_identity
+        else:
+            source_log = pathlib.Path(host_evidence["eslintLog"]["path"])
+            relative_log = source_log.relative_to(user_data / "logs")
+            host_evidence["eslintLog"]["path"] = str(installed_logs / relative_log)
+        retained_host = evidence / f"cold-{engine}-host-receipt.json"
         shutil.copyfile(host_receipt, retained_host)
         host_evidence["hostReceipt"]["path"] = str(retained_host)
-        host_evidence["eslintLog"]["path"] = str(installed_logs / relative_log)
-        retained_expectation = evidence / "cold-eslint-expectation.json"
+        retained_expectation = evidence / f"cold-{engine}-expectation.json"
         shutil.copyfile(expectation, retained_expectation)
         retained_route = evidence / "page.after.tsx"
         shutil.copyfile(route, retained_route)
         retained_settings = evidence / "settings.json"
         shutil.copyfile(app / ".vscode" / "settings.json", retained_settings)
-        retained_eslint_config = evidence / "eslint.config.mjs"
-        shutil.copyfile(app / "eslint.config.mjs", retained_eslint_config)
+        retained_lint_config = evidence / config_name
+        shutil.copyfile(app / config_name, retained_lint_config)
         application_inputs = {
             "app": str(app),
             "routePath": "src/routes/+page.tsx",
             "routeBeforeSha256": PAGE_BEFORE_SHA256,
             "routeAfterSha256": sha256_file(retained_route),
             "workspaceSettingsSha256": sha256_file(retained_settings),
-            "eslintConfigSha256": sha256_file(retained_eslint_config),
+            f"{engine}ConfigSha256": sha256_file(retained_lint_config),
             "hostReceiptSha256": sha256_file(retained_host),
             "expectationSha256": sha256_file(retained_expectation),
         }
         write_json(evidence / "application-inputs.json", application_inputs)
-        dependencies = evidence / "native-eslint-consumer-dependencies.json"
+        dependencies = evidence / f"native-{engine}-consumer-dependencies.json"
 
         if not dependencies.is_file():
             raise RuntimeError("Installed app dependency receipt is missing")
 
         result = {
-            "format": "hesperia-linux-installed-native-eslint",
+            "format": f"hesperia-linux-installed-native-{engine}",
             "version": 1,
-            "state": "installed-linux-native-eslint-passed",
+            "state": f"installed-linux-native-{engine}-passed",
             "runId": str(uuid.uuid4()),
             "startedAt": started_at,
             "finishedAt": utc_now(),
@@ -1677,11 +1813,11 @@ def main() -> int:
                 "installedRoot": str(installed_extensions[args.hesperia_id]["path"]),
                 "installedManifestSha256": installed_extensions[args.hesperia_id]["manifestSha256"],
             },
-            "externalEslint": {
-                **{key: value for key, value in eslint_artifact.items() if key != "manifest"},
-                "path": str(eslint_vsix),
-                "installedRoot": str(installed_extensions["dbaeumer.vscode-eslint"]["path"]),
-                "installedManifestSha256": installed_extensions["dbaeumer.vscode-eslint"]["manifestSha256"],
+            f"external{engine.capitalize()}": {
+                **{key: value for key, value in linter_artifact.items() if key != "manifest"},
+                "path": str(linter_vsix),
+                "installedRoot": str(installed_extensions[linter_id]["path"]),
+                "installedManifestSha256": installed_extensions[linter_id]["manifestSha256"],
             },
             "host": host_evidence,
             "applicationInputs": application_inputs,
@@ -1690,23 +1826,23 @@ def main() -> int:
             "retainedHostReceiptSha256": sha256_file(retained_host),
             "retainedLogDirectory": str(installed_logs),
         }
-        write_json(evidence / "linux-installed-native-eslint.json", result)
+        write_json(evidence / f"linux-installed-native-{engine}.json", result)
         shutil.rmtree(temporary_root)
 
         return 0
     except BaseException as error:
         failure = {
-            "format": "hesperia-linux-installed-native-eslint-failure",
+            "format": f"hesperia-linux-installed-native-{engine}-failure",
             "version": 1,
             "observedAt": utc_now(),
             "error": f"{type(error).__name__}: {error}",
             "temporaryRootRetained": str(temporary_root),
         }
         try:
-            write_json(evidence / "linux-installed-native-eslint-failure.json", failure)
+            write_json(evidence / f"linux-installed-native-{engine}-failure.json", failure)
         except BaseException:
             pass
-        print(f"Linux installed native ESLint failed: {failure['error']}", file=sys.stderr)
+        print(f"Linux installed native {engine} failed: {failure['error']}", file=sys.stderr)
         print(f"Linux editor fixture retained at {temporary_root}", file=sys.stderr)
         raise
 

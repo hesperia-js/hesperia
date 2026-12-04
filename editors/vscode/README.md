@@ -55,6 +55,30 @@ If you install the language server after opening the folder, run
 to the folder. It skips folders that cannot resolve
 `@hesperia/language-server/bin`.
 
+## Use ESLint with Hesperia TSX
+
+If your project uses ESLint, install the
+[ESLint extension](https://marketplace.visualstudio.com/items?itemName=dbaeumer.vscode-eslint)
+and the project's ESLint dependencies. In `.vscode/settings.json`, include
+`hesperia-tsx` in `eslint.validate`. Keep the other language IDs you want
+ESLint to check in this workspace.
+
+```json
+{
+  "eslint.validate": [
+    "javascript",
+    "javascriptreact",
+    "typescript",
+    "typescriptreact",
+    "hesperia-tsx"
+  ]
+}
+```
+
+Open a Hesperia TSX file and run **ESLint: Fix all auto-fixable Problems** to
+apply the project's configured fixes. The Hesperia extension provides compiler
+diagnostics and navigation.
+
 ## Supported editor features
 
 When the standalone TypeScript service cannot prepare auto-import suggestions,

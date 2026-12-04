@@ -20,7 +20,8 @@ interface LinuxInstalledOptions {
   candidateDirectory: string;
   editorCandidateDirectory: string;
   evidenceDirectory: string;
-  nativeEslintVsix: string;
+  nativeEslintVsix?: string;
+  nativeOxlintVsix?: string;
   codePath?: string;
 }
 
@@ -48,16 +49,18 @@ export function parseLinuxInstalledOptions(args: readonly string[]): LinuxInstal
       "editor-candidate-dir": { type: "string", default: ".hesperia/editor-candidate" },
       "evidence-dir": { type: "string", default: ".hesperia/editor-package-evidence-linux" },
       "native-eslint-vsix": { type: "string" },
+      "native-oxlint-vsix": { type: "string" },
       "code-path": { type: "string" },
     },
     strict: true,
     allowPositionals: false,
   });
   const nativeEslintVsix = values["native-eslint-vsix"];
+  const nativeOxlintVsix = values["native-oxlint-vsix"];
 
   assert.ok(
-    typeof nativeEslintVsix === "string" && nativeEslintVsix.length > 0,
-    "The exact Marketplace ESLint VSIX path is required",
+    Boolean(nativeEslintVsix) !== Boolean(nativeOxlintVsix),
+    "Select exactly one native ESLint or Oxlint VSIX",
   );
 
   return {
@@ -65,6 +68,7 @@ export function parseLinuxInstalledOptions(args: readonly string[]): LinuxInstal
     editorCandidateDirectory: values["editor-candidate-dir"] ?? ".hesperia/editor-candidate",
     evidenceDirectory: values["evidence-dir"] ?? ".hesperia/editor-package-evidence-linux",
     nativeEslintVsix,
+    nativeOxlintVsix,
     codePath: values["code-path"],
   };
 }
@@ -80,12 +84,14 @@ function readObject(value: unknown, description: string): Record<string, unknown
 }
 
 const eslintVsixSha256 = "ca708f1739dee184b858d8d04a61a4cbe7b621a13748bc63e859232b22cf700b";
+const oxcVsixSha256 = "71ee8da00a2d4c5d6ee6f17387c4a59b383a3c865c8003eb31ce88b07ecc85d0";
+const oxlintLinuxBindingSha256 = "956f76f478667f1bacf5b84c33ee8dd0bd030395ff1b8fab279584d39f169e62";
 const eslintPackageVersion = "10.16.0";
 const eslintExtensionVersion = "3.0.34";
 const parserVersion = "8.71.2";
 const parserTypeScriptVersion = "6.0.3";
 const languageServerTypeScriptVersion = "7.0.2";
-const coldHostSha256 = "d069d005952886a60ab68368ac1e065831ce954501e4571163cc5e198079fc8a";
+const coldHostSha256 = "a78167d37f3289a0bc0e55715cd2ca7cfb36d7ae60e377ec68aaaff181d0c3ed";
 const pageBeforeSha256 = "02a1ff39c54db3d07af65389d14fceda08fec00cd2269a02d9f97534cd50d7f7";
 const pageAfterSha256 = "2d7caf8104734e502bd33cbaea1252e436a331ff5833172ecda5902115a37ba5";
 const eslintConfigSha256 = "77e9af6851fadbb4f05a9a1569410c3b011af83c0e5b0ac2943cf93208d315a4";
@@ -158,16 +164,20 @@ export function checkLinuxInstalledResult(
   value: unknown,
   code: { version: string; commit: string; archiveSha256: string },
   hesperiaVsixSha256: string,
-  eslintVsixSha256: string,
+  lintVsixSha256: string,
+  engine: "eslint" | "oxlint" = "eslint",
 ): void {
-  const result = readObject(value, "Invalid installed Linux ESLint result");
+  const result = readObject(value, "Invalid installed Linux native linter result");
   const checkoutResult = readObject(result["checkout"], "Missing Code checkout result");
   const hesperiaVsixResult = readObject(result["hesperiaVsix"], "Missing Hesperia VSIX result");
-  const externalEslintResult = readObject(result["externalEslint"], "Missing ESLint result");
+  const externalLintResult = readObject(
+    result[engine === "eslint" ? "externalEslint" : "externalOxlint"],
+    "Missing installed native linter result",
+  );
   const hostResult = readObject(result["host"], "Missing native host result");
   const fixResult = readObject(hostResult["fix"], "Missing native fix result");
 
-  assert.equal(result["state"], "installed-linux-native-eslint-passed");
+  assert.equal(result["state"], `installed-linux-native-${engine}-passed`);
   assert.equal(checkoutResult["version"], code.version, "Installed Code version differs");
   assert.equal(checkoutResult["commit"], code.commit, "Installed Code product commit differs");
   assert.equal(
@@ -176,23 +186,49 @@ export function checkLinuxInstalledResult(
     "Installed Code archive differs",
   );
   assert.equal(hesperiaVsixResult["sha256"], hesperiaVsixSha256, "Installed Hesperia VSIX differs");
-  assert.equal(externalEslintResult["sha256"], eslintVsixSha256, "Installed ESLint VSIX differs");
-  assert.equal(hostResult["state"], "native-eslint-cold-passed");
+  assert.equal(
+    externalLintResult["sha256"],
+    lintVsixSha256,
+    engine === "eslint" ? "Installed ESLint VSIX differs" : "Installed Oxc VSIX differs",
+  );
+  assert.equal(hostResult["state"], `native-${engine}-cold-passed`);
   assert.equal(hostResult["openedLanguage"], "hesperia-tsx");
   assert.equal(fixResult["observedExactEdit"], true);
   assert.equal(hostResult["navigation"], true);
+
+  if (engine === "oxlint") {
+    const phases = result["processPhases"];
+
+    assert.ok(Array.isArray(phases), "Missing installed Oxlint process phases");
+    const editor = readObject(phases.at(-1), "Missing installed Oxlint editor phase");
+    const owners = readObject(editor["ownerProcesses"], "Missing installed process owners");
+    const linter = readObject(owners["oxlint-language-server"], "Missing Oxlint LSP process");
+    const binding = readObject(linter["nativeBindingSample"], "Missing live Oxlint binding sample");
+
+    assert.equal(binding["sha256"], oxlintLinuxBindingSha256);
+  }
 }
 
 export async function main(args: readonly string[] = process.argv.slice(2)): Promise<void> {
   assert.equal(process.platform, "linux", "Installed Linux editor acceptance requires Linux");
 
   const options = parseLinuxInstalledOptions(args);
+  const useOxlint = options.nativeOxlintVsix !== undefined;
+  const engine = useOxlint ? "oxlint" : "eslint";
+  const nativeVsix = options.nativeOxlintVsix ?? options.nativeEslintVsix;
+
+  assert.ok(nativeVsix, "Select a native linter VSIX");
+
   const coverage = await startInstalledEditorCoverage("scripts/ci/test-editor-package-linux.ts");
+
+  assert.ok(!useOxlint || !coverage, "Oxlint acceptance cannot enter installed ESLint coverage");
+
   const workspaceRoot = resolve(import.meta.dir, "../..");
   const packageDirectory = resolve(options.candidateDirectory);
   const editorDirectory = resolve(options.editorCandidateDirectory);
   const evidenceRoot = resolve(options.evidenceDirectory);
-  const eslintVsix = resolve(options.nativeEslintVsix);
+  const lintVsix = resolve(nativeVsix);
+  const lintVsixSha256 = useOxlint ? oxcVsixSha256 : eslintVsixSha256;
   const requestedCodePath = options.codePath ?? process.env.VSCODE_CODE_PATH;
 
   assert.ok(
@@ -236,7 +272,7 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
   assert.equal(editor.sourceDirty, false, "Editor candidate was packaged from dirty source");
   assert.equal(editor.publisher, "hesperia");
   assert.equal(editor.name, "hesperia-vscode");
-  assert.equal(sha256(await readFile(eslintVsix)), eslintVsixSha256);
+  assert.equal(sha256(await readFile(lintVsix)), lintVsixSha256);
   assert.equal(sha256(await readFile(hostPath)), coldHostSha256);
   assert.equal(sha256(await readFile(join(fixtureRoot, "page.before.tsx"))), pageBeforeSha256);
   assert.equal(sha256(await readFile(join(fixtureRoot, "page.after.tsx"))), pageAfterSha256);
@@ -278,10 +314,10 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
         releaseManifestSha256: sha256(await readFile(join(packageDirectory, "manifest.json"))),
         editor,
         editorManifestSha256: sha256(await readFile(join(editorDirectory, "manifest.json"))),
-        nativeEslint: {
-          id: "dbaeumer.vscode-eslint",
-          version: eslintExtensionVersion,
-          vsixSha256: eslintVsixSha256,
+        [useOxlint ? "nativeOxlint" : "nativeEslint"]: {
+          id: useOxlint ? "oxc.oxc-vscode" : "dbaeumer.vscode-eslint",
+          version: useOxlint ? "1.64.1" : eslintExtensionVersion,
+          vsixSha256: lintVsixSha256,
         },
         code: {
           launcher: codePath,
@@ -295,12 +331,14 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
     ) + "\n",
   );
 
-  const project = await realpath(await mkdtemp(join(tmpdir(), "hesperia-linux-installed-eslint-")));
+  const project = await realpath(
+    await mkdtemp(join(tmpdir(), `hesperia-linux-installed-${engine}-`)),
+  );
   let passed = false;
 
   try {
-    const fixtureManifest = {
-      name: "hesperia-installed-native-eslint-consumer",
+    const fixtureManifest: ConsumerManifest = {
+      name: `hesperia-installed-native-${engine}-consumer`,
       private: true,
       type: "module",
       dependencies: {
@@ -308,13 +346,15 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
         "@hesperia/language-server": archiveFor("@hesperia/language-server"),
         aeolia: aeoliaVersion,
       },
-      devDependencies: {
-        "@typescript-eslint/parser": parserVersion,
-        eslint: eslintPackageVersion,
-        typescript: parserTypeScriptVersion,
-      },
+      devDependencies: useOxlint
+        ? { oxlint: "1.82.0" }
+        : {
+            "@typescript-eslint/parser": parserVersion,
+            eslint: eslintPackageVersion,
+            typescript: parserTypeScriptVersion,
+          },
       overrides: Object.fromEntries(archives),
-    } satisfies ConsumerManifest;
+    };
 
     await installApplication(project, fixtureManifest, evidenceDirectory, coverage);
 
@@ -325,18 +365,10 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
       "@hesperia/language-server",
       candidate.version,
     );
-    const parserRoot = await readFixturePackage(
-      project,
-      join(modules, "@typescript-eslint/parser"),
-      "@typescript-eslint/parser",
-      parserVersion,
-    );
 
     await readFixturePackage(project, join(modules, "hesperia"), "hesperia", candidate.version);
-    await readFixturePackage(project, join(modules, "eslint"), "eslint", eslintPackageVersion);
 
     const fromServer = createRequire(join(languageServerRoot, "package.json"));
-    const fromParser = createRequire(join(parserRoot, "package.json"));
     const typescriptFrom = async (
       issuer: ReturnType<typeof createRequire>,
       version: string,
@@ -348,7 +380,31 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
         version,
       );
     const serverTypeScriptRoot = await typescriptFrom(fromServer, languageServerTypeScriptVersion);
-    const parserTypeScriptRoot = await typescriptFrom(fromParser, parserTypeScriptVersion);
+    let lintDependencies;
+
+    if (useOxlint) {
+      const oxlintRoot = await readFixturePackage(
+        project,
+        join(modules, "oxlint"),
+        "oxlint",
+        "1.82.0",
+      );
+
+      lintDependencies = { oxlintRoot };
+    } else {
+      await readFixturePackage(project, join(modules, "eslint"), "eslint", eslintPackageVersion);
+      const parserRoot = await readFixturePackage(
+        project,
+        join(modules, "@typescript-eslint/parser"),
+        "@typescript-eslint/parser",
+        parserVersion,
+      );
+      const issuer = createRequire(join(parserRoot, "package.json"));
+      const parserTypeScriptRoot = await typescriptFrom(issuer, parserTypeScriptVersion);
+
+      lintDependencies = { parserRoot, parserTypeScriptRoot };
+    }
+
     const serverModules: ServerModuleProvenance[] = [];
 
     for (const [name, specifier, entry] of [
@@ -377,19 +433,18 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
 
     const lock = await readFile(join(project, "bun.lock"));
 
-    await writeFile(join(evidenceDirectory, "native-eslint-consumer.bun.lock"), lock);
+    await writeFile(join(evidenceDirectory, `native-${engine}-consumer.bun.lock`), lock);
     const appDependencies = {
       fixtureManifest,
       lockSha256: sha256(lock),
       languageServerRoot,
-      parserRoot,
+      ...lintDependencies,
       serverTypeScriptRoot,
-      parserTypeScriptRoot,
       serverModules,
     };
 
     await writeFile(
-      join(evidenceDirectory, "native-eslint-consumer-dependencies.json"),
+      join(evidenceDirectory, `native-${engine}-consumer-dependencies.json`),
       `${JSON.stringify(appDependencies, null, 2)}\n`,
     );
 
@@ -415,8 +470,8 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
       editor.version,
       "--hesperia-vsix-sha256",
       editor.sha256,
-      "--eslint-vsix",
-      eslintVsix,
+      `--${engine}-vsix`,
+      lintVsix,
       "--host",
       hostPath,
       "--fixture-root",
@@ -440,22 +495,23 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
       python.pid,
       editorExit,
     );
-    assert.equal(editorExit, 0, "Installed Linux native ESLint editor acceptance failed");
+    assert.equal(editorExit, 0, `Installed Linux native ${engine} editor acceptance failed`);
 
     const result: unknown = JSON.parse(
-      await readFile(join(evidenceDirectory, "linux-installed-native-eslint.json"), "utf8"),
+      await readFile(join(evidenceDirectory, `linux-installed-native-${engine}.json`), "utf8"),
     );
 
     checkLinuxInstalledResult(
       result,
       { version: codeVersion, commit: codeCommit, archiveSha256: codeArchiveSha256 },
       editor.sha256,
-      eslintVsixSha256,
+      lintVsixSha256,
+      engine,
     );
     passed = true;
   } finally {
     if (passed) await rm(project, { recursive: true, force: true });
-    else console.error(`Installed Linux ESLint application retained at ${project}`);
+    else console.error(`Installed Linux native ${engine} application retained at ${project}`);
   }
 
   await completeInstalledEditorCoverage(coverage, evidenceDirectory);

@@ -801,6 +801,72 @@ jobs:
           if-no-files-found: warn
           include-hidden-files: true
           retention-days: 14
+  vscode-installed-oxlint:
+    name: "Installed VS Code native Oxlint (${{ matrix.platform }})"
+    needs: checks
+    if: "needs.checks.outputs.vscode == 'true'"
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: ${{ matrix.platform == 'windows-2025' && 25 || 35 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [ubuntu-24.04, windows-2025]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ needs.checks.outputs.revision }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - name: "Set up the real editor and process observers"
+        id: editor
+        uses: ./.github/actions/setup-editor
+      - name: "Build the Windows editor test host"
+        if: "runner.os == 'Windows'"
+        run: "bun run --cwd editors/vscode build:test"
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: release-candidate
+          path: .hesperia/release-candidate
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: editor-candidate
+          path: .hesperia/editor-candidate
+      - name: "Fetch the exact Marketplace Oxc VSIX"
+        shell: pwsh
+        env:
+          OXC_VSIX_URL: https://marketplace.visualstudio.com/_apis/public/gallery/publishers/oxc/vsextensions/oxc-vscode/1.64.1/vspackage
+          OXC_VSIX_SHA256: 71ee8da00a2d4c5d6ee6f17387c4a59b383a3c865c8003eb31ce88b07ecc85d0
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'oxc.oxc-vscode-1.64.1.vsix'
+          $curl = (Get-Command curl -CommandType Application).Source
+          & $curl --fail --silent --show-error --location --compressed --retry 3 --retry-all-errors --output $archive $env:OXC_VSIX_URL
+
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $env:OXC_VSIX_SHA256) {
+            throw 'Marketplace Oxc VSIX digest differs'
+          }
+      - name: "Test the installed Hesperia VSIX with native Oxlint"
+        shell: pwsh
+        env:
+          VSCODE_CODE_PATH: ${{ steps.editor.outputs.code-path }}
+          VSCODE_CODE_VERSION: ${{ steps.editor.outputs.code-version }}
+          VSCODE_CODE_COMMIT: ${{ steps.editor.outputs.code-commit }}
+          VSCODE_CODE_SHA256: ${{ steps.editor.outputs.code-sha256 }}
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'oxc.oxc-vscode-1.64.1.vsix'
+          $driver = if ($IsWindows) { 'scripts/ci/test-editor-package.ts' } else { 'scripts/ci/test-editor-package-linux.ts' }
+          bun $driver --native-oxlint-vsix $archive --evidence-dir .hesperia/editor-package-evidence-oxlint
+          exit $LASTEXITCODE
+      - name: "Save installed Oxlint editor acceptance"
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: editor-package-evidence-oxlint-${{ matrix.platform }}-${{ github.run_attempt }}
+          path: .hesperia/editor-package-evidence-oxlint/
+          if-no-files-found: warn
+          retention-days: 14
   result:
     name: "Verification result"
     if: "always()"
@@ -816,6 +882,7 @@ jobs:
       - golden
       - vscode
       - vscode-installed-linux
+      - vscode-installed-oxlint
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
@@ -831,7 +898,7 @@ jobs:
             import assert from "node:assert/strict";
             const jobs = JSON.parse(process.env.RESULTS);
             const scope = jobs.checks.outputs;
-            const selected = { "source-quality": "behavior", browser: "browser", package: "package", vscode: "vscode", "vscode-installed-linux": "vscode", "golden-plan": "golden", golden: "golden" };
+            const selected = { "source-quality": "behavior", browser: "browser", package: "package", vscode: "vscode", "vscode-installed-linux": "vscode", "vscode-installed-oxlint": "vscode", "golden-plan": "golden", golden: "golden" };
             for (const [name, job] of Object.entries(jobs)) {
               const excluded = (name === "source-quality" && scope.full === "true") ||
                 (scope.full === "false" &&

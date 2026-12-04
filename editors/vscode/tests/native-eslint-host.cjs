@@ -1,6 +1,14 @@
 const assert = require("node:assert/strict");
 const { createHash } = require("node:crypto");
-const { readFileSync, realpathSync, statSync, writeFileSync } = require("node:fs");
+const {
+  existsSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} = require("node:fs");
+const { setTimeout: delay } = require("node:timers/promises");
 const { dirname, join } = require("node:path");
 const vscode = require("vscode");
 
@@ -48,7 +56,7 @@ function waitForDiagnostics(uri, ready) {
   });
 }
 
-function applyNativeFix(document, expectedSha256) {
+function applyNativeFix(document, expectedSha256, command, toolName) {
   assert.equal(vscode.window.activeTextEditor?.document, document);
   const uri = document.uri.toString();
   const originalVersion = document.version;
@@ -72,7 +80,7 @@ function applyNativeFix(document, expectedSha256) {
     }
 
     const timer = setTimeout(() => {
-      fail(new Error("ESLint did not apply the expected edit to the opened document"));
+      fail(new Error(`${toolName} did not apply the expected edit to the opened document`));
     }, 10_000);
     const subscription = vscode.workspace.onDidChangeTextDocument((event) => {
       if (
@@ -83,7 +91,7 @@ function applyNativeFix(document, expectedSha256) {
         return;
 
       if (hash(Buffer.from(event.document.getText())) !== expectedSha256) {
-        fail(new Error("ESLint applied an unexpected edit to the opened document"));
+        fail(new Error(`${toolName} applied an unexpected edit to the opened document`));
         return;
       }
 
@@ -91,7 +99,7 @@ function applyNativeFix(document, expectedSha256) {
       acceptEdit();
     });
 
-    vscode.commands.executeCommand("eslint.executeAutofix").then(() => {
+    vscode.commands.executeCommand(command).then(() => {
       commandReturned = true;
       acceptEdit();
     }, fail);
@@ -109,11 +117,71 @@ function installedExtension(id, expected) {
   return extension;
 }
 
-async function run() {
-  const expectation = process.env.HESPERIA_COLD_ESLINT_EXPECTATION;
+async function observeWindowsOxlint(expected) {
+  const { requestPath, receiptPath } = expected;
+  const temporaryPath = `${requestPath}.pending`;
 
-  assert(expectation, "Missing the isolated editor's pinned input file");
-  const expected = JSON.parse(readFileSync(expectation, "utf8"));
+  writeFileSync(temporaryPath, JSON.stringify({ hostPid: process.pid }), { flag: "wx" });
+  renameSync(temporaryPath, requestPath);
+
+  const deadline = Date.now() + 10_000;
+
+  while (Date.now() < deadline) {
+    if (existsSync(receiptPath)) {
+      const result = JSON.parse(readFileSync(receiptPath, "utf8"));
+
+      assert.equal(result.hostPid, process.pid);
+      assert(Number.isInteger(result.linterPid) && result.linterPid > 0);
+      return result.linterPid;
+    }
+
+    await delay(20);
+  }
+
+  throw new Error("The Windows driver did not observe the live installed Oxlint process");
+}
+
+async function waitForHesperiaLanguage(uri) {
+  const deadline = Date.now() + 10_000;
+
+  while (Date.now() < deadline) {
+    const document = vscode.workspace.textDocuments.find(
+      (item) => item.uri.toString() === uri.toString() && item.languageId === "hesperia-tsx",
+    );
+
+    if (document) return document;
+
+    await delay(20);
+  }
+
+  throw new Error("The opened route did not reach Hesperia TSX language mode");
+}
+
+async function run() {
+  const eslintExpectation = process.env.HESPERIA_COLD_ESLINT_EXPECTATION;
+  const oxlintExpectation = process.env.HESPERIA_COLD_OXLINT_EXPECTATION;
+
+  assert.notEqual(Boolean(eslintExpectation), Boolean(oxlintExpectation));
+
+  const useOxlint = Boolean(oxlintExpectation);
+  const tool = useOxlint
+    ? {
+        name: "Oxlint",
+        key: "oxlint",
+        extensionId: "oxc.oxc-vscode",
+        diagnosticSource: "oxc",
+        diagnosticCode: "eslint(object-shorthand)",
+        fixCommand: "oxc.applyAllFixesFile",
+      }
+    : {
+        name: "ESLint",
+        key: "eslint",
+        extensionId: "dbaeumer.vscode-eslint",
+        diagnosticSource: "eslint",
+        diagnosticCode: "object-shorthand",
+        fixCommand: "eslint.executeAutofix",
+      };
+  const expected = JSON.parse(readFileSync(oxlintExpectation ?? eslintExpectation, "utf8"));
   const receipt = {
     beforeOpen: {
       visibleEditors: vscode.window.visibleTextEditors.length,
@@ -127,7 +195,8 @@ async function run() {
   let native;
   let framework;
   let route;
-  const lintRule = (row) => row.source === "eslint" && codeOf(row) === "object-shorthand";
+  const lintRule = (row) =>
+    row.source === tool.diagnosticSource && codeOf(row) === tool.diagnosticCode;
   const compilerError = (row) =>
     row.source === "hesperia" && codeOf(row) === "TS2322" && row.range.start.line === 1;
   const observations = (rows) =>
@@ -168,23 +237,39 @@ async function run() {
     assert.equal(
       existingSource,
       undefined,
-      "An authored or ESLint-eligible source was open before the route",
+      "An authored or lint-eligible source was open before the route",
     );
 
-    native = installedExtension("dbaeumer.vscode-eslint", expected.eslint);
+    native = installedExtension(tool.extensionId, expected[tool.key]);
     framework = installedExtension("hesperia.hesperia-vscode", expected.hesperia);
 
-    const eslintSettings = vscode.workspace.getConfiguration("eslint", folder.uri);
+    if (useOxlint) {
+      const oxcSettings = vscode.workspace.getConfiguration("oxc", folder.uri);
 
-    assert.deepEqual(eslintSettings.get("validate"), ["hesperia-tsx"]);
-    assert.equal(eslintSettings.get("runtime"), null);
-    assert.equal(eslintSettings.get("nodePath"), null);
+      assert.equal(vscode.extensions.getExtension("dbaeumer.vscode-eslint"), undefined);
+      assert.equal(oxcSettings.get("enable.oxlint"), true);
+      assert.equal(oxcSettings.get("enable.oxfmt"), false);
+      assert.equal(native.isActive, false);
+    } else {
+      const eslintSettings = vscode.workspace.getConfiguration("eslint", folder.uri);
+
+      assert.deepEqual(eslintSettings.get("validate"), ["hesperia-tsx"]);
+      assert.equal(eslintSettings.get("runtime"), null);
+      assert.equal(eslintSettings.get("nodePath"), null);
+    }
+
     receipt.beforeOpen.nativeActive = native.isActive;
     receipt.beforeOpen.hesperiaActive = framework.isActive;
     route = vscode.Uri.joinPath(folder.uri, "src", "routes", "+page.tsx");
 
     assert.equal(hash(readFileSync(route.fsPath)), expected.beforeSha256);
-    const document = await vscode.workspace.openTextDocument(route);
+    let document = await vscode.workspace.openTextDocument(route);
+
+    if (useOxlint) {
+      receipt.initialLanguage = document.languageId;
+      await vscode.window.showTextDocument(document, { preview: false });
+      document = await waitForHesperiaLanguage(route);
+    }
 
     receipt.openedLanguage = document.languageId;
     assert.equal(document.languageId, "hesperia-tsx");
@@ -212,8 +297,12 @@ async function run() {
     assert.equal(lint.range.start.line, 2);
     assert.equal(lint.range.start.character, 18);
 
-    receipt.fixCommand = "eslint.executeAutofix";
-    receipt.fix = await applyNativeFix(document, expected.afterSha256);
+    if (useOxlint && process.platform === "win32") {
+      receipt.observedOxlintPid = await observeWindowsOxlint(expected.processObservation);
+    }
+
+    receipt.fixCommand = tool.fixCommand;
+    receipt.fix = await applyNativeFix(document, expected.afterSha256, tool.fixCommand, tool.name);
     assert.equal(hash(Buffer.from(document.getText())), expected.afterSha256);
     const after = await waitForDiagnostics(
       route,
@@ -240,9 +329,9 @@ async function run() {
       ),
     );
     receipt.navigation = true;
-    receipt.state = "native-eslint-cold-passed";
+    receipt.state = `native-${tool.key}-cold-passed`;
   } catch (error) {
-    receipt.state = "native-eslint-cold-refused";
+    receipt.state = `native-${tool.key}-cold-refused`;
     receipt.failure = error instanceof Error ? error.message : String(error);
 
     throw error;

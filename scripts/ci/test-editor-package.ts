@@ -16,6 +16,7 @@ import { packedFile } from "./release-candidate.ts";
 import { verifyReleaseCandidate } from "./verify-release-candidate.ts";
 
 const nativeEslintVsixSha256 = "ca708f1739dee184b858d8d04a61a4cbe7b621a13748bc63e859232b22cf700b";
+const nativeOxlintVsixSha256 = "71ee8da00a2d4c5d6ee6f17387c4a59b383a3c865c8003eb31ce88b07ecc85d0";
 const nativeEslintVersion = "3.0.34";
 const nativeEslintPackageVersion = "10.16.0";
 
@@ -81,6 +82,7 @@ async function testEditorPackage() {
       "editor-candidate-dir": { type: "string", default: ".hesperia/editor-candidate" },
       "evidence-dir": { type: "string", default: ".hesperia/editor-package-evidence" },
       "native-eslint-vsix": { type: "string" },
+      "native-oxlint-vsix": { type: "string" },
       "code-path": { type: "string" },
     },
     strict: true,
@@ -93,7 +95,15 @@ async function testEditorPackage() {
   const nativeEslintVsix = values["native-eslint-vsix"]
     ? resolve(values["native-eslint-vsix"])
     : undefined;
+  const nativeOxlintVsix = values["native-oxlint-vsix"]
+    ? resolve(values["native-oxlint-vsix"])
+    : undefined;
   const coverage = await startInstalledEditorCoverage("scripts/ci/test-editor-package.ts");
+
+  assert.ok(
+    !(coverage && nativeOxlintVsix),
+    "Native Oxlint evidence cannot be merged into the existing coverage capture",
+  );
 
   if (coverage) {
     assert.ok(nativeEslintVsix, "Installed editor coverage requires the pinned Marketplace VSIX");
@@ -109,6 +119,13 @@ async function testEditorPackage() {
       "The native ESLint test requires the retained Marketplace ESLint 3.0.34 VSIX",
     );
   }
+
+  if (nativeOxlintVsix)
+    assert.equal(
+      sha256(await readFile(nativeOxlintVsix)),
+      nativeOxlintVsixSha256,
+      "The native Oxlint case requires the pinned Oxc VSIX",
+    );
 
   assert.equal(
     editor.commit,
@@ -139,6 +156,7 @@ async function testEditorPackage() {
   };
 
   let nativeProject: string | undefined;
+  let oxlintProject: string | undefined;
   let passed = false;
 
   try {
@@ -148,6 +166,7 @@ async function testEditorPackage() {
       "editor-result.json",
       "candidate.json",
       ...(nativeEslintVsix ? ["native-eslint-cold-editor-result.json"] : []),
+      ...(nativeOxlintVsix ? ["native-oxlint-cold-editor-result.json"] : []),
     ]) {
       await rm(join(evidenceDirectory, file), { force: true });
     }
@@ -384,6 +403,97 @@ async function testEditorPackage() {
       );
     }
 
+    if (nativeOxlintVsix) {
+      oxlintProject = await realpath(
+        await mkdtemp(join(tmpdir(), "hesperia-native-oxlint-editor-packages-")),
+      );
+      await installEditorFixture(
+        oxlintProject,
+        { ...fixtureManifest, devDependencies: { oxlint: "1.82.0" } },
+        undefined,
+        "install-editor-project",
+      );
+      await readFixturePackage(
+        oxlintProject,
+        join(oxlintProject, "node_modules", "oxlint"),
+        "oxlint",
+        "1.82.0",
+      );
+
+      for (const name of [
+        "hesperia",
+        "@hesperia/language-server",
+        "@hesperia/compiler",
+        "@hesperia/tooling",
+      ]) {
+        await readFixturePackage(
+          oxlintProject,
+          join(oxlintProject, "node_modules", name),
+          name,
+          candidate.version,
+        );
+      }
+
+      const receiptPath = join(evidenceDirectory, "native-oxlint-cold-editor-result.json");
+      const args = [
+        "powershell",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        join(workspaceRoot, "editors/vscode/test.ps1"),
+        "-VsixPath",
+        join(editorDirectory, editor.file),
+        "-InstalledProjectPath",
+        oxlintProject,
+        "-ReceiptPath",
+        receiptPath,
+        "-TestHostPath",
+        join(workspaceRoot, "editors/vscode/tests/native-eslint-host.cjs"),
+        "-NativeOxlintVsixPath",
+        nativeOxlintVsix,
+      ];
+
+      if (codePath) args.push("-CodePath", codePath);
+      const test = Bun.spawn(args, { cwd: workspaceRoot, stdout: "inherit", stderr: "inherit" });
+
+      assert.equal(await test.exited, 0, "Installed native Oxlint cold editor case failed");
+      const result = JSON.parse(await readFile(receiptPath, "utf8"));
+
+      assert.equal(result.state, "cold-native-oxlint-installed-passed");
+      assert.equal(result.oxlint.vsixSha256, nativeOxlintVsixSha256);
+      assert.equal(result.applicationOxlint.version, "1.82.0");
+      assert.equal(result.nativeProcessEvidence.linterPid, result.host.observedOxlintPid);
+      assert.equal(result.nativeProcessEvidence.exitCode, 0);
+      assert.equal(result.host.openedLanguage, "hesperia-tsx");
+      assert.equal(result.host.fix.observedExactEdit, true);
+      assert.equal(result.host.navigation, true);
+      assert(
+        result.host.beforeFix.some(
+          (row: { source: string; code: string }) =>
+            row.source === "oxc" && row.code === "eslint(object-shorthand)",
+        ),
+      );
+      assert(
+        result.host.beforeFix.some(
+          (row: { source: string; code: string }) =>
+            row.source === "hesperia" && row.code === "TS2322",
+        ),
+      );
+      assert(
+        result.host.afterFix.some(
+          (row: { source: string; code: string }) =>
+            row.source === "hesperia" && row.code === "TS2322",
+        ),
+      );
+      assert(
+        !result.host.afterFix.some(
+          (row: { source: string; code: string }) =>
+            row.source === "oxc" && row.code === "eslint(object-shorthand)",
+        ),
+      );
+    }
+
     await writeFile(
       join(evidenceDirectory, "candidate.json"),
       `${JSON.stringify({ editor, packages: candidate, verifiedAt: new Date().toISOString() }, null, 2)}\n`,
@@ -399,10 +509,12 @@ async function testEditorPackage() {
       await rm(project, { recursive: true, force: true });
 
       if (nativeProject) await rm(nativeProject, { recursive: true, force: true });
+      if (oxlintProject) await rm(oxlintProject, { recursive: true, force: true });
     } else {
       console.error(`Installed npm fixture retained at ${project}`);
 
       if (nativeProject) console.error(`Native ESLint npm fixture retained at ${nativeProject}`);
+      if (oxlintProject) console.error(`Native Oxlint npm fixture retained at ${oxlintProject}`);
     }
   }
 
