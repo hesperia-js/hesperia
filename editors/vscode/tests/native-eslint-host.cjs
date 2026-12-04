@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const { createHash } = require("node:crypto");
 const { readFileSync, realpathSync, statSync, writeFileSync } = require("node:fs");
-const { join } = require("node:path");
+const { dirname, join } = require("node:path");
 const vscode = require("vscode");
 
 const hash = (source) => createHash("sha256").update(source).digest("hex");
@@ -139,6 +139,18 @@ async function run() {
     }));
 
   try {
+    if (expected.hostPidFile) {
+      const executable = realpathSync(process.execPath);
+      const bootstrap = join(dirname(executable), "resources/app/out/bootstrap-fork.js");
+      const processStat = readFileSync("/proc/self/stat", "utf8");
+      // Fields after the closing parenthesis start at field 3. Start time is field 22.
+      const startTicks = processStat.slice(processStat.lastIndexOf(")") + 2).split(" ")[19];
+
+      assert.equal(realpathSync(process.argv[1]), realpathSync(bootstrap));
+      assert.match(startTicks, /^[1-9]\d*$/u);
+      writeFileSync(expected.hostPidFile, `${process.pid} ${startTicks}\n`, { flag: "wx" });
+    }
+
     const folder = vscode.workspace.workspaceFolders?.[0];
 
     assert.equal(vscode.workspace.workspaceFolders?.length, 1);

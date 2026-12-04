@@ -26,7 +26,7 @@ ESLINT_VERSION = "3.0.34"
 ESLINT_MANIFEST_SHA256 = "68ef0bc333860faf5de164c0dbf3934b6fffd62a15246ad849411d8e30f263f4"
 ESLINT_CLIENT_SHA256 = "f469d381f799033c679a59513165916ba051c17a4db6052d76c093be39a0710b"
 ESLINT_SERVER_SHA256 = "baf39a57d3e04d63140a1d606b76042ccca304309846b2b0374c60d1caacbdb2"
-COLD_HOST_SHA256 = "ec37972bd01aaaa0657a3ebe0e6f8d30ea9a8c3290ef2e79b0f79d71b108c241"
+COLD_HOST_SHA256 = "d069d005952886a60ab68368ac1e065831ce954501e4571163cc5e198079fc8a"
 PAGE_BEFORE_SHA256 = "02a1ff39c54db3d07af65389d14fceda08fec00cd2269a02d9f97534cd50d7f7"
 PAGE_AFTER_SHA256 = "2d7caf8104734e502bd33cbaea1252e436a331ff5833172ecda5902115a37ba5"
 ESLINT_CONFIG_SHA256 = "77e9af6851fadbb4f05a9a1569410c3b011af83c0e5b0ac2943cf93208d315a4"
@@ -112,13 +112,37 @@ def process_cmdline(pid: int) -> list[str] | None:
     return [os.fsdecode(part) for part in parts]
 
 
-def role_for(proc: dict[str, Any], expected: dict[str, str]) -> str | None:
+def read_host_generation(path: pathlib.Path) -> tuple[int, int] | None:
+    try:
+        with path.open("rb") as stream:
+            record = stream.read(65)
+    except FileNotFoundError:
+        return None
+
+    if len(record) > 64:
+        raise ValueError("Installed test host generation record is oversized")
+    if not record.endswith(b"\n"):
+        return None
+    if not re.fullmatch(rb"[1-9][0-9]* [1-9][0-9]*\n", record):
+        raise ValueError("Installed test host generation record is invalid")
+
+    pid, start_ticks = record.split()
+    return int(pid), int(start_ticks)
+
+
+def role_for(
+    proc: dict[str, Any], expected: dict[str, str], host_generation: tuple[int, int] | None
+) -> str | None:
     argv = proc["argv"]
     executable = normalized(proc["executablePath"])
     code_executable = expected["codeExecutable"]
 
     if (
         executable == code_executable
+        and not any(
+            os.path.isabs(value) and normalized(value) == expected["codeCliScript"]
+            for value in argv[1:]
+        )
         and arg_value(argv, "extensionDevelopmentPath") == expected["acceptanceDriver"]
         and arg_value(argv, "extensionTestsPath") == expected["host"]
         and arg_value(argv, "user-data-dir") == expected["userData"]
@@ -127,7 +151,11 @@ def role_for(proc: dict[str, Any], expected: dict[str, str]) -> str | None:
     ):
         return "code-gui"
 
-    if executable == code_executable and arg_value(argv, "type") == "extensionHost":
+    if (
+        host_generation is not None
+        and executable == code_executable
+        and (proc["pid"], proc["startTicks"]) == host_generation
+    ):
         return "extension-host"
 
     if any(normalized(value) == expected["languageServerEntry"] for value in argv if os.path.isabs(value)):
@@ -146,6 +174,11 @@ def observe_roles(
     roles: dict[str, int],
     tid_groups: dict[int, int],
 ) -> None:
+    try:
+        host_generation = read_host_generation(pathlib.Path(expected["hostPidFile"]))
+    except (OSError, ValueError) as error:
+        raise observer.CaptureError(f"Could not read the installed test host generation: {error}") from error
+
     for item in os.scandir("/proc"):
         if not item.name.isdigit():
             continue
@@ -188,7 +221,7 @@ def observe_roles(
         except (FileNotFoundError, ProcessLookupError, observer.CaptureError):
             continue
 
-        role = role_for(proc, expected)
+        role = role_for(proc, expected, host_generation)
 
         if role is None:
             continue
@@ -289,6 +322,7 @@ def run_traced(
     roles: dict[str, int] = {}
     tid_groups: dict[int, int] = {}
     forced: list[int] = []
+    observation_error: str | None = None
     started_at = utc_now()
     started_monotonic = time.monotonic()
 
@@ -317,7 +351,11 @@ def run_traced(
 
         while process.poll() is None and time.monotonic() < deadline:
             if expected_roles is not None:
-                observe_roles(observer, expected_roles, generations, roles, tid_groups)
+                try:
+                    observe_roles(observer, expected_roles, generations, roles, tid_groups)
+                except observer.CaptureError as error:
+                    observation_error = str(error)
+                    break
 
             try:
                 process.wait(timeout=POLL_SECONDS)
@@ -325,7 +363,7 @@ def run_traced(
                 pass
 
         if process.poll() is None:
-            timed_out = True
+            timed_out = observation_error is None
 
             try:
                 os.killpg(process.pid, signal.SIGTERM)
@@ -379,10 +417,15 @@ def run_traced(
         "forcedPids": forced,
     }
 
-    if timed_out or forced or process.returncode != 0:
+    if observation_error is not None:
+        receipt["observationError"] = observation_error
+
+    if observation_error is not None or timed_out or forced or process.returncode != 0:
         write_json(phase_directory / "process-phase.json", receipt)
         os.close(supervisor_pidfd)
-        raise observer.CaptureError(f"{phase} failed or required forced cleanup: {json.dumps(receipt)}")
+        raise observer.CaptureError(
+            f"{phase} failed or required forced cleanup: {observation_error or json.dumps(receipt)}"
+        )
 
     if expected_roles is not None:
         required = {
@@ -409,18 +452,68 @@ def run_traced(
                 os.close(supervisor_pidfd)
                 raise observer.CaptureError(f"{role} has no complete raw exit plus retained PIDFD readiness")
 
-        receipt["ownerProcesses"] = {
-            role: observer.process_event(
-                generations[pid],
-                trace,
-                tid_groups,
-                raw_files,
-                generations,
-                code_executable or "",
-                code_gui_pid,
+        try:
+            owner_processes = {
+                role: observer.process_event(
+                    generations[pid],
+                    trace,
+                    tid_groups,
+                    raw_files,
+                    generations,
+                    code_executable or "",
+                    code_gui_pid,
+                )
+                for role, pid in sorted(roles.items())
+            }
+            receipt["ownerProcesses"] = owner_processes
+            gui = owner_processes["code-gui"]
+            gui_exec = observer.latest_native_exec(
+                code_gui_pid, trace, tid_groups, generations, expected_roles["codeExecutable"]
             )
-            for role, pid in sorted(roles.items())
-        }
+            if gui_exec is None or any(
+                role_for({"executablePath": executable, "argv": argv}, expected_roles, None)
+                != "code-gui"
+                for executable, argv in (
+                    (gui["executablePath"], gui["procArgv"]),
+                    (gui_exec["resolvedPath"], gui_exec["argv"]),
+                )
+            ):
+                raise observer.CaptureError("The retired Code GUI image no longer matched the isolated launch")
+
+            host = owner_processes["extension-host"]
+            host_pid_file = pathlib.Path(expected_roles["hostPidFile"])
+            retained_host = generations[host["pid"]]
+            latest_host_exec = observer.latest_native_exec(
+                retained_host.pid, trace, tid_groups, generations, expected_roles["codeExecutable"]
+            )
+            if (
+                read_host_generation(host_pid_file) != (retained_host.pid, retained_host.start_ticks)
+                or latest_host_exec is None
+                or latest_host_exec["resolvedPath"] != code_executable
+                or host["executablePath"] != code_executable
+                or not observer.is_node_service_argv(latest_host_exec["argv"])
+                or not observer.has_node_service_proc_history(
+                    retained_host, expected_roles["codeExecutable"], latest_host_exec
+                )
+            ):
+                raise observer.CaptureError("Installed test host did not match a traced Code NodeService generation")
+
+            native_title = " ".join([host["executablePath"], *latest_host_exec["argv"][1:]])
+            if not observer.is_node_service_argv(host["procArgv"]) and host["procArgv"] != [native_title]:
+                raise observer.CaptureError("The retained Extension Host image did not match its native role")
+
+            observer.require_traced_ancestor(host["pid"], code_gui_pid, trace, tid_groups)
+            for role in ("hesperia-language-server", "eslint-language-server"):
+                observer.require_traced_ancestor(roles[role], host["pid"], trace, tid_groups)
+            receipt["extensionHostPidFile"] = {
+                "path": str(host_pid_file),
+                "sha256": sha256_file(host_pid_file),
+            }
+        except (observer.CaptureError, OSError, ValueError) as error:
+            receipt["roleValidationError"] = str(error)
+            write_json(phase_directory / "process-phase.json", receipt)
+            os.close(supervisor_pidfd)
+            raise
 
     write_json(phase_directory / "process-phase.json", receipt)
     os.close(supervisor_pidfd)
@@ -875,6 +968,7 @@ def main() -> int:
             install_phases.append(phase)
 
         host_receipt = temporary_root / "cold-eslint-host-receipt.json"
+        host_pid_file = evidence / "cold-eslint-host-pid.txt"
         expectation = temporary_root / "cold-eslint-expectation.json"
         write_json(
             expectation,
@@ -893,6 +987,7 @@ def main() -> int:
                 "beforeSha256": PAGE_BEFORE_SHA256,
                 "afterSha256": PAGE_AFTER_SHA256,
                 "receipt": str(host_receipt),
+                "hostPidFile": str(host_pid_file),
             },
         )
         code_executable = code_identity["executablePath"]
@@ -907,10 +1002,12 @@ def main() -> int:
         )
         expected_roles = {
             "codeExecutable": code_executable,
+            "codeCliScript": normalized(pathlib.Path(code_executable).parent / "resources/app/out/cli.js"),
             "acceptanceDriver": normalized(driver),
             "host": normalized(host),
             "userData": normalized(user_data),
             "extensions": normalized(extensions),
+            "hostPidFile": str(host_pid_file),
             "languageServerEntry": language_server_entry,
             "eslintServerEntry": eslint_server_entry,
         }
