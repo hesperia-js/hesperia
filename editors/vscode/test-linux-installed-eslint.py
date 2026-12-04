@@ -726,6 +726,33 @@ def observe_roles(
                     )
                 else:
                     generation.observe(proc, started_ns, finished_ns)
+                    if hasattr(generation, "installedIncompleteGuiSample"):
+                        generation.installedIncompleteGuiSample = None
+            except observer.IncompleteProcExecutable as error:
+                if roles.get("code-gui") != pid:
+                    raise
+
+                observer.validate_retained_generation(
+                    error.proc, pid, generation.start_ticks, "incomplete installed Code GUI executable sample"
+                )
+                sample = generation._complete_sample() or generation._terminal_sample
+
+                if sample is None or any(
+                    partial["ppid"] != generation.ppid for partial in (error.proc, sample[0])
+                ):
+                    raise observer.CaptureError(
+                        f"Incomplete installed Code GUI sample has no matching prior image and parent: PID {pid}"
+                    ) from error
+
+                # Losing /proc/exe can precede PIDFD readiness at GUI exit.
+                # Preserve the prior image for the final raw exec and exit check only.
+                generation.mark_image_incomplete()
+                generation._terminal_sample = sample
+                generation.installedIncompleteGuiSample = {
+                    "stage": error.stage,
+                    "kernelIdentity": dict(error.proc),
+                }
+                generation.check_exit()
             except observer.ZombieProcSample as error:
                 matching_roles = [name for name, role_pid in roles.items() if role_pid == pid]
 
@@ -1121,6 +1148,13 @@ def run_traced(
                 )
             ):
                 raise observer.CaptureError("The retired Code GUI image no longer matched the isolated launch")
+
+            gui_generation = generations[code_gui_pid]
+            incomplete_gui_sample = getattr(gui_generation, "installedIncompleteGuiSample", None)
+
+            if incomplete_gui_sample is not None:
+                observer.terminal_image_after_exec(gui_generation, gui_exec, trace, tid_groups)
+                gui["verifiedIncompleteExecutableSample"] = incomplete_gui_sample
 
             traced_gui_pids = traced_code_gui_pids(observer, trace, tid_groups, generations, expected_roles)
             if traced_gui_pids != {code_gui_pid}:
