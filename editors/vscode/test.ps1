@@ -1618,7 +1618,7 @@ try {
     $nativeProcessRequest = Join-Path $testRoot 'cold-oxlint-process-request.json'
     $nativeProcessReceipt = Join-Path $testRoot 'cold-oxlint-process-receipt.json'
     $nativeBindingPath = Join-Path $testRoot 'node_modules\@oxlint\binding-win32-x64-msvc\oxlint.win32-x64-msvc.node'
-    $nativeNodePath = [System.IO.Path]::GetFullPath((Get-Command node.exe -CommandType Application -ErrorAction Stop).Source)
+    $nativeNodePath = [System.IO.Path]::GetFullPath((Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source)
     $nativeBinding = Get-Item -LiteralPath $nativeBindingPath
     $nativeBindingLength = $nativeBinding.Length
     $nativeBindingWriteTime = $nativeBinding.LastWriteTimeUtc

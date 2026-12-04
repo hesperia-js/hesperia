@@ -1604,8 +1604,13 @@ def main() -> int:
                 "source.organizeImports": "never",
             },
         }
-        if use_oxlint:
-            settings.update({"oxc.enable.oxlint": True, "oxc.enable.oxfmt": False})
+        oxlint_identity = installed_oxlint_identity(app) if use_oxlint else None
+        if oxlint_identity is not None:
+            settings.update({
+                "oxc.enable.oxlint": True,
+                "oxc.enable.oxfmt": False,
+                "oxc.path.node": oxlint_identity["node"],
+            })
         else:
             settings.update({
                 "eslint.validate": ["hesperia-tsx"],
@@ -1702,7 +1707,6 @@ def main() -> int:
             "hostPidFile": str(host_pid_file),
             "languageServerEntry": language_server_entry,
         }
-        oxlint_identity = installed_oxlint_identity(app) if use_oxlint else None
         if oxlint_identity is not None:
             expected_roles.update({
                 "nativeRole": "oxlint-language-server",
