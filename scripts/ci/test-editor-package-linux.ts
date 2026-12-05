@@ -91,7 +91,7 @@ const eslintExtensionVersion = "3.0.34";
 const parserVersion = "8.71.2";
 const parserTypeScriptVersion = "6.0.3";
 const languageServerTypeScriptVersion = "7.0.2";
-const coldHostSha256 = "e58114ce0b0162d8dbba38042691956825ddcd283593ccadcbeebe60b0de31ab";
+const coldHostSha256 = "a704f0f36d07004396d49084312c05871dd911fe156a416e4f5de462ceda1712";
 const pageBeforeSha256 = "02a1ff39c54db3d07af65389d14fceda08fec00cd2269a02d9f97534cd50d7f7";
 const pageAfterSha256 = "2d7caf8104734e502bd33cbaea1252e436a331ff5833172ecda5902115a37ba5";
 const eslintConfigSha256 = "77e9af6851fadbb4f05a9a1569410c3b011af83c0e5b0ac2943cf93208d315a4";
@@ -206,6 +206,36 @@ export function checkLinuxInstalledResult(
     const binding = readObject(linter["nativeBindingSample"], "Missing live Oxlint binding sample");
 
     assert.equal(binding["sha256"], oxlintLinuxBindingSha256);
+
+    const extensionHost = readObject(owners["extension-host"], "Missing marked Extension Host");
+    const stop = readObject(editor["nativeOxlintStop"], "Missing native Oxlint stop observation");
+    const hostStop = readObject(hostResult["nativeStop"], "Missing installed host Oxlint stop");
+    const beforeStop = readObject(stop["beforeStop"], "Missing live Oxlint stop image");
+    const stopBinding = readObject(beforeStop["binding"], "Missing Oxlint addon before stop");
+    const liveHost = readObject(
+      stop["liveHostAfterNativeExit"],
+      "Missing live host after Oxlint stop",
+    );
+    const issuance = readObject(stop["issuance"], "Missing live Oxlint stop request");
+    const invocation = readObject(stop["invocation"], "Missing Oxlint stop command invocation");
+    const invocationSha256 = invocation["sha256"];
+
+    assert.equal(stopBinding["sha256"], oxlintLinuxBindingSha256);
+    assert.equal(stopBinding["path"], binding["path"]);
+    assert.equal(hostStop["command"], "oxc.toggleEnable");
+    assert.match(String(issuance["issuedRequestSha256"]), /^[a-f0-9]{64}$/u);
+    assert.equal(hostStop["issuedRequestSha256"], issuance["issuedRequestSha256"]);
+    assert.ok(typeof invocationSha256 === "string" && /^[a-f0-9]{64}$/u.test(invocationSha256));
+    assert.equal(hostStop["invocationSha256"], invocationSha256);
+    assert.deepEqual(hostStop["generation"], stop["generation"]);
+    assert.deepEqual(stop["generation"], {
+      hostPid: extensionHost["pid"],
+      hostStartTicks: extensionHost["procStarttimeTicks"],
+      nativePid: linter["pid"],
+      nativeStartTicks: linter["procStarttimeTicks"],
+    });
+    assert.equal(liveHost["pid"], extensionHost["pid"]);
+    assert.equal(liveHost["startTicks"], extensionHost["procStarttimeTicks"]);
   }
 }
 

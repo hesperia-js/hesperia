@@ -31,7 +31,7 @@ OXC_VSIX_SHA256 = "71ee8da00a2d4c5d6ee6f17387c4a59b383a3c865c8003eb31ce88b07ecc8
 OXC_VERSION = "1.64.1"
 OXC_MANIFEST_SHA256 = "1eecde58f77df8c4b44f1442613742e02e61e6d9f84f334f9dd7a9ea78ea9d31"
 OXC_CLIENT_SHA256 = "5f3c096e099dd7854358b2278bf0dc7bc64d74296cc6812999294fff2a1930ef"
-COLD_HOST_SHA256 = "e58114ce0b0162d8dbba38042691956825ddcd283593ccadcbeebe60b0de31ab"
+COLD_HOST_SHA256 = "a704f0f36d07004396d49084312c05871dd911fe156a416e4f5de462ceda1712"
 PAGE_BEFORE_SHA256 = "02a1ff39c54db3d07af65389d14fceda08fec00cd2269a02d9f97534cd50d7f7"
 PAGE_AFTER_SHA256 = "2d7caf8104734e502bd33cbaea1252e436a331ff5833172ecda5902115a37ba5"
 ESLINT_CONFIG_SHA256 = "77e9af6851fadbb4f05a9a1569410c3b011af83c0e5b0ac2943cf93208d315a4"
@@ -40,6 +40,9 @@ TRACE_PREFIX = "installed-native-eslint-trace"
 INSTALL_TIMEOUT_SECONDS = 60
 EDITOR_TIMEOUT_SECONDS = 120
 POLL_SECONDS = 0.02
+OXLINT_STOP_CLOCK_SKEW_NS = 1_000_000
+OXLINT_STOP_MS_NS = 1_000_000
+OXLINT_STOP_TRACE_QUANTUM_NS = 1_000
 
 
 def sha256_bytes(contents: bytes) -> str:
@@ -672,6 +675,7 @@ def observe_roles(
     roles: dict[str, int],
     tid_groups: dict[int, int],
     preferred_pid: int | None = None,
+    normal_stop: tuple[Any, Any] | None = None,
 ) -> None:
     try:
         host_generation = read_host_generation(pathlib.Path(expected["hostPidFile"]))
@@ -684,6 +688,12 @@ def observe_roles(
 
             if generation.check_exit():
                 continue
+
+            # The normal stop has its own PIDFD and raw exit checks after a complete live image.
+            if normal_stop is not None:
+                stop_host, stop_child = normal_stop
+                if generation is stop_child and not stop_host.check_exit():
+                    continue
 
             try:
                 proc, started_ns, finished_ns = observer.sample_proc(
@@ -954,6 +964,220 @@ def traced_code_gui_pids(
     }
 
 
+def sample_stop_clock() -> dict[str, int]:
+    before = time.monotonic_ns()
+    realtime = time.time_ns()
+    return {"observedNs": realtime, "monotonicBeforeNs": before, "monotonicAfterNs": time.monotonic_ns()}
+
+
+def oxlint_stop_clock_consistent(start: dict[str, int], end: dict[str, int]) -> bool:
+    skew = OXLINT_STOP_CLOCK_SKEW_NS
+    shortest = end["monotonicBeforeNs"] - start["monotonicAfterNs"]
+    longest = end["monotonicAfterNs"] - start["monotonicBeforeNs"]
+    realtime_elapsed = end["observedNs"] - start["observedNs"]
+    return (
+        0 <= start["monotonicAfterNs"] - start["monotonicBeforeNs"] <= skew
+        and 0 <= end["monotonicAfterNs"] - end["monotonicBeforeNs"] <= skew
+        and 0 <= shortest
+        and shortest - skew <= realtime_elapsed <= longest + skew
+    )
+
+
+class NativeOxlintStop:
+    def __init__(self, directory: pathlib.Path):
+        self.directory = directory
+        self.pair: tuple[Any, Any] | None = None
+        self.identity: dict[str, int] | None = None
+        self.before: dict[str, Any] | None = None
+        self.issuance: dict[str, Any] | None = None
+        self.evidence: dict[str, Any] | None = None
+        self.error: str | None = None
+
+    def read(self, name: str) -> tuple[Any, str] | None:
+        try:
+            with (self.directory / name).open("rb") as stream:
+                raw = stream.read(257)
+        except FileNotFoundError:
+            return None
+        if not raw or len(raw) > 256:
+            raise ValueError("Invalid installed Oxlint stop record size")
+        return json.loads(raw), sha256_bytes(raw)
+
+    def publish(self, name: str, value: dict[str, int | str]) -> None:
+        path = self.directory / name
+        pending = path.with_suffix(".pending")
+        with pending.open("x", encoding="utf-8") as stream:
+            json.dump(value, stream)
+        try:
+            os.link(pending, path)
+        finally:
+            pending.unlink()
+
+    @staticmethod
+    def require_live_host(observer: Any, host: Any, expected: dict[str, str]) -> dict[str, Any]:
+        marker = read_host_generation(pathlib.Path(expected["hostPidFile"]))
+        if marker != (host.pid, host.start_ticks) or host.check_exit():
+            raise observer.CaptureError("The marked Extension Host is no longer live during the Oxlint stop")
+        stage = "installed Oxlint stop Extension Host"
+        proc = observer.read_proc_kernel_identity(host.pid, stage)
+        observer.validate_retained_generation(proc, host.pid, host.start_ticks, stage)
+        if host.check_exit():
+            raise observer.CaptureError("The Extension Host retired during the Oxlint stop sample")
+        return proc
+
+    def advance(
+        self, observer: Any, expected: dict[str, str], generations: dict[int, Any],
+        roles: dict[str, int], tid_groups: dict[int, int], trace_directory: pathlib.Path,
+    ) -> None:
+        if self.evidence is not None or self.error is not None:
+            return
+
+        if self.pair is None:
+            request_record = self.read("request")
+            host = generations.get(roles.get("extension-host", -1))
+            child = generations.get(roles.get("oxlint-language-server", -1))
+            if request_record is None or host is None or child is None:
+                return
+            request, _ = request_record
+            host_identity = {"hostPid": host.pid, "hostStartTicks": host.start_ticks}
+            if (
+                request != host_identity or type(request.get("hostPid")) is not int
+                or type(request.get("hostStartTicks")) is not int
+                or child is host or child.ppid != host.pid or child.parent_transitions
+                or child.check_exit() or not hasattr(child, "oxlintBindingSample")
+            ):
+                raise observer.CaptureError("Oxlint stop did not select the enrolled native child of the marked host")
+            self.require_live_host(observer, host, expected)
+            stage = "installed Oxlint immediately before normal stop"
+            proc, _, _ = observer.sample_proc(child.pid, stage)
+            observer.validate_retained_generation(proc, child.pid, child.start_ticks, stage)
+            binding = sample_oxlint_binding(child.pid, expected)
+            after, started_ns, finished_ns = observer.sample_proc(child.pid, stage)
+            observer.validate_retained_generation(after, child.pid, child.start_ticks, stage)
+            if (
+                binding is None or child.check_exit() or proc["ppid"] != host.pid
+                or after["ppid"] != host.pid or proc["executablePath"] != after["executablePath"]
+                or proc["argv"] != after["argv"] or role_for(after, expected, None) != "oxlint-language-server"
+            ):
+                raise observer.CaptureError("Lost the exact live Oxlint Node image or addon before normal stop")
+            self.require_live_host(observer, host, expected)
+            child.observe(after, started_ns, finished_ns)
+            identity = {**host_identity, "nativePid": child.pid, "nativeStartTicks": child.start_ticks}
+            self.before = {
+                "sampleStartedNs": started_ns,
+                "sampleFinishedNs": finished_ns,
+                "executablePath": after["executablePath"],
+                "binding": binding,
+            }
+            self.publish("permit", identity)
+            self.identity = identity
+            self.pair = (host, child)
+            return
+
+        host, child = self.pair
+        if host.check_exit():
+            raise observer.CaptureError("The Extension Host retired before the installed Oxlint stop was confirmed")
+        if self.issuance is None:
+            issued_record = self.read("issued")
+            if child.check_exit():
+                raise observer.CaptureError("Oxlint retired before the live stop request could be observed")
+            if issued_record is None:
+                return
+            issued, issued_sha = issued_record
+            if issued != self.identity or any(type(value) is not int for value in issued.values()):
+                raise observer.CaptureError("Oxlint stop command did not identify the permitted process generation")
+
+            # The host waits for dispatch. Observe its published request and the still-live
+            # native generation in the same CLOCK_REALTIME domain as strace's timestamps.
+            issued_clock = sample_stop_clock()
+            stage = "installed Oxlint at stop dispatch"
+            proc = observer.read_proc_kernel_identity(child.pid, stage)
+            observer.validate_retained_generation(proc, child.pid, child.start_ticks, stage)
+            if proc["ppid"] != host.pid or child.check_exit():
+                raise observer.CaptureError("Oxlint lost its original live generation at stop dispatch")
+            self.require_live_host(observer, host, expected)
+            if child.check_exit():
+                raise observer.CaptureError("Oxlint retired before stop dispatch")
+            self.publish("dispatch", {**self.identity, "issuedRequestSha256": issued_sha})
+            self.issuance = {"issuedRequestSha256": issued_sha, **issued_clock}
+            return
+
+        if not child.check_exit():
+            return
+        invocation_record = self.read("invoked")
+        if invocation_record is None:
+            return
+        invoked, invocation_sha = invocation_record
+        issued_sha = self.issuance["issuedRequestSha256"]
+        if not isinstance(invoked, dict):
+            raise observer.CaptureError("Oxlint stop invocation marker is not an object")
+        invoked_at_ms = invoked.get("invokedAtMs")
+        if (
+            type(invoked_at_ms) is not int or not 0 < invoked_at_ms <= 2**53 - 1
+            or invoked != {**self.identity, "issuedRequestSha256": issued_sha, "invokedAtMs": invoked_at_ms}
+            or any(type(invoked[key]) is not int for key in self.identity)
+        ):
+            raise observer.CaptureError("Oxlint stop invocation marker does not match the issued generation")
+
+        # Date.now is sampled after the synchronous command call returns. Account for its
+        # millisecond bucket, the permitted wall-clock skew and strace's microsecond precision.
+        invoked_upper_ns = (
+            (invoked_at_ms + 1) * OXLINT_STOP_MS_NS
+            + OXLINT_STOP_CLOCK_SKEW_NS + OXLINT_STOP_TRACE_QUANTUM_NS
+        )
+        trace = observer.scan_trace(trace_directory, TRACE_PREFIX)
+        if not observer.confirm_traced_exit(child, trace, tid_groups):
+            return
+        closure = observer.raw_process_group_closure(child.pid, trace, tid_groups)
+        members, terminal_ns = closure
+        leader_terminal_ns = observer.trace_time_ns(trace["exits"][child.pid]["line"])
+        if not self.issuance["observedNs"] < invoked_upper_ns < leader_terminal_ns:
+            raise observer.CaptureError("Raw Oxlint leader retirement is not strictly after the bounded command invocation")
+        creators = trace["creations"].get(child.pid, [])
+        native_exec = observer.latest_native_exec(
+            child.pid, trace, tid_groups, generations, expected["oxlintNodeExecutable"]
+        )
+        if (
+            len(creators) != 1 or creators[0]["thread"]
+            or not observer.raw_process_creation_is_supported(creators[0])
+            or observer.raw_trace_tgid(creators[0]["parentTid"], trace) != host.pid
+            or creators[0]["completionNs"] >= self.before["sampleStartedNs"]
+            or native_exec is None or not child.qualify_after_exec(native_exec)
+            or native_exec["resolvedPath"] != self.before["executablePath"]
+            or role_for(
+                {"executablePath": native_exec["resolvedPath"], "argv": native_exec["argv"]}, expected, None
+            ) != "oxlint-language-server"
+            or not self.before["sampleFinishedNs"] <= self.issuance["observedNs"] < leader_terminal_ns
+            or any(trace["exits"][tid]["outcome"] != {"kind": "exit", "status": 0} for tid in members)
+        ):
+            raise observer.CaptureError("Oxlint normal stop did not prove the original creator, native exec and clean group exit")
+
+        host_proc = self.require_live_host(observer, host, expected)
+        host_live_at = utc_now()
+        retirement_clock = sample_stop_clock()
+        if observer.utc_time_ns(host_live_at) < terminal_ns or retirement_clock["observedNs"] < terminal_ns:
+            raise observer.CaptureError("The live host sample was not ordered after the native Oxlint retirement")
+        if not oxlint_stop_clock_consistent(self.issuance, retirement_clock):
+            raise observer.CaptureError("Realtime and monotonic elapsed disagree during the Oxlint stop")
+        self.publish("retired", {
+            **self.identity, "issuedRequestSha256": issued_sha, "invocationSha256": invocation_sha,
+        })
+        self.evidence = {
+            "generation": self.identity,
+            "beforeStop": self.before,
+            "issuance": self.issuance,
+            "invocation": {"sha256": invocation_sha, "invokedAtMs": invoked_at_ms, "upperBoundNs": invoked_upper_ns},
+            "retirementClock": retirement_clock,
+            "rawCreator": creators[0]["trace"],
+            "rawExec": native_exec["trace"],
+            "rawLeaderTerminalNs": leader_terminal_ns,
+            "rawTerminalNs": terminal_ns,
+            "rawRetiredTids": sorted(members),
+            "nativePidfdReadyAt": child.ready_at,
+            "liveHostAfterNativeExit": {**host_proc, "observedAt": host_live_at},
+        }
+
+
 def run_traced(
     observer: Any,
     output: pathlib.Path,
@@ -1013,6 +1237,11 @@ def run_traced(
     tid_groups: dict[int, int] = {}
     forced: list[int] = []
     observation_error: str | None = None
+    native_stop = (
+        NativeOxlintStop(pathlib.Path(expected_roles["nativeStopDirectory"]))
+        if expected_roles is not None and expected_roles.get("nativeRole") == "oxlint-language-server"
+        else None
+    )
     started_at = utc_now()
     started_monotonic = time.monotonic()
 
@@ -1059,8 +1288,19 @@ def run_traced(
                     else:
                         host_to_watch = host
 
+                if native_stop is not None:
+                    try:
+                        native_stop.advance(observer, expected_roles, generations, roles, tid_groups, trace_directory)
+                    except (observer.CaptureError, OSError, ValueError, RuntimeError) as error:
+                        native_stop.error = str(error)
+                pending_stop = (
+                    native_stop.pair if native_stop is not None
+                    and native_stop.evidence is None and native_stop.error is None else None
+                )
                 try:
-                    observe_roles(observer, expected_roles, generations, roles, tid_groups, preferred_pid)
+                    observe_roles(
+                        observer, expected_roles, generations, roles, tid_groups, preferred_pid, pending_stop
+                    )
                 except observer.CaptureError as error:
                     observation_error = str(error)
                     break
@@ -1070,6 +1310,8 @@ def run_traced(
                 ready = select.poll()
                 ready.register(supervisor.pidfd, select.POLLIN)
                 ready.register(host_to_watch.pidfd, select.POLLIN)
+                if pending_stop is not None and not pending_stop[1].check_exit():
+                    ready.register(pending_stop[1].pidfd, select.POLLIN)
                 ready.poll(int(POLL_SECONDS * 1000))
             else:
                 try:
@@ -1142,6 +1384,10 @@ def run_traced(
 
     if observation_error is not None:
         receipt["observationError"] = observation_error
+    if native_stop is not None:
+        receipt["nativeOxlintStop"] = native_stop.evidence or {
+            "error": native_stop.error or "No confirmed installed Oxlint stop"
+        }
 
     if observation_error is not None or timed_out or forced or process.returncode != 0:
         write_json(phase_directory / "process-phase.json", receipt)
@@ -1309,6 +1555,24 @@ def run_traced(
                     )
                 ):
                     raise observer.CaptureError("Oxlint live and traced Node entry do not match the selected --lsp invocation")
+                stop = native_stop.evidence if native_stop is not None else None
+                _, host_terminal_ns = observer.raw_process_group_closure(host["pid"], trace, tid_groups)
+                members, terminal_ns = observer.raw_process_group_closure(native["pid"], trace, tid_groups)
+                leader_terminal_ns = observer.trace_time_ns(trace["exits"][native["pid"]]["line"])
+                if (
+                    stop is None or native["creator"] is None
+                    or native["creator"]["parentPid"] != host["pid"]
+                    or native["creator"]["trace"] != stop["rawCreator"]
+                    or native_exec["trace"] != stop["rawExec"]
+                    or sorted(members) != stop["rawRetiredTids"]
+                    or leader_terminal_ns != stop["rawLeaderTerminalNs"]
+                    or not stop["issuance"]["observedNs"] < stop["invocation"]["upperBoundNs"] < leader_terminal_ns
+                    or not oxlint_stop_clock_consistent(stop["issuance"], stop["retirementClock"])
+                    or terminal_ns != stop["rawTerminalNs"] or terminal_ns >= host_terminal_ns
+                    or native["outcome"] != {"kind": "exit", "status": 0}
+                    or any(item["outcome"] != {"kind": "exit", "status": 0} for item in native["threadExits"])
+                ):
+                    raise observer.CaptureError("Final trace did not confirm the selected Oxlint stop while its host was live")
 
             hesperia_pid = roles["hesperia-language-server"]
             hesperia_generation = generations[hesperia_pid]
@@ -1841,6 +2105,11 @@ def main() -> int:
         host_receipt = temporary_root / f"cold-{engine}-host-receipt.json"
         host_pid_file = evidence / f"cold-{engine}-host-pid.txt"
         expectation = temporary_root / f"cold-{engine}-expectation.json"
+        stop_options = {}
+        if use_oxlint:
+            native_stop_directory = temporary_root / "cold-oxlint-stop"
+            native_stop_directory.mkdir()
+            stop_options["nativeStopDirectory"] = str(native_stop_directory)
         write_json(
             expectation,
             {
@@ -1859,6 +2128,7 @@ def main() -> int:
                 "afterSha256": PAGE_AFTER_SHA256,
                 "receipt": str(host_receipt),
                 "hostPidFile": str(host_pid_file),
+                **stop_options,
             },
         )
         code_executable = code_identity["executablePath"]
@@ -1882,6 +2152,7 @@ def main() -> int:
                 "oxlintNodeExecutable": oxlint_identity["node"],
                 "oxlintBinding": oxlint_identity["binding"],
                 "oxlintBindingSha256": oxlint_identity["bindingSha256"],
+                **stop_options,
             })
         else:
             expected_roles["eslintServerEntry"] = normalized(
@@ -1929,7 +2200,16 @@ def main() -> int:
         installed_logs = evidence / "user-data-logs"
         shutil.copytree(user_data / "logs", installed_logs)
         if use_oxlint:
+            stop = editor_phase["nativeOxlintStop"]
+            if host_result.get("nativeStop") != {
+                "command": "oxc.toggleEnable",
+                "generation": stop["generation"],
+                "issuedRequestSha256": stop["issuance"]["issuedRequestSha256"],
+                "invocationSha256": stop["invocation"]["sha256"],
+            }:
+                raise RuntimeError("The installed host did not complete the native Oxlint stop handshake")
             host_evidence["loadedOxlint"] = oxlint_identity
+            host_evidence["nativeStop"] = host_result["nativeStop"]
         else:
             source_log = pathlib.Path(host_evidence["eslintLog"]["path"])
             relative_log = source_log.relative_to(user_data / "logs")
