@@ -55,6 +55,67 @@ If you install the language server after opening the folder, run
 to the folder. It skips folders that cannot resolve
 `@hesperia/language-server/bin`.
 
+## Use Oxlint with Hesperia TSX
+
+For a project using the default lint engine, install the project's `oxlint`
+dependency and the [Oxc extension](https://marketplace.visualstudio.com/items?itemName=oxc.oxc-vscode).
+Open the application root as a trusted workspace. For linting, set the
+following in `.vscode/settings.json`.
+
+```json
+{
+  "oxc.enable.oxlint": true,
+  "oxc.enable.oxfmt": false
+}
+```
+
+If Oxc cannot find Node.js on Linux, set `oxc.path.node` to the absolute path to
+your Node.js executable. Open a Hesperia TSX file and run
+**Oxc: Fix all auto-fixable problems (file)** to apply the project's configured fixes.
+
+The installed editor checks cover Oxc 1.64.1 with project-local Oxlint 1.82.0
+on Windows and Ubuntu. See the [Oxlint editor setup guide](https://oxc.rs/docs/guide/usage/linter/editors)
+for the extension's configuration options.
+
+## Use ESLint with Hesperia TSX
+
+If your project uses ESLint, install the
+[ESLint extension](https://marketplace.visualstudio.com/items?itemName=dbaeumer.vscode-eslint)
+and the project's ESLint dependencies. In your Hesperia configuration, set
+`lint.engine` to `"eslint"` so `hesperia check` uses the same engine. In
+`.vscode/settings.json`, include
+`hesperia-tsx` in `eslint.validate`. Keep the other language IDs you want
+ESLint to check in this workspace.
+
+```json
+{
+  "eslint.validate": [
+    "javascript",
+    "javascriptreact",
+    "typescript",
+    "typescriptreact",
+    "hesperia-tsx"
+  ]
+}
+```
+
+Open a Hesperia TSX file and run **ESLint: Fix all auto-fixable Problems** to
+apply the project's configured fixes. The Hesperia extension provides compiler
+diagnostics and navigation.
+
+### Adjust duplicate diagnostics in VS Code
+
+If Hesperia and your native linter report the same problem, use the rule ID from
+the linter's diagnostic to adjust its severity in VS Code. Set
+[`eslint.rules.customizations`](https://github.com/microsoft/vscode-eslint#settings-options)
+for ESLint or
+[`oxc.lint.customization`](https://github.com/oxc-project/oxc-vscode/blob/v1.64.1/README.md#rulescustomization)
+for Oxlint. These settings leave project lint rules and Hesperia compiler
+diagnostics in effect.
+
+For either engine, `hesperia check --fix` applies the configured native lint fixes,
+formats the result with Oxfmt, and checks the resulting files again.
+
 ## Supported editor features
 
 When the standalone TypeScript service cannot prepare auto-import suggestions,

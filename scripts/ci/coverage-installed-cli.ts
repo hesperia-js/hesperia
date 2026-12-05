@@ -8,7 +8,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { threadId } from "node:worker_threads";
 import {
   createCoverageArtifact,
@@ -122,6 +122,25 @@ interface WorkerTemplate {
   readonly sourcePopulation: CoveragePopulation;
 }
 
+interface InstalledCliSibling {
+  readonly module: InstalledCliSiblingModule;
+  readonly path: string;
+  readonly realPath: string;
+  readonly sha256: string;
+  readonly graphPath: string;
+  readonly graphSha256: string;
+  readonly hash: string;
+  readonly schema: string;
+}
+
+interface InstalledCliSiblingLoad {
+  readonly module: InstalledCliSiblingModule;
+  readonly path: string;
+  readonly realPath: string;
+  readonly sha256: string;
+  readonly graphSha256: string;
+}
+
 interface ChildCaptureConfiguration {
   readonly mode: "installed-cli" | "configured-plugin-build";
   readonly runId: string;
@@ -135,6 +154,7 @@ interface ChildCaptureConfiguration {
   readonly entryRealPath: string;
   readonly entrySha256: string;
   readonly relativeImports: readonly string[];
+  readonly siblings?: readonly InstalledCliSibling[];
   readonly graphEntryPath: string;
   readonly graphEntrySha256: string;
   readonly runtimeHash: string;
@@ -173,6 +193,7 @@ interface ChildCaptureReceipt {
   readonly entrySha256?: string;
   readonly graphEntryPath: string;
   readonly graphEntrySha256: string;
+  readonly siblingLoads: readonly InstalledCliSiblingLoad[];
   readonly onResolveRequests: readonly {
     readonly importer: string;
     readonly specifier: string;
@@ -186,6 +207,7 @@ interface ChildCaptureReceipt {
 interface CaptureState {
   readonly configuration?: ChildCaptureConfiguration;
   readonly errors: string[];
+  readonly siblingLoads: Map<InstalledCliSiblingModule, InstalledCliSiblingLoad>;
   readonly onResolveRequests: ChildCaptureReceipt["onResolveRequests"][number][];
   sourcePopulation?: CoveragePopulation;
   helperSeed?: CoverageFile;
@@ -202,10 +224,24 @@ const cliSource = "packages/tooling/src/cli-main.ts";
 const cliMainDist = "packages/tooling/dist/cli-main.js";
 const cliBinDist = "packages/tooling/dist/cli.js";
 const installedCliChildSource = "scripts/ci/coverage-installed-cli.ts";
+
+export const installedCliSiblingModules = [
+  "check",
+  "eslint-check",
+  "oxc-check",
+  "project",
+  "project-worker-client",
+] as const;
+type InstalledCliSiblingModule = (typeof installedCliSiblingModules)[number];
+
+export function installedCliSiblingSource(module: InstalledCliSiblingModule): string {
+  return "packages/tooling/src/" + module + ".ts";
+}
+
 const coverageVariable = "__hesperiaCoverage__";
 const installedCliChildMarker = "HESPERIA_COVERAGE_INSTALLED_CLI_CHILD";
 const installedCliChildConfig = "HESPERIA_COVERAGE_INSTALLED_CLI_CONFIG";
-const parentInvocationLimit = 4;
+const parentInvocationLimit = 5;
 let parentInvocationCount = 0;
 const creatorCliChildMarker = "HESPERIA_COVERAGE_CREATOR_CLI_CHILD";
 const creatorCliChildConfig = "HESPERIA_COVERAGE_CREATOR_CLI_CONFIG";
@@ -279,11 +315,14 @@ function bindCliMain(
   };
 }
 
-function relativeCliImports(bytes: Buffer): readonly string[] {
+function scanCliImports(bytes: Buffer) {
   const source = bytes.toString("utf8").replace(/^#![^\r\n]*/u, "");
-  const imports = new Bun.Transpiler({ loader: "js" }).scanImports(source);
 
-  return imports
+  return new Bun.Transpiler({ loader: "js" }).scanImports(source);
+}
+
+function relativeCliImports(bytes: Buffer): readonly string[] {
+  return scanCliImports(bytes)
     .filter((item) => item.kind === "import-statement" && /^\.\.?\//u.test(item.path))
     .map((item) => item.path);
 }
@@ -294,6 +333,103 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isStringArray(value: unknown): value is readonly string[] {
   return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function bindInstalledCliSiblings(
+  entryPath: string,
+  entryRealPath: string,
+  graphRoot: string,
+  outputs: readonly WorkerOutput[],
+  runtime: unknown,
+): InstalledCliSibling[] {
+  if (!isRecord(runtime) || Object.keys(runtime).length !== installedCliSiblingModules.length)
+    throw new Error("Installed CLI sibling runtime identities are incomplete");
+
+  const realGraphRoot = realpathSync.native(graphRoot);
+
+  return installedCliSiblingModules.map((module) => {
+    const identity = runtime[module];
+
+    if (
+      !isRecord(identity) ||
+      typeof identity.hash !== "string" ||
+      !/^[a-f0-9]{40}$/u.test(identity.hash) ||
+      typeof identity.schema !== "string" ||
+      !/^[a-f0-9]{40}$/u.test(identity.schema)
+    )
+      throw new Error("Invalid installed CLI runtime identity for " + module);
+
+    const filename = module + ".js";
+    const path = join(dirname(entryPath), filename);
+    const realPath = realpathSync.native(path);
+    const originalPath = resolve(repoPath, "packages/tooling/dist", filename);
+
+    if (canonicalPath(realPath) !== canonicalPath(join(dirname(entryRealPath), filename)))
+      throw new Error("Installed CLI sibling escaped the executable's package: " + module);
+
+    const installed = readFileSync(path);
+
+    if (!installed.equals(readFileSync(originalPath)))
+      throw new Error("Installed CLI sibling differs from the current package: " + module);
+
+    const matches = outputs.filter(
+      (output) => canonicalPath(output.originalPath) === canonicalPath(originalPath),
+    );
+
+    if (matches.length !== 1)
+      throw new Error("Installed CLI sibling has no unique worker output: " + module);
+
+    const graphPath = realpathSync.native(matches[0]!.compiledPath);
+
+    if (!isWithin(realGraphRoot, graphPath))
+      throw new Error("Installed CLI sibling worker output escaped its graph: " + module);
+
+    const graph = readFileSync(graphPath);
+
+    if (JSON.stringify(scanCliImports(installed)) !== JSON.stringify(scanCliImports(graph)))
+      throw new Error("Installed CLI sibling worker output changed its imports: " + module);
+
+    return {
+      module,
+      path,
+      realPath,
+      sha256: sha256(installed),
+      graphPath,
+      graphSha256: sha256(graph),
+      hash: identity.hash,
+      schema: identity.schema,
+    };
+  });
+}
+
+function validateSiblingLoads(expected: readonly InstalledCliSibling[], loads: unknown): void {
+  if (!Array.isArray(loads)) throw new Error("Installed CLI sibling load evidence is malformed");
+
+  const seen = new Set<InstalledCliSiblingModule>();
+
+  for (const load of loads as unknown[]) {
+    if (!isRecord(load)) throw new Error("Malformed installed CLI sibling load");
+
+    const sibling = expected.find((item) => item.module === load.module);
+
+    if (
+      !sibling ||
+      seen.has(sibling.module) ||
+      typeof load.path !== "string" ||
+      (canonicalPath(load.path) !== canonicalPath(sibling.path) &&
+        canonicalPath(load.path) !== canonicalPath(sibling.realPath)) ||
+      typeof load.realPath !== "string" ||
+      canonicalPath(load.realPath) !== canonicalPath(sibling.realPath) ||
+      load.sha256 !== sibling.sha256 ||
+      load.graphSha256 !== sibling.graphSha256
+    )
+      throw new Error("Installed CLI sibling load is foreign, stale, or duplicated");
+
+    seen.add(sibling.module);
+  }
+
+  if (expected.some(({ module }) => module !== "project-worker-client" && !seen.has(module)))
+    throw new Error("Installed CLI did not load every required check sibling");
 }
 
 function hasCoverageHits(coverage: CoverageFile): boolean {
@@ -319,6 +455,25 @@ function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 }
 
+function escapeSiblingLoadPath(path: string): string {
+  if (process.platform !== "win32") return escapeRegex(path);
+
+  return path.split(/[\\/]/u).map(escapeRegex).join("[\\\\/]");
+}
+
+function installedCliHitBasenameMatches(
+  name: string,
+  runId: string,
+  ownerId: string,
+  contextId: string,
+  childPid: number,
+): boolean {
+  const prefix = [runId, ownerId, contextId, "hits", childPid].join("-");
+  const suffix = "-\\d+-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\\.json$";
+
+  return new RegExp("^" + escapeRegex(prefix) + suffix, "u").test(name);
+}
+
 function requiredEnvironment(name: string): string {
   const value = process.env[name];
 
@@ -333,6 +488,8 @@ function readWorkerInputs(mode: ChildCaptureConfiguration["mode"] = "installed-c
   readonly outputDirectory: string;
   readonly workerTemplatePath: string;
   readonly workerOutputMapPath: string;
+  readonly outputs: readonly WorkerOutput[];
+  readonly siblingRuntime: unknown;
   readonly template: WorkerTemplate;
   readonly graphEntryPath: string;
   readonly graphEntrySha256: string;
@@ -450,6 +607,8 @@ function readWorkerInputs(mode: ChildCaptureConfiguration["mode"] = "installed-c
     outputDirectory,
     workerTemplatePath,
     workerOutputMapPath,
+    outputs,
+    siblingRuntime: runtimeMetadata.siblings,
     template,
     graphEntryPath,
     graphEntrySha256: sha256(readFileSync(graphEntryPath)),
@@ -551,7 +710,22 @@ function validateChildReceipt(
     throw new Error("Installed CLI child did not observe every declared sibling import");
   }
 
+  validateSiblingLoads(configuration.siblings ?? [], value.siblingLoads);
+
   const hitPath = resolve(value.hitArtifactPath);
+
+  if (
+    configuration.mode === "installed-cli" &&
+    (canonicalPath(dirname(hitPath)) !== canonicalPath(configuration.outputDirectory) ||
+      !installedCliHitBasenameMatches(
+        basename(hitPath),
+        configuration.runId,
+        configuration.ownerId,
+        configuration.contextId,
+        childPid,
+      ))
+  )
+    throw new Error("Installed CLI child hit artifact does not match the invocation and process");
 
   if (
     !isWithin(configuration.outputDirectory, hitPath) ||
@@ -677,6 +851,13 @@ export async function runInstalledCli(input: InstalledCliAdapterInput): Promise<
   }
 
   const main = bindCliMain(entryPath);
+  const siblings = bindInstalledCliSiblings(
+    main.entryPath,
+    main.entryRealPath,
+    dirname(workerInputs.workerTemplatePath),
+    workerInputs.outputs,
+    workerInputs.siblingRuntime,
+  );
   const invocationId = `installed-cli-${parentInvocationCount}-${randomUUID()}`;
   const contextId = invocationId;
   const receiptDirectory = mkdtempSync(join(tmpdir(), "hesperia-installed-cli-"));
@@ -689,6 +870,7 @@ export async function runInstalledCli(input: InstalledCliAdapterInput): Promise<
     outputDirectory: workerInputs.outputDirectory,
     workerTemplatePath: workerInputs.workerTemplatePath,
     ...main,
+    siblings,
     graphEntryPath: workerInputs.graphEntryPath,
     graphEntrySha256: workerInputs.graphEntrySha256,
     runtimeHash: workerInputs.runtimeHash,
@@ -1123,6 +1305,13 @@ function childConfiguration(): ChildCaptureConfiguration | undefined {
 
     return configuration.mode === mode &&
       isStringArray(configuration.relativeImports) &&
+      (mode === "installed-cli"
+        ? Array.isArray(configuration.siblings) &&
+          configuration.siblings.length === installedCliSiblingModules.length &&
+          installedCliSiblingModules.every(
+            (module, index) => configuration.siblings?.[index]?.module === module,
+          )
+        : configuration.siblings === undefined) &&
       isStringArray(configuration.expectedArgs) &&
       configuration.expectedArgs.length > 0
       ? configuration
@@ -1138,10 +1327,13 @@ function installChildCapture(): void {
     ...(configuration ? { configuration } : {}),
     errors: [],
     onResolveRequests: [],
+    siblingLoads: new Map(),
     entryLoadCount: 0,
   };
 
   if (!configuration) state.errors.push("Standalone child configuration is missing or malformed");
+
+  const siblingSeeds = new Map<InstalledCliSiblingModule, CoverageFile>();
 
   if (configuration) {
     try {
@@ -1168,6 +1360,20 @@ function installChildCapture(): void {
       }
 
       state.helperSeed = helperSeedRecords[0];
+
+      for (const { module } of configuration.siblings ?? []) {
+        const source = installedCliSiblingSource(module);
+        const path = canonicalPath(resolve(repoPath, source));
+        const seeds = Object.values(template.seedCoverage).filter(
+          (seed) => canonicalPath(seed.path) === path,
+        );
+
+        if (seeds.length !== 1 || !population.files.some((file) => file.source === source))
+          throw new Error("No unique authored coverage seed for installed CLI sibling: " + module);
+
+        siblingSeeds.set(module, seeds[0]!);
+      }
+
       const expectedChildPreloadPath = resolve(
         repoPath,
         ".hesperia",
@@ -1219,6 +1425,48 @@ function installChildCapture(): void {
         name: "hesperia-installed-cli-coverage",
 
         setup(build) {
+          for (const sibling of configuration.siblings ?? []) {
+            const { module, path, realPath } = sibling;
+            const allowedPaths = new Set([canonicalPath(path), canonicalPath(realPath)]);
+            const filter = new RegExp(
+              "^(?:" + escapeSiblingLoadPath(path) + "|" + escapeSiblingLoadPath(realPath) + ")$",
+              process.platform === "win32" ? "iu" : "u",
+            );
+
+            build.onLoad({ filter }, (args) => {
+              try {
+                const actualPath = realpathSync.native(args.path);
+                const originalSha256 = sha256(readFileSync(args.path));
+                const graph = readFileSync(sibling.graphPath);
+
+                if (
+                  state.siblingLoads.has(module) ||
+                  !allowedPaths.has(canonicalPath(args.path)) ||
+                  canonicalPath(actualPath) !== canonicalPath(realPath) ||
+                  originalSha256 !== sibling.sha256 ||
+                  sha256(graph) !== sibling.graphSha256
+                )
+                  throw new Error(
+                    "Installed CLI sibling output changed or was loaded twice: " + module,
+                  );
+
+                state.siblingLoads.set(module, {
+                  module,
+                  path: args.path,
+                  realPath: actualPath,
+                  sha256: originalSha256,
+                  graphSha256: sibling.graphSha256,
+                });
+
+                return { contents: graph.toString("utf8"), loader: "js" };
+              } catch (error) {
+                state.errors.push(error instanceof Error ? error.message : String(error));
+
+                return undefined;
+              }
+            });
+          }
+
           build.onResolve({ filter: /^\.\.?\//u }, (args) => {
             if (entryPaths.has(canonicalPath(args.importer))) {
               state.onResolveRequests.push({
@@ -1370,14 +1618,44 @@ function installChildCapture(): void {
         if (!sourcePopulation)
           throw new Error("Standalone child has no validated source population");
 
+        validateSiblingLoads(configuration.siblings ?? [], [...state.siblingLoads.values()]);
+
+        for (const sibling of configuration.siblings ?? []) {
+          const sourcePath = canonicalPath(
+            resolve(repoPath, installedCliSiblingSource(sibling.module)),
+          );
+          const siblingRecords = Object.entries(raw ?? {}).filter(
+            ([path, record]) =>
+              canonicalPath(path) === sourcePath || canonicalPath(record.path) === sourcePath,
+          );
+          const loaded = state.siblingLoads.has(sibling.module);
+
+          if (siblingRecords.length !== Number(loaded))
+            throw new Error(
+              "Installed CLI sibling coverage has no unique matching load: " + sibling.module,
+            );
+
+          if (!loaded) continue;
+
+          const [path, record] = siblingRecords[0]!;
+          const seed = siblingSeeds.get(sibling.module);
+
+          if (
+            !seed ||
+            canonicalPath(path) !== sourcePath ||
+            record.hash !== sibling.hash ||
+            record._coverageSchema !== sibling.schema ||
+            !matchesPreparedHelperMaps(record, seed)
+          )
+            throw new Error(
+              "Installed CLI sibling coverage does not match its prepared maps: " + sibling.module,
+            );
+
+          if (hasCoverageHits(record)) records.set(sourcePath, record);
+        }
+
         const coverage = Object.fromEntries(
-          expectedRecords.map((expected) => {
-            const record = records.get(canonicalPath(expected.path));
-
-            if (!record) throw new Error(`Standalone child record is missing: ${expected.source}`);
-
-            return [record.path, record] as const;
-          }),
+          [...records.values()].map((record) => [record.path, record] as const),
         );
         const artifact = createCoverageArtifact({
           repoPath,
@@ -1433,6 +1711,7 @@ function installChildCapture(): void {
       ...(state.entrySha256 ? { entrySha256: state.entrySha256 } : {}),
       graphEntryPath: configuration.graphEntryPath,
       graphEntrySha256: configuration.graphEntrySha256,
+      siblingLoads: [...state.siblingLoads.values()],
       onResolveRequests: state.onResolveRequests,
       captureErrors: state.errors,
       ...(hitArtifactPath ? { hitArtifactPath } : {}),

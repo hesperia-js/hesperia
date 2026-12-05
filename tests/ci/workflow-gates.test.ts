@@ -64,6 +64,29 @@ test("full coverage runs four independent groups per OS before platform and comb
   }
 });
 
+test("installed native Oxlint must pass on both selected editor platforms", () => {
+  const jobs = workflow.jobs as unknown as Record<
+    string,
+    {
+      needs?: string | string[];
+      if?: string;
+      strategy?: { "fail-fast": boolean; matrix: { platform: string[] } };
+      steps: { uses?: string; with?: { ref?: string } }[];
+    }
+  >;
+  const name = "vscode-installed-oxlint";
+  const installed = jobs[name]!;
+
+  expect(installed.if).toBe("needs.checks.outputs.vscode == 'true'");
+  expect(installed.strategy?.matrix.platform).toEqual(["ubuntu-24.04", "windows-2025"]);
+  expect(installed.strategy?.["fail-fast"]).toBe(false);
+  expect(
+    installed.steps.find((step) => step.uses?.startsWith("actions/checkout@"))?.with?.ref,
+  ).toBe("${{ needs.checks.outputs.revision }}");
+  expect(jobs.result!.needs).toContain(name);
+  expect(jobs["coverage-platform"]!.needs).not.toContain(name);
+});
+
 test("browser-bearing jobs require the selected Chrome before running tests", () => {
   const jobs = workflow.jobs as unknown as Record<
     string,
@@ -271,6 +294,16 @@ describe("repository branch gate", () => {
 
 type Result = "success" | "failure" | "cancelled" | "skipped";
 
+const integrationJobs = [
+  "browser",
+  "package",
+  "vscode",
+  "vscode-installed-linux",
+  "vscode-installed-oxlint",
+  "golden-plan",
+  "golden",
+];
+
 function verification(full: boolean, integrations: boolean, behavior = true) {
   const outputs = Object.fromEntries(
     ["browser", "package", "vscode", "golden"].map((key) => [key, String(integrations)]),
@@ -286,7 +319,7 @@ function verification(full: boolean, integrations: boolean, behavior = true) {
     "coverage-platform": { result: (full ? "success" : "skipped") as Result },
     "combined-coverage": { result: (full ? "success" : "skipped") as Result },
     ...Object.fromEntries(
-      ["browser", "package", "vscode", "golden-plan", "golden"].map((name) => [
+      integrationJobs.map((name) => [
         name,
         { result: (integrations ? "success" : "skipped") as Result },
       ]),
@@ -340,11 +373,7 @@ describe("verification result gate", () => {
       "coverage-groups",
       "coverage-platform",
       "combined-coverage",
-      "browser",
-      "package",
-      "vscode",
-      "golden-plan",
-      "golden",
+      ...integrationJobs,
     ]) {
       for (const result of ["failure", "cancelled"] as const) {
         const jobs = verification(false, false);

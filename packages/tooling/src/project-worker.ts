@@ -1,13 +1,17 @@
 import { readConfiguration } from "./configuration.ts";
 import {
+  checkProjectCommandLocal,
   checkProjectLocal,
   prepareBuildLocal,
   preparePluginEditorWire,
+  readProjectLintEngineLocal,
   type BrowserBuild,
 } from "./project.ts";
 
 type Request =
   | { readonly kind: "check" }
+  | { readonly kind: "check-command" }
+  | { readonly kind: "check-lint-selection" }
   | { readonly kind: "build"; readonly development: boolean }
   | { readonly kind: "editor"; readonly sources: readonly (readonly [string, string])[] };
 
@@ -93,6 +97,10 @@ try {
     const diagnostics = await checkProjectLocal(root);
 
     response = { ok: true, value: diagnostics };
+  } else if (request.kind === "check-command") {
+    response = { ok: true, value: await checkProjectCommandLocal(root) };
+  } else if (request.kind === "check-lint-selection") {
+    response = { ok: true, value: await readProjectLintEngineLocal(root) };
   } else if (request.kind === "build") {
     const build = await prepareBuildLocal(root, request.development);
 

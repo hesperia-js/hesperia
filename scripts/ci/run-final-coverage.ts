@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -23,15 +24,20 @@ import {
   coverageProvenancePath,
   inventoryCoverageSources,
   mergeCoverageRuns,
+  applyInstalledEditorHitCoverage,
+  overlayPreparedInstalledEditorCoverage,
+  validateInstalledEditorCoverageEvidence,
   relocateCoverageArtifact,
   seedCoverageSources,
   writeCoverageFragment,
   writeLcovReport,
   type CoverageArtifact,
+  type CoverageMap,
   type CoverageFamilyId,
   type CoveragePlatform,
   type CoverageRunArtifacts,
   type PlatformCoverageFamilyRun,
+  type InstalledEditorCoverageEvidence,
 } from "./coverage-collector.ts";
 import {
   coverageExecution,
@@ -138,6 +144,145 @@ function parseJson(path: string, decode?: (bytes: Buffer) => unknown): unknown {
 
 function sha256File(path: string): string {
   return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
+
+function installedEditorEvidenceFile(path: string, portablePath: string) {
+  const bytes = readFileSync(path);
+
+  return {
+    path: portablePath,
+    sha256: createHash("sha256").update(bytes).digest("hex"),
+    bytes: bytes.length,
+  };
+}
+
+function copyInstalledEditorRun(
+  inputRoot: string,
+  aggregateRoot: string,
+  aggregateRunId: string,
+  execution: { readonly revision: string; readonly runId: string; readonly attempt: string },
+): InstalledEditorCoverageEvidence {
+  const inputRootStat = lstatSync(inputRoot);
+
+  if (!inputRootStat.isDirectory() || inputRootStat.isSymbolicLink()) {
+    throw new Error("Installed editor input root is not a regular directory");
+  }
+
+  const entries = readdirSync(inputRoot, { withFileTypes: true });
+  const runs = entries.filter((entry) => entry.isDirectory() && runIdentity.test(entry.name));
+
+  if (runs.length !== 1 || entries.length !== 1 || runs[0]!.isSymbolicLink()) {
+    throw new Error("Installed editor input must contain exactly one original run directory");
+  }
+
+  const sourceDirectory = join(inputRoot, runs[0]!.name);
+  const capturePath = join(sourceDirectory, "installed-editor-capture.json");
+  const captureStat = lstatSync(capturePath);
+
+  if (
+    !captureStat.isFile() ||
+    captureStat.isSymbolicLink() ||
+    captureStat.size > 16 * 1024 * 1024
+  ) {
+    throw new Error("Installed editor capture is not a bounded regular file");
+  }
+
+  const capture = parseJson(capturePath);
+
+  if (!isRecord(capture) || !isRecord(capture.fragments) || !isRecord(capture.receipts)) {
+    throw new Error("Installed editor capture is malformed");
+  }
+
+  const expectedNames = [
+    "installed-editor-capture.json",
+    "installed-editor-exit.json",
+    ...Object.keys(capture.fragments),
+    "receipts",
+  ].sort();
+  const actualNames = readdirSync(sourceDirectory, { withFileTypes: true }).sort((left, right) =>
+    left.name < right.name ? -1 : left.name > right.name ? 1 : 0,
+  );
+  const receiptNames = Object.keys(capture.receipts).sort();
+  const actualReceiptNames = readdirSync(join(sourceDirectory, "receipts"), {
+    withFileTypes: true,
+  }).sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
+
+  if (
+    JSON.stringify(actualNames.map((entry) => entry.name)) !== JSON.stringify(expectedNames) ||
+    actualNames.some(
+      (entry) =>
+        entry.isSymbolicLink() ||
+        (entry.name === "receipts" ? !entry.isDirectory() : !entry.isFile()),
+    ) ||
+    JSON.stringify(actualReceiptNames.map((entry) => entry.name)) !==
+      JSON.stringify(receiptNames) ||
+    actualReceiptNames.some((entry) => !entry.isFile() || entry.isSymbolicLink())
+  ) {
+    throw new Error("Installed editor input contains missing, linked, or foreign files");
+  }
+
+  for (const entry of actualNames.filter((item) => item.isFile())) {
+    const stat = lstatSync(join(sourceDirectory, entry.name));
+
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 16 * 1024 * 1024) {
+      throw new Error(`Installed editor input file is not bounded: ${entry.name}`);
+    }
+  }
+
+  for (const entry of actualReceiptNames) {
+    const stat = lstatSync(join(sourceDirectory, "receipts", entry.name));
+
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 16 * 1024 * 1024) {
+      throw new Error(`Installed editor receipt is not bounded: ${entry.name}`);
+    }
+  }
+
+  const targetDirectory = join(aggregateRoot, "installed-editor", runs[0]!.name);
+
+  mkdirSync(join(aggregateRoot, "installed-editor"));
+  cpSync(sourceDirectory, targetDirectory, { recursive: true, errorOnExist: true, force: false });
+  const prefix = `.hesperia/coverage/final-runs/${aggregateRunId}/installed-editor/${runs[0]!.name}`;
+  const files: Record<string, ReturnType<typeof installedEditorEvidenceFile>> = {};
+
+  for (const name of [...Object.keys(capture.fragments), ...Object.keys(capture.receipts)]) {
+    files[name] = installedEditorEvidenceFile(
+      join(targetDirectory, capture.fragments[name] ? name : `receipts/${name}`),
+      `${prefix}/${capture.fragments[name] ? name : `receipts/${name}`}`,
+    );
+  }
+
+  const captureEvidence = installedEditorEvidenceFile(
+    join(targetDirectory, "installed-editor-capture.json"),
+    `${prefix}/installed-editor-capture.json`,
+  );
+  const exitEvidence = installedEditorEvidenceFile(
+    join(targetDirectory, "installed-editor-exit.json"),
+    `${prefix}/installed-editor-exit.json`,
+  );
+
+  if (
+    !isRecord(capture.execution) ||
+    JSON.stringify(capture.execution) !== JSON.stringify(execution) ||
+    typeof capture.runId !== "string" ||
+    capture.runId !== runs[0]!.name ||
+    typeof capture.driver !== "string" ||
+    (process.platform !== "win32" && process.platform !== "linux")
+  ) {
+    throw new Error("Installed editor capture does not match this aggregate execution");
+  }
+
+  return {
+    runId: capture.runId,
+    driver: capture.driver,
+    platform: process.platform as CoveragePlatform,
+    execution,
+    producerRepoPath: String(capture.producerRepoPath),
+    populationFingerprint: String(capture.populationFingerprint),
+    capture: captureEvidence,
+    exit: exitEvidence,
+    files,
+    appliedSources: [],
+  };
 }
 
 function ordinaryTestPaths(): readonly string[] {
@@ -433,8 +578,36 @@ function readArtifacts(
   return artifacts;
 }
 
-function readAggregateArtifacts(runId: string, outputDirectory: string): CoverageArtifact[] {
-  const entries = readdirSync(outputDirectory, { withFileTypes: true });
+function readAggregateArtifacts(
+  runId: string,
+  outputDirectory: string,
+  installedEditorRunId?: string,
+): CoverageArtifact[] {
+  let entries = readdirSync(outputDirectory, { withFileTypes: true });
+
+  if (installedEditorRunId !== undefined) {
+    const installedEditor = entries.find((entry) => entry.name === "installed-editor");
+
+    if (!installedEditor?.isDirectory() || installedEditor.isSymbolicLink()) {
+      throw new Error("Final coverage output is missing its installed editor evidence directory");
+    }
+
+    const installedRuns = readdirSync(join(outputDirectory, installedEditor.name), {
+      withFileTypes: true,
+    });
+    const [installedRun] = installedRuns;
+
+    if (
+      installedRuns.length !== 1 ||
+      installedRun?.name !== installedEditorRunId ||
+      !installedRun.isDirectory() ||
+      installedRun.isSymbolicLink()
+    ) {
+      throw new Error("Final coverage output contains foreign installed editor evidence");
+    }
+
+    entries = entries.filter((entry) => entry !== installedEditor);
+  }
 
   if (entries.length === 0 || entries.some((entry) => !entry.isFile())) {
     throw new Error("Final coverage output is empty or contains a non-file entry");
@@ -856,6 +1029,10 @@ async function main(): Promise<void> {
   let outputDirectory: string | undefined;
   let outputDirectoryCreated = false;
   let familyRuns: FamilyRun[] = [];
+  let installedEditorEvidence: InstalledEditorCoverageEvidence | undefined;
+  let preparedInstalledEditor:
+    | { readonly coverage: CoverageMap; readonly evidence: InstalledEditorCoverageEvidence }
+    | undefined;
 
   try {
     if (!coverageOwnerProfile("driver")) {
@@ -865,10 +1042,17 @@ async function main(): Promise<void> {
     const args = Bun.argv.slice(2);
     const group = args[0] === "--group" ? args[1] : undefined;
     const aggregateRoot = args[0] === "--aggregate" ? args[1] : undefined;
+    const installedEditorIndex = args.indexOf("--installed-editor");
+    const installedEditorRoot =
+      installedEditorIndex >= 0 ? args[installedEditorIndex + 1] : undefined;
 
     if (
       (args[0] === "--group" && !coverageFamilies.includes(group as FamilyId)) ||
-      (args[0] === "--aggregate" && (!aggregateRoot || args.length !== 2))
+      (args[0] === "--aggregate" &&
+        (!aggregateRoot ||
+          (args.length !== 2 && args.length !== 4) ||
+          (args.length === 4 && (args[2] !== "--installed-editor" || !installedEditorRoot)))) ||
+      (installedEditorIndex >= 0 && (args[0] !== "--aggregate" || installedEditorIndex !== 2))
     ) {
       throw new Error(
         "Usage: run-final-coverage.ts --group <coverage-family> [Code launcher] [version] | --aggregate <group-bundle-root>",
@@ -903,6 +1087,18 @@ async function main(): Promise<void> {
 
       if (readdirSync(outputDirectory).length !== 0) {
         throw new Error("New final coverage run directory was not empty");
+      }
+
+      if (installedEditorRoot) {
+        if (!execution)
+          throw new Error("Installed editor evidence requires a hosted aggregate execution");
+
+        installedEditorEvidence = copyInstalledEditorRun(
+          resolve(repoPath, installedEditorRoot),
+          outputDirectory,
+          runId,
+          execution,
+        );
       }
     }
 
@@ -1145,9 +1341,29 @@ async function main(): Promise<void> {
           population: admittedPopulation,
         });
 
+        if (installedEditorEvidence) {
+          validateInstalledEditorCoverageEvidence(installedEditorEvidence, {
+            repoPath,
+            artifactRoot: resolve(repoPath, ".hesperia"),
+            platform: process.platform as CoveragePlatform,
+            aggregateRunId: runId!,
+            population: admittedPopulation,
+            expectedExecution: execution,
+          });
+          preparedInstalledEditor = applyInstalledEditorHitCoverage({
+            repoPath,
+            coverage: preSupportCoverage,
+            evidence: installedEditorEvidence,
+          });
+        }
+
         snapshotCoverageOwnerHits("driver");
 
-        const artifacts = readAggregateArtifacts(runId!, outputDirectory!);
+        const artifacts = readAggregateArtifacts(
+          runId!,
+          outputDirectory!,
+          preparedInstalledEditor?.evidence.runId,
+        );
 
         return {
           family: "final-aggregate",
@@ -1159,10 +1375,22 @@ async function main(): Promise<void> {
       },
     });
 
+    let finalCoverage = finalRun.coverage;
+
+    if (installedEditorEvidence && preparedInstalledEditor) {
+      finalCoverage = overlayPreparedInstalledEditorCoverage({
+        repoPath,
+        finalCoverage,
+        preparedCoverage: preparedInstalledEditor.coverage,
+        evidence: preparedInstalledEditor.evidence,
+      });
+      installedEditorEvidence = preparedInstalledEditor.evidence;
+    }
+
     const finalLcovPath = join(outputDirectory!, "lcov.info");
     const candidateLcovPath = join(outputDirectory!, `.coverage-candidate-${runId}.lcov`);
 
-    writeLcovReport(finalRun.coverage, candidateLcovPath);
+    writeLcovReport(finalCoverage, candidateLcovPath);
 
     const coverage = checkCoverage({ lcovPath: candidateLcovPath, repoPath, threshold: 0 });
 
@@ -1183,7 +1411,8 @@ async function main(): Promise<void> {
       runId: runId!,
       population: finalRun.population,
       runs: familyRuns.map((run) => platformRunProvenance(run, repoPath)),
-      coverage: finalRun.coverage,
+      coverage: finalCoverage,
+      ...(installedEditorEvidence ? { installedEditor: installedEditorEvidence } : {}),
     });
     const summary: FinalSummary = {
       format: "hesperia-final-coverage-run",
@@ -1195,7 +1424,7 @@ async function main(): Promise<void> {
       outputDirectory: outputDirectory!,
       lcovPath: finalLcovPath,
       populationFingerprint: finalRun.population.fingerprint,
-      sourceCount: finalRun.coverage.files().length,
+      sourceCount: finalCoverage.files().length,
       lineFound: coverage.lineFound,
       lineHit: coverage.lineHit,
       linePercent: coverage.linePercent,

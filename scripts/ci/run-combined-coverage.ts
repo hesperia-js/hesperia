@@ -19,6 +19,7 @@ import {
   type PlatformCoverageCapture,
 } from "./coverage-collector.ts";
 import { checkCoverage, type CoverageResult } from "./check-coverage.ts";
+import { coverageExecution } from "./coverage-group-artifacts.ts";
 
 const require = createRequire(import.meta.url);
 const { createContext } = require("istanbul-lib-report") as {
@@ -43,6 +44,7 @@ export interface CombinedCoverageOptions {
   readonly linuxRoot: string;
   readonly output: string;
   readonly repoPath?: string;
+  readonly requireInstalledEditor?: boolean;
 }
 
 export interface CombinedCoverageSummary {
@@ -165,6 +167,9 @@ export function runCombinedCoverage(options: CombinedCoverageOptions): CombinedC
     repoPath: root,
     captures: [windowsCapture, linuxCapture],
     artifactRoots: { win32: windowsRoot, linux: linuxRoot },
+    ...(options.requireInstalledEditor
+      ? { requireInstalledEditor: true, expectedExecution: coverageExecution() }
+      : {}),
   });
 
   const temporaryRoot = mkdtempSync(join(tmpdir(), "hesperia-combined-coverage-"));
@@ -225,6 +230,9 @@ export function runCombinedCoverage(options: CombinedCoverageOptions): CombinedC
 }
 
 function parseArguments(args: readonly string[]): CombinedCoverageOptions {
+  const usage =
+    "Usage: bun run scripts/ci/run-combined-coverage.ts --windows-root <artifact-root> --linux-root <artifact-root> --output <new-directory> [--require-installed-editor]";
+  let requireInstalledEditor = false;
   const parsed: Partial<Record<"windowsRoot" | "linuxRoot" | "output", string>> = {};
   const flags = new Map<string, "windowsRoot" | "linuxRoot" | "output">([
     ["--windows-root", "windowsRoot"],
@@ -235,35 +243,32 @@ function parseArguments(args: readonly string[]): CombinedCoverageOptions {
   for (let index = 0; index < args.length; index += 1) {
     const argument = args[index]!;
 
-    if (argument === "--help" || argument === "-h") {
-      throw new Error(
-        "Usage: bun run scripts/ci/run-combined-coverage.ts --windows-root <artifact-root> --linux-root <artifact-root> --output <new-directory>",
-      );
+    if (argument === "--help" || argument === "-h") throw new Error(usage);
+
+    if (argument === "--require-installed-editor" && !requireInstalledEditor) {
+      requireInstalledEditor = true;
+
+      continue;
     }
 
     const key = flags.get(argument);
     const value = args[index + 1];
 
     if (!key || !value || value.startsWith("--") || parsed[key] !== undefined) {
-      throw new Error(
-        "Usage: bun run scripts/ci/run-combined-coverage.ts --windows-root <artifact-root> --linux-root <artifact-root> --output <new-directory>",
-      );
+      throw new Error(usage);
     }
 
     parsed[key] = value;
     index += 1;
   }
 
-  if (!parsed.windowsRoot || !parsed.linuxRoot || !parsed.output) {
-    throw new Error(
-      "Usage: bun run scripts/ci/run-combined-coverage.ts --windows-root <artifact-root> --linux-root <artifact-root> --output <new-directory>",
-    );
-  }
+  if (!parsed.windowsRoot || !parsed.linuxRoot || !parsed.output) throw new Error(usage);
 
   return {
     windowsRoot: parsed.windowsRoot,
     linuxRoot: parsed.linuxRoot,
     output: parsed.output,
+    requireInstalledEditor,
   };
 }
 

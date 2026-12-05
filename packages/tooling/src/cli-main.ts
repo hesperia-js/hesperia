@@ -36,6 +36,7 @@ export async function runToolingMain(arguments_: readonly string[]): Promise<voi
 
           report(report) {
             if (report.kind === "diagnostics") reportDiagnostics(report.items);
+            else if (report.kind === "tool") console.log(report.message);
             else console.error(report.message);
           },
         });

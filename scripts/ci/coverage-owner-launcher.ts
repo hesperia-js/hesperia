@@ -118,6 +118,8 @@ const sourceCoverageClassifier = "scripts/ci/coverage-source-classifier.ts";
 const sourceWorkerBuild = "scripts/ci/coverage-worker-build.ts";
 const sourceLauncher = "scripts/ci/coverage-owner-launcher.ts";
 
+export const installedEditorCoverageSource = "scripts/ci/coverage-installed-editor.ts";
+
 function canonicalPath(path: string): string {
   const absolute = resolve(path);
 
@@ -243,6 +245,21 @@ function ownerProfiles(
     ];
   }
 
+  if (
+    driver === "scripts/ci/test-editor-package.ts" ||
+    driver === "scripts/ci/test-editor-package-linux.ts"
+  ) {
+    return [
+      {
+        key: "driver",
+        ownerId: "installed-editor-driver",
+        contextId: "installed-editor-driver",
+        sources: [driver, installedEditorCoverageSource],
+        requiredHitSources: [driver, installedEditorCoverageSource],
+      },
+    ];
+  }
+
   throw new Error(`Coverage owner launcher does not support ${driver}`);
 }
 
@@ -255,6 +272,14 @@ function runRootForDriver(driver: string): string | undefined {
     ],
     ["scripts/ci/run-editor-coverage.ts", resolve(repoPath, ".hesperia/ec")],
     ["scripts/ci/run-final-coverage.ts", resolve(repoPath, ".hesperia/coverage/final-runs")],
+    [
+      "scripts/ci/test-editor-package.ts",
+      resolve(repoPath, ".hesperia/coverage/installed-editor-runs"),
+    ],
+    [
+      "scripts/ci/test-editor-package-linux.ts",
+      resolve(repoPath, ".hesperia/coverage/installed-editor-runs"),
+    ],
   ]).get(driver);
 }
 
@@ -640,6 +665,12 @@ export function snapshotCoverageOwnerHits(key: CoverageOwnerProfile["key"] = "dr
   return true;
 }
 
+export function coverageOwnerLaunchId(): string | undefined {
+  const state = currentState();
+
+  return state ? basename(state.manifest.launchDirectory) : undefined;
+}
+
 export function coverageOwnerSources(key: CoverageOwnerProfile["key"]): readonly string[] {
   const state = currentState();
 
@@ -1005,15 +1036,39 @@ Reflect.set(globalThis, Symbol.for("hesperia.coverage.owner-capture.v1"), {
       environment.HESPERIA_BROWSER_COVERAGE_OMIT_FRAGMENT = browserOmissionControl;
     }
 
-    const child = Bun.spawn([process.execPath, manifest.driverPath, ...driverArguments], {
+    const argv = [process.execPath, manifest.driverPath, ...driverArguments];
+    const child = Bun.spawn(argv, {
       cwd: repoPath,
       env: environment,
       stdin: "inherit",
       stdout: "inherit",
       stderr: "inherit",
     });
+    const exitCode = await child.exited;
 
-    return await child.exited;
+    if (exitCode === 0 && profiles[0]?.ownerId === "installed-editor-driver") {
+      const runId = basename(launchDirectory);
+      const output = resolve(repoPath, ".hesperia/coverage/installed-editor-runs", runId);
+      const capture = readFileSync(join(output, "installed-editor-capture.json"));
+      const receipt = {
+        format: "hesperia-installed-editor-driver-exit",
+        version: 1,
+        runId,
+        driver,
+        platform: process.platform,
+        pid: child.pid,
+        argv,
+        cwd: repoPath,
+        exitCode,
+        captureSha256: createHash("sha256").update(capture).digest("hex"),
+      };
+
+      writeFileSync(join(output, "installed-editor-exit.json"), JSON.stringify(receipt) + "\n", {
+        flag: "wx",
+      });
+    }
+
+    return exitCode;
   } finally {
     rmSync(launchDirectory, { recursive: true, force: true });
   }
