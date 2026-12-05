@@ -831,6 +831,39 @@ libc.pthread_exit(None)
                             )
 
                     if installed_role == "hesperia-language-server":
+                        # The actual retained child and host stay pinned while the
+                        # executable reads simulate the observed pre-zombie gap.
+                        def lose_executable(target: int, stage: str = "native process observation"):
+                            if target == pid:
+                                raise observer.IncompleteProcExecutable(
+                                    pid,
+                                    stage,
+                                    {key: zombie_identities[0][key]
+                                     for key in ("pid", "tgid", "startTicks", "ppid")},
+                                    "fixture executable read returned ENOENT",
+                                )
+
+                            return original_sample_proc(target, stage)
+
+                        with mock.patch.object(observer, "sample_proc", side_effect=lose_executable):
+                            installed_eslint.observe_roles(observer, expected_roles, generations, roles, {})
+
+                            self.assertFalse(generation.current_image_complete)
+                            self.assertEqual(generation._terminal_sample, retained_sample)
+                            self.assertEqual(
+                                generation.installedIncompleteExecutableSample["kernelIdentity"]["startTicks"],
+                                generation.start_ticks,
+                            )
+
+                            with self.assertRaises(observer.IncompleteProcExecutable):
+                                installed_eslint.observe_roles(
+                                    observer,
+                                    expected_roles,
+                                    generations,
+                                    {"extension-host": host_pid, "eslint-language-server": pid},
+                                    {},
+                                )
+
                         with self.assertRaisesRegex(observer.CaptureError, "no unique retained role"):
                             installed_eslint.observe_roles(
                                 observer,

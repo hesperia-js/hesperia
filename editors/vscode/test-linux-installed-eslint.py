@@ -737,15 +737,26 @@ def observe_roles(
                         proc,
                     )
                 else:
+                    incomplete = getattr(generation, "installedIncompleteExecutableSample", None)
+
+                    if incomplete is not None and roles.get("hesperia-language-server") == pid:
+                        if role_for(proc, expected, host_generation) != "hesperia-language-server":
+                            raise observer.CaptureError(
+                                f"The installed Hesperia server changed image after executable loss: PID {pid}"
+                            )
+
                     generation.observe(proc, started_ns, finished_ns)
-                    if hasattr(generation, "installedIncompleteGuiSample"):
-                        generation.installedIncompleteGuiSample = None
+                    if incomplete is not None:
+                        generation.installedIncompleteExecutableSample = None
             except observer.IncompleteProcExecutable as error:
-                if roles.get("code-gui") != pid:
+                matching_roles = [role for role, role_pid in roles.items() if role_pid == pid]
+
+                if matching_roles not in (["code-gui"], ["hesperia-language-server"]):
                     raise
 
+                role = matching_roles[0]
                 observer.validate_retained_generation(
-                    error.proc, pid, generation.start_ticks, "incomplete installed Code GUI executable sample"
+                    error.proc, pid, generation.start_ticks, f"incomplete installed {role} executable sample"
                 )
                 sample = generation._complete_sample() or generation._terminal_sample
 
@@ -753,14 +764,29 @@ def observe_roles(
                     partial["ppid"] != generation.ppid for partial in (error.proc, sample[0])
                 ):
                     raise observer.CaptureError(
-                        f"Incomplete installed Code GUI sample has no matching prior image and parent: PID {pid}"
+                        f"Incomplete installed {role} sample has no matching prior image and parent: PID {pid}"
                     ) from error
 
-                # Losing /proc/exe can precede PIDFD readiness at GUI exit.
-                # Preserve the prior image for the final raw exec and exit check only.
+                if role == "hesperia-language-server":
+                    host_pid = roles.get("extension-host")
+                    host = generations.get(host_pid) if host_pid is not None else None
+
+                    if (
+                        host is None
+                        or host_generation != (host.pid, host.start_ticks)
+                        or generation.ppid != host.pid
+                        or generation.parent_transitions
+                        or role_for(sample[0], expected, host_generation) != role
+                    ):
+                        raise observer.CaptureError(
+                            f"Incomplete installed Hesperia server sample has no matching marked host: PID {pid}"
+                        ) from error
+
+                # Losing /proc/exe can precede PIDFD readiness. This retains only the
+                # prior full image for the later raw exec and exit check.
                 generation.mark_image_incomplete()
                 generation._terminal_sample = sample
-                generation.installedIncompleteGuiSample = {
+                generation.installedIncompleteExecutableSample = {
                     "stage": error.stage,
                     "kernelIdentity": dict(error.proc),
                 }
@@ -1227,7 +1253,7 @@ def run_traced(
                 raise observer.CaptureError("The retired Code GUI image no longer matched the isolated launch")
 
             gui_generation = generations[code_gui_pid]
-            incomplete_gui_sample = getattr(gui_generation, "installedIncompleteGuiSample", None)
+            incomplete_gui_sample = getattr(gui_generation, "installedIncompleteExecutableSample", None)
 
             if incomplete_gui_sample is not None:
                 observer.terminal_image_after_exec(gui_generation, gui_exec, trace, tid_groups)
@@ -1308,6 +1334,14 @@ def run_traced(
                 ) != "hesperia-language-server"
             ):
                 raise observer.CaptureError("The selected Hesperia server did not retain its unique traced exec")
+
+            incomplete_hesperia_sample = getattr(
+                hesperia_generation, "installedIncompleteExecutableSample", None
+            )
+
+            if incomplete_hesperia_sample is not None:
+                observer.terminal_image_after_exec(hesperia_generation, hesperia_exec, trace, tid_groups)
+                hesperia["verifiedIncompleteExecutableSample"] = incomplete_hesperia_sample
 
             observer.require_traced_ancestor(host["pid"], code_gui_pid, trace, tid_groups)
             for role in ("hesperia-language-server", native_role):
