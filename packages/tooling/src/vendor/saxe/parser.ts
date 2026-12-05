@@ -172,6 +172,15 @@ export interface SaxLexicalHandler {
    * @param content - Comment content, whitespace is not trimmed or normalized.
    */
   comment?(content: string): void;
+
+  /**
+   * Signal a comment or processing-instruction boundary without capturing its content.
+   *
+   * Called after preceding text callbacks and before parsing the markup body.
+   *
+   * @internal
+   */
+  textRunBoundary?(): void;
   /**
    * Start of a CDATA section.
    *
@@ -1023,6 +1032,7 @@ export class SaxParser {
       this.state_ = State.OPEN_ANGLE_BRACKET_BANG;
     } else if (codePoint === Chars.QUESTION) {
       this.textLength_ = 0;
+      this.handler_.textRunBoundary?.();
       this.state_ = State.PI_TARGET_START;
     } else {
       throw new SaxError("InvalidStartTag");
@@ -1035,6 +1045,7 @@ export class SaxParser {
     ++this.index_;
     if (codeUnit === Chars.HYPHEN) {
       this.textLength_ = 0;
+      this.handler_.textRunBoundary?.();
       this.state_ = State.COMMENT_START;
     } else if (
       codeUnit === Chars.OPEN_BRACKET &&
