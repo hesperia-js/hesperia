@@ -161,7 +161,7 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
 
     await writeFile(
       eslintConfig,
-      'console.log("HESPERIA_D310_STDOUT_CONTROL");\nexport default [{ ignores: ["**/*.ts", "**/*.tsx"] }, { files: ["src/native-lint.js"], rules: { "object-shorthand": "error", "no-debugger": "warn" } }];\n',
+      'console.log("HESPERIA_D310_STDOUT_CONTROL");\nexport default [{ ignores: ["**/*.ts", "**/*.tsx"] }, { files: ["src/native-lint.js"], rules: { "object-shorthand": "error", curly: "error", "no-debugger": "warn" } }];\n',
     );
 
     const check = await runInstalledCliResult(application, cli, "check");
@@ -234,6 +234,12 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
       "",
       "debugger;",
       "",
+      "export function hasLabel() {",
+      "  if (label) return true;",
+      "",
+      "  return false;",
+      "}",
+      "",
     ].join("\n");
 
     await writeFile(
@@ -295,6 +301,14 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
       "}",
       "",
       "debugger;",
+      "",
+      "export function hasLabel() {",
+      "  if (label) {",
+      "    return true;",
+      "  }",
+      "",
+      "  return false;",
+      "}",
       "",
     ].join("\n");
 

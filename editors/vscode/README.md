@@ -55,6 +55,28 @@ If you install the language server after opening the folder, run
 to the folder. It skips folders that cannot resolve
 `@hesperia/language-server/bin`.
 
+## Use Oxlint with Hesperia TSX
+
+For a project using the default lint engine, install the project's `oxlint`
+dependency and the [Oxc extension](https://marketplace.visualstudio.com/items?itemName=oxc.oxc-vscode).
+Open the application root as a trusted workspace. For linting, set the
+following in `.vscode/settings.json`.
+
+```json
+{
+  "oxc.enable.oxlint": true,
+  "oxc.enable.oxfmt": false
+}
+```
+
+If Oxc cannot find Node.js on Linux, set `oxc.path.node` to the absolute path to
+your Node.js executable. Open a Hesperia TSX file and run
+**Oxc: Fix all auto-fixable problems (file)** to apply the project's configured fixes.
+
+The installed editor checks cover Oxc 1.64.1 with project-local Oxlint 1.82.0
+on Windows and Ubuntu. See the [Oxlint editor setup guide](https://oxc.rs/docs/guide/usage/linter/editors)
+for the extension's configuration options.
+
 ## Use ESLint with Hesperia TSX
 
 If your project uses ESLint, install the

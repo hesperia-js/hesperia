@@ -690,14 +690,14 @@ export async function checkProjectTools(
     const lintPaths = files.lint;
     const fixTools = [
       {
-        tool: "oxfmt" as const,
-        run: () => runOxcBatches("oxfmt", oxfmtArguments("fix"), formatPaths),
-        files: formatPaths,
-      },
-      {
         tool: lintTool,
         run: () => runLint(lintPaths, true),
         files: lintPaths,
+      },
+      {
+        tool: "oxfmt" as const,
+        run: () => runOxcBatches("oxfmt", oxfmtArguments("fix"), formatPaths),
+        files: formatPaths,
       },
     ] as const;
 
