@@ -35,7 +35,7 @@ test("Linux installed linter CLI requires exactly one native VSIX", () => {
   ).toThrow();
 });
 
-test("Linux installed Oxlint receipt requires the observed native binding", () => {
+test("Linux installed Oxlint receipt binds the live addon and stop request", () => {
   const code = { version: "1.149.0", commit: "code-product-commit", archiveSha256: "code-archive" };
   const result = {
     state: "installed-linux-native-oxlint-passed",
@@ -54,6 +54,67 @@ test("Linux installed Oxlint receipt requires the observed native binding", () =
   expect(() =>
     checkLinuxInstalledResult(result, code, "hesperia-vsix", "oxc-vsix", "oxlint"),
   ).toThrow("Missing live Oxlint binding sample");
+
+  const generation = {
+    hostPid: 100,
+    hostStartTicks: 10,
+    nativePid: 200,
+    nativeStartTicks: 20,
+  };
+  const issuedRequestSha256 = "1".repeat(64);
+  const invocationSha256 = "3".repeat(64);
+  const binding = {
+    path: "/app/node_modules/@oxlint/binding-linux-x64-gnu/oxlint.linux-x64-gnu.node",
+    sha256: "956f76f478667f1bacf5b84c33ee8dd0bd030395ff1b8fab279584d39f169e62",
+  };
+  const nativeStop = {
+    command: "oxc.toggleEnable",
+    generation,
+    issuedRequestSha256,
+    invocationSha256,
+  };
+  const issuedStop = {
+    generation,
+    beforeStop: { binding },
+    issuance: { issuedRequestSha256 },
+    liveHostAfterNativeExit: { pid: 100, startTicks: 10 },
+  };
+  const stop = { ...issuedStop, invocation: { sha256: invocationSha256 } };
+  const editor = {
+    ownerProcesses: {
+      "extension-host": { pid: 100, procStarttimeTicks: 10 },
+      "oxlint-language-server": { pid: 200, procStarttimeTicks: 20, nativeBindingSample: binding },
+    },
+  };
+  const observed = { ...result, host: { ...result.host, nativeStop }, processPhases: [editor] };
+  const check = (receipt: unknown) =>
+    checkLinuxInstalledResult(receipt, code, "hesperia-vsix", "oxc-vsix", "oxlint");
+
+  expect(() => check(observed)).toThrow("Missing native Oxlint stop observation");
+  expect(() =>
+    check({ ...observed, processPhases: [{ ...editor, nativeOxlintStop: issuedStop }] }),
+  ).toThrow("Missing Oxlint stop command invocation");
+  expect(() =>
+    check({
+      ...observed,
+      host: { ...observed.host, nativeStop: { ...nativeStop, invocationSha256: "4".repeat(64) } },
+      processPhases: [{ ...editor, nativeOxlintStop: stop }],
+    }),
+  ).toThrow();
+  expect(() =>
+    check({ ...observed, processPhases: [{ ...editor, nativeOxlintStop: stop }] }),
+  ).not.toThrow();
+  expect(() =>
+    check({
+      ...observed,
+      processPhases: [
+        {
+          ...editor,
+          nativeOxlintStop: { ...stop, issuance: { issuedRequestSha256: "2".repeat(64) } },
+        },
+      ],
+    }),
+  ).toThrow();
 });
 
 test("Linux installed ESLint receipt binds the Code product and both VSIX archives", () => {

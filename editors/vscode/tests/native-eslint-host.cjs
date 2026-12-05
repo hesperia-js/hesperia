@@ -2,10 +2,12 @@ const assert = require("node:assert/strict");
 const { createHash } = require("node:crypto");
 const {
   existsSync,
+  linkSync,
   readFileSync,
   realpathSync,
   renameSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } = require("node:fs");
 const { setTimeout: delay } = require("node:timers/promises");
@@ -139,6 +141,73 @@ async function observeWindowsOxlint(expected) {
   }
 
   throw new Error("The Windows driver did not observe the live installed Oxlint process");
+}
+
+async function stopLinuxOxlint(directory, hostPidFile) {
+  const [hostPid, hostStartTicks] = readFileSync(hostPidFile, "utf8").trim().split(" ").map(Number);
+  const host = { hostPid, hostStartTicks };
+  const config = vscode.workspace.getConfiguration("oxc");
+  const command = "oxc.toggleEnable";
+  const deadline = performance.now() + 10_000;
+
+  assert.equal(hostPid, process.pid);
+  assert(Number.isSafeInteger(hostStartTicks) && hostStartTicks > 0);
+  assert.equal(config.inspect("enable.oxlint")?.workspaceValue, true);
+
+  function publish(name, value) {
+    const path = join(directory, name);
+    const pending = path + ".pending";
+
+    const contents = JSON.stringify(value);
+
+    writeFileSync(pending, contents, { flag: "wx" });
+
+    try {
+      linkSync(pending, path);
+    } finally {
+      unlinkSync(pending);
+    }
+
+    return hash(contents);
+  }
+
+  async function read(name) {
+    const path = join(directory, name);
+
+    while (performance.now() < deadline) {
+      if (existsSync(path)) return JSON.parse(readFileSync(path, "utf8"));
+      await delay(20);
+    }
+
+    throw new Error("The installed Oxlint stop did not receive " + name);
+  }
+
+  publish("request", host);
+  const generation = await read("permit");
+
+  assert.equal(generation.hostPid, hostPid);
+  assert.equal(generation.hostStartTicks, hostStartTicks);
+  assert(Number.isSafeInteger(generation.nativePid) && generation.nativePid > 0);
+  assert(Number.isSafeInteger(generation.nativeStartTicks) && generation.nativeStartTicks > 0);
+  assert.notEqual(generation.nativePid, hostPid);
+  assert.equal(vscode.workspace.getConfiguration("oxc").get("enable.oxlint"), true);
+  const issuedRequestSha256 = publish("issued", generation);
+  const issued = { ...generation, issuedRequestSha256 };
+
+  assert.deepEqual(await read("dispatch"), issued);
+
+  const stopping = vscode.commands.executeCommand(command);
+  const invokedAtMs = Date.now();
+  const invocationSha256 = publish("invoked", { ...issued, invokedAtMs });
+
+  await stopping;
+  assert.deepEqual(await read("retired"), { ...issued, invocationSha256 });
+
+  const stoppedConfig = vscode.workspace.getConfiguration("oxc");
+
+  assert.equal(stoppedConfig.inspect("enable.oxlint")?.workspaceValue, false);
+  assert.equal(stoppedConfig.get("enable.oxlint"), false);
+  return { command, generation, issuedRequestSha256, invocationSha256 };
 }
 
 async function waitForHesperiaLanguage(uri) {
@@ -327,6 +396,14 @@ async function run() {
       ),
     );
     receipt.navigation = true;
+
+    if (useOxlint && process.platform === "linux") {
+      receipt.nativeStop = await stopLinuxOxlint(
+        expected.nativeStopDirectory,
+        expected.hostPidFile,
+      );
+    }
+
     receipt.state = `native-${tool.key}-cold-passed`;
   } catch (error) {
     receipt.state = `native-${tool.key}-cold-refused`;
