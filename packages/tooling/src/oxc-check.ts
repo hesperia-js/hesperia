@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { PAGE_DECLARATION_MARKER } from "@hesperia/compiler/tooling";
 import { readProject, type ProjectDiagnostic } from "./project.ts";
-import { isMissingFile } from "./utils.ts";
+import { isMissingFile, isNonArrayObject } from "./utils.ts";
+import type { ProjectLintEngine } from "./configuration.ts";
+import { parseEslintOutput, resolveProjectEslint } from "./eslint-check.ts";
 
 const require = createRequire(import.meta.url);
 const codeExtensions = new Set([".cjs", ".cts", ".js", ".jsx", ".mjs", ".mts", ".ts", ".tsx"]);
@@ -27,10 +29,19 @@ export interface OxcProjectCheck {
   readonly failed: boolean;
 }
 
+interface ProjectToolsCheck extends OxcProjectCheck {
+  readonly eslint?: { readonly version: string; readonly nodeVersion: string };
+  readonly oxlint?: string;
+  readonly oxfmt?: string;
+}
+
+type CheckTool = ProjectLintEngine | "oxfmt";
+
 interface ToolOutput {
   readonly code: number;
   readonly stdout: string;
   readonly stderr: string;
+  readonly report?: string;
 }
 
 type ToolBatchResult =
@@ -47,20 +58,78 @@ function isExcluded(filename: string): boolean {
 
 function normalized(filename: string): string {
   const path = resolve(filename).replaceAll("\\", "/");
+
   return process.platform === "win32" ? path.toLowerCase() : path;
 }
 
-function toolDiagnostic(
-  root: string,
-  tool: "oxlint" | "oxfmt",
-  message: string,
-): ProjectDiagnostic {
+function toolDiagnostic(root: string, tool: CheckTool, message: string): ProjectDiagnostic {
   return {
     filename: root,
-    code: tool === "oxlint" ? "OXLINT" : "OXFMT",
+    code: tool.toUpperCase(),
     severity: "error",
     message: `${tool} failed: ${message.trim() || "unknown tool failure"}`,
   };
+}
+
+function nativeEslintWarning(root: string, stderr: string): ProjectDiagnostic {
+  return { filename: root, code: "ESLINT", severity: "warning", message: stderr };
+}
+
+function eslintFailed(output: ToolOutput): boolean {
+  return output.code !== 0 && output.code !== 1;
+}
+
+function readEslintReport(root: string, output: ToolOutput): ProjectDiagnostic[] {
+  if (output.report === undefined) throw new Error("ESLint did not write its JSON report");
+
+  return parseEslintOutput(root, output.report);
+}
+
+function eslintFixCompletionDiagnostic(
+  root: string,
+  output: ToolOutput,
+): ProjectDiagnostic | undefined {
+  try {
+    const diagnostics = readEslintReport(root, output);
+
+    if (output.code === 1 && !diagnostics.some((item) => item.severity === "error"))
+      return toolDiagnostic(root, "eslint", "The fix CLI exited 1 without an error diagnostic");
+  } catch (error) {
+    return toolDiagnostic(root, "eslint", error instanceof Error ? error.message : String(error));
+  }
+}
+
+function eslintCheckDiagnostics(root: string, output: ToolOutput): ProjectDiagnostic[] {
+  const native = output.stderr.trim();
+  const failed = eslintFailed(output);
+  let diagnostics: ProjectDiagnostic[];
+
+  try {
+    diagnostics = readEslintReport(root, output);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+
+    return [
+      toolDiagnostic(
+        root,
+        "eslint",
+        native || (failed ? output.stdout.trim() || `exit ${output.code}` : detail),
+      ),
+    ];
+  }
+
+  if (failed) {
+    diagnostics.push(toolDiagnostic(root, "eslint", native || `exit ${output.code}`));
+  } else {
+    if (native) diagnostics.push(nativeEslintWarning(root, native));
+
+    if (output.code === 1 && !diagnostics.some((item) => item.severity === "error"))
+      diagnostics.push(
+        toolDiagnostic(root, "eslint", "The CLI exited 1 without an error diagnostic"),
+      );
+  }
+
+  return diagnostics;
 }
 
 function isConfigurationFile(name: string): boolean {
@@ -80,6 +149,7 @@ function isConfigurationFile(name: string): boolean {
 
 function skipCssComment(source: string, start: number): number {
   const end = source.indexOf("*/", start + 2);
+
   return end < 0 ? source.length : end + 2;
 }
 
@@ -321,15 +391,30 @@ async function collectOxcProjectFiles(
   };
 }
 
-function binaryPath(packageName: string, executableName: string): string {
-  const entry = require.resolve(packageName);
-  return resolve(dirname(dirname(entry)), "bin", executableName);
+async function resolveOxc(tool: "oxlint" | "oxfmt"): Promise<{ binary: string; version: string }> {
+  const entry = require.resolve(tool);
+  const packageRoot = dirname(dirname(entry));
+  const binary = resolve(packageRoot, "bin", tool);
+  const manifest: unknown = JSON.parse(await readFile(join(packageRoot, "package.json"), "utf8"));
+
+  if (
+    !isNonArrayObject(manifest) ||
+    manifest.name !== tool ||
+    typeof manifest.version !== "string" ||
+    !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/u.test(manifest.version) ||
+    !isNonArrayObject(manifest.bin) ||
+    typeof manifest.bin[tool] !== "string" ||
+    isAbsolute(manifest.bin[tool]) ||
+    resolve(packageRoot, manifest.bin[tool]) !== binary
+  )
+    throw new TypeError(`Invalid ${tool} manifest at ${join(packageRoot, "package.json")}`);
+
+  return { binary, version: manifest.version };
 }
 
 async function runTool(
   root: string,
-  packageName: string,
-  executableName: string,
+  command: readonly string[],
   args: readonly string[],
 ): Promise<ToolOutput> {
   const directory = await mkdtemp(join(tmpdir(), "hesperia-oxc-output-"));
@@ -338,14 +423,15 @@ async function runTool(
     const stdoutFile = Bun.file(join(directory, "stdout"));
     const stderrFile = Bun.file(join(directory, "stderr"));
 
-    // Capture native Oxc output in files so large reports survive process exit.
-    const child = Bun.spawn([process.execPath, binaryPath(packageName, executableName), ...args], {
+    // Capture native tool output in files so large reports survive process exit.
+    const child = Bun.spawn([...command, ...args], {
       cwd: root,
       stdout: stdoutFile,
       stderr: stderrFile,
     });
     const code = await child.exited;
     const [stdout, stderr] = await Promise.all([stdoutFile.text(), stderrFile.text()]);
+
     return { code, stdout, stderr };
   } finally {
     await rm(directory, { recursive: true, force: true });
@@ -394,21 +480,24 @@ function splitToolFileBatches(
 
 async function runToolBatches(
   root: string,
-  packageName: string,
-  executableName: string,
+  command: readonly string[],
   args: readonly string[],
   files: readonly string[],
+  reportPath?: string,
 ): Promise<ToolBatchResult[]> {
-  const executablePath = binaryPath(packageName, executableName);
-  const batches = splitToolFileBatches([process.execPath, executablePath, ...args], files);
+  const batches = splitToolFileBatches([...command, ...args], files);
   const results: ToolBatchResult[] = [];
 
   for (const batch of batches) {
     try {
-      results.push({
-        files: batch,
-        output: await runTool(root, packageName, executableName, [...args, ...batch]),
-      });
+      if (reportPath) await rm(reportPath, { force: true });
+
+      const output = await runTool(root, command, [...args, ...batch]);
+      const reportFile = reportPath ? Bun.file(reportPath) : undefined;
+      const report =
+        reportFile && (await reportFile.exists()) ? await reportFile.text() : undefined;
+
+      results.push({ files: batch, output: report === undefined ? output : { ...output, report } });
     } catch (error) {
       results.push({ files: batch, error });
     }
@@ -443,6 +532,7 @@ function parseOxlint(root: string, output: ToolOutput): ProjectDiagnostic[] {
     const start = sourceSpan?.offset;
     const length = sourceSpan?.length;
     const filename = item.filename ? resolve(root, item.filename) : resolve(root, ".");
+
     return {
       filename,
       code: item.code ?? "OXLINT",
@@ -515,40 +605,107 @@ async function oxlintArguments(root: string, fix: boolean): Promise<string[]> {
   return args;
 }
 
-/** Run configured Oxc checks, optionally applying only Oxfmt writes and Oxlint safe fixes. */
-export async function checkOxcProject(
+/** Run the configured lint engine and Oxfmt, including their ordinary fix and recheck. */
+export async function checkProjectTools(
   root: string,
   sources: ReadonlyMap<string, string>,
-  options: { readonly fix?: boolean } = {},
-): Promise<OxcProjectCheck> {
+  options: { readonly engine: ProjectLintEngine | undefined; readonly fix?: boolean },
+): Promise<ProjectToolsCheck> {
   root = resolve(root);
   let files = await collectOxcProjectFiles(root, sources);
   const diagnostics: ProjectDiagnostic[] = [];
   let failed = false;
+  let eslint: Awaited<ReturnType<typeof resolveProjectEslint>> | undefined;
+  const lintTool = options.engine === "eslint" ? "eslint" : "oxlint";
+  const resolvedOxc = new Map<"oxlint" | "oxfmt", ReturnType<typeof resolveOxc>>();
+  const usedOxc = new Map<"oxlint" | "oxfmt", string>();
+
+  const runOxcBatches = async (
+    tool: "oxlint" | "oxfmt",
+    args: readonly string[],
+    paths: readonly string[],
+  ): Promise<ToolBatchResult[]> => {
+    let resolved = resolvedOxc.get(tool);
+
+    if (!resolved) {
+      resolved = resolveOxc(tool);
+      resolvedOxc.set(tool, resolved);
+    }
+
+    const { binary, version } = await resolved;
+    const results = await runToolBatches(root, [process.execPath, binary], args, paths);
+
+    if (results.some((result) => "output" in result)) usedOxc.set(tool, version);
+
+    return results;
+  };
+
+  if (options.engine === "eslint") {
+    try {
+      eslint = await resolveProjectEslint(root);
+    } catch (error) {
+      diagnostics.push(
+        toolDiagnostic(root, "eslint", error instanceof Error ? error.message : String(error)),
+      );
+
+      failed = true;
+    }
+  }
+
+  const runLint = async (
+    lintFiles: readonly string[],
+    fix: boolean,
+  ): Promise<ToolBatchResult[]> => {
+    if (!lintFiles.length) return [];
+
+    if (eslint) {
+      const command = [eslint.node, eslint.bin];
+
+      const directory = await mkdtemp(resolve(tmpdir(), "hesperia-eslint-report-"));
+
+      try {
+        const reportPath = join(directory, "report.json");
+        const args = [
+          ...(fix ? ["--fix"] : []),
+          "--format",
+          "json",
+          "--output-file",
+          reportPath,
+          "--",
+        ];
+
+        return await runToolBatches(root, command, args, lintFiles, reportPath);
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    }
+
+    return options.engine === "oxlint"
+      ? runOxcBatches("oxlint", await oxlintArguments(root, fix), lintFiles)
+      : [];
+  };
 
   if (options.fix) {
+    const formatPaths = files.format;
+    const lintPaths = files.lint;
     const fixTools = [
       {
-        tool: "oxfmt" as const,
-        packageName: "oxfmt",
-        executable: "oxfmt",
-        args: oxfmtArguments("fix"),
-        files: files.format,
+        tool: lintTool,
+        run: () => runLint(lintPaths, true),
+        files: lintPaths,
       },
       {
-        tool: "oxlint" as const,
-        packageName: "oxlint",
-        executable: "oxlint",
-        args: await oxlintArguments(root, true),
-        files: files.lint,
+        tool: "oxfmt" as const,
+        run: () => runOxcBatches("oxfmt", oxfmtArguments("fix"), formatPaths),
+        files: formatPaths,
       },
-    ];
+    ] as const;
 
-    for (const { tool, packageName, executable, args, files: toolFiles } of fixTools) {
+    for (const { tool, run, files: toolFiles } of fixTools) {
       if (!toolFiles.length) continue;
 
       try {
-        const batches = await runToolBatches(root, packageName, executable, args, toolFiles);
+        const batches = await run();
 
         for (const result of batches) {
           if ("error" in result) {
@@ -564,21 +721,32 @@ export async function checkOxcProject(
             continue;
           }
 
-          const noTargets =
-            /expected at least one target file|all matched files may have been excluded by ignore rules|no files found to lint/iu.test(
-              `${result.output.stdout}\n${result.output.stderr}`,
-            );
+          const output = result.output;
+          const failedToFix =
+            tool === "eslint"
+              ? eslintFailed(output)
+              : output.code > 1 &&
+                !/expected at least one target file|all matched files may have been excluded by ignore rules|no files found to lint/iu.test(
+                  `${output.stdout}\n${output.stderr}`,
+                );
 
-          if (result.output.code > 1 && !noTargets) {
+          if (failedToFix) {
             diagnostics.push(
-              toolDiagnostic(
-                root,
-                tool,
-                result.output.stderr || result.output.stdout || `exit ${result.output.code}`,
-              ),
+              toolDiagnostic(root, tool, output.stderr || output.stdout || `exit ${output.code}`),
             );
 
             failed = true;
+          } else if (tool === "eslint") {
+            const native = output.stderr.trim();
+
+            if (native) diagnostics.push(nativeEslintWarning(root, native));
+
+            const incomplete = eslintFixCompletionDiagnostic(root, output);
+
+            if (incomplete) {
+              diagnostics.push(incomplete);
+              failed = true;
+            }
           }
         }
       } catch (error) {
@@ -590,40 +758,34 @@ export async function checkOxcProject(
       }
     }
 
-    // Fixes may change import edges, so the final Oxc pass uses the new project snapshot.
+    // Fixes may change import edges, so the final pass uses the new project snapshot.
     files = await collectOxcProjectFiles(root, await readProject(root));
   }
 
-  const checks = await Promise.allSettled([
-    files.lint.length
-      ? oxlintArguments(root, false).then((args) =>
-          runToolBatches(root, "oxlint", "oxlint", args, files.lint),
-        )
-      : Promise.resolve([] as ToolBatchResult[]),
+  const [lint, format] = await Promise.allSettled([
+    runLint(files.lint, false),
     files.format.length
-      ? runToolBatches(root, "oxfmt", "oxfmt", oxfmtArguments("check"), files.format)
+      ? runOxcBatches("oxfmt", oxfmtArguments("check"), files.format)
       : Promise.resolve([] as ToolBatchResult[]),
   ]);
-
-  const [lint, format] = checks;
 
   if (lint.status === "rejected") {
     diagnostics.push(
       toolDiagnostic(
         root,
-        "oxlint",
+        lintTool,
         lint.reason instanceof Error ? lint.reason.message : String(lint.reason),
       ),
     );
 
     failed = true;
-  } else if (files.lint.length) {
+  } else {
     for (const result of lint.value) {
       if ("error" in result) {
         diagnostics.push(
           toolDiagnostic(
             root,
-            "oxlint",
+            lintTool,
             result.error instanceof Error ? result.error.message : String(result.error),
           ),
         );
@@ -633,13 +795,20 @@ export async function checkOxcProject(
       }
 
       try {
-        diagnostics.push(...parseOxlint(root, result.output));
+        const output = result.output;
 
-        if (result.output.code !== 0 && !/no files found to lint/iu.test(result.output.stdout))
-          failed = true;
+        if (lintTool === "eslint") {
+          diagnostics.push(...eslintCheckDiagnostics(root, output));
+
+          failed ||= output.code !== 0;
+        } else {
+          diagnostics.push(...parseOxlint(root, output));
+
+          if (output.code !== 0 && !/no files found to lint/iu.test(output.stdout)) failed = true;
+        }
       } catch (error) {
         diagnostics.push(
-          toolDiagnostic(root, "oxlint", error instanceof Error ? error.message : String(error)),
+          toolDiagnostic(root, lintTool, error instanceof Error ? error.message : String(error)),
         );
 
         failed = true;
@@ -689,5 +858,20 @@ export async function checkOxcProject(
 
   if (diagnostics.some((item) => item.severity === "error")) failed = true;
 
-  return { diagnostics, failed };
+  return {
+    diagnostics,
+    failed,
+    ...(eslint ? { eslint: { version: eslint.version, nodeVersion: eslint.nodeVersion } } : {}),
+    ...(usedOxc.has("oxlint") ? { oxlint: usedOxc.get("oxlint")! } : {}),
+    ...(usedOxc.has("oxfmt") ? { oxfmt: usedOxc.get("oxfmt")! } : {}),
+  };
+}
+
+/** Run the default Oxc checks for callers that supply their own sources. */
+export function checkOxcProject(
+  root: string,
+  sources: ReadonlyMap<string, string>,
+  options: { readonly fix?: boolean } = {},
+): Promise<OxcProjectCheck> {
+  return checkProjectTools(root, sources, { ...options, engine: "oxlint" });
 }

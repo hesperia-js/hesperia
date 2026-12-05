@@ -22,6 +22,7 @@ import {
   snapshotCoverageOwnerHits,
 } from "./coverage-owner-launcher.ts";
 import type { WorkerCoverageOutput, WorkerCoverageSourceOutput } from "./coverage-worker-build.ts";
+import { installedCliSiblingModules, installedCliSiblingSource } from "./coverage-installed-cli.ts";
 import {
   inventoryCoverageSources,
   mergeCoverageArtifacts,
@@ -40,12 +41,13 @@ const ownerId = "bun-tests";
 const driverOwnerId = "bun-tests-driver";
 const workerOwnerPrefix = "tooling-project-worker:";
 const installedCliCoverageTest = "tests/package/check-installed.test.ts" as const;
-const installedCliSource = "packages/tooling/src/cli.ts" as const;
+const installedCliSource = "packages/tooling/src/cli-main.ts" as const;
 const installedCliChildSource = "scripts/ci/coverage-installed-cli.ts" as const;
 const configuredPluginCoverageTest = "tests/tooling/configured-plugin.test.ts" as const;
 const creatorCliCoverageTest = "tests/tooling/create-hesperia.test.ts" as const;
 const creatorCliSources = [
   "packages/create-hesperia/src/cli.ts",
+  "packages/create-hesperia/src/creator.ts",
   "packages/create-hesperia/src/templates/elysia.ts",
   "packages/create-hesperia/src/templates/frontend.ts",
 ] as const;
@@ -191,6 +193,7 @@ function preparedRuntimeSchema(prepared: PreparedCoverageSource): string {
 
 function canonicalPath(path: string): string {
   const absolute = resolve(path);
+
   return process.platform === "win32" ? absolute.toLowerCase() : absolute;
 }
 
@@ -200,6 +203,7 @@ function expectedTypeScriptApiExecutablePath(): string {
   const require = createRequire(typescriptPackageJsonPath);
   const packageJsonPath = require.resolve(`${platformPackage}/package.json`);
   const executableName = process.platform === "win32" ? "tsc.exe" : "tsc";
+
   return realpathSync(join(dirname(packageJsonPath), "lib", executableName));
 }
 
@@ -220,6 +224,7 @@ function escapeRegularExpression(value: string): string {
     "[",
     "]",
   ]);
+
   return [...value]
     .map((character) => (specialCharacters.has(character) ? `\\${character}` : character))
     .join("");
@@ -342,6 +347,7 @@ function hasCoverageHits(coverage: CoverageFile | undefined): boolean {
 
 function sourceHasHits(coverage: CoverageArtifact["coverage"], source: string): boolean {
   const authoredPath = resolve(repoPath, source.replaceAll("/", sep));
+
   return Object.entries(coverage).some(
     ([path, file]) => canonicalPath(path) === canonicalPath(authoredPath) && hasCoverageHits(file),
   );
@@ -389,9 +395,11 @@ function supportArtifactSourcesMatch(
   const expected = sources
     .map((source) => {
       const path = resolve(repoPath, source.replaceAll("/", sep));
+
       return process.platform === "win32" ? path.toLowerCase() : path;
     })
     .sort();
+
   return JSON.stringify(actual) === JSON.stringify(expected);
 }
 
@@ -412,31 +420,63 @@ function assertBootstrapCapture(hits: readonly CoverageArtifact[]): void {
   }
 }
 
-function assertInstalledCliCapture(hits: readonly CoverageArtifact[]): void {
-  const authoredPaths = [installedCliSource, installedCliChildSource].map((source) =>
-    canonicalPath(resolve(repoPath, source.replaceAll("/", sep))),
+function assertInstalledCliCapture(artifacts: RunArtifacts, runId: string): void {
+  const requiredPaths = [
+    installedCliSource,
+    installedCliChildSource,
+    installedCliSiblingSource("check"),
+  ].map((source) => canonicalPath(resolve(repoPath, source)));
+  const allowedPaths = new Set([
+    ...requiredPaths,
+    ...installedCliSiblingModules.map((module) =>
+      canonicalPath(resolve(repoPath, installedCliSiblingSource(module))),
+    ),
+  ]);
+  const prefix = runId + "-bun-tests-installed-cli-";
+  const uuid = "[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}";
+  const pattern = new RegExp(
+    "^" +
+      escapeRegularExpression(prefix) +
+      "([1-5])-" +
+      uuid +
+      "-hits-\\d+-\\d+-" +
+      uuid +
+      "\\.json$",
+    "u",
   );
-  const captures = hits.filter((artifact) => {
-    if (artifact.ownerId !== ownerId) return false;
+  const captures = artifacts.namedArtifacts.filter(({ name }) => name.startsWith(prefix));
+  const ordinals = new Set<number>();
 
+  for (const { name, artifact } of captures) {
+    const ordinal = Number(pattern.exec(name)?.[1]);
     const entries = Object.entries(artifact.coverage);
-    const entryPaths = entries.map(([path]) => canonicalPath(path));
-    return (
-      entries.length === authoredPaths.length &&
-      new Set(entryPaths).size === authoredPaths.length &&
-      authoredPaths.every((path) => entryPaths.includes(path)) &&
-      entries.every(
-        ([path, coverage]) =>
-          canonicalPath(coverage.path) === canonicalPath(path) && hasCoverageHits(coverage),
-      )
-    );
-  });
+    const paths = new Set(entries.map(([path]) => canonicalPath(path)));
 
-  if (captures.length !== 4) {
-    throw new Error(
-      `Installed CLI coverage expected four genuine child fragments with CLI and helper hits; found ${captures.length}`,
-    );
+    if (
+      !Number.isInteger(ordinal) ||
+      ordinals.has(ordinal) ||
+      artifact.kind !== "hits" ||
+      artifact.ownerId !== ownerId ||
+      artifact.runId !== runId ||
+      paths.size !== entries.length ||
+      requiredPaths.some((path) => !paths.has(path)) ||
+      entries.some(
+        ([path, coverage]) =>
+          !allowedPaths.has(canonicalPath(path)) ||
+          canonicalPath(path) !== canonicalPath(coverage.path) ||
+          !hasCoverageHits(coverage),
+      )
+    )
+      throw new Error("Installed CLI child coverage fragment is foreign or incomplete: " + name);
+
+    ordinals.add(ordinal);
   }
+
+  if (ordinals.size !== 5)
+    throw new Error(
+      "Installed CLI expected five genuine child fragments with check, CLI and helper hits; found " +
+        ordinals.size,
+    );
 }
 
 function assertConfiguredPluginBuildCapture(
@@ -511,6 +551,7 @@ function assertConfiguredPluginBuildCapture(
   const configuredGroups = configuredCandidates
     .flatMap((entry) => {
       const match = configuredGroupPattern.exec(entry.name);
+
       return match ? [{ ...entry, ordinal: Number(match[1]) }] : [];
     })
     .sort((left, right) => left.ordinal - right.ordinal);
@@ -524,11 +565,11 @@ function assertConfiguredPluginBuildCapture(
     throw new Error("Configured plugin CLI expected two distinct ordered child groups");
   }
 
-  const configuredArtifacts = new Set(configuredGroups.map(({ artifact }) => artifact));
   const sourcePairArtifacts = artifacts.hits.filter((artifact) => {
     if (artifact.ownerId !== ownerId) return false;
 
     const paths = Object.keys(artifact.coverage).map(canonicalPath);
+
     return (
       paths.length === authoredPaths.length &&
       new Set(paths).size === authoredPaths.length &&
@@ -536,7 +577,7 @@ function assertConfiguredPluginBuildCapture(
     );
   });
 
-  if (sourcePairArtifacts.length !== 2 + (installedCliMode ? 4 : 0)) {
+  if (sourcePairArtifacts.length !== 2) {
     throw new Error("Configured plugin CLI found missing or foreign CLI/helper hit groups");
   }
 
@@ -544,11 +585,7 @@ function assertConfiguredPluginBuildCapture(
     throw new Error("Configured plugin CLI group has an unexpected authored-source set");
   }
 
-  const installedArtifacts = sourcePairArtifacts.filter(
-    (artifact) => !configuredArtifacts.has(artifact),
-  );
-
-  if (installedCliMode) assertInstalledCliCapture(installedArtifacts);
+  if (installedCliMode) assertInstalledCliCapture(artifacts, runId);
 
   for (const { artifact } of configuredGroups) {
     if (
@@ -640,9 +677,9 @@ function assertCreatorCliCapture(
       Object.keys(artifact.coverage).some((path) => canonicalPath(path) === creatorEntryPath),
   );
 
-  if (creatorHits.length !== 8) {
+  if (creatorHits.length !== 15) {
     throw new Error(
-      `Creator CLI coverage expected eight genuine child fragments; found ${creatorHits.length}`,
+      `Creator CLI coverage expected fifteen genuine child fragments; found ${creatorHits.length}`,
     );
   }
 
@@ -817,7 +854,9 @@ function validateWorkerManifest(
       item.argv[2] === "--cwd" &&
       isAbsolute(String(item.argv[3])) &&
       (item.argv[4] === "--callbacks=readFile,fileExists" ||
-        item.argv[4] === "--callbacks=readFile,fileExists,directoryExists");
+        item.argv[4] === "--callbacks=readFile,fileExists,directoryExists" ||
+        item.argv[4] ===
+          "--callbacks=readFile,fileExists,directoryExists,getAccessibleEntries,realpath");
     const validExecutable =
       isRecord(item) &&
       expectedExecutablePath !== undefined &&
@@ -1007,6 +1046,7 @@ function validateWorkerPackageCapture(
 
   const isElysiaDistPath = (path: string) => {
     const normalized = path.replaceAll("\\", "/").toLowerCase();
+
     return (
       normalized.includes("/packages/elysia/dist/") ||
       normalized.includes("/node_modules/@hesperia/elysia/dist/")
@@ -1158,7 +1198,11 @@ function readRunResultArtifacts(
         JSON.parse(readFileSync(join(directory, "worker-invocations.json"), "utf8")),
         runId,
         population!,
-        captureContext?.elysiaTestPaths.includes("tests/compiler/imported-api.test.ts") ?? false,
+        captureContext?.elysiaTestPaths.some(
+          (path) =>
+            path === "tests/compiler/imported-api.test.ts" ||
+            path === "tests/tooling/analyze-project.test.ts",
+        ) ?? false,
       )
     : undefined;
 
@@ -1446,7 +1490,7 @@ function validateRunResultsBeforeSnapshot(
       installedCliMode,
     );
   } else if (installedCliMode) {
-    assertInstalledCliCapture(artifacts.hits);
+    assertInstalledCliCapture(artifacts, runId);
   }
 
   if (creatorCliMode) {
@@ -1571,6 +1615,7 @@ async function main(): Promise<void> {
       (elysiaWorkerOwnerTestPaths as readonly string[]).includes(path),
     );
     const expectedSources = inventoryCoverageSources(repoPath);
+
     runId = randomUUID();
     outputDirectory = resolve(outputRoot, runId);
 
@@ -1594,7 +1639,14 @@ async function main(): Promise<void> {
         directory: workerBuildDirectory,
         sources: expectedSources,
         ...(installedCliMode || configuredPluginMode
-          ? { exposePreparedSourcePaths: [installedCliSource] }
+          ? {
+              exposePreparedSourcePaths: [
+                installedCliSource,
+                ...(installedCliMode
+                  ? installedCliSiblingModules.map(installedCliSiblingSource)
+                  : []),
+              ],
+            }
           : {}),
         ...(workerMode || installedCliMode || configuredPluginMode
           ? {
@@ -1629,6 +1681,7 @@ async function main(): Promise<void> {
           [preparedWorkerPreload],
           workerPreloadSource,
         );
+
         bootstrapDirectory = workerBootstrap.directory;
         workerPreloadBootstrapPath = workerBootstrap.preloadPath;
       }
@@ -1670,6 +1723,7 @@ async function main(): Promise<void> {
         bootstrapSources.map((source) => prepareCoverageSource(source, repoPath)),
       );
       const bootstrap = createBootstrapPreload(runId, prepared);
+
       bootstrapDirectory = bootstrap.directory;
       testPreloadPath = bootstrap.preloadPath;
     }
@@ -1693,6 +1747,7 @@ async function main(): Promise<void> {
           [installedCliHelperSource],
           installedCliChildSource,
         );
+
         installedCliChildPreloadPath = childBootstrap.preloadPath;
       }
 
@@ -1719,6 +1774,7 @@ async function main(): Promise<void> {
           installedCliChildSource,
           "configured-plugin-build",
         );
+
         configuredPluginChildPreloadPath = childBootstrap.preloadPath;
         configuredPluginPreparedSources = [preparedCliSource, installedCliHelperSource];
       }
@@ -1739,11 +1795,13 @@ async function main(): Promise<void> {
         creatorHelperSource ??= await prepareCoverageSource(installedCliChildSource, repoPath);
       } else {
         const seeded = await seedCoverageSources(expectedSources, repoPath);
+
         creatorPopulation = seeded.population;
         creatorCanonicalSeedCoverage = seeded.coverage;
         const preparedBySource = new Map(
           seeded.prepared.map((prepared) => [prepared.relativePath, prepared] as const),
         );
+
         creatorPreparedSources = creatorCliSources.map((source) => {
           const prepared = preparedBySource.get(source);
 
@@ -1785,6 +1843,7 @@ async function main(): Promise<void> {
         installedCliChildSource,
         "creator-cli",
       );
+
       creatorCliChildPreloadPath = creatorBootstrap.preloadPath;
       creatorCliProfilePath = join(creatorBootstrap.directory, "creator-cli-profile.json");
 
@@ -1820,6 +1879,7 @@ async function main(): Promise<void> {
       HESPERIA_COVERAGE_CONTEXT: "coverage-runner",
       HESPERIA_COVERAGE_OWNER_ID: ownerId,
     };
+
     delete childEnvironment.BUN_OPTIONS;
     delete childEnvironment.NODE_OPTIONS;
     delete childEnvironment.HESPERIA_COVERAGE_OWNER_LAUNCHED;
@@ -1868,8 +1928,26 @@ async function main(): Promise<void> {
 
       childEnvironment.HESPERIA_COVERAGE_WORKER_TEMPLATE = workerTemplatePath!;
       childEnvironment.HESPERIA_COVERAGE_WORKER_OUTPUT_MAP = workerOutputMapPath!;
+      const siblings = Object.fromEntries(
+        installedCliSiblingModules.map((module) => {
+          const path = canonicalPath(resolve(repoPath, installedCliSiblingSource(module)));
+          const prepared = workerGraph!.preparedCoverageSources?.find(
+            (source) => canonicalPath(source.path) === path,
+          );
+
+          if (!prepared?.bootstrapHash)
+            throw new Error("Installed CLI graph omitted sibling runtime identity: " + module);
+
+          return [
+            module,
+            { hash: prepared.bootstrapHash, schema: preparedRuntimeSchema(prepared) },
+          ];
+        }),
+      );
+
       childEnvironment.HESPERIA_COVERAGE_INSTALLED_CLI_RUNTIME = JSON.stringify({
         hash: preparedCliSource.bootstrapHash,
+        siblings,
         schema: preparedRuntimeSchema(preparedCliSource),
         helperHash: installedCliHelperSource.bootstrapHash,
         helperSchema: preparedRuntimeSchema(installedCliHelperSource),
@@ -1944,6 +2022,7 @@ async function main(): Promise<void> {
     } finally {
       if (bootstrapDirectory) {
         const directory = bootstrapDirectory;
+
         bootstrapDirectory = undefined;
 
         rmSync(directory, { recursive: true, force: true });
@@ -2018,7 +2097,7 @@ async function main(): Promise<void> {
         installedCliMode,
       );
     } else if (installedCliMode && !installedCliCaptureValidatedBeforeSnapshot) {
-      assertInstalledCliCapture(artifacts.hits);
+      assertInstalledCliCapture(artifacts, runId);
     }
 
     if (creatorCliMode && !creatorCliCaptureValidatedBeforeSnapshot) {

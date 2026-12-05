@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import hashlib
 from dataclasses import replace
 import importlib.util
 import io
@@ -31,6 +32,21 @@ observer = importlib.util.module_from_spec(OBSERVER_SPEC)
 sys.modules[OBSERVER_SPEC.name] = observer
 
 OBSERVER_SPEC.loader.exec_module(observer)
+
+INSTALLED_ESLINT_PATH = pathlib.Path(__file__).parents[1] / "test-linux-installed-eslint.py"
+INSTALLED_ESLINT_SPEC = importlib.util.spec_from_file_location(
+    "hesperia_test_linux_installed_eslint", INSTALLED_ESLINT_PATH
+)
+
+if INSTALLED_ESLINT_SPEC is None or INSTALLED_ESLINT_SPEC.loader is None:
+    raise RuntimeError(f"Could not load the installed Linux ESLint observer at {INSTALLED_ESLINT_PATH}")
+
+installed_eslint = importlib.util.module_from_spec(INSTALLED_ESLINT_SPEC)
+sys.modules[INSTALLED_ESLINT_SPEC.name] = installed_eslint
+INSTALLED_ESLINT_SPEC.loader.exec_module(installed_eslint)
+
+if hashlib.sha256(OBSERVER_PATH.read_bytes()).hexdigest() != installed_eslint.OBSERVER_SHA256:
+    raise RuntimeError("The installed Linux ESLint observer does not pin the tested core observer")
 
 
 class NodeServiceProcHistoryTests(unittest.TestCase):
@@ -486,7 +502,13 @@ class RetainedGenerationTests(unittest.TestCase):
             with self.subTest(exit_stage=exit_stage):
                 self.check_zombie_leader_invalidates_image_until_pidfd_is_ready(exit_stage)
 
-    def check_zombie_leader_invalidates_image_until_pidfd_is_ready(self, exit_stage: str) -> None:
+        self.check_zombie_leader_invalidates_image_until_pidfd_is_ready(
+            "before-sample", "hesperia-language-server"
+        )
+
+    def check_zombie_leader_invalidates_image_until_pidfd_is_ready(
+        self, exit_stage: str, installed_role: str = "extension-host"
+    ) -> None:
         worker_read_fd, worker_release_fd = os.pipe()
         child_script = r'''import ctypes, os, sys
 libc = ctypes.CDLL(None)
@@ -528,10 +550,21 @@ libc.pthread_exit(None)
         child_read_fd_open = True
         argv_protection_requested = False
         argv_restored = False
+        fixture_host_generation = None
+        fixture_directory = tempfile.TemporaryDirectory()
+        language_server_entry = pathlib.Path(fixture_directory.name) / "language-server.js"
+        language_server_entry.write_bytes(b"fixture entry\n")
 
         try:
             process = subprocess.Popen(
-                [sys.executable, "-c", child_script, str(worker_read_fd), exit_stage],
+                [
+                    sys.executable,
+                    "-c",
+                    child_script,
+                    str(worker_read_fd),
+                    exit_stage,
+                    str(language_server_entry),
+                ],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -693,6 +726,220 @@ libc.pthread_exit(None)
 
             self.assertFalse(generation.check_exit())
 
+            if exit_stage == "before-sample":
+                observed_zombie = observer.ZombieProcSample(
+                    pid,
+                    "installed role zombie fixture",
+                    zombie_identities[0],
+                )
+                with tempfile.TemporaryDirectory() as temporary:
+                    root = pathlib.Path(temporary)
+                    host_marker = root / "host-generation.txt"
+                    if installed_role == "extension-host":
+                        host_pid = pid
+                        host_start_ticks = generation.start_ticks
+                        host_identity = (host_pid, host_start_ticks)
+                        roles = {"extension-host": pid}
+                        generations = {pid: generation}
+                    else:
+                        host_pid = os.getpid()
+                        host_proc, host_started_ns, host_finished_ns = observer.sample_proc(
+                            host_pid, "installed role zombie fixture marked parent"
+                        )
+                        host_start_ticks = int(host_proc["startTicks"])
+                        host_identity = (host_pid, host_start_ticks)
+                        host_pidfd = os.pidfd_open(host_pid, 0)
+                        fixture_host_generation = observer.Generation(
+                            host_pid,
+                            int(host_proc["ppid"]),
+                            host_start_ticks,
+                            host_pidfd,
+                            observer.utc_now(),
+                        )
+                        fixture_host_generation.observe(
+                            host_proc, host_started_ns, host_finished_ns
+                        )
+                        roles = {
+                            "extension-host": host_pid,
+                            installed_role: pid,
+                        }
+                        generations = {
+                            pid: generation,
+                            host_pid: fixture_host_generation,
+                        }
+
+                    host_marker.write_text(f"{host_pid} {host_start_ticks}\n", encoding="ascii")
+
+                    expected_roles = {
+                        "hostPidFile": str(host_marker),
+                        "codeExecutable": os.path.realpath(sys.executable),
+                        "codeCliScript": str(root / "no-code-cli.js"),
+                        "acceptanceDriver": str(root / "driver"),
+                        "host": str(root / "host.js"),
+                        "userData": str(root / "user-data"),
+                        "extensions": str(root / "extensions"),
+                        "languageServerEntry": str(language_server_entry),
+                        "eslintServerEntry": str(root / "eslintServer.js"),
+                    }
+
+                    retained_sample = generation._terminal_sample
+                    self.assertIsNotNone(retained_sample)
+
+                    self.assertEqual(
+                        installed_eslint.role_for(retained_sample[0], expected_roles, host_identity),
+                        installed_role,
+                    )
+
+                    installed_eslint.observe_roles(
+                        observer, expected_roles, generations, roles, {}
+                    )
+                    self.assertEqual(roles[installed_role], pid)
+                    self.assertEqual(generation.installedZombieSample["identity"]["state"], "Z")
+                    self.assertIn("priorSampleAt", generation.installedZombieSample)
+                    self.assertEqual(generation.installedZombieSample["role"], installed_role)
+
+                    host_marker.write_text(
+                        f"{host_pid} {host_start_ticks + 1}\n",
+                        encoding="ascii",
+                    )
+
+                    with self.assertRaisesRegex(observer.CaptureError, "marked|marker"):
+                        installed_eslint.observe_roles(
+                            observer, expected_roles, generations, roles, {}
+                        )
+
+                    host_marker.write_text(f"{host_pid} {host_start_ticks}\n", encoding="ascii")
+                    original_sample_proc = observer.sample_proc
+
+                    def lose_target_proc(target: int, stage: str = "native process observation"):
+                        if target == pid:
+                            raise FileNotFoundError(
+                                errno.ENOENT,
+                                "fixture lost /proc/cmdline",
+                                f"/proc/{pid}/cmdline",
+                            )
+
+                        return original_sample_proc(target, stage)
+
+                    with mock.patch.object(observer, "sample_proc", side_effect=lose_target_proc):
+                        with self.assertRaisesRegex(
+                            observer.CaptureError,
+                            r"FileNotFoundError: \[Errno 2\] fixture lost /proc/cmdline",
+                        ):
+                            installed_eslint.observe_roles(
+                                observer, expected_roles, generations, roles, {}
+                            )
+
+                    if installed_role == "hesperia-language-server":
+                        # The actual retained child and host stay pinned while the
+                        # executable reads simulate the observed pre-zombie gap.
+                        def lose_executable(target: int, stage: str = "native process observation"):
+                            if target == pid:
+                                raise observer.IncompleteProcExecutable(
+                                    pid,
+                                    stage,
+                                    {key: zombie_identities[0][key]
+                                     for key in ("pid", "tgid", "startTicks", "ppid")},
+                                    "fixture executable read returned ENOENT",
+                                )
+
+                            return original_sample_proc(target, stage)
+
+                        with mock.patch.object(observer, "sample_proc", side_effect=lose_executable):
+                            installed_eslint.observe_roles(observer, expected_roles, generations, roles, {})
+
+                            self.assertFalse(generation.current_image_complete)
+                            self.assertEqual(generation._terminal_sample, retained_sample)
+                            self.assertEqual(
+                                generation.installedIncompleteExecutableSample["kernelIdentity"]["startTicks"],
+                                generation.start_ticks,
+                            )
+
+                            with self.assertRaises(observer.IncompleteProcExecutable):
+                                installed_eslint.observe_roles(
+                                    observer,
+                                    expected_roles,
+                                    generations,
+                                    {"extension-host": host_pid, "eslint-language-server": pid},
+                                    {},
+                                )
+
+                        with self.assertRaisesRegex(observer.CaptureError, "no unique retained role"):
+                            installed_eslint.observe_roles(
+                                observer,
+                                expected_roles,
+                                generations,
+                                {"extension-host": host_pid},
+                                {},
+                            )
+
+                wrong_generation = observer.ZombieProcSample(
+                    pid,
+                    "installed role zombie wrong-generation control",
+                    {**zombie_identities[0], "startTicks": int(zombie_identities[0]["startTicks"]) + 1},
+                )
+
+                with self.assertRaisesRegex(
+                    observer.CaptureError,
+                    "PID generation changed while its pidfd was retained",
+                ):
+                    installed_eslint.defer_installed_role_zombie(
+                        observer,
+                        generation,
+                        wrong_generation,
+                        "installed role zombie wrong-generation control",
+                        installed_role,
+                        host_identity,
+                        roles,
+                        generations,
+                    )
+
+                wrong_parent = observer.ZombieProcSample(
+                    pid,
+                    "installed role zombie wrong-parent control",
+                    {**zombie_identities[0], "ppid": int(zombie_identities[0]["ppid"]) + 1},
+                )
+
+                with self.assertRaisesRegex(
+                    observer.CaptureError,
+                    "Retained process parent changed during zombie verification",
+                ):
+                    installed_eslint.defer_installed_role_zombie(
+                        observer,
+                        generation,
+                        wrong_parent,
+                        "installed role zombie wrong-parent control",
+                        installed_role,
+                        host_identity,
+                        roles,
+                        generations,
+                    )
+
+                missing_image = observer.Generation(
+                    generation.pid,
+                    generation.ppid,
+                    generation.start_ticks,
+                    generation.pidfd,
+                    generation.attached_at,
+                )
+
+                retained_generation = generations[generation.pid]
+                generations[generation.pid] = missing_image
+
+                with self.assertRaisesRegex(observer.CaptureError, "without a complete prior image"):
+                    installed_eslint.defer_installed_role_zombie(
+                        observer,
+                        missing_image,
+                        observed_zombie,
+                        "installed role zombie missing-image control",
+                        installed_role,
+                        host_identity,
+                        roles,
+                        generations,
+                    )
+
+                generations[generation.pid] = retained_generation
+
             generation.start_ticks += 1
             with self.assertRaises(observer.CaptureError):
                 observer.observe_retained_generation(generation)
@@ -718,6 +965,11 @@ libc.pthread_exit(None)
 
             self.assertFalse(generation.qualify_after_exec(transition))
         finally:
+            if fixture_host_generation is not None:
+                os.close(fixture_host_generation.pidfd)
+
+            fixture_directory.cleanup()
+
             if argv_protection_requested and not argv_restored and process is not None and process.poll() is None:
                 process.kill()
 
@@ -1104,6 +1356,153 @@ os._exit(0)
         finally:
             self.assertEqual(libc.prctl(36, previous_subreaper.value, 0, 0, 0), 0)
 
+    def test_incomplete_attachment_waits_for_original_traced_exit(self) -> None:
+        strace = shutil.which("strace")
+        self.assertIsNotNone(strace)
+
+        source = r'''import ctypes, os, sys
+pid = os.fork()
+if pid:
+    os.waitpid(pid, 0)
+    raise SystemExit(0)
+libc = ctypes.CDLL(None)
+worker_fd = int(sys.argv[1])
+START = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)
+def worker(_):
+    buffer = ctypes.create_string_buffer(1)
+    libc.read(worker_fd, buffer, 1)
+    return None
+callback = START(worker)
+thread = ctypes.c_ulong()
+if libc.pthread_create(ctypes.byref(thread), None, callback, None):
+    os._exit(1)
+print(os.getpid(), flush=True)
+sys.stdin.buffer.read(1)
+libc.pthread_exit(None)
+'''
+        for exit_stage in ("attachment", "retry", "retry-missing", "second-unverified"):
+            with self.subTest(exit_stage=exit_stage), tempfile.TemporaryDirectory() as temporary:
+                directory = pathlib.Path(temporary)
+                script = directory / "fixture.py"
+                script.write_text(source, encoding="utf-8")
+                prefix = "native-process-trace"
+                worker_read, worker_write = os.pipe()
+                process = None
+                cleanup_fd = None
+                pending: dict[int, observer.PendingTraceGeneration] = {}
+                admitted: dict[int, observer.Generation] = {}
+
+                try:
+                    process = subprocess.Popen(
+                        [strace, "-ff", "-ttt", "-v", "-s", "8192", "-e", "trace=%process",
+                         "-o", str(directory / prefix), "--", sys.executable, "-u", str(script), str(worker_read)],
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                        pass_fds=(worker_read,),
+                    )
+                    os.close(worker_read)
+                    worker_read = -1
+                    self.assertTrue(select.select([process.stdout], [], [], 5)[0])
+                    pid = int(process.stdout.readline())
+                    cleanup_fd = os.pidfd_open(pid, 0)
+                    exe_path = pathlib.Path("/proc") / str(pid) / "exe"
+                    original_readlink = os.readlink
+                    original_identity = observer.read_proc_kernel_identity
+                    released = False
+                    executable_reads = 0
+
+                    def missing_executable(path: object, *args: object, **kwargs: object) -> str:
+                        nonlocal executable_reads
+                        if pathlib.Path(path) == exe_path:
+                            executable_reads += 1
+                            if exit_stage != "second-unverified" or executable_reads > 1:
+                                raise FileNotFoundError(errno.ENOENT, "fixture incomplete executable", str(path))
+                        return original_readlink(path, *args, **kwargs)
+
+                    def identity(target: int, stage: str, **kwargs: object) -> dict[str, int | str]:
+                        nonlocal released
+                        if exit_stage == "second-unverified" and stage == "incomplete second /proc sample pidfd recheck":
+                            raise FileNotFoundError(errno.ENOENT, "fixture missing identity")
+                        target_stage = (
+                            "incomplete argv pidfd attachment" if exit_stage == "attachment"
+                            else "pending traced process before full /proc sample"
+                        )
+                        if target == pid and stage == target_stage and not released:
+                            if exit_stage == "retry-missing":
+                                released = True
+                                raise FileNotFoundError(errno.ENOENT, "fixture missing identity")
+                            process.stdin.write(b"x")
+                            process.stdin.flush()
+                            deadline = time.monotonic() + 5
+                            while True:
+                                current = original_identity(pid, "fixture zombie", allow_zombie=True)
+                                if current["state"] == "Z":
+                                    break
+                                self.assertLess(time.monotonic(), deadline)
+                                time.sleep(0.001)
+                            self.assertFalse(observer.pidfd_ready(cleanup_fd))
+                            released = True
+                        return original_identity(target, stage, **kwargs)
+
+                    with mock.patch.object(os, "readlink", side_effect=missing_executable), mock.patch.object(
+                        observer, "read_proc_kernel_identity", side_effect=identity
+                    ):
+                        if exit_stage == "second-unverified":
+                            with self.assertRaisesRegex(observer.CaptureError, "Could not recheck incomplete"):
+                                observer.open_generation(pid, pending)
+                            self.assertEqual(pending, {})
+                            self.assertFalse(observer.pidfd_ready(cleanup_fd))
+                            process.stdin.write(b"x")
+                            process.stdin.flush()
+                            os.write(worker_write, b"x")
+                            process.wait(timeout=5)
+                            continue
+                        self.assertIsNone(observer.open_generation(pid, pending))
+                        if exit_stage != "attachment":
+                            original_ticks = pending[pid].start_ticks
+                            pending[pid].start_ticks += 1
+                            with mock.patch.object(observer, "read_proc_kernel_identity", side_effect=original_identity):
+                                with self.assertRaisesRegex(observer.CaptureError, "PID generation changed"):
+                                    observer.retry_pending_trace_generation(pid, pending, admitted, None)
+                            pending[pid].start_ticks = original_ticks
+                            self.assertFalse(observer.retry_pending_trace_generation(pid, pending, admitted, None))
+
+                    self.assertTrue(released)
+                    attachment = pending[pid]
+                    self.assertTrue(attachment.exit_only)
+                    self.assertFalse(observer.pidfd_ready(attachment.pidfd))
+                    self.assertFalse(observer.retry_pending_trace_generation(pid, pending, admitted, None))
+                    self.assertEqual(admitted, {})
+                    if exit_stage == "retry-missing":
+                        process.stdin.write(b"x")
+                        process.stdin.flush()
+                    os.write(worker_write, b"x")
+                    process.wait(timeout=5)
+                    self.assertTrue(observer.pidfd_ready(attachment.pidfd))
+                    self.assertFalse(observer.retry_pending_trace_generation(pid, pending, admitted, None))
+                    trace = observer.scan_trace(directory, prefix, final=True)
+                    incomplete = dict(trace)
+                    incomplete["creations"] = {**trace["creations"], pid: []}
+                    self.assertFalse(observer.retry_pending_trace_generation(pid, pending, admitted, incomplete))
+                    self.assertTrue(observer.retry_pending_trace_generation(pid, pending, admitted, trace))
+                    self.assertEqual(admitted, {})
+                finally:
+                    with contextlib.suppress(OSError):
+                        os.write(worker_write, b"x")
+                    if process is not None and process.poll() is None:
+                        process.kill()
+                        process.wait(timeout=5)
+                    if process is not None:
+                        for stream in (process.stdin, process.stdout):
+                            if stream is not None:
+                                stream.close()
+                    for fd in (worker_read, worker_write, cleanup_fd):
+                        if fd is not None and fd >= 0:
+                            with contextlib.suppress(OSError):
+                                os.close(fd)
+                    for attachment in pending.values():
+                        with contextlib.suppress(OSError):
+                            os.close(attachment.pidfd)
+
     def test_initial_incomplete_sample_exit_before_pidfd_does_not_admit_generation(self) -> None:
         import errno
 
@@ -1303,7 +1702,10 @@ sys.stdin.buffer.read(1)
                         os.close(cleanup_pidfd)
 
     def test_failure_cleanup_drains_late_traced_children_without_signaling_foreign_generations(self) -> None:
-        for authority in ("retained-tracer", "changed-generation", "foreign-tracer"):
+        for authority in (
+            "retained-tracer", "changed-generation", "foreign-tracer",
+            "exit-only-retained", "exit-only-foreign", "missing-identity-retained", "pending-retained",
+        ):
             with self.subTest(authority=authority):
                 self.check_failure_cleanup_late_child(authority)
 
@@ -1456,6 +1858,35 @@ else:
                     forced: list[int] = []
                     errors: list[dict[str, object]] = []
 
+                    if authority == "pending-retained":
+                        pending[child_pid] = observer.PendingTraceGeneration(
+                            child_pid, int(identity["ppid"]), int(identity["startTicks"]),
+                            os.pidfd_open(child_pid, 0), observer.utc_now(),
+                        )
+                        observer.cleanup_pending_traced_generations(pending, forced, errors)
+                        self.assertEqual(errors, [])
+                        self.assertNotIn(child_pid, pending)
+                        self.assertIn(child_pid, forced)
+                        self.assertTrue(observer.pidfd_ready(child_fd))
+                        return
+
+                    if authority in ("exit-only-retained", "exit-only-foreign", "missing-identity-retained"):
+                        pending[child_pid] = observer.PendingTraceGeneration(
+                            child_pid, int(identity["ppid"]), int(identity["startTicks"]),
+                            os.pidfd_open(child_pid, 0), observer.utc_now(),
+                            exit_only=authority != "missing-identity-retained",
+                        )
+                        if authority == "missing-identity-retained":
+                            with mock.patch.object(observer, "read_proc_kernel_identity", side_effect=FileNotFoundError):
+                                observer.cleanup_pending_traced_generations(pending, forced, errors)
+                            self.assertTrue(errors)
+                            errors.clear()
+                        else:
+                            observer.cleanup_pending_traced_generations(pending, forced, errors)
+                        self.assertTrue(pending[child_pid].exit_only)
+                        self.assertNotIn(child_pid, forced)
+                        self.assertFalse(observer.pidfd_ready(child_fd))
+
                     if boundary is None:
                         observer.terminate_retained_generation(parent_generation, forced)
                     else:
@@ -1472,7 +1903,7 @@ else:
 
                     if authority == "changed-generation":
                         supervisor_generation.start_ticks += 1
-                    elif authority == "foreign-tracer":
+                    elif authority in ("foreign-tracer", "exit-only-foreign"):
                         selected_supervisor = unrelated
                         selected_generation = unrelated_generation
 
@@ -1604,7 +2035,7 @@ else:
 
                         return
 
-                    if authority != "retained-tracer":
+                    if authority in ("changed-generation", "foreign-tracer", "exit-only-foreign"):
                         expected_error = (
                             "PID generation changed while its pidfd was retained"
                             if authority == "changed-generation"
@@ -1872,7 +2303,18 @@ else:
     def test_retained_creator_sampled_after_child_birth_proves_reparenting(self) -> None:
         self.check_raw_only_creator_reparenting("posix-spawn", retain_creator=True)
 
-    def check_raw_only_creator_reparenting(self, creation: str, *, retain_creator: bool = False) -> None:
+    def test_retained_child_parent_change_requires_live_sample_and_raw_order(self) -> None:
+        self.check_raw_only_creator_reparenting(
+            "posix-spawn", retain_creator=True, retain_child_before_reparent=True
+        )
+
+    def check_raw_only_creator_reparenting(
+        self,
+        creation: str,
+        *,
+        retain_creator: bool = False,
+        retain_child_before_reparent: bool = False,
+    ) -> None:
         import ctypes
 
         strace = shutil.which("strace")
@@ -1897,6 +2339,8 @@ else:
         root_pid: int | None = None
         helper_pid: int | None = None
         child_pid: int | None = None
+        child_generation = None
+        late_parent_transition = None
         root_gate_write: int | None = None
         child_gate_write: int | None = None
         helper_gate_write: int | None = None
@@ -2051,6 +2495,15 @@ os.waitpid(anchor, 0)
 
                     helper_pidfd = helper_generation.pidfd
 
+                    if retain_child_before_reparent:
+                        child_generation = observer.open_generation(child_pid, {})
+
+                        self.assertIsNotNone(child_generation, "the live creator child was not retained")
+
+                        child_pidfd = child_generation.pidfd
+
+                        self.assertEqual(child_generation.ppid, helper_pid)
+
                     os.write(helper_gate_write, b"x")
                 elif creation == "fork":
                     trace_deadline = time.monotonic() + 5
@@ -2102,9 +2555,95 @@ os.waitpid(anchor, 0)
 
                 pending: dict[int, observer.PendingTraceGeneration] = {}
                 root_generation = observer.open_generation(root_pid, pending)
-                child_generation = observer.open_generation(child_pid, pending, pre_adoption_trace)
 
-                if pre_adoption_trace is not None:
+                if child_generation is None:
+                    child_generation = observer.open_generation(child_pid, pending, pre_adoption_trace)
+
+                if retain_child_before_reparent:
+                    self.assertIsNotNone(child_generation)
+                    self.assertEqual(child_generation.ppid, helper_pid)
+                    self.assertTrue(helper_generation.check_exit())
+                    capture_started_ns = time.time_ns()
+                    parent_first, _, _ = observer.sample_proc(os.getpid(), "late parent regression reaper sample")
+                    parent_first_stat = pathlib.Path("/proc/self/stat").read_text(encoding="utf-8")
+                    first_proc, _, _ = observer.sample_proc(
+                        child_pid, "late parent regression first child sample"
+                    )
+                    second_proc, second_started_ns, second_finished_ns = observer.sample_proc(
+                        child_pid, "late parent regression second child sample"
+                    )
+                    parent_second, _, _ = observer.sample_proc(
+                        os.getpid(), "late parent regression reaper stability sample"
+                    )
+                    parent_second_stat = pathlib.Path("/proc/self/stat").read_text(encoding="utf-8")
+                    capture_finished_ns = time.time_ns()
+                    parent_first_identity = {
+                        "pid": os.getpid(),
+                        "tgid": os.getpid(),
+                        "startTicks": parent_first["startTicks"],
+                        "ppid": parent_first["ppid"],
+                        "nspid": parent_first["nspid"],
+                        "nstgid": parent_first["nstgid"],
+                        "state": parent_first_stat[parent_first_stat.rfind(")") + 1 :].split()[0],
+                    }
+                    parent_second_identity = {
+                        "pid": os.getpid(),
+                        "tgid": os.getpid(),
+                        "startTicks": parent_second["startTicks"],
+                        "ppid": parent_second["ppid"],
+                        "nspid": parent_second["nspid"],
+                        "nstgid": parent_second["nstgid"],
+                        "state": parent_second_stat[parent_second_stat.rfind(")") + 1 :].split()[0],
+                    }
+                    init_status = {}
+
+                    for line in pathlib.Path("/proc/1/status").read_text(encoding="utf-8").splitlines():
+                        key, separator, value = line.partition(":")
+
+                        if separator:
+                            init_status[key] = value.strip()
+
+                    init_stat = pathlib.Path("/proc/1/stat").read_text(encoding="utf-8")
+                    init_fields = init_stat[init_stat.rfind(")") + 1 :].split()
+                    namespace = {
+                        "observerPid": os.getpid(),
+                        "observerNspid": parent_first["nspid"],
+                        "observerNstgid": parent_first["nstgid"],
+                        "initNspid": [int(value) for value in init_status["NSpid"].split()],
+                        "initNstgid": [int(value) for value in init_status["NStgid"].split()],
+                        "initStartTicks": int(init_fields[19]),
+                    }
+
+                    self.assertEqual(first_proc["ppid"], os.getpid())
+                    self.assertEqual(second_proc["ppid"], os.getpid())
+                    self.assertEqual(first_proc["startTicks"], child_generation.start_ticks)
+                    self.assertEqual(second_proc["startTicks"], child_generation.start_ticks)
+                    self.assertEqual(parent_first["startTicks"], parent_second["startTicks"])
+                    self.assertFalse(child_generation.check_exit())
+
+                    previous = child_generation.current_proc
+                    self.assertIsNotNone(previous)
+                    child_generation.observe(second_proc, second_started_ns, second_finished_ns)
+                    late_parent_transition = {
+                        "childPid": child_pid,
+                        "childStartTicks": child_generation.start_ticks,
+                        "originalParentPid": helper_pid,
+                        "newParentPid": os.getpid(),
+                        "sampleStartedAt": observer.utc_at_ns(capture_started_ns),
+                        "sampleFinishedAt": observer.utc_at_ns(capture_finished_ns),
+                        "before": {
+                            key: previous[key]
+                            for key in ("pid", "tgid", "startTicks", "ppid", "nspid", "nstgid")
+                        },
+                        "after": {
+                            key: second_proc[key]
+                            for key in ("pid", "tgid", "startTicks", "ppid", "nspid", "nstgid")
+                        },
+                        "newParentIdentitySamples": [parent_first_identity, parent_second_identity],
+                        "pidNamespace": namespace,
+                    }
+                    child_generation.parent_transitions.append(late_parent_transition)
+                elif pre_adoption_trace is not None:
                     self.assertIsNone(child_generation, "an adopted child was admitted before raw creator closure")
 
                     attachment = pending[child_pid]
@@ -2144,13 +2683,19 @@ os.waitpid(anchor, 0)
                 root_pidfd = root_generation.pidfd
                 child_pidfd = child_generation.pidfd
 
-                self.assertEqual(child_generation.ppid, os.getpid())
+                self.assertEqual(
+                    child_generation.ppid,
+                    helper_pid if retain_child_before_reparent else os.getpid(),
+                )
 
                 self.assertEqual(child_generation.start_ticks, adopted_identity["startTicks"])
 
                 first_parent_ns = observer.utc_time_ns(child_generation.parents[0]["observedAt"])
 
-                self.assertGreater(first_parent_ns, helper_terminal_ns)
+                if retain_child_before_reparent:
+                    self.assertLess(first_parent_ns, helper_terminal_ns)
+                else:
+                    self.assertGreater(first_parent_ns, helper_terminal_ns)
 
                 generations = {root_pid: root_generation, child_pid: child_generation}
 
@@ -2220,7 +2765,55 @@ os.waitpid(anchor, 0)
                     root_pid,
                 )
 
-                self.assertEqual(event["parentPid"], os.getpid())
+                if retain_child_before_reparent:
+                    self.assertEqual(event["parentPid"], helper_pid)
+                    accepted = observer.validate_late_parent_transition(
+                        child_generation,
+                        helper_generation,
+                        late_parent_transition,
+                        trace,
+                        {},
+                        raw_files,
+                    )
+                    self.assertEqual(accepted["newParentPid"], os.getpid())
+                    self.assertLess(
+                        accepted["creatorGroup"]["terminalNs"],
+                        observer.utc_time_ns(accepted["sampleStartedAt"]),
+                    )
+                    self.assertGreater(
+                        accepted["childGroup"]["terminalNs"],
+                        observer.utc_time_ns(accepted["sampleFinishedAt"]),
+                    )
+
+                    child_generation.parent_transitions = []
+
+                    with self.assertRaisesRegex(observer.CaptureError, "no live PPID sample"):
+                        observer.require_late_parent_sample_if_needed(
+                            child_generation, helper_generation, trace, {}
+                        )
+
+                    with self.assertRaisesRegex(observer.CaptureError, "no unique late parent transition sample"):
+                        observer.validate_late_parent_transition(
+                            child_generation,
+                            helper_generation,
+                            None,
+                            trace,
+                            {},
+                            raw_files,
+                        )
+
+                    child_generation.parent_transitions = [late_parent_transition]
+                    false_transition = {**late_parent_transition, "newParentPid": helper_pid}
+                    child_generation.parent_transitions = [false_transition]
+
+                    with self.assertRaisesRegex(observer.CaptureError, "disagrees with its retained generations"):
+                        observer.validate_late_parent_transition(
+                            child_generation, helper_generation, false_transition, trace, {}, raw_files
+                        )
+
+                    child_generation.parent_transitions = [late_parent_transition]
+                else:
+                    self.assertEqual(event["parentPid"], os.getpid())
 
                 self.assertEqual(event["creator"]["parentPid"], helper_pid)
 
@@ -2246,7 +2839,7 @@ os.waitpid(anchor, 0)
                             )
                     finally:
                         child_generation.ready_at = confirmed_ready_at
-                else:
+                elif not retain_child_before_reparent:
                     birth = trace["creations"][child_pid][0]
 
                     self.assertGreater(
@@ -2355,6 +2948,54 @@ os.waitpid(anchor, 0)
                         pass
 
                 self.assertEqual(libc.prctl(36, previous_subreaper.value, 0, 0, 0), 0)
+
+
+class InstalledHesperiaRoleTests(unittest.TestCase):
+    def test_inherited_server_argv_requires_the_marked_direct_parent(self) -> None:
+        expected = {
+            "codeExecutable": "/editor/code",
+            "codeCliScript": "/editor/cli.js",
+            "languageServerEntry": "/app/node_modules/@hesperia/language-server/dist/cli.js",
+            "nativeRole": "oxlint-language-server",
+            "oxlintNodeExecutable": "/node",
+            "oxlintBin": "/app/node_modules/oxlint/bin/oxlint",
+        }
+        process = {"executablePath": "/bun", "argv": ["/bun", expected["languageServerEntry"]], "ppid": 3292}
+
+        self.assertEqual(installed_eslint.role_for(process, expected, (3292, 6803)), "hesperia-language-server")
+        self.assertIsNone(installed_eslint.role_for(process, expected, None))
+        self.assertIsNone(installed_eslint.role_for({**process, "ppid": 3366}, expected, (3292, 6803)))
+
+    def test_raw_server_exec_is_unique_and_created_by_marked_host(self) -> None:
+        entry = "/app/node_modules/@hesperia/language-server/dist/cli.js"
+        event = {"path": "/bun", "argv": ["/bun", entry], "trace": {"file": "trace.3366"}, "startNs": 120, "completionNs": 125}
+        creator = {"parentTid": 3292, "thread": False, "startNs": 110, "completionNs": 130}
+        trace = {
+            "execs": {3366: [event], 3420: [{"path": "/tsc", "argv": ["/tsc", "--api"]}]},
+            "creations": {3366: [creator], 3420: [{"parentTid": 3366, "thread": False}]},
+        }
+
+        # The child's exec may complete before a vfork-style creator returns.
+        self.assertIs(installed_eslint.require_unique_hesperia_exec(observer, trace, entry, 3292, 3366, 100, 200), event)
+
+        with self.assertRaisesRegex(observer.CaptureError, "direct marked host"):
+            installed_eslint.require_unique_hesperia_exec(observer, trace, entry, 4000, 3366, 100, 200)
+
+        duplicate = {**trace, "execs": {**trace["execs"], 3500: [event]}}
+
+        with self.assertRaisesRegex(observer.CaptureError, "not unique"):
+            installed_eslint.require_unique_hesperia_exec(observer, duplicate, entry, 3292, 3366, 100, 200)
+
+        for bad_event, host_exec_end, host_end in (
+            ({**event, "startNs": 109}, 100, 200),
+            (event, 110, 200),
+            (event, 100, 110),
+        ):
+            with self.subTest(bad_event=bad_event, host_exec_end=host_exec_end, host_end=host_end):
+                wrong = {**trace, "execs": {**trace["execs"], 3366: [bad_event]}}
+
+                with self.assertRaisesRegex(observer.CaptureError, "impossible creator timing"):
+                    installed_eslint.require_unique_hesperia_exec(observer, wrong, entry, 3292, 3366, host_exec_end, host_end)
 
 
 class TracedFilesTests(unittest.TestCase):

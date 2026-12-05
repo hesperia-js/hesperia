@@ -7,6 +7,7 @@ export {
   defineComponent,
   dynamic,
   element,
+  scalarElement,
   mount,
   region,
   text,
@@ -63,3 +64,5 @@ export type {
   StyleOwnerId,
   TargetEntryPreparation,
 } from "./style.ts";
+
+export type { GeneratedAssetRoot, ResolvedGeneratedAssets } from "./generated-assets.ts";
