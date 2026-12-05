@@ -10,6 +10,7 @@ import json
 import os
 import pathlib
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -653,24 +654,31 @@ def sample_oxlint_binding(pid: int, expected: dict[str, str]) -> dict[str, Any] 
     return None
 
 
+def observation_pids(preferred_pid: int | None):
+    if preferred_pid is not None:
+        yield preferred_pid
+
+    for item in os.scandir("/proc"):
+        if item.name.isdigit():
+            pid = int(item.name)
+            if pid != preferred_pid:
+                yield pid
+
+
 def observe_roles(
     observer: Any,
     expected: dict[str, str],
     generations: dict[int, Any],
     roles: dict[str, int],
     tid_groups: dict[int, int],
+    preferred_pid: int | None = None,
 ) -> None:
     try:
         host_generation = read_host_generation(pathlib.Path(expected["hostPidFile"]))
     except (OSError, ValueError) as error:
         raise observer.CaptureError(f"Could not read the installed test host generation: {error}") from error
 
-    for item in os.scandir("/proc"):
-        if not item.name.isdigit():
-            continue
-
-        pid = int(item.name)
-
+    for pid in observation_pids(preferred_pid):
         if pid in generations:
             generation = generations[pid]
 
@@ -1006,17 +1014,42 @@ def run_traced(
         timed_out = False
 
         while process.poll() is None and time.monotonic() < deadline:
+            host_to_watch = None
+
             if expected_roles is not None:
+                native_role = expected_roles.get("nativeRole", "eslint-language-server")
+                native_server = generations.get(roles.get(native_role, -1))
+                host = generations.get(roles.get("extension-host", -1))
+                preferred_pid = None
+
+                if (
+                    native_server is not None and host is not None
+                    and native_server.ppid == host.pid
+                    and not native_server.parent_transitions
+                    and not native_server.check_exit()
+                ):
+                    if host.check_exit():
+                        preferred_pid = native_server.pid
+                    else:
+                        host_to_watch = host
+
                 try:
-                    observe_roles(observer, expected_roles, generations, roles, tid_groups)
+                    observe_roles(observer, expected_roles, generations, roles, tid_groups, preferred_pid)
                 except observer.CaptureError as error:
                     observation_error = str(error)
                     break
 
-            try:
-                process.wait(timeout=POLL_SECONDS)
-            except subprocess.TimeoutExpired:
-                pass
+            if host_to_watch is not None:
+                # The native server can retire before the next periodic scan after its host exits.
+                ready = select.poll()
+                ready.register(supervisor.pidfd, select.POLLIN)
+                ready.register(host_to_watch.pidfd, select.POLLIN)
+                ready.poll(int(POLL_SECONDS * 1000))
+            else:
+                try:
+                    process.wait(timeout=POLL_SECONDS)
+                except subprocess.TimeoutExpired:
+                    pass
 
         if process.poll() is None:
             timed_out = observation_error is None
