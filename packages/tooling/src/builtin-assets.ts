@@ -345,9 +345,19 @@ function htmlNodes(node: DefaultTreeAdapterTypes.ChildNode): MarkupNode[] {
 function parseSVGDocument(source: string): MarkupNode[] {
   const roots: MarkupNode[] = [];
   const stack: MarkupElement[] = [];
+  let textRunParent: MarkupElement | undefined;
+  let textRunNode: MarkupText | undefined;
+
+  const closeTextRun = (): void => {
+    textRunParent = undefined;
+    textRunNode = undefined;
+  };
+
   const parser = new SaxNamespaceParser(
     {
       startTag(name, attributes) {
+        closeTextRun();
+
         const node: MarkupElement = {
           kind: "element",
           name: xmlName(name),
@@ -368,11 +378,31 @@ function parseSVGDocument(source: string): MarkupNode[] {
       },
 
       endTag() {
+        closeTextRun();
+
         stack.pop();
       },
 
+      textRunBoundary() {
+        closeTextRun();
+      },
+
       text(value) {
-        if (value) (stack.at(-1)?.children ?? roots).push({ kind: "text", value });
+        if (!value) return;
+
+        const parent = stack.at(-1);
+
+        if (textRunNode && textRunParent === parent) {
+          textRunNode.value += value;
+          return;
+        }
+
+        const textNode: MarkupText = { kind: "text", value };
+
+        (parent?.children ?? roots).push(textNode);
+
+        textRunParent = parent;
+        textRunNode = textNode;
       },
     },
     { dtd: "prohibit", maxElementDepth: 128, maxNamespacePrefixes: 128 },
@@ -380,6 +410,7 @@ function parseSVGDocument(source: string): MarkupNode[] {
 
   try {
     parser.parse(source);
+    closeTextRun();
   } catch (error) {
     throw new TypeError(
       `Invalid standalone SVG/XML: ${error instanceof Error ? error.message : String(error)}`,
