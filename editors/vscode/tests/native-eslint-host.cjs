@@ -263,13 +263,11 @@ async function run() {
     route = vscode.Uri.joinPath(folder.uri, "src", "routes", "+page.tsx");
 
     assert.equal(hash(readFileSync(route.fsPath)), expected.beforeSha256);
-    let document = await vscode.workspace.openTextDocument(route);
+    const firstDocument = await vscode.workspace.openTextDocument(route);
 
-    if (useOxlint) {
-      receipt.initialLanguage = document.languageId;
-      await vscode.window.showTextDocument(document, { preview: false });
-      document = await waitForHesperiaLanguage(route);
-    }
+    receipt.initialLanguage = firstDocument.languageId;
+    await vscode.window.showTextDocument(firstDocument, { preview: false });
+    const document = await waitForHesperiaLanguage(route);
 
     receipt.openedLanguage = document.languageId;
     assert.equal(document.languageId, "hesperia-tsx");

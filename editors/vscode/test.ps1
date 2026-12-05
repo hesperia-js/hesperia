@@ -1527,16 +1527,19 @@ try {
         'source.organizeImports' = 'never'
       }
       'eslint.validate' = @('hesperia-tsx')
-      'files.associations' = [ordered]@{
-        '**/src/routes/+page.tsx' = 'hesperia-tsx'
-      }
     }
     [System.IO.File]::WriteAllText((Join-Path $testRoot '.vscode\settings.json'), ($workspaceSettings | ConvertTo-Json -Depth 5), [System.Text.UTF8Encoding]::new($false))
   } else {
     Set-Content -LiteralPath (Join-Path $testRoot '.vscode\settings.json') -Encoding UTF8 -Value '{"js/ts.tsserver.automaticTypeAcquisition.enabled":false}'
   }
 
-  $appConfig = if ($nativeOxlintMode) { '{}' } else { '' }
+  $appConfig = if ($nativeEslintMode) {
+    '{"lint":{"engine":"eslint"}}'
+  } elseif ($nativeOxlintMode) {
+    '{}'
+  } else {
+    ''
+  }
   [System.IO.File]::WriteAllText((Join-Path $testRoot 'hesperia.config.json'), $appConfig)
 
   Set-Content -LiteralPath (Join-Path $testRoot 'tsconfig.json') -Encoding UTF8 -Value '{"compilerOptions":{"strict":true,"skipLibCheck":true,"lib":["ESNext","DOM"],"target":"ESNext","module":"ESNext","moduleResolution":"Bundler","types":[]}}'

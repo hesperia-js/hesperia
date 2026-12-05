@@ -30,7 +30,7 @@ OXC_VSIX_SHA256 = "71ee8da00a2d4c5d6ee6f17387c4a59b383a3c865c8003eb31ce88b07ecc8
 OXC_VERSION = "1.64.1"
 OXC_MANIFEST_SHA256 = "1eecde58f77df8c4b44f1442613742e02e61e6d9f84f334f9dd7a9ea78ea9d31"
 OXC_CLIENT_SHA256 = "5f3c096e099dd7854358b2278bf0dc7bc64d74296cc6812999294fff2a1930ef"
-COLD_HOST_SHA256 = "a78167d37f3289a0bc0e55715cd2ca7cfb36d7ae60e377ec68aaaff181d0c3ed"
+COLD_HOST_SHA256 = "e58114ce0b0162d8dbba38042691956825ddcd283593ccadcbeebe60b0de31ab"
 PAGE_BEFORE_SHA256 = "02a1ff39c54db3d07af65389d14fceda08fec00cd2269a02d9f97534cd50d7f7"
 PAGE_AFTER_SHA256 = "2d7caf8104734e502bd33cbaea1252e436a331ff5833172ecda5902115a37ba5"
 ESLINT_CONFIG_SHA256 = "77e9af6851fadbb4f05a9a1569410c3b011af83c0e5b0ac2943cf93208d315a4"
@@ -1682,7 +1682,8 @@ def main() -> int:
             write_json(app / config_name, {"rules": {"object-shorthand": "warn"}})
         else:
             shutil.copyfile(fixture / config_name, app / config_name)
-        (app / "hesperia.config.json").write_text("{}" if use_oxlint else "", encoding="utf-8")
+        app_config = "{}" if use_oxlint else '{"lint":{"engine":"eslint"}}'
+        (app / "hesperia.config.json").write_text(app_config, encoding="utf-8")
         (app / "tsconfig.json").write_text(
             '{"compilerOptions":{"strict":true,"skipLibCheck":true,"lib":["ESNext","DOM"],"target":"ESNext","module":"ESNext","moduleResolution":"Bundler","types":[]}}',
             encoding="utf-8",
@@ -1715,10 +1716,7 @@ def main() -> int:
                 "oxc.path.node": oxlint_identity["node"],
             })
         else:
-            settings.update({
-                "eslint.validate": ["hesperia-tsx"],
-                "files.associations": {"**/src/routes/+page.tsx": "hesperia-tsx"},
-            })
+            settings["eslint.validate"] = ["hesperia-tsx"]
         write_json(vscode_dir / "settings.json", settings)
 
         if sha256_file(route) != PAGE_BEFORE_SHA256:
