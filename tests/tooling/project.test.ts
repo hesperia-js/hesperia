@@ -424,6 +424,109 @@ export default route({ load: () => "server", render: {
     },
   );
 
+  test("an unmarked V4 rebuild keeps its previous mount and asset binding", async () => {
+    const root = await temporaryProject();
+
+    await mkdir(join(root, "src/routes"), { recursive: true });
+    await writeBrowserStaticPolicy(root);
+    await writeFile(
+      join(root, "hesperia.config.json"),
+      JSON.stringify({
+        mountURL: "/",
+        target: { version: 1, runtime: "browser", profile: "static" },
+      }),
+    );
+    await writeFile(
+      join(root, "src/routes/+page.tsx"),
+      "export default function Page() { return <main>Legacy V4 binding</main>; }",
+    );
+    await writeFile(
+      join(root, "app.tsx"),
+      "export default function App() { return <html><head></head><body>Built once</body></html>; }",
+    );
+
+    const first = await prepareBuild(root);
+    const output = await writeBuild(root, first);
+    const recordPath = join(output, "hesperia-build.json");
+    const legacyRecord = JSON.parse(await readFile(recordPath, "utf8")) as {
+      control: { hosting: { standaloneMountURL: string } };
+      deploymentOrigin?: unknown;
+    };
+
+    expect(legacyRecord.control.hosting.standaloneMountURL).toBe("/");
+    expect(Object.hasOwn(legacyRecord, "deploymentOrigin")).toBe(true);
+
+    // Keep the real V4 capture and remove only the additive key emitted by the newer writer.
+    delete legacyRecord.deploymentOrigin;
+
+    const legacyBytes = JSON.stringify(legacyRecord, null, 2) + "\n";
+
+    await writeFile(recordPath, legacyBytes);
+
+    const legacy = await readTargetedBuild(output);
+
+    if (!("deployment" in legacy)) throw new Error("Expected unmarked V4 deployment");
+
+    expect(await readFile(recordPath, "utf8")).toBe(legacyBytes);
+    expect(Object.hasOwn(JSON.parse(legacyBytes), "deploymentOrigin")).toBe(false);
+    expect(legacy.deployment.mountPathname).toBe("/");
+    expect(legacy.deployment.generatedAssets.root).toEqual({
+      kind: "path",
+      pathname: "/_hesperia/",
+    });
+    const previousAssets = legacy.deployment.generatedAssets;
+
+    await writeFile(
+      join(root, "hesperia.config.json"),
+      JSON.stringify({
+        mountURL: "/dashboard",
+        target: { version: 1, runtime: "browser", profile: "static" },
+      }),
+    );
+
+    const second = await prepareBuild(root);
+
+    expect(second.hosting.standaloneMountURL).toBe("/dashboard");
+    await writeBuild(root, second);
+
+    const rebuilt = await readTargetedBuild(output);
+
+    if (!("deployment" in rebuilt)) throw new Error("Expected rebuilt V4 deployment");
+
+    expect(rebuilt.control.hosting.standaloneMountURL).toBe("/dashboard");
+    expect(rebuilt.deployment.mountPathname).toBe("/");
+    expect(rebuilt.deployment.generatedAssets).toEqual(previousAssets);
+
+    const preview = await previewProject(root, 0);
+
+    try {
+      const rootDocument = await fetch(new URL("/", preview.url), {
+        headers: { accept: "text/html" },
+      });
+
+      expect(rootDocument.status).toBe(200);
+      await rootDocument.arrayBuffer();
+
+      const changedMount = await fetch(new URL("/dashboard", preview.url), {
+        headers: { accept: "text/html" },
+      });
+
+      expect(changedMount.status).toBe(404);
+      await changedMount.arrayBuffer();
+    } finally {
+      await preview.close();
+    }
+
+    const rebuiltRecord = JSON.parse(await readFile(recordPath, "utf8")) as {
+      deploymentOrigin?: unknown;
+    };
+
+    expect(rebuiltRecord.deploymentOrigin).toEqual({
+      mount: "unknown",
+      generatedAssetRoot: "unknown",
+    });
+  });
+
   test("browser preview serves retained assets at their published paths", async () => {
     const root = await temporaryProject();
 

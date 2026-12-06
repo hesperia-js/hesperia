@@ -50,7 +50,7 @@ export default route({
 
 Descendant declarations can add constraints. A missing or conflicting field stops production admission. The browser/static target only provides complete client rendering and mounting, so it rejects a policy that requires server rendering, static generation, progressive delivery, or hydration. It also rejects request-time `load` and `headers` declarations.
 
-For a custom server, load a target-bound build with `readTargetedBuild` and pass the result to `createTargetedHost` from `@hesperia/hosting`. Use the returned browser resource's `host` to handle requests, and close the resource after its response bodies have been consumed or canceled. The older `readBuild` and `createHost` path accepts the legacy build format, not this target-bound record. The generated Elysia starter currently uses that older path, so omit `target` when using its server.
+For a custom server, load a target-bound build with `readTargetedBuild` and pass the result to `createTargetedHost` from `@hesperia/hosting`. Use the returned browser resource's `host` to handle requests, and close the resource after its response bodies have been consumed or canceled. The older `readBuild` and `createHost` path remains available for legacy build records; it does not accept this target-bound record. The generated Elysia starter now selects `browser/static` for the Hesperia frontend and serves it through the V4 browser resource. Its Elysia routes remain a separate custom API server; this does not declare a native Bun/Elysia production target.
 
 Node/fetch, Bun/Elysia, Bun/Hono, and Workerd/module-worker declarations are recognized, but their target profiles are unavailable. Selecting one stops the build; the declaration does not enable server rendering.
 
