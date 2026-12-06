@@ -21,6 +21,8 @@ test("a parked page task updates active shared data and eviction cancels it", as
       "app.config.ts",
       "app.tsx",
       "api.ts",
+      "hesperia.config.json",
+      "src/routes/+route.ts",
       "src/routes/+page.tsx",
       "src/routes/other/+page.tsx",
       "src/routes/evict/+page.tsx",

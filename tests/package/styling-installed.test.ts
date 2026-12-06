@@ -316,6 +316,11 @@ test("packed PostCSS, Tailwind, and StyleX work in an installed development and 
     );
 
     await writeFile(
+      join(application, "src/routes/+route.ts"),
+      await readFile(join(stylingFixtureRoot, "src/routes/+route.ts"), "utf8"),
+    );
+
+    await writeFile(
       join(application, "hesperia.config.ts"),
       await readFile(join(stylingFixtureRoot, "hesperia.config.ts"), "utf8"),
     );

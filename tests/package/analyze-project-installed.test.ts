@@ -109,6 +109,8 @@ test("packed packages run an installed analyzeProject plugin against one pinned 
 
     await copyFixture("src/routes/+page.tsx");
 
+    await copyFixture("src/routes/+route.ts");
+
     await copyFile(
       join(applicationFixture, "analysis.config.ts"),
       join(application, "hesperia.config.ts"),

@@ -4,7 +4,17 @@ import { readPinnedAeoliaVersion } from "./package-manifest.ts";
 import { suppliedReleaseArchive } from "./release-candidate.ts";
 import { chromium } from "playwright";
 import { createRequire } from "node:module";
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import {
+  copyFile,
+  cp,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
@@ -167,6 +177,16 @@ test("packed hosting serves legacy mounts and renders a browser/static capture i
 
     await run(application, "install", "--ignore-scripts");
 
+    const buildDirectory = join(application, ".hesperia", "build");
+    const migrationError =
+      "Production builds require an explicit target in hesperia.config.ts or hesperia.config.json.";
+
+    await expect(stat(buildDirectory)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(run(application, cli, "build")).rejects.toThrow(migrationError);
+    await expect(stat(buildDirectory)).rejects.toMatchObject({ code: "ENOENT" });
+
+    await cp(join(hostingFixtures, "v1-capture-browser"), buildDirectory, { recursive: true });
+
     const require = createRequire(join(application, "package.json"));
 
     expect(require.resolve("@hesperia/hosting")).toContain(
@@ -245,6 +265,7 @@ test("packed hosting serves legacy mounts and renders a browser/static capture i
       readonly rootURL: string;
       readonly dashboardURL: string;
       readonly hosting: {
+        readonly version: 1;
         readonly standaloneMountURL: string;
         readonly assets: readonly {
           readonly path: string;
@@ -253,6 +274,8 @@ test("packed hosting serves legacy mounts and renders a browser/static capture i
         }[];
       };
     };
+
+    expect(serving.hosting.version).toBe(1);
 
     expect(serving.hosting.standaloneMountURL).toBe("/dashboard");
 
@@ -454,6 +477,13 @@ export default route({ guard, render: {
   ssg: "forbidden", hydration: "forbidden",
 } });`,
     );
+
+    const recordPath = join(application, ".hesperia", "build", "hesperia-build.json");
+    const legacyRecord = await readFile(recordPath);
+
+    await expect(run(application, cli, "build")).rejects.toThrow(migrationError);
+
+    expect(await readFile(recordPath)).toEqual(legacyRecord);
 
     await writeFile(
       join(application, "hesperia.config.json"),

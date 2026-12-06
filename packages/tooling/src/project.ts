@@ -670,6 +670,14 @@ async function prepareBuildLocalAttempt(
 
   const configuration = await readConfiguration(root);
   signal?.throwIfAborted();
+
+  if (!development && !configuration.target)
+    throw new ProjectError(
+      "Production builds require an explicit target in hesperia.config.ts or hesperia.config.json. " +
+        "Declare the deployment target. For a browser-only static application, use target: " +
+        '{ version: 1, runtime: "browser", profile: "static" }.',
+    );
+
   let productionTarget:
     | Exclude<ResolvedProductionTarget, { readonly kind: "unavailable" }>
     | undefined;
@@ -687,9 +695,6 @@ async function prepareBuildLocalAttempt(
 
     if (!development) productionTarget = target;
   }
-
-  if (!development && !configuration.target && existsSync(resolve(root, ".hesperia/build")))
-    await withBuildPublication(root, cleanUnpublishedCaptures);
 
   const authored = await readProject(root);
   signal?.throwIfAborted();

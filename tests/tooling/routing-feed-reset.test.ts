@@ -19,6 +19,8 @@ async function verifyFeedReset(group: "continuation" | "terminal"): Promise<void
     for (const filename of [
       "app.tsx",
       "api.ts",
+      "hesperia.config.json",
+      "src/routes/+route.ts",
       "src/routes/+page.tsx",
       "src/routes/other/+page.tsx",
       "src/routes/terminal/+page.tsx",

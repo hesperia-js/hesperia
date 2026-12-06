@@ -140,6 +140,7 @@ hesperia.config.ts              TypeScript alternative with plugins (use one con
 hesperia.d.ts                   Generated route types; do not edit
 src/
   routes/
+    +route.ts                   Browser/static rendering policy for this route tree
     +page.tsx                   /
     +layout.tsx                 Shared wrapper for all routes
     +loading.tsx                Default loading view
@@ -353,6 +354,27 @@ export default function NotFound() {
 
 When no page matches a URL, Hesperia looks for an applicable not-found file, including nested ones for matching branches. A root file provides the application-wide fallback. Without one, an unmatched route raises a fault. This is browser presentation; it does not configure an HTTP 404 response from a server.
 
+## Production route policy: `+route.ts`
+
+A production build needs a selected rendering policy for every page. Put this policy in `src/routes/+route.ts` to select browser/static rendering for the route tree. Descendant routes inherit it unless they declare another policy.
+
+```ts
+// src/routes/+route.ts
+import { route } from "hesperia/routing";
+
+export default route({
+  render: {
+    clientRender: "required",
+    ssr: "forbidden",
+    stream: "forbidden",
+    ssg: "forbidden",
+    hydration: "forbidden",
+  },
+});
+```
+
+This root declaration selects rendering behavior. A descendant `+route.ts` can separately declare a navigation guard.
+
 ## Navigation rules: `+route.ts`
 
 ```ts
@@ -364,7 +386,7 @@ const guard = () => redirect("/todos");
 export default route({ guard });
 ```
 
-Place this beside `src/routes/old-todos/+page.tsx` to redirect that page before its content is prepared. A guard can return `true` to allow navigation, `false` to veto it, or `redirect(...)`; async results are also accepted. Parent branch guards apply to descendants. The guard must be a referenced binding, as above.
+This descendant declaration adds a redirect guard; it does not replace the root render policy. Place this beside `src/routes/old-todos/+page.tsx` to redirect that page before its content is prepared. A guard can return `true` to allow navigation, `false` to veto it, or `redirect(...)`; async results are also accepted. Parent branch guards apply to descendants. The guard must be a referenced binding, as above.
 
 ```tsx
 // src/routes/old-todos/+page.tsx
@@ -402,7 +424,16 @@ Use `hesperia.config.json` or `hesperia.config.ts` at the application root. The 
 
 If you create the file before choosing settings, put `{}` in it. A blank file is invalid JSON. The editor reports that error on the config file while retaining code navigation with the last valid settings or defaults; command-line checking and builds require the file to be repaired.
 
-An absent file uses these defaults:
+A production build requires an explicit target. This guide uses browser/static rendering:
+
+```json
+{
+  "allowUnsafeHTML": false,
+  "target": { "version": 1, "runtime": "browser", "profile": "static" }
+}
+```
+
+An absent file uses these setting defaults. It does not select a production target:
 
 ```json
 {
@@ -420,7 +451,7 @@ An absent file uses these defaults:
 | `allowUnsafeHTML`             | Boolean; defaults to `false`. Enables compilation of the explicit unsafe raw-HTML operation. It does not sanitize HTML or suppress runtime enforcement and development warnings. Ordinary JSX does not need it.                        |
 | `allowUnsafeEmbed`            | Boolean; defaults to `false`. Allows an Embed rooted in this compiled project to request sandbox tokens beyond `allow-scripts`; the Embed must list each requested token. Direct mounts without compiled project policy remain strict. |
 | `mountURL`                    | Path-only application prefix; defaults to `/`. It prefixes route navigation and the generated `/_hesperia/` asset namespace; for example, `/dashboard` uses `/dashboard/_hesperia/`. It cannot include a query or fragment.            |
-| `target`                      | Optional deployment declaration. Use `{ "version": 1, "runtime": "browser", "profile": "static" }` for a target-bound browser build. Native targets are unavailable.                                                                   |
+| `target`                      | Required for production builds. Use `{ "version": 1, "runtime": "browser", "profile": "static" }` for a browser-only static build. Native targets are unavailable.                                                                     |
 | `resolutionOverrides.browser` | An object mapping exact import names to replacement modules for browser checking and builds. Defaults to an empty map. If `resolutionOverrides` is supplied, its `browser` object is required.                                         |
 | `public`                      | Explicit fixed browser values, imported from `hesperia/config/public`. The check/build command generates their declarations.                                                                                                           |
 

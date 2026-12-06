@@ -30,9 +30,10 @@ test("generated async routes wait for public query data and restore the cached n
   try {
     const sourceFiles = [
       "app.tsx",
+      "hesperia.config.json",
       "api.ts",
       "router-diagnostics.ts",
-      "src/routes/+layout.tsx",
+      "src/routes/+route.ts",
       "src/routes/+error.tsx",
       "src/routes/+page.tsx",
       "src/routes/+loading.tsx",

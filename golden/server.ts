@@ -1,8 +1,18 @@
-import { realpath } from "node:fs/promises";
-import { resolve } from "node:path";
-import { createHost, type ApplicationHost, type CapturedBuild } from "@hesperia/hosting";
-import { BROWSER_MODULE_PRELOADS_ASSET } from "@hesperia/hosting/internal";
-import { prepareBuild } from "@hesperia/tooling/project-service";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import {
+  createHost,
+  createTargetedHost,
+  readTargetedBuild,
+  type ApplicationHost,
+  type CapturedBuild,
+} from "@hesperia/hosting";
+import {
+  BROWSER_MODULE_PRELOADS_ASSET,
+  BROWSER_STATIC_ROUTING_ASSET,
+} from "@hesperia/hosting/internal";
+import { prepareBuild, writeBuild } from "@hesperia/tooling/project-service";
 import { verifyAeoliaInputs } from "./verify-aeolia-inputs";
 import { verifyWorkspacePackages } from "./verify-packages";
 
@@ -16,41 +26,35 @@ if (!Number.isInteger(port) || port < 1 || port > 65535) {
   throw new Error("HESPERIA_GOLDEN_PORT must be an integer between 1 and 65535");
 }
 
-const componentCssBuild = await prepareBuild(resolve(import.meta.dir, "fixtures/component-css"));
-const checklistBuild = await prepareBuild(resolve(import.meta.dir, "fixtures/checklist"));
-const publicValuesBuild = await prepareBuild(resolve(import.meta.dir, "fixtures/public-values"));
+const fixtureHosts: {
+  readonly basePath: string;
+  readonly generatedBase: string;
+  readonly host: ApplicationHost;
+  readonly files: ReadonlyMap<string, Blob>;
+}[] = [];
+
+for (const name of ["component-css", "checklist", "public-values"]) {
+  const generatedBase = `/_hesperia/golden/${name}/`;
+  const fixture = await openProductionFixture(
+    resolve(import.meta.dir, "fixtures", name),
+    "/",
+    generatedBase,
+  );
+
+  fixtureHosts.push({ basePath: `/${name}`, generatedBase, ...fixture });
+}
+
 const optionalStylingRoot = resolve(import.meta.dir, "fixtures/optional-styling");
 const optionalStylingDevelopmentBuild = await prepareBuild(optionalStylingRoot, true);
-const optionalStylingProductionBuild = await prepareBuild(optionalStylingRoot, false);
 const optionalStylingDevelopmentHost = await createHost(
   captureHostingBuild(optionalStylingDevelopmentBuild),
   { mountURL: "/optional-styling/development" },
 );
-const optionalStylingProductionHost = await createHost(
-  captureHostingBuild(optionalStylingProductionBuild),
-  { mountURL: "/optional-styling/production" },
+const { host: optionalStylingProductionHost } = await openProductionFixture(
+  optionalStylingRoot,
+  "/optional-styling/production",
+  "/optional-styling/production/_hesperia/",
 );
-const fixtureHosts: readonly {
-  readonly appId: string;
-  readonly basePath: string;
-  readonly host: ApplicationHost;
-}[] = [
-  {
-    appId: "component-css",
-    basePath: "/component-css",
-    host: await createHost(captureHostingBuild(componentCssBuild)),
-  },
-  {
-    appId: "checklist",
-    basePath: "/checklist",
-    host: await createHost(captureHostingBuild(checklistBuild)),
-  },
-  {
-    appId: "public-values",
-    basePath: "/public-values",
-    host: await createHost(captureHostingBuild(publicValuesBuild)),
-  },
-];
 const componentCssFrame =
   '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Component CSS mount document</title></head><body><section id="first-target"></section><section id="second-target"></section><section id="control-target"></section></body></html>';
 const assetContentTypes: Readonly<Record<string, string>> = {
@@ -59,6 +63,41 @@ const assetContentTypes: Readonly<Record<string, string>> = {
   json: "application/json; charset=utf-8",
   map: "application/json; charset=utf-8",
 };
+
+async function openProductionFixture(root: string, mountURL: string, generatedBase: string) {
+  const prepared = await prepareBuild(root);
+  const publicationRoot = await mkdtemp(join(tmpdir(), "hesperia-golden-publication-"));
+
+  try {
+    const output = await writeBuild(publicationRoot, prepared, {
+      mountURL,
+      generatedAssets: { baseURL: generatedBase },
+    });
+    const captured = await readTargetedBuild(output);
+
+    if (
+      !("deployment" in captured) ||
+      captured.version !== 4 ||
+      captured.control.kind !== "browser" ||
+      captured.deployment.mountPathname !== mountURL ||
+      captured.deployment.generatedAssets.root.kind !== "path" ||
+      captured.deployment.generatedAssets.root.pathname !== generatedBase
+    )
+      throw new Error(`Golden production fixture has an unexpected deployment: ${root}`);
+
+    const resource = await createTargetedHost(captured);
+
+    if (resource.kind !== "browser") {
+      await resource.close();
+
+      throw new Error(`Golden production fixture returned a non-browser host: ${root}`);
+    }
+
+    return { host: resource.host, files: captured.inventory.files };
+  } finally {
+    await rm(publicationRoot, { recursive: true, force: true });
+  }
+}
 
 function captureHostingBuild(build: Awaited<ReturnType<typeof prepareBuild>>): CapturedBuild {
   const files = new Map<string, Blob>();
@@ -78,10 +117,11 @@ function captureHostingBuild(build: Awaited<ReturnType<typeof prepareBuild>>): C
 
 const browserAssets = new Map<string, Blob>();
 
-for (const build of [componentCssBuild, checklistBuild, publicValuesBuild]) {
-  for (const [pathname, asset] of build.files) {
-    // Each host reads its own preload manifest from the captured build.
-    if (!pathname.startsWith("/assets/") || pathname === BROWSER_MODULE_PRELOADS_ASSET) continue;
+for (const { files } of fixtureHosts) {
+  for (const [pathname, asset] of files) {
+    // The target hosts own these fixed-name, fixture-specific manifests.
+    if (pathname === BROWSER_MODULE_PRELOADS_ASSET || pathname === BROWSER_STATIC_ROUTING_ASSET)
+      continue;
 
     const previous = browserAssets.get(pathname);
 
@@ -120,22 +160,10 @@ function fixtureHostForPath(pathname: string) {
   );
 }
 
-function fixtureHostForRequest(request: Request) {
-  const appCookie = request.headers
-    .get("cookie")
-    ?.split(";")
-    .map((value) => value.trim())
-    .find((value) => value.startsWith("hesperia-golden-host="));
-  const appId = appCookie?.slice("hesperia-golden-host=".length);
-  return fixtureHosts.find((fixture) => fixture.appId === appId);
-}
-
-function withFixtureHostCookie(response: Response, appId: string): Response {
+function withoutCaching(response: Response): Response {
   const headers = new Headers(response.headers);
 
   headers.set("cache-control", "no-store");
-
-  headers.set("set-cookie", `hesperia-golden-host=${appId}; Path=/; SameSite=Lax`);
 
   return new Response(response.body, {
     status: response.status,
@@ -292,15 +320,14 @@ const server = Bun.serve({
 
     if (optionalStylingResponse) return optionalStylingResponse;
 
-    // Root-mounted hosts share this URL, but each wrapper imports a different startup asset.
-    if (pathname === "/_hesperia/startup.js") {
-      const fixture = fixtureHostForRequest(request);
-      return fixture?.host.handle(request) ?? new Response(null, { status: 404 });
-    }
+    const managedFixture = fixtureHosts.find(({ generatedBase }) =>
+      pathname.startsWith(generatedBase),
+    );
 
-    if (pathname.startsWith("/_hesperia/assets/")) {
-      const logicalPath = `/assets/${pathname.slice("/_hesperia/assets/".length)}`;
-      return browserAsset(logicalPath) ?? new Response(null, { status: 404 });
+    if (managedFixture) {
+      const response = managedFixture.host.handle(request);
+
+      return response ? withoutCaching(response) : new Response(null, { status: 404 });
     }
 
     if (pathname === "/_hesperia" || pathname.startsWith("/_hesperia/"))
@@ -311,7 +338,7 @@ const server = Bun.serve({
     if (fixture) {
       const response = fixture.host.handle(request);
 
-      if (response) return withFixtureHostCookie(response, fixture.appId);
+      if (response) return withoutCaching(response);
     }
 
     if (pathname === "/component-css-frame") {

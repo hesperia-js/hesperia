@@ -1053,7 +1053,31 @@ test("analyzeProject consumes a pinned server root and emits its declared browse
 
   await linkFrameworkPackages(root);
 
-  await mkdir(join(root, "src"), { recursive: true });
+  await mkdir(join(root, "src", "routes"), { recursive: true });
+
+  await writeFile(
+    join(root, "src", "routes", "+page.tsx"),
+    `export default function Page() {
+  return <main>Plugin analysis</main>;
+}
+`,
+  );
+
+  await writeFile(
+    join(root, "src", "routes", "+route.ts"),
+    `import { route } from "hesperia/routing";
+
+export default route({
+  render: {
+    clientRender: "required",
+    ssr: "forbidden",
+    stream: "forbidden",
+    ssg: "forbidden",
+    hydration: "forbidden",
+  },
+});
+`,
+  );
 
   const appFilename = join(root, "app.tsx");
 
@@ -1140,7 +1164,10 @@ const leaseProbe: Plugin = {
     return {};
   },
 };
-export default defineConfig({ plugins: [plugin, leaseProbe] });
+export default defineConfig({
+  target: { version: 1, runtime: "browser", profile: "static" },
+  plugins: [plugin, leaseProbe],
+});
 `;
 
   await writeFile(join(root, "hesperia.config.ts"), config);

@@ -13,6 +13,7 @@ import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
+  readBuild,
   readTargetedBuild,
   type InProcessTargetedDeploymentCapturedBuildV4,
 } from "../../packages/hosting/src/index.ts";
@@ -40,7 +41,7 @@ function sha256(bytes: Uint8Array): string {
   return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
 }
 
-test("one production build serves root and nested hosts without changing its assets", async () => {
+test("one historical V1 capture serves root and nested previews without changing its assets", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-hosting-production-"));
 
   roots.push(root);
@@ -51,79 +52,41 @@ test("one production build serves root and nested hosts without changing its ass
 
   await writeFile(join(root, "hesperia.config.json"), JSON.stringify({ mountURL: "/dashboard" }));
 
-  await writeFile(
-    join(root, "app.tsx"),
-    await readFile(join(import.meta.dir, "fixtures/applications/production-host/app.tsx"), "utf8"),
-  );
+  const fixture = join(import.meta.dir, "../package/fixtures/applications/hosting");
 
-  await writeFile(
-    join(root, "app.css"),
-    await readFile(join(import.meta.dir, "fixtures/applications/production-host/app.css"), "utf8"),
-  );
+  for (const path of [
+    "app.tsx",
+    "app.css",
+    "src/routes/+route.ts",
+    "src/routes/+page.tsx",
+    "src/routes/home.css",
+    "src/routes/early/+page.tsx",
+    "src/routes/early/early.css",
+  ]) {
+    await writeFile(join(root, path), await readFile(join(fixture, path)));
+  }
 
-  await writeFile(
-    join(root, "src/routes/+route.ts"),
-    await readFile(
-      join(import.meta.dir, "fixtures/applications/production-host/src/routes/+route.ts"),
-      "utf8",
-    ),
-  );
+  const buildDirectory = join(root, ".hesperia", "build");
 
-  await writeFile(
-    join(root, "src/routes/+page.tsx"),
-    await readFile(
-      join(import.meta.dir, "fixtures/applications/production-host/src/routes/+page.tsx"),
-      "utf8",
-    ),
-  );
+  await cp(join(fixture, "v1-capture-browser"), buildDirectory, { recursive: true });
 
-  await writeFile(
-    join(root, "src/routes/home.css"),
-    await readFile(
-      join(import.meta.dir, "fixtures/applications/production-host/src/routes/home.css"),
-      "utf8",
-    ),
-  );
+  const build = await readBuild(buildDirectory);
 
-  await writeFile(
-    join(root, "src/routes/early/+page.tsx"),
-    await readFile(
-      join(import.meta.dir, "fixtures/applications/production-host/src/routes/early/+page.tsx"),
-      "utf8",
-    ),
-  );
-
-  await writeFile(
-    join(root, "src/routes/early/early.css"),
-    await readFile(
-      join(import.meta.dir, "fixtures/applications/production-host/src/routes/early/early.css"),
-      "utf8",
-    ),
-  );
-
-  const build = await prepareBuild(root).catch((error: unknown) => {
-    if (typeof error === "object" && error !== null && "diagnostics" in error)
-      throw new Error(
-        `Mounted production fixture diagnostics: ${JSON.stringify(error.diagnostics)}`,
-        { cause: error },
-      );
-
-    throw error;
-  });
-
-  expect(build.diagnostics).toStrictEqual([]);
-
+  expect(build.hosting.version).toBe(1);
+  expect(build.hosting.mode).toBe("production");
   expect(build.hosting.standaloneMountURL).toBe("/dashboard");
 
-  await writeBuild(root, build);
-
   const record = JSON.parse(
-    await readFile(join(root, ".hesperia", "build", "hesperia-build.json"), "utf8"),
+    await readFile(join(buildDirectory, "hesperia-build.json"), "utf8"),
   ) as {
+    readonly version: 1;
     readonly routeGuards: Readonly<Record<string, string>>;
     readonly routeTable: string;
     readonly hosting: typeof build.hosting;
   };
+
+  expect(record.version).toBe(1);
+  expect(Object.hasOwn(record.hosting, "publicFiles")).toBe(false);
 
   expect(record.hosting).toStrictEqual(build.hosting);
 
@@ -149,7 +112,7 @@ test("one production build serves root and nested hosts without changing its ass
     )
   ).join("\n");
 
-  expect(emittedJavaScript).not.toContain("SERVER_ROUTE_MARKER");
+  expect(emittedJavaScript).not.toContain("INSTALLED_SERVER_ROUTE_MARKER");
 
   let rootServer: ProjectServer | undefined;
 
@@ -270,7 +233,7 @@ test("one production build serves root and nested hosts without changing its ass
 
       expect(response.status).toBe(200);
 
-      expect(await response.text()).not.toContain("SERVER_ROUTE_MARKER");
+      expect(await response.text()).not.toContain("INSTALLED_SERVER_ROUTE_MARKER");
     }
 
     const earlyStyle = stylesheetAssets.find((asset) => asset.path.includes("early"));
@@ -319,15 +282,15 @@ test("one production build serves root and nested hosts without changing its ass
 
       await page.addInitScript(() => {
         const observed = window as unknown as {
-          __r13FirstRender?: { color: string; sheets: { href: string; ready: boolean }[] };
+          __historicalV1FirstRender?: { color: string; sheets: { href: string; ready: boolean }[] };
         };
 
         const observer = new MutationObserver(() => {
-          if (observed.__r13FirstRender || !document.querySelector(".early-proof")) return;
+          if (observed.__historicalV1FirstRender || !document.querySelector(".early-proof")) return;
 
           const sheets = [...document.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]')];
 
-          observed.__r13FirstRender = {
+          observed.__historicalV1FirstRender = {
             color: getComputedStyle(document.querySelector(".early-proof")!).color,
             sheets: sheets.map((link) => ({ href: link.href, ready: Boolean(link.sheet) })),
           };
@@ -350,7 +313,7 @@ test("one production build serves root and nested hosts without changing its ass
 
       await page
         .waitForFunction(
-          () => document.querySelector(".early-proof")?.textContent === "R13 early route",
+          () => document.querySelector(".early-proof")?.textContent === "Installed early route",
           null,
           { timeout: 10_000 },
         )
@@ -371,9 +334,12 @@ test("one production build serves root and nested hosts without changing its ass
         () =>
           (
             window as unknown as {
-              __r13FirstRender?: { color: string; sheets: { href: string; ready: boolean }[] };
+              __historicalV1FirstRender?: {
+                color: string;
+                sheets: { href: string; ready: boolean }[];
+              };
             }
-          ).__r13FirstRender,
+          ).__historicalV1FirstRender,
       );
 
       expect(firstRender?.color).toBe("rgb(17, 34, 51)");

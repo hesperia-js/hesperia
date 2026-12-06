@@ -32,10 +32,19 @@ export default function App() { return <html><head></head><body></body></html>; 
   return root;
 }
 
+async function writeBrowserStaticTarget(root: string): Promise<void> {
+  await writeFile(
+    join(root, "hesperia.config.json"),
+    JSON.stringify({ target: { version: 1, runtime: "browser", profile: "static" } }),
+  );
+}
+
 test("browser builds reject value imports of server-only route declarations", async () => {
   const root = await project('import route from "./src/routes/+route.ts"; console.log(route);');
 
   try {
+    await writeBrowserStaticTarget(root);
+
     expect(await captureRejection(prepareBuild(root))).toMatchObject({
       diagnostics: expect.arrayContaining([
         expect.objectContaining({
@@ -138,6 +147,8 @@ test("the emitted check command rejects an unreachable route guard before browse
       join(root, "src/routes/+route.ts"),
       'import { route } from "hesperia/routing"; export default route({ guard: () => true });',
     );
+
+    await writeBrowserStaticTarget(root);
 
     const child = Bun.spawn(
       [process.execPath, resolve(import.meta.dir, "../../packages/tooling/dist/cli.js"), "check"],

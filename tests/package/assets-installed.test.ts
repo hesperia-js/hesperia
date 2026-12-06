@@ -106,6 +106,8 @@ test("packed packages render built-in asset views in all three browser engines",
 
     await copyFixture("src/routes/+page.tsx");
 
+    await copyFixture("src/routes/+route.ts");
+
     const manifestPath = join(application, "package.json");
 
     const manifest = JSON.parse(await readFile(manifestPath, "utf8"));

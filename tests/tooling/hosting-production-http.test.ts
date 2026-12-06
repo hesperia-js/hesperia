@@ -17,6 +17,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { readTargetedBuild, type BrowserStaticBinding } from "../../packages/hosting/src/index.ts";
 import {
   prepareBuild,
   prepareDevelopmentBuild,
@@ -89,6 +90,7 @@ async function createProjectRoot(
   prefix: string,
   format: ConfigurationFormat,
   mountURL = "/",
+  target?: BrowserStaticBinding["declaration"],
 ): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), prefix));
 
@@ -111,16 +113,45 @@ async function createProjectRoot(
     "export default function Home() { return <main>Public file host</main>; }\n",
   );
 
+  await writePublicFixtureConfiguration(root, format, mountURL, target);
+
+  return root;
+}
+
+async function writePublicFixtureConfiguration(
+  root: string,
+  format: ConfigurationFormat,
+  mountURL: string,
+  target?: BrowserStaticBinding["declaration"],
+): Promise<void> {
+  if (target) {
+    await writeFile(
+      join(root, "src", "routes", "+route.ts"),
+      `import { route } from "hesperia/routing";
+
+export default route({
+  render: {
+    clientRender: "required",
+    ssr: "forbidden",
+    stream: "forbidden",
+    ssg: "forbidden",
+    hydration: "forbidden",
+  },
+});
+`,
+    );
+  }
+
+  const configuration = target ? { mountURL, target } : { mountURL };
+
   if (format === "typescript") {
     await writeFile(
       join(root, "hesperia.config.ts"),
-      `import { defineConfig } from "@hesperia/tooling";\nexport default defineConfig(${JSON.stringify({ mountURL })});\n`,
+      `import { defineConfig } from "@hesperia/tooling";\nexport default defineConfig(${JSON.stringify(configuration)});\n`,
     );
   } else {
-    await writeFile(join(root, "hesperia.config.json"), JSON.stringify({ mountURL }));
+    await writeFile(join(root, "hesperia.config.json"), JSON.stringify(configuration));
   }
-
-  return root;
 }
 
 interface PublicFileFixture {
@@ -976,6 +1007,7 @@ test("production captures public bytes through worker and in-process builds", as
       `hesperia-public-${label}-`,
       project.format,
       project.mountURL,
+      { version: 1, runtime: "browser", profile: "static" },
     );
     const publicRoot = join(root, "public");
 
@@ -1018,7 +1050,7 @@ test("production captures public bytes through worker and in-process builds", as
       await rm(join(root, "source-files"), { recursive: true, force: true });
     }
 
-    await writeBuild(root, build);
+    const output = await writeBuild(root, build);
 
     await rm(join(root, "src"), { recursive: true, force: true });
 
@@ -1029,6 +1061,15 @@ test("production captures public bytes through worker and in-process builds", as
     await rm(join(root, "hesperia.config.json"), { force: true });
 
     await rm(join(root, "hesperia.d.ts"), { force: true });
+
+    expect(await readTargetedBuild(output)).toMatchObject({
+      version: 4,
+      control: {
+        kind: "browser",
+        productionTarget: { descriptorIdentity: "hesperia.target/browser-static/1" },
+        hosting: { version: 2 },
+      },
+    });
 
     let rootServer: ProjectServer | undefined;
 
@@ -1079,7 +1120,11 @@ test("production captures public bytes through worker and in-process builds", as
 }, 150_000);
 
 test("public collisions reject before replacing the last published build", async () => {
-  const root = await createProjectRoot("hesperia-public-collision-", "json");
+  const root = await createProjectRoot("hesperia-public-collision-", "json", "/", {
+    version: 1,
+    runtime: "browser",
+    profile: "static",
+  });
   const publicRoot = join(root, "public");
   const retained = new Uint8Array([0x6c, 0x61, 0x73, 0x74]);
 
@@ -1087,10 +1132,19 @@ test("public collisions reject before replacing the last published build", async
 
   await writeFile(join(publicRoot, "retained.bin"), retained);
 
-  await writeBuild(root, await prepareBuild(root));
+  const output = await writeBuild(root, await prepareBuild(root));
 
   const recordPath = join(root, ".hesperia", "build", "hesperia-build.json");
   const publishedRecord = await readFile(recordPath);
+
+  expect(await readTargetedBuild(output)).toMatchObject({
+    version: 4,
+    control: {
+      kind: "browser",
+      productionTarget: { descriptorIdentity: "hesperia.target/browser-static/1" },
+      hosting: { version: 2 },
+    },
+  });
 
   await mkdir(join(root, "src", "routes", "about"), { recursive: true });
 
@@ -1418,12 +1472,6 @@ async function verifyDevelopmentPublicFiles(format: ConfigurationFormat): Promis
     await rm(join(publicRoot, "second.bin"), { force: true });
 
     await waitForPublicMiss(nextEvent, new URL("/second.bin", server.url), signal);
-
-    const empty = await prepareBuild(root);
-
-    expect(empty.hosting.version).toBe(1);
-
-    expect("publicFiles" in empty).toBe(false);
   } finally {
     deadline?.close();
 
@@ -1431,6 +1479,34 @@ async function verifyDevelopmentPublicFiles(format: ConfigurationFormat): Promis
 
     await server?.close();
   }
+
+  await writePublicFixtureConfiguration(root, format, "/", {
+    version: 1,
+    runtime: "browser",
+    profile: "static",
+  });
+
+  const empty = await prepareBuild(root);
+
+  expect(empty.hosting.mode).toBe("production");
+
+  expect(empty.hosting.version).toBe(1);
+
+  expect("publicFiles" in empty).toBe(false);
+
+  const output = await writeBuild(root, empty);
+  const captured = await readTargetedBuild(output);
+
+  expect(captured).toMatchObject({
+    version: 4,
+    control: {
+      kind: "browser",
+      productionTarget: { descriptorIdentity: "hesperia.target/browser-static/1" },
+      hosting: { version: 1, mode: "production" },
+    },
+  });
+
+  expect("publicFiles" in captured.inventory).toBe(false);
 }
 
 test("development updates public files through worker and in-process builds", async () => {

@@ -1,5 +1,6 @@
 import { defineConfig } from "@hesperia/tooling";
 export default defineConfig({
+  target: { version: 1, runtime: "browser", profile: "static" },
   public: { SETTINGS: { palette: "packed plugin data", flags: [true, undefined] } },
   plugins: [
     {
