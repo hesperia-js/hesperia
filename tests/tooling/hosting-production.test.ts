@@ -2198,3 +2198,796 @@ test("one captured browser graph serves native generated resources at same-origi
     await provider.close();
   }
 }, 120_000);
+
+test("mounted public HTML wins over a dynamic route during in-app navigation", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-public-navigation-"));
+
+  roots.push(root);
+
+  await cp(join(import.meta.dir, "fixtures/applications/generated-assets"), root, {
+    recursive: true,
+  });
+  await linkFrameworkPackages(root);
+  await writeFile(
+    join(root, "hesperia.config.json"),
+    JSON.stringify({
+      mountURL: "/shop",
+      target: { version: 1, runtime: "browser", profile: "static" },
+    }),
+  );
+  await mkdir(join(root, "src/routes/objects/[name]"), { recursive: true });
+  await mkdir(join(root, "public/objects"), { recursive: true });
+  await writeFile(
+    join(root, "src/routes/+page.tsx"),
+    `import { navigation } from "hesperia/navigation";
+
+type Cancellation = "stage" | "reload";
+
+function observeCancellation(target: URL, info: object, cancellation: Cancellation) {
+  const native = window.navigation;
+  const physicalEntry = () => {
+    const entry = native.currentEntry;
+
+    return {
+      url: location.href,
+      state: history.state,
+      length: history.length,
+      key: entry?.key,
+      id: entry?.id,
+      index: entry?.index,
+    };
+  };
+
+  let stageEvents = 0;
+  let reloadEvents = 0;
+  let action = null as ReturnType<typeof physicalEntry> | null;
+  let stagesAtAction = 0;
+  let reloadPrevented = false;
+
+  const observe = (event: NavigateEvent) => {
+    if (!event.isTrusted || event.destination.url !== target.href) return;
+
+    if (event.navigationType === "push" && event.destination.sameDocument) {
+      stageEvents++;
+
+      if (cancellation === "stage" && stageEvents === 1) {
+        history.pushState(null, "", target.href);
+        action = physicalEntry();
+        stagesAtAction = stageEvents;
+      }
+
+      return;
+    }
+
+    if (event.navigationType !== "reload") return;
+
+    reloadEvents++;
+
+    if (
+      cancellation === "reload" &&
+      reloadEvents === 1 &&
+      !event.destination.sameDocument &&
+      event.info === info
+    ) {
+      action = physicalEntry();
+      stagesAtAction = stageEvents;
+      event.preventDefault();
+      reloadPrevented = event.defaultPrevented;
+    }
+  };
+
+  native.addEventListener("navigate", observe);
+
+  return (result: ReturnType<typeof navigation.navigate>) => {
+    void Promise.allSettled([result.committed, result.finished]).then((outcomes) => {
+      native.removeEventListener("navigate", observe);
+
+      sessionStorage.setItem("public-fragment-cancellation", JSON.stringify({
+        action,
+        stageEvents,
+        stagesAtAction,
+        reloadEvents,
+        reloadPrevented,
+        outcomes: outcomes.map((outcome) => ({
+          status: outcome.status,
+          name: outcome.status === "rejected" && outcome.reason instanceof DOMException
+            ? outcome.reason.name
+            : null,
+        })),
+      }));
+    });
+  };
+}
+
+export default function Page() {
+  const visit = (disposition: "push" | "replace", fragment: string, cancellation?: Cancellation) => {
+    const info = { source: "public-fragment" };
+    const target = new URL("/shop/objects/guide.html?sample=1" + fragment, window.location.origin);
+    const state = { source: "navigation-state" };
+
+    if (cancellation) {
+      const record = observeCancellation(target, info, cancellation);
+
+      record(navigation.navigate(target, { history: disposition, info, state }));
+
+      return;
+    }
+
+    navigation.addEventListener("navigate", (event) => {
+      if (event.navigationType !== "reload") return;
+
+      sessionStorage.setItem("public-fragment-reload", JSON.stringify({
+        infoMatches: event.info === info,
+        state: event.destination.getState(),
+        url: event.destination.url,
+        sameDocument: event.destination.sameDocument,
+      }));
+    }, { once: false });
+
+    const result = navigation.navigate(target, { history: disposition, info, state });
+
+    void result.committed.catch(() => undefined);
+    void result.finished.catch(() => undefined);
+  };
+
+  return <main><a id="public-link" href="/shop/objects/guide.html">Guide</a><a id="neighbor-link" href="/shop/objects/other">Other</a><a id="fragment-link" href="/shop/objects/guide.html?sample=1#next">Fragment</a><button id="fragment-push" on:click={() => visit("push", "#next")}>Push</button><button id="fragment-replace" on:click={() => visit("replace", "#")}>Replace</button><button id="fragment-cancel-stage" on:click={() => visit("push", "#next", "stage")}>Supersede stage</button><button id="fragment-cancel-reload" on:click={() => visit("push", "#next", "reload")}>Cancel reload</button></main>;
+}
+`,
+  );
+  await writeFile(
+    join(root, "src/routes/objects/[name]/+page.tsx"),
+    `export default function ObjectPage() { return <main id="dynamic-route">Dynamic route</main>; }
+`,
+  );
+  const publicHTML =
+    '<!doctype html><html><body><main id="public-guide">Public guide</main></body></html>\n';
+
+  await writeFile(join(root, "public/objects/guide.html"), publicHTML);
+
+  const build = await prepareBuild(root);
+
+  expect(build.diagnostics).toStrictEqual([]);
+  await writeBuild(root, build);
+
+  let server: ProjectServer | undefined;
+  let browser: Browser | undefined;
+
+  try {
+    server = await previewProject(root, 0);
+    const appURL = new URL("/shop", server.url);
+    const publicURL = new URL("/shop/objects/guide.html", server.url);
+    const neighborURL = new URL("/shop/objects/other", server.url);
+    const direct = await fetch(publicURL, { headers: { accept: "text/html" } });
+
+    expect(direct.status).toBe(200);
+    expect(await direct.text()).toBe(publicHTML);
+
+    browser = await chromium.launch(browserLaunchOptions("chromium"));
+    const context = await browser.newContext();
+
+    await context.addInitScript(() => {
+      const key = "public-navigation-document-generation";
+
+      sessionStorage.setItem(key, String(Number(sessionStorage.getItem(key) ?? 0) + 1));
+    });
+
+    const page = await context.newPage();
+    const generation = () =>
+      page.evaluate(() => Number(sessionStorage.getItem("public-navigation-document-generation")));
+
+    await page.goto(appURL.href);
+    await page.locator("#neighbor-link").waitFor();
+    const neighborGeneration = await generation();
+
+    await page.locator("#neighbor-link").click();
+    await page.waitForURL(neighborURL.href);
+    await page.locator("#dynamic-route").waitFor();
+    expect(await generation()).toBe(neighborGeneration);
+
+    await page.goto(appURL.href);
+    await page.locator("#public-link").waitFor();
+    const rawPublicRequests: string[] = [];
+
+    page.on("request", (request) => {
+      if (new URL(request.url()).pathname === publicURL.pathname)
+        rawPublicRequests.push(request.url());
+    });
+
+    const rawURL = new URL(publicURL);
+
+    rawURL.hash = "authored";
+    const rawGeneration = await generation();
+
+    await page.evaluate((href) => {
+      Reflect.set(window, "__q11OriginalDocument", "retained");
+      history.pushState({ source: "authored-history" }, "", href);
+    }, rawURL.href);
+    expect(page.url()).toBe(rawURL.href);
+    expect(await page.evaluate(() => history.state)).toStrictEqual({ source: "authored-history" });
+    expect(rawPublicRequests).toStrictEqual([]);
+
+    const replacedURL = new URL(rawURL);
+
+    replacedURL.hash = "replaced";
+    const pushedLength = await page.evaluate(() => history.length);
+
+    await page.evaluate((href) => {
+      history.replaceState({ source: "authored-replacement" }, "", href);
+    }, replacedURL.href);
+    expect(page.url()).toBe(replacedURL.href);
+    expect(await page.evaluate(() => history.state)).toStrictEqual({
+      source: "authored-replacement",
+    });
+    expect(await page.evaluate(() => history.length)).toBe(pushedLength);
+    expect(await generation()).toBe(rawGeneration);
+    expect(await page.evaluate(() => Reflect.get(window, "__q11OriginalDocument"))).toBe(
+      "retained",
+    );
+    expect(rawPublicRequests).toStrictEqual([]);
+
+    await page.goBack();
+    await page.waitForURL(appURL.href);
+    expect(await generation()).toBe(rawGeneration);
+    expect(await page.evaluate(() => Reflect.get(window, "__q11OriginalDocument"))).toBe(
+      "retained",
+    );
+    expect(rawPublicRequests).toStrictEqual([]);
+
+    await page.goForward();
+    await page.waitForURL(replacedURL.href);
+    expect(await generation()).toBe(rawGeneration);
+    expect(await page.evaluate(() => Reflect.get(window, "__q11OriginalDocument"))).toBe(
+      "retained",
+    );
+    expect(await page.evaluate(() => history.state)).toStrictEqual({
+      source: "authored-replacement",
+    });
+    expect(rawPublicRequests).toStrictEqual([]);
+
+    await page.goto(appURL.href);
+    await page.locator("#public-link").waitFor();
+    const publicGeneration = await generation();
+
+    await page.locator("#public-link").click();
+    await page.waitForURL(publicURL.href);
+    await page.locator("#public-guide, #dynamic-route").first().waitFor();
+    const observed = await page.evaluate(() => ({
+      public: document.querySelectorAll("#public-guide").length,
+      dynamic: document.querySelectorAll("#dynamic-route").length,
+      generation: Number(sessionStorage.getItem("public-navigation-document-generation")),
+    }));
+
+    expect(observed).toStrictEqual({ public: 1, dynamic: 0, generation: publicGeneration + 1 });
+
+    for (const scenario of [
+      { selector: "#fragment-link", fragment: "#next", addedEntries: 1, facade: false },
+      { selector: "#fragment-push", fragment: "#next", addedEntries: 1, facade: true },
+      { selector: "#fragment-replace", fragment: "#", addedEntries: 0, facade: true },
+      {
+        selector: "#fragment-cancel-stage",
+        fragment: "#next",
+        addedEntries: 1,
+        facade: true,
+        cancellation: "stage",
+      },
+      {
+        selector: "#fragment-cancel-reload",
+        fragment: "#next",
+        addedEntries: 1,
+        facade: true,
+        cancellation: "reload",
+      },
+    ]) {
+      const fragmentPage = await context.newPage();
+      const publicRequests: string[] = [];
+
+      fragmentPage.on("request", (request) => {
+        if (new URL(request.url()).pathname === publicURL.pathname)
+          publicRequests.push(request.url());
+      });
+
+      await fragmentPage.goto(appURL.href);
+      await fragmentPage.locator(scenario.selector).waitFor();
+      const before = await fragmentPage.evaluate(() => {
+        sessionStorage.removeItem("public-fragment-reload");
+        sessionStorage.removeItem("public-fragment-cancellation");
+        const target = new URL("/shop/objects/guide.html?sample=1#previous", location.origin);
+
+        history.pushState({ source: "raw-history" }, "", target.href);
+        return {
+          url: location.href,
+          state: history.state,
+          length: history.length,
+          generation: Number(sessionStorage.getItem("public-navigation-document-generation")),
+          entryId: window.navigation.currentEntry?.id,
+          entryKey: window.navigation.currentEntry?.key,
+          entryIndex: window.navigation.currentEntry?.index,
+        };
+      });
+      const stagedBase = new URL("/shop/objects/guide.html?sample=1", server.url).href;
+
+      expect(before.url).toBe(stagedBase + "#previous");
+      expect(before.state).toStrictEqual({ source: "raw-history" });
+      expect(publicRequests).toStrictEqual([]);
+      expect(await fragmentPage.locator(scenario.selector).count()).toBe(1);
+
+      await fragmentPage.locator(scenario.selector).click();
+
+      if (scenario.cancellation) {
+        await fragmentPage.waitForFunction(
+          () => sessionStorage.getItem("public-fragment-cancellation") !== null,
+        );
+
+        const after = await fragmentPage.evaluate(() => ({
+          receipt: JSON.parse(sessionStorage.getItem("public-fragment-cancellation") ?? "null"),
+          physical: {
+            url: location.href,
+            state: history.state,
+            length: history.length,
+            key: window.navigation.currentEntry?.key,
+            id: window.navigation.currentEntry?.id,
+            index: window.navigation.currentEntry?.index,
+          },
+          generation: Number(sessionStorage.getItem("public-navigation-document-generation")),
+        }));
+        const superseded = scenario.cancellation === "stage";
+
+        expect(after.receipt).toMatchObject({
+          stageEvents: superseded ? 2 : 1,
+          stagesAtAction: superseded ? 2 : 1,
+          reloadEvents: superseded ? 0 : 1,
+          reloadPrevented: !superseded,
+          outcomes: [
+            { status: "rejected", name: "AbortError" },
+            { status: "rejected", name: "AbortError" },
+          ],
+        });
+        expect(before.entryId).toBeDefined();
+        expect(before.entryKey).toBeDefined();
+        expect(before.entryIndex).toBeDefined();
+        expect(after.physical).toStrictEqual(after.receipt.action);
+        expect(after.physical.url).toBe(stagedBase + scenario.fragment);
+        expect(after.physical.state).toBeNull();
+        expect(after.physical.length).toBe(before.length + scenario.addedEntries);
+        expect(after.physical.id).toBeDefined();
+        expect(after.physical.id).not.toBe(before.entryId);
+        expect(after.physical.key).toBeDefined();
+        expect(after.physical.key).not.toBe(before.entryKey);
+        expect(after.physical.index).toBe(before.entryIndex! + scenario.addedEntries);
+        expect(after.generation).toBe(before.generation);
+        expect(await fragmentPage.locator(scenario.selector).count()).toBe(1);
+        expect(await fragmentPage.locator("#public-guide, #dynamic-route").count()).toBe(0);
+        expect(publicRequests).toStrictEqual([]);
+
+        await fragmentPage.close();
+        continue;
+      }
+
+      await fragmentPage.locator("#public-guide").waitFor();
+      const after = await fragmentPage.evaluate(() => ({
+        url: location.href,
+        length: history.length,
+        generation: Number(sessionStorage.getItem("public-navigation-document-generation")),
+        reload: JSON.parse(sessionStorage.getItem("public-fragment-reload") ?? "null"),
+      }));
+
+      expect(after.url).toBe(stagedBase + scenario.fragment);
+      expect(after.length).toBe(before.length + scenario.addedEntries);
+      expect(after.generation).toBe(before.generation + 1);
+      expect(publicRequests).toHaveLength(1);
+
+      if (scenario.facade)
+        expect(after.reload).toStrictEqual({
+          infoMatches: true,
+          state: { source: "navigation-state" },
+          url: stagedBase + scenario.fragment,
+          sameDocument: false,
+        });
+
+      await fragmentPage.close();
+    }
+  } finally {
+    await browser?.close();
+    await server?.close();
+  }
+}, 90_000);
+
+async function createMountedHistoryFallbackFixture(): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-public-fallback-"));
+
+  roots.push(root);
+  await cp(join(import.meta.dir, "fixtures/applications/generated-assets"), root, {
+    recursive: true,
+  });
+  await linkFrameworkPackages(root);
+  await writeFile(
+    join(root, "hesperia.config.json"),
+    JSON.stringify({
+      mountURL: "/shop",
+      target: { version: 1, runtime: "browser", profile: "static" },
+    }),
+  );
+  await mkdir(join(root, "public/objects"), { recursive: true });
+  await writeFile(
+    join(root, "public/objects/guide.html"),
+    '<!doctype html><main id="public-guide">Public guide</main>\n',
+  );
+  await writeFile(
+    join(root, "src/routes/+page.tsx"),
+    `import { beforeLeave, navigation } from "hesperia/navigation";
+export default function Page() {
+  type NativeHistory = {
+    stateGetter: (this: History) => unknown;
+    replaceState: (this: History, data: unknown, unused: string, url?: string | URL | null) => void;
+  };
+  const nativeHistory = (window as Window & { __fallbackNativeHistory?: NativeHistory }).__fallbackNativeHistory;
+  let reentered = false;
+  beforeLeave(() => sessionStorage.getItem("fallback-veto") !== "1");
+  navigation.addEventListener("currententrychange", () => {
+    sessionStorage.setItem("fallback-entry", JSON.stringify({ classic: history.state,
+      navigation: navigation.currentEntry?.getState() }));
+    if (sessionStorage.getItem("fallback-reenter") === "1" && !reentered) {
+      if (!nativeHistory) throw new Error("Native History methods were not captured");
+      reentered = true;
+      const envelope = nativeHistory.stateGetter.call(history);
+      const encoded = JSON.stringify(envelope);
+      const target = location.href;
+      nativeHistory.replaceState.call(history, structuredClone(envelope), "", target);
+      const replayed = nativeHistory.stateGetter.call(history);
+      sessionStorage.setItem("fallback-reentry", JSON.stringify({
+        before: envelope,
+        after: replayed,
+        sameTarget: location.href === target,
+        sameExpectedTarget: target === sessionStorage.getItem("fallback-reentry-target"),
+        sameValues: JSON.stringify(replayed) === encoded,
+        sameObject: replayed === envelope,
+      }));
+    }
+  });
+  const go = (mode: "push" | "replace", fragment: string) => {
+    const result = navigation.navigate(new URL("/shop/objects/guide.html?case=1" + fragment, location.origin),
+      { history: mode, info: { source: "fallback" }, state: { source: "api" } });
+    sessionStorage.setItem("fallback-committed", "pending");
+    sessionStorage.setItem("fallback-finished", "pending");
+    void result.committed.then(() => sessionStorage.setItem("fallback-committed", "fulfilled"),
+      (error) => sessionStorage.setItem("fallback-committed", "rejected:" + error.name));
+    void result.finished.then(() => sessionStorage.setItem("fallback-finished", "fulfilled"),
+      (error) => sessionStorage.setItem("fallback-finished", "rejected:" + error.name));
+  };
+  return <main><a id="link" href="/shop/objects/guide.html?case=1#link">Open guide</a>
+    <button id="push" on:click={() => go("push", "#next")}>Push</button>
+    <button id="replace" on:click={() => go("replace", "#")}>Replace</button></main>;
+}
+`,
+  );
+  const build = await prepareBuild(root);
+
+  expect(build.diagnostics).toStrictEqual([]);
+  await writeBuild(root, build);
+
+  return root;
+}
+
+test("mounted History fallback hands staged public fragments to the document", async () => {
+  const root = await createMountedHistoryFallbackFixture();
+  let server: ProjectServer | undefined;
+  let browser: Browser | undefined;
+
+  try {
+    server = await previewProject(root, 0);
+    browser = await webkit.launch(browserLaunchOptions("webkit"));
+    const context = await browser.newContext();
+
+    await context.addInitScript(() => {
+      const key = "fallback-document-generation";
+
+      sessionStorage.setItem(key, String(Number(sessionStorage.getItem(key) ?? 0) + 1));
+    });
+
+    for (const scenario of [
+      { selector: "#push", fragment: "#next", added: 1, veto: false },
+      { selector: "#replace", fragment: "#", added: 0, veto: false },
+      { selector: "#push", fragment: "#next", added: 1, veto: true },
+    ]) {
+      const page = await context.newPage();
+      const requests: string[] = [];
+
+      page.on("request", (request) => {
+        if (new URL(request.url()).pathname === "/shop/objects/guide.html")
+          requests.push(request.url());
+      });
+      await page.goto(new URL("/shop", server.url).href);
+      await page.locator(scenario.selector).waitFor();
+      const before = await page.evaluate((veto) => {
+        const candidate = window as Window & { NavigationPrecommitController?: unknown };
+        const underlying = typeof candidate.navigation === "object";
+        const hasPrecommit = typeof candidate.NavigationPrecommitController === "function";
+        const target = new URL("/shop/objects/guide.html?case=1#previous", location.origin);
+
+        history.pushState({ source: "raw" }, "", target.href);
+        sessionStorage.removeItem("fallback-entry");
+        sessionStorage.setItem("fallback-veto", veto ? "1" : "0");
+        return {
+          underlying,
+          hasPrecommit,
+          url: location.href,
+          state: history.state,
+          length: history.length,
+          generation: Number(sessionStorage.getItem("fallback-document-generation")),
+        };
+      }, scenario.veto);
+      const target = new URL("/shop/objects/guide.html?case=1", server.url).href;
+
+      expect(before.underlying).toBe(true);
+      expect(before.hasPrecommit).toBe(false);
+      expect(before.url).toBe(target + "#previous");
+      expect(before.state).toStrictEqual({ source: "raw" });
+      expect(requests).toStrictEqual([]);
+      await page.locator(scenario.selector).click();
+
+      if (scenario.veto) {
+        await page.waitForFunction(
+          () =>
+            sessionStorage.getItem("fallback-committed")?.startsWith("rejected:") &&
+            sessionStorage.getItem("fallback-finished")?.startsWith("rejected:"),
+        );
+        const denied = await page.evaluate(() => ({
+          url: location.href,
+          state: history.state,
+          length: history.length,
+          generation: Number(sessionStorage.getItem("fallback-document-generation")),
+          committed: sessionStorage.getItem("fallback-committed"),
+          finished: sessionStorage.getItem("fallback-finished"),
+        }));
+
+        expect(denied).toStrictEqual({
+          url: before.url,
+          state: before.state,
+          length: before.length,
+          generation: before.generation,
+          committed: "rejected:AbortError",
+          finished: "rejected:AbortError",
+        });
+        expect(requests).toStrictEqual([]);
+      } else {
+        await page.locator("#public-guide").waitFor();
+        const after = await page.evaluate(() => ({
+          url: location.href,
+          length: history.length,
+          generation: Number(sessionStorage.getItem("fallback-document-generation")),
+          entry: JSON.parse(sessionStorage.getItem("fallback-entry") ?? "null"),
+          committed: sessionStorage.getItem("fallback-committed"),
+          finished: sessionStorage.getItem("fallback-finished"),
+        }));
+
+        expect(after.url).toBe(target + scenario.fragment);
+        expect(after.length).toBe(before.length + scenario.added);
+        expect(after.generation).toBe(before.generation + 1);
+        expect(after.entry).toStrictEqual({ classic: null, navigation: { source: "api" } });
+        expect(after.committed).toBe("pending");
+        expect(after.finished).toBe("pending");
+        expect(requests).toHaveLength(1);
+      }
+
+      await page.close();
+    }
+  } finally {
+    await browser?.close();
+    await server?.close();
+  }
+}, 120_000);
+
+test("Firefox History fallback survives raw same-target replacement without the Navigation API", async () => {
+  const root = await createMountedHistoryFallbackFixture();
+  let server: ProjectServer | undefined;
+  let browser: Browser | undefined;
+
+  try {
+    server = await previewProject(root, 0);
+    browser = await firefox.launch({
+      ...browserLaunchOptions("firefox"),
+      firefoxUserPrefs: { "dom.navigation.webidl.enabled": false },
+    });
+    const context = await browser.newContext();
+
+    await context.addInitScript(() => {
+      const stateGetter = Object.getOwnPropertyDescriptor(History.prototype, "state")?.get;
+
+      if (!stateGetter) throw new Error("The native History state getter is unavailable");
+      Object.defineProperty(window, "__fallbackNativeHistory", {
+        value: { stateGetter, replaceState: History.prototype.replaceState },
+      });
+      const key = "fallback-document-generation";
+
+      sessionStorage.setItem(key, String(Number(sessionStorage.getItem(key) ?? 0) + 1));
+    });
+
+    {
+      const page = await context.newPage();
+      const requests: string[] = [];
+      const target = new URL("/shop/objects/guide.html?case=1", server.url).href;
+
+      page.on("request", (request) => {
+        if (new URL(request.url()).pathname === "/shop/objects/guide.html")
+          requests.push(request.url());
+      });
+      await page.goto(new URL("/shop", server.url).href);
+      await page.locator("#link").waitFor();
+      const before = await page.evaluate(() => {
+        history.pushState(
+          { source: "raw" },
+          "",
+          new URL("/shop/objects/guide.html?case=1#previous", location.origin),
+        );
+        return {
+          navigationPresent: "navigation" in window,
+          url: location.href,
+          state: history.state,
+          length: history.length,
+          generation: Number(sessionStorage.getItem("fallback-document-generation")),
+        };
+      });
+      const publicResponse = page.waitForResponse((response) => response.url() === target, {
+        timeout: 10_000,
+      });
+
+      expect(before.navigationPresent).toBe(false);
+      expect(before.url).toBe(target + "#previous");
+      expect(before.state).toStrictEqual({ source: "raw" });
+      expect(requests).toStrictEqual([]);
+      await page.locator("#link").click();
+      const response = await publicResponse;
+      const body = await response.text();
+
+      expect(response.status()).toBe(200);
+      expect(body).toContain('id="public-guide"');
+      await page.locator("#public-guide").waitFor({ timeout: 10_000 });
+      const after = await page.evaluate(() => ({
+        navigationPresent: "navigation" in window,
+        url: location.href,
+        length: history.length,
+        generation: Number(sessionStorage.getItem("fallback-document-generation")),
+      }));
+
+      expect(after.navigationPresent).toBe(false);
+      expect(after.url).toBe(target + "#link");
+      expect(after.length).toBe(before.length + 1);
+      expect(after.generation).toBe(before.generation + 1);
+      expect(requests).toStrictEqual([target]);
+      await page.close();
+    }
+
+    for (const scenario of [
+      { selector: "#push", fragment: "#next", added: 1 },
+      { selector: "#replace", fragment: "#", added: 0 },
+    ]) {
+      const page = await context.newPage();
+      const requests: string[] = [];
+      const target = new URL("/shop/objects/guide.html?case=1", server.url).href;
+
+      page.on("request", (request) => {
+        if (new URL(request.url()).pathname === "/shop/objects/guide.html")
+          requests.push(request.url());
+      });
+      await page.goto(new URL("/shop", server.url).href);
+      await page.locator(scenario.selector).waitFor();
+      const before = await page.evaluate(() => {
+        history.pushState(
+          { source: "raw" },
+          "",
+          new URL("/shop/objects/guide.html?case=1#previous", location.origin),
+        );
+        sessionStorage.removeItem("fallback-entry");
+        sessionStorage.setItem("fallback-veto", "0");
+        return {
+          navigationPresent: "navigation" in window,
+          url: location.href,
+          length: history.length,
+          generation: Number(sessionStorage.getItem("fallback-document-generation")),
+        };
+      });
+      const publicResponse = page.waitForResponse((response) => response.url() === target, {
+        timeout: 10_000,
+      });
+
+      expect(before.navigationPresent).toBe(false);
+      await page.locator(scenario.selector).click();
+      const response = await publicResponse;
+      const body = await response.text();
+
+      expect(response.status()).toBe(200);
+      expect(body).toContain('id="public-guide"');
+      await page.locator("#public-guide").waitFor({ timeout: 10_000 });
+      const after = await page.evaluate(() => ({
+        navigationPresent: "navigation" in window,
+        url: location.href,
+        length: history.length,
+        generation: Number(sessionStorage.getItem("fallback-document-generation")),
+        entry: JSON.parse(sessionStorage.getItem("fallback-entry") ?? "null"),
+        committed: sessionStorage.getItem("fallback-committed"),
+        finished: sessionStorage.getItem("fallback-finished"),
+      }));
+
+      expect(after.navigationPresent).toBe(false);
+      expect(after.url).toBe(target + scenario.fragment);
+      expect(after.length).toBe(before.length + scenario.added);
+      expect(after.generation).toBe(before.generation + 1);
+      expect(after.entry).toStrictEqual({ classic: null, navigation: { source: "api" } });
+      expect(after.committed).toBe("pending");
+      expect(after.finished).toBe("pending");
+      expect(requests).toStrictEqual([target]);
+      await page.close();
+    }
+
+    {
+      const page = await context.newPage();
+      const requests: string[] = [];
+      const target = new URL("/shop/objects/guide.html?case=1#next", server.url).href;
+
+      page.on("request", (request) => {
+        if (new URL(request.url()).pathname === "/shop/objects/guide.html")
+          requests.push(request.url());
+      });
+      await page.goto(new URL("/shop", server.url).href);
+      await page.locator("#push").waitFor();
+      const before = await page.evaluate((reentryTarget) => {
+        history.pushState(
+          { source: "raw" },
+          "",
+          new URL("/shop/objects/guide.html?case=1#previous", location.origin),
+        );
+        sessionStorage.removeItem("fallback-entry");
+        sessionStorage.setItem("fallback-veto", "0");
+        sessionStorage.setItem("fallback-reenter", "1");
+        sessionStorage.setItem("fallback-reentry-target", reentryTarget);
+        return {
+          navigationPresent: "navigation" in window,
+          url: location.href,
+          length: history.length,
+          generation: Number(sessionStorage.getItem("fallback-document-generation")),
+        };
+      }, target);
+
+      expect(before.navigationPresent).toBe(false);
+      await page.locator("#push").click();
+      await page.waitForFunction(
+        () =>
+          sessionStorage.getItem("fallback-reentry") !== null &&
+          sessionStorage.getItem("fallback-committed") === "rejected:AbortError" &&
+          sessionStorage.getItem("fallback-finished") === "rejected:AbortError",
+        undefined,
+        { timeout: 10_000 },
+      );
+      const after = await page.evaluate(() => ({
+        navigationPresent: "navigation" in window,
+        url: location.href,
+        length: history.length,
+        generation: Number(sessionStorage.getItem("fallback-document-generation")),
+        mountedButton: document.querySelector("#push") !== null,
+        publicGuide: document.querySelector("#public-guide") !== null,
+        committed: sessionStorage.getItem("fallback-committed"),
+        finished: sessionStorage.getItem("fallback-finished"),
+        reentry: JSON.parse(sessionStorage.getItem("fallback-reentry") ?? "null"),
+      }));
+
+      expect(after.navigationPresent).toBe(false);
+      expect(after.url).toBe(target);
+      expect(after.length).toBe(before.length + 1);
+      expect(after.generation).toBe(before.generation);
+      expect(after.mountedButton).toBe(true);
+      expect(after.publicGuide).toBe(false);
+      expect(after.committed).toBe("rejected:AbortError");
+      expect(after.finished).toBe("rejected:AbortError");
+      expect(after.reentry.sameTarget).toBe(true);
+      expect(after.reentry.sameExpectedTarget).toBe(true);
+      expect(after.reentry.sameValues).toBe(true);
+      expect(after.reentry.sameObject).toBe(false);
+      expect(after.reentry.after).toStrictEqual(after.reentry.before);
+      expect(requests).toStrictEqual([]);
+      await page.close();
+    }
+  } finally {
+    await browser?.close();
+    await server?.close();
+  }
+}, 120_000);

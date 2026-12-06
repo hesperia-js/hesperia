@@ -41,6 +41,8 @@ export interface BootstrapApplicationOptions {
   readonly modulePreloads?: Readonly<Record<string, readonly string[]>>;
   /** Mounted route prefix used by the Navigation facade. Defaults to `/`. */
   readonly mountPath?: string;
+  /** @internal Exact app-relative public-file paths captured by Tooling. */
+  readonly publicFiles?: readonly string[];
 }
 
 /**
@@ -66,7 +68,7 @@ export async function bootstrapApplication(
     generatedAssets && options.modulePreloads
       ? browserModulePreparer(window, generatedAssets, options.modulePreloads)
       : undefined;
-  const navigationReservation = reserveNavigation(window, options.mountPath);
+  const navigationReservation = reserveNavigation(window, options.mountPath, options.publicFiles);
   let history: ReturnType<typeof installHistoryTracking> | undefined;
   let runtime: ReturnType<typeof createRuntimeRoot> | undefined;
   let router: ReturnType<typeof createFilesystemRouter> | undefined;
@@ -137,11 +139,21 @@ export async function bootstrapApplication(
 
     await navigationReservation.beginInitialNavigation(initialNavigation);
 
-    router.installHistoryNavigation(navigationReservation.mountPath);
+    router.installHistoryNavigation(navigationReservation.mountPath, (event) =>
+      navigationReservation.isDocumentHandoff(event),
+    );
 
     navigationReservation.historyAdapterInstalled();
 
-    router.listenToLinks(navigationReservation.mountPath);
+    router.listenToLinks(navigationReservation.mountPath, (url) => {
+      if (!navigationReservation.isPublicFile(url)) return false;
+
+      const result = navigationReservation.facade.navigate(url);
+
+      void result.finished.catch(() => undefined);
+
+      return true;
+    });
 
     const mountedRuntime = runtime;
     const mountedRouter = router;
