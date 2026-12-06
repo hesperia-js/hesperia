@@ -1,5 +1,5 @@
 import { browserLaunchOptions } from "../support/browser-launch.mjs";
-import { afterEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import {
   chromium,
   firefox,
@@ -20,6 +20,10 @@ import { prepareBuild, writeBuild } from "../../packages/tooling/src/project.ts"
 import { previewProject, type ProjectServer } from "../../packages/tooling/src/server.ts";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
 import {
+  loadBrowserPageCoverage,
+  type BrowserPageCoverageSuite,
+} from "../routing/browser-page-coverage.ts";
+import {
   createGeneratedAssetProviderFixture,
   type GeneratedAssetProviderEvent,
   type GeneratedAssetScenario,
@@ -27,6 +31,15 @@ import {
 } from "./fixtures/generated-assets-browser.ts";
 
 const roots: string[] = [];
+let browserPageCoverage: BrowserPageCoverageSuite | undefined;
+
+beforeAll(async () => {
+  browserPageCoverage = await loadBrowserPageCoverage("tests/tooling/hosting-production.test.ts");
+});
+
+afterAll(async () => {
+  await browserPageCoverage?.finish();
+});
 
 afterEach(async () => {
   for (const root of roots.splice(0)) {
@@ -2344,7 +2357,9 @@ export default function Page() {
 
   await writeFile(join(root, "public/objects/guide.html"), publicHTML);
 
-  const build = await prepareBuild(root);
+  const build = browserPageCoverage
+    ? await browserPageCoverage.buildProject(root, () => prepareBuild(root))
+    : await prepareBuild(root);
 
   expect(build.diagnostics).toStrictEqual([]);
   await writeBuild(root, build);
@@ -2460,15 +2475,38 @@ export default function Page() {
     expect(observed).toStrictEqual({ public: 1, dynamic: 0, generation: publicGeneration + 1 });
 
     for (const scenario of [
-      { selector: "#fragment-link", fragment: "#next", addedEntries: 1, facade: false },
-      { selector: "#fragment-push", fragment: "#next", addedEntries: 1, facade: true },
-      { selector: "#fragment-replace", fragment: "#", addedEntries: 0, facade: true },
+      {
+        selector: "#fragment-link",
+        fragment: "#next",
+        addedEntries: 1,
+        facade: false,
+        coverageCaseId: "public-fragment-link",
+        publicFinal: true,
+      },
+      {
+        selector: "#fragment-push",
+        fragment: "#next",
+        addedEntries: 1,
+        facade: true,
+        coverageCaseId: "public-fragment-push",
+        publicFinal: true,
+      },
+      {
+        selector: "#fragment-replace",
+        fragment: "#",
+        addedEntries: 0,
+        facade: true,
+        coverageCaseId: "public-fragment-replace",
+        publicFinal: true,
+      },
       {
         selector: "#fragment-cancel-stage",
         fragment: "#next",
         addedEntries: 1,
         facade: true,
         cancellation: "stage",
+        coverageCaseId: "public-fragment-cancel-stage",
+        publicFinal: false,
       },
       {
         selector: "#fragment-cancel-reload",
@@ -2476,9 +2514,26 @@ export default function Page() {
         addedEntries: 1,
         facade: true,
         cancellation: "reload",
+        coverageCaseId: "public-fragment-cancel-reload",
+        publicFinal: false,
       },
     ]) {
       const fragmentPage = await context.newPage();
+      const capturePage = await browserPageCoverage?.preparePage(fragmentPage, browser.version(), {
+        engine: "chromium",
+        caseId: scenario.coverageCaseId,
+        mode: "native",
+        documents: scenario.publicFinal ? 2 : 1,
+        ...(scenario.publicFinal
+          ? {
+              publicFinal: {
+                pathname: publicURL.pathname,
+                selector: "#public-guide",
+                textContent: "Public guide",
+              },
+            }
+          : {}),
+      });
       const publicRequests: string[] = [];
 
       fragmentPage.on("request", (request) => {
@@ -2559,6 +2614,7 @@ export default function Page() {
         expect(await fragmentPage.locator("#public-guide, #dynamic-route").count()).toBe(0);
         expect(publicRequests).toStrictEqual([]);
 
+        await capturePage?.();
         await fragmentPage.close();
         continue;
       }
@@ -2584,6 +2640,7 @@ export default function Page() {
           sameDocument: false,
         });
 
+      await capturePage?.();
       await fragmentPage.close();
     }
   } finally {
@@ -2592,7 +2649,9 @@ export default function Page() {
   }
 }, 90_000);
 
-async function createMountedHistoryFallbackFixture(): Promise<string> {
+async function createMountedHistoryFallbackFixture(
+  coverage?: BrowserPageCoverageSuite,
+): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), "hesperia-public-fallback-"));
 
   roots.push(root);
@@ -2660,7 +2719,9 @@ export default function Page() {
 }
 `,
   );
-  const build = await prepareBuild(root);
+  const build = coverage
+    ? await coverage.buildProject(root, () => prepareBuild(root))
+    : await prepareBuild(root);
 
   expect(build.diagnostics).toStrictEqual([]);
   await writeBuild(root, build);
@@ -2669,7 +2730,7 @@ export default function Page() {
 }
 
 test("mounted History fallback hands staged public fragments to the document", async () => {
-  const root = await createMountedHistoryFallbackFixture();
+  const root = await createMountedHistoryFallbackFixture(browserPageCoverage);
   let server: ProjectServer | undefined;
   let browser: Browser | undefined;
 
@@ -2712,11 +2773,44 @@ test("mounted History fallback hands staged public fragments to the document", a
     });
 
     for (const scenario of [
-      { selector: "#push", fragment: "#next", added: 1, veto: false },
-      { selector: "#replace", fragment: "#", added: 0, veto: false },
-      { selector: "#push", fragment: "#next", added: 1, veto: true },
+      {
+        selector: "#push",
+        fragment: "#next",
+        added: 1,
+        veto: false,
+        coverageCaseId: "webkit-history-push",
+      },
+      {
+        selector: "#replace",
+        fragment: "#",
+        added: 0,
+        veto: false,
+        coverageCaseId: "webkit-history-replace",
+      },
+      {
+        selector: "#push",
+        fragment: "#next",
+        added: 1,
+        veto: true,
+        coverageCaseId: "webkit-history-veto",
+      },
     ]) {
       const page = await context.newPage();
+      const capturePage = await browserPageCoverage?.preparePage(page, browser.version(), {
+        engine: "webkit",
+        caseId: scenario.coverageCaseId,
+        mode: "native",
+        documents: scenario.veto ? 1 : 2,
+        ...(!scenario.veto
+          ? {
+              publicFinal: {
+                pathname: "/shop/objects/guide.html",
+                selector: "#public-guide",
+                textContent: "Public guide",
+              },
+            }
+          : {}),
+      });
       const requests: string[] = [];
 
       page.on("request", (request) => {
@@ -2803,6 +2897,7 @@ test("mounted History fallback hands staged public fragments to the document", a
         expect(requests).toHaveLength(1);
       }
 
+      await capturePage?.();
       await page.close();
     }
   } finally {

@@ -59,6 +59,7 @@ const bootstrapSources = [
 const workerPreloadSource = "scripts/ci/coverage-worker-preload.ts" as const;
 const browserPageCoverageTests = new Set([
   "tests/tooling/routing-public-flows.test.ts",
+  "tests/tooling/hosting-production.test.ts",
   "tests/routing/navigation-facade.browser.test.ts",
   "tests/routing/navigation-state.browser.test.ts",
 ]);
