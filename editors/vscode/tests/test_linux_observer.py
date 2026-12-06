@@ -830,9 +830,8 @@ libc.pthread_exit(None)
                                 observer, expected_roles, generations, roles, {}
                             )
 
-                    if installed_role == "hesperia-language-server":
-                        # The actual retained child and host stay pinned while the
-                        # executable reads simulate the observed pre-zombie gap.
+                    if installed_role in ("extension-host", "hesperia-language-server"):
+                        # Keep the live PIDFD and prior sample while simulating loss of /proc/exe.
                         def lose_executable(target: int, stage: str = "native process observation"):
                             if target == pid:
                                 raise observer.IncompleteProcExecutable(
@@ -855,6 +854,14 @@ libc.pthread_exit(None)
                                 generation.start_ticks,
                             )
 
+                            if installed_role == "extension-host":
+                                host_marker.write_text(f"{host_pid} {host_start_ticks + 1}\n", encoding="ascii")
+                                try:
+                                    with self.assertRaisesRegex(observer.CaptureError, "matching marked image"):
+                                        installed_eslint.observe_roles(observer, expected_roles, generations, roles, {})
+                                finally:
+                                    host_marker.write_text(f"{host_pid} {host_start_ticks}\n", encoding="ascii")
+
                             with self.assertRaises(observer.IncompleteProcExecutable):
                                 installed_eslint.observe_roles(
                                     observer,
@@ -864,13 +871,10 @@ libc.pthread_exit(None)
                                     {},
                                 )
 
+                        missing_role = {name: role_pid for name, role_pid in roles.items() if role_pid != pid}
                         with self.assertRaisesRegex(observer.CaptureError, "no unique retained role"):
                             installed_eslint.observe_roles(
-                                observer,
-                                expected_roles,
-                                generations,
-                                {"extension-host": host_pid},
-                                {},
+                                observer, expected_roles, generations, missing_role, {}
                             )
 
                 wrong_generation = observer.ZombieProcSample(
