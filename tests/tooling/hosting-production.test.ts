@@ -2679,6 +2679,33 @@ test("mounted History fallback hands staged public fragments to the document", a
     const context = await browser.newContext();
 
     await context.addInitScript(() => {
+      if (location.protocol !== "http:" && location.protocol !== "https:") return;
+
+      const candidate = window as Window & {
+        navigation?: unknown;
+        NavigationPrecommitController?: unknown;
+        NavigateEvent?: { readonly prototype?: { readonly intercept?: unknown } };
+      };
+      const navigation = candidate.navigation;
+      const intercept = candidate.NavigateEvent?.prototype?.intercept;
+
+      Object.defineProperty(window, "NavigationPrecommitController", {
+        configurable: true,
+        value: undefined,
+      });
+
+      if (
+        typeof navigation !== "object" ||
+        navigation === null ||
+        candidate.navigation !== navigation ||
+        typeof intercept !== "function" ||
+        typeof candidate.NavigateEvent?.prototype?.intercept !== "function" ||
+        typeof candidate.NavigationPrecommitController === "function"
+      )
+        throw new Error(
+          "The fallback fixture must retain Navigation and intercept while hiding precommit",
+        );
+
       const key = "fallback-document-generation";
 
       sessionStorage.setItem(key, String(Number(sessionStorage.getItem(key) ?? 0) + 1));
@@ -2699,8 +2726,13 @@ test("mounted History fallback hands staged public fragments to the document", a
       await page.goto(new URL("/shop", server.url).href);
       await page.locator(scenario.selector).waitFor();
       const before = await page.evaluate((veto) => {
-        const candidate = window as Window & { NavigationPrecommitController?: unknown };
+        const candidate = window as Window & {
+          navigation?: unknown;
+          NavigationPrecommitController?: unknown;
+          NavigateEvent?: { readonly prototype?: { readonly intercept?: unknown } };
+        };
         const underlying = typeof candidate.navigation === "object";
+        const hasIntercept = typeof candidate.NavigateEvent?.prototype?.intercept === "function";
         const hasPrecommit = typeof candidate.NavigationPrecommitController === "function";
         const target = new URL("/shop/objects/guide.html?case=1#previous", location.origin);
 
@@ -2709,6 +2741,7 @@ test("mounted History fallback hands staged public fragments to the document", a
         sessionStorage.setItem("fallback-veto", veto ? "1" : "0");
         return {
           underlying,
+          hasIntercept,
           hasPrecommit,
           url: location.href,
           state: history.state,
@@ -2719,6 +2752,7 @@ test("mounted History fallback hands staged public fragments to the document", a
       const target = new URL("/shop/objects/guide.html?case=1", server.url).href;
 
       expect(before.underlying).toBe(true);
+      expect(before.hasIntercept).toBe(true);
       expect(before.hasPrecommit).toBe(false);
       expect(before.url).toBe(target + "#previous");
       expect(before.state).toStrictEqual({ source: "raw" });
