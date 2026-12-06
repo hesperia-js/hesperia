@@ -2998,6 +2998,135 @@ class InstalledHesperiaRoleTests(unittest.TestCase):
                     installed_eslint.require_unique_hesperia_exec(observer, wrong, entry, 3292, 3366, host_exec_end, host_end)
 
 
+    def test_installed_gui_zombie_reparent_requires_a_clean_original_creator_exit(self) -> None:
+        base = 1_700_000_000_000_000_000
+
+        def at(offset: int) -> str:
+            return f"{(base + offset) // 1_000_000_000}.{(base + offset) % 1_000_000_000:09d}"
+
+        creator_pid, gui_pid, creator_thread, new_parent_pid = 10, 11, 12, 13
+        executable = os.path.realpath(pathlib.Path(__file__).parent / "synthetic-code")
+        raw_executable = json.dumps(pathlib.Path(executable).as_posix())
+        old_parent = {
+            "pid": creator_pid,
+            "tgid": creator_pid,
+            "ppid": 8,
+            "startTicks": 500,
+            "executablePath": executable,
+            "argv": [executable, "/editor/cli.js", "--wait"],
+        }
+        original_image = {
+            "pid": gui_pid,
+            "tgid": gui_pid,
+            "ppid": creator_pid,
+            "startTicks": 501,
+            "executablePath": executable,
+            "argv": [executable, "--wait"],
+        }
+        changed = {"pid": gui_pid, "tgid": gui_pid, "ppid": new_parent_pid, "startTicks": 501, "state": "Z"}
+
+        def trace_lines(directory: pathlib.Path, name: str, creator_thread_exit: int, status: int) -> None:
+            source = {
+                8: [
+                    f'{at(1)} execve("/launcher", ["launcher"], []) = 0',
+                    f"{at(10)} clone(child_stack=NULL, flags=SIGCHLD) = {creator_pid}",
+                    f"{at(240)} +++ exited with 0 +++",
+                ],
+                creator_pid: [
+                    f'{at(20)} execve({raw_executable}, ["code", "/editor/cli.js", "--wait"], []) = 0',
+                    f"{at(35)} clone(child_stack=NULL, flags=SIGCHLD) = {gui_pid}",
+                    f"{at(40)} clone(child_stack=NULL, flags=CLONE_VM|CLONE_THREAD) = {creator_thread}",
+                    f"{at(110)} +++ exited with 0 +++",
+                ],
+                creator_thread: [f"{at(creator_thread_exit)} +++ exited with {status} +++"],
+                gui_pid: [
+                    f'{at(45)} execve({raw_executable}, ["code", "--wait"], []) = 0',
+                    f"{at(180)} +++ exited with 0 +++",
+                ],
+            }
+
+            for pid, rows in source.items():
+                (directory / f"{name}.{pid}").write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+        def observe(
+            proc: dict[str, object], *, live: bool = False, repeat: bool = False
+        ) -> observer.Generation:
+            generation = observer.Generation(gui_pid, creator_pid, 501, gui_pid, observer.utc_at_ns(base + 60))
+            generation.observe(original_image, base + 61, base + 65)
+            generation.installedGuiWaitingCreator = {
+                "identity": old_parent,
+                "sampleStartedNs": base + 66,
+                "sampleFinishedNs": base + 67,
+            }
+
+            sample = (
+                {"return_value": (proc, base + 130, base + 131)}
+                if live else
+                {"side_effect": observer.ZombieProcSample(gui_pid, "resample", proc)}
+            )
+
+            with (
+                mock.patch.object(installed_eslint, "read_host_generation", return_value=None),
+                mock.patch.object(installed_eslint, "observation_pids", return_value=[gui_pid]),
+                mock.patch.object(observer, "pidfd_ready", return_value=False),
+                mock.patch.object(observer, "remember_tid_groups"),
+                mock.patch.object(time, "time_ns", side_effect=[base + 130, base + 131, base + 160, base + 161]),
+                mock.patch.object(observer, "read_proc_kernel_identity", return_value=proc),
+                mock.patch.object(observer, "sample_proc", **sample),
+            ):
+                for _ in range(2 if repeat else 1):
+                    installed_eslint.observe_roles(
+                        observer, {"hostPidFile": "unused"}, {gui_pid: generation}, {"code-gui": gui_pid}, {}
+                    )
+
+            self.assertEqual(generation.ppid, creator_pid)
+            self.assertEqual([parent["pid"] for parent in generation.parents], [creator_pid])
+            self.assertEqual(generation._terminal_sample[0], original_image)
+
+            return generation
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = pathlib.Path(temporary)
+
+            for name, terminal, status in (("valid", 120, 0), ("late", 145, 0), ("failed", 120, 1)):
+                trace_lines(directory, name, terminal, status)
+                trace = observer.scan_trace(directory, name, final=True)
+                observer.validate_complete_raw_process_tree(trace)
+                generation = observe(changed, repeat=name == "late")
+                cli_exec = observer.latest_native_exec(creator_pid, trace, {}, {}, executable)
+                gui_exec = observer.latest_native_exec(gui_pid, trace, {}, {}, executable)
+
+                def verify() -> dict[str, object]:
+                    return installed_eslint.verify_gui_terminal_parent_change(
+                        observer, generation, trace["creations"][gui_pid][0], cli_exec, gui_exec, trace, {}
+                    )
+
+                with (
+                    self.subTest(name=name),
+                    mock.patch.object(observer, "pidfd_ready", return_value=True),
+                    mock.patch.object(observer, "utc_now", return_value=observer.utc_at_ns(base + 250)),
+                ):
+                    if name != "valid":
+                        with self.assertRaisesRegex(observer.CaptureError, "clean original CLI exit"):
+                            verify()
+
+                        continue
+
+                    evidence = verify()
+
+                    self.assertEqual(evidence["identity"], changed)
+                    self.assertEqual(evidence["originalCreator"]["pid"], creator_pid)
+                    self.assertEqual(evidence["originalCreator"]["startTicks"], 500)
+                    self.assertEqual(evidence["originalCreator"]["retiredTids"], [creator_pid, creator_thread])
+                    self.assertEqual(evidence["originalCreator"]["rawTerminalNs"], base + terminal)
+
+        with self.assertRaisesRegex(observer.CaptureError, "PID generation changed"):
+            observe({**changed, "startTicks": 502})
+
+        with self.assertRaisesRegex(observer.CaptureError, "changed parent without supported live evidence"):
+            observe({**original_image, "ppid": new_parent_pid}, live=True)
+
+
 class TracedFilesTests(unittest.TestCase):
     def test_same_lexical_path_repeated_by_one_glob_is_one_pid(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

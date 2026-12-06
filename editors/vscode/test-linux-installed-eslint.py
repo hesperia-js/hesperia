@@ -489,6 +489,118 @@ def role_for(
     return None
 
 
+def defer_gui_terminal_parent_change(
+    observer: Any,
+    generation: Any,
+    proc: dict[str, Any],
+    prior_sample: tuple[dict[str, Any], int, int],
+    sample_started_ns: int,
+) -> dict[str, Any]:
+    sample_finished_ns = time.time_ns()
+    observer.validate_retained_generation(
+        proc, generation.pid, generation.start_ticks, "installed Code GUI terminal parent sample"
+    )
+    creator = getattr(generation, "installedGuiWaitingCreator", None)
+
+    if (
+        creator is None
+        or creator["identity"]["pid"] != generation.ppid
+        or proc["state"] != "Z"
+        or proc["ppid"] <= 0
+        or proc["ppid"] in (generation.ppid, generation.pid)
+        or sample_started_ns < prior_sample[2]
+        or sample_finished_ns < sample_started_ns
+    ):
+        raise observer.CaptureError("Installed Code GUI has no consistent terminal parent sample")
+
+    if not generation.check_exit():
+        try:
+            rechecked = observer.read_proc_kernel_identity(
+                generation.pid, "installed Code GUI terminal parent recheck", allow_zombie=True
+            )
+        except (FileNotFoundError, ProcessLookupError) as error:
+            if not generation.check_exit():
+                raise observer.CaptureError(
+                    "Installed Code GUI terminal identity disappeared before PIDFD readiness"
+                ) from error
+        else:
+            if rechecked != proc:
+                raise observer.CaptureError("Installed Code GUI terminal identity changed during recheck")
+
+    generation.mark_image_incomplete()
+    generation._terminal_sample = prior_sample
+
+    evidence = {
+        "identity": dict(proc),
+        "sampleStartedNs": sample_started_ns,
+        "sampleFinishedNs": sample_finished_ns,
+    }
+
+    generation.installedGuiTerminalParentChange = evidence
+
+    return evidence
+
+
+def verify_gui_terminal_parent_change(
+    observer: Any,
+    generation: Any,
+    creator_edge: dict[str, Any],
+    cli_exec: dict[str, Any],
+    gui_exec: dict[str, Any],
+    trace: dict[str, Any],
+    tid_groups: dict[int, int],
+) -> dict[str, Any]:
+    creator = generation.installedGuiWaitingCreator
+    observation = generation.installedGuiTerminalParentChange
+    parent = creator["identity"]
+    old_pid = generation.ppid
+    parent_members, parent_terminal_ns = observer.raw_process_group_closure(old_pid, trace, tid_groups)
+    _, gui_terminal_ns = observer.raw_process_group_closure(generation.pid, trace, tid_groups)
+
+    if (
+        parent["pid"] != old_pid
+        or parent["tgid"] != old_pid
+        or parent["startTicks"] <= 0
+        or not observer.raw_process_creation_is_supported(creator_edge)
+        or observer.raw_trace_tgid(creator_edge["parentTid"], trace) != old_pid
+        or normalized(parent["executablePath"]) != normalized(cli_exec["resolvedPath"])
+        or any(trace["exits"][tid]["outcome"] != {"kind": "exit", "status": 0} for tid in parent_members)
+        or not (
+            observer.raw_trace_tid_birth_ns(old_pid, trace)
+            < cli_exec["completionNs"]
+            < creator_edge["startNs"]
+            <= creator_edge["completionNs"]
+            < parent_terminal_ns
+            < gui_terminal_ns
+        )
+        or not (
+            creator_edge["startNs"]
+            < creator["sampleStartedNs"]
+            <= creator["sampleFinishedNs"]
+            < parent_terminal_ns
+            < observation["sampleStartedNs"]
+            <= observation["sampleFinishedNs"]
+        )
+    ):
+        raise observer.CaptureError("Installed Code GUI terminal parent change lacks a clean original CLI exit")
+
+    observer.terminal_image_after_exec(generation, gui_exec, trace, tid_groups)
+
+    return {
+        **observation,
+        "originalCreator": {
+            "pid": old_pid,
+            "startTicks": parent["startTicks"],
+            "sampleStartedNs": creator["sampleStartedNs"],
+            "sampleFinishedNs": creator["sampleFinishedNs"],
+            "rawCreator": creator_edge["trace"],
+            "rawExec": cli_exec["trace"],
+            "rawTerminalNs": parent_terminal_ns,
+            "retiredTids": sorted(parent_members),
+        },
+    }
+
+
 def defer_installed_role_zombie(
     observer: Any,
     generation: Any,
@@ -498,6 +610,7 @@ def defer_installed_role_zombie(
     host_generation: tuple[int, int] | None,
     roles: dict[str, int],
     generations: dict[int, Any],
+    sample_started_ns: int | None = None,
 ) -> dict[str, Any]:
     if not isinstance(error, observer.ZombieProcSample):
         raise observer.CaptureError("Installed role terminal sample is not a verified zombie")
@@ -576,6 +689,23 @@ def defer_installed_role_zombie(
         raise observer.CaptureError(
             f"Installed process {generation.pid} zombie has no matching original parent and complete image"
         )
+
+    if role == "code-gui":
+        pending = getattr(generation, "installedGuiTerminalParentChange", None)
+
+        if pending is not None:
+            if pending["identity"] != error.proc:
+                raise observer.CaptureError("Installed Code GUI terminal parent changed again")
+
+            return pending
+
+        if error.proc["ppid"] != accepted_parent_pid:
+            if sample_started_ns is None:
+                raise observer.CaptureError("Installed Code GUI terminal parent change lacks a timed sample")
+
+            return defer_gui_terminal_parent_change(
+                observer, generation, error.proc, prior_sample, sample_started_ns
+            )
 
     observer.defer_verified_zombie(generation, error.proc, prior_proc, stage)
     evidence = {
@@ -695,10 +825,14 @@ def observe_roles(
                 if generation is stop_child and not stop_host.check_exit():
                     continue
 
+            gui_sample_started_ns = time.time_ns() if roles.get("code-gui") == pid else None
+
             try:
                 proc, started_ns, finished_ns = observer.sample_proc(
                     pid, "installed ESLint process resample"
                 )
+                if getattr(generation, "installedGuiTerminalParentChange", None) is not None:
+                    raise observer.CaptureError(f"Retained Code GUI regained a live image after a terminal sample: {pid}")
                 observer.validate_retained_generation(
                     proc, pid, generation.start_ticks, "installed ESLint process resample"
                 )
@@ -814,6 +948,7 @@ def observe_roles(
                         host_generation,
                         roles,
                         generations,
+                        gui_sample_started_ns,
                     )
                 elif not generation.check_exit():
                     raise observer.CaptureError(
@@ -849,7 +984,9 @@ def observe_roles(
         if role == "code-gui":
             # A forked helper can temporarily carry the browser's executable and arguments.
             try:
-                parent, _, _ = observer.sample_proc(proc["ppid"], "installed Code GUI launcher")
+                parent, parent_started_ns, parent_finished_ns = observer.sample_proc(
+                    proc["ppid"], "installed Code GUI launcher"
+                )
             except (FileNotFoundError, ProcessLookupError, observer.CaptureError):
                 continue
 
@@ -885,6 +1022,26 @@ def observe_roles(
                 attached_at=utc_now(),
             )
             generation.observe(proc, started_ns, finished_ns)
+
+            if role == "code-gui":
+                # Losing this extra proof only prevents terminal-parent attribution.
+                try:
+                    parent_kernel = observer.read_proc_kernel_identity(
+                        parent["pid"], "installed Code GUI launcher recheck"
+                    )
+                    observer.validate_retained_generation(
+                        parent_kernel, proc["ppid"], parent["startTicks"], "installed Code GUI launcher recheck"
+                    )
+                except (FileNotFoundError, ProcessLookupError, observer.CaptureError):
+                    parent_kernel = None
+
+                if parent_kernel is not None and parent_kernel["ppid"] == parent["ppid"]:
+                    generation.installedGuiWaitingCreator = {
+                        "identity": parent,
+                        "sampleStartedNs": parent_started_ns,
+                        "sampleFinishedNs": parent_finished_ns,
+                    }
+
             generations[pid] = generation
             roles[role] = pid
         except BaseException:
@@ -1499,6 +1656,12 @@ def run_traced(
                 raise observer.CaptureError("The retired Code GUI image no longer matched the isolated launch")
 
             gui_generation = generations[code_gui_pid]
+
+            if getattr(gui_generation, "installedGuiTerminalParentChange", None) is not None:
+                gui["verifiedTerminalParentChange"] = verify_gui_terminal_parent_change(
+                    observer, gui_generation, gui_creators[0], cli_exec, gui_exec, trace, tid_groups
+                )
+
             incomplete_gui_sample = getattr(gui_generation, "installedIncompleteExecutableSample", None)
 
             if incomplete_gui_sample is not None:
