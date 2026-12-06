@@ -619,6 +619,55 @@ export default route({ load: () => "server", render: {
     });
   });
 
+  test("browser builds accept generic dynamic execution in an imported JavaScript module", async () => {
+    const root = await temporaryProject();
+    const helper = join(root, "ordinary.js");
+    const helperSource = `const run = eval;
+export const value = [
+  eval('"d308-eval-value"'),
+  Function('return "d308-function-value"')(),
+  (0, eval)('"d308-sequence-value"'),
+  eval?.('"d308-optional-value"'),
+  run('"d308-alias-value"'),
+  Function.call(null, 'return "d308-call-value"')(),
+  Function.apply(null, ['return "d308-apply-value"'])(),
+  Function.bind(null, 'return "d308-bind-value"')()(),
+];`;
+    const pageSource = `import { value } from "../../ordinary.js";
+export default function Page() { return <main>{value.join(",")}</main>; }`;
+
+    await mkdir(join(root, "src/routes"), { recursive: true });
+    await writeBrowserStaticPolicy(root);
+    await writeFile(
+      join(root, "hesperia.config.json"),
+      JSON.stringify({ target: { version: 1, runtime: "browser", profile: "static" } }),
+    );
+    await writeFile(
+      join(root, "app.tsx"),
+      "export default function App() { return <html><head></head><body></body></html>; }",
+    );
+    await writeFile(join(root, "src/routes/+page.tsx"), pageSource);
+    await writeFile(helper, helperSource);
+    await writeFile(join(root, "ordinary.d.ts"), "export declare const value: string[];");
+
+    const built = await prepareBuild(root);
+    const scripts = await Promise.all(
+      [...built.files.entries()]
+        .filter(([filename]) => filename.endsWith(".js"))
+        .map(([, file]) => file.text()),
+    );
+    const emitted = scripts.join("\n");
+
+    expect(emitted).toContain("d308-eval-value");
+    expect(emitted).toContain("d308-function-value");
+    expect(emitted).toContain("d308-sequence-value");
+    expect(emitted).toContain("d308-optional-value");
+    expect(emitted).toContain("d308-alias-value");
+    expect(emitted).toContain("d308-call-value");
+    expect(emitted).toContain("d308-apply-value");
+    expect(emitted).toContain("d308-bind-value");
+  });
+
   test("maps transformed diagnostics to the mapped source and its captured text", async () => {
     const root = await temporaryProject();
     const filename = join(root, "author.ts");
