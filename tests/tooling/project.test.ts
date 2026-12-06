@@ -500,12 +500,16 @@ export default route({ load: () => "server", render: {
     const preview = await previewProject(root, 0);
 
     try {
-      const rootDocument = await fetch(new URL("/", preview.url));
+      const rootDocument = await fetch(new URL("/", preview.url), {
+        headers: { accept: "text/html" },
+      });
 
       expect(rootDocument.status).toBe(200);
       await rootDocument.arrayBuffer();
 
-      const changedMount = await fetch(new URL("/dashboard", preview.url));
+      const changedMount = await fetch(new URL("/dashboard", preview.url), {
+        headers: { accept: "text/html" },
+      });
 
       expect(changedMount.status).toBe(404);
       await changedMount.arrayBuffer();
