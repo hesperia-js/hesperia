@@ -177,8 +177,19 @@ export type PersistedServerV3 = ServerControlV3 & {
 /** The new outer completed-record variants, independent of legacy formats. */
 export type PersistedTargetedBuildV3 = PersistedBrowserV3 | PersistedServerV3;
 
-/** Persisted targeted build with an explicit resolved deployment binding. */
-export type PersistedTargetedDeploymentV4 =
+/** Origin of the settings that may be inherited by a later publication. @internal */
+export interface DeploymentOrigin {
+  /** How the effective application mount was selected. */
+  readonly mount: "configuration" | "explicit" | "unknown";
+  /** How the generated-asset root was selected, independently of module credentials. */
+  readonly generatedAssetRoot: "default" | "explicit" | "unknown";
+}
+
+/** Persisted targeted build with a resolved deployment binding. */
+export type PersistedTargetedDeploymentV4 = {
+  /** The origins recorded by the writer. Older records omit this field. */
+  readonly deploymentOrigin?: DeploymentOrigin;
+} & (
   | {
       /** Outer completed-record format version. */
       readonly version: 4;
@@ -220,7 +231,8 @@ export type PersistedTargetedDeploymentV4 =
       readonly publicDirectory: string;
       /** Same-capture private server-module directory. */
       readonly serverDirectory: string;
-    };
+    }
+);
 
 /** Source-free target wrapper; runtime validation must prove control/inventory correspondence. */
 export type TargetedCapturedBuild<

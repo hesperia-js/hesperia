@@ -16,6 +16,7 @@ import {
   validateTargetedDeploymentCapturedBuild,
 } from "./captured-build.ts";
 import type {
+  DeploymentOrigin,
   InProcessTargetedCapturedBuild,
   InProcessTargetedDeploymentCapturedBuildV4,
   TargetedCapturedBuild,
@@ -23,6 +24,7 @@ import type {
   TargetedDeploymentCapturedBuildV4,
 } from "./build-control.ts";
 import { snapshotDeployment, type ResolvedDeployment } from "./deployment.ts";
+import { resolveGeneratedAssets } from "./generated-assets.ts";
 import type {
   CapturedBuild,
   CapturedBrowserBuild,
@@ -172,6 +174,7 @@ interface ManagedBuildCapture {
   readonly captureId: string;
   readonly inventory: CapturedBrowserBuild;
   readonly deployment?: ResolvedDeployment;
+  readonly deploymentOrigin?: DeploymentOrigin;
 }
 
 /**
@@ -272,7 +275,12 @@ async function readManagedCapture(
       hosting,
       files: new Map([...assets].map(([path, asset]) => [path, asset.blob])),
     },
-    ...("deployment" in capture ? { deployment: capture.deployment } : {}),
+    ...("deployment" in capture
+      ? {
+          deployment: capture.deployment,
+          ...(capture.deploymentOrigin ? { deploymentOrigin: capture.deploymentOrigin } : {}),
+        }
+      : {}),
   };
 }
 
@@ -643,6 +651,7 @@ interface TargetedCaptureLocations {
 
 interface TargetedDeploymentCaptureLocations extends TargetedCaptureLocations {
   readonly deployment: ResolvedDeployment;
+  readonly deploymentOrigin?: DeploymentOrigin;
 }
 
 async function readTargetedCapture(
@@ -795,6 +804,11 @@ function snapshotTargetedDeploymentCaptureRecord(
   const deployment = snapshotDeployment(record.deployment);
   const hosting = control.hosting;
   const expectedKeys = ["version", "control", "deployment", "assetDirectory"];
+  const deploymentOrigin = Object.hasOwn(record, "deploymentOrigin")
+    ? readDeploymentOrigin(record.deploymentOrigin, deployment, hosting.standaloneMountURL)
+    : undefined;
+
+  if (deploymentOrigin) expectedKeys.push("deploymentOrigin");
 
   if (hosting.version !== 1) expectedKeys.push("publicDirectory");
 
@@ -830,6 +844,7 @@ function snapshotTargetedDeploymentCaptureRecord(
     version: 4 as const,
     control,
     deployment,
+    ...(deploymentOrigin ? { deploymentOrigin } : {}),
     assetDirectory,
     ...(hosting.version !== 1 ? { publicDirectory } : {}),
     ...(hosting.version === 3 ? { serverDirectory } : {}),
@@ -840,7 +855,50 @@ function snapshotTargetedDeploymentCaptureRecord(
       "The targeted deployment build record must use its canonical JSON encoding",
     );
 
-  return { control, deployment, captureId, assetDirectory };
+  return { control, deployment, deploymentOrigin, captureId, assetDirectory };
+}
+
+function readDeploymentOrigin(
+  value: unknown,
+  deployment: ResolvedDeployment,
+  configuredMount: string,
+): DeploymentOrigin {
+  if (
+    !isRecord(value) ||
+    Object.keys(value).length !== 2 ||
+    !Object.hasOwn(value, "mount") ||
+    !Object.hasOwn(value, "generatedAssetRoot")
+  )
+    throw new TypeError("The targeted deployment origin must contain mount and generatedAssetRoot");
+
+  const { mount, generatedAssetRoot } = value;
+
+  if (
+    (mount !== "configuration" && mount !== "explicit" && mount !== "unknown") ||
+    (generatedAssetRoot !== "default" &&
+      generatedAssetRoot !== "explicit" &&
+      generatedAssetRoot !== "unknown")
+  )
+    throw new TypeError("The targeted deployment origin has invalid fields");
+
+  if (mount === "configuration" && deployment.mountPathname !== configuredMount)
+    throw new TypeError("The targeted deployment origin does not match the configured mount");
+
+  if (generatedAssetRoot === "default") {
+    const root = deployment.generatedAssets.root;
+    const expectedRoot = resolveGeneratedAssets(deployment.mountPathname).root;
+
+    if (
+      root.kind !== "path" ||
+      expectedRoot.kind !== "path" ||
+      root.pathname !== expectedRoot.pathname
+    )
+      throw new TypeError(
+        "The targeted deployment origin does not match the default generated-asset root",
+      );
+  }
+
+  return Object.freeze({ mount, generatedAssetRoot });
 }
 
 async function readManagedCaptureFiles(
