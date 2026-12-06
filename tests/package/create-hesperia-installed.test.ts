@@ -156,6 +156,7 @@ async function pack(
 interface IntegratedServer {
   readonly child: ReturnType<typeof Bun.spawn>;
   readonly url: URL;
+  readonly serverLabel: "Elysia" | "preview";
 }
 
 async function startIntegratedServer(
@@ -163,7 +164,9 @@ async function startIntegratedServer(
   serverLabel: "Elysia" | "preview" = "Elysia",
   ...args: string[]
 ): Promise<IntegratedServer> {
-  const child = Bun.spawn([process.execPath, "run", "preview", ...args], {
+  const script = serverLabel === "Elysia" ? "start" : "preview";
+
+  const child = Bun.spawn([process.execPath, "run", script, ...args], {
     cwd: application,
     env: { ...process.env, PORT: "0" },
     stdout: "pipe",
@@ -196,7 +199,7 @@ async function startIntegratedServer(
           ? output.match(/Hesperia Elysia: (https?:\/\/[^\s]+)/u)
           : output.match(/Hesperia preview: (https?:\/\/[^\s]+)/u);
 
-      if (match) return { child, url: new URL(match[1]!) };
+      if (match) return { child, url: new URL(match[1]!), serverLabel };
     }
   } catch (error) {
     if (child.exitCode === null) await terminateIntegratedServerProcess(child);
@@ -241,7 +244,29 @@ async function terminateIntegratedServerProcess(
 }
 
 async function stopIntegratedServer(server: IntegratedServer): Promise<void> {
-  await terminateIntegratedServerProcess(server.child);
+  if (server.serverLabel !== "Elysia" || process.platform === "win32") {
+    await terminateIntegratedServerProcess(server.child);
+
+    return;
+  }
+
+  server.child.kill("SIGTERM");
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const outcome = await Promise.race([
+    server.child.exited.then((exitCode) => ({ kind: "exited" as const, exitCode })),
+    new Promise<{ readonly kind: "timeout" }>((resolve) => {
+      timer = setTimeout(() => resolve({ kind: "timeout" }), 5_000);
+    }),
+  ]);
+
+  if (timer) clearTimeout(timer);
+
+  if (outcome.kind === "timeout") {
+    await terminateIntegratedServerProcess(server.child);
+    throw new Error("The installed Elysia server did not finish its awaited host drain.");
+  }
+
+  expect(outcome.exitCode).toBe(0);
 }
 
 async function runExpectingFailure(
@@ -1077,34 +1102,37 @@ AbortSignal.prototype.addEventListener = function (type, ...args) {
 
     const originalRecord = await readFile(buildRecordPath, "utf8");
 
-    const buildRecord = JSON.parse(originalRecord) as {
-      assetDirectory?: string;
-      hosting: {
-        mode: string;
-        startupAsset: string;
-        assets: { path: string; sha256: string; contentType: string }[];
+    type TargetedBuildRecord = {
+      version: 4;
+      assetDirectory: string;
+      control: {
+        kind: "browser";
+        productionTarget: {
+          declaration: { version: 1; runtime: "browser"; profile: "static" };
+        };
+        hosting: {
+          mode: string;
+          startupAsset: string;
+          assets: { path: string; sha256: string; contentType: string }[];
+        };
       };
+      deployment: { mountPathname: string };
     };
+    const buildRecord = JSON.parse(originalRecord) as TargetedBuildRecord;
+
+    expect(buildRecord.version).toBe(4);
+    expect(buildRecord.deployment.mountPathname).toBe("/");
+    expect(buildRecord.control.productionTarget.declaration).toStrictEqual({
+      version: 1,
+      runtime: "browser",
+      profile: "static",
+    });
 
     const rejectEditedRecord = async (
-      edit: (record: {
-        assetDirectory?: string;
-        hosting: {
-          mode: string;
-          startupAsset: string;
-          assets: { path: string; sha256: string; contentType: string }[];
-        };
-      }) => void,
+      edit: (record: TargetedBuildRecord) => void,
       expectedFailure: string | RegExp,
     ): Promise<void> => {
-      const record = JSON.parse(originalRecord) as {
-        assetDirectory?: string;
-        hosting: {
-          mode: string;
-          startupAsset: string;
-          assets: { path: string; sha256: string; contentType: string }[];
-        };
-      };
+      const record = JSON.parse(originalRecord) as TargetedBuildRecord;
 
       edit(record);
 
@@ -1123,14 +1151,14 @@ AbortSignal.prototype.addEventListener = function (type, ...args) {
     };
 
     await rejectEditedRecord((record) => {
-      record.hosting.mode = "development";
-    }, "Cannot serve a development build as production");
+      record.control.hosting.mode = "development";
+    }, "targeted hosting must use production mode");
 
     await rejectEditedRecord((record) => {
-      record.hosting.assets[0]!.path = "/assets/../package.json";
+      record.control.hosting.assets[0]!.path = "/assets/../package.json";
     }, "asset path is not a safe canonical path");
 
-    const startupAssetPath = buildRecord.hosting.startupAsset;
+    const startupAssetPath = buildRecord.control.hosting.startupAsset;
 
     if (!startupAssetPath.startsWith("/assets/"))
       throw new Error("Production build has no canonical startup asset");
@@ -1298,22 +1326,44 @@ AbortSignal.prototype.addEventListener = function (type, ...args) {
 
     expect(await run(application, "run", "check")).toContain("Hesperia checking passed");
 
+    expect(await run(application, "run", "build")).toContain("Built browser application");
+
+    const nestedBuildRecord = JSON.parse(
+      await readFile(buildRecordPath, "utf8"),
+    ) as TargetedBuildRecord;
+
+    expect(nestedBuildRecord.deployment.mountPathname).toBe("/dashboard");
+
+    const nestedStartupAssetPath = nestedBuildRecord.control.hosting.startupAsset;
+    const nestedStartupFile = join(
+      application,
+      ".hesperia",
+      "build",
+      ...nestedBuildRecord.assetDirectory.split("/"),
+      ...nestedStartupAssetPath.slice("/assets/".length).split("/"),
+    );
+    const nestedStartupBytes = await readFile(nestedStartupFile);
+
     server = await startIntegratedServer(application);
 
     const nestedWrapper = await fetch(new URL("/dashboard/_hesperia/startup.js", server.url));
 
     expect(nestedWrapper.status).toBe(200);
 
+    expect(await nestedWrapper.text()).toContain('await start("/dashboard",');
+
     const nestedStartupAsset = await fetch(
       new URL(
-        `/dashboard/_hesperia/assets/${startupAssetPath.slice("/assets/".length)}`,
+        `/dashboard/_hesperia/assets/${nestedStartupAssetPath.slice("/assets/".length)}`,
         server.url,
       ),
     );
 
     expect(nestedStartupAsset.status).toBe(200);
 
-    expect(Buffer.from(await nestedStartupAsset.arrayBuffer()).equals(startupBytes)).toBe(true);
+    expect(Buffer.from(await nestedStartupAsset.arrayBuffer()).equals(nestedStartupBytes)).toBe(
+      true,
+    );
 
     await page.goto(new URL("/dashboard/away", server.url).href);
 
