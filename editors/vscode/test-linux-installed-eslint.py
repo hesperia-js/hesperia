@@ -755,16 +755,31 @@ def observe_roles(
                                 f"The installed Hesperia server changed image after executable loss: PID {pid}"
                             )
 
+                    if incomplete is not None and roles.get("extension-host") == pid:
+                        sample = generation._terminal_sample
+
+                        if sample is None or any(
+                            proc[key] != sample[0][key] for key in ("executablePath", "argv")
+                        ):
+                            raise observer.CaptureError(
+                                f"The installed Extension Host changed image after executable loss: PID {pid}"
+                            )
+
                     generation.observe(proc, started_ns, finished_ns)
                     if incomplete is not None:
                         generation.installedIncompleteExecutableSample = None
             except observer.IncompleteProcExecutable as error:
                 matching_roles = [role for role, role_pid in roles.items() if role_pid == pid]
 
-                if matching_roles not in (["code-gui"], ["hesperia-language-server"]):
+                if matching_roles not in (["code-gui"], ["extension-host"], ["hesperia-language-server"]):
                     raise
 
                 role = matching_roles[0]
+                if (
+                    role == "extension-host"
+                    and expected.get("nativeRole", "eslint-language-server") != "eslint-language-server"
+                ):
+                    raise
                 observer.validate_retained_generation(
                     error.proc, pid, generation.start_ticks, f"incomplete installed {role} executable sample"
                 )
@@ -791,6 +806,14 @@ def observe_roles(
                         raise observer.CaptureError(
                             f"Incomplete installed Hesperia server sample has no matching marked host: PID {pid}"
                         ) from error
+
+                if role == "extension-host" and (
+                    generation.parent_transitions
+                    or role_for(sample[0], expected, host_generation) != role
+                ):
+                    raise observer.CaptureError(
+                        f"Incomplete installed Extension Host sample has no matching marked image: PID {pid}"
+                    ) from error
 
                 # Losing /proc/exe can precede PIDFD readiness. This retains only the
                 # prior full image for the later raw exec and exit check.
@@ -1606,6 +1629,12 @@ def run_traced(
             if incomplete_hesperia_sample is not None:
                 observer.terminal_image_after_exec(hesperia_generation, hesperia_exec, trace, tid_groups)
                 hesperia["verifiedIncompleteExecutableSample"] = incomplete_hesperia_sample
+
+            incomplete_host_sample = getattr(retained_host, "installedIncompleteExecutableSample", None)
+
+            if incomplete_host_sample is not None:
+                observer.terminal_image_after_exec(retained_host, latest_host_exec, trace, tid_groups)
+                host["verifiedIncompleteExecutableSample"] = incomplete_host_sample
 
             observer.require_traced_ancestor(host["pid"], code_gui_pid, trace, tid_groups)
             for role in ("hesperia-language-server", native_role):
