@@ -270,6 +270,86 @@ def read_namespace_init(observer: Any) -> dict[str, Any]:
         },
     }
 
+
+def cancelled_process_creator_in_group(
+    observer: Any,
+    original_host_pid: int,
+    trace: dict[str, Any],
+    tid_groups: dict[int, int],
+) -> bool:
+    for cancelled in trace.get("cancelledSyscalls", []):
+        try:
+            tid = cancelled["tid"]
+
+            raw_group = observer.raw_trace_tgid(tid, trace)
+            sampled_group = tid_groups.get(tid)
+
+            if raw_group != original_host_pid and sampled_group != original_host_pid:
+                continue
+
+            if raw_group != original_host_pid or (
+                sampled_group is not None and sampled_group != original_host_pid
+            ):
+                return True
+
+            reference = cancelled["unfinishedTrace"]
+            path = trace["files"].get(tid)
+            line_number = reference["line"]
+
+            if (
+                path is None
+                or reference["file"] != path.name
+                or isinstance(line_number, bool)
+                or not isinstance(line_number, int)
+                or line_number < 1
+                or not re.fullmatch(r"[0-9a-f]{64}", reference["sha256"])
+            ):
+                return True
+
+            lines = observer.raw_lines(path)
+
+            if line_number > len(lines):
+                return True
+
+            raw = lines[line_number - 1]
+
+            if sha256_bytes(raw.rstrip(b"\r\n")) != reference["sha256"]:
+                return True
+
+            line = raw.decode("utf-8", errors="strict").rstrip("\r\n")
+            match = re.match(
+                r"^(?:\d+(?:\.\d+)?\s+)?([A-Za-z_][A-Za-z_0-9]*)\(",
+                line,
+            )
+
+            if match is None:
+                return True
+
+            if match.group(1) in {"clone", "clone3", "fork", "vfork"}:
+                return True
+        except (KeyError, TypeError, ValueError, OSError, UnicodeError, observer.CaptureError):
+            return True
+
+    return False
+
+
+
+def original_host_group_closed_before_sample(
+    observer: Any,
+    original_host_pid: int,
+    trace: dict[str, Any],
+    tid_groups: dict[int, int],
+    sample_started_ns: int,
+) -> bool:
+    if cancelled_process_creator_in_group(observer, original_host_pid, trace, tid_groups):
+        return False
+
+    closure = observer.raw_process_group_if_complete(original_host_pid, trace, tid_groups)
+
+    return closure is not None and closure[1] < sample_started_ns
+
+
+
 def record_late_eslint_parent_transition(
     observer: Any,
     generation: Any,
@@ -277,7 +357,9 @@ def record_late_eslint_parent_transition(
     generations: dict[int, Any],
     host_marker: tuple[int, int] | None,
     observed_proc: dict[str, Any],
-) -> dict[str, Any]:
+    trace_directory: pathlib.Path | None,
+    tid_groups: dict[int, int],
+) -> dict[str, Any] | None:
     previous = generation.current_proc
     host_pid = roles.get("extension-host")
     host = generations.get(host_pid) if host_pid is not None else None
@@ -334,6 +416,17 @@ def record_late_eslint_parent_transition(
 
     if host.check_exit() is not True or host.ready_at is None or generation.check_exit():
         refuse("original host was not retired or the same ESLint PIDFD was not live at the transition")
+
+    if trace_directory is None:
+        refuse("the original host raw process-group closure has no live trace source")
+
+    trace = observer.scan_trace(trace_directory, TRACE_PREFIX)
+    closure_check_started_ns = time.time_ns()
+
+    if not original_host_group_closed_before_sample(
+        observer, host.pid, trace, tid_groups, closure_check_started_ns
+    ):
+        return None
 
     try:
         capture_started_ns = time.time_ns()
@@ -676,6 +769,7 @@ def observe_roles(
     tid_groups: dict[int, int],
     preferred_pid: int | None = None,
     normal_stop: tuple[Any, Any] | None = None,
+    trace_directory: pathlib.Path | None = None,
 ) -> None:
     try:
         host_generation = read_host_generation(pathlib.Path(expected["hostPidFile"]))
@@ -745,6 +839,8 @@ def observe_roles(
                         generations,
                         host_generation,
                         proc,
+                        trace_directory,
+                        tid_groups,
                     )
                 else:
                     incomplete = getattr(generation, "installedIncompleteExecutableSample", None)
@@ -755,16 +851,31 @@ def observe_roles(
                                 f"The installed Hesperia server changed image after executable loss: PID {pid}"
                             )
 
+                    if incomplete is not None and roles.get("extension-host") == pid:
+                        sample = generation._terminal_sample
+
+                        if sample is None or any(
+                            proc[key] != sample[0][key] for key in ("executablePath", "argv")
+                        ):
+                            raise observer.CaptureError(
+                                f"The installed Extension Host changed image after executable loss: PID {pid}"
+                            )
+
                     generation.observe(proc, started_ns, finished_ns)
                     if incomplete is not None:
                         generation.installedIncompleteExecutableSample = None
             except observer.IncompleteProcExecutable as error:
                 matching_roles = [role for role, role_pid in roles.items() if role_pid == pid]
 
-                if matching_roles not in (["code-gui"], ["hesperia-language-server"]):
+                if matching_roles not in (["code-gui"], ["extension-host"], ["hesperia-language-server"]):
                     raise
 
                 role = matching_roles[0]
+                if (
+                    role == "extension-host"
+                    and expected.get("nativeRole", "eslint-language-server") != "eslint-language-server"
+                ):
+                    raise
                 observer.validate_retained_generation(
                     error.proc, pid, generation.start_ticks, f"incomplete installed {role} executable sample"
                 )
@@ -791,6 +902,14 @@ def observe_roles(
                         raise observer.CaptureError(
                             f"Incomplete installed Hesperia server sample has no matching marked host: PID {pid}"
                         ) from error
+
+                if role == "extension-host" and (
+                    generation.parent_transitions
+                    or role_for(sample[0], expected, host_generation) != role
+                ):
+                    raise observer.CaptureError(
+                        f"Incomplete installed Extension Host sample has no matching marked image: PID {pid}"
+                    ) from error
 
                 # Losing /proc/exe can precede PIDFD readiness. This retains only the
                 # prior full image for the later raw exec and exit check.
@@ -1299,7 +1418,8 @@ def run_traced(
                 )
                 try:
                     observe_roles(
-                        observer, expected_roles, generations, roles, tid_groups, preferred_pid, pending_stop
+                        observer, expected_roles, generations, roles, tid_groups, preferred_pid, pending_stop,
+                        trace_directory,
                     )
                 except observer.CaptureError as error:
                     observation_error = str(error)
@@ -1451,6 +1571,11 @@ def run_traced(
                         retained_host.start_ticks,
                     ):
                         raise observer.CaptureError("Installed ESLint late parent proof lost the exact host marker")
+
+                    if cancelled_process_creator_in_group(observer, retained_host.pid, trace, tid_groups):
+                        raise observer.CaptureError(
+                            "Original Host group has an unresolved cancelled process creator"
+                        )
 
                     owner_processes[native_role]["lateParentTransition"] = (
                         observer.validate_late_parent_transition(
@@ -1606,6 +1731,12 @@ def run_traced(
             if incomplete_hesperia_sample is not None:
                 observer.terminal_image_after_exec(hesperia_generation, hesperia_exec, trace, tid_groups)
                 hesperia["verifiedIncompleteExecutableSample"] = incomplete_hesperia_sample
+
+            incomplete_host_sample = getattr(retained_host, "installedIncompleteExecutableSample", None)
+
+            if incomplete_host_sample is not None:
+                observer.terminal_image_after_exec(retained_host, latest_host_exec, trace, tid_groups)
+                host["verifiedIncompleteExecutableSample"] = incomplete_host_sample
 
             observer.require_traced_ancestor(host["pid"], code_gui_pid, trace, tid_groups)
             for role in ("hesperia-language-server", native_role):

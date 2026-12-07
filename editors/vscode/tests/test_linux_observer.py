@@ -497,6 +497,252 @@ class RetainedGenerationTests(unittest.TestCase):
             if pidfd is not None:
                 os.close(pidfd)
 
+    def test_real_exe_loss_during_marked_host_sample_retains_pidfd_generation(self) -> None:
+        self.assertTrue(hasattr(os, "pidfd_open"), "the Linux observer owner requires pidfd support")
+
+        worker_read_fd, worker_release_fd = os.pipe()
+        child_script = r'''import ctypes, os, sys
+libc = ctypes.CDLL(None)
+worker_fd = int(sys.argv[1])
+worker_ready_read_fd, worker_ready_write_fd = os.pipe()
+THREAD_START = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)
+def worker(_):
+    os.write(worker_ready_write_fd, b"r")
+    buffer = ctypes.create_string_buffer(1)
+    libc.read(worker_fd, buffer, 1)
+    return None
+THREAD_START_CALLBACK = THREAD_START(worker)
+thread = ctypes.c_ulong()
+result = libc.pthread_create(ctypes.byref(thread), None, THREAD_START_CALLBACK, None)
+if result:
+    raise SystemExit(result)
+os.read(worker_ready_read_fd, 1)
+os.close(worker_ready_read_fd)
+os.close(worker_ready_write_fd)
+sys.stdout.buffer.write(b"ready\n")
+sys.stdout.buffer.flush()
+sys.stdin.buffer.read(1)
+libc.pthread_exit(None)
+'''
+        process: subprocess.Popen[bytes] | None = None
+        pidfd: int | None = None
+        worker_read_fd_open = True
+        worker_released = False
+        leader_exit_requested = False
+
+        def read_kernel_identity(pid: int) -> dict[str, int | str]:
+            stat = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+            fields = stat[stat.rfind(")") + 1 :].split()
+            status = pathlib.Path(f"/proc/{pid}/status").read_text(encoding="utf-8")
+            values = {}
+
+            for line in status.splitlines():
+                key, separator, value = line.partition(":")
+
+                if separator:
+                    values[key] = value.strip()
+
+            return {
+                "pid": pid,
+                "state": fields[0],
+                "startTicks": int(fields[19]),
+                "tgid": int(values["Tgid"]),
+                "ppid": int(values["PPid"]),
+            }
+
+        try:
+            process = subprocess.Popen(
+                [sys.executable, "-c", child_script, str(worker_read_fd)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                pass_fds=(worker_read_fd,),
+            )
+            os.close(worker_read_fd)
+            worker_read_fd_open = False
+
+            self.assertIsNotNone(process.stdout)
+            self.assertTrue(select.select([process.stdout], [], [], 5)[0])
+            self.assertEqual(process.stdout.readline(), b"ready\n")
+
+            pid = process.pid
+            live_threads = {
+                int(entry.name)
+                for entry in (pathlib.Path("/proc") / str(pid) / "task").iterdir()
+            }
+            self.assertTrue(any(tid != pid for tid in live_threads))
+            pidfd = os.pidfd_open(pid, 0)
+            initial, sample_started_ns, sample_finished_ns = observer.sample_proc(
+                pid, "real executable-loss fixture admission"
+            )
+            self.assertEqual(initial["pid"], pid)
+            self.assertEqual(initial["tgid"], pid)
+            self.assertGreater(initial["startTicks"], 0)
+
+            generation = observer.Generation(
+                pid,
+                int(initial["ppid"]),
+                int(initial["startTicks"]),
+                pidfd,
+                observer.utc_now(),
+            )
+            generation.observe(initial, sample_started_ns, sample_finished_ns)
+            transition = {
+                "completionNs": sample_started_ns - 1,
+                "resolvedPath": initial["executablePath"],
+            }
+            self.assertTrue(generation.qualify_after_exec(transition))
+
+            with tempfile.TemporaryDirectory() as temporary:
+                host_marker = pathlib.Path(temporary) / "host-generation.txt"
+                host_marker.write_text(f"{pid} {generation.start_ticks}\n", encoding="ascii")
+                expected = {
+                    "hostPidFile": str(host_marker),
+                    "codeExecutable": os.path.realpath(sys.executable),
+                    "codeCliScript": str(pathlib.Path(temporary) / "no-code-cli.js"),
+                    "acceptanceDriver": str(pathlib.Path(temporary) / "driver"),
+                    "host": str(pathlib.Path(temporary) / "host.js"),
+                    "userData": str(pathlib.Path(temporary) / "user-data"),
+                    "extensions": str(pathlib.Path(temporary) / "extensions"),
+                    "languageServerEntry": str(pathlib.Path(temporary) / "language-server.js"),
+                    "eslintServerEntry": str(pathlib.Path(temporary) / "eslintServer.js"),
+                }
+                pathlib.Path(expected["languageServerEntry"]).write_bytes(b"fixture entry\n")
+                host_generation = (pid, generation.start_ticks)
+                roles = {"extension-host": pid}
+                generations = {pid: generation}
+                exe_path = pathlib.Path("/proc") / str(pid) / "exe"
+                original_readlink = os.readlink
+                readlink_calls = 0
+                readlink_errno: int | None = None
+                live_identity_at_readlink: dict[str, int | str] | None = None
+                zombie_identity: dict[str, int | str] | None = None
+
+                self.assertEqual(
+                    installed_eslint.role_for(initial, expected, host_generation),
+                    "extension-host",
+                )
+
+                retained_sample = generation._complete_sample()
+                self.assertIsNotNone(retained_sample)
+
+                def request_leader_exit() -> None:
+                    nonlocal leader_exit_requested, zombie_identity
+
+                    if not leader_exit_requested:
+                        self.assertIsNotNone(process.stdin)
+                        process.stdin.write(b"x")
+                        process.stdin.flush()
+                        leader_exit_requested = True
+
+                    deadline = time.monotonic() + 5
+
+                    while True:
+                        current = read_kernel_identity(pid)
+
+                        if current["state"] == "Z":
+                            break
+
+                        if time.monotonic() >= deadline:
+                            self.fail(f"process leader did not become a zombie: {current!r}")
+
+                        time.sleep(0.001)
+
+                    self.assertEqual(
+                        {key: current[key] for key in ("pid", "tgid", "startTicks", "ppid")},
+                        {key: initial[key] for key in ("pid", "tgid", "startTicks", "ppid")},
+                    )
+                    self.assertFalse(observer.pidfd_ready(pidfd))
+                    zombie_identity = current
+
+                def exit_at_real_executable_readlink(path: object, *args: object, **kwargs: object) -> str:
+                    nonlocal readlink_calls, readlink_errno, live_identity_at_readlink
+
+                    if pathlib.Path(path) == exe_path:
+                        readlink_calls += 1
+                        self.assertEqual(readlink_calls, 1)
+                        live_identity_at_readlink = read_kernel_identity(pid)
+                        self.assertNotIn(live_identity_at_readlink["state"], {"Z", "X", "x"})
+                        request_leader_exit()
+
+                    try:
+                        return original_readlink(path, *args, **kwargs)
+                    except FileNotFoundError as error:
+                        if pathlib.Path(path) == exe_path:
+                            readlink_errno = error.errno
+
+                        raise
+
+                with mock.patch.object(os, "readlink", side_effect=exit_at_real_executable_readlink):
+                    installed_eslint.observe_roles(
+                        observer,
+                        expected,
+                        generations,
+                        roles,
+                        {},
+                        preferred_pid=pid,
+                    )
+
+                self.assertEqual(readlink_calls, 1)
+                self.assertEqual(readlink_errno, errno.ENOENT)
+                self.assertEqual(live_identity_at_readlink["pid"], pid)
+                self.assertEqual(zombie_identity["state"], "Z")
+                self.assertFalse(observer.pidfd_ready(pidfd))
+                self.assertFalse(generation.current_image_complete)
+                self.assertEqual(generation._terminal_sample, retained_sample)
+                incomplete = generation.installedIncompleteExecutableSample
+                self.assertEqual(incomplete["stage"], "installed ESLint process resample")
+                self.assertEqual(
+                    incomplete["kernelIdentity"],
+                    {key: initial[key] for key in ("pid", "ppid", "tgid", "startTicks")},
+                )
+                self.assertFalse(generation.qualify_after_exec(transition))
+
+                installed_eslint.observe_roles(
+                    observer,
+                    expected,
+                    generations,
+                    roles,
+                    {},
+                    preferred_pid=pid,
+                )
+                self.assertEqual(generation.installedZombieSample["identity"]["state"], "Z")
+                self.assertFalse(generation.check_exit())
+
+            os.write(worker_release_fd, b"x")
+            worker_released = True
+            self.assertEqual(process.wait(timeout=5), 0)
+            self.assertTrue(observer.pidfd_ready(pidfd))
+            self.assertEqual(process.stderr.read(), b"")
+        finally:
+            if process is not None:
+                if not leader_exit_requested and process.stdin is not None:
+                    with contextlib.suppress(OSError):
+                        process.stdin.write(b"x")
+                        process.stdin.flush()
+
+                if not worker_released:
+                    with contextlib.suppress(OSError):
+                        os.write(worker_release_fd, b"x")
+
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+
+                for stream in (process.stdin, process.stdout, process.stderr):
+                    if stream is not None:
+                        stream.close()
+
+            if worker_read_fd_open:
+                os.close(worker_read_fd)
+
+            os.close(worker_release_fd)
+
+            if pidfd is not None:
+                os.close(pidfd)
+
     def test_zombie_leader_invalidates_image_until_pidfd_is_ready(self) -> None:
         for exit_stage in ("before-sample", "after-complete-sample", "after-incomplete-argv"):
             with self.subTest(exit_stage=exit_stage):
@@ -830,9 +1076,8 @@ libc.pthread_exit(None)
                                 observer, expected_roles, generations, roles, {}
                             )
 
-                    if installed_role == "hesperia-language-server":
-                        # The actual retained child and host stay pinned while the
-                        # executable reads simulate the observed pre-zombie gap.
+                    if installed_role in ("extension-host", "hesperia-language-server"):
+                        # Keep the live PIDFD and prior sample while simulating loss of /proc/exe.
                         def lose_executable(target: int, stage: str = "native process observation"):
                             if target == pid:
                                 raise observer.IncompleteProcExecutable(
@@ -855,6 +1100,14 @@ libc.pthread_exit(None)
                                 generation.start_ticks,
                             )
 
+                            if installed_role == "extension-host":
+                                host_marker.write_text(f"{host_pid} {host_start_ticks + 1}\n", encoding="ascii")
+                                try:
+                                    with self.assertRaisesRegex(observer.CaptureError, "matching marked image"):
+                                        installed_eslint.observe_roles(observer, expected_roles, generations, roles, {})
+                                finally:
+                                    host_marker.write_text(f"{host_pid} {host_start_ticks}\n", encoding="ascii")
+
                             with self.assertRaises(observer.IncompleteProcExecutable):
                                 installed_eslint.observe_roles(
                                     observer,
@@ -864,13 +1117,10 @@ libc.pthread_exit(None)
                                     {},
                                 )
 
+                        missing_role = {name: role_pid for name, role_pid in roles.items() if role_pid != pid}
                         with self.assertRaisesRegex(observer.CaptureError, "no unique retained role"):
                             installed_eslint.observe_roles(
-                                observer,
-                                expected_roles,
-                                generations,
-                                {"extension-host": host_pid},
-                                {},
+                                observer, expected_roles, generations, missing_role, {}
                             )
 
                 wrong_generation = observer.ZombieProcSample(
@@ -2308,6 +2558,64 @@ else:
             "posix-spawn", retain_creator=True, retain_child_before_reparent=True
         )
 
+    def test_cancelled_process_creator_keeps_original_group_unproved(self) -> None:
+        creators = (
+            "clone(child_stack=NULL, flags=SIGCHLD)",
+            "clone3({flags=CLONE_VM|CLONE_VFORK}, 88)",
+            "fork()",
+            "vfork()",
+        )
+
+        for syscall in (*creators, "read(3, NULL, 1)"):
+            with self.subTest(syscall=syscall), tempfile.TemporaryDirectory() as temporary:
+                directory = pathlib.Path(temporary)
+                prefix = "native-process-trace"
+                (directory / f"{prefix}.4100").write_text(
+                    "100.000000 clone(child_stack=NULL, flags=CLONE_VM|CLONE_THREAD|SIGCHLD) = 4101\n"
+                    "100.005000 +++ exited with 0 +++\n",
+                    encoding="utf-8",
+                )
+                (directory / f"{prefix}.4101").write_text(
+                    f"100.001000 {syscall} <unfinished ...>\n"
+                    "100.003000 +++ exited with 0 +++\n",
+                    encoding="utf-8",
+                )
+                (directory / f"{prefix}.4200").write_text(
+                    "100.002000 exit_group(0) <unfinished ...>\n"
+                    "100.004000 +++ exited with 0 +++\n",
+                    encoding="utf-8",
+                )
+                (directory / f"{prefix}.4300").write_text(
+                    "100.002500 clone3({flags=CLONE_VM|CLONE_VFORK}, 88) <unfinished ...>\n"
+                    "100.004500 +++ exited with 0 +++\n",
+                    encoding="utf-8",
+                )
+
+                trace = observer.scan_trace(directory, prefix, final=True)
+                closure = observer.raw_process_group_if_complete(4100, trace, {})
+
+                self.assertIsNotNone(closure)
+                self.assertEqual(closure[0], {4100, 4101})
+
+                creator_cancelled = syscall in creators
+                self.assertEqual(
+                    installed_eslint.cancelled_process_creator_in_group(
+                        observer, 4100, trace, {}
+                    ),
+                    creator_cancelled,
+                )
+                self.assertEqual(
+                    installed_eslint.original_host_group_closed_before_sample(
+                        observer, 4100, trace, {}, 101_000_000_000
+                    ),
+                    not creator_cancelled,
+                )
+                self.assertTrue(
+                    installed_eslint.cancelled_process_creator_in_group(
+                        observer, 4100, trace, {4300: 4100}
+                    )
+                )
+
     def check_raw_only_creator_reparenting(
         self,
         creation: str,
@@ -2487,6 +2795,7 @@ os.waitpid(anchor, 0)
 
                 helper_generation = None
                 pre_adoption_trace = None
+                pre_parent_close_trace = None
 
                 if retain_creator:
                     helper_generation = observer.open_generation(helper_pid, {})
@@ -2503,6 +2812,15 @@ os.waitpid(anchor, 0)
                         child_pidfd = child_generation.pidfd
 
                         self.assertEqual(child_generation.ppid, helper_pid)
+                        pre_parent_close_trace = observer.scan_trace(
+                            trace_directory, "native-process-trace"
+                        )
+                        self.assertFalse(
+                            installed_eslint.original_host_group_closed_before_sample(
+                                observer, helper_pid, pre_parent_close_trace, {}, time.time_ns()
+                            ),
+                            "a live retained creator must not have a completed raw group closure",
+                        )
 
                     os.write(helper_gate_write, b"x")
                 elif creation == "fork":
@@ -2526,6 +2844,8 @@ os.waitpid(anchor, 0)
                 helper_trace = trace_directory / f"native-process-trace.{helper_pid}"
                 helper_terminal_ns: int | None = None
                 adopted_identity: dict[str, int | str] | None = None
+                adopted_after_close: dict[str, int | str] | None = None
+                closed_parent_trace = None
                 adoption_deadline = time.monotonic() + 5
 
                 while time.monotonic() < adoption_deadline:
@@ -2541,9 +2861,50 @@ os.waitpid(anchor, 0)
                     except (FileNotFoundError, ProcessLookupError):
                         current = None
 
-                    if helper_terminal_ns is not None and current is not None and current["ppid"] == os.getpid():
-                        adopted_identity = current
-                        break
+                    if current is not None and current["ppid"] == os.getpid():
+                        if adopted_identity is None:
+                            adopted_identity = current
+
+                            if retain_child_before_reparent:
+                                self.assertEqual(
+                                    current["startTicks"], child_generation.start_ticks
+                                )
+                                self.assertTrue(helper_generation.check_exit())
+                                self.assertFalse(child_generation.check_exit())
+                                self.assertIsNotNone(pre_parent_close_trace)
+                                self.assertFalse(
+                                    installed_eslint.original_host_group_closed_before_sample(
+                                        observer,
+                                        helper_pid,
+                                        pre_parent_close_trace,
+                                        {},
+                                        time.time_ns(),
+                                    ),
+                                    "a stale pre-retirement trace cannot authorize adoption",
+                                )
+
+                        if not retain_child_before_reparent and helper_terminal_ns is not None:
+                            break
+
+                        candidate_trace = observer.scan_trace(
+                            trace_directory, "native-process-trace"
+                        )
+                        helper_exit = candidate_trace["exits"].get(helper_pid)
+                        if helper_terminal_ns is None and helper_exit is not None:
+                            helper_terminal_ns = observer.trace_time_ns(helper_exit["line"])
+                        sample_started_ns = time.time_ns()
+
+                        if (
+                            retain_child_before_reparent
+                            and installed_eslint.original_host_group_closed_before_sample(
+                                observer, helper_pid, candidate_trace, {}, sample_started_ns
+                            )
+                        ):
+                            closed_parent_trace = candidate_trace
+                            adopted_after_close, _, _ = observer.sample_proc(
+                                child_pid, "late parent regression post-closure child sample"
+                            )
+                            break
 
                     time.sleep(0.001)
 
@@ -2552,6 +2913,22 @@ os.waitpid(anchor, 0)
                 self.assertIsNotNone(adopted_identity, "child did not reparent to the test subreaper")
 
                 self.assertNotEqual(adopted_identity["ppid"], helper_pid)
+
+                if retain_child_before_reparent:
+                    self.assertIsNotNone(adopted_after_close)
+                    self.assertIsNotNone(closed_parent_trace)
+                    self.assertEqual(adopted_after_close["pid"], child_pid)
+                    self.assertEqual(
+                        adopted_after_close["startTicks"], child_generation.start_ticks
+                    )
+                    self.assertEqual(adopted_after_close["ppid"], os.getpid())
+                    self.assertFalse(child_generation.check_exit())
+                    self.assertTrue(
+                        installed_eslint.original_host_group_closed_before_sample(
+                            observer, helper_pid, closed_parent_trace, {}, time.time_ns()
+                        ),
+                        "the fresh child sample follows complete original creator closure",
+                    )
 
                 pending: dict[int, observer.PendingTraceGeneration] = {}
                 root_generation = observer.open_generation(root_pid, pending)
