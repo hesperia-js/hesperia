@@ -47,7 +47,7 @@ test("compiled startup remains import-safe and takes the host-selected mount", (
 
   expect(bootstrapCall).toBeGreaterThan(startDeclaration);
 
-  expect(source).toContain("}, { mountPath, generatedAssets, modulePreloads });");
+  expect(source).toContain("}, { mountPath, generatedAssets, modulePreloads, publicFiles: [] });");
 
   expect(source).not.toContain("/dashboard");
 });

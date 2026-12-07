@@ -856,6 +856,17 @@ export async function withCoverageWorkerBuild<T>(options: {
       normalizedEntrypoints.every((entry, index) => entry === expectedProjectEntrypoints[index]);
 
     if (!isProjectBuild && !isRouteGuardBuild) {
+      const plugins = buildOptions.plugins;
+      const cssCapture =
+        buildOptions.target === "browser" &&
+        buildOptions.metafile === true &&
+        entrypoints.length === 1 &&
+        plugins?.length === 1 &&
+        (plugins[0]?.name === "hesperia-css-capture" ||
+          plugins[0]?.name === "hesperia-native-css-context");
+
+      if (cssCapture) return Reflect.apply(originalBuild, Bun, [buildOptions]);
+
       throw new Error("Coverage build encountered an unsupported project-scoped bundle");
     }
 

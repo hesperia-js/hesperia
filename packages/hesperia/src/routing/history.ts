@@ -29,7 +29,14 @@ export interface HistoryTracker {
   create(url: string, state: unknown, disposition: HistoryDisposition): HistoryEntry | undefined;
 
   /** Apply a prepared write after the route has installed successfully. */
-  apply(entry: HistoryEntry, disposition: HistoryDisposition): HistoryEntry | undefined;
+  apply(
+    entry: HistoryEntry,
+    disposition: HistoryDisposition,
+    navigationState?: unknown,
+  ): HistoryEntry | undefined;
+
+  /** Capture the physical entry before admission for a History-only document handoff. */
+  captureDocumentHandoff(): DocumentHistoryHandoff | undefined;
 
   /** Replace only the Navigation API state on the current physical entry. */
   updateNavigationState(state: unknown): HistoryEntry | undefined;
@@ -41,6 +48,15 @@ export interface HistoryTracker {
 
   /** Release this caller's lease on the native method patch. */
   release(): void;
+}
+
+export interface DocumentHistoryHandoff {
+  stage(
+    url: string,
+    disposition: "push" | "replace",
+    navigationState: unknown,
+    ownsAdmission: () => boolean,
+  ): { readonly entry: HistoryEntry; isCurrent(): boolean } | undefined;
 }
 
 interface HistoryEnvelope {
@@ -319,6 +335,7 @@ class SharedHistoryTracker {
   readonly #trackerId: string;
 
   readonly #getNativeState: () => unknown;
+  readonly #cloneDocumentState: Window["structuredClone"] | undefined;
 
   readonly #pushState: History["pushState"];
 
@@ -349,6 +366,13 @@ class SharedHistoryTracker {
     this.#replaceState = this.#history.replaceState;
     this.#pushDescriptor = Object.getOwnPropertyDescriptor(this.#history, "pushState");
     this.#replaceDescriptor = Object.getOwnPropertyDescriptor(this.#history, "replaceState");
+    this.#cloneDocumentState =
+      !Reflect.has(window, "navigation") &&
+      !this.#pushDescriptor &&
+      !this.#replaceDescriptor &&
+      typeof window.structuredClone === "function"
+        ? window.structuredClone
+        : undefined;
     const physicalState = this.#getNativeState();
     const initial = readEnvelope(
       physicalState,
@@ -475,7 +499,9 @@ class SharedHistoryTracker {
     return {
       read: (url, state) => this.read(url, state),
       create: (url, state, disposition) => this.create(url, state, disposition),
-      apply: (entry, disposition) => this.apply(entry, disposition),
+      apply: (entry, disposition, navigationState) =>
+        this.apply(entry, disposition, navigationState),
+      captureDocumentHandoff: () => (released ? undefined : this.captureDocumentHandoff()),
       updateNavigationState: (state) => this.updateNavigationState(state),
       observeNativeWrites: (observer) => this.observeNativeWrites(observer),
       release: () => {
@@ -508,7 +534,11 @@ class SharedHistoryTracker {
     return this.#candidate(current, url, state, disposition);
   }
 
-  apply(entry: HistoryEntry, disposition: HistoryDisposition): HistoryEntry | undefined {
+  apply(
+    entry: HistoryEntry,
+    disposition: HistoryDisposition,
+    navigationState?: unknown,
+  ): HistoryEntry | undefined {
     const current = this.#read();
 
     if (disposition === "none") return current ? { ...current, url: entry.url } : entry;
@@ -516,7 +546,7 @@ class SharedHistoryTracker {
     // Re-read immediately before the native write. An install hook may have
     // made a direct native write after create() prepared the route.
     const actual = this.#candidate(current, entry.url, entry.state, disposition);
-    const wrapped = this.#lazyEnvelope(entry.state, disposition, actual.url);
+    const wrapped = this.#lazyEnvelope(entry.state, disposition, actual.url, navigationState);
 
     Reflect.apply(disposition === "push" ? this.#pushState : this.#replaceState, this.#history, [
       wrapped,
@@ -527,6 +557,65 @@ class SharedHistoryTracker {
     this.#accept(wrapped.__hesperiaHistory.url);
 
     return this.#read(actual.url) ?? actual;
+  }
+
+  captureDocumentHandoff(): DocumentHistoryHandoff | undefined {
+    const clone = this.#cloneDocumentState;
+
+    if (!clone) return undefined;
+
+    const { href: originalUrl, origin } = this.#window.location;
+    const original = this.#getNativeState();
+    const source = readEnvelope(original, originalUrl, origin);
+
+    if (!source) return undefined;
+
+    const isCurrent = (physical: unknown, url: string) =>
+      this.#record.tracker === this &&
+      this.#window.location.href === url &&
+      this.#getNativeState() === physical;
+    let consumed = false;
+
+    return {
+      stage: (url, disposition, navigationState, ownsAdmission) => {
+        if (consumed || !ownsAdmission() || !isCurrent(original, originalUrl)) return undefined;
+
+        consumed = true;
+        const state = Reflect.apply(clone, this.#window, [navigationState]);
+        const candidate = this.#candidate(source, url, null, disposition);
+        const staged = envelope({ ...candidate, navigationState: state }, origin, originalUrl);
+
+        // Cloning can run authored getters. From this fence through readback the
+        // browser sees cloned data and a primitive URL, with no Navigation events.
+        if (!ownsAdmission() || !isCurrent(original, originalUrl)) return undefined;
+
+        Reflect.apply(
+          disposition === "push" ? this.#pushState : this.#replaceState,
+          this.#history,
+          [staged, "", url],
+        );
+
+        const physical = this.#getNativeState();
+        const actual = this.#window.location.href;
+        const entry = readEnvelope(physical, actual, origin);
+
+        if (
+          physical === original ||
+          actual !== url ||
+          !entry ||
+          entry.trackerId !== candidate.trackerId ||
+          entry.id !== candidate.id ||
+          entry.position !== candidate.position
+        )
+          return undefined;
+
+        this.#nextEntryId = Math.max(this.#nextEntryId, entry.id);
+
+        // A native write with the same URL and values replaces the deserialized
+        // state object, including writes through the unwrapped prototype method.
+        return ownsAdmission() ? { entry, isCurrent: () => isCurrent(physical, url) } : undefined;
+      },
+    };
   }
 
   updateNavigationState(state: unknown): HistoryEntry | undefined {
@@ -638,6 +727,7 @@ class SharedHistoryTracker {
     state: unknown,
     disposition: "push" | "replace",
     url: string | (() => string),
+    navigationState?: unknown,
   ): HistoryEnvelope {
     const resolveUrl = typeof url === "string" ? () => url : url;
     let candidate: HistoryEntry | undefined;
@@ -671,7 +761,7 @@ class SharedHistoryTracker {
         }
       },
 
-      navigationState: undefined,
+      navigationState,
     };
     const wrapped: HistoryEnvelope = {
       state,

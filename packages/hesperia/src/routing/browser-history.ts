@@ -51,6 +51,8 @@ export interface BrowserHistoryAdapterOptions {
   ) => BrowserHistoryTraversalResult | PromiseLike<BrowserHistoryTraversalResult> | undefined;
   /** Synchronous ownership check so unrelated or cross-document navigations stay native. */
   readonly canNavigate?: (entry: BrowserHistoryEntry, event: NavigateEvent) => boolean;
+  /** @internal An exact event owned by an in-progress document handoff. */
+  readonly ownsDocumentEvent?: (event: NavigateEvent) => boolean;
   /** Read the Hesperia entry at the current URL for the legacy adapter. */
   readonly readEntry?: (url: string) => BrowserHistoryEntry | undefined;
   /** Called for unsupported foreign entries or unexpected adapter failures. */
@@ -351,6 +353,8 @@ function installNavigation(
   };
 
   const listener = (event: NavigateEvent) => {
+    if (options.ownsDocumentEvent?.(event)) return;
+
     if (event.navigationType !== "traverse") return onProgrammaticNavigate(event);
 
     programmaticGeneration++;

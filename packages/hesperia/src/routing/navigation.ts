@@ -381,6 +381,7 @@ export class Router {
     reloadAdmission?: {
       readonly applicationOwner?: Owner;
       readonly signal?: AbortSignal;
+      readonly documentDestination?: boolean;
       readonly onAdmitted?: () => void;
     },
   ): Promise<NavigationResult> {
@@ -414,6 +415,7 @@ export class Router {
     reloadAdmission?: {
       readonly applicationOwner?: Owner;
       readonly signal?: AbortSignal;
+      readonly documentDestination?: boolean;
       readonly onAdmitted?: () => void;
     },
   ): Promise<NavigationResult> {
@@ -523,8 +525,12 @@ export class Router {
       if (reloadAdmission) {
         assertCurrent();
 
-        const currentUrl = new URL(this.options.window.location.href);
-        const contextParams = this.active?.params ?? snapshotParams({});
+        const currentUrl = reloadAdmission.documentDestination
+          ? url
+          : new URL(this.options.window.location.href);
+        const contextParams = reloadAdmission.documentDestination
+          ? snapshotParams({})
+          : (this.active?.params ?? snapshotParams({}));
         const queryParams = readonlyQueryParams(currentUrl.search);
 
         const context = () =>
@@ -1350,7 +1356,10 @@ export class Router {
   }
 
   /** @internal Install Back/Forward handling after generated startup has committed its first route. */
-  installHistoryNavigation(mountPath = "/"): () => void {
+  installHistoryNavigation(
+    mountPath = "/",
+    isDocumentHandoff?: (event: NavigateEvent) => boolean,
+  ): () => void {
     if (this.disposed) throw new RenderFault("disposed", "The router was disposed");
 
     if (this.historyNavigation) return () => this.historyNavigation?.dispose();
@@ -1358,6 +1367,7 @@ export class Router {
     const normalizedMount = normalizeMountPath(mountPath);
     const adapter = installBrowserHistory({
       window: this.options.window,
+      ownsDocumentEvent: isDocumentHandoff,
       canNavigate: (entry, event) => {
         const target = new URL(entry.url, this.options.window.location.href);
 
@@ -1462,7 +1472,7 @@ export class Router {
    * Intercept ordinary same-origin primary-button links while preserving native modified, download, and other-target behavior.
    * @returns An idempotent listener removal function. Disposing the router also removes the listener.
    */
-  listenToLinks(mountPath = "/"): () => void {
+  listenToLinks(mountPath = "/", onPublicFile?: (url: URL) => boolean): () => void {
     if (this.disposed) throw new RenderFault("disposed", "The router was disposed");
 
     const normalizedMount = normalizeMountPath(mountPath);
@@ -1514,6 +1524,12 @@ export class Router {
         return;
 
       if (!isWithinMount(url.pathname, normalizedMount)) return;
+
+      if (onPublicFile?.(url)) {
+        event.preventDefault();
+
+        return;
+      }
 
       if (url.href === this.options.window.location.href && url.href.includes("#")) return;
 
