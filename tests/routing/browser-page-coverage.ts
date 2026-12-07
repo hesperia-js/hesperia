@@ -148,6 +148,8 @@ function expectedCases(ownerTestPath: string): BrowserPageCoverageExpectation[] 
       add("chromium", caseId, "native", documents, documents === 2 ? publicFinal : undefined);
     }
 
+    add("firefox", "firefox-public-file-legacy-handoff", "legacy", 2, publicFinal);
+
     for (const [caseId, documents] of [
       ["webkit-history-push", 2],
       ["webkit-history-replace", 2],
@@ -681,10 +683,11 @@ export class BrowserPageCoverageSuite {
   async finish(): Promise<void> {
     const expected = expectedCases(this.config.ownerTestPath);
     const expectedBuildCount =
-      this.config.ownerTestPath === "tests/routing/navigation-state.browser.test.ts" ||
       this.config.ownerTestPath === "tests/tooling/hosting-production.test.ts"
-        ? 2
-        : 1;
+        ? 3
+        : this.config.ownerTestPath === "tests/routing/navigation-state.browser.test.ts"
+          ? 2
+          : 1;
     const expectedCaseKeys = expected.map(captureKey).sort();
 
     if (new Set(expectedCaseKeys).size !== expectedCaseKeys.length) {

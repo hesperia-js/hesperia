@@ -2907,7 +2907,7 @@ test("mounted History fallback hands staged public fragments to the document", a
 }, 120_000);
 
 test("Firefox History fallback survives raw same-target replacement without the Navigation API", async () => {
-  const root = await createMountedHistoryFallbackFixture();
+  const root = await createMountedHistoryFallbackFixture(browserPageCoverage);
   let server: ProjectServer | undefined;
   let browser: Browser | undefined;
 
@@ -2933,6 +2933,17 @@ test("Firefox History fallback survives raw same-target replacement without the 
 
     {
       const page = await context.newPage();
+      const capturePage = await browserPageCoverage?.preparePage(page, browser.version(), {
+        engine: "firefox",
+        caseId: "firefox-public-file-legacy-handoff",
+        mode: "legacy",
+        documents: 2,
+        publicFinal: {
+          pathname: "/shop/objects/guide.html",
+          selector: "#public-guide",
+          textContent: "Public guide",
+        },
+      });
       const requests: string[] = [];
       const target = new URL("/shop/objects/guide.html?case=1", server.url).href;
 
@@ -2983,6 +2994,7 @@ test("Firefox History fallback survives raw same-target replacement without the 
       expect(after.length).toBe(before.length + 1);
       expect(after.generation).toBe(before.generation + 1);
       expect(requests).toStrictEqual([target]);
+      await capturePage?.();
       await page.close();
     }
 
