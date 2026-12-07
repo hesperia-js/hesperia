@@ -537,6 +537,15 @@ export class ModuleResolver {
     return selected;
   }
 
+  /** @internal Read the retained result without consulting the filesystem or adding a request. */
+  capturedResolution(from: string, specifier: string): ModuleResolution | undefined {
+    const importer = this.#pathIdentities.get(pathKey(resolve(this.#root, from)));
+
+    return importer === undefined
+      ? undefined
+      : this.#requests.get(`${pathKey(importer)}\0${specifier}`);
+  }
+
   /** Resolve and cache one import request from an authored or captured module. */
   resolve(from: string, specifier: string): ModuleResolution {
     const generated = this.#generatedImports.get(specifier);

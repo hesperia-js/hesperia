@@ -1,3 +1,6 @@
+import { snapshotDeployment } from "./deployment.ts";
+import type { TargetedDeploymentCapturedBuildV4 } from "./build-control.ts";
+import { snapshotHostSelection } from "./host-selection.ts";
 import {
   assertCanonicalPublicFilePath,
   canonicalizeMountURL,
@@ -198,6 +201,7 @@ export async function validateTargetedCapturedBuild(
       browserSnapshot = captureInput({ hosting, files, publicFiles });
     } else {
       const serverFiles = snapshotBlobMap(inventory.serverFiles, "serverFiles");
+
       serverSnapshot = captureServerInput({ hosting, files, publicFiles, serverFiles });
       browserSnapshot = serverSnapshot.browserInput;
     }
@@ -250,6 +254,34 @@ export async function validateTargetedCapturedBuild(
   }
 
   throw new TypeError("targeted control and inventory variants do not match");
+}
+
+export async function validateTargetedDeploymentCapturedBuild(
+  value: unknown,
+): Promise<TargetedDeploymentCapturedBuildV4> {
+  const wrapper = ownDataFields(value, "targeted deployment captured build");
+
+  assertExactKeys(
+    wrapper,
+    ["version", "control", "inventory", "deployment"],
+    "targeted deployment captured build",
+  );
+
+  if (wrapper.version !== 4)
+    throw new TypeError("unsupported targeted deployment captured build version");
+
+  const control = snapshotTargetedControl(wrapper.control);
+  const deployment = snapshotDeployment(wrapper.deployment);
+  const captured = await validateTargetedCapturedBuild({
+    control,
+    inventory: wrapper.inventory,
+  });
+
+  return Object.freeze({
+    version: 4 as const,
+    ...captured,
+    deployment,
+  });
 }
 
 export function captureInput(build: CapturedBuild, selection?: HostSelection): CapturedSnapshot {
@@ -309,6 +341,7 @@ export function captureInput(build: CapturedBuild, selection?: HostSelection): C
 
   const fileEntries = Array.from(sourceFiles);
   const files = new Map(fileEntries);
+
   if (assets.some((asset) => typeof asset.path !== "string"))
     throw new TypeError("asset path must be a string");
 
@@ -353,18 +386,7 @@ export function captureInput(build: CapturedBuild, selection?: HostSelection): C
       throw new TypeError("public file inventory and file map do not match");
   }
 
-  let selectedMountURL: unknown;
-
-  if (selection !== undefined) {
-    if (!isRecord(selection)) throw new TypeError("selection must be a record");
-
-    const selectionKeys = Reflect.ownKeys(selection);
-
-    if (selectionKeys.some((key) => key !== "mountURL"))
-      throw new TypeError("host selection has unexpected fields");
-
-    if (selectionKeys.includes("mountURL")) selectedMountURL = selection.mountURL;
-  }
+  const selectedMountURL = snapshotHostSelection(selection)?.mountURL;
 
   return {
     version,
@@ -644,6 +666,7 @@ export function assertCanonicalAssetPath(path: string, label: string): void {
         return decoded.replaceAll("%", "%25");
       });
     const url = new URL("https://hesperia.invalid");
+
     url.pathname = `/${segments.join("/")}`;
     canonical = url.pathname;
   } catch {
@@ -914,6 +937,7 @@ function containsControlCharacters(value: string): boolean {
 
 async function digestHex(bytes: ArrayBuffer): Promise<string> {
   const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
+
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 

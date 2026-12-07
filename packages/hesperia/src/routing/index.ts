@@ -102,6 +102,23 @@ export function route(configuration: object): object {
 
 /** Types associated with a route declaration. */
 export namespace Route {
+  /** An authored requirement on a route rendering capability. */
+  export type RenderConstraint = "required" | "optional" | "forbidden";
+
+  /** Partial rendering constraints inherited by descendant routes. */
+  export interface RenderPolicy {
+    /** Browser rendering capability. */
+    readonly clientRender?: RenderConstraint;
+    /** Request-time rendering capability. */
+    readonly ssr?: RenderConstraint;
+    /** Progressive response delivery capability. */
+    readonly stream?: RenderConstraint;
+    /** Static generation capability. */
+    readonly ssg?: RenderConstraint;
+    /** Browser adoption of server or static output. */
+    readonly hydration?: RenderConstraint;
+  }
+
   /** Original request and selected match shared by each root-to-leaf server loader call. */
   export interface LoadContext {
     /** Original request shared with every matched loader. */
@@ -131,6 +148,8 @@ export namespace Route {
 
   /** Statically inspected declaration; request-time loader execution remains a separate target. */
   export interface Declaration<Pattern extends string = string> {
+    /** Literal rendering constraints inherited by descendant routes. */
+    readonly render?: RenderPolicy;
     /** Identifier reference to a separately client-eligible guard binding. */
     readonly guard?: Guard<Pattern>;
     /** Server-only request loader, preserved for compiler target diagnostics rather than browser execution. */

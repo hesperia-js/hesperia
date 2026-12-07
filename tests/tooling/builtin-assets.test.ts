@@ -312,7 +312,7 @@ export default function App() { return <html><head /><body><main><Panel title="c
   { timeout: 30_000 },
 );
 
-test("checked SVG imports preserve XML names and normalized attributes", async () => {
+test("checked SVG imports preserve XML names, normalized attributes, and logical text records", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-svg-xml-"));
 
   roots.push(root);
@@ -328,6 +328,10 @@ test("checked SVG imports preserve XML names and normalized attributes", async (
       "<?tool data?>",
       '<svg:svg xmlns:svg="http://www.w3.org/2000/svg" viewBox="0 0 1 1">',
       "<svg:text>A&amp;B&#65;&#x1F600;\rC\r\nD<![CDATA[E\r\nF]]>G</svg:text>",
+      '<svg:text id="literal">abcdef</svg:text>',
+      '<svg:text id="split">ab<![CDATA[cd]]>ef</svg:text>',
+      '<svg:text id="boundaries">ab<!-- split -->cd<?split data?>ef</svg:text>',
+      '<svg:text id="nested">ab<svg:tspan>cd</svg:tspan>ef</svg:text>',
       '<svg:path d="M0 0" data-note=" \t A  &amp;&#x20;&#66;&#9; \r\n C  "/>',
       "</svg:svg>",
       "<!--epilog-->",
@@ -370,6 +374,50 @@ test("checked SVG imports preserve XML names and normalized attributes", async (
     expect(text?.localName).toBe("text");
 
     expect(text?.textContent).toBe("A&BA😀\nC\nDE\nFG");
+
+    expect(text?.childNodes).toHaveLength(1);
+
+    expect(text?.firstChild?.textContent).toBe("A&BA😀\nC\nDE\nFG");
+
+    for (const id of ["literal", "split"]) {
+      const element = window.document.getElementById(id);
+
+      expect(element?.childNodes).toHaveLength(1);
+
+      expect(element?.firstChild?.nodeType).toBe(window.Node.TEXT_NODE);
+
+      expect(element?.firstChild?.textContent).toBe("abcdef");
+
+      expect(element?.firstChild?.textContent?.length).toBe(6);
+    }
+
+    const boundaries = window.document.getElementById("boundaries");
+    const boundaryRecords = [...(boundaries?.childNodes ?? [])];
+
+    expect(boundaryRecords.map((record) => record.nodeType)).toStrictEqual([
+      window.Node.TEXT_NODE,
+      window.Node.TEXT_NODE,
+      window.Node.TEXT_NODE,
+    ]);
+
+    expect(boundaryRecords.map((record) => record.textContent)).toStrictEqual(["ab", "cd", "ef"]);
+
+    const nested = window.document.getElementById("nested");
+    const nestedRecords = [...(nested?.childNodes ?? [])];
+
+    expect(nestedRecords.map((record) => record.nodeType)).toStrictEqual([
+      window.Node.TEXT_NODE,
+      window.Node.ELEMENT_NODE,
+      window.Node.TEXT_NODE,
+    ]);
+
+    expect(nestedRecords[0]?.textContent).toBe("ab");
+
+    expect((nestedRecords[1] as Element | undefined)?.localName).toBe("tspan");
+
+    expect((nestedRecords[1] as Element | undefined)?.firstChild?.textContent).toBe("cd");
+
+    expect(nestedRecords[2]?.textContent).toBe("ef");
 
     expect(path?.namespaceURI).toBe("http://www.w3.org/2000/svg");
 

@@ -42,6 +42,7 @@ export function generatePageDeclarations(
     )
     .filter((filename) => {
       const prefix = `${normalize(routeRoot)}/`;
+
       return normalize(filename).startsWith(prefix);
     });
   let manifest: RouteManifest | undefined;
@@ -203,5 +204,6 @@ function routeType(segments: readonly RouteSegment[]): string {
 
     return "";
   });
+
   return `{ ${fields.filter(Boolean).join(" ")} }`;
 }

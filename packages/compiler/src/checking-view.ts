@@ -131,6 +131,7 @@ export function checkingView(
       candidate.argumentRange,
     );
   }
+
   const handlerContextRanges = resolveNativeHandlerRanges(
     root,
     source,
@@ -583,6 +584,7 @@ export function checkingView(
     mapOffset: (offset) => result.offsets[offset] ?? source.length,
     generatedOffset: (offset) => reverse.get(offset) ?? result.text.length,
   };
+
   checkingViewRouteLoadCaptures.set(
     view,
     Object.freeze({
@@ -659,6 +661,7 @@ function collectRouteLoaderCandidates(root: Syntax, source: string): RouteLoader
     const callee = node(call?.callee);
 
     if (call?.type !== "CallExpression" || callee?.type !== "Identifier") continue;
+
     if (
       typeof callee.name !== "string" ||
       !(routeBindings.get(callee.name) ?? []).some((index) => index < statementIndex)
@@ -673,6 +676,7 @@ function collectRouteLoaderCandidates(root: Syntax, source: string): RouteLoader
 
     if (!configuration || configuration.type !== "ObjectExpression" || !typeArguments || !pattern)
       continue;
+
     if (pattern.type !== "TSLiteralType" || typeof node(pattern.literal)?.value !== "string")
       continue;
 
@@ -798,6 +802,7 @@ function resolveNativeHandlerRanges(
         opening.attributes
           .filter((attribute) => {
             const name = node(attribute.name);
+
             return (
               name !== null && source.slice(name.start, name.end) === `on:${context.eventName}`
             );

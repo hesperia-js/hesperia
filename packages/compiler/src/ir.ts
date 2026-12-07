@@ -396,6 +396,8 @@ export interface CanonicalElement {
   /** Native tag spelling; namespace determines which DOM creation operation is used. */
   readonly tag: string;
   readonly namespace: "html" | "svg" | "mathml";
+  /** Text-only HTML content lowered without structural child ranges. */
+  readonly contentMode?: "scalar";
   /** Attribute, property, binding, and listener operations in source order. */
   readonly attributes: readonly CanonicalAttribute[];
   /** Children in rendered order, including structural regions. */
@@ -563,8 +565,15 @@ export type CanonicalAttribute =
       readonly span: SourceSpan;
     };
 
-/** A component prop retains whether its caller expression must remain lazy. */
+/** A component input retains its scalar expression or caller-owned structural value. */
 export type CanonicalComponentProp =
+  | {
+      /** Caller-owned JSX retained pending the native ordinary-prop contract check. */
+      readonly kind: "rendered";
+      readonly name: string;
+      readonly child: CanonicalChild;
+      readonly span: SourceSpan;
+    }
   | {
       readonly kind: "value";
       readonly name: string;
