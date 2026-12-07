@@ -136,7 +136,7 @@ export function generatePageDeclarations(
     ...(routeResultAliases.length
       ? [
           "  type __hesperia_route_data_value<Loader> = Loader extends (...args: never[]) => infer Result ? Exclude<Awaited<Result>, Response> : never;",
-          "  type __hesperia_route_data_from_configuration<Configuration> = Configuration extends { readonly load?: infer Loader } ? __hesperia_route_data_value<NonNullable<Loader>> : never;",
+          "  type __hesperia_route_data_from_configuration<Configuration> = Configuration extends { readonly load: infer Loader } ? __hesperia_route_data_value<Loader> : never;",
         ]
       : []),
   ];

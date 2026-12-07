@@ -221,6 +221,31 @@ test("page prop metadata keeps params and query views plain while ordinary props
   expect(code).toContain("optional: true");
 });
 
+test("a render-policy-only route supplies no routeData prop to the installed async Page", async () => {
+  const page = "src/routes/users/[id]/+page.tsx";
+  const starterRoute = new URL(
+    "../../packages/create-hesperia/templates/frontend/src/routes/+route.ts",
+    import.meta.url,
+  );
+  const installedApp = new URL("../package/fixtures/installed-app/", import.meta.url);
+  const result = await compileProjectModules(
+    [
+      { filename: "src/routes/+route.ts", source: await Bun.file(starterRoute).text() },
+      { filename: "api.ts", source: await Bun.file(new URL("api.ts", installedApp)).text() },
+      { filename: page, source: await Bun.file(new URL(page, installedApp)).text() },
+    ],
+    { root },
+  );
+
+  expect(result.checking.diagnostics).toStrictEqual([]);
+
+  const code = result.modules.get(page)?.code ?? "";
+
+  expect(code).toMatch(/params:\s*\{\s*kind: "plain"/u);
+  expect(code).toMatch(/queryParams:\s*\{\s*kind: "plain"/u);
+  expect(code).not.toMatch(/routeData:\s*\{\s*kind:/u);
+});
+
 test("Page.Props checks selected own and ancestor route loader values", async () => {
   const modules = [
     {
