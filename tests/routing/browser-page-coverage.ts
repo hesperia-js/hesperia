@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { threadId } from "node:worker_threads";
-import type { Page } from "playwright";
+import type { Page, Response as PlaywrightResponse } from "playwright";
 import {
   coverageVariable,
   createCoverageArtifact,
@@ -12,6 +12,7 @@ import {
   type CoveragePopulation,
 } from "../../scripts/ci/coverage-collector.ts";
 import {
+  withCoverageWorkerBuild,
   withCoverageWorkerFixtureBuild,
   type WorkerCoverageBuildRecord,
   type WorkerCoverageOutput,
@@ -34,6 +35,11 @@ export interface BrowserPageCoverageExpectation {
   readonly caseId: string;
   readonly mode: string;
   readonly documents: number;
+  readonly publicFinal?: {
+    readonly pathname: string;
+    readonly selector: string;
+    readonly textContent: string;
+  };
 }
 
 interface BrowserPageCapture extends BrowserPageCoverageExpectation {
@@ -53,6 +59,13 @@ interface BrowserPageCapture extends BrowserPageCoverageExpectation {
   readonly href: string;
   readonly timeOrigin: number;
   readonly coverage: Record<string, CoverageFile>;
+  readonly publicDocumentResponse?: {
+    readonly url: string;
+    readonly status: number;
+    readonly contentType: string;
+    readonly selector: string;
+    readonly textContent: string;
+  };
 }
 
 interface BrowserPageCoverageConfig {
@@ -89,8 +102,13 @@ function expectedCases(ownerTestPath: string): BrowserPageCoverageExpectation[] 
   const engines = ["chromium", "firefox", "webkit"];
   const cases: BrowserPageCoverageExpectation[] = [];
 
-  const add = (engine: string, caseId: string, mode: string, documents: number) =>
-    cases.push({ engine, caseId, mode, documents });
+  const add = (
+    engine: string,
+    caseId: string,
+    mode: string,
+    documents: number,
+    publicFinal?: BrowserPageCoverageExpectation["publicFinal"],
+  ) => cases.push({ engine, caseId, mode, documents, ...(publicFinal ? { publicFinal } : {}) });
 
   if (ownerTestPath === "tests/routing/navigation-facade.browser.test.ts") {
     for (const engine of engines) {
@@ -112,6 +130,32 @@ function expectedCases(ownerTestPath: string): BrowserPageCoverageExpectation[] 
       add(engine, "fallback-state-reload-traversal", "legacy", 2);
 
       add(engine, "fallback-after-dispose", "legacy", 2);
+    }
+  } else if (ownerTestPath === "tests/tooling/hosting-production.test.ts") {
+    const publicFinal = {
+      pathname: "/shop/objects/guide.html",
+      selector: "#public-guide",
+      textContent: "Public guide",
+    };
+
+    for (const [caseId, documents] of [
+      ["public-fragment-link", 2],
+      ["public-fragment-push", 2],
+      ["public-fragment-replace", 2],
+      ["public-fragment-cancel-stage", 1],
+      ["public-fragment-cancel-reload", 1],
+    ] as const) {
+      add("chromium", caseId, "native", documents, documents === 2 ? publicFinal : undefined);
+    }
+
+    add("firefox", "firefox-public-file-legacy-handoff", "legacy", 2, publicFinal);
+
+    for (const [caseId, documents] of [
+      ["webkit-history-push", 2],
+      ["webkit-history-replace", 2],
+      ["webkit-history-veto", 1],
+    ] as const) {
+      add("webkit", caseId, "native", documents, documents === 2 ? publicFinal : undefined);
     }
   } else {
     throw new Error("Browser page coverage owner has no approved case contract");
@@ -146,9 +190,10 @@ export async function loadBrowserPageCoverage(
 
   if (
     ownerTestPath !== "tests/routing/navigation-facade.browser.test.ts" &&
-    ownerTestPath !== "tests/routing/navigation-state.browser.test.ts"
+    ownerTestPath !== "tests/routing/navigation-state.browser.test.ts" &&
+    ownerTestPath !== "tests/tooling/hosting-production.test.ts"
   ) {
-    throw new Error("Browser page coverage owner is not an approved navigation test");
+    throw new Error("Browser page coverage owner is not an approved browser test");
   }
 
   const [
@@ -249,6 +294,21 @@ export class BrowserPageCoverageSuite {
     private readonly requiredSourcePaths: readonly string[],
   ) {}
 
+  async buildProject<T>(projectRoot: string, build: () => Promise<T>): Promise<T> {
+    const result = await withCoverageWorkerBuild({
+      buildDirectory: this.config.buildDirectory,
+      repoPath: this.config.repoPath,
+      projectRoot,
+      packageNames: fixturePackages,
+      outputs: this.config.outputs,
+      build,
+    });
+
+    this.builds.push(...result.builds);
+
+    return result.result;
+  }
+
   async buildFixtures<T>(options: {
     readonly expectedEntrypoints: readonly (readonly string[])[];
     readonly build: () => Promise<T>;
@@ -275,9 +335,54 @@ export class BrowserPageCoverageSuite {
   ): Promise<() => Promise<void>> {
     if (!browserVersion.trim()) throw new Error("Browser page coverage has no browser version");
 
+    const registeredExpectation = expectedCases(this.config.ownerTestPath).find(
+      (candidate) => captureKey(candidate) === captureKey(expectation),
+    );
+
+    if (
+      !registeredExpectation ||
+      registeredExpectation.documents !== expectation.documents ||
+      JSON.stringify(registeredExpectation.publicFinal) !== JSON.stringify(expectation.publicFinal)
+    ) {
+      throw new Error("Browser page capture does not match its registered case contract");
+    }
+
     if (!Number.isSafeInteger(expectation.documents) || expectation.documents < 1) {
       throw new Error("Browser page coverage document expectation is invalid");
     }
+
+    if (
+      expectation.publicFinal &&
+      (expectation.documents !== 2 ||
+        !expectation.publicFinal.pathname.startsWith("/") ||
+        !expectation.publicFinal.selector.startsWith("#"))
+    ) {
+      throw new Error("Browser public-document coverage expectation is invalid");
+    }
+
+    let publicDocumentResponse:
+      | { readonly url: string; readonly status: number; readonly contentType: string }
+      | undefined;
+    const responseListener = (response: PlaywrightResponse) => {
+      if (!expectation.publicFinal) return;
+
+      const request = response.request();
+
+      if (!request.isNavigationRequest() || request.frame() !== page.mainFrame()) return;
+
+      const url = new URL(response.url());
+
+      if (url.pathname !== expectation.publicFinal.pathname) return;
+      if (publicDocumentResponse) throw new Error("Browser public document was served twice");
+
+      publicDocumentResponse = {
+        url: response.url(),
+        status: response.status(),
+        contentType: response.headers()["content-type"] ?? "",
+      };
+    };
+
+    if (expectation.publicFinal) page.on("response", responseListener);
 
     const baseKey = [
       "hesperia-browser-page-coverage",
@@ -380,133 +485,197 @@ export class BrowserPageCoverageSuite {
     );
 
     return async () => {
-      const bundle = (await page.evaluate(
-        ({ baseKey, contextGlobal, coverageVariable }) => {
-          if (window !== window.top)
-            throw new Error("Coverage capture must use the runtime's top document");
+      try {
+        const bundle = (await page.evaluate(
+          ({ baseKey, contextGlobal, coverageVariable, publicFinal }) => {
+            if (window !== window.top)
+              throw new Error("Coverage capture must use the runtime's top document");
 
-          const pageGlobal = globalThis as Record<string, unknown>;
-          const context = pageGlobal[contextGlobal] as Record<string, unknown> | undefined;
+            const pageGlobal = globalThis as Record<string, unknown>;
+            const context = pageGlobal[contextGlobal] as Record<string, unknown> | undefined;
 
-          if (!context || typeof context !== "object")
-            throw new Error("Browser page coverage context was not installed");
+            if (!context || typeof context !== "object")
+              throw new Error("Browser page coverage context was not installed");
 
-          const documentOrdinal = context.documentOrdinal as number;
+            const documentOrdinal = context.documentOrdinal as number;
 
-          if (!Number.isSafeInteger(documentOrdinal) || documentOrdinal < 0)
-            throw new Error("Browser page coverage context has an invalid document ordinal");
+            if (!Number.isSafeInteger(documentOrdinal) || documentOrdinal < 0)
+              throw new Error("Browser page coverage context has an invalid document ordinal");
 
-          const pagehide: unknown[] = [];
+            const pagehide: unknown[] = [];
 
-          for (let ordinal = 0; ordinal < documentOrdinal; ordinal++) {
-            const key = `${baseKey}:document:${ordinal}`;
-            const serialized = sessionStorage.getItem(key);
+            for (let ordinal = 0; ordinal < documentOrdinal; ordinal++) {
+              const key = `${baseKey}:document:${ordinal}`;
+              const serialized = sessionStorage.getItem(key);
 
-            if (serialized === null)
-              throw new Error(`Browser page coverage omitted pagehide document ${ordinal}`);
+              if (serialized === null)
+                throw new Error(`Browser page coverage omitted pagehide document ${ordinal}`);
 
-            pagehide.push(JSON.parse(serialized));
+              pagehide.push(JSON.parse(serialized));
 
-            sessionStorage.removeItem(key);
+              sessionStorage.removeItem(key);
+            }
+
+            const coverage = pageGlobal[coverageVariable];
+
+            if (!coverage || typeof coverage !== "object")
+              throw new Error("Final browser document has no coverage map");
+
+            const publicMarker = publicFinal
+              ? (document.querySelector(publicFinal.selector)?.textContent ?? null)
+              : undefined;
+
+            return {
+              pagehide,
+              final: {
+                ...context,
+                capturePhase: "final",
+                runtimeMode:
+                  typeof (window as Window & { navigation?: unknown }).navigation === "undefined"
+                    ? "legacy"
+                    : "native",
+                href: location.href,
+                timeOrigin: performance.timeOrigin,
+                coverage: JSON.parse(JSON.stringify(coverage)),
+                ...(publicFinal
+                  ? {
+                      publicDocumentMarker: {
+                        pathname: location.pathname,
+                        selector: publicFinal.selector,
+                        textContent: publicMarker,
+                      },
+                    }
+                  : {}),
+              },
+            };
+          },
+          { baseKey, contextGlobal, coverageVariable, publicFinal: expectation.publicFinal },
+        )) as { pagehide: unknown[]; final: unknown };
+        const records = [...bundle.pagehide, bundle.final].map((record) => {
+          if (!isRecord(record) || !isRecord(record.coverage)) {
+            throw new Error(`${captureKey(expectation)} produced a malformed browser capture`);
           }
 
-          const coverage = pageGlobal[coverageVariable];
+          return record as unknown as BrowserPageCapture;
+        });
 
-          if (!coverage || typeof coverage !== "object")
-            throw new Error("Final browser document has no coverage map");
+        if (records.length !== expectation.documents) {
+          throw new Error(
+            `${captureKey(expectation)} expected ${expectation.documents} documents but captured ${records.length}`,
+          );
+        }
 
-          return {
-            pagehide,
-            final: {
-              ...context,
-              capturePhase: "final",
-              runtimeMode:
-                typeof (window as Window & { navigation?: unknown }).navigation === "undefined"
-                  ? "legacy"
-                  : "native",
-              href: location.href,
-              timeOrigin: performance.timeOrigin,
-              coverage: JSON.parse(JSON.stringify(coverage)),
+        if (expectation.publicFinal) {
+          const prior = records[0]!;
+          const final = records[records.length - 1]!;
+          const finalUrl = new URL(final.href);
+          const responseUrl = publicDocumentResponse && new URL(publicDocumentResponse.url);
+          const marker = (bundle.final as Record<string, unknown>).publicDocumentMarker;
+
+          if (
+            expectation.documents !== 2 ||
+            !hasPositiveAuthoredHits(prior.coverage) ||
+            !responseUrl ||
+            publicDocumentResponse!.status !== 200 ||
+            !publicDocumentResponse!.contentType.toLowerCase().startsWith("text/html") ||
+            responseUrl.origin !== finalUrl.origin ||
+            responseUrl.pathname !== expectation.publicFinal.pathname ||
+            responseUrl.pathname !== finalUrl.pathname ||
+            responseUrl.search !== finalUrl.search ||
+            finalUrl.pathname !== expectation.publicFinal.pathname ||
+            !isRecord(marker) ||
+            marker.pathname !== expectation.publicFinal.pathname ||
+            marker.selector !== expectation.publicFinal.selector ||
+            marker.textContent !== expectation.publicFinal.textContent ||
+            Object.keys(final.coverage).length !== 0
+          ) {
+            throw new Error(
+              `${captureKey(expectation)} final document is not the expected raw public HTML document`,
+            );
+          }
+
+          records[records.length - 1] = {
+            ...final,
+            publicDocumentResponse: {
+              url: publicDocumentResponse!.url,
+              status: publicDocumentResponse!.status,
+              contentType: publicDocumentResponse!.contentType,
+              selector: expectation.publicFinal.selector,
+              textContent: expectation.publicFinal.textContent,
             },
           };
-        },
-        { baseKey, contextGlobal, coverageVariable },
-      )) as { pagehide: unknown[]; final: unknown };
-      const records = [...bundle.pagehide, bundle.final].map((record) => {
-        if (!isRecord(record) || !isRecord(record.coverage)) {
-          throw new Error(`${captureKey(expectation)} produced a malformed browser capture`);
         }
 
-        return record as unknown as BrowserPageCapture;
-      });
-
-      if (records.length !== expectation.documents) {
-        throw new Error(
-          `${captureKey(expectation)} expected ${expectation.documents} documents but captured ${records.length}`,
+        const sorted = [...records].sort(
+          (left, right) => left.documentOrdinal - right.documentOrdinal,
         );
-      }
 
-      const sorted = [...records].sort(
-        (left, right) => left.documentOrdinal - right.documentOrdinal,
-      );
-
-      if (
-        new Set(sorted.map((record) => record.captureId)).size !== expectation.documents ||
-        sorted.some((record, index) => record.documentOrdinal !== index) ||
-        sorted.map((record) => record.captureId).join("\n") !==
-          Array.from({ length: expectation.documents }, (_, index) =>
-            captureId(this.config.ownerTestPath, expectation, index),
-          ).join("\n")
-      ) {
-        throw new Error(
-          `${captureKey(expectation)} has a missing, duplicate, or foreign document identity`,
-        );
-      }
-
-      const timeOrigins = new Set<number>();
-
-      for (const [index, record] of sorted.entries()) {
         if (
-          record.format !== "hesperia-browser-page-coverage" ||
-          record.runId !== this.config.runId ||
-          record.ownerId !== this.config.ownerId ||
-          record.platform !== process.platform ||
-          record.ownerTestPath !== this.config.ownerTestPath ||
-          record.populationFingerprint !== this.config.populationFingerprint ||
-          record.engine !== expectation.engine ||
-          record.caseId !== expectation.caseId ||
-          record.mode !== expectation.mode ||
-          record.pageRole !== "main" ||
-          record.capturePhase !== (index === expectation.documents - 1 ? "final" : "pagehide") ||
-          record.browserVersion !== browserVersion ||
-          record.captureProcessId !== process.pid ||
-          !["native", "legacy"].includes(record.runtimeMode) ||
-          typeof record.href !== "string" ||
-          !Number.isFinite(record.timeOrigin) ||
-          record.href.length === 0 ||
-          !hasPositiveAuthoredHits(record.coverage)
+          new Set(sorted.map((record) => record.captureId)).size !== expectation.documents ||
+          sorted.some((record, index) => record.documentOrdinal !== index) ||
+          sorted.map((record) => record.captureId).join("\n") !==
+            Array.from({ length: expectation.documents }, (_, index) =>
+              captureId(this.config.ownerTestPath, expectation, index),
+            ).join("\n")
         ) {
           throw new Error(
-            `${record.captureId} has malformed provenance or no authored runtime hits`,
+            `${captureKey(expectation)} has a missing, duplicate, or foreign document identity`,
           );
         }
 
-        if (record.mode === "native" && record.runtimeMode !== "native")
-          throw new Error(
-            `${record.captureId} expected native navigation but the runtime used fallback`,
-          );
+        const timeOrigins = new Set<number>();
 
-        if (record.mode === "legacy" && record.runtimeMode !== "legacy")
-          throw new Error(
-            `${record.captureId} expected legacy navigation but native API was present`,
-          );
+        for (const [index, record] of sorted.entries()) {
+          if (
+            record.format !== "hesperia-browser-page-coverage" ||
+            record.runId !== this.config.runId ||
+            record.ownerId !== this.config.ownerId ||
+            record.platform !== process.platform ||
+            record.ownerTestPath !== this.config.ownerTestPath ||
+            record.populationFingerprint !== this.config.populationFingerprint ||
+            record.engine !== expectation.engine ||
+            record.caseId !== expectation.caseId ||
+            record.mode !== expectation.mode ||
+            record.pageRole !== "main" ||
+            record.capturePhase !== (index === expectation.documents - 1 ? "final" : "pagehide") ||
+            record.browserVersion !== browserVersion ||
+            record.captureProcessId !== process.pid ||
+            !["native", "legacy"].includes(record.runtimeMode) ||
+            typeof record.href !== "string" ||
+            !Number.isFinite(record.timeOrigin) ||
+            record.href.length === 0 ||
+            (!hasPositiveAuthoredHits(record.coverage) &&
+              !(
+                expectation.publicFinal &&
+                index === expectation.documents - 1 &&
+                record.publicDocumentResponse !== undefined &&
+                Object.keys(record.coverage).length === 0
+              ))
+          ) {
+            throw new Error(
+              `${record.captureId} has malformed provenance or no authored runtime hits`,
+            );
+          }
 
-        if (timeOrigins.has(record.timeOrigin))
-          throw new Error(`${record.captureId} reused a browser document identity`);
+          if (record.mode === "native" && record.runtimeMode !== "native")
+            throw new Error(
+              `${record.captureId} expected native navigation but the runtime used fallback`,
+            );
 
-        timeOrigins.add(record.timeOrigin);
+          if (record.mode === "legacy" && record.runtimeMode !== "legacy")
+            throw new Error(
+              `${record.captureId} expected legacy navigation but native API was present`,
+            );
 
-        this.captures.push(record);
+          if (timeOrigins.has(record.timeOrigin))
+            throw new Error(`${record.captureId} reused a browser document identity`);
+
+          timeOrigins.add(record.timeOrigin);
+
+          this.captures.push(record);
+        }
+      } finally {
+        if (expectation.publicFinal) page.off("response", responseListener);
       }
     };
   }
@@ -514,7 +683,11 @@ export class BrowserPageCoverageSuite {
   async finish(): Promise<void> {
     const expected = expectedCases(this.config.ownerTestPath);
     const expectedBuildCount =
-      this.config.ownerTestPath === "tests/routing/navigation-state.browser.test.ts" ? 2 : 1;
+      this.config.ownerTestPath === "tests/tooling/hosting-production.test.ts"
+        ? 3
+        : this.config.ownerTestPath === "tests/routing/navigation-state.browser.test.ts"
+          ? 2
+          : 1;
     const expectedCaseKeys = expected.map(captureKey).sort();
 
     if (new Set(expectedCaseKeys).size !== expectedCaseKeys.length) {
@@ -594,8 +767,8 @@ export class BrowserPageCoverageSuite {
     await mkdir(this.config.buildDirectory, { recursive: true });
 
     const filename = this.config.ownerTestPath
-      .replace("tests/routing/", "")
-      .replace(".browser.test.ts", "")
+      .replace(/^tests\//u, "")
+      .replace(/(?:\.browser)?\.test\.ts$/u, "")
       .replaceAll("/", "-");
 
     await writeFile(
