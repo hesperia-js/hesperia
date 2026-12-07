@@ -34,6 +34,7 @@ export async function compile(
     channelDefaults: options.channelDefaults,
     documentShell: options.documentShell,
   };
+
   inheritTarget(options, checkingOptions);
   const session = await openCheckingProject([{ filename, source }], checkingOptions);
 
@@ -82,6 +83,7 @@ export function emitCheckingSession(
   const checking = session.result;
   const emitted = new Map<string, CompileResult>();
   const profileDiagnostics = checkedObjectProfileDiagnostics(session, options);
+
   if (profileDiagnostics.length)
     return {
       checking: { ...checking, diagnostics: [...checking.diagnostics, ...profileDiagnostics] },
@@ -116,9 +118,11 @@ export function emitCheckingSession(
             }
           : {}),
       };
+
       inheritTarget(options, moduleOptions);
 
       const result = emitAnalysis(analysis, moduleOptions);
+
       emitted.set(filename, result);
 
       const errors = result.diagnostics.filter(
@@ -141,6 +145,7 @@ export function emitCheckingSession(
 
   if (!emissionErrors.size) {
     const compilation = { checking, modules: emitted };
+
     sealProjectTypingEvidence(session, checking, compilation);
     return compilation;
   }
@@ -157,6 +162,7 @@ export function emitCheckingSession(
     },
     modules: emitted,
   };
+
   sealProjectTypingEvidence(session, checking, compilation);
   return compilation;
 }

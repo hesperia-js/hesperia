@@ -1,4 +1,7 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import { API } from "typescript/unstable/async";
+import { chromium } from "playwright";
+import { browserLaunchOptions } from "../support/browser-launch.mjs";
 import * as filesystem from "node:fs";
 import * as filesystemPromises from "node:fs/promises";
 import {
@@ -14,7 +17,11 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { prepareBuild, writeBuild } from "../../packages/tooling/src/project.ts";
+import {
+  prepareBuild,
+  prepareDevelopmentBuild,
+  writeBuild,
+} from "../../packages/tooling/src/project.ts";
 import {
   devProject,
   previewProject,
@@ -387,6 +394,7 @@ function observePublicWatches(root: string, context: () => unknown) {
   const nativeDirectory = (path: string): string => String(filesystem.realpathSync.native(path));
   const entryPath = (path: string): string => {
     const absolute = resolve(path);
+
     return join(nativeDirectory(dirname(absolute)), basename(absolute));
   };
   const canonicalRoot = nativeDirectory(root);
@@ -402,6 +410,12 @@ function observePublicWatches(root: string, context: () => unknown) {
   let readIntercepted = false;
   let readRestored = false;
   let forwardedNativeCallbacks = 0;
+  let exactNativeHold:
+    | {
+        readonly target: string;
+        readonly onNotification: () => void;
+      }
+    | undefined;
 
   const isWithinFixture = (path: string): boolean => {
     const relativePath = relative(canonicalRoot, path);
@@ -507,6 +521,7 @@ function observePublicWatches(root: string, context: () => unknown) {
 
   try {
     const activeSpy = spyOn(filesystem, "watch");
+
     watchSpy = activeSpy;
     activeSpy.mockImplementation(((...args: Parameters<typeof filesystem.watch>) => {
       const raw = args[0];
@@ -514,6 +529,7 @@ function observePublicWatches(root: string, context: () => unknown) {
       if (typeof raw !== "string") return Reflect.apply(originalWatch, filesystem, args);
 
       const request = { raw, canonical: undefined as string | undefined, state: "unresolved" };
+
       requests.push(request);
 
       let directory: string;
@@ -544,6 +560,7 @@ function observePublicWatches(root: string, context: () => unknown) {
 
       if (beforeRegistration && directory === beforeRegistration.directory) {
         const action = beforeRegistration;
+
         beforeRegistration = undefined;
         action.run();
       }
@@ -562,6 +579,12 @@ function observePublicWatches(root: string, context: () => unknown) {
               Reflect.apply(callback, this, [event, filename]);
               return;
             }
+
+            if (exactNativeHold?.target === changed) {
+              exactNativeHold.onNotification();
+              return;
+            }
+
             const controlled = [...heldNotifications].some((target) => {
               const fromTarget = relative(target, changed);
               const fromChange = relative(changed, target);
@@ -578,6 +601,7 @@ function observePublicWatches(root: string, context: () => unknown) {
           Reflect.apply(callback, this, [event, filename]);
         },
       ]) as filesystem.FSWatcher;
+
       request.state = "native watch returned";
       const close = registration.close.bind(registration);
       const record: ObservedWatch = {
@@ -673,6 +697,14 @@ function observePublicWatches(root: string, context: () => unknown) {
     },
     afterRead(filename: string, run: () => void): void {
       afterRead = { filename: entryPath(filename), run };
+    },
+    holdFileNotifications(filename: string, onNotification: () => void): void {
+      const target = entryPath(filename);
+
+      if (!isWithinFixture(target) || exactNativeHold)
+        throw new Error("File notification hold is not owned by this fixture");
+
+      exactNativeHold = { target, onNotification };
     },
     forwardedNativeCallbacks(): number {
       return forwardedNativeCallbacks;
@@ -844,14 +876,14 @@ test("one production capture serves exact assets at root and a nested mount", as
       expect(document.status).toBe(200);
 
       expect(await document.text()).toContain(
-        `<script type="module" src="${assetBase}/startup.js">`,
+        `<script type="module" crossorigin="anonymous" src="${assetBase}/startup.js">`,
       );
 
       const wrapper = await fetch(new URL(assetBase + "/startup.js", fixture.server.url));
 
       expect(wrapper.status).toBe(200);
 
-      expect(await wrapper.text()).toContain(`await start("${fixture.mount || "/"}")`);
+      expect(await wrapper.text()).toContain(`await start("${fixture.mount || "/"}",`);
 
       for (const asset of build.hosting.assets) {
         expect(build.files.get(asset.path)).toBeInstanceOf(Blob);
@@ -1130,6 +1162,7 @@ test("public collisions reject before replacing the last published build", async
         hopCreated = true;
         await symlink(hop, link, "file");
       } else await symlink(publicRoot, link, directoryLinkType);
+
       linkCreated = true;
 
       const failure = await buildFailure(root);
@@ -1207,6 +1240,7 @@ test("development preserves public HTML bytes while instrumenting the applicatio
   for (const format of ["json", "typescript"] as const) {
     const root = await createProjectRoot(`hesperia-public-html-${format}-`, format, "/shop");
     const publicRoot = join(root, "public");
+
     await mkdir(publicRoot);
     await writeFile(join(publicRoot, "café #%.html"), payload);
     const server = await devProject(root, { port: 0 });
@@ -1215,17 +1249,20 @@ test("development preserves public HTML bytes while instrumenting the applicatio
       const document = await fetch(new URL("/shop/", server.url), {
         headers: { accept: "text/html" },
       });
+
       expect(document.status).toBe(200);
       expect(await document.text()).toContain("/shop/_hesperia/client.js");
 
       const url = new URL("/shop/caf%C3%A9%20%23%25.html?request=one", server.url);
       const head = await fetch(url, { method: "HEAD", headers: { accept: "text/html" } });
+
       expect(head.status).toBe(200);
       expect(head.headers.get("content-type")?.startsWith("text/html")).toBe(true);
       expect(head.headers.get("content-length")).toBe(String(payload.length));
       expect(new Uint8Array(await head.arrayBuffer())).toHaveLength(0);
 
       const response = await fetch(url, { headers: { accept: "text/html" } });
+
       expect(response.status).toBe(200);
       expect([...new Uint8Array(await response.arrayBuffer())]).toStrictEqual([...payload]);
       expect(response.headers.get("content-type")).toBe(head.headers.get("content-type"));
@@ -1437,9 +1474,11 @@ async function verifyDevelopmentLinkedTarget(format: ConfigurationFormat): Promi
     expect([...new Uint8Array(await initial.arrayBuffer())]).toStrictEqual([...first]);
 
     const events = await fetch(new URL("/_hesperia/events", server.url), { signal });
+
     expect(events.status).toBe(200);
     reader = events.body!.getReader();
     const nextEvent = nextDevelopmentEvent(reader, signal);
+
     await nextEvent();
 
     await writeFile(join(firstTarget, "live.bin"), updated);
@@ -1452,6 +1491,7 @@ async function verifyDevelopmentLinkedTarget(format: ConfigurationFormat): Promi
     await waitForPublicBytes(nextEvent, linkedURL, replacement, signal);
 
     const reportsBeforeFailure = reports.length;
+
     await rename(nextTarget, removedTarget);
 
     for (;;) {
@@ -1470,6 +1510,7 @@ async function verifyDevelopmentLinkedTarget(format: ConfigurationFormat): Promi
     }
 
     const lastGood = await fetch(linkedURL, { signal });
+
     expect(lastGood.status).toBe(200);
     expect([...new Uint8Array(await lastGood.arrayBuffer())]).toStrictEqual([...replacement]);
 
@@ -1538,16 +1579,20 @@ async function verifyDevelopmentFileLinks(format: ConfigurationFormat): Promise<
     const rootURL = new URL("/root.bin", server.url);
     const middleURL = new URL("/middle.bin", server.url);
     const missingURL = new URL("/missing.bin", server.url);
+
     for (const url of [rootURL, middleURL, missingURL]) {
       const response = await fetch(url, { signal });
+
       expect(response.status).toBe(200);
       expect([...new Uint8Array(await response.arrayBuffer())]).toStrictEqual([...first]);
     }
 
     const events = await fetch(new URL("/_hesperia/events", server.url), { signal });
+
     expect(events.status).toBe(200);
     reader = events.body!.getReader();
     const nextEvent = nextDevelopmentEvent(reader, signal);
+
     await nextEvent();
 
     await writeFile(rootTarget, updated);
@@ -1563,11 +1608,13 @@ async function verifyDevelopmentFileLinks(format: ConfigurationFormat): Promise<
     );
 
     const reportsBeforeFailure = reports.length;
+
     await retarget(missingLink, missingTarget);
     await withAbort(
       (async () => {
         for (;;) {
           const event = await nextEvent();
+
           if (
             reports
               .slice(reportsBeforeFailure)
@@ -1587,6 +1634,7 @@ async function verifyDevelopmentFileLinks(format: ConfigurationFormat): Promise<
     );
 
     const lastGood = await fetch(missingURL, { signal });
+
     expect(lastGood.status).toBe(200);
     expect([...new Uint8Array(await lastGood.arrayBuffer())]).toStrictEqual([...first]);
 
@@ -1998,6 +2046,7 @@ test("public dependency replacement and rollback use the existing native watcher
       reports,
       lastPreparedWatchTargets,
     }));
+
     watches = observed;
     observed.holdNotifications(publicRoot, rootFile, ...Object.values(directories));
 
@@ -2017,6 +2066,7 @@ test("public dependency replacement and rollback use the existing native watcher
           async (project, attemptSignal) => {
             preparations++;
             const held = holdFailure;
+
             holdFailure = false;
 
             if (held)
@@ -2024,6 +2074,7 @@ test("public dependency replacement and rollback use the existing native watcher
 
             try {
               const prepared = await prepareBuild(project, true);
+
               lastPreparedWatchTargets = prepared.watch;
               return prepared;
             } catch (error) {
@@ -2044,6 +2095,7 @@ test("public dependency replacement and rollback use the existing native watcher
       ),
       signal,
     );
+
     server = activeServer;
     reader = (
       await fetch(new URL("/_hesperia/events?updateProtocol=2", activeServer.url), { signal })
@@ -2053,6 +2105,7 @@ test("public dependency replacement and rollback use the existing native watcher
     await nextEvent();
 
     const liveURL = new URL("/live.bin", activeServer.url);
+
     expect(observed.records.length).toBeGreaterThan(0);
 
     const oldWatch = observed.registration(directories.a!);
@@ -2293,6 +2346,7 @@ test("public dependency replacement and rollback use the existing native watcher
     await waitForPublicBytes(nextEvent, liveURL, repaired, signal);
 
     const beforeStaleFailure = observed.records.length;
+
     holdFailure = true;
 
     await unlink(alias);
@@ -2354,6 +2408,7 @@ test("public dependency replacement and rollback use the existing native watcher
     },
     () => {
       if (!watches) return;
+
       if (!startupSucceeded || !serverClosed)
         throw new Error(`Retained Q10 watcher spies after uncertain server retirement: ${root}`);
 
@@ -2385,3 +2440,786 @@ test("public dependency replacement and rollback use the existing native watcher
     () => cleanup?.close(),
   ]);
 }, 240_000);
+
+for (const { targetSnapshot, closeDuringCheck } of [
+  { targetSnapshot: 1, closeDuringCheck: false },
+  { targetSnapshot: 2, closeDuringCheck: false },
+  { targetSnapshot: 2, closeDuringCheck: true },
+] as const) {
+  test(
+    closeDuringCheck
+      ? "development close joins an admitted local checking snapshot"
+      : `development retires superseded ${targetSnapshot === 1 ? "first check" : "retained session"} before recovery`,
+    async () => {
+      const root = await mkdtemp(join(tmpdir(), "hesperia-dev-cancel-checking-"));
+      const app = join(root, "app.tsx");
+      const initialMarker = "HESPERIA_CANCEL_INITIAL";
+      const recoveredMarker = "HESPERIA_CANCEL_RECOVERED";
+      const appSource = (marker: string) =>
+        `export default function App() { return <html><head></head><body>${marker}</body></html>; }`;
+      const invalidApp =
+        "export default function App() { return <html><body>missing head</body></html>; }";
+      const nativeHeld = completion();
+      const releaseNative = completion();
+      const nativeRetired = completion();
+      const deadline = createDeadline(210_000);
+      const signal = deadline.signal;
+      const pending = new Set<Promise<unknown>>();
+      const reports: string[] = [];
+      let operationRejected = false;
+      let cleanup: ReturnType<typeof createDeadline> | undefined;
+      let watches: ReturnType<typeof observePublicWatches> | undefined;
+      let snapshotSpy: { mockRestore(): void } | undefined;
+      let nativeCloseSpy: { mockRestore(): void } | undefined;
+      let snapshotGetProjectSpy: { mockRestore(): void } | undefined;
+      let snapshotDisposeSpy: { mockRestore(): void } | undefined;
+      const heldApis = new WeakSet<API>();
+      let obsoleteGetProjectCalls = 0;
+      let snapshotDisposed = false;
+      let pendingServerClose: Promise<void> | undefined;
+      let server: ProjectServer | undefined;
+      let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+      let armed = false;
+      let armedSnapshots = 0;
+      let heldCount = 0;
+      let startupSucceeded = false;
+      let serverClosed = false;
+      let readerRetired = false;
+      let spiesRestored = false;
+      let completed = false;
+
+      function track<T>(operation: Promise<T>): Promise<T> {
+        pending.add(operation);
+        void operation.then(
+          () => pending.delete(operation),
+          () => {
+            pending.delete(operation);
+            operationRejected = true;
+          },
+        );
+        return operation;
+      }
+
+      await withFixtureCleanup(async () => {
+        await withAbort(track(linkFrameworkPackages(root)), signal);
+        await withAbort(track(mkdir(join(root, "src"))), signal);
+        await withAbort(track(writeFile(app, appSource(initialMarker))), signal);
+        await withAbort(track(writeFile(join(root, "hesperia.config.json"), "{}")), signal);
+
+        const observed = observePublicWatches(root, () => ({ heldCount, armed }));
+
+        watches = observed;
+        observed.holdNotifications(root);
+        observed.beforeRegistration(root, () => {
+          armed = true;
+        });
+        const originalClose = API.prototype.close;
+
+        nativeCloseSpy = spyOn(API.prototype, "close").mockImplementation(async function (
+          this: API,
+          ...args: Parameters<API["close"]>
+        ) {
+          await Reflect.apply(originalClose, this, args);
+          if (heldApis.has(this)) nativeRetired.resolve();
+        });
+        const originalSnapshot = API.prototype.updateSnapshot;
+
+        snapshotSpy = spyOn(API.prototype, "updateSnapshot").mockImplementation(async function (
+          this: API,
+          ...args: Parameters<API["updateSnapshot"]>
+        ) {
+          const snapshot: Awaited<ReturnType<API["updateSnapshot"]>> = await Reflect.apply(
+            originalSnapshot,
+            this,
+            args,
+          );
+
+          if (armed && ++armedSnapshots === targetSnapshot) {
+            armed = false;
+            heldCount++;
+            heldApis.add(this);
+            const getProject = snapshot.getProject;
+
+            snapshotGetProjectSpy = spyOn(snapshot, "getProject").mockImplementation(
+              (...arguments_) => {
+                obsoleteGetProjectCalls++;
+                return Reflect.apply(getProject, snapshot, arguments_);
+              },
+            );
+            const dispose = snapshot.dispose;
+
+            snapshotDisposeSpy = spyOn(snapshot, "dispose").mockImplementation(
+              async (...arguments_) => {
+                await Reflect.apply(dispose, snapshot, arguments_);
+                snapshotDisposed = true;
+              },
+            );
+            nativeHeld.resolve();
+            await releaseNative.promise;
+          }
+
+          return snapshot;
+        });
+
+        const activeServer = await withAbort(
+          track(
+            devProject(root, { port: 0, report: (message) => reports.push(message) }).then(
+              (started) => {
+                server = started;
+                startupSucceeded = true;
+                return started;
+              },
+            ),
+          ),
+          signal,
+        );
+
+        await withAbort(nativeHeld.promise, signal);
+        expect(heldCount).toBe(1);
+        expect(observed.forwardedNativeCallbacks()).toBe(0);
+
+        const events = await fetch(new URL("/_hesperia/events", activeServer.url), { signal });
+
+        expect(events.status).toBe(200);
+        reader = events.body!.getReader();
+        const nextEvent = nextDevelopmentEvent(reader, signal);
+
+        await nextEvent();
+
+        async function servedModule(marker: string): Promise<readonly [string, string]> {
+          const html = await (
+            await fetch(activeServer.url, { headers: { accept: "text/html" }, signal })
+          ).text();
+          const startup = html.match(/src="(\/_hesperia\/startup\.js)"/)?.[1];
+
+          if (!startup) throw new Error("The served startup module is missing");
+          const urls = new Set([new URL(startup, activeServer.url).href]);
+          const scanner = new Bun.Transpiler({ loader: "js" });
+
+          for (const url of urls) {
+            const response = await fetch(url, { signal });
+
+            expect(response.status).toBe(200);
+            const source = await response.text();
+
+            if (source.includes(marker)) return [url, source];
+
+            for (const dependency of scanner.scanImports(source)) {
+              const target = new URL(dependency.path, url);
+
+              expect(target.origin).toBe(activeServer.url.origin);
+              urls.add(target.href);
+            }
+          }
+
+          throw new Error("The expected source was absent from the served module graph");
+        }
+
+        const initial = await servedModule(initialMarker);
+        const rootWatch = observed.records
+          .filter(
+            (record) =>
+              !record.closed && record.directory === String(filesystem.realpathSync.native(root)),
+          )
+          .at(-1);
+
+        if (!rootWatch) throw new Error("The root watcher was not retained");
+
+        if (closeDuringCheck) {
+          let closeSettled = false;
+
+          pendingServerClose = activeServer.close();
+          void pendingServerClose.then(
+            () => {
+              closeSettled = true;
+            },
+            () => {
+              closeSettled = true;
+            },
+          );
+          await Promise.resolve();
+          expect(closeSettled).toBe(false);
+          releaseNative.resolve();
+          await withAbort(nativeRetired.promise, signal);
+          expect(snapshotDisposed).toBe(true);
+          expect(obsoleteGetProjectCalls).toBe(0);
+          await withAbort(track(pendingServerClose), signal);
+          serverClosed = true;
+          const terminal = await withAbort(
+            reader.read().then(
+              (value) => ({ value }),
+              (error: unknown) => ({ error }),
+            ),
+            signal,
+          );
+
+          expect("error" in terminal || terminal.value.done).toBe(true);
+          reader.releaseLock();
+          reader = undefined;
+          readerRetired = true;
+          completed = true;
+          return;
+        }
+
+        await withAbort(track(writeFile(app, invalidApp)), signal);
+        rootWatch.notify("app.tsx");
+        releaseNative.resolve();
+        await withAbort(nativeRetired.promise, signal);
+        expect(snapshotDisposed).toBe(true);
+        expect(obsoleteGetProjectCalls).toBe(0);
+        while (!(await nextEvent()).includes("Hesperia checking failed")) {}
+        expect(reports.some((message) => message.includes("Hesperia checking failed"))).toBe(true);
+        expect(await (await fetch(initial[0], { signal })).text()).toBe(initial[1]);
+
+        await withAbort(track(writeFile(app, appSource(recoveredMarker))), signal);
+        rootWatch.notify("app.tsx");
+        while (!(await nextEvent()).includes('data: "reload"')) {}
+        const recovered = await servedModule(recoveredMarker);
+
+        expect(recovered[1]).toContain(recoveredMarker);
+        expect(observed.forwardedNativeCallbacks()).toBe(0);
+        completed = true;
+      }, [
+        () => releaseNative.resolve(),
+        () => {
+          deadline.close();
+          cleanup = createDeadline(15_000);
+        },
+        async () => {
+          if (!reader) return;
+          await withAbort(track(reader.cancel()), cleanup!.signal);
+          readerRetired = true;
+        },
+        async () => {
+          if (!startupSucceeded || !server || serverClosed) return;
+          await withAbort(track(pendingServerClose ?? server.close()), cleanup!.signal);
+          serverClosed = true;
+        },
+        () => {
+          if (!watches) return;
+
+          if (!serverClosed)
+            throw new Error(`Retained watcher spies after uncertain retirement: ${root}`);
+
+          watches.restore();
+          snapshotSpy?.mockRestore();
+          snapshotGetProjectSpy?.mockRestore();
+          snapshotDisposeSpy?.mockRestore();
+          nativeCloseSpy?.mockRestore();
+          spiesRestored = true;
+        },
+        async () => {
+          if (
+            !completed ||
+            !startupSucceeded ||
+            !readerRetired ||
+            !serverClosed ||
+            !spiesRestored ||
+            signal.aborted ||
+            cleanup!.signal.aborted ||
+            operationRejected ||
+            pending.size > 0
+          )
+            throw new Error(
+              `Retained cancellation fixture after failure or unsettled work: ${root}`,
+            );
+
+          await withAbort(track(unlinkFrameworkPackages(root)), cleanup!.signal);
+
+          if (cleanup!.signal.aborted || operationRejected || pending.size > 0)
+            throw new Error(`Retained cancellation fixture after incomplete unlink: ${root}`);
+
+          cleanup!.close();
+          await rm(root, { recursive: true, force: true });
+        },
+        () => cleanup?.close(),
+      ]);
+    },
+    240_000,
+  );
+}
+
+for (const mode of ["aborted", "live", "cleanup"] as const) {
+  test(`local checking preserves ${mode} failure ownership`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "hesperia-local-checking-failure-"));
+    const deadline = createDeadline(210_000);
+    const entered = completion();
+    const release = completion();
+    const cancellation = new AbortController();
+    const abortReason = new Error("controlled cancellation reason");
+    const checkingFailure = new Error("controlled late checking failure");
+    const cleanupFailure = new Error("controlled cleanup failure after real close");
+    let cleanup: ReturnType<typeof createDeadline> | undefined;
+    let nativeCloseSpy: { mockRestore(): void } | undefined;
+    let snapshotSpy: { mockRestore(): void } | undefined;
+    const heldApis = new WeakSet<API>();
+    let heldSnapshot: Awaited<ReturnType<API["updateSnapshot"]>> | undefined;
+    let actualCloseReturned = false;
+    let bodyCompleted = false;
+    let operation: Promise<{ ok: true } | { ok: false; error: unknown }> | undefined;
+    let operationSettled = false;
+    let linked = false;
+
+    await withFixtureCleanup(async () => {
+      await withAbort(linkFrameworkPackages(root), deadline.signal);
+      linked = true;
+      await withAbort(mkdir(join(root, "src")), deadline.signal);
+      await withAbort(
+        writeFile(
+          join(root, "app.tsx"),
+          "export default function App() { return <html><head></head><body>Checking</body></html>; }",
+        ),
+        deadline.signal,
+      );
+      await withAbort(writeFile(join(root, "hesperia.config.json"), "{}"), deadline.signal);
+
+      const originalClose = API.prototype.close;
+
+      nativeCloseSpy = spyOn(API.prototype, "close").mockImplementation(async function (
+        this: API,
+        ...args: Parameters<API["close"]>
+      ) {
+        await Reflect.apply(originalClose, this, args);
+
+        if (heldApis.has(this)) {
+          actualCloseReturned = true;
+          if (mode === "cleanup") throw cleanupFailure;
+        }
+      });
+      const originalSnapshot = API.prototype.updateSnapshot;
+
+      snapshotSpy = spyOn(API.prototype, "updateSnapshot").mockImplementation(async function (
+        this: API,
+        ...args: Parameters<API["updateSnapshot"]>
+      ) {
+        const snapshot: Awaited<ReturnType<API["updateSnapshot"]>> = await Reflect.apply(
+          originalSnapshot,
+          this,
+          args,
+        );
+
+        heldApis.add(this);
+        heldSnapshot = snapshot;
+        entered.resolve();
+        await release.promise;
+        throw checkingFailure;
+      });
+
+      operation = prepareDevelopmentBuild(root, cancellation.signal).then(
+        () => ({ ok: true as const }),
+        (error: unknown) => ({ ok: false as const, error }),
+      );
+      await withAbort(entered.promise, deadline.signal);
+      if (mode !== "live") cancellation.abort(abortReason);
+      release.resolve();
+      const outcome = await withAbort(operation, deadline.signal);
+
+      operationSettled = true;
+      expect(actualCloseReturned).toBe(true);
+      const actualSnapshot = heldSnapshot as Awaited<ReturnType<API["updateSnapshot"]>> | undefined;
+
+      expect(actualSnapshot?.isDisposed()).toBe(true);
+      if (outcome.ok) throw new Error("The controlled checking failure unexpectedly succeeded");
+
+      if (mode === "cleanup") {
+        expect(outcome.error).toBeInstanceOf(AggregateError);
+        const aggregate = outcome.error as AggregateError;
+
+        expect(aggregate.errors).toEqual([checkingFailure, cleanupFailure]);
+        expect(aggregate.cause).toBe(checkingFailure);
+      } else {
+        expect(outcome.error).toBe(mode === "aborted" ? abortReason : checkingFailure);
+      }
+
+      bodyCompleted = true;
+    }, [
+      () => {
+        release.resolve();
+        deadline.close();
+        cleanup = createDeadline(15_000);
+      },
+      async () => {
+        if (operation && !operationSettled) {
+          await withAbort(operation, cleanup!.signal);
+          operationSettled = true;
+        }
+      },
+      () => {
+        if (operation && !operationSettled)
+          throw new Error(`Retained native spies after uncertain retirement: ${root}`);
+
+        snapshotSpy?.mockRestore();
+        nativeCloseSpy?.mockRestore();
+      },
+      async () => {
+        if (!bodyCompleted || (operation && !operationSettled) || cleanup!.signal.aborted)
+          throw new Error(`Retained checking fixture after failure or unsettled work: ${root}`);
+
+        if (linked) await withAbort(unlinkFrameworkPackages(root), cleanup!.signal);
+        cleanup!.close();
+        await rm(root, { recursive: true, force: true });
+      },
+      () => cleanup?.close(),
+    ]);
+  }, 240_000);
+}
+
+for (const [worker, completeRoute] of [
+  [false, false],
+  [false, true],
+  [true, false],
+  [true, true],
+] as const) {
+  test(
+    (completeRoute
+      ? "development recovers a route changed after an empty capture"
+      : "development retains the last good route when the empty capture is current") +
+      (worker ? " through the project worker" : " in process"),
+    async () => {
+      const root = await mkdtemp(join(tmpdir(), "hesperia-stale-route-control-"));
+      const route = join(root, "src/routes/nested/+page.tsx");
+      const fixture = join(import.meta.dir, "fixtures/applications/development-browser");
+      const pageSource = (version: string) => `import * as client from "hesperia/client";
+export default function Page() {
+  const count = client.state(0);
+  const input = client.unsafeBind<HTMLInputElement>();
+  return <main><span id="version">${version}</span><input bind={input} /><button id="count" on:click={() => count.update(value => value + 1)}>{count()}</button></main>;
+}`;
+      const routeDiagnostic =
+        "Route module src/routes/nested/+page.tsx must default-export a component";
+      const deadline = createDeadline(55_000);
+      const { signal } = deadline;
+      const releaseSnapshot = completion();
+      const snapshotHeld = completion();
+      const completedNotice = completion();
+
+      type Attempt = { readonly signal: AbortSignal | undefined; sawEmpty: boolean };
+      let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+      let browserStarted: ReturnType<typeof chromium.launch> | undefined;
+      let gate: ReturnType<typeof Bun.serve> | undefined;
+      let reloadPublication: string | undefined;
+      let active: Attempt | undefined;
+      let held: Attempt | undefined;
+      let firstPublication: string | undefined;
+      let lastPublication: string | undefined;
+      let actual: "reload" | "route-diagnostic" | undefined;
+      let server: ProjectServer | undefined;
+      let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+      let watches: ReturnType<typeof observePublicWatches> | undefined;
+      let readSpy: { mockRestore(): void } | undefined;
+      let snapshotSpy: { mockRestore(): void } | undefined;
+      let cleanup: ReturnType<typeof createDeadline> | undefined;
+      let ready: Promise<ProjectServer> | undefined;
+      let armed = false;
+      let closed = false;
+      let sampled = false;
+      let noticeFailure: string | undefined;
+      const reports: string[] = [];
+      const second = Buffer.from(pageSource("second"));
+
+      await withFixtureCleanup(async () => {
+        await withAbort(linkFrameworkPackages(root), signal);
+        await withAbort(mkdir(dirname(route), { recursive: true }), signal);
+        await withAbort(
+          filesystemPromises.copyFile(join(fixture, "app.tsx"), join(root, "app.tsx")),
+          signal,
+        );
+        await withAbort(
+          filesystemPromises.copyFile(
+            join(fixture, "src/routes/+loading.tsx"),
+            join(root, "src/routes/+loading.tsx"),
+          ),
+          signal,
+        );
+        await withAbort(writeFile(route, pageSource("first")), signal);
+        const observed = observePublicWatches(root, () => ({ held: held !== undefined }));
+
+        watches = observed;
+
+        const holdRouteNotifications = () => {
+          observed.holdFileNotifications(route, () => {
+            try {
+              if (filesystem.readFileSync(route).equals(second)) completedNotice.resolve();
+            } catch (error) {
+              noticeFailure ??= String(error);
+            }
+          });
+          snapshotHeld.resolve();
+        };
+
+        if (worker) {
+          const token = crypto.randomUUID();
+
+          gate = Bun.serve({
+            hostname: "127.0.0.1",
+            port: 0,
+            async fetch(request) {
+              const owner = active;
+
+              if (request.method !== "POST" || new URL(request.url).pathname !== "/" + token)
+                return new Response(null, { status: 404 });
+
+              const capture = (await request.json()) as {
+                pid?: number;
+                filename?: string;
+                authored?: string;
+                current?: string;
+              };
+
+              if (
+                !armed ||
+                held ||
+                !owner?.signal ||
+                owner !== active ||
+                owner.signal.aborted ||
+                capture.filename !== route ||
+                capture.authored !== "" ||
+                capture.current !== "" ||
+                !Number.isInteger(capture.pid) ||
+                capture.pid === process.pid ||
+                capture.pid! <= 0
+              )
+                return new Response(null, { status: 409 });
+
+              owner.sawEmpty = true;
+              held = owner;
+              holdRouteNotifications();
+              await releaseSnapshot.promise;
+              return new Response(null, { status: 204 });
+            },
+          });
+          const rendezvous = new URL(token, gate.url).href;
+
+          await withAbort(
+            writeFile(
+              join(root, "hesperia.config.ts"),
+              [
+                "export default { plugins: [{",
+                '  name: "route-capture-gate",',
+                "  async transformSource(input) {",
+                "    if (input.filename !== " +
+                  JSON.stringify(route) +
+                  ' || input.authored !== "" || input.current !== "") return;',
+                "    const answer = await fetch(" + JSON.stringify(rendezvous) + ", {",
+                '      method: "POST", headers: { "content-type": "application/json" },',
+                "      body: JSON.stringify({pid:process.pid,filename:input.filename,authored:input.authored,current:input.current}),",
+                "      signal: AbortSignal.timeout(20000),",
+                "    });",
+                '    if (answer.status !== 204) throw new Error("Worker capture admission refused");',
+                "  },",
+                "}] };",
+              ].join("\n"),
+            ),
+            signal,
+          );
+        } else {
+          const originalReadFile = filesystemPromises.readFile;
+
+          readSpy = spyOn(filesystemPromises, "readFile").mockImplementation((async (
+            ...args: Parameters<typeof filesystemPromises.readFile>
+          ) => {
+            const owner = active;
+            const source: string | Buffer = await Reflect.apply(
+              originalReadFile,
+              filesystemPromises,
+              args,
+            );
+
+            if (
+              armed &&
+              owner?.signal &&
+              owner === active &&
+              args[0] === route &&
+              args[1] === "utf8" &&
+              source === ""
+            )
+              owner.sawEmpty = true;
+
+            return source;
+          }) as typeof filesystemPromises.readFile);
+
+          const originalSnapshot = API.prototype.updateSnapshot;
+
+          snapshotSpy = spyOn(API.prototype, "updateSnapshot").mockImplementation(async function (
+            this: API,
+            ...args: Parameters<API["updateSnapshot"]>
+          ) {
+            const owner = active;
+            const snapshot: Awaited<ReturnType<API["updateSnapshot"]>> = await Reflect.apply(
+              originalSnapshot,
+              this,
+              args,
+            );
+
+            if (
+              armed &&
+              !held &&
+              owner === active &&
+              owner?.sawEmpty &&
+              owner.signal &&
+              !owner.signal.aborted
+            ) {
+              held = owner;
+              holdRouteNotifications();
+              await releaseSnapshot.promise;
+            }
+
+            return snapshot;
+          });
+        }
+
+        ready = devProject(
+          root,
+          { port: 0, report: (message) => reports.push(message) },
+          async (projectRoot, ownerSignal) => {
+            expect(projectRoot).toBe(root);
+            expect(active).toBeUndefined();
+            const owner: Attempt = { signal: ownerSignal, sawEmpty: false };
+
+            active = owner;
+
+            try {
+              return await prepareDevelopmentBuild(projectRoot, ownerSignal);
+            } finally {
+              active = undefined;
+            }
+          },
+        );
+        server = await withAbort(ready, signal);
+        const url = new URL("/nested", server.url);
+        const events = await fetch(new URL("/_hesperia/events", server.url), { signal });
+
+        expect(events.status).toBe(200);
+        reader = events.body!.getReader();
+        const nextEvent = nextDevelopmentEvent(reader, signal);
+        const current = await nextEvent();
+
+        expect(current).toContain('data: {"type":"current"}');
+        firstPublication = /^id: ([\w-]+)$/mu.exec(current)?.[1];
+        expect(firstPublication).toBeString();
+
+        const published = async () => {
+          const response = await fetch(url, { headers: { accept: "text/html" }, signal });
+
+          expect(response.status).toBe(200);
+          const html = await response.text();
+          const publication = /\/_hesperia\/client\.js\?publication=([\w-]+)/u.exec(html)?.[1];
+
+          expect(publication).toBeString();
+          return publication;
+        };
+
+        expect(await published()).toBe(firstPublication);
+        armed = true;
+        await withAbort(writeFile(route, ""), signal);
+        await withAbort(snapshotHeld.promise, signal);
+        expect(held).toBe(active);
+        expect(held?.sawEmpty).toBe(true);
+        expect(held?.signal?.aborted).toBe(false);
+        expect((await readFile(route)).byteLength).toBe(0);
+        expect(await published()).toBe(firstPublication);
+
+        if (completeRoute) {
+          await withAbort(writeFile(route, second), signal);
+          expect((await withAbort(readFile(route), signal)).equals(second)).toBe(true);
+          await withAbort(completedNotice.promise, signal);
+        }
+
+        expect(held).toBe(active);
+        expect(held?.signal?.aborted).toBe(false);
+        expect(await published()).toBe(firstPublication);
+        releaseSnapshot.resolve();
+
+        for (;;) {
+          const event = await nextEvent();
+
+          if (event.includes(routeDiagnostic)) {
+            actual = "route-diagnostic";
+            expect(/^id: ([\w-]+)$/mu.exec(event)?.[1]).toBe(firstPublication);
+            expect(reports.some((report) => report.endsWith(routeDiagnostic))).toBe(true);
+            break;
+          }
+
+          if (event.includes('data: "reload"')) {
+            actual = "reload";
+            reloadPublication = /^id: ([\w-]+)$/mu.exec(event)?.[1];
+            expect(reloadPublication).toBeString();
+            expect(reloadPublication).not.toBe(firstPublication);
+            break;
+          }
+        }
+
+        lastPublication = await published();
+
+        if (actual === "route-diagnostic") expect(lastPublication).toBe(firstPublication);
+        else {
+          expect(lastPublication).toBe(reloadPublication);
+          browserStarted = chromium.launch(browserLaunchOptions("chromium"));
+          browser = await withAbort(browserStarted, signal);
+          const page = await withAbort(browser.newPage(), signal);
+          const navigation = await withAbort(page.goto(url.href, { timeout: 10_000 }), signal);
+
+          expect(navigation?.status()).toBe(200);
+          expect(navigation?.url()).toBe(url.href);
+          const documentBytes = await withAbort(navigation!.body(), signal);
+          const publication = /\/_hesperia\/client\.js\?publication=([\w-]+)/u.exec(
+            documentBytes.toString(),
+          )?.[1];
+
+          expect(publication).toBe(reloadPublication);
+          await withAbort(
+            page.waitForFunction(
+              () => document.querySelector("#version")?.textContent === "second",
+              undefined,
+              { timeout: 10_000 },
+            ),
+            signal,
+          );
+          expect(page.url()).toBe(url.href);
+          expect(await published()).toBe(publication);
+        }
+
+        expect(noticeFailure).toBeUndefined();
+        sampled = true;
+      }, [
+        () => releaseSnapshot.resolve(),
+        () => {
+          deadline.close();
+          cleanup = createDeadline(15_000);
+        },
+        async () => {
+          if (browserStarted) browser ??= await withAbort(browserStarted, cleanup!.signal);
+          if (browser) await withAbort(browser.close(), cleanup!.signal);
+        },
+        async () => {
+          if (reader) await withAbort(reader.cancel(), cleanup!.signal);
+        },
+        async () => {
+          if (ready) server = await withAbort(ready, cleanup!.signal);
+          if (!server) return;
+          await withAbort(server.close(), cleanup!.signal);
+          closed = true;
+        },
+        () => {
+          if (ready && !closed) throw new Error("Control closure was not verified");
+          snapshotSpy?.mockRestore();
+          readSpy?.mockRestore();
+          watches?.restore();
+        },
+        async () => {
+          if (gate) await withAbort(Promise.resolve(gate.stop(true)), cleanup!.signal);
+        },
+        async () => {
+          if (!sampled || !closed)
+            throw new Error("Control fixture retained after incomplete sample or retirement");
+
+          await withAbort(unlinkFrameworkPackages(root), cleanup!.signal);
+          await withAbort(rm(root, { recursive: true, force: true }), cleanup!.signal);
+        },
+        () => cleanup?.close(),
+      ]);
+      expect(actual).toBe(completeRoute ? "reload" : "route-diagnostic");
+    },
+    90_000,
+  );
+}

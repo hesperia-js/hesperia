@@ -54,6 +54,7 @@ export function classifyProjectWorkerOwnerSelection(
       projectWorkerOwnerTestPaths.some((ownerPath) => {
         const owner = resolve(repoPath, ownerPath);
         const child = relative(resolve(repoPath, path), owner);
+
         return child === "" || (child !== ".." && !child.startsWith(`..${sep}`));
       })
     );
@@ -117,13 +118,17 @@ const sourceCoverageClassifier = "scripts/ci/coverage-source-classifier.ts";
 const sourceWorkerBuild = "scripts/ci/coverage-worker-build.ts";
 const sourceLauncher = "scripts/ci/coverage-owner-launcher.ts";
 
+export const installedEditorCoverageSource = "scripts/ci/coverage-installed-editor.ts";
+
 function canonicalPath(path: string): string {
   const absolute = resolve(path);
+
   return process.platform === "win32" ? absolute.toLowerCase() : absolute;
 }
 
 function exactPathFilter(paths: readonly string[]): RegExp {
   const escaped = paths.map((path) => path.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"));
+
   return new RegExp(`^(?:${escaped.join("|")})$`, process.platform === "win32" ? "iu" : "u");
 }
 
@@ -142,6 +147,7 @@ function profileSources(profiles: readonly CoverageOwnerProfile[]): string[] {
 
 function sourceKey(path: string): string {
   const relativePath = relative(repoPath, resolve(path)).split(sep).join("/");
+
   return process.platform === "win32" ? relativePath.toLowerCase() : relativePath;
 }
 
@@ -183,6 +189,7 @@ function ownerProfiles(
   if (driver === "scripts/ci/run-coverage.ts") {
     const targets = driverArguments[0] === "--" ? driverArguments.slice(1) : driverArguments;
     const workerMode = classifyProjectWorkerOwnerSelection(targets) !== undefined;
+
     return [
       {
         key: "driver",
@@ -238,6 +245,21 @@ function ownerProfiles(
     ];
   }
 
+  if (
+    driver === "scripts/ci/test-editor-package.ts" ||
+    driver === "scripts/ci/test-editor-package-linux.ts"
+  ) {
+    return [
+      {
+        key: "driver",
+        ownerId: "installed-editor-driver",
+        contextId: "installed-editor-driver",
+        sources: [driver, installedEditorCoverageSource],
+        requiredHitSources: [driver, installedEditorCoverageSource],
+      },
+    ];
+  }
+
   throw new Error(`Coverage owner launcher does not support ${driver}`);
 }
 
@@ -250,6 +272,14 @@ function runRootForDriver(driver: string): string | undefined {
     ],
     ["scripts/ci/run-editor-coverage.ts", resolve(repoPath, ".hesperia/ec")],
     ["scripts/ci/run-final-coverage.ts", resolve(repoPath, ".hesperia/coverage/final-runs")],
+    [
+      "scripts/ci/test-editor-package.ts",
+      resolve(repoPath, ".hesperia/coverage/installed-editor-runs"),
+    ],
+    [
+      "scripts/ci/test-editor-package-linux.ts",
+      resolve(repoPath, ".hesperia/coverage/installed-editor-runs"),
+    ],
   ]).get(driver);
 }
 
@@ -309,6 +339,7 @@ function validatePopulationSourceSet(
 
     if (!populationFile) {
       const relativePath = relative(repoPath, source.path).split(sep).join("/");
+
       throw new Error(`Coverage owner population omitted prepared support source: ${relativePath}`);
     }
 
@@ -346,6 +377,7 @@ function assertPreparedOwnerFiles(
     ownerFiles.some((ownerFile) => {
       const source = ownerFile.sources[0];
       const expectedOwnerFile = source ? expected.get(source) : undefined;
+
       return !expectedOwnerFile || JSON.stringify(ownerFile) !== JSON.stringify(expectedOwnerFile);
     })
   ) {
@@ -388,6 +420,7 @@ function validateLaunchState(state: CaptureState): void {
     manifest.profiles.length === expectedProfiles.length &&
     manifest.profiles.every((profile, index) => {
       const expected = expectedProfiles[index];
+
       return (
         expected !== undefined &&
         profile.key === expected.key &&
@@ -632,8 +665,15 @@ export function snapshotCoverageOwnerHits(key: CoverageOwnerProfile["key"] = "dr
   return true;
 }
 
+export function coverageOwnerLaunchId(): string | undefined {
+  const state = currentState();
+
+  return state ? basename(state.manifest.launchDirectory) : undefined;
+}
+
 export function coverageOwnerSources(key: CoverageOwnerProfile["key"]): readonly string[] {
   const state = currentState();
+
   return state ? profileByKey(state, key).sources : [];
 }
 
@@ -641,6 +681,7 @@ export function coverageOwnerProfile(
   key: CoverageOwnerProfile["key"],
 ): CoverageOwnerProfile | undefined {
   const state = currentState();
+
   return state?.manifest.profiles.find((profile) => profile.key === key);
 }
 
@@ -974,6 +1015,7 @@ Reflect.set(globalThis, Symbol.for("hesperia.coverage.owner-capture.v1"), {
         ? process.env.HESPERIA_BROWSER_COVERAGE_OMIT_FRAGMENT
         : undefined;
     const environment = { ...process.env };
+
     delete environment.BUN_OPTIONS;
     delete environment.NODE_OPTIONS;
 
@@ -994,14 +1036,39 @@ Reflect.set(globalThis, Symbol.for("hesperia.coverage.owner-capture.v1"), {
       environment.HESPERIA_BROWSER_COVERAGE_OMIT_FRAGMENT = browserOmissionControl;
     }
 
-    const child = Bun.spawn([process.execPath, manifest.driverPath, ...driverArguments], {
+    const argv = [process.execPath, manifest.driverPath, ...driverArguments];
+    const child = Bun.spawn(argv, {
       cwd: repoPath,
       env: environment,
       stdin: "inherit",
       stdout: "inherit",
       stderr: "inherit",
     });
-    return await child.exited;
+    const exitCode = await child.exited;
+
+    if (exitCode === 0 && profiles[0]?.ownerId === "installed-editor-driver") {
+      const runId = basename(launchDirectory);
+      const output = resolve(repoPath, ".hesperia/coverage/installed-editor-runs", runId);
+      const capture = readFileSync(join(output, "installed-editor-capture.json"));
+      const receipt = {
+        format: "hesperia-installed-editor-driver-exit",
+        version: 1,
+        runId,
+        driver,
+        platform: process.platform,
+        pid: child.pid,
+        argv,
+        cwd: repoPath,
+        exitCode,
+        captureSha256: createHash("sha256").update(capture).digest("hex"),
+      };
+
+      writeFileSync(join(output, "installed-editor-exit.json"), JSON.stringify(receipt) + "\n", {
+        flag: "wx",
+      });
+    }
+
+    return exitCode;
   } finally {
     rmSync(launchDirectory, { recursive: true, force: true });
   }
@@ -1020,6 +1087,7 @@ async function main(): Promise<void> {
   const separator = args.indexOf("--", 1);
   const driverArguments = separator < 0 ? args.slice(1) : args.slice(separator + 1);
   const exitCode = await launch(driverArgument, driverArguments);
+
   process.exitCode = exitCode;
 }
 

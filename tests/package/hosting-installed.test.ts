@@ -276,12 +276,12 @@ test("packed hosting serves legacy mounts and renders a browser/static capture i
       expect(document.status).toBe(200);
 
       expect(await document.text()).toContain(
-        '<script type="module" src="' + assetBase + '/startup.js">',
+        '<script type="module" crossorigin="anonymous" src="' + assetBase + '/startup.js">',
       );
 
       const wrapper = await fetch(new URL(assetBase + "/startup.js", fixture.url));
 
-      expect(await wrapper.text()).toContain('await start("' + (fixture.mount || "/") + '")');
+      expect(await wrapper.text()).toContain('await start("' + (fixture.mount || "/") + '",');
 
       for (const asset of serving.hosting.assets) {
         const response = await fetch(new URL(assetBase + asset.path, fixture.url));
@@ -413,7 +413,7 @@ test("packed hosting serves legacy mounts and renders a browser/static capture i
     expect(previewDocument.status).toBe(200);
 
     expect(await previewDocument.text()).toContain(
-      '<script type="module" src="/dashboard/_hesperia/startup.js">',
+      '<script type="module" crossorigin="anonymous" src="/dashboard/_hesperia/startup.js">',
     );
 
     for (const path of ["/hesperia-build.json", "/src/routes/+route.ts", "/package.json"]) {
@@ -446,6 +446,16 @@ test("packed hosting serves legacy mounts and renders a browser/static capture i
     preview = undefined;
 
     await writeFile(
+      join(application, "src/routes/+route.ts"),
+      `import { route } from "hesperia/routing";
+const guard = () => true;
+export default route({ guard, render: {
+  clientRender: "required", ssr: "forbidden", stream: "forbidden",
+  ssg: "forbidden", hydration: "forbidden",
+} });`,
+    );
+
+    await writeFile(
       join(application, "hesperia.config.json"),
       JSON.stringify({
         mountURL: "/dashboard",
@@ -454,6 +464,12 @@ test("packed hosting serves legacy mounts and renders a browser/static capture i
     );
 
     await run(application, cli, "build");
+
+    await copyFile(
+      join(hostingFixtures, "read-targeted-build.ts"),
+      join(application, "read-targeted-build.ts"),
+    );
+    await run(application, "read-targeted-build.ts");
 
     preview = Bun.spawn(previewCommand, previewOptions);
 

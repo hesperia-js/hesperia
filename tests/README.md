@@ -420,11 +420,15 @@ The separate capture tools each gather evidence from a specific owner:
 
 Selecting `tests/tooling/create-hesperia.test.ts` also captures its eight existing
 creator-command invocations. Each child contributes the command source, both
-template modules and the capture helper. This is separate from the four installed
-tooling-command invocations, whose fragments contain the tooling command and its
-helper. The runner checks both groups against the same run's source maps and
-population before saving its own counters. Existing failure cases retain their
-natural nonzero exits, and the installation test retains its supplied preload.
+template modules and the capture helper.
+
+When the coverage runner selects `tests/package/check-installed.test.ts`, it
+captures five installed tooling commands. Each fragment must include coverage hits
+from `cli-main.ts`, `check.ts`, and the capture helper. On a successful test run,
+the runner validates both groups against the run's source maps and population
+before saving the test owner's counters.
+Existing failure cases retain their natural nonzero exits, and the installation
+test retains its supplied preload.
 
 Run both owners together through the measured launcher:
 

@@ -39,6 +39,7 @@ import {
   captureCheckingModules,
   checkedSourceOrigin,
   diagnosticCheckingSessionGuard,
+  isExecutableCheckedModule,
   issueNativeCheckingOrigin,
   nativeCheckingSessionGuard,
   nativePopulation,
@@ -166,6 +167,17 @@ export interface CheckingSession {
   dispose(): Promise<void>;
 }
 
+const checkingCancellationRequests = new WeakMap<ProjectCheckingOptions, AbortSignal>();
+
+/** @internal Bind cancellation to one actual Tooling checker options object. */
+export function requestCheckingCancellation<T extends ProjectCheckingOptions>(
+  options: T,
+  signal: AbortSignal | undefined,
+): T {
+  if (signal) checkingCancellationRequests.set(options, signal);
+  return options;
+}
+
 /**
  * Keep the same checking views and TypeScript snapshot available for editor operations.
  *
@@ -189,6 +201,7 @@ async function createCheckingSession(
   options: ProjectCheckingOptions,
   captured: CapturedCheckingModules | undefined,
 ): Promise<CheckingSession> {
+  const signal = checkingCancellationRequests.get(options);
   const captureTypingEvidence = hasRequestedTypingEvidenceCapture(options);
 
   if (captureTypingEvidence) {
@@ -263,7 +276,7 @@ async function createCheckingSession(
       documentShell,
     };
     inheritTarget(options, analysisOptions);
-    const analysis = /\.(?:ts|tsx|mts)$/u.test(module.filename)
+    const analysis = isExecutableCheckedModule(module.filename)
       ? analyzeModule(module.source, analysisOptions)
       : undefined;
     const nativeEventHandlers =
@@ -552,7 +565,9 @@ async function createCheckingSession(
   };
 
   try {
+    signal?.throwIfAborted();
     snapshot = await api.updateSnapshot({ openProjects: [configPath] });
+    signal?.throwIfAborted();
     const project =
       snapshot.getProject(configPath) ??
       (await snapshot.getDefaultProjectForFile(modulePaths[0] ?? configPath));
@@ -822,6 +837,7 @@ async function createCheckingSession(
       });
     }
 
+    signal?.throwIfAborted();
     throw error;
   }
 }
@@ -1049,7 +1065,8 @@ declare global {
     [name: string]: unknown;
     bind?: import("hesperia/runtime").Binding<E | undefined>;
     key?: string | number;
-  } & HesperiaEventAttributes<E> & Omit<HesperiaNativeProperties<E>, "src" | "poster" | "srcset"> & HesperiaSourceAttributes<E>;
+    textContent?: Node["textContent"];
+  } & HesperiaEventAttributes<E> & Omit<HesperiaNativeProperties<E>, "src" | "poster" | "srcset" | "textContent"> & HesperiaSourceAttributes<E>;
   function __hesperia_fragment(children: readonly unknown[]): DocumentFragment;
   function __hesperia_child(read: () => unknown): Node;
   function __hesperia_component(definition: typeof import("hesperia").AsyncBoundary, props: import("hesperia").AsyncBoundaryProps & { readonly key?: string | number }): Node;

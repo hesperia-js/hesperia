@@ -986,6 +986,7 @@ function terminalImportDiagnostics(
 
     if (!capability) {
       const imported = specifier.kind === "named" ? specifier.imported : specifier.kind;
+
       diagnostics.push(
         terminalModuleError(
           isRootModule
@@ -1058,6 +1059,7 @@ function terminalMemberDiagnostics(
 
   if (!operation || !terminalClientOperations.has(operation as TerminalClientOperation)) {
     const requested = operation ?? "computed or dynamic";
+
     diagnostics.push(
       terminalModuleError(
         `Terminal client member ${requested} is not supported.`,

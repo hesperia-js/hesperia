@@ -88,6 +88,7 @@ let rememberedFrame: Element | null | undefined;
 const Root = defineComponent((owner) => {
   const client = createClient(owner);
   const sandbox = client.state("allow-scripts");
+
   setSandbox = (tokens) => sandbox.set(tokens);
   wrapperBinding = client.bind<HTMLElement>();
   return [
@@ -128,6 +129,7 @@ const definition = registerProjectPolicy(Root, {
   allowUnsafeEmbed: true,
   channelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 64 },
 });
+
 application = mount(
   document.querySelector("#app")!,
   definition,
@@ -153,6 +155,7 @@ window.embedProbe = {
 
   identity() {
     const frame = document.querySelector('iframe[name="dynamic"]');
+
     return {
       bindingStable: wrapperBinding() === rememberedBinding,
       wrapperNodeStable: frame?.parentElement === rememberedWrapper,

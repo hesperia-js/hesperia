@@ -28,6 +28,19 @@ export function App() {
   expect(result.diagnostics[0]?.span?.start).toBe(source.lastIndexOf("bind="));
 });
 
+test("native textContent accepts strings and null while rejecting a number", async () => {
+  const source = `export function App() {
+  return <main><div textContent="text" /><div textContent={null} /><div textContent={17} /></main>;
+}`;
+  const result = await checkProjectModules([{ filename: "native-text-content.tsx", source }]);
+
+  expect(result.diagnostics).toHaveLength(1);
+
+  expect(result.diagnostics[0]).toMatchObject({ code: "TS2322", severity: "error" });
+  expect(result.diagnostics[0]?.message).toContain("number");
+  expect(result.diagnostics[0]?.span?.start).toBe(source.lastIndexOf("textContent="));
+});
+
 test(
   "the private creator profile checks native terminal bindings, events and keyed components",
   async () => {
@@ -140,6 +153,7 @@ test(
       expect(terminal.result.diagnostics).toStrictEqual([]);
 
       const wrongHost = emitCheckingSession(terminal);
+
       expect(wrongHost.modules.size).toBe(0);
       expect(
         wrongHost.checking.diagnostics.some((item) => item.code === "HES-TERMINAL-PROFILE"),
@@ -147,6 +161,7 @@ test(
 
       const serverOptions = { documentShell: false, renderTarget: "server" };
       const wrongTarget = await emitTerminalCliSession(terminal, serverOptions);
+
       expect(wrongTarget.modules.size).toBe(0);
       expect(
         wrongTarget.checking.diagnostics.some(

@@ -156,6 +156,7 @@ async function pack(
 interface IntegratedServer {
   readonly child: ReturnType<typeof Bun.spawn>;
   readonly url: URL;
+  readonly serverLabel: "Elysia" | "preview";
 }
 
 async function startIntegratedServer(
@@ -163,7 +164,9 @@ async function startIntegratedServer(
   serverLabel: "Elysia" | "preview" = "Elysia",
   ...args: string[]
 ): Promise<IntegratedServer> {
-  const child = Bun.spawn([process.execPath, "run", "preview", ...args], {
+  const script = serverLabel === "Elysia" ? "start" : "preview";
+
+  const child = Bun.spawn([process.execPath, "run", script, ...args], {
     cwd: application,
     env: { ...process.env, PORT: "0" },
     stdout: "pipe",
@@ -196,7 +199,7 @@ async function startIntegratedServer(
           ? output.match(/Hesperia Elysia: (https?:\/\/[^\s]+)/u)
           : output.match(/Hesperia preview: (https?:\/\/[^\s]+)/u);
 
-      if (match) return { child, url: new URL(match[1]!) };
+      if (match) return { child, url: new URL(match[1]!), serverLabel };
     }
   } catch (error) {
     if (child.exitCode === null) await terminateIntegratedServerProcess(child);
@@ -241,7 +244,29 @@ async function terminateIntegratedServerProcess(
 }
 
 async function stopIntegratedServer(server: IntegratedServer): Promise<void> {
-  await terminateIntegratedServerProcess(server.child);
+  if (server.serverLabel !== "Elysia" || process.platform === "win32") {
+    await terminateIntegratedServerProcess(server.child);
+
+    return;
+  }
+
+  server.child.kill("SIGTERM");
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const outcome = await Promise.race([
+    server.child.exited.then((exitCode) => ({ kind: "exited" as const, exitCode })),
+    new Promise<{ readonly kind: "timeout" }>((resolve) => {
+      timer = setTimeout(() => resolve({ kind: "timeout" }), 5_000);
+    }),
+  ]);
+
+  if (timer) clearTimeout(timer);
+
+  if (outcome.kind === "timeout") {
+    await terminateIntegratedServerProcess(server.child);
+    throw new Error("The installed Elysia server did not finish its awaited host drain.");
+  }
+
+  expect(outcome.exitCode).toBe(0);
 }
 
 async function runExpectingFailure(
@@ -328,6 +353,7 @@ async function cancelInstalledCreatorJson(
     finishOutput = resolve;
   });
   const command = [process.execPath];
+
   if (preload) command.push("--preload", preload);
   command.push(entry, destination, "--json", "--host", "none");
   const child = Bun.spawn(command, {
@@ -376,6 +402,7 @@ async function cancelInstalledCreatorJson(
       Promise.all([childExit, outputClosed]).then(([code]) => code),
       timedOut,
     ]);
+
     return {
       exitCode,
       output: normalizeTerminalOutput(output),
@@ -401,6 +428,7 @@ async function cancelInstalledCreatorJson(
     throw error;
   } finally {
     if (timeout) clearTimeout(timeout);
+
     if (!childFinished) {
       if (process.platform === "win32") {
         await terminateIntegratedServerProcess(child);
@@ -409,6 +437,7 @@ async function cancelInstalledCreatorJson(
         await childExit;
       }
     }
+
     if (child.terminal && !child.terminal.closed) child.terminal.close();
   }
 }
@@ -458,8 +487,10 @@ async function cancelWindowsInstalledCreator(
   let fixtureFailed = false;
   let fixtureError: unknown;
   const cleanupErrors: unknown[] = [];
+
   try {
     const [code, out, err] = await Promise.race([Promise.all([exit, stdout, stderr]), timeout]);
+
     if (code !== 0) throw new Error(`Windows Creator fixture failed (${code})\n${err}\n${out}`);
     result = JSON.parse(out) as WindowsCancellationResult;
     expect(result.job).toStrictEqual({ remainingMembers: 1, limitTerminations: 0, disarmed: true });
@@ -472,17 +503,20 @@ async function cancelWindowsInstalledCreator(
     fixtureError = error;
   } finally {
     if (timer) clearTimeout(timer);
+
     if (helper.exitCode === null) {
       try {
         helper.kill();
       } catch (error) {
         cleanupErrors.push(error);
       }
+
       try {
         const retired = await Promise.race([
           exit.then(() => true),
           Bun.sleep(5000).then(() => false),
         ]);
+
         if (!retired)
           cleanupErrors.push(new Error("Windows Creator fixture retirement is unconfirmed"));
       } catch (error) {
@@ -490,15 +524,19 @@ async function cancelWindowsInstalledCreator(
       }
     }
   }
+
   if (fixtureFailed && cleanupErrors.length > 0) {
     throw new AggregateError(
       [fixtureError, ...cleanupErrors],
       "Windows Creator fixture and cleanup failed",
     );
   }
+
   if (fixtureFailed) throw fixtureError;
+
   if (cleanupErrors.length > 0)
     throw new AggregateError(cleanupErrors, "Windows Creator fixture cleanup failed");
+
   if (!result) throw new Error("Windows Creator fixture produced no result");
   return result;
 }
@@ -655,29 +693,36 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
       port: 0,
       fetch(request) {
         const pathname = new URL(request.url).pathname;
+
         if (pathname === proofPath) {
           return Response.json({
             live: Boolean(heldRequest && !heldRequest.signal.aborted),
             ageMs: heldAt ? Date.now() - heldAt : null,
           });
         }
+
         registryRequests++;
+
         if (blockRegistry) {
           if (pathname.startsWith(activeRegistryPath)) {
             if (!heldRequest) {
               heldRequest = request;
               heldAt = Date.now();
             }
+
             notifyInstallerStarted();
           }
+
           return new Promise<Response>((resolve) => blockedRequests.push(resolve));
         }
+
         return new Response("Not found", { status: 404 });
       },
     });
 
     try {
       const failedApplication = join(workspace, "Failed JSON Frontend");
+
       workspaceRemovable = false;
       const failedJson = await runInstalledCreatorJson(
         driver,
@@ -689,6 +734,7 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
         },
       );
       const failed = parseCreatorJson(failedJson.stdout);
+
       workspaceRemovable = failed.retirement === "complete";
 
       expect(failedJson.exitCode).toBe(1);
@@ -716,6 +762,7 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
       expect(failedJson.stderr).toContain("Dependency installation failed");
 
       const observationPreload = join(workspace, "installer-observation-failure.mjs");
+
       await writeFile(
         observationPreload,
         `const spawn = Bun.spawn;
@@ -736,6 +783,7 @@ AbortSignal.prototype.addEventListener = function (type, ...args) {
 `,
       );
       const unobservedApplication = join(workspace, "Unobserved JSON Frontend");
+
       workspaceRemovable = false;
       const unobservedJson = await runInstalledCreatorJson(
         driver,
@@ -748,6 +796,7 @@ AbortSignal.prototype.addEventListener = function (type, ...args) {
         observationPreload,
       );
       const unobserved = parseCreatorJson(unobservedJson.stdout);
+
       workspaceRemovable = unobservedJson.stderr.includes("__creator_installer_exited__");
 
       expect(unobservedJson.exitCode).toBe(1);
@@ -778,10 +827,12 @@ AbortSignal.prototype.addEventListener = function (type, ...args) {
       expect(unobservedJson.stderr).toContain("__creator_installer_exited__");
 
       const cancelledApplication = join(workspace, "Cancelled JSON Frontend");
+
       blockRegistry = true;
       workspaceRemovable = false;
       const creatorEntry = join(driver, "node_modules/create-hesperia/dist/cli.js");
       let cancelled: { readonly exitCode: number; readonly output: string };
+
       if (process.platform === "win32") {
         activeRegistryPath = "/direct/";
         const windows = await cancelWindowsInstalledCreator(
@@ -793,6 +844,7 @@ AbortSignal.prototype.addEventListener = function (type, ...args) {
           join(workspace, "json-cancel-cache"),
           join(workspace, "windows-cancellation-observation"),
         );
+
         cancelled = { exitCode: windows.exitCode, output: windows.stderr + windows.stdout };
       } else {
         const terminal = await cancelInstalledCreatorJson(
@@ -806,17 +858,33 @@ AbortSignal.prototype.addEventListener = function (type, ...args) {
           },
           installerStarted,
         );
+
         expect(terminal.interruptBytes).toBe(1);
         expect(terminal.terminalExitObserved).toBe(true);
         cancelled = terminal;
       }
+
       const jsonStart = cancelled.output.lastIndexOf('{"schemaVersion":');
+
       expect(jsonStart).toBeGreaterThanOrEqual(0);
       const cancelledResult = JSON.parse(cancelled.output.slice(jsonStart).trim()) as Record<
         string,
         unknown
       >;
+
       workspaceRemovable = cancelledResult.retirement === "complete";
+
+      if (cancelled.exitCode !== 130) {
+        const { status } = cancelledResult;
+        const knownStatus = status === "created" || status === "failed" || status === "cancelled";
+
+        console.error("Creator JSON cancellation unexpected exit", {
+          exitCode: cancelled.exitCode,
+          status: knownStatus ? status : "unknown",
+          reportedInstallation: Object.hasOwn(cancelledResult, "installation"),
+          reportedInstaller: Object.hasOwn(cancelledResult, "installer"),
+        });
+      }
 
       expect(cancelled.exitCode).toBe(130);
       expect(cancelled.output).not.toContain("Choose a host integration:");
@@ -1034,34 +1102,37 @@ AbortSignal.prototype.addEventListener = function (type, ...args) {
 
     const originalRecord = await readFile(buildRecordPath, "utf8");
 
-    const buildRecord = JSON.parse(originalRecord) as {
-      assetDirectory?: string;
-      hosting: {
-        mode: string;
-        startupAsset: string;
-        assets: { path: string; sha256: string; contentType: string }[];
+    type TargetedBuildRecord = {
+      version: 4;
+      assetDirectory: string;
+      control: {
+        kind: "browser";
+        productionTarget: {
+          declaration: { version: 1; runtime: "browser"; profile: "static" };
+        };
+        hosting: {
+          mode: string;
+          startupAsset: string;
+          assets: { path: string; sha256: string; contentType: string }[];
+        };
       };
+      deployment: { mountPathname: string };
     };
+    const buildRecord = JSON.parse(originalRecord) as TargetedBuildRecord;
+
+    expect(buildRecord.version).toBe(4);
+    expect(buildRecord.deployment.mountPathname).toBe("/");
+    expect(buildRecord.control.productionTarget.declaration).toStrictEqual({
+      version: 1,
+      runtime: "browser",
+      profile: "static",
+    });
 
     const rejectEditedRecord = async (
-      edit: (record: {
-        assetDirectory?: string;
-        hosting: {
-          mode: string;
-          startupAsset: string;
-          assets: { path: string; sha256: string; contentType: string }[];
-        };
-      }) => void,
+      edit: (record: TargetedBuildRecord) => void,
       expectedFailure: string | RegExp,
     ): Promise<void> => {
-      const record = JSON.parse(originalRecord) as {
-        assetDirectory?: string;
-        hosting: {
-          mode: string;
-          startupAsset: string;
-          assets: { path: string; sha256: string; contentType: string }[];
-        };
-      };
+      const record = JSON.parse(originalRecord) as TargetedBuildRecord;
 
       edit(record);
 
@@ -1080,14 +1151,14 @@ AbortSignal.prototype.addEventListener = function (type, ...args) {
     };
 
     await rejectEditedRecord((record) => {
-      record.hosting.mode = "development";
-    }, "Cannot serve a development build as production");
+      record.control.hosting.mode = "development";
+    }, "targeted hosting must use production mode");
 
     await rejectEditedRecord((record) => {
-      record.hosting.assets[0]!.path = "/assets/../package.json";
+      record.control.hosting.assets[0]!.path = "/assets/../package.json";
     }, "asset path is not a safe canonical path");
 
-    const startupAssetPath = buildRecord.hosting.startupAsset;
+    const startupAssetPath = buildRecord.control.hosting.startupAsset;
 
     if (!startupAssetPath.startsWith("/assets/"))
       throw new Error("Production build has no canonical startup asset");
@@ -1255,22 +1326,44 @@ AbortSignal.prototype.addEventListener = function (type, ...args) {
 
     expect(await run(application, "run", "check")).toContain("Hesperia checking passed");
 
+    expect(await run(application, "run", "build")).toContain("Built browser application");
+
+    const nestedBuildRecord = JSON.parse(
+      await readFile(buildRecordPath, "utf8"),
+    ) as TargetedBuildRecord;
+
+    expect(nestedBuildRecord.deployment.mountPathname).toBe("/dashboard");
+
+    const nestedStartupAssetPath = nestedBuildRecord.control.hosting.startupAsset;
+    const nestedStartupFile = join(
+      application,
+      ".hesperia",
+      "build",
+      ...nestedBuildRecord.assetDirectory.split("/"),
+      ...nestedStartupAssetPath.slice("/assets/".length).split("/"),
+    );
+    const nestedStartupBytes = await readFile(nestedStartupFile);
+
     server = await startIntegratedServer(application);
 
     const nestedWrapper = await fetch(new URL("/dashboard/_hesperia/startup.js", server.url));
 
     expect(nestedWrapper.status).toBe(200);
 
+    expect(await nestedWrapper.text()).toContain('await start("/dashboard",');
+
     const nestedStartupAsset = await fetch(
       new URL(
-        `/dashboard/_hesperia/assets/${startupAssetPath.slice("/assets/".length)}`,
+        `/dashboard/_hesperia/assets/${nestedStartupAssetPath.slice("/assets/".length)}`,
         server.url,
       ),
     );
 
     expect(nestedStartupAsset.status).toBe(200);
 
-    expect(Buffer.from(await nestedStartupAsset.arrayBuffer()).equals(startupBytes)).toBe(true);
+    expect(Buffer.from(await nestedStartupAsset.arrayBuffer()).equals(nestedStartupBytes)).toBe(
+      true,
+    );
 
     await page.goto(new URL("/dashboard/away", server.url).href);
 

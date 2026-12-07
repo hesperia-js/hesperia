@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { checkProjectModules, openCheckingProject } from "../../packages/compiler/src/checking.ts";
 import { resolve } from "node:path";
 import { compile } from "../../packages/compiler/src/index.ts";
+import { compileProjectModules } from "../../packages/compiler/src/project-compilation.ts";
 import { EditorProject } from "../../packages/language-server/src/project.ts";
 
 test("checking and editor snapshots report compiler rejection at authored positions", async () => {
@@ -9,11 +10,16 @@ test("checking and editor snapshots report compiler rejection at authored positi
   const source =
     'const label: string = "🐈";\r\nexport function App() { return <table><tr><td>{label}</td></tr></table>; }';
   const compiled = await compile(source, { filename });
-  const expected = compiled.diagnostics.find((item) => item.code === "HES-HTML-CONTEXT");
+  const expected = compiled.diagnostics.find(
+    (item) => item.code === "HES-HTML-CONTEXT" && item.message.startsWith("<table>"),
+  );
 
   if (!expected) throw new Error("The compiler accepted a parser-sensitive table tree");
 
-  expect(expected?.severity).toBe("error");
+  expect(expected).toMatchObject({
+    severity: "error",
+    span: { start: source.indexOf("<table>"), end: source.indexOf("</table>") + "</table>".length },
+  });
 
   expect(compiled.code).toBe("");
 
@@ -157,6 +163,31 @@ test("checking respects project aliases, ambient declarations and strictness opt
   );
 
   expect(result.diagnostics).toStrictEqual([]);
+});
+
+test("project compilation checks declarations without emitting them", async () => {
+  const filename = "declaration-only-fixture.ts";
+  const result = await compileProjectModules([
+    {
+      filename,
+      source:
+        'import type { Marker } from "./declaration-only-fixture-model.mjs"; export const value: Marker = declarationOnlyFixtureGlobal;',
+    },
+    {
+      filename: "declaration-only-fixture-global.d.ts",
+      source: 'declare const declarationOnlyFixtureGlobal: "checked";',
+    },
+    {
+      filename: "declaration-only-fixture-model.d.mts",
+      source: 'export type Marker = "checked";',
+    },
+  ]);
+
+  expect(result.checking.diagnostics).toStrictEqual([]);
+
+  expect([...result.modules.keys()]).toStrictEqual([filename]);
+
+  expect(result.modules.get(filename)?.code).toContain("declarationOnlyFixtureGlobal");
 });
 
 test("project configuration errors cannot disappear from checking results", async () => {

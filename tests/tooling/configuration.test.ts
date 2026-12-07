@@ -70,6 +70,7 @@ test("unsafe HTML and embedded documents require explicit boolean project permis
 
 test("resolves the complete channel defaults from project configuration", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-config-"));
+
   roots.push(root);
   const file = join(root, "hesperia.config.json");
 
@@ -367,6 +368,7 @@ async function readTypeScriptConfiguration(root: string): Promise<{
     stdout: "pipe",
     stderr: "pipe",
   });
+
   return {
     exitCode: result.exitCode,
     stdout: new TextDecoder().decode(result.stdout).trim(),

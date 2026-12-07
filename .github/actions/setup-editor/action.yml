@@ -7,6 +7,12 @@ outputs:
   code-version:
     description: "Actual stable VS Code version selected from Microsoft's update metadata."
     value: ${{ steps.metadata.outputs.version }}
+  code-commit:
+    description: "Actual VS Code product commit selected from Microsoft's update metadata."
+    value: ${{ steps.metadata.outputs.commit }}
+  code-sha256:
+    description: "SHA-256 of the official VS Code archive verified by this action."
+    value: ${{ steps.metadata.outputs.sha256 }}
 runs:
   using: composite
   steps:

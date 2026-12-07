@@ -1,4 +1,4 @@
-import { parseSync } from "oxc-parser";
+import { parseSync, Visitor, type JSXElement, type Program } from "oxc-parser";
 import { transformSync } from "oxc-transform";
 import remapping from "@jridgewell/remapping";
 import { originalPositionFor, TraceMap, type SourceMapInput } from "@jridgewell/trace-mapping";
@@ -145,13 +145,34 @@ export function analyzeModule(source: string, options: CompileOptions = {}): Mod
   if (diagnostics.some((item) => item.severity === "error"))
     return retainAnalysisTarget({ result: failedResult(filename, diagnostics) }, options);
 
+  const program = parsed.program;
   const terminal = targetFor(options).kind === "terminal-cli";
-  const ir = canonicalize(parsed.program, filename, {
+  const ir = canonicalize(program, filename, {
     documentShell: options.documentShell,
     terminalCli: terminal,
   });
+  let htmlRanges: ReadonlyMap<CompilerDiagnostic, SourceSpan> | undefined;
 
-  diagnostics.push(...ir.diagnostics.map((item) => mapDiagnostic(item, authoredOffset)));
+  diagnostics.push(
+    ...ir.diagnostics.map((item) => {
+      if (item.code === "HES-HTML-CONTEXT" && item.span) {
+        htmlRanges ??= authoredHtmlContextRanges(
+          filename,
+          source,
+          normalized.code,
+          program,
+          ir.diagnostics,
+          authoredOffset,
+        );
+
+        const span = htmlRanges.get(item);
+
+        if (span) return { ...item, span };
+      }
+
+      return mapDiagnostic(item, authoredOffset);
+    }),
+  );
 
   if (terminal)
     diagnostics.push(
@@ -177,6 +198,7 @@ export function analyzeModule(source: string, options: CompileOptions = {}): Mod
 
   const semanticHash = sha256(encodeCanonicalModule(ir));
   const semantics = resolveModuleSemantics(ir);
+
   const analysis: ModuleAnalysis = {
     normalized,
     authoredSourceDigest: sha256(source),
@@ -191,6 +213,7 @@ export function analyzeModule(source: string, options: CompileOptions = {}): Mod
       debug: authoredDebug(ir, authoredOffset),
     },
   };
+
   return retainAnalysisTarget(analysis, options);
 }
 
@@ -206,6 +229,7 @@ export function emitAnalysis(
 ): CompileResult {
   const { result, normalized } = analysis;
   const profileDiagnostics = checkedObjectProfileDiagnostics(analysis, options);
+
   if (profileDiagnostics.length)
     return { ...result, code: "", diagnostics: [...result.diagnostics, ...profileDiagnostics] };
 
@@ -239,12 +263,14 @@ export function emitAnalysis(
     renderedProof,
   );
   const diagnostics = [...inputDiagnostics, ...obsoleteNavigationDiagnostics(ir)];
+
   if (profile.kind === "terminal-cli")
     diagnostics.push(
       ...terminalModuleDiagnostics(ir, true).map((item) =>
         mapDiagnostic(item, analysis.mapOffset ?? ((offset) => offset)),
       ),
     );
+
   const clientBindings = resolveClientBindings(ir);
   const generated = generateModule(ir, {
     filename,
@@ -269,6 +295,7 @@ export function emitAnalysis(
 
   const stages = [lowered.map, generated.map, normalized.map].filter(Boolean) as SourceMap[];
   const map = stages.length ? remapping(stages, () => null) : undefined;
+
   return {
     ...result,
     code: diagnostics.some((item) => item.severity === "error") ? "" : lowered.code,
@@ -472,6 +499,7 @@ function navigationAliasKind(
 
   if (expression.kind === "identifier" && typeof expression.referenceId === "string") {
     const binding = bindings.get(expression.referenceId);
+
     return binding?.kind === "navigation-marker" || binding?.kind === "navigation-namespace"
       ? binding.kind
       : undefined;
@@ -602,6 +630,7 @@ function isLegacyClientNavigationCall(
 
   const navigationProperty = navigationMember.property;
   const client = navigationMember.object;
+
   return (
     typeof navigationProperty === "object" &&
     navigationProperty !== null &&
@@ -620,6 +649,7 @@ function authoredDebug(
   mapOffset: (offset: number) => number,
 ): CanonicalDebugSidecar {
   const debug = canonicalDebugSidecar(ir);
+
   return {
     ...debug,
     spans: Object.fromEntries(
@@ -640,6 +670,85 @@ function mapDiagnostic(
     : diagnostic;
 }
 
+function authoredHtmlContextRanges(
+  filename: string,
+  source: string,
+  normalized: string,
+  program: Program,
+  diagnostics: readonly CompilerDiagnostic[],
+  mapOffset: (offset: number) => number,
+): ReadonlyMap<CompilerDiagnostic, SourceSpan> {
+  const ranges = new Map<CompilerDiagnostic, SourceSpan>();
+  const normalizedElements = new Map<number, JSXElement>();
+
+  new Visitor({
+    JSXElement(element) {
+      normalizedElements.set(element.start, element);
+    },
+  }).visit(program);
+
+  const authored = parseSync(filename, source, {
+    lang: filename.endsWith(".tsx") ? "tsx" : "ts",
+    range: true,
+    sourceType: "module",
+  });
+
+  if (authored.errors.length !== 0) return ranges;
+
+  const authoredElements = new Map<number, JSXElement>();
+
+  new Visitor({
+    JSXElement(element) {
+      authoredElements.set(element.start, element);
+    },
+  }).visit(authored.program);
+
+  for (const diagnostic of diagnostics) {
+    const span = diagnostic.span;
+
+    if (diagnostic.code !== "HES-HTML-CONTEXT" || !span) continue;
+
+    const element = normalizedElements.get(span.start);
+
+    if (!element || element.end !== span.end) continue;
+
+    const original = authoredElements.get(mapOffset(element.start));
+
+    if (!original || !sameMappedElement(original, element, source, normalized, mapOffset)) continue;
+
+    ranges.set(diagnostic, { start: original.start, end: original.end });
+  }
+
+  return ranges;
+}
+
+function sameMappedElement(
+  authored: JSXElement,
+  normalized: JSXElement,
+  source: string,
+  generated: string,
+  mapOffset: (offset: number) => number,
+): boolean {
+  const authoredName = authored.openingElement.name;
+  const generatedName = normalized.openingElement.name;
+
+  if (
+    authoredName.start !== mapOffset(generatedName.start) ||
+    source.slice(authoredName.start, authoredName.end) !==
+      generated.slice(generatedName.start, generatedName.end)
+  )
+    return false;
+
+  const authoredClose = authored.closingElement?.name;
+  const generatedClose = normalized.closingElement?.name;
+
+  // Oxc maps tag names, while the marker for the final `>` can be absent.
+  if (authoredClose && generatedClose)
+    return authoredClose.start === mapOffset(generatedClose.start);
+
+  return !authoredClose && !generatedClose;
+}
+
 function mapAuthoredSpan(span: SourceSpan, mapOffset: (offset: number) => number): SourceSpan {
   const start = mapOffset(span.start);
   const end = mapOffset(span.end);
@@ -647,6 +756,7 @@ function mapAuthoredSpan(span: SourceSpan, mapOffset: (offset: number) => number
   if (span.end <= span.start) return { start, end };
 
   const previous = mapOffset(span.end - 1);
+
   return { start, end: end > previous ? end : previous + 1 };
 }
 
@@ -656,6 +766,7 @@ function offsetMapper(generated: string, source: string, map: unknown): (offset:
   const trace = new TraceMap(map as SourceMapInput);
   const generatedLines = lineStarts(generated);
   const sourceLines = lineStarts(source);
+
   return (offset) => {
     let low = 0;
     let high = generatedLines.length;
@@ -671,6 +782,7 @@ function offsetMapper(generated: string, source: string, map: unknown): (offset:
       line: low + 1,
       column: offset - generatedLines[low]!,
     });
+
     return original.line === null || original.column === null
       ? 0
       : (sourceLines[original.line - 1] ?? source.length) + original.column;
@@ -679,6 +791,7 @@ function offsetMapper(generated: string, source: string, map: unknown): (offset:
 
 function failedResult(filename: string, diagnostics: readonly CompilerDiagnostic[]): CompileResult {
   const ir: CanonicalModule = { version: 1, filename, body: [], diagnostics };
+
   return {
     code: "",
     map: undefined,
@@ -766,6 +879,7 @@ function attachCheckedMetadata(
       if (metadata) {
         const empty = { kind: "undefined", span: { start: span.start, end: span.start } };
         const args = copy.arguments as readonly unknown[];
+
         copy.arguments = metadata.argument === "options" ? [empty, ...args] : [...args, empty];
       }
     }
@@ -774,6 +888,7 @@ function attachCheckedMetadata(
   };
 
   const mapped = map(module) as CanonicalModule;
+
   return {
     ...mapped,
     diagnostics: [
