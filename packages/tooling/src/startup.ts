@@ -12,6 +12,7 @@ export const startupModules = Object.freeze({
 export function browserStartupSource(
   hasConfiguration: boolean,
   runtimeModule = "hesperia/runtime",
+  publicFiles: readonly string[] = [],
 ): string {
   return `import { bootstrapApplication, type ResolvedGeneratedAssets } from ${JSON.stringify(runtimeModule)};
 export async function start(mountPath: string, generatedAssets?: ResolvedGeneratedAssets, modulePreloads?: Readonly<Record<string, readonly string[]>>): Promise<void> {
@@ -19,7 +20,7 @@ export async function start(mountPath: string, generatedAssets?: ResolvedGenerat
     configuration: ${hasConfiguration ? `() => import(${JSON.stringify(startupModules.configuration)}).then(module => module.default)` : "() => ({})"},
     shell: () => import(${JSON.stringify(startupModules.shell)}).then(module => module.default),
     routes: () => import(${JSON.stringify(startupModules.routes)}).then(module => module.default),
-  }, { mountPath, generatedAssets, modulePreloads });
+  }, { mountPath, generatedAssets, modulePreloads, publicFiles: ${JSON.stringify(publicFiles)} });
 }
 `;
 }

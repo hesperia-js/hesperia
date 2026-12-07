@@ -575,7 +575,7 @@ test("a targeted browser capture serves its recorded route and drains on close",
   }
 });
 
-test("V4 deployment readback retains old unknown and selected single origins", async () => {
+test("V4 deployment readback preserves old bindings and validates recorded origins", async () => {
   const root = await filesystem.mkdtemp(join(tmpdir(), "hesperia-targeted-origin-record-"));
 
   try {
@@ -585,7 +585,7 @@ test("V4 deployment readback retains old unknown and selected single origins", a
     const captured = await readTargetedBuild(root);
     const oldDeployment = resolveCapturedDeployment(captured.inventory);
     const assetDirectory = written.record.assetDirectory;
-    const writeRecord = async (deployment: typeof oldDeployment) => {
+    const writeRecord = async (deployment: typeof oldDeployment, deploymentOrigin?: unknown) => {
       await filesystem.writeFile(
         written.recordPath,
         JSON.stringify(
@@ -593,6 +593,7 @@ test("V4 deployment readback retains old unknown and selected single origins", a
             version: 4,
             control: captured.control,
             deployment,
+            ...(deploymentOrigin === undefined ? {} : { deploymentOrigin }),
             assetDirectory,
           },
           null,
@@ -614,7 +615,9 @@ test("V4 deployment readback retains old unknown and selected single origins", a
       applicationOrigin: "https://example.test",
     });
 
-    await writeRecord(selected);
+    const deploymentOrigin = { mount: "configuration", generatedAssetRoot: "explicit" };
+
+    await writeRecord(selected, deploymentOrigin);
     const restored = await readTargetedBuild(root);
 
     if (!("deployment" in restored)) throw new Error("Expected V4 deployment");
@@ -631,6 +634,29 @@ test("V4 deployment readback retains old unknown and selected single origins", a
     if (moved.version !== 2) throw new Error("Expected selected origin");
     expect(moved.applicationOrigin).toBe("https://example.test");
     expect(moved.generatedAssets).toEqual(restored.deployment.generatedAssets);
+
+    await writeRecord(selected, { ...deploymentOrigin, generatedAssetRoot: "default" });
+    await expect(readTargetedBuild(root)).rejects.toThrow("default generated-asset root");
+
+    await writeRecord(moved, deploymentOrigin);
+    await expect(readTargetedBuild(root)).rejects.toThrow("configured mount");
+
+    const explicitMountWithDefaultRoot = { mount: "explicit", generatedAssetRoot: "default" };
+
+    await writeRecord(moved, explicitMountWithDefaultRoot);
+    await expect(readTargetedBuild(root)).rejects.toThrow("default generated-asset root");
+
+    const movedDefault = resolveCapturedDeployment(captured.inventory, {
+      mountURL: "/preview",
+      generatedAssets: { moduleCredentials: "use-credentials" },
+    });
+
+    await writeRecord(movedDefault, explicitMountWithDefaultRoot);
+    const restoredDefault = await readTargetedBuild(root);
+
+    if (!("deployment" in restoredDefault)) throw new Error("Expected V4 deployment");
+
+    expect(restoredDefault.deployment).toEqual(movedDefault);
   } finally {
     await filesystem.rm(root, { recursive: true, force: true });
   }

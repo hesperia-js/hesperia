@@ -896,7 +896,11 @@ async function prepareBuildLocalAttempt(
   const routeTableEntrypoint = join(root, ".hesperia", "route-table.ts");
   const generatedRoot = join(root, ".hesperia", "generated");
   const startupEmission = emitGeneratedModule(
-    browserStartupSource(sources.has(configurationEntrypoint), projectRuntimeModule),
+    browserStartupSource(
+      sources.has(configurationEntrypoint),
+      projectRuntimeModule,
+      publicCapture.records.map((record) => record.urlPath),
+    ),
     join(generatedRoot, "startup.js"),
     projectRuntimeModule,
   );

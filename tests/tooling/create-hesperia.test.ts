@@ -226,6 +226,19 @@ test("creates the default Elysia frontend without installing when requested", as
     expect(await readFile(join(destination, "hesperia.config.ts"), "utf8")).toContain(
       'mountURL: "/"',
     );
+    const configuration = await readFile(join(destination, "hesperia.config.ts"), "utf8");
+
+    expect(configuration).toContain(
+      'target: { version: 1, runtime: "browser", profile: "static" }',
+    );
+
+    const routePolicy = await readFile(join(destination, "src/routes/+route.ts"), "utf8");
+
+    expect(routePolicy).toContain('clientRender: "required"');
+    expect(routePolicy).toContain('ssr: "forbidden"');
+    expect(routePolicy).toContain('stream: "forbidden"');
+    expect(routePolicy).toContain('ssg: "forbidden"');
+    expect(routePolicy).toContain('hydration: "forbidden"');
 
     expect(await readFile(join(destination, "hesperia.d.ts"), "utf8")).toContain(
       "HESPERIA GENERATED PAGE ROUTES",
@@ -335,6 +348,20 @@ test("--host none creates the frontend-only starter without installing", async (
     expect(await readFile(join(destination, "hesperia.config.ts"), "utf8")).not.toContain(
       "plugins",
     );
+
+    const configuration = await readFile(join(destination, "hesperia.config.ts"), "utf8");
+
+    expect(configuration).toContain(
+      'target: { version: 1, runtime: "browser", profile: "static" }',
+    );
+
+    const routePolicy = await readFile(join(destination, "src/routes/+route.ts"), "utf8");
+
+    expect(routePolicy).toContain('clientRender: "required"');
+    expect(routePolicy).toContain('ssr: "forbidden"');
+    expect(routePolicy).toContain('stream: "forbidden"');
+    expect(routePolicy).toContain('ssg: "forbidden"');
+    expect(routePolicy).toContain('hydration: "forbidden"');
   } finally {
     await rm(root, { recursive: true, force: true });
   }

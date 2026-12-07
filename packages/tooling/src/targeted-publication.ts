@@ -12,7 +12,12 @@ import {
   type FileHandle,
 } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { type ApplicationHost, type CapturedBuild, type HostSelection } from "@hesperia/hosting";
+import {
+  type ApplicationHost,
+  type CapturedBuild,
+  type CapturedServerBuild,
+  type HostSelection,
+} from "@hesperia/hosting";
 import {
   createBrowserArtifacts,
   BROWSER_MODULE_PRELOADS_ASSET,
@@ -37,11 +42,11 @@ const controlPath = "/hesperia-build.json";
 const captureIdPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u;
 
 type RetainedManagedBuild = Awaited<ReturnType<typeof readRetainedManagedCapture>>;
+type DeploymentOrigin = NonNullable<RetainedManagedBuild["deploymentOrigin"]>;
 
 interface ObservedPublication {
   readonly source: string;
   readonly assetDirectory: string;
-  readonly deployment?: ResolvedDeployment;
   readonly managed?: RetainedManagedBuild;
 }
 
@@ -53,8 +58,8 @@ export interface BuildPublication {
   readonly history: readonly RetainedManagedBuild[];
   /** Prior validated asset directory, relative to the completed-build directory. */
   readonly previousDirectory?: string;
-  /** Prior validated V4 deployment, inherited unless the caller replaces generated settings. */
-  readonly deployment?: ResolvedDeployment;
+  /** The prior publication's verified inventory and any recorded deployment. */
+  readonly previousManaged?: RetainedManagedBuild;
   /** Capture IDs whose published assets cannot be removed by staging cleanup. */
   readonly retainedCaptureIds: ReadonlySet<string>;
   /**
@@ -125,7 +130,7 @@ export async function withBuildPublication<T>(
       output,
       history,
       ...(previous ? { previousDirectory: previous.assetDirectory } : {}),
-      ...(previous?.deployment ? { deployment: previous.deployment } : {}),
+      ...(previousManaged ? { previousManaged } : {}),
       retainedCaptureIds: new Set(history.map((item) => item.captureId)),
       async replace(temporary) {
         if (replaced)
@@ -297,10 +302,10 @@ export async function publishTargetedBuild(
 
   return withBuildPublication(root, async (publication) => {
     const { output } = publication;
-    const deployment = resolveCapturedDeployment(
+    const { deployment, deploymentOrigin } = resolvePublicationDeployment(
       captured.inventory,
       selected,
-      publication.deployment,
+      publication.previousManaged,
     );
     const staticFiles = staticTarget
       ? await browserStaticFiles(captured.inventory, deployment, publication.history)
@@ -373,6 +378,7 @@ export async function publishTargetedBuild(
         version: 4 as const,
         control: captured.control,
         deployment,
+        deploymentOrigin,
         assetDirectory: `.captures/${captureId}/assets`,
         ...(expectedVersion !== 1 ? { publicDirectory: `.captures/${captureId}/public` } : {}),
         ...(expectedVersion === 3 ? { serverDirectory: `.captures/${captureId}/server` } : {}),
@@ -424,6 +430,56 @@ export async function publishTargetedBuild(
 
     return output;
   });
+}
+
+function resolvePublicationDeployment(
+  inventory: CapturedBuild | CapturedServerBuild,
+  selected: HostSelection | undefined,
+  previous: RetainedManagedBuild | undefined,
+): { deployment: ResolvedDeployment; deploymentOrigin: DeploymentOrigin } {
+  const inherited = previous?.deployment;
+  const previousOrigin = previous?.deploymentOrigin;
+  const configuredMount = inventory.hosting.standaloneMountURL;
+  const mount =
+    selected?.mountURL !== undefined
+      ? "explicit"
+      : inherited
+        ? (previousOrigin?.mount ?? "unknown")
+        : "configuration";
+  const inheritedAssetRoot = inherited
+    ? (previousOrigin?.generatedAssetRoot ?? "unknown")
+    : "default";
+  const generatedAssetRoot =
+    selected?.generatedAssets !== undefined ||
+    (selected?.mountURL !== undefined && inherited && inheritedAssetRoot === "default")
+      ? "explicit"
+      : inheritedAssetRoot;
+  const deploymentOrigin = { mount, generatedAssetRoot } satisfies DeploymentOrigin;
+
+  if (!inherited || mount !== "configuration" || inherited.mountPathname === configuredMount)
+    return {
+      deployment: resolveCapturedDeployment(inventory, selected, inherited),
+      deploymentOrigin,
+    };
+
+  const generatedAssets =
+    selected?.generatedAssets ??
+    (generatedAssetRoot === "default"
+      ? { moduleCredentials: inherited.generatedAssets.moduleCredentials }
+      : undefined);
+
+  return {
+    deployment: resolveCapturedDeployment(
+      inventory,
+      {
+        ...selected,
+        mountURL: configuredMount,
+        ...(generatedAssets ? { generatedAssets } : {}),
+      },
+      inherited,
+    ),
+    deploymentOrigin,
+  };
 }
 
 /**
@@ -491,14 +547,11 @@ async function observePublishedRecord(output: string): Promise<ObservedPublicati
       typeof hosting === "object" &&
       Reflect.getOwnPropertyDescriptor(hosting, "mode")?.value === "development";
     let managed: RetainedManagedBuild | undefined;
-    let deployment: ResolvedDeployment | undefined;
     let assetDirectory: string;
 
     if (targeted) {
       managed = await readManagedBuildRecord(output, source);
       assetDirectory = `.captures/${managed.captureId}/assets`;
-
-      deployment = managed.deployment;
     } else if (development) {
       await readDevelopmentBuildRecord(output, source);
 
@@ -529,7 +582,6 @@ async function observePublishedRecord(output: string): Promise<ObservedPublicati
       return {
         source,
         assetDirectory,
-        ...(deployment ? { deployment } : {}),
         ...(managed ? { managed } : {}),
       };
   }
