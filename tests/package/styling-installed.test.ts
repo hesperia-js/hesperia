@@ -2,10 +2,12 @@ import { browserLaunchOptions } from "../support/browser-launch.mjs";
 import { expect, test } from "bun:test";
 import { readPinnedAeoliaVersion, writePackageManifest } from "./package-manifest.ts";
 import { suppliedReleaseArchive } from "./release-candidate.ts";
+import { createHash, randomUUID } from "node:crypto";
+import { readFileSync, statSync } from "node:fs";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
-import { chromium } from "playwright";
+import { chromium, type Page } from "playwright";
 
 const packageRoot = resolve(
   process.env.HESPERIA_PACKAGE_TEST_ROOT ?? resolve(import.meta.dir, "../.."),
@@ -137,6 +139,202 @@ function captureStderr(stream: ReadableStream<Uint8Array>) {
   };
 }
 
+function observeStyleDocument({ origin, prefix }: { origin: string; prefix: string }): boolean {
+  if (window.location.origin !== origin || !document.head) return false;
+
+  let observing = false;
+  let rows = 0;
+
+  const report = (kind: string, detail: object): void => {
+    if (rows >= 16) return;
+
+    rows++;
+    console.debug(prefix + JSON.stringify({ kind, ...detail }));
+  };
+  const reportLink = (node: Node, change: string): void => {
+    if (!(node instanceof HTMLLinkElement)) return;
+
+    const revision = node.getAttribute("data-hesperia-style-revision");
+    const id = node.getAttribute("data-hesperia-style-id");
+
+    if (!revision || !id) return;
+
+    if (!URL.canParse(node.href, location.href)) return;
+
+    const url = new URL(node.href, location.href);
+
+    if (url.origin !== origin) return;
+
+    report("link", {
+      change,
+      id: id.slice(0, 72),
+      revision: revision.slice(0, 72),
+      path: url.pathname.slice(0, 220),
+      media: node.media.slice(0, 72),
+      disabled: node.disabled,
+      connected: node.isConnected,
+    });
+  };
+
+  new MutationObserver((changes) => {
+    if (!observing) return;
+
+    for (const change of changes) {
+      if (change.type === "attributes")
+        reportLink(change.target, change.attributeName ?? "attribute");
+      else {
+        for (const node of change.addedNodes) reportLink(node, "added");
+        for (const node of change.removedNodes) reportLink(node, "removed");
+      }
+    }
+  }).observe(document.head, {
+    attributes: true,
+    attributeFilter: ["media", "disabled"],
+    childList: true,
+    subtree: true,
+  });
+
+  window.addEventListener("hesperia:style-revision", (event) => {
+    observing = true;
+    queueMicrotask(() => report("style-event", { handled: event.defaultPrevented }));
+  });
+
+  return true;
+}
+
+function observeCss(page: Page, base: string, record: (phase: string, detail?: object) => void) {
+  const origin = new URL(base).origin;
+  const requests = new Map<
+    string,
+    { kind: "css" | "events"; path: string; boundVia: "request" | "response" }
+  >();
+
+  function scopedResource(value: string): { kind: "css" | "events"; path: string } | undefined {
+    if (!URL.canParse(value)) return;
+    const url = new URL(value);
+
+    if (url.origin !== origin) return;
+    const kind = url.pathname.endsWith("/events")
+      ? "events"
+      : url.pathname.endsWith(".css")
+        ? "css"
+        : undefined;
+
+    if (kind) return { kind, path: url.pathname.slice(0, 220) };
+  }
+
+  function remember(
+    id: string,
+    resource: NonNullable<ReturnType<typeof scopedResource>>,
+    boundVia: "request" | "response",
+  ) {
+    if (!requests.has(id) && requests.size >= 24) {
+      record("request-cap");
+      return;
+    }
+
+    const entry = { ...resource, boundVia };
+
+    requests.set(id, entry);
+    return entry;
+  }
+
+  void page
+    .context()
+    .newCDPSession(page)
+    .then(async (cdp) => {
+      cdp.on("Network.requestWillBeSent", (event) => {
+        requests.delete(event.requestId);
+        const resource = scopedResource(event.request.url);
+
+        if (!resource) return;
+        const request = remember(event.requestId, resource, "request");
+
+        if (request) record("request", { id: event.requestId, ...request });
+      });
+      cdp.on("Network.responseReceived", (event) => {
+        const resource = scopedResource(event.response.url);
+
+        if (!resource || (resource.kind === "events" && event.type !== "EventSource")) {
+          requests.delete(event.requestId);
+          return;
+        }
+
+        const previous = requests.get(event.requestId);
+        const boundVia =
+          previous?.kind === resource.kind && previous.path === resource.path
+            ? previous.boundVia
+            : "response";
+        const request = remember(event.requestId, resource, boundVia);
+
+        if (request)
+          record("response", { id: event.requestId, ...request, status: event.response.status });
+      });
+      cdp.on("Network.loadingFailed", (event) => {
+        if (requests.has(event.requestId))
+          record("load-failed", { id: event.requestId, error: event.errorText.slice(0, 160) });
+      });
+      cdp.on("Network.eventSourceMessageReceived", (event) => {
+        const request = requests.get(event.requestId);
+
+        if (request?.kind !== "events") {
+          record("event-stream-unbound");
+          return;
+        }
+
+        if (event.data.length > 8_192) {
+          record("event-oversize", { publication: event.eventId.slice(0, 72) });
+          return;
+        }
+
+        try {
+          const message = JSON.parse(event.data);
+          const kind = typeof message === "string" ? message : message?.type;
+
+          if (kind === "current" || kind === "reload" || kind === "style-revision")
+            record("sse", {
+              id: event.requestId,
+              boundVia: request.boundVia,
+              kind,
+              publication: event.eventId.slice(0, 72),
+            });
+        } catch {
+          record("event-unreadable");
+        }
+      });
+      await cdp.send("Network.enable");
+      record("cdp-enabled");
+    })
+    .catch(() => record("cdp-unavailable"));
+
+  const prefix = "[Q10-CSS-DOM] ";
+
+  page.on("domcontentloaded", () => {
+    void page
+      .evaluate(observeStyleDocument, { origin, prefix })
+      .then((observed) => {
+        if (observed) record("style-dom-observed");
+      })
+      .catch(() => record("style-dom-unavailable"));
+  });
+
+  page.on("console", (message) => {
+    const body = message.text();
+
+    if (body.startsWith(prefix) && body.length <= 1024) {
+      try {
+        const detail: unknown = JSON.parse(body.slice(prefix.length));
+
+        if (detail && typeof detail === "object") record("style-dom", { event: detail });
+      } catch {
+        record("style-dom-unreadable");
+      }
+    } else if (message.type() === "error" || message.type() === "warning") {
+      record("console", { type: message.type(), text: body.slice(0, 240) });
+    }
+  });
+}
+
 async function waitForServer(
   process_: ReturnType<typeof Bun.spawn>,
   stderr: ReturnType<typeof captureStderr>,
@@ -227,6 +425,78 @@ test("packed PostCSS, Tailwind, and StyleX work in an installed development and 
   const workspace = await mkdtemp(join(tempRoot, "hesperia-styling-installed-"));
 
   const application = join(workspace, "application with spaces");
+  const cssToken =
+    process.env.HESPERIA_PRIVATE_TRACE_INSTALLED_CSS === "1" ? randomUUID() : undefined;
+  const cssRows: object[] = [];
+  let cssDropped = 0;
+  let cssBrowserSealed = false;
+  let cssPid: number | undefined;
+  let cssWrite: { sha256: string; bytes: number } | undefined;
+  let cssVerdict = "not-reached";
+  let cssCheckStartedAtMs: number | undefined;
+  let cssCheckSettledAtMs: number | undefined;
+
+  function recordCss(phase: string, detail?: object): void {
+    if (cssBrowserSealed) return;
+
+    if (cssRows.length >= 48) {
+      cssDropped++;
+      return;
+    }
+
+    cssRows.push({ phase, observedAtMs: Date.now(), ...detail });
+  }
+
+  function reportCss(): void {
+    if (!cssToken) return;
+    const rows: object[] = [];
+    let serverStatus = "observed";
+
+    try {
+      const path = join(workspace, "css-server.jsonl");
+
+      if (statSync(path).size > 32_768) {
+        serverStatus = "oversize";
+      } else {
+        const lines = readFileSync(path, "utf8").split("\n");
+
+        if (lines.pop() !== "") serverStatus = "partial";
+        if (lines.length > 60) throw new Error("Trace row cap exceeded");
+
+        for (const line of lines) {
+          const row = JSON.parse(line);
+
+          if (row.token !== cssToken || row.pid !== cssPid || row.sequence !== rows.length + 1)
+            throw new Error("Trace correlation failed");
+
+          rows.push(row);
+        }
+
+        if (rows.length === 0 && serverStatus === "observed") serverStatus = "empty";
+      }
+    } catch {
+      serverStatus = rows.length ? "partial" : "unavailable";
+    }
+
+    try {
+      console.error(
+        "[Q10-CSS-TRACE] " +
+          JSON.stringify({
+            token: cssToken,
+            cliPid: cssPid,
+            server: { status: serverStatus, rows },
+            write: cssWrite,
+            verdict: cssVerdict,
+            checkStartedAtMs: cssCheckStartedAtMs,
+            checkSettledAtMs: cssCheckSettledAtMs,
+            browser: cssRows,
+            dropped: cssDropped,
+          }),
+      );
+    } catch {
+      // Observation must leave the original fixture result intact.
+    }
+  }
 
   let devServer: ReturnType<typeof Bun.spawn> | undefined;
   let devStderr: ReturnType<typeof captureStderr> | undefined;
@@ -372,9 +642,13 @@ test("packed PostCSS, Tailwind, and StyleX work in an installed development and 
           cwd: application,
           stdout: "pipe",
           stderr: "pipe",
+          ...(cssToken
+            ? { env: { ...process.env, HESPERIA_PRIVATE_INSTALLED_CSS_TOKEN: cssToken } }
+            : {}),
         },
       );
 
+      if (cssToken) cssPid = devServer.pid;
       devStderr = captureStderr(devServer.stderr as ReadableStream<Uint8Array>);
       const devUrl = await waitForServer(devServer, devStderr);
 
@@ -382,6 +656,7 @@ test("packed PostCSS, Tailwind, and StyleX work in an installed development and 
       const devPage = await browser.newPage();
 
       devPage.on("pageerror", (error) => errors.push(error.message));
+      if (cssToken) observeCss(devPage, devUrl, recordCss);
 
       await devPage.goto(devUrl);
 
@@ -445,14 +720,30 @@ test("packed PostCSS, Tailwind, and StyleX work in an installed development and 
       await writeFile(cssPath, revisedCss);
       stage("CSS revision input written");
 
-      await devPage.waitForFunction(
-        () =>
-          getComputedStyle(document.querySelector("#css-update-proof")!).backgroundColor ===
-          "rgb(20, 180, 60)",
-        undefined,
-        { timeout: 15_000 },
-      );
+      if (cssToken) {
+        cssWrite = {
+          sha256: createHash("sha256").update(revisedCss).digest("hex"),
+          bytes: Buffer.byteLength(revisedCss),
+        };
+        cssVerdict = "awaiting";
+      }
+
+      if (cssToken) cssCheckStartedAtMs = Date.now();
+
+      try {
+        await devPage.waitForFunction(
+          () =>
+            getComputedStyle(document.querySelector("#css-update-proof")!).backgroundColor ===
+            "rgb(20, 180, 60)",
+          undefined,
+          { timeout: 15_000 },
+        );
+      } finally {
+        if (cssToken) cssCheckSettledAtMs = Date.now();
+      }
+
       stage("CSS revision visible");
+      if (cssToken) cssVerdict = "visible";
 
       expect(await counter.textContent()).toBe("Count: 2");
 
@@ -545,6 +836,8 @@ test("packed PostCSS, Tailwind, and StyleX work in an installed development and 
         // The stderr diagnostic must not replace the browser failure.
       }
     } finally {
+      cssBrowserSealed = true;
+      if (cssToken && cssVerdict === "awaiting") cssVerdict = "rejected";
       stage("close browser");
 
       try {
@@ -571,7 +864,11 @@ test("packed PostCSS, Tailwind, and StyleX work in an installed development and 
     stage("clean up application");
 
     try {
-      if (devServer) await retireServer(devServer, "development", !passed, stage);
+      try {
+        if (devServer) await retireServer(devServer, "development", !passed, stage);
+      } finally {
+        reportCss();
+      }
 
       if (previewServer) await retireServer(previewServer, "preview", !passed, stage);
 

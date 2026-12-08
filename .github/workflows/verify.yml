@@ -555,6 +555,7 @@ jobs:
         env:
           HESPERIA_RELEASE_CANDIDATE_DIR: ${{ format('{0}/.hesperia/release-candidate', github.workspace) }}
           HESPERIA_GRAPHQL_SEED_CACHE_DIR: ${{ runner.temp }}/hesperia-graphql-package-cache
+          HESPERIA_PRIVATE_TRACE_INSTALLED_CSS: ${{ github.event_name == 'workflow_dispatch' && github.ref_name == 'work/m3-installed-css-probe-r1' && runner.os == 'Linux' && '1' || '' }}
   golden-plan:
     name: "Select implemented golden suites"
     runs-on: ubuntu-24.04

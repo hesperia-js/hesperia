@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
+  appendFileSync,
   existsSync,
   lstatSync,
   readdirSync,
@@ -350,6 +351,49 @@ interface WatchInstallResult {
   readonly retired: readonly WatcherRegistration[];
 }
 
+function installedCssTrace(root: string) {
+  const token = process.env.HESPERIA_PRIVATE_INSTALLED_CSS_TOKEN;
+
+  if (
+    !token ||
+    !/^[0-9a-f-]{36}$/u.test(token) ||
+    basename(root) !== "application with spaces" ||
+    !basename(dirname(root)).startsWith("hesperia-styling-installed-")
+  )
+    return undefined;
+
+  const path = join(dirname(root), "css-server.jsonl");
+  let sequence = 0;
+  let work = 0;
+  let close = 0;
+  let writable = true;
+
+  return (phase: string, data: Record<string, unknown> = {}, retirement = false): void => {
+    if (!writable) return;
+    const count = retirement ? ++close : ++work;
+    const cap = retirement ? 12 : 48;
+
+    if (count > cap) return;
+
+    try {
+      appendFileSync(
+        path,
+        JSON.stringify({
+          token,
+          pid: process.pid,
+          sequence: ++sequence,
+          observedAtMs: Date.now(),
+          phase: count === cap ? (retirement ? "close-cap" : "work-cap") : phase,
+          ...(count === cap ? {} : data),
+        }) + "\n",
+        { flag: sequence === 1 ? "ax" : "a" },
+      );
+    } catch {
+      writable = false;
+    }
+  };
+}
+
 /** Build before listening, rebuild serially, and notify connected browsers only when served bytes change. Reload streams remain connected across rebuilds. The optional preparation function is a test seam for revision races. */
 export async function devProject(
   root: string,
@@ -358,6 +402,10 @@ export async function devProject(
 ): Promise<ProjectServer> {
   root = resolve(root);
   const report = options.report ?? console.warn;
+  const traceCss = installedCssTrace(root);
+  const tracedCss = traceCss ? resolve(root, "installed.css") : undefined;
+  let traceGeneration = 0;
+  let tracePendingCss = false;
 
   const prepare = async (signal?: AbortSignal): Promise<BrowserBuild> =>
     prepareRevision
@@ -1161,7 +1209,11 @@ export async function devProject(
           try {
             const changed = canonicalWatchPath(resolve(directory, filename.toString()), "file");
 
-            if (registration.targets.some((target) => targetMatches(target, changed))) rebuild();
+            const admitted = registration.targets.some((target) => targetMatches(target, changed));
+            const css = changed === tracedCss;
+
+            if (css) traceCss?.("watch", { owner: "dependency", admitted });
+            if (admitted) rebuild(css);
           } catch {
             rebuild();
           }
@@ -1237,8 +1289,13 @@ export async function devProject(
     return { installed: true, coverageExpanded, closeFailures: [], retired };
   }
 
-  function rebuild(): void {
+  function rebuild(css = false): void {
     if (closed) return;
+
+    if (css) {
+      tracePendingCss = true;
+      traceCss?.("schedule", { supersedes: building ? traceGeneration : null });
+    }
 
     pending = true;
 
@@ -1254,9 +1311,16 @@ export async function devProject(
         const controller = new AbortController();
 
         buildAbort = controller;
+        const generation = traceCss ? ++traceGeneration : 0;
+        let disposition = "uncommitted";
+
+        traceCss?.("prepare-enter", { generation, css: tracePendingCss });
+        tracePendingCss = false;
 
         try {
           const candidate = await prepare(controller.signal);
+
+          traceCss?.("prepare-return", { generation, aborted: controller.signal.aborted });
           const removed = new Set(published.sourceFiles.filter((source) => !existsSync(source)));
           const ownership = published.dependencies;
           const reloadAll = ownership?.shared.some((source) => removed.has(source)) ?? false;
@@ -1288,6 +1352,7 @@ export async function devProject(
 
           if (!closed && !controller.signal.aborted && !pending) {
             if (fingerprint === published.fingerprint && !routeIds.length && !reloadAll) {
+              disposition = "same-fingerprint";
               let watchInstall: WatchInstallResult;
 
               try {
@@ -1374,6 +1439,21 @@ export async function devProject(
                     : "reload",
                   publication.identity,
                 );
+                disposition = "committed";
+
+                if (traceCss) {
+                  const asset = candidate.styleRevision?.plan.assets.find(
+                    (item) => item.id === "css:installed.css",
+                  );
+
+                  traceCss("publish", {
+                    generation,
+                    publication: publication.identity,
+                    kind: styleOnly ? "style-revision" : "reload",
+                    asset: asset && { revision: asset.revision, path: asset.path.slice(0, 220) },
+                    remainingClients: clients.size,
+                  });
+                }
               });
 
               reportWatchCloseFailures(closeFailures);
@@ -1388,6 +1468,8 @@ export async function devProject(
             }
           }
         } catch (error) {
+          disposition = "rejected";
+
           if (!closed && !controller.signal.aborted) {
             const attempted = error instanceof ProjectError ? (error.watch ?? []) : [];
             let watchInstall: WatchInstallResult = {
@@ -1438,6 +1520,13 @@ export async function devProject(
           }
         } finally {
           if (buildAbort === controller) buildAbort = undefined;
+          traceCss?.("generation-end", {
+            generation,
+            disposition,
+            aborted: controller.signal.aborted,
+            pending,
+            closed,
+          });
         }
       }
     })().finally(() => {
@@ -1580,15 +1669,18 @@ export async function devProject(
                 canonicalWatchPath(item.dir, "directory") === canonicalWatchPath(root, "directory"),
             ) === true;
 
-          if (
+          const admitted = Boolean(
             changed &&
             changed !== "hesperia.d.ts" &&
             (/\.(?:ts|tsx|mts)$/u.test(changed) ||
               ["tsconfig.json", "hesperia.config.json"].includes(changed) ||
               checkingInput ||
-              rootDirectoryWatch)
-          )
-            rebuild();
+              rootDirectoryWatch),
+          );
+          const css = traceCss !== undefined && changed === "installed.css";
+
+          if (css) traceCss?.("watch", { owner: "root", admitted });
+          if (admitted) rebuild(css);
         } catch {
           rebuild();
         }
@@ -1625,15 +1717,29 @@ export async function devProject(
     throw error;
   }
 
+  traceCss?.("ready", { publication: published.identity });
+
   return {
     url: server.url,
 
     async close() {
       closed = true;
       const activeBuild = building;
+
+      traceCss?.(
+        "close-enter",
+        { activeBuild: Boolean(activeBuild), generation: traceGeneration },
+        true,
+      );
       const buildSettlement = activeBuild?.then(
-        () => ({ ok: true as const }),
-        (error: unknown) => ({ ok: false as const, error }),
+        () => {
+          traceCss?.("close-build-settled", { ok: true }, true);
+          return { ok: true as const };
+        },
+        (error: unknown) => {
+          traceCss?.("close-build-settled", { ok: false }, true);
+          return { ok: false as const, error };
+        },
       );
       const failures: unknown[] = [];
 
@@ -1656,14 +1762,19 @@ export async function devProject(
       }
 
       clients.clear();
+      traceCss?.("close-http-enter", {}, true);
 
       try {
         await server.stop(true);
+        traceCss?.("close-http-settled", { ok: true }, true);
       } catch (error) {
+        traceCss?.("close-http-settled", { ok: false }, true);
         failures.push(error);
       }
 
       const result = await buildSettlement;
+
+      traceCss?.("close-build-joined", { activeBuild: Boolean(activeBuild) }, true);
 
       if (result && !result.ok) failures.push(result.error);
       if (failures.length === 1) throw failures[0];
