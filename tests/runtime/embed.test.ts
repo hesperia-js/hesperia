@@ -498,9 +498,12 @@ test("bootstrap installs the compiled shell policy before the shell body runs", 
     children: [],
   } as const;
   const routes: RouteTable = { version: 1, root: pageNode, routes: [pageNode] };
+  let shellRuns = 0;
   const Shell = registerProjectPolicy(
-    defineComponent<{ children: Rendered }>((owner, props) =>
-      element(owner, "html", {}, [
+    defineComponent<{ children: Rendered }>((owner, props) => {
+      shellRuns++;
+
+      return element(owner, "html", {}, [
         element(owner, "head", {}, [element(owner, "title", {}, ["Embed policy test"])]),
         element(owner, "body", {}, [
           component(
@@ -511,17 +514,31 @@ test("bootstrap installs the compiled shell policy before the shell body runs", 
           ),
           props.children(),
         ]),
-      ]),
-    ),
+      ]);
+    }),
     { allowUnsafeEmbed: true, channelDefaults },
   );
-  const app = await bootstrapApplication(window as unknown as globalThis.Window, {
+  const modules = {
     configuration: () => ({}),
     shell: () => Shell,
     routes: () => routes,
-  });
+  };
+  const conflictingWindow = createWindow();
+
+  conflictingWindow.happyDOM.setURL("https://example.test/");
+  installHistoryCloneAdapter(conflictingWindow as unknown as globalThis.Window);
+
+  await expect(
+    bootstrapApplication(conflictingWindow as unknown as globalThis.Window, modules, {
+      channelDefaults: { ...channelDefaults, maxPendingSends: channelDefaults.maxPendingSends + 1 },
+    }),
+  ).rejects.toMatchObject({ name: "RenderFault", kind: "project-policy-conflict" });
+  expect(shellRuns).toBe(0);
+
+  const app = await bootstrapApplication(window as unknown as globalThis.Window, modules);
   const frame = currentFrame(window.document as unknown as Element);
 
+  expect(shellRuns).toBe(1);
   expect(frame.getAttribute("sandbox")).toBe("allow-same-origin");
 
   app.dispose();

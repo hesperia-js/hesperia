@@ -55,9 +55,11 @@ export function App() {
   const selected = client.state(0);
   const input = client.bind<InputRenderable>();
   const chooser: Binding<SelectRenderable> = client.bind<SelectRenderable>();
+  const document = { title: "Creator" };
   client.effect(() => { input().focus(); chooser().focus(); });
   return <box width="100%" height={8} gap={undefined} flexDirection="column"
     on:keydown={(event) => { if (event.name === "return") selected.set(1); }}>
+    <text>{document.title}</text>
     <input bind={input} value="Hesperia" maxLength={40} placeholder={undefined}
       on:input={(value) => { value.toUpperCase(); }} />
     <select bind={chooser} height={4}
@@ -93,6 +95,8 @@ test(
     <div />
     <input value="text" maxLength={-1} />
     <select height={3} options={[]} />
+    <select height={3} selectedIndex={2}
+      options={[{ key: "same", label: "First" }, { key: "same", label: "Second" }]} />
   </box>;
 }`;
     const session = await openTerminalCliProject([{ filename, source }]);
@@ -125,12 +129,61 @@ test(
         ),
       ).toBe(true);
 
+      expect(diagnostics).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            code: "HES-TERMINAL-INTRINSIC",
+            message: "Select option keys must be distinct.",
+            span: expect.objectContaining({ start: source.lastIndexOf("options=") }),
+          }),
+          expect.objectContaining({
+            code: "HES-TERMINAL-INTRINSIC",
+            message: "selectedIndex must be smaller than the select options length.",
+            span: expect.objectContaining({ start: source.indexOf("selectedIndex=") }),
+          }),
+        ]),
+      );
+
       expect(
         diagnostics.some(
           (item) => item.code === "TS2339" && item.span?.start === source.indexOf("clientX"),
         ),
       ).toBe(true);
 
+      expect((await emitTerminalCliSession(session)).modules.size).toBe(0);
+    } finally {
+      await session.dispose();
+    }
+  },
+  { timeout: 30_000 },
+);
+
+test(
+  "terminal checking rejects host runtime imports and browser globals before emission",
+  async () => {
+    const filename = "terminal-host-boundary.tsx";
+    const source = `import { InputRenderable } from "@opentui/core";
+export function App() {
+  return <text>{InputRenderable.name + document.title}</text>;
+}`;
+    const session = await openTerminalCliProject([{ filename, source }]);
+
+    try {
+      expect(session.result.diagnostics).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            code: "HES-TERMINAL-MODULE",
+            message:
+              "Runtime imports from @opentui/core are not supported by the terminal profile.",
+            span: expect.objectContaining({ start: source.indexOf("import { InputRenderable }") }),
+          }),
+          expect.objectContaining({
+            code: "HES-TERMINAL-MODULE",
+            message: "Browser global document is not available in the terminal profile.",
+            span: expect.objectContaining({ start: source.indexOf("document.title") }),
+          }),
+        ]),
+      );
       expect((await emitTerminalCliSession(session)).modules.size).toBe(0);
     } finally {
       await session.dispose();
