@@ -37,6 +37,9 @@ unused DTD QName hook while retaining namespace-aware name validation. Both
 modified files carry Hesperia change notices. The other four TypeScript modules
 retain the upstream baseline.
 
+A checked SVG import accepts at most 10 MiB (10,485,760 bytes) of raw input.
+The limit is inclusive and is enforced before decoding and parsing.
+
 For checked SVG imports, the decoded-text ceiling is 10,000,000 UTF-16 code
 units per logical text run, after entity decoding and XML newline normalization.
 Adjacent ordinary text, references, and CDATA share a run across input chunks
