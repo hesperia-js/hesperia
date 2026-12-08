@@ -879,6 +879,20 @@ def observe_roles(
             if not is_waiting_code_cli(parent["executablePath"], parent["argv"], expected):
                 continue
 
+        if role == "eslint-language-server":
+            if host_generation is None or proc["ppid"] != host_generation[0]:
+                continue
+
+            try:
+                parent = observer.read_proc_kernel_identity(
+                    proc["ppid"], "installed ESLint marked host admission"
+                )
+            except (FileNotFoundError, ProcessLookupError, observer.CaptureError):
+                continue
+
+            if (parent["pid"], parent["startTicks"]) != host_generation:
+                continue
+
         prior = roles.get(role)
 
         if prior is not None and prior != pid:
