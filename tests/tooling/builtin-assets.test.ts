@@ -261,6 +261,8 @@ test(
 
     expect(Buffer.byteLength(contents, "utf8")).toBe(10_485_761);
 
+    expect(contents.length).toBe(10_485_760);
+
     await writeFile(assetFilename, contents);
 
     const pipeline = new PluginPipeline();
@@ -486,10 +488,11 @@ const svgWithText = (content: string, attributes = ""): string =>
   `<svg xmlns="http://www.w3.org/2000/svg"><text${attributes}>${content}</text></svg>`;
 
 function svgWithByteLength(length: number): string {
-  const prefix = '<svg xmlns="http://www.w3.org/2000/svg"><!--';
+  const prefix = '<svg xmlns="http://www.w3.org/2000/svg"><!--é';
   const suffix = "--></svg>";
+  const paddingLength = length - Buffer.byteLength(prefix + suffix, "utf8");
 
-  return prefix + "x".repeat(length - prefix.length - suffix.length) + suffix;
+  return prefix + "x".repeat(paddingLength) + suffix;
 }
 
 async function checkSvgProject(contents: string) {
@@ -528,6 +531,8 @@ test.each([
     const contents = svgWithByteLength(entry.rawBytes);
 
     expect(Buffer.byteLength(contents, "utf8")).toBe(entry.rawBytes);
+
+    expect(contents.length).toBe(entry.rawBytes - 1);
 
     const { assetFilename, errors } = await checkSvgProject(contents);
 
