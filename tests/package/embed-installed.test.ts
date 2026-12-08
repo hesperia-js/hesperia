@@ -100,8 +100,18 @@ test("packed public Embed preserves root policy, events, and wrapper binding in 
   const workspace = await mkdtemp(join(tmpdir(), "hesperia-installed-embed-"));
 
   const applications = [
-    { name: "strict", allowUnsafeEmbed: false },
-    { name: "permissive", allowUnsafeEmbed: true },
+    {
+      name: "strict",
+      allowUnsafeEmbed: false,
+      channels: { sendTimeoutMs: 1_250 },
+      expectedChannelDefaults: { sendTimeoutMs: 1_250, maxPendingSends: 64 },
+    },
+    {
+      name: "permissive",
+      allowUnsafeEmbed: true,
+      channels: { maxPendingSends: 8 },
+      expectedChannelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 8 },
+    },
   ] as const;
 
   const previews: ReturnType<typeof Bun.spawn>[] = [];
@@ -167,7 +177,10 @@ test("packed public Embed preserves root policy, events, and wrapper binding in 
 
       await writeFile(
         join(directory, "hesperia.config.json"),
-        `{ "allowUnsafeEmbed": ${application.allowUnsafeEmbed} }\n`,
+        JSON.stringify({
+          allowUnsafeEmbed: application.allowUnsafeEmbed,
+          channels: application.channels,
+        }),
       );
 
       await copyFile(
@@ -237,6 +250,15 @@ export function Invalid() {
       expect(await run(directory, "run", "check")).toContain("Hesperia checking passed");
 
       expect(await run(directory, "run", "build")).toContain("Built browser application");
+
+      const buildRecord = await readFile(
+        join(directory, ".hesperia/build/hesperia-build.json"),
+        "utf8",
+      );
+
+      expect(JSON.parse(buildRecord)).toMatchObject({
+        configuration: { channelDefaults: application.expectedChannelDefaults },
+      });
 
       const preview = Bun.spawn(
         [

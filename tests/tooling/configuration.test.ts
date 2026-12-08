@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { checkProject } from "../../packages/tooling/src/project.ts";
 import { readConfiguration } from "../../packages/tooling/src/configuration.ts";
 
 const roots: string[] = [];
@@ -84,6 +85,41 @@ test("resolves the complete channel defaults from project configuration", async 
   await expect(readConfiguration(root)).rejects.toThrow(
     "channels.maxPendingSends must be a positive safe integer",
   );
+});
+
+test("TypeScript channel settings reject accessors without executing them", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-config-channel-accessor-"));
+
+  roots.push(root);
+
+  const filename = join(root, "hesperia.config.ts");
+
+  for (const [source, reason] of [
+    [
+      "{ get channels() { mark(); return { sendTimeoutMs: 1250 }; } }",
+      "channels must be an own data property",
+    ],
+    [
+      "{ channels: { get sendTimeoutMs() { mark(); return 1250; } } }",
+      "Project policy field sendTimeoutMs must not be an accessor",
+    ],
+  ] as const) {
+    await writeFile(
+      filename,
+      `import { writeFileSync } from "node:fs";
+function mark() { writeFileSync("getter-ran", "yes"); }
+export default ${source};`,
+    );
+
+    const result = await readTypeScriptConfiguration(root);
+
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr).toContain(`Invalid channels configuration in ${filename}: ${reason}`);
+
+    await expect(checkProject(root)).rejects.toThrow(reason);
+
+    expect(await Bun.file(join(root, "getter-ran")).exists()).toBe(false);
+  }
 });
 
 test("reads exact browser resolution overrides, including relative module names", async () => {

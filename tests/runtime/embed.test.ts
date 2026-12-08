@@ -21,6 +21,7 @@ import {
 import type { Binding, MountedApplication } from "../../packages/hesperia/src/runtime/index.ts";
 import type { EmbedProps } from "../../packages/hesperia/src/embed.ts";
 import type { RouteTable } from "../../packages/hesperia/src/routing/route-table.ts";
+import { projectPolicyFor } from "../../packages/hesperia/src/runtime/project-policy.ts";
 import { installHistoryCloneAdapter } from "../routing/history-platform.ts";
 
 const channelDefaults = { sendTimeoutMs: 10_000, maxPendingSends: 64 };
@@ -542,6 +543,87 @@ test("bootstrap installs the compiled shell policy before the shell body runs", 
   expect(frame.getAttribute("sandbox")).toBe("allow-same-origin");
 
   app.dispose();
+});
+
+test("bootstrap snapshots generated channel defaults before an unregistered shell renders", async () => {
+  const window = createWindow();
+
+  window.happyDOM.setURL("https://example.test/");
+  installHistoryCloneAdapter(window as unknown as globalThis.Window);
+  window.document.removeChild(window.document.documentElement);
+
+  const Page = defineComponent(() => null);
+  const pageNode = {
+    id: "/",
+    pattern: "/",
+    segments: [],
+    files: {
+      page: { filename: "routes/+page.tsx", load: async () => Page },
+    },
+    children: [],
+  } as const;
+  const routes: RouteTable = { version: 1, root: pageNode, routes: [pageNode] };
+  let observed: ReturnType<typeof projectPolicyFor>["channelDefaults"] | undefined;
+  const Shell = defineComponent<{ children: Rendered }>((owner, props) => {
+    observed = projectPolicyFor(owner).channelDefaults;
+
+    return element(owner, "html", {}, [
+      element(owner, "head", {}, [element(owner, "title", {}, ["Channel defaults"])]),
+      element(owner, "body", {}, [props.children()]),
+    ]);
+  });
+  const modules = {
+    configuration: () => ({}),
+    shell: () => Shell,
+    routes: () => routes,
+  };
+  const browserWindow = window as unknown as globalThis.Window;
+
+  const generated = { sendTimeoutMs: 1250, maxPendingSends: 8 };
+  let getterRan = false;
+  const accessorDefaults = {
+    maxPendingSends: generated.maxPendingSends,
+    get sendTimeoutMs() {
+      getterRan = true;
+      return generated.sendTimeoutMs;
+    },
+  };
+  const invalidDefaults = [
+    [null as unknown as typeof generated, "channels must be an object with own data fields"],
+    [{ ...generated, timeoutMs: 500 }, "channels has an unknown field: timeoutMs"],
+    [accessorDefaults, "Project policy field sendTimeoutMs must not be an accessor"],
+    [
+      { ...generated, sendTimeoutMs: Number.POSITIVE_INFINITY },
+      "channels.sendTimeoutMs must be finite and positive",
+    ],
+    [
+      { ...generated, maxPendingSends: 1.5 },
+      "channels.maxPendingSends must be a positive safe integer",
+    ],
+  ] as const;
+
+  for (const [channelDefaults, message] of invalidDefaults) {
+    await expect(
+      bootstrapApplication(browserWindow, modules, { channelDefaults }),
+    ).rejects.toMatchObject({ name: "RenderFault", kind: "project-policy-value", message });
+    expect(observed).toBeUndefined();
+  }
+
+  expect(getterRan).toBe(false);
+
+  const app = await bootstrapApplication(browserWindow, modules, { channelDefaults: generated });
+
+  try {
+    expect(observed).toStrictEqual({ sendTimeoutMs: 1250, maxPendingSends: 8 });
+    expect(observed).not.toBe(generated);
+
+    generated.sendTimeoutMs = 2500;
+    generated.maxPendingSends = 16;
+
+    expect(observed).toStrictEqual({ sendTimeoutMs: 1250, maxPendingSends: 8 });
+  } finally {
+    app.dispose();
+  }
 });
 
 test("unsupported or unauthorized sandbox tokens fault before either source is assigned", () => {

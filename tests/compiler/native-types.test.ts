@@ -193,6 +193,45 @@ export function App() {
 );
 
 test(
+  "terminal checking rejects runtime re-exports from the host module before emission",
+  async () => {
+    const filename = "terminal-runtime-reexports.tsx";
+    const reexports = [
+      'export * from "@opentui/core";',
+      'export { InputRenderable as HostInput } from "@opentui/core";',
+    ];
+    const source = ["export function App() { return <text>Creator</text>; }", ...reexports].join(
+      "\n",
+    );
+    const session = await openTerminalCliProject([{ filename, source }]);
+
+    try {
+      const diagnostics = session.result.diagnostics.filter(
+        (item) => item.code === "HES-TERMINAL-MODULE",
+      );
+
+      expect(diagnostics).toHaveLength(reexports.length);
+
+      for (const declaration of reexports) {
+        expect(diagnostics).toContainEqual(
+          expect.objectContaining({
+            severity: "error",
+            message:
+              "Runtime re-exports from @opentui/core are not supported by the terminal profile.",
+            span: expect.objectContaining({ start: source.indexOf(declaration) }),
+          }),
+        );
+      }
+
+      expect((await emitTerminalCliSession(session)).modules.size).toBe(0);
+    } finally {
+      await session.dispose();
+    }
+  },
+  { timeout: 30_000 },
+);
+
+test(
   "retained checked sessions reject a later host or helper change",
   async () => {
     const terminal = await openTerminalCliProject([
