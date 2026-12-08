@@ -3200,6 +3200,124 @@ os.waitpid(anchor, 0)
                 self.assertEqual(libc.prctl(36, previous_subreaper.value, 0, 0, 0), 0)
 
 
+class InstalledEslintAdmissionTests(unittest.TestCase):
+    def test_inherited_eslint_arguments_require_the_direct_marked_generation(self) -> None:
+        server_script = r"""import os, sys
+
+helper = os.fork()
+if helper == 0:
+    if os.read(0, 1) != b"e":
+        os._exit(0)
+    os.execl(
+        sys.executable, sys.executable, "-c",
+        "import os; print('helper-exec', flush=True); os.read(0, 1)",
+    )
+print(helper, flush=True)
+_, status = os.waitpid(helper, 0)
+if status:
+    sys.exit(1)
+os.read(0, 1)
+"""
+
+        def reap(process: subprocess.Popen[bytes]) -> None:
+            if process.stdin is not None:
+                process.stdin.close()
+
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+            finally:
+                if process.stdout is not None:
+                    process.stdout.close()
+
+        with tempfile.TemporaryDirectory() as temporary, contextlib.ExitStack() as cleanup:
+            root = pathlib.Path(temporary)
+            marker = root / "host-generation.txt"
+            host_pid = os.getpid()
+            host = observer.read_proc_kernel_identity(host_pid, "ESLint admission fixture host")
+            host_ticks = host["startTicks"]
+            host_generation = (host_pid, host_ticks)
+            marker.write_text(f"{host_pid} {host_ticks}\n", encoding="ascii")
+            entry = str(root / "eslintServer.js")
+            expected = {
+                "hostPidFile": str(marker),
+                "codeExecutable": str(root / "code"),
+                "languageServerEntry": str(root / "hesperia-server.js"),
+                "eslintServerEntry": entry,
+            }
+
+            generations = {}
+            roles = {}
+            tid_groups = {}
+            server = subprocess.Popen(
+                [sys.executable, "-c", server_script, entry],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                bufsize=0,
+            )
+            cleanup.callback(reap, server)
+            self.assertIsNotNone(server.stdin)
+            self.assertIsNotNone(server.stdout)
+            self.assertTrue(select.select([server.stdout], [], [], 5)[0])
+            helper_pid = int(server.stdout.readline())
+
+            direct, _, _ = observer.sample_proc(server.pid, "direct ESLint fixture")
+            inherited, _, _ = observer.sample_proc(helper_pid, "before helper exec")
+            self.assertEqual(direct["ppid"], host_pid)
+            self.assertEqual(inherited["ppid"], server.pid)
+            self.assertEqual(inherited["argv"], direct["argv"])
+            self.assertEqual(inherited["executablePath"], direct["executablePath"])
+            self.assertEqual(
+                installed_eslint.role_for(inherited, expected, host_generation),
+                "eslint-language-server",
+            )
+
+            try:
+                with mock.patch.object(
+                    installed_eslint, "observation_pids", return_value=(server.pid, helper_pid)
+                ):
+                    installed_eslint.observe_roles(observer, expected, generations, roles, tid_groups)
+
+                self.assertEqual(roles, {"eslint-language-server": server.pid})
+                self.assertEqual(set(generations), {server.pid})
+                server.stdin.write(b"e")
+                self.assertTrue(select.select([server.stdout], [], [], 5)[0])
+                self.assertEqual(server.stdout.readline(), b"helper-exec\n")
+                executed, _, _ = observer.sample_proc(helper_pid, "after helper exec")
+                self.assertEqual(executed["startTicks"], inherited["startTicks"])
+                self.assertEqual(executed["ppid"], server.pid)
+                self.assertNotIn(entry, executed["argv"])
+                server.stdin.write(b"x")
+
+                duplicate = subprocess.Popen(
+                    [sys.executable, "-c", "import os; os.read(0, 1)", entry],
+                    stdin=subprocess.PIPE,
+                )
+                cleanup.callback(reap, duplicate)
+                second, _, _ = observer.sample_proc(duplicate.pid, "second direct ESLint fixture")
+                self.assertEqual(second["ppid"], host_pid)
+                self.assertEqual(installed_eslint.role_for(second, expected, host_generation), "eslint-language-server")
+
+                with mock.patch.object(
+                    installed_eslint, "observation_pids", return_value=(duplicate.pid,)
+                ):
+                    marker.write_text(f"{host_pid} {host_ticks + 1}\n", encoding="ascii")
+                    installed_eslint.observe_roles(observer, expected, generations, roles, tid_groups)
+                    self.assertEqual(set(generations), {server.pid})
+
+                    marker.write_text(f"{host_pid} {host_ticks}\n", encoding="ascii")
+                    with self.assertRaisesRegex(
+                        observer.CaptureError,
+                        f"More than one eslint-language-server generation.*PIDs {server.pid} and {duplicate.pid}",
+                    ):
+                        installed_eslint.observe_roles(observer, expected, generations, roles, tid_groups)
+            finally:
+                for generation in generations.values():
+                    os.close(generation.pidfd)
+
+
 class InstalledHesperiaRoleTests(unittest.TestCase):
     def test_inherited_server_argv_requires_the_marked_direct_parent(self) -> None:
         expected = {
