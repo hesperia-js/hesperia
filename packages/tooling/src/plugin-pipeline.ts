@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { open, readFile } from "node:fs/promises";
 import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { parseSync } from "oxc-parser";
 import {
@@ -37,6 +37,8 @@ import {
   isDefaultAsset,
   type BuiltinMarkupMetadata,
 } from "./builtin-assets.ts";
+
+const standaloneSvgByteLimit = 10 * 1024 * 1024;
 
 /** One plugin source after ordered transforms, retaining its authored text and map. */
 export interface TransformedPluginSource {
@@ -573,6 +575,67 @@ export class PluginPipeline {
     return this.#captureBytes(filename, bytes);
   }
 
+  async #captureSvg(filename: string): Promise<CapturedPluginFile> {
+    filename = resolve(filename);
+    const overflow = () =>
+      new TypeError(
+        `Standalone SVG exceeds the byte limit: ${filename}. Author an unusually large SVG as a Hesperia component, or import it explicitly as an image.`,
+      );
+    const admit = (file: CapturedPluginFile): CapturedPluginFile => {
+      if (file.blob.size > standaloneSvgByteLimit) throw overflow();
+
+      return file;
+    };
+    const existing = this.#captured.get(filename);
+
+    if (existing) return admit(existing);
+
+    const handle = await open(filename, "r");
+    const chunks: Buffer[] = [];
+    let length = 0;
+
+    try {
+      const stat = await handle.stat();
+
+      if (!stat.isFile()) throw new TypeError(`Standalone SVG is not a regular file: ${filename}`);
+
+      while (length <= standaloneSvgByteLimit) {
+        const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, standaloneSvgByteLimit + 1 - length));
+        const result = await handle.read(chunk, 0, chunk.length, null);
+
+        if (result.bytesRead === 0) break;
+
+        chunks.push(
+          result.bytesRead === chunk.length
+            ? chunk
+            : Buffer.from(chunk.subarray(0, result.bytesRead)),
+        );
+        length += result.bytesRead;
+      }
+    } catch (cause) {
+      try {
+        await handle.close();
+      } catch (cleanup) {
+        throw new AggregateError(
+          [cause, cleanup],
+          `SVG capture failed: ${cause instanceof Error ? cause.message : String(cause)}; file-handle close failed: ${cleanup instanceof Error ? cleanup.message : String(cleanup)}`,
+        );
+      }
+
+      throw cause;
+    }
+
+    await handle.close();
+
+    // Another import may have captured this path while the handle was being read.
+    const winner = this.#captured.get(filename);
+
+    if (winner) return admit(winner);
+    if (length > standaloneSvgByteLimit) throw overflow();
+
+    return admit(this.#captureBytes(filename, Buffer.concat(chunks, length)));
+  }
+
   async #captureText(filename: string, source: string): Promise<CapturedPluginFile> {
     filename = resolve(filename);
     const existing = this.#captured.get(filename);
@@ -776,7 +839,9 @@ export class PluginPipeline {
         if (type === undefined || isBuiltinType(type)) {
           try {
             const interpreted = await interpretBuiltinAsset(
-              await this.capture(assetFilename),
+              type === "svg"
+                ? await this.#captureSvg(assetFilename)
+                : await this.capture(assetFilename),
               type,
               origin,
               {
