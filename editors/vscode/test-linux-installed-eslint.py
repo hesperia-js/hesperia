@@ -610,6 +610,8 @@ def defer_installed_role_zombie(
     host_generation: tuple[int, int] | None,
     roles: dict[str, int],
     generations: dict[int, Any],
+    *,
+    expected: dict[str, str] | None = None,
     sample_started_ns: int | None = None,
 ) -> dict[str, Any]:
     if not isinstance(error, observer.ZombieProcSample):
@@ -688,6 +690,61 @@ def defer_installed_role_zombie(
     ):
         raise observer.CaptureError(
             f"Installed process {generation.pid} zombie has no matching original parent and complete image"
+        )
+
+    pending = getattr(generation, "installedHesperiaTerminalParentSample", None)
+    identity = {key: error.proc[key] for key in ("pid", "tgid", "startTicks", "ppid", "state")}
+
+    if (
+        identity["ppid"] != accepted_parent_pid
+        and role == "hesperia-language-server"
+        and expected is not None
+        and expected.get("nativeRole", "eslint-language-server") == "eslint-language-server"
+    ):
+        observer.validate_retained_generation(identity, generation.pid, generation.start_ticks, stage)
+
+        if (
+            identity["state"] != "Z"
+            or identity["ppid"] == generation.pid
+            or role_for(prior_proc, expected, host_generation) != role
+            or not host.check_exit()
+            or (pending is not None and pending["identity"] != identity)
+        ):
+            raise observer.CaptureError(
+                f"Installed Hesperia zombie has no stable terminal parent change after its marked host: PID {generation.pid}"
+            )
+
+        try:
+            after = observer.read_proc_kernel_identity(generation.pid, stage, allow_zombie=True)
+        except (FileNotFoundError, ProcessLookupError) as missing:
+            raise observer.CaptureError(
+                f"Installed Hesperia zombie disappeared before its terminal identity could be rechecked: PID {generation.pid}"
+            ) from missing
+
+        observer.validate_retained_generation(after, generation.pid, generation.start_ticks, stage)
+
+        if after["state"] != "Z" or after["ppid"] != identity["ppid"]:
+            raise observer.CaptureError(
+                f"Installed Hesperia zombie changed identity during terminal parent verification: PID {generation.pid}"
+            )
+
+        # Keep the original live image for the final exec and retirement checks.
+        generation.mark_image_incomplete()
+        generation._terminal_sample = prior_sample
+        if pending is None:
+            pending = {
+                "stage": stage,
+                "identity": identity,
+                "originalHostPid": host.pid,
+                "originalHostStartTicks": host.start_ticks,
+                "observedNs": time.time_ns(),
+            }
+            generation.installedHesperiaTerminalParentSample = pending
+        return pending
+
+    if pending is not None:
+        raise observer.CaptureError(
+            f"Installed Hesperia zombie returned to its former parent: PID {generation.pid}"
         )
 
     if role == "code-gui":
@@ -836,6 +893,10 @@ def observe_roles(
                 observer.validate_retained_generation(
                     proc, pid, generation.start_ticks, "installed ESLint process resample"
                 )
+                if hasattr(generation, "installedHesperiaTerminalParentSample"):
+                    raise observer.CaptureError(
+                        f"Installed Hesperia zombie regained a live image: PID {pid}"
+                    )
                 if roles.get("oxlint-language-server") == pid and not hasattr(generation, "oxlintBindingSample"):
                     binding = sample_oxlint_binding(pid, expected)
                     if binding is not None:
@@ -903,6 +964,10 @@ def observe_roles(
                     if incomplete is not None:
                         generation.installedIncompleteExecutableSample = None
             except observer.IncompleteProcExecutable as error:
+                if hasattr(generation, "installedHesperiaTerminalParentSample"):
+                    raise observer.CaptureError(
+                        f"Installed Hesperia zombie regained a partial live image: PID {pid}"
+                    ) from error
                 matching_roles = [role for role, role_pid in roles.items() if role_pid == pid]
 
                 if matching_roles not in (["code-gui"], ["extension-host"], ["hesperia-language-server"]):
@@ -971,7 +1036,8 @@ def observe_roles(
                         host_generation,
                         roles,
                         generations,
-                        gui_sample_started_ns,
+                        expected=expected,
+                        sample_started_ns=gui_sample_started_ns,
                     )
                 elif not generation.check_exit():
                     raise observer.CaptureError(
@@ -1014,6 +1080,20 @@ def observe_roles(
                 continue
 
             if not is_waiting_code_cli(parent["executablePath"], parent["argv"], expected):
+                continue
+
+        if role == "eslint-language-server":
+            if host_generation is None or proc["ppid"] != host_generation[0]:
+                continue
+
+            try:
+                parent = observer.read_proc_kernel_identity(
+                    proc["ppid"], "installed ESLint marked host admission"
+                )
+            except (FileNotFoundError, ProcessLookupError, observer.CaptureError):
+                continue
+
+            if (parent["pid"], parent["startTicks"]) != host_generation:
                 continue
 
         prior = roles.get(role)
@@ -1112,6 +1192,48 @@ def require_unique_hesperia_exec(
         raise observer.CaptureError("The installed Hesperia server exec has impossible creator timing")
 
     return matches[0][1]
+
+
+def verify_hesperia_terminal_parent_sample(
+    observer: Any,
+    generation: Any,
+    host: Any,
+    host_marker: tuple[int, int] | None,
+    exec_event: dict[str, Any],
+    trace: dict[str, Any],
+    tid_groups: dict[int, int],
+) -> dict[str, Any]:
+    sample = generation.installedHesperiaTerminalParentSample
+    host_identity = (host.pid, host.start_ticks)
+    host_members, host_terminal_ns = observer.raw_process_group_closure(host.pid, trace, tid_groups)
+    _, child_terminal_ns = observer.raw_process_group_closure(generation.pid, trace, tid_groups)
+
+    if (
+        host_marker != host_identity
+        or (sample["originalHostPid"], sample["originalHostStartTicks"]) != host_identity
+        or generation.ppid != host.pid
+        or host_terminal_ns >= child_terminal_ns
+        or sample["observedNs"] < host_terminal_ns
+        or any(trace["exits"][tid]["outcome"] != {"kind": "exit", "status": 0} for tid in host_members)
+        or not observer.confirm_traced_exit(host, trace, tid_groups)
+    ):
+        raise observer.CaptureError(
+            f"Installed Hesperia zombie has no verified prior retirement of its original host: PID {generation.pid}"
+        )
+
+    observer.validate_retained_generation(
+        sample["identity"], generation.pid, generation.start_ticks, sample["stage"]
+    )
+    verified_image = observer.terminal_image_after_exec(generation, exec_event, trace, tid_groups)
+    if verified_image["argv"] != exec_event["argv"]:
+        raise observer.CaptureError(
+            f"Installed Hesperia zombie image does not match its traced exec: PID {generation.pid}"
+        )
+    return {
+        **sample,
+        "originalHostTerminalNs": host_terminal_ns,
+        "serverTerminalNs": child_terminal_ns,
+    }
 
 
 def traced_code_gui_pids(
@@ -1784,6 +1906,12 @@ def run_traced(
                 ) != "hesperia-language-server"
             ):
                 raise observer.CaptureError("The selected Hesperia server did not retain its unique traced exec")
+
+            if hasattr(hesperia_generation, "installedHesperiaTerminalParentSample"):
+                hesperia["verifiedTerminalParentSample"] = verify_hesperia_terminal_parent_sample(
+                    observer, hesperia_generation, retained_host, read_host_generation(host_pid_file),
+                    hesperia_exec, trace, tid_groups,
+                )
 
             incomplete_hesperia_sample = getattr(
                 hesperia_generation, "installedIncompleteExecutableSample", None

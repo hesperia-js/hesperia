@@ -1663,6 +1663,7 @@ export default function App() {
 
       const abort = new AbortController();
       let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+      const failures: unknown[] = [];
 
       try {
         mark("events-connect-start");
@@ -1812,25 +1813,48 @@ export default function App() {
 
           mark("private-path-fetch-complete", { path });
         }
+      } catch (error) {
+        failures.push(error);
       } finally {
-        mark("reader-cancel-start");
+        try {
+          mark("abort-start");
 
-        await reader?.cancel();
+          abort.abort();
 
-        mark("reader-cancel-complete");
+          mark("abort-complete");
+        } catch (error) {
+          failures.push(error);
+        }
 
-        mark("abort-start");
+        try {
+          mark("reader-cancel-start");
 
-        abort.abort();
+          await reader?.cancel();
 
-        mark("abort-complete");
+          mark("reader-cancel-complete");
+        } catch (error) {
+          mark("reader-cancel-rejected", { error });
 
-        mark("server-close-start");
+          if (error !== abort.signal.reason && !failures.includes(error)) failures.push(error);
+        } finally {
+          try {
+            mark("server-close-start");
 
-        await server.close();
+            await server.close();
 
-        mark("server-close-complete");
+            mark("server-close-complete");
+          } catch (error) {
+            failures.push(error);
+          }
+        }
       }
+
+      if (failures.length === 1) throw failures[0];
+
+      if (failures.length > 1)
+        throw new AggregateError(failures, "Development reload case and cleanup failed", {
+          cause: failures[0],
+        });
 
       mark("case-complete");
     } catch (error) {
@@ -1863,6 +1887,7 @@ export default function App() {
     const server = await devProject(root, { port: 0, report: () => undefined });
     const abort = new AbortController();
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    const failures: unknown[] = [];
 
     try {
       const events = await fetch(new URL("/_hesperia/events", server.url), {
@@ -1887,12 +1912,33 @@ export default function App() {
       }
 
       expect(received).toContain("Hesperia checking failed");
+    } catch (error) {
+      failures.push(error);
     } finally {
-      abort.abort();
+      try {
+        abort.abort();
+      } catch (error) {
+        failures.push(error);
+      }
 
-      await reader?.cancel().catch(() => undefined);
-
-      await server.close();
+      try {
+        await reader?.cancel();
+      } catch (error) {
+        if (error !== abort.signal.reason && !failures.includes(error)) failures.push(error);
+      } finally {
+        try {
+          await server.close();
+        } catch (error) {
+          failures.push(error);
+        }
+      }
     }
+
+    if (failures.length === 1) throw failures[0];
+
+    if (failures.length > 1)
+      throw new AggregateError(failures, "Backend watch case and cleanup failed", {
+        cause: failures[0],
+      });
   }, 15000);
 });

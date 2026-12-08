@@ -1317,6 +1317,233 @@ libc.pthread_exit(None)
 
         self.assertTrue(generation.qualify_after_exec(recovered_transition))
 
+    def test_retired_hesperia_zombie_preserves_original_marked_host_image(self) -> None:
+        import ctypes
+
+        strace = shutil.which("strace")
+        self.assertIsNotNone(strace, "the Linux observer owner requires the prepared strace runtime")
+        libc = ctypes.CDLL(None, use_errno=True)
+        previous_subreaper = ctypes.c_int()
+        self.assertEqual(libc.prctl(37, ctypes.byref(previous_subreaper), 0, 0, 0), 0)
+        self.assertEqual(libc.prctl(36, 1, 0, 0, 0), 0)
+
+        try:
+            with (
+                tempfile.TemporaryDirectory() as temporary,
+                contextlib.ExitStack() as descriptors,
+                contextlib.ExitStack() as gate_writers,
+            ):
+                root = pathlib.Path(temporary)
+                executable = str(pathlib.Path(sys.executable).resolve(strict=True))
+                host_script = root / "host.py"
+                server_script = root / "server.py"
+                marker = root / "host-generation.txt"
+                prefix = installed_eslint.TRACE_PREFIX
+                host_script.write_text(r'''import os, sys
+from pathlib import Path
+
+host_gate, leader_gate, worker_gate = map(int, sys.argv[1:])
+server = str(Path(__file__).with_name("server.py"))
+child = os.fork()
+if child == 0:
+    os.execv(sys.executable, [sys.executable, server, str(leader_gate), str(worker_gate)])
+os.write(1, f"host {os.getpid()} {child}\n".encode())
+os.read(host_gate, 1)
+os._exit(0)
+''', encoding="utf-8")
+                server_script.write_text(r'''import os, sys
+import ctypes
+import threading
+
+leader_gate, worker_gate = map(int, sys.argv[1:])
+ready = threading.Event()
+
+def worker():
+    ready.set()
+    os.read(worker_gate, 1)
+    os._exit(0)
+
+threading.Thread(target=worker, daemon=True).start()
+ready.wait()
+os.write(1, f"server {os.getpid()}\n".encode())
+os.read(leader_gate, 1)
+ctypes.CDLL(None).pthread_exit(None)
+''', encoding="utf-8")
+
+                def gate() -> tuple[int, int]:
+                    read_fd, write_fd = os.pipe()
+                    descriptors.callback(os.close, read_fd)
+                    gate_writers.callback(os.close, write_fd)
+                    return read_fd, write_fd
+
+                host_read, host_release = gate()
+                leader_read, leader_release = gate()
+                worker_read, worker_release = gate()
+                read_fds = (host_read, leader_read, worker_read)
+                process = subprocess.Popen(
+                    [
+                        strace, "-ff", "-ttt", "-v", "-s", "8192", "-e", "trace=%process",
+                        "-o", str(root / prefix), "--", executable, str(host_script),
+                        *(str(fd) for fd in read_fds),
+                    ],
+                    cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    bufsize=0, pass_fds=read_fds, start_new_session=True,
+                )
+                pids = {}
+                generations = {}
+                roles = {}
+                tid_groups = {}
+
+                def record_pid(row: bytes) -> None:
+                    role, value, *children = row.decode("ascii").split()
+                    self.assertIn(role, ("host", "server"))
+                    self.assertNotIn(role, pids)
+                    self.assertEqual(len(children), 1 if role == "host" else 0)
+                    pids[role] = int(value)
+                    if role == "host":
+                        pids["spawned_server"] = int(children[0])
+
+                try:
+                    self.assertIsNotNone(process.stdout)
+                    for _ in range(2):
+                        self.assertTrue(select.select([process.stdout], [], [], 5)[0])
+                        record_pid(process.stdout.readline())
+
+                    host_pid, server_pid = pids["host"], pids["server"]
+                    self.assertEqual(server_pid, pids["spawned_server"])
+                    host_proc = observer.read_proc_kernel_identity(host_pid, "fixture original host")
+                    host_identity = (host_pid, host_proc["startTicks"])
+                    marker.write_text(f"{host_pid} {host_proc['startTicks']}\n", encoding="ascii")
+                    expected = {
+                        "hostPidFile": str(marker),
+                        "codeExecutable": executable,
+                        "codeCliScript": str(root / "code-cli.js"),
+                        "acceptanceDriver": str(root / "driver"),
+                        "host": str(host_script),
+                        "userData": str(root / "user-data"),
+                        "extensions": str(root / "extensions"),
+                        "languageServerEntry": str(server_script),
+                        "eslintServerEntry": str(root / "eslintServer.js"),
+                    }
+                    with mock.patch.object(installed_eslint, "observation_pids", return_value=iter((host_pid, server_pid))):
+                        installed_eslint.observe_roles(observer, expected, generations, roles, tid_groups)
+
+                    self.assertEqual(roles, {"extension-host": host_pid, "hesperia-language-server": server_pid})
+                    host, server = generations[host_pid], generations[server_pid]
+                    self.assertEqual(server.ppid, host_pid)
+                    prior = server._complete_sample()
+                    self.assertIsNotNone(prior)
+
+                    def observe_server() -> None:
+                        with mock.patch.object(installed_eslint, "observation_pids", return_value=iter((server_pid,))):
+                            installed_eslint.observe_roles(observer, expected, generations, roles, tid_groups)
+
+                    os.write(host_release, b"x")
+                    self.assertTrue(select.select([host.pidfd], [], [], 5)[0])
+                    adopted = observer.read_proc_kernel_identity(server_pid, "fixture live adopted server")
+                    self.assertEqual(adopted["ppid"], os.getpid())
+                    self.assertFalse(server.check_exit())
+                    with self.assertRaisesRegex(observer.CaptureError, "changed parent without supported live evidence"):
+                        observe_server()
+
+                    os.write(leader_release, b"x")
+                    deadline = time.monotonic() + 5
+                    while True:
+                        zombie = observer.read_proc_kernel_identity(
+                            server_pid, "fixture adopted zombie", allow_zombie=True,
+                        )
+                        if zombie["state"] == "Z":
+                            break
+                        if time.monotonic() >= deadline:
+                            self.fail(f"server leader did not become a zombie: {zombie!r}")
+                        time.sleep(0.001)
+                    self.assertEqual(zombie["ppid"], os.getpid())
+                    self.assertEqual(zombie["startTicks"], server.start_ticks)
+                    self.assertFalse(server.check_exit())
+
+                    marker.write_text(f"{host_pid} {host.start_ticks + 1}\n", encoding="ascii")
+                    with self.assertRaisesRegex(observer.CaptureError, "no marked original host parent"):
+                        observe_server()
+                    marker.write_text(f"{host_pid} {host.start_ticks}\n", encoding="ascii")
+
+                    observe_server()
+                    self.assertFalse(server.current_image_complete)
+                    self.assertEqual(server._terminal_sample, prior)
+                    self.assertEqual([parent["pid"] for parent in server.parents], [host_pid])
+                    self.assertEqual(server.parent_transitions, [])
+                    self.assertFalse(hasattr(server, "installedZombieSample"))
+
+                    os.write(worker_release, b"x")
+                    self.assertEqual(process.wait(timeout=5), 0)
+                    trace = observer.scan_trace(root, prefix, final=True)
+                    observer.validate_complete_raw_process_tree(trace)
+                    host_exec = observer.latest_native_exec(host_pid, trace, tid_groups, generations, executable)
+                    server_exec = observer.latest_native_exec(server_pid, trace, tid_groups, generations, executable)
+                    self.assertIsNotNone(host_exec)
+                    self.assertIsNotNone(server_exec)
+                    _, host_terminal_ns = observer.raw_process_group_closure(host_pid, trace, tid_groups)
+                    checked_exec = installed_eslint.require_unique_hesperia_exec(
+                        observer, trace, str(server_script), host_pid, server_pid,
+                        host_exec["completionNs"], host_terminal_ns,
+                    )
+                    self.assertEqual(server_exec["trace"], checked_exec["trace"])
+
+                    verified = installed_eslint.verify_hesperia_terminal_parent_sample(
+                        observer, server, host, host_identity, server_exec, trace, tid_groups,
+                    )
+                    self.assertEqual(verified["originalHostPid"], host_pid)
+                    self.assertEqual(verified["identity"], zombie)
+                    self.assertLess(verified["originalHostTerminalNs"], verified["serverTerminalNs"])
+                    self.assertTrue(server.check_exit())
+                    self.assertEqual(os.waitpid(server_pid, os.WNOHANG), (server_pid, 0))
+                finally:
+                    gate_writers.close()
+                    try:
+                        try:
+                            process.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            with contextlib.suppress(ProcessLookupError):
+                                os.killpg(process.pid, signal.SIGKILL)
+                            process.wait(timeout=5)
+                    finally:
+                        try:
+                            cleanup_deadline = time.monotonic() + 5
+                            if process.stdout is not None:
+                                while True:
+                                    remaining = max(0, cleanup_deadline - time.monotonic())
+                                    self.assertTrue(
+                                        select.select([process.stdout], [], [], remaining)[0],
+                                        "owned fixture still held its stdout pipe after closing the gates",
+                                    )
+                                    row = process.stdout.readline()
+                                    if not row:
+                                        break
+                                    record_pid(row)
+
+                            for pid in dict.fromkeys(pids.get(role) for role in ("host", "spawned_server", "server")):
+                                if pid is None:
+                                    continue
+                                while True:
+                                    try:
+                                        if os.waitpid(pid, os.WNOHANG)[0] == pid:
+                                            break
+                                    except ChildProcessError:
+                                        try:
+                                            if os.getpgid(pid) != process.pid:
+                                                break
+                                        except ProcessLookupError:
+                                            break
+                                    if time.monotonic() >= cleanup_deadline:
+                                        self.fail(f"owned fixture PID {pid} did not retire after closing the gates")
+                                    time.sleep(0.001)
+                        finally:
+                            if process.stdout is not None:
+                                process.stdout.close()
+                            for generation in generations.values():
+                                os.close(generation.pidfd)
+        finally:
+            self.assertEqual(libc.prctl(36, previous_subreaper.value, 0, 0, 0), 0)
+
     def test_parent_change_during_retained_sample_discards_image_and_recovers(self) -> None:
         import ctypes
 
@@ -3198,6 +3425,124 @@ os.waitpid(anchor, 0)
                         pass
 
                 self.assertEqual(libc.prctl(36, previous_subreaper.value, 0, 0, 0), 0)
+
+
+class InstalledEslintAdmissionTests(unittest.TestCase):
+    def test_inherited_eslint_arguments_require_the_direct_marked_generation(self) -> None:
+        server_script = r"""import os, sys
+
+helper = os.fork()
+if helper == 0:
+    if os.read(0, 1) != b"e":
+        os._exit(0)
+    os.execl(
+        sys.executable, sys.executable, "-c",
+        "import os; print('helper-exec', flush=True); os.read(0, 1)",
+    )
+print(helper, flush=True)
+_, status = os.waitpid(helper, 0)
+if status:
+    sys.exit(1)
+os.read(0, 1)
+"""
+
+        def reap(process: subprocess.Popen[bytes]) -> None:
+            if process.stdin is not None:
+                process.stdin.close()
+
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+            finally:
+                if process.stdout is not None:
+                    process.stdout.close()
+
+        with tempfile.TemporaryDirectory() as temporary, contextlib.ExitStack() as cleanup:
+            root = pathlib.Path(temporary)
+            marker = root / "host-generation.txt"
+            host_pid = os.getpid()
+            host = observer.read_proc_kernel_identity(host_pid, "ESLint admission fixture host")
+            host_ticks = host["startTicks"]
+            host_generation = (host_pid, host_ticks)
+            marker.write_text(f"{host_pid} {host_ticks}\n", encoding="ascii")
+            entry = str(root / "eslintServer.js")
+            expected = {
+                "hostPidFile": str(marker),
+                "codeExecutable": str(root / "code"),
+                "languageServerEntry": str(root / "hesperia-server.js"),
+                "eslintServerEntry": entry,
+            }
+
+            generations = {}
+            roles = {}
+            tid_groups = {}
+            server = subprocess.Popen(
+                [sys.executable, "-c", server_script, entry],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                bufsize=0,
+            )
+            cleanup.callback(reap, server)
+            self.assertIsNotNone(server.stdin)
+            self.assertIsNotNone(server.stdout)
+            self.assertTrue(select.select([server.stdout], [], [], 5)[0])
+            helper_pid = int(server.stdout.readline())
+
+            direct, _, _ = observer.sample_proc(server.pid, "direct ESLint fixture")
+            inherited, _, _ = observer.sample_proc(helper_pid, "before helper exec")
+            self.assertEqual(direct["ppid"], host_pid)
+            self.assertEqual(inherited["ppid"], server.pid)
+            self.assertEqual(inherited["argv"], direct["argv"])
+            self.assertEqual(inherited["executablePath"], direct["executablePath"])
+            self.assertEqual(
+                installed_eslint.role_for(inherited, expected, host_generation),
+                "eslint-language-server",
+            )
+
+            try:
+                with mock.patch.object(
+                    installed_eslint, "observation_pids", return_value=(server.pid, helper_pid)
+                ):
+                    installed_eslint.observe_roles(observer, expected, generations, roles, tid_groups)
+
+                self.assertEqual(roles, {"eslint-language-server": server.pid})
+                self.assertEqual(set(generations), {server.pid})
+                server.stdin.write(b"e")
+                self.assertTrue(select.select([server.stdout], [], [], 5)[0])
+                self.assertEqual(server.stdout.readline(), b"helper-exec\n")
+                executed, _, _ = observer.sample_proc(helper_pid, "after helper exec")
+                self.assertEqual(executed["startTicks"], inherited["startTicks"])
+                self.assertEqual(executed["ppid"], server.pid)
+                self.assertNotIn(entry, executed["argv"])
+                server.stdin.write(b"x")
+
+                duplicate = subprocess.Popen(
+                    [sys.executable, "-c", "import os; os.read(0, 1)", entry],
+                    stdin=subprocess.PIPE,
+                )
+                cleanup.callback(reap, duplicate)
+                second, _, _ = observer.sample_proc(duplicate.pid, "second direct ESLint fixture")
+                self.assertEqual(second["ppid"], host_pid)
+                self.assertEqual(installed_eslint.role_for(second, expected, host_generation), "eslint-language-server")
+
+                with mock.patch.object(
+                    installed_eslint, "observation_pids", return_value=(duplicate.pid,)
+                ):
+                    marker.write_text(f"{host_pid} {host_ticks + 1}\n", encoding="ascii")
+                    installed_eslint.observe_roles(observer, expected, generations, roles, tid_groups)
+                    self.assertEqual(set(generations), {server.pid})
+
+                    marker.write_text(f"{host_pid} {host_ticks}\n", encoding="ascii")
+                    with self.assertRaisesRegex(
+                        observer.CaptureError,
+                        f"More than one eslint-language-server generation.*PIDs {server.pid} and {duplicate.pid}",
+                    ):
+                        installed_eslint.observe_roles(observer, expected, generations, roles, tid_groups)
+            finally:
+                for generation in generations.values():
+                    os.close(generation.pidfd)
 
 
 class InstalledHesperiaRoleTests(unittest.TestCase):

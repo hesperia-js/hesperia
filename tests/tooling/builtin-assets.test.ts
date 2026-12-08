@@ -249,6 +249,55 @@ test("untyped SVG is source text while explicit image/svg+xml is a Blob", async 
 });
 
 test(
+  "a cached SVG image still respects the checked SVG byte limit",
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), "hesperia-svg-cached-limit-"));
+
+    roots.push(root);
+
+    const filename = join(root, "app.ts");
+    const assetFilename = join(root, "logo.svg");
+    const contents = svgWithByteLength(10_485_761);
+
+    expect(Buffer.byteLength(contents, "utf8")).toBe(10_485_761);
+
+    expect(contents.length).toBe(10_485_760);
+
+    await writeFile(assetFilename, contents);
+
+    const pipeline = new PluginPipeline();
+    const prepared = await pipeline.prepareImports(
+      new Map([
+        [
+          filename,
+          'import image from "./logo.svg" with { type: "image/svg+xml" }; import Icon from "./logo.svg" with { type: "svg" };',
+        ],
+      ]),
+      root,
+    );
+
+    expect(prepared.projections).toHaveLength(2);
+
+    expect(prepared.projections[0]?.result.declaration.code).toContain("value: Blob");
+
+    expect(prepared.projections[0]?.result.diagnostics ?? []).toStrictEqual([]);
+
+    expect(pipeline.capturedFiles).toHaveLength(1);
+
+    expect(pipeline.capturedFiles[0]?.blob.size).toBe(10_485_761);
+
+    expect(prepared.projections[1]?.result.diagnostics).toStrictEqual([
+      {
+        severity: "error",
+        origin: { filename: assetFilename },
+        message: `Standalone SVG exceeds the byte limit: ${assetFilename}. Author an unusually large SVG as a Hesperia component, or import it explicitly as an image.`,
+      },
+    ]);
+  },
+  { timeout: 45_000 },
+);
+
+test(
   "HTML and SVG imports build as checked components with the default permission",
   async () => {
     const root = await mkdtemp(join(tmpdir(), "hesperia-markup-assets-"));
@@ -438,6 +487,72 @@ const repeatedText = (length: number): string => "x".repeat(length);
 const svgWithText = (content: string, attributes = ""): string =>
   `<svg xmlns="http://www.w3.org/2000/svg"><text${attributes}>${content}</text></svg>`;
 
+function svgWithByteLength(length: number): string {
+  const prefix = '<svg xmlns="http://www.w3.org/2000/svg"><!--é';
+  const suffix = "--></svg>";
+  const paddingLength = length - Buffer.byteLength(prefix + suffix, "utf8");
+
+  return prefix + "x".repeat(paddingLength) + suffix;
+}
+
+async function checkSvgProject(contents: string) {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-svg-limit-"));
+
+  roots.push(root);
+
+  const filename = join(root, "app.tsx");
+  const assetFilename = join(root, "icon.svg");
+
+  await mkdir(join(root, "src"));
+
+  await writeFile(assetFilename, contents);
+
+  await writeFile(
+    filename,
+    `import Icon from "./icon.svg" with { type: "svg" };
+export { Icon };
+export default function App() { return <html><head /><body /></html>; }`,
+  );
+
+  await linkFrameworkPackages(root);
+
+  return {
+    assetFilename,
+    errors: (await checkProject(root)).filter((item) => item.severity === "error"),
+  };
+}
+
+test.each([
+  { name: "accepts the exact limit", rawBytes: 10_485_760, rejects: false },
+  { name: "rejects one byte over the limit", rawBytes: 10_485_761, rejects: true },
+])(
+  "checked SVG imports enforce the raw byte limit: $name",
+  async (entry) => {
+    const contents = svgWithByteLength(entry.rawBytes);
+
+    expect(Buffer.byteLength(contents, "utf8")).toBe(entry.rawBytes);
+
+    expect(contents.length).toBe(entry.rawBytes - 1);
+
+    const { assetFilename, errors } = await checkSvgProject(contents);
+
+    if (entry.rejects) {
+      expect(errors).toHaveLength(1);
+
+      expect(errors[0]).toMatchObject({
+        code: "HES-PLUGIN",
+        filename: assetFilename,
+        message: `Standalone SVG exceeds the byte limit: ${assetFilename}. Author an unusually large SVG as a Hesperia component, or import it explicitly as an image.`,
+      });
+
+      expect(errors[0]?.span).toBeUndefined();
+    } else {
+      expect(errors).toStrictEqual([]);
+    }
+  },
+  { timeout: 45_000 },
+);
+
 test.each([
   {
     name: "accepts an exact literal run",
@@ -508,27 +623,7 @@ test.each([
 ])(
   "checked SVG imports enforce decoded logical text runs: $name",
   async (entry) => {
-    const root = await mkdtemp(join(tmpdir(), "hesperia-svg-text-limit-"));
-
-    roots.push(root);
-
-    const filename = join(root, "app.tsx");
-    const assetFilename = join(root, "icon.svg");
-
-    await mkdir(join(root, "src"));
-
-    await writeFile(assetFilename, entry.svg());
-
-    await writeFile(
-      filename,
-      `import Icon from "./icon.svg" with { type: "svg" };
-export { Icon };
-export default function App() { return <html><head /><body /></html>; }`,
-    );
-
-    await linkFrameworkPackages(root);
-
-    const errors = (await checkProject(root)).filter((item) => item.severity === "error");
+    const { assetFilename, errors } = await checkSvgProject(entry.svg());
 
     if (entry.rejects) {
       expect(errors).toHaveLength(1);
