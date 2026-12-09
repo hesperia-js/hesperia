@@ -4022,6 +4022,46 @@ class TracedFilesTests(unittest.TestCase):
 
 
 class RawProcessCreationParsingTests(unittest.TestCase):
+    def test_exec_payload_does_not_create_process_edges(self) -> None:
+        argv = ["/fixture", "literal fork()", "clone(child_stack=NULL) = 999"]
+        environment = ["FIXTURE=vfork()"]
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = pathlib.Path(temporary)
+            (directory / "native-process-trace.4100").write_text(
+                '100.000000 execve("/launcher", ["launcher"], []) = 0\n'
+                "100.001000 clone(child_stack=NULL, flags=SIGCHLD <unfinished ...>\n"
+                "100.003000 <... clone resumed>) = 4101\n"
+                "100.007000 +++ exited with 0 +++\n",
+                encoding="utf-8",
+            )
+            (directory / "native-process-trace.4101").write_text(
+                f'100.004000 execve("/fixture", {json.dumps(argv)}, {json.dumps(environment)}) = 0\n'
+                "100.005000 +++ exited with 0 +++\n",
+                encoding="utf-8",
+            )
+            trace = observer.scan_trace(directory, "native-process-trace", final=True)
+            self.assertEqual(observer.validate_complete_raw_process_tree(trace), 4100)
+
+        self.assertEqual(set(trace["creations"]), {4101})
+        edge, = trace["creations"][4101]
+        self.assertEqual(edge["parentTid"], 4100)
+        self.assertEqual((edge["startNs"], edge["completionNs"]), (100_001_000_000, 100_003_000_000))
+        self.assertTrue(observer.raw_process_creation_is_supported(edge))
+        event, = trace["execs"][4101]
+        self.assertEqual(event["argv"], argv)
+
+    def test_zero_result_on_an_actual_creation_record_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = pathlib.Path(temporary)
+            (directory / "native-process-trace.4100").write_text(
+                "100.001000 clone(child_stack=NULL, flags=SIGCHLD) = 0\n",
+                encoding="utf-8",
+            )
+
+            with self.assertRaisesRegex(observer.CaptureError, "Invalid traced child PID"):
+                observer.scan_trace(directory, "native-process-trace", final=True)
+
     def test_final_clone_flags_are_admitted_without_widening_image_inheritance(self) -> None:
         """Parser-format fixtures only; these do not prove native provenance or admission."""
         trace_lines = (
