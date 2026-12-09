@@ -640,6 +640,11 @@ libc.pthread_exit(None)
                     "languageServerEntry": str(pathlib.Path(temporary) / "language-server.js"),
                     "eslintServerEntry": str(pathlib.Path(temporary) / "eslintServer.js"),
                 }
+
+                if oxlint:
+                    expected["oxlintNodeExecutable"] = str(pathlib.Path(temporary) / "node")
+                    expected["oxlintBin"] = str(pathlib.Path(temporary) / "node_modules/oxlint/bin/oxlint")
+
                 pathlib.Path(expected["languageServerEntry"]).write_bytes(b"fixture entry\n")
                 host_generation = (pid, generation.start_ticks)
                 roles = {"extension-host": pid}
