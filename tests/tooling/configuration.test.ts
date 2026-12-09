@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -94,6 +94,8 @@ test("TypeScript channel settings reject accessors without executing them", asyn
 
   const filename = join(root, "hesperia.config.ts");
 
+  await mkdir(join(root, "src"));
+
   for (const [source, reason] of [
     [
       "{ get channels() { mark(); return { sendTimeoutMs: 1250 }; } }",
@@ -113,10 +115,12 @@ export default ${source};`,
 
     const result = await readTypeScriptConfiguration(root);
 
-    expect(result.exitCode).not.toBe(0);
-    expect(result.stderr).toContain(`Invalid channels configuration in ${filename}: ${reason}`);
+    const diagnostic = `Invalid channels configuration in ${filename}: ${reason}`;
 
-    await expect(checkProject(root)).rejects.toThrow(reason);
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr).toContain(diagnostic);
+
+    await expect(checkProject(root)).rejects.toThrow(diagnostic);
 
     expect(await Bun.file(join(root, "getter-ran")).exists()).toBe(false);
   }

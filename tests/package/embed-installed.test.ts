@@ -177,10 +177,14 @@ test("packed public Embed preserves root policy, events, and wrapper binding in 
 
       await writeFile(
         join(directory, "hesperia.config.json"),
-        JSON.stringify({
-          allowUnsafeEmbed: application.allowUnsafeEmbed,
-          channels: application.channels,
-        }),
+        `${JSON.stringify(
+          {
+            allowUnsafeEmbed: application.allowUnsafeEmbed,
+            channels: application.channels,
+          },
+          null,
+          2,
+        )}\n`,
       );
 
       await copyFile(
