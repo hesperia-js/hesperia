@@ -3862,12 +3862,20 @@ class InstalledHesperiaRoleTests(unittest.TestCase):
                 "os.read(int(sys.argv[2]), 1)\n",
                 encoding="utf-8",
             )
+            launcher = (
+                "import os, sys\n"
+                "child = os.fork()\n"
+                "if child == 0:\n"
+                "    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n"
+                "_, status = os.waitpid(child, 0)\n"
+                "sys.exit(os.waitstatus_to_exitcode(status))\n"
+            )
             prefix = installed_eslint.TRACE_PREFIX
             process = subprocess.Popen(
                 [
                     strace, "-ff", "-ttt", "-v", "-s", "8192", "-e", "trace=%process",
                     "-o", str(root / prefix), "--",
-                    executable, str(cli), str(cli_read), str(gui_read), str(gui_script), *flags,
+                    executable, "-c", launcher, str(cli), str(cli_read), str(gui_read), str(gui_script), *flags,
                 ],
                 pass_fds=(cli_read, gui_read),
                 stdout=subprocess.PIPE,
@@ -3926,6 +3934,10 @@ class InstalledHesperiaRoleTests(unittest.TestCase):
                     gui_exec = observer.latest_native_exec(gui_pid, trace, tid_groups, generations, executable)
                     self.assertIsNotNone(cli_exec)
                     self.assertIsNotNone(gui_exec)
+                    cli_creator, = trace["creations"][cli_pid]
+                    self.assertFalse(cli_creator["thread"])
+                    self.assertTrue(observer.raw_process_creation_is_supported(cli_creator))
+                    self.assertLess(observer.raw_trace_tid_birth_ns(cli_pid, trace), cli_exec["completionNs"])
                     return installed_eslint.verify_gui_terminal_parent_change(
                         observer, generation, creator, cli_exec, gui_exec, trace, tid_groups,
                         deferred_live=pending,
@@ -3938,7 +3950,9 @@ class InstalledHesperiaRoleTests(unittest.TestCase):
                 self.assertEqual(process.wait(timeout=5), 0)
                 self.assertTrue(observer.pidfd_ready(generation.pidfd))
                 trace = observer.scan_trace(root, prefix, final=True)
-                observer.validate_complete_raw_process_tree(trace)
+                trace_root = observer.validate_complete_raw_process_tree(trace)
+                cli_creator, = trace["creations"][cli_pid]
+                self.assertEqual(observer.raw_trace_tgid(cli_creator["parentTid"], trace), trace_root)
                 proof = verify(trace)
                 self.assertEqual(proof["originalCreator"]["pid"], cli_pid)
                 self.assertEqual(proof["identity"]["pid"], gui_pid)
