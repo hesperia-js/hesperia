@@ -77,6 +77,9 @@ interface Reference {
   readonly id?: string;
   readonly name: string;
   readonly span: SourceSpan;
+  readonly refusal?: "reflected-global" | "unknown-constructor";
+  readonly lintOwnedNativeCall?: boolean;
+  readonly callTarget?: boolean;
   /** A module assignment contributes a value when its destination binding is retained. */
   readonly assignedValue?: CanonicalExpression;
   readonly importSource?: CanonicalExpression;
@@ -437,6 +440,7 @@ class ClosureAnalysis {
   readonly #checkedAuthoredImports = new Set<string>();
   readonly #queue: PendingBinding[] = [];
   readonly #assignedValues = new Map<string, CanonicalExpression[]>();
+  readonly #lintOwnedEvalAliases = new WeakMap<ModuleInfo, ReadonlyMap<number, number>>();
 
   constructor(sources: SourceTable, diagnostics: CapabilityDiagnostic[]) {
     this.#sources = sources;
@@ -643,19 +647,29 @@ class ClosureAnalysis {
     }
 
     if (!reference.id || reference.id.startsWith("unresolved/")) {
-      if (reference.name === "eval" || reference.name === "Function")
+      if (reference.refusal === "unknown-constructor")
         this.error(
           module,
           "HES-CAPABILITY-DYNAMIC",
-          `Browser binding ${path.join(" -> ")} reaches native ${reference.name}, which can execute code outside the checked module graph.`,
+          `Browser binding ${path.join(" -> ")} reaches an unknown function constructor whose execution cannot be classified.`,
           reference.span,
         );
-
-      if (reference.name === "Reflect.get")
+      else if (reference.refusal === "reflected-global" || reference.name === "Reflect.get")
         this.error(
           module,
           "HES-CAPABILITY-DYNAMIC",
           `Browser binding ${path.join(" -> ")} reaches a reflected global property whose execution cannot be classified.`,
+          reference.span,
+        );
+      else if (
+        !reference.lintOwnedNativeCall &&
+        (reference.name === "Function" ||
+          (reference.name === "eval" && !this.isLintOwnedEvalAlias(module, reference.span)))
+      )
+        this.error(
+          module,
+          "HES-CAPABILITY-DYNAMIC",
+          `Browser binding ${path.join(" -> ")} reaches native ${reference.name}, which can execute code outside the checked module graph.`,
           reference.span,
         );
 
@@ -672,6 +686,18 @@ class ClosureAnalysis {
 
     if (module.bindings.has(reference.id))
       this.enqueue(module, reference.id, [...path, reference.name]);
+  }
+
+  private isLintOwnedEvalAlias(module: ModuleInfo, span: SourceSpan): boolean {
+    let aliases = this.#lintOwnedEvalAliases.get(module);
+
+    if (!aliases) {
+      aliases = collectLintOwnedEvalAliases(module);
+
+      this.#lintOwnedEvalAliases.set(module, aliases);
+    }
+
+    return aliases.get(span.start) === span.end;
   }
 
   private resolveImport(
@@ -1892,19 +1918,38 @@ function collectExpression(
 
       break;
     case "call":
-    case "new":
+    case "new": {
       if (expression.kind === "call") {
         const native = reflectedNativeExecution(expression, module);
 
         if (native) references.push(native);
       }
 
-      collectExpression(expression.callee, references, module);
+      const callee = sequenceValue(expression.callee);
+      const nativeTarget = lintOwnedNativeExecutionTarget(expression, callee);
+      const target =
+        nativeTarget ??
+        (expression.kind === "call" && callee.kind === "identifier" ? callee : undefined);
+
+      if (target) {
+        collectSequencePrefixes(expression.callee, (prefix) =>
+          collectExpression(prefix, references, module),
+        );
+
+        references.push({
+          id: target.referenceId,
+          name: target.name,
+          span: target.span,
+          callTarget: true,
+          lintOwnedNativeCall: nativeTarget !== undefined,
+        });
+      } else collectExpression(expression.callee, references, module);
 
       for (const item of expression.arguments)
         collectExpression(item.kind === "spread" ? item.argument : item, references, module);
 
       break;
+    }
     case "binary":
     case "assignment":
       if (expression.kind === "assignment")
@@ -1987,6 +2032,83 @@ function unboundIdentifier(expression: CanonicalExpression): string | undefined 
     return expression.name;
 }
 
+function lintOwnedNativeExecutionTarget(
+  expression: Extract<CanonicalExpression, { kind: "call" | "new" }>,
+  callee: CanonicalExpression,
+): Extract<CanonicalExpression, { kind: "identifier" }> | undefined {
+  if (callee.kind === "identifier") {
+    const name = unboundIdentifier(callee);
+
+    if (
+      (name === "eval" && expression.kind === "call") ||
+      (name === "Function" &&
+        expression.callee === callee &&
+        (expression.kind === "new" || !expression.optional))
+    )
+      return callee;
+  } else if (
+    expression.kind === "call" &&
+    !expression.optional &&
+    expression.callee === callee &&
+    callee.kind === "member" &&
+    !callee.optional &&
+    !callee.computed &&
+    callee.object.kind === "identifier" &&
+    unboundIdentifier(callee.object) === "Function"
+  ) {
+    const method = memberName(callee);
+
+    if (method === "call" || method === "apply" || method === "bind") return callee.object;
+  }
+}
+
+function collectLintOwnedEvalAliases(module: ModuleInfo): ReadonlyMap<number, number> {
+  const candidates = new Map<string, SourceSpan>();
+  const exported = new Set(module.exports.values());
+
+  for (const [id, binding] of module.bindings) {
+    if (
+      exported.has(id) ||
+      binding.statement.kind !== "variable" ||
+      binding.statement.declarationKind !== "const" ||
+      binding.declarations?.length !== 1
+    )
+      continue;
+
+    const { pattern, initializer } = binding.declarations[0]!;
+
+    if (
+      pattern.kind === "identifier" &&
+      pattern.bindingId === id &&
+      initializer?.kind === "identifier" &&
+      unboundIdentifier(initializer) === "eval"
+    )
+      candidates.set(id, initializer.span);
+  }
+
+  const result = new Map<number, number>();
+
+  if (!candidates.size) return result;
+
+  // A call and its initializer can be reached through separate entries in the binding queue.
+  const references: Reference[] = [];
+
+  for (const statement of module.ir.body) collectStatementReferences(statement, references, module);
+
+  const called = new Set<string>();
+
+  for (const reference of references) {
+    if (!reference.id || !candidates.has(reference.id)) continue;
+
+    if (reference.callTarget) called.add(reference.id);
+    else candidates.delete(reference.id);
+  }
+
+  for (const [id, span] of candidates) if (called.has(id)) result.set(span.start, span.end);
+
+  return result;
+}
+
 function memberName(
   expression: Extract<CanonicalExpression, { kind: "member" }>,
 ): string | undefined {
@@ -2013,16 +2135,15 @@ function nativeGlobalMember(
 
   if (!names) return { name: "Reflect.get", span: expression.span };
 
-  const dangerous = names.find(
-    (name) =>
-      name === "eval" ||
-      name === "Function" ||
-      name === "process" ||
-      name === "Bun" ||
-      name === "Deno",
+  const hostCapability = names.find(
+    (name) => name === "process" || name === "Bun" || name === "Deno",
   );
 
-  if (dangerous) return { name: dangerous, span: expression.span };
+  if (hostCapability) return { name: hostCapability, span: expression.span };
+
+  const dynamicExecution = names.find((name) => name === "eval" || name === "Function");
+
+  if (dynamicExecution) return { name: dynamicExecution, span: expression.span };
 }
 
 function isNativeGlobalFunctionValue(
@@ -2450,7 +2571,7 @@ function unresolvedConstructorMember(
   )
     return;
 
-  return { name: "Function", span: expression.span };
+  return { name: "Function", span: expression.span, refusal: "unknown-constructor" };
 }
 
 function unknownFunctionMetadataConstructor(
@@ -3130,7 +3251,11 @@ function reflectedNativeExecution(
     name === "Bun" ||
     name === "Deno"
   )
-    return { name, span: expression.span };
+    return {
+      name,
+      span: expression.span,
+      ...(name === "eval" || name === "Function" ? { refusal: "reflected-global" as const } : {}),
+    };
 
   return readsGlobalProperty ? { name: "Reflect.get", span: expression.span } : undefined;
 }

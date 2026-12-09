@@ -849,17 +849,25 @@ test("reexport source evaluation remains part of the browser closure", () => {
   expect(empty[0]).toMatchObject({ code: "HES-CAPABILITY", filename: "operations.ts" });
 });
 
+test.each(['export const value = (0, eval)("1");'])(
+  "indirect native calls through a sequence remain lint-owned: %s",
+  (source) => {
+    expect(
+      throughExports({
+        "barrel.ts": 'export { value } from "./operations.ts";',
+        "operations.ts": source,
+      }),
+    ).toStrictEqual([]);
+  },
+);
+
 test.each([
   'const helper = () => 0; export const value = helper.constructor("return 1")();',
   'export const value = (0, Function)("return 1")();',
-  'export const value = (0, eval)("1");',
   'function helper() {} export const value = helper.constructor("return 1")();',
   "const scope = globalThis; export const value = scope.eval();",
-  'const name = "eval"; export const value = Reflect.get(globalThis, name)();',
   'const name = "eval"; export const value = globalThis[name]("1");',
-  'const name = true ? "eval" : "location"; export const value = globalThis[name]("1");',
   'const scope = globalThis; const name = "Function"; export const value = scope[name]("return 1")();',
-  'let name = "location"; export const value = globalThis[name];',
   'const name = "constructor"; const helper = () => 0; export const value = helper[name]("return 1")();',
   'const name = "constructor"; export function value() { const helper = () => 0; return helper[name]("return 1")(); }',
   'let name = "name"; const helper = () => 0; export const value = helper[name];',
@@ -875,8 +883,7 @@ test.each([
   'export const value = Math.max.bind(null).constructor("return 1")();',
   'const bound = Math.max.bind(null); export const value = bound.constructor("return 1")();',
   'const scope = globalThis; export const value = scope.Object.prototype.constructor.constructor("return 1")();',
-  'export const value = (Function("return 1")(), globalThis).process.env.SECRET;',
-])("reachable native execution aliases remain prohibited: %s", (source) => {
+])("reachable indirect native execution aliases remain prohibited: %s", (source) => {
   const diagnostics = throughExports({
     "barrel.ts": 'export { value } from "./operations.ts";',
     "operations.ts": source,
@@ -885,6 +892,31 @@ test.each([
   expect(diagnostics).toContainEqual(
     expect.objectContaining({ code: "HES-CAPABILITY-DYNAMIC", filename: "operations.ts" }),
   );
+});
+
+test.each([
+  'const name = "eval"; export const value = Reflect.get(globalThis, name)();',
+  'let name = "location"; export const value = globalThis[name];',
+  'const name = true ? "eval" : "location"; export const value = globalThis[name]("1");',
+])("reflected or unresolved global access remains refused: %s", (source) => {
+  expect(
+    throughExports({
+      "barrel.ts": 'export { value } from "./operations.ts";',
+      "operations.ts": source,
+    }),
+  ).toContainEqual(
+    expect.objectContaining({ code: "HES-CAPABILITY-DYNAMIC", filename: "operations.ts" }),
+  );
+});
+
+test("generic dynamic execution does not hide a reachable host capability", () => {
+  expect(
+    throughExports({
+      "barrel.ts": 'export { value } from "./operations.ts";',
+      "operations.ts":
+        'export const value = (Function("return 1")(), globalThis).process.env.SECRET;',
+    }),
+  ).toContainEqual(expect.objectContaining({ code: "HES-CAPABILITY", filename: "operations.ts" }));
 });
 
 test("an aliased native Reflect.get cannot hide a host global", () => {
@@ -947,10 +979,13 @@ export const value = () => [
   ).toStrictEqual([]);
 });
 
-test("sequence prefixes remain visible around safe native Function metadata", () => {
+test.each([
+  "export const value = (process.env.SECRET, Function).name;",
+  'export const value = (process.env.SECRET, eval)("1");',
+])("sequence prefixes remain visible around native function operations: %s", (source) => {
   const unsafe = throughExports({
     "barrel.ts": 'export { value } from "./operations.ts";',
-    "operations.ts": "export const value = (process.env.SECRET, Function).name;",
+    "operations.ts": source,
   });
 
   expect(unsafe).toContainEqual(
@@ -1007,15 +1042,29 @@ test.each([
 test.each([
   'export function value(enabled) { return globalThis[enabled ? "Function" : "process"].name; }',
   'export function value(enabled) { return globalThis[enabled ? "process" : "Function"].name; }',
-  'export function value(enabled) { return globalThis[enabled ? "Function" : "eval"].name; }',
-  'export function value(enabled) { return globalThis[enabled ? "eval" : "Function"].name; }',
-])("mixed native global alternatives cannot use the metadata exemption: %s", (source) => {
+])("mixed native alternatives preserve process host diagnostics: %s", (source) => {
   const diagnostics = throughExports({
     "barrel.ts": 'export { value } from "./operations.ts";',
     "operations.ts": source,
   });
 
-  expect(diagnostics.some((diagnostic) => diagnostic.code.startsWith("HES-CAPABILITY"))).toBe(true);
+  expect(diagnostics).toContainEqual(
+    expect.objectContaining({ code: "HES-CAPABILITY", filename: "operations.ts" }),
+  );
+});
+
+test.each([
+  'export function value(enabled) { return globalThis[enabled ? "Function" : "eval"].name; }',
+  'export function value(enabled) { return globalThis[enabled ? "eval" : "Function"].name; }',
+])("mixed indirect native execution remains prohibited: %s", (source) => {
+  expect(
+    throughExports({
+      "barrel.ts": 'export { value } from "./operations.ts";',
+      "operations.ts": source,
+    }),
+  ).toContainEqual(
+    expect.objectContaining({ code: "HES-CAPABILITY-DYNAMIC", filename: "operations.ts" }),
+  );
 });
 
 test.each([
