@@ -498,7 +498,18 @@ class RetainedGenerationTests(unittest.TestCase):
                 os.close(pidfd)
 
     def test_real_exe_loss_during_marked_host_sample_retains_pidfd_generation(self) -> None:
+        self.check_real_exe_loss_during_marked_host_sample("eslint-language-server")
+
+    def test_oxlint_marked_host_exe_loss_requires_kernel_and_raw_retirement(self) -> None:
+        self.check_real_exe_loss_during_marked_host_sample("oxlint-language-server")
+
+    def check_real_exe_loss_during_marked_host_sample(self, native_role: str) -> None:
         self.assertTrue(hasattr(os, "pidfd_open"), "the Linux observer owner requires pidfd support")
+        oxlint = native_role == "oxlint-language-server"
+        strace = shutil.which("strace") if oxlint else None
+
+        if oxlint:
+            self.assertIsNotNone(strace, "the Linux observer owner requires the prepared strace runtime")
 
         worker_read_fd, worker_release_fd = os.pipe()
         child_script = r'''import ctypes, os, sys
@@ -519,13 +530,16 @@ if result:
 os.read(worker_ready_read_fd, 1)
 os.close(worker_ready_read_fd)
 os.close(worker_ready_write_fd)
-sys.stdout.buffer.write(b"ready\n")
+sys.stdout.buffer.write(f"ready {os.getpid()}\n".encode("ascii"))
 sys.stdout.buffer.flush()
 sys.stdin.buffer.read(1)
 libc.pthread_exit(None)
 '''
         process: subprocess.Popen[bytes] | None = None
         pidfd: int | None = None
+        trace_temp = tempfile.TemporaryDirectory()
+        trace_directory = pathlib.Path(trace_temp.name)
+        trace_prefix = installed_eslint.TRACE_PREFIX
         worker_read_fd_open = True
         worker_released = False
         leader_exit_requested = False
@@ -550,22 +564,40 @@ libc.pthread_exit(None)
                 "ppid": int(values["PPid"]),
             }
 
+        command = [sys.executable, "-c", child_script, str(worker_read_fd)]
+
+        if strace is not None:
+            wait_for_host = (
+                "import subprocess, sys; "
+                "subprocess.run(sys.argv[2:], pass_fds=(int(sys.argv[1]),), check=True)"
+            )
+            command = [
+                strace, "-ff", "-ttt", "-v", "-s", "8192", "-e", "trace=%process",
+                "-o", str(trace_directory / trace_prefix), "--",
+                sys.executable, "-c", wait_for_host, str(worker_read_fd), *command,
+            ]
+
         try:
             process = subprocess.Popen(
-                [sys.executable, "-c", child_script, str(worker_read_fd)],
+                command,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 pass_fds=(worker_read_fd,),
+                start_new_session=oxlint,
             )
             os.close(worker_read_fd)
             worker_read_fd_open = False
 
             self.assertIsNotNone(process.stdout)
             self.assertTrue(select.select([process.stdout], [], [], 5)[0])
-            self.assertEqual(process.stdout.readline(), b"ready\n")
+            ready, pid_text = process.stdout.readline().split()
+            self.assertEqual(ready, b"ready")
+            pid = int(pid_text)
 
-            pid = process.pid
+            if not oxlint:
+                self.assertEqual(pid, process.pid)
+
             live_threads = {
                 int(entry.name)
                 for entry in (pathlib.Path("/proc") / str(pid) / "task").iterdir()
@@ -597,6 +629,7 @@ libc.pthread_exit(None)
                 host_marker = pathlib.Path(temporary) / "host-generation.txt"
                 host_marker.write_text(f"{pid} {generation.start_ticks}\n", encoding="ascii")
                 expected = {
+                    "nativeRole": native_role,
                     "hostPidFile": str(host_marker),
                     "codeExecutable": os.path.realpath(sys.executable),
                     "codeCliScript": str(pathlib.Path(temporary) / "no-code-cli.js"),
@@ -655,6 +688,22 @@ libc.pthread_exit(None)
                     self.assertFalse(observer.pidfd_ready(pidfd))
                     zombie_identity = current
 
+                if oxlint:
+                    def lose_executable_while_live(path: object, *args: object, **kwargs: object) -> str:
+                        if pathlib.Path(path) == exe_path:
+                            raise FileNotFoundError(errno.ENOENT, "fixture live executable loss", str(path))
+
+                        return original_readlink(path, *args, **kwargs)
+
+                    with mock.patch.object(os, "readlink", side_effect=lose_executable_while_live):
+                        with self.assertRaisesRegex(observer.IncompleteProcExecutable, "fixture live executable loss"):
+                            installed_eslint.observe_roles(
+                                observer, expected, generations, roles, {}, preferred_pid=pid
+                            )
+
+                    self.assertFalse(generation.check_exit())
+                    self.assertEqual(generation._complete_sample(), retained_sample)
+
                 def exit_at_real_executable_readlink(path: object, *args: object, **kwargs: object) -> str:
                     nonlocal readlink_calls, readlink_errno, live_identity_at_readlink
 
@@ -698,6 +747,14 @@ libc.pthread_exit(None)
                 )
                 self.assertFalse(generation.qualify_after_exec(transition))
 
+                if oxlint:
+                    self.assertEqual(incomplete["terminalKernelIdentity"], zombie_identity)
+                    self.assertIsNone(
+                        observer.raw_process_group_if_complete(
+                            pid, observer.scan_trace(trace_directory, trace_prefix), {}
+                        )
+                    )
+
                 installed_eslint.observe_roles(
                     observer,
                     expected,
@@ -714,6 +771,29 @@ libc.pthread_exit(None)
             self.assertEqual(process.wait(timeout=5), 0)
             self.assertTrue(observer.pidfd_ready(pidfd))
             self.assertEqual(process.stderr.read(), b"")
+
+            if oxlint:
+                trace = observer.scan_trace(trace_directory, trace_prefix, final=True)
+                observer.validate_complete_raw_process_tree(trace)
+                exec_event = observer.latest_native_exec(pid, trace, {}, generations, expected["codeExecutable"])
+                self.assertIsNotNone(exec_event)
+                installed_eslint.verify_oxlint_host_terminal_image(observer, generation, exec_event, trace, {})
+                members, _ = observer.raw_process_group_closure(pid, trace, {})
+                self.assertEqual(members, live_threads)
+
+                incomplete_trace = {**trace, "exits": dict(trace["exits"])}
+                worker_tid = next(iter(members - {pid}))
+                del incomplete_trace["exits"][worker_tid]
+
+                with self.assertRaisesRegex(observer.CaptureError, "no complete raw leader and thread closure"):
+                    installed_eslint.verify_oxlint_host_terminal_image(
+                        observer, generation, exec_event, incomplete_trace, {}
+                    )
+
+                wrong_parent = replace(generation, ppid=generation.ppid + 1)
+
+                with self.assertRaisesRegex(observer.CaptureError, "no matching raw creator"):
+                    installed_eslint.verify_oxlint_host_terminal_image(observer, wrong_parent, exec_event, trace, {})
         finally:
             if process is not None:
                 if not leader_exit_requested and process.stdin is not None:
@@ -728,7 +808,12 @@ libc.pthread_exit(None)
                 try:
                     process.wait(timeout=5)
                 except subprocess.TimeoutExpired:
-                    process.kill()
+                    if oxlint:
+                        with contextlib.suppress(ProcessLookupError):
+                            os.killpg(process.pid, signal.SIGKILL)
+                    else:
+                        process.kill()
+
                     process.wait(timeout=5)
 
                 for stream in (process.stdin, process.stdout, process.stderr):
@@ -742,6 +827,8 @@ libc.pthread_exit(None)
 
             if pidfd is not None:
                 os.close(pidfd)
+
+            trace_temp.cleanup()
 
     def test_zombie_leader_invalidates_image_until_pidfd_is_ready(self) -> None:
         for exit_stage in ("before-sample", "after-complete-sample", "after-incomplete-argv"):

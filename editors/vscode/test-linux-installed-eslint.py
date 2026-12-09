@@ -951,6 +951,11 @@ def observe_roles(
                             )
 
                     if incomplete is not None and roles.get("extension-host") == pid:
+                        if expected.get("nativeRole") == "oxlint-language-server":
+                            raise observer.CaptureError(
+                                f"Installed Oxlint Extension Host regained a live image after terminal evidence: PID {pid}"
+                            )
+
                         sample = generation._terminal_sample
 
                         if sample is None or any(
@@ -974,11 +979,12 @@ def observe_roles(
                     raise
 
                 role = matching_roles[0]
-                if (
-                    role == "extension-host"
-                    and expected.get("nativeRole", "eslint-language-server") != "eslint-language-server"
-                ):
+                native_role = expected.get("nativeRole", "eslint-language-server")
+                oxlint_host = role == "extension-host" and native_role == "oxlint-language-server"
+
+                if role == "extension-host" and native_role not in ("eslint-language-server", "oxlint-language-server"):
                     raise
+
                 observer.validate_retained_generation(
                     error.proc, pid, generation.start_ticks, f"incomplete installed {role} executable sample"
                 )
@@ -1014,6 +1020,22 @@ def observe_roles(
                         f"Incomplete installed Extension Host sample has no matching marked image: PID {pid}"
                     ) from error
 
+                terminal = None
+
+                if oxlint_host:
+                    stage = "installed Oxlint Extension Host terminal executable recheck"
+
+                    try:
+                        terminal = observer.read_proc_kernel_identity(pid, stage, allow_terminal=True)
+                    except (FileNotFoundError, ProcessLookupError):
+                        if not generation.check_exit():
+                            raise error
+                    else:
+                        observer.validate_retained_generation(terminal, pid, generation.start_ticks, stage)
+
+                        if terminal["ppid"] != generation.ppid or terminal["state"] not in {"Z", "X", "x"}:
+                            raise error
+
                 # Losing /proc/exe can precede PIDFD readiness. This retains only the
                 # prior full image for the later raw exec and exit check.
                 generation.mark_image_incomplete()
@@ -1022,6 +1044,10 @@ def observe_roles(
                     "stage": error.stage,
                     "kernelIdentity": dict(error.proc),
                 }
+
+                if oxlint_host:
+                    generation.installedIncompleteExecutableSample["terminalKernelIdentity"] = terminal
+
                 generation.check_exit()
             except observer.ZombieProcSample as error:
                 matching_roles = [name for name, role_pid in roles.items() if role_pid == pid]
@@ -1234,6 +1260,26 @@ def verify_hesperia_terminal_parent_sample(
         "originalHostTerminalNs": host_terminal_ns,
         "serverTerminalNs": child_terminal_ns,
     }
+
+
+def verify_oxlint_host_terminal_image(
+    observer: Any,
+    generation: Any,
+    exec_event: dict[str, Any],
+    trace: dict[str, Any],
+    tid_groups: dict[int, int],
+) -> None:
+    creators = trace["creations"].get(generation.pid, [])
+
+    if (
+        len(creators) != 1
+        or creators[0]["thread"]
+        or not observer.raw_process_creation_is_supported(creators[0])
+        or observer.raw_trace_tgid(creators[0]["parentTid"], trace) != generation.ppid
+    ):
+        raise observer.CaptureError("Installed Oxlint Extension Host terminal image has no matching raw creator")
+
+    observer.terminal_image_after_exec(generation, exec_event, trace, tid_groups)
 
 
 def traced_code_gui_pids(
@@ -1924,7 +1970,19 @@ def run_traced(
             incomplete_host_sample = getattr(retained_host, "installedIncompleteExecutableSample", None)
 
             if incomplete_host_sample is not None:
-                observer.terminal_image_after_exec(retained_host, latest_host_exec, trace, tid_groups)
+                if native_role == "oxlint-language-server":
+                    if (
+                        stop is None
+                        or stop["generation"]["hostPid"] != retained_host.pid
+                        or stop["generation"]["hostStartTicks"] != retained_host.start_ticks
+                        or stop["liveHostAfterNativeExit"]["ppid"] != retained_host.ppid
+                    ):
+                        raise observer.CaptureError("Installed Oxlint Extension Host terminal image lost the stopped pair")
+
+                    verify_oxlint_host_terminal_image(observer, retained_host, latest_host_exec, trace, tid_groups)
+                else:
+                    observer.terminal_image_after_exec(retained_host, latest_host_exec, trace, tid_groups)
+
                 host["verifiedIncompleteExecutableSample"] = incomplete_host_sample
 
             observer.require_traced_ancestor(host["pid"], code_gui_pid, trace, tid_groups)
