@@ -406,12 +406,13 @@ async function installDependencies(
 
   emitProgress(options, { kind: "install", status: "started" });
 
-  retirement.installerPending = true;
   const installation = Bun.spawn([process.execPath, "install"], {
     cwd: projectRoot,
     stdout: output.stdout,
     stderr: output.stderr,
   });
+
+  retirement.installerPending = true;
 
   let resolveAbort!: () => void;
   const aborted = new Promise<void>((resolveAbortPromise) => {
