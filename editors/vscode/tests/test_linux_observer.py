@@ -3862,20 +3862,22 @@ class InstalledHesperiaRoleTests(unittest.TestCase):
                 "os.read(int(sys.argv[2]), 1)\n",
                 encoding="utf-8",
             )
-            launcher = (
+            launcher = root / "launcher.py"
+            launcher.write_text(
                 "import os, sys\n"
                 "child = os.fork()\n"
                 "if child == 0:\n"
                 "    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n"
                 "_, status = os.waitpid(child, 0)\n"
-                "sys.exit(os.waitstatus_to_exitcode(status))\n"
+                "sys.exit(os.waitstatus_to_exitcode(status))\n",
+                encoding="utf-8",
             )
             prefix = installed_eslint.TRACE_PREFIX
             process = subprocess.Popen(
                 [
                     strace, "-ff", "-ttt", "-v", "-s", "8192", "-e", "trace=%process",
                     "-o", str(root / prefix), "--",
-                    executable, "-c", launcher, str(cli), str(cli_read), str(gui_read), str(gui_script), *flags,
+                    executable, str(launcher), str(cli), str(cli_read), str(gui_read), str(gui_script), *flags,
                 ],
                 pass_fds=(cli_read, gui_read),
                 stdout=subprocess.PIPE,
