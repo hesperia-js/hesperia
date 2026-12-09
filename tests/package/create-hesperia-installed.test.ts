@@ -338,6 +338,10 @@ async function cancelInstalledCreatorJson(
   readonly output: string;
   readonly interruptBytes: number;
   readonly terminalExitObserved: boolean;
+  readonly interruptAt: number;
+  readonly terminalExitCode: number | undefined;
+  readonly terminalExitSignal: string | null | undefined;
+  readonly creatorSignalCode: string | null;
 }> {
   const decoder = new TextDecoder();
   let output = "";
@@ -348,6 +352,7 @@ async function cancelInstalledCreatorJson(
   let terminalExitCode: number | undefined;
   let terminalExitSignal: string | null | undefined;
   let observedExitCode: number | undefined;
+  let interruptAt = 0;
   let finishOutput!: () => void;
   const outputClosed = new Promise<void>((resolve) => {
     finishOutput = resolve;
@@ -397,6 +402,7 @@ async function cancelInstalledCreatorJson(
     if (!child.terminal) throw new Error("Creator terminal was not acquired");
     interruptAttempted = true;
     interruptBytes = child.terminal.write("\u0003");
+    interruptAt = Date.now();
 
     const exitCode = await Promise.race([
       Promise.all([childExit, outputClosed]).then(([code]) => code),
@@ -408,6 +414,10 @@ async function cancelInstalledCreatorJson(
       output: normalizeTerminalOutput(output),
       interruptBytes,
       terminalExitObserved,
+      interruptAt,
+      terminalExitCode,
+      terminalExitSignal,
+      creatorSignalCode: child.signalCode,
     };
   } catch (error) {
     console.error(
@@ -826,6 +836,57 @@ AbortSignal.prototype.addEventListener = function (type, ...args) {
       );
       expect(unobservedJson.stderr).toContain("__creator_installer_exited__");
 
+      const cancellationTracePreload = join(workspace, "creator-cancellation-trace.mjs");
+      const cancellationTracePath = join(workspace, "creator-cancellation-trace.ndjson");
+
+      await writeFile(
+        cancellationTracePreload,
+        [
+          'import { writeFileSync } from "node:fs";',
+          "",
+          "const tracePath = process.env.HESPERIA_CREATOR_CANCELLATION_TRACE;",
+          "const events = [];",
+          "const record = (event, detail = {}) =>",
+          "  events.push({ event, at: Date.now(), pid: process.pid, ...detail });",
+          "const originalOn = process.on;",
+          'Reflect.apply(originalOn, process, ["exit", () => {',
+          "  if (!tracePath) return;",
+          "  try {",
+          "    writeFileSync(",
+          "      tracePath,",
+          '      events.map((event) => JSON.stringify(event)).join("\\n") + "\\n",',
+          "    );",
+          "  } catch {}",
+          "}]);",
+          "const originalPrependOnceListener = process.prependOnceListener;",
+          "Reflect.apply(originalPrependOnceListener, process, [",
+          '  "SIGINT",',
+          '  () => record("parent-sigint-dispatch"),',
+          "]);",
+          "",
+          "const originalSpawn = Bun.spawn;",
+          "Bun.spawn = function (...args) {",
+          "  const child = Reflect.apply(originalSpawn, Bun, args);",
+          "  if (",
+          "    Array.isArray(args[0]) &&",
+          "    args[0][0] === process.execPath &&",
+          '    args[0][1] === "install"',
+          "  ) {",
+          '    record("installer-start", { childPid: child.pid });',
+          "    child.exited.then((exitCode) => {",
+          '      record("installer-exit", {',
+          "        childPid: child.pid,",
+          "        exitCode,",
+          "        signalCode: child.signalCode,",
+          "      });",
+          "    });",
+          "  }",
+          "  return child;",
+          "};",
+          "",
+        ].join("\n"),
+      );
+
       const cancelledApplication = join(workspace, "Cancelled JSON Frontend");
 
       blockRegistry = true;
@@ -855,12 +916,29 @@ AbortSignal.prototype.addEventListener = function (type, ...args) {
             ...process.env,
             BUN_CONFIG_REGISTRY: registry.url.href,
             BUN_INSTALL_CACHE_DIR: join(workspace, "json-cancel-cache"),
+            HESPERIA_CREATOR_CANCELLATION_TRACE: cancellationTracePath,
           },
           installerStarted,
+          cancellationTracePreload,
         );
 
         expect(terminal.interruptBytes).toBe(1);
         expect(terminal.terminalExitObserved).toBe(true);
+
+        const childEvents = await readFile(cancellationTracePath, "utf8").catch((error: unknown) =>
+          error instanceof Error ? "unavailable: " + error.message : String(error),
+        );
+
+        console.error("Creator JSON cancellation process events", {
+          exitCode: terminal.exitCode,
+          interruptBytes: terminal.interruptBytes,
+          interruptAt: terminal.interruptAt,
+          creatorSignalCode: terminal.creatorSignalCode,
+          terminalExitObserved: terminal.terminalExitObserved,
+          terminalExitCode: terminal.terminalExitCode,
+          terminalExitSignal: terminal.terminalExitSignal,
+          childEvents,
+        });
         cancelled = terminal;
       }
 
@@ -883,6 +961,8 @@ AbortSignal.prototype.addEventListener = function (type, ...args) {
           status: knownStatus ? status : "unknown",
           reportedInstallation: Object.hasOwn(cancelledResult, "installation"),
           reportedInstaller: Object.hasOwn(cancelledResult, "installer"),
+          message:
+            typeof cancelledResult.message === "string" ? cancelledResult.message : undefined,
         });
       }
 
