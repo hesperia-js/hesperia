@@ -29,7 +29,7 @@ RAW_CREATOR_GATE_TIMEOUT_SECONDS = 15
 TRACE_TIMESTAMP_RE = re.compile(r"^(\d+)(?:\.(\d+))?\s+")
 EXIT_RE = re.compile(r"\+\+\+ exited with (\d+) \+\+\+$")
 SIGNAL_RE = re.compile(r"\+\+\+ killed by (SIG[A-Z0-9]+)(?: \(.*\))? \+\+\+$")
-SPAWN_RE = re.compile(r"\b(clone3?|fork|vfork)\(.*\)\s+=\s+(\d+)(?:\s|$)")
+SPAWN_RE = re.compile(r"^(?:\d+(?:\.\d+)?\s+)?(clone3?|fork|vfork)\(.*\)\s+=\s+(\d+)(?:\s|$)")
 EXEC_RE = re.compile(r'^(?:\d+(?:\.\d+)?\s+)?execve\("((?:[^"\\]|\\.)*)",')
 SUCCESSFUL_EXEC_RE = re.compile(r"(?:^|\s)(?:execve\(|<\.\.\. execve resumed>).*\)\s+=\s+0(?:\s|$)")
 SUCCESSFUL_EXECVEAT_RE = re.compile(r"(?:^|\s)(?:execveat\(|<\.\.\. execveat resumed>).*\)\s+=\s+0(?:\s|$)")
