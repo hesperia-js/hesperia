@@ -3814,6 +3814,145 @@ class InstalledHesperiaRoleTests(unittest.TestCase):
             observe({**original_image, "ppid": new_parent_pid}, live=True)
 
 
+    def test_installed_gui_live_parent_sample_stays_unadmitted_until_traced_exit(self) -> None:
+        strace = shutil.which("strace")
+        self.assertIsNotNone(strace, "the Linux observer owner requires the prepared strace runtime")
+
+        with tempfile.TemporaryDirectory() as temporary, contextlib.ExitStack() as descriptors:
+            root = pathlib.Path(temporary)
+            cli = root / "waiting-cli.py"
+            gui_script = root / "gui.py"
+            executable = os.path.realpath(sys.executable)
+            expected = {
+                "codeExecutable": executable,
+                "codeCliScript": str(cli),
+                "acceptanceDriver": str(root / "driver"),
+                "host": str(root / "host.js"),
+                "userData": str(root / "user"),
+                "extensions": str(root / "extensions"),
+                "hostPidFile": str(root / "no-host-pid"),
+                "languageServerEntry": str(root / "language-server.js"),
+                "eslintServerEntry": str(root / "eslint-server.js"),
+            }
+            flags = [
+                "--wait",
+                f"--extensionDevelopmentPath={expected['acceptanceDriver']}",
+                f"--extensionTestsPath={expected['host']}",
+                f"--user-data-dir={expected['userData']}",
+                f"--extensions-dir={expected['extensions']}",
+            ]
+            cli_read, cli_release = os.pipe()
+            gui_read, gui_release = os.pipe()
+
+            for fd in (cli_read, cli_release, gui_read, gui_release):
+                descriptors.callback(os.close, fd)
+
+            cli.write_text(
+                "import os, sys\n"
+                "cli_read, gui_read = map(int, sys.argv[1:3])\n"
+                "if os.fork() == 0:\n"
+                "    os.execv(sys.executable, [sys.executable, sys.argv[3], "
+                "str(os.getppid()), str(gui_read), *sys.argv[4:]])\n"
+                "os.read(cli_read, 1)\n",
+                encoding="utf-8",
+            )
+            gui_script.write_text(
+                "import os, sys\n"
+                "os.write(1, f'{sys.argv[1]} {os.getpid()}\\n'.encode())\n"
+                "os.read(int(sys.argv[2]), 1)\n",
+                encoding="utf-8",
+            )
+            prefix = installed_eslint.TRACE_PREFIX
+            process = subprocess.Popen(
+                [
+                    strace, "-ff", "-ttt", "-v", "-s", "8192", "-e", "trace=%process",
+                    "-o", str(root / prefix), "--",
+                    executable, str(cli), str(cli_read), str(gui_read), str(gui_script), *flags,
+                ],
+                pass_fds=(cli_read, gui_read),
+                stdout=subprocess.PIPE,
+                start_new_session=True,
+            )
+
+            try:
+                self.assertIsNotNone(process.stdout)
+                self.assertTrue(select.select([process.stdout], [], [], 5)[0])
+                cli_pid, gui_pid = map(int, process.stdout.readline().split())
+                generations, roles, tid_groups = {}, {}, {}
+
+                def observe_gui() -> None:
+                    with mock.patch.object(installed_eslint, "observation_pids", return_value=(gui_pid,)):
+                        installed_eslint.observe_roles(observer, expected, generations, roles, tid_groups)
+
+                observe_gui()
+                self.assertEqual(roles, {"code-gui": gui_pid})
+                generation = generations[gui_pid]
+                descriptors.callback(os.close, generation.pidfd)
+                initial = generation._complete_sample()
+                self.assertIsNotNone(initial)
+                self.assertEqual(generation.ppid, cli_pid)
+                os.write(cli_release, b"x")
+
+                deadline = time.monotonic() + 5
+
+                while True:
+                    trace = observer.scan_trace(root, prefix)
+                    creator_closed = observer.raw_process_group_if_complete(cli_pid, trace, tid_groups)
+                    adopted = observer.read_proc_kernel_identity(gui_pid, "live installed GUI fixture")
+
+                    if creator_closed is not None and adopted["ppid"] == 1:
+                        break
+
+                    if time.monotonic() >= deadline:
+                        self.fail("The waiting CLI did not produce a traced exit and live PID 1 adoption")
+
+                    time.sleep(0.001)
+
+                self.assertFalse(generation.check_exit())
+                observe_gui()
+                observe_gui()
+                self.assertFalse(generation.check_exit())
+                self.assertEqual(generation.ppid, cli_pid)
+                self.assertEqual([parent["pid"] for parent in generation.parents], [cli_pid])
+                self.assertIsNone(generation._complete_sample())
+                self.assertEqual(generation._terminal_sample, initial)
+                pending = generation.installedGuiDeferredParentSample
+                self.assertEqual(pending["identity"]["ppid"], 1)
+                self.assertEqual(pending["namespaceInit"]["pid"], 1)
+
+                def verify(trace: dict[str, Any]) -> dict[str, Any]:
+                    creator, = trace["creations"][gui_pid]
+                    cli_exec = observer.latest_native_exec(cli_pid, trace, tid_groups, generations, executable)
+                    gui_exec = observer.latest_native_exec(gui_pid, trace, tid_groups, generations, executable)
+                    self.assertIsNotNone(cli_exec)
+                    self.assertIsNotNone(gui_exec)
+                    return installed_eslint.verify_gui_terminal_parent_change(
+                        observer, generation, creator, cli_exec, gui_exec, trace, tid_groups,
+                        deferred_live=pending,
+                    )
+
+                with self.assertRaisesRegex(observer.CaptureError, "incomplete traced TID closure"):
+                    verify(observer.scan_trace(root, prefix))
+
+                os.write(gui_release, b"x")
+                self.assertEqual(process.wait(timeout=5), 0)
+                self.assertTrue(observer.pidfd_ready(generation.pidfd))
+                trace = observer.scan_trace(root, prefix, final=True)
+                observer.validate_complete_raw_process_tree(trace)
+                proof = verify(trace)
+                self.assertEqual(proof["originalCreator"]["pid"], cli_pid)
+                self.assertEqual(proof["identity"]["pid"], gui_pid)
+            finally:
+                if process.poll() is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+
+                    process.wait(timeout=5)
+
+                if process.stdout is not None:
+                    process.stdout.close()
+
+
 class TracedFilesTests(unittest.TestCase):
     def test_same_lexical_path_repeated_by_one_glob_is_one_pid(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

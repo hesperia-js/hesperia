@@ -541,6 +541,44 @@ def defer_gui_terminal_parent_change(
     return evidence
 
 
+def defer_gui_live_parent_sample(
+    observer: Any,
+    generation: Any,
+    proc: dict[str, Any],
+    sample_started_ns: int,
+    sample_finished_ns: int,
+) -> None:
+    prior = generation._complete_sample()
+    creator = getattr(generation, "installedGuiWaitingCreator", None)
+
+    if (
+        prior is None
+        or creator is None
+        or generation.parent_transitions
+        or creator["identity"]["pid"] != generation.ppid
+        or prior[0]["ppid"] != generation.ppid
+        or prior[0]["nspid"] != [generation.pid]
+        or prior[0]["nstgid"] != [generation.pid]
+        or proc != {**prior[0], "ppid": 1}
+        or not prior[2] <= sample_started_ns <= sample_finished_ns
+    ):
+        raise observer.CaptureError("Installed Code GUI live parent sample did not preserve its original image")
+
+    try:
+        namespace_init = read_namespace_init(observer)
+    except OSError as error:
+        raise observer.CaptureError("Installed Code GUI live parent sample could not identify PID 1") from error
+
+    generation.mark_image_incomplete()
+    generation._terminal_sample = prior
+    generation.installedGuiDeferredParentSample = {
+        "identity": dict(proc),
+        "sampleStartedNs": sample_started_ns,
+        "sampleFinishedNs": sample_finished_ns,
+        "namespaceInit": namespace_init,
+    }
+
+
 def verify_gui_terminal_parent_change(
     observer: Any,
     generation: Any,
@@ -549,9 +587,11 @@ def verify_gui_terminal_parent_change(
     gui_exec: dict[str, Any],
     trace: dict[str, Any],
     tid_groups: dict[int, int],
+    *,
+    deferred_live: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     creator = generation.installedGuiWaitingCreator
-    observation = generation.installedGuiTerminalParentChange
+    observation = generation.installedGuiTerminalParentChange if deferred_live is None else deferred_live
     parent = creator["identity"]
     old_pid = generation.ppid
     parent_members, parent_terminal_ns = observer.raw_process_group_closure(old_pid, trace, tid_groups)
@@ -560,6 +600,7 @@ def verify_gui_terminal_parent_change(
     if (
         parent["pid"] != old_pid
         or parent["tgid"] != old_pid
+        or (deferred_live is not None and observation["sampleFinishedNs"] >= gui_terminal_ns)
         or parent["startTicks"] <= 0
         or not observer.raw_process_creation_is_supported(creator_edge)
         or observer.raw_trace_tgid(creator_edge["parentTid"], trace) != old_pid
@@ -883,6 +924,7 @@ def observe_roles(
                     continue
 
             gui_sample_started_ns = time.time_ns() if roles.get("code-gui") == pid else None
+            deferred_gui = getattr(generation, "installedGuiDeferredParentSample", None)
 
             try:
                 proc, started_ns, finished_ns = observer.sample_proc(
@@ -893,6 +935,13 @@ def observe_roles(
                 observer.validate_retained_generation(
                     proc, pid, generation.start_ticks, "installed ESLint process resample"
                 )
+
+                if deferred_gui is not None:
+                    if proc != deferred_gui["identity"]:
+                        raise observer.CaptureError(f"Retained Code GUI changed its deferred image or parent: {pid}")
+
+                    continue
+
                 if hasattr(generation, "installedHesperiaTerminalParentSample"):
                     raise observer.CaptureError(
                         f"Installed Hesperia zombie regained a live image: PID {pid}"
@@ -933,6 +982,10 @@ def observe_roles(
 
                     generation.observe(proc, started_ns, finished_ns)
                 elif proc["ppid"] != generation.ppid:
+                    if proc["ppid"] == 1 and [role for role, owner in roles.items() if owner == pid] == ["code-gui"]:
+                        defer_gui_live_parent_sample(observer, generation, proc, started_ns, finished_ns)
+                        continue
+
                     record_late_eslint_parent_transition(
                         observer,
                         generation,
@@ -969,6 +1022,14 @@ def observe_roles(
                     if incomplete is not None:
                         generation.installedIncompleteExecutableSample = None
             except observer.IncompleteProcExecutable as error:
+                if deferred_gui is not None:
+                    observer.validate_retained_generation(error.proc, pid, generation.start_ticks, error.stage)
+
+                    if error.proc["ppid"] != 1 or not generation.check_exit():
+                        raise
+
+                    continue
+
                 if hasattr(generation, "installedHesperiaTerminalParentSample"):
                     raise observer.CaptureError(
                         f"Installed Hesperia zombie regained a partial live image: PID {pid}"
@@ -1050,6 +1111,12 @@ def observe_roles(
 
                 generation.check_exit()
             except observer.ZombieProcSample as error:
+                if deferred_gui is not None:
+                    observer.defer_verified_zombie(
+                        generation, error.proc, deferred_gui["identity"], "deferred installed Code GUI resample"
+                    )
+                    continue
+
                 matching_roles = [name for name, role_pid in roles.items() if role_pid == pid]
 
                 if len(matching_roles) == 1:
@@ -1851,6 +1918,14 @@ def run_traced(
             if getattr(gui_generation, "installedGuiTerminalParentChange", None) is not None:
                 gui["verifiedTerminalParentChange"] = verify_gui_terminal_parent_change(
                     observer, gui_generation, gui_creators[0], cli_exec, gui_exec, trace, tid_groups
+                )
+
+            deferred_gui_sample = getattr(gui_generation, "installedGuiDeferredParentSample", None)
+
+            if deferred_gui_sample is not None:
+                gui["verifiedExitAfterLiveParentSample"] = verify_gui_terminal_parent_change(
+                    observer, gui_generation, gui_creators[0], cli_exec, gui_exec, trace, tid_groups,
+                    deferred_live=deferred_gui_sample,
                 )
 
             incomplete_gui_sample = getattr(gui_generation, "installedIncompleteExecutableSample", None)
