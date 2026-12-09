@@ -21,6 +21,10 @@ import {
   readTargetedBuild,
 } from "../../packages/hosting/src/index.ts";
 import { readRetainedManagedBuild } from "../../packages/hosting/src/internal/index.ts";
+import {
+  classifyBrowserStaticPath,
+  readBrowserStaticRouting,
+} from "../../packages/hosting/src/static-routing.ts";
 import { startProcessDiagnostics } from "./fixtures/drivers/process-diagnostics.mjs";
 import { captureRejection } from "./capture-rejection.ts";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
@@ -525,6 +529,139 @@ export default route({ load: () => "server", render: {
       mount: "unknown",
       generatedAssetRoot: "unknown",
     });
+  });
+
+  test("keeps public, routed and generated responses distinct at a shared pathname", async () => {
+    const root = await temporaryProject();
+    const route = join(root, "src", "routes", "[prefix]", "[file]");
+    const output = join(root, ".hesperia", "build");
+    const recordPath = join(output, "hesperia-build.json");
+    const applicationOrigin = "https://app.example.test";
+    const assetOrigin = "https://static.example.test";
+    const pathname = "/shop/deploy/startup.js";
+    const applicationURL = applicationOrigin + pathname;
+    const startupURL = assetOrigin + pathname;
+    const neighboringURL = applicationOrigin + "/shop/deploy/neighbor";
+    const publicBytes = "// captured public startup file";
+
+    await mkdir(route, { recursive: true });
+    await mkdir(join(root, "public", "deploy"), { recursive: true });
+    await writeFile(join(root, "public", "deploy", "startup.js"), publicBytes);
+    await writeBrowserStaticPolicy(root);
+    await writeFile(
+      join(root, "hesperia.config.json"),
+      JSON.stringify({
+        mountURL: "/shop",
+        target: { version: 1, runtime: "browser", profile: "static" },
+      }),
+    );
+    await writeFile(
+      join(root, "app.tsx"),
+      "export default function App(props: { children: () => unknown }) { return <html><head></head><body>{props.children()}</body></html>; }",
+    );
+    await writeFile(
+      join(route, "+page.tsx"),
+      "export default function Page() { return <main>Authored asset-like route</main>; }",
+    );
+
+    const built = await prepareBuild(root);
+
+    await writeBuild(root, built);
+    const previous = await readFile(recordPath);
+    const overlapping = { baseURL: applicationOrigin + "/shop/deploy/" };
+
+    await expect(writeBuild(root, built, { generatedAssets: overlapping })).rejects.toThrow(
+      `applicationOrigin is required for ambiguous generated destination: ${pathname}`,
+    );
+    expect(await readFile(recordPath)).toEqual(previous);
+
+    await expect(
+      writeBuild(root, built, { applicationOrigin, generatedAssets: overlapping }),
+    ).rejects.toThrow(`Generated resource collides with captured public file: ${pathname}`);
+    expect(await readFile(recordPath)).toEqual(previous);
+
+    await expect(
+      writeBuild(root, built, {
+        applicationOrigin,
+        generatedAssets: { baseURL: applicationOrigin + "/shop/routes-only/" },
+      }),
+    ).rejects.toThrow(
+      "Generated resource collides with captured page: /shop/routes-only/startup.js",
+    );
+    expect(await readFile(recordPath)).toEqual(previous);
+
+    await writeBuild(root, built, {
+      applicationOrigin,
+      generatedAssets: { baseURL: assetOrigin + "/shop/deploy/" },
+    });
+
+    const captured = await readTargetedBuild(output);
+
+    if (
+      !("deployment" in captured) ||
+      captured.control.kind !== "browser" ||
+      "serverFiles" in captured.inventory
+    ) {
+      throw new Error("Expected a browser/static V4 deployment record");
+    }
+
+    expect(captured.deployment).toMatchObject({
+      version: 2,
+      applicationOrigin,
+      mountPathname: "/shop",
+    });
+    const routing = await readBrowserStaticRouting(captured.inventory);
+
+    expect(classifyBrowserStaticPath(routing, new URL(applicationURL))).toEqual({
+      kind: "public",
+      urlPath: "/deploy/startup.js",
+    });
+    expect(classifyBrowserStaticPath(routing, new URL(neighboringURL))).toEqual({
+      kind: "page",
+      routeId: "/[prefix]/[file]",
+      status: 200,
+    });
+
+    const resource = await createTargetedHost(captured);
+
+    try {
+      const headers = { accept: "text/html" };
+      const publicFile = await resource.host.handle(new Request(applicationURL, { headers }));
+      const contents = await publicFile?.text();
+
+      expect(publicFile?.status).toBe(200);
+      expect(contents).toBe(publicBytes);
+
+      const page = await resource.host.handle(new Request(neighboringURL, { headers }));
+      const html = await page?.text();
+
+      expect(page?.status).toBe(200);
+      expect(page?.headers.get("content-type")).toBe("text/html; charset=utf-8");
+      expect(html).toContain(`src="${startupURL}"`);
+
+      const startup = await resource.host.handle(new Request(startupURL, { headers }));
+      const javascript = await startup?.text();
+
+      expect(startup?.status).toBe(200);
+      expect(startup?.headers.get("content-type")).toBe("text/javascript; charset=utf-8");
+      expect(javascript).toContain('await start("/shop",');
+
+      for (const [url, get] of [
+        [applicationURL, publicFile],
+        [neighboringURL, page],
+        [startupURL, startup],
+      ] as const) {
+        const head = await resource.host.handle(new Request(url, { method: "HEAD", headers }));
+
+        await head?.text();
+        expect(head?.status).toBe(200);
+        expect(head?.body).toBeNull();
+        expect(head?.headers.get("content-type")).toBe(get?.headers.get("content-type"));
+        expect(head?.headers.get("content-length")).toBe(get?.headers.get("content-length"));
+      }
+    } finally {
+      await resource.close();
+    }
   });
 
   test("browser preview serves retained assets at their published paths", async () => {
