@@ -701,15 +701,18 @@ export default defineConfig({
     expect(result.guards[0]!.code).not.toContain("serverOnly");
   });
 
-  test("refuses a standalone guard build when its selected runtime uses dynamic native execution", async () => {
+  test("refuses a standalone guard build when its selected runtime reaches a host capability", async () => {
     const root = await temporaryProject();
     const runtimeFilename = join(root, "unsafe-runtime.js");
 
-    await writeFile(runtimeFilename, 'export const runtime = () => eval("globalThis.process");\n');
+    await writeFile(runtimeFilename, "export const runtime = () => process.cwd();\n");
 
     const routeFilename = join(root, "src/routes/+route.ts");
-    const routeSource =
-      'import { route } from "hesperia/routing"; export default route({ guard: () => true });';
+    const routeSource = [
+      'import { route } from "hesperia/routing";',
+      "const guard = () => true;",
+      "export default route({ guard });",
+    ].join("\n");
     const result = await buildRouteGuards(
       { modules: [{ filename: routeFilename, source: routeSource }], routeFiles: [routeFilename] },
       { root, runtimeModule: runtimeFilename },
@@ -717,9 +720,14 @@ export default defineConfig({
 
     expect(result.guards).toStrictEqual([]);
 
-    expect(result.diagnostics).toEqual(
-      expect.arrayContaining([expect.objectContaining({ code: "HES-CAPABILITY-DYNAMIC" })]),
-    );
+    expect(result.diagnostics).toEqual([
+      expect.objectContaining({
+        code: "HES-CAPABILITY",
+        filename: expect.stringMatching(/(?:^|[\\/])unsafe-runtime\.js$/u),
+        message: expect.stringContaining("reaches host capability process"),
+        severity: "error",
+      }),
+    ]);
   });
 
   test("rejects dynamic guard imports whose selected module uses a host capability", async () => {

@@ -257,27 +257,46 @@ export async function runProjectWorker(
     stderr: "pipe",
   });
 
-  const abort = () => child.kill();
+  const retirementFailures: unknown[] = [];
+  let stopRequested = false;
+  const abort = () => {
+    if (stopRequested) return;
 
-  signal?.addEventListener("abort", abort, { once: true });
+    try {
+      child.kill();
+      stopRequested = true;
+    } catch (error) {
+      retirementFailures.push(error);
+    }
+  };
+  const exit = Promise.resolve().then(() => child.exited);
+  const stdout = Promise.resolve().then(() => new Response(child.stdout).text());
+  const stderr = Promise.resolve().then(() => new Response(child.stderr).text());
+  const retirement = Promise.allSettled([exit, stdout, stderr]);
+  let completed = false;
+  let operationFailed = false;
+  let operationFailure: unknown;
+  let value: unknown;
 
   try {
-    child.stdin.write(JSON.stringify(request));
+    signal?.addEventListener("abort", abort, { once: true });
+    signal?.throwIfAborted();
+    const input = (async () => {
+      child.stdin.write(JSON.stringify(request));
 
-    await child.stdin.end();
+      return child.stdin.end();
+    })();
+    const [, code, stdoutText, stderrText] = await Promise.all([input, exit, stdout, stderr]);
 
-    const [code, stdout, stderr] = await Promise.all([
-      child.exited,
-      new Response(child.stdout).text(),
-      new Response(child.stderr).text(),
-    ]);
-
+    completed = true;
     signal?.throwIfAborted();
 
-    const line = stdout.split(/\r?\n/u).findLast((item) => item.startsWith(PREFIX));
+    const line = stdoutText.split(/\r?\n/u).findLast((item) => item.startsWith(PREFIX));
 
     if (!line)
-      throw new Error(`Project worker returned no result (exit ${code}): ${stderr || stdout}`);
+      throw new Error(
+        `Project worker returned no result (exit ${code}): ${stderrText || stdoutText}`,
+      );
 
     const result = JSON.parse(line.slice(PREFIX.length)) as {
       readonly ok: boolean;
@@ -306,18 +325,42 @@ export async function runProjectWorker(
       throw new Error(error?.message ?? `Project worker exited ${code}`);
     }
 
-    if (code !== 0) throw new Error(`Project worker exited ${code}: ${stderr}`);
+    if (code !== 0) throw new Error(`Project worker exited ${code}: ${stderrText}`);
 
-    return result.value;
+    value = result.value;
   } catch (error) {
-    if (signal?.aborted) signal.throwIfAborted();
-
-    throw error;
+    operationFailed = true;
+    operationFailure = signal?.aborted ? signal.reason : error;
   } finally {
-    signal?.removeEventListener("abort", abort);
+    try {
+      signal?.removeEventListener("abort", abort);
+    } catch (error) {
+      retirementFailures.push(error);
+    }
 
-    child.kill();
+    if (!completed) abort();
+
+    for (const outcome of await retirement)
+      if (
+        outcome.status === "rejected" &&
+        (!operationFailed || !Object.is(outcome.reason, operationFailure))
+      )
+        retirementFailures.push(outcome.reason);
   }
+
+  if (operationFailed && retirementFailures.length)
+    throw new AggregateError(
+      [operationFailure, ...retirementFailures],
+      "Project worker operation and retirement failed",
+      { cause: operationFailure },
+    );
+
+  if (operationFailed) throw operationFailure;
+
+  if (retirementFailures.length)
+    throw new AggregateError(retirementFailures, "Project worker retirement failed");
+
+  return value;
 }
 
 /** Check a complete project while its executable configuration stays in the worker. */

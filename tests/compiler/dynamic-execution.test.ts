@@ -19,12 +19,23 @@ test.each([
   'export const value = eval("1");',
   'export const value = new Function("return 1")();',
   'export const value = Function("return 1")();',
+  'export const value = eval?.("1");',
   'const execute = eval; export const value = execute("1");',
+  'export function value() { const execute = eval; return execute("1"); }',
+  'export const value = Function.call(null, "return 1")();',
+  'export const value = Function.apply(null, ["return 1"])();',
+  'export const value = Function.bind(null, "return 1")()();',
+])("browser capability analysis leaves recognized native calls to lint policy: %s", (source) => {
+  expect(check(source)).toStrictEqual([]);
+});
+
+test.each([
+  'const execute = eval; export const value = [execute, execute("1")];',
+  'const execute = eval; export { execute }; export const value = execute("1");',
   'const Construct = Function; export const value = new Construct("return 1")();',
   'export const value = globalThis.eval("1");',
   'export const value = window["Function"]("return 1")();',
   'export const value = self.eval("1");',
-  'export const value = Function.bind(null, "return 1")();',
   'export const value = Function.prototype.constructor("return 1")();',
   'export const value = globalThis["Function"]["prototype"]["constructor"]("return 1")();',
   'const C = Function.prototype.constructor; export const value = C("return 1")();',
@@ -32,17 +43,15 @@ test.each([
   'const get = () => Function.prototype.constructor; export const value = get()("return 1")();',
   'let C; C = Function.prototype.constructor; export const value = C("return 1")();',
   'export const value = (() => {}).constructor("return 1")();',
-])("browser bindings reject native dynamic execution: %s", (source) => {
+])("browser capability analysis continues refusing indirect native execution: %s", (source) => {
   const diagnostics = check(source);
 
-  expect(diagnostics).toEqual(
-    expect.arrayContaining([
-      expect.objectContaining({
-        code: "HES-CAPABILITY-DYNAMIC",
-        filename: "api.ts",
-        severity: "error",
-      }),
-    ]),
+  expect(diagnostics).toContainEqual(
+    expect.objectContaining({
+      code: "HES-CAPABILITY-DYNAMIC",
+      filename: "api.ts",
+      severity: "error",
+    }),
   );
 
   expect(diagnostics.some((item) => item.message.includes("app.tsx -> ./api.ts"))).toBe(true);
