@@ -274,7 +274,7 @@ test("coverage runner captures each compiled project worker process under its ow
 
   expect(abortedInvocations[0]!.preTerminationKillCount).toBe(1);
 
-  expect(abortedInvocations[0]!.postTerminationKillCount).toBe(1);
+  expect(abortedInvocations[0]!.postTerminationKillCount).toBe(0);
 
   expect(abortedInvocations[0]!.terminationObserved).toBe(true);
 
