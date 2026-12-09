@@ -553,6 +553,56 @@ test("retains the completed scaffold when a real installer fails", async () => {
   }
 }, 45_000);
 
+test("reports complete retirement when starting the installer throws", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-create-installer-start-failure-"));
+  const destination = join(root, "application");
+  const launchError = new Error("Installer launch refused");
+  const originalSpawn = Bun.spawn;
+  let launchAttempts = 0;
+  const spawnSpy = spyOn(Bun, "spawn").mockImplementation(((...args: unknown[]) => {
+    const [command, options] = args;
+
+    if (
+      Array.isArray(command) &&
+      command[0] === process.execPath &&
+      command[1] === "install" &&
+      typeof options === "object" &&
+      options !== null &&
+      "cwd" in options &&
+      options.cwd === destination
+    ) {
+      launchAttempts++;
+      throw launchError;
+    }
+
+    return Reflect.apply(originalSpawn, Bun, args);
+  }) as typeof Bun.spawn);
+
+  try {
+    const result = await executeCreator(
+      resolveCreator({ destination, hostIntegration: "none", install: true }),
+      {
+        signal: new AbortController().signal,
+        installerOutput: { stdout: process.stdout.fd, stderr: process.stderr.fd },
+      },
+    );
+
+    expect(launchAttempts).toBe(1);
+    expect(result).toMatchObject({
+      status: "failed",
+      message: launchError.message,
+      projectRoot: destination,
+      retirement: "complete",
+      cleanup: { status: "retained", retainedPaths: [destination] },
+    });
+    expect(result).not.toHaveProperty("installer");
+    expect(await readFile(join(destination, "app.tsx"), "utf8")).toContain("application");
+  } finally {
+    spawnSpy.mockRestore();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 45_000);
+
 test("does not start an installer cancelled by its progress callback", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-create-installer-cancel-"));
   const destination = join(root, "application");
