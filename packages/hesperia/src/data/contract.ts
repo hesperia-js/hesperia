@@ -454,7 +454,12 @@ function linkAbortSignals(
 function rejectOnAbort<T>(operation: PromiseLike<T>, signal: AbortSignal | undefined): Promise<T> {
   if (signal === undefined) return Promise.resolve(operation);
 
-  if (signal.aborted) return Promise.reject(signal.reason ?? cancellationReason());
+  if (signal.aborted) {
+    // The mutation can abort the caller before returning its original operation.
+    void Promise.resolve(operation).catch(() => undefined);
+
+    return Promise.reject(signal.reason ?? cancellationReason());
+  }
 
   return new Promise<T>((resolve, reject) => {
     let active = true;
