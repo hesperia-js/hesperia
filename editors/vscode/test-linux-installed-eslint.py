@@ -35,7 +35,7 @@ COLD_HOST_SHA256 = "a704f0f36d07004396d49084312c05871dd911fe156a416e4f5de462ceda
 PAGE_BEFORE_SHA256 = "02a1ff39c54db3d07af65389d14fceda08fec00cd2269a02d9f97534cd50d7f7"
 PAGE_AFTER_SHA256 = "2d7caf8104734e502bd33cbaea1252e436a331ff5833172ecda5902115a37ba5"
 ESLINT_CONFIG_SHA256 = "77e9af6851fadbb4f05a9a1569410c3b011af83c0e5b0ac2943cf93208d315a4"
-OBSERVER_SHA256 = "bdebae4f794516987ecb6183b208f89316a91ba82b3a3b76d7586463263b205f"
+OBSERVER_SHA256 = "599663e2a350bd2c29ddbe3dd76e2be8a43dd1df8ac068d7c565ec7f2f8e9ccc"
 TRACE_PREFIX = "installed-native-eslint-trace"
 INSTALL_TIMEOUT_SECONDS = 60
 EDITOR_TIMEOUT_SECONDS = 120
@@ -270,6 +270,32 @@ def read_namespace_init(observer: Any) -> dict[str, Any]:
         },
     }
 
+def cancelled_process_creator_in_group(
+    observer: Any,
+    host_pid: int,
+    trace: dict[str, Any],
+    tid_groups: dict[int, int],
+) -> bool:
+    return any(
+        tid_groups.get(tid) == host_pid or observer.raw_trace_tgid(tid, trace) == host_pid
+        for tid in trace["cancelledProcessCreatorTids"]
+    )
+
+
+def original_host_group_closed_before_sample(
+    observer: Any,
+    host_pid: int,
+    trace: dict[str, Any],
+    tid_groups: dict[int, int],
+    sample_started_ns: int,
+) -> bool:
+    if cancelled_process_creator_in_group(observer, host_pid, trace, tid_groups):
+        return False
+
+    closure = observer.raw_process_group_if_complete(host_pid, trace, tid_groups)
+    return closure is not None and closure[1] < sample_started_ns
+
+
 def record_late_eslint_parent_transition(
     observer: Any,
     generation: Any,
@@ -277,7 +303,9 @@ def record_late_eslint_parent_transition(
     generations: dict[int, Any],
     host_marker: tuple[int, int] | None,
     observed_proc: dict[str, Any],
-) -> dict[str, Any]:
+    trace_directory: pathlib.Path | None,
+    tid_groups: dict[int, int],
+) -> dict[str, Any] | None:
     previous = generation.current_proc
     host_pid = roles.get("extension-host")
     host = generations.get(host_pid) if host_pid is not None else None
@@ -332,8 +360,40 @@ def record_late_eslint_parent_transition(
     ):
         refuse("transition is outside the one retained ESLint child from the marked extension host to PID 1")
 
-    if host.check_exit() is not True or host.ready_at is None or generation.check_exit():
+    deferred = getattr(generation, "installedEslintDeferredParentSample", None)
+    if deferred is not None and deferred != observed_proc:
+        refuse("the retained ESLint child changed while its parent sample was pending")
+
+    def defer_parent_sample() -> None:
+        if (
+            previous["executablePath"] != observed_proc["executablePath"]
+            or previous["argv"] != observed_proc["argv"]
+        ):
+            refuse("the retained ESLint child image changed before its original Host closure")
+
+        generation.installedEslintDeferredParentSample = {
+            **observed_proc, "argv": list(observed_proc["argv"])
+        }
+
+    is_eslint = roles.get("eslint-language-server") == generation.pid
+    if is_eslint and trace_directory is None:
+        refuse("the original Host raw process-group closure has no live trace source")
+
+    host_ready = host.check_exit()
+    if is_eslint and host_ready is False:
+        defer_parent_sample()
+        return None
+
+    if host_ready is not True or host.ready_at is None or generation.check_exit():
         refuse("original host was not retired or the same ESLint PIDFD was not live at the transition")
+
+    if is_eslint:
+        trace = observer.scan_trace(trace_directory, TRACE_PREFIX)
+        if not original_host_group_closed_before_sample(
+            observer, host.pid, trace, tid_groups, time.time_ns(),
+        ):
+            defer_parent_sample()
+            return None
 
     try:
         capture_started_ns = time.time_ns()
@@ -378,6 +438,9 @@ def record_late_eslint_parent_transition(
             for key in ("pid", "tgid", "startTicks", "ppid")
         )
         or first_proc["ppid"] != 1
+        or (deferred is not None and any(
+            sample != deferred for sample in (first_proc, after_proc)
+        ))
         or generation.check_exit()
     ):
         refuse("child or namespace init identity changed during the live parent sample")
@@ -416,6 +479,8 @@ def record_late_eslint_parent_transition(
     }
     generation.observe(after_proc, after_started_ns, after_finished_ns)
     generation.parent_transitions.append(transition)
+    if deferred is not None:
+        del generation.installedEslintDeferredParentSample
 
     return transition
 
@@ -904,6 +969,8 @@ def observe_roles(
     tid_groups: dict[int, int],
     preferred_pid: int | None = None,
     normal_stop: tuple[Any, Any] | None = None,
+    *,
+    trace_directory: pathlib.Path | None = None,
 ) -> None:
     try:
         host_generation = read_host_generation(pathlib.Path(expected["hostPidFile"]))
@@ -913,8 +980,12 @@ def observe_roles(
     for pid in observation_pids(preferred_pid):
         if pid in generations:
             generation = generations[pid]
+            deferred_eslint = getattr(generation, "installedEslintDeferredParentSample", None)
 
             if generation.check_exit():
+                if deferred_eslint is not None:
+                    raise observer.CaptureError(f"Retained ESLint child {pid} exited before its fresh parent sample")
+
                 continue
 
             # The normal stop has its own PIDFD and raw exit checks after a complete live image.
@@ -981,7 +1052,7 @@ def observe_roles(
                         )
 
                     generation.observe(proc, started_ns, finished_ns)
-                elif proc["ppid"] != generation.ppid:
+                elif proc["ppid"] != generation.ppid or deferred_eslint is not None:
                     if proc["ppid"] == 1 and [role for role, owner in roles.items() if owner == pid] == ["code-gui"]:
                         defer_gui_live_parent_sample(observer, generation, proc, started_ns, finished_ns)
                         continue
@@ -993,6 +1064,8 @@ def observe_roles(
                         generations,
                         host_generation,
                         proc,
+                        trace_directory,
+                        tid_groups,
                     )
                 else:
                     incomplete = getattr(generation, "installedIncompleteExecutableSample", None)
@@ -1714,7 +1787,8 @@ def run_traced(
                 )
                 try:
                     observe_roles(
-                        observer, expected_roles, generations, roles, tid_groups, preferred_pid, pending_stop
+                        observer, expected_roles, generations, roles, tid_groups, preferred_pid,
+                        pending_stop, trace_directory=trace_directory,
                     )
                 except observer.CaptureError as error:
                     observation_error = str(error)
@@ -1835,6 +1909,12 @@ def run_traced(
                 raise observer.CaptureError(f"{role} has no complete raw exit plus retained PIDFD readiness")
 
         try:
+            eslint_generation = generations[roles[native_role]]
+            if getattr(eslint_generation, "installedEslintDeferredParentSample", None) is not None:
+                raise observer.CaptureError(
+                    "Retained ESLint child finished without a fresh parent sample after its original Host retired"
+                )
+
             owner_processes = {
                 role: observer.process_event(
                     generations[pid],
@@ -1854,7 +1934,6 @@ def run_traced(
                     owner_processes[role]["verifiedZombieSample"] = zombie_sample
 
             receipt["ownerProcesses"] = owner_processes
-            eslint_generation = generations[roles[native_role]]
 
             retained_host = generations[roles["extension-host"]]
             eslint_creator = owner_processes[native_role]["creator"]
@@ -1866,6 +1945,11 @@ def run_traced(
                         retained_host.start_ticks,
                     ):
                         raise observer.CaptureError("Installed ESLint late parent proof lost the exact host marker")
+
+                    if native_role == "eslint-language-server" and cancelled_process_creator_in_group(
+                        observer, retained_host.pid, trace, tid_groups,
+                    ):
+                        raise observer.CaptureError("Original Host group has an unresolved cancelled process creator")
 
                     owner_processes[native_role]["lateParentTransition"] = (
                         observer.validate_late_parent_transition(

@@ -3637,6 +3637,163 @@ os.read(0, 1)
                     os.close(generation.pidfd)
 
 
+    def test_eslint_parent_reparent_wait_requires_a_fresh_live_child(self) -> None:
+        strace = shutil.which("strace")
+        self.assertIsNotNone(strace, "the Linux observer owner requires the prepared strace runtime")
+        host_script = r"""import os, sys
+
+host_fd, child_fd = map(int, sys.argv[1:3])
+if os.fork() == 0:
+    os.execv(
+        sys.executable,
+        [sys.executable, "-c",
+         "import os, sys; print(os.getppid(), os.getpid(), flush=True); os.read(int(sys.argv[1]), 1)",
+         str(child_fd), sys.argv[3]],
+    )
+os.read(host_fd, 1)
+"""
+
+        for retire_child_while_pending in (False, True):
+            with (
+                self.subTest(retire_child_while_pending=retire_child_while_pending),
+                tempfile.TemporaryDirectory() as temporary,
+                contextlib.ExitStack() as cleanup,
+            ):
+                root = pathlib.Path(temporary)
+                host_read, host_release = os.pipe()
+                child_read, child_release = os.pipe()
+                for fd in (host_read, host_release, child_read, child_release):
+                    cleanup.callback(os.close, fd)
+
+                executable = os.path.realpath(sys.executable)
+                marker = root / "host-generation.txt"
+                entry = str(root / "eslintServer.js")
+                prefix = installed_eslint.TRACE_PREFIX
+                process = subprocess.Popen(
+                    [
+                        strace, "-ff", "-ttt", "-v", "-s", "8192", "-e", "trace=%process",
+                        "-o", str(root / prefix), "--",
+                        executable, "-c", host_script, str(host_read), str(child_read), entry,
+                    ],
+                    pass_fds=(host_read, child_read),
+                    stdout=subprocess.PIPE,
+                    start_new_session=True,
+                )
+                expected = {
+                    "codeExecutable": executable,
+                    "codeCliScript": str(root / "code-cli.js"),
+                    "acceptanceDriver": str(root / "driver"),
+                    "host": str(root / "host.js"),
+                    "userData": str(root / "user"),
+                    "extensions": str(root / "extensions"),
+                    "hostPidFile": str(marker),
+                    "languageServerEntry": str(root / "language-server.js"),
+                    "eslintServerEntry": entry,
+                }
+                generations, roles, tid_groups = {}, {}, {}
+
+                def sample_roles(pids: tuple[int, ...]) -> None:
+                    with mock.patch.object(installed_eslint, "observation_pids", return_value=pids):
+                        installed_eslint.observe_roles(
+                            observer, expected, generations, roles, tid_groups, trace_directory=root,
+                        )
+
+                try:
+                    self.assertIsNotNone(process.stdout)
+                    self.assertTrue(select.select([process.stdout], [], [], 5)[0])
+                    host_pid, child_pid = map(int, process.stdout.readline().split())
+                    identity = observer.read_proc_kernel_identity(host_pid, "ESLint deferred fixture Host")
+                    marker.write_text(f"{host_pid} {identity['startTicks']}\n", encoding="ascii")
+
+                    sample_roles((host_pid, child_pid))
+                    self.assertEqual(roles, {"extension-host": host_pid, "eslint-language-server": child_pid})
+                    host = generations[host_pid]
+                    child = generations[child_pid]
+                    original = child.current_proc
+                    self.assertIsNotNone(original)
+                    self.assertEqual(original["ppid"], host_pid)
+                    open_host_trace = observer.scan_trace(root, prefix)
+                    self.assertIsNone(observer.raw_process_group_if_complete(host_pid, open_host_trace, tid_groups))
+
+                    os.write(host_release, b"x")
+                    deadline = time.monotonic() + 5
+                    while True:
+                        current = observer.read_proc_kernel_identity(child_pid, "retained ESLint fixture server")
+                        trace = observer.scan_trace(root, prefix)
+                        closed = observer.raw_process_group_if_complete(host_pid, trace, tid_groups)
+                        if current["ppid"] == 1 and closed is not None and host.check_exit():
+                            break
+
+                        if time.monotonic() >= deadline:
+                            self.fail("The traced Host did not close while its retained server was live under PID 1")
+
+                        time.sleep(0.001)
+
+                    self.assertFalse(child.check_exit())
+
+                    # Delay only the retained Host's first readiness result.
+                    with mock.patch.object(host, "check_exit", return_value=False):
+                        sample_roles((child_pid,))
+
+                    self.assertFalse(child.parent_transitions)
+                    self.assertIs(child.current_proc, original)
+                    self.assertEqual(child.installedEslintDeferredParentSample["ppid"], 1)
+
+                    if retire_child_while_pending:
+                        os.write(child_release, b"x")
+                        self.assertEqual(process.wait(timeout=5), 0)
+                        with self.assertRaisesRegex(
+                            observer.CaptureError, "exited before its fresh parent sample",
+                        ):
+                            sample_roles((child_pid,))
+
+                        self.assertFalse(child.parent_transitions)
+                        self.assertIs(child.current_proc, original)
+                        continue
+
+                    with mock.patch.object(observer, "scan_trace", return_value=open_host_trace):
+                        sample_roles((child_pid,))
+
+                    self.assertFalse(child.parent_transitions)
+                    self.assertIs(child.current_proc, original)
+                    sample_roles((child_pid,))
+                    self.assertFalse(hasattr(child, "installedEslintDeferredParentSample"))
+                    transition, = child.parent_transitions
+                    self.assertEqual(transition["childPid"], child_pid)
+                    self.assertEqual(transition["originalParentPid"], host_pid)
+                    self.assertEqual(transition["newParentPid"], 1)
+                    self.assertEqual(child.current_proc["startTicks"], original["startTicks"])
+
+                    os.write(child_release, b"x")
+                    self.assertEqual(process.wait(timeout=5), 0)
+                    final_trace = observer.scan_trace(root, prefix, final=True)
+                    _, raw_files = observer.trace_files_manifest(root, prefix)
+                    self.assertTrue(observer.confirm_traced_exit(host, final_trace, tid_groups))
+                    self.assertTrue(observer.confirm_traced_exit(child, final_trace, tid_groups))
+                    verified = observer.validate_late_parent_transition(
+                        child, host, transition, final_trace, tid_groups, raw_files,
+                    )
+                    self.assertEqual(verified["creator"]["parentPid"], host_pid)
+                    self.assertLess(
+                        verified["creatorGroup"]["terminalNs"],
+                        observer.utc_time_ns(verified["sampleStartedAt"]),
+                    )
+                finally:
+                    for fd in (host_release, child_release):
+                        os.write(fd, b"x")
+
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(process.pid, signal.SIGKILL)
+                        process.wait(timeout=5)
+                    finally:
+                        for generation in generations.values():
+                            os.close(generation.pidfd)
+                        if process.stdout is not None:
+                            process.stdout.close()
+
+
 class InstalledHesperiaRoleTests(unittest.TestCase):
     def test_inherited_server_argv_requires_the_marked_direct_parent(self) -> None:
         expected = {
@@ -4022,6 +4179,109 @@ class TracedFilesTests(unittest.TestCase):
 
 
 class RawProcessCreationParsingTests(unittest.TestCase):
+    def test_cancelled_process_creator_keeps_original_group_unproved(self) -> None:
+        creators = (
+            "clone(child_stack=NULL, flags=SIGCHLD)",
+            "clone3({flags=CLONE_VM|CLONE_VFORK}, 88)",
+            "fork()",
+            "vfork()",
+        )
+
+        for syscall in (*creators, "read(3, NULL, 1)"):
+            with self.subTest(syscall=syscall), tempfile.TemporaryDirectory() as temporary:
+                directory = pathlib.Path(temporary)
+                prefix = "native-process-trace"
+                (directory / f"{prefix}.4100").write_text(
+                    "100.000000 clone(child_stack=NULL, flags=CLONE_VM|CLONE_THREAD|SIGCHLD) = 4101\n"
+                    "100.005000 +++ exited with 0 +++\n",
+                    encoding="utf-8",
+                )
+                (directory / f"{prefix}.4101").write_text(
+                    f"100.001000 {syscall} <unfinished ...>\n"
+                    "100.003000 +++ exited with 0 +++\n",
+                    encoding="utf-8",
+                )
+                (directory / f"{prefix}.4200").write_text(
+                    "100.002000 exit_group(0) <unfinished ...>\n"
+                    "100.004000 +++ exited with 0 +++\n",
+                    encoding="utf-8",
+                )
+                (directory / f"{prefix}.4300").write_text(
+                    "100.002500 clone3({flags=CLONE_VM|CLONE_VFORK}, 88) <unfinished ...>\n"
+                    "100.004500 +++ exited with 0 +++\n",
+                    encoding="utf-8",
+                )
+
+                trace = observer.scan_trace(directory, prefix, final=True)
+                closure = observer.raw_process_group_if_complete(4100, trace, {})
+
+                self.assertIsNotNone(closure)
+                self.assertEqual(closure, ({4100, 4101}, 100_005_000_000))
+                self.assertFalse(
+                    installed_eslint.original_host_group_closed_before_sample(
+                        observer, 4100, trace, {}, closure[1]
+                    )
+                )
+
+                creator_cancelled = syscall in creators
+                self.assertEqual(
+                    installed_eslint.cancelled_process_creator_in_group(
+                        observer, 4100, trace, {}
+                    ),
+                    creator_cancelled,
+                )
+                self.assertEqual(
+                    installed_eslint.original_host_group_closed_before_sample(
+                        observer, 4100, trace, {}, 101_000_000_000
+                    ),
+                    not creator_cancelled,
+                )
+                self.assertTrue(
+                    installed_eslint.cancelled_process_creator_in_group(
+                        observer, 4100, trace, {4300: 4100}
+                    )
+                )
+
+    def test_exec_payload_does_not_create_process_edges(self) -> None:
+        argv = ["/fixture", "literal fork()", "clone(child_stack=NULL) = 999"]
+        environment = ["FIXTURE=vfork()"]
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = pathlib.Path(temporary)
+            (directory / "native-process-trace.4100").write_text(
+                '100.000000 execve("/launcher", ["launcher"], []) = 0\n'
+                "100.001000 clone(child_stack=NULL, flags=SIGCHLD <unfinished ...>\n"
+                "100.003000 <... clone resumed>) = 4101\n"
+                "100.007000 +++ exited with 0 +++\n",
+                encoding="utf-8",
+            )
+            (directory / "native-process-trace.4101").write_text(
+                f'100.004000 execve("/fixture", {json.dumps(argv)}, {json.dumps(environment)}) = 0\n'
+                "100.005000 +++ exited with 0 +++\n",
+                encoding="utf-8",
+            )
+            trace = observer.scan_trace(directory, "native-process-trace", final=True)
+            self.assertEqual(observer.validate_complete_raw_process_tree(trace), 4100)
+
+        self.assertEqual(set(trace["creations"]), {4101})
+        edge, = trace["creations"][4101]
+        self.assertEqual(edge["parentTid"], 4100)
+        self.assertEqual((edge["startNs"], edge["completionNs"]), (100_001_000_000, 100_003_000_000))
+        self.assertTrue(observer.raw_process_creation_is_supported(edge))
+        event, = trace["execs"][4101]
+        self.assertEqual(event["argv"], argv)
+
+    def test_zero_result_on_an_actual_creation_record_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = pathlib.Path(temporary)
+            (directory / "native-process-trace.4100").write_text(
+                "100.001000 clone(child_stack=NULL, flags=SIGCHLD) = 0\n",
+                encoding="utf-8",
+            )
+
+            with self.assertRaisesRegex(observer.CaptureError, "Invalid traced child PID"):
+                observer.scan_trace(directory, "native-process-trace", final=True)
+
     def test_final_clone_flags_are_admitted_without_widening_image_inheritance(self) -> None:
         """Parser-format fixtures only; these do not prove native provenance or admission."""
         trace_lines = (
