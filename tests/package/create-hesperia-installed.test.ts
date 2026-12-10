@@ -4,7 +4,19 @@ import { readPinnedAeoliaVersion, writePackageManifest } from "./package-manifes
 import { suppliedReleaseArchive } from "./release-candidate.ts";
 import { chromium } from "playwright";
 import { createRequire } from "node:module";
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import {
+  copyFile,
+  cp,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -548,6 +560,8 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
 
   const application = join(workspace, "Generated Frontend");
 
+  const targetlessApplication = join(workspace, "Targetless Frontend");
+
   const interactiveApplication = join(workspace, "Interactive Default Frontend");
 
   const noHostApplication = join(workspace, "Frontend Without Host");
@@ -1035,6 +1049,26 @@ AbortSignal.prototype.addEventListener = function (type, ...args) {
       "src/routes/notes/+page.tsx",
     );
 
+    const installedModules = join(application, "node_modules");
+    const targetlessModules = join(targetlessApplication, "node_modules");
+
+    await cp(application, targetlessApplication, {
+      recursive: true,
+      filter: (source) => source !== installedModules,
+    });
+    await symlink(
+      installedModules,
+      targetlessModules,
+      process.platform === "win32" ? "junction" : "dir",
+    );
+
+    expect(await realpath(targetlessModules)).toBe(await realpath(installedModules));
+    const requireFromTargetless = createRequire(join(targetlessApplication, "package.json"));
+
+    expect(await realpath(requireFromTargetless.resolve("@hesperia/tooling"))).toBe(
+      await realpath(requireFromApplication.resolve("@hesperia/tooling")),
+    );
+
     expect(requireFromApplication.resolve("@hesperia/hosting")).toBe(
       resolve(application, "node_modules/@hesperia/hosting/dist/index.js"),
     );
@@ -1082,6 +1116,30 @@ AbortSignal.prototype.addEventListener = function (type, ...args) {
 
     expect(await run(application, "run", "check")).toContain("Hesperia checking passed");
 
+    const configurationPath = join(targetlessApplication, "hesperia.config.ts");
+    const configuration = await readFile(configurationPath, "utf8");
+    const configuredTarget = '  target: { version: 1, runtime: "browser", profile: "static" },';
+    const targetless = configuration.replace(configuredTarget, "");
+    const targetlessBuild = join(targetlessApplication, ".hesperia", "build");
+    const buildRecordPath = join(application, ".hesperia/build/hesperia-build.json");
+
+    expect(targetless).not.toBe(configuration);
+    await expect(stat(targetlessBuild)).rejects.toMatchObject({ code: "ENOENT" });
+
+    await writeFile(configurationPath, targetless);
+
+    const refused = await runExpectingFailure(targetlessApplication, process.env, "run", "build");
+
+    expect(refused.exitCode).toBe(1);
+    expect(refused.output).toContain(
+      "Production builds require an explicit target in hesperia.config.ts or hesperia.config.json.",
+    );
+    expect(refused.output).toContain('{ version: 1, runtime: "browser", profile: "static" }');
+    await expect(stat(targetlessBuild)).rejects.toMatchObject({ code: "ENOENT" });
+
+    expect(await readFile(join(application, "hesperia.config.ts"), "utf8")).toBe(configuration);
+    await expect(stat(buildRecordPath)).rejects.toMatchObject({ code: "ENOENT" });
+
     expect(await run(application, "run", "build")).toContain("Built browser application");
 
     await run(noHostApplication, "install", "--ignore-scripts");
@@ -1097,8 +1155,6 @@ AbortSignal.prototype.addEventListener = function (type, ...args) {
     expect(await run(noHostApplication, "run", "check")).toContain("Hesperia checking passed");
 
     expect(await run(noHostApplication, "run", "build")).toContain("Built browser application");
-
-    const buildRecordPath = join(application, ".hesperia/build/hesperia-build.json");
 
     const originalRecord = await readFile(buildRecordPath, "utf8");
 

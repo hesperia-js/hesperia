@@ -20,6 +20,10 @@ import {
   readTargetedBuild,
 } from "../../packages/hosting/src/index.ts";
 import { readRetainedManagedBuild } from "../../packages/hosting/src/internal/index.ts";
+import {
+  classifyBrowserStaticPath,
+  readBrowserStaticRouting,
+} from "../../packages/hosting/src/static-routing.ts";
 import { startProcessDiagnostics } from "./fixtures/drivers/process-diagnostics.mjs";
 import { captureRejection } from "./capture-rejection.ts";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
@@ -551,6 +555,139 @@ export default route({ load: () => "server", render: {
     });
   });
 
+  test("keeps public, routed and generated responses distinct at a shared pathname", async () => {
+    const root = await temporaryProject();
+    const route = join(root, "src", "routes", "[prefix]", "[file]");
+    const output = join(root, ".hesperia", "build");
+    const recordPath = join(output, "hesperia-build.json");
+    const applicationOrigin = "https://app.example.test";
+    const assetOrigin = "https://static.example.test";
+    const pathname = "/shop/deploy/startup.js";
+    const applicationURL = applicationOrigin + pathname;
+    const startupURL = assetOrigin + pathname;
+    const neighboringURL = applicationOrigin + "/shop/deploy/neighbor";
+    const publicBytes = "// captured public startup file";
+
+    await mkdir(route, { recursive: true });
+    await mkdir(join(root, "public", "deploy"), { recursive: true });
+    await writeFile(join(root, "public", "deploy", "startup.js"), publicBytes);
+    await writeBrowserStaticPolicy(root);
+    await writeFile(
+      join(root, "hesperia.config.json"),
+      JSON.stringify({
+        mountURL: "/shop",
+        target: { version: 1, runtime: "browser", profile: "static" },
+      }),
+    );
+    await writeFile(
+      join(root, "app.tsx"),
+      "export default function App(props: { children: () => unknown }) { return <html><head></head><body>{props.children()}</body></html>; }",
+    );
+    await writeFile(
+      join(route, "+page.tsx"),
+      "export default function Page() { return <main>Authored asset-like route</main>; }",
+    );
+
+    const built = await prepareBuild(root);
+
+    await writeBuild(root, built);
+    const previous = await readFile(recordPath);
+    const overlapping = { baseURL: applicationOrigin + "/shop/deploy/" };
+
+    await expect(writeBuild(root, built, { generatedAssets: overlapping })).rejects.toThrow(
+      `applicationOrigin is required for ambiguous generated destination: ${pathname}`,
+    );
+    expect(await readFile(recordPath)).toEqual(previous);
+
+    await expect(
+      writeBuild(root, built, { applicationOrigin, generatedAssets: overlapping }),
+    ).rejects.toThrow(`Generated resource collides with captured public file: ${pathname}`);
+    expect(await readFile(recordPath)).toEqual(previous);
+
+    await expect(
+      writeBuild(root, built, {
+        applicationOrigin,
+        generatedAssets: { baseURL: applicationOrigin + "/shop/routes-only/" },
+      }),
+    ).rejects.toThrow(
+      "Generated resource collides with captured page: /shop/routes-only/startup.js",
+    );
+    expect(await readFile(recordPath)).toEqual(previous);
+
+    await writeBuild(root, built, {
+      applicationOrigin,
+      generatedAssets: { baseURL: assetOrigin + "/shop/deploy/" },
+    });
+
+    const captured = await readTargetedBuild(output);
+
+    if (
+      !("deployment" in captured) ||
+      captured.control.kind !== "browser" ||
+      "serverFiles" in captured.inventory
+    ) {
+      throw new Error("Expected a browser/static V4 deployment record");
+    }
+
+    expect(captured.deployment).toMatchObject({
+      version: 2,
+      applicationOrigin,
+      mountPathname: "/shop",
+    });
+    const routing = await readBrowserStaticRouting(captured.inventory);
+
+    expect(classifyBrowserStaticPath(routing, new URL(applicationURL))).toEqual({
+      kind: "public",
+      urlPath: "/deploy/startup.js",
+    });
+    expect(classifyBrowserStaticPath(routing, new URL(neighboringURL))).toEqual({
+      kind: "page",
+      routeId: "/[prefix]/[file]",
+      status: 200,
+    });
+
+    const resource = await createTargetedHost(captured);
+
+    try {
+      const headers = { accept: "text/html" };
+      const publicFile = await resource.host.handle(new Request(applicationURL, { headers }));
+      const contents = await publicFile?.text();
+
+      expect(publicFile?.status).toBe(200);
+      expect(contents).toBe(publicBytes);
+
+      const page = await resource.host.handle(new Request(neighboringURL, { headers }));
+      const html = await page?.text();
+
+      expect(page?.status).toBe(200);
+      expect(page?.headers.get("content-type")).toBe("text/html; charset=utf-8");
+      expect(html).toContain(`src="${startupURL}"`);
+
+      const startup = await resource.host.handle(new Request(startupURL, { headers }));
+      const javascript = await startup?.text();
+
+      expect(startup?.status).toBe(200);
+      expect(startup?.headers.get("content-type")).toBe("text/javascript; charset=utf-8");
+      expect(javascript).toContain('await start("/shop",');
+
+      for (const [url, get] of [
+        [applicationURL, publicFile],
+        [neighboringURL, page],
+        [startupURL, startup],
+      ] as const) {
+        const head = await resource.host.handle(new Request(url, { method: "HEAD", headers }));
+
+        await head?.text();
+        expect(head?.status).toBe(200);
+        expect(head?.body).toBeNull();
+        expect(head?.headers.get("content-type")).toBe(get?.headers.get("content-type"));
+        expect(head?.headers.get("content-length")).toBe(get?.headers.get("content-length"));
+      }
+    } finally {
+      await resource.close();
+    }
+  });
+
   test("browser preview serves retained assets at their published paths", async () => {
     const root = await temporaryProject();
 
@@ -756,6 +893,55 @@ export default route({ load: () => "server", render: {
     expect(await captureRejection(prepareBuild(root))).toMatchObject({
       message: expect.stringContaining("checking failed"),
     });
+  });
+
+  test("browser builds accept generic dynamic execution in an imported JavaScript module", async () => {
+    const root = await temporaryProject();
+    const helper = join(root, "ordinary.js");
+    const helperSource = `const run = eval;
+export const value = [
+  eval('"d308-eval-value"'),
+  Function('return "d308-function-value"')(),
+  (0, eval)('"d308-sequence-value"'),
+  eval?.('"d308-optional-value"'),
+  run('"d308-alias-value"'),
+  Function.call(null, 'return "d308-call-value"')(),
+  Function.apply(null, ['return "d308-apply-value"'])(),
+  Function.bind(null, 'return "d308-bind-value"')()(),
+];`;
+    const pageSource = `import { value } from "../../ordinary.js";
+export default function Page() { return <main>{value.join(",")}</main>; }`;
+
+    await mkdir(join(root, "src/routes"), { recursive: true });
+    await writeBrowserStaticPolicy(root);
+    await writeFile(
+      join(root, "hesperia.config.json"),
+      JSON.stringify({ target: { version: 1, runtime: "browser", profile: "static" } }),
+    );
+    await writeFile(
+      join(root, "app.tsx"),
+      "export default function App() { return <html><head></head><body></body></html>; }",
+    );
+    await writeFile(join(root, "src/routes/+page.tsx"), pageSource);
+    await writeFile(helper, helperSource);
+    await writeFile(join(root, "ordinary.d.ts"), "export declare const value: string[];");
+
+    const built = await prepareBuild(root);
+    const scripts = await Promise.all(
+      [...built.files.entries()]
+        .filter(([filename]) => filename.endsWith(".js"))
+        .map(([, file]) => file.text()),
+    );
+    const emitted = scripts.join("\n");
+
+    expect(emitted).toContain("d308-eval-value");
+    expect(emitted).toContain("d308-function-value");
+    expect(emitted).toContain("d308-sequence-value");
+    expect(emitted).toContain("d308-optional-value");
+    expect(emitted).toContain("d308-alias-value");
+    expect(emitted).toContain("d308-call-value");
+    expect(emitted).toContain("d308-apply-value");
+    expect(emitted).toContain("d308-bind-value");
   });
 
   test("maps transformed diagnostics to the mapped source and its captured text", async () => {
@@ -1701,6 +1887,7 @@ export default function App() {
 
       const abort = new AbortController();
       let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+      const failures: unknown[] = [];
 
       try {
         mark("events-connect-start");
@@ -1850,25 +2037,48 @@ export default function App() {
 
           mark("private-path-fetch-complete", { path });
         }
+      } catch (error) {
+        failures.push(error);
       } finally {
-        mark("reader-cancel-start");
+        try {
+          mark("abort-start");
 
-        await reader?.cancel();
+          abort.abort();
 
-        mark("reader-cancel-complete");
+          mark("abort-complete");
+        } catch (error) {
+          failures.push(error);
+        }
 
-        mark("abort-start");
+        try {
+          mark("reader-cancel-start");
 
-        abort.abort();
+          await reader?.cancel();
 
-        mark("abort-complete");
+          mark("reader-cancel-complete");
+        } catch (error) {
+          mark("reader-cancel-rejected", { error });
 
-        mark("server-close-start");
+          if (error !== abort.signal.reason && !failures.includes(error)) failures.push(error);
+        } finally {
+          try {
+            mark("server-close-start");
 
-        await server.close();
+            await server.close();
 
-        mark("server-close-complete");
+            mark("server-close-complete");
+          } catch (error) {
+            failures.push(error);
+          }
+        }
       }
+
+      if (failures.length === 1) throw failures[0];
+
+      if (failures.length > 1)
+        throw new AggregateError(failures, "Development reload case and cleanup failed", {
+          cause: failures[0],
+        });
 
       mark("case-complete");
     } catch (error) {
@@ -1901,6 +2111,7 @@ export default function App() {
     const server = await devProject(root, { port: 0, report: () => undefined });
     const abort = new AbortController();
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    const failures: unknown[] = [];
 
     try {
       const events = await fetch(new URL("/_hesperia/events", server.url), {
@@ -1925,12 +2136,33 @@ export default function App() {
       }
 
       expect(received).toContain("Hesperia checking failed");
+    } catch (error) {
+      failures.push(error);
     } finally {
-      abort.abort();
+      try {
+        abort.abort();
+      } catch (error) {
+        failures.push(error);
+      }
 
-      await reader?.cancel().catch(() => undefined);
-
-      await server.close();
+      try {
+        await reader?.cancel();
+      } catch (error) {
+        if (error !== abort.signal.reason && !failures.includes(error)) failures.push(error);
+      } finally {
+        try {
+          await server.close();
+        } catch (error) {
+          failures.push(error);
+        }
+      }
     }
+
+    if (failures.length === 1) throw failures[0];
+
+    if (failures.length > 1)
+      throw new AggregateError(failures, "Backend watch case and cleanup failed", {
+        cause: failures[0],
+      });
   }, 15000);
 });

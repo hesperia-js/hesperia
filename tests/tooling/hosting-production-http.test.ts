@@ -791,7 +791,17 @@ test("one production capture serves exact assets at root and a nested mount", as
 
   await mkdir(join(root, "src/routes/early"), { recursive: true });
 
-  await writeFile(join(root, "hesperia.config.json"), JSON.stringify({ mountURL: "/dashboard" }));
+  const target: BrowserStaticBinding["declaration"] = {
+    version: 1,
+    runtime: "browser",
+    profile: "static",
+  };
+  const routePath = join(root, "src/routes/+route.ts");
+
+  await writeFile(
+    join(root, "hesperia.config.json"),
+    JSON.stringify({ mountURL: "/dashboard", target }),
+  );
 
   await writeFile(
     join(root, "app.tsx"),
@@ -804,7 +814,7 @@ test("one production capture serves exact assets at root and a nested mount", as
   );
 
   await writeFile(
-    join(root, "src/routes/+route.ts"),
+    routePath,
     await readFile(
       join(import.meta.dir, "fixtures/applications/production-host/src/routes/+route.ts"),
       "utf8",
@@ -846,6 +856,38 @@ test("one production capture serves exact assets at root and a nested mount", as
     ),
   );
 
+  await expect(prepareBuild(root)).rejects.toMatchObject({
+    diagnostics: expect.arrayContaining([
+      expect.objectContaining({
+        code: "HES-STATIC-REQUEST",
+        filename: routePath,
+        message: expect.stringContaining("load request declaration"),
+      }),
+    ]),
+  });
+  expect(filesystem.existsSync(join(root, ".hesperia", "build", "hesperia-build.json"))).toBe(
+    false,
+  );
+
+  await writeFile(
+    routePath,
+    `import { route } from "hesperia/routing";
+console.log("SERVER_ROUTE_MARKER");
+const guard = () => true;
+
+export default route({
+  guard,
+  render: {
+    clientRender: "required",
+    ssr: "forbidden",
+    stream: "forbidden",
+    ssg: "forbidden",
+    hydration: "forbidden",
+  },
+});
+`,
+  );
+
   const build = await prepareBuild(root);
 
   expect(build.diagnostics).toStrictEqual([]);
@@ -881,7 +923,18 @@ test("one production capture serves exact assets at root and a nested mount", as
 
   expect(emittedJavaScript).not.toContain("SERVER_ROUTE_MARKER");
 
-  await writeBuild(root, build);
+  const output = await writeBuild(root, build);
+
+  expect(await readTargetedBuild(output)).toMatchObject({
+    version: 4,
+    deployment: { mountPathname: "/dashboard" },
+    control: {
+      kind: "browser",
+      productionTarget: { declaration: target },
+      routeTable: record.routeTable,
+      routeGuards: record.routeGuards,
+    },
+  });
 
   let rootServer: ProjectServer | undefined;
 

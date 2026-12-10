@@ -1,10 +1,11 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   buildInProjectProcess,
   editorInProjectProcess,
+  runProjectWorker,
 } from "../../packages/tooling/src/project-worker-client.ts";
 import { checkProject, prepareBuild } from "../../packages/tooling/src/project.ts";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
@@ -16,6 +17,122 @@ afterEach(async () => {
     await unlinkFrameworkPackages(root);
 
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  {
+    name: "a failed project worker request waits for exit and both output pipes",
+    failure: "write",
+  },
+  {
+    name: "a project worker reader failure signals termination before a pending input flush",
+    failure: "read",
+  },
+] as const)("$name", async ({ failure }) => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-worker-retirement-"));
+
+  roots.push(root);
+
+  const exited = Promise.withResolvers<number>();
+  const stopped = Promise.withResolvers<void>();
+  const stdoutClosed = Promise.withResolvers<void>();
+  const stderrClosed = Promise.withResolvers<void>();
+  const stdoutRequested = Promise.withResolvers<void>();
+  const flushStarted = Promise.withResolvers<void>();
+  const flush = Promise.withResolvers<number>();
+  const originalError = new Error(
+    failure === "write" ? "Worker request write failed" : "Worker stdout setup failed",
+  );
+  const originalSpawn = Bun.spawn;
+  const output = (closed: Promise<void>) =>
+    new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        await closed;
+
+        controller.close();
+      },
+    });
+  const stdout = output(stdoutClosed.promise);
+  let killCalls = 0;
+
+  const worker = {
+    exited: exited.promise,
+    get stdout() {
+      stdoutRequested.resolve();
+
+      if (failure === "read") throw originalError;
+
+      return stdout;
+    },
+    stderr: output(stderrClosed.promise),
+    stdin: {
+      write() {
+        if (failure === "write") throw originalError;
+      },
+      end() {
+        flushStarted.resolve();
+
+        return flush.promise;
+      },
+    },
+    kill() {
+      killCalls++;
+      stopped.resolve();
+    },
+  };
+  const spawnSpy = spyOn(Bun, "spawn").mockImplementation(((...args: unknown[]) => {
+    const [command, options] = args;
+
+    if (
+      Array.isArray(command) &&
+      command[0] === process.execPath &&
+      typeof options === "object" &&
+      options !== null &&
+      "cwd" in options &&
+      options.cwd === resolve(root)
+    )
+      return worker;
+
+    return Reflect.apply(originalSpawn, Bun, args);
+  }) as typeof Bun.spawn);
+  let settled = false;
+  const request = runProjectWorker(root, { kind: "check" }).finally(() => {
+    settled = true;
+  });
+
+  void request.catch(() => undefined);
+
+  try {
+    if (failure === "read") await Promise.all([flushStarted.promise, stdoutRequested.promise]);
+    else await stopped.promise;
+
+    await Bun.sleep(0);
+
+    expect(killCalls).toBe(1);
+    expect(settled).toBe(false);
+
+    exited.resolve(1);
+    await Bun.sleep(0);
+
+    expect(settled).toBe(false);
+
+    stdoutClosed.resolve();
+    await Bun.sleep(0);
+
+    expect(settled).toBe(false);
+
+    stderrClosed.resolve();
+    await expect(request).rejects.toBe(originalError);
+    expect(killCalls).toBe(1);
+  } finally {
+    flush.resolve(0);
+    exited.resolve(1);
+    stdoutClosed.resolve();
+    stderrClosed.resolve();
+    spawnSpy.mockRestore();
+
+    await request.catch(() => undefined);
   }
 });
 

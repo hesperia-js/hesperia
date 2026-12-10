@@ -29,7 +29,7 @@ RAW_CREATOR_GATE_TIMEOUT_SECONDS = 15
 TRACE_TIMESTAMP_RE = re.compile(r"^(\d+)(?:\.(\d+))?\s+")
 EXIT_RE = re.compile(r"\+\+\+ exited with (\d+) \+\+\+$")
 SIGNAL_RE = re.compile(r"\+\+\+ killed by (SIG[A-Z0-9]+)(?: \(.*\))? \+\+\+$")
-SPAWN_RE = re.compile(r"\b(clone3?|fork|vfork)\(.*\)\s+=\s+(\d+)(?:\s|$)")
+SPAWN_RE = re.compile(r"^(?:\d+(?:\.\d+)?\s+)?(clone3?|fork|vfork)\(.*\)\s+=\s+(\d+)(?:\s|$)")
 EXEC_RE = re.compile(r'^(?:\d+(?:\.\d+)?\s+)?execve\("((?:[^"\\]|\\.)*)",')
 SUCCESSFUL_EXEC_RE = re.compile(r"(?:^|\s)(?:execve\(|<\.\.\. execve resumed>).*\)\s+=\s+0(?:\s|$)")
 SUCCESSFUL_EXECVEAT_RE = re.compile(r"(?:^|\s)(?:execveat\(|<\.\.\. execveat resumed>).*\)\s+=\s+0(?:\s|$)")
@@ -1606,6 +1606,7 @@ def scan_trace(directory: pathlib.Path, prefix: str, *, final: bool = False) -> 
     execs: dict[int, list[dict[str, Any]]] = {}
     execveats: list[dict[str, Any]] = []
     cancelled_syscalls: list[dict[str, Any]] = []
+    cancelled_process_creator_tids: set[int] = set()
     pending_syscalls: list[dict[str, Any]] = []
 
     for tid, path in files.items():
@@ -1650,6 +1651,9 @@ def scan_trace(directory: pathlib.Path, prefix: str, *, final: bool = False) -> 
                 terminal = EXIT_RE.search(line) or SIGNAL_RE.search(line)
 
                 if terminal:
+                    if pending["name"] in ("clone", "clone3", "fork", "vfork"):
+                        cancelled_process_creator_tids.add(tid)
+
                     cancelled_syscalls.append(
                         {
                             "tid": tid,
@@ -1780,6 +1784,7 @@ def scan_trace(directory: pathlib.Path, prefix: str, *, final: bool = False) -> 
         "execs": execs,
         "execveats": execveats,
         "cancelledSyscalls": cancelled_syscalls,
+        "cancelledProcessCreatorTids": cancelled_process_creator_tids,
         "pendingSyscalls": pending_syscalls,
     }
 

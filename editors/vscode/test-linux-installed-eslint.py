@@ -35,7 +35,7 @@ COLD_HOST_SHA256 = "a704f0f36d07004396d49084312c05871dd911fe156a416e4f5de462ceda
 PAGE_BEFORE_SHA256 = "02a1ff39c54db3d07af65389d14fceda08fec00cd2269a02d9f97534cd50d7f7"
 PAGE_AFTER_SHA256 = "2d7caf8104734e502bd33cbaea1252e436a331ff5833172ecda5902115a37ba5"
 ESLINT_CONFIG_SHA256 = "77e9af6851fadbb4f05a9a1569410c3b011af83c0e5b0ac2943cf93208d315a4"
-OBSERVER_SHA256 = "bdebae4f794516987ecb6183b208f89316a91ba82b3a3b76d7586463263b205f"
+OBSERVER_SHA256 = "599663e2a350bd2c29ddbe3dd76e2be8a43dd1df8ac068d7c565ec7f2f8e9ccc"
 TRACE_PREFIX = "installed-native-eslint-trace"
 INSTALL_TIMEOUT_SECONDS = 60
 EDITOR_TIMEOUT_SECONDS = 120
@@ -270,84 +270,30 @@ def read_namespace_init(observer: Any) -> dict[str, Any]:
         },
     }
 
-
 def cancelled_process_creator_in_group(
     observer: Any,
-    original_host_pid: int,
+    host_pid: int,
     trace: dict[str, Any],
     tid_groups: dict[int, int],
 ) -> bool:
-    for cancelled in trace.get("cancelledSyscalls", []):
-        try:
-            tid = cancelled["tid"]
-
-            raw_group = observer.raw_trace_tgid(tid, trace)
-            sampled_group = tid_groups.get(tid)
-
-            if raw_group != original_host_pid and sampled_group != original_host_pid:
-                continue
-
-            if raw_group != original_host_pid or (
-                sampled_group is not None and sampled_group != original_host_pid
-            ):
-                return True
-
-            reference = cancelled["unfinishedTrace"]
-            path = trace["files"].get(tid)
-            line_number = reference["line"]
-
-            if (
-                path is None
-                or reference["file"] != path.name
-                or isinstance(line_number, bool)
-                or not isinstance(line_number, int)
-                or line_number < 1
-                or not re.fullmatch(r"[0-9a-f]{64}", reference["sha256"])
-            ):
-                return True
-
-            lines = observer.raw_lines(path)
-
-            if line_number > len(lines):
-                return True
-
-            raw = lines[line_number - 1]
-
-            if sha256_bytes(raw.rstrip(b"\r\n")) != reference["sha256"]:
-                return True
-
-            line = raw.decode("utf-8", errors="strict").rstrip("\r\n")
-            match = re.match(
-                r"^(?:\d+(?:\.\d+)?\s+)?([A-Za-z_][A-Za-z_0-9]*)\(",
-                line,
-            )
-
-            if match is None:
-                return True
-
-            if match.group(1) in {"clone", "clone3", "fork", "vfork"}:
-                return True
-        except (KeyError, TypeError, ValueError, OSError, UnicodeError, observer.CaptureError):
-            return True
-
-    return False
-
+    return any(
+        tid_groups.get(tid) == host_pid or observer.raw_trace_tgid(tid, trace) == host_pid
+        for tid in trace["cancelledProcessCreatorTids"]
+    )
 
 
 def original_host_group_closed_before_sample(
     observer: Any,
-    original_host_pid: int,
+    host_pid: int,
     trace: dict[str, Any],
     tid_groups: dict[int, int],
     sample_started_ns: int,
 ) -> bool:
-    if cancelled_process_creator_in_group(observer, original_host_pid, trace, tid_groups):
+    if cancelled_process_creator_in_group(observer, host_pid, trace, tid_groups):
         return False
 
-    closure = observer.raw_process_group_if_complete(original_host_pid, trace, tid_groups)
-
+    closure = observer.raw_process_group_if_complete(host_pid, trace, tid_groups)
     return closure is not None and closure[1] < sample_started_ns
-
 
 
 def record_late_eslint_parent_transition(
@@ -414,18 +360,40 @@ def record_late_eslint_parent_transition(
     ):
         refuse("transition is outside the one retained ESLint child from the marked extension host to PID 1")
 
-    if host.check_exit() is not True or host.ready_at is None or generation.check_exit():
+    deferred = getattr(generation, "installedEslintDeferredParentSample", None)
+    if deferred is not None and deferred != observed_proc:
+        refuse("the retained ESLint child changed while its parent sample was pending")
+
+    def defer_parent_sample() -> None:
+        if (
+            previous["executablePath"] != observed_proc["executablePath"]
+            or previous["argv"] != observed_proc["argv"]
+        ):
+            refuse("the retained ESLint child image changed before its original Host closure")
+
+        generation.installedEslintDeferredParentSample = {
+            **observed_proc, "argv": list(observed_proc["argv"])
+        }
+
+    is_eslint = roles.get("eslint-language-server") == generation.pid
+    host_ready = host.check_exit()
+    if is_eslint and host_ready is False and trace_directory is not None:
+        defer_parent_sample()
+        return None
+
+    if host_ready is not True or host.ready_at is None or generation.check_exit():
         refuse("original host was not retired or the same ESLint PIDFD was not live at the transition")
 
     if trace_directory is None:
         refuse("the original host raw process-group closure has no live trace source")
 
     trace = observer.scan_trace(trace_directory, TRACE_PREFIX)
-    closure_check_started_ns = time.time_ns()
-
     if not original_host_group_closed_before_sample(
-        observer, host.pid, trace, tid_groups, closure_check_started_ns
+        observer, host.pid, trace, tid_groups, time.time_ns(),
     ):
+        if is_eslint:
+            defer_parent_sample()
+
         return None
 
     try:
@@ -471,6 +439,9 @@ def record_late_eslint_parent_transition(
             for key in ("pid", "tgid", "startTicks", "ppid")
         )
         or first_proc["ppid"] != 1
+        or (deferred is not None and any(
+            sample != deferred for sample in (first_proc, after_proc)
+        ))
         or generation.check_exit()
     ):
         refuse("child or namespace init identity changed during the live parent sample")
@@ -509,6 +480,8 @@ def record_late_eslint_parent_transition(
     }
     generation.observe(after_proc, after_started_ns, after_finished_ns)
     generation.parent_transitions.append(transition)
+    if deferred is not None:
+        del generation.installedEslintDeferredParentSample
 
     return transition
 
@@ -582,6 +555,159 @@ def role_for(
     return None
 
 
+def defer_gui_terminal_parent_change(
+    observer: Any,
+    generation: Any,
+    proc: dict[str, Any],
+    prior_sample: tuple[dict[str, Any], int, int],
+    sample_started_ns: int,
+) -> dict[str, Any]:
+    sample_finished_ns = time.time_ns()
+    observer.validate_retained_generation(
+        proc, generation.pid, generation.start_ticks, "installed Code GUI terminal parent sample"
+    )
+    creator = getattr(generation, "installedGuiWaitingCreator", None)
+
+    if (
+        creator is None
+        or creator["identity"]["pid"] != generation.ppid
+        or proc["state"] != "Z"
+        or proc["ppid"] <= 0
+        or proc["ppid"] in (generation.ppid, generation.pid)
+        or sample_started_ns < prior_sample[2]
+        or sample_finished_ns < sample_started_ns
+    ):
+        raise observer.CaptureError("Installed Code GUI has no consistent terminal parent sample")
+
+    if not generation.check_exit():
+        try:
+            rechecked = observer.read_proc_kernel_identity(
+                generation.pid, "installed Code GUI terminal parent recheck", allow_zombie=True
+            )
+        except (FileNotFoundError, ProcessLookupError) as error:
+            if not generation.check_exit():
+                raise observer.CaptureError(
+                    "Installed Code GUI terminal identity disappeared before PIDFD readiness"
+                ) from error
+        else:
+            if rechecked != proc:
+                raise observer.CaptureError("Installed Code GUI terminal identity changed during recheck")
+
+    generation.mark_image_incomplete()
+    generation._terminal_sample = prior_sample
+
+    evidence = {
+        "identity": dict(proc),
+        "sampleStartedNs": sample_started_ns,
+        "sampleFinishedNs": sample_finished_ns,
+    }
+
+    generation.installedGuiTerminalParentChange = evidence
+
+    return evidence
+
+
+def defer_gui_live_parent_sample(
+    observer: Any,
+    generation: Any,
+    proc: dict[str, Any],
+    sample_started_ns: int,
+    sample_finished_ns: int,
+) -> None:
+    prior = generation._complete_sample()
+    creator = getattr(generation, "installedGuiWaitingCreator", None)
+
+    if (
+        prior is None
+        or creator is None
+        or generation.parent_transitions
+        or creator["identity"]["pid"] != generation.ppid
+        or prior[0]["ppid"] != generation.ppid
+        or prior[0]["nspid"] != [generation.pid]
+        or prior[0]["nstgid"] != [generation.pid]
+        or proc != {**prior[0], "ppid": 1}
+        or not prior[2] <= sample_started_ns <= sample_finished_ns
+    ):
+        raise observer.CaptureError("Installed Code GUI live parent sample did not preserve its original image")
+
+    try:
+        namespace_init = read_namespace_init(observer)
+    except OSError as error:
+        raise observer.CaptureError("Installed Code GUI live parent sample could not identify PID 1") from error
+
+    generation.mark_image_incomplete()
+    generation._terminal_sample = prior
+    generation.installedGuiDeferredParentSample = {
+        "identity": dict(proc),
+        "sampleStartedNs": sample_started_ns,
+        "sampleFinishedNs": sample_finished_ns,
+        "namespaceInit": namespace_init,
+    }
+
+
+def verify_gui_terminal_parent_change(
+    observer: Any,
+    generation: Any,
+    creator_edge: dict[str, Any],
+    cli_exec: dict[str, Any],
+    gui_exec: dict[str, Any],
+    trace: dict[str, Any],
+    tid_groups: dict[int, int],
+    *,
+    deferred_live: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    creator = generation.installedGuiWaitingCreator
+    observation = generation.installedGuiTerminalParentChange if deferred_live is None else deferred_live
+    parent = creator["identity"]
+    old_pid = generation.ppid
+    parent_members, parent_terminal_ns = observer.raw_process_group_closure(old_pid, trace, tid_groups)
+    _, gui_terminal_ns = observer.raw_process_group_closure(generation.pid, trace, tid_groups)
+
+    if (
+        parent["pid"] != old_pid
+        or parent["tgid"] != old_pid
+        or (deferred_live is not None and observation["sampleFinishedNs"] >= gui_terminal_ns)
+        or parent["startTicks"] <= 0
+        or not observer.raw_process_creation_is_supported(creator_edge)
+        or observer.raw_trace_tgid(creator_edge["parentTid"], trace) != old_pid
+        or normalized(parent["executablePath"]) != normalized(cli_exec["resolvedPath"])
+        or any(trace["exits"][tid]["outcome"] != {"kind": "exit", "status": 0} for tid in parent_members)
+        or not (
+            observer.raw_trace_tid_birth_ns(old_pid, trace)
+            < cli_exec["completionNs"]
+            < creator_edge["startNs"]
+            <= creator_edge["completionNs"]
+            < parent_terminal_ns
+            < gui_terminal_ns
+        )
+        or not (
+            creator_edge["startNs"]
+            < creator["sampleStartedNs"]
+            <= creator["sampleFinishedNs"]
+            < parent_terminal_ns
+            < observation["sampleStartedNs"]
+            <= observation["sampleFinishedNs"]
+        )
+    ):
+        raise observer.CaptureError("Installed Code GUI terminal parent change lacks a clean original CLI exit")
+
+    observer.terminal_image_after_exec(generation, gui_exec, trace, tid_groups)
+
+    return {
+        **observation,
+        "originalCreator": {
+            "pid": old_pid,
+            "startTicks": parent["startTicks"],
+            "sampleStartedNs": creator["sampleStartedNs"],
+            "sampleFinishedNs": creator["sampleFinishedNs"],
+            "rawCreator": creator_edge["trace"],
+            "rawExec": cli_exec["trace"],
+            "rawTerminalNs": parent_terminal_ns,
+            "retiredTids": sorted(parent_members),
+        },
+    }
+
+
 def defer_installed_role_zombie(
     observer: Any,
     generation: Any,
@@ -591,6 +717,9 @@ def defer_installed_role_zombie(
     host_generation: tuple[int, int] | None,
     roles: dict[str, int],
     generations: dict[int, Any],
+    *,
+    expected: dict[str, str] | None = None,
+    sample_started_ns: int | None = None,
 ) -> dict[str, Any]:
     if not isinstance(error, observer.ZombieProcSample):
         raise observer.CaptureError("Installed role terminal sample is not a verified zombie")
@@ -669,6 +798,78 @@ def defer_installed_role_zombie(
         raise observer.CaptureError(
             f"Installed process {generation.pid} zombie has no matching original parent and complete image"
         )
+
+    pending = getattr(generation, "installedHesperiaTerminalParentSample", None)
+    identity = {key: error.proc[key] for key in ("pid", "tgid", "startTicks", "ppid", "state")}
+
+    if (
+        identity["ppid"] != accepted_parent_pid
+        and role == "hesperia-language-server"
+        and expected is not None
+        and expected.get("nativeRole", "eslint-language-server") == "eslint-language-server"
+    ):
+        observer.validate_retained_generation(identity, generation.pid, generation.start_ticks, stage)
+
+        if (
+            identity["state"] != "Z"
+            or identity["ppid"] == generation.pid
+            or role_for(prior_proc, expected, host_generation) != role
+            or not host.check_exit()
+            or (pending is not None and pending["identity"] != identity)
+        ):
+            raise observer.CaptureError(
+                f"Installed Hesperia zombie has no stable terminal parent change after its marked host: PID {generation.pid}"
+            )
+
+        try:
+            after = observer.read_proc_kernel_identity(generation.pid, stage, allow_zombie=True)
+        except (FileNotFoundError, ProcessLookupError) as missing:
+            raise observer.CaptureError(
+                f"Installed Hesperia zombie disappeared before its terminal identity could be rechecked: PID {generation.pid}"
+            ) from missing
+
+        observer.validate_retained_generation(after, generation.pid, generation.start_ticks, stage)
+
+        if after["state"] != "Z" or after["ppid"] != identity["ppid"]:
+            raise observer.CaptureError(
+                f"Installed Hesperia zombie changed identity during terminal parent verification: PID {generation.pid}"
+            )
+
+        # Keep the original live image for the final exec and retirement checks.
+        generation.mark_image_incomplete()
+        generation._terminal_sample = prior_sample
+        if pending is None:
+            pending = {
+                "stage": stage,
+                "identity": identity,
+                "originalHostPid": host.pid,
+                "originalHostStartTicks": host.start_ticks,
+                "observedNs": time.time_ns(),
+            }
+            generation.installedHesperiaTerminalParentSample = pending
+        return pending
+
+    if pending is not None:
+        raise observer.CaptureError(
+            f"Installed Hesperia zombie returned to its former parent: PID {generation.pid}"
+        )
+
+    if role == "code-gui":
+        pending = getattr(generation, "installedGuiTerminalParentChange", None)
+
+        if pending is not None:
+            if pending["identity"] != error.proc:
+                raise observer.CaptureError("Installed Code GUI terminal parent changed again")
+
+            return pending
+
+        if error.proc["ppid"] != accepted_parent_pid:
+            if sample_started_ns is None:
+                raise observer.CaptureError("Installed Code GUI terminal parent change lacks a timed sample")
+
+            return defer_gui_terminal_parent_change(
+                observer, generation, error.proc, prior_sample, sample_started_ns
+            )
 
     observer.defer_verified_zombie(generation, error.proc, prior_proc, stage)
     evidence = {
@@ -769,6 +970,7 @@ def observe_roles(
     tid_groups: dict[int, int],
     preferred_pid: int | None = None,
     normal_stop: tuple[Any, Any] | None = None,
+    *,
     trace_directory: pathlib.Path | None = None,
 ) -> None:
     try:
@@ -779,8 +981,12 @@ def observe_roles(
     for pid in observation_pids(preferred_pid):
         if pid in generations:
             generation = generations[pid]
+            deferred_eslint = getattr(generation, "installedEslintDeferredParentSample", None)
 
             if generation.check_exit():
+                if deferred_eslint is not None:
+                    raise observer.CaptureError(f"Retained ESLint child {pid} exited before its fresh parent sample")
+
                 continue
 
             # The normal stop has its own PIDFD and raw exit checks after a complete live image.
@@ -789,13 +995,29 @@ def observe_roles(
                 if generation is stop_child and not stop_host.check_exit():
                     continue
 
+            gui_sample_started_ns = time.time_ns() if roles.get("code-gui") == pid else None
+            deferred_gui = getattr(generation, "installedGuiDeferredParentSample", None)
+
             try:
                 proc, started_ns, finished_ns = observer.sample_proc(
                     pid, "installed ESLint process resample"
                 )
+                if getattr(generation, "installedGuiTerminalParentChange", None) is not None:
+                    raise observer.CaptureError(f"Retained Code GUI regained a live image after a terminal sample: {pid}")
                 observer.validate_retained_generation(
                     proc, pid, generation.start_ticks, "installed ESLint process resample"
                 )
+
+                if deferred_gui is not None:
+                    if proc != deferred_gui["identity"]:
+                        raise observer.CaptureError(f"Retained Code GUI changed its deferred image or parent: {pid}")
+
+                    continue
+
+                if hasattr(generation, "installedHesperiaTerminalParentSample"):
+                    raise observer.CaptureError(
+                        f"Installed Hesperia zombie regained a live image: PID {pid}"
+                    )
                 if roles.get("oxlint-language-server") == pid and not hasattr(generation, "oxlintBindingSample"):
                     binding = sample_oxlint_binding(pid, expected)
                     if binding is not None:
@@ -831,7 +1053,11 @@ def observe_roles(
                         )
 
                     generation.observe(proc, started_ns, finished_ns)
-                elif proc["ppid"] != generation.ppid:
+                elif proc["ppid"] != generation.ppid or deferred_eslint is not None:
+                    if proc["ppid"] == 1 and [role for role, owner in roles.items() if owner == pid] == ["code-gui"]:
+                        defer_gui_live_parent_sample(observer, generation, proc, started_ns, finished_ns)
+                        continue
+
                     record_late_eslint_parent_transition(
                         observer,
                         generation,
@@ -852,6 +1078,11 @@ def observe_roles(
                             )
 
                     if incomplete is not None and roles.get("extension-host") == pid:
+                        if expected.get("nativeRole") == "oxlint-language-server":
+                            raise observer.CaptureError(
+                                f"Installed Oxlint Extension Host regained a live image after terminal evidence: PID {pid}"
+                            )
+
                         sample = generation._terminal_sample
 
                         if sample is None or any(
@@ -865,17 +1096,30 @@ def observe_roles(
                     if incomplete is not None:
                         generation.installedIncompleteExecutableSample = None
             except observer.IncompleteProcExecutable as error:
+                if deferred_gui is not None:
+                    observer.validate_retained_generation(error.proc, pid, generation.start_ticks, error.stage)
+
+                    if error.proc["ppid"] != 1 or not generation.check_exit():
+                        raise
+
+                    continue
+
+                if hasattr(generation, "installedHesperiaTerminalParentSample"):
+                    raise observer.CaptureError(
+                        f"Installed Hesperia zombie regained a partial live image: PID {pid}"
+                    ) from error
                 matching_roles = [role for role, role_pid in roles.items() if role_pid == pid]
 
                 if matching_roles not in (["code-gui"], ["extension-host"], ["hesperia-language-server"]):
                     raise
 
                 role = matching_roles[0]
-                if (
-                    role == "extension-host"
-                    and expected.get("nativeRole", "eslint-language-server") != "eslint-language-server"
-                ):
+                native_role = expected.get("nativeRole", "eslint-language-server")
+                oxlint_host = role == "extension-host" and native_role == "oxlint-language-server"
+
+                if role == "extension-host" and native_role not in ("eslint-language-server", "oxlint-language-server"):
                     raise
+
                 observer.validate_retained_generation(
                     error.proc, pid, generation.start_ticks, f"incomplete installed {role} executable sample"
                 )
@@ -911,6 +1155,22 @@ def observe_roles(
                         f"Incomplete installed Extension Host sample has no matching marked image: PID {pid}"
                     ) from error
 
+                terminal = None
+
+                if oxlint_host:
+                    stage = "installed Oxlint Extension Host terminal executable recheck"
+
+                    try:
+                        terminal = observer.read_proc_kernel_identity(pid, stage, allow_terminal=True)
+                    except (FileNotFoundError, ProcessLookupError):
+                        if not generation.check_exit():
+                            raise error
+                    else:
+                        observer.validate_retained_generation(terminal, pid, generation.start_ticks, stage)
+
+                        if terminal["ppid"] != generation.ppid or terminal["state"] not in {"Z", "X", "x"}:
+                            raise error
+
                 # Losing /proc/exe can precede PIDFD readiness. This retains only the
                 # prior full image for the later raw exec and exit check.
                 generation.mark_image_incomplete()
@@ -919,8 +1179,18 @@ def observe_roles(
                     "stage": error.stage,
                     "kernelIdentity": dict(error.proc),
                 }
+
+                if oxlint_host:
+                    generation.installedIncompleteExecutableSample["terminalKernelIdentity"] = terminal
+
                 generation.check_exit()
             except observer.ZombieProcSample as error:
+                if deferred_gui is not None:
+                    observer.defer_verified_zombie(
+                        generation, error.proc, deferred_gui["identity"], "deferred installed Code GUI resample"
+                    )
+                    continue
+
                 matching_roles = [name for name, role_pid in roles.items() if role_pid == pid]
 
                 if len(matching_roles) == 1:
@@ -933,6 +1203,8 @@ def observe_roles(
                         host_generation,
                         roles,
                         generations,
+                        expected=expected,
+                        sample_started_ns=gui_sample_started_ns,
                     )
                 elif not generation.check_exit():
                     raise observer.CaptureError(
@@ -968,11 +1240,27 @@ def observe_roles(
         if role == "code-gui":
             # A forked helper can temporarily carry the browser's executable and arguments.
             try:
-                parent, _, _ = observer.sample_proc(proc["ppid"], "installed Code GUI launcher")
+                parent, parent_started_ns, parent_finished_ns = observer.sample_proc(
+                    proc["ppid"], "installed Code GUI launcher"
+                )
             except (FileNotFoundError, ProcessLookupError, observer.CaptureError):
                 continue
 
             if not is_waiting_code_cli(parent["executablePath"], parent["argv"], expected):
+                continue
+
+        if role == "eslint-language-server":
+            if host_generation is None or proc["ppid"] != host_generation[0]:
+                continue
+
+            try:
+                parent = observer.read_proc_kernel_identity(
+                    proc["ppid"], "installed ESLint marked host admission"
+                )
+            except (FileNotFoundError, ProcessLookupError, observer.CaptureError):
+                continue
+
+            if (parent["pid"], parent["startTicks"]) != host_generation:
                 continue
 
         prior = roles.get(role)
@@ -1004,6 +1292,26 @@ def observe_roles(
                 attached_at=utc_now(),
             )
             generation.observe(proc, started_ns, finished_ns)
+
+            if role == "code-gui":
+                # Losing this extra proof only prevents terminal-parent attribution.
+                try:
+                    parent_kernel = observer.read_proc_kernel_identity(
+                        parent["pid"], "installed Code GUI launcher recheck"
+                    )
+                    observer.validate_retained_generation(
+                        parent_kernel, proc["ppid"], parent["startTicks"], "installed Code GUI launcher recheck"
+                    )
+                except (FileNotFoundError, ProcessLookupError, observer.CaptureError):
+                    parent_kernel = None
+
+                if parent_kernel is not None and parent_kernel["ppid"] == parent["ppid"]:
+                    generation.installedGuiWaitingCreator = {
+                        "identity": parent,
+                        "sampleStartedNs": parent_started_ns,
+                        "sampleFinishedNs": parent_finished_ns,
+                    }
+
             generations[pid] = generation
             roles[role] = pid
         except BaseException:
@@ -1051,6 +1359,68 @@ def require_unique_hesperia_exec(
         raise observer.CaptureError("The installed Hesperia server exec has impossible creator timing")
 
     return matches[0][1]
+
+
+def verify_hesperia_terminal_parent_sample(
+    observer: Any,
+    generation: Any,
+    host: Any,
+    host_marker: tuple[int, int] | None,
+    exec_event: dict[str, Any],
+    trace: dict[str, Any],
+    tid_groups: dict[int, int],
+) -> dict[str, Any]:
+    sample = generation.installedHesperiaTerminalParentSample
+    host_identity = (host.pid, host.start_ticks)
+    host_members, host_terminal_ns = observer.raw_process_group_closure(host.pid, trace, tid_groups)
+    _, child_terminal_ns = observer.raw_process_group_closure(generation.pid, trace, tid_groups)
+
+    if (
+        host_marker != host_identity
+        or (sample["originalHostPid"], sample["originalHostStartTicks"]) != host_identity
+        or generation.ppid != host.pid
+        or host_terminal_ns >= child_terminal_ns
+        or sample["observedNs"] < host_terminal_ns
+        or any(trace["exits"][tid]["outcome"] != {"kind": "exit", "status": 0} for tid in host_members)
+        or not observer.confirm_traced_exit(host, trace, tid_groups)
+    ):
+        raise observer.CaptureError(
+            f"Installed Hesperia zombie has no verified prior retirement of its original host: PID {generation.pid}"
+        )
+
+    observer.validate_retained_generation(
+        sample["identity"], generation.pid, generation.start_ticks, sample["stage"]
+    )
+    verified_image = observer.terminal_image_after_exec(generation, exec_event, trace, tid_groups)
+    if verified_image["argv"] != exec_event["argv"]:
+        raise observer.CaptureError(
+            f"Installed Hesperia zombie image does not match its traced exec: PID {generation.pid}"
+        )
+    return {
+        **sample,
+        "originalHostTerminalNs": host_terminal_ns,
+        "serverTerminalNs": child_terminal_ns,
+    }
+
+
+def verify_oxlint_host_terminal_image(
+    observer: Any,
+    generation: Any,
+    exec_event: dict[str, Any],
+    trace: dict[str, Any],
+    tid_groups: dict[int, int],
+) -> None:
+    creators = trace["creations"].get(generation.pid, [])
+
+    if (
+        len(creators) != 1
+        or creators[0]["thread"]
+        or not observer.raw_process_creation_is_supported(creators[0])
+        or observer.raw_trace_tgid(creators[0]["parentTid"], trace) != generation.ppid
+    ):
+        raise observer.CaptureError("Installed Oxlint Extension Host terminal image has no matching raw creator")
+
+    observer.terminal_image_after_exec(generation, exec_event, trace, tid_groups)
 
 
 def traced_code_gui_pids(
@@ -1418,8 +1788,8 @@ def run_traced(
                 )
                 try:
                     observe_roles(
-                        observer, expected_roles, generations, roles, tid_groups, preferred_pid, pending_stop,
-                        trace_directory,
+                        observer, expected_roles, generations, roles, tid_groups, preferred_pid,
+                        pending_stop, trace_directory=trace_directory,
                     )
                 except observer.CaptureError as error:
                     observation_error = str(error)
@@ -1540,6 +1910,12 @@ def run_traced(
                 raise observer.CaptureError(f"{role} has no complete raw exit plus retained PIDFD readiness")
 
         try:
+            eslint_generation = generations[roles[native_role]]
+            if getattr(eslint_generation, "installedEslintDeferredParentSample", None) is not None:
+                raise observer.CaptureError(
+                    "Retained ESLint child finished without a fresh parent sample after its original Host retired"
+                )
+
             owner_processes = {
                 role: observer.process_event(
                     generations[pid],
@@ -1559,7 +1935,6 @@ def run_traced(
                     owner_processes[role]["verifiedZombieSample"] = zombie_sample
 
             receipt["ownerProcesses"] = owner_processes
-            eslint_generation = generations[roles[native_role]]
 
             retained_host = generations[roles["extension-host"]]
             eslint_creator = owner_processes[native_role]["creator"]
@@ -1573,9 +1948,7 @@ def run_traced(
                         raise observer.CaptureError("Installed ESLint late parent proof lost the exact host marker")
 
                     if cancelled_process_creator_in_group(observer, retained_host.pid, trace, tid_groups):
-                        raise observer.CaptureError(
-                            "Original Host group has an unresolved cancelled process creator"
-                        )
+                        raise observer.CaptureError("Original Host group has an unresolved cancelled process creator")
 
                     owner_processes[native_role]["lateParentTransition"] = (
                         observer.validate_late_parent_transition(
@@ -1624,6 +1997,20 @@ def run_traced(
                 raise observer.CaptureError("The retired Code GUI image no longer matched the isolated launch")
 
             gui_generation = generations[code_gui_pid]
+
+            if getattr(gui_generation, "installedGuiTerminalParentChange", None) is not None:
+                gui["verifiedTerminalParentChange"] = verify_gui_terminal_parent_change(
+                    observer, gui_generation, gui_creators[0], cli_exec, gui_exec, trace, tid_groups
+                )
+
+            deferred_gui_sample = getattr(gui_generation, "installedGuiDeferredParentSample", None)
+
+            if deferred_gui_sample is not None:
+                gui["verifiedExitAfterLiveParentSample"] = verify_gui_terminal_parent_change(
+                    observer, gui_generation, gui_creators[0], cli_exec, gui_exec, trace, tid_groups,
+                    deferred_live=deferred_gui_sample,
+                )
+
             incomplete_gui_sample = getattr(gui_generation, "installedIncompleteExecutableSample", None)
 
             if incomplete_gui_sample is not None:
@@ -1724,6 +2111,12 @@ def run_traced(
             ):
                 raise observer.CaptureError("The selected Hesperia server did not retain its unique traced exec")
 
+            if hasattr(hesperia_generation, "installedHesperiaTerminalParentSample"):
+                hesperia["verifiedTerminalParentSample"] = verify_hesperia_terminal_parent_sample(
+                    observer, hesperia_generation, retained_host, read_host_generation(host_pid_file),
+                    hesperia_exec, trace, tid_groups,
+                )
+
             incomplete_hesperia_sample = getattr(
                 hesperia_generation, "installedIncompleteExecutableSample", None
             )
@@ -1735,7 +2128,19 @@ def run_traced(
             incomplete_host_sample = getattr(retained_host, "installedIncompleteExecutableSample", None)
 
             if incomplete_host_sample is not None:
-                observer.terminal_image_after_exec(retained_host, latest_host_exec, trace, tid_groups)
+                if native_role == "oxlint-language-server":
+                    if (
+                        stop is None
+                        or stop["generation"]["hostPid"] != retained_host.pid
+                        or stop["generation"]["hostStartTicks"] != retained_host.start_ticks
+                        or stop["liveHostAfterNativeExit"]["ppid"] != retained_host.ppid
+                    ):
+                        raise observer.CaptureError("Installed Oxlint Extension Host terminal image lost the stopped pair")
+
+                    verify_oxlint_host_terminal_image(observer, retained_host, latest_host_exec, trace, tid_groups)
+                else:
+                    observer.terminal_image_after_exec(retained_host, latest_host_exec, trace, tid_groups)
+
                 host["verifiedIncompleteExecutableSample"] = incomplete_host_sample
 
             observer.require_traced_ancestor(host["pid"], code_gui_pid, trace, tid_groups)
