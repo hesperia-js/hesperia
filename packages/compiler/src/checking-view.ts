@@ -71,6 +71,10 @@ interface Piece {
 /** Compiler-only route context used to specialize trusted Page.Props types. */
 export interface CheckingViewOptions {
   readonly pageRouteContext?: string;
+  /** Keep ordinary loader data scoped to the locally selected default component. */
+  readonly scopePageLoadersToDefault?: true;
+  /** Authored start from the canonical default component binding. */
+  readonly pageLoaderParameter?: { readonly start: number; readonly declarationName?: string };
   /** Exact import and export source replacements used by project resolution overrides. */
   readonly importReplacements?: Readonly<Record<string, string>>;
   /** Recognized inline native handlers that need tag-specific checker context. */
@@ -103,11 +107,17 @@ export function checkingView(
     ? importSourceRanges(root, options.importReplacements)
     : [];
   const routeTypeRanges = options.pageRouteContext ? parameterTypeRanges(root) : [];
-  const routeLoaderCandidates = diagnostics.some(
+  const hasParseError = diagnostics.some(
     (item) => item.code === "HES-OXC" && item.severity === "error",
-  )
-    ? []
-    : collectRouteLoaderCandidates(root, source);
+  );
+  const runtimeTypes = 'import("hesperia/runtime")';
+  const routeContext = runtimeTypes + ".PageRouteContext";
+  const helperPageRouteContext =
+    options.scopePageLoadersToDefault && options.pageRouteContext
+      ? `${options.pageRouteContext} extends ${routeContext}<infer Params extends ${runtimeTypes}.PageRouteParams, ${runtimeTypes}.PageRouteData> ? ${routeContext}<Params, {}> : ${options.pageRouteContext}`
+      : undefined;
+  const selectedPageParameters = pageLoaderParameterStarts(root, options.pageLoaderParameter);
+  const routeLoaderCandidates = hasParseError ? [] : collectRouteLoaderCandidates(root, source);
   const routeLoaderRanges: RouteLoaderReplacementRange[] = [];
   const routeLoaderCandidatesByStatement = new Map(
     routeLoaderCandidates.map((candidate) => [candidate.statement, candidate] as const),
@@ -268,10 +278,17 @@ export function checkingView(
       } else if (range.replacement !== undefined) {
         parts.push(literal(JSON.stringify(range.replacement), range.start));
       } else {
+        const isDefaultParameter =
+          range.parameterStart !== undefined && selectedPageParameters.has(range.parameterStart);
+        const pageContext =
+          helperPageRouteContext && !isDefaultParameter
+            ? helperPageRouteContext
+            : options.pageRouteContext;
+
         parts.push(
           literal('import("hesperia/runtime").AtPageRoute<', range.start),
           copySource(range.start, range.end),
-          literal(`, ${options.pageRouteContext}>`, range.end),
+          literal(`, ${pageContext}>`, range.end),
         );
       }
 
@@ -610,6 +627,7 @@ interface CheckingReplacementRange {
 }
 
 interface RouteLoaderReplacementRange extends CheckingReplacementRange {
+  readonly parameterStart?: number;
   readonly routeLoaderConfigBinding?: RouteLoaderCandidate;
   readonly routeLoaderConfigArgument?: string;
   readonly routeLoaderTypeArguments?: {
@@ -740,8 +758,42 @@ function importSourceRanges(
   return ranges;
 }
 
-function parameterTypeRanges(root: Syntax): readonly { start: number; end: number }[] {
-  const ranges: { start: number; end: number }[] = [];
+function pageLoaderParameterStarts(
+  root: Syntax,
+  selected: CheckingViewOptions["pageLoaderParameter"],
+): ReadonlySet<number> {
+  const starts = new Set<number>();
+
+  if (!selected) return starts;
+
+  starts.add(selected.start);
+  if (!selected.declarationName) return starts;
+
+  for (const statement of nodes(root.body)) {
+    const declaration =
+      statement.type === "ExportNamedDeclaration" || statement.type === "ExportDefaultDeclaration"
+        ? node(statement.declaration)
+        : statement;
+
+    if (
+      declaration?.type !== "TSDeclareFunction" ||
+      declaration.declare === true ||
+      node(declaration.id)?.name !== selected.declarationName
+    )
+      continue;
+
+    const props = nodes(declaration.params).find(
+      (parameter) => parameter.type !== "Identifier" || parameter.name !== "this",
+    );
+
+    if (props) starts.add(props.start);
+  }
+
+  return starts;
+}
+
+function parameterTypeRanges(root: Syntax): readonly RouteLoaderReplacementRange[] {
+  const ranges: RouteLoaderReplacementRange[] = [];
 
   walk(root, (item) => {
     const parameters = (item as Syntax & { readonly params?: readonly Syntax[] }).params;
@@ -749,12 +801,13 @@ function parameterTypeRanges(root: Syntax): readonly { start: number; end: numbe
     if (!parameters) return;
 
     for (const parameter of parameters) {
-      const annotation = node(
-        (parameter as Syntax & { readonly typeAnnotation?: unknown }).typeAnnotation,
-      );
+      const typed = parameter.type === "AssignmentPattern" ? node(parameter.left) : parameter;
+      const annotation = node(typed?.typeAnnotation);
       const type = node(annotation?.typeAnnotation);
 
-      if (type) ranges.push({ start: type.start, end: type.end });
+      if (type && typed) {
+        ranges.push({ start: type.start, end: type.end, parameterStart: typed.start });
+      }
     }
   });
 

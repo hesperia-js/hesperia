@@ -97,6 +97,169 @@ export function canonicalize(
   };
 }
 
+/** Select the first parameter of the resolved conventional default component. @internal */
+export function conventionalDefaultComponent(
+  module: CanonicalModule,
+):
+  | Extract<
+      CanonicalStatement | CanonicalExpression,
+      { kind: "function" | "function-expression" | "arrow" }
+    >
+  | undefined {
+  if (module.diagnostics.some((diagnostic) => diagnostic.severity === "error")) return undefined;
+  const defaults: (CanonicalStatement | string)[] = [];
+
+  for (const statement of module.body) {
+    if (statement.kind === "export" && statement.exportKind === "default")
+      defaults.push(statement.declaration);
+
+    if (statement.kind === "export-list" && statement.source === null)
+      for (const specifier of statement.specifiers)
+        if (specifier.exported === "default" && specifier.referenceId)
+          defaults.push(specifier.referenceId);
+  }
+
+  if (defaults.length !== 1) return undefined;
+  const ids = new Set<string>();
+  const originals = new Set<CanonicalVariableDeclaration>();
+  const statements = module.body.map((s) => (s.kind === "export" ? s.declaration : s));
+  const resolve = (id: string): CanonicalStatement | CanonicalExpression | undefined => {
+    if (ids.has(id)) return undefined;
+    ids.add(id);
+    const found: (CanonicalStatement | CanonicalExpression)[] = [];
+
+    for (const statement of statements) {
+      if (statement.kind === "function" && statement.bindingId === id) found.push(statement);
+      if (statement.kind !== "variable") continue;
+
+      for (const declaration of statement.declarations) {
+        if (
+          declaration.pattern.kind !== "identifier" ||
+          declaration.pattern.bindingId !== id ||
+          !declaration.initializer ||
+          isCanonicalChild(declaration.initializer)
+        )
+          continue;
+
+        originals.add(declaration);
+        found.push(finalSequenceValue(declaration.initializer));
+      }
+    }
+
+    if (found.length !== 1) return undefined;
+    const value = found[0]!;
+
+    return value.kind === "identifier" && value.referenceId ? resolve(value.referenceId) : value;
+  };
+  let selected: CanonicalStatement | CanonicalExpression | string = defaults[0]!;
+
+  if (typeof selected === "string") selected = resolve(selected) ?? "";
+  if (typeof selected === "string") return undefined;
+  if (selected.kind === "expression") selected = finalSequenceValue(selected.expression);
+
+  if (selected.kind === "identifier")
+    selected = selected.referenceId ? (resolve(selected.referenceId) ?? "") : "";
+
+  if (typeof selected === "string") return undefined;
+
+  if (
+    selected.kind !== "function" &&
+    selected.kind !== "function-expression" &&
+    selected.kind !== "arrow"
+  )
+    return undefined;
+
+  if (!selected.component || !selected.parameters[0]) return undefined;
+  if (selected.kind === "function" && selected.bindingId) ids.add(selected.bindingId);
+
+  const targetWrites = (value: unknown): boolean => {
+    if (!value || typeof value !== "object") return false;
+    const target = value as Record<string, unknown>;
+
+    if (target.kind === "identifier")
+      return typeof target.referenceId === "string" && ids.has(target.referenceId);
+
+    if (target.kind === "member") return false;
+    if (target.kind === "spread" || target.kind === "rest") return targetWrites(target.argument);
+    if (target.kind === "assignment" || target.kind === "default") return targetWrites(target.left);
+
+    if (target.kind === "array")
+      return Array.isArray(target.elements) && target.elements.some(targetWrites);
+
+    if (target.kind === "object")
+      return (
+        Array.isArray(target.properties) &&
+        target.properties.some((property: Record<string, unknown>) =>
+          targetWrites(property.kind === "spread" ? property.argument : property.value),
+        )
+      );
+
+    return false;
+  };
+  const patternWrites = (value: unknown): boolean => {
+    if (!value || typeof value !== "object") return false;
+    if (Array.isArray(value)) return value.some(patternWrites);
+    const item = value as Record<string, unknown>;
+
+    if (item.kind === "identifier")
+      return typeof item.bindingId === "string" && ids.has(item.bindingId);
+
+    return Object.entries(item).some(([key, child]) => key !== "span" && patternWrites(child));
+  };
+  const hasWrite = (value: unknown): boolean => {
+    if (!value || typeof value !== "object") return false;
+    if (Array.isArray(value)) return value.some(hasWrite);
+    const item = value as Record<string, unknown>;
+    const callee = item.callee as Record<string, unknown> | undefined;
+
+    if (
+      item.kind === "call" &&
+      item.optional !== true &&
+      callee?.kind === "identifier" &&
+      callee.referenceId === "unresolved/eval"
+    )
+      return true;
+
+    if (item.kind === "assignment" && targetWrites(item.left ?? item.target)) return true;
+
+    if (
+      item.kind === "unary" &&
+      (item.operator === "++" || item.operator === "--") &&
+      targetWrites(item.argument)
+    )
+      return true;
+
+    if (
+      (item.kind === "for-in" || item.kind === "for-of") &&
+      item.left &&
+      typeof item.left === "object"
+    ) {
+      const left = item.left as Record<string, unknown>;
+
+      if (left.kind === "assignment" && targetWrites(left.target)) return true;
+      if (left.kind === "declaration" && patternWrites(left.pattern)) return true;
+
+      if (
+        left.kind === "declaration" &&
+        Array.isArray(left.hoistedBindingIds) &&
+        left.hoistedBindingIds.some((id) => typeof id === "string" && ids.has(id))
+      )
+        return true;
+    }
+
+    if (item.kind === "variable" && Array.isArray(item.declarations))
+      for (const declaration of item.declarations as CanonicalVariableDeclaration[]) {
+        if (!declaration.initializer || originals.has(declaration)) continue;
+        if (patternWrites(declaration.pattern)) return true;
+        if (declaration.hoistedBindingIds?.some((id) => ids.has(id))) return true;
+      }
+
+    return Object.entries(item).some(([key, child]) => key !== "span" && hasWrite(child));
+  };
+
+  return hasWrite(module.body) ? undefined : selected;
+}
+
 function markConventionalDefaultComponent(
   body: readonly CanonicalStatement[],
 ): readonly CanonicalStatement[] {

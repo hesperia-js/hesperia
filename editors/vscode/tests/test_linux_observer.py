@@ -3056,6 +3056,7 @@ os.waitpid(anchor, 0)
 
                 helper_generation = None
                 pre_adoption_trace = None
+                pre_parent_close_trace = None
 
                 if retain_creator:
                     helper_generation = observer.open_generation(helper_pid, {})
@@ -3072,6 +3073,15 @@ os.waitpid(anchor, 0)
                         child_pidfd = child_generation.pidfd
 
                         self.assertEqual(child_generation.ppid, helper_pid)
+                        pre_parent_close_trace = observer.scan_trace(
+                            trace_directory, "native-process-trace"
+                        )
+                        self.assertFalse(
+                            installed_eslint.original_host_group_closed_before_sample(
+                                observer, helper_pid, pre_parent_close_trace, {}, time.time_ns()
+                            ),
+                            "a live retained creator must not have a completed raw group closure",
+                        )
 
                     os.write(helper_gate_write, b"x")
                 elif creation == "fork":
@@ -3095,6 +3105,8 @@ os.waitpid(anchor, 0)
                 helper_trace = trace_directory / f"native-process-trace.{helper_pid}"
                 helper_terminal_ns: int | None = None
                 adopted_identity: dict[str, int | str] | None = None
+                adopted_after_close: dict[str, int | str] | None = None
+                closed_parent_trace = None
                 adoption_deadline = time.monotonic() + 5
 
                 while time.monotonic() < adoption_deadline:
@@ -3110,9 +3122,50 @@ os.waitpid(anchor, 0)
                     except (FileNotFoundError, ProcessLookupError):
                         current = None
 
-                    if helper_terminal_ns is not None and current is not None and current["ppid"] == os.getpid():
-                        adopted_identity = current
-                        break
+                    if current is not None and current["ppid"] == os.getpid():
+                        if adopted_identity is None:
+                            adopted_identity = current
+
+                            if retain_child_before_reparent:
+                                self.assertEqual(
+                                    current["startTicks"], child_generation.start_ticks
+                                )
+                                self.assertTrue(helper_generation.check_exit())
+                                self.assertFalse(child_generation.check_exit())
+                                self.assertIsNotNone(pre_parent_close_trace)
+                                self.assertFalse(
+                                    installed_eslint.original_host_group_closed_before_sample(
+                                        observer,
+                                        helper_pid,
+                                        pre_parent_close_trace,
+                                        {},
+                                        time.time_ns(),
+                                    ),
+                                    "a stale pre-retirement trace cannot authorize adoption",
+                                )
+
+                        if not retain_child_before_reparent and helper_terminal_ns is not None:
+                            break
+
+                        candidate_trace = observer.scan_trace(
+                            trace_directory, "native-process-trace"
+                        )
+                        helper_exit = candidate_trace["exits"].get(helper_pid)
+                        if helper_terminal_ns is None and helper_exit is not None:
+                            helper_terminal_ns = observer.trace_time_ns(helper_exit["line"])
+                        sample_started_ns = time.time_ns()
+
+                        if (
+                            retain_child_before_reparent
+                            and installed_eslint.original_host_group_closed_before_sample(
+                                observer, helper_pid, candidate_trace, {}, sample_started_ns
+                            )
+                        ):
+                            closed_parent_trace = candidate_trace
+                            adopted_after_close, _, _ = observer.sample_proc(
+                                child_pid, "late parent regression post-closure child sample"
+                            )
+                            break
 
                     time.sleep(0.001)
 
@@ -3121,6 +3174,22 @@ os.waitpid(anchor, 0)
                 self.assertIsNotNone(adopted_identity, "child did not reparent to the test subreaper")
 
                 self.assertNotEqual(adopted_identity["ppid"], helper_pid)
+
+                if retain_child_before_reparent:
+                    self.assertIsNotNone(adopted_after_close)
+                    self.assertIsNotNone(closed_parent_trace)
+                    self.assertEqual(adopted_after_close["pid"], child_pid)
+                    self.assertEqual(
+                        adopted_after_close["startTicks"], child_generation.start_ticks
+                    )
+                    self.assertEqual(adopted_after_close["ppid"], os.getpid())
+                    self.assertFalse(child_generation.check_exit())
+                    self.assertTrue(
+                        installed_eslint.original_host_group_closed_before_sample(
+                            observer, helper_pid, closed_parent_trace, {}, time.time_ns()
+                        ),
+                        "the fresh child sample follows complete original creator closure",
+                    )
 
                 pending: dict[int, observer.PendingTraceGeneration] = {}
                 root_generation = observer.open_generation(root_pid, pending)

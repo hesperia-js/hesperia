@@ -376,24 +376,25 @@ def record_late_eslint_parent_transition(
         }
 
     is_eslint = roles.get("eslint-language-server") == generation.pid
-    if is_eslint and trace_directory is None:
-        refuse("the original Host raw process-group closure has no live trace source")
-
     host_ready = host.check_exit()
-    if is_eslint and host_ready is False:
+    if is_eslint and host_ready is False and trace_directory is not None:
         defer_parent_sample()
         return None
 
     if host_ready is not True or host.ready_at is None or generation.check_exit():
         refuse("original host was not retired or the same ESLint PIDFD was not live at the transition")
 
-    if is_eslint:
-        trace = observer.scan_trace(trace_directory, TRACE_PREFIX)
-        if not original_host_group_closed_before_sample(
-            observer, host.pid, trace, tid_groups, time.time_ns(),
-        ):
+    if trace_directory is None:
+        refuse("the original host raw process-group closure has no live trace source")
+
+    trace = observer.scan_trace(trace_directory, TRACE_PREFIX)
+    if not original_host_group_closed_before_sample(
+        observer, host.pid, trace, tid_groups, time.time_ns(),
+    ):
+        if is_eslint:
             defer_parent_sample()
-            return None
+
+        return None
 
     try:
         capture_started_ns = time.time_ns()
@@ -1946,9 +1947,7 @@ def run_traced(
                     ):
                         raise observer.CaptureError("Installed ESLint late parent proof lost the exact host marker")
 
-                    if native_role == "eslint-language-server" and cancelled_process_creator_in_group(
-                        observer, retained_host.pid, trace, tid_groups,
-                    ):
+                    if cancelled_process_creator_in_group(observer, retained_host.pid, trace, tid_groups):
                         raise observer.CaptureError("Original Host group has an unresolved cancelled process creator")
 
                     owner_processes[native_role]["lateParentTransition"] = (

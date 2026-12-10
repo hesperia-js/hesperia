@@ -279,6 +279,59 @@ test("Page.Props checks selected own and ancestor route loader values", async ()
   expect(result.diagnostics).toStrictEqual([]);
 });
 
+test("only the default Page parameter receives route loaders in the request checker", async () => {
+  const page = (useLocalAlias: boolean) => `import type { Page } from "hesperia";
+
+type Inputs = Page.Props<{ queryParams: { tab?: string }; routeData?: { label: "authored" } }>;
+
+${useLocalAlias ? "function Screen(props: Inputs): unknown;\nfunction" : "export default function"} Screen(props: Inputs) {
+  const id: string = props.params.id;
+  const value: "loader" = props.routeData["/"]().value;
+  return <main>{id}{value}</main>;
+}
+
+function Related(props: Inputs) {
+  function increment(Screen: number) {
+    return ++Screen;
+  }
+
+  function incrementLocal() {
+    let Screen = 0;
+    return ++Screen;
+  }
+
+  function incrementCaught() {
+    try {
+      throw 0;
+    } catch (Screen) {
+      if (typeof Screen === "number") return ++Screen;
+      throw Screen;
+    }
+  }
+
+  const id: string = props.params.id;
+  const tab: string | null = props.queryParams().get("tab");
+  const label: "authored" | undefined = props.routeData()?.label;
+  return <aside>{id}{tab}{label}{increment(id.length)}{incrementLocal()}{incrementCaught()}</aside>;
+}
+
+${useLocalAlias ? "const Local = Screen; let Selected = Local; export { Selected as default };" : ""}`;
+  const result = await checkProjectModules(
+    [
+      {
+        filename: "src/routes/+route.ts",
+        source:
+          'import { route } from "hesperia/routing"; export default route({ load: () => ({ value: "loader" as const }) });',
+      },
+      { filename: "src/routes/direct/[id]/+page.tsx", source: page(false) },
+      { filename: "src/routes/alias/[id]/+page.tsx", source: page(true) },
+    ],
+    { root },
+  );
+
+  expect(result.diagnostics).toStrictEqual([]);
+});
+
 test("Page.Props retains an authored routeData prop when no route loader supplies one", async () => {
   const source =
     'import type { Page } from "hesperia"; export default function Example(props: Page.Props<{ queryParams: {}; routeData?: { label: string } }>) { const label: string | undefined = props.routeData()?.label; return <span>{label}</span>; }';
