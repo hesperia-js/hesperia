@@ -104,11 +104,38 @@ type IndexedGeneratedOptions = Omit<GeneratedOptions, "source"> & {
 
 const EMPTY_SOURCE_POSITIONS: SourcePositions = { source: "", lineStarts: [0] };
 
+declare const preparedGeneratedModuleBrand: unique symbol;
+
+interface PreparedGeneratedModule {
+  readonly [preparedGeneratedModuleBrand]: never;
+}
+
+interface PreparedGeneratedModuleState {
+  readonly program: GeneratedNode;
+  readonly language: ReturnType<typeof ts>;
+  readonly sourceMapOptions: { sourceMapSource: string; sourceMapContent: string };
+  readonly styleOwners: ReadonlyMap<string, string | undefined>;
+  consumed: boolean;
+}
+
+const preparedGeneratedModules = new WeakMap<
+  PreparedGeneratedModule,
+  PreparedGeneratedModuleState
+>();
+
 /** Generate fresh JavaScript ESTree nodes from canonical Hesperia meaning. */
 export function generateModule(
   module: CanonicalModule,
   options: GeneratedOptions,
-): { code: string; map: unknown; styleOwners: readonly { id: string; name?: string }[] } {
+): ReturnType<typeof printPreparedGeneratedModule> {
+  return printPreparedGeneratedModule(prepareGeneratedModule(module, options));
+}
+
+/** @internal Keep the original generated Program private until its one print. */
+export function prepareGeneratedModule(
+  module: CanonicalModule,
+  options: GeneratedOptions,
+): PreparedGeneratedModule {
   const sourcePositions = createSourcePositions(options.source);
   const runtime = identifier("_$", { start: 0, end: 0 }, sourcePositions);
   const styleOwners = new Map<string, string | undefined>();
@@ -180,6 +207,7 @@ export function generateModule(
     if (statement.kind === "import") {
       const specifiers = statement.specifiers.filter((specifier) => {
         const binding = generationOptions.clientBindings.get(specifier.bindingId ?? "");
+
         return (
           binding === undefined ||
           binding.kind === "import" ||
@@ -198,15 +226,37 @@ export function generateModule(
     body.push(generateStatement(statement, generationOptions, runtime));
   }
 
-  const result = print(
-    { type: "Program", sourceType: "module", body } as GeneratedNode,
-    ts({ boundaryTokens: true }),
-    { sourceMapSource: options.filename, sourceMapContent: options.source },
-  );
+  const prepared = Object.freeze({}) as PreparedGeneratedModule;
+
+  preparedGeneratedModules.set(prepared, {
+    program: { type: "Program", sourceType: "module", body },
+    language: ts({ boundaryTokens: true }),
+    sourceMapOptions: { sourceMapSource: options.filename, sourceMapContent: options.source },
+    styleOwners,
+    consumed: false,
+  });
+
+  return prepared;
+}
+
+/** @internal Consume the handle before printing, including when the printer throws. */
+export function printPreparedGeneratedModule(prepared: PreparedGeneratedModule): {
+  code: string;
+  map: unknown;
+  styleOwners: readonly { id: string; name?: string }[];
+} {
+  const state = preparedGeneratedModules.get(prepared);
+
+  if (!state || state.consumed)
+    throw new TypeError("Prepared generated module is invalid or consumed");
+
+  state.consumed = true;
+  const result = print(state.program, state.language, state.sourceMapOptions);
+
   return {
     code: result.code,
     map: result.map,
-    styleOwners: [...styleOwners].map(([id, name]) => ({ id, ...(name ? { name } : {}) })),
+    styleOwners: [...state.styleOwners].map(([id, name]) => ({ id, ...(name ? { name } : {}) })),
   };
 }
 
@@ -389,6 +439,7 @@ function generateStatement(
 
       if (statement.declaration.kind === "class") {
         const declaration = generateClassDeclaration(statement.declaration, options, runtime);
+
         return statement.exportKind === "default"
           ? {
               type: "ExportDefaultDeclaration",
@@ -420,6 +471,7 @@ function generateStatement(
             typeof first === "object" && first !== null && "init" in first
               ? (first as { readonly init?: GeneratedNode }).init
               : undefined;
+
           return {
             type: "ExportDefaultDeclaration",
             declaration: initializer ?? identifier("undefined", statement.span, options.source),
@@ -446,6 +498,7 @@ function generateStatement(
                 styleComponentName: statement.exportKind === "default" ? "default" : undefined,
               })!
             : generateExpression(expression, options);
+
         return {
           type:
             statement.exportKind === "default"
@@ -513,6 +566,7 @@ function generateFunction(
   options: IndexedGeneratedOptions,
   runtime: GeneratedNode,
   exported: boolean | "named" | "default",
+  generatedName?: string,
 ): GeneratedNode {
   const component =
     !statement.generator && (statement.component === true || statement.props !== undefined)
@@ -531,6 +585,7 @@ function generateFunction(
       body: block(statement.body, functionOptions, runtime),
       ...loc(statement.span, options.source),
     };
+
     return exported === "default"
       ? { type: "ExportDefaultDeclaration", declaration, ...loc(statement.span, options.source) }
       : exported
@@ -641,13 +696,14 @@ function generateFunction(
     declarations: [
       {
         type: "VariableDeclarator",
-        id: identifier(statement.name, statement.span, options.source),
+        id: identifier(generatedName ?? statement.name, statement.span, options.source),
         init: definition,
         ...loc(statement.span, options.source),
       },
     ],
     ...loc(statement.span, options.source),
   };
+
   return exported === "default"
     ? {
         type: "ExportDefaultDeclaration",
@@ -781,6 +837,7 @@ function variable(
   sourceSpan: SourceSpan,
 ): GeneratedNode {
   const owner = runtimeOwner(options, sourceSpan);
+
   return {
     type: "VariableDeclaration",
     kind,
@@ -884,6 +941,7 @@ function generateAsyncBoundary(
           options.source,
         )
       : literal(null, child.span, options.source);
+
   return call(
     optionsRuntime(options),
     "asyncBoundary",
@@ -1004,6 +1062,7 @@ function generateChild(
       child.span,
       options.source,
     );
+
     return options.asyncBody
       ? {
           type: "YieldExpression",
@@ -1068,6 +1127,7 @@ function generateChild(
       ),
       ...loc(child.span, options.source),
     };
+
     return call(
       optionsRuntime(options),
       "region",
@@ -1189,6 +1249,26 @@ function generateChild(
         options.source,
       )
     : object([], child.span, options.source);
+
+  if (child.contentMode === "scalar")
+    return call(
+      optionsRuntime(options),
+      "scalarElement",
+      [
+        owner,
+        literal(child.tag, child.span, options.source),
+        props,
+        arrow(
+          [],
+          array(scalarTextParts(child.children, options), child.span, options.source),
+          child.span,
+          options.source,
+        ),
+      ],
+      child.span,
+      options.source,
+    );
+
   const childOptions: IndexedGeneratedOptions = {
     ...options,
     nativeContextTag: child.tag,
@@ -1223,6 +1303,29 @@ function generateChild(
     );
 
   return call(optionsRuntime(options), "element", args, child.span, options.source);
+}
+
+function scalarTextParts(
+  children: readonly CanonicalChild[],
+  options: IndexedGeneratedOptions,
+): GeneratedNode[] {
+  return children.flatMap((child) => {
+    if (child.kind === "fragment") return scalarTextParts(child.children, options);
+
+    if (child.kind === "text") return [literal(child.value, child.span, options.source)];
+
+    if (child.kind !== "dynamic-child") throw new Error("Expected canonical scalar text");
+
+    return [
+      call(
+        optionsRuntime(options),
+        "dynamic",
+        [arrow([], generateExpression(child.expression, options), child.span, options.source)],
+        child.span,
+        options.source,
+      ),
+    ];
+  });
 }
 
 function componentProps(
@@ -1263,27 +1366,40 @@ function componentProps(
               prop.span,
               options.source,
             )
-          : ownProperty(
-              prop.name,
-              prop.lazy
-                ? call(
-                    optionsRuntime(options),
-                    "dynamic",
-                    [
-                      arrow(
-                        [],
-                        generateExpression(prop.expression, options),
-                        prop.span,
-                        options.source,
-                      ),
-                    ],
-                    prop.span,
-                    options.source,
-                  )
-                : generateExpression(prop.expression, options),
-              prop.span,
-              options.source,
-            ),
+          : prop.kind === "rendered"
+            ? ownProperty(
+                prop.name,
+                call(
+                  optionsRuntime(options),
+                  "dynamic",
+                  [arrow([], generateChild(prop.child, options, owner), prop.span, options.source)],
+                  prop.span,
+                  options.source,
+                ),
+                prop.span,
+                options.source,
+              )
+            : ownProperty(
+                prop.name,
+                prop.lazy
+                  ? call(
+                      optionsRuntime(options),
+                      "dynamic",
+                      [
+                        arrow(
+                          [],
+                          generateExpression(prop.expression, options),
+                          prop.span,
+                          options.source,
+                        ),
+                      ],
+                      prop.span,
+                      options.source,
+                    )
+                  : generateExpression(prop.expression, options),
+                prop.span,
+                options.source,
+              ),
     ),
     emptySpan(),
     options.source,
@@ -1783,6 +1899,7 @@ function generateImportExpression(
     optional: false,
     ...loc(expression.span, options.source),
   };
+
   return componentOperands
     ? {
         type: "YieldExpression",
@@ -1839,6 +1956,7 @@ function finiteImportBranches(
 
   for (let index = specifiers.length - 1; index >= 0; index--) {
     const specifier = specifiers[index]!;
+
     alternate = {
       type: "ConditionalExpression",
       test: {
@@ -2000,6 +2118,7 @@ function generateAssignmentTarget(
     const alias = expression.referenceId
       ? options.bindingAliases?.get(expression.referenceId)
       : undefined;
+
     return identifier(alias ?? expression.name, expression.span, options.source);
   }
 
@@ -2036,6 +2155,7 @@ function isBeforeLeaveReference(
     return false;
 
   const namespace = expression.object;
+
   return (
     namespace.kind === "identifier" &&
     namespace.referenceId !== undefined &&
@@ -2049,6 +2169,7 @@ function ownerBoundBeforeLeaveValue(
 ): GeneratedNode {
   const checkName = "__hesperiaDepartureCheck";
   const check = identifier(checkName, expression.span, options.source);
+
   return arrow(
     [check],
     call(
@@ -2095,6 +2216,7 @@ function propertyNode(
           key: generateExpression(propertyValue.key, options),
           computed: propertyValue.computed,
         };
+
   return {
     ...withKey,
     kind: propertyValue.propertyKind ?? "init",
@@ -2107,6 +2229,7 @@ function generateFunctionExpression(
   options: IndexedGeneratedOptions,
 ): GeneratedNode {
   const functionOptions = { ...options, asyncBody: false, importOperandContext: undefined };
+
   return {
     type: "FunctionExpression",
     id:
@@ -2158,6 +2281,7 @@ function generateComponentValue(
   const lowerFinal = (value: CanonicalExpression): GeneratedNode => {
     if (value.kind === "sequence") {
       const finalIndex = value.expressions.length - 1;
+
       return {
         type: "SequenceExpression",
         expressions: value.expressions.map((item, index) =>
@@ -2346,6 +2470,7 @@ function generateComponentExpression(
     value.span,
     options.source,
   );
+
   return {
     type: "CallExpression",
     callee: factory,
@@ -2391,6 +2516,7 @@ function projectPolicyDefinition(
   if (!options.styleRuntimeName || !options.styleEntryId) return policy;
 
   const local = identifier("__definition", span, options.source);
+
   return {
     type: "CallExpression",
     callee: arrow(
@@ -2576,6 +2702,7 @@ function generateClientCapability(
     return null;
 
   const capabilityName = uniqueName("__client", usedNames);
+
   return {
     name: capabilityName,
     declarations: [
@@ -2686,6 +2813,7 @@ function ownProperty(
   source: SourcePositions,
 ): GeneratedNode {
   const result = property(name, value, sourceSpan, source);
+
   return name === "__proto__"
     ? { ...result, computed: true, key: literal(name, sourceSpan, source) }
     : result;
@@ -2813,6 +2941,7 @@ function position(offset: number, positions: SourcePositions): Position {
   }
 
   const lineIndex = lineStartIndexAtOrBefore(positions.lineStarts, end);
+
   return { line: lineIndex + 1, column: end - positions.lineStarts[lineIndex]! };
 }
 

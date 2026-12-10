@@ -8,7 +8,11 @@ import { API, fileNameToDocumentURI, type Project } from "typescript/unstable/as
 import type { CompilerDiagnostic } from "./ir.ts";
 import { RouteScanError, scanRouteFiles } from "./scanner.ts";
 import { analyzeRouteModule } from "./route-analysis.ts";
-import { analyzeComponentProps } from "./props-analysis.ts";
+import {
+  analyzeComponentProps,
+  isPendingRenderedPropDiagnostic,
+  unprovedRenderedPropDiagnostics,
+} from "./props-analysis.ts";
 import { createOperationCallAnalyzer } from "./operation-call-analysis.ts";
 import { generatePageDeclarations, PAGE_DECLARATION_MARKER } from "./page-types.ts";
 import { analyzeBrowserCapabilities } from "./capability-analysis.ts";
@@ -18,7 +22,6 @@ import { normalizeFilename as normalize } from "./utils.ts";
 import {
   TypingHostObservationRecorder,
   captureTypingInputEnvironment,
-  fingerprintCheckingResult,
   hasRequestedTypingEvidenceCapture,
   registerCheckingSessionTypingState,
   type TypingInputEnvironment,
@@ -26,7 +29,10 @@ import {
 import {
   captureCheckingModules,
   checkedSourceOrigin,
+  diagnosticCheckingSessionGuard,
+  isExecutableCheckedModule,
   issueNativeCheckingOrigin,
+  nativeCheckingSessionGuard,
   nativePopulation,
   type CapturedCheckingModules,
 } from "./checking-origin.ts";
@@ -150,6 +156,17 @@ export interface CheckingSession {
   dispose(): Promise<void>;
 }
 
+const checkingCancellationRequests = new WeakMap<ProjectCheckingOptions, AbortSignal>();
+
+/** @internal Bind cancellation to one actual Tooling checker options object. */
+export function requestCheckingCancellation<T extends ProjectCheckingOptions>(
+  options: T,
+  signal: AbortSignal | undefined,
+): T {
+  if (signal) checkingCancellationRequests.set(options, signal);
+  return options;
+}
+
 /**
  * Keep the same checking views and TypeScript snapshot available for editor operations.
  *
@@ -173,6 +190,7 @@ async function createCheckingSession(
   options: ProjectCheckingOptions,
   captured: CapturedCheckingModules | undefined,
 ): Promise<CheckingSession> {
+  const signal = checkingCancellationRequests.get(options);
   const captureTypingEvidence = hasRequestedTypingEvidenceCapture(options);
 
   if (captureTypingEvidence) {
@@ -236,7 +254,7 @@ async function createCheckingSession(
             resolution,
           )
         : undefined;
-    const analysis = /\.(?:ts|tsx|mts)$/u.test(module.filename)
+    const analysis = isExecutableCheckedModule(module.filename)
       ? analyzeModule(module.source, {
           filename: module.filename,
           allowUnsafeHTML: options.allowUnsafeHTML,
@@ -521,7 +539,9 @@ async function createCheckingSession(
   };
 
   try {
+    signal?.throwIfAborted();
     snapshot = await api.updateSnapshot({ openProjects: [configPath] });
+    signal?.throwIfAborted();
     const project =
       snapshot.getProject(configPath) ??
       (await snapshot.getDefaultProjectForFile(modulePaths[0] ?? configPath));
@@ -568,6 +588,17 @@ async function createCheckingSession(
         modulePaths[index]!,
         view.mapOffset,
         captureTypingEvidence,
+        {
+          module: analysis.result.ir,
+          mapOffset: analysis.mapOffset ?? ((offset) => offset),
+          checkingSource: view.source,
+          helperFilename: jsxPath,
+        },
+      );
+      const renderedDiagnostics = unprovedRenderedPropDiagnostics(
+        componentProps,
+        analysis.result.ir,
+        analysis.mapOffset,
       );
       const operationCalls = await analyzeOperationCalls(modulePaths[index]!, view.mapOffset);
 
@@ -578,7 +609,8 @@ async function createCheckingSession(
         result: {
           ...analysis.result,
           diagnostics: [
-            ...analysis.result.diagnostics,
+            ...analysis.result.diagnostics.filter((item) => !isPendingRenderedPropDiagnostic(item)),
+            ...renderedDiagnostics,
             ...componentProps.diagnostics,
             ...operationCalls.diagnostics,
           ],
@@ -586,7 +618,10 @@ async function createCheckingSession(
       });
 
       viewDiagnostics.set(module.filename, [
-        ...(viewDiagnostics.get(module.filename) ?? []),
+        ...(viewDiagnostics.get(module.filename) ?? []).filter(
+          (item) => !isPendingRenderedPropDiagnostic(item),
+        ),
+        ...renderedDiagnostics,
         ...componentProps.diagnostics,
         ...operationCalls.diagnostics,
       ]);
@@ -687,51 +722,28 @@ async function createCheckingSession(
       let typingEnvironment: TypingInputEnvironment | undefined;
       const initialResult = session.result;
       const initialOrigin = checkedSourceOrigin(session, initialResult);
+      const nativeGuard = initialOrigin
+        ? nativeCheckingSessionGuard(session, initialResult, checkingInputs, result)
+        : undefined;
+      const diagnosticGuard = initialOrigin
+        ? undefined
+        : diagnosticCheckingSessionGuard(session, initialResult, checkingInputs);
       const resultGetter = Object.getOwnPropertyDescriptor(session, "result")?.get;
-      let diagnosticFingerprint: string | undefined;
-
-      // Checking inputs can grow during capture and are checked by their snapshot owner.
-      try {
-        if (!initialOrigin && initialResult.diagnostics.some((item) => item.severity === "error"))
-          diagnosticFingerprint = fingerprintCheckingResult({
-            ...initialResult,
-            checkingInputs: [],
-          });
-      } catch {
-        // An unencodable diagnostic result cannot own typing evidence.
-      }
-
       const ownsInitialSession = (): boolean => {
-        try {
-          if (
-            disposed ||
-            session.project !== project ||
-            session.analyses !== analyses ||
-            session.views !== views ||
-            session.dispose !== dispose ||
-            Object.getOwnPropertyDescriptor(session, "result")?.get !== resultGetter
-          )
-            return false;
-
-          const current = session.result;
-
-          if (!checkingInputs.ownsCaptured(current.checkingInputs)) return false;
-
-          if (initialOrigin)
-            return (
-              checkedSourceOrigin(session, current) === initialOrigin &&
-              initialOrigin.inputSnapshot === checkingInputs
-            );
-
-          return (
-            diagnosticFingerprint !== undefined &&
-            current.diagnostics === initialResult.diagnostics &&
-            current.modules === initialResult.modules &&
-            fingerprintCheckingResult({ ...current, checkingInputs: [] }) === diagnosticFingerprint
-          );
-        } catch {
+        if (
+          (!nativeGuard && !diagnosticGuard) ||
+          disposed ||
+          session.project !== project ||
+          session.analyses !== analyses ||
+          Object.getOwnPropertyDescriptor(session, "result")?.get !== resultGetter
+        )
           return false;
-        }
+
+        if (nativeGuard) return nativeGuard();
+        const current = session.result;
+        return (
+          diagnosticGuard?.(current) === true && checkingInputs.ownsCaptured(current.checkingInputs)
+        );
       };
       try {
         typingEnvironment = await captureTypingInputEnvironment(
@@ -748,7 +760,16 @@ async function createCheckingSession(
         typingHost.close();
       }
       typingHost.close();
-      if (typingEnvironment && ownsInitialSession())
+      const finalResult = typingEnvironment && ownsInitialSession() ? session.result : undefined;
+      if (
+        typingEnvironment &&
+        finalResult &&
+        (initialOrigin
+          ? checkedSourceOrigin(session, finalResult) === initialOrigin &&
+            initialOrigin.inputSnapshot === checkingInputs
+          : diagnosticGuard?.(finalResult) === true) &&
+        checkingInputs.ownsCaptured(finalResult.checkingInputs)
+      )
         registerCheckingSessionTypingState(session, {
           project,
           environment: typingEnvironment,
@@ -783,6 +804,7 @@ async function createCheckingSession(
       });
     }
 
+    signal?.throwIfAborted();
     throw error;
   }
 }
@@ -1008,7 +1030,8 @@ declare global {
     [name: string]: unknown;
     bind?: import("hesperia/runtime").Binding<E | undefined>;
     key?: string | number;
-  } & HesperiaEventAttributes<E> & Omit<HesperiaNativeProperties<E>, "src" | "poster" | "srcset"> & HesperiaSourceAttributes<E>;
+    textContent?: Node["textContent"];
+  } & HesperiaEventAttributes<E> & Omit<HesperiaNativeProperties<E>, "src" | "poster" | "srcset" | "textContent"> & HesperiaSourceAttributes<E>;
   function __hesperia_fragment(children: readonly unknown[]): DocumentFragment;
   function __hesperia_child(read: () => unknown): Node;
   function __hesperia_component(definition: typeof import("hesperia").AsyncBoundary, props: import("hesperia").AsyncBoundaryProps & { readonly key?: string | number }): Node;

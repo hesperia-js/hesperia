@@ -39,6 +39,14 @@ describe("document-shell compilation mode", () => {
     expect(result.code).toContain('element(owner, "link"');
   }, 30000);
 
+  test("admits an SVG title in the body while keeping HTML titles in the head", async () => {
+    const source = shell.replace("<main>Ready</main>", "<svg><title>Graphic</title></svg>");
+    const result = await compile(source, { filename: "app.tsx", documentShell: true });
+
+    expect(result.diagnostics).toEqual([]);
+    expect(result.code).not.toBe("");
+  }, 30000);
+
   test("enables shell validation for the root app only in a project snapshot", async () => {
     const result = await checkProjectModules(
       [

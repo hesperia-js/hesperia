@@ -116,15 +116,15 @@ This is the scripts section, not a replacement for the whole manifest.
 | Command                   | Purpose                                                                                |
 | ------------------------- | -------------------------------------------------------------------------------------- |
 | `bun run dev`             | Check, build, and serve the application; watch changes and reload. Default port: 5173. |
-| `bun run check`           | Run the Hesperia compiler, Oxlint, and Oxfmt; refresh generated route declarations.    |
-| `bun run check --fix`     | Write formatting and safe lint fixes, then check again.                                |
+| `bun run check`           | Run the Hesperia Compiler, selected linter, and Oxfmt.                                 |
+| `bun run check --fix`     | Write formatting and ordinary configured lint fixes, then check again.                 |
 | `bun run build`           | Produce browser assets under `.hesperia/build`.                                        |
 | `bun run preview`         | Serve the existing production build. Run `build` first. Default port: 4173.            |
 | `bun run dev --port 3000` | Use a chosen port. `preview` accepts the same option; `0` selects a free port.         |
 
 The installed `hesperia init` command serves an existing production build from the application root. It accepts no arguments and does not create an application. `preview` is an alias for that production server with an optional `--port` argument. The default Elysia starter has its own preview/start scripts for the generated server.
 
-`check` does not rewrite authored files. `check --fix` may change authored files and supported configuration files; it applies safe fixes, not lint suggestions or dangerous fixes. Compiler errors and remaining lint or format errors still fail the command. See [project checks and fixes](../packages/tooling/docs/project-configuration.md#project-checks-and-fixes) for its file scope.
+`check` preserves authored files. `check --fix` can change authored files and supported configuration files. Compiler errors and remaining lint or format errors fail the command. See [project checks and fixes](../packages/tooling/docs/project-configuration.md#project-checks-and-fixes) for lint engine selection and file scope.
 
 Keep `.hesperia/`, `node_modules/`, and `hesperia.d.ts` out of version control. The starter supplies these ignore entries.
 
