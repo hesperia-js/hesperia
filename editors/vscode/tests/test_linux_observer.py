@@ -503,6 +503,69 @@ class RetainedGenerationTests(unittest.TestCase):
     def test_oxlint_marked_host_exe_loss_requires_kernel_and_raw_retirement(self) -> None:
         self.check_real_exe_loss_during_marked_host_sample("oxlint-language-server")
 
+    def test_oxlint_stale_live_recheck_uses_ready_original_pidfd(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            marker = pathlib.Path(temporary) / "host-generation.txt"
+            command = [sys.executable, "-c", "import sys; sys.stdin.buffer.read(1)"]
+
+            with subprocess.Popen(command, stdin=subprocess.PIPE) as process:
+                self.assertIsNotNone(process.stdin)
+                pid = process.pid
+                pidfd = os.pidfd_open(pid)
+                cmdline = pathlib.Path(f"/proc/{pid}/cmdline")
+                original_read = pathlib.Path.read_bytes
+
+                try:
+                    proc, started, finished = observer.sample_proc(pid, "fixture live host")
+                    generation = observer.Generation(
+                        pid, proc["ppid"], proc["startTicks"], pidfd, observer.utc_now()
+                    )
+                    generation.observe(proc, started, finished)
+                    prior = generation._complete_sample()
+                    marker.write_text(f"{pid} {generation.start_ticks}\n", encoding="ascii")
+                    expected = {
+                        "nativeRole": "oxlint-language-server",
+                        "hostPidFile": str(marker),
+                        "codeExecutable": proc["executablePath"],
+                        "codeCliScript": str(pathlib.Path(temporary) / "no-code-cli.js"),
+                        "acceptanceDriver": str(pathlib.Path(temporary) / "driver"),
+                        "host": str(pathlib.Path(temporary) / "host.js"),
+                        "userData": str(pathlib.Path(temporary) / "user-data"),
+                        "extensions": str(pathlib.Path(temporary) / "extensions"),
+                    }
+                    earlier = observer.read_proc_kernel_identity(pid, "fixture live stat", allow_terminal=True)
+                    self.assertNotIn(earlier["state"], {"Z", "X", "x"})
+                    self.assertFalse(observer.pidfd_ready(pidfd))
+
+                    def release_before_cmdline(path: pathlib.Path) -> bytes:
+                        if path == cmdline:
+                            process.stdin.write(b"x")
+                            process.stdin.flush()
+                            self.assertTrue(select.select([pidfd], [], [], 5)[0])
+                            self.assertTrue(observer.pidfd_ready(pidfd))
+
+                        return original_read(path)
+
+                    with (
+                        mock.patch.object(pathlib.Path, "read_bytes", release_before_cmdline),
+                        mock.patch.object(observer, "read_proc_kernel_identity", return_value=earlier),
+                        mock.patch.object(installed_eslint, "observation_pids", return_value=[pid]),
+                    ):
+                        installed_eslint.observe_roles(
+                            observer, expected, {pid: generation}, {"extension-host": pid}, {}
+                        )
+
+                    self.assertFalse(generation.current_image_complete)
+                    self.assertEqual(generation._terminal_sample, prior)
+                    self.assertIsNone(generation.installedIncompleteExecutableSample["terminalKernelIdentity"])
+                    self.assertEqual(process.wait(timeout=5), 0)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait(timeout=5)
+
+                    os.close(pidfd)
+
     def check_real_exe_loss_during_marked_host_sample(self, native_role: str) -> None:
         self.assertTrue(hasattr(os, "pidfd_open"), "the Linux observer owner requires pidfd support")
         oxlint = native_role == "oxlint-language-server"
