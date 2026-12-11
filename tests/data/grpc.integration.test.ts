@@ -556,6 +556,108 @@ test("server-stream callbacks preserve message order and keep terminal callback 
   }
 });
 
+test.each(["options", "header", "done", "value", "trailer"] as const)(
+  "a parent cancellation during %s prevents later stream delivery",
+  async (phase) => {
+    const parent = new AbortController();
+    const reason = new Error("stream cancelled during " + phase);
+    const item = create(ServiceAll.method.serverStream.output, { value: 42 });
+    const callbacks: string[] = [];
+    let pulls = 0;
+    let returns = 0;
+    let nativeSignal: AbortSignal | undefined;
+    const transport = makeTransport({
+      stream: async (call) => {
+        nativeSignal = call.signal;
+        const response = streamResponse(call.method, {
+          [Symbol.asyncIterator]() {
+            return {
+              async next() {
+                pulls++;
+
+                return {
+                  get done() {
+                    if (phase === "done") parent.abort(reason);
+
+                    return phase !== "value";
+                  },
+                  get value() {
+                    if (phase === "value") parent.abort(reason);
+
+                    return item;
+                  },
+                };
+              },
+              async return() {
+                returns++;
+
+                return { done: true, value: undefined };
+              },
+            };
+          },
+        });
+
+        return {
+          ...response,
+          get header() {
+            if (phase === "header") parent.abort(reason);
+
+            return response.header;
+          },
+          get trailer() {
+            if (phase === "trailer") parent.abort(reason);
+
+            return response.trailer;
+          },
+        };
+      },
+    });
+    const stream = grpcStream({
+      transport,
+      method: ServiceAll.method.serverStream,
+      name: "grpc.fixture.reentrant-cancel",
+      key: () => "cancel",
+      nativeOptions() {
+        if (phase === "options") parent.abort(reason);
+
+        return {
+          onHeader: () => callbacks.push("header"),
+          onTrailer: () => callbacks.push("trailer"),
+        };
+      },
+    });
+    const graph = createGraph({
+      contract: defineContract({ namespace: "grpc-reentrant-cancel", operations: { stream } }),
+    });
+    const iterator = stream
+      .open(
+        {},
+        {
+          graph: graph.id,
+          key: storeKey("cancel"),
+          abortSignal: parent.signal,
+          reportGap: () => undefined,
+        },
+      )
+      [Symbol.asyncIterator]();
+
+    try {
+      await expect(iterator.next()).rejects.toBe(reason);
+
+      expect(callbacks).toStrictEqual(phase === "options" || phase === "header" ? [] : ["header"]);
+      expect(pulls).toBe(phase === "options" || phase === "header" ? 0 : 1);
+      expect(returns).toBe(phase === "header" || phase === "value" ? 1 : 0);
+
+      if (phase === "options") expect(nativeSignal).toBeUndefined();
+      else expect(nativeSignal?.aborted).toBe(phase !== "trailer");
+    } finally {
+      parent.abort();
+      await iterator.return?.();
+      graph.dispose();
+    }
+  },
+);
+
 test("server-stream native failure after an item is unchanged and skips trailers", async () => {
   const input = create(ServiceAll.method.serverStream.input, { value: "late-failure" });
   const item = create(ServiceAll.method.serverStream.output, { value: 15 });

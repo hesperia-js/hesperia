@@ -21,6 +21,8 @@ import type {
  * It sends one request message, yields original Protobuf output values, and
  * preserves native Connect failures. Early return, throw or graph cancellation
  * aborts the call before iterator teardown can wait behind a pending pull.
+ * If a response arrives after cancellation, the adapter closes its iterator
+ * without pulling a message or invoking the response callbacks.
  *
  * @typeParam Input - Protobuf input message descriptor.
  * @typeParam Output - Protobuf output message descriptor.
@@ -86,36 +88,105 @@ function createStreamIterator<Input extends DescMessage, Output extends DescMess
   }
 
   const source = (async function* (): AsyncGenerator<MessageShape<Output>, void, unknown> {
+    const { signal } = controller;
+    let pending: AsyncIterator<MessageShape<Output>> | undefined;
+
     try {
-      if (controller.signal.aborted) throw controller.signal.reason;
+      signal.throwIfAborted();
 
       const { timeoutMs, headers, contextValues, onHeader, onTrailer } =
         resolver?.(input, context) ?? {};
+
+      signal.throwIfAborted();
+
       const response = await transport.stream(
         method,
-        controller.signal,
+        signal,
         timeoutMs,
         headers,
         singleRequest<Input>(input),
         contextValues,
       );
 
-      onHeader?.(response.header);
+      if (!signal.aborted && onHeader != null) {
+        const header = response.header;
 
-      for await (const message of response.message) {
-        yield message;
+        if (!signal.aborted) onHeader(header);
       }
 
+      // A Transport can fulfill after cancellation. Retain even an unread
+      // response for cleanup, without starting a pull or touching its payload.
+      let messages: AsyncIterator<MessageShape<Output>>;
+
+      try {
+        messages = response.message[Symbol.asyncIterator]();
+      } catch (error) {
+        signal.throwIfAborted();
+
+        throw error;
+      }
+
+      const checkResponse = (): void => {
+        if (signal.aborted) {
+          pending = messages;
+          throw signal.reason;
+        }
+      };
+
+      checkResponse();
+
+      const next = messages.next;
+
+      while (true) {
+        checkResponse();
+
+        const item = await Reflect.apply(next, messages, []);
+
+        if (Object(item) !== item) throw new TypeError("Invalid gRPC stream iterator result");
+
+        if (item.done) break;
+
+        checkResponse();
+
+        const message = item.value;
+
+        checkResponse();
+        pending = messages;
+        yield message;
+        pending = undefined;
+      }
+
+      signal.throwIfAborted();
       nativeComplete = true;
-      onTrailer?.(response.trailer);
+
+      if (onTrailer != null) {
+        const trailer = response.trailer;
+
+        parentSignal.throwIfAborted();
+        onTrailer(trailer);
+      }
     } catch (error) {
       if (!nativeComplete) abort(error);
+
+      if (pending) {
+        const unfinished = pending;
+
+        pending = undefined;
+
+        try {
+          await closeResponse(unfinished);
+        } catch {
+          // AsyncIteratorClose preserves a preceding throw.
+        }
+      }
 
       throw error;
     } finally {
       if (!nativeComplete) abort();
 
       unlink();
+
+      if (pending) await closeResponse(pending);
     }
   })();
 
@@ -144,6 +215,16 @@ function createStreamIterator<Input extends DescMessage, Output extends DescMess
       return this;
     },
   };
+}
+
+async function closeResponse(iterator: AsyncIterator<unknown>): Promise<void> {
+  const close = iterator.return;
+
+  if (close == null) return;
+
+  const result = await Reflect.apply(close, iterator, []);
+
+  if (Object(result) !== result) throw new TypeError("Invalid gRPC stream return result");
 }
 
 async function* singleRequest<Input extends DescMessage>(
