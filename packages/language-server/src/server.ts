@@ -352,6 +352,15 @@ export function startLanguageServer(
 
           published.add(document.uri);
 
+          for (const uri of published) {
+            if (stopped || requested !== revision) return;
+            if (uri === document.uri) continue;
+
+            await connection.sendDiagnostics({ uri, diagnostics: [] });
+
+            published.delete(uri);
+          }
+
           return;
         }
 
