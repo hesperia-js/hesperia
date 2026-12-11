@@ -1,4 +1,4 @@
-import type { Program } from "oxc-parser";
+import { parseSync, type Program } from "oxc-parser";
 import { parseFragment } from "parse5";
 import type {
   CanonicalArgument,
@@ -97,6 +97,25 @@ export function canonicalize(
   };
 }
 
+function directEvalMayWrite(args: readonly CanonicalArgument[]): boolean {
+  const input = args[0];
+
+  if (!input) return false;
+  if (input.kind !== "literal") return true;
+  if (typeof input.value !== "string") return false;
+
+  const { program, errors } = parseSync("page-eval.js", input.value, { sourceType: "script" });
+
+  return (
+    errors.length !== 0 ||
+    program.body.some(
+      (statement) =>
+        statement.type !== "EmptyStatement" &&
+        (statement.type !== "ExpressionStatement" || statement.expression.type !== "Literal"),
+    )
+  );
+}
+
 /** Select the first parameter of the resolved conventional default component. @internal */
 export function conventionalDefaultComponent(
   module: CanonicalModule,
@@ -122,6 +141,7 @@ export function conventionalDefaultComponent(
   if (defaults.length !== 1) return undefined;
   const ids = new Set<string>();
   const originals = new Set<CanonicalVariableDeclaration>();
+  let hasMutableDefaultBinding = false;
   const statements = module.body.map((s) => (s.kind === "export" ? s.declaration : s));
   const resolve = (id: string): CanonicalStatement | CanonicalExpression | undefined => {
     if (ids.has(id)) return undefined;
@@ -142,6 +162,7 @@ export function conventionalDefaultComponent(
           continue;
 
         originals.add(declaration);
+        if (statement.declarationKind !== "const") hasMutableDefaultBinding = true;
         found.push(finalSequenceValue(declaration.initializer));
       }
     }
@@ -170,7 +191,11 @@ export function conventionalDefaultComponent(
     return undefined;
 
   if (!selected.component || !selected.parameters[0]) return undefined;
-  if (selected.kind === "function" && selected.bindingId) ids.add(selected.bindingId);
+
+  if (selected.kind === "function" && selected.bindingId) {
+    ids.add(selected.bindingId);
+    hasMutableDefaultBinding = true;
+  }
 
   const targetWrites = (value: unknown): boolean => {
     if (!value || typeof value !== "object") return false;
@@ -213,10 +238,12 @@ export function conventionalDefaultComponent(
     const callee = item.callee as Record<string, unknown> | undefined;
 
     if (
+      hasMutableDefaultBinding &&
       item.kind === "call" &&
       item.optional !== true &&
       callee?.kind === "identifier" &&
-      callee.referenceId === "unresolved/eval"
+      callee.referenceId === "unresolved/eval" &&
+      directEvalMayWrite(item.arguments as readonly CanonicalArgument[])
     )
       return true;
 

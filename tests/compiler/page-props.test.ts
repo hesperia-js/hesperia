@@ -332,6 +332,55 @@ ${useLocalAlias ? "const Local = Screen; let Selected = Local; export { Selected
   expect(result.diagnostics).toStrictEqual([]);
 });
 
+test("direct eval preserves route loaders for stable Page defaults", async () => {
+  const result = await checkProjectModules(
+    [
+      {
+        filename: "src/routes/+route.ts",
+        source:
+          'import { route } from "hesperia/routing"; export default route({ load: () => ({ value: "loader" as const }) });',
+      },
+      {
+        filename: "src/routes/arrow/+page.tsx",
+        source: `import type { Page } from "hesperia";
+export default (props: Page.Props) => {
+  const value: "loader" = props.routeData["/"]().value;
+  return <main>{value}{Number(eval("1"))}</main>;
+};`,
+      },
+      {
+        filename: "src/routes/constant/+page.tsx",
+        source: `import type { Page } from "hesperia";
+const Screen = (props: Page.Props) => {
+  const value: "loader" = props.routeData["/"]().value;
+  return <main>{value}{Number(eval("1"))}</main>;
+};
+const Selected = Screen;
+export { Selected as default };`,
+      },
+      {
+        filename: "src/routes/named/+page.tsx",
+        source: `import type { Page } from "hesperia";
+export default function Screen(props: Page.Props) {
+  const value: "loader" = props.routeData["/"]().value;
+  return <main>{value}{Number(eval("1"))}</main>;
+}`,
+      },
+      {
+        filename: "src/routes/mutable/+page.tsx",
+        source: `import type { Page } from "hesperia";
+let Screen = (props: Page.Props<{ queryParams: {}; routeData?: { label: string } }>) => <main>{props.routeData()?.label}</main>;
+const Replacement = () => <main>Replacement</main>;
+eval("Screen = Replacement");
+export { Screen as default };`,
+      },
+    ],
+    { root },
+  );
+
+  expect(result.diagnostics).toStrictEqual([]);
+});
+
 test("Page.Props retains an authored routeData prop when no route loader supplies one", async () => {
   const source =
     'import type { Page } from "hesperia"; export default function Example(props: Page.Props<{ queryParams: {}; routeData?: { label: string } }>) { const label: string | undefined = props.routeData()?.label; return <span>{label}</span>; }';
