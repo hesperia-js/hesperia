@@ -770,6 +770,49 @@ function expectedRunDirectory(root: string, runId: string, outputDirectory: unkn
   return actual;
 }
 
+function readCoveragePipe(stream: ReadableStream<Uint8Array>): Promise<string> {
+  const decoder = new TextDecoder();
+  let pending = "";
+  let relayAvailable = true;
+
+  async function write(line: string): Promise<void> {
+    if (!relayAvailable) return;
+
+    try {
+      await Bun.write(Bun.stderr, line);
+    } catch {
+      // Preserve coverage capture and the child exit even when live diagnostics cannot be relayed.
+      relayAvailable = false;
+    }
+  }
+
+  const relayed = stream.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      async transform(chunk, controller) {
+        pending += decoder.decode(chunk, { stream: true });
+        const lastNewline = pending.lastIndexOf("\n");
+
+        if (lastNewline !== -1) {
+          const completeLines = pending.slice(0, lastNewline + 1);
+
+          pending = pending.slice(lastNewline + 1);
+
+          await write(completeLines);
+        }
+
+        controller.enqueue(chunk);
+      },
+      async flush() {
+        pending += decoder.decode();
+
+        if (pending) await write(`${pending}\n`);
+      },
+    }),
+  );
+
+  return new Response(relayed).text();
+}
+
 async function runFamily(options: {
   readonly family: FamilyId;
   readonly driver: string;
@@ -804,13 +847,9 @@ async function runFamily(options: {
   );
   const [status, stdout, stderr] = await Promise.all([
     child.exited,
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
+    readCoveragePipe(child.stdout),
+    readCoveragePipe(child.stderr),
   ]);
-
-  if (stdout) process.stderr.write(stdout);
-
-  if (stderr) process.stderr.write(stderr);
 
   if (status !== 0 && Bun.argv[2] === "--group") {
     const bundlePath = resolve(repoPath, ".hesperia/coverage/group-artifact");
