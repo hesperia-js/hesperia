@@ -109,9 +109,16 @@ function createStreamIterator<Input extends DescMessage, Output extends DescMess
       );
 
       if (!signal.aborted && onHeader != null) {
-        const header = response.header;
+        try {
+          const header = response.header;
 
-        if (!signal.aborted) onHeader(header);
+          if (!signal.aborted) onHeader(header);
+        } catch (error) {
+          if (signal.aborted)
+            await closeAfterFailure(() => response.message[Symbol.asyncIterator]());
+
+          throw error;
+        }
       }
 
       // A Transport can fulfill after cancellation. Retain even an unread
@@ -141,6 +148,8 @@ function createStreamIterator<Input extends DescMessage, Output extends DescMess
         checkResponse();
 
         const item = await Reflect.apply(next, messages, []);
+
+        checkResponse();
 
         if (Object(item) !== item) throw new TypeError("Invalid gRPC stream iterator result");
 
@@ -173,11 +182,7 @@ function createStreamIterator<Input extends DescMessage, Output extends DescMess
 
         pending = undefined;
 
-        try {
-          await closeResponse(unfinished);
-        } catch {
-          // AsyncIteratorClose preserves a preceding throw.
-        }
+        await closeAfterFailure(() => unfinished);
       }
 
       throw error;
@@ -215,6 +220,14 @@ function createStreamIterator<Input extends DescMessage, Output extends DescMess
       return this;
     },
   };
+}
+
+async function closeAfterFailure(getIterator: () => AsyncIterator<unknown>): Promise<void> {
+  try {
+    await closeResponse(getIterator());
+  } catch {
+    // AsyncIteratorClose preserves a preceding throw.
+  }
 }
 
 async function closeResponse(iterator: AsyncIterator<unknown>): Promise<void> {
