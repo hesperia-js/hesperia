@@ -2686,7 +2686,7 @@ async function configuredCompilation(
 
     if (!diagnostics.some((item) => item.severity === "error")) {
       compilation = mapPluginCompilation(
-        emitCheckingSession(session, emissionOptions),
+        emitCheckingSession(session, emissionOptions, runtimeModule ? "style-discovery" : "final"),
         transformed,
       );
       diagnostics = collectDiagnostics(compilation);
