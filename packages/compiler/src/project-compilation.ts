@@ -70,10 +70,14 @@ export async function compileProjectModules(
   }
 }
 
-/** Emit from a retained checking session without taking ownership of its disposal. */
+/**
+ * Emit from a retained checking session without taking ownership of its disposal.
+ * Style discovery leaves the one-use typing capture for the final emission.
+ */
 export function emitCheckingSession(
   session: CheckingSession,
   options: ProjectCheckingOptions = {},
+  typingEvidence: "final" | "style-discovery" = "final",
 ): ProjectCompilation {
   const checking = session.result;
   const emitted = new Map<string, CompileResult>();
@@ -120,27 +124,26 @@ export function emitCheckingSession(
     }
   }
 
-  if (!emissionErrors.size) {
-    const compilation = { checking, modules: emitted };
+  let emittedChecking = checking;
 
-    sealProjectTypingEvidence(session, checking, compilation);
-    return compilation;
+  if (emissionErrors.size) {
+    const modules = checking.modules.map((module) => ({
+      ...module,
+      diagnostics: [...module.diagnostics, ...(emissionErrors.get(module.filename) ?? [])],
+    }));
+
+    emittedChecking = {
+      ...checking,
+      diagnostics: modules.flatMap((module) => module.diagnostics),
+      modules,
+    };
   }
 
-  const modulesWithEmissionErrors = checking.modules.map((module) => ({
-    ...module,
-    diagnostics: [...module.diagnostics, ...(emissionErrors.get(module.filename) ?? [])],
-  }));
-  const compilation: ProjectCompilation = {
-    checking: {
-      ...checking,
-      diagnostics: modulesWithEmissionErrors.flatMap((module) => module.diagnostics),
-      modules: modulesWithEmissionErrors,
-    },
-    modules: emitted,
-  };
+  const compilation: ProjectCompilation = { checking: emittedChecking, modules: emitted };
 
-  sealProjectTypingEvidence(session, checking, compilation);
+  if (typingEvidence !== "style-discovery")
+    sealProjectTypingEvidence(session, checking, compilation);
+
   return compilation;
 }
 

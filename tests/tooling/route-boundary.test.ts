@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { prepareBuild } from "../../packages/tooling/src/project.ts";
 import { captureRejection } from "./capture-rejection.ts";
 
-async function project(main: string): Promise<string> {
+async function projectRoot(): Promise<string> {
   const parent = resolve(import.meta.dir, "../../.hesperia");
 
   await mkdir(parent, { recursive: true });
@@ -12,6 +12,11 @@ async function project(main: string): Promise<string> {
   const root = await mkdtemp(join(parent, "route-boundary-"));
 
   await mkdir(join(root, "src/routes"), { recursive: true });
+  return root;
+}
+
+async function project(main: string): Promise<string> {
+  const root = await projectRoot();
 
   await writeFile(
     join(root, "src/routes/+route.ts"),
@@ -39,6 +44,36 @@ async function writeBrowserStaticTarget(root: string): Promise<void> {
   );
 }
 
+const serverRouteMarker = "SERVER_ROUTE_ONLY";
+
+async function writeBrowserStaticPage(root: string, page: string, guard: string): Promise<void> {
+  await writeBrowserStaticTarget(root);
+  await writeFile(
+    join(root, "app.tsx"),
+    `export default function App(props: { children: () => unknown }) {
+  return <html><head></head><body>{props.children()}</body></html>;
+}`,
+  );
+  await writeFile(join(root, "src/routes/+page.tsx"), page);
+  await writeFile(
+    join(root, "src/routes/+route.ts"),
+    `import { redirect, route } from "hesperia/routing";
+console.log(${JSON.stringify(serverRouteMarker)});
+const guard = ${guard};
+export default route({
+  guard,
+  render: {
+    clientRender: "required",
+    ssr: "forbidden",
+    stream: "forbidden",
+    ssg: "forbidden",
+    hydration: "forbidden",
+  },
+});
+`,
+  );
+}
+
 test("browser builds reject value imports of server-only route declarations", async () => {
   const root = await project('import route from "./src/routes/+route.ts"; console.log(route);');
 
@@ -59,14 +94,20 @@ test("browser builds reject value imports of server-only route declarations", as
 });
 
 test("type-only route references do not include server code in browser artifacts", async () => {
-  const root = await project(`
-    import type definition from "./src/routes/+route.ts";
-    type Configuration = typeof definition;
-    const field: keyof Configuration = "guard";
-    document.body.setAttribute("data-field", field);
-  `);
+  const root = await projectRoot();
 
   try {
+    await writeBrowserStaticPage(
+      root,
+      `import type definition from "./+route.ts";
+type Configuration = typeof definition;
+export default function Page() {
+  const field: keyof Configuration = "guard";
+  return <main data-field={field}>Type-only reference</main>;
+}
+`,
+      "() => true",
+    );
     const result = await prepareBuild(root);
 
     expect(result.diagnostics).toStrictEqual([]);
@@ -79,25 +120,23 @@ test("type-only route references do not include server code in browser artifacts
 
     expect(scripts).not.toHaveLength(0);
 
-    expect(scripts.join("\n")).not.toContain("server-loader-marker");
+    const browserCode = scripts.join("\n");
 
-    expect(scripts.join("\n")).not.toContain("server-route-side-effect");
+    expect(browserCode).toContain("data-field");
+    expect(browserCode).not.toContain(serverRouteMarker);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
 
 test("prepareBuild publishes isolated route guards and authored maps", async () => {
-  const root = await project("document.body.setAttribute('data-app', 'app');");
+  const root = await projectRoot();
 
   try {
-    await writeFile(
-      join(root, "src/routes/+route.ts"),
-      `import { redirect, route } from "hesperia/routing";
-const serverMarker = "SERVER_ROUTE_LOAD";
-const guard = () => redirect("/login");
-export default route({ guard, load: () => serverMarker });
-`,
+    await writeBrowserStaticPage(
+      root,
+      "export default function Page() { return <main>Route guard</main>; }",
+      '() => redirect("/login")',
     );
 
     const built = await prepareBuild(root);
@@ -114,9 +153,9 @@ export default route({ guard, load: () => serverMarker });
 
     expect(guardCode).toContain(`//# sourceMappingURL=${outputUrl.split("/").at(-1)}.map`);
 
-    expect(guardCode).not.toContain("SERVER_ROUTE_LOAD");
+    expect(guardCode).not.toContain(serverRouteMarker);
 
-    expect(JSON.stringify(guardMap)).not.toContain("SERVER_ROUTE_LOAD");
+    expect(JSON.stringify(guardMap)).not.toContain(serverRouteMarker);
 
     expect(guardMap.sourcesContent).toBeUndefined();
 

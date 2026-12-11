@@ -153,7 +153,18 @@ export function Page(props: Component.Props<{ title: string; serial: bigint }>) 
     const checking = session.result;
     const origin = checkedSourceOrigin(session, checking);
     const analysis = session.analyses.get(filename);
-    const compilation = emitCheckingSession(session);
+    const styleRuntimeModule = "hesperia:style-plan:typed-props";
+    const discovery = emitCheckingSession(session, { browserTarget: true }, "style-discovery");
+
+    expect(discovery.modules.get(filename)?.code).toBeTruthy();
+    expect(discovery.modules.get(filename)?.code).not.toContain(styleRuntimeModule);
+    expect(issuedProjectTypingEvidence(discovery)).toBeUndefined();
+
+    const compilation = emitCheckingSession(session, {
+      browserTarget: true,
+      styleRuntimeModule,
+      styledEntryIds: new Set([filename]),
+    });
     const evidence = issuedProjectTypingEvidence(compilation);
     const sourceDigest = `sha256-${createHash("sha256").update(source).digest("hex")}`;
 
@@ -165,7 +176,7 @@ export function Page(props: Component.Props<{ title: string; serial: bigint }>) 
     expect(origin?.project).toBe(session.project);
     expect(origin?.population).toHaveLength(1);
     expect(origin?.population[0]).toMatchObject({ filename, source, sourceDigest });
-    expect(compilation.modules.get(filename)?.code).toBeTruthy();
+    expect(compilation.modules.get(filename)?.code).toContain(styleRuntimeModule);
     expect(evidence).toMatchObject({
       state: "sealed",
       captureState: "incomplete-capture",
@@ -206,6 +217,8 @@ export function Page(props: Component.Props<{ title: string; serial: bigint }>) 
         },
       ],
     });
+
+    expect(issuedProjectTypingEvidence(emitCheckingSession(session))).toBeUndefined();
   } finally {
     await session.dispose();
   }
@@ -728,6 +741,81 @@ test("typing evidence rejects inconsistent mapped checking diagnostics", async (
   } finally {
     await session?.dispose();
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("checked origin retains an emitted JSX component and its checked props", async () => {
+  const filename = "checked-origin-component.tsx";
+  const source = `import { type Component } from "hesperia";
+export function formatTitle(value: string) {
+  return value.trim();
+}
+export function Page(props: Component.Props<{ title: string; serial: bigint }>) {
+  return <main>{props.title()}</main>;
+}`;
+  const session = await openCheckingProject(
+    [{ filename, source }],
+    requestTypingEvidenceCapture({ root: join(import.meta.dir, "../..") }),
+  );
+
+  try {
+    const checking = session.result;
+    const origin = checkedSourceOrigin(session, checking);
+    const analysis = session.analyses.get(filename);
+    const compilation = emitCheckingSession(session);
+    const evidence = issuedProjectTypingEvidence(compilation);
+    const sourceDigest = `sha256-${createHash("sha256").update(source).digest("hex")}`;
+
+    expect(checking.diagnostics.filter((item) => item.severity === "error")).toEqual([]);
+    expect(analysis?.componentProps?.diagnostics).toEqual([]);
+    expect(Object.keys(analysis?.componentProps?.byParameterStart ?? {})).toHaveLength(1);
+    expect(origin?.analyses.get(filename)?.analysis).toBe(analysis);
+    expect(analysis && checkedAnalysisOrigin(analysis)?.origin).toBe(origin);
+    expect(origin?.project).toBe(session.project);
+    expect(origin?.population).toHaveLength(1);
+    expect(origin?.population[0]).toMatchObject({ filename, source, sourceDigest });
+    expect(compilation.modules.get(filename)?.code).toBeTruthy();
+    expect(evidence).toMatchObject({
+      state: "sealed",
+      captureState: "incomplete-capture",
+      checkingResultJoin: true,
+      analysisJoin: true,
+      modulePopulationJoin: true,
+    });
+    expect(evidence?.modules.map((item) => item.filename)).toEqual([filename]);
+    const moduleEvidence = evidence?.modules[0];
+
+    expect(moduleEvidence?.sourceDigest).toBe(sourceDigest);
+    expect(moduleEvidence?.sourceJoin).toBe(true);
+    expect(moduleEvidence?.components).toHaveLength(1);
+    const component = moduleEvidence?.components[0];
+
+    expect(component?.emittedComponentJoin).toBe("matched");
+    expect(component?.parameterStart).toBe(source.indexOf("props: Component"));
+    expect(component?.props).toMatchObject({
+      kind: "props",
+      entries: [
+        {
+          name: "serial",
+          category: "value",
+          optional: false,
+          mappedType: { kind: "unproved", reason: "unsupported-type" },
+        },
+        {
+          name: "title",
+          category: "value",
+          optional: false,
+          mappedType: {
+            kind: "structural",
+            schema: 1,
+            algorithm: "ts-shape-v1",
+            shape: { kind: "primitive", name: "string" },
+          },
+        },
+      ],
+    });
+  } finally {
+    await session.dispose();
   }
 });
 
