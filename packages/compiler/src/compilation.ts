@@ -16,7 +16,11 @@ import {
   type CompilerDiagnostic,
   type SourceSpan,
 } from "./ir.ts";
-import { generateModule, type ClientBinding } from "./generate.ts";
+import {
+  prepareGeneratedModule,
+  printPreparedGeneratedModule,
+  type ClientBinding,
+} from "./generate.ts";
 import {
   isPendingRenderedPropDiagnostic,
   unprovedRenderedPropDiagnostics,
@@ -225,7 +229,7 @@ export function emitAnalysis(
   );
   const diagnostics = [...inputDiagnostics, ...obsoleteNavigationDiagnostics(ir)];
   const clientBindings = resolveClientBindings(ir);
-  const generated = generateModule(ir, {
+  const prepared = prepareGeneratedModule(ir, {
     filename,
     runtimeModule,
     source: normalized.code,
@@ -237,6 +241,7 @@ export function emitAnalysis(
     stylePreloadEntry: options.stylePreloadEntry,
     styleIdentity: options.styleIdentity,
   });
+  const generated = printPreparedGeneratedModule(prepared);
   const lowered = transformSync("generated.js", generated.code, {
     lang: "js",
     target: options.target ?? "esnext",

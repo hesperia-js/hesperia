@@ -121,7 +121,9 @@ public static class HesperiaNativeProcess {
 }
 '@
 
-  $ownerReceiptConfig = Get-Content -LiteralPath $env:HESPERIA_EDITOR_COVERAGE_CONFIG -Raw | ConvertFrom-Json
+  $ownerReceiptConfigPath = $env:HESPERIA_EDITOR_COVERAGE_CONFIG
+  $ownerReceiptConfigText = Get-Content -LiteralPath $ownerReceiptConfigPath -Raw
+  $ownerReceiptConfig = $ownerReceiptConfigText | ConvertFrom-Json
 
   if (
     $ownerReceiptConfig.format -ne 'hesperia-editor-coverage-config' -or
@@ -363,7 +365,8 @@ function Read-AvailableOwnerReceipt([string]$Role) {
   if (-not (Test-Path -LiteralPath $path)) { return $null }
 
   try {
-    $receipt = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -ErrorAction Stop
+    $ownerReceiptText = Get-Content -LiteralPath $path -Raw
+    $receipt = $ownerReceiptText | ConvertFrom-Json -ErrorAction Stop
   } catch {
     $script:ownerReceiptParseFailures++
     return $null
@@ -372,20 +375,70 @@ function Read-AvailableOwnerReceipt([string]$Role) {
   $startedAt = [DateTimeOffset]::MinValue
   $startedAtValid = [DateTimeOffset]::TryParse([string]$receipt.startedAt, [ref]$startedAt)
 
-  if (
-    $receipt.format -ne 'hesperia-editor-owner-start' -or
-    $receipt.version -ne 1 -or
-    $receipt.runId -ne $ownerReceiptConfig.runId -or
-    $receipt.populationFingerprint -ne $ownerReceiptConfig.populationFingerprint -or
-    $receipt.role -ne $Role -or
-    $receipt.ownerId -ne ('vscode-' + $Role + '-' + $ownerReceiptConfig.runId) -or
-    $receipt.pid -isnot [int] -or $receipt.pid -le 0 -or
-    $receipt.ppid -isnot [int] -or $receipt.ppid -le 0 -or
-    [string]::IsNullOrWhiteSpace([string]$receipt.execPath) -or
-    $receipt.argv -isnot [array] -or $receipt.argv.Count -eq 0 -or
-    -not $startedAtValid -or
-    [string]$receipt.startedAt -notmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$'
-  ) {
+  $ownerReceiptInvalidField = $null
+  if ($receipt.format -ne 'hesperia-editor-owner-start') {
+    $ownerReceiptInvalidField = 'format'
+  } elseif ($receipt.version -ne 1) {
+    $ownerReceiptInvalidField = 'version'
+  } elseif ($receipt.runId -ne $ownerReceiptConfig.runId) {
+    $ownerReceiptInvalidField = 'run-id'
+  } elseif ($receipt.populationFingerprint -ne $ownerReceiptConfig.populationFingerprint) {
+    $ownerReceiptInvalidField = 'population-fingerprint'
+  } elseif ($receipt.role -ne $Role) {
+    $ownerReceiptInvalidField = 'role'
+  } elseif ($receipt.ownerId -ne ('vscode-' + $Role + '-' + $ownerReceiptConfig.runId)) {
+    $ownerReceiptInvalidField = 'owner-id'
+  } elseif ($receipt.pid -isnot [int]) {
+    $ownerReceiptInvalidField = 'pid-type'
+  } elseif ($receipt.pid -le 0) {
+    $ownerReceiptInvalidField = 'pid-positive'
+  } elseif ($receipt.ppid -isnot [int]) {
+    $ownerReceiptInvalidField = 'ppid-type'
+  } elseif ($receipt.ppid -le 0) {
+    $ownerReceiptInvalidField = 'ppid-positive'
+  } elseif ([string]::IsNullOrWhiteSpace([string]$receipt.execPath)) {
+    $ownerReceiptInvalidField = 'exec-path-nonempty'
+  } elseif ($receipt.argv -isnot [array]) {
+    $ownerReceiptInvalidField = 'argv-type'
+  } elseif ($receipt.argv.Count -eq 0) {
+    $ownerReceiptInvalidField = 'argv-not-empty'
+  } elseif (-not $startedAtValid) {
+    $ownerReceiptInvalidField = 'started-at-parse'
+  } elseif ([string]$receipt.startedAt -notmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$') {
+    $ownerReceiptInvalidField = 'started-at-format'
+  }
+
+  if ($null -ne $ownerReceiptInvalidField) {
+    try {
+      $ownerReceiptHasher = [System.Security.Cryptography.SHA256]::Create()
+
+      try {
+        $receiptHash = $null
+        if ($null -ne $ownerReceiptText) {
+          $receiptHash = [BitConverter]::ToString($ownerReceiptHasher.ComputeHash([System.Text.Encoding]::UTF8.GetBytes([string]$ownerReceiptText))).Replace('-', '').ToLowerInvariant()
+        }
+        $configHash = $null
+        if ($null -ne $ownerReceiptConfigText) {
+          $configHash = [BitConverter]::ToString($ownerReceiptHasher.ComputeHash([System.Text.Encoding]::UTF8.GetBytes([string]$ownerReceiptConfigText))).Replace('-', '').ToLowerInvariant()
+        }
+
+        $ownerReceiptDiagnostic = [ordered]@{
+          role = $Role
+          failedField = $ownerReceiptInvalidField
+          powerShellVersion = $PSVersionTable.PSVersion.ToString()
+          interpreter = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+          receiptPath = $path
+          configPath = $ownerReceiptConfigPath
+          receiptDecodedTextSha256 = $receiptHash
+          configDecodedTextSha256 = $configHash
+        }
+
+        [Console]::Error.WriteLine('Owner receipt rejected: ' + ($ownerReceiptDiagnostic | ConvertTo-Json -Compress))
+      } finally {
+        $ownerReceiptHasher.Dispose()
+      }
+    } catch {}
+
     throw ('Current-run ' + $Role + ' start receipt has an invalid owner identity or schema.')
   }
 
