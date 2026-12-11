@@ -1131,35 +1131,68 @@ function Get-InstalledOxlintProcess($Launcher, [int]$HostProcessId, [string]$Bin
 
   $launchRecord = $byPid[$Launcher.Id]
   $hostRecord = $byPid[$HostProcessId]
-  if (-not $hostRecord -and -not $Launcher.HasExited) { return $null }
-  if (-not $launchRecord -or -not $hostRecord -or $Launcher.HasExited -or
-      -not (Test-SameNativeCreationTime $Launcher.StartTime ([datetime]$launchRecord.CreationDate)) -or
-      $HostProcessId -eq $Launcher.Id -or
-      $hostRecord.ExecutablePath -ine [System.IO.Path]::GetFullPath($CodePath) -or
-      -not (Test-CimProcessAncestry $hostRecord $Launcher.Id $byPid)) {
+  $sample = [ordered]@{
+    observedAt = [DateTime]::UtcNow.ToString('o')
+    launcherPid = $Launcher.Id
+    requestedHostPid = $HostProcessId
+    stage = 'pending'
+    nodeExecutableAndCommand = 0
+    hostDescendant = 0
+    projectLspArguments = 0
+    processOpened = 0
+    liveProcessIdentity = 0
+    bindingMapped = 0
+  }
+  $script:nativeOxlintLastSample = $sample
+
+  if (-not $hostRecord -and -not $Launcher.HasExited) {
+    $sample.stage = 'host-not-in-snapshot'
+    return $null
+  }
+
+  $refusal = if (-not $launchRecord) { 'launcher-not-in-snapshot' }
+  elseif (-not $hostRecord) { 'host-not-in-snapshot-after-launcher-stop' }
+  elseif ($Launcher.HasExited) { 'launcher-exited' }
+  elseif (-not (Test-SameNativeCreationTime $Launcher.StartTime ([datetime]$launchRecord.CreationDate))) { 'launcher-identity-mismatch' }
+  elseif ($HostProcessId -eq $Launcher.Id) { 'host-is-launcher' }
+  elseif ($hostRecord.ExecutablePath -ine [System.IO.Path]::GetFullPath($CodePath)) { 'host-executable-mismatch' }
+  elseif (-not (Test-CimProcessAncestry $hostRecord $Launcher.Id $byPid)) { 'host-ancestry-mismatch' }
+
+  if ($refusal) {
+    $sample.stage = $refusal
     throw 'The Oxlint observation request does not belong to the isolated Code Extension Host.'
   }
+
+  $sample.stage = 'host-admitted'
+  $script:nativeOxlintLastAdmittedSample = $sample
 
   $bin = Join-Path $testRoot 'node_modules\oxlint\bin\oxlint'
   $cli = Join-Path $testRoot 'node_modules\oxlint\dist\cli.js'
   $selected = $null
   try {
     foreach ($record in $byPid.Values) {
-      if ($record.ExecutablePath -ine $NodePath -or [string]::IsNullOrWhiteSpace($record.CommandLine) -or
-          -not (Test-CimProcessAncestry $record $HostProcessId $byPid)) { continue }
+      if ($record.ExecutablePath -ine $NodePath -or [string]::IsNullOrWhiteSpace($record.CommandLine)) { continue }
+      $sample.nodeExecutableAndCommand++
+
+      if (-not (Test-CimProcessAncestry $record $HostProcessId $byPid)) { continue }
+      $sample.hostDescendant++
 
       $argv = [HesperiaOxlintArgv]::Parse([string]$record.CommandLine)
       if ($argv -cnotcontains '--lsp' -or ($argv -notcontains $bin -and $argv -notcontains $cli)) { continue }
+      $sample.projectLspArguments++
 
       $candidate = Get-Process -Id ([int]$record.ProcessId) -ErrorAction SilentlyContinue
       if (-not $candidate) { continue }
+      $sample.processOpened++
 
       try {
         $null = $candidate.Handle
         if ($candidate.HasExited -or -not (Test-SameNativeCreationTime $candidate.StartTime ([datetime]$record.CreationDate))) { continue }
+        $sample.liveProcessIdentity++
 
         $bindings = @($candidate.Modules | Where-Object { $_.FileName -ieq $BindingPath })
         if ($bindings.Count -eq 0) { continue }
+        $sample.bindingMapped++
         if ($candidate.HasExited -or $bindings.Count -ne 1 -or $selected) {
           throw 'The project-local native binding did not belong to one live Oxlint LSP process.'
         }
@@ -1182,14 +1215,19 @@ function Get-InstalledOxlintProcess($Launcher, [int]$HostProcessId, [string]$Bin
       }
     }
 
-    if (-not $selected) { return $null }
+    if (-not $selected) {
+      $sample.stage = 'no-live-linter-selected'
+      return $null
+    }
     if ($selected.process.HasExited -or
         $selected.evidence.bindingSha256 -ne '7ec17c313adb49e22e3a3cf573a5fb4c3dc08192da7618e65d280ee9422685e4') {
       throw 'No live descendant Oxlint process mapped the pinned project-local binding.'
     }
 
+    $sample.stage = 'linter-selected'
     return $selected
   } catch {
+    $sample.stage = 'linter-selection-refused'
     if ($selected) { $selected.process.Dispose() }
     throw
   }
@@ -1198,6 +1236,8 @@ function Get-InstalledOxlintProcess($Launcher, [int]$HostProcessId, [string]$Bin
 $passed = $false
 $testProcess = $null
 $nativeOxlintProcess = $null
+$script:nativeOxlintLastSample = $null
+$script:nativeOxlintLastAdmittedSample = $null
 
 try {
   if ($coverageEnabled) {
@@ -1943,6 +1983,18 @@ try {
         $sourcePath = Join-Path $testRoot $relativePath
 
         if (Test-Path -LiteralPath $sourcePath) { Copy-Item -LiteralPath $sourcePath -Destination $failureEvidence -Recurse }
+      }
+
+      if ($nativeOxlintMode -and $script:nativeOxlintLastSample) {
+        $observationTrace = [ordered]@{
+          lastSample = $script:nativeOxlintLastSample
+          lastAdmittedSample = $script:nativeOxlintLastAdmittedSample
+        }
+        [System.IO.File]::WriteAllText(
+          (Join-Path $failureEvidence 'cold-oxlint-observation-trace.json'),
+          ($observationTrace | ConvertTo-Json -Depth 4),
+          [System.Text.UTF8Encoding]::new($false)
+        )
       }
     } catch { Write-Output ('Could not copy installed editor diagnostics: ' + $_.Exception.Message) }
   }
