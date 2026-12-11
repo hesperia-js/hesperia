@@ -1207,6 +1207,14 @@ def observe_roles(
                 if pending_recheck is not None:
                     generation.installedIncompleteExecutableSample["postStopRecheck"] = pending_recheck
 
+                    if not hasattr(generation, "observedOxlintPostStopRecheck"):
+                        generation.observedOxlintPostStopRecheck = {
+                            "stage": error.stage,
+                            "kernelIdentity": dict(error.proc),
+                            "secondKernelIdentity": pending_recheck["kernelIdentity"],
+                            "originalPidfdReady": False,
+                        }
+
                 generation.check_exit()
             except observer.ZombieProcSample as error:
                 if deferred_gui is not None:
@@ -2179,6 +2187,10 @@ def run_traced(
                     observer.terminal_image_after_exec(retained_host, latest_host_exec, trace, tid_groups)
 
                 host["verifiedIncompleteExecutableSample"] = incomplete_host_sample
+
+            post_stop_recheck = getattr(retained_host, "observedOxlintPostStopRecheck", None)
+            if post_stop_recheck is not None:
+                host["observedOxlintPostStopRecheck"] = post_stop_recheck
 
             observer.require_traced_ancestor(host["pid"], code_gui_pid, trace, tid_groups)
             for role in ("hesperia-language-server", native_role):
