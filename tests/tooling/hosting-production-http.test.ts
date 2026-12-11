@@ -856,7 +856,12 @@ test("one production capture serves exact assets at root and a nested mount", as
     ),
   );
 
-  await expect(prepareBuild(root)).rejects.toMatchObject({
+  const refusal = await prepareBuild(root).then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+
+  expect(refusal).toMatchObject({
     diagnostics: expect.arrayContaining([
       expect.objectContaining({
         code: "HES-STATIC-REQUEST",
@@ -941,7 +946,10 @@ export default route({
   let dashboardServer: ProjectServer | undefined;
 
   try {
-    rootServer = await previewProject(root, 0, { mountURL: "/" });
+    rootServer = await previewProject(root, 0, {
+      mountURL: "/",
+      generatedAssets: { baseURL: "/_hesperia/" },
+    });
 
     dashboardServer = await previewProject(root, 0, { mountURL: "/dashboard" });
 
