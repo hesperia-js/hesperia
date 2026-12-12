@@ -564,6 +564,7 @@ const requiredChecks = [
   "stream",
   "late-error",
   "early-return",
+  "cancelled-opening-returns-original-response",
 ];
 
 test("native gRPC works through the emitted package on Node 22.23.2", async () => {
