@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
 import { checkProjectModules, openCheckingProject } from "../../packages/compiler/src/checking.ts";
+import { emitCheckingSession } from "../../packages/compiler/src/project-compilation.ts";
+import { checkedAnalysisOrigin } from "../../packages/compiler/src/checking-origin.ts";
 import { resolve } from "node:path";
 import { compile } from "../../packages/compiler/src/index.ts";
 import { compileProjectModules } from "../../packages/compiler/src/project-compilation.ts";
@@ -280,4 +282,399 @@ test("the async boundary accepts its native fallback and requires that fallback"
   ]);
 
   expect(missing.diagnostics.some((item) => item.severity === "error")).toBe(true);
+});
+
+test("checking retains source SVG facts with whole-path unknowns and separate branches", async () => {
+  const filename = "svg-candidate-facts.tsx";
+  const source = [
+    'import { type Component, type Rendered } from "hesperia";',
+    "type Props = { choose: boolean; pathData: string; imageHref: string; spread: { d: string } };",
+    "export function App(props: Props) {",
+    "  return <svg>",
+    '    <path d="M0 0" />',
+    '    <path d="M0 0 1 1" />',
+    '    <path d="M0\f0 L1e1-.5" />',
+    '    <path d="M0 0 A1 1 0 0110 10" />',
+    '    <path d="M0 0 A-1 -2 0 0 1 3 4" />',
+    '    <path d="M0 0 L1 1 2" />',
+    '    <path d="M5. 1" />',
+    "    <path d={props.pathData} />",
+    '    <path d="L1 1" />',
+    '    <path d="M0 0 Z" />',
+    '    <path d="M0 0 L1 1" {...props.spread} />',
+    '    <image href="data:image/png;base64,SGVsbG8=#preview" />',
+    '    <image href="/icons/pixel.png" />',
+    "    <image href={props.imageHref} />",
+    '    <image href="data:,a " />',
+    '    <image href="data:,a%20" />',
+    '    <image href="data:image/png;name=pixel;BASE64,QQ%3D%3D#preview" />',
+    '    <image href="data:,a%#preview" />',
+    '    <image href="data:,a%G0" />',
+    '    <image href="data:image;base64,QQ==" />',
+    '    <image href="data:image/png;base64;name=pixel,QQ==" />',
+    '    {props.choose ? <path d="M0 0 1 1" /> : <path d="M0 0 L1 1" />}',
+    "  </svg>;",
+    "}",
+    "function ComponentSlot(props: Component.Props<{",
+    "  children?: Rendered;",
+    "  icon?: Rendered;",
+    "}>) { return null; }",
+    "export function ComponentOwner() {",
+    '  return <ComponentSlot icon={<svg><path d="M0 0 1 1" /></svg>}>',
+    '    <svg><path d="M0 0 1 1" /></svg>',
+    "  </ComponentSlot>;",
+    "}",
+  ].join("\n");
+  const session = await openCheckingProject([{ filename, source }]);
+
+  try {
+    const facts = session.analyses.get(filename)?.svgFacts;
+
+    expect(session.result.diagnostics.filter((item) => item.code === "HES-EXPRESSION")).toEqual([]);
+    expect(facts?.availability).toBe("available");
+
+    if (!facts || facts.availability !== "available")
+      throw new Error("The normal checking analysis did not retain SVG candidate facts");
+
+    const root = facts.roots[0];
+    const staticBranch = root?.branches.find((branch) => branch.branchId === "static");
+
+    expect(staticBranch?.sourceExtent.complete).toBe(false);
+    expect(staticBranch?.sourceExtent.unknowns).toContainEqual(
+      expect.objectContaining({ reason: "spread-attribute" }),
+    );
+    expect(root?.span).toEqual({
+      start: source.indexOf("<svg>"),
+      end: source.indexOf("</svg>") + "</svg>".length,
+    });
+
+    for (const [site, element, attribute] of [
+      [staticBranch?.pathSites[0], '<path d="M0 0" />', 'd="M0 0"'],
+      [staticBranch?.pathSites[7], "<path d={props.pathData} />", "d={props.pathData}"],
+      [
+        staticBranch?.imageSites[0],
+        '<image href="data:image/png;base64,SGVsbG8=#preview" />',
+        'href="data:image/png;base64,SGVsbG8=#preview"',
+      ],
+    ] as const) {
+      const elementStart = source.indexOf(element);
+      const attributeStart = source.indexOf(attribute, elementStart);
+
+      expect(site?.elementSpan).toEqual({
+        start: elementStart,
+        end: elementStart + element.length,
+      });
+      expect(site?.attributeSpan).toEqual({
+        start: attributeStart,
+        end: attributeStart + attribute.length,
+      });
+    }
+
+    expect(staticBranch?.knownElementSites).toBe(22);
+    expect(staticBranch?.pathSites.map((site) => [site.status, site.segmentCount])).toEqual([
+      ["complete", 0],
+      ["complete", 1],
+      ["complete", 1],
+      ["complete", 1],
+      ["complete", 1],
+      ["unknown", undefined],
+      ["unknown", undefined],
+      ["unknown", undefined],
+      ["unknown", undefined],
+      ["complete", 0],
+      ["unknown", undefined],
+    ]);
+    expect(staticBranch?.pathSites[10]).toMatchObject({
+      status: "unknown",
+      unknownReason: "spread-attribute",
+    });
+    expect(staticBranch?.imageSites).toMatchObject([
+      { status: "inline-data", payloadOctets: 5 },
+      { status: "external" },
+      { status: "unknown", unknownReason: "dynamic-image-href" },
+      { status: "unknown", unknownReason: "unsupported-inline-data-url" },
+      { status: "inline-data", payloadOctets: 2 },
+      { status: "inline-data", payloadOctets: 1 },
+      { status: "unknown", unknownReason: "unsupported-inline-data-url" },
+      { status: "unknown", unknownReason: "unsupported-inline-data-url" },
+      { status: "unknown", unknownReason: "unsupported-inline-data-url" },
+      { status: "unknown", unknownReason: "unsupported-inline-data-url" },
+    ]);
+
+    for (const site of staticBranch?.imageSites ?? []) {
+      if (site.status !== "inline-data") expect(site).not.toHaveProperty("payloadOctets");
+    }
+
+    expect(staticBranch?.runtimeExtent.status).toBe("unknown");
+
+    const alternatives = root?.branches.filter((branch) => branch.branchId !== "static");
+
+    expect(alternatives).toHaveLength(2);
+    expect(alternatives?.map((branch) => branch.pathSites[0]?.segmentCount)).toEqual([1, 1]);
+    expect(alternatives?.every((branch) => branch.knownElementSites === 1)).toBe(true);
+
+    const componentRoots = facts.roots.slice(1);
+
+    expect(componentRoots).toHaveLength(2);
+    expect(
+      componentRoots.map((componentRoot) => componentRoot.branches[0]?.pathSites[0]?.segmentCount),
+    ).toEqual([1, 1]);
+    expect(
+      componentRoots.every((componentRoot) =>
+        componentRoot.branches[0]?.runtimeExtent.unknowns.some(
+          (item) => item.reason === "component-expansion",
+        ),
+      ),
+    ).toBe(true);
+    expect(source.length).toBe(1322);
+    expect(session.result.diagnostics).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ code: "HES-SPREAD" }),
+        expect.objectContaining({ code: "TS2783" }),
+      ]),
+    );
+    const analysis = session.analyses.get(filename);
+
+    expect(analysis && checkedAnalysisOrigin(analysis)).toBeUndefined();
+    expect(componentRoots.map((componentRoot) => componentRoot.span)).toEqual([
+      { start: 1229, end: 1261 },
+      { start: 1268, end: 1300 },
+    ]);
+
+    for (const componentRoot of componentRoots) {
+      if (!componentRoot.span) throw new Error("SVG root has no proven authored span");
+      expect(source.slice(componentRoot.span.start, componentRoot.span.end)).toBe(
+        '<svg><path d="M0 0 1 1" /></svg>',
+      );
+    }
+  } finally {
+    await session.dispose();
+  }
+});
+
+test("checked SVG sites retain independent choices and namespace re-entry", async () => {
+  const filename = "svg-branches.tsx";
+  const source = `function probe(value: unknown) { return Boolean(value); }
+export function choose(flag: boolean) {
+  const a = flag ? () => <svg id="first" /> : () => <svg id="second" />;
+  const b = flag ? () => <svg id="third" /> : () => <svg id="fourth" />;
+  const c = flag && (() => <svg id="right" />);
+
+  if (probe(() => { return <svg id="test" />; })) return a;
+
+  switch (probe(() => { return <svg id="discriminant" />; })) {
+    case true: return b;
+    default: return c;
+  }
+}
+
+export function Diagram() {
+  return <svg on:click={() => {
+    probe(() => { return <svg id="deferred"><circle /></svg>; });
+  }}><foreignObject><svg><path d="M0 0 L1 1" /></svg></foreignObject></svg>;
+}`;
+  const session = await openCheckingProject([{ filename, source }]);
+
+  try {
+    expect(session.result.diagnostics.filter((item) => item.severity === "error")).toStrictEqual(
+      [],
+    );
+    const facts = session.analyses.get(filename)?.svgFacts;
+
+    if (!facts || facts.availability !== "available") throw new Error("Missing checked SVG sites");
+
+    const branches = new Set<string>();
+
+    for (const id of ["first", "second", "third", "fourth", "right", "test", "discriminant"]) {
+      const html = `<svg id="${id}" />`;
+      const root = facts.roots.find(
+        (root) => root.span && source.slice(root.span.start, root.span.end) === html,
+      );
+
+      expect(root?.branches).toHaveLength(1);
+
+      const branch = root?.branches[0];
+
+      if (!branch) throw new Error(`Missing SVG branch for ${id}`);
+
+      if (id === "test" || id === "discriminant") expect(branch.branchId).toBe("static");
+      else {
+        expect(branch.branchId).not.toBe("static");
+        branches.add(branch.branchId);
+      }
+    }
+
+    expect(branches.size).toBe(5);
+    expect(facts.roots).toHaveLength(10);
+    const deferred = facts.roots.find(
+      (root) => root.span?.start === source.indexOf('<svg id="deferred">'),
+    );
+
+    expect(deferred?.branches[0]?.knownElementSites).toBe(2);
+    const outer = facts.roots.find((root) => root.span?.start === source.indexOf("<svg on:click"));
+    const inner = facts.roots.find((root) => root.span?.start === source.indexOf("<svg><path"));
+
+    expect(outer?.branches[0]?.sourceExtent.complete).toBe(false);
+    expect(outer?.branches[0]?.knownElementSites).toBe(2);
+    expect(inner?.branches[0]?.knownElementSites).toBe(2);
+    expect(inner?.branches[0]?.pathSites[0]?.segmentCount).toBe(1);
+  } finally {
+    await session.dispose();
+  }
+});
+
+test("checking preserves authored SVG ranges across duplicate roots, erased types, and UTF-16", async () => {
+  const path = '<path d="M0 0" />';
+  const image = '<image href="/icon.png" />';
+  const duplicateRoot = `<svg>${path}${image}</svg>`;
+  const typedPath = '<path d={"M0 0" as string} />';
+  const typedImage = '<image href={"/icon.png" as string} />';
+  const typedRoot = `<svg>${typedPath}${typedImage}</svg>`;
+  const unicodeRoot = `<svg>\r\n  <text>á🐈</text>\r\n  ${path}\r\n  ${image}\r\n</svg>`;
+  const cases = [
+    {
+      filename: "svg-duplicate-roots.tsx",
+      source: `export function Duplicate() { return <>${duplicateRoot}${duplicateRoot}</>; }`,
+      roots: [duplicateRoot, duplicateRoot],
+      path,
+      pathAttribute: 'd="M0 0"',
+      image,
+      imageAttribute: 'href="/icon.png"',
+      elementCount: 3,
+    },
+    {
+      filename: "svg-erased-types.tsx",
+      source: `export function Typed() { return ${typedRoot}; }`,
+      roots: [typedRoot],
+      path: typedPath,
+      pathAttribute: 'd={"M0 0" as string}',
+      image: typedImage,
+      imageAttribute: 'href={"/icon.png" as string}',
+      elementCount: 3,
+    },
+    {
+      filename: "svg-utf16-crlf.tsx",
+      source: `// 🐈\r\nexport function Unicode() {\r\n  return ${unicodeRoot};\r\n}`,
+      roots: [unicodeRoot],
+      path,
+      pathAttribute: 'd="M0 0"',
+      image,
+      imageAttribute: 'href="/icon.png"',
+      elementCount: 4,
+    },
+  ];
+  const session = await openCheckingProject(
+    cases.map(({ filename, source }) => ({ filename, source })),
+  );
+
+  try {
+    expect(
+      session.result.diagnostics.filter((diagnostic) => diagnostic.severity === "error"),
+    ).toStrictEqual([]);
+
+    for (const item of cases) {
+      const facts = session.analyses.get(item.filename)?.svgFacts;
+
+      expect(facts?.availability).toBe("available");
+
+      if (!facts || facts.availability !== "available")
+        throw new Error(`SVG facts were unavailable for ${item.filename}`);
+
+      expect(facts.roots).toHaveLength(item.roots.length);
+      let nextRoot = 0;
+
+      for (const [index, rootText] of item.roots.entries()) {
+        const rootStart = item.source.indexOf(rootText, nextRoot);
+
+        expect(rootStart).toBeGreaterThanOrEqual(nextRoot);
+        const rootEnd = rootStart + rootText.length;
+        const pathStart = item.source.indexOf(item.path, rootStart);
+        const imageStart = item.source.indexOf(item.image, rootStart);
+        const pathAttributeStart = item.source.indexOf(item.pathAttribute, pathStart);
+        const imageAttributeStart = item.source.indexOf(item.imageAttribute, imageStart);
+
+        expect(pathStart).toBeGreaterThanOrEqual(rootStart);
+        expect(imageStart).toBeGreaterThanOrEqual(rootStart);
+        expect(pathStart + item.path.length).toBeLessThanOrEqual(rootEnd);
+        expect(imageStart + item.image.length).toBeLessThanOrEqual(rootEnd);
+        expect(pathAttributeStart).toBeGreaterThanOrEqual(pathStart);
+        expect(imageAttributeStart).toBeGreaterThanOrEqual(imageStart);
+        expect(pathAttributeStart + item.pathAttribute.length).toBeLessThanOrEqual(
+          pathStart + item.path.length,
+        );
+        expect(imageAttributeStart + item.imageAttribute.length).toBeLessThanOrEqual(
+          imageStart + item.image.length,
+        );
+
+        const root = facts.roots[index];
+        const branch = root?.branches.find((candidate) => candidate.branchId === "static");
+
+        expect(root?.span).toStrictEqual({ start: rootStart, end: rootEnd });
+        expect(branch?.knownElementSites).toBe(item.elementCount);
+        expect(branch?.pathSites).toHaveLength(1);
+        expect(branch?.imageSites).toHaveLength(1);
+        expect(branch?.pathSites[0]?.elementSpan).toStrictEqual({
+          start: pathStart,
+          end: pathStart + item.path.length,
+        });
+        expect(branch?.pathSites[0]?.attributeSpan).toStrictEqual({
+          start: pathAttributeStart,
+          end: pathAttributeStart + item.pathAttribute.length,
+        });
+        expect(branch?.imageSites[0]?.elementSpan).toStrictEqual({
+          start: imageStart,
+          end: imageStart + item.image.length,
+        });
+        expect(branch?.imageSites[0]?.attributeSpan).toStrictEqual({
+          start: imageAttributeStart,
+          end: imageAttributeStart + item.imageAttribute.length,
+        });
+        nextRoot = rootEnd;
+      }
+    }
+  } finally {
+    await session.dispose();
+  }
+});
+
+test("SVG facts retain both authored roots for a checked optional Rendered prop", async () => {
+  const filename = "svg-checked-optional-prop.tsx";
+  const source = `import { type Component, type Rendered } from "hesperia";
+function ComponentSlot(props: Component.Props<{
+  children?: Rendered;
+  icon?: Rendered;
+}>) { return null; }
+export function ComponentOwner() {
+  return <ComponentSlot icon={<svg><path d="M0 0 1 1" /></svg>}>
+    <svg><path d="M0 0 1 1" /></svg>
+  </ComponentSlot>;
+}`;
+  const session = await openCheckingProject([{ filename, source }]);
+
+  try {
+    expect(session.result.diagnostics).toEqual([]);
+    const analysis = session.analyses.get(filename);
+
+    expect(analysis && checkedAnalysisOrigin(analysis)).toBeDefined();
+    const facts = analysis?.svgFacts;
+
+    expect(facts?.availability).toBe("available");
+    if (!facts || facts.availability !== "available") throw new Error("SVG facts unavailable");
+    expect(facts.roots.map((root) => root.span)).toEqual([
+      { start: 234, end: 266 },
+      { start: 273, end: 305 },
+    ]);
+
+    for (const root of facts.roots) {
+      if (!root.span) throw new Error("SVG root has no proven authored span");
+      expect(source.slice(root.span.start, root.span.end)).toBe('<svg><path d="M0 0 1 1" /></svg>');
+    }
+
+    const emitted = emitCheckingSession(session);
+
+    expect(emitted.checking.diagnostics).toEqual([]);
+    expect(emitted.modules.get(filename)?.code).toBeTruthy();
+  } finally {
+    await session.dispose();
+  }
 });
