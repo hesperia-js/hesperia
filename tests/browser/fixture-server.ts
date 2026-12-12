@@ -667,21 +667,25 @@ process.once("SIGTERM", () => handleBrowserFixtureSignal("SIGTERM"));
 
 startupJournal.mark("serve-begin");
 
-startupJournal.mark("native-graphql-ready-begin");
+if (!browserCssCoverageEnabled) {
+  startupJournal.mark("native-graphql-ready-begin");
 
-const initializedNativeGraphQLFixture = await initializeNativeGraphQLFixture().catch((error) => {
-  return failBrowserFixtureSetup(error);
-});
-const { fixture: activeNativeGraphQLFixture, ready: nativeGraphQLReady } =
-  initializedNativeGraphQLFixture;
+  const initializedNativeGraphQLFixture = await initializeNativeGraphQLFixture().catch((error) => {
+    return failBrowserFixtureSetup(error);
+  });
+  const { fixture: activeNativeGraphQLFixture, ready: nativeGraphQLReady } =
+    initializedNativeGraphQLFixture;
 
-startupJournal.mark("native-graphql-ready-end", { origin: nativeGraphQLReady.origin });
+  startupJournal.mark("native-graphql-ready-end", { origin: nativeGraphQLReady.origin });
 
-if (shutdownPromise)
-  await failBrowserFixtureSetup(new Error("Browser fixture shutdown began during GraphQL startup"));
+  if (shutdownPromise)
+    await failBrowserFixtureSetup(
+      new Error("Browser fixture shutdown began during GraphQL startup"),
+    );
 
-activeNativeGraphQLFixture.origin = nativeGraphQLReady.origin;
-activeNativeGraphQLFixture.controlUrl = nativeGraphQLReady.controlUrl;
+  activeNativeGraphQLFixture.origin = nativeGraphQLReady.origin;
+  activeNativeGraphQLFixture.controlUrl = nativeGraphQLReady.controlUrl;
+}
 
 const browserServerOptions = {
   hostname: "127.0.0.1",

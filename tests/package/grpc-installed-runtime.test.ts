@@ -207,6 +207,7 @@ test("installed gRPC archive serves the native HTTP/2 consumer", async () => {
       "stream",
       "late-error",
       "early-return",
+      "cancelled-opening-returns-original-response",
     ])
       expect(result.checks).toContain(check);
 

@@ -1168,8 +1168,14 @@ def observe_roles(
                     else:
                         observer.validate_retained_generation(terminal, pid, generation.start_ticks, stage)
 
-                        if terminal["ppid"] != generation.ppid or terminal["state"] not in {"Z", "X", "x"}:
+                        if terminal["ppid"] != generation.ppid:
                             raise error
+
+                        if terminal["state"] not in {"Z", "X", "x"}:
+                            if not generation.check_exit():
+                                raise error
+
+                            terminal = None
 
                 # Losing /proc/exe can precede PIDFD readiness. This retains only the
                 # prior full image for the later raw exec and exit check.
