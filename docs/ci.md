@@ -153,7 +153,13 @@ installed-VSIX mode.
 Both exercise a real editor process.
 
 The Linux coverage step installs Python 3, Xvfb, and `strace` on the ephemeral
-Ubuntu runner. It downloads Microsoft's resolved stable Linux x64 package,
+Ubuntu runner. For these packages and Playwright dependencies, CI temporarily
+excludes the runner's Microsoft Ubuntu feed only on GitHub-hosted runners
+whose source file exactly matches the known Noble entry. It restores the
+source before downloading the editor or browsers. Other configurations use
+their normal apt sources.
+
+CI downloads Microsoft's resolved stable Linux x64 package,
 checks the official metadata checksum, and checks the reported product commit,
 version, architecture, and package-owned canonical launcher before the editor run. The
 coverage command receives `DONT_PROMPT_WSL_INSTALL=1` to suppress the launcher's
