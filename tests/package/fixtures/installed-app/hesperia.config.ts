@@ -1,5 +1,6 @@
 import { defineConfig } from "@hesperia/tooling";
 export default defineConfig({
+  target: { version: 1, runtime: "browser", profile: "static" },
   public: { SETTINGS: { palette: "packed plugin data", flags: [true, undefined] } },
   plugins: [
     {
@@ -7,6 +8,7 @@ export default defineConfig({
       importTypes: {
         palette: async (input) => {
           const value = await input.file.blob.text();
+
           return {
             declaration: {
               code: "declare const value: string; export default value;",

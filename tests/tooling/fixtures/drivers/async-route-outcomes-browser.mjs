@@ -1,3 +1,4 @@
+import { browserLaunchOptions } from "../../../support/browser-launch.mjs";
 import assert from "node:assert/strict";
 
 /** @typedef {import("playwright").BrowserType} BrowserType */
@@ -10,7 +11,7 @@ const { chromium, firefox, webkit } = /** @type {typeof import("playwright")} */
 );
 
 for (const engine of [chromium, firefox, webkit]) {
-  const browser = await engine.launch();
+  const browser = await engine.launch(browserLaunchOptions(engine.name()));
 
   try {
     const page = await browser.newPage();
@@ -40,7 +41,8 @@ for (const engine of [chromium, firefox, webkit]) {
 
     await page.goto(applicationUrl);
 
-    await page.getByRole("link", { name: "Reject" }).click();
+    // Each held response is released only after its request and loading state are observed.
+    await page.getByRole("link", { name: "Reject" }).click({ noWaitAfter: true });
 
     const reject = await waiting.reject;
 
@@ -54,7 +56,7 @@ for (const engine of [chromium, firefox, webkit]) {
 
     assert.equal(await page.locator("#reject").count(), 0);
 
-    await page.getByRole("link", { name: "Broken" }).click();
+    await page.getByRole("link", { name: "Broken" }).click({ noWaitAfter: true });
 
     const broken = await waiting.broken;
 
@@ -79,7 +81,7 @@ for (const engine of [chromium, firefox, webkit]) {
 
     await page.locator("#home").waitFor();
 
-    await page.getByRole("link", { name: "Slow" }).click();
+    await page.getByRole("link", { name: "Slow" }).click({ noWaitAfter: true });
 
     const slow = await waiting.slow;
 

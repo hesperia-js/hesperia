@@ -6,6 +6,29 @@ import { prepareBuild, ProjectError } from "../../packages/tooling/src/project.t
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
 import { captureRejection } from "./capture-rejection.ts";
 
+async function writeBrowserStaticTarget(root: string): Promise<void> {
+  await writeFile(
+    join(root, "hesperia.config.json"),
+    JSON.stringify({ target: { version: 1, runtime: "browser", profile: "static" } }),
+  );
+
+  await writeFile(
+    join(root, "src/routes/+route.ts"),
+    `import { route } from "hesperia/routing";
+
+export default route({
+  render: {
+    clientRender: "required",
+    ssr: "forbidden",
+    stream: "forbidden",
+    ssg: "forbidden",
+    hydration: "forbidden",
+  },
+});
+`,
+  );
+}
+
 test("type-only env usage emits no host code, while a value alias blocks browser preparation", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-env-boundary-"));
 
@@ -13,6 +36,8 @@ test("type-only env usage emits no host code, while a value alias blocks browser
     await linkFrameworkPackages(root);
 
     await mkdir(join(root, "src/routes"), { recursive: true });
+
+    await writeBrowserStaticTarget(root);
 
     await writeFile(
       join(root, "app.tsx"),
@@ -69,6 +94,8 @@ test("prepareBuild rejects a browser page that reaches node:fs through an import
     await linkFrameworkPackages(root);
 
     await mkdir(join(root, "src/routes"), { recursive: true });
+
+    await writeBrowserStaticTarget(root);
 
     await writeFile(
       join(root, "app.tsx"),
@@ -131,6 +158,8 @@ test("prepareBuild rejects an authored app configuration dependency with a host 
     await linkFrameworkPackages(root);
 
     await mkdir(join(root, "src/routes"), { recursive: true });
+
+    await writeBrowserStaticTarget(root);
 
     await writeFile(
       join(root, "app.tsx"),

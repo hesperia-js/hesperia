@@ -51,6 +51,8 @@ export interface BrowserHistoryAdapterOptions {
   ) => BrowserHistoryTraversalResult | PromiseLike<BrowserHistoryTraversalResult> | undefined;
   /** Synchronous ownership check so unrelated or cross-document navigations stay native. */
   readonly canNavigate?: (entry: BrowserHistoryEntry, event: NavigateEvent) => boolean;
+  /** @internal An exact event owned by an in-progress document handoff. */
+  readonly ownsDocumentEvent?: (event: NavigateEvent) => boolean;
   /** Read the Hesperia entry at the current URL for the legacy adapter. */
   readonly readEntry?: (url: string) => BrowserHistoryEntry | undefined;
   /** Called for unsupported foreign entries or unexpected adapter failures. */
@@ -229,6 +231,7 @@ function installNavigation(
 
   const onProgrammaticNavigate = (event: NavigateEvent): void => {
     const candidate = programmaticCandidate;
+
     programmaticGeneration++;
 
     if (candidate) clearProgrammaticCandidate(candidate);
@@ -260,6 +263,7 @@ function installNavigation(
         signal: event.signal,
         onAbort: () => clearProgrammaticCandidate(pending),
       };
+
       programmaticCandidate = pending;
 
       event.signal.addEventListener("abort", pending.onAbort, { once: true });
@@ -281,6 +285,7 @@ function installNavigation(
 
       if (physical) {
         const physicalEntry = readNavigationEntry(physical);
+
         current = result?.logicalEntry
           ? {
               ...physicalEntry,
@@ -311,6 +316,7 @@ function installNavigation(
           position: result.logicalEntry.position,
           history: result.logicalEntry,
         };
+
         current = committed;
 
         logicalEntries.set(committed.key, committed);
@@ -347,6 +353,8 @@ function installNavigation(
   };
 
   const listener = (event: NavigateEvent) => {
+    if (options.ownsDocumentEvent?.(event)) return;
+
     if (event.navigationType !== "traverse") return onProgrammaticNavigate(event);
 
     programmaticGeneration++;
@@ -507,6 +515,7 @@ function installNavigation(
       const state = states.has(committedEntry.key)
         ? states.get(committedEntry.key)
         : committedEntry.state;
+
       current = { ...committedEntry, state };
 
       states.set(current.key, current.state);
@@ -709,6 +718,7 @@ function installHistory(options: BrowserHistoryAdapterOptions): BrowserHistoryAd
     pending?.abort();
 
     const controller = new AbortController();
+
     pending = controller;
     pendingEntry = destination;
     const previous = current;

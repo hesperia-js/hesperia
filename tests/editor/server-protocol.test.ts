@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 import {
   createConnection,
   createProtocolConnection,
+  CancellationToken,
   DefinitionRequest,
   DiagnosticSeverity,
   CompletionRequest,
@@ -236,6 +237,146 @@ test("language server handles unsaved diagnostics and navigation over an in-proc
   }
 }, 45000);
 
+test("language server clears source diagnostics after an initial executable config failure", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-language-server-config-clearing-"));
+  const cleanupPath = resolve(root);
+  const cleanupRelative = relative(resolve(tmpdir()), cleanupPath);
+
+  if (
+    isAbsolute(cleanupRelative) ||
+    !cleanupRelative.startsWith("hesperia-language-server-config-clearing-") ||
+    cleanupRelative.includes("/") ||
+    cleanupRelative.includes("\\")
+  )
+    throw new Error("Invalid test cleanup path");
+
+  const filename = join(root, "src/App.tsx");
+  const uri = pathToFileURL(filename).href;
+  const jsonConfigurationFilename = join(root, "hesperia.config.json");
+  const jsonConfigurationUri = pathToFileURL(jsonConfigurationFilename).href;
+  const typescriptConfigurationFilename = join(root, "hesperia.config.ts");
+  const typescriptConfigurationUri = pathToFileURL(typescriptConfigurationFilename).href;
+  const source = "export function App() { return <main>{({ actual: 1 }).missing}</main>; }\n";
+  const streams = createProtocolHarness();
+
+  try {
+    await mkdir(join(root, "src"));
+
+    await writeFile(filename, source);
+    await writeFile(jsonConfigurationFilename, "{}\n");
+    await writeFile(
+      join(root, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: {
+          target: "ESNext",
+          module: "ESNext",
+          moduleResolution: "Bundler",
+          jsx: "preserve",
+          jsxImportSource: "hesperia",
+          lib: ["ESNext", "DOM"],
+          strict: true,
+          noEmit: true,
+          skipLibCheck: true,
+          types: [],
+          paths: {
+            hesperia: [resolve("packages/hesperia/dist/index.d.ts")],
+            "hesperia/*": [resolve("packages/hesperia/dist/*")],
+          },
+        },
+      }),
+    );
+
+    startLanguageServer(streams.serverConnection);
+
+    streams.serverStarted = true;
+
+    await streams.clientConnection.sendRequest(InitializeRequest.type, {
+      processId: process.pid,
+      rootUri: pathToFileURL(root).href,
+      capabilities: {},
+    });
+
+    await streams.clientConnection.sendNotification("initialized", {});
+
+    await streams.clientConnection.sendNotification("textDocument/didOpen", {
+      textDocument: { uri, languageId: "typescriptreact", version: 1, text: source },
+    });
+
+    const initial = await streams.diagnostics(uri, 1);
+
+    expect(initial.diagnostics.some((diagnostic) => diagnostic.code === "TS2339")).toBe(true);
+
+    const failedRefreshStart = streams.events.length;
+
+    await rm(jsonConfigurationFilename);
+    await writeFile(
+      typescriptConfigurationFilename,
+      'throw new Error("original-executable-config-failure");\nexport default {};\n',
+    );
+
+    await streams.clientConnection.sendNotification("workspace/didChangeWatchedFiles", {
+      changes: [
+        { uri: jsonConfigurationUri, type: 3 },
+        { uri: typescriptConfigurationUri, type: 1 },
+      ],
+    });
+
+    const failedHover = await streams.clientConnection.sendRequest(HoverRequest.type, {
+      textDocument: { uri },
+      position: { line: 0, character: 16 },
+    });
+
+    expect(failedHover).toBeNull();
+
+    const failedRefresh = streams.events.slice(failedRefreshStart);
+    const configurationFailure = failedRefresh.find(
+      (event) =>
+        event.uri === typescriptConfigurationUri &&
+        event.diagnostics.some((diagnostic) => diagnostic.code === "HES-CONFIG"),
+    );
+
+    expect(configurationFailure?.diagnostics[0]?.message).toContain(
+      "original-executable-config-failure",
+    );
+
+    expect(failedRefresh.filter((event) => event.uri === uri).at(-1)?.diagnostics).toStrictEqual(
+      [],
+    );
+
+    const recoveryStart = streams.events.length;
+
+    await writeFile(typescriptConfigurationFilename, "export default {};\n");
+    await streams.clientConnection.sendNotification("workspace/didChangeWatchedFiles", {
+      changes: [{ uri: typescriptConfigurationUri, type: 2 }],
+    });
+
+    const recoveredHover = await streams.clientConnection.sendRequest(HoverRequest.type, {
+      textDocument: { uri },
+      position: { line: 0, character: 16 },
+    });
+
+    expect(JSON.stringify(recoveredHover)).toContain("HTMLElement");
+
+    const recovered = streams.events.slice(recoveryStart);
+
+    expect(
+      recovered.some(
+        (event) => event.uri === typescriptConfigurationUri && event.diagnostics.length === 0,
+      ),
+    ).toBe(true);
+
+    expect(
+      recovered.some(
+        (event) =>
+          event.uri === uri && event.diagnostics.some((diagnostic) => diagnostic.code === "TS2339"),
+      ),
+    ).toBe(true);
+  } finally {
+    await stopProtocolHarness(streams);
+
+    await rm(cleanupPath, { recursive: true, force: true });
+  }
+}, 45000);
 test("language server maps imported markup definitions from the current unsaved worker snapshot", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-language-server-markup-map-"));
 
@@ -618,6 +759,7 @@ test("language server discards superseded builds and delayed results from older 
       textDocument: { uri },
       position: { line: 0, character: 20 },
     });
+
     await oldHoverStarted.promise;
 
     await streams.clientConnection.sendNotification("textDocument/didChange", {
@@ -644,6 +786,105 @@ test("language server discards superseded builds and delayed results from older 
     await stopProtocolHarness(streams);
 
     await rm(root, { recursive: true, force: true });
+  }
+}, 45000);
+
+test("language server does not publish an initial configuration error after shutdown", async () => {
+  for (const stopDuringRead of [false, true]) {
+    const root = await mkdtemp(join(tmpdir(), "hesperia-language-server-config-shutdown-"));
+    const filename = join(root, "app.tsx");
+    const configurationFilename = join(root, "hesperia.config.ts");
+    const configurationUri = pathToFileURL(configurationFilename).href;
+    const streams = createProtocolHarness();
+    const workerStarted = deferred<void>();
+
+    type WorkerResult = Awaited<ReturnType<NonNullable<Parameters<typeof startLanguageServer>[3]>>>;
+    let rejectWorker!: (reason: Error) => void;
+    let workerAttached = false;
+    let rejected = false;
+    const workerResult = new Promise<WorkerResult>((_resolve, reject) => {
+      rejectWorker = reject;
+    });
+    let shutdownHandler: Parameters<typeof streams.serverConnection.onShutdown>[0] | undefined;
+    const onShutdown = streams.serverConnection.onShutdown.bind(streams.serverConnection);
+
+    streams.serverConnection.onShutdown = (handler) => {
+      shutdownHandler = handler;
+
+      return onShutdown(handler);
+    };
+
+    try {
+      await mkdir(join(root, "src"));
+
+      await writeFile(filename, "export const value = 1;");
+
+      await writeFile(configurationFilename, "export default {};");
+
+      startLanguageServer(
+        streams.serverConnection,
+        async () => fakeProject(resultFor(filename, "HES-TEST", "test")),
+        async () => new Map([[filename, "export const value = 1;"]]),
+        () => {
+          workerAttached = true;
+          workerStarted.resolve(undefined);
+
+          return workerResult;
+        },
+      );
+      streams.serverStarted = true;
+
+      await streams.clientConnection.sendRequest(InitializeRequest.type, {
+        processId: process.pid,
+        rootUri: pathToFileURL(root).href,
+        capabilities: {},
+      });
+
+      await streams.clientConnection.sendNotification("initialized", {});
+
+      await workerStarted.promise;
+
+      if (!shutdownHandler) throw new Error("Server shutdown handler was not registered");
+
+      // The server is awaiting this exact promise before shutdown is queued.
+      rejectWorker(new Error("configured worker failed"));
+      rejected = true;
+
+      if (stopDuringRead) {
+        const shutdown = new Promise<void>((accept, reject) => {
+          queueMicrotask(() => {
+            try {
+              Promise.resolve(shutdownHandler!(CancellationToken.None)).then(
+                () => accept(),
+                reject,
+              );
+            } catch (error) {
+              reject(error);
+            }
+          });
+        });
+
+        await shutdown;
+
+        await streams.clientConnection.sendRequest(DocumentSymbolRequest.type, {
+          textDocument: { uri: pathToFileURL(filename).href },
+        });
+
+        expect(streams.events.filter((event) => event.uri === configurationUri)).toStrictEqual([]);
+      } else {
+        const diagnostics = await streams.diagnostics(configurationUri, undefined);
+
+        expect(diagnostics.diagnostics[0]?.code).toBe("HES-CONFIG");
+        expect(diagnostics.diagnostics[0]?.message).toContain("configured worker failed");
+        expect(diagnostics.diagnostics[0]?.message).toContain("default configuration");
+      }
+    } finally {
+      if (workerAttached && !rejected) rejectWorker(new Error("test cleanup"));
+
+      await stopProtocolHarness(streams);
+
+      await rm(root, { recursive: true, force: true });
+    }
   }
 }, 45000);
 
@@ -897,12 +1138,14 @@ test("language server shutdown waits for an in-flight semantic request before di
       textDocument: { uri },
       position: { line: 0, character: 20 },
     });
+
     await hoverStarted.promise;
     let shutdownSettled = false;
     const shutdown = streams.clientConnection.sendRequest("shutdown").then((result) => {
       shutdownSettled = true;
       return result;
     });
+
     await disposalStarted.promise;
     await new Promise<void>((accept) => setImmediate(accept));
 
@@ -946,6 +1189,7 @@ function resultFor(filename: string, code: string, message: string): ProjectChec
 
 function protocolPosition(source: string, offset: number): { line: number; character: number } {
   const before = source.slice(0, offset);
+
   return {
     line: before.split("\n").length - 1,
     character: offset - before.lastIndexOf("\n") - 1,
@@ -987,6 +1231,7 @@ function fakeProject(
   let finishDisposal: (() => void) | undefined;
   let disposePromise: Promise<void> | undefined;
   let isDisposed = false;
+
   return {
     diagnostics,
 
@@ -1043,6 +1288,7 @@ function deferred<T>() {
   const promise = new Promise<T>((accept) => {
     resolve = accept;
   });
+
   return { promise, resolve };
 }
 

@@ -23,6 +23,19 @@ export function App() {
   expect(result.diagnostics[0]?.span?.start).toBe(source.lastIndexOf("bind="));
 });
 
+test("native textContent accepts strings and null while rejecting a number", async () => {
+  const source = `export function App() {
+  return <main><div textContent="text" /><div textContent={null} /><div textContent={17} /></main>;
+}`;
+  const result = await checkProjectModules([{ filename: "native-text-content.tsx", source }]);
+
+  expect(result.diagnostics).toHaveLength(1);
+
+  expect(result.diagnostics[0]).toMatchObject({ code: "TS2322", severity: "error" });
+  expect(result.diagnostics[0]?.message).toContain("number");
+  expect(result.diagnostics[0]?.span?.start).toBe(source.lastIndexOf("textContent="));
+});
+
 test("native event callbacks retain event-specific properties and receiver types", async () => {
   const source = `export function App() {
   return <button

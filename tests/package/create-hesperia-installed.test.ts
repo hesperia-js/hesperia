@@ -1,9 +1,22 @@
+import { browserLaunchOptions } from "../support/browser-launch.mjs";
 import { expect, test } from "bun:test";
 import { readPinnedAeoliaVersion, writePackageManifest } from "./package-manifest.ts";
 import { suppliedReleaseArchive } from "./release-candidate.ts";
 import { chromium } from "playwright";
 import { createRequire } from "node:module";
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import {
+  copyFile,
+  cp,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -155,6 +168,7 @@ async function pack(
 interface IntegratedServer {
   readonly child: ReturnType<typeof Bun.spawn>;
   readonly url: URL;
+  readonly serverLabel: "Elysia" | "preview";
 }
 
 async function startIntegratedServer(
@@ -162,7 +176,9 @@ async function startIntegratedServer(
   serverLabel: "Elysia" | "preview" = "Elysia",
   ...args: string[]
 ): Promise<IntegratedServer> {
-  const child = Bun.spawn([process.execPath, "run", "preview", ...args], {
+  const script = serverLabel === "Elysia" ? "start" : "preview";
+
+  const child = Bun.spawn([process.execPath, "run", script, ...args], {
     cwd: application,
     env: { ...process.env, PORT: "0" },
     stdout: "pipe",
@@ -195,7 +211,7 @@ async function startIntegratedServer(
           ? output.match(/Hesperia Elysia: (https?:\/\/[^\s]+)/u)
           : output.match(/Hesperia preview: (https?:\/\/[^\s]+)/u);
 
-      if (match) return { child, url: new URL(match[1]!) };
+      if (match) return { child, url: new URL(match[1]!), serverLabel };
     }
   } catch (error) {
     if (child.exitCode === null) await terminateIntegratedServerProcess(child);
@@ -240,7 +256,29 @@ async function terminateIntegratedServerProcess(
 }
 
 async function stopIntegratedServer(server: IntegratedServer): Promise<void> {
-  await terminateIntegratedServerProcess(server.child);
+  if (server.serverLabel !== "Elysia" || process.platform === "win32") {
+    await terminateIntegratedServerProcess(server.child);
+
+    return;
+  }
+
+  server.child.kill("SIGTERM");
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const outcome = await Promise.race([
+    server.child.exited.then((exitCode) => ({ kind: "exited" as const, exitCode })),
+    new Promise<{ readonly kind: "timeout" }>((resolve) => {
+      timer = setTimeout(() => resolve({ kind: "timeout" }), 5_000);
+    }),
+  ]);
+
+  if (timer) clearTimeout(timer);
+
+  if (outcome.kind === "timeout") {
+    await terminateIntegratedServerProcess(server.child);
+    throw new Error("The installed Elysia server did not finish its awaited host drain.");
+  }
+
+  expect(outcome.exitCode).toBe(0);
 }
 
 async function runExpectingFailure(
@@ -264,6 +302,257 @@ async function runExpectingFailure(
   return { exitCode, output: stdout + stderr };
 }
 
+async function runInstalledCreatorJson(
+  cwd: string,
+  args: readonly string[],
+  env: Record<string, string | undefined> = process.env,
+  preload?: string,
+): Promise<{ readonly exitCode: number | null; readonly stdout: string; readonly stderr: string }> {
+  const command =
+    preload === undefined
+      ? [process.execPath, "x", "create-hesperia", ...args]
+      : [
+          process.execPath,
+          "--preload",
+          preload,
+          join(cwd, "node_modules/create-hesperia/dist/cli.js"),
+          ...args,
+        ];
+  const child = Bun.spawn(command, {
+    cwd,
+    env,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [exitCode, stdout, stderr] = await Promise.all([
+    child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]);
+
+  return { exitCode, stdout, stderr };
+}
+
+function parseCreatorJson(stdout: string): Record<string, unknown> {
+  expect(stdout).toMatch(/^[^\r\n]+\r?\n$/u);
+  return JSON.parse(stdout) as Record<string, unknown>;
+}
+
+async function cancelInstalledCreatorJson(
+  cwd: string,
+  entry: string,
+  destination: string,
+  env: Record<string, string | undefined>,
+  installerStarted: Promise<void>,
+  preload?: string,
+): Promise<{
+  readonly exitCode: number;
+  readonly output: string;
+  readonly interruptBytes: number;
+  readonly terminalExitObserved: boolean;
+}> {
+  const decoder = new TextDecoder();
+  let output = "";
+  let registryReady = false;
+  let interruptAttempted = false;
+  let interruptBytes: number | undefined;
+  let terminalExitObserved = false;
+  let terminalExitCode: number | undefined;
+  let terminalExitSignal: string | null | undefined;
+  let observedExitCode: number | undefined;
+  let finishOutput!: () => void;
+  const outputClosed = new Promise<void>((resolve) => {
+    finishOutput = resolve;
+  });
+  const command = [process.execPath];
+
+  if (preload) command.push("--preload", preload);
+  command.push(entry, destination, "--json", "--host", "none");
+  const child = Bun.spawn(command, {
+    cwd,
+    env,
+    terminal: {
+      cols: 100,
+      rows: 30,
+      data(_terminal, data) {
+        output = (output + decoder.decode(data, { stream: true })).slice(-8192);
+      },
+      exit(_terminal, code, signal) {
+        terminalExitObserved = true;
+        terminalExitCode = code;
+        terminalExitSignal = signal;
+        output = (output + decoder.decode()).slice(-8192);
+        finishOutput();
+      },
+    },
+  });
+  let childFinished = false;
+  const childExit = child.exited.then((code) => {
+    childFinished = true;
+    observedExitCode = code;
+    return code;
+  });
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<never>((_, reject) => {
+    timeout = setTimeout(() => reject(new Error("JSON creator cancellation timed out")), 30_000);
+  });
+
+  try {
+    await Promise.race([
+      installerStarted,
+      childExit.then((code) => {
+        throw new Error(`Creator exited before the installer reached the registry: ${code}`);
+      }),
+      timedOut,
+    ]);
+    registryReady = true;
+    if (!child.terminal) throw new Error("Creator terminal was not acquired");
+    interruptAttempted = true;
+    interruptBytes = child.terminal.write("\u0003");
+
+    const exitCode = await Promise.race([
+      Promise.all([childExit, outputClosed]).then(([code]) => code),
+      timedOut,
+    ]);
+
+    return {
+      exitCode,
+      output: normalizeTerminalOutput(output),
+      interruptBytes,
+      terminalExitObserved,
+    };
+  } catch (error) {
+    console.error(
+      `Creator JSON cancellation observation: ${JSON.stringify({
+        registryReady,
+        interruptAttempted,
+        interruptBytes,
+        childFinished,
+        observedExitCode,
+        childSignalCode: child.signalCode,
+        terminalExitObserved,
+        terminalExitCode,
+        terminalExitSignal,
+        terminalHandleClosed: child.terminal?.closed,
+        outputTail: normalizeTerminalOutput(output).slice(-2048),
+      })}`,
+    );
+    throw error;
+  } finally {
+    if (timeout) clearTimeout(timeout);
+
+    if (!childFinished) {
+      if (process.platform === "win32") {
+        await terminateIntegratedServerProcess(child);
+      } else {
+        child.kill();
+        await childExit;
+      }
+    }
+
+    if (child.terminal && !child.terminal.closed) child.terminal.close();
+  }
+}
+
+interface WindowsCancellationResult {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly job: {
+    readonly remainingMembers: number;
+    readonly limitTerminations: number;
+    readonly disarmed: boolean;
+  };
+}
+
+async function cancelWindowsInstalledCreator(
+  driver: string,
+  entry: string,
+  destination: string,
+  registryUrl: string,
+  proofUrl: string,
+  cache: string,
+  outputRoot: string,
+): Promise<WindowsCancellationResult> {
+  const helper = Bun.spawn(
+    [
+      process.execPath,
+      join(import.meta.dir, "creator-windows-signal.mjs"),
+      driver,
+      entry,
+      destination,
+      registryUrl,
+      proofUrl,
+      cache,
+      outputRoot,
+    ],
+    { cwd: driver, stdout: "pipe", stderr: "pipe" },
+  );
+  const exit = helper.exited;
+  const stdout = new Response(helper.stdout).text();
+  const stderr = new Response(helper.stderr).text();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("Windows Creator fixture timed out")), 60_000);
+  });
+  let result: WindowsCancellationResult | undefined;
+  let fixtureFailed = false;
+  let fixtureError: unknown;
+  const cleanupErrors: unknown[] = [];
+
+  try {
+    const [code, out, err] = await Promise.race([Promise.all([exit, stdout, stderr]), timeout]);
+
+    if (code !== 0) throw new Error(`Windows Creator fixture failed (${code})\n${err}\n${out}`);
+    result = JSON.parse(out) as WindowsCancellationResult;
+    expect(result.job).toStrictEqual({ remainingMembers: 1, limitTerminations: 0, disarmed: true });
+    console.error(
+      "Windows Creator signal evidence: " +
+        JSON.stringify({ ...result, stdout: undefined, stderr: undefined }),
+    );
+  } catch (error) {
+    fixtureFailed = true;
+    fixtureError = error;
+  } finally {
+    if (timer) clearTimeout(timer);
+
+    if (helper.exitCode === null) {
+      try {
+        helper.kill();
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+
+      try {
+        const retired = await Promise.race([
+          exit.then(() => true),
+          Bun.sleep(5000).then(() => false),
+        ]);
+
+        if (!retired)
+          cleanupErrors.push(new Error("Windows Creator fixture retirement is unconfirmed"));
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+    }
+  }
+
+  if (fixtureFailed && cleanupErrors.length > 0) {
+    throw new AggregateError(
+      [fixtureError, ...cleanupErrors],
+      "Windows Creator fixture and cleanup failed",
+    );
+  }
+
+  if (fixtureFailed) throw fixtureError;
+
+  if (cleanupErrors.length > 0)
+    throw new AggregateError(cleanupErrors, "Windows Creator fixture cleanup failed");
+
+  if (!result) throw new Error("Windows Creator fixture produced no result");
+  return result;
+}
+
 test("packed creator defaults to Elysia and builds a selectable no-host application", async () => {
   const workspace = await mkdtemp(join(tmpdir(), "hesperia-create-installed-"));
 
@@ -271,11 +560,14 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
 
   const application = join(workspace, "Generated Frontend");
 
+  const targetlessApplication = join(workspace, "Targetless Frontend");
+
   const interactiveApplication = join(workspace, "Interactive Default Frontend");
 
   const noHostApplication = join(workspace, "Frontend Without Host");
 
   let passed = false;
+  let workspaceRemovable = true;
 
   let server: IntegratedServer | undefined;
 
@@ -331,6 +623,305 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
     );
 
     await run(driver, "install", "--ignore-scripts");
+
+    const help = await run(driver, "x", "create-hesperia", "--help");
+
+    expect(help).toContain("Usage: bun create hesperia <destination>");
+    expect(help).toContain("--host <elysia|none>");
+    expect(help).toContain("--no-install");
+    expect(help).toContain("--version");
+    expect(await run(driver, "x", "create-hesperia", "-h")).toBe(help);
+
+    const creatorManifest = JSON.parse(
+      await readFile(join(driver, "node_modules/create-hesperia/package.json"), "utf8"),
+    ) as { version: string };
+    const sourceManifest = JSON.parse(
+      await readFile(join(packageRoot, "packages/create-hesperia/package.json"), "utf8"),
+    ) as { version: string };
+
+    expect(creatorManifest.version).toBe(sourceManifest.version);
+    expect((await run(driver, "x", "create-hesperia", "--version")).trim()).toBe(
+      creatorManifest.version,
+    );
+
+    const mixedMetadata = await runExpectingFailure(
+      driver,
+      process.env,
+      "x",
+      "create-hesperia",
+      "unexpected",
+      "--version",
+    );
+
+    expect(mixedMetadata.exitCode).not.toBe(0);
+    expect(mixedMetadata.output).toContain("Unknown option: --version");
+    expect(await readdir(workspace)).not.toContain("unexpected");
+    expect(await readdir(driver)).not.toContain("unexpected");
+
+    const jsonApplication = join(workspace, "JSON Frontend");
+    const createdJson = await runInstalledCreatorJson(driver, [
+      jsonApplication,
+      "--json",
+      "--host",
+      "none",
+      "--no-install",
+    ]);
+
+    expect(createdJson.exitCode).toBe(0);
+    expect(parseCreatorJson(createdJson.stdout)).toStrictEqual({
+      schemaVersion: 1,
+      status: "created",
+      projectRoot: jsonApplication,
+      packageName: "json-frontend",
+      installation: "skipped",
+      cleanup: { status: "not-needed", retainedPaths: [] },
+      retirement: "complete",
+    });
+    expect(createdJson.stderr).toContain("Created json-frontend");
+    expect(createdJson.stderr).toContain("Dependencies were not installed");
+
+    const invalidJson = await runInstalledCreatorJson(driver, ["--json", "--host", "unknown"]);
+
+    expect(invalidJson.exitCode).toBe(1);
+    expect(parseCreatorJson(invalidJson.stdout)).toStrictEqual({
+      schemaVersion: 1,
+      status: "failed",
+      message: `Unknown host integration "unknown". Choose "elysia" or "none".\nUsage: bun create hesperia <destination> [--no-install] [--host <elysia|none>] [--json]`,
+      retirement: "not-started",
+    });
+    expect(invalidJson.stderr).toContain('Unknown host integration "unknown"');
+
+    let registryRequests = 0;
+    let blockRegistry = false;
+    let activeRegistryPath = "/";
+    let heldRequest: Request | undefined;
+    let heldAt = 0;
+    const proofPath = `/creator-signal-proof-${crypto.randomUUID()}`;
+    let notifyInstallerStarted!: () => void;
+    const installerStarted = new Promise<void>((resolve) => {
+      notifyInstallerStarted = resolve;
+    });
+    const blockedRequests: ((response: Response) => void)[] = [];
+    const registry = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const pathname = new URL(request.url).pathname;
+
+        if (pathname === proofPath) {
+          return Response.json({
+            live: Boolean(heldRequest && !heldRequest.signal.aborted),
+            ageMs: heldAt ? Date.now() - heldAt : null,
+          });
+        }
+
+        registryRequests++;
+
+        if (blockRegistry) {
+          if (pathname.startsWith(activeRegistryPath)) {
+            if (!heldRequest) {
+              heldRequest = request;
+              heldAt = Date.now();
+            }
+
+            notifyInstallerStarted();
+          }
+
+          return new Promise<Response>((resolve) => blockedRequests.push(resolve));
+        }
+
+        return new Response("Not found", { status: 404 });
+      },
+    });
+
+    try {
+      const failedApplication = join(workspace, "Failed JSON Frontend");
+
+      workspaceRemovable = false;
+      const failedJson = await runInstalledCreatorJson(
+        driver,
+        [failedApplication, "--json", "--host", "none"],
+        {
+          ...process.env,
+          BUN_CONFIG_REGISTRY: registry.url.href,
+          BUN_INSTALL_CACHE_DIR: join(workspace, "json-install-cache"),
+        },
+      );
+      const failed = parseCreatorJson(failedJson.stdout);
+
+      workspaceRemovable = failed.retirement === "complete";
+
+      expect(failedJson.exitCode).toBe(1);
+      expect(registryRequests).toBeGreaterThan(0);
+      expect(failed.schemaVersion).toBe(1);
+      expect(failed.status).toBe("failed");
+      expect(failed.projectRoot).toBe(failedApplication);
+      expect(failed.packageName).toBe("failed-json-frontend");
+      expect(failed.message).toEqual(expect.stringContaining("Dependency installation failed"));
+      expect(failed.cleanup).toStrictEqual({ status: "not-needed", retainedPaths: [] });
+      expect(failed.retirement).toBe("complete");
+      expect(failed).not.toHaveProperty("installation");
+      expect(Object.keys(failed).sort()).toStrictEqual(
+        [
+          "schemaVersion",
+          "status",
+          "projectRoot",
+          "packageName",
+          "message",
+          "cleanup",
+          "retirement",
+        ].sort(),
+      );
+      expect(failedJson.stderr).toContain("bun install");
+      expect(failedJson.stderr).toContain("Dependency installation failed");
+
+      const observationPreload = join(workspace, "installer-observation-failure.mjs");
+
+      await writeFile(
+        observationPreload,
+        `const spawn = Bun.spawn;
+let installerStarted = false;
+Bun.spawn = (...args) => {
+  const child = Reflect.apply(spawn, Bun, args);
+  if (Array.isArray(args[0]) && args[0][0] === process.execPath && args[0][1] === "install") {
+    installerStarted = true;
+    child.exited.then(() => process.stderr.write("__creator_installer_exited__\\n"));
+  }
+  return child;
+};
+const add = AbortSignal.prototype.addEventListener;
+AbortSignal.prototype.addEventListener = function (type, ...args) {
+  if (installerStarted && type === "abort") throw new Error("Installer observation registration failed");
+  return Reflect.apply(add, this, [type, ...args]);
+};
+`,
+      );
+      const unobservedApplication = join(workspace, "Unobserved JSON Frontend");
+
+      workspaceRemovable = false;
+      const unobservedJson = await runInstalledCreatorJson(
+        driver,
+        [unobservedApplication, "--json", "--host", "none"],
+        {
+          ...process.env,
+          BUN_CONFIG_REGISTRY: registry.url.href,
+          BUN_INSTALL_CACHE_DIR: join(workspace, "json-unobserved-cache"),
+        },
+        observationPreload,
+      );
+      const unobserved = parseCreatorJson(unobservedJson.stdout);
+
+      workspaceRemovable = unobservedJson.stderr.includes("__creator_installer_exited__");
+
+      expect(unobservedJson.exitCode).toBe(1);
+      expect(unobserved.status).toBe("failed");
+      expect(unobserved.projectRoot).toBe(unobservedApplication);
+      expect(unobserved.packageName).toBe("unobserved-json-frontend");
+      expect(unobserved.message).toBe("Installer observation registration failed");
+      expect(unobserved.retirement).toBe("incomplete");
+      expect(Object.keys(unobserved).sort()).toStrictEqual(
+        [
+          "schemaVersion",
+          "status",
+          "projectRoot",
+          "packageName",
+          "message",
+          "cleanup",
+          "retirement",
+        ].sort(),
+      );
+      expect(unobserved.cleanup).toStrictEqual({
+        status: "retained",
+        retainedPaths: [unobservedApplication],
+        reason: "The scaffold was complete and remains available after a later operation failed.",
+      });
+      expect(unobservedJson.stderr).toContain(
+        "Creator operation retirement could not be confirmed",
+      );
+      expect(unobservedJson.stderr).toContain("__creator_installer_exited__");
+
+      const cancelledApplication = join(workspace, "Cancelled JSON Frontend");
+
+      blockRegistry = true;
+      workspaceRemovable = false;
+      const creatorEntry = join(driver, "node_modules/create-hesperia/dist/cli.js");
+      let cancelled: { readonly exitCode: number; readonly output: string };
+
+      if (process.platform === "win32") {
+        activeRegistryPath = "/direct/";
+        const windows = await cancelWindowsInstalledCreator(
+          driver,
+          creatorEntry,
+          cancelledApplication,
+          new URL("direct/", registry.url).href,
+          new URL(proofPath, registry.url).href,
+          join(workspace, "json-cancel-cache"),
+          join(workspace, "windows-cancellation-observation"),
+        );
+
+        cancelled = { exitCode: windows.exitCode, output: windows.stderr + windows.stdout };
+      } else {
+        const terminal = await cancelInstalledCreatorJson(
+          driver,
+          creatorEntry,
+          cancelledApplication,
+          {
+            ...process.env,
+            BUN_CONFIG_REGISTRY: registry.url.href,
+            BUN_INSTALL_CACHE_DIR: join(workspace, "json-cancel-cache"),
+          },
+          installerStarted,
+        );
+
+        expect(terminal.interruptBytes).toBe(1);
+        expect(terminal.terminalExitObserved).toBe(true);
+        cancelled = terminal;
+      }
+
+      const jsonStart = cancelled.output.lastIndexOf('{"schemaVersion":');
+
+      expect(jsonStart).toBeGreaterThanOrEqual(0);
+      const cancelledResult = JSON.parse(cancelled.output.slice(jsonStart).trim()) as Record<
+        string,
+        unknown
+      >;
+
+      workspaceRemovable = cancelledResult.retirement === "complete";
+
+      if (cancelled.exitCode !== 130) {
+        const { status } = cancelledResult;
+        const knownStatus = status === "created" || status === "failed" || status === "cancelled";
+
+        console.error("Creator JSON cancellation unexpected exit", {
+          exitCode: cancelled.exitCode,
+          status: knownStatus ? status : "unknown",
+          reportedInstallation: Object.hasOwn(cancelledResult, "installation"),
+          reportedInstaller: Object.hasOwn(cancelledResult, "installer"),
+        });
+      }
+
+      expect(cancelled.exitCode).toBe(130);
+      expect(cancelled.output).not.toContain("Choose a host integration:");
+      expect(cancelled.output).toContain("Creation cancelled.");
+      expect(cancelledResult.schemaVersion).toBe(1);
+      expect(cancelledResult.status).toBe("cancelled");
+      expect(cancelledResult.projectRoot).toBe(cancelledApplication);
+      expect(cancelledResult.packageName).toBe("cancelled-json-frontend");
+      expect(cancelledResult.retirement).toBe("complete");
+      expect(cancelledResult.cleanup).toStrictEqual({
+        status: "retained",
+        retainedPaths: [cancelledApplication],
+        reason: "The scaffold completed before cancellation, so it was kept.",
+      });
+      expect(cancelledResult).not.toHaveProperty("installation");
+      expect(cancelledResult).not.toHaveProperty("installer");
+      expect(Object.keys(cancelledResult).sort()).toStrictEqual(
+        ["schemaVersion", "status", "projectRoot", "packageName", "cleanup", "retirement"].sort(),
+      );
+    } finally {
+      for (const release of blockedRequests) release(new Response("Not found", { status: 404 }));
+      registry.stop(true);
+    }
 
     await run(driver, "x", "create-hesperia", application, "--no-install");
 
@@ -458,6 +1049,26 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
       "src/routes/notes/+page.tsx",
     );
 
+    const installedModules = join(application, "node_modules");
+    const targetlessModules = join(targetlessApplication, "node_modules");
+
+    await cp(application, targetlessApplication, {
+      recursive: true,
+      filter: (source) => source !== installedModules,
+    });
+    await symlink(
+      installedModules,
+      targetlessModules,
+      process.platform === "win32" ? "junction" : "dir",
+    );
+
+    expect(await realpath(targetlessModules)).toBe(await realpath(installedModules));
+    const requireFromTargetless = createRequire(join(targetlessApplication, "package.json"));
+
+    expect(await realpath(requireFromTargetless.resolve("@hesperia/tooling"))).toBe(
+      await realpath(requireFromApplication.resolve("@hesperia/tooling")),
+    );
+
     expect(requireFromApplication.resolve("@hesperia/hosting")).toBe(
       resolve(application, "node_modules/@hesperia/hosting/dist/index.js"),
     );
@@ -505,6 +1116,30 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
 
     expect(await run(application, "run", "check")).toContain("Hesperia checking passed");
 
+    const configurationPath = join(targetlessApplication, "hesperia.config.ts");
+    const configuration = await readFile(configurationPath, "utf8");
+    const configuredTarget = '  target: { version: 1, runtime: "browser", profile: "static" },';
+    const targetless = configuration.replace(configuredTarget, "");
+    const targetlessBuild = join(targetlessApplication, ".hesperia", "build");
+    const buildRecordPath = join(application, ".hesperia/build/hesperia-build.json");
+
+    expect(targetless).not.toBe(configuration);
+    await expect(stat(targetlessBuild)).rejects.toMatchObject({ code: "ENOENT" });
+
+    await writeFile(configurationPath, targetless);
+
+    const refused = await runExpectingFailure(targetlessApplication, process.env, "run", "build");
+
+    expect(refused.exitCode).toBe(1);
+    expect(refused.output).toContain(
+      "Production builds require an explicit target in hesperia.config.ts or hesperia.config.json.",
+    );
+    expect(refused.output).toContain('{ version: 1, runtime: "browser", profile: "static" }');
+    await expect(stat(targetlessBuild)).rejects.toMatchObject({ code: "ENOENT" });
+
+    expect(await readFile(join(application, "hesperia.config.ts"), "utf8")).toBe(configuration);
+    await expect(stat(buildRecordPath)).rejects.toMatchObject({ code: "ENOENT" });
+
     expect(await run(application, "run", "build")).toContain("Built browser application");
 
     await run(noHostApplication, "install", "--ignore-scripts");
@@ -521,38 +1156,39 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
 
     expect(await run(noHostApplication, "run", "build")).toContain("Built browser application");
 
-    const buildRecordPath = join(application, ".hesperia/build/hesperia-build.json");
-
     const originalRecord = await readFile(buildRecordPath, "utf8");
 
-    const buildRecord = JSON.parse(originalRecord) as {
-      assetDirectory?: string;
-      hosting: {
-        mode: string;
-        startupAsset: string;
-        assets: { path: string; sha256: string; contentType: string }[];
+    type TargetedBuildRecord = {
+      version: 4;
+      assetDirectory: string;
+      control: {
+        kind: "browser";
+        productionTarget: {
+          declaration: { version: 1; runtime: "browser"; profile: "static" };
+        };
+        hosting: {
+          mode: string;
+          startupAsset: string;
+          assets: { path: string; sha256: string; contentType: string }[];
+        };
       };
+      deployment: { mountPathname: string };
     };
+    const buildRecord = JSON.parse(originalRecord) as TargetedBuildRecord;
+
+    expect(buildRecord.version).toBe(4);
+    expect(buildRecord.deployment.mountPathname).toBe("/");
+    expect(buildRecord.control.productionTarget.declaration).toStrictEqual({
+      version: 1,
+      runtime: "browser",
+      profile: "static",
+    });
 
     const rejectEditedRecord = async (
-      edit: (record: {
-        assetDirectory?: string;
-        hosting: {
-          mode: string;
-          startupAsset: string;
-          assets: { path: string; sha256: string; contentType: string }[];
-        };
-      }) => void,
+      edit: (record: TargetedBuildRecord) => void,
       expectedFailure: string | RegExp,
     ): Promise<void> => {
-      const record = JSON.parse(originalRecord) as {
-        assetDirectory?: string;
-        hosting: {
-          mode: string;
-          startupAsset: string;
-          assets: { path: string; sha256: string; contentType: string }[];
-        };
-      };
+      const record = JSON.parse(originalRecord) as TargetedBuildRecord;
 
       edit(record);
 
@@ -571,14 +1207,14 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
     };
 
     await rejectEditedRecord((record) => {
-      record.hosting.mode = "development";
-    }, "Cannot serve a development build as production");
+      record.control.hosting.mode = "development";
+    }, "targeted hosting must use production mode");
 
     await rejectEditedRecord((record) => {
-      record.hosting.assets[0]!.path = "/assets/../package.json";
+      record.control.hosting.assets[0]!.path = "/assets/../package.json";
     }, "asset path is not a safe canonical path");
 
-    const startupAssetPath = buildRecord.hosting.startupAsset;
+    const startupAssetPath = buildRecord.control.hosting.startupAsset;
 
     if (!startupAssetPath.startsWith("/assets/"))
       throw new Error("Production build has no canonical startup asset");
@@ -605,7 +1241,7 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
       await writeFile(startupFile, startupBytes);
     }
 
-    browser = await chromium.launch();
+    browser = await chromium.launch(browserLaunchOptions("chromium"));
 
     const page = await browser.newPage();
 
@@ -746,22 +1382,44 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
 
     expect(await run(application, "run", "check")).toContain("Hesperia checking passed");
 
+    expect(await run(application, "run", "build")).toContain("Built browser application");
+
+    const nestedBuildRecord = JSON.parse(
+      await readFile(buildRecordPath, "utf8"),
+    ) as TargetedBuildRecord;
+
+    expect(nestedBuildRecord.deployment.mountPathname).toBe("/dashboard");
+
+    const nestedStartupAssetPath = nestedBuildRecord.control.hosting.startupAsset;
+    const nestedStartupFile = join(
+      application,
+      ".hesperia",
+      "build",
+      ...nestedBuildRecord.assetDirectory.split("/"),
+      ...nestedStartupAssetPath.slice("/assets/".length).split("/"),
+    );
+    const nestedStartupBytes = await readFile(nestedStartupFile);
+
     server = await startIntegratedServer(application);
 
     const nestedWrapper = await fetch(new URL("/dashboard/_hesperia/startup.js", server.url));
 
     expect(nestedWrapper.status).toBe(200);
 
+    expect(await nestedWrapper.text()).toContain('await start("/dashboard",');
+
     const nestedStartupAsset = await fetch(
       new URL(
-        `/dashboard/_hesperia/assets/${startupAssetPath.slice("/assets/".length)}`,
+        `/dashboard/_hesperia/assets/${nestedStartupAssetPath.slice("/assets/".length)}`,
         server.url,
       ),
     );
 
     expect(nestedStartupAsset.status).toBe(200);
 
-    expect(Buffer.from(await nestedStartupAsset.arrayBuffer()).equals(startupBytes)).toBe(true);
+    expect(Buffer.from(await nestedStartupAsset.arrayBuffer()).equals(nestedStartupBytes)).toBe(
+      true,
+    );
 
     await page.goto(new URL("/dashboard/away", server.url).href);
 
@@ -835,7 +1493,10 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
 
     await browser?.close();
 
-    if (passed || process.env.HESPERIA_PACKAGE_TEST_KEEP_TEMP_ON_FAILURE !== "1") {
+    if (
+      workspaceRemovable &&
+      (passed || process.env.HESPERIA_PACKAGE_TEST_KEEP_TEMP_ON_FAILURE !== "1")
+    ) {
       await rm(workspace, { recursive: true, force: true });
     } else {
       console.error(`Retained failed creator fixture at ${workspace}`);

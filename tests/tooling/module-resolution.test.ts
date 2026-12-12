@@ -14,6 +14,31 @@ import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-depend
 
 const roots: { root: string; linked: boolean }[] = [];
 
+const browserStaticTarget = { version: 1, runtime: "browser", profile: "static" } as const;
+
+async function writeBrowserStaticRoute(
+  root: string,
+  page = "export default function Page() { return <main/>; }",
+): Promise<void> {
+  await writeFile(join(root, "src/routes/+page.tsx"), page);
+
+  await writeFile(
+    join(root, "src/routes/+route.ts"),
+    `import { route } from "hesperia/routing";
+
+export default route({
+  render: {
+    clientRender: "required",
+    ssr: "forbidden",
+    stream: "forbidden",
+    ssg: "forbidden",
+    hydration: "forbidden",
+  },
+});
+`,
+  );
+}
+
 async function temporaryProject(linked = true): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), "hesperia-resolution-tooling-"));
 
@@ -89,6 +114,13 @@ describe("browser module resolution integration", () => {
     if (process.platform === "win32") return;
 
     const root = await temporaryProject();
+
+    await writeBrowserStaticRoute(root);
+
+    await writeFile(
+      join(root, "hesperia.config.json"),
+      JSON.stringify({ target: browserStaticTarget }),
+    );
 
     await mkdir(join(root, "src"), { recursive: true });
 
@@ -219,8 +251,19 @@ describe("browser module resolution integration", () => {
       expect.arrayContaining([expect.stringContaining("development")]),
     );
 
+    await writeBrowserStaticRoute(root);
+
+    await writeFile(
+      join(root, "hesperia.config.json"),
+      JSON.stringify({ target: browserStaticTarget }),
+    );
+
     const production = await prepareBuild(root, false);
     const productionRecord = JSON.parse(await production.files.get("/hesperia-build.json")!.text());
+
+    expect(productionRecord.productionTarget.descriptorIdentity).toBe(
+      "hesperia.target/browser-static/1",
+    );
 
     expect(productionRecord.resolution.mode).toBe("production");
 
@@ -288,6 +331,8 @@ describe("browser module resolution integration", () => {
     const packageRoot = join(root, "node_modules/display-package");
     const replacement = join(root, "src/browser-replacement.ts");
 
+    await writeBrowserStaticRoute(root);
+
     await mkdir(packageRoot, { recursive: true });
 
     await writeFile(
@@ -302,6 +347,7 @@ describe("browser module resolution integration", () => {
     await writeFile(
       join(root, "hesperia.config.json"),
       JSON.stringify({
+        target: browserStaticTarget,
         resolutionOverrides: { browser: { "display-package": "./src/browser-replacement.ts" } },
       }),
     );
@@ -322,7 +368,7 @@ describe("browser module resolution integration", () => {
       "display-package": "./src/browser-replacement.ts",
     });
 
-    expect(record.resolution.overrides).toStrictEqual({
+    expect(record.resolution.overrides.browser).toStrictEqual({
       "display-package": "./src/browser-replacement.ts",
     });
 
@@ -349,11 +395,14 @@ describe("browser module resolution integration", () => {
     const root = await temporaryProject();
     const replacement = join(root, "src/browser-replacement.ts");
 
+    await writeBrowserStaticRoute(root);
+
     await writeFile(replacement, 'import "node:fs"; export const label = "unsafe";');
 
     await writeFile(
       join(root, "hesperia.config.json"),
       JSON.stringify({
+        target: browserStaticTarget,
         resolutionOverrides: { browser: { "display-package": "./src/browser-replacement.ts" } },
       }),
     );
@@ -399,6 +448,8 @@ export default function App() { return <html><head></head><body><main>{value}</m
         `declare module "${specifier}" { export const value: string; }\n`,
       );
 
+      await writeBrowserStaticRoute(root);
+
       await writeFile(join(root, "app.tsx"), appSource);
 
       const override = target
@@ -409,6 +460,7 @@ export default function App() { return <html><head></head><body><main>{value}</m
         join(root, "hesperia.config.ts"),
         `import { defineConfig } from "@hesperia/tooling";
 export default defineConfig({
+  target: { version: 1, runtime: "browser", profile: "static" },
   plugins: [{ name: "ordinary-configured-plugin" }],
   ${override}
 });
@@ -457,8 +509,8 @@ export default defineConfig({
   test("executes a configured replacement in the built app across browsers", async () => {
     const root = await temporaryProject();
 
-    await writeFile(
-      join(root, "src/routes/+page.tsx"),
+    await writeBrowserStaticRoute(
+      root,
       'import { label } from "display-package"; export default function Page() { return <main id="label">{label}</main>; }',
     );
 
@@ -470,6 +522,7 @@ export default defineConfig({
     await writeFile(
       join(root, "hesperia.config.json"),
       JSON.stringify({
+        target: browserStaticTarget,
         resolutionOverrides: { browser: { "display-package": "./src/browser-replacement.ts" } },
       }),
     );
@@ -487,10 +540,11 @@ export default defineConfig({
       const script = `
         import assert from "node:assert/strict";
         import { chromium, firefox, webkit } from ${JSON.stringify(pathToFileURL(resolve(import.meta.dir, "../../node_modules/playwright/index.mjs")).href)};
+        import { browserLaunchOptions } from ${JSON.stringify(pathToFileURL(resolve(import.meta.dir, "../support/browser-launch.mjs")).href)};
         const opened = [];
         try {
           for (const engine of [chromium, firefox, webkit]) {
-            const browser = await engine.launch();
+            const browser = await engine.launch(browserLaunchOptions(engine.name()));
             opened.push(browser);
             const page = await browser.newPage();
             const errors = [];
@@ -696,15 +750,18 @@ export default defineConfig({
     expect(result.guards[0]!.code).not.toContain("serverOnly");
   });
 
-  test("refuses a standalone guard build when its selected runtime uses dynamic native execution", async () => {
+  test("refuses a standalone guard build when its selected runtime reaches a host capability", async () => {
     const root = await temporaryProject();
     const runtimeFilename = join(root, "unsafe-runtime.js");
 
-    await writeFile(runtimeFilename, 'export const runtime = () => eval("globalThis.process");\n');
+    await writeFile(runtimeFilename, "export const runtime = () => process.cwd();\n");
 
     const routeFilename = join(root, "src/routes/+route.ts");
-    const routeSource =
-      'import { route } from "hesperia/routing"; export default route({ guard: () => true });';
+    const routeSource = [
+      'import { route } from "hesperia/routing";',
+      "const guard = () => true;",
+      "export default route({ guard });",
+    ].join("\n");
     const result = await buildRouteGuards(
       { modules: [{ filename: routeFilename, source: routeSource }], routeFiles: [routeFilename] },
       { root, runtimeModule: runtimeFilename },
@@ -712,9 +769,14 @@ export default defineConfig({
 
     expect(result.guards).toStrictEqual([]);
 
-    expect(result.diagnostics).toEqual(
-      expect.arrayContaining([expect.objectContaining({ code: "HES-CAPABILITY-DYNAMIC" })]),
-    );
+    expect(result.diagnostics).toEqual([
+      expect.objectContaining({
+        code: "HES-CAPABILITY",
+        filename: expect.stringMatching(/(?:^|[\\/])unsafe-runtime\.js$/u),
+        message: expect.stringContaining("reaches host capability process"),
+        severity: "error",
+      }),
+    ]);
   });
 
   test("rejects dynamic guard imports whose selected module uses a host capability", async () => {

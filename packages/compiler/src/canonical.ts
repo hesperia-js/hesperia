@@ -1,4 +1,4 @@
-import type { Program } from "oxc-parser";
+import { parseSync, type Program } from "oxc-parser";
 import { parseFragment } from "parse5";
 import type {
   CanonicalArgument,
@@ -90,10 +90,201 @@ export function canonicalize(
   const validated = markers.documentShell ? validateDocumentShell(resolved) : resolved;
   const assigned = assignOccurrences(validated);
   const nativeEvents = analyzeNativeEventOptions(assigned);
+
   return {
     ...assigned,
     diagnostics: [...assigned.diagnostics, ...nativeEvents.diagnostics],
   };
+}
+
+function directEvalMayWrite(args: readonly CanonicalArgument[]): boolean {
+  const input = args[0];
+
+  if (!input) return false;
+  if (input.kind !== "literal") return true;
+  if (typeof input.value !== "string") return false;
+
+  const { program, errors } = parseSync("page-eval.js", input.value, { sourceType: "script" });
+
+  return (
+    errors.length !== 0 ||
+    program.body.some(
+      (statement) =>
+        statement.type !== "EmptyStatement" &&
+        (statement.type !== "ExpressionStatement" || statement.expression.type !== "Literal"),
+    )
+  );
+}
+
+/** Select the first parameter of the resolved conventional default component. @internal */
+export function conventionalDefaultComponent(
+  module: CanonicalModule,
+):
+  | Extract<
+      CanonicalStatement | CanonicalExpression,
+      { kind: "function" | "function-expression" | "arrow" }
+    >
+  | undefined {
+  if (module.diagnostics.some((diagnostic) => diagnostic.severity === "error")) return undefined;
+  const defaults: (CanonicalStatement | string)[] = [];
+
+  for (const statement of module.body) {
+    if (statement.kind === "export" && statement.exportKind === "default")
+      defaults.push(statement.declaration);
+
+    if (statement.kind === "export-list" && statement.source === null)
+      for (const specifier of statement.specifiers)
+        if (specifier.exported === "default" && specifier.referenceId)
+          defaults.push(specifier.referenceId);
+  }
+
+  if (defaults.length !== 1) return undefined;
+  const ids = new Set<string>();
+  const originals = new Set<CanonicalVariableDeclaration>();
+  let hasMutableDefaultBinding = false;
+  const statements = module.body.map((s) => (s.kind === "export" ? s.declaration : s));
+  const resolve = (id: string): CanonicalStatement | CanonicalExpression | undefined => {
+    if (ids.has(id)) return undefined;
+    ids.add(id);
+    const found: (CanonicalStatement | CanonicalExpression)[] = [];
+
+    for (const statement of statements) {
+      if (statement.kind === "function" && statement.bindingId === id) found.push(statement);
+      if (statement.kind !== "variable") continue;
+
+      for (const declaration of statement.declarations) {
+        if (
+          declaration.pattern.kind !== "identifier" ||
+          declaration.pattern.bindingId !== id ||
+          !declaration.initializer ||
+          isCanonicalChild(declaration.initializer)
+        )
+          continue;
+
+        originals.add(declaration);
+        if (statement.declarationKind !== "const") hasMutableDefaultBinding = true;
+        found.push(finalSequenceValue(declaration.initializer));
+      }
+    }
+
+    if (found.length !== 1) return undefined;
+    const value = found[0]!;
+
+    return value.kind === "identifier" && value.referenceId ? resolve(value.referenceId) : value;
+  };
+  let selected: CanonicalStatement | CanonicalExpression | string = defaults[0]!;
+
+  if (typeof selected === "string") selected = resolve(selected) ?? "";
+  if (typeof selected === "string") return undefined;
+  if (selected.kind === "expression") selected = finalSequenceValue(selected.expression);
+
+  if (selected.kind === "identifier")
+    selected = selected.referenceId ? (resolve(selected.referenceId) ?? "") : "";
+
+  if (typeof selected === "string") return undefined;
+
+  if (
+    selected.kind !== "function" &&
+    selected.kind !== "function-expression" &&
+    selected.kind !== "arrow"
+  )
+    return undefined;
+
+  if (!selected.component || !selected.parameters[0]) return undefined;
+
+  if (selected.kind === "function" && selected.bindingId) {
+    ids.add(selected.bindingId);
+    hasMutableDefaultBinding = true;
+  }
+
+  const targetWrites = (value: unknown): boolean => {
+    if (!value || typeof value !== "object") return false;
+    const target = value as Record<string, unknown>;
+
+    if (target.kind === "identifier")
+      return typeof target.referenceId === "string" && ids.has(target.referenceId);
+
+    if (target.kind === "member") return false;
+    if (target.kind === "spread" || target.kind === "rest") return targetWrites(target.argument);
+    if (target.kind === "assignment" || target.kind === "default") return targetWrites(target.left);
+
+    if (target.kind === "array")
+      return Array.isArray(target.elements) && target.elements.some(targetWrites);
+
+    if (target.kind === "object")
+      return (
+        Array.isArray(target.properties) &&
+        target.properties.some((property: Record<string, unknown>) =>
+          targetWrites(property.kind === "spread" ? property.argument : property.value),
+        )
+      );
+
+    return false;
+  };
+  const patternWrites = (value: unknown): boolean => {
+    if (!value || typeof value !== "object") return false;
+    if (Array.isArray(value)) return value.some(patternWrites);
+    const item = value as Record<string, unknown>;
+
+    if (item.kind === "identifier")
+      return typeof item.bindingId === "string" && ids.has(item.bindingId);
+
+    return Object.entries(item).some(([key, child]) => key !== "span" && patternWrites(child));
+  };
+  const hasWrite = (value: unknown): boolean => {
+    if (!value || typeof value !== "object") return false;
+    if (Array.isArray(value)) return value.some(hasWrite);
+    const item = value as Record<string, unknown>;
+    const callee = item.callee as Record<string, unknown> | undefined;
+
+    if (
+      hasMutableDefaultBinding &&
+      item.kind === "call" &&
+      item.optional !== true &&
+      callee?.kind === "identifier" &&
+      callee.referenceId === "unresolved/eval" &&
+      directEvalMayWrite(item.arguments as readonly CanonicalArgument[])
+    )
+      return true;
+
+    if (item.kind === "assignment" && targetWrites(item.left ?? item.target)) return true;
+
+    if (
+      item.kind === "unary" &&
+      (item.operator === "++" || item.operator === "--") &&
+      targetWrites(item.argument)
+    )
+      return true;
+
+    if (
+      (item.kind === "for-in" || item.kind === "for-of") &&
+      item.left &&
+      typeof item.left === "object"
+    ) {
+      const left = item.left as Record<string, unknown>;
+
+      if (left.kind === "assignment" && targetWrites(left.target)) return true;
+      if (left.kind === "declaration" && patternWrites(left.pattern)) return true;
+
+      if (
+        left.kind === "declaration" &&
+        Array.isArray(left.hoistedBindingIds) &&
+        left.hoistedBindingIds.some((id) => typeof id === "string" && ids.has(id))
+      )
+        return true;
+    }
+
+    if (item.kind === "variable" && Array.isArray(item.declarations))
+      for (const declaration of item.declarations as CanonicalVariableDeclaration[]) {
+        if (!declaration.initializer || originals.has(declaration)) continue;
+        if (patternWrites(declaration.pattern)) return true;
+        if (declaration.hoistedBindingIds?.some((id) => ids.has(id))) return true;
+      }
+
+    return Object.entries(item).some(([key, child]) => key !== "span" && hasWrite(child));
+  };
+
+  return hasWrite(module.body) ? undefined : selected;
 }
 
 function markConventionalDefaultComponent(
@@ -188,6 +379,7 @@ function markConventionalDefaultComponent(
         initializer: marked,
       };
     });
+
     return declarations.some((item, index) => item !== statement.declarations[index])
       ? { ...statement, declarations }
       : statement;
@@ -221,6 +413,7 @@ function markFinalSequenceValue(
   const expressions = expression.expressions.map((value, index) =>
     index === finalIndex ? markFinalSequenceValue(value, mark) : value,
   );
+
   return expressions.some((value, index) => value !== expression.expressions[index])
     ? { ...expression, expressions }
     : expression;
@@ -603,7 +796,11 @@ function assignProp(prop: CanonicalComponentProp, path: string): CanonicalCompon
   if (prop.kind === "value")
     return { ...prop, expression: assignExpression(prop.expression, `${path}.v`) };
 
-  if (prop.kind === "fallback") return { ...prop, child: assignChild(prop.child, `${path}.f`) };
+  if (prop.kind === "fallback" || prop.kind === "rendered")
+    return {
+      ...prop,
+      child: assignChild(prop.child, `${path}.${prop.kind === "fallback" ? "f" : "r"}`),
+    };
 
   return {
     ...prop,
@@ -926,6 +1123,7 @@ function statement(
     }
     case "ReturnStatement": {
       const argument = node(input.argument);
+
       return {
         kind: "return",
         argument: argument ? expressionOrChild(argument, diagnostics, markers) : null,
@@ -934,6 +1132,7 @@ function statement(
     }
     case "ExpressionStatement": {
       const expr = expressionOf(node(input.expression), diagnostics, markers);
+
       return expr ? { kind: "expression", expression: expr, span: span(input) } : null;
     }
     case "IfStatement": {
@@ -1132,6 +1331,7 @@ function statement(
           return statement(parsed, diagnostics, markers);
         })
         .filter((item): item is CanonicalStatement => item !== null);
+
       return { kind: "block", body: items, span: span(input) };
     }
     case "ExportNamedDeclaration": {
@@ -1547,11 +1747,13 @@ function patternOf(
   if (input.type === "AssignmentPattern") {
     const left = patternOf(node(input.left), diagnostics, markers);
     const right = expressionOf(node(input.right), diagnostics, markers);
+
     return left && right ? { kind: "default", left, right, span: span(input) } : null;
   }
 
   if (input.type === "RestElement") {
     const argument = patternOf(node(input.argument), diagnostics, markers);
+
     return argument ? { kind: "rest", argument, span: span(input) } : null;
   }
 
@@ -1815,6 +2017,7 @@ function keyedList(
     (bodyNode?.type === "BlockStatement" &&
       list(bodyNode.body).some((raw) => {
         const item = node(raw);
+
         return (
           item?.type === "ReturnStatement" &&
           (node(item.argument)?.type === "JSXElement" ||
@@ -2363,6 +2566,7 @@ function expressionOf(
 
       if (arg?.type === "SpreadElement") {
         const spread = expressionOf(node(arg.argument), diagnostics, markers);
+
         return spread ? ({ kind: "spread", argument: spread, span: span(arg) } as const) : null;
       }
 
@@ -2483,6 +2687,7 @@ function expressionOf(
     if (!validParameters || !body) return null;
 
     const id = node(input.id);
+
     return {
       kind: "function-expression",
       name: id && typeof id.name === "string" ? id.name : null,
@@ -2736,7 +2941,8 @@ function jsxElement(
     return null;
   }
 
-  const name = jsxName(node(opening.name));
+  const nameNode = node(opening.name);
+  const name = jsxName(nameNode);
 
   if (!name) {
     diagnostic(diagnostics, "HES-JSX-NAME", "JSX element name is not supported.", input);
@@ -2782,12 +2988,17 @@ function jsxElement(
       name === "AsyncBoundary" &&
       attrName === "fallback" &&
       value?.type === "JSXExpressionContainer";
-    const expression =
+    const componentTag = /^[A-Z]/.test(name) || name.includes(".");
+    const incoming =
       value?.type === "JSXExpressionContainer" && !isAsyncFallback
-        ? expressionOf(node(value.expression), diagnostics, markers)
+        ? componentTag
+          ? expressionOrChild(node(value.expression), diagnostics, markers, parentNamespace)
+          : expressionOf(node(value.expression), diagnostics, markers)
         : null;
+    const rendered = incoming !== null && isCanonicalChild(incoming) ? incoming : null;
+    const expression = incoming !== null && !isCanonicalChild(incoming) ? incoming : null;
 
-    if (/^[A-Z]/.test(name) || name.includes(".")) {
+    if (componentTag) {
       if (
         name === "AsyncBoundary" &&
         attrName === "fallback" &&
@@ -2828,7 +3039,17 @@ function jsxElement(
           lazy: false,
           span: span(attr),
         });
-      else if (expression)
+      else if (rendered) {
+        const prop = {
+          kind: "rendered" as const,
+          name: attrName,
+          child: rendered,
+          span: span(attr),
+        };
+
+        props.push(prop);
+        diagnostics.push(renderedPropDiagnostic(prop));
+      } else if (expression)
         props.push({
           kind: "value",
           name: attrName,
@@ -2910,13 +3131,18 @@ function jsxElement(
     return {
       kind: "component",
       occurrence: "",
-      reference: jsxReference(name, input),
+      reference: jsxReference(name, nameNode ?? input),
       props,
       span: span(input),
     };
   }
 
-  validateParserShape(name, input, diagnostics, markers.documentShell);
+  const scalarText =
+    elementContext.namespace === "html" &&
+    name.toLowerCase() === "textarea" &&
+    children.every(isScalarTextChild);
+
+  validateParserShape(name, input, diagnostics, elementContext, markers.documentShell, scalarText);
 
   if (["iframe", "embed", "object"].includes(name.toLowerCase()))
     diagnostic(
@@ -2931,9 +3157,21 @@ function jsxElement(
     occurrence: "",
     tag: name,
     namespace: elementContext.namespace,
+    ...(scalarText ? { contentMode: "scalar" as const } : {}),
     attributes,
     children,
     span: span(input),
+  };
+}
+
+function renderedPropDiagnostic(
+  prop: Extract<CanonicalComponentProp, { kind: "rendered" }>,
+): CompilerDiagnostic {
+  return {
+    code: "HES-EXPRESSION",
+    severity: "error",
+    message: "A JSX-valued component prop requires a checked ordinary Component.Props contract.",
+    span: prop.span,
   };
 }
 
@@ -2947,6 +3185,7 @@ function annotationChildHasUnknownNamespace(raw: unknown): boolean {
   if (child.type !== "JSXExpressionContainer") return false;
 
   const expression = node(child.expression);
+
   return expression !== null && expression.type !== "Literal";
 }
 
@@ -2967,6 +3206,7 @@ function jsxChildren(
 
     if (child.type === "JSXText") {
       const value = typeof child.value === "string" ? cleanJsxText(child.value) : "";
+
       return value ? [{ kind: "text", occurrence: "", value, span: span(child) }] : [];
     }
 
@@ -2988,28 +3228,39 @@ function jsxChildren(
     }
 
     const nested = expressionOrChild(child, diagnostics, markers, parentNamespace);
+
     return nested && isCanonicalChild(nested) ? [nested] : [];
   });
+}
+
+function isScalarTextChild(child: CanonicalChild): boolean {
+  if (child.kind === "text" || child.kind === "dynamic-child") return true;
+
+  return child.kind === "fragment" && child.children.every(isScalarTextChild);
 }
 
 function validateParserShape(
   name: string,
   input: AstNode,
   diagnostics: CompilerDiagnostic[],
+  context: NamespaceContext,
   documentShell = false,
+  scalarText = false,
 ): void {
   // parse5 is used only as a browser-tree oracle during lowering. The emitted
   // program still creates native nodes directly and never embeds this string.
   const fragment = parseFragment(`<${name}></${name}>`);
-  const shellIntrinsic = new Set(["html", "head", "body", "meta", "title", "link"]).has(
-    name.toLowerCase(),
-  );
-  const paragraphSafe = name.toLowerCase() !== "p" || parserShapeMatches(name, input);
+  const normalized = name.toLowerCase();
+  const shellIntrinsic =
+    context.namespace === "html" &&
+    ["html", "head", "body", "meta", "title", "link"].includes(normalized);
+  const svgTitle = context.namespace === "svg" && normalized === "title";
+  const paragraphSafe = normalized !== "p" || parserShapeMatches(name, input);
 
   if (
     (!documentShell || !shellIntrinsic) &&
-    ((!parserVoidElements.has(name.toLowerCase()) && fragment.childNodes.length !== 1) ||
-      parserSensitive(name) ||
+    ((!parserVoidElements.has(normalized) && fragment.childNodes.length !== 1) ||
+      (!scalarText && !svgTitle && parserSensitive(name)) ||
       !paragraphSafe)
   ) {
     diagnostic(
@@ -3044,6 +3295,7 @@ function parserShapeMatches(name: string, input: AstNode): boolean {
   };
   const parsed = parseFragment(markup) as unknown as { readonly childNodes?: readonly unknown[] };
   const actual = parserShapes(parsed.childNodes ?? []);
+
   return actual.length === 1 && sameParserShape(actual[0]!, expected);
 }
 
@@ -3117,6 +3369,7 @@ function parserChild(child: AstNode | null): ParserFragment | null {
   const markup = parserVoidElements.has(lowerName)
     ? `<${name}>`
     : `<${name}>${nested.markup}</${name}>`;
+
   return { markup, shapes: [{ name: lowerName, children: nested.shapes }] };
 }
 
@@ -3170,7 +3423,7 @@ function validateDocumentShell(module: CanonicalModule): CanonicalModule {
   visit(module.body, null);
 
   const htmlRoots = defaultRenderRoots(module).filter(
-    (element) => element.tag.toLowerCase() === "html",
+    (element) => element.namespace === "html" && element.tag.toLowerCase() === "html",
   );
 
   if (htmlRoots.length === 0) {
@@ -3209,8 +3462,12 @@ function validateDocumentShell(module: CanonicalModule): CanonicalModule {
         child.span,
       );
 
-  const heads = directChildren.filter((element) => element.tag.toLowerCase() === "head");
-  const bodies = directChildren.filter((element) => element.tag.toLowerCase() === "body");
+  const heads = directChildren.filter(
+    (element) => element.namespace === "html" && element.tag.toLowerCase() === "head",
+  );
+  const bodies = directChildren.filter(
+    (element) => element.namespace === "html" && element.tag.toLowerCase() === "body",
+  );
 
   if (heads.length !== 1)
     add(
@@ -3241,7 +3498,7 @@ function validateDocumentShell(module: CanonicalModule): CanonicalModule {
   for (const element of directChildren) {
     const tag = element.tag.toLowerCase();
 
-    if (tag !== "head" && tag !== "body")
+    if (element.namespace !== "html" || (tag !== "head" && tag !== "body"))
       add(
         "HES-DOCUMENT-SHELL",
         `Only direct <head> and <body> children are allowed under <html>; found <${element.tag}>.`,
@@ -3252,6 +3509,8 @@ function validateDocumentShell(module: CanonicalModule): CanonicalModule {
   if (heads.length === 1) validateDocumentHead(heads[0]!, add);
 
   for (const [element, parent] of parents) {
+    if (element.namespace !== "html") continue;
+
     const tag = element.tag.toLowerCase();
 
     if (tag === "html" && element !== root)
@@ -3288,6 +3547,7 @@ function defaultRenderRoots(module: CanonicalModule): CanonicalElement[] {
     return [];
 
   const children = returnedChildren(exported.declaration.body);
+
   return children.filter(isElement);
 }
 
@@ -3308,7 +3568,8 @@ function validateDocumentHead(
   add: (code: string, message: string, sourceSpan: SourceSpan | undefined) => void,
 ): void {
   const titles = head.children.filter(
-    (child): child is CanonicalElement => isElement(child) && child.tag.toLowerCase() === "title",
+    (child): child is CanonicalElement =>
+      isElement(child) && child.namespace === "html" && child.tag.toLowerCase() === "title",
   );
 
   for (const title of titles.slice(1))
@@ -3327,14 +3588,14 @@ function validateDocumentHead(
 
     const tag = child.tag.toLowerCase();
 
-    if (!["meta", "title", "link"].includes(tag))
+    if (child.namespace !== "html" || !["meta", "title", "link"].includes(tag))
       add(
         "HES-DOCUMENT-SHELL",
         `Unsupported <${child.tag}> in document <head>; use <meta>, <title>, or <link>.`,
         child.span,
       );
 
-    if ((tag === "meta" || tag === "link") && child.children.length)
+    if (child.namespace === "html" && (tag === "meta" || tag === "link") && child.children.length)
       add(
         "HES-DOCUMENT-SHELL",
         `<${tag}> cannot contain children in document-shell mode.`,
@@ -3342,6 +3603,7 @@ function validateDocumentHead(
       );
 
     if (
+      child.namespace === "html" &&
       tag === "title" &&
       child.children.some((nested) => nested.kind !== "text" && nested.kind !== "dynamic-child")
     )
@@ -3399,6 +3661,7 @@ function jsxName(input: AstNode | null): string | null {
   if (input.type === "JSXMemberExpression") {
     const object = jsxName(node(input.object));
     const property = jsxName(node(input.property));
+
     return object && property ? `${object}.${property}` : null;
   }
 
@@ -3413,6 +3676,7 @@ function jsxAttributeName(input: AstNode | null): string | null {
   if (input.type === "JSXNamespacedName") {
     const namespace = node(input.namespace);
     const name = node(input.name);
+
     return namespace && name && typeof namespace.name === "string" && typeof name.name === "string"
       ? `${namespace.name}:${name.name}`
       : null;

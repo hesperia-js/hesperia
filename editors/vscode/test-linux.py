@@ -29,7 +29,7 @@ RAW_CREATOR_GATE_TIMEOUT_SECONDS = 15
 TRACE_TIMESTAMP_RE = re.compile(r"^(\d+)(?:\.(\d+))?\s+")
 EXIT_RE = re.compile(r"\+\+\+ exited with (\d+) \+\+\+$")
 SIGNAL_RE = re.compile(r"\+\+\+ killed by (SIG[A-Z0-9]+)(?: \(.*\))? \+\+\+$")
-SPAWN_RE = re.compile(r"\b(clone3?|fork|vfork)\(.*\)\s+=\s+(\d+)(?:\s|$)")
+SPAWN_RE = re.compile(r"^(?:\d+(?:\.\d+)?\s+)?(clone3?|fork|vfork)\(.*\)\s+=\s+(\d+)(?:\s|$)")
 EXEC_RE = re.compile(r'^(?:\d+(?:\.\d+)?\s+)?execve\("((?:[^"\\]|\\.)*)",')
 SUCCESSFUL_EXEC_RE = re.compile(r"(?:^|\s)(?:execve\(|<\.\.\. execve resumed>).*\)\s+=\s+0(?:\s|$)")
 SUCCESSFUL_EXECVEAT_RE = re.compile(r"(?:^|\s)(?:execveat\(|<\.\.\. execveat resumed>).*\)\s+=\s+0(?:\s|$)")
@@ -196,6 +196,25 @@ def parse_proc(pid: int, stage: str = "native process observation") -> dict[str,
     raw_tgid = status.get("Tgid")
     raw_ppid = status.get("PPid")
 
+    def pid_vector(name: str) -> list[int] | None:
+        value = status.get(name)
+
+        if value is None:
+            return None
+
+        try:
+            result = [int(item) for item in value.split()]
+        except ValueError:
+            return None
+
+        if not result or any(item <= 0 for item in result):
+            return None
+
+        return result
+
+    nspid = pid_vector("NSpid")
+    nstgid = pid_vector("NStgid")
+
     try:
         tgid = int(raw_tgid or "0")
         ppid = int(raw_ppid or "0")
@@ -319,6 +338,8 @@ def parse_proc(pid: int, stage: str = "native process observation") -> dict[str,
         "ppid": ppid,
         "tgid": tgid,
         "startTicks": start_ticks,
+        "nspid": nspid,
+        "nstgid": nstgid,
         "executablePath": executable,
         "argv": argv,
     }
@@ -338,7 +359,7 @@ def pidfd_ready(fd: int) -> bool:
 
 
 def read_proc_kernel_identity(
-    pid: int, stage: str, *, allow_zombie: bool = False
+    pid: int, stage: str, *, allow_zombie: bool = False, allow_terminal: bool = False
 ) -> dict[str, int | str]:
     root = pathlib.Path("/proc") / str(pid)
 
@@ -364,7 +385,9 @@ def read_proc_kernel_identity(
 
     state = fields[0]
 
-    if state in {"X", "x"} or (state == "Z" and not allow_zombie):
+    if (state in {"X", "x"} and not allow_terminal) or (
+        state == "Z" and not (allow_zombie or allow_terminal)
+    ):
         raise ProcessLookupError(f"PID {pid} has no live /proc image while checking retained identity: {stage}")
 
     try:
@@ -400,7 +423,7 @@ def read_proc_kernel_identity(
 
     identity: dict[str, int | str] = {"pid": pid, "tgid": tgid, "startTicks": start_ticks, "ppid": ppid}
 
-    if allow_zombie:
+    if allow_zombie or allow_terminal:
         identity["state"] = state
 
     return identity
@@ -420,6 +443,7 @@ class Generation:
     attached_at: str
     executions: list[dict[str, Any]] = field(default_factory=list)
     parents: list[dict[str, Any]] = field(default_factory=list)
+    parent_transitions: list[dict[str, Any]] = field(default_factory=list)
     ready_at: str | None = None
     current_image_complete: bool = False
     sample_started_ns: int | None = None
@@ -639,6 +663,8 @@ class PendingTraceGeneration:
     start_ticks: int
     pidfd: int
     attached_at: str
+    # Once identity is lost or terminal, only the retained pidfd and trace can close it.
+    exit_only: bool = False
 
 
 @dataclass
@@ -971,13 +997,15 @@ def open_generation(
 
         attachment: PendingTraceGeneration | None = None
         attached_at: str | None = None
-        retained_identity: dict[str, int] | None = None
+        retained_identity: dict[str, int | str] | None = None
 
         try:
             attached_at = utc_now()
 
             try:
-                retained_identity = read_proc_kernel_identity(pid, "incomplete argv pidfd attachment")
+                retained_identity = read_proc_kernel_identity(
+                    pid, "incomplete argv pidfd attachment", allow_terminal=True
+                )
             except (FileNotFoundError, ProcessLookupError) as identity_error:
                 if pidfd_ready(fd):
                     attachment = PendingTraceGeneration(pid, before["ppid"], before["startTicks"], fd, attached_at)
@@ -990,10 +1018,14 @@ def open_generation(
                 retained_identity, pid, before["startTicks"], "incomplete argv pidfd attachment"
             )
 
-            if isinstance(error, IncompleteProcExecutable) and retained_identity["ppid"] != before["ppid"]:
+            if (
+                isinstance(error, IncompleteProcExecutable)
+                or retained_identity["state"] in {"Z", "X", "x"}
+            ) and retained_identity["ppid"] != before["ppid"]:
                 raise CaptureError(f"Traced process parent changed after incomplete executable sample: {pid}") from error
 
             attachment = PendingTraceGeneration(pid, before["ppid"], before["startTicks"], fd, attached_at)
+            attachment.exit_only = retained_identity["state"] in {"Z", "X", "x"}
             pending[pid] = attachment
 
             if pidfd_ready(fd):
@@ -1071,17 +1103,18 @@ def open_generation(
             )
 
             attachment = PendingTraceGeneration(pid, error.proc["ppid"], error.proc["startTicks"], fd, attached_at)
-            pending[pid] = attachment
 
             if pidfd_ready(fd):
+                pending[pid] = attachment
                 return None
 
             try:
                 retained_identity = read_proc_kernel_identity(
-                    pid, "incomplete second /proc sample pidfd recheck"
+                    pid, "incomplete second /proc sample pidfd recheck", allow_terminal=True
                 )
             except (FileNotFoundError, ProcessLookupError) as identity_error:
                 if pidfd_ready(fd):
+                    pending[pid] = attachment
                     return None
 
                 raise CaptureError(
@@ -1091,6 +1124,12 @@ def open_generation(
             validate_retained_generation(
                 retained_identity, pid, attachment.start_ticks, "incomplete second /proc sample pidfd recheck"
             )
+
+            if retained_identity["state"] in {"Z", "X", "x"} and retained_identity["ppid"] != attachment.ppid:
+                raise CaptureError(f"Traced process parent changed after incomplete executable sample: {pid}")
+
+            attachment.exit_only = retained_identity["state"] in {"Z", "X", "x"}
+            pending[pid] = attachment
 
             if pidfd_ready(fd):
                 return None
@@ -1169,15 +1208,36 @@ def retry_pending_trace_generation(
             < terminal_ns
         )
 
+    if attachment.exit_only:
+        return False
+
+    def terminal_identity(identity: dict[str, Any], stage: str) -> bool:
+        validate_retained_generation(identity, pid, attachment.start_ticks, stage)
+
+        if identity["state"] not in {"Z", "X", "x"}:
+            return False
+
+        if identity["ppid"] != attachment.ppid:
+            raise CaptureError(f"Pending traced process parent changed before terminal observation: {pid}")
+
+        attachment.exit_only = True
+
+        return True
+
     try:
-        before = read_proc_kernel_identity(pid, "pending traced process before full /proc sample")
-    except (FileNotFoundError, ProcessLookupError) as error:
+        before = read_proc_kernel_identity(
+            pid, "pending traced process before full /proc sample", allow_terminal=True
+        )
+    except (FileNotFoundError, ProcessLookupError):
         if pidfd_ready(attachment.pidfd):
             return False
 
-        raise CaptureError(f"Pending traced process PID {pid} disappeared before its /proc argv identity completed") from error
+        attachment.exit_only = True
 
-    validate_retained_generation(before, pid, attachment.start_ticks, "pending traced process before full /proc sample")
+        return False
+
+    if terminal_identity(before, "pending traced process before full /proc sample"):
+        return False
 
     if pidfd_ready(attachment.pidfd):
         return False
@@ -1193,26 +1253,34 @@ def retry_pending_trace_generation(
             return False
 
         try:
-            after = read_proc_kernel_identity(pid, "pending traced process after incomplete /proc sample")
-        except (FileNotFoundError, ProcessLookupError) as identity_error:
+            after = read_proc_kernel_identity(
+                pid, "pending traced process after incomplete /proc sample", allow_terminal=True
+            )
+        except (FileNotFoundError, ProcessLookupError):
             if pidfd_ready(attachment.pidfd):
                 return False
 
-            raise CaptureError(f"Pending traced process PID {pid} disappeared during its /proc argv retry") from identity_error
+            attachment.exit_only = True
 
-        validate_retained_generation(
-            after, pid, attachment.start_ticks, "pending traced process after incomplete /proc sample"
-        )
+            return False
+
+        terminal_identity(after, "pending traced process after incomplete /proc sample")
 
         if pidfd_ready(attachment.pidfd):
             return False
 
         return False
-    except (FileNotFoundError, ProcessLookupError) as error:
+    except ZombieProcSample as error:
+        terminal_identity(error.proc, "pending traced process zombie during full /proc sample")
+
+        return False
+    except (FileNotFoundError, ProcessLookupError):
         if pidfd_ready(attachment.pidfd):
             return False
 
-        raise CaptureError(f"Pending traced process PID {pid} lost its /proc identity before argv completion") from error
+        attachment.exit_only = True
+
+        return False
 
     validate_retained_generation(proc, pid, attachment.start_ticks, "pending traced process full /proc sample")
 
@@ -1220,14 +1288,19 @@ def retry_pending_trace_generation(
         return False
 
     try:
-        after = read_proc_kernel_identity(pid, "pending traced process after complete /proc sample")
-    except (FileNotFoundError, ProcessLookupError) as error:
+        after = read_proc_kernel_identity(
+            pid, "pending traced process after complete /proc sample", allow_terminal=True
+        )
+    except (FileNotFoundError, ProcessLookupError):
         if pidfd_ready(attachment.pidfd):
             return False
 
-        raise CaptureError(f"Pending traced process PID {pid} disappeared before complete admission") from error
+        attachment.exit_only = True
 
-    validate_retained_generation(after, pid, attachment.start_ticks, "pending traced process after complete /proc sample")
+        return False
+
+    if terminal_identity(after, "pending traced process after complete /proc sample"):
+        return False
 
     if pidfd_ready(attachment.pidfd):
         return False
@@ -1533,6 +1606,7 @@ def scan_trace(directory: pathlib.Path, prefix: str, *, final: bool = False) -> 
     execs: dict[int, list[dict[str, Any]]] = {}
     execveats: list[dict[str, Any]] = []
     cancelled_syscalls: list[dict[str, Any]] = []
+    cancelled_process_creator_tids: set[int] = set()
     pending_syscalls: list[dict[str, Any]] = []
 
     for tid, path in files.items():
@@ -1577,6 +1651,9 @@ def scan_trace(directory: pathlib.Path, prefix: str, *, final: bool = False) -> 
                 terminal = EXIT_RE.search(line) or SIGNAL_RE.search(line)
 
                 if terminal:
+                    if pending["name"] in ("clone", "clone3", "fork", "vfork"):
+                        cancelled_process_creator_tids.add(tid)
+
                     cancelled_syscalls.append(
                         {
                             "tid": tid,
@@ -1707,6 +1784,7 @@ def scan_trace(directory: pathlib.Path, prefix: str, *, final: bool = False) -> 
         "execs": execs,
         "execveats": execveats,
         "cancelledSyscalls": cancelled_syscalls,
+        "cancelledProcessCreatorTids": cancelled_process_creator_tids,
         "pendingSyscalls": pending_syscalls,
     }
 
@@ -2404,6 +2482,190 @@ def raw_process_group_closure(
     return members, terminal_ns
 
 
+def require_late_parent_sample_if_needed(
+    generation: Generation,
+    original_parent: Generation,
+    trace: dict[str, Any],
+    tid_groups: dict[int, int],
+) -> None:
+    validate_complete_raw_process_tree(trace)
+    creator_edges = trace["creations"].get(generation.pid, [])
+
+    if (
+        len(creator_edges) != 1
+        or creator_edges[0]["thread"]
+        or raw_trace_tgid(creator_edges[0]["parentTid"], trace) != original_parent.pid
+    ):
+        raise CaptureError(f"Retained process {generation.pid} has no unique original host creator")
+
+    _, parent_terminal_ns = raw_process_group_closure(original_parent.pid, trace, tid_groups)
+    _, child_terminal_ns = raw_process_group_closure(generation.pid, trace, tid_groups)
+
+    if parent_terminal_ns < child_terminal_ns and not generation.parent_transitions:
+        raise CaptureError(
+            f"Retained process {generation.pid} has no live PPID sample after its original host retired: "
+            + json.dumps(
+                {
+                    "childPid": generation.pid,
+                    "childStartTicks": generation.start_ticks,
+                    "originalParentPid": original_parent.pid,
+                    "creatorGroupTerminalNs": parent_terminal_ns,
+                    "childGroupTerminalNs": child_terminal_ns,
+                    "parentSamples": generation.parents,
+                    "pidfdReadyAt": generation.ready_at,
+                },
+                separators=(",", ":"),
+            )
+        )
+
+
+def validate_late_parent_transition(
+    generation: Generation,
+    original_parent: Generation,
+    transition: dict[str, Any] | None,
+    trace: dict[str, Any],
+    tid_groups: dict[int, int],
+    raw_files: dict[int, dict[str, Any]],
+) -> dict[str, Any]:
+    if transition is None or generation.parent_transitions != [transition]:
+        raise CaptureError(f"Retained process {generation.pid} has no unique late parent transition sample")
+
+    required = {
+        "childPid", "childStartTicks", "originalParentPid", "newParentPid",
+        "sampleStartedAt", "sampleFinishedAt", "before", "after",
+        "newParentIdentitySamples", "pidNamespace",
+    }
+
+    if set(transition) != required:
+        raise CaptureError(f"Retained process {generation.pid} late parent sample has an invalid shape")
+
+    before = transition["before"]
+    after = transition["after"]
+    new_parent_samples = transition["newParentIdentitySamples"]
+    new_parent = new_parent_samples[0] if isinstance(new_parent_samples, list) and new_parent_samples else None
+    pid_namespace = transition["pidNamespace"]
+
+    if (
+        not isinstance(before, dict)
+        or set(before) != {"pid", "tgid", "startTicks", "ppid", "nspid", "nstgid"}
+        or not isinstance(after, dict)
+        or set(after) != {"pid", "tgid", "startTicks", "ppid", "nspid", "nstgid"}
+        or not isinstance(new_parent_samples, list)
+        or len(new_parent_samples) != 2
+        or any(
+            not isinstance(sample, dict)
+            or set(sample) != {"pid", "tgid", "startTicks", "ppid", "nspid", "nstgid", "state"}
+            or sample["state"] in {"Z", "X", "x"}
+            for sample in new_parent_samples
+        )
+        or any(
+            new_parent_samples[0][key] != new_parent_samples[1][key]
+            for key in ("pid", "tgid", "startTicks", "ppid")
+        )
+        or not isinstance(new_parent, dict)
+        or not isinstance(pid_namespace, dict)
+        or set(pid_namespace) != {
+            "observerPid", "observerNspid", "observerNstgid",
+            "initNspid", "initNstgid", "initStartTicks",
+        }
+    ):
+        raise CaptureError(f"Retained process {generation.pid} late parent sample is malformed")
+
+    try:
+        sample_started_ns = utc_time_ns(transition["sampleStartedAt"])
+        sample_finished_ns = utc_time_ns(transition["sampleFinishedAt"])
+    except (KeyError, TypeError) as error:
+        raise CaptureError(f"Retained process {generation.pid} late parent sample has invalid times") from error
+
+    if (
+        transition["childPid"] != generation.pid
+        or transition["childStartTicks"] != generation.start_ticks
+        or transition["originalParentPid"] != generation.ppid
+        or transition["originalParentPid"] != original_parent.pid
+        or transition["newParentPid"] <= 0
+        or before != {
+            "pid": generation.pid,
+            "tgid": generation.pid,
+            "startTicks": generation.start_ticks,
+            "ppid": original_parent.pid,
+            "nspid": [generation.pid],
+            "nstgid": [generation.pid],
+        }
+        or after != {
+            "pid": generation.pid,
+            "tgid": generation.pid,
+            "startTicks": generation.start_ticks,
+            "ppid": transition["newParentPid"],
+            "nspid": [generation.pid],
+            "nstgid": [generation.pid],
+        }
+        or new_parent["pid"] != transition["newParentPid"]
+        or new_parent["tgid"] != transition["newParentPid"]
+        or new_parent["nspid"] != [transition["newParentPid"]]
+        or new_parent["nstgid"] != [transition["newParentPid"]]
+        or new_parent["startTicks"] <= 0
+        or pid_namespace["observerPid"] != os.getpid()
+        or pid_namespace["observerNspid"] != [pid_namespace["observerPid"]]
+        or pid_namespace["observerNstgid"] != [pid_namespace["observerPid"]]
+        or pid_namespace["initNspid"] != [1]
+        or pid_namespace["initNstgid"] != [1]
+        or pid_namespace["initStartTicks"] <= 0
+        or sample_started_ns <= 0
+        or sample_finished_ns < sample_started_ns
+        or len(generation.parents) != 2
+        or generation.parents[0]["pid"] != original_parent.pid
+        or generation.parents[1]["pid"] != transition["newParentPid"]
+        or utc_time_ns(generation.parents[1]["observedAt"]) < sample_started_ns
+        or utc_time_ns(generation.parents[1]["observedAt"]) > sample_finished_ns
+        or original_parent.start_ticks <= 0
+        or original_parent.ready_at is None
+        or generation.ready_at is None
+    ):
+        raise CaptureError(
+            f"Retained process {generation.pid} late parent sample disagrees with its retained generations"
+        )
+
+    validate_complete_raw_process_tree(trace)
+    creator_edges = trace["creations"].get(generation.pid, [])
+
+    if (
+        len(creator_edges) != 1
+        or creator_edges[0]["thread"]
+        or raw_trace_tgid(creator_edges[0]["parentTid"], trace) != original_parent.pid
+        or not raw_process_creation_is_supported(creator_edges[0])
+    ):
+        raise CaptureError(f"Retained process {generation.pid} has no unique supported original host creator")
+
+    parent_members, parent_terminal_ns = raw_process_group_closure(original_parent.pid, trace, tid_groups)
+    child_members, child_terminal_ns = raw_process_group_closure(generation.pid, trace, tid_groups)
+
+    if (
+        any(tid not in raw_files for tid in parent_members | child_members)
+        or any(trace["exits"][tid]["outcome"]["kind"] != "exit" for tid in parent_members)
+        or any(trace["exits"][tid]["outcome"]["kind"] != "exit" for tid in child_members)
+        or creator_edges[0]["completionNs"] >= parent_terminal_ns
+        or parent_terminal_ns >= sample_started_ns
+        or child_terminal_ns <= sample_finished_ns
+        or utc_time_ns(original_parent.ready_at) < parent_terminal_ns
+        or utc_time_ns(generation.ready_at) < child_terminal_ns
+    ):
+        raise CaptureError(
+            f"Retained process {generation.pid} late parent sample is not bounded by natural creator and child closure"
+        )
+
+    return {
+        **transition,
+        "creator": {
+            "parentPid": original_parent.pid,
+            "parentTid": creator_edges[0]["parentTid"],
+            "trace": creator_edges[0]["trace"],
+            "completionNs": creator_edges[0]["completionNs"],
+        },
+        "creatorGroup": {"members": sorted(parent_members), "terminalNs": parent_terminal_ns},
+        "childGroup": {"members": sorted(child_members), "terminalNs": child_terminal_ns},
+    }
+
+
 def raw_process_group_if_complete(
     pid: int,
     trace: dict[str, Any],
@@ -2480,11 +2742,15 @@ def terminal_image_after_exec(
     transition: dict[str, Any],
     trace: dict[str, Any],
     tid_groups: dict[int, int],
-) -> dict[str, Any] | None:
+) -> dict[str, Any]:
+    failure = f"Language server has no complete /proc sample after its latest successful exec (PID {generation.pid})"
     sample = generation._complete_sample() or generation._terminal_sample
 
-    if sample is None or not generation.executions:
-        return None
+    if sample is None:
+        raise CaptureError(f"{failure}: no complete current or terminal sample was retained")
+
+    if not generation.executions:
+        raise CaptureError(f"{failure}: no execution history was retained")
 
     proc, started_ns, finished_ns = sample
     latest = generation.executions[-1]
@@ -2494,26 +2760,41 @@ def terminal_image_after_exec(
         or proc["tgid"] != generation.pid
         or proc["startTicks"] != generation.start_ticks
         or proc["ppid"] != generation.ppid
-        or started_ns <= transition["completionNs"]
-        or finished_ns < started_ns
-        or proc["executablePath"] != transition["resolvedPath"]
+    ):
+        raise CaptureError(f"{failure}: retained sample belongs to a different generation or parent")
+
+    if (
+        proc["executablePath"] != transition["resolvedPath"]
         or latest["executablePath"] != proc["executablePath"]
         or latest["argv"] != proc["argv"]
-        or utc_time_ns(latest["observedAt"]) > started_ns
     ):
-        return None
+        raise CaptureError(f"{failure}: retained sample disagrees with the raw exec or execution history")
+
+    exec_ns = transition["completionNs"]
+    history_ns = utc_time_ns(latest["observedAt"])
+
+    if started_ns <= exec_ns or finished_ns < started_ns or history_ns > started_ns:
+        raise CaptureError(
+            f"{failure}: invalid sample interval [{started_ns}, {finished_ns}] "
+            f"for exec {exec_ns} and history {history_ns}"
+        )
 
     closure = raw_process_group_if_complete(generation.pid, trace, tid_groups)
     leader = trace["exits"].get(generation.pid)
 
-    if (
-        closure is None
-        or leader is None
-        or finished_ns >= trace_time_ns(leader["line"])
-        or any(trace["exits"][tid]["outcome"] != {"kind": "exit", "status": 0} for tid in closure[0])
-        or not confirm_traced_exit(generation, trace, tid_groups)
-    ):
-        return None
+    if closure is None or leader is None:
+        raise CaptureError(f"{failure}: no complete raw leader and thread closure")
+
+    leader_exit_ns = trace_time_ns(leader["line"])
+
+    if finished_ns >= leader_exit_ns:
+        raise CaptureError(f"{failure}: sample ended at {finished_ns}, at or after raw leader exit {leader_exit_ns}")
+
+    if any(trace["exits"][tid]["outcome"] != {"kind": "exit", "status": 0} for tid in closure[0]):
+        raise CaptureError(f"{failure}: raw leader or thread exited unsuccessfully")
+
+    if not confirm_traced_exit(generation, trace, tid_groups):
+        raise CaptureError(f"{failure}: retained PIDFD did not confirm raw terminal closure")
 
     if utc_time_ns(latest["observedAt"]) <= transition["completionNs"]:
         generation.executions.append({
@@ -3852,9 +4133,6 @@ def native_ack(
 
     server_proc_image = terminal_image_after_exec(server_generation, server_exec, trace, tid_groups)
 
-    if server_proc_image is None:
-        raise CaptureError("Language server has no complete /proc sample after its latest successful exec")
-
     if not has_node_service_proc_history(host_generation, host_path, host_exec):
         raise CaptureError("Extension Host has no NodeService /proc image sampled after its latest native exec")
 
@@ -4061,6 +4339,63 @@ def late_traced_kernel_identity(pid: int, supervisor_generation: Generation) -> 
     after["sampledAtNs"] = time.time_ns()
 
     return after
+
+
+def cleanup_pending_traced_generations(
+    pending: dict[int, PendingTraceGeneration],
+    forced_pids: list[int],
+    cleanup_errors: list[dict[str, Any]],
+) -> None:
+    for pid, attachment in list(pending.items()):
+        deferred = False
+
+        try:
+            if not pidfd_ready(attachment.pidfd):
+                if attachment.exit_only:
+                    deferred = True
+                    continue
+
+                try:
+                    identity = read_proc_kernel_identity(pid, "pending traced process failure cleanup")
+                    validate_retained_generation(
+                        identity, pid, attachment.start_ticks, "pending traced process failure cleanup"
+                    )
+                except (CaptureError, OSError) as identity_error:
+                    cleanup_errors.append(
+                        {"pid": pid, "error": f"Could not recheck pending traced process before pidfd cleanup: {identity_error}"}
+                    )
+                    attachment.exit_only = True
+                    deferred = True
+                    continue
+
+                try:
+                    signal.pidfd_send_signal(attachment.pidfd, signal.SIGKILL)
+                    forced_pids.append(pid)
+                except ProcessLookupError:
+                    if not pidfd_ready(attachment.pidfd):
+                        raise
+
+                deadline = time.monotonic() + 5
+
+                while time.monotonic() < deadline and not pidfd_ready(attachment.pidfd):
+                    time.sleep(PROCESS_POLL_SECONDS)
+
+            if not pidfd_ready(attachment.pidfd):
+                cleanup_errors.append(
+                    {"pid": pid, "procStarttimeTicks": attachment.start_ticks, "error": "Pending traced process pidfd was not ready after SIGKILL cleanup"}
+                )
+        except BaseException as cleanup_error:
+            cleanup_errors.append(
+                {"pid": pid, "procStarttimeTicks": attachment.start_ticks, "error": f"Pending traced process pidfd cleanup failed: {cleanup_error}"}
+            )
+        finally:
+            if not deferred:
+                pending.pop(pid, None)
+
+                try:
+                    os.close(attachment.pidfd)
+                except OSError as cleanup_error:
+                    cleanup_errors.append({"pid": pid, "error": f"Could not close pending traced process pidfd: {cleanup_error}"})
 
 
 def drain_late_traced_generations(
@@ -4544,6 +4879,11 @@ def main() -> int:
     args.user_data_dir = user_data
     args.extensions_dir = extensions
     workspace = temporary_root / "workspace"
+
+    # VS Code otherwise prewarms its AI agent host in the fixture window.
+    user_settings = user_data / "User"
+    user_settings.mkdir(parents=True)
+    write_json(user_settings / "settings.json", {"chat.disableAIFeatures": True})
 
     (workspace / "src").mkdir(parents=True)
 
@@ -5372,48 +5712,7 @@ def main() -> int:
             tid_groups,
         )
 
-        for pid, attachment in list(pending_trace_generations.items()):
-            try:
-                if not pidfd_ready(attachment.pidfd):
-                    try:
-                        identity = read_proc_kernel_identity(pid, "pending traced process failure cleanup")
-
-                        validate_retained_generation(
-                            identity, pid, attachment.start_ticks, "pending traced process failure cleanup"
-                        )
-                    except BaseException as identity_error:
-                        cleanup_errors.append(
-                            {"pid": pid, "error": f"Could not recheck pending traced process before pidfd cleanup: {identity_error}"}
-                        )
-
-                    try:
-                        signal.pidfd_send_signal(attachment.pidfd, signal.SIGKILL)
-
-                        forced_pids.append(pid)
-                    except ProcessLookupError:
-                        if not pidfd_ready(attachment.pidfd):
-                            raise
-
-                    deadline = time.monotonic() + 5
-
-                    while time.monotonic() < deadline and not pidfd_ready(attachment.pidfd):
-                        time.sleep(PROCESS_POLL_SECONDS)
-
-                if not pidfd_ready(attachment.pidfd):
-                    cleanup_errors.append(
-                        {"pid": pid, "procStarttimeTicks": attachment.start_ticks, "error": "Pending traced process pidfd was not ready after SIGKILL cleanup"}
-                    )
-            except BaseException as cleanup_error:
-                cleanup_errors.append(
-                    {"pid": pid, "procStarttimeTicks": attachment.start_ticks, "error": f"Pending traced process pidfd cleanup failed: {cleanup_error}"}
-                )
-            finally:
-                pending_trace_generations.pop(pid, None)
-
-                try:
-                    os.close(attachment.pidfd)
-                except OSError as cleanup_error:
-                    cleanup_errors.append({"pid": pid, "error": f"Could not close pending traced process pidfd: {cleanup_error}"})
+        cleanup_pending_traced_generations(pending_trace_generations, forced_pids, cleanup_errors)
 
         for pid, attachment in list(pending_popen.items()):
             ready_before_cleanup = False
@@ -5497,6 +5796,22 @@ def main() -> int:
                 )
             except BaseException as cleanup_error:
                 cleanup_errors.append({"pid": supervisor.pid, "error": str(cleanup_error)})
+
+        for pid, attachment in list(pending_trace_generations.items()):
+            try:
+                if not pidfd_ready(attachment.pidfd):
+                    cleanup_errors.append(
+                        {"pid": pid, "procStarttimeTicks": attachment.start_ticks, "error": "Pending traced process custody could not be re-established during failure cleanup"}
+                    )
+            except BaseException as cleanup_error:
+                cleanup_errors.append({"pid": pid, "error": f"Could not check deferred pending pidfd: {cleanup_error}"})
+            finally:
+                pending_trace_generations.pop(pid, None)
+
+                try:
+                    os.close(attachment.pidfd)
+                except OSError as cleanup_error:
+                    cleanup_errors.append({"pid": pid, "error": f"Could not close pending traced process pidfd: {cleanup_error}"})
 
         if display_server is not None and display_generation is not None:
             try:
