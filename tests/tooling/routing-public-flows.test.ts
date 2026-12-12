@@ -4,6 +4,7 @@ import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promi
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { threadId } from "node:worker_threads";
+import { readTargetedBuild } from "../../packages/hosting/src/index.ts";
 import { prepareBuild, ProjectError, writeBuild } from "../../packages/tooling/src/project.ts";
 import { previewProject } from "../../packages/tooling/src/server.ts";
 import {
@@ -109,7 +110,21 @@ test("generated public routing flows preserve ownership, shared freshness, guard
 
     const fixtureRoot = new URL("./fixtures/applications/routing-public-flows/", import.meta.url);
 
+    const target = { version: 1, runtime: "browser", profile: "static" } as const;
     const sources = {
+      "hesperia.config.json": JSON.stringify({ target }),
+      "src/routes/+route.ts": `import { route } from "hesperia/routing";
+
+export default route({
+  render: {
+    clientRender: "required",
+    ssr: "forbidden",
+    stream: "forbidden",
+    ssg: "forbidden",
+    hydration: "forbidden",
+  },
+});
+`,
       "app.config.ts": await readFile(new URL("app.config.ts", fixtureRoot), "utf8"),
       "app.tsx": await readFile(new URL("app.tsx", fixtureRoot), "utf8"),
       "api.ts": await readFile(new URL("api.ts", fixtureRoot), "utf8"),
@@ -205,7 +220,13 @@ test("generated public routing flows preserve ownership, shared freshness, guard
         build = await prepareBuild(root);
       }
 
-      await writeBuild(root, build);
+      const output = await writeBuild(root, build);
+      const capture = await readTargetedBuild(output);
+
+      if (capture.control.kind !== "browser")
+        throw new Error("The public routing journey requires a production browser build");
+
+      expect(capture.control.productionTarget.declaration).toStrictEqual(target);
     } catch (error) {
       if (error instanceof ProjectError)
         throw new Error(JSON.stringify(error.diagnostics, null, 2), { cause: error });

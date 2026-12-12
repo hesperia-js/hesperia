@@ -17,7 +17,6 @@ import {
   createGeneratedAssetHost,
   createHost,
   createTargetedHost,
-  readBuild,
   readTargetedBuild,
 } from "../../packages/hosting/src/index.ts";
 import { readRetainedManagedBuild } from "../../packages/hosting/src/internal/index.ts";
@@ -63,6 +62,31 @@ afterEach(async () => {
 });
 
 describe("project commands", () => {
+  test.each([
+    ["hesperia.config.json", "{}"],
+    ["hesperia.config.ts", "export default {};"],
+  ])("targetless production rejects %s before touching a capture", async (filename, config) => {
+    const root = await temporaryProject();
+    const output = join(root, ".hesperia", "build");
+    const capture = "33333333-3333-3333-3333-333333333333";
+    const assets = join(output, ".captures", capture, "assets");
+    const asset = join(assets, "retained.bin");
+    const retained = new Uint8Array([0, 255, 13, 10, 42]);
+
+    await mkdir(assets, { recursive: true });
+    await writeFile(asset, retained);
+    await writeFile(join(root, filename), config);
+
+    const error = await captureRejection(prepareBuild(root));
+
+    expect(error).toBeInstanceOf(ProjectError);
+    expect((error as ProjectError).message).toContain(
+      "Production builds require an explicit target",
+    );
+    expect(new Uint8Array(await readFile(asset))).toStrictEqual(retained);
+    expect(existsSync(join(output, "hesperia-build.json"))).toBe(false);
+  });
+
   test("browser/static app-only refusal preserves retained capture bytes", async () => {
     const root = await temporaryProject();
     const output = join(root, ".hesperia", "build");
@@ -781,25 +805,31 @@ export default route({ load: () => "server", render: {
       await retainedPreview.close();
     }
 
-    await writeFile(join(root, "hesperia.config.json"), "{}");
-    const legacy = await prepareBuild(root);
+    await writeFile(
+      join(root, "hesperia.config.json"),
+      JSON.stringify({ target: { version: 1, runtime: "browser", profile: "static" } }),
+    );
+    const sameMount = await prepareBuild(root);
 
-    await expect(writeBuild(root, legacy)).rejects.toThrow(
+    await expect(writeBuild(root, sameMount)).rejects.toThrow(
       "Retained generated asset collides with application path",
     );
     expect(await readFile(recordPath)).toEqual(previous);
 
     await writeFile(
       join(root, "hesperia.config.json"),
-      JSON.stringify({ mountURL: "/legacy-next" }),
+      JSON.stringify({
+        mountURL: "/legacy-next",
+        target: { version: 1, runtime: "browser", profile: "static" },
+      }),
     );
-    const disjointLegacy = await prepareBuild(root);
+    const movedMount = await prepareBuild(root);
 
-    await writeBuild(root, disjointLegacy);
-    const legacyPreview = await previewProject(root, 0);
+    await writeBuild(root, movedMount);
+    const movedPreview = await previewProject(root, 0);
 
     try {
-      const page = await fetch(new URL("/legacy-next", legacyPreview.url), {
+      const page = await fetch(new URL("/legacy-next", movedPreview.url), {
         headers: { accept: "text/html" },
       });
 
@@ -807,14 +837,14 @@ export default route({ load: () => "server", render: {
       expect(page.status).toBe(200);
       expect(page.headers.get("content-type")).toContain("text/html");
 
-      const retained = await fetch(new URL(earlierPath, legacyPreview.url));
+      const retained = await fetch(new URL(earlierPath, movedPreview.url));
 
       expect(retained.status).toBe(200);
       expect(await retained.arrayBuffer()).toEqual(
         await first.files.get(earlierModule.path)!.arrayBuffer(),
       );
     } finally {
-      await legacyPreview.close();
+      await movedPreview.close();
     }
 
     const overlappingLegacyPreview = await captureRejection(
@@ -839,6 +869,12 @@ export default route({ load: () => "server", render: {
     await writeFile(join(root, "api.ts"), 'export { api } from "./backend.ts";');
 
     await writeFile(join(root, "backend.ts"), "export const api: string = 42;");
+    await writeBrowserStaticPolicy(root);
+
+    await writeFile(
+      join(root, "hesperia.config.json"),
+      JSON.stringify({ target: { version: 1, runtime: "browser", profile: "static" } }),
+    );
 
     const sources = await readProject(root);
 
@@ -1028,6 +1064,20 @@ export default function Page() { return <main>{value.join(",")}</main>; }`;
 
     await mkdir(join(root, "src"), { recursive: true });
 
+    await mkdir(join(root, "src/routes"), { recursive: true });
+
+    await writeBrowserStaticPolicy(root);
+
+    await writeFile(
+      join(root, "hesperia.config.json"),
+      JSON.stringify({ target: { version: 1, runtime: "browser", profile: "static" } }),
+    );
+
+    await writeFile(
+      join(root, "src/routes/+page.tsx"),
+      "export default function Page() { return <main>CLI warning build</main>; }",
+    );
+
     await writeFile(image, new Uint8Array([0, 255, 1, 2]));
 
     await writeFile(
@@ -1125,6 +1175,19 @@ export default function App() {
     const root = await temporaryProject();
 
     await mkdir(join(root, "src"));
+    await mkdir(join(root, "src/routes"), { recursive: true });
+
+    await writeBrowserStaticPolicy(root);
+
+    await writeFile(
+      join(root, "hesperia.config.json"),
+      JSON.stringify({ target: { version: 1, runtime: "browser", profile: "static" } }),
+    );
+
+    await writeFile(
+      join(root, "src/routes/+page.tsx"),
+      "export default function Page() { return <main>Targeted fixture</main>; }",
+    );
 
     await writeFile(
       join(root, "tsconfig.json"),
@@ -1235,6 +1298,13 @@ export default function App() {
       "export default function Page() { return <h1>Page</h1>; }",
     );
 
+    await writeBrowserStaticPolicy(root);
+
+    await writeFile(
+      join(root, "hesperia.config.json"),
+      JSON.stringify({ target: { version: 1, runtime: "browser", profile: "static" } }),
+    );
+
     const error = await captureRejection(prepareBuild(root));
 
     expect(error).toBeInstanceOf(ProjectError);
@@ -1277,6 +1347,13 @@ export default function App() {
         "export default function Page() { return <main>page</main>; }",
       );
     }
+
+    await writeBrowserStaticPolicy(root);
+
+    await writeFile(
+      join(root, "hesperia.config.json"),
+      JSON.stringify({ target: { version: 1, runtime: "browser", profile: "static" } }),
+    );
 
     await writeFile(
       join(root, "app.tsx"),
@@ -1386,7 +1463,22 @@ export default function App() {
 
     await mkdir(join(root, "src"));
 
-    await writeFile(join(root, "hesperia.config.json"), JSON.stringify({ allowUnsafeHTML: true }));
+    await mkdir(join(root, "src/routes"), { recursive: true });
+
+    await writeBrowserStaticPolicy(root);
+
+    await writeFile(
+      join(root, "hesperia.config.json"),
+      JSON.stringify({
+        allowUnsafeHTML: true,
+        target: { version: 1, runtime: "browser", profile: "static" },
+      }),
+    );
+
+    await writeFile(
+      join(root, "src/routes/+page.tsx"),
+      "export default function Page() { return <main>Imported markup assets</main>; }",
+    );
 
     await writeFile(
       join(root, "app.tsx"),
@@ -1436,10 +1528,10 @@ export default function App() {
 
     await writeBuild(root, built);
 
-    const loaded = await readBuild(join(root, ".hesperia", "build"));
+    const loaded = await readTargetedBuild(join(root, ".hesperia", "build"));
 
     for (const path of imagePaths)
-      expect(new Uint8Array(await loaded.files.get(path)!.arrayBuffer())).toEqual(image);
+      expect(new Uint8Array(await loaded.inventory.files.get(path)!.arrayBuffer())).toEqual(image);
 
     const nativePreview = await previewProject(root, 0);
 
@@ -1460,6 +1552,20 @@ export default function App() {
     const root = await temporaryProject();
 
     await mkdir(join(root, "src"));
+
+    await mkdir(join(root, "src/routes"), { recursive: true });
+
+    await writeBrowserStaticPolicy(root);
+
+    await writeFile(
+      join(root, "hesperia.config.json"),
+      JSON.stringify({ target: { version: 1, runtime: "browser", profile: "static" } }),
+    );
+
+    await writeFile(
+      join(root, "src/routes/+page.tsx"),
+      "export default function Page() { return <main>Asset map application route</main>; }",
+    );
 
     await writeFile(
       join(root, "tsconfig.json"),
@@ -1505,10 +1611,6 @@ export default function App() {
 
     expect(await built.files.get(record.routeTable)!.text()).toContain("routeTable");
 
-    await expect(
-      writeBuild(root, built, { applicationOrigin: "https://app.example.test" }),
-    ).rejects.toThrow("Deployment selection requires a browser/static production target");
-
     await writeBuild(root, built);
 
     expect(existsSync(join(root, ".hesperia/build/index.html"))).toBe(false);
@@ -1518,6 +1620,20 @@ export default function App() {
     const root = await temporaryProject();
 
     await mkdir(join(root, "src"));
+
+    await mkdir(join(root, "src/routes"), { recursive: true });
+
+    await writeBrowserStaticPolicy(root);
+
+    await writeFile(
+      join(root, "hesperia.config.json"),
+      JSON.stringify({ target: { version: 1, runtime: "browser", profile: "static" } }),
+    );
+
+    await writeFile(
+      join(root, "src/routes/+page.tsx"),
+      "export default function Page() { return <main>Record-listed capture</main>; }",
+    );
 
     const source =
       "export default function App() { return <html><head></head><body>Hello</body></html>; }";
@@ -1555,12 +1671,12 @@ export default function App() {
 
     expect(await readFile(recordPath)).toEqual(previousRecord);
 
-    const previousCapture = await readBuild(join(root, ".hesperia/build"));
+    const previousCapture = await readTargetedBuild(join(root, ".hesperia/build"));
 
-    expect(previousCapture.hosting).toStrictEqual(first.hosting);
+    expect(previousCapture.inventory.hosting).toStrictEqual(first.hosting);
 
-    for (const asset of previousCapture.hosting.assets) {
-      const file = previousCapture.files.get(asset.path)!;
+    for (const asset of previousCapture.inventory.hosting.assets) {
+      const file = previousCapture.inventory.files.get(asset.path)!;
       const digest = new Bun.CryptoHasher("sha256")
         .update(new Uint8Array(await file.arrayBuffer()))
         .digest("hex");
@@ -1640,62 +1756,24 @@ export default function App() {
     );
   });
 
-  test("production removes unpublished captures before checking and retires the old capture only after success", async () => {
-    const root = await temporaryProject();
-
-    await mkdir(join(root, "src"));
-
-    const app = join(root, "app.tsx");
-
-    await writeFile(
-      app,
-      "export default function App() { return <html><head></head><body>Old</body></html>; }",
-    );
-
-    const first = await prepareBuild(root);
-    const output = await writeBuild(root, first);
-    const recordPath = join(output, "hesperia-build.json");
-    const oldRecord = await readFile(recordPath, "utf8");
-    const old = JSON.parse(oldRecord) as { assetDirectory: string };
-    const unpublished = join(output, ".captures", "33333333-3333-3333-3333-333333333333");
-
-    await mkdir(join(unpublished, "assets"), { recursive: true });
-
-    await writeFile(
-      app,
-      "export default function App() { const broken: string = 42; return <html><head></head><body>{broken}</body></html>; }",
-    );
-
-    expect(await captureRejection(prepareBuild(root))).toMatchObject({
-      message: expect.stringContaining("checking failed"),
-    });
-
-    expect(existsSync(unpublished)).toBe(false);
-
-    expect(await readFile(recordPath, "utf8")).toBe(oldRecord);
-
-    expect((await readBuild(output)).hosting).toStrictEqual(first.hosting);
-
-    await writeFile(
-      app,
-      "export default function App() { return <html><head></head><body>New</body></html>; }",
-    );
-
-    const second = await prepareBuild(root);
-
-    await writeBuild(root, second);
-
-    expect(existsSync(join(output, old.assetDirectory))).toBe(false);
-
-    expect(await readdir(join(output, ".captures"))).toHaveLength(1);
-
-    expect((await readBuild(output)).hosting).toStrictEqual(second.hosting);
-  });
-
   test("disk hosting rejects a missing captured asset and preview rejects development builds", async () => {
     const root = await temporaryProject();
 
     await mkdir(join(root, "src"));
+
+    await mkdir(join(root, "src/routes"), { recursive: true });
+
+    await writeBrowserStaticPolicy(root);
+
+    await writeFile(
+      join(root, "hesperia.config.json"),
+      JSON.stringify({ target: { version: 1, runtime: "browser", profile: "static" } }),
+    );
+
+    await writeFile(
+      join(root, "src/routes/+page.tsx"),
+      "export default function Page() { return <main>Hosted asset integrity</main>; }",
+    );
 
     await writeFile(
       join(root, "app.tsx"),
@@ -1730,15 +1808,24 @@ export default function App() {
 
     await rm(assetPath);
 
-    expect(await captureRejection(readBuild(join(root, ".hesperia/build")))).toMatchObject({
+    expect(await captureRejection(readTargetedBuild(join(root, ".hesperia/build")))).toMatchObject({
       message: expect.stringContaining("asset is missing"),
     });
 
-    const development = await prepareBuild(root, true);
+    const developmentRoot = await temporaryProject();
 
-    await writeBuild(root, development);
+    await mkdir(join(developmentRoot, "src"));
 
-    expect(await captureRejection(previewProject(root, 0))).toMatchObject({
+    await writeFile(
+      join(developmentRoot, "app.tsx"),
+      "export default function App() { return <html><head></head><body>Hosted</body></html>; }",
+    );
+
+    const development = await prepareBuild(developmentRoot, true);
+
+    await writeBuild(developmentRoot, development);
+
+    expect(await captureRejection(previewProject(developmentRoot, 0))).toMatchObject({
       message: expect.stringContaining("Cannot serve a development build as production"),
     });
   });

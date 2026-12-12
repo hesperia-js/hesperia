@@ -11,6 +11,31 @@ import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-depend
 
 const roots: string[] = [];
 
+async function writeBrowserStaticProject(root: string): Promise<void> {
+  await writeFile(
+    join(root, "hesperia.config.json"),
+    JSON.stringify({ target: { version: 1, runtime: "browser", profile: "static" } }),
+  );
+
+  await mkdir(join(root, "src", "routes"), { recursive: true });
+
+  await writeFile(
+    join(root, "src", "routes", "+route.ts"),
+    [
+      'import { route } from "hesperia/routing";',
+      "export default route({ render: {",
+      '  clientRender: "required", ssr: "forbidden", stream: "forbidden",',
+      '  ssg: "forbidden", hydration: "forbidden",',
+      "} });",
+    ].join("\n"),
+  );
+
+  await writeFile(
+    join(root, "src", "routes", "+page.tsx"),
+    "export default function Page() { return <main>Static page</main>; }",
+  );
+}
+
 afterEach(async () => {
   for (const root of roots.splice(0)) {
     await unlinkFrameworkPackages(root);
@@ -325,7 +350,7 @@ test(
       `import Panel from "./panel.html" with { type: "html" };
 import Fragment from "./fragment.html" with { type: "html" };
 import Icon from "./icon.svg" with { type: "svg" };
-export default function App() { return <html><head /><body><main><Panel title="caller" /><Fragment /><Icon /></main></body></html>; }`,
+export default function App(props: { children: () => unknown }) { return <html><head /><body><main><Panel title="caller" /><Fragment /><Icon /></main>{props.children()}</body></html>; }`,
     );
 
     await linkFrameworkPackages(root);
@@ -333,6 +358,8 @@ export default function App() { return <html><head /><body><main><Panel title="c
     expect((await checkProject(root)).filter((item) => item.severity === "error")).toStrictEqual(
       [],
     );
+
+    await writeBrowserStaticProject(root);
 
     const build = await prepareBuild(root);
 
@@ -1124,7 +1151,7 @@ test("parsed JSON keeps an own __proto__ key in the browser value", async () => 
   expect(Object.getPrototypeOf(value)).toBe(Object.prototype);
 });
 
-test("a project without config checks and bundles built-in asset views", async () => {
+test("built-in asset views check without config and bundle with a browser/static target", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-assets-"));
 
   roots.push(root);
@@ -1144,13 +1171,15 @@ test("a project without config checks and bundles built-in asset views", async (
     `import label from "./label.txt";
 import data from "./data.json" with { type: "json" };
 import photo from "./photo.png" with { type: "image" };
-export default function App() { const count: number = data.count;
+export default function App(props: { children: () => unknown }) { const count: number = data.count;
   return <html><head></head><body>{label}{count}{photo.type}<button on:click={() => {
     void import("./data.json", { with: { type: "json" } }).then(result => console.log(result.default.count));
-  }}>Load</button></body></html>; }`,
+  }}>Load</button>{props.children()}</body></html>; }`,
   );
 
   expect((await checkProject(root)).filter((item) => item.severity === "error")).toStrictEqual([]);
+
+  await writeBrowserStaticProject(root);
 
   const build = await prepareBuild(root);
   const js = (

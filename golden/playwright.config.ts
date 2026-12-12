@@ -1,13 +1,8 @@
 import { defineConfig, devices } from "@playwright/test";
 import { browserLaunchOptions } from "../tests/support/browser-launch.mjs";
+import { goldenBaseURL } from "./playwright-server-owner/owner.mjs";
 
-const port = Number(process.env.HESPERIA_GOLDEN_PORT ?? "4189");
-
-if (!Number.isInteger(port) || port < 1 || port > 65535) {
-  throw new Error("HESPERIA_GOLDEN_PORT must be an integer between 1 and 65535");
-}
-
-const baseURL = "http://127.0.0.1:" + port;
+const baseURL = goldenBaseURL();
 
 export default defineConfig({
   testDir: "./tests",
@@ -17,6 +12,8 @@ export default defineConfig({
   forbidOnly: Boolean(process.env.CI),
   retries: 0,
   reporter: "list",
+  globalSetup: "./playwright-server-owner/setup.mjs",
+  globalTeardown: "./playwright-server-owner/teardown.mjs",
   use: {
     baseURL,
     trace: "retain-on-failure",
@@ -29,10 +26,4 @@ export default defineConfig({
     { name: "firefox", use: { ...devices["Desktop Firefox"] } },
     { name: "webkit", use: { ...devices["Desktop Safari"] } },
   ],
-  webServer: {
-    command: "bun run serve",
-    url: baseURL + "/health",
-    reuseExistingServer: false,
-    timeout: process.platform === "win32" ? 120_000 : 30_000,
-  },
 });

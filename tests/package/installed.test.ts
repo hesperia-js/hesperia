@@ -100,6 +100,14 @@ test("packed packages serve a custom backend data flow in all three browser engi
     );
 
     await writeFile(
+      join(application, "src/routes/+route.ts"),
+      await readFile(
+        new URL("./fixtures/installed-app/src/routes/+route.ts", import.meta.url),
+        "utf8",
+      ),
+    );
+
+    await writeFile(
       join(application, "api.ts"),
       await readFile(new URL("./fixtures/installed-app/api.ts", import.meta.url), "utf8"),
     );

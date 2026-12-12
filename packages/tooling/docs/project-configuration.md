@@ -30,7 +30,7 @@ To produce a target-bound browser/static build, declare the target in the projec
 }
 ```
 
-The production build captures the scanned page routes, managed assets, and public files for the browser/static host. It requires at least one filesystem page. Preview uses the captured routes to return a 404 for an unmatched document request. Omitting `target` retains the existing browser build format. Development continues to use the browser development host.
+The production build captures the scanned page routes, managed assets, and public files for the browser/static host. It requires at least one filesystem page. Preview uses the captured routes to return a 404 for an unmatched document request. Every new production build requires an explicit `target`. Existing legacy browser build records can still be served through `readBuild` and `createHost`; this compatibility does not permit new targetless production builds. Development continues to use the browser development host.
 
 Each Page needs five explicit render constraints inherited from its route declarations. For a browser/static build, a root `src/routes/+route.ts` can supply them:
 

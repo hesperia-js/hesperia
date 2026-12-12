@@ -2,7 +2,17 @@ import { afterEach, expect, test } from "bun:test";
 import { readPinnedAeoliaVersion } from "./package-manifest.ts";
 import { suppliedReleaseArchive } from "./release-candidate.ts";
 import { createRequire } from "node:module";
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import {
+  copyFile,
+  cp,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -203,6 +213,10 @@ test("packed tooling and hosting serve captured assets at root and a nested moun
     join(application, "src/routes/early/+page.tsx"),
   );
 
+  await cp(join(hostingFixtures, "v1-capture-http"), join(application, ".hesperia", "build"), {
+    recursive: true,
+  });
+
   await writeFile(
     join(application, "serve-build.ts"),
     await readFile(join(import.meta.dir, "fixtures", "hosting-consumer-server.ts"), "utf8"),
@@ -224,6 +238,7 @@ test("packed tooling and hosting serve captured assets at root and a nested moun
     readonly rootURL: string;
     readonly dashboardURL: string;
     readonly hosting: {
+      readonly version: 1;
       readonly mode: "production";
       readonly standaloneMountURL: string;
       readonly assets: readonly {
@@ -233,6 +248,8 @@ test("packed tooling and hosting serve captured assets at root and a nested moun
       }[];
     };
   };
+
+  expect(serving.hosting.version).toBe(1);
 
   expect(serving.hosting.mode).toBe("production");
 

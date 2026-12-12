@@ -11,6 +11,7 @@ import { compile } from "../../packages/compiler/src/index.ts";
 import { ProjectError } from "../../packages/tooling/src/project.ts";
 import { buildInProjectProcess } from "../../packages/tooling/src/project-worker-client.ts";
 import { mount } from "hesperia/runtime";
+import { writeBrowserStaticPage } from "../tooling/browser-static-fixture.ts";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "../tooling/fixture-dependencies.ts";
 import { installHistoryCloneAdapter } from "../routing/history-platform.ts";
 
@@ -686,10 +687,8 @@ void assertNativeEffectHelperTypes;
 
     await writeFile(shellFilename, await readFile(join(importedApiFixtures, "app.tsx"), "utf8"));
 
-    await mkdir(join(root, "src/routes"), { recursive: true });
-
-    await writeFile(
-      join(root, "src/routes/+page.tsx"),
+    await writeBrowserStaticPage(
+      root,
       await readFile(join(importedApiFixtures, "src/routes/+page.tsx"), "utf8"),
     );
 
@@ -1567,6 +1566,8 @@ test("public Elysia configuration rejects Eden-reserved subscribe routes", async
 
     await mkdir(sourceDirectory, { recursive: true });
 
+    await writeBrowserStaticPage(root);
+
     await writeFile(
       join(sourceDirectory, "client.ts"),
       `import { treaty } from "@elysia/eden";
@@ -1580,7 +1581,7 @@ export const api = withAeolia(treaty<App>("http://127.0.0.1:1"));
       join(root, "hesperia.config.ts"),
       `import { defineConfig } from "@hesperia/tooling";
 import { elysia } from "@hesperia/elysia";
-export default defineConfig({ plugins: [elysia({ serverModule: "./src/server.ts", appExport: "app" })] });
+export default defineConfig({ target: { version: 1, runtime: "browser", profile: "static" }, plugins: [elysia({ serverModule: "./src/server.ts", appExport: "app" })] });
 `,
     );
 
@@ -1813,11 +1814,13 @@ export const api = withAeolia(client);
 
         await mkdir(sourceDirectory, { recursive: true });
 
+        await writeBrowserStaticPage(root);
+
         await writeFile(
           join(root, "hesperia.config.ts"),
           `import { defineConfig } from "@hesperia/tooling";
 import { elysia } from "@hesperia/elysia";
-export default defineConfig({ plugins: [elysia({ serverModule: "./src/server.ts", appExport: "app" })] });
+export default defineConfig({ target: { version: 1, runtime: "browser", profile: "static" }, plugins: [elysia({ serverModule: "./src/server.ts", appExport: "app" })] });
 `,
         );
 

@@ -22,6 +22,7 @@ import {
   buildInProjectProcess,
   editorInProjectProcess,
 } from "../../packages/tooling/src/project-worker-client.ts";
+import { writeBrowserStaticPage } from "./browser-static-fixture.ts";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
 
 const roots: string[] = [];
@@ -121,6 +122,8 @@ test("configured Elysia App raw analysis compiles and consumes associated route 
 
   await mkdir(join(root, "src"), { recursive: true });
 
+  await writeBrowserStaticPage(root);
+
   const serverFilename = join(root, "src/server.ts");
 
   const serverEntryFilename = join(root, "src/server-entry.ts");
@@ -196,6 +199,7 @@ const binding = {
 };
 const configured = configuredElysiaProjectPlugin(binding);
 export default defineConfig({
+  target: { version: 1, runtime: "browser", profile: "static" },
   plugins: [{
     ...configured,
     async analyzeProject(input) {
@@ -343,6 +347,8 @@ async function configuredElysiaEffectsFixture() {
 
   await mkdir(join(root, "src"), { recursive: true });
 
+  await writeBrowserStaticPage(root);
+
   const serverFilename = join(root, "src/server.ts");
 
   const selectorsFilename = join(root, "src/selectors.ts");
@@ -422,7 +428,7 @@ throw new Error("R16_EFFECT_SERVER_MUST_NOT_EXECUTE");
       `
 import { defineConfig } from "@hesperia/tooling";
 import { elysia } from "@hesperia/elysia";
-export default defineConfig({ plugins: [elysia({
+export default defineConfig({ target: { version: 1, runtime: "browser", profile: "static" }, plugins: [elysia({
   serverModule: "./src/server.ts", appExport: "app", serverEffectsExport: "effects",
   ${client ? 'clientEffectsModule: "./src/client-effects.ts", clientEffectsExport: "effects",' : ""}
 })${transformPlugin}] });
@@ -686,7 +692,7 @@ export const effects = [${effect("select")}];
     `
 import { defineConfig } from "@hesperia/tooling";
 import { elysia } from "@hesperia/elysia";
-export default defineConfig({ plugins: [elysia({
+export default defineConfig({ target: { version: 1, runtime: "browser", profile: "static" }, plugins: [elysia({
   serverModule: "./src/server.ts", appExport: "app", serverEffectsExport: "effects",
   clientEffectsModule: "./src/client-effects.ts",
 })] });
@@ -722,6 +728,8 @@ test("configured public Elysia analysis rejects reserved route segments and stre
   await linkFrameworkPackages(root, { elysia: true, eden: true, elysiaAdapter: true });
 
   await mkdir(join(root, "src"), { recursive: true });
+
+  await writeBrowserStaticPage(root);
 
   await writeFile(
     join(root, "src/server.ts"),
@@ -776,6 +784,7 @@ export default function AppShell() {
     `import { defineConfig } from "@hesperia/tooling";
 import { elysia } from "@hesperia/elysia";
 export default defineConfig({
+  target: { version: 1, runtime: "browser", profile: "static" },
   plugins: [elysia({ serverModule: "./src/server.ts", appExport: "app" })],
 });
 `,
@@ -887,12 +896,19 @@ async function runPluginDependencyBuild(root: string, pluginConfiguration: strin
 
   await mkdir(join(root, "src"), { recursive: true });
 
+  await writeBrowserStaticPage(root);
+
   await writeFile(
     join(root, "app.tsx"),
     "export default function App() { return <html><head></head><body>ok</body></html>; }",
   );
 
   const hookLog = join(root, "plugin-hooks.txt");
+
+  const targetConfiguration = pluginConfiguration.replace(
+    "defineConfig({",
+    'defineConfig({ target: { version: 1, runtime: "browser", profile: "static" },',
+  );
 
   const config = [
     'import { appendFile } from "node:fs/promises";',
@@ -912,7 +928,7 @@ async function runPluginDependencyBuild(root: string, pluginConfiguration: strin
   ]
     .join("\n")
     .replace("__HOOK_LOG__", JSON.stringify(hookLog))
-    .replace("__PLUGIN_CONFIGURATION__", pluginConfiguration);
+    .replace("__PLUGIN_CONFIGURATION__", targetConfiguration);
 
   await writeFile(join(root, "hesperia.config.ts"), config);
 
@@ -1053,7 +1069,31 @@ test("analyzeProject consumes a pinned server root and emits its declared browse
 
   await linkFrameworkPackages(root);
 
-  await mkdir(join(root, "src"), { recursive: true });
+  await mkdir(join(root, "src", "routes"), { recursive: true });
+
+  await writeFile(
+    join(root, "src", "routes", "+page.tsx"),
+    `export default function Page() {
+  return <main>Plugin analysis</main>;
+}
+`,
+  );
+
+  await writeFile(
+    join(root, "src", "routes", "+route.ts"),
+    `import { route } from "hesperia/routing";
+
+export default route({
+  render: {
+    clientRender: "required",
+    ssr: "forbidden",
+    stream: "forbidden",
+    ssg: "forbidden",
+    hydration: "forbidden",
+  },
+});
+`,
+  );
 
   const appFilename = join(root, "app.tsx");
 
@@ -1140,7 +1180,10 @@ const leaseProbe: Plugin = {
     return {};
   },
 };
-export default defineConfig({ plugins: [plugin, leaseProbe] });
+export default defineConfig({
+  target: { version: 1, runtime: "browser", profile: "static" },
+  plugins: [plugin, leaseProbe],
+});
 `;
 
   await writeFile(join(root, "hesperia.config.ts"), config);
@@ -1806,6 +1849,8 @@ test("a configured analysis hook is cancelled with its project-worker operation"
 
   await mkdir(join(root, "src"), { recursive: true });
 
+  await writeBrowserStaticPage(root);
+
   const started = join(root, "hook-started.txt");
 
   await writeFile(
@@ -1815,7 +1860,7 @@ test("a configured analysis hook is cancelled with its project-worker operation"
 
   await writeFile(
     join(root, "hesperia.config.ts"),
-    `import { writeFile } from "node:fs/promises"; import { defineConfig } from "@hesperia/tooling"; export default defineConfig({ plugins: [{ name: "slow", async analyzeProject() { await writeFile(${JSON.stringify(started)}, "yes"); await new Promise(() => {}); return {}; } }] });`,
+    `import { writeFile } from "node:fs/promises"; import { defineConfig } from "@hesperia/tooling"; export default defineConfig({ target: { version: 1, runtime: "browser", profile: "static" }, plugins: [{ name: "slow", async analyzeProject() { await writeFile(${JSON.stringify(started)}, "yes"); await new Promise(() => {}); return {}; } }] });`,
   );
 
   const controller = new AbortController();
