@@ -29,6 +29,7 @@ import {
 import {
   canonicalDebugSidecar,
   encodeCanonicalModule,
+  inspectCanonicalSource,
   type CanonicalDebugSidecar,
   type CanonicalModule,
   type CompilerDiagnostic,
@@ -126,6 +127,19 @@ export interface ModuleAnalysis {
 
 /** Share compiler validation and authored diagnostics with checking and editor snapshots. */
 export function analyzeModule(source: string, options: CompileOptions = {}): ModuleAnalysis {
+  return analyzeSource(source, options, true);
+}
+
+/** @internal Capability traversal reads only canonical bindings, diagnostics and locations. */
+export function analyzeCapabilitySource(source: string, options: CompileOptions): ModuleAnalysis {
+  return analyzeSource(source, options, false);
+}
+
+function analyzeSource(
+  source: string,
+  options: CompileOptions,
+  includeSvg: boolean,
+): ModuleAnalysis {
   const filename = options.filename ?? "module.tsx";
   const diagnostics: CompilerDiagnostic[] = [];
   const normalized = transformSync(filename, source, {
@@ -205,16 +219,30 @@ export function analyzeModule(source: string, options: CompileOptions = {}): Mod
 
   const semanticHash = sha256(encodeCanonicalModule(ir));
   const semantics = resolveModuleSemantics(ir);
+  const { debug, mayHaveSvgFacts } = inspectCanonicalSource(ir);
 
   return {
     normalized,
     authoredSourceDigest: sha256(source),
     mapOffset: authoredOffset,
-    svgFacts: collectCanonicalSvgFacts(
-      ir,
-      svgSourceRangeResolver(filename, source, normalized.code, normalized.map, parsed.program),
-      ir.diagnostics,
-    ),
+    ...(includeSvg
+      ? {
+          svgFacts:
+            mayHaveSvgFacts || ir.diagnostics.length
+              ? collectCanonicalSvgFacts(
+                  ir,
+                  svgSourceRangeResolver(
+                    filename,
+                    source,
+                    normalized.code,
+                    normalized.map,
+                    program,
+                  ),
+                  ir.diagnostics,
+                )
+              : { availability: "available" as const, roots: [], unknowns: [] },
+        }
+      : {}),
     result: {
       code: "",
       map: normalized.map,
@@ -222,7 +250,7 @@ export function analyzeModule(source: string, options: CompileOptions = {}): Mod
       diagnostics,
       semanticHash,
       semantics,
-      debug: authoredDebug(ir, authoredOffset),
+      debug: authoredDebug(debug, authoredOffset),
     },
   };
 }
@@ -633,11 +661,9 @@ function isLegacyClientNavigationCall(
 }
 
 function authoredDebug(
-  ir: CanonicalModule,
+  debug: CanonicalDebugSidecar,
   mapOffset: (offset: number) => number,
 ): CanonicalDebugSidecar {
-  const debug = canonicalDebugSidecar(ir);
-
   return {
     ...debug,
     spans: Object.fromEntries(

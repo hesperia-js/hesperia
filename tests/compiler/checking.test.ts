@@ -468,17 +468,35 @@ export function choose(flag: boolean) {
   }
 }
 
+function label(input: unknown) { return String(Boolean(input)); }
+export function Deferred() {
+  return <main>{label(() => { return <svg id="child"><path d="M0 0 L1 1" /></svg>; })}</main>;
+}
+
 export function Diagram() {
   return <svg on:click={() => {
     probe(() => { return <svg id="deferred"><circle /></svg>; });
   }}><foreignObject><svg><path d="M0 0 L1 1" /></svg></foreignObject></svg>;
 }`;
-  const session = await openCheckingProject([{ filename, source }]);
+  const plain = "ordinary-module.ts";
+  const session = await openCheckingProject([
+    { filename, source },
+    {
+      filename: plain,
+      source:
+        "export function sum(values: number[]) { let n = 0; for (const item of values) n += item; return n; }",
+    },
+  ]);
 
   try {
     expect(session.result.diagnostics.filter((item) => item.severity === "error")).toStrictEqual(
       [],
     );
+    expect(session.analyses.get(plain)?.svgFacts).toStrictEqual({
+      availability: "available",
+      roots: [],
+      unknowns: [],
+    });
     const facts = session.analyses.get(filename)?.svgFacts;
 
     if (!facts || facts.availability !== "available") throw new Error("Missing checked SVG sites");
@@ -505,7 +523,15 @@ export function Diagram() {
     }
 
     expect(branches.size).toBe(5);
-    expect(facts.roots).toHaveLength(10);
+    expect(facts.roots).toHaveLength(11);
+    const child = facts.roots.find(
+      (root) => root.span?.start === source.indexOf('<svg id="child">'),
+    );
+
+    expect(child?.branches[0]?.pathSites[0]?.segmentCount).toBe(1);
+    expect(child?.branches[0]?.runtimeExtent.unknowns).toContainEqual(
+      expect.objectContaining({ reason: "dynamic-child" }),
+    );
     const deferred = facts.roots.find(
       (root) => root.span?.start === source.indexOf('<svg id="deferred">'),
     );

@@ -1235,6 +1235,7 @@ test(
         '<svg:image href="data:image/png;base64,SGVsbG8=#preview"/>',
         '<svg:image xlink:href="data:application/octet-stream,%41%42#preview"/>',
         '<svg:image href="/icons/pixel.png"/>',
+        '<svg:image href="d&#x9;ata:,abc"/>',
         "</svg:svg>",
         "<!--epilog-->",
         "<?tool data?>",
@@ -1276,16 +1277,18 @@ export default function App() { return <html><head /><body><main><Panel title="c
     expect(markupFacts?.availability).toBe("available");
 
     expect(markupFacts?.roots[0]?.branches[0]).toMatchObject({
-      knownElementSites: 6,
+      knownElementSites: 7,
       pathSites: [{ status: "complete", segmentCount: 1 }],
       imageSites: [
         { status: "inline-data", payloadOctets: 5 },
         { status: "inline-data", payloadOctets: 2 },
         { status: "external" },
+        { status: "unknown", unknownReason: "unsupported-inline-data-url" },
       ],
     });
 
     expect(markupFacts?.roots[0]?.branches[0]?.imageSites[2]).not.toHaveProperty("payloadOctets");
+    expect(markupFacts?.roots[0]?.branches[0]?.imageSites[3]).not.toHaveProperty("payloadOctets");
 
     const editorSource = [
       'import Icon from "./icon.svg" with { type: "svg" };',

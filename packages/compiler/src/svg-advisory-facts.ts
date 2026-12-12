@@ -383,9 +383,14 @@ function canonicalSvgFacts(
         addSourceExtentUnknown(branch, reason);
         addExtentUnknown(branch, reason);
       }
-      // Retain a canonical raw-HTML host as a source site without interpreting its replacement.
 
+      // Callback bodies can contain independent SVG roots. Never parse the runtime HTML string.
       if (kind === "raw-html" && value.host != null) visit(value.host, context);
+      visit(kind === "dynamic-child" ? value.expression : value.html, {
+        ...context,
+        root: undefined,
+        runtimeUnknowns: [...(context.runtimeUnknowns ?? []), reason],
+      });
       return;
     }
 
@@ -993,11 +998,20 @@ function decodedInlineDataUrlOctets(
   value: string,
 ): { kind: "none" } | { kind: "unknown" } | { kind: "known"; octets: number } {
   if (!/^data:/iu.test(value)) {
-    let prefixLength = 0;
+    // URL parsing trims leading controls and ignores tabs and newlines within a scheme.
+    let matched = 0;
 
-    while (prefixLength < value.length && value.charCodeAt(prefixLength) <= 0x20) prefixLength++;
+    for (let index = 0; index < value.length; index++) {
+      const code = value.charCodeAt(index);
 
-    return /^data:/iu.test(value.slice(prefixLength)) ? { kind: "unknown" } : { kind: "none" };
+      if ((matched === 0 && code <= 0x20) || code === 9 || code === 10 || code === 13) continue;
+
+      if (value[index]!.toLowerCase() !== "data:"[matched]) break;
+
+      if (++matched === 5) return { kind: "unknown" };
+    }
+
+    return { kind: "none" };
   }
 
   if (value.charCodeAt(value.length - 1) <= 0x20) return { kind: "unknown" };
