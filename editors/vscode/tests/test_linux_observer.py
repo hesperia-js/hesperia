@@ -772,6 +772,34 @@ libc.pthread_exit(None)
                     self.assertFalse(generation.check_exit())
                     self.assertEqual(generation._complete_sample(), retained_sample)
 
+                    # Repeat the same executable loss after the observer has confirmed
+                    # this Host's native stop. Keep the original live pidfd throughout.
+                    with mock.patch.object(os, "readlink", side_effect=lose_executable_while_live):
+                        installed_eslint.observe_roles(
+                            observer, expected, generations, roles, {}, preferred_pid=pid,
+                            confirmed_oxlint_host=generation,
+                        )
+
+                    self.assertFalse(observer.pidfd_ready(pidfd))
+                    self.assertFalse(generation.qualify_after_exec(transition))
+                    self.assertEqual(generation._terminal_sample, retained_sample)
+                    observation = generation.observedOxlintPostStopRecheck
+                    self.assertFalse(observation["originalPidfdReady"])
+                    for identity in (observation["kernelIdentity"], observation["secondKernelIdentity"]):
+                        for field in ("pid", "tgid", "ppid", "startTicks"):
+                            self.assertEqual(identity[field], initial[field])
+
+                    installed_eslint.observe_roles(
+                        observer, expected, generations, roles, {}, preferred_pid=pid,
+                        confirmed_oxlint_host=generation,
+                    )
+                    self.assertIsNone(generation.installedIncompleteExecutableSample)
+                    self.assertIs(generation.observedOxlintPostStopRecheck, observation)
+                    self.assertGreater(generation.sample_started_ns, retained_sample[1])
+                    self.assertTrue(generation.qualify_after_exec(transition))
+                    retained_sample = generation._complete_sample()
+                    self.assertIsNotNone(retained_sample)
+
                 def exit_at_real_executable_readlink(path: object, *args: object, **kwargs: object) -> str:
                     nonlocal readlink_calls, readlink_errno, live_identity_at_readlink
 

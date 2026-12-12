@@ -972,6 +972,7 @@ def observe_roles(
     normal_stop: tuple[Any, Any] | None = None,
     *,
     trace_directory: pathlib.Path | None = None,
+    confirmed_oxlint_host: Any = None,
 ) -> None:
     try:
         host_generation = read_host_generation(pathlib.Path(expected["hostPidFile"]))
@@ -1078,7 +1079,12 @@ def observe_roles(
                             )
 
                     if incomplete is not None and roles.get("extension-host") == pid:
-                        if expected.get("nativeRole") == "oxlint-language-server":
+                        if expected.get("nativeRole") == "oxlint-language-server" and (
+                            confirmed_oxlint_host is not generation
+                            or generation.parent_transitions
+                            or role_for(proc, expected, host_generation) != "extension-host"
+                            or not incomplete.get("postStopRecheck", {}).get("liveRecoveryAllowed")
+                        ):
                             raise observer.CaptureError(
                                 f"Installed Oxlint Extension Host regained a live image after terminal evidence: PID {pid}"
                             )
@@ -1156,6 +1162,7 @@ def observe_roles(
                     ) from error
 
                 terminal = None
+                pending_recheck = None
 
                 if oxlint_host:
                     stage = "installed Oxlint Extension Host terminal executable recheck"
@@ -1164,7 +1171,7 @@ def observe_roles(
                         terminal = observer.read_proc_kernel_identity(pid, stage, allow_terminal=True)
                     except (FileNotFoundError, ProcessLookupError):
                         if not generation.check_exit():
-                            raise error
+                            pending_recheck = {"kernelIdentity": None, "liveRecoveryAllowed": True}
                     else:
                         observer.validate_retained_generation(terminal, pid, generation.start_ticks, stage)
 
@@ -1173,9 +1180,17 @@ def observe_roles(
 
                         if terminal["state"] not in {"Z", "X", "x"}:
                             if not generation.check_exit():
-                                raise error
+                                pending_recheck = {"kernelIdentity": terminal, "liveRecoveryAllowed": True}
 
                             terminal = None
+
+                    if pending_recheck is not None:
+                        prior = getattr(generation, "installedIncompleteExecutableSample", None)
+
+                        if confirmed_oxlint_host is not generation or (
+                            prior is not None and not prior.get("postStopRecheck", {}).get("liveRecoveryAllowed")
+                        ):
+                            raise error
 
                 # Losing /proc/exe can precede PIDFD readiness. This retains only the
                 # prior full image for the later raw exec and exit check.
@@ -1188,6 +1203,17 @@ def observe_roles(
 
                 if oxlint_host:
                     generation.installedIncompleteExecutableSample["terminalKernelIdentity"] = terminal
+
+                if pending_recheck is not None:
+                    generation.installedIncompleteExecutableSample["postStopRecheck"] = pending_recheck
+
+                    if not hasattr(generation, "observedOxlintPostStopRecheck"):
+                        generation.observedOxlintPostStopRecheck = {
+                            "stage": error.stage,
+                            "kernelIdentity": dict(error.proc),
+                            "secondKernelIdentity": pending_recheck["kernelIdentity"],
+                            "originalPidfdReady": False,
+                        }
 
                 generation.check_exit()
             except observer.ZombieProcSample as error:
@@ -1212,6 +1238,13 @@ def observe_roles(
                         expected=expected,
                         sample_started_ns=gui_sample_started_ns,
                     )
+
+                    if confirmed_oxlint_host is generation:
+                        incomplete = getattr(generation, "installedIncompleteExecutableSample", None)
+                        recheck = incomplete.get("postStopRecheck") if incomplete is not None else None
+
+                        if recheck is not None:
+                            recheck["liveRecoveryAllowed"] = False
                 elif not generation.check_exit():
                     raise observer.CaptureError(
                         f"Installed editor process {pid} zombie has no unique retained role before pidfd readiness "
@@ -1792,10 +1825,16 @@ def run_traced(
                     native_stop.pair if native_stop is not None
                     and native_stop.evidence is None and native_stop.error is None else None
                 )
+                confirmed_oxlint_host = (
+                    native_stop.pair[0]
+                    if native_stop is not None and native_stop.pair is not None
+                    and native_stop.evidence is not None and native_stop.error is None else None
+                )
+
                 try:
                     observe_roles(
                         observer, expected_roles, generations, roles, tid_groups, preferred_pid,
-                        pending_stop, trace_directory=trace_directory,
+                        pending_stop, trace_directory=trace_directory, confirmed_oxlint_host=confirmed_oxlint_host,
                     )
                 except observer.CaptureError as error:
                     observation_error = str(error)
@@ -2148,6 +2187,10 @@ def run_traced(
                     observer.terminal_image_after_exec(retained_host, latest_host_exec, trace, tid_groups)
 
                 host["verifiedIncompleteExecutableSample"] = incomplete_host_sample
+
+            post_stop_recheck = getattr(retained_host, "observedOxlintPostStopRecheck", None)
+            if post_stop_recheck is not None:
+                host["observedOxlintPostStopRecheck"] = post_stop_recheck
 
             observer.require_traced_ancestor(host["pid"], code_gui_pid, trace, tid_groups)
             for role in ("hesperia-language-server", native_role):
