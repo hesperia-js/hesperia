@@ -39,6 +39,16 @@ test("explicit route loader checking retains the authored configuration and patt
   expect(view.mapOffset(generated)).toBe(position);
 });
 
+test("adjacent route statements capture one configuration", () => {
+  const source =
+    "import { route } from 'hesperia/routing';export default route<'/x'>({ load: () => 1 });";
+  const view = checkingView(source, "src/routes/x/+route.ts", false);
+  const capture = checkingViewRouteLoadCapture(view);
+
+  expect(capture?.complete).toBe(true);
+  expect(capture?.projections).toHaveLength(1);
+});
+
 test("explicit tag type arguments are not rewritten as route patterns", () => {
   const source =
     "import { route } from 'hesperia/routing'; type Tags = readonly ['news']; export default route<Tags>({ tags: ['news'] });";
@@ -272,6 +282,51 @@ test("Page.Props checks selected own and ancestor route loader values", async ()
       filename: "src/routes/users/[id]/+page.tsx",
       source:
         "import type { Page } from 'hesperia'; export default function UserPage(props: Page.Props) { const root: 'root' = props.routeData['/']().root; const count: 7 = props.routeData['/users']().count; const missing: undefined = props.routeData['/users']().missing; const own: 'own' = props.routeData['/users/[id]']().item; return <span>{root}{count}{String(missing)}{own}</span>; }",
+    },
+  ];
+  const result = await checkProjectModules(modules, { root });
+
+  expect(result.diagnostics).toStrictEqual([]);
+});
+
+test("explicit route patterns retain loader results across aliases without narrowing tags or loader arguments", async () => {
+  const modules = [
+    { filename: "src/pattern.ts", source: "export type Pattern = '/users/[id]';" },
+    {
+      filename: "src/routes/+route.ts",
+      source:
+        "import { route } from 'hesperia/routing';export default route<'/'>({ load: () => 'root' as const });",
+    },
+    {
+      filename: "src/routes/users/+route.ts",
+      source:
+        "type Pattern = '/users';export default route<Pattern>({ load: () => 7 as const }); import { route } from 'hesperia/routing';",
+    },
+    {
+      filename: "src/routes/users/[id]/+route.ts",
+      source: `import { route } from "hesperia/routing";
+import type { Pattern } from "../../../pattern.ts";
+export default route<Pattern>({ load: ({ request }) => ({ item: "own" as const, path: request.url }) });`,
+    },
+    {
+      filename: "src/routes/users/[id]/+page.tsx",
+      source: `import type { Page } from "hesperia";
+export default function Screen(props: Page.Props) {
+  const root: "root" = props.routeData["/"]();
+  const count: 7 = props.routeData["/users"]();
+  const item: "own" = props.routeData["/users/[id]"]().item;
+  return <span>{root}{count}{item}</span>;
+}`,
+    },
+    {
+      filename: "src/routes/news/+route.ts",
+      source:
+        "import { route } from 'hesperia/routing'; type Tags = readonly ['news']; export default route<Tags>({ tags: ['news'], load: () => 1 });",
+    },
+    {
+      filename: "src/routes/status/+route.ts",
+      source:
+        "import { route } from 'hesperia/routing'; const loader = () => 1; export default route<typeof loader>({ load: loader });",
     },
   ];
   const result = await checkProjectModules(modules, { root });

@@ -60,6 +60,7 @@ interface RouteLoaderCandidate {
   readonly typeArguments: Syntax;
   readonly pattern: Syntax;
   readonly identifier: string;
+  readonly explicit?: { readonly argument: string; readonly result: string };
   readonly argumentRange: RouteLoaderReplacementRange;
 }
 
@@ -130,16 +131,18 @@ export function checkingView(
         end: candidate.bindingStart,
         routeLoaderConfigBinding: candidate,
       },
-      {
+      candidate.argumentRange,
+    );
+
+    if (!candidate.explicit)
+      routeLoaderRanges.push({
         start: candidate.typeArguments.start,
         end: candidate.typeArguments.end,
         routeLoaderTypeArguments: {
           identifier: candidate.identifier,
           patternEnd: candidate.pattern.end,
         },
-      },
-      candidate.argumentRange,
-    );
+      });
   }
 
   const handlerContextRanges = resolveNativeHandlerRanges(
@@ -240,6 +243,15 @@ export function checkingView(
 
       if (range.start === range.end && range.routeLoaderConfigBinding) {
         const candidate = range.routeLoaderConfigBinding;
+        const explicit = candidate.explicit;
+        const declaration = 'import("hesperia/routing").Route.Declaration';
+
+        if (explicit)
+          parts.push(
+            literal(`\ntype ${explicit.argument} = `, range.start),
+            copySource(candidate.pattern.start, candidate.pattern.end),
+            literal(";", candidate.pattern.end),
+          );
 
         parts.push(
           literal(`\nconst ${candidate.identifier} = (`, range.start),
@@ -250,13 +262,27 @@ export function checkingView(
             context,
             candidate.argumentRange,
           ),
-          literal(
-            ') satisfies import("hesperia/routing").Route.Declaration<',
-            candidate.configuration.end,
-          ),
-          copySource(candidate.pattern.start, candidate.pattern.end),
-          literal(">;\n", candidate.pattern.end),
         );
+
+        if (explicit) {
+          // Only the checker can distinguish an imported pattern from a tag tuple or loader type.
+          const { argument, result } = explicit;
+
+          parts.push(
+            literal(
+              `) satisfies ([${argument}] extends [infer P extends string] ? ${declaration}<P> : ` +
+                `${declaration} & ([${argument}] extends [readonly string[]] ? { readonly tags: ${argument} } : { readonly load: ${argument} }));\n` +
+                `declare function ${result}<D>(value: D): [${argument}] extends [string] ? D & { readonly load: typeof ${candidate.identifier}.load } : D;\n`,
+              candidate.configuration.end,
+            ),
+          );
+        } else {
+          parts.push(
+            literal(`) satisfies ${declaration}<`, candidate.configuration.end),
+            copySource(candidate.pattern.start, candidate.pattern.end),
+            literal(">;\n", candidate.pattern.end),
+          );
+        }
       } else if (range.start === range.end) {
         if (range.prefix) parts.push(literal(range.prefix, range.start));
 
@@ -484,10 +510,19 @@ export function checkingView(
       if (selected.start < cursor) continue;
 
       if (replacement.kind === "route") {
-        result.push(
-          copy(cursor, selected.start, undefined, context),
-          copy(selected.start, selected.end, undefined, context),
-        );
+        const { call, explicit } = replacement.candidate;
+
+        if (explicit) {
+          result.push(
+            copy(cursor, call.start, undefined, context),
+            literal(explicit.result + "(", call.start - 1),
+            copy(call.start, call.end, undefined, context),
+            literal(")", call.end),
+            copy(call.end, selected.end, undefined, context),
+          );
+        } else {
+          result.push(copy(cursor, selected.end, undefined, context));
+        }
       } else {
         result.push(copy(cursor, selected.start, excludedRange, context), jsx(selected, context));
       }
@@ -637,10 +672,10 @@ interface RouteLoaderReplacementRange extends CheckingReplacementRange {
 }
 
 function collectRouteLoaderCandidates(root: Syntax, source: string): RouteLoaderCandidate[] {
-  const routeBindings = new Map<string, number[]>();
+  const routeBindings = new Set<string>();
   const body = nodes(root.body);
 
-  for (const [statementIndex, statement] of body.entries()) {
+  for (const statement of body) {
     if (statement.type !== "ImportDeclaration" || statement.importKind === "type") continue;
     if (node(statement.source)?.value !== "hesperia/routing") continue;
 
@@ -652,12 +687,7 @@ function collectRouteLoaderCandidates(root: Syntax, source: string): RouteLoader
       const localName = typeof local?.name === "string" ? local.name : undefined;
       const importedName = typeof imported?.name === "string" ? imported.name : localName;
 
-      if (importedName === "route" && localName) {
-        const positions = routeBindings.get(localName) ?? [];
-
-        positions.push(statementIndex);
-        routeBindings.set(localName, positions);
-      }
+      if (importedName === "route" && localName) routeBindings.add(localName);
     }
   }
 
@@ -680,11 +710,7 @@ function collectRouteLoaderCandidates(root: Syntax, source: string): RouteLoader
 
     if (call?.type !== "CallExpression" || callee?.type !== "Identifier") continue;
 
-    if (
-      typeof callee.name !== "string" ||
-      !(routeBindings.get(callee.name) ?? []).some((index) => index < statementIndex)
-    )
-      continue;
+    if (typeof callee.name !== "string" || !routeBindings.has(callee.name)) continue;
 
     const arguments_ = nodes(call.arguments);
     const configuration = arguments_.length === 1 ? arguments_[0] : undefined;
@@ -695,16 +721,30 @@ function collectRouteLoaderCandidates(root: Syntax, source: string): RouteLoader
     if (!configuration || configuration.type !== "ObjectExpression" || !typeArguments || !pattern)
       continue;
 
-    if (pattern.type !== "TSLiteralType" || typeof node(pattern.literal)?.value !== "string")
+    const literal =
+      pattern.type === "TSLiteralType" && typeof node(pattern.literal)?.value === "string";
+
+    if (
+      !literal &&
+      !nodes(configuration.properties).some((property) => {
+        const key = node(property.key);
+
+        return !property.computed && (key?.name === "load" || key?.value === "load");
+      })
+    )
       continue;
 
-    let identifier = "__hesperia_checking_route_config_" + identifierIndex++;
+    const freshName = (role: string): string => {
+      let name = "__hesperia_checking_route_" + role + "_" + identifierIndex++;
 
-    while (identifiers.has(identifier) || source.includes(identifier))
-      identifier = "__hesperia_checking_route_config_" + identifierIndex++;
+      while (identifiers.has(name) || source.includes(name))
+        name = "__hesperia_checking_route_" + role + "_" + identifierIndex++;
 
-    identifiers.add(identifier);
+      identifiers.add(name);
 
+      return name;
+    };
+    const identifier = freshName("config");
     const bindingStart = body[statementIndex - 1]?.end ?? 0;
     const argumentRange: RouteLoaderReplacementRange = {
       start: configuration.start,
@@ -720,6 +760,9 @@ function collectRouteLoaderCandidates(root: Syntax, source: string): RouteLoader
       typeArguments,
       pattern,
       identifier,
+      ...(literal
+        ? {}
+        : { explicit: { argument: freshName("argument"), result: freshName("result") } }),
       argumentRange,
     });
   }
