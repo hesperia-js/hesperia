@@ -1,7 +1,7 @@
 import { join, resolve as resolvePath } from "node:path";
 import { absolutePathKey as key } from "./utils.ts";
 import { parseSync } from "oxc-parser";
-import { analyzeModule } from "./compilation.ts";
+import { analyzeCapabilitySource } from "./compilation.ts";
 import { ModuleResolver } from "./module-resolution.ts";
 import { enumerateFiniteImportSpecifiers, enumerateFiniteStrings } from "./finite-imports.ts";
 import {
@@ -371,7 +371,7 @@ class SourceTable {
 
     if (existing) return existing;
 
-    const analysis = analyzeModule(source.source, {
+    const analysis = analyzeCapabilitySource(source.source, {
       filename: source.filename,
       documentShell: sourceKey === key(join(this.#root, "app.tsx")),
     });

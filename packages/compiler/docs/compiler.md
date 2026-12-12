@@ -120,3 +120,13 @@ Extracted route guards can also import finite TypeScript targets lazily. The com
 `analyzeRouteModule` reports `tagProjection` for a statically inspected route declaration. It returns `none` when the route has no `tags` field, `literal` for an array of nonempty string literals, and `unproved` for a tag declaration it cannot establish as literal. Literal values retain their exact spelling and first-seen order; duplicate values are removed. The result and its tag array are readonly.
 
 This projection does not publish tags or run a static loader. Static generation, dynamic loader tags, and provider invalidation require separate integration.
+
+## Static SVG facts
+
+Use `analyzeModule` from `@hesperia/compiler/tooling` to inspect the optional `svgFacts` on a module analysis. Each SVG root has its own branches. Read `knownElementSites` within a branch and check `sourceExtent.complete` before treating its list as exhaustive. A spread, a component or dynamic content can leave part of the source unknown. The compiler never runs a component to count SVG elements. Repetition and browser rendering cost remain unknown.
+
+For each literal `path`, `segmentCount` counts drawing commands, including implicit lines after the first coordinate pair of a move. It excludes moves and closes. For example, `M0 0 4 0 4 4 Z` has two segments. A malformed or dynamic value has no count. An inline `image` can report `payloadOctets` for its decoded data URL body. External references have no byte count and the collector makes no network requests. An unsupported encoding leaves the size unknown.
+
+Tooling calls `collectMarkupSvgFacts` from the same compiler entry point after parsing and validating an imported SVG. The function accepts parsed nodes. It performs no admission checks. Check `availability` before reading the result. An unavailable analysis and an available analysis with no SVG roots have different meanings.
+
+`editorInProjectProcess` from `@hesperia/tooling/project-service` can return `svgFacts` for the prepared revision. Match a record to the current filename and source digest. A compiler span uses zero-based UTF-16 offsets into the compiler input, with an exclusive end. A plugin may have changed that input. Check the source or its mapping before locating a site in the original file. For imported SVG records with unavailable coordinates, use the filename alone.

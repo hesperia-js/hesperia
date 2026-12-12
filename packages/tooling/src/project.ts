@@ -28,6 +28,7 @@ import {
   requestCheckingCancellation,
   registerMappedProjectCompilation,
   type CompilerDiagnostic,
+  type SvgAdvisoryFacts,
   type VirtualModule,
   type ProjectCompilation,
   type CheckingSession,
@@ -486,6 +487,80 @@ export interface PreparedPluginEditorWire {
   readonly transformed: readonly TransformedPluginSource[];
   readonly declarationOrigins: readonly (readonly [string, import("./plugins.ts").PluginOrigin])[];
   readonly declarationMaps: readonly (readonly [string, import("./plugins.ts").PluginSourceMap])[];
+  /** SVG observations for this revision. Older wire inputs may omit this field. */
+  readonly svgFacts?: readonly SvgAdvisorySourceRecord[];
+}
+
+/** One checked module or admitted SVG asset in a prepared editor revision. */
+interface SvgAdvisorySourceRecord {
+  /** Distinguishes the compiler input from an imported asset. */
+  readonly sourceKind: "compiler-module" | "imported-svg";
+  /** The module or asset that supplied this record. */
+  readonly filename: string;
+  /** Digest of that input when available. Recheck it before reusing a record. */
+  readonly sourceDigest?: string;
+  /** Compiler offsets refer to the possibly transformed input. Imported assets use filenames. */
+  readonly spanCoordinateSpace: "compiler-input" | "unavailable";
+  /** Observations and the reasons any source regions remain unknown. */
+  readonly facts: SvgAdvisoryFacts;
+}
+
+function collectSvgAdvisorySourceRecords(
+  analyses: ReadonlyMap<
+    string,
+    {
+      readonly authoredSourceDigest?: string;
+      readonly svgFacts?: SvgAdvisoryFacts;
+    }
+  >,
+  projections: readonly PluginImportProjection[],
+  capturedFiles: readonly { readonly filename: string; readonly digest: string }[],
+): readonly SvgAdvisorySourceRecord[] {
+  const records: SvgAdvisorySourceRecord[] = [...analyses].map(
+    ([filename, analysis]): SvgAdvisorySourceRecord => {
+      const facts = analysis.svgFacts ?? {
+        availability: "unavailable" as const,
+        roots: [],
+        unknowns: [{ reason: "analysis-facts-unavailable" }],
+      };
+
+      return {
+        sourceKind: "compiler-module",
+        filename,
+        ...(analysis.authoredSourceDigest ? { sourceDigest: analysis.authoredSourceDigest } : {}),
+        spanCoordinateSpace: facts.availability === "available" ? "compiler-input" : "unavailable",
+        facts,
+      };
+    },
+  );
+  const capturedByFilename = new Map(
+    capturedFiles.map((file) => [sourceKey(file.filename), file] as const),
+  );
+  const seenAssets = new Set<string>();
+
+  for (const projection of projections) {
+    const facts = projection.markup?.svgFacts;
+
+    if (!facts) continue;
+    const captured = capturedByFilename.get(sourceKey(projection.filename));
+    const key = `${sourceKey(projection.filename)}\0${captured?.digest ?? "unavailable"}`;
+
+    if (seenAssets.has(key)) continue;
+    seenAssets.add(key);
+    records.push({
+      sourceKind: "imported-svg",
+      filename: projection.filename,
+      ...(captured ? { sourceDigest: captured.digest } : {}),
+      spanCoordinateSpace: "unavailable",
+      facts,
+    });
+  }
+
+  return records.sort(
+    (left, right) =>
+      left.sourceKind.localeCompare(right.sourceKind) ||
+      left.filename.localeCompare(right.filename),
+  );
 }
 
 /** Create serializable editor inputs inside the project-root Bun process. */
@@ -494,7 +569,8 @@ export async function preparePluginEditorWire(
   root: string,
   configuration: ProjectConfiguration,
 ): Promise<PreparedPluginEditorWire> {
-  const result = await configuredCompilation(files, root, configuration, true);
+  const result = await configuredCompilation(files, root, configuration, "editor");
+
   return {
     root,
     configuration: {
@@ -518,6 +594,7 @@ export async function preparePluginEditorWire(
       ),
     ],
     transformed: [...result.transformed.values()],
+    svgFacts: result.svgFacts,
     declarationOrigins: result.projections.map(
       (projection) =>
         [sourceKey(projection.declarationFilename), projection.result.declaration.origin] as const,
@@ -706,7 +783,7 @@ async function prepareBuildLocalAttempt(
     authored,
     root,
     configuration,
-    development,
+    development ? "development" : "production",
     projectRuntimeModule,
     signal,
   );
@@ -2344,6 +2421,7 @@ interface ConfiguredCompilation {
   readonly styleTopology?: StyleTopology;
   readonly styleRuntimeModule?: string;
   readonly projections: readonly PluginImportProjection[];
+  readonly svgFacts: readonly SvgAdvisorySourceRecord[];
   readonly publicFilename?: string;
 }
 
@@ -2351,10 +2429,11 @@ async function configuredCompilation(
   authored: ReadonlyMap<string, string>,
   root: string,
   configuration: ProjectConfiguration,
-  development = false,
+  mode: "production" | "development" | "editor" = "production",
   runtimeModule?: string,
   signal?: AbortSignal,
 ): Promise<ConfiguredCompilation> {
+  const development = mode !== "production";
   const pipeline = new PluginPipeline(configuration.plugins, {
     allowUnsafeHTML: configuration.allowUnsafeHTML,
   });
@@ -2814,6 +2893,15 @@ async function configuredCompilation(
     }
 
     diagnostics = [...collectDiagnostics(compilation), ...styleDiagnostics];
+    const svgFacts =
+      mode === "editor"
+        ? collectSvgAdvisorySourceRecords(
+            session.analyses,
+            prepared.projections,
+            pipeline.capturedFiles,
+          )
+        : [];
+
     return {
       pipeline,
       transformed,
@@ -2834,6 +2922,7 @@ async function configuredCompilation(
       ...(styleTopology ? { styleTopology } : {}),
       ...(styleRuntimeModule ? { styleRuntimeModule } : {}),
       projections: prepared.projections,
+      svgFacts,
       ...(publicFilename ? { publicFilename } : {}),
     };
   } finally {

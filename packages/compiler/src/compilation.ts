@@ -1,8 +1,26 @@
 import { parseSync, Visitor, type JSXElement, type Program } from "oxc-parser";
 import { transformSync } from "oxc-transform";
 import remapping from "@jridgewell/remapping";
-import { originalPositionFor, TraceMap, type SourceMapInput } from "@jridgewell/trace-mapping";
+import {
+  originalPositionFor,
+  traceSegment,
+  TraceMap,
+  type SourceMapInput,
+} from "@jridgewell/trace-mapping";
 import { canonicalize } from "./canonical.ts";
+import {
+  indexAuthoredSyntaxRoles,
+  parseAuthoredSyntax,
+  type AuthoredSyntaxNode,
+  type AuthoredSyntaxRole,
+} from "./authored-syntax.ts";
+import {
+  collectCanonicalSvgFacts,
+  unavailableSvgAdvisoryFacts,
+  type SvgAdvisoryFacts,
+  type SvgSourceRangeResolver,
+  type SvgSourceRole,
+} from "./svg-advisory-facts.ts";
 import {
   validateComponentBindingReads,
   validateComponentAsyncIteration,
@@ -11,6 +29,7 @@ import {
 import {
   canonicalDebugSidecar,
   encodeCanonicalModule,
+  inspectCanonicalSource,
   type CanonicalDebugSidecar,
   type CanonicalModule,
   type CompilerDiagnostic,
@@ -92,6 +111,8 @@ export interface CompileResult {
 export interface ModuleAnalysis {
   /** Validated snapshot before executable emission; `code` is initially empty. */
   readonly result: CompileResult;
+  /** Static SVG observations for this input. Check availability before using the roots. */
+  readonly svgFacts?: SvgAdvisoryFacts;
   /** TypeScript-erased source and its map to authored source, when normalization succeeded. */
   readonly normalized?: { readonly code: string; readonly map?: unknown };
   /** @internal Digest of the exact authored bytes supplied to this compiler analysis. */
@@ -106,6 +127,19 @@ export interface ModuleAnalysis {
 
 /** Share compiler validation and authored diagnostics with checking and editor snapshots. */
 export function analyzeModule(source: string, options: CompileOptions = {}): ModuleAnalysis {
+  return analyzeSource(source, options, true);
+}
+
+/** @internal Capability traversal reads only canonical bindings, diagnostics and locations. */
+export function analyzeCapabilitySource(source: string, options: CompileOptions): ModuleAnalysis {
+  return analyzeSource(source, options, false);
+}
+
+function analyzeSource(
+  source: string,
+  options: CompileOptions,
+  includeSvg: boolean,
+): ModuleAnalysis {
   const filename = options.filename ?? "module.tsx";
   const diagnostics: CompilerDiagnostic[] = [];
   const normalized = transformSync(filename, source, {
@@ -118,7 +152,10 @@ export function analyzeModule(source: string, options: CompileOptions = {}): Mod
   diagnostics.push(...oxcDiagnostics(normalized.errors));
 
   if (diagnostics.some((item) => item.severity === "error"))
-    return { result: failedResult(filename, diagnostics) };
+    return {
+      result: failedResult(filename, diagnostics),
+      svgFacts: unavailableSvgAdvisoryFacts("analysis-unavailable-before-normalization"),
+    };
 
   const authoredOffset = offsetMapper(normalized.code, source, normalized.map);
   const parsed = parseSync(filename, normalized.code, {
@@ -133,7 +170,10 @@ export function analyzeModule(source: string, options: CompileOptions = {}): Mod
   );
 
   if (diagnostics.some((item) => item.severity === "error"))
-    return { result: failedResult(filename, diagnostics) };
+    return {
+      result: failedResult(filename, diagnostics),
+      svgFacts: unavailableSvgAdvisoryFacts("analysis-unavailable-before-canonical-ir"),
+    };
 
   const program = parsed.program;
   const ir = canonicalize(program, filename, { documentShell: options.documentShell });
@@ -179,11 +219,30 @@ export function analyzeModule(source: string, options: CompileOptions = {}): Mod
 
   const semanticHash = sha256(encodeCanonicalModule(ir));
   const semantics = resolveModuleSemantics(ir);
+  const { debug, mayHaveSvgFacts } = inspectCanonicalSource(ir);
 
   return {
     normalized,
     authoredSourceDigest: sha256(source),
     mapOffset: authoredOffset,
+    ...(includeSvg
+      ? {
+          svgFacts:
+            mayHaveSvgFacts || ir.diagnostics.length
+              ? collectCanonicalSvgFacts(
+                  ir,
+                  svgSourceRangeResolver(
+                    filename,
+                    source,
+                    normalized.code,
+                    normalized.map,
+                    program,
+                  ),
+                  ir.diagnostics,
+                )
+              : { availability: "available" as const, roots: [], unknowns: [] },
+        }
+      : {}),
     result: {
       code: "",
       map: normalized.map,
@@ -191,7 +250,7 @@ export function analyzeModule(source: string, options: CompileOptions = {}): Mod
       diagnostics,
       semanticHash,
       semantics,
-      debug: authoredDebug(ir, authoredOffset),
+      debug: authoredDebug(debug, authoredOffset),
     },
   };
 }
@@ -602,11 +661,9 @@ function isLegacyClientNavigationCall(
 }
 
 function authoredDebug(
-  ir: CanonicalModule,
+  debug: CanonicalDebugSidecar,
   mapOffset: (offset: number) => number,
 ): CanonicalDebugSidecar {
-  const debug = canonicalDebugSidecar(ir);
-
   return {
     ...debug,
     spans: Object.fromEntries(
@@ -715,6 +772,418 @@ function mapAuthoredSpan(span: SourceSpan, mapOffset: (offset: number) => number
   const previous = mapOffset(span.end - 1);
 
   return { start, end: end > previous ? end : previous + 1 };
+}
+
+function svgSourceRangeResolver(
+  filename: string,
+  source: string,
+  generated: string,
+  map: unknown,
+  normalizedProgram: unknown,
+): SvgSourceRangeResolver {
+  let resolver: SvgSourceRangeResolver | undefined;
+
+  return (span, role) => {
+    resolver ??= createSvgSourceRangeResolver(filename, source, generated, map, normalizedProgram);
+    return resolver(span, role);
+  };
+}
+
+function createSvgSourceRangeResolver(
+  filename: string,
+  source: string,
+  generated: string,
+  map: unknown,
+  normalizedProgram: unknown,
+): SvgSourceRangeResolver {
+  const unavailable: SvgSourceRangeResolver = () => undefined;
+
+  if (!map) return unavailable;
+
+  let trace: TraceMap;
+  let authoredProgram: unknown;
+
+  try {
+    trace = new TraceMap(map as SourceMapInput);
+    const content = trace.sourcesContent;
+
+    if (
+      trace.sources.length !== 1 ||
+      trace.sources[0] !== filename ||
+      (content != null && (content.length !== 1 || content[0] !== source))
+    )
+      return unavailable;
+
+    const parsed = parseAuthoredSyntax(source, filename);
+
+    if (parsed.errors.some((error) => error.severity !== "Warning")) return unavailable;
+    authoredProgram = parsed.program;
+  } catch {
+    return unavailable;
+  }
+
+  const normalizedRoles = indexAuthoredSyntaxRoles(normalizedProgram);
+  const authoredRoles = indexAuthoredSyntaxRoles(authoredProgram);
+  const normalizedByNode = new Map(normalizedRoles.map((role) => [role.node, role]));
+  const authoredByNode = new Map(authoredRoles.map((role) => [role.node, role]));
+  const normalizedBySpan = new Map<string, AuthoredSyntaxRole[]>();
+  const authoredByStart = new Map<number, AuthoredSyntaxRole[]>();
+
+  for (const role of normalizedRoles) {
+    const key = `${role.node.start}:${role.node.end}`;
+    const group = normalizedBySpan.get(key) ?? [];
+
+    group.push(role);
+    normalizedBySpan.set(key, group);
+  }
+
+  for (const role of authoredRoles) {
+    const group = authoredByStart.get(role.node.start) ?? [];
+
+    group.push(role);
+    authoredByStart.set(role.node.start, group);
+  }
+
+  const generatedLines = lineStarts(generated);
+  const authoredLines = lineStarts(source);
+  const associations = new Map<AuthoredSyntaxNode, AuthoredSyntaxRole | undefined>();
+  const active = new Set<AuthoredSyntaxNode>();
+
+  const exactStart = (offset: number): number | undefined => {
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > generated.length) return undefined;
+    let line = 0;
+    let high = generatedLines.length;
+
+    while (line + 1 < high) {
+      const middle = (line + high) >>> 1;
+
+      if (generatedLines[middle]! <= offset) line = middle;
+      else high = middle;
+    }
+
+    const column = offset - generatedLines[line]!;
+    const segment = traceSegment(trace, line, column);
+
+    if (!segment || segment[0] !== column || segment.length === 1) return undefined;
+    const sourceIndex = segment[1];
+    const sourceLine = segment[2];
+    const sourceColumn = segment[3];
+
+    if (
+      sourceIndex !== 0 ||
+      !Number.isSafeInteger(sourceLine) ||
+      !Number.isSafeInteger(sourceColumn) ||
+      sourceLine < 0 ||
+      sourceColumn < 0
+    )
+      return undefined;
+
+    const start = authoredLines[sourceLine];
+
+    if (start === undefined) return undefined;
+    let end = authoredLines[sourceLine + 1] ?? source.length;
+
+    if (end > start && source[end - 1] === "\n") end--;
+    if (end > start && source[end - 1] === "\r") end--;
+    if (sourceColumn > end - start) return undefined;
+    return start + sourceColumn;
+  };
+
+  // An exact map segment establishes a start anchor, but multiple generated
+  // nodes at that anchor must not be paired with one authored node by order.
+  const normalizedByAuthoredStart = new Map<number, AuthoredSyntaxRole[]>();
+
+  for (const role of normalizedRoles) {
+    const start = exactStart(role.node.start);
+
+    if (start === undefined) continue;
+    const group = normalizedByAuthoredStart.get(start) ?? [];
+
+    group.push(role);
+    normalizedByAuthoredStart.set(start, group);
+  }
+
+  const enclosingElement = (
+    role: AuthoredSyntaxRole,
+    index: ReadonlyMap<AuthoredSyntaxNode, AuthoredSyntaxRole>,
+  ): AuthoredSyntaxRole | undefined => {
+    if (role.nearestElement && role.nearestElement !== role.node)
+      return index.get(role.nearestElement);
+
+    let parent = role.parent;
+
+    while (parent) {
+      const parentRole = index.get(parent);
+
+      if (!parentRole) return undefined;
+      if (parent.type === "JSXElement") return parentRole;
+      parent = parentRole.parent;
+    }
+
+    return undefined;
+  };
+
+  const sameOwner = (normalized: AuthoredSyntaxRole, authored: AuthoredSyntaxRole): boolean => {
+    const normalizedOwner = enclosingElement(normalized, normalizedByNode);
+    const authoredOwner = enclosingElement(authored, authoredByNode);
+
+    if (!normalizedOwner || !authoredOwner) return !normalizedOwner && !authoredOwner;
+    return associate(normalizedOwner)?.node === authoredOwner.node;
+  };
+
+  const associate = (normalized: AuthoredSyntaxRole): AuthoredSyntaxRole | undefined => {
+    const node = normalized.node;
+
+    if (associations.has(node)) return associations.get(node);
+    if (active.has(node)) return undefined;
+    active.add(node);
+    let result: AuthoredSyntaxRole | undefined;
+    const start = exactStart(node.start);
+
+    if (start !== undefined) {
+      const candidates = (authoredByStart.get(start) ?? []).filter(
+        (candidate) =>
+          candidate.node.type === node.type &&
+          validSyntaxRange(candidate.node, source.length) &&
+          sameSvgSyntax(node, candidate.node) &&
+          sameOwner(normalized, candidate),
+      );
+
+      if (candidates.length === 1) {
+        const candidate = candidates[0]!;
+        const claimants = (normalizedByAuthoredStart.get(start) ?? []).filter(
+          (other) => sameSvgSyntax(other.node, candidate.node) && sameOwner(other, candidate),
+        );
+
+        if (claimants.length === 1 && claimants[0]?.node === node) result = candidate;
+      }
+    }
+
+    if (!result && node.type === "JSXExpressionContainer") {
+      const parent = normalized.parent && normalizedByNode.get(normalized.parent);
+
+      if (parent?.node.type === "JSXAttribute" && normalized.parentField === "value") {
+        const matchedParent = associate(parent);
+        const value = syntaxNode(matchedParent?.node.value);
+        const candidate = value && authoredByNode.get(value);
+
+        if (candidate?.node.type === "JSXExpressionContainer" && sameOwner(normalized, candidate))
+          result = candidate;
+      }
+
+      if (!result) {
+        const expression = syntaxNode(node.expression);
+        const expressionRole = expression && normalizedByNode.get(expression);
+        let child = expressionRole && associate(expressionRole);
+
+        while (child?.parent && child.parentField === "expression") {
+          const parentRole = authoredByNode.get(child.parent);
+
+          if (!parentRole) break;
+
+          if (parentRole.node.type === "JSXExpressionContainer") {
+            if (sameOwner(normalized, parentRole)) result = parentRole;
+            break;
+          }
+
+          if (!transparentTypeScriptExpression(parentRole.node.type)) break;
+          child = parentRole;
+        }
+      }
+    }
+
+    active.delete(node);
+    associations.set(node, result);
+    return result;
+  };
+
+  return (span, role) => {
+    if (!validSyntaxRange(span, generated.length)) return undefined;
+    const matches = (normalizedBySpan.get(`${span.start}:${span.end}`) ?? []).filter((candidate) =>
+      svgRoleMatches(candidate.node, role),
+    );
+
+    if (matches.length !== 1) return undefined;
+    const authored = associate(matches[0]!);
+
+    return authored && validSyntaxRange(authored.node, source.length)
+      ? { start: authored.node.start, end: authored.node.end }
+      : undefined;
+  };
+}
+
+function syntaxNode(value: unknown): AuthoredSyntaxNode | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const node = value as Record<string, unknown>;
+
+  return typeof node.type === "string" &&
+    typeof node.start === "number" &&
+    typeof node.end === "number"
+    ? (node as AuthoredSyntaxNode)
+    : undefined;
+}
+
+function validSyntaxRange(span: SourceSpan, length: number): boolean {
+  return (
+    Number.isSafeInteger(span.start) &&
+    Number.isSafeInteger(span.end) &&
+    span.start >= 0 &&
+    span.end >= span.start &&
+    span.end <= length
+  );
+}
+
+function jsxSyntaxName(value: unknown): string | undefined {
+  const node = syntaxNode(value);
+
+  if (!node) return undefined;
+
+  if (node.type === "JSXIdentifier" || node.type === "Identifier")
+    return typeof node.name === "string" ? node.name : undefined;
+
+  if (node.type === "JSXNamespacedName") {
+    const namespace = jsxSyntaxName(node.namespace);
+    const name = jsxSyntaxName(node.name);
+
+    return namespace && name ? `${namespace}:${name}` : undefined;
+  }
+
+  if (node.type === "JSXMemberExpression") {
+    const object = jsxSyntaxName(node.object);
+    const property = jsxSyntaxName(node.property);
+
+    return object && property ? `${object}.${property}` : undefined;
+  }
+
+  return undefined;
+}
+
+function jsxElementSyntaxName(node: AuthoredSyntaxNode): string | undefined {
+  return jsxSyntaxName(syntaxNode(node.openingElement)?.name);
+}
+
+function transparentTypeScriptExpression(type: string): boolean {
+  return (
+    type === "TSAsExpression" ||
+    type === "TSTypeAssertion" ||
+    type === "TSNonNullExpression" ||
+    type === "TSSatisfiesExpression" ||
+    type === "TSInstantiationExpression" ||
+    type === "ParenthesizedExpression"
+  );
+}
+
+function syntaxExpressionShape(value: unknown, depth = 0): string | undefined {
+  if (depth > 32) return undefined;
+  const node = syntaxNode(value);
+
+  if (!node) return undefined;
+
+  if (transparentTypeScriptExpression(node.type))
+    return syntaxExpressionShape(node.expression, depth + 1);
+
+  if (node.type === "Identifier" || node.type === "JSXIdentifier")
+    return typeof node.name === "string" ? `identifier:${node.name}` : undefined;
+
+  if (node.type === "Literal") {
+    const literal = node.value;
+
+    return literal === null || ["string", "number", "boolean"].includes(typeof literal)
+      ? `literal:${JSON.stringify(literal)}`
+      : undefined;
+  }
+
+  if (node.type === "MemberExpression") {
+    const object = syntaxExpressionShape(node.object, depth + 1);
+    const property = syntaxExpressionShape(node.property, depth + 1);
+
+    return object && property
+      ? `member:${node.computed === true}:${object}:${property}`
+      : undefined;
+  }
+
+  if (node.type === "CallExpression") {
+    const callee = syntaxExpressionShape(node.callee, depth + 1);
+
+    return callee ? `call:${callee}` : undefined;
+  }
+
+  if (node.type === "ThisExpression" || node.type === "Super") return node.type;
+  return undefined;
+}
+
+function sameSvgSyntax(left: AuthoredSyntaxNode, right: AuthoredSyntaxNode): boolean {
+  if (left.type !== right.type) return false;
+
+  if (left.type === "JSXElement") {
+    const name = jsxElementSyntaxName(left);
+
+    return name !== undefined && name === jsxElementSyntaxName(right);
+  }
+
+  if (left.type === "JSXAttribute") {
+    const name = jsxSyntaxName(left.name);
+
+    return name !== undefined && name === jsxSyntaxName(right.name);
+  }
+
+  if (left.type === "CallExpression") {
+    const shape = syntaxExpressionShape(left.callee);
+
+    return shape !== undefined && shape === syntaxExpressionShape(right.callee);
+  }
+
+  if (left.type === "Identifier" || left.type === "JSXIdentifier")
+    return typeof left.name === "string" && left.name === right.name;
+
+  if (left.type === "Literal") {
+    const shape = syntaxExpressionShape(left);
+
+    return shape !== undefined && shape === syntaxExpressionShape(right);
+  }
+
+  return true;
+}
+
+function svgRoleMatches(node: AuthoredSyntaxNode, role: SvgSourceRole): boolean {
+  switch (role.kind) {
+    case "element":
+      return node.type === "JSXElement" && jsxElementSyntaxName(node) === role.name;
+    case "attribute":
+      return node.type === "JSXAttribute" && jsxSyntaxName(node.name) === role.name;
+    case "component":
+      return node.type === "JSXElement";
+    case "await-child":
+      return node.type === "AwaitExpression";
+    case "dynamic-child":
+      return node.type === "JSXExpressionContainer";
+    case "raw-html":
+      return node.type === "CallExpression";
+    case "list": {
+      const callee = syntaxNode(node.callee);
+
+      return (
+        node.type === "CallExpression" &&
+        callee?.type === "MemberExpression" &&
+        jsxSyntaxName(callee.property) === "map"
+      );
+    }
+    case "for":
+      return node.type === "ForStatement";
+    case "for-of":
+      return node.type === "ForOfStatement";
+    case "for-in":
+      return node.type === "ForInStatement";
+    case "while":
+      return node.type === "WhileStatement";
+    case "do-while":
+      return node.type === "DoWhileStatement";
+    case "diagnostic":
+      return role.code === "HES-SPREAD"
+        ? node.type === "JSXSpreadAttribute"
+        : (role.code === "HES-HTML-CONTEXT" || role.code === "HES-JSX-NAME") &&
+            node.type === "JSXElement";
+  }
 }
 
 function offsetMapper(generated: string, source: string, map: unknown): (offset: number) => number {

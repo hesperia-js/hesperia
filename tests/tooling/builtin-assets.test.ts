@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,7 +7,14 @@ import { pathToFileURL } from "node:url";
 import { Window } from "happy-dom";
 import { mount, type Component } from "hesperia";
 import { PluginPipeline } from "../../packages/tooling/src/plugin-pipeline.ts";
-import { checkProject, checkSources, prepareBuild } from "../../packages/tooling/src/project.ts";
+import {
+  checkProject,
+  checkSources,
+  prepareBuild,
+  preparePluginEditorWire,
+} from "../../packages/tooling/src/project.ts";
+import { readConfiguration } from "../../packages/tooling/src/configuration.ts";
+import { editorInProjectProcess } from "../../packages/tooling/src/project-worker-client.ts";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
 
 const roots: string[] = [];
@@ -1196,3 +1204,271 @@ export default function App(props: { children: () => unknown }) { const count: n
 
   expect(build.sources).toContain(join(root, "photo.png"));
 });
+
+test(
+  "HTML and SVG component imports use the checked projection with default permissions",
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), "hesperia-markup-assets-"));
+
+    roots.push(root);
+
+    await mkdir(join(root, "src"));
+
+    const filename = join(root, "app.tsx");
+
+    await writeFile(join(root, "panel.html"), '<button title="from file">Click</button>');
+
+    await writeFile(
+      join(root, "fragment.html"),
+      '<span id="fragment-one">one</span><span id="fragment-two">two</span>',
+    );
+
+    await writeFile(
+      join(root, "icon.svg"),
+      [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        "<!--prolog-->",
+        "<?tool data?>",
+        '<svg:svg xmlns:svg="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1 1">',
+        "<svg:text>A&amp;B&#65;&#x1F600;\rC\r\nD<![CDATA[E\r\nF]]>G</svg:text>",
+        '<svg:path d="M0 0 1 1" data-note=" \t A  &amp;&#x20;&#66;&#9; \r\n C  "/>',
+        '<svg:image href="data:image/png;base64,SGVsbG8=#preview"/>',
+        '<svg:image xlink:href="data:application/octet-stream,%41%42#preview"/>',
+        '<svg:image href="/icons/pixel.png"/>',
+        '<svg:image href="d&#x9;ata:,abc"/>',
+        "</svg:svg>",
+        "<!--epilog-->",
+        "<?tool data?>",
+      ].join(""),
+    );
+
+    await writeFile(
+      filename,
+      `import Panel from "./panel.html" with { type: "html" };
+import Fragment from "./fragment.html" with { type: "html" };
+import Icon from "./icon.svg" with { type: "svg" };
+export default function App() { return <html><head /><body><main><Panel title="caller" /><Fragment /><Icon /></main></body></html>; }`,
+    );
+
+    await linkFrameworkPackages(root);
+
+    expect((await checkProject(root)).filter((item) => item.severity === "error")).toStrictEqual(
+      [],
+    );
+
+    const build = await prepareBuild(root, true);
+
+    expect(build.sources).toContain(join(root, "panel.html"));
+
+    expect(build.sources).toContain(join(root, "fragment.html"));
+
+    expect(build.sources).toContain(join(root, "icon.svg"));
+
+    const pipeline = new PluginPipeline();
+    const prepared = await pipeline.prepareImports(
+      new Map([[filename, 'import Icon from "./icon.svg" with { type: "svg" };']]),
+      root,
+    );
+
+    expect(pipeline.diagnostics.filter((item) => item.severity === "error")).toStrictEqual([]);
+
+    const markupFacts = prepared.projections[0]?.markup?.svgFacts;
+
+    expect(markupFacts?.availability).toBe("available");
+
+    expect(markupFacts?.roots[0]?.branches[0]).toMatchObject({
+      knownElementSites: 7,
+      pathSites: [{ status: "complete", segmentCount: 1 }],
+      imageSites: [
+        { status: "inline-data", payloadOctets: 5 },
+        { status: "inline-data", payloadOctets: 2 },
+        { status: "external" },
+        { status: "unknown", unknownReason: "unsupported-inline-data-url" },
+      ],
+    });
+
+    expect(markupFacts?.roots[0]?.branches[0]?.imageSites[2]).not.toHaveProperty("payloadOctets");
+    expect(markupFacts?.roots[0]?.branches[0]?.imageSites[3]).not.toHaveProperty("payloadOctets");
+
+    const editorSource = [
+      'import Icon from "./icon.svg" with { type: "svg" };',
+      "export function EditorApp() { return <Icon />; }",
+    ].join("\n");
+    const editorWire = await preparePluginEditorWire(
+      new Map([[filename, editorSource]]),
+      root,
+      await readConfiguration(root),
+    );
+    const importedRecord = editorWire.svgFacts?.find(
+      (record) =>
+        record.sourceKind === "imported-svg" && record.filename === join(root, "icon.svg"),
+    );
+
+    expect(importedRecord?.sourceDigest).toBe(pipeline.capturedFiles[0]?.digest);
+    expect(importedRecord?.spanCoordinateSpace).toBe("unavailable");
+    expect(importedRecord?.facts.roots[0]?.branches[0]?.pathSites[0]?.segmentCount).toBe(1);
+
+    const browserModule = join(root, "icon.mjs");
+
+    await writeFile(browserModule, prepared.projections[0]!.result.browser.code);
+
+    const generated = (await import(pathToFileURL(browserModule).href)) as {
+      default: Component<object>;
+    };
+    const window = new Window();
+    let app: ReturnType<typeof mount> | undefined;
+
+    try {
+      app = mount(window.document.body as unknown as Element, generated.default, {});
+
+      await app.settled();
+
+      const path = window.document.getElementsByTagName("svg:path")[0];
+
+      expect(path?.namespaceURI).toBe("http://www.w3.org/2000/svg");
+
+      expect(path?.localName).toBe("path");
+
+      expect(path?.getAttribute("data-note")).toBe("   A  & B\t   C  ");
+    } finally {
+      app?.dispose();
+
+      await window.happyDOM.close();
+    }
+  },
+  { timeout: 120_000 },
+);
+
+test(
+  "project worker carries SVG facts for the current checked module and imported asset",
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), "hesperia-svg-facts-worker-"));
+
+    roots.push(root);
+
+    await writeBrowserStaticProject(root);
+    await linkFrameworkPackages(root);
+
+    const filename = join(root, "src", "routes", "+page.tsx");
+    const appFilename = join(root, "app.tsx");
+    const asset = join(root, "icon.svg");
+    const source = `import { state } from "hesperia/client";
+
+export default function Page() {
+  const drawing = state("M0 0 L4 4");
+
+  return (
+    <svg viewBox="0 0 4 4">
+      <path d="M0 0 4 0 4 4 Z" />
+      <path d={drawing()} />
+      <path d="M0 0 L4 4 L3" />
+      <image href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=" width="1" height="1" />
+    </svg>
+  );
+}
+`;
+    const appSource = `import Icon from "./icon.svg" with { type: "svg" };
+import type { Component, Rendered } from "hesperia";
+
+export default function App(props: Component.Props<{ children: Rendered }>) {
+  return (
+    <html>
+      <head>
+        <title>SVG source facts</title>
+      </head>
+      <body>
+        {props.children()}
+        <Icon />
+      </body>
+    </html>
+  );
+}
+`;
+    const sources = new Map([
+      [filename, source],
+      [appFilename, appSource],
+    ]);
+    const firstAsset = '<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0 1 1" /></svg>';
+    const nextAsset = '<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0 2 2" /></svg>';
+    const digest = (value: string) => `sha256-${createHash("sha256").update(value).digest("hex")}`;
+
+    await writeFile(filename, source);
+    await writeFile(appFilename, appSource);
+    await writeFile(asset, firstAsset);
+
+    const first = await editorInProjectProcess(root, sources, AbortSignal.timeout(60_000));
+    const compilerInput = first.modules.find((module) => module.filename === filename)?.source;
+    const moduleFacts = first.svgFacts?.find(
+      (record) => record.sourceKind === "compiler-module" && record.filename === filename,
+    );
+    const importedFacts = first.svgFacts?.find(
+      (record) => record.sourceKind === "imported-svg" && record.filename === asset,
+    );
+
+    expect(first.diagnostics.filter((diagnostic) => diagnostic.severity === "error")).toStrictEqual(
+      [],
+    );
+    expect(compilerInput).toBe(source);
+    expect(moduleFacts?.sourceDigest).toBe(digest(source));
+    expect(moduleFacts?.spanCoordinateSpace).toBe("compiler-input");
+    expect(moduleFacts?.facts).toMatchObject({
+      availability: "available",
+      roots: [
+        {
+          span: { start: 129, end: 417 },
+          branches: [
+            {
+              knownElementSites: 5,
+              runtimeExtent: { status: "unknown" },
+              pathSites: [
+                {
+                  status: "complete",
+                  segmentCount: 2,
+                  elementSpan: { start: 159, end: 186 },
+                  attributeSpan: { start: 165, end: 183 },
+                },
+                {
+                  status: "unknown",
+                  unknownReason: "dynamic-path-data",
+                  elementSpan: { start: 193, end: 215 },
+                  attributeSpan: { start: 199, end: 212 },
+                },
+                {
+                  status: "unknown",
+                  unknownReason: "malformed-literal-path",
+                  elementSpan: { start: 222, end: 247 },
+                  attributeSpan: { start: 228, end: 244 },
+                },
+              ],
+              imageSites: [
+                {
+                  status: "inline-data",
+                  payloadOctets: 68,
+                  elementSpan: { start: 254, end: 406 },
+                  attributeSpan: { start: 261, end: 382 },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    expect(moduleFacts?.facts.roots[0]?.branches[0]?.pathSites[1]?.segmentCount).toBeUndefined();
+    expect(moduleFacts?.facts.roots[0]?.branches[0]?.pathSites[2]?.segmentCount).toBeUndefined();
+    expect(importedFacts?.facts.availability).toBe("available");
+    expect(importedFacts?.sourceDigest).toBe(digest(firstAsset));
+    expect(importedFacts?.spanCoordinateSpace).toBe("unavailable");
+    expect(importedFacts?.facts.roots[0]?.branches[0]?.pathSites[0]?.segmentCount).toBe(1);
+
+    await writeFile(asset, nextAsset);
+
+    const next = await editorInProjectProcess(root, sources, AbortSignal.timeout(60_000));
+    const nextImported = next.svgFacts?.find(
+      (record) => record.sourceKind === "imported-svg" && record.filename === asset,
+    );
+
+    expect(nextImported?.sourceDigest).toBe(digest(nextAsset));
+    expect(nextImported?.sourceDigest).not.toBe(importedFacts?.sourceDigest);
+  },
+  { timeout: 120_000 },
+);
