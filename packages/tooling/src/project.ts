@@ -8,6 +8,7 @@ import remapping, { type SourceMapInput } from "@jridgewell/remapping";
 import { parseSync } from "oxc-parser";
 import type { NodeHandle } from "typescript/unstable/async";
 import {
+  decodedMappings,
   generatedPositionFor,
   originalPositionFor,
   sourceContentFor,
@@ -453,6 +454,8 @@ export interface PreparedPluginEditor {
   readonly diagnostics: readonly ProjectDiagnostic[];
   /** Inputs whose changes require a fresh editor revision. */
   readonly watch: readonly PluginWatch[];
+  /** SVG observations for this revision, when supplied by the project worker. */
+  readonly svgFacts?: readonly SvgAdvisorySourceRecord[];
 
   /** Translate an authored cursor offset into the transformed checking source. */
   generatedOffset(filename: string, offset: number): number;
@@ -629,6 +632,7 @@ export function hydratePluginEditor(wire: PreparedPluginEditorWire): PreparedPlu
     resolution,
     diagnostics: wire.diagnostics,
     watch: wire.watch,
+    ...(wire.svgFacts === undefined ? {} : { svgFacts: wire.svgFacts }),
 
     generatedOffset(filename, offset) {
       const source = transformed.get(filename) ?? mappedPluginSource(transformed, filename);
@@ -2747,6 +2751,7 @@ async function configuredCompilation(
           all.findIndex(
             (candidate) =>
               candidate.code === item.code &&
+              candidate.severity === item.severity &&
               candidate.filename === item.filename &&
               candidate.message === item.message &&
               candidate.span?.start === item.span?.start &&
@@ -3371,7 +3376,9 @@ interface MappedPluginDiagnostic extends CompilerDiagnostic {
 
 interface PluginSourcePosition {
   readonly filename: string;
-  readonly offset?: number;
+  readonly offset: number;
+  readonly generatedLine: number;
+  readonly generatedColumn: number;
 }
 
 function mapPluginDiagnostic(
@@ -3404,9 +3411,8 @@ function mapPluginDiagnostic(
     !start ||
     !end ||
     !samePluginSource(start.filename, end.filename) ||
-    start.offset === undefined ||
-    end.offset === undefined ||
-    end.offset < start.offset
+    end.offset < start.offset ||
+    !hasSingleDiagnosticSource(trace, source.filename, start, end)
   )
     return unavailable();
 
@@ -3443,13 +3449,50 @@ function pluginOriginalPosition(
     text = captured ?? knownSourceText(filename, knownSources);
   }
 
-  if (text === undefined) return { filename };
+  if (text === undefined) return undefined;
 
   const mappedOffset = sourceOffset(text, original.line, original.column);
 
-  if (mappedOffset === undefined) return { filename };
+  if (mappedOffset === undefined) return undefined;
 
-  return { filename, offset: mappedOffset };
+  return { filename, offset: mappedOffset, generatedLine: line, generatedColumn: column };
+}
+
+// A transform can leave one source and return to it inside a single diagnostic.
+function hasSingleDiagnosticSource(
+  trace: TraceMap,
+  filename: string,
+  start: PluginSourcePosition,
+  end: PluginSourcePosition,
+): boolean {
+  const mappings = decodedMappings(trace);
+  let checkedSource: number | undefined;
+
+  for (let line = start.generatedLine; line <= end.generatedLine; line++) {
+    const from = line === start.generatedLine ? start.generatedColumn : 0;
+    const until = line === end.generatedLine ? end.generatedColumn : Infinity;
+
+    if (from === until) continue;
+
+    const row = mappings[line - 1];
+
+    if (!row?.length || row[0]![0] > from) return false;
+
+    for (const segment of row) {
+      if (segment[0] >= until) break;
+      if (segment[0] < from) continue;
+      if (segment.length === 1) return false;
+      if (segment[1] === checkedSource) continue;
+
+      const name = trace.resolvedSources[segment[1]];
+      const mapped = name && pluginMappedFilename(name, filename);
+
+      if (!mapped || !samePluginSource(mapped, start.filename)) return false;
+      checkedSource = segment[1];
+    }
+  }
+
+  return true;
 }
 
 function pluginMappedFilename(source: string, currentFilename: string): string | undefined {
