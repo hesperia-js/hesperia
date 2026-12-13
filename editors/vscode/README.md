@@ -150,9 +150,23 @@ a partial or empty Outline.
 
 An invalid `hesperia.config.ts` or `hesperia.config.json` produces an `HES-CONFIG`
 diagnostic on that file, including when it is open in the editor. TypeScript
-configuration errors retain the last valid project snapshot, when available, for
-checking and navigation. JSON configuration errors retain the last valid settings, or defaults
-if none have been read successfully. Save a repaired configuration to clear the
+configuration errors retain the last valid project snapshot when available.
+If only the configuration changed, hover, completion and Go to Definition
+still work in unchanged source files. Editing application sources suspends
+those results until the text matches again or the configuration is repaired.
+The server checks the text of a project definition target before using a
+saved location.
+
+A diagnostic can depend on another file. Removing an SVG import can clear an
+error on the unchanged SVG. During fallback the server displays saved
+diagnostics only while all project sources and the diagnostic location match.
+The server suspends saved diagnostics and navigation when a watched plugin
+input changes or its watcher fails. It retries missing watchers on the next
+document or workspace change. A successful refresh with all watchers active
+restores the fallback for future configuration errors.
+
+JSON configuration errors retain the last valid settings, or defaults if none
+have been read successfully. Save a repaired configuration to clear the
 error and apply its settings. Builds and command-line checking still reject
 invalid configuration. Use `{}` for an empty JSON configuration object; a
 zero-byte file is invalid JSON.
