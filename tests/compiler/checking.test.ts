@@ -478,9 +478,36 @@ export function Diagram() {
     probe(() => { return <svg id="deferred"><circle /></svg>; });
   }}><foreignObject><svg><path d="M0 0 L1 1" /></svg></foreignObject></svg>;
 }`;
+  const attributes = "svg-data-attributes.tsx";
+  const attributeSource = `import type { Component } from "hesperia";
+export function DataAttributes(props: Component.Props<{ shape: string; url: string }>) {
+  return <svg>
+    <path on:d={() => {}} d="M0 0 H1" />
+    <path on:d={() => {}} />
+    <path d={"M0 0 1 1 2 2 Z"} />
+    <path d={\`M0 0 H\\x31 2 3\`} />
+    <path d={props.shape()} on:d={() => {}} />
+    <image on:href={() => {}} href="data:,abc" />
+    <image on:href={() => {}} />
+    <image href={"data:image/png;base64,QQ%3D%3D#preview "} />
+    <image href={\`data:,%23%3F#ignored \`} />
+    <image href={props.url()} on:href={() => {}} />
+    <image href="data:,%2#0" />
+    <image href="data:;base64,Q%0AQ==" />
+    <image href="data:;base64,QQ==A#preview" />
+    <image href="data:,a?ignored#preview" />
+    <image href="data:,a #preview " />
+    <image href="data:,a%20🙂" />
+    <image href={\`data:,\${props.url()}\`} />
+    <image href={"/picture.svg"} />
+    <image href={\`icons/panel.svg\`} />
+    <image href={""} />
+  </svg>;
+}`;
   const plain = "ordinary-module.ts";
   const session = await openCheckingProject([
     { filename, source },
+    { filename: attributes, source: attributeSource },
     {
       filename: plain,
       source:
@@ -500,6 +527,60 @@ export function Diagram() {
     const facts = session.analyses.get(filename)?.svgFacts;
 
     if (!facts || facts.availability !== "available") throw new Error("Missing checked SVG sites");
+
+    const data = session.analyses.get(attributes)?.svgFacts;
+    const observed = data?.roots[0]?.branches[0];
+
+    if (!observed) throw new Error("Missing SVG attribute facts");
+
+    expect(observed.knownElementSites).toBe(21);
+    expect(observed.pathSites.map((site) => [site.status, site.segmentCount])).toStrictEqual([
+      ["complete", 1],
+      ["absent", undefined],
+      ["complete", 2],
+      ["complete", 3],
+      ["unknown", undefined],
+    ]);
+    expect(observed.imageSites.map((site) => [site.status, site.payloadOctets])).toStrictEqual([
+      ["inline-data", 3],
+      ["absent", undefined],
+      ["inline-data", 1],
+      ["inline-data", 2],
+      ["unknown", undefined],
+      ["unknown", undefined],
+      ["inline-data", 1],
+      ["unknown", undefined],
+      ["unknown", undefined],
+      ["inline-data", 2],
+      ["inline-data", 6],
+      ["unknown", undefined],
+      ["external", undefined],
+      ["external", undefined],
+      ["absent", undefined],
+    ]);
+
+    for (const [site, text] of [
+      [observed.pathSites[0], 'd="M0 0 H1"'],
+      [observed.pathSites[2], 'd={"M0 0 1 1 2 2 Z"}'],
+      [observed.pathSites[4], "d={props.shape()}"],
+      [observed.imageSites[0], 'href="data:,abc"'],
+      [observed.imageSites[2], 'href={"data:image/png;base64,QQ%3D%3D#preview "}'],
+      [observed.imageSites[4], "href={props.url()}"],
+      [observed.imageSites[12], 'href={"/picture.svg"}'],
+      [observed.imageSites[13], "href={`icons/panel.svg`}"],
+      [observed.imageSites[14], 'href={""}'],
+    ] as const) {
+      const start = attributeSource.indexOf(text);
+
+      expect(start).toBeGreaterThanOrEqual(0);
+      expect(site?.attributeSpan).toStrictEqual({ start, end: start + text.length });
+    }
+
+    expect(observed.pathSites[1]).not.toHaveProperty("attributeSpan");
+    expect(observed.imageSites[1]).not.toHaveProperty("attributeSpan");
+    expect(observed.pathSites[4]?.unknownReason).toBe("dynamic-path-data");
+    expect(observed.imageSites[4]?.unknownReason).toBe("dynamic-image-href");
+    expect(observed.imageSites[11]?.unknownReason).toBe("dynamic-image-href");
 
     const branches = new Set<string>();
 
