@@ -1100,6 +1100,9 @@ test.each([
   'export function value(scope) { return scope.constructor("return 1")(); }',
   "export function value(scope) { return scope.constructor; }",
   "export function value(scope) { return scope.constructor?.(); }",
+  "export function value(scope) { return typeof scope.constructor(); }",
+  "export function value(scope) { return typeof new scope.constructor(); }",
+  "export function value(scope) { const constructor = scope.constructor; return typeof constructor; }",
 ])("unknown constructor values fail closed: %s", (source) => {
   expect(
     throughExports({
@@ -1113,6 +1116,7 @@ test.each([
 
 test.each([
   'export function value(scope, enabled) { return scope[enabled ? "constructor" : "other"]("return 1")(); }',
+  'export function value(scope, enabled) { return typeof scope[enabled ? "constructor" : "other"]; }',
   'export function value(replacement) { const scope = { constructor: () => 0 }; scope.constructor = replacement; return scope.constructor("return 1")(); }',
   'export function value(extra) { const scope = { constructor: () => 0, ...extra }; return scope.constructor("return 1")(); }',
 ])(
@@ -1135,6 +1139,8 @@ test.each([
   "export function value(scope) { return (0, scope.constructor).name; }",
   "export function value(scope) { return (0, scope.constructor).length; }",
   "export function value(scope) { return scope.constructor?.name; }",
+  'export function value(scope) { return typeof scope.constructor === "function" ? scope.constructor.name : ""; }',
+  'const scope = JSON.parse("{}"); typeof (0, scope["constructor"]); export const value = 1;',
 ])("unknown constructor metadata remains readable: %s", (source) => {
   expect(
     throughExports({
@@ -1142,6 +1148,25 @@ test.each([
       "operations.ts": source,
     }),
   ).toStrictEqual([]);
+});
+
+test.each([
+  "export function value() { return typeof process.cwd().constructor; }",
+  'export function value(scope) { return typeof scope[(process.cwd(), "constructor")]; }',
+  'const scope = JSON.parse("{}"); typeof (process.cwd(), scope.constructor); export const value = 1;',
+])("constructor type observations retain host capability checks: %s", (source) => {
+  const diagnostics = throughExports({
+    "barrel.ts": 'export { value } from "./operations.ts";',
+    "operations.ts": source,
+  });
+
+  expect(diagnostics).toEqual([
+    expect.objectContaining({
+      code: "HES-CAPABILITY",
+      filename: "operations.ts",
+      message: expect.stringContaining("host capability process"),
+    }),
+  ]);
 });
 
 test("a known own constructor after an uncertain spread remains ordinary", () => {
