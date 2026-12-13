@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   ModuleResolver,
+  canonicalModuleFilename,
   isHostImport,
   type BrowserBuildMode,
   type CapturedModuleSource,
@@ -525,13 +525,7 @@ export class NativeModuleResolver {
 
     if (previous !== undefined) return previous;
 
-    let canonical = absolute;
-
-    try {
-      canonical = realpathSync(absolute);
-    } catch {
-      // Generated and unsaved sources retain their actual virtual identity.
-    }
+    const canonical = canonicalModuleFilename(absolute);
 
     paths.set(key, canonical);
 
