@@ -801,6 +801,12 @@ function importSourceRanges(
   return ranges;
 }
 
+function runtimeParameters(parameters: readonly Syntax[]): readonly Syntax[] {
+  const first = parameters[0];
+
+  return first?.type === "Identifier" && first.name === "this" ? parameters.slice(1) : parameters;
+}
+
 function pageLoaderParameterStarts(
   root: Syntax,
   selected: CheckingViewOptions["pageLoaderParameter"],
@@ -825,9 +831,7 @@ function pageLoaderParameterStarts(
     )
       continue;
 
-    const props = nodes(declaration.params).find(
-      (parameter) => parameter.type !== "Identifier" || parameter.name !== "this",
-    );
+    const props = runtimeParameters(nodes(declaration.params))[0];
 
     if (props) starts.add(props.start);
   }
@@ -843,7 +847,7 @@ function parameterTypeRanges(root: Syntax): readonly RouteLoaderReplacementRange
 
     if (!parameters) return;
 
-    for (const parameter of parameters) {
+    for (const parameter of runtimeParameters(parameters)) {
       const typed = parameter.type === "AssignmentPattern" ? node(parameter.left) : parameter;
       const annotation = node(typed?.typeAnnotation);
       const type = node(annotation?.typeAnnotation);
