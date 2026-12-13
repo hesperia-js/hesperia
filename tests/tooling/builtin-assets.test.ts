@@ -10,6 +10,7 @@ import { PluginPipeline } from "../../packages/tooling/src/plugin-pipeline.ts";
 import {
   checkProject,
   checkSources,
+  hydratePluginEditor,
   prepareBuild,
   preparePluginEditorWire,
 } from "../../packages/tooling/src/project.ts";
@@ -51,6 +52,65 @@ afterEach(async () => {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("an open configuration imported as text also counts as an asset dependency", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-config-asset-"));
+
+  roots.push(root);
+
+  await linkFrameworkPackages(root);
+
+  const config = join(root, "hesperia.config.ts");
+  const app = join(root, "app.tsx");
+  const settings = "export default {};";
+  const source = "export default function App() { return <html><head></head><body /></html>; }";
+  const files = new Map([
+    [config, settings],
+    [app, source],
+  ]);
+
+  await writeFile(config, settings);
+
+  await writeFile(app, source);
+
+  const plain = await editorInProjectProcess(root, files, AbortSignal.timeout(60_000));
+
+  expect(plain.configurationSourceOnly).toBe(true);
+
+  const seen: string[] = [];
+  const transformed = await preparePluginEditorWire(files, root, {
+    ...plain.configuration,
+    plugins: [
+      {
+        name: "observe-config",
+        transformSource(input) {
+          if (input.filename === config) seen.push(input.authored);
+
+          return undefined;
+        },
+      },
+    ],
+  });
+
+  expect(seen).toEqual([settings]);
+  expect(transformed.configurationSourceOnly).toBeUndefined();
+
+  const withImport =
+    'import text from "./hesperia.config.ts" with { type: "string" };\n' +
+    source.replace("<body />", "<body>{text}</body>");
+
+  files.set(app, withImport);
+
+  await writeFile(app, withImport);
+
+  const imported = await editorInProjectProcess(root, files, AbortSignal.timeout(60_000));
+
+  expect(imported.configurationSourceOnly).toBeUndefined();
+  expect(imported.declarationOrigins).toHaveLength(1);
+  expect(
+    imported.watch.filter((entry) => entry.kind === "file" && entry.file === config),
+  ).toHaveLength(1);
+}, 120_000);
 
 test("text and parsed JSON are separate views of one captured revision", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-assets-"));
@@ -1068,6 +1128,43 @@ test("markup imports reject active content with either unsafe HTML permission", 
   expect(safe.projections[0]?.result.browser.code).toContain("x-widget");
 });
 
+test("an extracted SVG style leaves the source count incomplete only for that asset", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-svg-styles-"));
+
+  roots.push(root);
+
+  const styled = join(root, "styled.svg");
+  const plain = join(root, "plain.svg");
+  const icon = '<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0 1 1"/></svg>';
+
+  await writeFile(plain, icon);
+  await writeFile(styled, icon.replace("<path", "<style>path { fill: red }</style><path"));
+
+  const pipeline = new PluginPipeline();
+  const imports = [
+    'import Styled from "./styled.svg" with { type: "svg" };',
+    'import Plain from "./plain.svg" with { type: "svg" };',
+  ].join("\n");
+  const prepared = await pipeline.prepareImports(new Map([[join(root, "app.tsx"), imports]]), root);
+  const markup = (filename: string) =>
+    prepared.projections.find((projection) => projection.filename === filename)?.markup;
+  const extracted = markup(styled);
+
+  expect(pipeline.diagnostics).toStrictEqual([]);
+  expect(extracted?.styles.map((style) => style.css)).toStrictEqual(["path { fill: red }"]);
+  expect(extracted?.svgFacts?.roots[0]?.branches[0]).toMatchObject({
+    knownElementSites: 2,
+    sourceExtent: { complete: false, unknowns: [{ reason: "omitted-markup" }] },
+    pathSites: [{ status: "complete", segmentCount: 1 }],
+    runtimeExtent: { status: "unknown" },
+  });
+  expect(markup(plain)?.svgFacts?.roots[0]?.branches[0]).toMatchObject({
+    knownElementSites: 2,
+    sourceExtent: { complete: true, unknowns: [] },
+    pathSites: [{ status: "complete", segmentCount: 1 }],
+  });
+});
+
 test("SVG DOCTYPE rejection happens before any external entity request", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-markup-entity-"));
 
@@ -1236,6 +1333,12 @@ test(
         '<svg:image xlink:href="data:application/octet-stream,%41%42#preview"/>',
         '<svg:image href="/icons/pixel.png"/>',
         '<svg:image href="d&#x9;ata:,abc"/>',
+        '<svg:image xlink:href="data:image/png;base64,QQ%3D%3D#preview&#x20;"/>',
+        '<svg:image href="data:,%23%3F#preview&#x20;"/>',
+        '<svg:image href="data:,a%2#0"/>',
+        '<svg:image xlink:href="data:,legacy" href="data:,%41"/>',
+        '<svg:image href="" xlink:href="data:,legacy"/>',
+        '<svg:image href="data:,%2" xlink:href="data:,legacy"/>',
         "</svg:svg>",
         "<!--epilog-->",
         "<?tool data?>",
@@ -1277,18 +1380,27 @@ export default function App() { return <html><head /><body><main><Panel title="c
     expect(markupFacts?.availability).toBe("available");
 
     expect(markupFacts?.roots[0]?.branches[0]).toMatchObject({
-      knownElementSites: 7,
+      knownElementSites: 13,
       pathSites: [{ status: "complete", segmentCount: 1 }],
       imageSites: [
         { status: "inline-data", payloadOctets: 5 },
         { status: "inline-data", payloadOctets: 2 },
         { status: "external" },
         { status: "unknown", unknownReason: "unsupported-inline-data-url" },
+        { status: "inline-data", payloadOctets: 1 },
+        { status: "inline-data", payloadOctets: 2 },
+        { status: "unknown", unknownReason: "unsupported-inline-data-url" },
+        { status: "inline-data", payloadOctets: 1 },
+        { status: "absent" },
+        { status: "unknown", unknownReason: "unsupported-inline-data-url" },
       ],
     });
 
     expect(markupFacts?.roots[0]?.branches[0]?.imageSites[2]).not.toHaveProperty("payloadOctets");
     expect(markupFacts?.roots[0]?.branches[0]?.imageSites[3]).not.toHaveProperty("payloadOctets");
+    expect(markupFacts?.roots[0]?.branches[0]?.imageSites[6]).not.toHaveProperty("payloadOctets");
+    expect(markupFacts?.roots[0]?.branches[0]?.imageSites[8]).not.toHaveProperty("payloadOctets");
+    expect(markupFacts?.roots[0]?.branches[0]?.imageSites[9]).not.toHaveProperty("payloadOctets");
 
     const editorSource = [
       'import Icon from "./icon.svg" with { type: "svg" };',
@@ -1397,6 +1509,8 @@ export default function App(props: Component.Props<{ children: Rendered }>) {
     await writeFile(asset, firstAsset);
 
     const first = await editorInProjectProcess(root, sources, AbortSignal.timeout(60_000));
+    const { svgFacts, ...legacy } = first;
+    const prepared = hydratePluginEditor(first);
     const compilerInput = first.modules.find((module) => module.filename === filename)?.source;
     const moduleFacts = first.svgFacts?.find(
       (record) => record.sourceKind === "compiler-module" && record.filename === filename,
@@ -1408,6 +1522,8 @@ export default function App(props: Component.Props<{ children: Rendered }>) {
     expect(first.diagnostics.filter((diagnostic) => diagnostic.severity === "error")).toStrictEqual(
       [],
     );
+    expect(prepared.svgFacts).toStrictEqual(svgFacts);
+    expect(hydratePluginEditor(legacy).svgFacts).toBeUndefined();
     expect(compilerInput).toBe(source);
     expect(moduleFacts?.sourceDigest).toBe(digest(source));
     expect(moduleFacts?.spanCoordinateSpace).toBe("compiler-input");
@@ -1467,8 +1583,144 @@ export default function App(props: Component.Props<{ children: Rendered }>) {
       (record) => record.sourceKind === "imported-svg" && record.filename === asset,
     );
 
+    expect(hydratePluginEditor(next).svgFacts).toStrictEqual(next.svgFacts);
     expect(nextImported?.sourceDigest).toBe(digest(nextAsset));
     expect(nextImported?.sourceDigest).not.toBe(importedFacts?.sourceDigest);
+
+    const overlayAsset = `<svg xmlns="http://www.w3.org/2000/svg">
+  <path d="M0 0 L2 0 L2 2 L0 2 Z" />
+  <image href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=" width="1" height="1" />
+</svg>`;
+    const overlaySources = new Map(sources).set(asset, overlayAsset);
+    const overlay = await editorInProjectProcess(root, overlaySources, AbortSignal.timeout(60_000));
+    const overlayRecords = hydratePluginEditor(overlay).svgFacts?.filter(
+      (record) => record.filename === asset,
+    );
+    const overlayRoot = overlayRecords?.[0]?.facts.roots[0];
+    const overlayBranch = overlayRoot?.branches[0];
+
+    expect(
+      overlay.diagnostics.filter((diagnostic) => diagnostic.severity === "error"),
+    ).toStrictEqual([]);
+    expect(overlayRecords).toHaveLength(1);
+    expect(overlayRecords?.[0]).toMatchObject({
+      sourceKind: "imported-svg",
+      sourceDigest: digest(overlayAsset),
+      spanCoordinateSpace: "unavailable",
+      facts: { availability: "available" },
+    });
+    expect(overlayBranch).toMatchObject({
+      knownElementSites: 3,
+      pathSites: [{ status: "complete", segmentCount: 3 }],
+      imageSites: [{ status: "inline-data", payloadOctets: 68 }],
+    });
+    expect(overlayRoot?.span).toBeUndefined();
+    expect(overlayBranch?.pathSites[0]?.elementSpan).toBeUndefined();
+    expect(overlayBranch?.pathSites[0]?.attributeSpan).toBeUndefined();
+    expect(overlayBranch?.imageSites[0]?.elementSpan).toBeUndefined();
+    expect(overlayBranch?.imageSites[0]?.attributeSpan).toBeUndefined();
+    expect(await readFile(asset, "utf8")).toBe(nextAsset);
+  },
+  { timeout: 120_000 },
+);
+
+test(
+  "the source atlas reports two authored charts and one shared SVG across both import sites",
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), "hesperia-svg-source-atlas-"));
+
+    roots.push(root);
+    await cp(join(import.meta.dir, "fixtures/applications/source-atlas"), root, {
+      recursive: true,
+    });
+    await linkFrameworkPackages(root);
+
+    const app = join(root, "app.tsx");
+    const page = join(root, "src", "routes", "+page.tsx");
+    const route = join(root, "src", "routes", "+route.ts");
+    const asset = join(root, "packages.svg");
+    const sources = new Map([
+      [app, await readFile(app, "utf8")],
+      [page, await readFile(page, "utf8")],
+      [route, await readFile(route, "utf8")],
+    ]);
+    const authored = sources.get(page)!;
+    const digest = (value: string) => `sha256-${createHash("sha256").update(value).digest("hex")}`;
+
+    expect((await checkProject(root)).filter((item) => item.severity === "error")).toStrictEqual(
+      [],
+    );
+    const build = await prepareBuild(root, true);
+
+    expect(build.diagnostics.filter((item) => item.severity === "error")).toStrictEqual([]);
+    expect(build.sources).toContain(asset);
+    expect([...build.files].some(([name, file]) => name.endsWith(".js") && file.size > 0)).toBe(
+      true,
+    );
+
+    const wire = await editorInProjectProcess(root, sources, AbortSignal.timeout(60_000));
+    const prepared = hydratePluginEditor(wire);
+
+    expect(prepared.diagnostics.filter((item) => item.severity === "error")).toStrictEqual([]);
+    expect(new Set(wire.declarationOrigins.map(([, origin]) => origin.filename))).toEqual(
+      new Set([app, page]),
+    );
+    const imported = prepared.svgFacts?.filter((entry) => entry.sourceKind === "imported-svg");
+
+    expect(imported).toHaveLength(1);
+    expect(imported?.[0]).toMatchObject({
+      filename: asset,
+      sourceDigest: digest(await readFile(asset, "utf8")),
+      spanCoordinateSpace: "unavailable",
+      facts: { availability: "available" },
+    });
+    const map = imported?.[0]?.facts.roots;
+
+    // One SVG and title, three elements per package, then a block and title per file.
+    expect(map).toHaveLength(1);
+    expect(map?.[0]?.span).toBeUndefined();
+    expect(map?.[0]?.branches).toMatchObject([
+      {
+        knownElementSites: 2 + 12 * 3 + 176 * 2,
+        pathSites: [],
+        imageSites: [],
+        runtimeExtent: { status: "unknown" },
+      },
+    ]);
+
+    const module = prepared.svgFacts?.find((entry) => entry.filename === page);
+    const input = prepared.modules.find((entry) => entry.filename === page)?.source;
+
+    if (!input || !module) throw new Error("Missing source atlas compiler input");
+
+    expect(input).not.toBe(authored);
+    expect(module.sourceKind).toBe("compiler-module");
+    expect(module.sourceDigest).toBe(digest(input));
+    expect(module.spanCoordinateSpace).toBe("compiler-input");
+    expect(module.facts.roots).toHaveLength(2);
+    const [plot, heatmap] = module.facts.roots;
+    const paths = plot?.branches[0]?.pathSites;
+    const images = heatmap?.branches[0]?.imageSites;
+
+    expect(plot?.branches).toHaveLength(1);
+    expect(heatmap?.branches).toHaveLength(1);
+    expect(paths).toMatchObject([
+      { status: "complete", segmentCount: 1_338 },
+      { status: "unknown", unknownReason: "dynamic-path-data" },
+    ]);
+    expect(paths?.[1]).not.toHaveProperty("segmentCount");
+    expect(images).toMatchObject([{ status: "inline-data", payloadOctets: 2_983 }]);
+
+    for (const site of [paths?.[0], paths?.[1], images?.[0]]) {
+      const span = site?.attributeSpan;
+
+      if (!span) throw new Error("A source atlas attribute lost its location");
+      const start = prepared.authoredOffset(page, span.start);
+      const end = prepared.authoredOffset(page, span.end);
+
+      expect(end).toBeGreaterThan(start);
+      expect(authored.slice(start, end)).toBe(input.slice(span.start, span.end));
+    }
   },
   { timeout: 120_000 },
 );

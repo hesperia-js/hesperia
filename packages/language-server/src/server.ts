@@ -190,6 +190,7 @@ export function startLanguageServer(
   let fallbackSources: ReadonlyMap<string, VirtualModule> | undefined;
   let lastConfiguration: Awaited<ReturnType<typeof readConfiguration>> | undefined;
   let lastPluginInputs: PreparedPluginEditor | undefined;
+  let lastConfigSourceOnly = false;
   let lastPluginSources: ReadonlyMap<string, VirtualModule> | undefined;
   let revision = 0;
   let pending: Promise<void> = Promise.resolve();
@@ -198,6 +199,16 @@ export function startLanguageServer(
   let disposal: Promise<void> | undefined;
   let workerAbort: AbortController | undefined;
   const pluginWatchers = new Map<string, FSWatcher>();
+
+  function onlyCapturedConfig(filename: string): boolean {
+    const key = normalize(filename);
+
+    return (
+      lastConfigSourceOnly &&
+      key === normalize(resolve(root, "hesperia.config.ts")) &&
+      lastPluginSources?.has(key) === true
+    );
+  }
 
   function pluginInputChanged(): void {
     // A plugin may depend on files outside the project source map.
@@ -236,12 +247,15 @@ export function startLanguageServer(
         watcher.on("change", (_event, changed) => {
           if (!current()) return;
 
-          if (
-            input.kind !== "file" ||
-            !changed ||
-            normalize(String(changed)) === normalize(basename(target))
-          )
+          if (input.kind !== "file" || !changed) {
             pluginInputChanged();
+            return;
+          }
+
+          if (normalize(String(changed)) !== normalize(basename(target))) return;
+
+          if (onlyCapturedConfig(target)) void refresh();
+          else pluginInputChanged();
         });
         watcher.on("close", lost);
         watcher.on("error", (error) => {
@@ -346,6 +360,7 @@ export function startLanguageServer(
         let configuration = lastConfiguration;
         let configurationError: string | undefined;
         let pluginInputs: PreparedPluginEditor | undefined;
+        let configSourceOnly = false;
         const typescriptConfiguration = existsSync(resolve(root, "hesperia.config.ts"));
 
         try {
@@ -366,6 +381,7 @@ export function startLanguageServer(
             }
 
             pluginInputs = hydratePluginEditor(wire);
+            configSourceOnly = wire.configurationSourceOnly === true;
             configuration = wire.configuration;
           } else configuration = await readConfiguration(root);
         } catch (error) {
@@ -492,6 +508,7 @@ export function startLanguageServer(
 
           if (!typescriptConfiguration || !configurationError) {
             lastConfiguration = configuration;
+            lastConfigSourceOnly = configSourceOnly;
             lastPluginInputs = typescriptConfiguration ? pluginInputs : undefined;
             lastPluginSources = lastPluginInputs && watching === "ready" ? sources : undefined;
           }
@@ -795,6 +812,9 @@ export function startLanguageServer(
       if (!uri.startsWith("file:") || !lastPluginSources) continue;
 
       const filename = fileURLToPath(uri);
+
+      if (onlyCapturedConfig(filename)) continue;
+
       const affected = lastPluginInputs?.watch.some((input) => {
         if (input.kind === "file") return normalize(input.file) === normalize(filename);
 

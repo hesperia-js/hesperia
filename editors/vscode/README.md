@@ -152,8 +152,12 @@ An invalid `hesperia.config.ts` or `hesperia.config.json` produces an `HES-CONFI
 diagnostic on that file, including when it is open in the editor. TypeScript
 configuration errors retain the last valid project snapshot when available.
 If only the configuration changed, hover, completion and Go to Definition
-still work in unchanged source files. Editing application sources suspends
-those results until the text matches again or the configuration is repaired.
+still work in unchanged source files. A file notification for the open
+configuration alone preserves that fallback in projects without plugins.
+If a plugin could read the configuration or the app imports it as an asset,
+the server suspends reuse until it can prepare a valid project again. Editing application
+sources suspends those results until the text matches again or the
+configuration is repaired.
 The server checks the text of a project definition target before using a
 saved location.
 

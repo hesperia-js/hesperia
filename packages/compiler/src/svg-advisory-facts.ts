@@ -508,10 +508,21 @@ function markupSvgFacts(
   hasExtractedStyles: boolean,
 ): SvgAdvisoryFacts {
   const mutableRoots: MutableRoot[] = [];
+  const unknowns: SvgFactUnknown[] = [];
   let nextRoot = 0;
 
   const visit = (node: SvgMarkupFactNode, active?: MutableRoot): void => {
-    if (node.kind !== "element" || node.omit) return;
+    if (node.kind !== "element") return;
+
+    if (node.omit) {
+      const reason = unknownAt("omitted-markup", sourceSpan(node.sourceStart, node.sourceEnd));
+
+      if (active) addSourceExtentUnknown(branchFor(active, "static"), reason);
+      else unknowns.push(reason);
+
+      return;
+    }
+
     let root = active;
     const inSvg = node.namespace === svgNamespace;
 
@@ -580,7 +591,7 @@ function markupSvgFacts(
       for (const branch of root.branches.values())
         addExtentUnknown(branch, unknownAt("extracted-runtime-style"));
 
-  return { availability: "available", roots: mutableRoots.map(freezeRoot), unknowns: [] };
+  return { availability: "available", roots: mutableRoots.map(freezeRoot), unknowns };
 }
 
 const svgNamespace = "http://www.w3.org/2000/svg";
@@ -685,6 +696,33 @@ function visitRecordChildren(
   }
 }
 
+function literalAttributeValue(attribute: Record<string, unknown>): string | undefined {
+  if (attribute.kind === "static")
+    return typeof attribute.value === "string" ? attribute.value : undefined;
+
+  // JSX expression containers keep their own expression, even for a string literal.
+  const expression = attribute.expression;
+
+  if (attribute.kind !== "dynamic" || !isRecord(expression)) return undefined;
+
+  if (expression.kind === "literal" && typeof expression.value === "string")
+    return expression.value;
+
+  if (
+    expression.kind === "template" &&
+    Array.isArray(expression.expressions) &&
+    expression.expressions.length === 0 &&
+    Array.isArray(expression.quasis) &&
+    expression.quasis.length === 1
+  ) {
+    const part = expression.quasis[0];
+
+    if (isRecord(part) && typeof part.cooked === "string") return part.cooked;
+  }
+
+  return undefined;
+}
+
 function collectElementAttributes(
   rawAttributes: unknown,
   tag: string,
@@ -692,8 +730,13 @@ function collectElementAttributes(
   site: MutableSite,
   resolveRange: SvgSourceRangeResolver,
 ): void {
-  if (!Array.isArray(rawAttributes)) return;
-  const attributes = rawAttributes.filter(isRecord);
+  if ((tag !== "path" && !isImageResourceElement(tag)) || !Array.isArray(rawAttributes)) return;
+
+  // Event records store the name without the on: prefix.
+  const attributes = rawAttributes.filter(
+    (item): item is Record<string, unknown> =>
+      isRecord(item) && (item.kind === "static" || item.kind === "dynamic"),
+  );
 
   if (tag === "path") {
     const values = attributes.filter((item) => item.name === "d");
@@ -715,7 +758,9 @@ function collectElementAttributes(
         name: "d",
       });
 
-      if (attribute.kind !== "static" || typeof attribute.value !== "string") {
+      const data = literalAttributeValue(attribute);
+
+      if (data === undefined) {
         const reason = unknownAt("dynamic-path-data", attributeSpan);
 
         site.pathFact = {
@@ -727,7 +772,7 @@ function collectElementAttributes(
         };
         branch.pathSites.push(site.pathFact);
       } else {
-        const segments = countPathSegments(attribute.value);
+        const segments = countPathSegments(data);
 
         if (segments === undefined) {
           const reason = unknownAt("malformed-literal-path", attributeSpan);
@@ -794,7 +839,9 @@ function collectElementAttributes(
     name: String(href.name),
   });
 
-  if (href.kind !== "static" || typeof href.value !== "string") {
+  const url = literalAttributeValue(href);
+
+  if (url === undefined) {
     const reason = unknownAt("dynamic-image-href", attributeSpan);
 
     site.imageFact = {
@@ -808,7 +855,7 @@ function collectElementAttributes(
     return;
   }
 
-  const result = decodedInlineDataUrlOctets(href.value);
+  const result = decodedInlineDataUrlOctets(url);
 
   if (result.kind === "known") {
     site.imageFact = {
@@ -822,7 +869,7 @@ function collectElementAttributes(
   } else if (result.kind === "none") {
     site.imageFact = {
       siteId: site.siteId,
-      status: href.value ? "external" : "absent",
+      status: url ? "external" : "absent",
       ...(site.span ? { elementSpan: site.span } : {}),
       ...(attributeSpan ? { attributeSpan } : {}),
     };
@@ -912,9 +959,13 @@ function collectMarkupAttributes(
   }
 
   if (!isImageResourceElement(tag)) return;
-  const hrefs = (attributes ?? []).filter(
-    (item) => item.localName === "href" && (!item.namespace || item.namespace === xlinkNamespace),
-  );
+  // SVG 2 uses the unqualified href whenever it is present, even if its value is empty.
+  const plain = (attributes ?? []).filter((item) => item.localName === "href" && !item.namespace);
+  const hrefs = plain.length
+    ? plain
+    : (attributes ?? []).filter(
+        (item) => item.localName === "href" && item.namespace === xlinkNamespace,
+      );
 
   if (hrefs.length > 1) {
     const reason = unknownAt("ambiguous-image-href", site.span);
@@ -1014,13 +1065,9 @@ function decodedInlineDataUrlOctets(
     return { kind: "none" };
   }
 
-  if (value.charCodeAt(value.length - 1) <= 0x20) return { kind: "unknown" };
   const comma = value.indexOf(",", 5);
-  const query = value.indexOf("?", 5);
-  const fragment = value.indexOf("#", 5);
 
-  if (comma < 0 || (query >= 0 && query < comma) || (fragment >= 0 && fragment < comma))
-    return { kind: "unknown" };
+  if (comma < 0) return { kind: "unknown" };
 
   for (let index = 5; index < comma; index++) {
     const code = value.charCodeAt(index);
@@ -1030,88 +1077,58 @@ function decodedInlineDataUrlOctets(
 
   if (!inlineDataUrlMetadata.test(value.slice(5, comma))) return { kind: "unknown" };
   const base64 = comma >= 12 && value.slice(comma - 7, comma).toLowerCase() === ";base64";
-  const bodyStart = comma + 1;
-  let bodyEnd = fragment;
-
-  if (bodyEnd < 0) bodyEnd = value.length;
-
-  for (let index = bodyStart; index < bodyEnd; index++) {
-    const code = value.charCodeAt(index);
-
-    if (
-      code === 0x09 ||
-      code === 0x0a ||
-      code === 0x0d ||
-      code === 0x3f ||
-      (code === 0x25 && (index + 2 >= bodyEnd || !isHexPair(value, index + 1)))
-    )
-      return { kind: "unknown" };
-  }
-
-  return base64
-    ? base64Octets(value, bodyStart, bodyEnd)
-    : percentDecodedOctets(value, bodyStart, bodyEnd);
-}
-
-function percentDecodedOctets(
-  value: string,
-  start: number,
-  end: number,
-): { kind: "unknown" } | { kind: "known"; octets: number } {
   let octets = 0;
-
-  for (let index = start; index < end;) {
-    if (value[index] === "%") {
-      octets++;
-      index += 3;
-      continue;
-    }
-
-    const code = value.codePointAt(index)!;
-
-    octets += utf8OctetLength(code);
-    index += code > 0xffff ? 2 : 1;
-  }
-
-  return { kind: "known", octets };
-}
-
-function base64Octets(
-  value: string,
-  start: number,
-  end: number,
-): { kind: "unknown" } | { kind: "known"; octets: number } {
   let alphabetLength = 0;
   let padding = 0;
-  let sawPadding = false;
 
-  for (let index = start; index < end;) {
-    let byte: number;
+  // Stop at a literal fragment delimiter before decoding escapes such as %23.
+  for (let index = comma + 1; index < value.length;) {
+    let byte = value.charCodeAt(index);
 
-    if (value[index] === "%") {
+    if (byte === 0x23) break;
+
+    if (
+      byte === 0x09 ||
+      byte === 0x0a ||
+      byte === 0x0d ||
+      byte === 0x3f ||
+      (byte <= 0x20 && index === value.length - 1)
+    )
+      return { kind: "unknown" };
+
+    if (byte === 0x25) {
+      if (!isHexPair(value, index + 1)) return { kind: "unknown" };
+
       byte = (hexValue(value.charCodeAt(index + 1)) << 4) | hexValue(value.charCodeAt(index + 2));
       index += 3;
-    } else {
-      const code = value.codePointAt(index)!;
+    } else if (byte > 0x7f) {
+      if (base64) return { kind: "unknown" };
 
-      if (code > 0x7f) return { kind: "unknown" };
-      byte = code;
-      index += 1;
+      const codePoint = value.codePointAt(index)!;
+
+      octets += utf8OctetLength(codePoint);
+      index += codePoint > 0xffff ? 2 : 1;
+      continue;
+    } else index++;
+
+    if (!base64) {
+      octets++;
+      continue;
     }
 
     if (isAsciiWhitespace(byte)) continue;
 
     if (byte === 0x3d) {
-      sawPadding = true;
       padding++;
       if (padding > 2) return { kind: "unknown" };
       continue;
     }
 
-    if (sawPadding || !isBase64Byte(byte)) return { kind: "unknown" };
+    if (padding !== 0 || !isBase64Byte(byte)) return { kind: "unknown" };
     alphabetLength++;
   }
 
+  if (!base64) return { kind: "known", octets };
   const total = alphabetLength + padding;
 
   if (
