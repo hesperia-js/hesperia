@@ -20,7 +20,10 @@ import {
   collectMarkupSvgFacts,
   type SvgAdvisoryFacts,
 } from "@hesperia/compiler/tooling";
-import type { editorInProjectProcess } from "@hesperia/tooling/project-service";
+import type {
+  editorInProjectProcess,
+  PreparedPluginEditor,
+} from "@hesperia/tooling/project-service";
 
 interface ValidationInput {
   readonly source: string;
@@ -252,7 +255,10 @@ declare const editorResult: EditorResult;
 
 const editorSvg: SvgAdvisoryFacts | undefined = editorResult.svgFacts?.[0]?.facts;
 
-void [parsedSvg, authoredSvg, editorSvg];
+declare const preparedEditor: PreparedPluginEditor;
+const preparedSvg: SvgAdvisoryFacts | undefined = preparedEditor.svgFacts?.[0]?.facts;
+
+void [parsedSvg, authoredSvg, editorSvg, preparedSvg];
 
 const required: string = env("TOKEN", "fallback");
 const optional: string | undefined = env("TOKEN", undefined, true);
