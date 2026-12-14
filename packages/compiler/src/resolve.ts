@@ -12,13 +12,25 @@ import type {
   CanonicalProperty,
   CanonicalStatement,
   CanonicalStatementBlock,
+  SourceSpan,
 } from "./ir.ts";
 
 import { isCanonicalChild } from "./ir.ts";
 
 const isChild = isCanonicalChild;
 
+/** The lexical key and the member reads performed by a computed variable binding. */
+export interface CapabilityBindingKey {
+  readonly name: string;
+  readonly span: SourceSpan;
+  id?: string;
+  reads?: readonly CanonicalExpression[];
+}
+
+export type CapabilityBindingKeys = Map<SourceSpan, CapabilityBindingKey>;
+
 interface Scope {
+  readonly capabilityKeys?: CapabilityBindingKeys;
   readonly parent?: Scope;
   readonly path: string;
   readonly bindings: Map<string, string>;
@@ -31,7 +43,16 @@ interface Scope {
 
 /** Attach deterministic lexical binding and reference IDs to canonical meaning. */
 export function resolveCanonicalModule(module: CanonicalModule): CanonicalModule {
+  return resolveModuleBindings(module);
+}
+
+/** @internal Record lexical keys for browser analysis during the ordinary binding pass. */
+export function resolveModuleBindings(
+  module: CanonicalModule,
+  capabilityKeys?: CapabilityBindingKeys,
+): CanonicalModule {
   const scope: Scope = {
+    capabilityKeys,
     path: "m",
     bindings: new Map(),
     labels: new Map(),
@@ -233,11 +254,46 @@ function resolvePattern(
   return {
     ...pattern,
     rest: pattern.rest ? resolvePattern(pattern.rest, scope, declare) : undefined,
-    properties: pattern.properties.map((item) => ({
-      ...item,
-      value: resolvePattern(item.value, scope, declare),
-    })),
+    properties: pattern.properties.map((item) => {
+      const key = item.computed && scope.capabilityKeys?.get(item.span);
+
+      if (key) key.id = lookup(scope, key.name);
+
+      return { ...item, value: resolvePattern(item.value, scope, declare) };
+    }),
   };
+}
+
+// A nested read follows the explicit source and every applicable default.
+// Unmodeled binding forms leave reads unset and fail capability checking.
+function recordBindingReads(
+  pattern: CanonicalPattern,
+  sources: readonly CanonicalExpression[],
+  keys: CapabilityBindingKeys,
+): void {
+  if (pattern.kind === "default")
+    return recordBindingReads(pattern.left, [...sources, pattern.right], keys);
+
+  if (pattern.kind !== "object") return;
+
+  for (const item of pattern.properties) {
+    const key = keys.get(item.span);
+    const property: CanonicalExpression = key
+      ? { kind: "identifier", name: key.name, referenceId: key.id, span: key.span }
+      : { kind: "literal", value: item.key, span: item.span };
+    const reads = sources.map((object): CanonicalExpression => ({
+      kind: "member",
+      object,
+      property,
+      computed: true,
+      optional: false,
+      span: item.span,
+    }));
+
+    if (key) key.reads = reads;
+
+    recordBindingReads(item.value, reads, keys);
+  }
 }
 
 function resolveParameters(
@@ -278,6 +334,7 @@ function childScope(parent: Scope, suffix: string, functionBoundary = false): Sc
     labels: functionBoundary ? new Map() : parent.labels,
     privateNames: parent.privateNames,
     listParameterBindings: parent.listParameterBindings,
+    capabilityKeys: parent.capabilityKeys,
     functionBoundary,
     next: 0,
   };
@@ -403,14 +460,18 @@ function resolveStatement(statement: CanonicalStatement, scope: Scope): Canonica
           const hasShadowedBinding =
             hoistedBindingIds.length === resolvedBindingIds.length &&
             hoistedBindingIds.some((bindingId, index) => bindingId !== resolvedBindingIds[index]);
+          const initializer = declaration.initializer
+            ? resolveValue(declaration.initializer, scope)
+            : null;
+
+          if (scope.capabilityKeys?.size && initializer && !isCanonicalChild(initializer))
+            recordBindingReads(pattern, [initializer], scope.capabilityKeys);
 
           return {
             ...declaration,
             pattern,
             ...(hasShadowedBinding ? { hoistedBindingIds } : {}),
-            initializer: declaration.initializer
-              ? resolveValue(declaration.initializer, scope)
-              : null,
+            initializer,
           };
         }),
       };

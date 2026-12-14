@@ -92,6 +92,10 @@ Classes retain native inheritance, private names, fields, methods, and static bl
 
 Assignments, including compound and logical assignments, and spreads in arrays, function arguments, or constructor arguments preserve native evaluation order. Array holes remain holes; spreading an iterable uses its iterator. Regular expression and bigint literals produce native JavaScript values. Destructuring assignment and writes that replace an extracted keyed-list parameter are not implemented. Updating a property of the referenced object is distinct from replacing that parameter.
 
+For browser dependencies, the compiler can follow computed keys in an object binding with an initializer. The key must resolve to a local constant or a named import initialized by `Symbol.for("literal")`. The check includes nested property reads and defaults. It still rejects computed parameter bindings.
+
+The browser checker accepts empty statements such as a semicolon after a declaration. It also follows standalone destructuring assignments to existing variables. It accepts shorthand object properties and simple array targets paired with an array literal of the same length. Nested targets, assignment defaults, holes and spreads remain unsupported.
+
 Comma expressions in ordinary JavaScript evaluate each operand from left to right and return the last value. For example, `(record(), value)` calls `record` before returning `value`. Earlier operands keep their side effects and signal reads. A call such as `(0, object.method)()` also keeps JavaScript's behavior: it calls the method without binding `this` to `object`.
 
 Browser checking rejects references to native `eval` and the native `Function` constructor, including direct aliases and explicit access through `globalThis`, `window`, or `self`. It also follows proven aliases to those global objects, finite computed property names, and constant-name `Reflect.get` lookups; an unknown computed property on a proven global object fails closed. A finite property union that includes `constructor` remains unsafe unless the receiver is proven to use a safe own constructor or a known ordinary constructor.

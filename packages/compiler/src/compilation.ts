@@ -8,6 +8,7 @@ import {
   type SourceMapInput,
 } from "@jridgewell/trace-mapping";
 import { canonicalize } from "./canonical.ts";
+import type { CapabilityBindingKeys } from "./resolve.ts";
 import {
   indexAuthoredSyntaxRoles,
   parseAuthoredSyntax,
@@ -131,14 +132,18 @@ export function analyzeModule(source: string, options: CompileOptions = {}): Mod
 }
 
 /** @internal Capability traversal reads only canonical bindings, diagnostics and locations. */
-export function analyzeCapabilitySource(source: string, options: CompileOptions): ModuleAnalysis {
-  return analyzeSource(source, options, "capabilities");
+export function analyzeCapabilitySource(
+  source: string,
+  options: CompileOptions,
+  capabilityKeys: CapabilityBindingKeys,
+): ModuleAnalysis {
+  return analyzeSource(source, options, { capabilityKeys });
 }
 
 function analyzeSource(
   source: string,
   options: CompileOptions,
-  purpose: "compile" | "capabilities",
+  purpose: "compile" | { readonly capabilityKeys: CapabilityBindingKeys },
 ): ModuleAnalysis {
   const filename = options.filename ?? "module.tsx";
   const diagnostics: CompilerDiagnostic[] = [];
@@ -177,7 +182,7 @@ function analyzeSource(
 
   const program = parsed.program;
   const ir = canonicalize(program, filename, {
-    capabilityOnly: purpose === "capabilities",
+    capabilityKeys: purpose === "compile" ? undefined : purpose.capabilityKeys,
     documentShell: options.documentShell,
   });
   let htmlRanges: ReadonlyMap<CompilerDiagnostic, SourceSpan> | undefined;

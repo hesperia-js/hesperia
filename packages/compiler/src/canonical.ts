@@ -25,7 +25,7 @@ import type {
 } from "./ir.ts";
 import { isCanonicalChild } from "./ir.ts";
 import { childNamespace, namespaceForTag, type NamespaceContext } from "./namespace.ts";
-import { resolveCanonicalModule } from "./resolve.ts";
+import { resolveModuleBindings, type CapabilityBindingKeys } from "./resolve.ts";
 import { isConventionalComponentFilename } from "./component-analysis.ts";
 import { analyzeNativeEventOptions } from "./event-options.ts";
 
@@ -35,7 +35,7 @@ interface MarkerImports {
   readonly unsafeFunctions: ReadonlySet<string>;
   readonly clientNamespaces: ReadonlySet<string>;
   readonly documentShell: boolean;
-  readonly capabilityOnly?: boolean;
+  readonly capabilityKeys?: CapabilityBindingKeys;
 }
 
 function node(value: unknown): AstNode | null {
@@ -72,7 +72,7 @@ export interface CanonicalizeOptions {
   /** Permit the explicitly validated root document shell shape. */
   readonly documentShell?: boolean;
   /** @internal Inspect executable dependencies without emitting a render module. */
-  readonly capabilityOnly?: boolean;
+  readonly capabilityKeys?: CapabilityBindingKeys;
 }
 
 /** Convert an Oxc AST into the tool-independent canonical render module. */
@@ -85,7 +85,7 @@ export function canonicalize(
   const markers = {
     ...markerImports(program),
     documentShell: options.documentShell === true,
-    capabilityOnly: options.capabilityOnly === true,
+    capabilityKeys: options.capabilityKeys,
   };
   const body = list(program.body)
     .map((item) => statement(node(item), diagnostics, markers))
@@ -93,7 +93,10 @@ export function canonicalize(
   const marked = isConventionalComponentFilename(filename)
     ? markConventionalDefaultComponent(body)
     : body;
-  const resolved = resolveCanonicalModule({ version: 1, filename, body: marked, diagnostics });
+  const resolved = resolveModuleBindings(
+    { version: 1, filename, body: marked, diagnostics },
+    markers.capabilityKeys,
+  );
   const validated = markers.documentShell ? validateDocumentShell(resolved) : resolved;
   const assigned = assignOccurrences(validated);
   const nativeEvents = analyzeNativeEventOptions(assigned);
@@ -932,6 +935,9 @@ function statement(
 ): CanonicalStatement | null {
   if (!input) return null;
 
+  if (markers.capabilityKeys && input.type === "EmptyStatement")
+    return { kind: "block", body: [], span: span(input) };
+
   switch (input.type) {
     case "ImportDeclaration": {
       const source = node(input.source);
@@ -1040,7 +1046,7 @@ function statement(
           continue;
         }
 
-        const pattern = patternOf(node(item.id), diagnostics, markers);
+        const pattern = patternOf(node(item.id), diagnostics, markers, markers.capabilityKeys);
 
         if (!pattern) {
           diagnostic(
@@ -1138,7 +1144,12 @@ function statement(
       };
     }
     case "ExpressionStatement": {
-      const expr = expressionOf(node(input.expression), diagnostics, markers);
+      const value = node(input.expression);
+      const assignment =
+        markers.capabilityKeys && value
+          ? destructuringStatement(value, diagnostics, markers)
+          : null;
+      const expr = assignment ?? expressionOf(value, diagnostics, markers);
 
       return expr ? { kind: "expression", expression: expr, span: span(input) } : null;
     }
@@ -1646,7 +1657,7 @@ function classElements(
       }
 
       // Capability analysis visits each parameter and yield without printing the method.
-      if (value.generator === true && !markers.capabilityOnly) {
+      if (value.generator === true && !markers.capabilityKeys) {
         diagnostic(
           diagnostics,
           "HES-CLASS",
@@ -1742,10 +1753,73 @@ function classKey(
   return expressionOf(input, diagnostics, markers);
 }
 
+// This analysis-only form records writes to existing lexical names. A declaration
+// pattern would incorrectly introduce bindings for those names.
+function destructuringStatement(
+  input: AstNode,
+  diagnostics: CompilerDiagnostic[],
+  markers: MarkerImports,
+): CanonicalExpression | null {
+  if (input.type === "ParenthesizedExpression") {
+    const inner = node(input.expression);
+
+    return inner ? destructuringStatement(inner, diagnostics, markers) : null;
+  }
+
+  if (input.type !== "AssignmentExpression" || input.operator !== "=") return null;
+
+  const target = node(input.left);
+  const source = node(input.right);
+  let type: "ArrayExpression" | "ObjectExpression";
+
+  if (target?.type === "ObjectPattern") {
+    const properties = list(target.properties);
+
+    if (
+      !properties.length ||
+      !properties.every((raw) => {
+        const property = node(raw);
+
+        return (
+          property?.type === "Property" &&
+          property.shorthand === true &&
+          property.computed !== true &&
+          node(property.key)?.type === "Identifier" &&
+          node(property.value)?.type === "Identifier"
+        );
+      })
+    )
+      return null;
+
+    type = "ObjectExpression";
+  } else if (target?.type === "ArrayPattern" && source?.type === "ArrayExpression") {
+    const targets = list(target.elements);
+    const values = list(source.elements);
+
+    if (
+      !targets.length ||
+      targets.length !== values.length ||
+      !targets.every((raw) => node(raw)?.type === "Identifier") ||
+      !values.every((raw) => raw !== null && node(raw)?.type !== "SpreadElement")
+    )
+      return null;
+
+    type = "ArrayExpression";
+  } else return null;
+
+  const left = expressionOf({ ...target, type }, diagnostics, markers);
+  const right = expressionOf(source, diagnostics, markers);
+
+  return left && right
+    ? { kind: "assignment", operator: "=", left, right, span: span(input) }
+    : null;
+}
+
 function patternOf(
   input: AstNode | null,
   diagnostics: CompilerDiagnostic[],
   markers: MarkerImports,
+  bindingKeys?: CapabilityBindingKeys,
 ): CanonicalPattern | null {
   if (!input) return null;
 
@@ -1753,7 +1827,7 @@ function patternOf(
     return { kind: "identifier", name: input.name, span: span(input) };
 
   if (input.type === "AssignmentPattern") {
-    const left = patternOf(node(input.left), diagnostics, markers);
+    const left = patternOf(node(input.left), diagnostics, markers, bindingKeys);
     const right = expressionOf(node(input.right), diagnostics, markers);
 
     return left && right ? { kind: "default", left, right, span: span(input) } : null;
@@ -1807,7 +1881,7 @@ function patternOf(
       }
 
       const key = node(item.key);
-      const value = patternOf(node(item.value), diagnostics, markers);
+      const value = patternOf(node(item.value), diagnostics, markers, bindingKeys);
       const keyName =
         key && typeof key.name === "string"
           ? key.name
@@ -1817,7 +1891,11 @@ function patternOf(
               ? String(key.value)
               : null;
 
-      if (item.computed === true) {
+      const location = span(item);
+
+      if (item.computed === true && bindingKeys && key?.type === "Identifier" && keyName !== null) {
+        bindingKeys.set(location, { name: keyName, span: span(key) });
+      } else if (item.computed === true) {
         diagnostic(
           diagnostics,
           "HES-PATTERN",
@@ -1849,7 +1927,7 @@ function patternOf(
         continue;
       }
 
-      properties.push({ key: keyName, value, computed: item.computed === true, span: span(item) });
+      properties.push({ key: keyName, value, computed: item.computed === true, span: location });
     }
 
     if (!valid) return null;
