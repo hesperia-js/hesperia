@@ -6,6 +6,8 @@ Hesperia compiles component source into code that creates and updates native DOM
 
 The compiler first removes TypeScript syntax while retaining JSX. It then records the meaning of the remaining expressions, bindings, and statements before generating JavaScript. Source locations are kept separately so diagnostics and source maps can point back to the authored TypeScript. Unsupported executable syntax is an error; the compiler does not copy it through unchecked.
 
+For a bare import such as `import { parse } from "some-package"`, a browser build can use the package's `module` field when `package.json` omits `exports`. The entry must resolve to an existing ES module file inside the package, even through links. A CommonJS entry ending in `.cjs` or a type declaration cannot supply the browser code. Browser capability checks still apply. An explicit `exports` field takes precedence, including blocked entries. This fallback never selects `main` or resolves package subpaths.
+
 Browser package resolution follows the active `browser`, `import`, build-mode, and `default` conditions. A project may replace one exact import name for browser builds in `hesperia.config.json`:
 
 ```json
@@ -133,4 +135,4 @@ For each literal `path`, `segmentCount` counts drawing commands, including impli
 
 Tooling calls `collectMarkupSvgFacts` from the same compiler entry point after parsing and validating an imported SVG. The function accepts parsed nodes. It performs no admission checks. Check `availability` before reading the result. An unavailable analysis and an available analysis with no SVG roots have different meanings.
 
-`editorInProjectProcess` from `@hesperia/tooling/project-service` can return `svgFacts` for the prepared revision. Match a record to the current filename and source digest. A compiler span uses zero-based UTF-16 offsets into the compiler input, with an exclusive end. A plugin may have changed that input. Check the source or its mapping before locating a site in the original file. For imported SVG records with unavailable coordinates, use the filename alone.
+`editorInProjectProcess` from `@hesperia/tooling/project-service` can return `svgFacts` for the prepared revision. `hydratePluginEditor` keeps those records on the prepared editor result. Older worker replies may omit the field. Match a record to the current filename and source digest. A compiler span uses zero-based UTF-16 offsets into the compiler input, with an exclusive end. A plugin may have changed that input. Check the source or its mapping before locating a site in the original file. For imported SVG records with unavailable coordinates, use the filename alone.
