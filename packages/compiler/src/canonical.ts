@@ -35,6 +35,7 @@ interface MarkerImports {
   readonly unsafeFunctions: ReadonlySet<string>;
   readonly clientNamespaces: ReadonlySet<string>;
   readonly documentShell: boolean;
+  readonly capabilityOnly?: boolean;
 }
 
 function node(value: unknown): AstNode | null {
@@ -70,6 +71,8 @@ function exportName(value: unknown): string | null {
 export interface CanonicalizeOptions {
   /** Permit the explicitly validated root document shell shape. */
   readonly documentShell?: boolean;
+  /** @internal Inspect executable dependencies without emitting a render module. */
+  readonly capabilityOnly?: boolean;
 }
 
 /** Convert an Oxc AST into the tool-independent canonical render module. */
@@ -79,7 +82,11 @@ export function canonicalize(
   options: CanonicalizeOptions = {},
 ): CanonicalModule {
   const diagnostics: CompilerDiagnostic[] = [];
-  const markers = { ...markerImports(program), documentShell: options.documentShell === true };
+  const markers = {
+    ...markerImports(program),
+    documentShell: options.documentShell === true,
+    capabilityOnly: options.capabilityOnly === true,
+  };
   const body = list(program.body)
     .map((item) => statement(node(item), diagnostics, markers))
     .filter((item): item is CanonicalStatement => item !== null);
@@ -1638,7 +1645,8 @@ function classElements(
         return null;
       }
 
-      if (value.generator === true) {
+      // Capability analysis visits each parameter and yield without printing the method.
+      if (value.generator === true && !markers.capabilityOnly) {
         diagnostic(
           diagnostics,
           "HES-CLASS",

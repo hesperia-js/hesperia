@@ -127,18 +127,18 @@ export interface ModuleAnalysis {
 
 /** Share compiler validation and authored diagnostics with checking and editor snapshots. */
 export function analyzeModule(source: string, options: CompileOptions = {}): ModuleAnalysis {
-  return analyzeSource(source, options, true);
+  return analyzeSource(source, options, "compile");
 }
 
 /** @internal Capability traversal reads only canonical bindings, diagnostics and locations. */
 export function analyzeCapabilitySource(source: string, options: CompileOptions): ModuleAnalysis {
-  return analyzeSource(source, options, false);
+  return analyzeSource(source, options, "capabilities");
 }
 
 function analyzeSource(
   source: string,
   options: CompileOptions,
-  includeSvg: boolean,
+  purpose: "compile" | "capabilities",
 ): ModuleAnalysis {
   const filename = options.filename ?? "module.tsx";
   const diagnostics: CompilerDiagnostic[] = [];
@@ -176,7 +176,10 @@ function analyzeSource(
     };
 
   const program = parsed.program;
-  const ir = canonicalize(program, filename, { documentShell: options.documentShell });
+  const ir = canonicalize(program, filename, {
+    capabilityOnly: purpose === "capabilities",
+    documentShell: options.documentShell,
+  });
   let htmlRanges: ReadonlyMap<CompilerDiagnostic, SourceSpan> | undefined;
 
   diagnostics.push(
@@ -222,10 +225,11 @@ function analyzeSource(
   const { debug, mayHaveSvgFacts } = inspectCanonicalSource(ir);
 
   return {
-    normalized,
+    // Dependency analysis may retain methods the render emitter cannot represent.
+    normalized: purpose === "compile" ? normalized : undefined,
     authoredSourceDigest: sha256(source),
     mapOffset: authoredOffset,
-    ...(includeSvg
+    ...(purpose === "compile"
       ? {
           svgFacts:
             mayHaveSvgFacts || ir.diagnostics.length

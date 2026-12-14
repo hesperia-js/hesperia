@@ -32,7 +32,9 @@ Conventional page, layout, loading, error, and not-found files identify their de
 
 Ordinary helpers support native `for`, `for...of`, `for...in`, `while`, and `do...while`, including labeled `break` and `continue`. Initializers, conditions, updates, and destructuring defaults keep JavaScript's evaluation order. A `let` binding in a loop has a separate value for each iteration's closures; `var` retains its function-scoped binding.
 
-Ordinary helpers can also be native generator functions. Calling a generator creates a paused iterator; its body does not run until `next()` advances it. `yield` pauses with one value and receives the next value passed to `next`, while `yield*` delegates to another iterable and preserves its completion value. Async generators use the same native rules with promises from `next()`. Generator functions remain ordinary helpers even when their body returns JSX; they are not component factories. Generator methods in classes remain outside this compiler profile.
+Ordinary helpers can also be native generator functions. Calling a generator creates a paused iterator; its body does not run until `next()` advances it. `yield` pauses with one value and receives the next value passed to `next`, while `yield*` delegates to another iterable and preserves its completion value. Async generators use the same native rules with promises from `next()`. Generator functions remain ordinary helpers even when their body returns JSX; they are not component factories. The render compiler still rejects generator methods in classes.
+
+Browser capability analysis can inspect class generator methods in imported dependencies. For a retained class, it checks parameter defaults and the operands of `yield` and `yield*` for host access. If the compiler cannot analyze a dependency, `HES-CAPABILITY-UNRESOLVED` includes the import path and the first compiler error. When a source location is available, the diagnostic points to the original dependency source.
 
 ```ts
 export function total(values: readonly number[]) {

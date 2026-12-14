@@ -48,6 +48,32 @@ test("generated startup makes app.config.ts a browser entry even without a shell
   expect(diagnostics[0]!.filename).toBe("app.config.ts");
 });
 
+test("an unclassified import reports the first compiler error at its authored location", () => {
+  const source =
+    "type Input = { value: string };\nexport function read(input: Input) { let value; ({value = 1} = input); return value; }";
+  const diagnostics = analyzeBrowserCapabilities(
+    [
+      {
+        filename: "startup.ts",
+        source: 'import { read } from "./used.ts"; export const value = read({ value: 2 });',
+      },
+      { filename: "used.ts", source },
+    ],
+    ".",
+    undefined,
+    ["startup.ts"],
+  );
+
+  expect(diagnostics).toHaveLength(1);
+  expect(diagnostics[0]).toMatchObject({
+    code: "HES-CAPABILITY-UNRESOLVED",
+    filename: "used.ts",
+    span: { start: source.indexOf("{value = 1}") },
+  });
+  expect(diagnostics[0]!.message).toContain("startup.ts -> ./used.ts");
+  expect(diagnostics[0]!.message).toContain("HES-ASSIGN");
+});
+
 test("reachable generator yield operands retain host capability provenance", () => {
   const diagnostics = analyzeBrowserCapabilities([
     {
@@ -64,6 +90,46 @@ test("reachable generator yield operands retain host capability provenance", () 
   expect(diagnostics).toEqual(
     expect.arrayContaining([expect.objectContaining({ code: "HES-CAPABILITY" })]),
   );
+});
+
+test("browser analysis follows generator methods without enabling their emission", async () => {
+  const inspect = (source: string) =>
+    analyzeBrowserCapabilities(
+      [
+        {
+          filename: "startup.ts",
+          source: 'import { Queue } from "./queue.ts"; export const queue = new Queue();',
+        },
+        { filename: "queue.ts", source },
+      ],
+      ".",
+      undefined,
+      ["startup.ts"],
+    );
+  const safe = "export class Queue { async *read() { yield 1; } }";
+
+  expect(inspect(safe)).toEqual([]);
+  expect(inspect("export class Queue { async *read(process) { yield process.cwd(); } }")).toEqual(
+    [],
+  );
+  const compiled = await compile(safe, { filename: "queue.ts" });
+
+  expect(compiled.diagnostics).toContainEqual(expect.objectContaining({ code: "HES-CLASS" }));
+  expect(compiled.code).toBe("");
+
+  for (const source of [
+    "export class Queue { async *read() { yield process.cwd(); } }",
+    "export class Queue { *read(value = process.cwd()) { yield value; } }",
+    "export class Queue { async *read() { yield* process.argv; } }",
+  ]) {
+    expect(inspect(source)).toMatchObject([
+      {
+        code: "HES-CAPABILITY",
+        filename: "queue.ts",
+        span: { start: source.indexOf("process") },
+      },
+    ]);
+  }
 });
 
 test("generated async component continuations cannot conceal a yielded host operation", async () => {

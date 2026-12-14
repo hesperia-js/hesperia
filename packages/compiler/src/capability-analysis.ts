@@ -51,7 +51,7 @@ interface BindingEntry {
 }
 
 interface ModuleInfo extends ModuleSnapshot {
-  readonly valid: boolean;
+  readonly sourceError: CompilerDiagnostic | undefined;
   readonly constants: ReadonlyMap<string, CanonicalExpression>;
   readonly bindings: ReadonlyMap<string, BindingEntry>;
   readonly exports: ReadonlyMap<string, string>;
@@ -381,13 +381,12 @@ class SourceTable {
       ir: analysis.result.ir,
       mapOffset: analysis.mapOffset,
     };
-    const valid = !analysis.result.diagnostics.some((item) => item.severity === "error");
     const bindings = new Map<string, BindingEntry>();
     const constants = new Map<string, CanonicalExpression>();
     const exports = new Map<string, string>();
     const info: ModuleInfo = {
       ...snapshot,
-      valid,
+      sourceError: analysis.result.diagnostics.find((item) => item.severity === "error"),
       bindings,
       constants,
       exports,
@@ -519,12 +518,15 @@ class ClosureAnalysis {
 
     this.#checkedModules.add(moduleKey);
 
-    if (!module.valid) {
+    if (module.sourceError) {
+      const { code, message, span } = module.sourceError;
+
       this.error(
         module,
         "HES-CAPABILITY-UNRESOLVED",
-        `Browser binding ${path.join(" -> ")} contains executable syntax whose provenance cannot be classified.`,
-        { start: 0, end: 0 },
+        `Browser binding ${path.join(" -> ")} contains executable syntax whose provenance cannot be classified. [${code}] ${message}`,
+        span ?? { start: 0, end: 0 },
+        true,
       );
 
       return;
@@ -776,7 +778,7 @@ class ClosureAnalysis {
 
     this.checkModuleEvaluation(dependency, [...path, source]);
 
-    return dependency.valid ? dependency : undefined;
+    return dependency.sourceError ? undefined : dependency;
   }
 
   private enqueueNamespace(module: ModuleInfo, path: readonly string[]): void {
