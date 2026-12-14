@@ -135,6 +135,10 @@ type TargetResult =
   | { readonly kind: "invalid-package" }
   | { readonly kind: "invalid" };
 
+type BrowserModuleFile =
+  | { readonly filename: string }
+  | Pick<ModuleResolutionFailure, "code" | "message">;
+
 type ManifestLookup =
   | { readonly kind: "missing" }
   | { readonly kind: "invalid"; readonly failure: ModuleResolutionFailure }
@@ -214,6 +218,7 @@ export class ModuleResolver {
   readonly #missingSources = new Set<string>();
   readonly #manifests = new Map<string, CapturedPackageManifest>();
   readonly #manifestLookups = new Map<string, ManifestLookup>();
+  readonly #browserModuleFiles = new Map<PackageManifest, BrowserModuleFile>();
   readonly #requests = new Map<string, ModuleResolution>();
   readonly #edges = new Map<string, ModuleResolutionEdge>();
   readonly #pathIdentities = new Map<string, string>();
@@ -375,6 +380,8 @@ export class ModuleResolver {
     copyMap(this.#manifests, fork.#manifests);
 
     copyMap(this.#manifestLookups, fork.#manifestLookups);
+
+    copyMap(this.#browserModuleFiles, fork.#browserModuleFiles);
 
     const deferredSpecifiers = [...generatedImports.keys()];
 
@@ -811,39 +818,17 @@ export class ModuleResolver {
       );
 
     if (moduleEntry !== undefined) {
-      // A linked directory can take a syntactically valid entry outside the package.
-      const declared = target;
-      let isFile: boolean;
+      let file = this.#browserModuleFiles.get(manifest);
 
-      try {
-        target = realpathSync(declared);
-        isFile = statSync(target).isFile();
-      } catch {
-        return failure(
-          "MODULE_NOT_FOUND",
-          from,
-          specifier,
-          "The declared browser module could not be resolved.",
-        );
+      if (!file) {
+        file = browserModuleFile(manifest.packageRoot, target);
+
+        this.#browserModuleFiles.set(manifest, file);
       }
 
-      if (!isFile || !isBrowserModuleFile(declared) || !isBrowserModuleFile(target))
-        return failure(
-          "INVALID_PACKAGE_TARGET",
-          from,
-          specifier,
-          "The declared browser module must be an ES module file.",
-        );
+      if ("code" in file) return failure(file.code, from, specifier, file.message);
 
-      const displacement = relative(manifest.packageRoot, target);
-
-      if (!displacement || isAbsolute(displacement) || displacement.startsWith(".."))
-        return failure(
-          "INVALID_PACKAGE_TARGET",
-          from,
-          specifier,
-          "The declared browser module lies outside its package.",
-        );
+      target = file.filename;
     }
 
     const source = this.captureSourceFromDisk(target);
@@ -1066,6 +1051,38 @@ function copyMap<K, V>(source: ReadonlyMap<K, V>, target: Map<K, V>): void {
 
 function copySet<T>(source: ReadonlySet<T>, target: Set<T>): void {
   for (const value of source) target.add(value);
+}
+
+function browserModuleFile(packageRoot: string, declared: string): BrowserModuleFile {
+  let filename: string;
+  let isFile: boolean;
+
+  try {
+    filename = realpathSync(declared);
+    isFile = statSync(filename).isFile();
+  } catch {
+    return {
+      code: "MODULE_NOT_FOUND",
+      message: "The declared browser module could not be resolved.",
+    };
+  }
+
+  if (!isFile || !isBrowserModuleFile(declared) || !isBrowserModuleFile(filename))
+    return {
+      code: "INVALID_PACKAGE_TARGET",
+      message: "The declared browser module must be an ES module file.",
+    };
+
+  // A linked directory can take a syntactically valid entry outside the package.
+  const displacement = relative(packageRoot, filename);
+
+  if (!displacement || isAbsolute(displacement) || displacement.startsWith(".."))
+    return {
+      code: "INVALID_PACKAGE_TARGET",
+      message: "The declared browser module lies outside its package.",
+    };
+
+  return { filename };
 }
 
 function isBrowserModuleFile(filename: string): boolean {
