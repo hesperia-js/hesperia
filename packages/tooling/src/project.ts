@@ -477,6 +477,8 @@ export interface PreparedPluginEditor {
 /** Plain data transferred from a project-root worker for one editor revision. */
 export interface PreparedPluginEditorWire {
   readonly root: string;
+  /** The open configuration was pinned as source without a second plugin or asset role. */
+  readonly configurationSourceOnly?: true;
   readonly configuration: Omit<ProjectConfiguration, "plugins" | "public">;
   readonly publicData?: PublicWireValue;
   readonly modules: readonly VirtualModule[];
@@ -573,9 +575,24 @@ export async function preparePluginEditorWire(
   configuration: ProjectConfiguration,
 ): Promise<PreparedPluginEditorWire> {
   const result = await configuredCompilation(files, root, configuration, "editor");
+  const config = resolve(root, "hesperia.config.ts");
+  const key = sourceKey(config);
+  const configurationSourceOnly =
+    files.has(config) &&
+    // Source hooks can read the open configuration without declaring a separate watch.
+    !configuration.plugins?.length &&
+    !result.pipeline.hasAssetInput(config) &&
+    !result.pipeline.watch.some((input) => {
+      if (input.kind === "file") return sourceKey(input.file) === key;
+
+      const path = relative(input.dir, config);
+
+      return path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path);
+    });
 
   return {
     root,
+    ...(configurationSourceOnly ? { configurationSourceOnly: true } : {}),
     configuration: {
       allowUnsafeHTML: configuration.allowUnsafeHTML,
       allowUnsafeEmbed: configuration.allowUnsafeEmbed ?? false,

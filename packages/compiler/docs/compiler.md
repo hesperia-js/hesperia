@@ -6,6 +6,8 @@ Hesperia compiles component source into code that creates and updates native DOM
 
 The compiler first removes TypeScript syntax while retaining JSX. It then records the meaning of the remaining expressions, bindings, and statements before generating JavaScript. Source locations are kept separately so diagnostics and source maps can point back to the authored TypeScript. Unsupported executable syntax is an error; the compiler does not copy it through unchecked.
 
+For a bare import such as `import { parse } from "some-package"`, a browser build can use the package's `module` field when `package.json` omits `exports`. The entry must resolve to an existing ES module file inside the package, even through links. A CommonJS entry ending in `.cjs` or a type declaration cannot supply the browser code. Browser capability checks still apply. An explicit `exports` field takes precedence, including blocked entries. This fallback never selects `main` or resolves package subpaths.
+
 Browser package resolution follows the active `browser`, `import`, build-mode, and `default` conditions. A project may replace one exact import name for browser builds in `hesperia.config.json`:
 
 ```json

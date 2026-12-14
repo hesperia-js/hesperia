@@ -337,6 +337,7 @@ export class PluginPipeline {
   readonly #plugins: readonly Plugin<any>[];
   readonly #allowUnsafeHTML: boolean;
   readonly #captured = new Map<string, CapturedPluginFile>();
+  readonly #assetInputs = new Set<string>();
   readonly #data = new Map<Plugin<any>, Map<string, unknown>>();
   readonly #diagnostics: PluginDiagnostic[] = [];
   readonly #hookFailures: PluginHookFailure[] = [];
@@ -564,9 +565,17 @@ export class PluginPipeline {
     this.#diagnostics.push({ severity: "error", origin, message });
   }
 
+  /** An asset read can reuse bytes that were already pinned as authored source. */
+  hasAssetInput(filename: string): boolean {
+    return this.#assetInputs.has(pluginPathKey(filename));
+  }
+
   /** Capture an asset once, retaining a native immutable Blob. */
   async capture(filename: string): Promise<CapturedPluginFile> {
     filename = resolve(filename);
+
+    this.#assetInputs.add(pluginPathKey(filename));
+
     const existing = this.#captured.get(filename);
 
     if (existing) return existing;
@@ -577,6 +586,9 @@ export class PluginPipeline {
 
   async #captureSvg(filename: string): Promise<CapturedPluginFile> {
     filename = resolve(filename);
+
+    this.#assetInputs.add(pluginPathKey(filename));
+
     const overflow = () =>
       new TypeError(
         `Standalone SVG exceeds the byte limit: ${filename}. Author an unusually large SVG as a Hesperia component, or import it explicitly as an image.`,
