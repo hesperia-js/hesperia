@@ -1682,8 +1682,18 @@ function collectEvaluationExpression(
     return;
   }
 
-  if (expression.kind === "unary")
+  if (expression.kind === "unary") {
+    if (
+      collectTypeofConstructorOperands(
+        expression,
+        (operand) => collectEvaluationExpression(operand, visit, module),
+        module,
+      )
+    )
+      return;
+
     return collectEvaluationExpression(expression.argument, visit, module);
+  }
 
   if (expression.kind === "conditional") {
     collectEvaluationExpression(expression.test, visit, module);
@@ -1765,6 +1775,32 @@ function collectSequencePrefixes(
     for (const child of expressionChildren(expression))
       collectSequencePrefixes(child, collectPrefix);
   }
+}
+
+function collectTypeofConstructorOperands(
+  expression: Extract<CanonicalExpression, { kind: "unary" }>,
+  collect: (operand: CanonicalExpression) => void,
+  module?: ModuleInfo,
+): boolean {
+  if (expression.operator !== "typeof") return false;
+
+  const constructor = unknownConstructorMember(expression.argument, module);
+
+  if (!constructor) return false;
+
+  let argument = expression.argument;
+
+  while (argument.kind === "sequence") {
+    for (const prefix of argument.expressions.slice(0, -1)) collect(prefix);
+
+    argument = argument.expressions.at(-1)!;
+  }
+
+  collect(constructor.object);
+
+  if (constructor.computed) collect(constructor.property);
+
+  return true;
 }
 
 function collectAssignmentTarget(
@@ -1960,6 +1996,15 @@ function collectExpression(
 
       break;
     case "unary":
+      if (
+        collectTypeofConstructorOperands(
+          expression,
+          (operand) => collectExpression(operand, references, module),
+          module,
+        )
+      )
+        break;
+
       collectExpression(expression.argument, references, module);
 
       break;
@@ -2581,11 +2626,19 @@ function unknownFunctionMetadataConstructor(
   if (expression.kind !== "member") return;
 
   const names = memberNames(expression, module);
-  const constructor = sequenceValue(expression.object);
+
+  if (names === undefined || !names.every((name) => name === "name" || name === "length")) return;
+
+  return unknownConstructorMember(expression.object, module);
+}
+
+function unknownConstructorMember(
+  expression: CanonicalExpression,
+  module?: ModuleInfo,
+): Extract<CanonicalExpression, { kind: "member" }> | undefined {
+  const constructor = sequenceValue(expression);
 
   if (
-    names !== undefined &&
-    names.every((name) => name === "name" || name === "length") &&
     isConstructorMember(constructor, module) &&
     !isNativeFunctionConstructor(constructor, module) &&
     !isKnownOwnConstructorMember(constructor.object, module) &&
