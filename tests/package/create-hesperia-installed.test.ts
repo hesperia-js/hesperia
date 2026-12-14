@@ -4,6 +4,7 @@ import { readPinnedAeoliaVersion, writePackageManifest } from "./package-manifes
 import { suppliedReleaseArchive } from "./release-candidate.ts";
 import { chromium } from "playwright";
 import { createRequire } from "node:module";
+import { writeFileSync } from "node:fs";
 import {
   copyFile,
   cp,
@@ -691,6 +692,7 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
     });
     expect(invalidJson.stderr).toContain('Unknown host integration "unknown"');
 
+    const observing = new Set<string>();
     let registryRequests = 0;
     let blockRegistry = false;
     let activeRegistryPath = "/";
@@ -713,6 +715,17 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
             live: Boolean(heldRequest && !heldRequest.signal.aborted),
             ageMs: heldAt ? Date.now() - heldAt : null,
           });
+        }
+
+        const failure = /^\/observe-(registration|access|rejection)\//u.exec(pathname)?.[1];
+
+        if (failure) {
+          if (!observing.has(failure)) {
+            observing.add(failure);
+            writeFileSync(join(driver, failure + ".requested"), "", { flag: "wx" });
+          }
+
+          return new Promise<Response>((resolve) => blockedRequests.push(resolve));
         }
 
         registryRequests++;
@@ -775,70 +788,66 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
       expect(failedJson.stderr).toContain("bun install");
       expect(failedJson.stderr).toContain("Dependency installation failed");
 
-      const observationPreload = join(workspace, "installer-observation-failure.mjs");
+      for (const failure of ["registration", "access", "rejection"]) {
+        const destination = join(workspace, "Unobserved " + failure);
 
-      await writeFile(
-        observationPreload,
-        `const spawn = Bun.spawn;
-let installerStarted = false;
-Bun.spawn = (...args) => {
-  const child = Reflect.apply(spawn, Bun, args);
-  if (Array.isArray(args[0]) && args[0][0] === process.execPath && args[0][1] === "install") {
-    installerStarted = true;
-    child.exited.then(() => process.stderr.write("__creator_installer_exited__\\n"));
-  }
-  return child;
-};
-const add = AbortSignal.prototype.addEventListener;
-AbortSignal.prototype.addEventListener = function (type, ...args) {
-  if (installerStarted && type === "abort") throw new Error("Installer observation registration failed");
-  return Reflect.apply(add, this, [type, ...args]);
-};
-`,
-      );
-      const unobservedApplication = join(workspace, "Unobserved JSON Frontend");
+        workspaceRemovable = false;
 
-      workspaceRemovable = false;
-      const unobservedJson = await runInstalledCreatorJson(
-        driver,
-        [unobservedApplication, "--json", "--host", "none"],
-        {
-          ...process.env,
-          BUN_CONFIG_REGISTRY: registry.url.href,
-          BUN_INSTALL_CACHE_DIR: join(workspace, "json-unobserved-cache"),
-        },
-        observationPreload,
-      );
-      const unobserved = parseCreatorJson(unobservedJson.stdout);
+        const result = await runInstalledCreatorJson(
+          driver,
+          [destination, "--json", "--host", "none"],
+          {
+            ...process.env,
+            BUN_CONFIG_REGISTRY: new URL("observe-" + failure + "/", registry.url).href,
+            BUN_INSTALL_CACHE_DIR: join(workspace, "json-cache-" + failure),
+            HESPERIA_INSTALLER_FAILURE: failure,
+          },
+          join(import.meta.dir, "fixtures/creator-installer-observation.mjs"),
+        );
+        const events = (await readFile(join(driver, failure + ".jsonl"), "utf8"))
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as { event: string; pid: number; detail?: unknown });
+        const pid = events[0]?.pid;
 
-      workspaceRemovable = unobservedJson.stderr.includes("__creator_installer_exited__");
+        if (!pid || !Number.isSafeInteger(pid) || pid < 1) throw new Error("Missing installer PID");
 
-      expect(unobservedJson.exitCode).toBe(1);
-      expect(unobserved.status).toBe("failed");
-      expect(unobserved.projectRoot).toBe(unobservedApplication);
-      expect(unobserved.packageName).toBe("unobserved-json-frontend");
-      expect(unobserved.message).toBe("Installer observation registration failed");
-      expect(unobserved.retirement).toBe("incomplete");
-      expect(Object.keys(unobserved).sort()).toStrictEqual(
-        [
-          "schemaVersion",
-          "status",
-          "projectRoot",
-          "packageName",
-          "message",
-          "cleanup",
-          "retirement",
-        ].sort(),
-      );
-      expect(unobserved.cleanup).toStrictEqual({
-        status: "retained",
-        retainedPaths: [unobservedApplication],
-        reason: "The scaffold was complete and remains available after a later operation failed.",
-      });
-      expect(unobservedJson.stderr).toContain(
-        "Creator operation retirement could not be confirmed",
-      );
-      expect(unobservedJson.stderr).toContain("__creator_installer_exited__");
+        expect(observing.has(failure)).toBe(true);
+        expect(events.every((event) => event.pid === pid)).toBe(true);
+        expect(events[0]?.event).toBe("observation-failed");
+        expect(events[1]).toStrictEqual({ event: "stop", pid, detail: "SIGINT" });
+        expect(events.filter((event) => event.event === "observation-failed")).toHaveLength(1);
+        expect(events.some((event) => event.event === "fallback")).toBe(false);
+
+        const exits = events.filter((event) => event.event === "exited");
+
+        expect(exits).toHaveLength(1);
+        expect(Number.isInteger(exits[0]?.detail)).toBe(true);
+        workspaceRemovable = true;
+
+        expect(result.exitCode).toBe(1);
+        expect(parseCreatorJson(result.stdout)).toStrictEqual({
+          schemaVersion: 1,
+          status: "failed",
+          projectRoot: destination,
+          packageName: "unobserved-" + failure,
+          message:
+            failure === "registration"
+              ? "Installer observation registration failed"
+              : "Installer exit " + failure + " failed",
+          retirement: "incomplete",
+          cleanup: {
+            status: "retained",
+            retainedPaths: [destination],
+            reason:
+              "The scaffold was complete and remains available after a later operation failed.",
+          },
+        });
+        expect(result.stderr).toContain("Creator operation retirement could not be confirmed");
+        expect(await readFile(join(destination, "app.tsx"), "utf8")).toContain(
+          "unobserved-" + failure,
+        );
+      }
 
       const cancelledApplication = join(workspace, "Cancelled JSON Frontend");
 
