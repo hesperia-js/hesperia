@@ -314,6 +314,51 @@ describe("browser module resolution integration", () => {
     );
   });
 
+  test("a browser module entry supplies the bundle and still undergoes capability checks", async () => {
+    const root = await temporaryProject();
+    const directory = join(root, "node_modules/mode-package");
+    const entry = join(directory, "production.js");
+
+    await writeModePackage(root);
+
+    await writeApp(root);
+
+    await writeFile(
+      join(directory, "package.json"),
+      JSON.stringify({
+        name: "mode-package",
+        module: "production.js",
+        types: "./index.d.ts",
+        main: "./fallback.js",
+      }),
+    );
+
+    await writeFile(entry, 'export const marker = "chosen-module-entry";');
+
+    const build = await prepareBuild(root, true);
+    const record = JSON.parse(await build.files.get("/hesperia-build.json")!.text());
+
+    expect(record.resolution.capturedSources).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ filename: "node_modules/mode-package/production.js" }),
+      ]),
+    );
+
+    const scripts = await Promise.all(
+      [...build.files].filter(([path]) => path.endsWith(".js")).map(([, file]) => file.text()),
+    );
+
+    expect(scripts).toEqual(
+      expect.arrayContaining([expect.stringContaining("chosen-module-entry")]),
+    );
+
+    await writeFile(entry, 'import "fs"; export const marker = "unsafe-module-entry";');
+
+    expect(await captureRejection(prepareBuild(root, true))).toMatchObject({
+      diagnostics: expect.arrayContaining([expect.objectContaining({ code: "HES-CAPABILITY" })]),
+    });
+  });
+
   test("rejects a host import reached through the selected browser branch", async () => {
     const root = await temporaryProject();
 
