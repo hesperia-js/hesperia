@@ -1436,6 +1436,65 @@ export default function App(){ return <svg><foreignObject><div>{client.unsafeHTM
     expect(result.code).toContain("yield _$.awaitComponent");
   });
 
+  test("matches AsyncBoundary by import while mounting local components with the same names", async () => {
+    const result = await compile(
+      `import { AsyncBoundary as Boundary } from "hesperia";
+import * as Hesperia from "hesperia";
+
+function AsyncBoundary(){ return <span>local</span>; }
+function Local(props){ return <span>{props.fallback()}</span>; }
+function Shadowed(){
+  const Boundary = Local;
+  const Hesperia = { AsyncBoundary: Local };
+  return <><Boundary fallback="alias" /><Hesperia.AsyncBoundary fallback="member" /></>;
+}
+
+export default function App(){
+  return <main>
+    <Boundary fallback={<span>loading</span>}><span>named</span></Boundary>
+    <Hesperia.AsyncBoundary fallback={<span>waiting</span>}><span>namespace</span></Hesperia.AsyncBoundary>
+    <AsyncBoundary />
+    <Shadowed />
+  </main>;
+}`,
+      { filename: "boundary-imports.tsx" },
+    );
+
+    expect(result.diagnostics).toEqual([]);
+    const generated = await importGenerated<{ default: Component<Record<string, never>> }>(
+      result.code,
+    );
+    const window = new Window();
+    const target = window.document.createElement("div");
+    let application: ReturnType<typeof mount> | undefined;
+
+    try {
+      application = mount(target as unknown as Element, generated.default, {});
+      await application.settled();
+      expect(Array.from(target.querySelectorAll("span"), (item) => item.textContent)).toStrictEqual(
+        ["named", "namespace", "local", "alias", "member"],
+      );
+    } finally {
+      application?.dispose();
+      await window.happyDOM.close();
+    }
+  });
+
+  test("requires an imported boundary's fallback and checks a shadowing component's ordinary JSX prop", async () => {
+    const result = await compile(
+      `import { AsyncBoundary as Boundary } from "hesperia";
+function Shadowed(){ function Boundary(){ return <span />; } return <Boundary fallback={<span />} />; }
+export default function App(){ return <Boundary />; }`,
+      { filename: "boundary-diagnostics.tsx" },
+    );
+
+    expect(result.code).toBe("");
+    expect(result.diagnostics.map((item) => item.code).sort()).toStrictEqual([
+      "HES-ASYNC-BOUNDARY",
+      "HES-EXPRESSION",
+    ]);
+  });
+
   test("rejects unsafeHTML unless the project permission is explicit", async () => {
     const source =
       'import * as client from "hesperia/client"; export default function App(){ return client.unsafeHTML(<article />, html); }';
