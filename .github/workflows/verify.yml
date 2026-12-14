@@ -562,7 +562,6 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
       full_suite: ${{ steps.plan.outputs.full_suite }}
       catalog_valid: ${{ steps.plan.outputs.catalog_valid }}
-      selection_summary: ${{ steps.plan.outputs.selection_summary }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
