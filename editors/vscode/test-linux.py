@@ -53,12 +53,15 @@ class IncompleteProcArgv(CaptureError):
 
 
 class IncompleteProcExecutable(CaptureError):
-    def __init__(self, pid: int, stage: str, proc: dict[str, Any], detail: str):
+    def __init__(
+        self, pid: int, stage: str, proc: dict[str, Any], detail: str, *, argv: list[str] | None = None
+    ):
         super().__init__(detail)
 
         self.pid = pid
         self.stage = stage
         self.proc = proc
+        self.argv = argv
 
 
 class ZombieProcSample(ProcessLookupError):
@@ -314,6 +317,7 @@ def parse_proc(pid: int, stage: str = "native process observation") -> dict[str,
                 stage,
                 {"pid": pid, "ppid": ppid, "tgid": tgid, "startTicks": start_ticks},
                 detail,
+                argv=argv,
             )
 
         if missing == ["argv"]:
@@ -1331,6 +1335,45 @@ def retry_pending_trace_generation(
     return False
 
 
+def exited_during_image_read(
+    generation: Generation,
+    before: dict[str, Any],
+    error: IncompleteProcExecutable | IncompleteProcArgv,
+) -> bool:
+    try:
+        validate_retained_generation(error.proc, generation.pid, generation.start_ticks, error.stage)
+    except CaptureError:
+        generation.mark_image_incomplete()
+        raise
+
+    if not generation.check_exit():
+        return False
+
+    # The same pidfd became ready during this read. Never expose the prior sample as live.
+    prior = generation._complete_sample()
+
+    generation.mark_image_incomplete()
+
+    if prior is None or not (before["ppid"] == error.proc["ppid"] == generation.ppid):
+        return True
+
+    proc = prior[0]
+
+    if proc["ppid"] != generation.ppid:
+        return True
+
+    if isinstance(error, IncompleteProcExecutable):
+        if error.argv is None or (error.argv and error.argv != proc["argv"]):
+            return True
+    elif error.proc["executablePath"] != proc["executablePath"]:
+        return True
+
+    # terminal_image_after_exec still requires the original image, raw group exit and timing.
+    generation._terminal_sample = prior
+
+    return True
+
+
 def observe_retained_generation(generation: Generation) -> None:
     if generation.check_exit():
         return
@@ -1369,18 +1412,12 @@ def observe_retained_generation(generation: Generation) -> None:
 
         return
     except IncompleteProcExecutable as error:
-        generation.mark_image_incomplete()
-
-        validate_retained_generation(
-            error.proc, generation.pid, generation.start_ticks, "incomplete current executable sample"
-        )
-
-        if error.proc["ppid"] != before["ppid"]:
-            generation.check_exit()
-
+        if exited_during_image_read(generation, before, error):
             return
 
-        if generation.check_exit():
+        generation.mark_image_incomplete()
+
+        if error.proc["ppid"] != before["ppid"]:
             return
 
         try:
@@ -1403,13 +1440,7 @@ def observe_retained_generation(generation: Generation) -> None:
 
         return
     except IncompleteProcArgv as error:
-        validate_retained_generation(
-            error.proc, generation.pid, generation.start_ticks, "incomplete current /proc argv sample"
-        )
-
-        if generation.check_exit():
-            generation.mark_image_incomplete()
-
+        if exited_during_image_read(generation, before, error):
             return
 
         try:
