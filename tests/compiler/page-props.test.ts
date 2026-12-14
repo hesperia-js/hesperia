@@ -334,6 +334,21 @@ export default function Screen(props: Page.Props) {
   expect(result.diagnostics).toStrictEqual([]);
 });
 
+test("Page route context applies to runtime props and leaves the receiver annotation intact", () => {
+  const view = checkingView(
+    "export default function Screen(this: Page.Props, props: Page.Props) { return null; }",
+    "src/routes/+page.tsx",
+    false,
+    { pageRouteContext: "SelectedPageRoute" },
+  );
+
+  expect(view.diagnostics).toStrictEqual([]);
+  expect(view.source).toContain("this: Page.Props, props:");
+  expect(view.source).toContain(
+    'props: import("hesperia/runtime").AtPageRoute<Page.Props, SelectedPageRoute>',
+  );
+});
+
 test("only the default Page parameter receives route loaders in the request checker", async () => {
   const page = (useLocalAlias: boolean) => `import type { Page } from "hesperia";
 

@@ -260,3 +260,37 @@ export function ordinary(_props: Props<{}>) { return null; }`,
 
   expect(generated.ordinary({})).toBeNull();
 });
+
+test("an overloaded component mounts with its implementation's named props", async () => {
+  const result = await compile(
+    `import type { Component } from "hesperia";
+type Named = Component.Props<{ label: string }>;
+type Indexed = Named & Component.Props<Record<string, string>>;
+function Card(props: Indexed): unknown;
+function Card(props: Named): unknown;
+function Card(this: void, props: Named) { return <span>{props.label()}</span>; }
+export { Card };`,
+    { filename: "overloaded-card.tsx" },
+  );
+
+  expect(result.diagnostics).toStrictEqual([]);
+
+  const generated = await importGenerated<{ Card: Component<{ label: string }> }>(result.code);
+  const window = new Window();
+
+  try {
+    const application = mount(window.document.body as unknown as Element, generated.Card, {
+      label: "named value",
+    });
+
+    try {
+      await application.settled();
+
+      expect(window.document.body.querySelector("span")?.textContent).toBe("named value");
+    } finally {
+      await application.dispose();
+    }
+  } finally {
+    await window.happyDOM.close();
+  }
+});
