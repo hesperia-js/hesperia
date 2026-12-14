@@ -807,7 +807,8 @@ function collectElementAttributes(
   }
 
   if (!isImageResourceElement(tag)) return;
-  const hrefs = attributes.filter((item) => item.name === "href" || item.name === "xlink:href");
+  const plain = attributes.filter((item) => item.name === "href");
+  const hrefs = plain.length ? plain : attributes.filter((item) => item.name === "xlink:href");
 
   if (hrefs.length > 1) {
     const reason = unknownAt("ambiguous-image-href", site.span);
