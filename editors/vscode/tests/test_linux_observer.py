@@ -141,6 +141,15 @@ class NativeAcknowledgementTests(unittest.TestCase):
             with self.subTest(lifecycle=lifecycle):
                 self.check_acknowledgement(lifecycle)
 
+    def test_exit_during_image_read_requires_a_matching_sample_and_immediate_exit(self) -> None:
+        for lifecycle in ("exit during exe read", "exit during argv read"):
+            with self.subTest(lifecycle=lifecycle):
+                self.check_acknowledgement(lifecycle)
+
+            for control in ("parent during read", "image during read", "still live", "later exec"):
+                with self.subTest(lifecycle=lifecycle, control=control):
+                    self.check_acknowledgement(lifecycle, control=control, error="complete /proc sample")
+
     def test_terminal_acknowledgement_rejects_unproven_or_changed_images(self) -> None:
         controls = (
             ("preexec sample", "complete /proc sample"),
@@ -286,6 +295,31 @@ class NativeAcknowledgementTests(unittest.TestCase):
 
             if control == "unverified incomplete image":
                 server_generation.mark_image_incomplete()
+            elif lifecycle in ("exit during exe read", "exit during argv read"):
+                before = {**procs[43], "state": "R"}
+                partial = {k: before[k] for k in ("pid", "ppid", "tgid", "startTicks")}
+
+                if control == "parent during read":
+                    partial["ppid"] += 1
+
+                interrupted: observer.CaptureError
+                if lifecycle == "exit during exe read":
+                    argv = ["foreign"] if control == "image during read" else server_argv
+                    interrupted = observer.IncompleteProcExecutable(43, "read", partial, "missing exe", argv=argv)
+                else:
+                    partial["executablePath"] = "foreign" if control == "image during read" else server_executable
+                    partial["argv"] = []
+                    interrupted = observer.IncompleteProcArgv(43, "read", partial, "missing argv")
+
+                with mock.patch.object(observer, "read_proc_kernel_identity", return_value=before), mock.patch.object(
+                    observer, "sample_proc", side_effect=interrupted
+                ) as sample, mock.patch.object(
+                    observer, "pidfd_ready", side_effect=lambda fd: sample.called and control != "still live"
+                ), mock.patch.object(observer, "utc_now", return_value=observer.utc_at_ns(base_ns + 130)):
+                    observer.observe_retained_generation(server_generation)
+
+                self.assertFalse(server_generation.current_image_complete)
+                self.assertIsNone(server_generation.current_proc)
             elif lifecycle != "retained image":
                 zombie = {**procs[43], "state": "Z"}
 
@@ -412,6 +446,8 @@ class RetainedGenerationTests(unittest.TestCase):
             }
 
             self.assertTrue(generation.qualify_after_exec(transition))
+            prior = generation._complete_sample()
+            self.assertIsNotNone(prior)
 
             executions = [dict(image) for image in generation.executions]
             exe_path = pathlib.Path(f"/proc/{pid}/exe")
@@ -478,7 +514,9 @@ class RetainedGenerationTests(unittest.TestCase):
 
             if changed_generation:
                 self.assertIsNone(generation.ready_at)
+                self.assertIsNone(generation._terminal_sample)
             else:
+                self.assertEqual(generation._terminal_sample, prior)
                 self.assertIsNotNone(generation.ready_at)
 
                 self.assertTrue(generation.check_exit())
