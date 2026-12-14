@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { ModuleResolver } from "../../packages/compiler/src/module-resolution.ts";
 import {
@@ -527,6 +527,66 @@ test("bare packages without exports resolve their declared module within the pac
         code: "EXPORTS_NO_MATCH",
       });
     }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("browser module files stay pinned across importers and generated forks", () => {
+  const root = temporaryProject();
+
+  try {
+    const app = write(root, "app.ts", "");
+    const other = write(root, "other.ts", "");
+    const original = "export const marker = 148;";
+
+    writePackage(root, "early", { module: "entry.js" }, { "entry.js": original });
+
+    writePackage(root, "late", { module: "entry.js" }, {});
+
+    const resolver = new ModuleResolver(root, new Map(), "production");
+    const selected = resolver.resolve(app, "early");
+
+    expect(selected).toMatchObject({ kind: "resolved", source: original });
+
+    expect(resolver.resolve(app, "late")).toMatchObject({
+      kind: "failure",
+      code: "MODULE_NOT_FOUND",
+      from: app,
+    });
+
+    const generated = join(root, ".hesperia/generated.ts");
+    const fork = resolver.forkWithGeneratedSources(new Map([[generated, "export {};"]]), new Map());
+    const destination = join(root, "node_modules/late/entry.js");
+
+    renameSync(join(root, "node_modules/early/entry.js"), destination);
+
+    for (const [snapshot, importer] of [
+      [resolver, other],
+      [fork, generated],
+    ] as const) {
+      expect(snapshot.resolve(importer, "early")).toStrictEqual(selected);
+
+      expect(snapshot.resolve(importer, "late")).toMatchObject({
+        kind: "failure",
+        code: "MODULE_NOT_FOUND",
+        from: importer,
+        specifier: "late",
+      });
+    }
+
+    const fresh = new ModuleResolver(root, new Map(), "production");
+
+    expect(fresh.resolve(other, "early")).toMatchObject({
+      kind: "failure",
+      code: "MODULE_NOT_FOUND",
+    });
+
+    expect(fresh.resolve(other, "late")).toMatchObject({
+      kind: "resolved",
+      filename: destination,
+      source: original,
+    });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
