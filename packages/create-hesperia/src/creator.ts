@@ -331,23 +331,29 @@ function matchesIdentity(
   return identity.device === stats.dev && identity.inode === stats.ino;
 }
 
-async function waitForExit(
-  installation: Bun.Subprocess,
-  timeoutMs: number,
-): Promise<number | null> {
+async function observeExit(installation: Bun.Subprocess): Promise<number> {
+  // Keep synchronous access failures on the same path as a rejected exit promise.
+  return installation.exited;
+}
+
+async function waitForExit(exited: Promise<number>, timeoutMs: number): Promise<number | null> {
   let timeout: ReturnType<typeof setTimeout> | undefined;
   const timedOut = new Promise<null>((resolveTimeout) => {
     timeout = setTimeout(() => resolveTimeout(null), timeoutMs);
   });
 
   try {
-    return await Promise.race([installation.exited, timedOut]);
+    // A failed observation cannot shorten the grace period or prove that the child exited.
+    return await Promise.race([exited.catch(() => timedOut), timedOut]);
   } finally {
     if (timeout !== undefined) clearTimeout(timeout);
   }
 }
 
-async function stopInstallation(installation: Bun.Subprocess): Promise<CreatorInstallerStop> {
+async function stopInstallation(
+  installation: Bun.Subprocess,
+  exited: Promise<number>,
+): Promise<CreatorInstallerStop> {
   let signalRequestError: string | undefined;
   let unrefError: string | undefined;
   let forcedStopRequested = false;
@@ -358,9 +364,9 @@ async function stopInstallation(installation: Bun.Subprocess): Promise<CreatorIn
     signalRequestError = errorMessage(error);
   }
 
-  let exitCode = await waitForExit(installation, installerStopTimeoutMs);
+  let exitCode = await waitForExit(exited, installerStopTimeoutMs);
 
-  if (exitCode === null) {
+  if (exitCode === null && installation.exitCode === null && installation.signalCode === null) {
     forcedStopRequested = true;
 
     try {
@@ -369,7 +375,7 @@ async function stopInstallation(installation: Bun.Subprocess): Promise<CreatorIn
       signalRequestError ??= errorMessage(error);
     }
 
-    exitCode = await waitForExit(installation, installerStopTimeoutMs);
+    exitCode = await waitForExit(exited, installerStopTimeoutMs);
   }
 
   const reaped = exitCode !== null;
@@ -420,37 +426,45 @@ async function installDependencies(
   });
   const onAbort = (): void => resolveAbort();
 
-  signal.addEventListener("abort", onAbort, { once: true });
+  const exited = observeExit(installation);
+  let outcome: { status: "exited"; exitCode: number } | { status: "cancelled" };
 
   try {
+    signal.addEventListener("abort", onAbort, { once: true });
+
     if (signal.aborted) onAbort();
 
-    const outcome = await Promise.race([
-      installation.exited.then((exitCode) => {
-        retirement.installerPending = false;
-        return { status: "exited" as const, exitCode };
-      }),
+    outcome = await Promise.race([
+      exited.then((exitCode) => ({ status: "exited" as const, exitCode })),
       aborted.then(() => ({ status: "cancelled" as const })),
     ]);
+  } catch (error) {
+    // Cleanup cannot turn a failed observation into a confirmed installation result.
+    await stopInstallation(installation, exited);
 
-    if (outcome.status === "cancelled") {
-      const stop = await stopInstallation(installation);
-
-      retirement.installerPending = !stop.reaped || stop.pendingResource;
-      return { status: "cancelled", stop };
-    }
-
-    if (outcome.exitCode !== 0) {
-      return {
-        status: "failed",
-        message: `Dependency installation failed with exit code ${outcome.exitCode}.`,
-      };
-    }
-
-    return { status: "installed" };
+    throw error;
   } finally {
     signal.removeEventListener("abort", onAbort);
   }
+
+  if (outcome.status === "cancelled") {
+    const stop = await stopInstallation(installation, exited);
+
+    retirement.installerPending = !stop.reaped || stop.pendingResource;
+
+    return { status: "cancelled", stop };
+  }
+
+  retirement.installerPending = false;
+
+  if (outcome.exitCode !== 0) {
+    return {
+      status: "failed",
+      message: `Dependency installation failed with exit code ${outcome.exitCode}.`,
+    };
+  }
+
+  return { status: "installed" };
 }
 
 function retainedCompletedProject(projectRoot: string, reason: string): CreatorCleanup {
