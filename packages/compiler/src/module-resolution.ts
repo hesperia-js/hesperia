@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { absolutePathKey as pathKey } from "./utils.ts";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -117,7 +117,9 @@ interface PackageManifest {
   readonly packageRoot: string;
   readonly source: string;
   readonly packageName?: string;
+  readonly exportsPresent: boolean;
   readonly exports?: unknown;
+  readonly module?: unknown;
 }
 
 interface TargetSelection {
@@ -744,7 +746,16 @@ export class ModuleResolver {
     from: string,
     specifier: string,
   ): ModuleResolution {
-    if (manifest.exports === undefined)
+    const moduleEntry =
+      !manifest.exportsPresent &&
+      subpath === "." &&
+      !specifier.endsWith("/") &&
+      this.#conditions.has("browser") &&
+      typeof manifest.module === "string"
+        ? manifest.module
+        : undefined;
+
+    if (manifest.exports === undefined && moduleEntry === undefined)
       return failure(
         "EXPORTS_NO_MATCH",
         from,
@@ -752,7 +763,10 @@ export class ModuleResolver {
         `Package ${manifest.packageName ?? manifest.packageRoot} has no exports entry for ${subpath}.`,
       );
 
-    const selected = selectExport(manifest.exports, subpath, this.#conditions);
+    const selected =
+      moduleEntry === undefined
+        ? selectExport(manifest.exports, subpath, this.#conditions)
+        : selectBrowserModuleEntry(moduleEntry);
 
     if (selected.kind === "blocked")
       return failure(
@@ -786,7 +800,7 @@ export class ModuleResolver {
         `Package ${manifest.packageName ?? manifest.packageRoot} has an invalid export target for ${subpath}.`,
       );
 
-    const target = validatePackageTarget(manifest.packageRoot, selected.target);
+    let target = validatePackageTarget(manifest.packageRoot, selected.target);
 
     if (!target)
       return failure(
@@ -795,6 +809,42 @@ export class ModuleResolver {
         specifier,
         `Package ${manifest.packageName ?? manifest.packageRoot} has an escaping export target for ${subpath}.`,
       );
+
+    if (moduleEntry !== undefined) {
+      // A linked directory can take a syntactically valid entry outside the package.
+      const declared = target;
+      let isFile: boolean;
+
+      try {
+        target = realpathSync(declared);
+        isFile = statSync(target).isFile();
+      } catch {
+        return failure(
+          "MODULE_NOT_FOUND",
+          from,
+          specifier,
+          "The declared browser module could not be resolved.",
+        );
+      }
+
+      if (!isFile || !isBrowserModuleFile(declared) || !isBrowserModuleFile(target))
+        return failure(
+          "INVALID_PACKAGE_TARGET",
+          from,
+          specifier,
+          "The declared browser module must be an ES module file.",
+        );
+
+      const displacement = relative(manifest.packageRoot, target);
+
+      if (!displacement || isAbsolute(displacement) || displacement.startsWith(".."))
+        return failure(
+          "INVALID_PACKAGE_TARGET",
+          from,
+          specifier,
+          "The declared browser module lies outside its package.",
+        );
+    }
 
     const source = this.captureSourceFromDisk(target);
 
@@ -892,12 +942,14 @@ export class ModuleResolver {
       return invalid;
     }
 
-    const fields = value as { name?: unknown; exports?: unknown };
+    const fields = value as { name?: unknown; exports?: unknown; module?: unknown };
     const manifest: PackageManifest = {
       filename: captured.filename,
       packageRoot: dirname(captured.filename),
       source: captured.source,
       ...(typeof fields.name === "string" ? { packageName: fields.name } : {}),
+      exportsPresent: captured.exportsPresent,
+      ...(Object.prototype.hasOwnProperty.call(fields, "module") ? { module: fields.module } : {}),
       ...(Object.prototype.hasOwnProperty.call(fields, "exports")
         ? { exports: fields.exports }
         : {}),
@@ -1014,6 +1066,18 @@ function copyMap<K, V>(source: ReadonlyMap<K, V>, target: Map<K, V>): void {
 
 function copySet<T>(source: ReadonlySet<T>, target: Set<T>): void {
   for (const value of source) target.add(value);
+}
+
+function isBrowserModuleFile(filename: string): boolean {
+  return isSupportedModule(filename) && !/\.(?:cjs|d\.m?ts)$/u.test(filename);
+}
+
+function selectBrowserModuleEntry(entry: string): TargetResult {
+  if (!entry || entry.startsWith("/") || /[?#*:]/u.test(entry)) return { kind: "invalid" };
+
+  const target = entry.startsWith("./") ? entry : `./${entry}`;
+
+  return { kind: "target", target, conditionPath: [] };
 }
 
 function selectExport(
