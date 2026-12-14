@@ -502,6 +502,12 @@ export function DataAttributes(props: Component.Props<{ shape: string; url: stri
     <image href={"/picture.svg"} />
     <image href={\`icons/panel.svg\`} />
     <image href={""} />
+    <image xlink:href="data:,legacy" href="data:,A" />
+    <image href={"data:,BC"} xlink:href="data:,legacy" />
+    <image xlink:href="data:,legacy" href="" />
+    <image href="data:,%G0" xlink:href="data:,legacy" />
+    <image xlink:href="data:,legacy" href={props.url() + "#live"} />
+    <image xlink:href="data:,fallback" />
   </svg>;
 }`;
   const plain = "ordinary-module.ts";
@@ -533,7 +539,7 @@ export function DataAttributes(props: Component.Props<{ shape: string; url: stri
 
     if (!observed) throw new Error("Missing SVG attribute facts");
 
-    expect(observed.knownElementSites).toBe(21);
+    expect(observed.knownElementSites).toBe(27);
     expect(observed.pathSites.map((site) => [site.status, site.segmentCount])).toStrictEqual([
       ["complete", 1],
       ["absent", undefined],
@@ -557,6 +563,12 @@ export function DataAttributes(props: Component.Props<{ shape: string; url: stri
       ["external", undefined],
       ["external", undefined],
       ["absent", undefined],
+      ["inline-data", 1],
+      ["inline-data", 2],
+      ["absent", undefined],
+      ["unknown", undefined],
+      ["unknown", undefined],
+      ["inline-data", 8],
     ]);
 
     for (const [site, text] of [
@@ -569,6 +581,12 @@ export function DataAttributes(props: Component.Props<{ shape: string; url: stri
       [observed.imageSites[12], 'href={"/picture.svg"}'],
       [observed.imageSites[13], "href={`icons/panel.svg`}"],
       [observed.imageSites[14], 'href={""}'],
+      [observed.imageSites[15], 'href="data:,A"'],
+      [observed.imageSites[16], 'href={"data:,BC"}'],
+      [observed.imageSites[17], 'href=""'],
+      [observed.imageSites[18], 'href="data:,%G0"'],
+      [observed.imageSites[19], 'href={props.url() + "#live"}'],
+      [observed.imageSites[20], 'xlink:href="data:,fallback"'],
     ] as const) {
       const start = attributeSource.indexOf(text);
 
@@ -581,6 +599,8 @@ export function DataAttributes(props: Component.Props<{ shape: string; url: stri
     expect(observed.pathSites[4]?.unknownReason).toBe("dynamic-path-data");
     expect(observed.imageSites[4]?.unknownReason).toBe("dynamic-image-href");
     expect(observed.imageSites[11]?.unknownReason).toBe("dynamic-image-href");
+    expect(observed.imageSites[18]?.unknownReason).toBe("unsupported-inline-data-url");
+    expect(observed.imageSites[19]?.unknownReason).toBe("dynamic-image-href");
 
     const branches = new Set<string>();
 
