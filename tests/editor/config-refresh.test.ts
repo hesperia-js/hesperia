@@ -349,6 +349,26 @@ test("an open configuration keeps semantic errors alongside fallback editor serv
 
     expect(diagnostics.filter((event) => event.uri === configURI).at(-1)).toEqual(published);
 
+    await client.sendNotification("workspace/didChangeWatchedFiles", {
+      changes: [{ uri: configURI, type: 2 }],
+    });
+
+    const notified = await client.sendRequest(HoverRequest.type, request);
+
+    expect(JSON.stringify(notified)).toContain("first");
+
+    expect(JSON.stringify(notified)).not.toContain("invalid");
+
+    // A second watched input in the same notification still invalidates the saved project.
+    await client.sendNotification("workspace/didChangeWatchedFiles", {
+      changes: [
+        { uri: configURI, type: 2 },
+        { uri: pathToFileURL(definitionFilename).href, type: 2 },
+      ],
+    });
+
+    expect(await client.sendRequest(HoverRequest.type, request)).toBeNull();
+
     await writeFile(configFilename, config("repaired"));
 
     await client.sendNotification("textDocument/didChange", {

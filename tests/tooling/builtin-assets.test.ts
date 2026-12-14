@@ -53,6 +53,65 @@ afterEach(async () => {
   }
 });
 
+test("an open configuration imported as text also counts as an asset dependency", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-config-asset-"));
+
+  roots.push(root);
+
+  await linkFrameworkPackages(root);
+
+  const config = join(root, "hesperia.config.ts");
+  const app = join(root, "app.tsx");
+  const settings = "export default {};";
+  const source = "export default function App() { return <html><head></head><body /></html>; }";
+  const files = new Map([
+    [config, settings],
+    [app, source],
+  ]);
+
+  await writeFile(config, settings);
+
+  await writeFile(app, source);
+
+  const plain = await editorInProjectProcess(root, files, AbortSignal.timeout(60_000));
+
+  expect(plain.configurationSourceOnly).toBe(true);
+
+  const seen: string[] = [];
+  const transformed = await preparePluginEditorWire(files, root, {
+    ...plain.configuration,
+    plugins: [
+      {
+        name: "observe-config",
+        transformSource(input) {
+          if (input.filename === config) seen.push(input.authored);
+
+          return undefined;
+        },
+      },
+    ],
+  });
+
+  expect(seen).toEqual([settings]);
+  expect(transformed.configurationSourceOnly).toBeUndefined();
+
+  const withImport =
+    'import text from "./hesperia.config.ts" with { type: "string" };\n' +
+    source.replace("<body />", "<body>{text}</body>");
+
+  files.set(app, withImport);
+
+  await writeFile(app, withImport);
+
+  const imported = await editorInProjectProcess(root, files, AbortSignal.timeout(60_000));
+
+  expect(imported.configurationSourceOnly).toBeUndefined();
+  expect(imported.declarationOrigins).toHaveLength(1);
+  expect(
+    imported.watch.filter((entry) => entry.kind === "file" && entry.file === config),
+  ).toHaveLength(1);
+}, 120_000);
+
 test("text and parsed JSON are separate views of one captured revision", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-assets-"));
 

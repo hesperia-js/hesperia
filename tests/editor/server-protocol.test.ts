@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import * as filesystem from "node:fs";
 import { PassThrough } from "node:stream";
 import { cp, mkdtemp, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -20,7 +21,8 @@ import {
   type PublishDiagnosticsParams,
 } from "vscode-languageserver/node";
 import type { ProjectCheckingResult } from "@hesperia/compiler/editor";
-import type { Hover } from "../../packages/language-server/src/project.ts";
+import { editorInProjectProcess } from "@hesperia/tooling/project-service";
+import { EditorProject, type Hover } from "../../packages/language-server/src/project.ts";
 import { startLanguageServer } from "../../packages/language-server/src/server.ts";
 
 test("language server handles unsaved diagnostics and navigation over an in-process protocol", async () => {
@@ -427,10 +429,12 @@ test("language server maps imported markup definitions from the current unsaved 
     ).toStrictEqual([]);
 
     const offset = appSource.indexOf("<Panel") + 1;
-    const definition = await streams.clientConnection.sendRequest(DefinitionRequest.type, {
-      textDocument: { uri: appUri },
-      position: protocolPosition(appSource, offset),
-    });
+    const panelDefinition = () =>
+      streams.clientConnection.sendRequest(DefinitionRequest.type, {
+        textDocument: { uri: appUri },
+        position: protocolPosition(appSource, offset),
+      });
+    const definition = await panelDefinition();
     const originalStart = markup.indexOf("button");
 
     expect(definition).toStrictEqual([
@@ -444,6 +448,26 @@ test("language server maps imported markup definitions from the current unsaved 
     ]);
 
     expect(streams.events.some((event) => event.uri === panelUri)).toBe(false);
+
+    const config = join(root, "hesperia.config.ts");
+
+    await writeFile(config, "export default { public:");
+    await streams.clientConnection.sendNotification("textDocument/didChange", {
+      textDocument: { uri: panelUri, version: 2 },
+      contentChanges: [{ text: diskMarkup }],
+    });
+
+    expect(await panelDefinition()).toStrictEqual([]);
+    expect(
+      streams.events.filter((event) => event.uri === pathToFileURL(config).href).at(-1)
+        ?.diagnostics[0]?.code,
+    ).toBe("HES-CONFIG");
+
+    await streams.clientConnection.sendNotification("textDocument/didChange", {
+      textDocument: { uri: panelUri, version: 3 },
+      contentChanges: [{ text: markup }],
+    });
+    expect(await panelDefinition()).toStrictEqual(definition);
   } finally {
     await stopProtocolHarness(streams);
 
@@ -493,7 +517,8 @@ test("imported SVG diagnostics name the asset without inventing a source span", 
       textDocument: { uri: svgUri, languageId: "xml", version: 1, text: svg },
     });
 
-    const diagnostic = (await streams.diagnostics(svgUri, 1)).diagnostics[0];
+    const initialDiagnostics = (await streams.diagnostics(svgUri, 1)).diagnostics;
+    const [diagnostic] = initialDiagnostics;
 
     expect(diagnostic?.code).toBe("HES-PLUGIN");
 
@@ -504,10 +529,201 @@ test("imported SVG diagnostics name the asset without inventing a source span", 
     expect(diagnostic?.range.start).toStrictEqual(diagnostic?.range.end);
 
     expect(diagnostic?.range.start).toStrictEqual(protocolPosition(svg, svg.length));
+
+    const configFilename = join(root, "hesperia.config.ts");
+    const configUri = pathToFileURL(configFilename).href;
+    const configDiagnostics = () =>
+      streams.events.filter((event) => event.uri === configUri).at(-1);
+    const changeSvg = async (version: number, text: string) => {
+      await streams.clientConnection.sendNotification("textDocument/didChange", {
+        textDocument: { uri: svgUri, version },
+        contentChanges: [{ text }],
+      });
+
+      return (await streams.diagnostics(svgUri, version)).diagnostics;
+    };
+
+    await writeFile(configFilename, "export default { public:");
+    await streams.clientConnection.sendNotification("workspace/didChangeWatchedFiles", {
+      changes: [{ uri: configUri, type: 2 }],
+    });
+
+    expect(await changeSvg(2, svg)).toStrictEqual(initialDiagnostics);
+    expect(configDiagnostics()?.diagnostics[0]?.code).toBe("HES-CONFIG");
+    expect(configDiagnostics()?.diagnostics[0]?.message).toContain("last valid project snapshot");
+
+    const changeImporter = (version: number, text: string) =>
+      streams.clientConnection.sendNotification("textDocument/didChange", {
+        textDocument: { uri: appUri, version },
+        contentChanges: [{ text }],
+      });
+
+    await changeImporter(2, "export const imported = null;");
+    expect(await changeSvg(3, svg)).toStrictEqual([]);
+    expect(configDiagnostics()?.diagnostics[0]?.code).toBe("HES-CONFIG");
+
+    await changeImporter(3, appSource);
+    expect(await changeSvg(4, svg)).toStrictEqual(initialDiagnostics);
+
+    const repaired = '<svg xmlns="http://www.w3.org/2000/svg"><g/></svg>';
+
+    expect(await changeSvg(5, repaired)).toStrictEqual([]);
+    expect(configDiagnostics()?.diagnostics[0]?.code).toBe("HES-CONFIG");
+
+    // A plugin dependency notification invalidates the snapshot even after an exact text revert.
+    await streams.clientConnection.sendNotification("workspace/didChangeWatchedFiles", {
+      changes: [{ uri: svgUri, type: 2 }],
+    });
+    expect(await changeSvg(6, svg)).toStrictEqual([]);
+    expect(configDiagnostics()?.diagnostics[0]?.code).toBe("HES-CONFIG");
+
+    await writeFile(configFilename, "export default { allowUnsafeHTML: true };");
+
+    const changed = svg.replace("<g>", "<path>");
+    const [fresh] = await changeSvg(7, changed);
+
+    expect(configDiagnostics()?.diagnostics).toStrictEqual([]);
+    expect(fresh?.code).toBe("HES-PLUGIN");
+    expect(fresh?.range.start).toStrictEqual(protocolPosition(changed, changed.length));
+    expect(fresh?.range.end).toStrictEqual(fresh?.range.start);
   } finally {
     await stopProtocolHarness(streams);
 
     await rm(root, { recursive: true, force: true });
+  }
+}, 45000);
+
+test("plugin watcher loss suspends fallback until a watched refresh succeeds", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-language-server-watch-"));
+  const assets = join(root, "src");
+  const config = join(root, "hesperia.config.ts");
+  const app = join(root, "app.tsx");
+  const asset = join(assets, "Broken.svg");
+  const appUri = pathToFileURL(app).href;
+  const svgUri = pathToFileURL(asset).href;
+  const source =
+    'import Broken from "./src/Broken.svg" with { type: "svg" };\nexport const imported = Broken;\nexport const marker = 123;';
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg"><g></svg>';
+  const valid = "export default { allowUnsafeHTML: true };";
+  const invalid = "export default { public:";
+
+  await mkdir(assets);
+  await writeFile(app, source);
+  await writeFile(asset, svg);
+  await writeMarkupWorkerProjectConfig(root);
+
+  const streams = createProtocolHarness();
+  const client = streams.clientConnection;
+  const watchers: filesystem.FSWatcher[] = [];
+  const watch = filesystem.watch;
+  const registration = spyOn(filesystem, "watch");
+  let refuse = true;
+  let attempts = 0;
+  const watchedAtCapture: boolean[] = [];
+
+  try {
+    registration.mockImplementation(((...args: Parameters<typeof filesystem.watch>) => {
+      const path = args[0];
+
+      if (typeof path !== "string" || resolve(path) !== resolve(assets))
+        return Reflect.apply(watch, filesystem, args);
+
+      attempts++;
+
+      if (refuse) throw new Error("Cannot watch fixture assets");
+
+      const watcher = Reflect.apply(watch, filesystem, args);
+
+      watchers.push(watcher);
+      return watcher;
+    }) as typeof filesystem.watch);
+
+    startLanguageServer(
+      streams.serverConnection,
+      undefined,
+      undefined,
+      (project, sources, signal) => {
+        watchedAtCapture.push(watchers.length > 0);
+        return editorInProjectProcess(project, sources, signal);
+      },
+    );
+    streams.serverStarted = true;
+    await client.sendRequest(InitializeRequest.type, {
+      processId: process.pid,
+      rootUri: pathToFileURL(root).href,
+      capabilities: {},
+    });
+    await client.sendNotification("initialized", {});
+    await client.sendNotification("textDocument/didOpen", {
+      textDocument: { uri: appUri, languageId: "typescriptreact", version: 1, text: source },
+    });
+    await client.sendNotification("textDocument/didOpen", {
+      textDocument: { uri: svgUri, languageId: "xml", version: 1, text: svg },
+    });
+
+    const refresh = async (version: number, settings: string) => {
+      await writeFile(config, settings);
+      await client.sendNotification("textDocument/didChange", {
+        textDocument: { uri: svgUri, version },
+        contentChanges: [{ text: svg }],
+      });
+
+      return (await streams.diagnostics(svgUri, version)).diagnostics;
+    };
+    const hover = () =>
+      client.sendRequest(HoverRequest.type, {
+        textDocument: { uri: appUri },
+        position: protocolPosition(source, source.indexOf("marker") + 2),
+      });
+
+    const initial = (await streams.diagnostics(svgUri, 1)).diagnostics;
+
+    expect(initial[0]?.code).toBe("HES-PLUGIN");
+    expect(attempts).toBeGreaterThan(0);
+    expect(await refresh(2, invalid)).toStrictEqual([]);
+    expect(await hover()).toBeNull();
+
+    refuse = false;
+    watchedAtCapture.length = 0;
+    expect(await refresh(3, valid)).toStrictEqual(initial);
+    expect(watchedAtCapture).toStrictEqual([false, true]);
+    expect(await refresh(4, invalid)).toStrictEqual(initial);
+    expect(await hover()).not.toBeNull();
+
+    const active = watchers.at(-1);
+
+    if (!active) throw new Error("Missing asset watcher");
+
+    const before = attempts;
+
+    active.emit("error", new Error("Asset watcher stopped"));
+    expect(await hover()).toBeNull();
+    expect(attempts).toBe(before);
+    expect(await refresh(5, invalid)).toStrictEqual([]);
+    expect(attempts).toBeGreaterThan(before);
+    expect(await refresh(6, valid)).toStrictEqual(initial);
+
+    active.emit("change", "change", "Broken.svg");
+    expect(await refresh(7, invalid)).toStrictEqual(initial);
+    expect(await hover()).not.toBeNull();
+
+    const replacement = watchers.at(-1);
+
+    if (!replacement || replacement === active) throw new Error("Missing replacement watcher");
+
+    try {
+      replacement.emit("close");
+      expect(await hover()).toBeNull();
+    } finally {
+      replacement.close();
+    }
+  } finally {
+    try {
+      await stopProtocolHarness(streams);
+    } finally {
+      registration.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
   }
 }, 45000);
 
@@ -981,6 +1197,175 @@ test("language server skips a worker when its source read was superseded", async
 
     await stopProtocolHarness(streams);
 
+    await rm(root, { recursive: true, force: true });
+  }
+}, 45000);
+
+test("language server keeps settings and modules together when a worker reply arrives late", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-language-server-config-cohort-"));
+  const filename = join(root, "app.tsx");
+  const configFilename = join(root, "hesperia.config.ts");
+  const uri = pathToFileURL(filename).href;
+  const configUri = pathToFileURL(configFilename).href;
+  const initialSource = 'export const marker = "last-good-marker"; export const display = marker;';
+  const supersededSource = 'export const marker = "superseded-marker";';
+  const findApp = (modules: readonly { filename: string; source: string }[]) =>
+    modules.find((module) => resolve(root, module.filename) === filename)?.source;
+  const observed: {
+    readonly allowUnsafeHTML: boolean | undefined;
+    readonly source: string | undefined;
+  }[] = [];
+  const prepared = deferred<{
+    readonly allowUnsafeHTML: boolean;
+    readonly source: string | undefined;
+  }>();
+  const workerAborted = deferred<void>();
+  const releaseWorker = deferred<void>();
+
+  async function waitForWorker<T>(work: Promise<T>, phase: string): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    try {
+      return await Promise.race([
+        work,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`Editor worker did not ${phase}`)), 10_000);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  const streams = createProtocolHarness();
+
+  try {
+    await mkdir(join(root, "src"));
+    await writeFile(filename, initialSource);
+    await writeMarkupWorkerProjectConfig(root);
+
+    startLanguageServer(
+      streams.serverConnection,
+      async (modules, options) => {
+        const project = await EditorProject.create(modules, options);
+
+        observed.push({ allowUnsafeHTML: options.allowUnsafeHTML, source: findApp(modules) });
+
+        return project;
+      },
+      undefined,
+      async (projectRoot, sources, signal) => {
+        const wire = await editorInProjectProcess(projectRoot, sources, signal);
+
+        if (sources.get(filename) !== supersededSource) return wire;
+        if (!signal) throw new Error("The editor worker must receive its revision signal");
+
+        const markAborted = () => workerAborted.resolve(undefined);
+
+        signal.addEventListener("abort", markAborted, { once: true });
+
+        try {
+          if (signal.aborted) markAborted();
+
+          prepared.resolve({
+            allowUnsafeHTML: wire.configuration.allowUnsafeHTML,
+            source: findApp(wire.modules),
+          });
+
+          await releaseWorker.promise;
+
+          return wire;
+        } finally {
+          signal.removeEventListener("abort", markAborted);
+        }
+      },
+    );
+
+    streams.serverStarted = true;
+
+    await streams.clientConnection.sendRequest(InitializeRequest.type, {
+      processId: process.pid,
+      rootUri: pathToFileURL(root).href,
+      capabilities: {},
+    });
+
+    await streams.clientConnection.sendNotification("initialized", {});
+    await streams.clientConnection.sendNotification("textDocument/didOpen", {
+      textDocument: { uri, languageId: "typescriptreact", version: 1, text: initialSource },
+    });
+
+    await streams.diagnostics(uri, 1);
+    expect(observed.at(-1)).toMatchObject({
+      allowUnsafeHTML: true,
+      source: expect.stringContaining("last-good-marker"),
+    });
+
+    await writeFile(configFilename, "export default { allowUnsafeHTML: false };");
+    await streams.clientConnection.sendNotification("textDocument/didChange", {
+      textDocument: { uri, version: 2 },
+      contentChanges: [{ text: supersededSource }],
+    });
+
+    expect(await waitForWorker(prepared.promise, "prepare the superseded revision")).toMatchObject({
+      allowUnsafeHTML: false,
+      source: expect.stringContaining("superseded-marker"),
+    });
+
+    await writeFile(configFilename, "export default { allowUnsafeHTML:");
+    await streams.clientConnection.sendNotification("textDocument/didChange", {
+      textDocument: { uri, version: 3 },
+      contentChanges: [{ text: initialSource }],
+    });
+
+    await waitForWorker(workerAborted.promise, "observe the new revision");
+    releaseWorker.resolve(undefined);
+
+    await streams.diagnostics(uri, 3);
+    const hover = await streams.clientConnection.sendRequest(HoverRequest.type, {
+      textDocument: { uri },
+      position: protocolPosition(initialSource, initialSource.indexOf("marker") + 2),
+    });
+
+    const configError = streams.events.filter((event) => event.uri === configUri).at(-1);
+
+    expect(JSON.stringify(hover)).toContain("last-good-marker");
+    expect(configError?.diagnostics[0]).toMatchObject({
+      code: "HES-CONFIG",
+      message: expect.stringContaining("last valid project snapshot"),
+    });
+    expect(streams.events.some((event) => event.uri === uri && event.version === 2)).toBe(false);
+    expect(observed.at(-1)).toMatchObject({
+      allowUnsafeHTML: true,
+      source: expect.stringContaining("last-good-marker"),
+    });
+
+    const reference = {
+      textDocument: { uri },
+      position: protocolPosition(initialSource, initialSource.lastIndexOf("marker") + 6),
+    };
+
+    expect(await streams.clientConnection.sendRequest(CompletionRequest.type, reference)).toEqual(
+      expect.arrayContaining([expect.objectContaining({ label: "marker" })]),
+    );
+
+    await streams.clientConnection.sendNotification("textDocument/didChange", {
+      textDocument: { uri, version: 4 },
+      contentChanges: [{ text: initialSource.replaceAll("marker", "symbol") }],
+    });
+    await streams.diagnostics(uri, 4);
+    expect(
+      await streams.clientConnection.sendRequest(HoverRequest.type, {
+        textDocument: { uri },
+        position: protocolPosition(initialSource, initialSource.indexOf("marker") + 2),
+      }),
+    ).toBeNull();
+    expect(
+      await streams.clientConnection.sendRequest(CompletionRequest.type, reference),
+    ).toStrictEqual([]);
+  } finally {
+    releaseWorker.resolve(undefined);
+
+    await stopProtocolHarness(streams);
     await rm(root, { recursive: true, force: true });
   }
 }, 45000);
