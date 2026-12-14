@@ -4,6 +4,7 @@ import type {
   CanonicalCapture,
   CanonicalChild,
   CanonicalComponentProp,
+  CompilerDiagnostic,
   CanonicalClassElement,
   CanonicalExpression,
   CanonicalForLeft,
@@ -29,7 +30,13 @@ export interface CapabilityBindingKey {
 
 export type CapabilityBindingKeys = Map<SourceSpan, CapabilityBindingKey>;
 
+interface ComponentResolution {
+  readonly boundaries: Map<string, "named" | "namespace">;
+  readonly diagnostics: CompilerDiagnostic[];
+}
+
 interface Scope {
+  readonly components?: ComponentResolution;
   readonly capabilityKeys?: CapabilityBindingKeys;
   readonly parent?: Scope;
   readonly path: string;
@@ -46,13 +53,17 @@ export function resolveCanonicalModule(module: CanonicalModule): CanonicalModule
   return resolveModuleBindings(module);
 }
 
-/** @internal Record lexical keys for browser analysis during the ordinary binding pass. */
+/** @internal Resolve authored JSX and record browser capability keys during the binding pass. */
 export function resolveModuleBindings(
   module: CanonicalModule,
   capabilityKeys?: CapabilityBindingKeys,
+  componentDiagnostics?: CompilerDiagnostic[],
 ): CanonicalModule {
   const scope: Scope = {
     capabilityKeys,
+    components: componentDiagnostics
+      ? { boundaries: new Map(), diagnostics: componentDiagnostics }
+      : undefined,
     path: "m",
     bindings: new Map(),
     labels: new Map(),
@@ -77,9 +88,17 @@ function predeclare(statement: CanonicalStatement, scope: Scope): void {
 
     for (const declaration of statement.declarations)
       predeclarePattern(declaration.pattern, declarationScope);
-  } else if (statement.kind === "import")
-    for (const specifier of statement.specifiers) bind(scope, specifier.local);
-  else if (statement.kind === "export") predeclare(statement.declaration, scope);
+  } else if (statement.kind === "import") {
+    for (const specifier of statement.specifiers) {
+      const id = bind(scope, specifier.local);
+
+      if (statement.source !== "hesperia" || !scope.components) continue;
+
+      if (specifier.kind === "named" && specifier.imported === "AsyncBoundary")
+        scope.components.boundaries.set(id, "named");
+      else if (specifier.kind === "namespace") scope.components.boundaries.set(id, "namespace");
+    }
+  } else if (statement.kind === "export") predeclare(statement.declaration, scope);
 }
 
 function bind(scope: Scope, name: string): string {
@@ -335,6 +354,7 @@ function childScope(parent: Scope, suffix: string, functionBoundary = false): Sc
     privateNames: parent.privateNames,
     listParameterBindings: parent.listParameterBindings,
     capabilityKeys: parent.capabilityKeys,
+    components: parent.components,
     functionBoundary,
     next: 0,
   };
@@ -694,12 +714,33 @@ function resolveChild(child: CanonicalChild, scope: Scope): CanonicalChild {
     case "dynamic-child":
       return { ...child, expression: resolveExpression(child.expression, scope) };
     case "component":
-    case "await-child":
-      return {
-        ...child,
-        reference: resolveExpression(child.reference, scope),
-        props: child.props.map((item) => resolveProp(item, scope)),
-      };
+    case "await-child": {
+      const reference = resolveExpression(child.reference, scope);
+      const components = scope.components;
+      const boundary = components && isAsyncBoundary(reference, components.boundaries);
+      const props = child.props.map((item): CanonicalComponentProp => {
+        const prop = resolveProp(item, scope);
+
+        if (prop.kind !== "rendered") return prop;
+
+        if (boundary && prop.name === "fallback")
+          return { kind: "fallback", child: prop.child, span: prop.span };
+
+        components?.diagnostics.push(renderedPropDiagnostic(prop));
+
+        return prop;
+      });
+
+      if (boundary && !props.some((prop) => prop.kind === "fallback"))
+        components.diagnostics.push({
+          code: "HES-ASYNC-BOUNDARY",
+          severity: "error",
+          message: "AsyncBoundary requires a JSX fallback prop.",
+          span: child.span,
+        });
+
+      return { ...child, reference, props };
+    }
     case "raw-html":
       return {
         ...child,
@@ -746,6 +787,34 @@ function resolveChild(child: CanonicalChild, scope: Scope): CanonicalChild {
       };
     }
   }
+}
+
+function isAsyncBoundary(
+  reference: CanonicalExpression,
+  imports: ReadonlyMap<string, "named" | "namespace">,
+): boolean {
+  if (reference.kind === "identifier") return imports.get(reference.referenceId ?? "") === "named";
+
+  return (
+    reference.kind === "member" &&
+    !reference.computed &&
+    !reference.optional &&
+    reference.property.kind === "identifier" &&
+    reference.property.name === "AsyncBoundary" &&
+    reference.object.kind === "identifier" &&
+    imports.get(reference.object.referenceId ?? "") === "namespace"
+  );
+}
+
+function renderedPropDiagnostic(
+  prop: Extract<CanonicalComponentProp, { kind: "rendered" }>,
+): CompilerDiagnostic {
+  return {
+    code: "HES-EXPRESSION",
+    severity: "error",
+    message: "A JSX-valued component prop requires a checked ordinary Component.Props contract.",
+    span: prop.span,
+  };
 }
 
 function resolveProp(prop: CanonicalComponentProp, scope: Scope): CanonicalComponentProp {

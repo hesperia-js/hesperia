@@ -989,11 +989,7 @@ function generateChild(
       options.source,
     );
 
-  if (
-    child.kind === "component" &&
-    child.reference.kind === "identifier" &&
-    child.reference.name === "AsyncBoundary"
-  )
+  if (child.kind === "component" && child.props.some((prop) => prop.kind === "fallback"))
     return generateAsyncBoundary(child, options, owner);
 
   if (child.kind === "component")

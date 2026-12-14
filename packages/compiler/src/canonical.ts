@@ -96,6 +96,7 @@ export function canonicalize(
   const resolved = resolveModuleBindings(
     { version: 1, filename, body: marked, diagnostics },
     markers.capabilityKeys,
+    diagnostics,
   );
   const validated = markers.documentShell ? validateDocumentShell(resolved) : resolved;
   const assigned = assignOccurrences(validated);
@@ -3070,13 +3071,9 @@ function jsxElement(
     if (!(/^[A-Z]/.test(name) || name.includes(".")) && attrName === "key") continue;
 
     const value = node(attr.value);
-    const isAsyncFallback =
-      name === "AsyncBoundary" &&
-      attrName === "fallback" &&
-      value?.type === "JSXExpressionContainer";
     const componentTag = /^[A-Z]/.test(name) || name.includes(".");
     const incoming =
-      value?.type === "JSXExpressionContainer" && !isAsyncFallback
+      value?.type === "JSXExpressionContainer"
         ? componentTag
           ? expressionOrChild(node(value.expression), diagnostics, markers, parentNamespace)
           : expressionOf(node(value.expression), diagnostics, markers)
@@ -3085,25 +3082,6 @@ function jsxElement(
     const expression = incoming !== null && !isCanonicalChild(incoming) ? incoming : null;
 
     if (componentTag) {
-      if (
-        name === "AsyncBoundary" &&
-        attrName === "fallback" &&
-        value?.type === "JSXExpressionContainer"
-      ) {
-        const fallback = expressionOrChild(
-          node(value.expression),
-          diagnostics,
-          markers,
-          parentNamespace,
-        );
-
-        if (fallback && isCanonicalChild(fallback)) {
-          props.push({ kind: "fallback", child: fallback, span: span(attr) });
-
-          continue;
-        }
-      }
-
       if (value === null || value === undefined)
         props.push({
           kind: "value",
@@ -3125,17 +3103,9 @@ function jsxElement(
           lazy: false,
           span: span(attr),
         });
-      else if (rendered) {
-        const prop = {
-          kind: "rendered" as const,
-          name: attrName,
-          child: rendered,
-          span: span(attr),
-        };
-
-        props.push(prop);
-        diagnostics.push(renderedPropDiagnostic(prop));
-      } else if (expression)
+      else if (rendered)
+        props.push({ kind: "rendered", name: attrName, child: rendered, span: span(attr) });
+      else if (expression)
         props.push({
           kind: "value",
           name: attrName,
@@ -3204,14 +3174,6 @@ function jsxElement(
   );
 
   if (/^[A-Z]/.test(name) || name.includes(".")) {
-    if (name === "AsyncBoundary" && !props.some((prop) => prop.kind === "fallback"))
-      diagnostic(
-        diagnostics,
-        "HES-ASYNC-BOUNDARY",
-        "AsyncBoundary requires a JSX fallback prop.",
-        input,
-      );
-
     if (children.length) props.push({ kind: "children", children, span: span(input) });
 
     return {
@@ -3247,17 +3209,6 @@ function jsxElement(
     attributes,
     children,
     span: span(input),
-  };
-}
-
-function renderedPropDiagnostic(
-  prop: Extract<CanonicalComponentProp, { kind: "rendered" }>,
-): CompilerDiagnostic {
-  return {
-    code: "HES-EXPRESSION",
-    severity: "error",
-    message: "A JSX-valued component prop requires a checked ordinary Component.Props contract.",
-    span: prop.span,
   };
 }
 

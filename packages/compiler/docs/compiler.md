@@ -28,6 +28,8 @@ TypeScript declarations and configuration files read during checking are also ca
 
 Compiler integrations can read `result.checkingInputs` from `checkProjectModules`. Each entry contains its absolute `filename`, captured `source` text, and SHA-256 `digest`. Entries follow first-read order and retain the snapshot's bytes after files change on disk. Configure replacement imports through `resolutionOverrides`; the `resolution` and `runtimeModule` options are internal tooling connections.
 
+The compiler recognizes `AsyncBoundary` by its import from `hesperia`. You can rename it with `import { AsyncBoundary as Boundary } from "hesperia"` or use `<Hesperia.AsyncBoundary>` after `import * as Hesperia from "hesperia"`. Both forms require a JSX `fallback`. A local component with the same name keeps its own props, even when it shadows an import.
+
 Conventional page, layout, loading, error, and not-found files identify their default export as a component even when it returns `null` or always throws. A separate function declaration, an arrow, a function expression, or a local alias can supply that export. An unrelated helper in the same file remains an ordinary function. Declaring component props through `Component.Props` also identifies a component without requiring a JSX return.
 
 Ordinary helpers support native `for`, `for...of`, `for...in`, `while`, and `do...while`, including labeled `break` and `continue`. Initializers, conditions, updates, and destructuring defaults keep JavaScript's evaluation order. A `let` binding in a loop has a separate value for each iteration's closures; `var` retains its function-scoped binding.
