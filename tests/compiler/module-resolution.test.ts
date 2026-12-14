@@ -271,6 +271,16 @@ test("linked imports and the compiler entry share one captured module identity",
 
     const resolver = new ModuleResolver(root, new Map(), "development");
     const applicationImport = resolver.resolve(app, "shared");
+    const native = new NativeModuleResolver(
+      root,
+      new Map([
+        [app, ""],
+        [library, ""],
+      ]),
+      "development",
+      nativePolicy(),
+    );
+    const nativeImport = native.resolve(app, "shared");
 
     writeFileSync(entry, "throw new Error('must keep captured bytes');");
 
@@ -297,6 +307,36 @@ test("linked imports and the compiler entry share one captured module identity",
     expect(libraryImport.source).toBe("export const state = {};");
 
     expect(runtimeImport.source).toBe(applicationImport.source);
+
+    const selected = {
+      kind: "resolved",
+      filename: entry,
+      source: "export const state = {};",
+    };
+
+    expect(nativeImport).toMatchObject(selected);
+    expect(native.resolve(library, "shared")).toMatchObject(selected);
+    expect(
+      native.resolveCompilerEntry(
+        app,
+        "runtime",
+        join(root, "library/node_modules/shared/index.js"),
+      ),
+    ).toMatchObject(selected);
+
+    const virtual = join(root, ".hesperia/generated/entry.js");
+    const fork = native.forkWithGeneratedSources(
+      new Map([[virtual, "export {};"]]),
+      new Map([["generated-entry", virtual]]),
+    );
+
+    expect(fork.resolveGeneratedEntry(app, "generated-entry", virtual)).toMatchObject({
+      kind: "resolved",
+      filename: virtual,
+      source: "export {};",
+    });
+    expect(fork.resolve(app, "shared")).toMatchObject(selected);
+    expect(fork.snapshot().sources.filter((source) => source.filename === entry)).toHaveLength(1);
 
     expect(resolver.capturedSources).toHaveLength(1);
 

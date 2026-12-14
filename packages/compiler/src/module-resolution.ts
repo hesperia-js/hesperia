@@ -176,6 +176,24 @@ const HOST_BUILTINS = new Set([
 
 const MODULE_EXTENSIONS = [".ts", ".tsx", ".mts", ".js", ".mjs", ".cjs"] as const;
 
+/** @internal Preserve the regular resolver's spelling for aliases and virtual paths. */
+export function canonicalModuleFilename(absolute: string): string {
+  if (process.platform === "win32" && /^[A-Za-z]:\\/u.test(absolute)) {
+    try {
+      // Avoid a component-by-component walk only for an already canonical local path.
+      if (realpathSync.native(absolute) === absolute) return absolute;
+    } catch {
+      // Let the existing lookup distinguish links and inaccessible or unsaved files.
+    }
+  }
+
+  try {
+    return realpathSync(absolute);
+  } catch {
+    return absolute;
+  }
+}
+
 /**
  * Resolve dependencies against one build-local capture set. Each observed path is immutable
  * after its first read; distinct dependency paths and manifests are discovered lazily.
@@ -982,13 +1000,7 @@ export class ModuleResolver {
 
     if (existing !== undefined) return existing;
 
-    let canonical = absolute;
-
-    try {
-      canonical = realpathSync(absolute);
-    } catch {
-      // Unsaved and generated modules have no filesystem entry.
-    }
+    const canonical = canonicalModuleFilename(absolute);
 
     this.#pathIdentities.set(key, canonical);
 
