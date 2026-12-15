@@ -12,6 +12,9 @@ class OperationValidationError extends Error {
 
 /** Preserve the provider's issue objects or return its transformed value. @internal */
 export function requireOperationValue<Output>(result: StandardSchemaV1.Result<Output>): Output {
-  if (result.issues !== undefined) throw new OperationValidationError(result.issues);
+  const issues = result.issues;
+
+  if (issues !== undefined) throw new OperationValidationError(issues);
+
   return result.value;
 }

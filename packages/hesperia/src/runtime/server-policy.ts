@@ -118,6 +118,7 @@ export function bindServerRequestExecutionOwner(
       custody: record.custody,
       reservation: record.reservation,
     });
+
     serverSourceOwnerBindings.set(owner, binding);
   }
 }
@@ -163,6 +164,7 @@ export function readServerRequestExecutionOwner(
 ): Owner | undefined {
   assertServerRequestExecutionContext(context, reservation);
   const record = serverRequestExecutionRecords.get(context)!;
+
   return record.dataIdentity === undefined ? undefined : record.owner;
 }
 
@@ -233,10 +235,7 @@ export type ServerSourceOwnerBinding =
       readonly reservation: PhysicalNativeExecutionLifetime;
     };
 
-const serverSourceOwnerBindings = new WeakMap<
-  Owner,
-  ServerSourceOwnerBinding
->();
+const serverSourceOwnerBindings = new WeakMap<Owner, ServerSourceOwnerBinding>();
 
 /** @internal Issue only for a static or independent execution admitted by its NativeModuleParent. */
 export function issueServerExecutionContext(
@@ -332,6 +331,7 @@ export function bindServerExecutionOwner(
       custody: record.custody,
       reservation: record.reservation,
     });
+
     serverSourceOwnerBindings.set(owner, binding);
   }
 }
@@ -387,9 +387,7 @@ export function assertServerExecutionOwner(
 }
 
 /** @internal Read a live actual Owner binding without accepting copied context fields. */
-export function readServerSourceOwnerBinding(
-  owner: Owner,
-): ServerSourceOwnerBinding | undefined {
+export function readServerSourceOwnerBinding(owner: Owner): ServerSourceOwnerBinding | undefined {
   const binding = serverSourceOwnerBindings.get(owner);
 
   if (binding === undefined) return undefined;
@@ -522,6 +520,7 @@ export function readServerRequestDataSecurityKind(
 ): "unbound" | "none" | "partition" {
   assertServerRequestExecutionReady(context, reservation);
   const identity = serverRequestExecutionRecords.get(context)!.dataIdentity!;
+
   return identity.kind === "none" ? "unbound" : identity.security.kind;
 }
 

@@ -807,6 +807,7 @@ class NativeHttpRequestUseRecord {
     this.assertRequestResponseProductionAdmission(this.view);
 
     const record = this.createResponseProductionRecord("route-load");
+
     this.routeLoadProduction = record;
 
     const use: RouteLoadProductionUseV1 = Object.freeze({
@@ -842,6 +843,7 @@ class NativeHttpRequestUseRecord {
     this.assertRequestResponseProductionAdmission(this.view);
 
     const record = this.createResponseProductionRecord("static-serving");
+
     this.staticServingProduction = record;
 
     const use: StaticServingProductionUseV1 = Object.freeze({
@@ -867,6 +869,7 @@ class NativeHttpRequestUseRecord {
       resolveRetired = resolve;
       rejectRetired = reject;
     });
+
     nativeReflectApply(nativePromiseThen, retired, [undefined, () => undefined]);
 
     const record: ResponseProductionRecord<Kind> = {
@@ -879,6 +882,7 @@ class NativeHttpRequestUseRecord {
       retiredFailureRecorded: false,
       retiredSettled: false,
     };
+
     this.setResponseProductionRetirement(record, { kind: "pending", original: retired });
 
     try {
@@ -1332,6 +1336,7 @@ class NativeHttpRequestUseRecord {
       resolvePayloadCleanup = resolve;
       rejectPayloadCleanup = reject;
     });
+
     nativeReflectApply(nativePromiseThen, payloadCleanup, [undefined, () => undefined]);
 
     const final: NativeFrameworkFetchRecord = {
@@ -1393,6 +1398,7 @@ class NativeHttpRequestUseRecord {
             reason: { value: reason },
             original: adapterDrain,
           };
+
           if (kind === "node") {
             final.bodyCleanupRequested ??= { value: reason };
             void this.cancelOpenBodyRecords(reason);
@@ -1408,6 +1414,7 @@ class NativeHttpRequestUseRecord {
             reason: { value: reason },
             original: adapterDrain,
           };
+
           if (kind === "node") {
             final.bodyCleanupRequested ??= { value: reason };
             void this.cancelOpenBodyRecords(reason);
@@ -2314,6 +2321,7 @@ class NativeHttpRequestUseRecord {
     if (!existing) this.assertOpen();
 
     const record = existing ?? this.newBodyRecord("native");
+
     record.frameworkPayload = true;
     let nativeBody: ReadableStream<Uint8Array> | null;
 
@@ -2371,6 +2379,7 @@ class NativeHttpRequestUseRecord {
 
   private createBodylessMetadataResponse(metadata: ResponseInit): Response {
     const record = this.newBodyRecord("bodyless");
+
     record.frameworkPayload = true;
 
     return this.constructResponse(record, null, metadata);
@@ -2495,6 +2504,7 @@ class NativeHttpRequestUseRecord {
       body.forwardingState = "unacknowledged";
       this.failUnacknowledged(error, true);
       this.errorNativeForwarder(body, controller, error);
+
       try {
         void this.cancelFinalBoundaryOnFailure(body, error);
       } catch (failure) {
@@ -2523,11 +2533,13 @@ class NativeHttpRequestUseRecord {
       body.forwardingState = "failed";
       this.failUnacknowledged(reason, true);
       this.errorNativeForwarder(body, controller, reason);
+
       try {
         void this.cancelFinalBoundaryOnFailure(body, reason);
       } catch (failure) {
         this.failUnacknowledged(failure, true);
       }
+
       this.removeNativeBodyPull(body, pull);
       this.releaseNativeBodyReader(body);
 
@@ -2551,8 +2563,10 @@ class NativeHttpRequestUseRecord {
               if (result.done) {
                 nativeReflectApply(nativeControllerClose!, controller, []);
                 body.forwardingState = "closed";
+
                 if (pull.callbackPromise)
                   this.retainCompletedBodyOperation(body, pull.callbackPromise);
+
                 this.settleFinalBoundaryOnEof(body);
               } else nativeReflectApply(nativeControllerEnqueue!, controller, [result.value]);
 
@@ -2576,11 +2590,13 @@ class NativeHttpRequestUseRecord {
             body.forwardingState = "failed";
             this.failUnacknowledged(reason, true);
             this.errorNativeForwarder(body, controller, reason);
+
             try {
               void this.cancelFinalBoundaryOnFailure(body, reason);
             } catch (failure) {
               this.failUnacknowledged(failure, true);
             }
+
             reject(reason);
           },
           (reason) => {
@@ -2588,11 +2604,13 @@ class NativeHttpRequestUseRecord {
             body.forwardingState = "unacknowledged";
             this.failUnacknowledged(reason, true);
             this.errorNativeForwarder(body, controller, reason);
+
             try {
               void this.cancelFinalBoundaryOnFailure(body, reason);
             } catch (failure) {
               this.failUnacknowledged(failure, true);
             }
+
             reject(reason);
           },
         );
@@ -2624,11 +2642,13 @@ class NativeHttpRequestUseRecord {
             original: callbackPromise,
           };
           this.failUnacknowledged(reason, true);
+
           try {
             void this.cancelFinalBoundaryOnFailure(body, reason);
           } catch (failure) {
             this.failUnacknowledged(failure, true);
           }
+
           this.releaseNativeBodyReader(body);
           this.removeNativeBodyPull(body, pull);
           this.updateFrameworkPayloadCleanup();
@@ -2641,11 +2661,13 @@ class NativeHttpRequestUseRecord {
             original: callbackPromise,
           };
           this.failUnacknowledged(reason, true);
+
           try {
             void this.cancelFinalBoundaryOnFailure(body, reason);
           } catch (failure) {
             this.failUnacknowledged(failure, true);
           }
+
           this.removeNativeBodyPull(body, pull);
           this.updateFrameworkPayloadCleanup();
           this.finishIfSettled();
@@ -2658,11 +2680,13 @@ class NativeHttpRequestUseRecord {
         original: callbackPromise,
       };
       this.failUnacknowledged(reason, true);
+
       try {
         void this.cancelFinalBoundaryOnFailure(body, reason);
       } catch (failure) {
         this.failUnacknowledged(failure, true);
       }
+
       this.removeNativeBodyPull(body, pull);
       this.finishIfSettled();
     }
@@ -2858,6 +2882,7 @@ class NativeHttpRequestUseRecord {
       resolveAdmission = resolve;
       rejectAdmission = reject;
     });
+
     nativeReflectApply(nativePromiseThen, admission, [undefined, () => undefined]);
 
     const cancellation: CancellationRecord = {
@@ -3194,6 +3219,7 @@ class NativeHttpRequestUseRecord {
         ];
 
         if (allFailures.length === 1) throw allFailures[0];
+
         if (allFailures.length > 1) {
           const aggregate = new AggregateError(
             allFailures,
@@ -3240,6 +3266,7 @@ class NativeHttpRequestUseRecord {
 
     if (this.response.kind !== "missing") {
       const error = new TypeError("The native response slot was observed more than once");
+
       this.deferFinish++;
 
       try {
@@ -3264,8 +3291,10 @@ class NativeHttpRequestUseRecord {
 
           try {
             this.response = { kind: "fulfilled", value: response, original };
+
             if (this.platformHandoff?.kind === "awaiting-response")
               this.platformHandoff = { kind: "awaiting-handoff" };
+
             this.cancelUnadoptedResponseProductions(undefined);
             this.validateResponse(response);
 
@@ -3464,6 +3493,7 @@ class NativeHttpRequestUseRecord {
 
       if (outcome.kind !== "fulfilled")
         throw new TypeError("Platform handoff requires the original fulfilled Host outcome");
+
       if (outcome.value !== undefined && outcome.value !== source)
         throw new TypeError("Platform handoff requires the exact original Host response");
 
@@ -3501,6 +3531,7 @@ class NativeHttpRequestUseRecord {
       }
 
       this.assertPlatformHandoffSource(source);
+
       if (this.staticServingProduction !== undefined)
         this.assertFinalResponseHandoffCurrent(this.view);
 
@@ -3527,12 +3558,14 @@ class NativeHttpRequestUseRecord {
     const current = this.platformHandoff;
 
     if (current?.kind === "not-handed-off") throw current.reason.value;
+
     if (current?.kind !== "associating" || current.source !== source)
       throw new TypeError("The platform handoff changed during response preparation");
   }
 
   private rejectPlatformHandoff(reason: unknown): void {
     if (this.completionMode !== "platform-handoff") return;
+
     if (
       this.platformHandoff?.kind === "handed-off" ||
       this.platformHandoff?.kind === "not-handed-off"
@@ -3719,6 +3752,7 @@ class NativeHttpRequestUseRecord {
     try {
       const blobSize = this.nativeBlobSize(blob);
       const blobType = this.nativeBlobType(blob);
+
       ownedBlob = new NativeBlob([blob], { type: blobType });
 
       if (this.nativeBlobSize(ownedBlob) !== blobSize)
@@ -3741,6 +3775,7 @@ class NativeHttpRequestUseRecord {
     this.assertResponseConstructionOpen();
 
     const record = this.newBodyRecord("progressive");
+
     record.progressiveTerminal = "open";
     this.deferFinish++;
 
@@ -3821,7 +3856,9 @@ class NativeHttpRequestUseRecord {
 
     if (preparation?.kind === "cancelled" || preparation?.kind === "failed")
       throw preparation.reason.value;
+
     if (body.progressiveTerminal === "failed") throw body.progressiveFailure?.reason;
+
     if (preparation?.kind !== expected || body.progressiveCancelRequested)
       throw new TypeError("The progressive source preparation is no longer open");
 
@@ -3931,6 +3968,7 @@ class NativeHttpRequestUseRecord {
 
     if (!progressive || body.progressivePreparation?.kind !== "claimed") {
       const reason = new TypeError("The progressive body was pulled before its source was claimed");
+
       body.progressiveTerminal = "failed";
       body.progressiveFailure = { reason };
       this.failUnacknowledged(reason, true);
@@ -4090,8 +4128,10 @@ class NativeHttpRequestUseRecord {
     const existing = body.progressiveCancelOperation;
 
     if (existing?.kind === "pending") return existing.original;
+
     if (existing?.kind === "admitting" && body.progressiveCancelAdmission)
       return this.startProgressiveCancellation(body, cancel, settled, reason, readFailure);
+
     if (
       existing?.kind === "fulfilled" ||
       existing?.kind === "rejected" ||
@@ -4113,6 +4153,7 @@ class NativeHttpRequestUseRecord {
       resolve = resolvePromise;
       reject = rejectPromise;
     });
+
     nativeReflectApply(nativePromiseThen, promise, [undefined, () => undefined]);
     body.progressiveCancelAdmission = { promise, resolve, reject };
     body.progressiveCancelOperation = { kind: "admitting" };
@@ -4142,6 +4183,7 @@ class NativeHttpRequestUseRecord {
       this.reserveProgressiveCancellation(body);
 
     const admission = body.progressiveCancelAdmission;
+
     if (!admission) throw new TypeError("The progressive cancellation admission was not retained");
 
     const preparation = body.progressivePreparation;
@@ -4294,6 +4336,7 @@ class NativeHttpRequestUseRecord {
 
     try {
       response = new NativeResponse(body, init);
+
       if (!nativeResponseBodyGetter)
         throw new TypeError("The native Response body operation is unavailable");
 
@@ -4355,6 +4398,7 @@ class NativeHttpRequestUseRecord {
     response: Response,
   ): void {
     const responseProducer = this.responseProducers.get(response);
+
     if (responseProducer && responseProducer !== record)
       throw new TypeError("The exact Response already belongs to another producer slot");
 
@@ -4452,6 +4496,7 @@ class NativeHttpRequestUseRecord {
         : body.readerAcquisitionFailure
           ? body.readerAcquisitionFailure.reason
           : new TypeError(`The ${record.kind} Response body is already unacknowledged`);
+
       record.responseDisposition = "failed";
       record.failure = { reason: failure };
       record.retiredFailureRecorded = true;
@@ -4530,6 +4575,7 @@ class NativeHttpRequestUseRecord {
   private cancelUnadoptedResponseProductions(reason?: unknown): void {
     if (this.routeLoadProduction)
       this.cancelUnadoptedResponseProduction(this.routeLoadProduction, reason);
+
     if (this.staticServingProduction)
       this.cancelUnadoptedResponseProduction(this.staticServingProduction, reason);
   }
@@ -4551,6 +4597,7 @@ class NativeHttpRequestUseRecord {
       production.responseDisposition = "failed";
       production.failure = failure;
       production.retiredFailureRecorded = true;
+
       if (production.retiredSettled) this.finishIfSettled();
       else this.failResponseProduction(production, failure.reason, true);
 
@@ -4611,6 +4658,7 @@ class NativeHttpRequestUseRecord {
     for (const body of this.bodies) {
       if (body.payloadReleased) continue;
       if (body.construction === "failed") continue;
+
       if (body.construction !== "constructed") {
         this.failUnacknowledged(new TypeError("A native response body construction is incomplete"));
         continue;
@@ -4743,12 +4791,14 @@ class NativeHttpRequestUseRecord {
         body.forwardingState !== "unacknowledged"
       )
         return;
+
       if (
         body.cancellations.some(
           ({ observation }) => observation.kind === "admitting" || observation.kind === "pending",
         )
       )
         return;
+
       if (
         body.forwardingPulls.some(
           (pull) =>
@@ -4759,8 +4809,10 @@ class NativeHttpRequestUseRecord {
         )
       )
         return;
+
       if (body.forwardingRelease.kind === "admitting" || body.forwardingRelease.kind === "pending")
         return;
+
       if (
         body.progressiveSettled.kind === "admitting" ||
         body.progressiveSettled.kind === "pending" ||
@@ -4775,6 +4827,7 @@ class NativeHttpRequestUseRecord {
         )
       )
         return;
+
       if (body.progressiveTerminal === "open") return;
 
       const cancellationFailure = body.cancellations.find(
@@ -4905,6 +4958,7 @@ class NativeHttpRequestUseRecord {
       body.progressive = undefined;
       body.progressivePreparation = undefined;
       body.progressivePulls = [];
+
       if (body.progressiveCancelOperation)
         body.progressiveCancelOperation = this.settledObservation(body.progressiveCancelOperation);
 
@@ -4914,8 +4968,10 @@ class NativeHttpRequestUseRecord {
 
     if (final.original.kind !== "unacknowledged") final.original = { kind: "missing" };
     if (final.publication.kind !== "unacknowledged") final.publication = { kind: "missing" };
+
     if (final.originalProjection.kind !== "unacknowledged")
       final.originalProjection = { kind: "missing" };
+
     final.fetchResponse = undefined;
     final.publishedResponse = undefined;
     final.nativeFinalResponse = undefined;

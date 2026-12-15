@@ -148,6 +148,7 @@ function attach(binding: Binding<unknown>, owner: Owner, target: object): Bindin
   }
 
   const attachment = { owner, target };
+
   record.attachment = attachment;
   record.published = false;
 
@@ -172,6 +173,7 @@ export function attachComponentBinding<T>(binding: Binding<T>, owner: Owner): Wr
   let published: T | undefined;
   let hasPublished = false;
   const read = (() => current()) as WritableBinding<T>;
+
   read.set = (value: T) => {
     owner.assertActive();
 
@@ -257,20 +259,24 @@ export function prepareComponentBinding<T>(owner: Owner): {
     if (active.attachment !== activeAttachment) return;
     active.attachment = undefined;
     active.published = false;
+
     if (active.optional) active.value.set(undefined);
     else if (active.creator.state === "mounted") owner.context.scheduler.requestEffects();
   };
   const detachCurrent = (): void => {
     const active = record;
     const activeAttachment = attachment;
+
     if (!active || !activeAttachment) return;
     detachRecord(active, activeAttachment);
+
     if (record === active && attachment === activeAttachment) {
       current = undefined;
       record = undefined;
       attachment = undefined;
     }
   };
+
   read.set = (value: T) => {
     owner.assertActive();
     const active = assertAttached();
@@ -332,6 +338,7 @@ export function prepareComponentBinding<T>(owner: Owner): {
       record = attach(binding, owner, owner);
       current = binding;
       const leasedAttachment = record.attachment!;
+
       attachment = leasedAttachment;
       const leasedRecord = record;
       let active = true;
@@ -341,6 +348,7 @@ export function prepareComponentBinding<T>(owner: Owner): {
           active = false;
           if (record !== leasedRecord || attachment !== leasedAttachment) return;
           detachRecord(leasedRecord, leasedAttachment);
+
           if (record === leasedRecord && attachment === leasedAttachment) {
             current = undefined;
             record = undefined;
@@ -348,10 +356,12 @@ export function prepareComponentBinding<T>(owner: Owner): {
           }
         },
       });
+
       if (!ownerReleaseRegistered) {
         owner.onRelease(detachCurrent);
         ownerReleaseRegistered = true;
       }
+
       return lease;
     },
   };
@@ -376,6 +386,7 @@ export function attachElementBinding<T extends Element>(
   element: T,
 ): void {
   const record = attach(binding, owner, element);
+
   record.published = true;
 
   record.value.set(element);

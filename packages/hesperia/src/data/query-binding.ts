@@ -1,15 +1,15 @@
-import { bindOperation, callQueryWithProgress, createBindingContext, subscribe } from "aeolia";
+import { normalizeOperationArguments, queryStoreLifetime, signal, subscribe } from "aeolia";
+import { prepareQueryProviderCall } from "aeolia/contract";
 import type {
-  BindingContext,
   Graph,
-  QueryBinding,
-  QueryDefinition,
   QueryProgressCohortEntry,
+  QueryStore,
+  QueryStoreLifetime,
   StoreOptions,
+  WritableSignal,
 } from "aeolia";
 import { RenderFault, type Owner } from "../runtime/owner.ts";
-import { completeProfileQueryValue } from "../validation/native-operation.ts";
-import type { ValidationProfile } from "../validation/profiles.ts";
+import { prepareProfileQueryInput } from "../validation/native-operation.ts";
 import {
   reserveDataBindingContextJoin,
   type DataApplication,
@@ -18,14 +18,15 @@ import {
   type DataSecurityPartition,
 } from "./environment.ts";
 import type { RegisteredNativeQuery } from "./native-observation.ts";
-import { joinQueryObservation } from "./observation.ts";
-import type { PreparedQuerySource } from "./query.ts";
+import { joinRawQueryObservation, type ObservationIssueTable } from "./observation.ts";
+import { createPreparedQueryView } from "./query.ts";
+import { deriveQueryView, type DerivedQueryView } from "./query-validation.ts";
+import type { ValidationQueryView } from "./types.ts";
 
-type Definition = QueryDefinition<unknown, unknown, string, any>;
+type QueryProviderScope = Pick<ReturnType<typeof prepareQueryProviderCall>, "close" | "retired">;
 const nativePromiseThen = Promise.prototype.then;
 
 interface QueryContext {
-  native?: BindingContext;
   state: "creating" | "ready" | "retiring";
   readonly remove: () => void;
   readonly environments: Map<
@@ -35,9 +36,10 @@ interface QueryContext {
       readonly release: () => void;
     }
   >;
-  readonly bindings: Map<Definition, Map<ValidationProfile, QueryBinding<Definition, unknown>>>;
+  readonly observationIssues: ObservationIssueTable;
   readonly observationRetirements: Set<Promise<void>>;
   readonly validationRetirements: Set<Promise<void>>;
+  readonly providerScopes: Set<QueryProviderScope>;
   closeCompletion?: Promise<void>;
   stopAuthority?: () => void;
 }
@@ -46,6 +48,15 @@ const contexts = new WeakMap<
   Graph,
   WeakMap<DataApplication, Map<DataSecurityPartition | undefined, QueryContext>>
 >();
+
+const rawQueryAuthorities = new WeakMap<
+  object,
+  Pick<DataBindingEnvironment, "application" | "security">
+>();
+
+function contextCurrent(context: QueryContext, graph: Graph): boolean {
+  return context.state === "ready" && graph.active;
+}
 
 /** Fence one captured root generation without selecting a replacement for an existing view. @internal */
 export function assertQueryEnvironment(owner: Owner, environment: DataBindingEnvironment): void {
@@ -60,7 +71,6 @@ export function assertQueryEnvironment(owner: Owner, environment: DataBindingEnv
 
 function closeQueryContext(
   current: QueryContext,
-  dispose: boolean,
   finalJoin?: DataBindingContextJoin,
 ): Promise<void> {
   if (current.closeCompletion) {
@@ -82,6 +92,7 @@ function closeQueryContext(
   current.remove();
 
   const members = [...current.environments.entries()];
+
   current.environments.clear();
 
   for (const [environment, member] of members) {
@@ -90,10 +101,20 @@ function closeQueryContext(
   }
 
   finalJoin?.waitFor(completion);
-  current.bindings.clear();
 
   const cleanupFailures: unknown[] = [];
+  const providers = [...current.providerScopes];
+
+  for (const provider of providers) {
+    try {
+      provider.close();
+    } catch (reason) {
+      cleanupFailures.push(reason);
+    }
+  }
+
   const stop = current.stopAuthority;
+
   current.stopAuthority = undefined;
 
   try {
@@ -102,30 +123,10 @@ function closeQueryContext(
     cleanupFailures.push(reason);
   }
 
-  let nativeRetirement: Promise<void> | undefined;
-  const native = current.native;
-
-  if (native) {
-    if (dispose) {
-      try {
-        native.dispose();
-      } catch (reason) {
-        cleanupFailures.push(reason);
-      }
-    }
-
-    try {
-      nativeRetirement = native.retire();
-      nativeRetirement.catch(() => undefined);
-    } catch (reason) {
-      cleanupFailures.push(reason);
-    }
-  }
-
   const originals = [
-    ...(nativeRetirement === undefined ? [] : [nativeRetirement]),
     ...current.observationRetirements,
     ...current.validationRetirements,
+    ...providers.map((provider) => provider.retired),
   ];
 
   void Promise.allSettled(originals).then((outcomes) => {
@@ -164,7 +165,7 @@ function releaseQueryEnvironment(
     return;
   }
 
-  closeQueryContext(current, true, join);
+  closeQueryContext(current, join);
 }
 
 function addQueryEnvironment(
@@ -200,18 +201,19 @@ function queryContext(graph: Graph, environment: DataBindingEnvironment): QueryC
   if (record?.state === "creating")
     throw new TypeError("A query BindingContext cannot be acquired during its construction");
 
-  if (record && (record.state !== "ready" || !record.native?.active.get())) {
-    closeQueryContext(record, false);
+  if (record && !contextCurrent(record, graph)) {
+    closeQueryContext(record);
     record = undefined;
   }
 
   if (record) {
     if (!record.environments.has(environment)) {
       const join = reserveDataBindingContextJoin(environment);
+
       addQueryEnvironment(record, environment, join);
     }
 
-    if (record.state !== "ready" || !record.native?.active.get())
+    if (!contextCurrent(record, graph))
       throw new RenderFault(
         "query-environment-expired",
         "The query's shared BindingContext is no longer current",
@@ -227,33 +229,34 @@ function queryContext(graph: Graph, environment: DataBindingEnvironment): QueryC
       if (security.get(environment.security) === current) security.delete(environment.security);
     },
     environments: new Map(),
-    bindings: new Map(),
+    observationIssues: new WeakMap(),
     observationRetirements: new Set(),
     validationRetirements: new Set(),
+    providerScopes: new Set(),
   };
 
   security.set(environment.security, current);
 
   try {
-    current.native = createBindingContext(graph);
     current.state = "ready";
     addQueryEnvironment(current, environment, join);
 
-    if (current.state !== "ready" || !current.native.active.get())
+    if (!contextCurrent(current, graph))
       throw new RenderFault(
         "query-environment-expired",
         "The query's shared BindingContext ended during acquisition",
       );
 
-    const stop = subscribe(current.native.active, (active) => {
-      if (!active) closeQueryContext(current, false);
-    });
+    const checkLifetime = (): void => {
+      if (!contextCurrent(current, graph)) closeQueryContext(current);
+    };
+    const stop = subscribe(graph.resetVersion, checkLifetime);
 
     if (current.state !== "ready") stop();
-    else if (current.native.active.get()) current.stopAuthority = stop;
+    else if (contextCurrent(current, graph)) current.stopAuthority = stop;
     else {
       stop();
-      closeQueryContext(current, false);
+      closeQueryContext(current);
     }
 
     if (current.state !== "ready")
@@ -264,149 +267,262 @@ function queryContext(graph: Graph, environment: DataBindingEnvironment): QueryC
 
     return current;
   } catch (reason) {
-    if (current.native) closeQueryContext(current, true);
-    else {
-      join.complete();
-      current.state = "retiring";
-      current.remove();
-    }
+    closeQueryContext(current);
 
     throw reason;
   }
 }
 
-/** Acquire the real native caller after successful input preparation. @internal */
-export function acquireProfileQuery<P>(
+function snapshotQueryOptions(
+  value: unknown,
+  check: () => void,
+): StoreOptions<unknown> | undefined {
+  if (value === undefined) return undefined;
+
+  if (value === null || typeof value !== "object" || Array.isArray(value))
+    throw new TypeError("Invalid query options.");
+
+  const options: StoreOptions<unknown> = Object.create(null);
+  const keys = [
+    "abortSignal",
+    "initial",
+    "equals",
+    "snapshot",
+    "revalidateAfterMs",
+  ] as const satisfies readonly (keyof StoreOptions<unknown>)[];
+
+  for (const key of keys) {
+    const field: unknown = Reflect.get(value, key);
+
+    check();
+
+    // An own initial value, including undefined, establishes the Store's seed.
+    if (key === "initial") {
+      const supplied = Object.hasOwn(value, key);
+
+      check();
+      if (!supplied) continue;
+    } else if (field === undefined) {
+      continue;
+    }
+
+    Object.defineProperty(options, key, { value: field, enumerable: true });
+  }
+
+  return options;
+}
+
+/** Acquire the issued member for a registered raw query. @internal */
+export function createRegisteredRawQuery(
   owner: Owner,
   graph: Graph,
-  definition: QueryDefinition<unknown, unknown, string, P>,
+  member: (input: unknown, options?: StoreOptions<unknown>) => QueryStore<unknown, unknown>,
+  args: readonly [input?: unknown, options?: StoreOptions<unknown>],
   registration: RegisteredNativeQuery,
-  input: unknown,
-  options: StoreOptions<unknown> | undefined,
   environment: DataBindingEnvironment,
-  progressCohort: readonly QueryProgressCohortEntry<unknown, P>[],
-  acquisitionCurrent: () => void,
-): PreparedQuerySource<unknown, P> {
-  const assertEnvironment = (): void => {
+): ValidationQueryView<unknown, unknown> | DerivedQueryView<unknown, unknown, unknown> {
+  const admissionEpoch = graph.resetVersion.peek();
+  const ownerContext = owner.context;
+  let callerSignal: AbortSignal | undefined;
+  let context: QueryContext | undefined;
+  let lifetime: QueryStoreLifetime | undefined;
+  let observation: WritableSignal<ReturnType<typeof joinRawQueryObservation>> | undefined;
+  const assertCurrent = (): void => {
     assertQueryEnvironment(owner, environment);
 
-    if (options?.abortSignal?.aborted) throw options.abortSignal.reason;
+    if (callerSignal?.aborted) throw callerSignal.reason;
+
+    if (owner.context !== ownerContext || !graph.active)
+      throw new RenderFault("query-reset-expired", "The registered query was superseded");
+
+    if (context && !contextCurrent(context, graph))
+      throw new RenderFault("query-environment-expired", "The shared query context was retired");
   };
 
-  assertEnvironment();
-
-  const context = queryContext(graph, environment);
-  const assertCurrent = (): void => {
-    assertEnvironment();
-
-    if (context.state !== "ready" || !context.native?.active.get())
-      throw new RenderFault(
-        "query-environment-expired",
-        "The query's shared BindingContext is no longer current",
-      );
-  };
-
-  assertCurrent();
-
-  const definitionKey = definition as unknown as Definition;
-  let profiles = context.bindings.get(definitionKey);
-
-  if (!profiles) {
-    profiles = new Map();
-    context.bindings.set(definitionKey, profiles);
-  }
-
-  let binding = profiles.get(registration.profile) as
-    | QueryBinding<QueryDefinition<unknown, unknown, string, P>, unknown>
-    | undefined;
-
-  if (!binding) {
-    const profile = registration.profile;
-    binding = bindOperation(graph, definition, {
-      context: context.native!,
-      profile,
-      fetch: async (nativeInput, nativeOptions) => {
-        const definitionOptions = nativeOptions as Parameters<typeof definition.fetch>[1];
-        let resolveValidation!: () => void;
-        let rejectValidation!: (cause: unknown) => void;
-        const validation = new Promise<void>((resolve, reject) => {
-          resolveValidation = resolve;
-          rejectValidation = reject;
-        });
-        let tracked = false;
-
-        void validation.catch(() => undefined);
-        context.validationRetirements.add(validation);
-
-        try {
-          const value = await definition.fetch(nativeInput, definitionOptions);
-
-          return completeProfileQueryValue(value, profile, (completion) => {
-            tracked = true;
-
-            try {
-              Reflect.apply(nativePromiseThen, completion, [resolveValidation, rejectValidation]);
-            } catch (cause) {
-              rejectValidation(
-                Object.assign(new Error("Validation retirement observation failed", { cause }), {
-                  incomplete: true,
-                  original: completion,
-                }),
-              );
-            }
-          });
-        } finally {
-          if (!tracked) resolveValidation();
-        }
-      },
-      ...(profile.output === undefined && definition.equals !== undefined
-        ? { value: { equals: definition.equals } }
-        : {}),
-    });
-    profiles.set(profile, binding as QueryBinding<Definition, unknown>);
-  }
-
-  assertCurrent();
-
-  const member = binding.member;
-  const store = progressCohort.length
-    ? callQueryWithProgress(member, [input, options], progressCohort, acquisitionCurrent)
-    : member(input, options);
-
-  assertCurrent();
-
-  const observation = registration.observation
-    ? joinQueryObservation(
-        owner,
-        graph,
-        store,
-        registration,
-        input,
-        assertCurrent,
-        options?.abortSignal ? [environment.lifetime, options.abortSignal] : [environment.lifetime],
-        (completion) => {
-          context.observationRetirements.add(completion);
-          completion.catch(() => undefined);
-        },
-      )
-    : undefined;
-
-  try {
+  const checkEpoch = (epoch: number): void => {
+    owner.assertActive();
     assertCurrent();
 
-    return {
-      store,
-      assertCurrent,
-      recover: () => {
-        assertCurrent();
-        member(input, options);
-        assertCurrent();
-      },
-      ...(observation ? { release: observation.release, observationIssue: observation.issue } : {}),
-    };
-  } catch (cause) {
-    observation?.release();
+    if (graph.resetVersion.peek() !== epoch)
+      throw new RenderFault("query-reset-expired", "Query admission was superseded");
+  };
+  const checkInput = (): void => checkEpoch(admissionEpoch);
 
-    throw cause;
-  }
+  checkInput();
+  const call = normalizeOperationArguments("query", args[0], args[1], checkInput);
+
+  checkInput();
+  const options = snapshotQueryOptions(call.options, checkInput);
+
+  callerSignal = options?.abortSignal;
+  checkInput();
+
+  const acquireStore = (
+    current: QueryContext,
+    input: unknown,
+    cohort: readonly QueryProgressCohortEntry<unknown, unknown>[],
+    check: () => void,
+  ): QueryStore<unknown, unknown> => {
+    owner.assertActive();
+    check();
+    const provider = prepareQueryProviderCall(
+      member,
+      [input, options],
+      cohort,
+      check,
+      (identity) => {
+        const authority = rawQueryAuthorities.get(identity);
+
+        if (
+          authority &&
+          (authority.application !== environment.application ||
+            authority.security !== environment.security)
+        )
+          throw new RenderFault(
+            "query-environment-expired",
+            "The raw Query Store already belongs to another application or security partition",
+          );
+
+        if (authority === undefined)
+          rawQueryAuthorities.set(identity, {
+            application: environment.application,
+            security: environment.security,
+          });
+      },
+    );
+
+    try {
+      owner.onRelease(provider.close);
+      current.providerScopes.add(provider);
+      void Reflect.apply(nativePromiseThen, provider.retired, [
+        () => current.providerScopes.delete(provider),
+        () => undefined,
+      ]);
+
+      const store = provider.acquire();
+
+      check();
+      return store;
+    } catch (cause) {
+      provider.close();
+      throw cause;
+    }
+  };
+
+  const { profile } = registration;
+  const raw = createPreparedQueryView<
+    Awaited<ReturnType<typeof prepareProfileQueryInput>>,
+    unknown,
+    unknown
+  >(
+    owner,
+    graph,
+    (track) => prepareProfileQueryInput(call.input, profile, track),
+    ({ input }, _receipt, cohort, acquisitionCurrent) => {
+      acquisitionCurrent();
+      const selected = queryContext(graph, environment);
+
+      context = selected;
+      const admit = (): void => {
+        acquisitionCurrent();
+        assertCurrent();
+      };
+
+      admit();
+      const store = acquireStore(selected, input, cohort, admit);
+      const captured = queryStoreLifetime(store);
+
+      admit();
+
+      if (!captured.isCurrent())
+        throw new RenderFault("query-reset-expired", "The acquired query Store was retired");
+
+      lifetime = captured;
+
+      const openObservation = (source: QueryStore<unknown, unknown>, active: QueryStoreLifetime) =>
+        joinRawQueryObservation(
+          owner,
+          graph,
+          source,
+          active,
+          registration,
+          input,
+          environment,
+          selected.observationIssues,
+          assertCurrent,
+          callerSignal ? [environment.lifetime, callerSignal] : [environment.lifetime],
+          (completion) => {
+            selected.observationRetirements.add(completion);
+            completion.catch(() => undefined);
+          },
+        );
+
+      observation = registration.observation ? signal(openObservation(store, captured)) : undefined;
+
+      return {
+        store,
+        assertCurrent,
+        recover() {
+          const epoch = graph.resetVersion.peek();
+          const check = (): void => checkEpoch(epoch);
+
+          check();
+          const recovered = acquireStore(selected, input, [], check);
+
+          check();
+
+          if (recovered.value !== store.value || recovered.key !== store.key)
+            throw new TypeError("Query recovery changed the acquired Store");
+
+          const next = queryStoreLifetime(recovered);
+
+          if (!next.isCurrent())
+            throw new RenderFault("query-reset-expired", "The recovered query Store was retired");
+
+          if (observation && !lifetime?.isCurrent()) {
+            const watch = observation;
+
+            watch.peek().release();
+            const replacement = openObservation(recovered, next);
+
+            lifetime = next;
+            watch.set(replacement);
+          } else lifetime = next;
+        },
+        ...(observation
+          ? {
+              release: () => observation?.peek().release(),
+              observationIssue: () => observation?.get().issue(),
+            }
+          : {}),
+      };
+    },
+    callerSignal,
+    { assertCurrent },
+  );
+
+  if (profile.output === undefined) return raw;
+
+  return deriveQueryView(
+    owner,
+    graph,
+    raw,
+    profile.output,
+    assertCurrent,
+    callerSignal ? [environment.lifetime, callerSignal] : [environment.lifetime],
+    () => lifetime,
+    (completion) => {
+      assertCurrent();
+      const active = context;
+
+      if (!active) throw new TypeError("Output validation requires an acquired query");
+
+      active.validationRetirements.add(completion);
+      void completion.then(
+        () => active.validationRetirements.delete(completion),
+        () => undefined,
+      );
+    },
+    (input) => observation?.get().validatedValue(input),
+  );
 }

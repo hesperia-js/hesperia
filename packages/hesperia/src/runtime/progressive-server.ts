@@ -328,17 +328,21 @@ export function createServerProgressiveController(
   progressivePolicy: ResolvedProgressivePolicyV1 | undefined,
 ): ServerProgressiveController {
   const progressiveEnabled = progressivePolicy !== undefined;
+
   if (maxBoundaryCount !== undefined && !validLimit(maxBoundaryCount))
     throw new RenderFault(
       "server-progressive-limit",
       "A boundary limit must be a positive safe integer",
     );
+
   if (progressivePolicy && maxBoundaryCount !== progressivePolicy.maxBoundaryCount)
     throw new RenderFault(
       "server-progressive-policy",
       "The boundary count must match the captured progressive policy",
     );
+
   const context = root.context as object;
+
   if (controllersByContext.has(context))
     throw new RenderFault(
       "server-progressive",
@@ -379,6 +383,7 @@ export function createServerProgressiveController(
     resolveSettled = resolve;
     rejectSettled = reject;
   });
+
   void settled.catch(() => undefined);
 
   const findParentBoundary = (owner: Owner): BoundaryRecord | undefined => {
@@ -389,6 +394,7 @@ export function createServerProgressiveController(
 
     for (let current = owner.parent; current; current = current.parent) {
       const record = boundaries.get(current.identity);
+
       if (record) return record;
     }
 
@@ -564,6 +570,7 @@ export function createServerProgressiveController(
         if (!losingOwners.some((owner) => ownerDescendsFrom(child.owner, owner))) continue;
 
         if (!child.admitted && !child.exposed && !child.declared) child.publicationRevoked = true;
+
         if (!child.hasFailure) {
           child.cancelled = true;
           child.rendered = true;
@@ -597,6 +604,7 @@ export function createServerProgressiveController(
 
     record.readyOrder = readySequence++;
     record.resolveSemanticReady();
+
     if (record.hasFailure) record.rejectReady(record.failure);
     else if (record.cancelled)
       record.rejectReady(new RenderFault("cancelled", "Server boundary was cancelled"));
@@ -720,6 +728,7 @@ export function createServerProgressiveController(
         causeRecord: cause ? boundaries.get(cause.ownerId) : undefined,
         fallbackOwner: undefined,
       };
+
       activeErrorSelections.push(activeSelection);
       let outcome:
         | { readonly kind: "selected"; readonly selection: ServerProgressiveErrorSelection }
@@ -755,12 +764,14 @@ export function createServerProgressiveController(
 
       if (selection.kind === "selected")
         return { view: selection.view, forwarded: false, rootUnhandled: false, attempted: true };
+
       if (selection.kind === "already-selected") continue;
 
       failure = selection.reason;
     }
 
     let report: ReturnType<typeof reportFault>;
+
     try {
       report = reportFault(source, failure);
     } catch (forwarded) {
@@ -846,6 +857,7 @@ export function createServerProgressiveController(
       originalWorkCount--;
 
       if (pending.contentCounted) record.pending--;
+
       if (pending.wireRelevant) {
         wireWorkCount--;
         notifyWireWork();
@@ -861,6 +873,7 @@ export function createServerProgressiveController(
       } else if (!result.fulfilled && pending.failureSensitive && !record.hasFailure) {
         record.hasFailure = true;
         record.failure = result.reason;
+
         if (!record.published && !record.publicationRevoked) {
           const selection = selectErrorView(pending.workOwner, record.descriptor, result.reason);
 
@@ -892,6 +905,7 @@ export function createServerProgressiveController(
       const unacknowledged = new Error("Server original-work observation is unacknowledged", {
         cause: error,
       });
+
       unacknowledged.name = "ServerOriginalWorkUnacknowledgedError";
       record.rejectReady(unacknowledged);
       settleShellReady(record, unacknowledged, true);
@@ -1055,6 +1069,7 @@ export function createServerProgressiveController(
       reservation: ProgressiveByteReservationV1,
     ): boolean => {
       const encoded = eventEncoder(event);
+
       if (!encoded || typeof encoded !== "object")
         throw new RenderFault(
           "server-progressive-encoding",
@@ -1082,6 +1097,7 @@ export function createServerProgressiveController(
             "server-progressive-encoding",
             "The frame has no actual capture transaction",
           );
+
         if (event.kind === "boundary-terminal" && !transaction)
           throw new RenderFault(
             "server-progressive-encoding",
@@ -1099,6 +1115,7 @@ export function createServerProgressiveController(
           reservation.release();
           return false;
         }
+
         if (encoded.kind !== "frame")
           throw new RenderFault(
             "server-progressive-encoding",
@@ -1107,9 +1124,11 @@ export function createServerProgressiveController(
 
         const bytes = encoded.bytes;
         const checked = reservation.check(bytes);
+
         if (!checked.accepted) {
           discardPending();
           reservation.release();
+
           if (
             checked.reason === "boundary-bytes" &&
             event.kind === "boundary-terminal" &&
@@ -1157,6 +1176,7 @@ export function createServerProgressiveController(
           );
 
         if (nativeCommit) nativeCommit.publish();
+
         if (publish) nativeReflectApply(publish, prepared, []);
         else if (commit) nativeReflectApply(commit, transaction, []);
 
@@ -1172,6 +1192,7 @@ export function createServerProgressiveController(
         } catch {
           // Preserve the encoding or admission failure.
         }
+
         throw reason;
       }
     };
@@ -1182,6 +1203,7 @@ export function createServerProgressiveController(
       if (!record) break;
 
       let reservation: ProgressiveByteReservationV1 | undefined;
+
       try {
         // Failed and cancelled terminals use total-frame capacity; maxBoundaryBytes gates fulfilled output.
         reservation = await byteAdmission.reserve(
@@ -1231,6 +1253,7 @@ export function createServerProgressiveController(
 
           event = makeEvent(record);
           const recovered = publishEncoded(event, reservation);
+
           reservation = undefined;
 
           if (!recovered)
@@ -1253,6 +1276,7 @@ export function createServerProgressiveController(
     if (!admitted.every((record) => record.published)) return;
 
     let reservation: ProgressiveByteReservationV1 | undefined;
+
     try {
       reservation = await byteAdmission.reserve("control");
 
@@ -1264,6 +1288,7 @@ export function createServerProgressiveController(
 
       const event = makeCompleteEvent();
       const published = publishEncoded(event, reservation);
+
       reservation = undefined;
 
       if (!published)
@@ -1330,16 +1355,19 @@ export function createServerProgressiveController(
                   "server-progressive",
                   "The real shell must be sealed before source claim",
                 );
+
               if (bufferedCompleteRequested)
                 throw new RenderFault(
                   "server-progressive",
                   "A complete render already owns this session",
                 );
+
               if (encode || admission)
                 throw new RenderFault(
                   "server-progressive",
                   "A progressive source may be bound only once",
                 );
+
               if (
                 !matchesResolvedPolicy(limits, progressivePolicy) ||
                 !validLimit(limits.maxBoundaryCount) ||
@@ -1558,11 +1586,13 @@ export function createServerProgressiveController(
         throw (
           cancelReason ?? new RenderFault("cancelled", "Progressive server rendering was cancelled")
         );
+
       if (!validLimit(maxBoundaryCount))
         throw new RenderFault(
           "server-progressive-limit",
           "A resolved finite server boundary limit is required",
         );
+
       if (boundaries.size >= maxBoundaryCount)
         throw new RenderFault(
           "server-progressive-limit",
@@ -1575,6 +1605,7 @@ export function createServerProgressiveController(
         fallback?.causeRecord !== undefined &&
         fallback.causeRecord === parent &&
         !fallback.causeRecord.published;
+
       if (shellSealed && !hasActiveBoundaryWork(parent) && !selectedFallback)
         throw new RenderFault(
           "server-progressive-admission",
@@ -1582,6 +1613,7 @@ export function createServerProgressiveController(
         );
 
       const descriptor = Object.freeze({ ownerId: owner.identity, slot, key });
+
       if (!slot || !key || boundaries.has(owner.identity))
         throw new RenderFault(
           "server-progressive",
@@ -1863,6 +1895,7 @@ export function createServerProgressiveController(
               "server-progressive-selection",
               "The actual loading host needs its bound Owners",
             );
+
           if (record.loadingRevoked || record.selected === "content") return false;
           if (record.selected === "loading") return false;
 
@@ -1891,6 +1924,7 @@ export function createServerProgressiveController(
             let ancestor = child.parent;
 
             while (ancestor && ancestor !== record) ancestor = ancestor.parent;
+
             if (ancestor !== record)
               throw new RenderFault(
                 "server-progressive-admission",
@@ -1917,6 +1951,7 @@ export function createServerProgressiveController(
           const pendingChildren = descriptors
             .map((descriptor) => boundaries.get(descriptor.ownerId)!)
             .filter((child) => !child.shellSelectionSettled);
+
           record.pendingHostSelections = pendingChildren.length;
 
           for (const child of pendingChildren) {
@@ -1968,6 +2003,7 @@ export function createServerProgressiveController(
             record.lateFailures.push({ reason });
             return { kind: "already-selected" };
           }
+
           record.hasFailure = true;
           record.failure = reason;
           const selection = selectErrorView(record.owner, record.descriptor, reason);
@@ -2029,6 +2065,7 @@ export function createServerProgressiveController(
         throw (
           cancelReason ?? new RenderFault("cancelled", "Progressive server rendering was cancelled")
         );
+
       if (shellSealed || !rootOutputSet)
         throw new RenderFault(
           "server-progressive-shell",
@@ -2131,6 +2168,7 @@ export function createServerProgressiveController(
 
       for (const entry of asyncBoundaries) {
         const record = boundaries.get(entry.boundary.ownerId)!;
+
         record.exposed = true;
 
         if (entry.selected === "content" && !record.outputSet)
@@ -2196,6 +2234,7 @@ export function createServerProgressiveController(
         for (const record of records)
           if (!record.hasFailure && !record.cancelled && record.outputSet) {
             record.replaceCompleteOutput?.(record.output);
+
             if (record.replaceCompleteOutput) {
               record.selected = "content";
               record.exposed = true;
@@ -2205,6 +2244,7 @@ export function createServerProgressiveController(
           }
 
         const next = visibleBoundaries();
+
         if (
           descriptors.length !== next.length ||
           descriptors.some((entry, index) => entry !== next[index])
@@ -2226,6 +2266,7 @@ export function createServerProgressiveController(
             (record.rootUnhandled || (!record.errorView && !record.handledFailure)),
         )
         .map((record) => record.failure);
+
       if (failures.length === 1) throw failures[0];
       if (failures.length > 1) throw new AggregateError(failures, "Server async boundaries failed");
 
@@ -2252,6 +2293,7 @@ export function createServerProgressiveController(
 /** @internal Resolve only the controller attached to an actual server owner. */
 export function serverProgressiveControllerFor(owner: Owner): ServerProgressiveController {
   const controller = controllersByContext.get(owner.context as object);
+
   if (!controller)
     throw new RenderFault("server-progressive", "The owner has no actual server render session");
 

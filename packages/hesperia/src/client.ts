@@ -17,6 +17,8 @@ import { createForm } from "./validation/form.ts";
 import type { Form, FormOptions } from "./validation/form.ts";
 import * as eventHelpers from "./events.ts";
 
+declare const __HESPERIA_DEV__: boolean;
+
 const nativeArgumentSlice = Array.prototype.slice;
 const nativeArgumentApply = Reflect.apply;
 
@@ -228,6 +230,7 @@ function retainReactiveConstruction(
   reactiveConstructions.set(construction.source, receipt);
 
   const ledger = reactiveConstructionLedgers.get(owner);
+
   if (ledger && owner.state !== "cleaning" && owner.state !== "destroyed") ledger.push(receipt);
 
   for (const scope of activeReactiveCalls.get(owner) ?? []) scope.add(receipt);
@@ -237,6 +240,7 @@ function ensureReactiveConstructionLedger(owner: Owner): void {
   if (reactiveConstructionLedgers.has(owner)) return;
 
   const ledger: ActualReactiveConstruction[] = [];
+
   owner.onRelease(() => {
     if (reactiveConstructionLedgers.get(owner) === ledger)
       reactiveConstructionLedgers.delete(owner);
@@ -254,6 +258,7 @@ export function createClient(owner: Owner): Client {
 
       const optionsSupplied = arguments.length > 1;
       const actualArguments = nativeArgumentApply(nativeArgumentSlice, arguments, []) as unknown[];
+
       ensureReactiveConstructionLedger(owner);
       const source = optionsSupplied ? signal(initial, options) : signal(initial);
       const construction = captureReactiveConstruction(source);
@@ -297,8 +302,15 @@ export function createClient(owner: Owner): Client {
     derived<T>(compute: () => T, options?: SignalOptions<T>): Derived<T> {
       owner.assertActive();
 
+      if (typeof __HESPERIA_DEV__ !== "undefined" && __HESPERIA_DEV__) {
+        if (typeof compute !== "function") {
+          throw new TypeError("HES-DEV-CLIENT-DERIVED: derived() expects compute to be a function");
+        }
+      }
+
       const optionsSupplied = arguments.length > 1;
       const actualArguments = nativeArgumentApply(nativeArgumentSlice, arguments, []) as unknown[];
+
       ensureReactiveConstructionLedger(owner);
       const source = optionsSupplied ? computed(compute, options) : computed(compute);
       const construction = captureReactiveConstruction(source);
@@ -329,6 +341,12 @@ export function createClient(owner: Owner): Client {
 
     effect(run) {
       owner.assertActive();
+
+      if (typeof __HESPERIA_DEV__ !== "undefined" && __HESPERIA_DEV__) {
+        if (typeof run !== "function") {
+          throw new TypeError("HES-DEV-CLIENT-EFFECT: effect() expects run to be a function");
+        }
+      }
 
       owner.context.scheduler.effect(owner, run);
     },
@@ -382,6 +400,7 @@ const uncompiledClient = {
   form: missingCompilation,
   unsafeHTML: missingCompilation,
 };
+
 export const client: Client = uncompiledClient;
 
 /** Compiler-bound local state authoring operation. */

@@ -1,14 +1,9 @@
-import type {
-  Contract,
-  Graph,
-  GraphOptions,
-  NativeTransferSource,
-  OperationDefinition,
-  OperationTree,
-} from "aeolia";
+import type { Contract, Graph, GraphOptions, OperationDefinition, OperationTree } from "aeolia";
 import {
   createContractApi,
+  createProviderBinding,
   resolveOwnerBoundQueryApiMember,
+  type BindOperation,
   type HesperiaContractApi,
   type OwnerBoundQueryApiMember,
 } from "./contract.ts";
@@ -35,7 +30,7 @@ type OperationPolicies = ReadonlyMap<FiniteOperation, NativeOperationPolicy>;
 interface AdaptedApiRecord {
   readonly graph: Graph;
   readonly contract: Contract;
-  readonly project?: (bound: object) => object;
+  readonly project?: (bound: object, bindOperation?: BindOperation) => object;
   readonly policies?: OperationPolicies;
 }
 
@@ -48,7 +43,7 @@ export interface ProjectorFreeImportedApiMember {
   readonly member: Function;
   readonly receiver: object;
   readonly definition: object;
-  readonly nativeMember: NativeTransferSource;
+  readonly nativeMember: OwnerBoundQueryApiMember["nativeMember"];
   readonly registration: object | undefined;
   readonly receipt: object;
   recheck(): void;
@@ -248,6 +243,7 @@ function recordAeoliaGraph<C extends Contract>(
               construction: requestConstruction,
               checkedUse,
             });
+
             recordedGraphConstructionsByGraph.set(requestGraph, requestRecord);
           }
 
@@ -272,6 +268,7 @@ function recordAeoliaGraph<C extends Contract>(
         construction,
         checkedUse,
       });
+
       recordedGraphConstructions.set(checkedUse, useRecord);
       recordedGraphConstructionsByGraph.set(graph, useRecord);
     }
@@ -344,6 +341,7 @@ function restoreGraphOptions<C extends Contract>(
 
   Object.setPrototypeOf(options, captured.prototype);
   Reflect.deleteProperty(options, "contract");
+
   for (const [key, capturedDescriptor] of captured.descriptors) {
     Object.defineProperty(options, key, { ...capturedDescriptor });
   }
@@ -363,7 +361,9 @@ function restoreGraphOptions<C extends Contract>(
  * @param graph - Public Aeolia graph that owns the declared operation state.
  * @param contract - The same public Aeolia contract used to create `graph`.
  * @param project - Optional provider projection applied after Hesperia binds
- * the graph and contract to a component owner.
+ * the graph and contract to a component owner. For an ordinary provider,
+ * its second parameter binds a top-level finite operation to an input projection.
+ * The bound operation runs that projection after resolving the caller's options.
  * @param policies - Preparation policies keyed by finite declarations in this contract.
  * @returns A marker resolved to the owner-bound API, or to `Facade` when a
  * projector is supplied.
@@ -373,7 +373,7 @@ export function markImportedApi<C extends Contract>(graph: Graph<C>, contract: C
 export function markImportedApi<C extends Contract, Facade extends object>(
   graph: Graph<C>,
   contract: C,
-  project: (bound: HesperiaContractApi<C>) => Facade,
+  project: (bound: HesperiaContractApi<C>, bindOperation: BindOperation) => Facade,
 ): Facade;
 
 export function markImportedApi<C extends Contract, Facade extends object>(
@@ -386,7 +386,7 @@ export function markImportedApi<C extends Contract, Facade extends object>(
 export function markImportedApi<C extends Contract, Facade extends object>(
   graph: Graph<C>,
   contract: C,
-  project?: (bound: HesperiaContractApi<C>) => Facade,
+  project?: (bound: HesperiaContractApi<C>, bindOperation: BindOperation) => Facade,
   policies?: OperationPolicies,
 ): ImportedApi<C> | Facade {
   const value = Object.freeze(Object.create(null)) as object;
@@ -395,7 +395,10 @@ export function markImportedApi<C extends Contract, Facade extends object>(
     ? {
         graph,
         contract,
-        project: (bound) => project(bound as unknown as HesperiaContractApi<C>),
+        project: (bound, bindOperation) =>
+          bindOperation === undefined
+            ? (project as (bound: object) => Facade)(bound)
+            : project(bound as HesperiaContractApi<C>, bindOperation),
         ...(capturedPolicies === undefined ? {} : { policies: capturedPolicies }),
       }
     : {
@@ -421,17 +424,21 @@ function snapshotPolicies(
     if (visited.has(tree)) return;
 
     visited.add(tree);
+
     for (const declaration of Object.values(tree)) {
       if (!isObjectLike(declaration)) continue;
 
       const kind = Reflect.get(declaration, "kind");
+
       if (kind === "query" || kind === "mutation") definitions.add(declaration);
       else if (kind !== "store" && kind !== "stream") collect(declaration);
     }
   };
+
   collect(operations);
 
   const captured = new Map<FiniteOperation, NativeOperationPolicy>();
+
   for (const [definition, policy] of policies) {
     if (!definitions.has(definition))
       throw new TypeError(
@@ -439,6 +446,7 @@ function snapshotPolicies(
       );
 
     const prepare = policy?.prepare;
+
     if (typeof prepare !== "function")
       throw new TypeError("Native operation policies require a preparation function");
 
@@ -761,8 +769,10 @@ export function resolveProjectorFreeImportedApiMember(
     return undefined;
 
   const cache = ownerCaches.get(owner) ?? new WeakMap<object, unknown>();
+
   ownerCaches.set(owner, cache);
   const namespaces = adaptedNamespaces.get(owner) ?? new WeakSet<object>();
+
   adaptedNamespaces.set(owner, namespaces);
 
   const boundValue = bindValue(owner, marker, cache, namespaces, "direct");
@@ -901,11 +911,15 @@ function bindValue(
       contract = pair.contract;
     }
 
-    const bound = createContractApi(owner, graph, contract, record.policies);
+    const provider =
+      record.project && record.policies === undefined
+        ? createProviderBinding(owner, graph, contract)
+        : undefined;
+    const bound = provider?.bound ?? createContractApi(owner, graph, contract, record.policies);
 
     adaptedApiGraphs.set(bound as object, graph);
 
-    const adaptedValue = record.project ? record.project(bound) : bound;
+    const adaptedValue = record.project ? record.project(bound, provider?.bindOperation) : bound;
 
     if (isObjectLike(adaptedValue)) adaptedApiGraphs.set(adaptedValue, graph);
 
@@ -955,6 +969,7 @@ function bindValue(
 
       get() {
         const current = Reflect.get(value, property);
+
         return isObjectLike(current)
           ? bindValue(owner, current, cache, namespaces, "direct")
           : current;

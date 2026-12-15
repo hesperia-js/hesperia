@@ -9,7 +9,7 @@
     "check": "hesperia check"
   },
   "dependencies": {
-    "aeolia": "1.0.0-alpha.1",
+    "aeolia": "1.0.0-alpha.2",
     "hesperia": "1.0.0-alpha.3"
   },
   "devDependencies": {

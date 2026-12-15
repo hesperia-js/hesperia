@@ -9,6 +9,8 @@ import {
 } from "../../packages/hesperia/src/routing/manifest.ts";
 import { createRouteTable } from "../../packages/tooling/src/route-table.ts";
 import type { RouteTable } from "../../packages/hesperia/src/routing/route-table.ts";
+import type { PersistedTargetedDeploymentV4 } from "../../packages/hosting/src/build-control.ts";
+import { readTargetedBuild } from "../../packages/hosting/src/index.ts";
 import { prepareBuild, writeBuild } from "../../packages/tooling/src/project.ts";
 import { previewProject } from "../../packages/tooling/src/server.ts";
 import { startProcessDiagnostics } from "./fixtures/drivers/process-diagnostics.mjs";
@@ -117,7 +119,7 @@ test("the generated route table preserves scanner ancestry and lazy role default
   expect(source.code).not.toContain("+route.ts");
 });
 
-test("a written route table imports from its record-listed asset capture", async () => {
+test("a browser/static route table imports from its record-listed asset capture", async () => {
   const parent = resolve(import.meta.dir, "../../.hesperia");
 
   await mkdir(parent, { recursive: true });
@@ -127,6 +129,27 @@ test("a written route table imports from its record-listed asset capture", async
   temporaryRoots.push(root);
 
   await mkdir(join(root, "src/routes"), { recursive: true });
+
+  await writeFile(
+    join(root, "hesperia.config.json"),
+    JSON.stringify({ target: { version: 1, runtime: "browser", profile: "static" } }),
+  );
+
+  await writeFile(
+    join(root, "src/routes/+route.ts"),
+    `import { route } from "hesperia/routing";
+
+export default route({
+  render: {
+    clientRender: "required",
+    ssr: "forbidden",
+    stream: "forbidden",
+    ssg: "forbidden",
+    hydration: "forbidden",
+  },
+});
+`,
+  );
 
   await writeFile(
     join(root, "app.tsx"),
@@ -144,15 +167,48 @@ test("a written route table imports from its record-listed asset capture", async
 
   const record = JSON.parse(
     await readFile(join(root, ".hesperia/build/hesperia-build.json"), "utf8"),
-  ) as { assetDirectory: string; routeTable: string };
+  ) as PersistedTargetedDeploymentV4;
 
-  expect(record.assetDirectory).toMatch(/^\.captures\/[0-9a-f-]{36}\/assets$/u);
+  expect(record.version).toBe(4);
+
+  if (record.control.kind !== "browser") throw new Error("Expected a browser build control");
+
+  expect(record.control.version).toBe(3);
+  expect(record.control.productionTarget.declaration).toStrictEqual({
+    version: 1,
+    runtime: "browser",
+    profile: "static",
+  });
+  expect(record.control.hosting.version).toBe(1);
+  expect(record.control.routeTable.startsWith("/assets/")).toBe(true);
+  expect(record.control.hosting.assets.map((asset) => asset.path)).toContain(
+    record.control.routeTable,
+  );
+  expect(record.assetDirectory.startsWith(".captures/")).toBe(true);
+  expect(record.assetDirectory.endsWith("/assets")).toBe(true);
+
+  const captured = await readTargetedBuild(join(root, ".hesperia/build"));
+
+  if (!("deployment" in captured) || captured.control.kind !== "browser")
+    throw new Error("Expected a version-4 browser deployment capture");
+
+  expect(captured.version).toBe(4);
+  expect(captured.control.routeTable).toBe(record.control.routeTable);
+  expect(captured.inventory.files.has(record.control.routeTable)).toBe(true);
 
   const module = await import(
-    pathToFileURL(capturedAssetPath(root, record.assetDirectory, record.routeTable)).href
+    pathToFileURL(capturedAssetPath(root, record.assetDirectory, record.control.routeTable)).href
   );
+  const table = module.default as RouteTable;
 
-  expect(module.default).toBeDefined();
+  expect(table.version).toBe(1);
+  expect(table.root.files.page?.filename).toBe("src/routes/+page.tsx");
+
+  const page = table.root.files.page;
+
+  if (!page) throw new Error("The captured route table omitted its root page");
+
+  expect(typeof (await page.load())).toBe("function");
 });
 
 test("a real split build leaves the route page cold and mounts it through the built entry runtime", async () => {
@@ -177,7 +233,13 @@ test("a real split build leaves the route page cold and mounts it through the bu
       'window.history.pushState({ startupEntry: "early" }, "", "/dashboard/early"); window.history.pushState(null, "", "/dashboard/"); export default function App(props: { children: () => unknown }) { return <html><head><title>Startup fixture</title></head><body>{props.children()}</body></html>; }',
     );
 
-    await writeFile(join(root, "hesperia.config.json"), JSON.stringify({ mountURL: "/dashboard" }));
+    await writeFile(
+      join(root, "hesperia.config.json"),
+      JSON.stringify({
+        mountURL: "/dashboard",
+        target: { version: 1, runtime: "browser", profile: "static" },
+      }),
+    );
 
     await writeFile(
       join(root, "src/route-marker.ts"),
@@ -196,7 +258,21 @@ test("a real split build leaves the route page cold and mounts it through the bu
 
     await writeFile(
       join(root, "src/routes/+route.ts"),
-      'import { route } from "hesperia/routing"; const guard = () => true; export default route({ guard, load: () => "route-server-marker" });',
+      `import { route } from "hesperia/routing";
+console.log("route-server-marker");
+const guard = () => true;
+
+export default route({
+  guard,
+  render: {
+    clientRender: "required",
+    ssr: "forbidden",
+    stream: "forbidden",
+    ssg: "forbidden",
+    hydration: "forbidden",
+  },
+});
+`,
     );
 
     const build = await prepareBuild(root).catch((error: unknown) => {
@@ -209,19 +285,30 @@ test("a real split build leaves the route page cold and mounts it through the bu
       throw error;
     });
 
-    await writeBuild(root, build);
+    const output = await writeBuild(root, build);
+    const record = JSON.parse(
+      await readFile(join(output, "hesperia-build.json"), "utf8"),
+    ) as PersistedTargetedDeploymentV4;
+    const captured = await readTargetedBuild(output);
 
-    const metadata = JSON.parse(
-      await readFile(join(root, ".hesperia/build/hesperia-build.json"), "utf8"),
-    ) as { assetDirectory: string; routeTable: string; hosting: { startupAsset: string } };
-    const mainUrl = metadata.hosting.startupAsset;
+    if (
+      !("deployment" in captured) ||
+      captured.version !== 4 ||
+      captured.control.kind !== "browser"
+    )
+      throw new Error("The startup fixture did not capture a V4 browser deployment");
 
-    expect(mainUrl).toBeDefined();
+    const mainUrl = captured.control.hosting.startupAsset;
+    const tableUrl = captured.control.routeTable;
 
-    const importAsset = (url: string) =>
-      import(pathToFileURL(capturedAssetPath(root, metadata.assetDirectory, url)).href);
+    expect(record.version).toBe(4);
+    expect(captured.deployment.mountPathname).toBe("/dashboard");
+    expect(captured.inventory.files.has(tableUrl)).toBe(true);
+    expect(captured.inventory.files.has(mainUrl)).toBe(true);
 
-    const tableModule = await importAsset(metadata.routeTable);
+    const tableModule = await import(
+      pathToFileURL(capturedAssetPath(root, record.assetDirectory, tableUrl)).href
+    );
 
     expect(tableModule.default).toBeDefined();
 
@@ -251,7 +338,7 @@ test("a real split build leaves the route page cold and mounts it through the bu
         `import { start } from ${JSON.stringify(`./assets/${mainUrl.slice("/assets/".length)}`)}`,
       );
 
-      expect(wrapper).toContain('await start("/dashboard")');
+      expect(wrapper).toContain('await start("/dashboard",');
 
       diagnostics.mark("driver-spawn-start");
 

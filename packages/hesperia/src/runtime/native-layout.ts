@@ -128,6 +128,7 @@ export function planTableLayout(
 ): NativeTableLayoutPlan {
   if (!TABLE_CONTEXTS.has(context))
     throw new TypeError("A native table layout requires a known parent context");
+
   if (!Array.isArray(parts))
     throw new TypeError("A native table layout requires an ordered parts array");
 
@@ -147,10 +148,13 @@ export function planTableLayout(
     for (const part of children) {
       if (typeof part !== "object" || part === null)
         throw new TypeError("A native layout part must be an object");
+
       if (typeof part.source !== "object" || part.source === null)
         throw new TypeError("A native layout source must be an object reference");
+
       if (seenSources.has(part.source))
         throw new TypeError("A native layout source reference cannot occur twice");
+
       seenSources.add(part.source);
 
       if (part.kind === "range") {
@@ -167,6 +171,7 @@ export function planTableLayout(
           start: flat.length,
           end: flat.length,
         };
+
         rangeSources.push(range);
         visit(part.parts, part.source, [...ancestors, part.source]);
         rangeSources[rangeIndex] = { ...range, end: flat.length };
@@ -179,6 +184,7 @@ export function planTableLayout(
       } else if (part.kind === "element") {
         if (typeof part.name !== "string" || part.name.length === 0)
           throw new TypeError("A native element part requires its actual local name");
+
         if (part.namespace !== null && typeof part.namespace !== "string")
           throw new TypeError("A native element namespace must be a string or null");
       } else {
@@ -200,18 +206,23 @@ export function planTableLayout(
     "tr",
     "colgroup",
   ]);
+
   if (sectionContexts.has(context)) {
     for (const { part } of flat) {
       if (part.kind === "comment") continue;
+
       if (part.kind === "text") {
         if (/^[\t\n\f\r ]*$/.test(part.value)) continue;
         throw new TypeError("Non-whitespace text is not an admitted table child");
       }
+
       if (part.kind !== "element" || part.namespace !== HTML_NAMESPACE)
         throw new TypeError("An unclassified native part is not admitted in a table context");
 
       const name = part.name.toLowerCase();
+
       if (part.classification === "script-supporting" && validScriptSupport.has(name)) continue;
+
       if (part.classification === "hidden-input" && context === "table" && name === "input")
         continue;
 
@@ -223,6 +234,7 @@ export function planTableLayout(
             : context === "tr"
               ? name === "td" || name === "th"
               : name === "col";
+
       if (!valid) throw new TypeError("An element is not admitted in this table context");
     }
   }
@@ -244,8 +256,10 @@ export function planTableLayout(
     if (part.kind !== "element" || part.namespace !== HTML_NAMESPACE) return "other";
 
     const name = part.name.toLowerCase();
+
     if (part.classification === "script-supporting" && validScriptSupport.has(name))
       return "neutral";
+
     if (name === "tr") return "row";
     if (name === "col") return "column";
     return "other";
@@ -257,10 +271,12 @@ export function planTableLayout(
 
     if (classification === "row" || classification === "column") {
       const kind = classification === "row" ? "tbody" : "colgroup";
+
       if (activeGroup?.kind !== kind) {
         finishGroup();
         activeGroup = { kind, ordinal: groups.length };
       }
+
       groupToken = activeGroup;
     } else if (classification === "neutral" && activeGroup) {
       groupToken = activeGroup;
@@ -293,16 +309,20 @@ export function planTableLayout(
   ): NativeLayoutSource => {
     if (parent) {
       const parentIndex = placement.rangePath.indexOf(parent);
+
       if (parentIndex >= 0) return placement.rangePath[parentIndex + 1] ?? placement.part.source;
     }
+
     return placement.rangePath[0] ?? placement.part.source;
   };
 
   for (const range of rangeSources) {
     const members = placements.filter((placement) => placement.rangePath.includes(range.source));
     const segments: NativeTableRangeSegment[] = [];
+
     for (const placement of members) {
       const previous = segments.at(-1);
+
       if (previous && previous.groupToken === placement.groupToken) {
         segments[segments.length - 1] = { ...previous, last: placement.part.source };
       } else {
@@ -314,7 +334,9 @@ export function planTableLayout(
         });
       }
     }
+
     let projection: NativeTableRangeProjection;
+
     if (segments.length) {
       projection = {
         source: range.source,
@@ -327,14 +349,19 @@ export function planTableLayout(
     } else {
       let previous: NativeTablePlacement | undefined;
       let next: NativeTablePlacement | undefined;
+
       for (let index = 0; index < placements.length; index++) {
         const placement = placements[index]!;
+
         if (range.parent && !placement.rangePath.includes(range.parent)) continue;
+
         if (index < range.start) previous = placement;
         else if (index >= range.end && !next) next = placement;
       }
+
       let groupToken: NativeTableGroupToken | null;
       let before: NativeLayoutSource | null;
+
       if (range.parent) {
         if (previous) {
           groupToken = previous.groupToken;
@@ -344,10 +371,12 @@ export function planTableLayout(
           before = nextLogicalSource(next, range.parent);
         } else {
           const parentPosition = projectionsBySource.get(range.parent)?.emptyPosition;
+
           if (!parentPosition)
             throw new TypeError(
               "An empty native range requires its actual parent's empty position",
             );
+
           groupToken = parentPosition.groupToken;
           before = parentPosition.before;
         }
@@ -358,6 +387,7 @@ export function planTableLayout(
           rootPrevious?.groupToken !== null &&
           rootPrevious?.groupToken !== undefined &&
           rootNext?.groupToken === rootPrevious.groupToken;
+
         groupToken = remainsInPreviousGroup
           ? rootPrevious!.groupToken
           : (rootPrevious?.groupToken ?? null);
@@ -369,6 +399,7 @@ export function planTableLayout(
               ? nextLogicalSource(rootNext, null)
               : null;
       }
+
       projection = {
         source: range.source,
         revision: range.revision,
@@ -379,6 +410,7 @@ export function planTableLayout(
         emptyPosition: { groupToken, before, order: range.order },
       };
     }
+
     ranges.push(projection);
     projectionsBySource.set(range.source, projection);
   }

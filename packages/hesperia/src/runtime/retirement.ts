@@ -1,5 +1,5 @@
 import { nativePromiseBrand } from "hesperia/internal/server-intrinsics";
-import type { BindingContext, Graph } from "aeolia";
+import type { Graph } from "aeolia";
 import type { Owner, RuntimeContext } from "./owner.ts";
 
 type ConstructionState = "acquired" | "constructing" | "constructed" | "unacknowledged";
@@ -106,17 +106,6 @@ const physicalOwners = new WeakMap<
 /** @internal One constructor reservation issued by an actual native module or request ledger. */
 export type PhysicalGraphConstruction = object;
 
-/** @internal One native BindingContext constructor reserved under its actual Graph. */
-export type PhysicalBindingContextConstruction = object;
-
-/** @internal The pool's once-only context close and the original retirement completion. */
-export interface NativeBindingContextRetirement {
-  readonly tracked: boolean;
-  readonly completion: Promise<void>;
-  readonly original: unknown;
-  retire(): void;
-}
-
 /** @internal One original operation reserved before invoking its provider. */
 export type PhysicalNativeWork = object;
 
@@ -137,7 +126,6 @@ type OriginalState =
 interface NativeOriginalRecord {
   readonly scope: PhysicalNativeScope;
   readonly cleanup: boolean;
-  readonly resource?: NativeResourceRecord;
   state: OriginalState;
   original?: Promise<unknown>;
   failure?: { readonly reason: unknown };
@@ -148,23 +136,15 @@ interface NativeResourceRecord {
   readonly scope: PhysicalNativeScope;
   readonly originatingRequest?: PhysicalNativeRequestLifetime;
   readonly originatingExecution?: PhysicalNativeExecutionLifetime;
-  readonly parentGraph?: NativeResourceRecord;
   construction: "reserved" | "constructing" | "constructed" | "unacknowledged";
   checkedUse?: object;
-  resource?: Graph | BindingContext;
+  resource?: Graph;
   retire?: () => Promise<void>;
   retirement?: NativeOriginalRecord;
-  retirementCompletion?: Promise<void>;
-  resolveRetirementCompletion?: () => void;
   failure?: { readonly reason: unknown };
-  cleanupFailures?: unknown[];
 }
 
 const graphConstructions = new WeakMap<PhysicalGraphConstruction, NativeResourceRecord>();
-const contextConstructions = new WeakMap<
-  PhysicalBindingContextConstruction,
-  NativeResourceRecord
->();
 const nativeGraphs = new WeakMap<Graph, NativeResourceRecord>();
 const nativeWork = new WeakMap<PhysicalNativeWork, NativeOriginalRecord>();
 const physicalOwnerQueryPreparations = new WeakMap<
@@ -182,7 +162,6 @@ function observeNativeOriginal(
   record: NativeOriginalRecord,
   original: unknown,
   onFailure?: (reason: unknown) => void,
-  onSettled?: () => void,
 ): void {
   if (record.state !== "reserved" && record.state !== "invoking")
     throw new TypeError("A native original operation can be assigned only once");
@@ -201,7 +180,6 @@ function observeNativeOriginal(
     nativeApply(nativePromiseThen, original, [
       () => {
         record.state = "fulfilled";
-        onSettled?.();
 
         if (!record.cleanupFailures?.length) record.scope.originals.delete(record);
 
@@ -210,7 +188,6 @@ function observeNativeOriginal(
       (reason: unknown) => {
         record.state = "rejected";
         record.failure = { reason };
-        onSettled?.();
 
         if (!record.cleanup && !record.cleanupFailures?.length)
           record.scope.originals.delete(record);
@@ -225,7 +202,6 @@ function observeNativeOriginal(
     record.state = "unacknowledged";
     record.failure = { reason };
     reportFailure(reason);
-    onSettled?.();
   }
 
   record.scope.finishRetirement();
@@ -306,6 +282,7 @@ class PhysicalNativeScope {
 
   retireResource(record: NativeResourceRecord, explicitlyClosed = false): void {
     if (record.retirement || record.construction !== "constructed") return;
+
     if (
       !explicitlyClosed &&
       (record.originatingRequest?.holdsModuleResourcesOpen() ||
@@ -316,21 +293,18 @@ class PhysicalNativeScope {
     const original: NativeOriginalRecord = {
       scope: this,
       cleanup: true,
-      resource: record,
       state: "invoking",
     };
+
     record.retirement = original;
 
     this.originals.add(original);
 
     try {
-      observeNativeOriginal(original, record.retire!(), undefined, () =>
-        record.resolveRetirementCompletion?.(),
-      );
+      observeNativeOriginal(original, record.retire!());
     } catch (reason) {
       original.state = "unacknowledged";
       original.failure = { reason };
-      record.resolveRetirementCompletion?.();
     }
 
     this.finishRetirement();
@@ -406,21 +380,13 @@ class PhysicalNativeScope {
 
     for (const record of this.resources) {
       if (record.failure) failures.push(record.failure.reason);
-
-      failures.push(...(record.cleanupFailures ?? []));
     }
 
     for (const record of this.originals) {
       failures.push(...(record.cleanupFailures ?? []));
 
       if (record.state === "unacknowledged") failures.push(record.failure?.reason);
-      // Native Graph retirement already carries its child contexts' cleanup failures.
-      else if (
-        record.cleanup &&
-        record.state === "rejected" &&
-        record.resource?.parentGraph?.retirement?.state !== "rejected"
-      )
-        failures.push(record.failure?.reason);
+      else if (record.cleanup && record.state === "rejected") failures.push(record.failure?.reason);
     }
 
     this.settled = true;
@@ -908,193 +874,6 @@ export function acquirePhysicalRequestGraphConstruction(
   return ticket;
 }
 
-/** @internal Reserve before invoking the actual BindingContext constructor. */
-export function acquirePhysicalBindingContext(
-  graph: Graph,
-): PhysicalBindingContextConstruction | undefined {
-  const parent = nativeGraphs.get(graph);
-
-  if (!parent) return undefined;
-
-  parent.scope.assertResourceAdmission(parent);
-  const ticket = Object.freeze({});
-  let resolveRetirementCompletion!: () => void;
-  const retirementCompletion = new NativePromise<void>((resolve) => {
-    resolveRetirementCompletion = resolve;
-  });
-  retirementCompletion.catch(() => undefined);
-  const record: NativeResourceRecord = {
-    scope: parent.scope,
-    originatingRequest: parent.originatingRequest,
-    parentGraph: parent,
-    construction: "constructing",
-    retirementCompletion,
-    resolveRetirementCompletion,
-  };
-
-  parent.scope.resources.add(record);
-  contextConstructions.set(ticket, record);
-
-  return ticket;
-}
-
-/** @internal Retain the actual child context and its original retirement method before escape. */
-export function completePhysicalBindingContext(
-  ticket: PhysicalBindingContextConstruction | undefined,
-  context: BindingContext,
-): void {
-  if (!ticket) return;
-
-  const record = contextConstructions.get(ticket);
-
-  if (!record || record.construction !== "constructing")
-    throw new TypeError("A native BindingContext requires its original construction record");
-
-  record.resource = context;
-  const retire = context.retire;
-
-  if (typeof retire !== "function")
-    throw new TypeError("The admitted native context lacks retirement");
-
-  record.retire = () => nativeApply(retire, context, []);
-  record.construction = "constructed";
-
-  if (record.scope.closing) record.scope.retireResource(record);
-}
-
-/** @internal Bind one pool to its actual captured context retirement. */
-export function bindPhysicalBindingContextRetirement(
-  ticket: PhysicalBindingContextConstruction | undefined,
-  context: BindingContext,
-): NativeBindingContextRetirement {
-  if (ticket) {
-    const record = contextConstructions.get(ticket);
-
-    if (
-      !record ||
-      record.construction !== "constructed" ||
-      record.resource !== context ||
-      !record.retirementCompletion
-    )
-      throw new TypeError(
-        "A physical BindingContext join requires its exact completed construction",
-      );
-
-    let requested = false;
-
-    return Object.freeze({
-      tracked: true,
-      completion: record.retirementCompletion,
-      get original() {
-        return record.retirement?.original;
-      },
-      retire(): void {
-        if (requested) return;
-
-        requested = true;
-        record.scope.retireResource(record, true);
-      },
-    });
-  }
-
-  const retire = context.retire;
-
-  if (typeof retire !== "function")
-    throw new TypeError("A pooled BindingContext lacks its actual retirement method");
-
-  let resolve!: () => void;
-  let reject!: (reason: unknown) => void;
-  let state: "ready" | "invoking" | "settled" = "ready";
-  let original: unknown;
-  const completion = new NativePromise<void>((success, failure) => {
-    resolve = success;
-    reject = failure;
-  });
-
-  completion.catch(() => undefined);
-
-  return Object.freeze({
-    tracked: false,
-    completion,
-    get original() {
-      return original;
-    },
-    retire(): void {
-      if (state !== "ready") return;
-
-      state = "invoking";
-
-      try {
-        original = nativeApply(retire, context, []);
-
-        const promiseBrand = nativePromiseBrand;
-
-        if (promiseBrand !== undefined && !promiseBrand(original))
-          throw new TypeError("A BindingContext retirement must return its native Promise");
-
-        // The captured native then method validates the receiver when the browser leaf lacks the Node brand helper.
-        nativeApply(nativePromiseThen, original, [
-          () => {
-            state = "settled";
-            resolve();
-          },
-          (reason: unknown) => {
-            state = "settled";
-            reject(reason);
-          },
-        ]);
-      } catch (reason) {
-        state = "settled";
-        reject(reason);
-      }
-    },
-  });
-}
-
-/** @internal Retain a partial context constructor's original failure. */
-export function failPhysicalBindingContext(
-  ticket: PhysicalBindingContextConstruction | undefined,
-  reason: unknown,
-): void {
-  const record = ticket ? contextConstructions.get(ticket) : undefined;
-
-  if (!record || record.construction === "constructed" || record.construction === "unacknowledged")
-    return;
-
-  record.construction = "unacknowledged";
-  record.failure = { reason };
-  record.resolveRetirementCompletion?.();
-
-  record.scope.finishRetirement();
-}
-
-/** @internal Called at actual context closure, never at a temporary shared-lease zero. */
-export function retirePhysicalBindingContext(
-  ticket: PhysicalBindingContextConstruction | undefined,
-): boolean {
-  const record = ticket ? contextConstructions.get(ticket) : undefined;
-
-  if (!record) return false;
-
-  record.scope.retireResource(record, true);
-
-  return true;
-}
-
-/** @internal Preserve adapter cleanup failures reported outside Aeolia's native cleanup calls. */
-export function recordPhysicalBindingContextCleanupFailure(
-  ticket: PhysicalBindingContextConstruction | undefined,
-  reason: unknown,
-): void {
-  const record = ticket ? contextConstructions.get(ticket) : undefined;
-
-  if (!record) return;
-
-  (record.cleanupFailures ??= []).push(reason);
-
-  record.scope.finishRetirement();
-}
-
 /** @internal Acquire before calling a provider; unregistered browser Graphs gain no native owner. */
 export function acquirePhysicalNativeWork(
   graph: Graph,
@@ -1107,6 +886,7 @@ export function acquirePhysicalNativeWork(
   const ticket = Object.freeze({});
 
   const record = parent.scope.acquireOriginal(cleanup, parent);
+
   record.state = "invoking";
 
   nativeWork.set(ticket, record);
@@ -1451,6 +1231,7 @@ function notifySingleRegistrationQueryPreparation(
 
   try {
     const signal = new NativePromise<void>((resolve) => resolve());
+
     nativeDefineProperty(signal, "constructor", { value: undefined });
     nativeApply(nativePromiseThen, signal, [
       () => {
@@ -1522,7 +1303,10 @@ export function beginSingleRegistrationQueryPreparation(
   else {
     try {
       if (!nativePromiseBrand(record.original))
-        unacknowledgedQueryPreparation(record, "Query preparation original is not a native Promise");
+        unacknowledgedQueryPreparation(
+          record,
+          "Query preparation original is not a native Promise",
+        );
     } catch (reason) {
       unacknowledgedQueryPreparation(record, "Query preparation original branding failed", reason);
     }
@@ -1689,6 +1473,7 @@ class PhysicalServerLifetime {
         original: nativeOriginal,
         state: "pending",
       };
+
       this.nativeRetirement = record;
 
       try {
@@ -1838,6 +1623,7 @@ class PhysicalServerLifetime {
       original,
       state: "pending",
     };
+
     this.progressiveControllerSettlement = record;
 
     try {
@@ -1988,8 +1774,7 @@ class PhysicalServerLifetime {
           );
       }
 
-      for (const slot of record.failures)
-        if (slot.failures) failures.push(...slot.failures);
+      for (const slot of record.failures) if (slot.failures) failures.push(...slot.failures);
     }
 
     for (const record of this.imports.values()) {
@@ -2032,9 +1817,11 @@ export function acquirePhysicalServerLifetime(
   if (nativeOwner === undefined) return new PhysicalServerLifetime();
 
   const request = nativeRequests.get(nativeOwner);
+
   if (request) return new PhysicalServerLifetime(request);
 
   const execution = nativeExecutions.get(nativeOwner);
+
   if (execution) return new PhysicalServerLifetime(undefined, execution);
 
   throw new TypeError("A server lifetime requires its original native request or execution owner");
@@ -2124,6 +1911,7 @@ export function retainPhysicalOwnerTaskOriginal(
   const record = physicalOwnerTaskRecord(ticket);
 
   if (!record) return;
+
   if (record.state !== "invoking" || record.originalAssigned)
     throw new TypeError("A native task invocation retains its raw result once");
 
@@ -2147,6 +1935,7 @@ export function retainPhysicalOwnerTaskCompletion(
   const record = physicalOwnerTaskRecord(ticket);
 
   if (!record) return;
+
   if (
     record.state !== "invoking" ||
     !record.originalAssigned ||
@@ -2183,6 +1972,7 @@ export function completePhysicalOwnerTaskInvocation(
   const record = physicalOwnerTaskRecord(ticket);
 
   if (!record) return;
+
   if (record.state !== "invoking" || record.originalAssigned)
     throw new TypeError("Only a synchronous native task invocation can finish without a result");
 
@@ -2250,10 +2040,7 @@ export function readPhysicalServerModuleImports(
  * @param original The exact Promise returned by that expression.
  * @returns Nothing. The awaiting continuation keeps its original Promise and error channel.
  */
-export function retainPhysicalServerModuleImport(
-  owner: Owner,
-  original: Promise<unknown>,
-): void {
+export function retainPhysicalServerModuleImport(owner: Owner, original: Promise<unknown>): void {
   physicalOwners.get(owner)?.lifetime.retainModuleImport(original);
 }
 
@@ -2269,10 +2056,7 @@ export function completePhysicalOwnerConstruction(owner: Owner): void {
 }
 
 /** @internal Preserve a partial Owner even when its constructor never returns. */
-export function failPhysicalOwnerConstruction(
-  owner: Owner,
-  reason: unknown,
-): void {
+export function failPhysicalOwnerConstruction(owner: Owner, reason: unknown): void {
   const physical = physicalOwners.get(owner);
 
   if (!physical) return;
@@ -2289,17 +2073,16 @@ export function failPhysicalOwnerConstruction(
  * controls this physical join. Failure to observe the Promise is retained as incomplete work.
  * @throws TypeError if a different Owner retirement operation was already bound.
  */
-export function retainPhysicalOwnerRetirement(
-  owner: Owner,
-  original: Promise<void>,
-): void {
+export function retainPhysicalOwnerRetirement(owner: Owner, original: Promise<void>): void {
   const physical = physicalOwners.get(owner);
 
   if (!physical) return;
+
   if (physical.record.ownerRetirement)
     throw new TypeError("A physical Owner retains one original retirement operation");
 
   const record: PhysicalOwnerRetirementRecord = { original, state: "pending" };
+
   physical.record.ownerRetirement = record;
 
   try {
@@ -2333,10 +2116,7 @@ export function beginPhysicalOwnerClose(owner: Owner): void {
 }
 
 /** @internal Retain each cleanup attempt's original cause, including undefined. */
-export function recordPhysicalOwnerCleanupFailure(
-  owner: Owner,
-  reason: unknown,
-): boolean {
+export function recordPhysicalOwnerCleanupFailure(owner: Owner, reason: unknown): boolean {
   const physical = physicalOwners.get(owner);
 
   if (!physical) return false;
@@ -2355,6 +2135,7 @@ export function reservePhysicalOwnerCleanupFailure(
   if (!physical) return undefined;
 
   const slot: PhysicalOwnerFailureSlot = {};
+
   physical.record.failures.push(slot);
 
   return (reasons) => {

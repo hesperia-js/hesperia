@@ -147,7 +147,7 @@ interface TransitionRecord {
   readonly reject: (cause: unknown) => void;
 }
 
-const applications = new WeakSet<object>();
+const applications = new WeakMap<object, (cause: unknown) => void>();
 const partitions = new WeakSet<object>();
 const roots = new WeakMap<RuntimeContext, RootRecord>();
 const transitions = new WeakMap<DataBindingTransition, TransitionRecord>();
@@ -160,9 +160,17 @@ const issuedContextLifetimes = new WeakMap<DataBindingEnvironment, IssuedContext
 export function createDataApplication(): DataApplication {
   const application = Object.freeze(Object.create(null)) as DataApplication;
 
-  applications.add(application);
+  applications.set(application, (cause: unknown) => console.error(cause));
 
   return application;
+}
+
+/** Retrieve the shared application's observation diagnostic. @internal */
+export function observationReporter(application: DataApplication): (cause: unknown) => void {
+  const report = applications.get(application);
+
+  if (report === undefined) throw new TypeError("Expected a genuine Data application");
+  return report;
 }
 
 /**
@@ -267,6 +275,7 @@ export function bootstrapDataBindingRoot(
   const complete = (): void => {
     root.setup = undefined;
   };
+
   root.setup = setup;
 
   try {
@@ -536,6 +545,7 @@ export function retireDataBindingRoot(owner: Owner, reason: unknown): readonly u
   retireEnvironment(root, reason);
 
   const detach = root.detach;
+
   root.detach = undefined;
 
   if (detach) {
@@ -634,6 +644,7 @@ function publish(
 ): DataBindingEnvironment {
   const controller = new AbortController();
   const environment = Object.freeze({ ...input, generation, lifetime: controller.signal });
+
   root.current = environment;
   root.controller = controller;
   root.generation = generation;
@@ -706,12 +717,14 @@ async function waitForDataBindingContextRetirements(root: RootRecord): Promise<v
   const failures = outcomes.flatMap((outcome) => (outcome.ok ? [] : [outcome.reason]));
 
   if (failures.length === 1) throw failures[0];
+
   if (failures.length > 1)
     throw new AggregateError(failures, "Owned data context retirement failed");
 }
 
 function retireEnvironment(root: RootRecord, reason: unknown): void {
   const controller = root.controller;
+
   root.current = undefined;
   root.controller = undefined;
 
@@ -726,6 +739,7 @@ function retireEnvironment(root: RootRecord, reason: unknown): void {
 
 function invalidateTransition(root: RootRecord, cause: unknown): void {
   const transition = root.transition;
+
   root.transition = undefined;
 
   transition?.reject(cause);

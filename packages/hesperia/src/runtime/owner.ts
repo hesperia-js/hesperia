@@ -88,6 +88,7 @@ export function currentRenderOwner(): Owner | undefined {
 /** Identify a scheduler render pass that can suspend on reset-unavailable data. */
 export function isScheduledRender(owner: Owner): boolean {
   const current = renderOwners[renderOwners.length - 1];
+
   return current?.owner === owner && current.scheduled;
 }
 
@@ -148,6 +149,7 @@ interface CleanupFailureSlot {
 }
 
 type OwnerRetirementMode = "sync" | "join";
+const closeOwnerAdmission = Symbol("Owner.closeAdmission");
 
 interface OwnerRetirementOperation {
   readonly initiator: Owner;
@@ -321,6 +323,7 @@ function storeSynchronousIncompleteFailure(
   slot.reason = reason;
   operation.synchronousFailures.splice(synchronousIndex, 0, reason);
   operation.incomplete = true;
+
   if (physicalFailure) physicalFailure([reason]);
   else recordPhysicalOwnerCleanupFailure(owner, reason);
 }
@@ -379,12 +382,14 @@ function dependOnOwnerRetirement(
           reason instanceof AggregateError && reason.message === "Component cleanup failed"
             ? [...reason.errors]
             : [reason];
+
         if (
           slot.physicalOwner &&
           slot.physicalFailure &&
           !samePhysicalOwnerLifetime(slot.physicalOwner, dependency.initiator)
         )
           slot.physicalFailure(slot.causes);
+
         operation.incomplete ||= dependency.incomplete;
         operation.pending--;
         finishOwnerRetirement(operation);
@@ -746,7 +751,11 @@ export class Owner {
 
   /** Reject capabilities used after teardown started. */
   assertActive(): void {
-    if (!physicalOwnerAdmissionOpen(this) || this.state === "cleaning" || this.state === "destroyed") {
+    if (
+      !physicalOwnerAdmissionOpen(this) ||
+      this.state === "cleaning" ||
+      this.state === "destroyed"
+    ) {
       throw new RenderFault("disposed", `Component ${this.identity} is no longer active`);
     }
   }
@@ -916,6 +925,15 @@ export class Owner {
     this.startRetirement("sync", reason, true);
   }
 
+  /** @internal Close routed admission after reserving this Owner retirement. */
+  [closeOwnerAdmission](
+    mode: OwnerRetirementMode,
+    reason: unknown = new RenderFault("cancelled", "Component removed"),
+    closeAdmission: () => () => void,
+  ): Promise<void> {
+    return this.startRetirement(mode, reason, mode === "sync", closeAdmission).promise;
+  }
+
   /** @internal Dispose synchronously while a host retains immediate failures. */
   disposeWithErrors(reason: unknown): readonly unknown[] {
     return this.startRetirement("sync", reason, false).synchronousFailures.slice();
@@ -925,6 +943,7 @@ export class Owner {
     mode: OwnerRetirementMode,
     reason: unknown,
     reportSynchronous: boolean,
+    closeAdmission?: () => () => void,
   ): OwnerRetirementOperation {
     const existing = ownerRetirementByOwner.get(this);
 
@@ -934,7 +953,17 @@ export class Owner {
       return existing;
     }
 
+    for (let parent = this.parent; parent; parent = parent.parent) {
+      const ancestor = ownerRetirementByOwner.get(parent);
+
+      if (ancestor && !ancestor.teardownFinished && parent.state === "cleaning") {
+        this.destroy(reason, ancestor);
+        return ancestor;
+      }
+    }
+
     const operation = makeOwnerRetirementOperation(this, mode, reportSynchronous);
+
     bindOwnerRetirementAliases(this, operation);
     retainPhysicalOwnerRetirement(this, operation.promise);
 
@@ -942,7 +971,7 @@ export class Owner {
 
     registerOwnerRetirement(operation);
 
-    this.destroy(reason, operation);
+    this.destroy(reason, operation, closeAdmission);
     operation.teardownFinished = true;
 
     if (
@@ -967,13 +996,17 @@ export class Owner {
     return operation;
   }
 
-  private destroy(reason: unknown, operation: OwnerRetirementOperation): void {
+  private destroy(
+    reason: unknown,
+    operation: OwnerRetirementOperation,
+    closeAdmission?: () => () => void,
+  ): void {
     const existing = ownerRetirementByOwner.get(this);
     const ownerOperation = existing ?? operation;
     const wasRetiring = this.state === "cleaning" || this.state === "destroyed";
 
     if (existing && existing !== operation) {
-      if (this.parentOwner === null) this.retireDataBinding(ownerOperation, reason);
+      if (this.parentOwner === null) this.retireDataBinding(existing, reason);
 
       bindOwnerRetirementAliases(this, existing);
       dependOnOwnerRetirement(operation, existing);
@@ -991,7 +1024,25 @@ export class Owner {
 
     try {
       this.state = "cleaning";
+      let finishAdmission: (() => void) | undefined;
+
+      if (closeAdmission) {
+        try {
+          finishAdmission = closeAdmission();
+        } catch (error) {
+          this.recordPhysicalCleanupFailure(operation, error);
+        }
+      }
+
       if (this.parentOwner === null) this.retireDataBinding(ownerOperation, reason);
+
+      if (finishAdmission) {
+        try {
+          finishAdmission();
+        } catch (error) {
+          this.recordPhysicalCleanupFailure(operation, error);
+        }
+      }
 
       try {
         this.controller.abort(reason);
@@ -999,7 +1050,8 @@ export class Owner {
         this.recordPhysicalCleanupFailure(operation, error);
       }
 
-      for (const cleanup of this.cleanups.splice(0).reverse()) this.invokeCleanup(cleanup, operation);
+      for (const cleanup of this.cleanups.splice(0).reverse())
+        this.invokeCleanup(cleanup, operation);
 
       for (const child of this.children.slice()) {
         try {
@@ -1009,10 +1061,12 @@ export class Owner {
         }
       }
 
-      for (const release of this.releases.splice(0).reverse()) this.invokeRelease(release, operation);
+      for (const release of this.releases.splice(0).reverse())
+        this.invokeRelease(release, operation);
 
       if (this.styleLifecycle) {
         const binding = this.styleLifecycle;
+
         this.styleLifecycle = undefined;
 
         try {
@@ -1097,6 +1151,16 @@ export class Owner {
   }
 }
 
+/** @internal Close application admission inside its actual root retirement. */
+export function disposeOwnerWithAdmissionClose(
+  owner: Owner,
+  mode: OwnerRetirementMode,
+  reason: unknown,
+  closeAdmission: () => () => void,
+): Promise<void> {
+  return owner[closeOwnerAdmission](mode, reason, closeAdmission);
+}
+
 /** @internal Authenticated snapshot of one actual Owner's retained cleanup operation. */
 export type OwnerCleanupDispositionV1 =
   | { readonly state: "not-started" }
@@ -1138,6 +1202,7 @@ export function registerOwnerDisposalPromiseAlias(owner: Owner, alias: Promise<v
   }
 
   const aliases = ownerRetirementAliasesByOwner.get(owner) ?? new Set<Promise<void>>();
+
   aliases.add(alias);
   ownerRetirementAliasesByOwner.set(owner, aliases);
 }
@@ -1236,6 +1301,7 @@ export function resumeOwnerResources(owner: Owner): void {
 /** Run cleanup without adding dependencies to a surrounding render or effect. */
 export function runCleanup<T>(cleanup: () => T): T {
   const priorRenderOwners = renderOwners.splice(0);
+
   cleanupDepth++;
 
   try {

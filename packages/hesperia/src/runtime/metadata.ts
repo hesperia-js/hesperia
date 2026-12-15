@@ -205,6 +205,7 @@ function normalizeAttributeValue(name: string, value: unknown): string | null {
     throw invalidMetadata("attribute " + name + " must have a scalar value");
 
   if (value === null || value === undefined) return null;
+
   if (typeof value === "boolean") {
     if (name.toLowerCase().startsWith("aria-")) return String(value);
 
@@ -370,6 +371,7 @@ export function prepareMetadataSource(input: MetadataInput): PreparedMetadataSou
   };
 
   const prepared: PreparedMetadataSource = Object.freeze({ compute });
+
   Object.assign(state, { prepared, compute, callInput });
   preparedStates.set(prepared, state);
   preparedByCompute.set(compute, state);
@@ -414,6 +416,7 @@ export function registerMetadataSource(
     throw new RenderFault("metadata-source", "Metadata source requires a stable occurrence");
 
   const rank = nextRankByOwner.get(owner) ?? 0;
+
   nextRankByOwner.set(owner, rank + 1);
 
   const registration: MetadataRegistrationState = {
@@ -424,9 +427,11 @@ export function registerMetadataSource(
     prepared: state,
     active: true,
   };
+
   state.registration = registration;
 
   const registrations = registrationsByOwner.get(owner) ?? new Set<MetadataRegistrationState>();
+
   registrations.add(registration);
   registrationsByOwner.set(owner, registrations);
 
@@ -464,10 +469,7 @@ export function registerMetadataSource(
  * @returns Its Core registration and fixed normalized candidate, or a reader marker.
  * @throws {RenderFault} When source is not the exact active metadata construction for owner.
  */
-export function readMetadataSourceCall(
-  owner: Owner,
-  source: unknown,
-): MetadataSourceCall {
+export function readMetadataSourceCall(owner: Owner, source: unknown): MetadataSourceCall {
   owner.assertActive();
 
   if (typeof source !== "function")
@@ -614,11 +616,7 @@ function isAncestor(ancestor: Owner, descendant: Owner): boolean {
   return false;
 }
 
-function isEligibleOwner(
-  owner: Owner,
-  scopeOwner: Owner,
-  mode: MetadataProjectionMode,
-): boolean {
+function isEligibleOwner(owner: Owner, scopeOwner: Owner, mode: MetadataProjectionMode): boolean {
   if (owner.context !== scopeOwner.context || !owner.isDispatchEligible()) return false;
 
   if (mode === "server")
@@ -732,10 +730,7 @@ function sameRegistrationSet(
   return true;
 }
 
-function conflictOwner(
-  scopeOwner: Owner,
-  contenders: readonly MetadataFieldCandidate[],
-): Owner {
+function conflictOwner(scopeOwner: Owner, contenders: readonly MetadataFieldCandidate[]): Owner {
   const first = contenders[0]?.registration.owner;
 
   if (!first) return scopeOwner;
@@ -921,10 +916,7 @@ function projectionFor(scopeOwner: Owner): Set<MetadataProjection> | undefined {
   return projectionsByScope.get(scopeOwner);
 }
 
-function sameOwnerSet(
-  left: readonly Owner[],
-  right: readonly Owner[],
-): boolean {
+function sameOwnerSet(left: readonly Owner[], right: readonly Owner[]): boolean {
   if (left.length !== right.length) return false;
 
   const rightSet = new Set(right);
@@ -995,11 +987,13 @@ export function bindMetadataProjection(
     pending: false,
   };
   const scoped = projectionsByScope.get(scopeOwner) ?? new Set<MetadataProjection>();
+
   scoped.add(projection);
   projectionsByScope.set(scopeOwner, scoped);
 
   const contextProjections =
     projectionsByContext.get(scopeOwner.context) ?? new Set<MetadataProjection>();
+
   contextProjections.add(projection);
   projectionsByContext.set(scopeOwner.context, contextProjections);
 

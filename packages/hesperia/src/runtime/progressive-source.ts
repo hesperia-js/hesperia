@@ -115,6 +115,7 @@ export function deliverProgressivePublication(
   }
 
   if (failures.length === 1) throw failures[0];
+
   if (failures.length > 1)
     throw new AggregateError(failures, "Progressive publication notifications failed", {
       cause: failures[0],
@@ -318,6 +319,7 @@ class BoundedByteQueue implements ProgressiveByteAdmissionV1 {
       throw new TypeError("The progressive shell requires its actual capture transaction");
 
     let commitmentStarted = false;
+
     try {
       if (ownDataValue(initial, "kind") !== "frame")
         throw new TypeError("The progressive shell requires a captured frame");
@@ -326,6 +328,7 @@ class BoundedByteQueue implements ProgressiveByteAdmissionV1 {
       const byteLength = nativeByteLength(bytes);
 
       if (!byteLength) throw new TypeError("A progressive shell must contain encoded bytes");
+
       if (byteLength > this.limits.maxQueuedBytes || this.limits.maxQueuedEvents < 1)
         throw new RangeError("The progressive shell exceeds its resolved queue limits");
 
@@ -361,6 +364,7 @@ class BoundedByteQueue implements ProgressiveByteAdmissionV1 {
       if (seal && !nativeCommit) throw new TypeError("The shell native capture became stale");
 
       if (nativeCommit) nativeCommit.publish();
+
       if (publish) nativeReflectApply(publish, prepared, []);
       else nativeReflectApply(commit, transaction, []);
 
@@ -441,6 +445,7 @@ class BoundedByteQueue implements ProgressiveByteAdmissionV1 {
 
   next(): Promise<IteratorResult<Uint8Array>> {
     this.revision++;
+
     if (this.chunks.length) {
       const value = this.chunks.shift()!;
 
@@ -456,6 +461,7 @@ class BoundedByteQueue implements ProgressiveByteAdmissionV1 {
       return nativeReflectApply(nativePromiseReject, NativePromise, [
         this.failedWith.reason,
       ]) as Promise<IteratorResult<Uint8Array>>;
+
     if (this.ended || this.cancelledWith)
       return nativeReflectApply(nativePromiseResolve, NativePromise, [
         { done: true, value: undefined },
@@ -508,6 +514,7 @@ class BoundedByteQueue implements ProgressiveByteAdmissionV1 {
 
     this.capacityWaiter = undefined;
     const record: QueueReservationRecord = { kind: waiter.kind, byteCapacity, state: "active" };
+
     this.reservation = record;
     this.reservedBytes = byteCapacity;
     this.reservedEvents = 1;
@@ -533,10 +540,13 @@ class BoundedByteQueue implements ProgressiveByteAdmissionV1 {
 
     if (!byteLength)
       throw new TypeError("A progressive frame must contain at least one encoded byte");
+
     if (record.kind === "boundary" && byteLength > this.limits.maxBoundaryBytes)
       return { accepted: false, reason: "boundary-bytes" };
+
     if (byteLength > this.limits.maxQueuedBytes)
       return { accepted: false, reason: "queue-frame-bytes" };
+
     if (byteLength > record.byteCapacity)
       throw new TypeError("The progressive reservation does not cover its encoded frame");
 
@@ -621,6 +631,7 @@ class BoundedByteQueue implements ProgressiveByteAdmissionV1 {
 
   private release(record: QueueReservationRecord): void {
     if (record.state === "released" || record.state === "revoked") return;
+
     if (record.state !== "active" || this.reservation !== record)
       throw new TypeError("The progressive byte reservation was already published");
 

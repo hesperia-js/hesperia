@@ -1,6 +1,7 @@
+import { verifyPreviewInstall } from "../../scripts/ci/aeolia-preview.ts";
 import { browserLaunchOptions } from "../support/browser-launch.mjs";
 import { expect, test } from "bun:test";
-import { readPinnedAeoliaVersion, writePackageManifest } from "./package-manifest.ts";
+import { readAeoliaInstallSource, writePackageManifest } from "./package-manifest.ts";
 import { suppliedReleaseArchive } from "./release-candidate.ts";
 import { copyFile, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -167,12 +168,18 @@ test("packed public Embed preserves root policy, events, and wrapper binding in 
 
       await writeFile(
         join(directory, "hesperia.config.json"),
-        `{ "allowUnsafeEmbed": ${application.allowUnsafeEmbed} }\n`,
+        `{ "allowUnsafeEmbed": ${application.allowUnsafeEmbed}, ` +
+          '"target": { "version": 1, "runtime": "browser", "profile": "static" } }\n',
       );
 
       await copyFile(
         join(applicationFixture, "src/routes/+page.tsx"),
         join(directory, "src/routes/+page.tsx"),
+      );
+
+      await copyFile(
+        join(applicationFixture, "src/routes/+route.ts"),
+        join(directory, "src/routes/+route.ts"),
       );
 
       const manifestPath = join(directory, "package.json");
@@ -181,18 +188,19 @@ test("packed public Embed preserves root policy, events, and wrapper binding in 
 
       manifest.dependencies = {
         hesperia: tarballs.hesperia,
-        aeolia: await readPinnedAeoliaVersion(packageRoot),
+        aeolia: await readAeoliaInstallSource(packageRoot),
       };
 
       manifest.devDependencies["@hesperia/tooling"] = tarballs["@hesperia/tooling"];
 
       manifest.devDependencies["@hesperia/language-server"] = tarballs["@hesperia/language-server"];
 
-      manifest.overrides = tarballs;
+      manifest.overrides = { ...tarballs, aeolia: manifest.dependencies.aeolia };
 
       await writePackageManifest(manifestPath, manifest);
 
       await run(directory, "install", "--ignore-scripts");
+      await verifyPreviewInstall(directory);
 
       const invalid = join(directory, "src", "invalid-embed.tsx");
 

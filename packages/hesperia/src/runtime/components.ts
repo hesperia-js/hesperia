@@ -168,11 +168,14 @@ function originalNativeSource(owner: Owner):
   | undefined {
   owner.assertActive();
   const own = actualComponentDefinitions.get(owner);
+
   if (own?.view) return { sourceOwner: owner, entry: own.entry, view: own.view };
   const delegated = nativeSourceDelegations.get(owner);
+
   if (!delegated) return undefined;
   delegated.sourceOwner.assertActive();
   const actual = actualComponentDefinitions.get(delegated.sourceOwner);
+
   if (
     delegated.sourceOwner.context !== owner.context ||
     actual?.entry !== delegated.entry ||
@@ -182,6 +185,7 @@ function originalNativeSource(owner: Owner):
       "resume-structure",
       "A native source delegation lost its original actual declaration",
     );
+
   return delegated;
 }
 
@@ -203,6 +207,7 @@ function installNativeSourceDelegation(
 ): void {
   owner.assertActive();
   const prior = nativeSourceDelegations.get(owner);
+
   if (prior) {
     if (
       prior.sourceOwner !== source.sourceOwner ||
@@ -214,11 +219,17 @@ function installNativeSourceDelegation(
         "resume-structure",
         "A native Owner cannot acquire another original source delegation",
       );
+
     prior.callbacks.add(callback);
     return;
   }
+
   if (owner.context !== source.sourceOwner.context)
-    throw new RenderFault("resume-structure", "A native callback belongs to another source runtime");
+    throw new RenderFault(
+      "resume-structure",
+      "A native callback belongs to another source runtime",
+    );
+
   nativeSourceDelegations.set(owner, { ...source, issuer, callbacks: new Set([callback]) });
   owner.onRelease(() => nativeSourceDelegations.delete(owner));
 }
@@ -227,6 +238,7 @@ function installNativeSourceDelegation(
 export function bindNativeChildSourceOwner(owner: Owner, parent: Owner, callback: Function): void {
   owner.assertActive();
   parent.assertActive();
+
   if (
     owner.parent !== parent ||
     owner.context !== parent.context ||
@@ -237,7 +249,9 @@ export function bindNativeChildSourceOwner(owner: Owner, parent: Owner, callback
       "resume-structure",
       "A native callback has no actual constructor parent and original function",
     );
+
   const source = originalNativeSource(parent);
+
   if (source) installNativeSourceDelegation(owner, source, parent, callback);
 }
 
@@ -677,13 +691,16 @@ export function restoreMappedProps(owner: Owner, value: unknown): unknown {
       { readonly props: Record<string, unknown>; readonly slots: ReadonlyMap<string, PropSlot> }
     >();
   const existing = restorations.get(value);
+
   if (existing)
     return transfer.type === "container"
       ? existing.props
       : existing.slots.values().next().value?.bodyValue;
+
   const schema = new Map(transfer.slots.map((slot) => [slot.name, slot.schema]));
   const values = new Map(transfer.slots.map((slot) => [slot.name, slot.value]));
   const mapped = mapComponentInputs(owner, schema, values);
+
   restorations.set(value, mapped);
   structuralMappedRestorations.set(owner, restorations);
   owner.onRelease(() => restorations.delete(value));
@@ -699,6 +716,7 @@ export function instantiateComponent(
   awaited = false,
 ): ComponentInstance {
   const entry = definitions.get(prepared.definition)!;
+
   bindActualComponentDefinition(owner, entry);
   const values = new Map(prepared.entries);
 

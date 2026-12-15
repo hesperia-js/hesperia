@@ -38,6 +38,7 @@ export function beginNativeMutation(scheduler: Scheduler, mutation: object): voi
 /** @internal Release only the actual native mutation that has unwound. */
 export function finishNativeMutation(scheduler: Scheduler, mutation: object): void {
   const work = nativeMutationWork.get(scheduler)!;
+
   if (work.active.delete(mutation)) work.finish();
 }
 
@@ -100,6 +101,7 @@ export class Scheduler {
 
     owner.onCleanup(() => {
       const cleanup = task.cleanup;
+
       task.cleanup = undefined;
 
       cleanup?.();

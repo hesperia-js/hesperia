@@ -29,8 +29,10 @@ function ownDataRecord(
 ): Record<string, unknown> | undefined {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
   const prototype = Object.getPrototypeOf(value);
+
   if (prototype !== Object.prototype && prototype !== null) return undefined;
   const keys = Reflect.ownKeys(value);
+
   if (
     keys.length !== fields.length ||
     keys.some((key) => typeof key !== "string" || !fields.includes(key))
@@ -38,16 +40,20 @@ function ownDataRecord(
     return undefined;
 
   const record: Record<string, unknown> = Object.create(null);
+
   for (const key of fields) {
     const descriptor = Object.getOwnPropertyDescriptor(value, key);
+
     if (!descriptor || !("value" in descriptor)) return undefined;
     record[key] = descriptor.value;
   }
+
   return record;
 }
 
 function referenceFrom(record: Record<string, unknown>): ClosedClosureReferenceV2 | undefined {
   const { version, buildIdentity, target, evidenceRef } = record;
+
   if (
     version !== 2 ||
     typeof buildIdentity !== "string" ||
@@ -57,29 +63,35 @@ function referenceFrom(record: Record<string, unknown>): ClosedClosureReferenceV
     !evidenceRef
   )
     return undefined;
+
   return Object.freeze({ version: 2, buildIdentity, target, evidenceRef });
 }
 
 /** @internal Snapshot only the exact symbolic-reference data contract. */
 export function readClosedClosureReferenceV2(value: unknown): ClosedClosureReferenceV2 | undefined {
   const record = ownDataRecord(value, referenceFields);
+
   return record && referenceFrom(record);
 }
 
 /** @internal Snapshot only an exact binding with the selected full-digest grammar. */
 export function readClosedClosureBindingV2(value: unknown): ClosedClosureBindingV2 | undefined {
   const record = ownDataRecord(value, bindingFields);
+
   if (!record) return undefined;
   const reference = referenceFrom(record);
   const digest = record.resolverGraphDigest;
+
   if (!reference || typeof digest !== "string" || !/^sha256-[0-9a-f]{64}$/.test(digest))
     return undefined;
+
   return Object.freeze({ ...reference, resolverGraphDigest: digest });
 }
 
 /** @internal Snapshot the closed fixed-role pair without issuing compiler or native authority. */
 export function readClosedClosureBindingsV1(value: unknown): ClosedClosureBindingsV1 | undefined {
   const record = ownDataRecord(value, pairFields);
+
   if (
     !record ||
     record.version !== 1 ||
@@ -87,8 +99,10 @@ export function readClosedClosureBindingsV1(value: unknown): ClosedClosureBindin
     !record.buildIdentity
   )
     return undefined;
+
   const serverClosure = readClosedClosureBindingV2(record.serverClosure);
   const resumeClosure = readClosedClosureBindingV2(record.resumeClosure);
+
   if (
     !serverClosure ||
     !resumeClosure ||
@@ -98,6 +112,7 @@ export function readClosedClosureBindingsV1(value: unknown): ClosedClosureBindin
     resumeClosure.buildIdentity !== record.buildIdentity
   )
     return undefined;
+
   return Object.freeze({
     version: 1,
     buildIdentity: record.buildIdentity,

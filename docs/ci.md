@@ -8,6 +8,29 @@ Linux gates. Its golden jobs use the [implemented case catalog](../golden/catalo
 and [affected-case selector](ci-selection.md). The [test guide](../tests/README.md)
 describes the individual suites and their evidence.
 
+## Aeolia preview
+
+While [Aeolia #28](https://github.com/hesperia-js/aeolia/pull/28) is under
+review, [prepare the SDK archive](../CONTRIBUTING.md#getting-started) before
+installing this draft. CI checks out the exact SDK commit
+`e84b2e32a7e8f9a7270819ce6e087c850df3b6cf` on Ubuntu, installs its frozen
+dependencies with Bun 1.4.2 and packs its build once. The SHA-256 must match
+the [original build](https://github.com/hesperia-js/aeolia/actions/runs/49167817961).
+Windows and Linux use that same archive for the workspace, package consumers
+and installed editor projects. Hesperia still builds with Bun 1.4.4.
+
+If the original artifact has expired, use the `aeolia-preview-e84b2e32`
+artifact from a successful build of this draft. Keep its filename
+`aeolia.tgz` and the same destination. The verification script checks the
+archive against the pinned integrity before installation.
+
+This is a temporary source preview. Before merging, remove the preview
+override and setup, generate the registry lock for the published SDK, and
+run the normal checks again. The package manifests continue to specify
+the exact version.
+
+## Workflow selection
+
 The `CI` workflow runs for pull requests targeting `main` or `release/*`, pushes
 to `main`, version tags, and manual dispatch. It calls the reusable `Verify`
 workflow with the same checkout for every job. Main pushes, version tags,
@@ -70,8 +93,8 @@ when selected; full verification selects every gate.
 
 The workflow pins Bun 1.4.2, Node.js 22.23.2, and action releases by full
 commit SHA. Each job checks out Hesperia at the supplied revision and installs
-the workspace with `bun install --frozen-lockfile`. Aeolia is the exact published
-dependency `1.0.0-alpha.1`; CI does not need a sibling Aeolia checkout.
+the workspace with `bun install --frozen-lockfile`. The registry must provide
+the exact Aeolia version in the root manifest. CI needs no sibling checkout.
 
 Windows CI runs the browser and golden suites with one Playwright worker per job
 to reduce contention between browser processes. Linux CI and local runs use three
@@ -153,7 +176,13 @@ installed-VSIX mode.
 Both exercise a real editor process.
 
 The Linux coverage step installs Python 3, Xvfb, and `strace` on the ephemeral
-Ubuntu runner. It downloads Microsoft's resolved stable Linux x64 package,
+Ubuntu runner. For these packages and Playwright dependencies, CI temporarily
+excludes the runner's Microsoft Ubuntu feed only on GitHub-hosted runners
+whose source file exactly matches the known Noble entry. It restores the
+source before downloading the editor or browsers. Other configurations use
+their normal apt sources.
+
+CI downloads Microsoft's resolved stable Linux x64 package,
 checks the official metadata checksum, and checks the reported product commit,
 version, architecture, and package-owned canonical launcher before the editor run. The
 coverage command receives `DONT_PROMPT_WSL_INSTALL=1` to suppress the launcher's
@@ -253,9 +282,11 @@ transform, source-map, population, and canonical-map checks still apply. It
 measures its own support code before creating the platform receipt. The
 aggregate also runs after a producer failure to report invalid or missing inputs;
 the verification result requires every producer and aggregate to succeed.
-Artifact names and execution binding include the attempt: rerun the complete workflow when new
-coverage evidence is needed. Rerunning only failed jobs cannot combine retained
-successful groups from an earlier attempt.
+Artifact names and execution binding include the attempt. Each platform
+downloads and checks for all four group manifests before installing workspace
+dependencies. After fixing any failed groups, choose **Re-run all jobs** to
+collect coverage from one attempt. A failed-jobs-only rerun leaves previously
+successful groups in the earlier attempt.
 
 After both platform aggregates succeed, CI downloads their separate artifacts
 and runs:
@@ -344,6 +375,34 @@ the baseline frozen. After approval, an expectation change is a contract change 
 requires author approval. CI reports whether tests pass; it does not provide
 that approval. Review changes to the test, fixture, and expected output
 together.
+
+## Supported Hesperia releases
+
+Hesperia intends two stable major releases each year: one during May through
+July and one during October through December. These are target windows, not
+exact dates or a limit on the number of major releases.
+
+Formal long-term support (LTS) applies only to stable Hesperia major versions.
+When a stable successor supersedes a major, that superseded major's full
+one-year LTS window starts on the successor's stable release date. Prereleases
+receive no separate formal LTS and do not start the preceding stable major's
+LTS clock.
+
+A major's initial active period is additional to its full one-year LTS window.
+
+LTS releases are limited to compatible patch fixes on the supported major's
+latest existing minor line. Users on an older minor line must upgrade within
+that major to receive those fixes. Hesperia does not add feature-bearing minor
+releases during LTS. A major keeps its declared minimum browser support
+throughout its lifetime. LTS does not promise every possible correction or a
+response time.
+
+Aeolia is a separate library and does not inherit Hesperia's release or support
+policy.
+
+The VS Code editor extension follows a separate Marketplace release lifecycle,
+described in [editor release guidance](editor-release.md). This Hesperia support
+calendar does not apply to it.
 
 ## npm release setup
 

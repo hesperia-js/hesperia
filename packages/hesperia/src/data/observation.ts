@@ -1,8 +1,10 @@
-import { observeStore, subscribe } from "aeolia";
-import type { Graph, ObservationLease, QueryStore, StoreIdentity } from "aeolia";
+import { afterPropagation, signal, subscribe } from "aeolia";
+import { publishObservedQueryValue } from "aeolia/contract";
+import type { Graph, QueryStore, QueryStoreLifetime, Readable, WritableSignal } from "aeolia";
 import type { StandardSchemaV1 } from "@standard-schema/spec";
 import { registerOwnerResourceLifecycle, type Owner } from "../runtime/owner.ts";
 import { validateStandardSchema } from "../validation/standard-schema.ts";
+import { observationReporter, type DataBindingEnvironment } from "./environment.ts";
 import type { MappedObservation, RegisteredNativeQuery } from "./native-observation.ts";
 import type { ObservationIssue } from "./types.ts";
 
@@ -27,6 +29,16 @@ interface Activation {
   stop?: () => void | Promise<void>;
 }
 
+interface RawObservationPublisher {
+  readonly identity: Readable<unknown>;
+  readonly lifetime: QueryStoreLifetime;
+  readonly application: DataBindingEnvironment["application"];
+  readonly security: DataBindingEnvironment["security"];
+  readonly issue: WritableSignal<ObservationIssue | undefined>;
+  readonly validated: WritableSignal<ValidatedObservation | undefined>;
+  readonly report: (cause: unknown) => void;
+}
+
 interface Resource {
   readonly graph: Graph;
   readonly store: QueryStore<unknown, unknown>;
@@ -34,13 +46,13 @@ interface Resource {
   readonly input: unknown;
   readonly version: number;
   members: Set<Membership>;
-  lease?: ObservationLease<unknown>;
+  readonly raw: RawObservationPublisher;
   stopAuthority?: () => void;
   activation?: Activation;
-  creating: boolean;
   terminal: boolean;
   retired: boolean;
   sequence: number;
+  processingDiagnostic?: number;
   epoch: number;
   readonly originals: Set<NativeObservationOriginal>;
   readonly cleanupFailures: unknown[];
@@ -51,25 +63,25 @@ interface Resource {
   retireInProgress: boolean;
 }
 
-interface ResourceTable {
-  current: Map<StoreIdentity, Resource>;
+/** Keep the issue across Watch restarts within one live query context. @internal */
+export type ObservationIssueTable = WeakMap<
+  Readable<unknown>,
+  {
+    readonly registration: RegisteredNativeQuery;
+    readonly lifetime: QueryStoreLifetime;
+    readonly issue: WritableSignal<ObservationIssue | undefined>;
+  }
+>;
+
+interface ValidatedObservation {
+  readonly input: unknown;
+  readonly value: unknown;
+  readonly isCurrent: () => boolean;
 }
 
-const resources = new WeakMap<Graph, ResourceTable>();
-const createdIssues = new WeakSet<object>();
+const rawResources = new WeakMap<Graph, WeakMap<Readable<unknown>, Resource>>();
 const nativePromiseThen = Promise.prototype.then;
 const nativeApply = Reflect.apply;
-
-function ensureResourceTable(graph: Graph): ResourceTable {
-  let table = resources.get(graph);
-
-  if (table === undefined) {
-    table = { current: new Map() };
-    resources.set(graph, table);
-  }
-
-  return table;
-}
 
 function createObservationResource(
   graph: Graph,
@@ -77,6 +89,7 @@ function createObservationResource(
   registration: RegisteredNativeQuery,
   input: unknown,
   version: number,
+  raw: RawObservationPublisher,
 ): Resource {
   let resolveClose!: () => void;
   let rejectClose!: (cause: unknown) => void;
@@ -94,7 +107,7 @@ function createObservationResource(
     input,
     version,
     members: new Set(),
-    creating: true,
+    raw,
     terminal: false,
     retired: false,
     sequence: 0,
@@ -112,7 +125,6 @@ function createObservationResource(
 function finishResourceClose(resource: Resource): void {
   if (
     !resource.retired ||
-    resource.creating ||
     resource.retireInProgress ||
     resource.originals.size > 0 ||
     resource.closeSettled
@@ -244,27 +256,18 @@ function observeStopOriginal(
 }
 
 function issueOf(resource: Resource): ObservationIssue | undefined {
-  const issue = resource.lease?.issue.get();
+  const { lifetime } = resource.raw;
 
-  if (issue === undefined) return undefined;
-
-  if (
-    createdIssues.has(issue) &&
-    ((Reflect.get(issue, "kind") === "schema" && Array.isArray(Reflect.get(issue, "issues"))) ||
-      (Reflect.get(issue, "kind") === "processing" &&
-        ["mapping", "validation"].includes(Reflect.get(issue, "phase")) &&
-        Object.hasOwn(issue, "cause")))
-  )
-    return issue as ObservationIssue;
-
-  throw new TypeError("Observation issue belongs to an incompatible publisher", { cause: issue });
+  return lifetime.active.get() && lifetime.isCurrent() && !resource.retired
+    ? resource.raw.issue.get()
+    : undefined;
 }
 
 function report(resource: Resource, cause: unknown): void {
   try {
-    resource.lease?.report(cause);
+    resource.raw.report(cause);
   } catch {
-    // Native continuation reporting owns hook failures; do not recursively report them.
+    // A diagnostic failure must not replace the original issue.
   }
 }
 
@@ -312,16 +315,12 @@ function retire(resource: Resource): void {
 
   stopActivation(resource);
 
-  const table = resources.get(resource.graph);
-  const map = table?.current;
+  const table = rawResources.get(resource.graph);
 
-  if (table !== undefined && map?.get(resource.store.identity) === resource) {
-    const next = new Map(map);
-    next.delete(resource.store.identity);
-    table.current = next;
-  }
+  if (table?.get(resource.raw.identity) === resource) table.delete(resource.raw.identity);
 
   const stopAuthority = resource.stopAuthority;
+
   resource.stopAuthority = undefined;
 
   try {
@@ -331,15 +330,12 @@ function retire(resource: Resource): void {
     resource.cleanupFailures.push(cause);
   }
 
-  try {
-    resource.lease?.dispose();
-  } catch (cause) {
-    report(resource, cause);
-    resource.cleanupFailures.push(cause);
-  }
-
   resource.retireInProgress = false;
   finishResourceClose(resource);
+}
+
+function publisherCurrent(resource: Resource): boolean {
+  return resource.raw.lifetime.isCurrent();
 }
 
 function eligible(resource: Resource, activation: Activation, sequence: number): boolean {
@@ -350,7 +346,7 @@ function eligible(resource: Resource, activation: Activation, sequence: number):
     activation.stopped ||
     sequence !== resource.sequence ||
     resource.version !== resource.graph.resetVersion.get() ||
-    !resource.lease?.active.get()
+    !publisherCurrent(resource)
   )
     return false;
 
@@ -367,7 +363,7 @@ function eligible(resource: Resource, activation: Activation, sequence: number):
         !activation.stopped &&
         sequence === resource.sequence &&
         resource.version === resource.graph.resetVersion.get() &&
-        resource.lease.active.get()
+        publisherCurrent(resource)
       );
     } catch {
       // Another compatible owner may still authorize this shared activation.
@@ -375,6 +371,27 @@ function eligible(resource: Resource, activation: Activation, sequence: number):
   }
 
   return false;
+}
+
+function scheduleRawPublication(
+  resource: Resource,
+  activation: Activation,
+  sequence: number,
+  write: () => void,
+): void {
+  try {
+    afterPropagation(() => {
+      if (!eligible(resource, activation, sequence)) return;
+
+      try {
+        write();
+      } catch (failure) {
+        report(resource, failure);
+      }
+    });
+  } catch (failure) {
+    report(resource, failure);
+  }
 }
 
 function rejectProcessing(
@@ -388,13 +405,16 @@ function rejectProcessing(
 
   const issue = Object.freeze({ kind: "processing", phase, cause } as const);
 
-  createdIssues.add(issue);
+  scheduleRawPublication(resource, activation, sequence, () => {
+    if (resource.processingDiagnostic === sequence) return;
+    resource.processingDiagnostic = sequence;
 
-  try {
-    resource.lease!.reject(issue, { cause });
-  } catch (failure) {
-    report(resource, failure);
-  }
+    try {
+      resource.raw.issue.set(issue);
+    } finally {
+      report(resource, cause);
+    }
+  });
 }
 
 function validateCandidate(
@@ -406,23 +426,30 @@ function validateCandidate(
   if (!eligible(resource, activation, sequence)) return;
   if (mapped.kind === "incomplete") return;
 
-  const publish = (value: unknown): void => {
-    if (!eligible(resource, activation, sequence)) return;
+  const candidate = mapped.value;
+  const schema = resource.registration.profile.output;
+  const publish = (validated?: { readonly value: unknown }): void => {
+    scheduleRawPublication(resource, activation, sequence, () => {
+      const current = () => eligible(resource, activation, sequence);
+      const publication = publishObservedQueryValue(resource.store, candidate, current);
 
-    try {
-      resource.lease!.publish(value);
-    } catch (cause) {
-      report(resource, cause);
-    }
+      if (!publication || !current() || !publication.isLatestWrite()) return;
+
+      const { raw } = resource;
+
+      if (validated && publication.isCurrent())
+        raw.validated.set({
+          input: candidate,
+          value: validated.value,
+          isCurrent: publication.isCurrent,
+        });
+
+      if (raw.issue.peek() !== undefined) raw.issue.set(undefined);
+    });
   };
 
-  const schema = resource.registration.profile.output;
-  const candidate = mapped.value;
-
-  if (!eligible(resource, activation, sequence)) return;
-
   if (schema === undefined) {
-    publish(candidate);
+    publish();
 
     return;
   }
@@ -435,17 +462,12 @@ function validateCandidate(
 
       if (!eligible(resource, activation, sequence)) return;
 
-      if (issues !== undefined) {
+      if (issues === undefined) publish({ value: settled.value });
+      else {
         const issue = Object.freeze({ kind: "schema", issues } as const);
 
-        createdIssues.add(issue);
-
-        try {
-          resource.lease!.reject(issue);
-        } catch (cause) {
-          report(resource, cause);
-        }
-      } else publish(settled.value);
+        scheduleRawPublication(resource, activation, sequence, () => resource.raw.issue.set(issue));
+      }
     } catch (cause) {
       rejectProcessing(resource, activation, sequence, "validation", cause);
     }
@@ -457,6 +479,7 @@ function validateCandidate(
 
   try {
     const result = validateStandardSchema(schema, candidate);
+
     returned = { value: result };
     original.original = result;
     original.originalAssigned = true;
@@ -504,6 +527,7 @@ function notify(resource: Resource, activation: Activation, event: unknown): voi
 
   try {
     const mapped = resource.registration.observation!.map(event);
+
     returned = { value: mapped };
     original.original = mapped;
     original.originalAssigned = true;
@@ -561,7 +585,7 @@ function terminate(resource: Resource, cause: unknown): void {
 }
 
 function activate(resource: Resource): void {
-  if (resource.activation || resource.terminal || resource.retired || resource.creating) return;
+  if (resource.activation || resource.terminal || resource.retired) return;
 
   const activation: Activation = {
     epoch: ++resource.epoch,
@@ -569,6 +593,7 @@ function activate(resource: Resource): void {
     stopAssigned: false,
     stopCalled: false,
   };
+
   resource.activation = activation;
 
   if (!eligible(resource, activation, resource.sequence)) {
@@ -658,6 +683,7 @@ function prepareMembershipOperations(
     }
 
     const nextMembers = new Set(current.members);
+
     nextMembers.delete(membership);
     current.members = nextMembers;
 
@@ -708,7 +734,7 @@ function installMembership(
   membership.guard();
 
   if (!resource.stopAuthority) {
-    const stop = subscribe(resource.lease!.active, (active) => {
+    const stop = subscribe(resource.raw.lifetime.active, (active) => {
       if (!active) retire(resource);
     });
 
@@ -755,77 +781,127 @@ function installMembership(
     signals.some((signal) => signal.aborted) ||
     membership.released ||
     resource.retired ||
-    !resource.lease!.active.get()
+    !publisherCurrent(resource)
   )
     throw new TypeError("The query observation membership ended during acquisition");
 }
 
-/** Reserve one native publisher and owner membership without starting the provider. @internal */
-export function joinQueryObservation(
+/** Attach a registered observation to the actual raw Store returned to an Owner. @internal */
+export function joinRawQueryObservation(
   owner: Owner,
   graph: Graph,
   store: QueryStore<unknown, unknown>,
+  lifetime: QueryStoreLifetime,
   registration: RegisteredNativeQuery,
   input: unknown,
+  environment: DataBindingEnvironment,
+  issues: ObservationIssueTable,
   guard: () => void,
-  signals: readonly AbortSignal[] = [],
-  trackRetirement?: (completion: Promise<void>) => void,
-): { readonly issue: () => ObservationIssue | undefined; readonly release: () => void } {
+  signals: readonly AbortSignal[],
+  trackRetirement: (completion: Promise<void>) => void,
+): ObservationMembership {
   guard();
 
-  const table = ensureResourceTable(graph);
-  let resource = table.current.get(store.identity);
+  if (!registration.observation || store.graph !== graph.id)
+    throw new TypeError("Expected a registered Watch on its own Graph");
 
-  if (resource && (resource.retired || resource.lease?.active.get() === false)) {
-    retire(resource);
-    resource = undefined;
+  if (!lifetime.isCurrent()) throw new TypeError("The raw Watch Store has retired");
+
+  const identity = graph.at(store.key).value;
+
+  guard();
+  if (!lifetime.isCurrent()) throw new TypeError("The raw Watch Store changed during acquisition");
+  let table = rawResources.get(graph);
+
+  if (table === undefined) {
+    table = new WeakMap();
+    rawResources.set(graph, table);
   }
 
-  if (resource && (resource.creating || resource.registration !== registration))
-    throw new TypeError("The query already has an incompatible observation resource");
+  let resource = table.get(identity);
+
+  if (resource && !publisherCurrent(resource)) {
+    retire(resource);
+    guard();
+    if (!lifetime.isCurrent()) throw new TypeError("The raw Watch Store changed during retirement");
+    resource = table.get(identity);
+  }
+
+  if (
+    resource &&
+    (resource.retired ||
+      !publisherCurrent(resource) ||
+      resource.registration !== registration ||
+      resource.raw.issue !== issues.get(identity)?.issue ||
+      resource.raw.application !== environment.application ||
+      resource.raw.security !== environment.security)
+  )
+    throw new TypeError("The raw Store already has an incompatible observation resource");
 
   if (!resource) {
+    const report = observationReporter(environment.application);
+    const prior = issues.get(identity);
+    const issue =
+      prior?.registration === registration && prior.lifetime.isCurrent()
+        ? prior.issue
+        : signal<ObservationIssue | undefined>(undefined);
+
     resource = createObservationResource(
       graph,
       store,
       registration,
       input,
-      graph.resetVersion.get(),
+      graph.resetVersion.peek(),
+      {
+        identity,
+        lifetime,
+        application: environment.application,
+        security: environment.security,
+        issue,
+        validated: signal<ValidatedObservation | undefined>(undefined),
+        report,
+      },
     );
-    trackRetirement?.(resource.closeCompletion);
-    const next = new Map(table.current);
-    next.set(store.identity, resource);
-    table.current = next;
-
-    try {
-      resource.lease = observeStore(graph, store);
-      resource.creating = false;
-      issueOf(resource);
-      finishResourceClose(resource);
-    } catch (cause) {
-      resource.creating = false;
-
-      try {
-        report(resource, cause);
-      } finally {
-        retire(resource);
-      }
-
-      throw cause;
-    }
+    issues.set(identity, { registration, lifetime, issue });
+    table.set(identity, resource);
   }
 
-  trackRetirement?.(resource.closeCompletion);
-  const current = resource;
-  const prepared = prepareMembershipOperations(current, owner, guard, signals);
-  const nextMembers = new Set(current.members);
+  trackRetirement(resource.closeCompletion);
+  return joinObservationResource(resource, owner, guard, signals);
+}
+
+interface ObservationMembership {
+  readonly issue: () => ObservationIssue | undefined;
+  readonly validatedValue: (input: unknown) => ValidatedObservation | undefined;
+  readonly release: () => void;
+}
+
+function joinObservationResource(
+  resource: Resource,
+  owner: Owner,
+  guard: () => void,
+  signals: readonly AbortSignal[],
+): ObservationMembership {
+  const prepared = prepareMembershipOperations(resource, owner, guard, signals);
+  const nextMembers = new Set(resource.members);
+
   nextMembers.add(prepared.membership);
-  current.members = nextMembers;
+  resource.members = nextMembers;
 
   try {
-    installMembership(current, prepared, signals);
+    installMembership(resource, prepared, signals);
+    return {
+      issue: () => issueOf(resource),
+      validatedValue(input) {
+        if (prepared.membership.released || resource.retired || !publisherCurrent(resource))
+          return undefined;
 
-    return { issue: () => issueOf(current), release: prepared.release };
+        const sample = resource.raw.validated.get();
+
+        return sample && Object.is(sample.input, input) && sample.isCurrent() ? sample : undefined;
+      },
+      release: prepared.release,
+    };
   } catch (cause) {
     prepared.release();
 

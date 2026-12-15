@@ -50,6 +50,7 @@ function drainProcessOutput(
 ): Promise<void> {
   if (!stream) {
     const error = "The native GraphQL child did not expose a piped output stream";
+
     output.error = error;
     onEnd();
 
@@ -558,6 +559,7 @@ const importedMarkupFiles = new Map(
     return [asset.path, file] as const;
   }),
 );
+
 startupJournal.mark("host-create-begin");
 
 const importedMarkupHost = await createHost(
@@ -618,6 +620,7 @@ function shutdownBrowserFixture(): Promise<void> {
     }
 
     if (errors.length === 1) throw errors[0];
+
     if (errors.length > 1)
       throw new AggregateError(errors, "Browser fixture cleanup was incomplete");
   })();
@@ -639,6 +642,7 @@ async function initializeNativeGraphQLFixture(): Promise<{
   readonly ready: NativeGraphQLReady;
 }> {
   const fixture = startNativeGraphQLFixture();
+
   nativeGraphQLFixture = fixture;
   const ready = await waitForNativeGraphQLReady(fixture);
 
@@ -663,21 +667,25 @@ process.once("SIGTERM", () => handleBrowserFixtureSignal("SIGTERM"));
 
 startupJournal.mark("serve-begin");
 
-startupJournal.mark("native-graphql-ready-begin");
+if (!browserCssCoverageEnabled) {
+  startupJournal.mark("native-graphql-ready-begin");
 
-const initializedNativeGraphQLFixture = await initializeNativeGraphQLFixture().catch((error) => {
-  return failBrowserFixtureSetup(error);
-});
-const { fixture: activeNativeGraphQLFixture, ready: nativeGraphQLReady } =
-  initializedNativeGraphQLFixture;
+  const initializedNativeGraphQLFixture = await initializeNativeGraphQLFixture().catch((error) => {
+    return failBrowserFixtureSetup(error);
+  });
+  const { fixture: activeNativeGraphQLFixture, ready: nativeGraphQLReady } =
+    initializedNativeGraphQLFixture;
 
-startupJournal.mark("native-graphql-ready-end", { origin: nativeGraphQLReady.origin });
+  startupJournal.mark("native-graphql-ready-end", { origin: nativeGraphQLReady.origin });
 
-if (shutdownPromise)
-  await failBrowserFixtureSetup(new Error("Browser fixture shutdown began during GraphQL startup"));
+  if (shutdownPromise)
+    await failBrowserFixtureSetup(
+      new Error("Browser fixture shutdown began during GraphQL startup"),
+    );
 
-activeNativeGraphQLFixture.origin = nativeGraphQLReady.origin;
-activeNativeGraphQLFixture.controlUrl = nativeGraphQLReady.controlUrl;
+  activeNativeGraphQLFixture.origin = nativeGraphQLReady.origin;
+  activeNativeGraphQLFixture.controlUrl = nativeGraphQLReady.controlUrl;
+}
 
 const browserServerOptions = {
   hostname: "127.0.0.1",
@@ -740,6 +748,7 @@ const browserServerOptions = {
           [".woff2", "font/woff2"],
         ]).get(extension) ||
         "application/octet-stream";
+
       return new Response(importedMarkupFile, { headers: { "content-type": contentType } });
     }
 

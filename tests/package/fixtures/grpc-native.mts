@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { realpathSync } from "node:fs";
+import { createRequire } from "node:module";
 import { isAbsolute } from "node:path";
-import { pathToFileURL } from "node:url";
-import { Code, ConnectError } from "@connectrpc/connect";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { Code, ConnectError, type Interceptor, type Transport } from "@connectrpc/connect";
+import { withAeolia } from "hesperia/aeolia";
+import { bindImported, defineComponent, mount, text } from "hesperia/runtime";
 import { Http2SessionManager } from "@connectrpc/connect-node";
 import { create, type MessageShape } from "@bufbuild/protobuf";
 import { affects, createGraph, defineContract, storeKey, subscribe, type Readable } from "aeolia";
@@ -125,6 +129,15 @@ function waitFor<T>(
 
     if (signal.aborted) abort();
   });
+}
+
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((complete) => {
+    resolve = complete;
+  });
+
+  return { promise, resolve };
 }
 
 async function captureFailure<T>(promise: Promise<T>): Promise<unknown> {
@@ -275,10 +288,22 @@ async function main(): Promise<void> {
     moduleResolutions = {
       hesperiaGrpc: import.meta.resolve("@hesperia/grpc"),
       hesperiaGrpcNative: import.meta.resolve("@hesperia/grpc/native"),
+      hesperiaRuntime: import.meta.resolve("hesperia/runtime"),
+      hesperiaAeolia: import.meta.resolve("hesperia/aeolia"),
       connectNode: import.meta.resolve("@connectrpc/connect-node"),
       protobuf: import.meta.resolve("@bufbuild/protobuf"),
       aeolia: import.meta.resolve("aeolia"),
     };
+
+    const aeoliaEntry = realpathSync(fileURLToPath(moduleResolutions.aeolia!));
+
+    for (const importer of [
+      moduleResolutions.hesperiaGrpc!,
+      moduleResolutions.hesperiaRuntime!,
+      moduleResolutions.hesperiaAeolia!,
+    ]) {
+      assert.equal(realpathSync(createRequire(importer).resolve("aeolia")), aeoliaEntry);
+    }
 
     process.stdout.write(
       `${JSON.stringify({
@@ -384,6 +409,7 @@ async function main(): Promise<void> {
 
     const deadlineStore = graph.api.query(create(ServiceAll.method.unary.input, { value: "D" }));
     const deadlineOutcome = captureFailure(deadlineStore.ready);
+
     pendingCalls.push(deadlineOutcome);
 
     void deadlineOutcome.catch(() => undefined);
@@ -421,6 +447,7 @@ async function main(): Promise<void> {
     checks.push("deadline");
 
     const cancellationController = new AbortController();
+
     parents.push(cancellationController);
 
     const cancellationGraph = createGraph({ contract, abortSignal: cancellationController.signal });
@@ -605,7 +632,200 @@ async function main(): Promise<void> {
 
     checks.push("early-return");
 
-    assert.equal(fixture.observations.calls.length, 9);
+    const lateCause = new Error("Return the original response after the stream is cancelled");
+    const lateParent = new AbortController();
+    const heldResponse = deferred<AbortSignal>();
+    const releaseResponse = deferred<void>();
+    const releaseReturn = deferred<void>();
+    const firstResponseEffect = deferred<"header" | "trailer" | "pull" | "return">();
+    const originalMessages = new WeakMap<Headers, AsyncIterable<unknown>>();
+    let headerReads = 0;
+    let headerCallbacks = 0;
+    let trailerCallbacks = 0;
+    let acquisitions = 0;
+    let pulls = 0;
+    let returnLookups = 0;
+    let returns = 0;
+    let originalReturned = false;
+    const retainResponse: Interceptor = (next) => async (request) => {
+      const response = await next(request);
+
+      if (!response.stream) throw new Error("The held opening must return a streaming response");
+
+      assert.equal(response.header.get("x-fixture-header"), "C-header");
+      originalMessages.set(response.header, response.message);
+
+      return response;
+    };
+    const lateConnect = createGrpcTransport({
+      ...transportOptions,
+      interceptors: [retainResponse],
+    });
+    const lateTransport: Transport = {
+      ...lateConnect,
+      async stream(method, signal, timeout, headers, input, contextValues) {
+        const response = await lateConnect.stream(
+          method,
+          signal,
+          timeout,
+          headers,
+          input,
+          contextValues,
+        );
+        const message = originalMessages.get(response.header) as
+          | typeof response.message
+          | undefined;
+
+        assert.ok(message, "The held response must retain the actual Connect iterator source");
+        originalMessages.delete(response.header);
+        assert.ok(signal, "The adapter must supply its owned cancellation signal");
+        heldResponse.resolve(signal);
+        await releaseResponse.promise;
+
+        return {
+          ...response,
+          get header() {
+            headerReads++;
+            firstResponseEffect.resolve("header");
+
+            return response.header;
+          },
+          message: {
+            [Symbol.asyncIterator]() {
+              acquisitions++;
+              const original = message[Symbol.asyncIterator]();
+
+              return {
+                next() {
+                  pulls++;
+                  firstResponseEffect.resolve("pull");
+
+                  return original.next();
+                },
+                get return() {
+                  returnLookups++;
+                  const close = original.return;
+
+                  assert.ok(close, "The actual Connect response iterator must support return");
+
+                  return async () => {
+                    returns++;
+                    const returned = close.call(original);
+
+                    firstResponseEffect.resolve("return");
+                    const [result] = await Promise.all([returned, releaseReturn.promise]);
+
+                    originalReturned = true;
+                    return result;
+                  };
+                },
+              };
+            },
+          },
+        };
+      },
+    };
+    const lateStream = grpcStream({
+      transport: lateTransport,
+      method: ServiceAll.method.serverStream,
+      name: "grpc.native.cancelled-opening",
+      key: () => "native-stream:cancelled-opening",
+      nativeOptions: () => ({
+        onHeader: () => {
+          headerCallbacks++;
+          firstResponseEffect.resolve("header");
+        },
+        onTrailer: () => {
+          trailerCallbacks++;
+          firstResponseEffect.resolve("trailer");
+        },
+      }),
+    });
+    const earlierCalls = fixture.observations.calls.length;
+
+    parents.push(lateParent);
+
+    const lateIterator = lateStream
+      .open(create(ServiceAll.method.serverStream.input, { value: "C" }), {
+        abortSignal: lateParent.signal,
+        graph: graph.id,
+        key: storeKey("native-stream:cancelled-opening"),
+        reportGap: () => undefined,
+      })
+      [Symbol.asyncIterator]();
+
+    iterators.push(lateIterator);
+
+    const lateFailure = captureFailure(lateIterator.next());
+
+    pendingCalls.push(lateFailure);
+    void lateFailure.catch(() => undefined);
+
+    try {
+      const nativeSignal = await Promise.race([
+        heldResponse.promise,
+        lateFailure.then((cause) => {
+          throw cause;
+        }),
+      ]);
+
+      lateParent.abort(lateCause);
+
+      assert.equal(nativeSignal.aborted, true);
+      assert.equal(nativeSignal.reason, lateCause);
+
+      const close = lateIterator.return;
+
+      assert.ok(close);
+
+      const returning = close.call(lateIterator);
+      let returnSettled = false;
+
+      pendingCalls.push(returning);
+      void returning.then(
+        () => {
+          returnSettled = true;
+        },
+        () => {
+          returnSettled = true;
+        },
+      );
+      releaseResponse.resolve(undefined);
+
+      assert.equal(
+        await Promise.race([firstResponseEffect.promise, lateFailure.then(() => "settled")]),
+        "return",
+      );
+      await new Promise<void>((resolve) => {
+        setImmediate(resolve);
+      });
+      assert.equal(returnSettled, false, "Stream teardown must wait for the original return");
+      assert.equal(originalReturned, false);
+
+      releaseReturn.resolve(undefined);
+
+      assert.equal(await lateFailure, lateCause);
+      assert.equal((await returning).done, true);
+      assert.equal(originalReturned, true);
+      assert.equal(acquisitions, 1);
+      assert.equal(returnLookups, 1);
+      assert.equal(returns, 1);
+      assert.equal(headerReads, 0);
+      assert.equal(headerCallbacks, 0);
+      assert.equal(trailerCallbacks, 0);
+      assert.equal(pulls, 0);
+
+      const lateCall = callFor(fixture.observations.calls.slice(earlierCalls), streamPath, frame.c);
+
+      assert.deepEqual(hex(lateCall.responseFrames), [frame.int32Fifteen]);
+      checks.push("cancelled-opening-returns-original-response");
+    } finally {
+      lateParent.abort(lateCause);
+      releaseResponse.resolve(undefined);
+      releaseReturn.resolve(undefined);
+    }
+
+    assert.equal(fixture.observations.calls.length, 10);
 
     for (const call of fixture.observations.calls) {
       assert.equal(call.requestError, undefined);
@@ -629,6 +849,61 @@ async function main(): Promise<void> {
     }
 
     assert.deepEqual(fixture.observations.serverErrors, []);
+
+    const boundGraph = createGraph({ contract });
+
+    graphs.push(boundGraph);
+
+    const imported = withAeolia(boundGraph, contract);
+    const domModule = import.meta.resolve("happy-dom");
+    const { Window } = await import(domModule);
+    const window = new Window({ url: "https://grpc-bound.test/" });
+    let application: ReturnType<typeof mount> | undefined;
+    const bindings: { query?: ReturnType<typeof imported.query> } = {};
+
+    try {
+      const Consumer = defineComponent((owner) => {
+        const api = bindImported(owner, imported) as typeof imported;
+        const current = api.query(create(ServiceAll.method.unary.input, { value: "Q" }));
+
+        bindings.query = current;
+
+        return text(owner, () => current.value()?.value ?? "pending");
+      });
+      const previousCalls = fixture.observations.calls.length;
+
+      application = mount(window.document.body as unknown as Element, Consumer, {});
+
+      const actualQuery = bindings.query;
+
+      assert.ok(actualQuery, "The mounted component must bind the gRPC query");
+
+      await actualQuery.ready;
+      await application.settled();
+
+      assert.equal(actualQuery.value()?.value, 9);
+      assert.equal(window.document.body.textContent, "9");
+
+      const boundCalls = fixture.observations.calls.slice(previousCalls);
+
+      assert.equal(boundCalls.length, 1);
+      assert.equal(boundCalls[0]!.path, unaryPath);
+      assert.deepEqual(hex(boundCalls[0]!.requestFrames), [frame.q]);
+      assert.deepEqual(hex(boundCalls[0]!.responseFrames), [frame.int32Nine]);
+      assert.equal(readHeader(boundCalls[0]!.responseTrailers, "grpc-status"), "0");
+
+      application.dispose();
+      application = undefined;
+
+      assert.equal(window.document.body.textContent, "");
+      assert.throws(() => actualQuery.value());
+      assert.deepEqual(fixture.observations.serverErrors, []);
+
+      checks.push("hesperia-owned-query");
+    } finally {
+      application?.dispose();
+      window.close();
+    }
   } catch (error) {
     scenarioFailed = true;
     scenarioError = error;

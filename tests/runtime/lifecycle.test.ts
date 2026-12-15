@@ -69,6 +69,7 @@ describe("browser component lifetimes", () => {
     const App = defineComponent((owner) => {
       root = owner;
       let unregisterFirst!: () => void;
+
       unregisterFirst = registerOwnerResourceLifecycle(owner, {
         suspended() {},
 
@@ -184,6 +185,7 @@ describe("browser component lifetimes", () => {
     const App = defineComponent((owner) => {
       const client = createClient(owner);
       const bind = client.bind<HTMLInputElement>();
+
       read = bind;
       input = element(owner, "input", { bind });
       return element(owner, "section", {}, [input, element(owner, "aside")]);
@@ -220,6 +222,7 @@ describe("browser component lifetimes", () => {
   test("a duplicate target faults before the second attachment can replace the first", () => {
     const App = defineComponent((owner) => {
       const bind = createClient(owner).bind<HTMLInputElement>();
+
       return [element(owner, "input", { bind }), element(owner, "input", { bind })];
     });
 
@@ -232,6 +235,7 @@ describe("browser component lifetimes", () => {
     const App = defineComponent((owner) => {
       const client = createClient(owner);
       const count = client.state(0);
+
       input = element(owner, "input");
       return element(owner, "section", {}, [
         child(owner, () => input),
@@ -285,6 +289,7 @@ describe("browser component lifetimes", () => {
     const seen: number[] = [];
     const App = defineComponent((owner) => {
       const client = createClient(owner);
+
       choose = client.state(true);
       left = client.state(1);
       right = client.state(10);
@@ -333,6 +338,7 @@ describe("browser component lifetimes", () => {
     const seen: string[] = [];
     const App = defineComponent((owner) => {
       const client = createClient(owner);
+
       count = client.state(0);
       const output = element(owner, "output", { title: dynamic(() => `Count ${count()}`) }, [
         text(owner, count),
@@ -552,6 +558,7 @@ describe("browser component lifetimes", () => {
     let state!: State<number>;
     const App = defineComponent((owner) => {
       const client = createClient(owner);
+
       state = client.state(0);
       client.cleanup(() => pending);
       client.cleanup(() => {
@@ -560,6 +567,7 @@ describe("browser component lifetimes", () => {
       return element(owner, "span");
     });
     const app = mount(target, App, {}, { onError: (error) => errors.push(error) });
+
     await app.settled();
 
     const disposal = app.dispose();
@@ -579,6 +587,7 @@ describe("browser component lifetimes", () => {
     }
 
     const error = await result;
+
     expect(error).toBeInstanceOf(AggregateError);
     expect((error as AggregateError).errors).toStrictEqual([failure]);
     expect(errors).toStrictEqual([]);
@@ -630,6 +639,7 @@ describe("browser component lifetimes", () => {
 
       const reason = new Error("root closed");
       const disposal = app.dispose(reason);
+
       expect(control.signal.aborted).toBe(true);
       expect(control.signal.reason).toBe(reason);
       expect(events).toStrictEqual(["detached"]);
@@ -668,6 +678,7 @@ describe("browser component lifetimes", () => {
     expect(reads).toBe(0);
     expect(result).toBeInstanceOf(AggregateError);
     const failure = (result as AggregateError).errors[0];
+
     expect(failure).toMatchObject({ kind: "cleanup-observation", incomplete: true });
     expect(failure.cause).toBeInstanceOf(TypeError);
   });
@@ -678,6 +689,7 @@ describe("browser component lifetimes", () => {
       createClient(owner).cleanup(() => app.dispose());
       return null;
     });
+
     app = mount(container(), App, {});
 
     const result = await app.dispose().then(
@@ -690,6 +702,61 @@ describe("browser component lifetimes", () => {
       kind: "cleanup-retirement-cycle",
       incomplete: true,
     });
+  });
+
+  test("sync-first disposal reports failures once and a later dispose joins cleanup", async () => {
+    const target = container();
+    const errors: unknown[] = [];
+    const syncFailure = new Error("synchronous cleanup");
+    const asyncFailure = new Error("asynchronous cleanup");
+    const calls: string[] = [];
+    let rejectCleanup!: (reason: unknown) => void;
+    const pending = new Promise<void>((_resolve, reject) => {
+      rejectCleanup = reject;
+    });
+    let state!: State<number>;
+    const App = defineComponent((owner) => {
+      const client = createClient(owner);
+
+      state = client.state(0);
+      client.cleanup(() => {
+        calls.push("async");
+        return pending;
+      });
+      client.cleanup(() => {
+        calls.push("sync");
+        throw syncFailure;
+      });
+      return element(owner, "span");
+    });
+    const app = mount(target, App, {}, { onError: (error) => errors.push(error) });
+
+    await app.settled();
+
+    app.disposeSync();
+
+    expect(target.childNodes.length).toBe(0);
+    expect(() => state.set(1)).toThrow();
+    expect(calls).toStrictEqual(["sync", "async"]);
+    expect(errors).toHaveLength(1);
+    expect((errors[0] as AggregateError).errors).toStrictEqual([syncFailure]);
+
+    const joined = app.dispose();
+    const outcome = joined.then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+    expect(app.dispose()).toBe(joined);
+    rejectCleanup(asyncFailure);
+
+    const failure = await outcome;
+
+    expect(failure).toBeInstanceOf(AggregateError);
+    expect((failure as AggregateError).errors).toStrictEqual([syncFailure, asyncFailure]);
+    expect(calls).toStrictEqual(["sync", "async"]);
+    expect(errors).toHaveLength(2);
+    expect((errors[1] as AggregateError).errors).toStrictEqual([asyncFailure]);
   });
 
   test("a root disposed inside authentication attachment drains the late returned detach", async () => {
@@ -723,6 +790,7 @@ describe("browser component lifetimes", () => {
       () => undefined,
       (error: unknown) => error,
     );
+
     expect(retirement).toBeInstanceOf(AggregateError);
     expect((retirement as AggregateError).errors).toContain(failure);
   });

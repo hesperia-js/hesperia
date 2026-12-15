@@ -89,6 +89,7 @@ export function createNativeOperationPolicy(
   return Object.freeze({
     prepare(envelope: unknown, track?: ValidationWorkTracker): unknown | PromiseLike<unknown> {
       const { input, schemas, replace } = readCall(envelope);
+
       if (schemas.input === undefined && schemas.output === undefined) return envelope;
 
       const profile = internValidationProfile(schemas.input, schemas.output);
