@@ -149,13 +149,23 @@ in frame order, subject to the selected native error policy. `extensions`
 uses the latest actual top-level extension object. Nested incremental
 extensions are not promoted or merged into it.
 
-The native progress snapshot remains active until the retained query promise
-and any bound output schema validation succeed. If validation fails, progress
-status becomes `failed` while the last raw value remains available, including
-streaming, complete or empty assembly. Cancellation detaches the progress
-observer promptly and forwards the query's abort signal through the native
-context. Local cancellation does not establish remote resolver completion or
-acknowledgement.
+Aeolia can finish the request while Hesperia is still checking its result.
+During that check, `view.project().status()` stays `streaming` if a report has
+arrived. A schema rejection changes the projection to `failed`. Its `error()`
+returns the validation failure and its `value()` keeps the last raw report.
+A refresh starts a new execution even when the Store retains an equal value.
+
+A local write can update `view.ready` without changing the outcome of the
+previous request. Views in the same application and security context can
+validate that request's result separately. If an application completed a raw
+query before Hesperia could observe its result, a later projection can still
+read the last progress report. Its status is `failed` with a
+`query-unavailable` fault because the current Store may contain a later edit.
+An explicit `view.revalidate()` starts a request the view can observe.
+
+Cancellation detaches the progress observer promptly and forwards the query's
+abort signal through the native context. Local cancellation does not establish
+remote resolver completion or acknowledgement.
 
 ## Incoming subscriptions
 
