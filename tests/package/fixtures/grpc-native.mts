@@ -671,6 +671,7 @@ async function main(): Promise<void> {
   )) as GrpcServerFixtureModule;
   const fixture = await fixtureModule.startGrpcServerFixture();
   let sessionManager: Http2SessionManager | undefined;
+  let cancelledOpening: RecordedCall | undefined;
   const graphs: Array<{ dispose: () => void }> = [];
   const parents: AbortController[] = [];
   const refreshWaitController = new AbortController();
@@ -1287,6 +1288,7 @@ async function main(): Promise<void> {
       const lateCall = callFor(fixture.observations.calls.slice(earlierCalls), streamPath, frame.c);
 
       assert.deepEqual(hex(lateCall.responseFrames), [frame.int32Fifteen]);
+      cancelledOpening = lateCall;
       checks.push("cancelled-opening-returns-original-response");
     } finally {
       lateParent.abort(lateCause);
@@ -1425,6 +1427,26 @@ async function main(): Promise<void> {
     }
   }
 
+  // Connect aborts the session with CANCEL. Let the peer finish its graceful GOAWAY first.
+  try {
+    await fixture.close();
+
+    if (!scenarioFailed) {
+      const call = cancelledOpening;
+
+      assert.ok(call);
+      assert.equal(call.closeCode, 8);
+      assert.deepEqual(
+        fixture.observations.events
+          .filter((event) => event.name === "stream-cancelled" && event.callId === call.id)
+          .map((event) => event.closeCode),
+        [8],
+      );
+    }
+  } catch (error) {
+    cleanupErrors.push(error);
+  }
+
   if (sessionManager !== undefined) {
     try {
       sessionManager.abort();
@@ -1439,12 +1461,6 @@ async function main(): Promise<void> {
     } catch (error) {
       cleanupErrors.push(error);
     }
-  }
-
-  try {
-    await fixture.close();
-  } catch (error) {
-    cleanupErrors.push(error);
   }
 
   try {
