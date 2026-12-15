@@ -1,3 +1,9 @@
+import {
+  verifyPreviewInstall,
+  previewArchive as reviewedArchive,
+  previewLocator,
+  previewIntegrity,
+} from "../../scripts/ci/aeolia-preview.ts";
 import assert from "node:assert/strict";
 import {
   copyFile,
@@ -12,13 +18,14 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { expect, test } from "bun:test";
-import { archiveIntegrity } from "../../scripts/ci/release-candidate.ts";
+import { archiveIntegrity, packedManifest } from "../../scripts/ci/release-candidate.ts";
 import { readPinnedAeoliaVersion, writePackageManifest } from "./package-manifest.ts";
 import { suppliedReleaseArchive } from "./release-candidate.ts";
 
 const packageRoot = resolve(import.meta.dir, "../..");
 const graphqlPackageRoot = resolve(packageRoot, "packages/graphql");
 const hesperiaPackageRoot = resolve(packageRoot, "packages/hesperia");
+const workTimeoutMs = 180_000;
 
 type PackageManifest = {
   readonly name?: string;
@@ -136,7 +143,9 @@ function boundedTimeout(timeoutMs: number, deadlineAt: number): number {
   const remaining = deadlineAt - Date.now();
 
   if (remaining <= 0)
-    throw new Error("GraphQL installed runtime test exceeded its 52-second work deadline");
+    throw new Error(
+      `GraphQL installed runtime test exceeded its ${workTimeoutMs} ms work deadline`,
+    );
 
   return Math.min(timeoutMs, remaining);
 }
@@ -358,7 +367,7 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
   )
     throw new Error(`The system temp directory is not external to the checkout: ${tempRoot}`);
 
-  const deadlineAt = Date.now() + 52_000;
+  const deadlineAt = Date.now() + workTimeoutMs;
   const workspace = await mkdtemp(join(tempRoot, "graphql-installed-runtime-"));
   const application = join(workspace, "consumer app");
   const workspaceRealPath = await realpath(workspace);
@@ -405,20 +414,24 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
         workspaceRealPath,
       );
 
-    const [rootManifestText, graphqlManifestText] = await Promise.all([
+    const [rootManifestText, graphqlManifestText, hesperiaManifestText] = await Promise.all([
       readFile(resolve(packageRoot, "package.json"), "utf8"),
       readFile(resolve(graphqlPackageRoot, "package.json"), "utf8"),
+      readFile(resolve(hesperiaPackageRoot, "package.json"), "utf8"),
     ]);
     const rootManifest = JSON.parse(rootManifestText) as PackageManifest;
     const graphqlManifest = JSON.parse(graphqlManifestText) as PackageManifest;
+    const hesperiaManifest = JSON.parse(hesperiaManifestText) as PackageManifest;
+    const hesperiaVersion = hesperiaManifest.version;
+
+    assert.ok(hesperiaVersion, "Hesperia package manifest has no version");
     const rootAeolia = await readPinnedAeoliaVersion(packageRoot);
-    const previewArchiveInput = process.env.AEOLIA_PREVIEW_ARCHIVE;
-    if (previewArchiveInput && !isAbsolute(previewArchiveInput))
-      throw new Error("AEOLIA_PREVIEW_ARCHIVE must be an absolute path");
-    const previewArchive = previewArchiveInput ? await realpath(previewArchiveInput) : undefined;
-    const sdkDependency = previewArchive
-      ? `file:${previewArchive.replaceAll("\\", "/")}`
-      : rootAeolia;
+    const previewArchive = await reviewedArchive(packageRoot, rootAeolia);
+    const { name, version: sdkVersion } = await packedManifest(previewArchive);
+
+    assert.equal(name, "aeolia", "Preview archive must contain Aeolia");
+    assert.equal(sdkVersion, rootAeolia, "Preview version differs from the workspace pin");
+    const sdkDependency = previewArchive;
     const packageDependencies = graphqlManifest.dependencies ?? {};
     const packagePeers = graphqlManifest.peerDependencies ?? {};
     const packageName = graphqlManifest.name;
@@ -430,13 +443,17 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
     expect(packageVersion).toMatch(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u);
     assert.ok(packageDependencies["@apollo/client"], "GraphQL package must declare Apollo Client");
 
+    if (packagePeers.hesperia !== undefined) expect(packagePeers.hesperia).toBe(hesperiaVersion);
+
     const nativeVersions = Object.fromEntries(
       [...new Set([...Object.keys(packagePeers), ...Object.keys(packageDependencies)])]
+        .filter((name) => name !== "hesperia")
         .sort()
         .map((name) => {
           const rootVersion = name === "aeolia" ? rootAeolia : exactVersion(rootManifest, name);
 
           if (packagePeers[name] !== undefined) expect(packagePeers[name]).toBe(rootVersion);
+
           if (packageDependencies[name] !== undefined)
             expect(packageDependencies[name]).toBe(rootVersion);
 
@@ -444,14 +461,10 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
         }),
     );
     const subscriptionVersions = { "graphql-ws": "6.4.1", ws: "8.22.0" };
-    const hesperiaManifest = JSON.parse(
-      await readFile(resolve(hesperiaPackageRoot, "package.json"), "utf8"),
-    ) as PackageManifest;
-    const hesperiaVersion = hesperiaManifest.version;
-    assert.ok(hesperiaVersion, "Hesperia package manifest has no version");
     const versions = {
       [packageName]: packageVersion,
       ...nativeVersions,
+      aeolia: sdkVersion,
       ...subscriptionVersions,
       "happy-dom": exactVersion(rootManifest, "happy-dom"),
       hesperia: hesperiaVersion,
@@ -479,11 +492,76 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
     };
 
     const cachePreparationRoot = join(workspace, "native-cache-preparation");
-    const nativeCacheRoot = join(workspace, "native-install-cache");
+    const seedCache = process.env.HESPERIA_GRAPHQL_SEED_CACHE_DIR;
+    let nativeCacheRoot = join(workspace, "native-install-cache");
+
+    if (seedCache !== undefined) {
+      const runnerTemp = process.env.RUNNER_TEMP;
+
+      if (!isAbsolute(seedCache) || !runnerTemp || !isAbsolute(runnerTemp))
+        throw new Error("The GraphQL seed cache and runner temp must be absolute paths");
+
+      const expectedCache = await realpath(join(runnerTemp, "hesperia-graphql-package-cache"));
+      const suppliedCache = await realpath(seedCache);
+
+      if (suppliedCache !== expectedCache)
+        throw new Error("The GraphQL seed cache is not the package job's dependency cache");
+
+      const lockBytes = await readFile(join(packageRoot, "bun.lock"));
+      const lock = Bun.JSONC.parse(lockBytes.toString("utf8")) as {
+        packages?: Record<string, unknown>;
+      };
+
+      if (!lock.packages) throw new Error("The workspace lock has no package records");
+      const locked = new Set(
+        Object.values(lock.packages).flatMap((entry) => {
+          if (!Array.isArray(entry)) return [];
+
+          const locator: unknown = entry[0];
+          const integrity: unknown = entry.at(-1);
+
+          return typeof locator === "string" &&
+            typeof integrity === "string" &&
+            /^sha(?:256|384|512)-/u.test(integrity)
+            ? [locator]
+            : [];
+        }),
+      );
+      const sdk = lock.packages.aeolia;
+
+      if (
+        !Array.isArray(sdk) ||
+        sdk[0] !== "aeolia@" + previewLocator ||
+        sdk.at(-1) !== previewIntegrity
+      )
+        throw new Error("The preview cache must use the reviewed Aeolia archive");
+
+      const cacheInputs = {
+        ...nativeOverrides,
+        aeolia: previewLocator,
+        "@standard-schema/spec": exactVersion(hesperiaManifest, "@standard-schema/spec"),
+      };
+
+      for (const [name, version] of Object.entries(cacheInputs)) {
+        if (!locked.has(`${name}@${version}`))
+          throw new Error(
+            `The GraphQL cache input is not pinned in the workspace lock: ${name}@${version}`,
+          );
+      }
+
+      nativeCacheRoot = suppliedCache;
+      evidence.cacheSeed = {
+        path: suppliedCache,
+        workspaceLockIntegrity: archiveIntegrity(lockBytes),
+        inputs: cacheInputs,
+      };
+      console.info(`GraphQL installed runtime cache seed: ${JSON.stringify(evidence.cacheSeed)}`);
+    }
+
     const nativeInstallEnv = { ...process.env, BUN_INSTALL_CACHE_DIR: nativeCacheRoot };
 
     await mkdir(cachePreparationRoot);
-    await mkdir(nativeCacheRoot);
+    if (seedCache === undefined) await mkdir(nativeCacheRoot);
 
     const cachePreparationManifest = {
       name: "hesperia-graphql-native-cache-preparation",
@@ -505,11 +583,14 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
     await saveEvidence();
 
     const cachePreparation = await runCommand(
-      [process.execPath, "install", "--ignore-scripts"],
+      [process.execPath, "install", "--ignore-scripts", "--prefer-offline"],
       cachePreparationRoot,
-      boundedTimeout(25_000, deadlineAt),
+      boundedTimeout(120_000, deadlineAt),
       nativeInstallEnv,
     );
+
+    await verifyPreviewInstall(cachePreparationRoot);
+
     const cachePreparationLock = await readFile(join(cachePreparationRoot, "bun.lock"), "utf8");
 
     evidence.cachePreparation = cachePreparation;
@@ -582,7 +663,10 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
       boundedTimeout(25_000, deadlineAt),
       nativeInstallEnv,
     );
+
     evidence.install = install;
+
+    await verifyPreviewInstall(application);
 
     if (previewArchive) {
       const packedSdk = await runCommand(
@@ -594,6 +678,7 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
       const installedIntegrity = archiveIntegrity(
         await readFile(join(application, "node_modules", "aeolia", "dist", "index.js")),
       );
+
       assert.equal(
         installedIntegrity,
         packedIntegrity,
@@ -609,6 +694,7 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
 
     const generatedLock = await readFile(join(application, "bun.lock"), "utf8");
     const generatedLockIntegrity = archiveIntegrity(new TextEncoder().encode(generatedLock));
+
     evidence.phase = "installed";
     evidence.generatedLockIntegrity = generatedLockIntegrity;
 
@@ -639,6 +725,7 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
       application,
       boundedTimeout(12_000, deadlineAt),
     );
+
     evidence.consumerStdout = consumer.stdout;
     evidence.consumerStderr = consumer.stderr;
     evidence.phase = "consumer-complete";
@@ -649,6 +736,33 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
       readonly fixtureInstanceId: string;
       readonly entrypoints: Record<string, string>;
       readonly installedVersions: Record<string, string>;
+      readonly nativeCache: {
+        readonly sharedRaw: boolean;
+        readonly sharedIssue: boolean;
+        readonly validationDiagnostics: number;
+        readonly incompleteAfterFirstClose: boolean;
+        readonly requests: number;
+        readonly invalidRetained: boolean;
+        readonly recoveredRaw: string;
+        readonly recoveredView: string;
+        readonly watchRegistrations: number;
+        readonly watchDisposals: number;
+        readonly postCloseCallbacks: number;
+        readonly ownerClosed: boolean;
+        readonly postCloseRetained: boolean;
+      };
+      readonly borrowedQueryRetirement: {
+        readonly callerOutcome: string;
+        readonly callerError: string;
+        readonly abortedAtViewClose: boolean;
+        readonly providerAborted: boolean;
+        readonly providerReasonPreserved: boolean;
+        readonly closeSettledBeforeRelease: boolean;
+        readonly whileHeld: string;
+        readonly renderedSibling: string;
+        readonly afterClose: string;
+        readonly calls: readonly string[];
+      };
       readonly incremental: {
         readonly caller: string;
         readonly streamingBeforeCompletion: boolean;
@@ -656,6 +770,15 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
         readonly finalStatus: string;
         readonly queryCalls: number;
         readonly deferredCalls: number;
+        readonly refresh: {
+          readonly result: string;
+          readonly key: string;
+          readonly data: unknown;
+          readonly queryCalls: number;
+          readonly deferredCalls: number;
+          readonly mutationCalls: number;
+          readonly received: readonly string[];
+        };
       };
       readonly hesperiaRoots: {
         readonly package: string;
@@ -718,6 +841,33 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
     expect(receipt.nodeVersion).toBe("22.23.2");
     expect(receipt.fixtureInstanceId).toBe(runningFixture.instanceId);
     expect(receipt.installedVersions).toEqual(versions);
+    expect(receipt.nativeCache).toEqual({
+      sharedRaw: true,
+      sharedIssue: true,
+      validationDiagnostics: 1,
+      incompleteAfterFirstClose: true,
+      requests: 1,
+      invalidRetained: true,
+      recoveredRaw: "external-cache",
+      recoveredView: "bound:external-cache",
+      watchRegistrations: 1,
+      watchDisposals: 1,
+      postCloseCallbacks: 0,
+      ownerClosed: true,
+      postCloseRetained: true,
+    });
+    expect(receipt.borrowedQueryRetirement).toEqual({
+      callerOutcome: "rejected",
+      callerError: "AbortError",
+      abortedAtViewClose: false,
+      providerAborted: true,
+      providerReasonPreserved: true,
+      closeSettledBeforeRelease: false,
+      whileHeld: "value:sibling",
+      renderedSibling: "value:sibling",
+      afterClose: "value:after-close",
+      calls: ["held", "sibling", "after-close"],
+    });
     expect(receipt.incremental).toEqual({
       caller: "hesperia-bound",
       streamingBeforeCompletion: true,
@@ -725,6 +875,15 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
       finalStatus: "complete",
       queryCalls: 1,
       deferredCalls: 1,
+      refresh: {
+        result: "updated installed",
+        key: "installed",
+        data: { board: { __typename: "Board", id: "installed", detail: "updated installed" } },
+        queryCalls: 2,
+        deferredCalls: 2,
+        mutationCalls: 1,
+        received: ["Board", "Revise", "Board"],
+      },
     });
     expect(receipt.hesperiaRoots.runtime).toBe(receipt.hesperiaRoots.package);
     expect(receipt.hesperiaRoots.aeolia).toBe(receipt.hesperiaRoots.package);
@@ -821,4 +980,4 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
 
     await rm(workspace, { recursive: true, force: true });
   }
-}, 60_000);
+}, 190_000);

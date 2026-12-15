@@ -1,6 +1,9 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { fileURLToPath } from "node:url";
 import { Window } from "happy-dom";
 import {
+  affects,
+  computed,
   createGraph,
   createMutation,
   createQuery,
@@ -10,17 +13,23 @@ import {
   observeQueryProgress,
   subscribe,
   type QueryStore,
+  type StoreOptions,
 } from "aeolia";
 import { testBackend } from "aeolia/testing";
 import { bindImported, markImportedApi } from "../../packages/hesperia/src/data/api.ts";
-import { reset, withAeolia } from "../../packages/hesperia/src/aeolia/index.ts";
+import { queryOptions, reset, withAeolia } from "../../packages/hesperia/src/aeolia/index.ts";
 import { createContractApi } from "../../packages/hesperia/src/data/contract.ts";
 import { createClient } from "../../packages/hesperia/src/client.ts";
 import {
   bootstrapDataBindingRoot,
   createDataApplication,
+  createDataSecurityPartition,
 } from "../../packages/hesperia/src/data/environment.ts";
-import { registerNativeQueryProfile } from "../../packages/hesperia/src/data/native-observation.ts";
+import {
+  registerNativeQueryObservation,
+  registerNativeQueryProfile,
+  type NativeObservationReceiver,
+} from "../../packages/hesperia/src/data/native-observation.ts";
 import { createRuntimeRoot } from "../../packages/hesperia/src/runtime/dom.ts";
 import type { ValidationQueryView } from "../../packages/hesperia/src/data/types.ts";
 import { Owner, type RuntimeContext } from "../../packages/hesperia/src/runtime/owner.ts";
@@ -226,6 +235,7 @@ for (const property of ["then", "constructor"] as const) {
       () => undefined,
       (error: unknown) => error,
     );
+
     expect(retirement).toBeInstanceOf(AggregateError);
 
     const failure = (retirement as AggregateError).errors[0] as {
@@ -243,9 +253,1208 @@ for (const property of ["then", "constructor"] as const) {
   });
 }
 
+test("registered query preparation snapshots native positional options", async () => {
+  const window = new Window({ url: "https://query.test/" });
+  const runtime = createRuntimeRoot(window.document.body as unknown as Element);
+  const resumeValidation = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<void>();
+  const controller = new AbortController();
+  const reason = new Error("caller cancelled before acquisition");
+  const fetched: string[] = [];
+  const input: StandardSchemaV1<unknown, string> = {
+    "~standard": {
+      version: 1,
+      vendor: "positional-query-options",
+      async validate(value: unknown) {
+        await (value === "closing" ? held.promise : resumeValidation.promise);
+
+        return typeof value === "string" ? { value } : { issues: [{ message: "expected text" }] };
+      },
+    },
+  };
+  const definition = createQuery<string, string | undefined, string>({
+    name: "adapter.raw-positional-options",
+    key: (value) => "raw-positional/" + value,
+    revalidateAfterMs: 0,
+    fetch: async (value) => {
+      fetched.push(value);
+
+      return "from provider";
+    },
+  });
+  const query = registerNativeQueryProfile(definition, { input });
+  const output: StandardSchemaV1<string, number> = {
+    "~standard": {
+      version: 1,
+      vendor: "summary-length",
+      validate(value) {
+        return typeof value === "string"
+          ? { value: value.length }
+          : { issues: [{ message: "expected text" }] };
+      },
+    },
+  };
+  const summary = registerNativeQueryProfile(
+    createQuery({
+      name: "adapter.held-summary",
+      key: (value: string) => "held-summary/" + value,
+      fetch: async (value) => {
+        fetched.push(value);
+
+        return value;
+      },
+    }),
+    { input, output },
+  );
+  const contract = defineContract({
+    namespace: "raw-positional-options",
+    operations: { query, summary },
+  });
+  const graph = createGraph({ contract });
+
+  try {
+    bootstrapDataBindingRoot(runtime.owner, {
+      application: createDataApplication(),
+      security: () => ({ kind: "none" }),
+    });
+
+    const imported = withAeolia(graph, contract);
+    const api = bindImported(runtime.owner, imported) as typeof imported;
+    const freshness = { revalidateAfterMs: 10_000 };
+    const options: StoreOptions<string | undefined> = Object.create(freshness);
+
+    Object.defineProperty(options, "initial", { configurable: true, value: undefined });
+
+    const cancelledOptions: StoreOptions<string | undefined> = Object.create({
+      abortSignal: controller.signal,
+    });
+    const seeded = api.query("seeded", options);
+    const cancelled = api.query("cancelled", cancelledOptions);
+    const ready = seeded.ready;
+    const cancelledResult = cancelled.ready.then(
+      () => ({ status: "fulfilled" as const }),
+      (cause: unknown) => ({ status: "rejected" as const, cause }),
+    );
+
+    runtime.owner.commit();
+    Object.defineProperty(options, "initial", { value: "changed during validation" });
+    freshness.revalidateAfterMs = 0;
+    controller.abort(reason);
+    resumeValidation.resolve();
+
+    await expect(ready).resolves.toBeUndefined();
+    expect(Object.is(seeded.source?.value, graph.at("raw-positional/seeded").value)).toBe(true);
+    expect(seeded.source?.available.get()).toBe(true);
+    expect(seeded.source?.status.get()).toBe("ready");
+    const stopped = await cancelledResult;
+
+    expect(stopped.status).toBe("rejected");
+    if (stopped.status === "rejected") expect(stopped.cause).toBe(reason);
+    expect(fetched).toEqual([]);
+
+    const raw = api.query("closing");
+    const checked = api.summary("closing");
+    const waits = [raw.ready, checked.ready];
+    const results = Promise.allSettled(waits);
+    const nextTurn = () =>
+      new Promise<"pending">((resolve) => setImmediate(() => resolve("pending")));
+
+    expect(raw.status()).toBe("validating");
+    expect(checked.status()).toBe("validating");
+    expect(await Promise.race([...waits, nextTurn()])).toBe("pending");
+
+    const closing = runtime.owner.dispose(new Error("Closed during input validation"));
+
+    expect(await Promise.race([results, nextTurn()])).toMatchObject([
+      { status: "rejected", reason: { name: "AbortError" } },
+      { status: "rejected", reason: { name: "AbortError" } },
+    ]);
+    expect(await Promise.race([closing.then(() => "closed"), nextTurn()])).toBe("pending");
+    await expect(ready).resolves.toBeUndefined();
+    held.resolve();
+    await closing;
+    expect(fetched).toEqual([]);
+  } finally {
+    held.resolve();
+    resumeValidation.resolve();
+    await runtime.owner.dispose();
+    graph.dispose();
+    window.close();
+  }
+});
+
+test("a registered query settles readiness when its caller's listener removal throws", async () => {
+  const window = new Window({ url: "https://query.test/" });
+  const failures: unknown[] = [];
+  const reported = Promise.withResolvers<void>();
+  const runtime = createRuntimeRoot(window.document.body as unknown as Element, {
+    onError: (error) => {
+      failures.push(error);
+      reported.resolve();
+    },
+  });
+  const caller = new AbortController();
+  const removalFailure = new Error("caller listener cleanup failed");
+  const definition = createQuery({
+    name: "adapter.ready-removal-failure",
+    key: (input: string) => "ready-removal-failure/" + input,
+    fetch: async (_input: string) => "Ada",
+  });
+  const output: StandardSchemaV1<string, number> = {
+    "~standard": {
+      version: 1,
+      vendor: "adapter-ready-removal-test",
+      validate(value: unknown) {
+        return typeof value === "string"
+          ? { value: value.length }
+          : { issues: [{ message: "expected text" }] };
+      },
+    },
+  };
+  const query = registerNativeQueryProfile(definition, { output });
+  const contract = defineContract({ namespace: "ready-removal-failure", operations: { query } });
+  const graph = createGraph({ contract });
+
+  try {
+    bootstrapDataBindingRoot(runtime.owner, {
+      application: createDataApplication(),
+      security: () => ({ kind: "none" }),
+    });
+    const imported = withAeolia(graph, contract);
+    const api = bindImported(runtime.owner, imported) as typeof imported;
+    const view = api.query("caller", { abortSignal: caller.signal });
+
+    runtime.owner.commit();
+
+    const add = caller.signal.addEventListener.bind(caller.signal);
+    const remove = caller.signal.removeEventListener.bind(caller.signal);
+    let waiterListener: EventListenerOrEventListenerObject | null = null;
+    let watchWaiter = false;
+
+    Object.defineProperties(caller.signal, {
+      addEventListener: {
+        value(
+          type: string,
+          listener: EventListenerOrEventListenerObject,
+          options?: AddEventListenerOptions | boolean,
+        ) {
+          if (watchWaiter && type === "abort" && waiterListener === null) waiterListener = listener;
+
+          add(type, listener, options);
+        },
+      },
+      removeEventListener: {
+        value(
+          type: string,
+          listener: EventListenerOrEventListenerObject,
+          options?: EventListenerOptions | boolean,
+        ) {
+          remove(type, listener, options);
+
+          if (type === "abort" && listener !== null && listener === waiterListener)
+            throw removalFailure;
+        },
+      },
+    });
+
+    watchWaiter = true;
+    const ready = view.ready;
+
+    watchWaiter = false;
+
+    expect(waiterListener).not.toBeNull();
+    await expect(ready).resolves.toBe(3);
+    await reported.promise;
+
+    expect(failures).toStrictEqual([removalFailure]);
+    expect(Object.is(view.source?.value, graph.at("ready-removal-failure/caller").value)).toBe(
+      true,
+    );
+  } finally {
+    await runtime.owner.dispose();
+    graph.dispose();
+    window.close();
+  }
+}, 5_000);
+
+test.each(["issues", "provider throw", "provider rejection"] as const)(
+  "a registered profile preserves its selected schema pair and %s output failure",
+  async (failureMode) => {
+    const window = new Window({ url: "https://query.test/" });
+    const runtime = createRuntimeRoot(window.document.body as unknown as Element);
+    const backend = testBackend();
+    const originalIssues: StandardSchemaV1.FailureResult["issues"] = [
+      {
+        message: "original provider issue",
+        path: ["response", { key: "items" }, 2, { key: "name" }] as const,
+      },
+    ];
+    const replacementIssues: StandardSchemaV1.FailureResult["issues"] = [
+      { message: "later issue read" },
+    ];
+    const providerFailure = new Error("provider output failure");
+    let issueReads = 0;
+    let validations = 0;
+    const output: StandardSchemaV1<string, string> = {
+      "~standard": {
+        version: 1,
+        vendor: "profile-result-boundary-test",
+        validate(_value: unknown) {
+          validations++;
+
+          if (failureMode === "provider throw") throw providerFailure;
+
+          if (failureMode === "provider rejection") return Promise.reject(providerFailure);
+
+          const failure: StandardSchemaV1.FailureResult = {
+            get issues() {
+              issueReads++;
+
+              return issueReads === 1 ? originalIssues : replacementIssues;
+            },
+          };
+
+          return Promise.resolve(failure);
+        },
+      },
+    };
+    const replacementOutput: StandardSchemaV1<string, string> = {
+      "~standard": {
+        version: 1,
+        vendor: "replacement-profile-test",
+        validate: (value: unknown) =>
+          typeof value === "string" ? { value } : { issues: [{ message: "expected text" }] },
+      },
+    };
+    const selectedSchemas: { output?: StandardSchemaV1<string, string> } = { output };
+    const definition = createQuery({
+      name: "adapter.profile-result-boundary",
+      key: (input: string) => `profile-result/${input}`,
+      fetch: backend.respond<string, string>("adapter.profile-result-boundary"),
+    });
+    const query = registerNativeQueryProfile(definition, selectedSchemas);
+    const contract = defineContract({ namespace: "adapter-profile-result", operations: { query } });
+    const graph = createGraph({ contract });
+
+    try {
+      expect(registerNativeQueryProfile(definition, { output }) === definition).toBe(true);
+      expect(() => registerNativeQueryProfile(definition, { output: replacementOutput })).toThrow(
+        TypeError,
+      );
+      selectedSchemas.output = replacementOutput;
+
+      bootstrapDataBindingRoot(runtime.owner, {
+        application: createDataApplication(),
+        security: () => ({ kind: "none" }),
+      });
+
+      const imported = withAeolia(graph, contract);
+      const api = bindImported(runtime.owner, imported) as typeof imported;
+      const view = api.query(failureMode);
+      const ready = view.ready;
+
+      runtime.owner.commit();
+
+      expect(backend.calls).toHaveLength(1);
+      backend.resolve(backend.calls[0]!, "native result");
+      const rejection = await ready.then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+
+      expect(validations).toBe(1);
+      expect(view.status()).toBe("failed");
+      expect(view.error()).toBe(rejection);
+      expect(view.value()).toBeUndefined();
+
+      const source = view.source;
+      const raw = graph.at(`profile-result/${failureMode}`);
+
+      if (!source) throw new Error("The registered query did not expose its source Store");
+
+      expect(source.value).toBe(raw.value);
+      expect(raw.value.get()).toBe("native result");
+      expect(source.status.get()).toBe("ready");
+      expect(source.error.get()).toBeUndefined();
+      await expect(source.ready).resolves.toBe("native result");
+      expect(backend.calls).toHaveLength(1);
+
+      if (failureMode === "issues") {
+        expect(rejection).toBeInstanceOf(Error);
+        expect((rejection as { issues?: unknown }).issues).toBe(originalIssues);
+        expect((rejection as { issues?: unknown }).issues).toStrictEqual([
+          {
+            message: "original provider issue",
+            path: ["response", { key: "items" }, 2, { key: "name" }],
+          },
+        ]);
+        expect(issueReads).toBe(1);
+      } else {
+        expect(rejection).toBe(providerFailure);
+        expect(issueReads).toBe(0);
+      }
+    } finally {
+      await runtime.owner.dispose();
+      graph.dispose();
+      window.close();
+    }
+  },
+);
+
+test.each([
+  ["the current commit without a displayed read", false],
+  ["a newer commit masked by the same prediction", true],
+] as const)(
+  "registered query readiness validates %s with a pending prediction",
+  async (_name, supersede) => {
+    const window = new Window({ url: "https://query.test/" });
+    const runtime = createRuntimeRoot(window.document.body as unknown as Element);
+    const result = Promise.withResolvers<string>();
+    const slowStarted = Promise.withResolvers<void>();
+    const slowValidation = Promise.withResolvers<{ readonly value: number }>();
+    const graceStarted = Promise.withResolvers<void>();
+    const graceValidation = Promise.withResolvers<{ readonly value: number }>();
+    let fetches = 0;
+    let predictions = 0;
+    const definition = createQuery({
+      name: "adapter.ready-source",
+      key: (input: string) => "ready-source/" + input,
+      fetch: async (_input: string) => {
+        fetches++;
+        return "Ada";
+      },
+    });
+    const output: StandardSchemaV1<string, number> = {
+      "~standard": {
+        version: 1,
+        vendor: "adapter-ready-source-test",
+        validate(value: unknown) {
+          if (typeof value !== "string") return { issues: [{ message: "expected text" }] };
+
+          if (supersede && value === "Ada") {
+            slowStarted.resolve();
+
+            return slowValidation.promise;
+          }
+
+          if (supersede && value === "Grace") {
+            graceStarted.resolve();
+
+            return graceValidation.promise;
+          }
+
+          return { value: value.length };
+        },
+      },
+    };
+    const query = registerNativeQueryProfile(definition, { output });
+    const mutation = createMutation({
+      name: "adapter.ready-prediction",
+      affects: [
+        affects<string, string, string>(definition, {
+          select: (input: string) => input,
+          on: "invalidate",
+          optimistic: () => {
+            predictions++;
+            return "Prediction";
+          },
+        }),
+      ],
+      run: (_input: string) => result.promise,
+    });
+    const contract = defineContract({
+      namespace: "adapter-ready-source",
+      operations: { query, mutation },
+    });
+    const graph = createGraph({ contract });
+    let pending: Promise<string> | undefined;
+
+    try {
+      bootstrapDataBindingRoot(runtime.owner, {
+        application: createDataApplication(),
+        security: () => ({ kind: "none" }),
+      });
+
+      const imported = withAeolia(graph, contract);
+      const api = bindImported(runtime.owner, imported) as typeof imported;
+      const view = api.query(
+        "user",
+        queryOptions({ initial: "Ada", abortSignal: AbortSignal.timeout(10_000) }),
+      );
+
+      runtime.owner.commit();
+
+      const raw = view.source;
+
+      if (!raw) throw new Error("The registered query did not expose its source Store");
+
+      await expect(raw.ready).resolves.toBe("Ada");
+
+      pending = graph.api.mutation("user");
+
+      if (supersede) {
+        expect(raw.value.get()).toBe("Prediction");
+        expect(view.value()).toBe("Prediction".length);
+      }
+
+      await expect(raw.ready).resolves.toBe("Ada");
+
+      const predictionsBeforeReady = predictions;
+      const ready = view.ready;
+
+      if (supersede) {
+        await Promise.race([
+          slowStarted.promise,
+          ready.then(() => {
+            throw new Error("Readiness settled before validating the initial committed value");
+          }),
+        ]);
+
+        raw.set("Grace");
+
+        expect(raw.value.get()).toBe("Prediction");
+        expect(view.value()).toBe("Prediction".length);
+        await expect(raw.ready).resolves.toBe("Grace");
+        await Promise.race([
+          graceStarted.promise,
+          ready.then(() => {
+            throw new Error("Readiness settled before validating the superseding committed value");
+          }),
+        ]);
+
+        slowValidation.resolve({ value: -1 });
+        await expect(
+          Promise.race([
+            ready.then(
+              () => "settled",
+              () => "settled",
+            ),
+            new Promise<"pending">((resolve) => setImmediate(() => resolve("pending"))),
+          ]),
+        ).resolves.toBe("pending");
+
+        graceValidation.resolve({ value: "Grace".length });
+      }
+
+      await expect(ready).resolves.toBe(supersede ? "Grace".length : "Ada".length);
+
+      expect(fetches).toBe(0);
+      if (!supersede) expect(predictions).toBe(predictionsBeforeReady);
+      expect(view.source).toBe(raw);
+      expect(raw.value.get()).toBe("Prediction");
+      expect(view.value()).toBe("Prediction".length);
+    } finally {
+      slowValidation.resolve({ value: -1 });
+      graceValidation.resolve({ value: "Grace".length });
+      result.resolve("completed");
+
+      try {
+        await pending;
+      } finally {
+        await runtime.owner.dispose();
+        graph.dispose();
+        window.close();
+      }
+    }
+  },
+  15_000,
+);
+
+test("only the final root joins a held provider in a shared Query pool", async () => {
+  const window = new Window({ url: "https://query-pool-retirement.test/" });
+  const firstContainer = window.document.createElement("div");
+  const secondContainer = window.document.createElement("div");
+
+  window.document.body.append(firstContainer, secondContainer);
+  const first = createRuntimeRoot(firstContainer as unknown as Element);
+  const second = createRuntimeRoot(secondContainer as unknown as Element);
+  const application = createDataApplication();
+  const original = Promise.withResolvers<string>();
+  const calls: Array<{ readonly input: string; readonly signal: AbortSignal }> = [];
+  const definition = createQuery({
+    name: "adapter.query-pool-retirement",
+    key: (input: string) => input,
+    fetch(input: string, { abortSignal }) {
+      calls.push({ input, signal: abortSignal });
+
+      return input === "shared" ? original.promise : Promise.resolve(input);
+    },
+  });
+  const query = registerNativeQueryProfile(definition, {});
+  const summaryResult = Promise.withResolvers<string>();
+  const summaryCalls: AbortSignal[] = [];
+  const validating = Promise.withResolvers<void>();
+  const finishValidation = Promise.withResolvers<{ value: number }>();
+  const summaryDefinition = createQuery({
+    name: "adapter.shared-summary",
+    key: (input: string) => "summary/" + input,
+    fetch(input: string, { abortSignal }) {
+      if (input === "validating") return Promise.resolve("Grace");
+
+      summaryCalls.push(abortSignal);
+
+      return summaryResult.promise;
+    },
+  });
+  const output: StandardSchemaV1<string, number> = {
+    "~standard": {
+      version: 1,
+      vendor: "summary-length",
+      validate(value) {
+        if (value === "Grace") {
+          validating.resolve();
+          return finishValidation.promise;
+        }
+
+        if (typeof value !== "string") return { issues: [{ message: "Expected a summary" }] };
+        return { value: value.length };
+      },
+    },
+  };
+  const summary = registerNativeQueryProfile(summaryDefinition, { output });
+  const contract = defineContract({
+    namespace: "adapter-query-pool-retirement",
+    operations: { query, summary },
+  });
+  const graph = createGraph({ contract });
+  const imported = withAeolia(graph, contract);
+  const failures: unknown[] = [];
+  const nextTurn = () =>
+    new Promise<"pending">((resolve) => setImmediate(() => resolve("pending")));
+
+  try {
+    bootstrapDataBindingRoot(first.owner, { application, security: () => ({ kind: "none" }) });
+    bootstrapDataBindingRoot(second.owner, { application, security: () => ({ kind: "none" }) });
+    const firstApi = bindImported(first.owner, imported) as typeof imported;
+    const secondApi = bindImported(second.owner, imported) as typeof imported;
+    const left = firstApi.query("shared");
+    const right = secondApi.query("shared");
+
+    expect(left.key).toBeDefined();
+    expect(right.key).toBe(left.key);
+    expect(calls.map((call) => call.input)).toEqual(["shared"]);
+
+    const firstSummary = firstApi.summary("shared");
+    const secondSummary = secondApi.summary("shared");
+    const firstStore = firstSummary.source;
+    const secondStore = secondSummary.source;
+
+    if (!firstStore || !secondStore) throw new Error("Missing shared summary acquisition");
+
+    expect(firstStore.value).toBe(secondStore.value);
+    expect(summaryCalls).toHaveLength(1);
+    const closingWaits = Promise.allSettled([left.ready, firstStore.ready, firstSummary.ready]);
+    const survivingWaits = Promise.allSettled([secondStore.ready, secondSummary.ready]);
+    const remainingWait = Promise.allSettled([right.ready]);
+    const reason = new Error("First Query view closed");
+    const firstClose = first.owner.dispose(reason);
+
+    expect(await Promise.race([firstClose.then(() => "closed"), nextTurn()])).toBe("closed");
+    const closed = await Promise.race([closingWaits, nextTurn()]);
+
+    if (closed === "pending") throw new Error("The closed caller left a Query wait pending");
+
+    expect(closed[0]).toMatchObject({ status: "rejected", reason: { name: "AbortError" } });
+    expect(closed[1]).toMatchObject({ status: "rejected", reason: { name: "AbortError" } });
+    expect(closed[2]).toMatchObject({ status: "rejected", reason: { name: "AbortError" } });
+    expect(await Promise.race([survivingWaits, nextTurn()])).toBe("pending");
+    expect(summaryCalls[0]?.aborted).toBe(false);
+
+    summaryResult.resolve("Ada");
+    expect(await survivingWaits).toStrictEqual([
+      { status: "fulfilled", value: "Ada" },
+      { status: "fulfilled", value: 3 },
+    ]);
+    expect(summaryCalls).toHaveLength(1);
+    expect(right.pending()).toBe(true);
+    expect(calls[0]?.signal.aborted).toBe(false);
+
+    const sibling = secondApi.query("sibling");
+
+    await expect(sibling.ready).resolves.toBe("sibling");
+    expect(calls.map((call) => call.input)).toEqual(["shared", "sibling"]);
+
+    const pendingSummary = secondApi.summary("validating");
+
+    if (!pendingSummary.source) throw new Error("Missing validating Query source");
+
+    const settled = pendingSummary.source.ready;
+    const validationWaits = Promise.allSettled([pendingSummary.ready, pendingSummary.ready]);
+
+    await validating.promise;
+    await expect(settled).resolves.toBe("Grace");
+    expect(await Promise.race([validationWaits, nextTurn()])).toBe("pending");
+    expect(await Promise.race([remainingWait, nextTurn()])).toBe("pending");
+    const finalClose = second.owner.dispose(new Error("Last Query view closed"));
+
+    expect(await Promise.race([validationWaits, nextTurn()])).toMatchObject([
+      { status: "rejected", reason: { name: "AbortError" } },
+      { status: "rejected", reason: { name: "AbortError" } },
+    ]);
+    await expect(settled).resolves.toBe("Grace");
+    finishValidation.resolve({ value: 5 });
+
+    expect(await Promise.race([remainingWait, nextTurn()])).toMatchObject([
+      { status: "rejected", reason: { name: "AbortError" } },
+    ]);
+
+    expect(await Promise.race([finalClose.then(() => "closed"), nextTurn()])).toBe("pending");
+    original.resolve("released");
+    await finalClose;
+    expect(calls.map((call) => call.input)).toEqual(["shared", "sibling"]);
+  } catch (cause) {
+    failures.push(cause);
+  } finally {
+    finishValidation.resolve({ value: 5 });
+    summaryResult.resolve("cleanup");
+    original.resolve("released");
+    const dispositions = await Promise.allSettled([
+      Promise.resolve().then(() => first.owner.dispose()),
+      Promise.resolve().then(() => second.owner.dispose()),
+    ]);
+
+    for (const disposition of dispositions) {
+      if (disposition.status === "rejected" && !failures.includes(disposition.reason))
+        failures.push(disposition.reason);
+    }
+
+    for (const cleanup of [() => graph.dispose(), () => window.close()]) {
+      try {
+        cleanup();
+      } catch (cause) {
+        failures.push(cause);
+      }
+    }
+  }
+
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) throw new AggregateError(failures, "Shared Query retirement failed");
+});
+
+test("a Watch issue survives the last listener leaving and follows recovery after reset", async () => {
+  const window = new Window();
+  const { owner } = createRuntimeRoot(window.document.body as unknown as Element);
+  const receivers: NativeObservationReceiver<string>[] = [];
+  const issues = [{ message: "Invalid notification", path: ["title"] }];
+  const terminal = new Error("Watch stopped");
+  const failure = new Error("Refetch failed");
+  let fail = false;
+  let stops = 0;
+  const definition = createQuery({
+    name: "watch-reset",
+    key: (key: string) => key,
+    fetch: async () => {
+      if (fail) throw failure;
+      return "initial";
+    },
+  });
+  const output: StandardSchemaV1<string, string> = {
+    "~standard": {
+      version: 1,
+      vendor: "watch-reset",
+      validate(value) {
+        return typeof value === "string" && value !== "invalid" ? { value } : { issues };
+      },
+    },
+  };
+  const query = registerNativeQueryObservation(definition, {
+    provider: {},
+    representation: {},
+    schemas: { output },
+    map: (value: string) =>
+      value === "incomplete" ? { kind: "incomplete" } : { kind: "complete", value },
+    start(_input, receiver) {
+      receivers.push(receiver);
+      receiver.notify("incomplete");
+
+      return () => {
+        stops++;
+      };
+    },
+  });
+  const contract = defineContract({ namespace: "watch-reset", operations: { query } });
+  const graph = createGraph({ contract });
+  let stop: (() => void) | undefined;
+
+  try {
+    bootstrapDataBindingRoot(owner, {
+      application: createDataApplication(),
+      security: () => ({ kind: "none" }),
+    });
+
+    const imported = withAeolia(graph, contract);
+    const api = bindImported(owner, imported) as typeof imported;
+    const caller = new AbortController();
+    const originalView = api.query("key", { abortSignal: caller.signal });
+
+    expect(await originalView.ready).toBe("initial");
+    owner.commit();
+    expect(receivers).toHaveLength(1);
+    const identity = originalView.source?.value;
+
+    expect(identity).toBeDefined();
+    expect(Object.is(identity, graph.at("key").value)).toBe(true);
+    receivers[0]!.notify("invalid");
+    const carried = originalView.observationIssue();
+
+    expect(carried?.kind).toBe("schema");
+    caller.abort();
+    expect(stops).toBe(1);
+
+    const view = api.query("key");
+
+    expect(await view.ready).toBe("initial");
+    expect(view.source?.value).toBe(identity);
+    expect(receivers).toHaveLength(2);
+    const first = receivers[1]!;
+
+    expect(first).not.toBe(receivers[0]);
+    expect(view.observationIssue()).toBe(carried);
+    await view.revalidate();
+    receivers[0]!.notify("late");
+    expect(view.value()).toBe("initial");
+    expect(view.observationIssue()).toBe(carried);
+    first.notify("initial");
+    expect(view.observationIssue()).toBeUndefined();
+
+    const current = computed(() => view.observationIssue());
+    const seen: unknown[] = [];
+
+    stop = subscribe(current, (issue) => seen.push(issue));
+    first.notify("invalid");
+    const original = view.observationIssue();
+
+    expect(original?.kind).toBe("schema");
+    if (original?.kind !== "schema") throw new Error("Missing Watch issue");
+    expect(original.issues).toBe(issues);
+    expect(current.get()).toBe(original);
+    const diagnostics = spyOn(console, "error").mockImplementation(() => {});
+
+    try {
+      first.terminate(terminal);
+      first.terminate(terminal);
+      first.notify("late");
+      expect(diagnostics).toHaveBeenCalledTimes(1);
+      expect(diagnostics.mock.calls[0]?.[0]).toBe(terminal);
+    } finally {
+      diagnostics.mockRestore();
+    }
+
+    expect(view.value()).toBe("initial");
+    expect(view.observationIssue()).toBe(original);
+    expect(view.error()).toBeUndefined();
+    await graph.reset();
+    expect(view.observationIssue()).toBeUndefined();
+    expect(current.get()).toBeUndefined();
+    expect(seen).toStrictEqual([undefined, original, undefined]);
+    expect(receivers).toHaveLength(2);
+
+    fail = true;
+    await expect(view.revalidate()).rejects.toBe(failure);
+    fail = false;
+    await expect(Promise.resolve(view)).rejects.toMatchObject({ status: "failed", error: failure });
+    expect(receivers).toHaveLength(3);
+    const replacement = receivers[2]!;
+
+    expect(replacement).not.toBe(first);
+    first.notify("invalid");
+    expect(current.get()).toBeUndefined();
+    replacement.notify("invalid");
+    const next = view.observationIssue();
+
+    expect(next?.kind).toBe("schema");
+    expect(next).not.toBe(original);
+    expect(current.get()).toBe(next);
+    const other = api.query("other");
+
+    expect(await other.ready).toBe("initial");
+    expect(other.source?.value).toBeDefined();
+    expect(other.source?.value).not.toBe(identity);
+    expect(other.observationIssue()).toBeUndefined();
+    expect(current.get()).toBe(next);
+    replacement.notify("restored");
+    expect(current.get()).toBeUndefined();
+    expect(seen).toStrictEqual([undefined, original, undefined, next, undefined]);
+  } finally {
+    stop?.();
+
+    try {
+      await owner.dispose();
+    } finally {
+      graph.dispose();
+      window.close();
+    }
+  }
+});
+
+test("raw query views share one processing issue and one Hesperia diagnostic per notification", async () => {
+  const windows = [new Window(), new Window()];
+  const roots = windows.map((window) =>
+    createRuntimeRoot(window.document.body as unknown as Element),
+  );
+  const diagnostics: unknown[] = [];
+  const sdkDiagnostics: unknown[] = [];
+  const cause = new Error("cache mapping failed");
+  const terminalCause = new Error("cache watch terminated");
+  const reporterFailure = new Error("diagnostic sink failed");
+  let fetches = 0;
+  const application = createDataApplication();
+  const originalReport = console.error;
+  const receivers: NativeObservationReceiver<string>[] = [];
+  let supersedeDuringEquality: (() => void) | undefined;
+  let equalitySupersessions = 0;
+  const definition = createQuery({
+    name: "shared-diagnostic",
+    key: (value: string) => "shared-diagnostic/" + value,
+    fetch: async () => {
+      fetches++;
+      return "initial";
+    },
+    equals(previous: string, next: string) {
+      if (next === "obsolete" && supersedeDuringEquality !== undefined) {
+        const supersede = supersedeDuringEquality;
+
+        supersedeDuringEquality = undefined;
+        equalitySupersessions += 1;
+        supersede();
+      }
+
+      return Object.is(previous, next);
+    },
+  });
+  const query = registerNativeQueryObservation(definition, {
+    provider: {},
+    representation: {},
+    map(event: string) {
+      if (event === "invalid") throw cause;
+      if (event === "incomplete") return { kind: "incomplete" };
+      return { kind: "complete", value: event };
+    },
+    start(_input: string, receiver: NativeObservationReceiver<string>) {
+      receivers.push(receiver);
+      return () => {};
+    },
+  });
+  const contract = defineContract({ namespace: "shared-diagnostic", operations: { query } });
+  const graph = createGraph({ contract, onUnobservedFault: (fault) => sdkDiagnostics.push(fault) });
+
+  try {
+    const imported = withAeolia(graph, contract);
+    const views = roots.map(({ owner }) => {
+      bootstrapDataBindingRoot(owner, { application, security: () => ({ kind: "none" }) });
+      return (bindImported(owner, imported) as typeof imported).query("key");
+    });
+
+    await Promise.all(views.map((view) => view.ready));
+    for (const { owner } of roots) owner.commit();
+
+    expect(receivers).toHaveLength(1);
+    expect(fetches).toBe(1);
+    const receiver = receivers[0]!;
+    const key = views[0]?.source?.key;
+
+    if (key === undefined) throw new Error("The watched view did not retain the raw query Store");
+    const committed = graph.at(key);
+
+    expect(committed.value.get()).toBe("initial");
+
+    const foreignWindow = new Window();
+    const foreign = createRuntimeRoot(foreignWindow.document.body as unknown as Element);
+    const partition = createDataSecurityPartition();
+
+    windows.push(foreignWindow);
+    roots.push(foreign);
+    bootstrapDataBindingRoot(foreign.owner, {
+      application,
+      security: () => ({ kind: "partition", partition }),
+    });
+    const foreignApi = bindImported(foreign.owner, imported) as typeof imported;
+
+    await expect(foreignApi.query("key").ready).rejects.toThrow(
+      "The raw Query Store already belongs to another application or security partition",
+    );
+    expect(fetches).toBe(1);
+    expect(committed.value.get()).toBe("initial");
+    await expect(foreignApi.query("independent-key").ready).resolves.toBe("initial");
+    expect(fetches).toBe(2);
+    expect(receivers).toHaveLength(1);
+
+    const captureApplicationDiagnostic = (notify: () => void): void => {
+      const reporter = spyOn(console, "error").mockImplementation((...args) => {
+        if (args.length === 1 && (args[0] === cause || args[0] === terminalCause)) {
+          diagnostics.push(args[0]);
+          throw reporterFailure;
+        }
+
+        Reflect.apply(originalReport, console, args);
+      });
+
+      try {
+        notify();
+      } finally {
+        reporter.mockRestore();
+      }
+    };
+
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      captureApplicationDiagnostic(() => receiver.notify("invalid"));
+
+      expect(diagnostics).toHaveLength(attempt);
+      expect(diagnostics[attempt - 1]).toBe(cause);
+      const issue = views[0]!.observationIssue();
+
+      expect(issue?.kind).toBe("processing");
+      if (issue?.kind !== "processing") throw new Error("Missing processing issue");
+      expect(issue.cause).toBe(cause);
+      expect(views[1]!.observationIssue()).toBe(issue);
+
+      for (const view of views) {
+        expect(view.value()).toBe("initial");
+        expect(view.error()).toBeUndefined();
+      }
+    }
+
+    const retainedIssue = views[0]!.observationIssue();
+
+    supersedeDuringEquality = () => receiver.notify("incomplete");
+    receiver.notify("obsolete");
+    expect(equalitySupersessions).toBe(1);
+    expect(committed.value.get()).toBe("initial");
+    expect(views[0]!.observationIssue()).toBe(retainedIssue);
+    expect(views[1]!.observationIssue()).toBe(retainedIssue);
+    expect(diagnostics).toEqual([cause, cause]);
+
+    const observations: Array<readonly [unknown, unknown]> = [];
+    const issue = computed(() => views[0]!.observationIssue());
+    const stopValue = subscribe(committed.value, (value) => {
+      observations.push([value, issue.get()]);
+    });
+    const stopIssue = subscribe(issue, (current) => {
+      observations.push([committed.value.get(), current]);
+    });
+
+    try {
+      observations.length = 0;
+      receiver.notify("recovered");
+      expect(observations).toEqual([
+        ["recovered", undefined],
+        ["recovered", undefined],
+      ]);
+    } finally {
+      stopValue();
+      stopIssue();
+    }
+
+    expect(committed.value.get()).toBe("recovered");
+
+    for (const view of views) {
+      expect(view.value()).toBe("recovered");
+      expect(view.observationIssue()).toBeUndefined();
+    }
+
+    expect(diagnostics).toHaveLength(2);
+    captureApplicationDiagnostic(() => {
+      receiver.terminate(terminalCause);
+      receiver.terminate(terminalCause);
+      receiver.notify("after termination");
+    });
+
+    expect(diagnostics).toEqual([cause, cause, terminalCause]);
+    expect(sdkDiagnostics).not.toContain(cause);
+    expect(sdkDiagnostics).not.toContain(terminalCause);
+    expect(sdkDiagnostics).not.toContain(reporterFailure);
+
+    for (const view of views) {
+      expect(view.value()).toBe("recovered");
+      expect(view.observationIssue()).toBeUndefined();
+    }
+  } finally {
+    try {
+      await Promise.all(roots.map(({ owner }) => owner.dispose()));
+    } finally {
+      graph.dispose();
+      for (const window of windows) window.close();
+    }
+  }
+});
+
+test("a shared Watch commits the raw envelope and supplies the same validated result to both views", async () => {
+  type Envelope = { readonly data: { readonly count: number } };
+
+  const initial: Envelope = { data: { count: 1 } };
+  const accepted: Envelope = { data: { count: 2 } };
+  const obsolete: Envelope = { data: { count: 3 } };
+  const invalid: Envelope = { data: { count: -1 } };
+  const pending: Envelope = { data: { count: 4 } };
+  const started = Promise.withResolvers<void>();
+  const delayed = Promise.withResolvers<StandardSchemaV1.Result<string>>();
+  const deliveries: unknown[] = [];
+  let stop: (() => void) | undefined;
+  const issues = [{ message: "Negative count" }];
+  const held = Promise.withResolvers<StandardSchemaV1.Result<string>>();
+  const validations: unknown[] = [];
+  const receivers: NativeObservationReceiver<Envelope>[] = [];
+  const windows = [new Window(), new Window()];
+  const roots = windows.map((window) =>
+    createRuntimeRoot(window.document.body as unknown as Element),
+  );
+  const application = createDataApplication();
+  let fetches = 0;
+  const output: StandardSchemaV1<Envelope, string> = {
+    "~standard": {
+      vendor: "raw-watch-output",
+      version: 1,
+      validate(value) {
+        validations.push(value);
+        if (value === obsolete) return held.promise;
+
+        if (value === pending) {
+          if (validations.filter((item) => item === pending).length === 1) {
+            started.resolve();
+
+            return delayed.promise;
+          }
+
+          return { value: "checked by Watch" };
+        }
+
+        if (
+          typeof value !== "object" ||
+          value === null ||
+          !("data" in value) ||
+          typeof value.data !== "object" ||
+          value.data === null ||
+          !("count" in value.data) ||
+          typeof value.data.count !== "number" ||
+          value.data.count < 0
+        )
+          return { issues };
+
+        return { value: "count:" + value.data.count };
+      },
+    },
+  };
+  const definition = createQuery<string, Envelope, string>({
+    name: "raw-watch-output",
+    key: (input) => input,
+    fetch: () => {
+      fetches++;
+
+      return Promise.resolve(initial);
+    },
+  });
+  const query = registerNativeQueryObservation(definition, {
+    schemas: { output },
+    provider: {},
+    representation: {},
+    map: (value: Envelope) => ({ kind: "complete", value }),
+    start(_input, receiver) {
+      receivers.push(receiver);
+
+      return () => {};
+    },
+  });
+  const contract = defineContract({ namespace: "raw-watch-output", operations: { query } });
+  const graph = createGraph({ contract });
+
+  try {
+    const imported = withAeolia(graph, contract);
+    const views = roots.map(({ owner }) => {
+      bootstrapDataBindingRoot(owner, { application, security: () => ({ kind: "none" }) });
+      return (bindImported(owner, imported) as typeof imported).query("key");
+    });
+
+    expect(await Promise.all(views.map((view) => view.ready))).toEqual(["count:1", "count:1"]);
+    for (const { owner } of roots) owner.commit();
+
+    expect(receivers).toHaveLength(1);
+    const receiver = receivers[0]!;
+    const key = views[0]?.source?.key;
+
+    if (key === undefined) throw new Error("Expected the original raw Query Store");
+    const raw = graph.at(key);
+
+    expect(raw.value.get()).toBe(initial);
+    receiver.notify(invalid);
+    const sharedIssue = views[0]!.observationIssue();
+
+    expect(sharedIssue).toEqual({ kind: "schema", issues });
+    expect(views[1]!.observationIssue()).toBe(sharedIssue);
+    expect(raw.value.get()).toBe(initial);
+    expect(views.map((view) => view.value())).toEqual(["count:1", "count:1"]);
+
+    receiver.notify(obsolete);
+    expect(validations).toContain(obsolete);
+    expect(views[0]!.observationIssue()).toBe(sharedIssue);
+    receiver.notify(accepted);
+    held.resolve({ issues: [{ message: "Obsolete validation" }] });
+    await held.promise;
+
+    expect(raw.value.get()).toBe(accepted);
+    expect(views.map((view) => view.value())).toEqual(["count:2", "count:2"]);
+    expect(await Promise.all(views.map((view) => view.ready))).toEqual(["count:2", "count:2"]);
+    expect(views.map((view) => view.observationIssue())).toEqual([undefined, undefined]);
+    expect(views.map((view) => view.error())).toEqual([undefined, undefined]);
+    expect(validations.filter((value) => value === accepted)).toHaveLength(1);
+    expect(fetches).toBe(1);
+
+    const first = views[0]!;
+    const source = first.source;
+
+    if (!source) throw new Error("Expected the acquired raw Query");
+    stop = subscribe(source.value, (value) => deliveries.push(value));
+    source.set(pending);
+    const waiting = first.ready;
+
+    void waiting.catch(() => undefined);
+    const deadline = Promise.withResolvers<never>();
+    const timer = setTimeout(() => {
+      deadline.reject(new Error("The equal Watch update did not supersede pending validation"));
+    }, 5_000);
+
+    try {
+      await Promise.race([started.promise, deadline.promise]);
+      expect(first.value()).toBeUndefined();
+      receiver.notify(pending);
+
+      expect(raw.value.get()).toBe(pending);
+      expect(deliveries).toStrictEqual([accepted, pending]);
+      expect(validations.filter((item) => item === pending)).toHaveLength(2);
+      expect(views.map((view) => view.value())).toStrictEqual([
+        "checked by Watch",
+        "checked by Watch",
+      ]);
+      expect(await Promise.race([waiting, deadline.promise])).toBe("checked by Watch");
+    } finally {
+      clearTimeout(timer);
+    }
+
+    delayed.resolve({ value: "obsolete result" });
+    expect(await Promise.all(views.map((view) => view.ready))).toStrictEqual([
+      "checked by Watch",
+      "checked by Watch",
+    ]);
+    expect(first.value()).toBe("checked by Watch");
+    expect(validations.filter((item) => item === pending)).toHaveLength(2);
+    expect(receivers).toHaveLength(1);
+    expect(fetches).toBe(1);
+  } finally {
+    delayed.resolve({ value: "released" });
+    stop?.();
+    held.resolve({ issues });
+
+    try {
+      await Promise.all(roots.map(({ owner }) => owner.dispose()));
+    } finally {
+      graph.dispose();
+      for (const window of windows) window.close();
+    }
+  }
+});
+
 interface QueryProgressEnrollmentInput {
   readonly id: string;
-  readonly value: string;
+  readonly initial: string;
 }
 
 async function assertPreAcquisitionQueryProgressEnrollment(
@@ -256,8 +1465,8 @@ async function assertPreAcquisitionQueryProgressEnrollment(
   const inputValidation =
     Promise.withResolvers<StandardSchemaV1.Result<QueryProgressEnrollmentInput>>();
   const inputStarted = Promise.withResolvers<void>();
-  const authoredInput = { id: route, value: "authored" };
-  const validatedInput = { id: route, value: "validated" };
+  const authoredInput = { id: route, initial: "authored" };
+  const validatedInput = { id: route, initial: "validated" };
   const input: StandardSchemaV1<QueryProgressEnrollmentInput, QueryProgressEnrollmentInput> = {
     "~standard": {
       version: 1,
@@ -274,7 +1483,7 @@ async function assertPreAcquisitionQueryProgressEnrollment(
   let fetchedInput: QueryProgressEnrollmentInput | undefined;
   const definition = createQuery<QueryProgressEnrollmentInput, string, string, number>({
     name: `adapter.query-progress-cohort.${route}`,
-    key: ({ id, value }) => `query-progress-cohort/${id}/${value}`,
+    key: ({ id, initial }) => `query-progress-cohort/${id}/${initial}`,
     fetch: (queryInput, { reportProgress }) => {
       fetchCalls++;
       fetchedInput = queryInput;
@@ -454,6 +1663,57 @@ test("query progress preserves reentrant reports through completion", async () =
   }
 });
 
+test("adapted queries preserve option-shaped input and inputless options positions", async () => {
+  let fetched: { readonly initial: string } | undefined;
+  const lookup = createQuery({
+    name: "adapter.option-input",
+    key: (input: { readonly initial: string }) => input.initial,
+    fetch: async (input) => {
+      fetched = input;
+      return "fetched " + input.initial;
+    },
+  });
+  const inputless = (name: string) =>
+    createQuery<void, string, string>({
+      name,
+      key: () => name,
+      fetch: async () => "from provider",
+    });
+  const contract = defineContract({
+    namespace: "adapter-options",
+    operations: {
+      lookup,
+      branded: inputless("branded"),
+      positional: inputless("positional"),
+      overridden: inputless("overridden"),
+    },
+  });
+  const graph = createGraph({ contract });
+  const owner = makeOwner();
+
+  try {
+    const marker = withAeolia(graph, contract);
+    const api = bindImported(owner, marker) as typeof marker;
+    const input = { initial: "payload" };
+    const view = api.lookup(input);
+    const branded = api.branded(queryOptions({ initial: "branded seed" }));
+    const positional = api.positional(undefined, { initial: "positional seed" });
+    const overridden = api.overridden(queryOptions({ initial: "first seed" }), {
+      initial: "second seed",
+    });
+
+    expect(branded.value()).toBe("branded seed");
+    expect(positional.value()).toBe("positional seed");
+    expect(overridden.value()).toBe("second seed");
+    owner.commit();
+    expect(await view.ready).toBe("fetched payload");
+    expect(fetched).toBe(input);
+  } finally {
+    owner.dispose();
+    graph.dispose();
+  }
+});
+
 test("contract members become owner views and mutations stay dormant in a body", async () => {
   const backend = testBackend();
   const mutate = createMutation({
@@ -629,6 +1889,290 @@ test("a task controller cancellation aborts the adapted Aeolia mutation run", ()
   graph.dispose();
 });
 
+test("a direct adapted mutation treats option-named fields as payload", async () => {
+  const payload = { optimistic: "authored value", abortSignal: AbortSignal.abort("input only") };
+  let seen: typeof payload | undefined;
+  const mutation = createMutation({
+    name: "adapter.direct-option-input",
+    run: async (input: typeof payload) => {
+      seen = input;
+      return input.optimistic;
+    },
+    affects: [],
+  });
+  const contract = defineContract({ namespace: "adapter-direct-input", operations: { mutation } });
+  const graph = createGraph({ contract });
+  const owner = makeOwner();
+
+  try {
+    const imported = withAeolia(graph, contract);
+    const api = bindImported(owner, imported) as typeof imported;
+    const task = api.mutation();
+
+    owner.commit();
+    expect(await task.run(payload, undefined)).toBe("authored value");
+    expect(Object.is(seen, payload)).toBe(true);
+    seen = undefined;
+    expect(await task.run(payload)).toBe("authored value");
+    expect(Object.is(seen, payload)).toBe(true);
+  } finally {
+    owner.dispose();
+    graph.dispose();
+  }
+});
+
+for (const stop of ["caller", "owner", "override"] as const) {
+  test(`direct branded mutation options preserve ${stop} cancellation`, async () => {
+    const backend = testBackend();
+    const mutation = createMutation({
+      name: "adapter.direct-branded-abort",
+      run: backend.perform<void, void>("adapter.direct-branded-abort"),
+      affects: [],
+    });
+    const contract = defineContract({
+      namespace: "adapter-direct-abort",
+      operations: { mutation },
+    });
+    const graph = createGraph({ contract });
+    const owner = makeOwner();
+
+    try {
+      const imported = withAeolia(graph, contract);
+      const api = bindImported(owner, imported) as typeof imported;
+      const task = api.mutation();
+
+      owner.commit();
+      const caller = new AbortController();
+      const first = new AbortController();
+      const handle =
+        stop === "override"
+          ? task.run(queryOptions({ abortSignal: first.signal }), { abortSignal: caller.signal })
+          : task.run(queryOptions({ abortSignal: caller.signal }));
+
+      expect(backend.calls).toHaveLength(1);
+      expect(backend.calls[0]?.input).toBeUndefined();
+      const reason = new DOMException("caller stopped", "AbortError");
+
+      if (stop === "override") {
+        first.abort(new Error("overridden signal"));
+        expect(backend.calls[0]?.aborted).toBe(false);
+      }
+
+      if (stop === "owner") owner.dispose();
+      else caller.abort(reason);
+
+      if (stop === "owner") await expect(handle).rejects.toHaveProperty("name", "AbortError");
+      else await expect(handle).rejects.toBe(reason);
+
+      expect(backend.calls[0]?.aborted).toBe(true);
+      expect(caller.signal.aborted).toBe(stop !== "owner");
+    } finally {
+      owner.dispose();
+      graph.dispose();
+    }
+  });
+}
+
+test("direct mutation rejects an incomplete caller signal before native dispatch", async () => {
+  let calls = 0;
+  let listeners = 0;
+  const mutation = createMutation({
+    name: "adapter.direct-incomplete-mutation-signal",
+    run: async () => {
+      calls++;
+
+      return "dispatched";
+    },
+    affects: [],
+  });
+  const contract = defineContract({
+    namespace: "adapter-direct-incomplete-signal",
+    operations: { mutation },
+  });
+  const graph = createGraph({ contract });
+  const owner = makeOwner();
+  const abortSignal = {
+    aborted: false,
+    addEventListener() {
+      listeners++;
+    },
+    removeEventListener() {},
+  } as unknown as AbortSignal;
+
+  try {
+    const imported = withAeolia(graph, contract);
+    const api = bindImported(owner, imported) as typeof imported;
+    const task = api.mutation();
+
+    owner.commit();
+
+    expect(() => graph.api.mutation(undefined, { abortSignal })).toThrow(
+      "Invalid mutation options.",
+    );
+    await expect(task.run(undefined, { abortSignal })).rejects.toThrow("Invalid mutation options.");
+    expect(calls).toBe(0);
+    expect(listeners).toBe(0);
+  } finally {
+    owner.dispose();
+    graph.dispose();
+  }
+});
+
+for (const registration of ["throws", "succeeds"] as const) {
+  test(`mutation retires its caller listener when registration ${registration}`, async () => {
+    const window = new Window({ url: "https://mutation.test/" });
+    const reported = Promise.withResolvers<void>();
+    const faults: Array<{ readonly cause: unknown; readonly taskSettled: boolean }> = [];
+    let taskSettled = false;
+    let calls = 0;
+    let registrations = 0;
+    let removals = 0;
+    const runtime = createRuntimeRoot(window.document.body as unknown as Element, {
+      onError(cause) {
+        faults.push({ cause, taskSettled });
+        reported.resolve();
+      },
+    });
+    const mutation = createMutation({
+      name: "adapter.mutation-listener-rollback",
+      run: async () => {
+        calls++;
+
+        return "completed";
+      },
+      affects: [],
+    });
+    const contract = defineContract({
+      namespace: "adapter-listener-rollback",
+      operations: { mutation },
+    });
+    const graph = createGraph({ contract });
+    const registrationFailure = new Error("Registered the caller listener and then threw");
+    const removalFailure = new Error("Removed the caller listener and then threw");
+    const caller = new AbortController();
+    const add = caller.signal.addEventListener.bind(caller.signal);
+    const remove = caller.signal.removeEventListener.bind(caller.signal);
+
+    Object.defineProperties(caller.signal, {
+      addEventListener: {
+        value(
+          type: string,
+          listener: EventListenerOrEventListenerObject,
+          options?: AddEventListenerOptions | boolean,
+        ) {
+          add(type, listener, options);
+          registrations++;
+
+          if (registration === "throws") throw registrationFailure;
+        },
+      },
+      removeEventListener: {
+        value(type: string, listener: EventListenerOrEventListenerObject) {
+          remove(type, listener);
+          removals++;
+
+          throw removalFailure;
+        },
+      },
+    });
+
+    try {
+      const api = createContractApi(runtime.owner, graph, contract);
+
+      runtime.owner.commit();
+
+      const run = api.mutation().run(undefined, { abortSignal: caller.signal });
+
+      void run.then(
+        () => {
+          taskSettled = true;
+        },
+        () => {
+          taskSettled = true;
+        },
+      );
+
+      if (registration === "throws") await expect(run).rejects.toBe(registrationFailure);
+      else await expect(run).resolves.toBe("completed");
+
+      expect(calls).toBe(registration === "throws" ? 0 : 1);
+      expect(registrations).toBe(1);
+      expect(removals).toBe(1);
+      await reported.promise;
+      expect(faults).toStrictEqual([{ cause: removalFailure, taskSettled: true }]);
+    } finally {
+      await runtime.owner.dispose();
+      graph.dispose();
+      window.close();
+    }
+  });
+}
+
+test("a reentrant caller abort still observes the dispatched mutation rejection", async () => {
+  const window = new Window({ url: "https://mutation.test/" });
+  const runtime = createRuntimeRoot(window.document.body as unknown as Element);
+  const caller = new AbortController();
+  const cancellation = new Error("Cancelled during the native mutation call");
+  const operationFailure = new Error("The native mutation rejected after cancellation");
+  let calls = 0;
+  let observedRejection = false;
+  const mutation = createMutation({
+    name: "adapter.mutation-reentrant-abort",
+    run() {
+      calls++;
+      caller.abort(cancellation);
+      const response = Promise.reject(operationFailure);
+
+      // A custom observer makes Aeolia return its alternate continuation.
+      // oxlint-disable-next-line unicorn/no-thenable
+      Object.defineProperty(response, "then", {
+        value(...observers: unknown[]) {
+          const continuation = Reflect.apply(
+            Promise.prototype.then,
+            response,
+            observers,
+          ) as typeof response;
+          const then = continuation.then.bind(continuation);
+
+          // oxlint-disable-next-line unicorn/no-thenable
+          Object.defineProperty(continuation, "then", {
+            value(onFulfilled: unknown, onRejected: unknown) {
+              observedRejection = typeof onRejected === "function";
+
+              return Reflect.apply(then, continuation, [onFulfilled, onRejected]);
+            },
+          });
+
+          return continuation;
+        },
+      });
+
+      return response;
+    },
+    affects: [],
+  });
+  const contract = defineContract({
+    namespace: "adapter-reentrant-abort",
+    operations: { mutation },
+  });
+  const graph = createGraph({ contract });
+
+  try {
+    const api = createContractApi(runtime.owner, graph, contract);
+
+    runtime.owner.commit();
+    const run = api.mutation().run(undefined, { abortSignal: caller.signal });
+
+    await expect(run).rejects.toBe(cancellation);
+    expect(calls).toBe(1);
+    expect(observedRejection).toBe(true);
+  } finally {
+    await runtime.owner.dispose();
+    graph.dispose();
+    window.close();
+  }
+});
+
 test("a caller abort cancels the adapted task without publishing a failure", async () => {
   const backend = testBackend();
   const mutate = createMutation({
@@ -658,6 +2202,36 @@ test("a caller abort cancels the adapted task without publishing a failure", asy
 
   graph.dispose();
 });
+
+test("an adapted mutation observes a late operation rejection after reentrant caller cancellation", async () => {
+  const fixture = fileURLToPath(
+    new URL("./fixtures/mutation-reentrant-abort.fixture.ts", import.meta.url),
+  );
+  const child = Bun.spawn([process.execPath, fixture], {
+    stdout: "pipe",
+    stderr: "pipe",
+    signal: AbortSignal.timeout(10_000),
+  });
+  const [exit, stdout, stderr] = await Promise.allSettled([
+    child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]);
+
+  if (exit.status === "rejected" || stdout.status === "rejected" || stderr.status === "rejected") {
+    const failures = [exit, stdout, stderr].flatMap((result) =>
+      result.status === "rejected" ? [result.reason as unknown] : [],
+    );
+
+    throw new AggregateError(
+      failures,
+      "Could not join the mutation regression process and output.",
+    );
+  }
+
+  expect(exit.value, stderr.value).toBe(0);
+  expect(stdout.value.trim()).toBe("Observed cancellation and checked for unhandled rejection.");
+}, 15_000);
 
 test("one adapted mutation task reuses fresh payloads and publishes only its latest result", async () => {
   const backend = testBackend();
@@ -1039,6 +2613,7 @@ test("query progress projections seed late and reset for the next actual executi
     key: (input) => input,
     fetch: (_input, { reportProgress }) => {
       const work = Promise.withResolvers<string>();
+
       runs.push({ report: reportProgress, work });
 
       return work.promise;
@@ -1151,6 +2726,7 @@ test("a failed projection keeps its own failure through the same query's failed 
     const view = api.query("one");
     const finite = api.ordinary("one");
     const ready = view.ready;
+
     void ready.catch(() => undefined);
     const observation = observeQueryProgress(view.source);
     const execution = observation.capture().execution;

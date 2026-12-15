@@ -220,6 +220,51 @@ test("labeled break and continue retain native targets", async () => {
   expect(generated.evaluate()).toBe(3);
 });
 
+test("for-of closes the iterator when continue targets an outer loop", async () => {
+  const result = await compile(
+    `export function evaluate(values: Iterable<string>, events: string[]) {
+      outer: do {
+        for (const value of values) {
+          events.push(value);
+          continue outer;
+        }
+      } while (false);
+    }`,
+    { filename: "iterator-close-via-continue.ts" },
+  );
+
+  expect(result.diagnostics).toStrictEqual([]);
+
+  const generated = await importGenerated<{
+    evaluate: (values: Iterable<string>, events: string[]) => void;
+  }>(result.code);
+  const events: string[] = [];
+  const iterable: Iterable<string> = {
+    [Symbol.iterator]() {
+      events.push("iterator");
+
+      const values = ["body"][Symbol.iterator]();
+
+      return {
+        next() {
+          events.push("next");
+
+          return values.next();
+        },
+        return() {
+          events.push("return");
+
+          return { done: true, value: undefined };
+        },
+      };
+    },
+  };
+
+  generated.evaluate(iterable, events);
+
+  expect(events).toStrictEqual(["iterator", "next", "body", "return"]);
+});
+
 test("async functions preserve native for-await-of semantics", async () => {
   const result = await compile(
     `export async function evaluate(values: AsyncIterable<number>) {

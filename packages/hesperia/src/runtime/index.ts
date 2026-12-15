@@ -7,6 +7,7 @@ export {
   defineComponent,
   dynamic,
   element,
+  scalarElement,
   mount,
   region,
   text,
@@ -62,6 +63,8 @@ export type {
   PageProps,
   PagePropsBrand,
   PageQuerySchema,
+  PageRouteContext,
+  PageRouteData,
   PageRouteParams,
 } from "./page.ts";
 export { asyncBoundary, awaitComponent, runAsyncBody } from "./async.ts";
@@ -83,3 +86,5 @@ export type {
   StyleOwnerId,
   TargetEntryPreparation,
 } from "./style.ts";
+
+export type { GeneratedAssetRoot, ResolvedGeneratedAssets } from "./generated-assets.ts";

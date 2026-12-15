@@ -272,6 +272,7 @@ function bindOwner<C extends Contract>(owner: Owner, graph: Graph<C>, contract: 
 
 function mountQueryOwner(): Owner {
   const window = new Window({ url: "https://graphql.test/" });
+
   windows.push(window);
   let captured: Owner | undefined;
   const Consumer = defineComponent((owner) => {
@@ -286,6 +287,7 @@ function mountQueryOwner(): Owner {
       dataBinding: { application: createDataApplication(), security: () => ({ kind: "none" }) },
     },
   );
+
   mounts.push(application);
   if (!captured) throw new Error("The public mount did not prepare its query owner");
   return captured;
@@ -979,6 +981,7 @@ test("a completed deferred error preserves Apollo streaming progress", async () 
               readonly errors?: readonly { readonly message?: unknown }[];
             }[];
           };
+
           deferredFrames.push({
             hasNext: frame.hasNext,
             hasExtensions: Object.prototype.hasOwnProperty.call(result, "extensions"),
@@ -1178,6 +1181,7 @@ test("a completed deferred error preserves Apollo streaming progress", async () 
     ),
   ).toBe(true);
   const noneResult = (noneFailure as GraphQLResultError<DeferredRootFailureData>).result;
+
   expect(noneResult?.errors?.map(({ message }) => message)).toContain("fixture root failure");
   expect(noneProgress.status()).toBe("failed");
   expect(noneProgress.pending()).toBe(false);
@@ -1212,6 +1216,7 @@ test("incremental queries preserve transport and Link failures", async () => {
     (operation) =>
       new Observable<ApolloLink.Result>((observer) => {
         const value = operation.variables.value as string;
+
         if (value === "undefined-null-frame") {
           observer.next({ data: null } as unknown as ApolloLink.Result);
           incrementalUndefinedLinkErrorObserved = true;
@@ -1232,6 +1237,7 @@ test("incremental queries preserve transport and Link failures", async () => {
     queryErrorPolicy: "ignore",
     experimentalIncremental: { profile: "graphql17-v0.2" },
   });
+
   clients.push(incrementalIgnoredTransportClient, incrementalPostFrameClient);
 
   const ignoredTransportQuery = incrementalIgnoredTransportClient.query({
@@ -1264,6 +1270,7 @@ test("incremental queries preserve transport and Link failures", async () => {
   const ignoredTransportView = api.ignoredTransportQuery({});
   const ignoredTransportProgress = ignoredTransportView.project();
   const ignoredTransportFailure = await captureFailure(ignoredTransportView.ready);
+
   expect(ignoredTransportFailure).toBeInstanceOf(Error);
   expect((ignoredTransportFailure as Error).message).toBe(
     "The incremental GraphQL operation did not produce a complete result",
@@ -1277,6 +1284,7 @@ test("incremental queries preserve transport and Link failures", async () => {
   const incrementalPostFrameView = api.incrementalPostFrameQuery({ value: "frame-error" });
   const incrementalPostFrameProgress = incrementalPostFrameView.project();
   const incrementalPostFrameFailure = await captureFailure(incrementalPostFrameView.ready);
+
   expect(incrementalPostFrameFailure).toBeInstanceOf(Error);
   expect(
     incrementalPostFrameFailure === incrementalPostFrameLinkError ||
@@ -1317,6 +1325,7 @@ test("aborting an incremental HTTP execution interrupts its observed progress", 
     ]),
     experimentalIncremental: { profile: "graphql17-v0.2" },
   });
+
   clients.push(client);
   const query = client.query({
     name: "graphql-incremental.interrupted",
@@ -1337,17 +1346,20 @@ test("aborting an incremental HTTP execution interrupts its observed progress", 
   const failure = captureFailure(view.ready);
   const partial = await observed(progress.value, (value) => value?.dataState === "streaming");
   const started = await waitForGate(fixture, "incremental-streamed-details", "started");
+
   expect(partial?.dataState).toBe("streaming");
   expect(started).toMatchObject({ started: 1, completed: 0, pending: true });
   if (!nativeSignal) throw new Error("The native HTTP request did not receive its abort signal");
   expect(nativeSignal.aborted).toBe(false);
 
   const reason = new DOMException("caller interrupted incremental query", "AbortError");
+
   caller.abort(reason);
   expect(caller.signal.reason).toBe(reason);
   expect(nativeSignal.aborted).toBe(true);
   expect(await failure).toBe(nativeSignal.reason);
   const aborted = await waitForGate(fixture, "incremental-streamed-details", "aborted");
+
   expect(aborted.aborted).toBe(1);
   expect(progress.status()).toBe("interrupted");
   expect(progress.value()?.dataState).toBe("streaming");
@@ -2369,6 +2381,7 @@ test("native request sharing stays graph-scoped while fixed auth contexts stay i
     link,
     context: { headers: { "x-fixture-identity": "reviewer" } },
   });
+
   clients.push(authorClient, reviewerClient);
 
   const authorDefinition = authorClient.query({
@@ -2493,6 +2506,7 @@ test("mutation failure retires its prediction without pretending the server writ
       resolvePrediction(value);
     });
   });
+
   subscriptions.push(disposePrediction);
 
   const task = api.write();
@@ -2579,6 +2593,7 @@ test("successful native mutation publishes its typed result and runs its declare
       resolveRefresh(value);
     });
   });
+
   subscriptions.push(disposeRefresh);
 
   const task = api.write();

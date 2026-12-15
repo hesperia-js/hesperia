@@ -3,6 +3,7 @@ import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { readTargetedBuild } from "../../packages/hosting/src/index.ts";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
 
 const roots: string[] = [];
@@ -24,7 +25,31 @@ test("installed command checks and emits a configured custom import from one pro
 
   await linkFrameworkPackages(root);
 
-  await mkdir(join(root, "src"));
+  await mkdir(join(root, "src", "routes"), { recursive: true });
+
+  await writeFile(
+    join(root, "src", "routes", "+page.tsx"),
+    `export default function Page() {
+  return <main>Configured plugin</main>;
+}
+`,
+  );
+
+  await writeFile(
+    join(root, "src", "routes", "+route.ts"),
+    `import { route } from "hesperia/routing";
+
+export default route({
+  render: {
+    clientRender: "required",
+    ssr: "forbidden",
+    stream: "forbidden",
+    ssg: "forbidden",
+    hydration: "forbidden",
+  },
+});
+`,
+  );
 
   await copyFile(join(applicationFixture, "palette.dat"), join(root, "palette.dat"));
 
@@ -95,31 +120,18 @@ test("installed command checks and emits a configured custom import from one pro
 
   expect(built.code, built.stderr).toBe(0);
 
-  const record = JSON.parse(
-    await readFile(join(root, ".hesperia", "build", "hesperia-build.json"), "utf8"),
-  ) as {
-    readonly assetDirectory: string;
-    readonly hosting: {
-      readonly assets: readonly { readonly path: string; readonly contentType: string }[];
-    };
-  };
+  const captured = await readTargetedBuild(join(root, ".hesperia", "build"));
+
+  expect(captured).toMatchObject({
+    version: 4,
+    control: { kind: "browser" },
+  });
 
   const js = (
     await Promise.all(
-      record.hosting.assets
-        .filter((asset) => asset.contentType.startsWith("text/javascript"))
-        .map((asset) =>
-          readFile(
-            join(
-              root,
-              ".hesperia",
-              "build",
-              ...record.assetDirectory.split("/"),
-              asset.path.slice("/assets/".length),
-            ),
-            "utf8",
-          ),
-        ),
+      [...captured.inventory.files.values()]
+        .filter((asset) => asset.type.startsWith("text/javascript"))
+        .map((asset) => asset.text()),
     )
   ).join("\n");
 

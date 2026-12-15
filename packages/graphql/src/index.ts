@@ -4,6 +4,8 @@ export type {
   GraphQLClientOptions,
   GraphQLIncrementalOptions,
   GraphQLMutationOptions,
+  GraphQLNativeCacheOptions,
+  GraphQLProfileQueryOptions,
   GraphQLQueryOptions,
   GraphQLSubscriptionOptions,
 } from "./client.ts";

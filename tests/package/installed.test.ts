@@ -1,5 +1,10 @@
+import { verifyPreviewInstall } from "../../scripts/ci/aeolia-preview.ts";
 import { expect, test } from "bun:test";
-import { readPinnedAeoliaVersion, writePackageManifest } from "./package-manifest.ts";
+import {
+  readAeoliaInstallSource,
+  readPinnedAeoliaVersion,
+  writePackageManifest,
+} from "./package-manifest.ts";
 import { suppliedReleaseArchive } from "./release-candidate.ts";
 import { packedFile, packedManifest } from "../../scripts/ci/release-candidate.ts";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
@@ -100,6 +105,14 @@ test("packed packages serve a custom backend data flow in all three browser engi
     );
 
     await writeFile(
+      join(application, "src/routes/+route.ts"),
+      await readFile(
+        new URL("./fixtures/installed-app/src/routes/+route.ts", import.meta.url),
+        "utf8",
+      ),
+    );
+
+    await writeFile(
       join(application, "api.ts"),
       await readFile(new URL("./fixtures/installed-app/api.ts", import.meta.url), "utf8"),
     );
@@ -145,7 +158,7 @@ test("packed packages serve a custom backend data flow in all three browser engi
 
     manifest.dependencies = {
       hesperia: tarballs.hesperia,
-      aeolia: await readPinnedAeoliaVersion(packageRoot),
+      aeolia: await readAeoliaInstallSource(packageRoot),
     };
 
     manifest.devDependencies["@hesperia/tooling"] = tarballs["@hesperia/tooling"];
@@ -154,11 +167,12 @@ test("packed packages serve a custom backend data flow in all three browser engi
 
     manifest.devDependencies["@hesperia/language-server"] = tarballs["@hesperia/language-server"];
 
-    manifest.overrides = tarballs;
+    manifest.overrides = { ...tarballs, aeolia: manifest.dependencies.aeolia };
 
     await writePackageManifest(manifestPath, manifest);
 
     await run(application, "install", "--ignore-scripts");
+    await verifyPreviewInstall(application);
 
     expect(await run(application, "run", "check")).toContain("Hesperia checking passed");
 

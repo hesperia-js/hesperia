@@ -6,7 +6,12 @@ import {
   type Symbol,
   type Type,
 } from "typescript/unstable/async";
-import { SyntaxKind, type Node, type SourceFile } from "typescript/unstable/ast";
+import {
+  SyntaxKind,
+  type FunctionTypeNode,
+  type Node,
+  type SourceFile,
+} from "typescript/unstable/ast";
 import type { CompilerDiagnostic, SourceSpan } from "./ir.ts";
 
 /** Checked argument placement for an authored contract operation call. */
@@ -21,7 +26,7 @@ export interface OperationCallMetadata {
 export interface OperationCallAnalysis {
   /** Decisions keyed by authored start and end offsets. */
   readonly bySpan: Readonly<Record<string, OperationCallMetadata>>;
-  /** Checked overlap and unsupported options-only calls prevent emission. */
+  /** Unsupported options-only calls prevent emission. */
   readonly diagnostics: readonly CompilerDiagnostic[];
 }
 
@@ -199,6 +204,7 @@ export async function createOperationCallAnalyzer(
   const isOptions = async (type: Type): Promise<boolean> => {
     const raw = await project.checker.getNonNullableType(type);
     const symbol = await raw?.getSymbol();
+
     return symbol !== undefined && optionSymbols.has(symbol.id);
   };
 
@@ -231,6 +237,40 @@ export async function createOperationCallAnalyzer(
     return false;
   };
 
+  const optionsFirstDeclarations = new Map<string, boolean>();
+
+  const declaresOptionsFirst = async (declaration: FunctionTypeNode): Promise<boolean> => {
+    const first = declaration.parameters[0];
+
+    if (!first?.type || first.dotDotDotToken) return false;
+
+    const key = nodeKey(declaration);
+    const cached = optionsFirstDeclarations.get(key);
+
+    if (cached !== undefined) return cached;
+
+    // A type parameter instantiated with options is still the operation's declared input.
+    const declared = await project.checker.getTypeFromTypeNode(first.type);
+
+    if (!declared) return false;
+
+    const members = declared.isUnionType() ? await declared.getTypes() : [declared];
+    let optionsFirst = members.length > 0;
+
+    for (const member of members) {
+      if (
+        member.flags & TypeFlags.TypeParameter ||
+        (!(await isOptions(member)) && !(await isBranded(member)))
+      ) {
+        optionsFirst = false;
+        break;
+      }
+    }
+
+    optionsFirstDeclarations.set(key, optionsFirst);
+    return optionsFirst;
+  };
+
   return async (filename, mapOffset) => {
     const bySpan: Record<string, OperationCallMetadata> = {};
     const diagnostics: CompilerDiagnostic[] = [];
@@ -258,6 +298,7 @@ export async function createOperationCallAnalyzer(
       if (!callable) continue;
 
       const candidates: { input: Type; options: Type }[] = [];
+      const optionsOnly: Type[] = [];
 
       for (const signature of await project.checker.getSignaturesOfType(
         callable,
@@ -268,12 +309,24 @@ export async function createOperationCallAnalyzer(
         if (!declaration || !declarations.has(nodeKey(declaration))) continue;
 
         const input = await project.checker.getParameterType(signature, 0);
+
+        if (!input) continue;
+
+        const functionType = declaration as FunctionTypeNode;
         const options = await project.checker.getParameterType(signature, 1);
+        const definedOptions =
+          options && (await isOptions(options))
+            ? await project.checker.getNonNullableType(options)
+            : undefined;
+        const singleParameter =
+          functionType.parameters.length === 1 && !functionType.parameters[0]?.dotDotDotToken;
 
-        if (input && options && (await isOptions(options))) {
-          const definedOptions = await project.checker.getNonNullableType(options);
+        if (!singleParameter && !definedOptions) continue;
 
-          if (definedOptions) candidates.push({ input, options: definedOptions });
+        if (await declaresOptionsFirst(functionType)) {
+          optionsOnly.push(input);
+        } else if (definedOptions) {
+          candidates.push({ input, options: definedOptions });
         }
       }
 
@@ -304,16 +357,24 @@ export async function createOperationCallAnalyzer(
           fault(
             "This operation declares an input. Supply its input and queryOptions in separate arguments.",
           );
-        else bySpan[`${span.start}:${span.end}`] = { span, argument: "options" };
-      } else if (inputless && optionsMatch) {
-        bySpan[`${span.start}:${span.end}`] = { span, argument: "options" };
-      } else if (inputMatch && optionsMatch) {
-        fault(
-          "This argument matches both the operation input and its options. Supply input and options explicitly as two arguments, or use queryOptions for an inputless operation.",
-        );
+        else {
+          let accepted = false;
+
+          for (const options of optionsOnly)
+            accepted ||= await project.checker.isTypeAssignableTo(type, options);
+
+          if (accepted) bySpan[`${span.start}:${span.end}`] = { span, argument: "options" };
+          else fault("Supply options for this operation in the second argument.");
+        }
       } else if (inputMatch) {
         bySpan[`${span.start}:${span.end}`] = { span, argument: "input" };
-      } else if (optionsMatch && !inputless) {
+      } else if (inputless && optionsMatch) {
+        fault(
+          optionsOnly.length
+            ? "Use queryOptions for a single options argument, or pass undefined and options separately."
+            : "Supply options for this operation in the second argument.",
+        );
+      } else if (optionsMatch) {
         fault(
           "This operation declares an input. Supply its input and options explicitly as two arguments.",
         );
@@ -326,6 +387,7 @@ export async function createOperationCallAnalyzer(
 
 function nodeKey(node: Node): string {
   const source = node.getSourceFile();
+
   return `${source.fileName.replaceAll("\\", "/").toLowerCase()}:${node.getStart(source)}:${node.end}`;
 }
 
@@ -335,5 +397,6 @@ function authoredSpan(
   mapOffset: (offset: number) => number,
 ): SourceSpan {
   const start = mapOffset(node.getStart(source));
+
   return { start, end: Math.max(start, mapOffset(node.end - 1) + 1) };
 }

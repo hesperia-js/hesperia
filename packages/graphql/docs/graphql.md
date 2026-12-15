@@ -25,10 +25,38 @@ within that context. Inputs with the same key share Aeolia value, errors,
 requests, freshness and predictions. This adapter preserves ordinary borrowing:
 keep reusable query variables stable while the graph can use them for refresh.
 
-Native calls use `fetchPolicy: "no-cache"` and disable Apollo query deduplication.
-The required native cache object does not become a second result-cache owner.
-The graph's operation signal supplies the native HTTP fetch signal; a signal in
-the configured native context cannot replace that operation authority.
+GraphQL requests disable Apollo query deduplication. The Graph's operation
+signal supplies the native HTTP fetch signal. A signal in the configured native
+context cannot replace that operation authority.
+
+## Watching a native cache
+
+To observe a caller-owned Apollo `InMemoryCache`, pass
+`nativeCache: { cache }` to `createGraphQLClient`. Native queries default to
+`no-cache`. A client can select `cache-first`, `cache-only`, or `network-only`
+through `nativeCache.fetchPolicy`. A complete cache hit returns a data-only
+envelope. A `cache-only` miss rejects with `GraphQLCacheMissError`. Experimental
+incremental clients require the effective policy to be `no-cache`.
+
+A query declared with `validation.output` applies the same schema to request
+envelopes and complete base-cache notifications. Cache notifications supply a
+fresh `{ data }` envelope. The raw Query Store remains available through
+`view.source`, while `view.value()` and `view.ready` expose the validated result.
+An invalid cache notification retains the previous value and sets
+`view.observationIssue()`. The next accepted Watch publication clears the
+issue. Incomplete cache notifications never publish a value.
+
+If the output validator rejects, the current issue has kind `processing`,
+phase `validation` and the original cause. The application reports that
+cause once. A rejection from a superseded cache update cannot replace
+the current issue or the last valid result.
+
+When two compatible mounted roots share the same query and validation
+profile, they also share the Watch and its issue. Closing one root leaves
+the other subscribed. Evicting a field from the cache can make a result
+incomplete. The remaining view keeps its last valid result and issue until
+a complete update passes validation. Closing the last root removes the
+Watch.
 
 ## Incremental query progress
 

@@ -1,3 +1,4 @@
+import { queryOptions } from "aeolia";
 import { api } from "./src/client";
 import type { Component, Rendered } from "hesperia";
 
@@ -10,6 +11,15 @@ const runtime = globalThis as typeof globalThis & {
   __hesperiaR16PreviewRefreshRun?: Promise<unknown>;
   __hesperiaR16ArrayRevalidateRun?: Promise<void>;
   __hesperiaR16EmptyMutationRun?: Promise<unknown>;
+  __hesperiaR16CaptureEmptyMutation?: (
+    task: object,
+    brandSignal: (signal: AbortSignal) => object,
+  ) => void;
+  __hesperiaR16CaptureRetainedGet?: (
+    seededGet: object,
+    guardedGet: object,
+    brandInitial: (initial: { position: string; id: string }) => object,
+  ) => void;
   __hesperiaR16PendingRun?: Promise<unknown>;
   __hesperiaR16QueryKeys?: unknown[];
   __hesperiaR16ArrayQueryKeys?: unknown[];
@@ -152,7 +162,7 @@ export function Probe() {
       <output id="search-result">{search.value()?.kind ?? "pending"}</output>
       <button id="save" on:click={() => {
         runtime.__hesperiaR16SaveRun = Promise.resolve(save.run({
-          body: { name: "tea" },
+          body: { name: "tea", optimistic: "authored body" },
           query: { source: "button" },
           headers: { "x-save": "save-fixed" },
         }, { abortSignal: runtime.__hesperiaR16SaveSignal }));
@@ -165,23 +175,37 @@ export function Probe() {
       }}>M-SEARCH</button>
       <button id="query-array-revalidate" on:click={() => {
         const run = arrayQuery.revalidate();
+
         runtime.__hesperiaR16ArrayRevalidateRun = run;
 
         void run.catch(() => undefined);
       }}>Revalidate array query</button>
       <button id="empty-mutation" on:click={() => {
+        runtime.__hesperiaR16CaptureEmptyMutation?.(
+          emptyMutation,
+          (abortSignal) => queryOptions({ abortSignal }),
+        );
         runtime.__hesperiaR16EmptyMutationRun = Promise.resolve(emptyMutation.run());
       }}>Empty mutation</button>
       <button id="preview-refresh" on:click={() => {
         const run = (async () => {
           const result = await previewRefresh.run({ body: { fileId: "notes", title: "after" } });
+
           await optionalOmitted.ready;
           return result;
         })();
+
         runtime.__hesperiaR16PreviewRefreshRun = run;
 
         void run.catch(() => undefined);
       }}>Refresh preview</button>
+      <button id="retain-get" on:click={() => {
+        runtime.__hesperiaR16CaptureRetainedGet?.(
+          api.foo({ id: "retained-seeded" }).bar.get,
+          api.foo({ id: "retained-guarded" }).bar.get,
+          (initial) => queryOptions({ initial }),
+        );
+      }}>Retain GET</button>
       <button id="pending" on:click={() => {
         runtime.__hesperiaR16PendingRun = Promise.resolve(pending.run({ body: { note: "hold" } }));
       }}>Hold</button>

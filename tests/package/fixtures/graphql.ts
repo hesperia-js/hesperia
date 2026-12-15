@@ -1,11 +1,14 @@
 import { affects, createGraph, defineContract } from "aeolia";
 import type { QueryDefinition, StreamDefinition } from "aeolia";
+import { InMemoryCache } from "@apollo/client";
 import type { TypedDocumentNode } from "@apollo/client";
 import type { HttpLink } from "@apollo/client/link/http";
 import { parse } from "graphql";
 import {
   createGraphQLClient,
+  type GraphQLClient,
   type GraphQLClientOptions,
+  type GraphQLProfileQueryOptions,
   type GraphQLProgress,
   type GraphQLResult,
   type GraphQLResultError,
@@ -83,6 +86,70 @@ const messageDocument = parse(`
 
 export function checkPublishedGraphQLTypes(link: HttpLink): void {
   const graphql = createGraphQLClient({ link, subscriptionErrorPolicy: "none" });
+  const cacheGraphql = createGraphQLClient({ link, nativeCache: { cache: new InMemoryCache() } });
+  const typedCacheClient: GraphQLClient<false, true> = cacheGraphql;
+  const defaultClient: GraphQLClient<false, false> = graphql;
+  // @ts-expect-error an ordinary client does not promise native-cache registration
+  const invalidCacheClient: GraphQLClient<false, true> = graphql;
+  const cacheOutput: NonNullable<
+    GraphQLProfileQueryOptions<
+      EchoData,
+      EchoVariables,
+      string,
+      EchoVariables,
+      string
+    >["validation"]["output"]
+  > = {
+    "~standard": {
+      version: 1,
+      vendor: "installed-consumer",
+      validate(envelope) {
+        if (
+          typeof envelope === "object" &&
+          envelope !== null &&
+          "data" in envelope &&
+          typeof envelope.data === "object" &&
+          envelope.data !== null &&
+          "echo" in envelope.data &&
+          typeof envelope.data.echo === "string"
+        )
+          return { value: envelope.data.echo };
+
+        return { issues: [{ message: "Expected an echo envelope" }] };
+      },
+    },
+  };
+  const cachedEcho = cacheGraphql.query({
+    name: "consumer.cached-echo",
+    document: echoDocument,
+    key: ({ value }) => value,
+    validation: { output: cacheOutput },
+  });
+  const cacheContract = defineContract({ namespace: "consumer-cache", operations: { cachedEcho } });
+  const cacheGraph = createGraph({ contract: cacheContract });
+  const cacheView = withAeolia(cacheGraph, cacheContract).cachedEcho({ value: "Ada" });
+  const projected: string | undefined = cacheView.value();
+  const projectedReady: Promise<string> = cacheView.ready;
+  const rawEnvelope: GraphQLResult<EchoData> | undefined = cacheView.source?.value.get();
+  // @ts-expect-error source is the raw GraphQL envelope, not the projected string
+  const invalidRaw: string | undefined = cacheView.source?.value.get();
+  // @ts-expect-error the visible value is projected, not the raw GraphQL envelope
+  const invalidProjected: GraphQLResult<EchoData> | undefined = cacheView.value();
+  // @ts-expect-error a derived view does not expose a write method
+
+  cacheView.set("changed");
+  void [
+    typedCacheClient,
+    defaultClient,
+    invalidCacheClient,
+    projected,
+    projectedReady,
+    rawEnvelope,
+    invalidRaw,
+    invalidProjected,
+  ];
+  cacheGraph.dispose();
+  cacheGraphql.stop();
   const incrementalGraphql = createGraphQLClient({
     link,
     experimentalIncremental: { profile: "graphql17-v0.2" },
@@ -138,6 +205,7 @@ export function checkPublishedGraphQLTypes(link: HttpLink): void {
   const queryView = api.echo({ value: "Ada" });
   const result: GraphQLResult<EchoData> | undefined = queryView.value();
   // @ts-expect-error finite queries do not expose progress projections
+
   queryView.project();
 
   const broadProduct = broadGraphql.query({
@@ -152,6 +220,7 @@ export function checkPublishedGraphQLTypes(link: HttpLink): void {
   const broadGraph = createGraph({ contract: broadContract });
   const broadApi = withAeolia(broadGraph, broadContract);
   // @ts-expect-error a broadly typed factory does not promise incremental progress
+
   broadApi.broadProduct({ id: "p-1" }).project();
 
   const incrementalProduct = incrementalGraphql.query({
@@ -185,14 +254,17 @@ export function checkPublishedGraphQLTypes(link: HttpLink): void {
         switch (value.dataState) {
           case "streaming": {
             const partial: string | undefined = value.data?.product?.details?.description;
+
             return previous + (partial ?? "");
           }
           case "complete": {
             const full: string | undefined = value.data?.product?.details.description;
+
             return previous + (full ?? "");
           }
           case "empty": {
             const empty: null = value.data;
+
             return previous + String(empty);
           }
         }
@@ -204,6 +276,7 @@ export function checkPublishedGraphQLTypes(link: HttpLink): void {
   // @ts-expect-error progress views are not awaitable query handles
   const invalidAwait: PromiseLike<GraphQLProgress<ProductData>> = progress;
   // @ts-expect-error progress views do not expose promise chaining
+
   progress.then(() => undefined);
   // @ts-expect-error projections have no writer
   progress.set(latest);

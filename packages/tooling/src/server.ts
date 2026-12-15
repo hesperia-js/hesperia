@@ -11,15 +11,33 @@ import {
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import {
   createHost,
-  readBuild,
+  createTargetedHost,
   type ApplicationHost,
+  type CapturedBuild,
   type HostingAssetRecord,
   type HostingPublicFileRecord,
   type HostingRecordV1,
   type HostingRecordV2,
   type HostSelection,
+  type InProcessTargetedCapturedBuild,
+  type InProcessTargetedDeploymentCapturedBuildV4,
+  type TargetedHostResource,
 } from "@hesperia/hosting";
-import { prepareBuild, ProjectError, type BrowserBuild } from "./project.ts";
+import {
+  AmbiguousGeneratedDestinationError,
+  BROWSER_STATIC_ROUTING_ASSET,
+  BROWSER_MODULE_PRELOADS_ASSET,
+  createRetainedManagedHost,
+  readBrowserStaticRouting,
+  readCompletedBuildDirectory,
+  relativeGeneratedRequestPath,
+  snapshotHostSelection,
+} from "@hesperia/hosting/internal";
+import { prepareDevelopmentBuild, ProjectError, type BrowserBuild } from "./project.ts";
+import {
+  assertRetainedBrowserAssetDestination,
+  readRetainedManagedHistory,
+} from "./targeted-publication.ts";
 import { isMissingFile } from "./utils.ts";
 
 /** A local server handle owns its file watchers and connected development clients. */
@@ -37,20 +55,237 @@ export async function previewProject(
   port = 4173,
   selection?: HostSelection,
 ): Promise<ProjectServer> {
-  const build = await readBuild(resolve(root, ".hesperia/build"));
-  const host = await createHost(build, selection);
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port,
-    fetch: (request) => host.handle(request) ?? new Response(null, { status: 404 }),
-  });
+  const selected = snapshotHostSelection(selection);
+  const output = resolve(root, ".hesperia/build");
+  const build = await readCompletedBuildDirectory(output);
+  const resources: TargetedHostResource[] = [];
+  let server: ReturnType<typeof Bun.serve> | undefined;
+
+  try {
+    let handle: ApplicationHost["handle"] | undefined;
+
+    server = Bun.serve({
+      hostname: "127.0.0.1",
+      port,
+      fetch: (request) =>
+        handle
+          ? (handle(request) ?? new Response(null, { status: 404 }))
+          : new Response(null, { status: 503 }),
+    });
+
+    const previewOrigin = server.url.origin;
+    const previewSelection = { ...selected, applicationOrigin: previewOrigin };
+    const hasBoundOrigin =
+      selected?.applicationOrigin !== undefined ||
+      ("deployment" in build && build.deployment.version === 2);
+    const construct = async (choice: HostSelection | undefined): Promise<PreviewCapture> => {
+      if ("control" in build) {
+        if (
+          build.control.kind !== "browser" ||
+          build.control.productionTarget.declaration.runtime !== "browser" ||
+          "serverFiles" in build.inventory
+        )
+          throw new ProjectError("Preview requires a browser/static target");
+
+        const resource = await createTargetedHost(
+          build as InProcessTargetedCapturedBuild | InProcessTargetedDeploymentCapturedBuildV4,
+          choice,
+        );
+
+        resources.push(resource);
+
+        if (resource.kind !== "browser") throw new ProjectError("Preview requires a browser host");
+
+        return {
+          host: resource.host,
+          inventory: build.inventory,
+          routingInventory: build.inventory,
+        };
+      }
+
+      if ("serverFiles" in build) throw new ProjectError("Preview requires a browser build");
+
+      return { host: await createHost(build, choice), inventory: build };
+    };
+    let current: Awaited<ReturnType<typeof construct>>;
+
+    try {
+      current = await construct(hasBoundOrigin ? previewSelection : selected);
+    } catch (cause) {
+      if (hasBoundOrigin || !(cause instanceof AmbiguousGeneratedDestinationError)) throw cause;
+
+      current = await construct(previewSelection);
+    }
+
+    handle = await previewWithRetainedAssets(output, current, resources, previewOrigin);
+  } catch (cause) {
+    const failures: unknown[] = [cause];
+
+    if (server) {
+      try {
+        await server.stop(true);
+      } catch (cleanup) {
+        failures.push(cleanup);
+      }
+    }
+
+    try {
+      await closePreviewResources(resources);
+    } catch (cleanup) {
+      failures.push(cleanup);
+    }
+
+    if (failures.length > 1)
+      throw new AggregateError(failures, "Preview startup and host cleanup failed");
+
+    throw cause;
+  }
+
+  const activeServer = server;
+
   return {
-    url: server.url,
+    url: activeServer.url,
 
     async close() {
-      await server.stop(true);
+      try {
+        await activeServer.stop(true);
+      } catch (cause) {
+        try {
+          await closePreviewResources(resources);
+        } catch (cleanup) {
+          throw new AggregateError([cause, cleanup], "Preview stop and host cleanup failed");
+        }
+
+        throw cause;
+      }
+
+      await closePreviewResources(resources);
     },
   };
+}
+
+interface RetainedPreviewAsset {
+  readonly host: ApplicationHost;
+  readonly sha256: string;
+  readonly contentType: string;
+}
+
+interface PreviewInventory {
+  readonly files: ReadonlyMap<string, Blob>;
+  readonly publicFiles?: ReadonlyMap<string, Blob>;
+}
+
+interface PreviewCapture {
+  readonly host: ApplicationHost;
+  readonly inventory: PreviewInventory;
+  readonly routingInventory?: CapturedBuild;
+}
+
+async function previewWithRetainedAssets(
+  output: string,
+  { host: current, inventory, routingInventory }: PreviewCapture,
+  resources: TargetedHostResource[],
+  previewOrigin: string,
+): Promise<ApplicationHost["handle"]> {
+  const retained = new Map<string, Map<string, RetainedPreviewAsset>>();
+  const currentRoot = current.generatedAssets.root;
+  const history = await readRetainedManagedHistory(output);
+  const routing =
+    routingInventory && history.length > 0
+      ? await readBrowserStaticRouting(routingInventory)
+      : undefined;
+
+  for (const capture of history) {
+    const resource = await createRetainedManagedHost(
+      capture.inventory,
+      capture.deployment?.version === 2 ? { applicationOrigin: previewOrigin } : undefined,
+      capture.deployment,
+    );
+
+    resources.push(resource);
+
+    const root = resource.host.generatedAssets.root;
+    const absolute = root.kind === "url" ? new URL(root.href) : undefined;
+    const origin = absolute?.origin ?? "";
+    const directory = root.kind === "path" ? root.pathname : absolute!.pathname;
+    const sameRoot =
+      root.kind === "path"
+        ? currentRoot.kind === "path" && root.pathname === currentRoot.pathname
+        : currentRoot.kind === "url" && root.href === currentRoot.href;
+
+    for (const asset of capture.inventory.hosting.assets) {
+      if (
+        asset.path === BROWSER_STATIC_ROUTING_ASSET ||
+        asset.path === BROWSER_MODULE_PRELOADS_ASSET ||
+        (sameRoot && inventory.files.has(asset.path))
+      )
+        continue;
+
+      const pathname = directory + asset.path.slice(1);
+
+      assertRetainedBrowserAssetDestination(
+        routing,
+        current.mount,
+        { pathname, origin: absolute?.origin ?? previewOrigin },
+        previewOrigin,
+      );
+
+      let origins = retained.get(pathname);
+
+      if (!origins) {
+        origins = new Map();
+        retained.set(pathname, origins);
+      }
+
+      const prior = origins.get(origin);
+
+      if (prior && (prior.sha256 !== asset.sha256 || prior.contentType !== asset.contentType))
+        throw new ProjectError(
+          `Retained generated URL has conflicting bytes or media type: ${origin}${pathname}`,
+        );
+
+      origins.set(origin, {
+        host: resource.host,
+        sha256: asset.sha256,
+        contentType: asset.contentType,
+      });
+    }
+  }
+
+  return (request) => {
+    const url = new URL(request.url);
+    const origins = retained.get(url.pathname);
+    const original = origins?.get(url.origin) ?? origins?.get("");
+
+    if (!original) return current.handle(request);
+
+    const path = relativeGeneratedRequestPath(url, current.generatedAssets);
+    const mount = current.mount.pathname;
+    const publicPath =
+      mount === "/"
+        ? url.pathname
+        : url.pathname.startsWith(mount + "/")
+          ? url.pathname.slice(mount.length)
+          : undefined;
+
+    if (
+      (path !== undefined && inventory.files.has("/" + path)) ||
+      (publicPath !== undefined && inventory.publicFiles?.has(publicPath))
+    )
+      return current.handle(request);
+
+    return original.host.handle(request);
+  };
+}
+
+async function closePreviewResources(resources: readonly TargetedHostResource[]): Promise<void> {
+  const results = await Promise.allSettled(resources.map((resource) => resource.close()));
+  const failures = results.flatMap((result) =>
+    result.status === "rejected" ? [result.reason] : [],
+  );
+
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) throw new AggregateError(failures, "Preview target cleanup failed");
 }
 
 /** Development reports compilation failures without replacing the last successful application. */
@@ -129,7 +364,7 @@ export async function devProject(
       ? prepareRevision(root, signal)
       : existsSync(join(root, "hesperia.config.ts"))
         ? (await import("./project-worker-client.ts")).buildInProjectProcess(root, true, signal)
-        : prepareBuild(root, true);
+        : prepareDevelopmentBuild(root, signal);
 
   let build: BrowserBuild = await prepare();
   const initialCapture = developmentCapture(build);
@@ -193,6 +428,7 @@ export async function devProject(
 
       throw error;
     }
+
     const exact = entries.find((entry) => entry === name);
 
     if (exact !== undefined) return exact;
@@ -343,6 +579,7 @@ export async function devProject(
     const segments = projectRelativeSegments(target.path);
 
     if (segments === undefined) return [target];
+
     if (segments.length === 0)
       return [{ ...target, path: canonicalProjectRoot, identityPath: canonicalProjectRoot }];
 
@@ -849,6 +1086,7 @@ export async function devProject(
 
       if (!filterCoversTarget) return false;
       if (registration.recursive && isWithin(directory, targetPath)) return true;
+
       if (
         !targetEntryExists(target) &&
         directory === requestedDirectory &&
@@ -860,7 +1098,9 @@ export async function devProject(
         )
       )
         return true;
+
       if (target.kind === "file") return dirname(targetPath) === directory;
+
       if (targetIsPresentDirectory)
         return directory === targetPath && (!recursive || registration.recursive);
 
@@ -912,6 +1152,7 @@ export async function devProject(
         let registration: WatcherRegistration | undefined;
         const watcher = watch(directory, { recursive: requested.recursive }, (_event, filename) => {
           if (!registration || dependencyWatchers.get(directory) !== registration) return;
+
           if (filename === null) {
             rebuild();
             return;
@@ -925,6 +1166,7 @@ export async function devProject(
             rebuild();
           }
         });
+
         registration = {
           watcher,
           recursive: requested.recursive,
@@ -1010,6 +1252,7 @@ export async function devProject(
       while (pending && !closed) {
         pending = false;
         const controller = new AbortController();
+
         buildAbort = controller;
 
         try {
@@ -1233,6 +1476,7 @@ export async function devProject(
               clients.delete(controller);
             },
           });
+
           return new Response(stream, {
             headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
           });
@@ -1276,8 +1520,8 @@ export async function devProject(
       const body = await response.text();
       const clientPath = `${current.host.mount.assetPath}/client.js?publication=${encodeURIComponent(current.identity)}`;
       const html = body.replace(
-        '<script type="module" src=',
-        `<script type="module" src="${clientPath.replaceAll("&", "&amp;")}"></script><script type="module" src=`,
+        '<script type="module" crossorigin=',
+        `<script type="module" src="${clientPath.replaceAll("&", "&amp;")}"></script><script type="module" crossorigin=`,
       );
       const headers = new Headers(response.headers);
 
@@ -1423,6 +1667,7 @@ export async function devProject(
 
       if (result && !result.ok) failures.push(result.error);
       if (failures.length === 1) throw failures[0];
+
       if (failures.length)
         throw new AggregateError(failures, "Development server cleanup failed", {
           cause: failures[0],
@@ -1573,6 +1818,7 @@ function publishDevelopmentCapture(
 
 function canonicalSource(filename: string): string {
   const path = resolve(filename).replaceAll("\\", "/");
+
   return process.platform === "win32" ? path.toLowerCase() : path;
 }
 
@@ -1602,6 +1848,7 @@ function developmentFingerprint(
 function developmentClientSource(assetRoot: string): string {
   const eventsURL = JSON.stringify(`${assetRoot}/events`);
   const warningsURL = JSON.stringify(`${assetRoot}/warnings`);
+
   return `const warningsURL = ${warningsURL};
 let receivedPublication = new URL(import.meta.url).searchParams.get("publication") ?? "";
 addEventListener("hesperia:warning", event => { if (typeof event.detail === "string") void fetch(warningsURL, { method: "POST", body: event.detail }).catch(() => {}); });

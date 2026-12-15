@@ -80,13 +80,38 @@ test("public capture rejects swaps before canonical resolution and final byte op
       join(root, "src", "routes", "+page.tsx"),
       "export default function Home() { return <main>Public file host</main>; }\n",
     );
-    await native.writeFile(join(root, "hesperia.config.json"), JSON.stringify({ mountURL: "/" }));
+    await native.writeFile(
+      join(root, "src", "routes", "+route.ts"),
+      [
+        'import { route } from "hesperia/routing";',
+        "",
+        "export default route({",
+        "  render: {",
+        '    clientRender: "required",',
+        '    ssr: "forbidden",',
+        '    stream: "forbidden",',
+        '    ssg: "forbidden",',
+        '    hydration: "forbidden",',
+        "  },",
+        "});",
+        "",
+      ].join("\n"),
+    );
+
+    await native.writeFile(
+      join(root, "hesperia.config.json"),
+      JSON.stringify({
+        mountURL: "/",
+        target: { version: 1, runtime: "browser", profile: "static" },
+      }),
+    );
 
     const publicRoot = join(root, "public");
     const directory = join(publicRoot, "swap");
     const savedDirectory = join(root, "saved-source");
     const savedFile = join(root, "saved-file.bin");
     const outsideRoot = await native.mkdtemp(`${root}-outside-`);
+
     outside = outsideRoot;
 
     await native.mkdir(publicRoot);
@@ -168,6 +193,7 @@ test("public capture rejects swaps before canonical resolution and final byte op
     ): T {
       spySetupUncertain = true;
       const spy = create();
+
       spies.push({ spy, restored });
       activeSpies++;
       spySetupUncertain = false;
@@ -184,6 +210,7 @@ test("public capture rejects swaps before canonical resolution and final byte op
         () => spyOn(filesystem, "readFile"),
         () => filesystem.readFile === native.readFile,
       );
+
       readSpy.mockImplementation(((...args: Parameters<typeof filesystem.readFile>) => {
         if (!armed() || typeof args[0] !== "string" || !fixtureTarget(args[0]))
           return Reflect.apply(native.readFile, native, args);
@@ -204,6 +231,7 @@ test("public capture rejects swaps before canonical resolution and final byte op
         () => spyOn(filesystem, "open"),
         () => filesystem.open === native.open,
       );
+
       openSpy.mockImplementation(((...args: Parameters<typeof filesystem.open>) => {
         if (!fixtureTarget(args[0])) return Reflect.apply(native.open, native, args);
 
@@ -226,6 +254,7 @@ test("public capture rejects swaps before canonical resolution and final byte op
                 () => spyOn(handle, "close"),
                 () => handle.close === originalClose,
               );
+
               closeHandle.mockImplementation(((...closeArgs: Parameters<typeof handle.close>) =>
                 Reflect.apply(originalClose, handle, closeArgs).then(() => {
                   if (!handleClosed) {
@@ -243,6 +272,7 @@ test("public capture rejects swaps before canonical resolution and final byte op
                   () => spyOn(handle, "readFile"),
                   () => handle.readFile === originalRead,
                 );
+
                 readHandle.mockImplementation(((...readArgs: unknown[]) => {
                   outsideReads++;
                   return Reflect.apply(originalRead, handle, readArgs);
@@ -316,12 +346,14 @@ test("public capture rejects swaps before canonical resolution and final byte op
         () => spyOn(filesystem, "readdir"),
         () => filesystem.readdir === native.readdir,
       );
+
       readdirSpy.mockImplementation(((...args: Parameters<typeof filesystem.readdir>) => {
         if (!matches(args[0], directory) && !matches(args[0], canonicalDirectory))
           return Reflect.apply(native.readdir, native, args);
 
         return (async () => {
           const result = await Reflect.apply(native.readdir, native, args);
+
           listed = true;
           return result;
         })();
@@ -332,6 +364,7 @@ test("public capture rejects swaps before canonical resolution and final byte op
         () => spyOn(filesystem, "lstat"),
         () => filesystem.lstat === native.lstat,
       );
+
       lstatSpy.mockImplementation(((...args: Parameters<typeof filesystem.lstat>) => {
         if (
           !listed ||
@@ -479,6 +512,7 @@ test("public capture rejects swaps before canonical resolution and final byte op
     },
     () => {
       if (!outside) return;
+
       if (
         !serverStopped ||
         spySetupUncertain ||

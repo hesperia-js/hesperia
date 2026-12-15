@@ -15,6 +15,7 @@ type NativeSubscriptionProps = {
 const subscriptionParameters = new URLSearchParams(globalThis.location.search);
 const subscriptionModeParameter = subscriptionParameters.get("subscription-mode");
 const incrementalMode = subscriptionParameters.get("incremental-mode");
+
 if (incrementalMode !== null && incrementalMode !== "progress")
   throw new Error(`Unsupported browser GraphQL incremental mode: ${incrementalMode}`);
 
@@ -122,6 +123,7 @@ function SubscriptionLifecycleJourney() {
 function IncrementalJourney() {
   const board = api.incrementalBoard({}, {});
   const progress = board.project();
+
   return (
     <main>
       <output data-testid="incremental-query-status">{board.status()}</output>
@@ -137,7 +139,9 @@ function IncrementalJourney() {
 export default function GraphQLNative() {
   if (incrementalMode === "progress") return <IncrementalJourney />;
   if (subscriptionMode === "events") return <SubscriptionEventsJourney />;
+
   if (subscriptionMode === "reset" || subscriptionMode === "dispose")
     return <SubscriptionLifecycleJourney />;
+
   throw new Error("The GraphQL fixture requires a subscription mode");
 }

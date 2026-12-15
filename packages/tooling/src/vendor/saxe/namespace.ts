@@ -416,6 +416,11 @@ class NamespaceResolver_ implements SaxHandler, NamespaceResolver {
   comment?(text: string) {
     return this.handler_.comment!(text);
   }
+
+  /** @internal */
+  textRunBoundary(): void {
+    this.handler_.textRunBoundary?.();
+  }
   /** @internal */
   startCDataSection?(): void {
     return this.handler_.startCDataSection?.();

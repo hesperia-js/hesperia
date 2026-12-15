@@ -113,6 +113,7 @@ test("an incomplete incremental response does not become a successful query resu
 
   try {
     const store = graph.api.query({});
+
     await expect(store.ready).rejects.toBeInstanceOf(Error);
     expect(observeQueryProgress(store).capture().status).toBe("failed");
   } finally {
@@ -138,6 +139,7 @@ test("incremental multipart frames reach query progress over HTTP", async () => 
             pending: [{ id: "detail", path: ["board"], label: "detail" }],
             hasNext: true,
           };
+
           controller.enqueue(
             encoder.encode(
               `--${boundary}\r\nContent-Type: application/json; charset=utf-8\r\n\r\n${JSON.stringify(initial)}\r\n--${boundary}\r\n`,
@@ -149,6 +151,7 @@ test("incremental multipart frames reach query progress over HTTP", async () => 
               completed: [{ id: "detail" }],
               hasNext: false,
             };
+
             controller.enqueue(
               encoder.encode(
                 `Content-Type: application/json; charset=utf-8\r\n\r\n${JSON.stringify(final)}\r\n--${boundary}--\r\n`,
@@ -158,6 +161,7 @@ test("incremental multipart frames reach query progress over HTTP", async () => 
           };
         },
       });
+
       return new Response(body, {
         headers: {
           "content-type": `multipart/mixed; boundary="${boundary}"; incrementalSpec=v0.2`,
@@ -225,6 +229,7 @@ test("a real deferred GraphQL resolver streams before query completion", async (
   let queries = 0;
   let details = 0;
   const board = schema.getType("Board");
+
   if (!isObjectType(board)) throw new Error("Expected the fixture Board type");
   schema.getQueryType()!.getFields().board!.resolve = () => {
     queries += 1;
@@ -246,6 +251,7 @@ test("a real deferred GraphQL resolver streams before query completion", async (
         schema,
         document: parse(input.query),
       });
+
       if (!("initialResult" in result)) return Response.json(result);
 
       const body = new ReadableStream<Uint8Array>({
@@ -256,6 +262,7 @@ test("a real deferred GraphQL resolver streams before query completion", async (
                 `--${boundary}\r\nContent-Type: application/json; charset=utf-8\r\n\r\n${JSON.stringify(result.initialResult)}\r\n--${boundary}\r\n`,
               ),
             );
+
             for await (const next of result.subsequentResults) {
               controller.enqueue(
                 encoder.encode(
@@ -263,12 +270,14 @@ test("a real deferred GraphQL resolver streams before query completion", async (
                 ),
               );
             }
+
             controller.close();
           } catch (cause) {
             controller.error(cause);
           }
         },
       });
+
       return new Response(body, {
         headers: {
           "content-type": `multipart/mixed; boundary="${boundary}"; incrementalSpec=v0.2`,

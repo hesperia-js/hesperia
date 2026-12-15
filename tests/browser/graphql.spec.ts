@@ -188,6 +188,7 @@ async function renderedJson(locator: Locator): Promise<unknown> {
 
 async function disposeGraphQLFixtureInBrowser(): Promise<void> {
   const fixture = (globalThis as unknown as GraphQLBrowserControls).graphqlFixture;
+
   if (!fixture) throw new Error("The GraphQL browser fixture is unavailable");
   await fixture.dispose();
 }
@@ -230,6 +231,7 @@ test("compiled GraphQL incremental progress remains visible while the request is
   const gate = { gate: "incremental-streamed-details" };
   const isIncremental = (candidate: Request) =>
     new URL(candidate.url()).pathname === "/__graphql-native/graphql-incremental";
+
   page.on("pageerror", (error) => errors.push(error.message));
   page.on("request", (candidate) => {
     if (isIncremental(candidate)) requests.push(candidate);
@@ -247,6 +249,7 @@ test("compiled GraphQL incremental progress remains visible while the request is
     "subscription-ws": state.graphqlWsUrl,
     "incremental-mode": "progress",
   });
+
   try {
     await page.goto(`/graphql?${search}`, { waitUntil: "domcontentloaded" });
     await expect(page.getByTestId("incremental-data-state")).toHaveText("streaming");
@@ -262,8 +265,10 @@ test("compiled GraphQL incremental progress remains visible while the request is
       ...gate,
       phase: "started",
     });
+
     expect(started).toMatchObject({ started: 1, aborted: 0, completed: 0, pending: true });
     const beforeRelease = await control<NativeState>(request, session, "state");
+
     expect(beforeRelease.resolverCalls.incrementalBoard).toBe(1);
     expect(beforeRelease.incrementalTransport).toEqual({
       started: 1,
@@ -275,6 +280,7 @@ test("compiled GraphQL incremental progress remains visible while the request is
     expect(finished).toHaveLength(0);
     expect(failed).toHaveLength(0);
     const response = await requests[0]!.response();
+
     expect(response?.status()).toBe(200);
     await control(request, session, "release", "POST", gate);
     await expect(page.locator("html")).toHaveAttribute("data-ready", "true");
@@ -294,6 +300,7 @@ test("compiled GraphQL incremental progress remains visible while the request is
         ],
       },
     };
+
     expect(await renderedJson(page.getByTestId("incremental-progress-value"))).toMatchObject({
       dataState: "complete",
       data,
@@ -310,14 +317,17 @@ test("compiled GraphQL incremental progress remains visible while the request is
     ).toBe(1);
     await expect.poll(() => finished.length + failed.length).toBe(1);
     expect(requests).toHaveLength(1);
+
     if (failed.length > 0) {
       expect(browserName).toBe("chromium");
       expect(failed[0]!.failure()?.errorText).toBe("net::ERR_ABORTED");
     }
+
     await expect(page.locator("html")).not.toHaveAttribute("data-fault");
     expect(errors).toEqual([]);
   } finally {
     await control(request, session, "release", "POST", gate).catch(() => undefined);
+
     if (!page.isClosed()) {
       await page.evaluate(async () => {
         await (globalThis as unknown as GraphQLBrowserControls).graphqlFixture?.dispose();

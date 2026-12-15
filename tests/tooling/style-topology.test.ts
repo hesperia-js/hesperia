@@ -18,7 +18,7 @@ afterEach(async () => {
   }
 });
 
-test("static preload sees conditional component CSS while direct owners stay separate", async () => {
+test("static preload follows a captured ESM bridge while direct owners stay separate", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-style-topology-"));
 
   roots.push(root);
@@ -30,6 +30,7 @@ test("static preload sees conditional component CSS while direct owners stay sep
   const app = join(root, "app.tsx");
   const reversed = join(root, "reversed.tsx");
   const card = join(root, "src", "Card.tsx");
+  const bridge = join(root, "src", "card-bridge.mjs");
   const badge = join(root, "src", "Badge.tsx");
 
   await writeFile(join(root, "src", "card.css"), ".card{color:red}");
@@ -38,10 +39,14 @@ test("static preload sees conditional component CSS while direct owners stay sep
 
   await writeFile(join(root, "src", "badge.css"), ".badge{color:blue}");
 
+  await writeFile(bridge, 'export { Card } from "./Card.tsx";');
+
+  await writeFile(join(root, "src", "card-bridge.d.mts"), 'export { Card } from "./Card.tsx";');
+
   const sources = new Map([
     [
       app,
-      'import { Card } from "./src/Card.tsx"; import { Badge } from "./src/Badge.tsx"; export default function App() { return <div><Card/><Badge/></div>; }',
+      'import { Card } from "./src/card-bridge.mjs"; import { Badge } from "./src/Badge.tsx"; export default function App() { return <div><Card/><Badge/></div>; }',
     ],
     [
       reversed,
@@ -63,6 +68,10 @@ test("static preload sees conditional component CSS while direct owners stay sep
   expect(
     compilation.checking.diagnostics.filter((item) => item.severity === "error"),
   ).toStrictEqual([]);
+
+  expect(resolution.resolve(app, "./src/card-bridge.mjs").kind).toBe("resolved");
+
+  expect(resolution.resolve(bridge, "./Card.tsx").kind).toBe("resolved");
 
   const bundled = await bundleCssRoots(root, prepared.styles, [], pipeline);
   const topology = buildStyleTopology(

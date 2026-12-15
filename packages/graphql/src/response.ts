@@ -117,6 +117,7 @@ class ResponseCapture<TData> implements GraphQLResponseCapture<TData>, ResponseC
     this.callerContextValue =
       callerContext === undefined ? undefined : Reflect.get(callerContext, captureContextKey);
     const captureContext: ApolloLink.OperationContext = {};
+
     Reflect.set(captureContext, captureContextKey, this);
     this.context = captureContext;
   }
@@ -275,6 +276,7 @@ export function createResponseCaptureLink(): GraphQLResponseCaptureLink {
     const issuedCapture =
       typeof candidate === "object" && candidate !== null ? captures.get(candidate) : undefined;
     const capture = issuedCapture?.isActive() ? issuedCapture : undefined;
+
     capture?.recordLinkStart();
 
     const downstream = (() => {
@@ -282,6 +284,7 @@ export function createResponseCaptureLink(): GraphQLResponseCaptureLink {
         if (capture !== undefined) {
           operation.setContext((previous) => {
             const forwardedContext = { ...previous };
+
             Reflect.set(forwardedContext, captureContextKey, capture.callerContextValue);
             return forwardedContext;
           });
@@ -313,6 +316,7 @@ export function createResponseCaptureLink(): GraphQLResponseCaptureLink {
     link,
     createCapture<TData = unknown>(callerContext?: ApolloLink.OperationContext) {
       const capture = new ResponseCapture<TData>(callerContext);
+
       captures.set(capture, capture);
       return capture;
     },
@@ -361,6 +365,16 @@ export function createGraphQLResultError<TData = unknown>(
       writable: false,
     });
   }
+
+  return error;
+}
+
+export function createGraphQLCacheMissError(): GraphQLResultError {
+  const error = createGraphQLResultError(
+    "The Apollo cache does not contain a complete result for fetchPolicy cache-only",
+  );
+
+  error.name = "GraphQLCacheMissError";
 
   return error;
 }

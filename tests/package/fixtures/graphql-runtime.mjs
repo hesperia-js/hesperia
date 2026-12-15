@@ -171,6 +171,8 @@ const [
   http,
   subscriptions,
   apolloErrors,
+  apollo,
+  hesperia,
   graphqlLanguage,
   aeolia,
   hesperiaRuntime,
@@ -184,6 +186,8 @@ const [
   import("@apollo/client/link/http"),
   import("@apollo/client/link/subscriptions"),
   import("@apollo/client/errors"),
+  import("@apollo/client"),
+  import("hesperia"),
   import("graphql"),
   import("aeolia"),
   import("hesperia/runtime"),
@@ -209,8 +213,8 @@ const { HttpLink } = http;
 const { GraphQLWsLink } = subscriptions;
 const { CombinedGraphQLErrors } = apolloErrors;
 const { parse } = graphqlLanguage;
-const { affects, createGraph, defineContract, subscribe } = aeolia;
-const { mount, defineComponent, bindImported, text } = hesperiaRuntime;
+const { affects, createGraph, createQuery, defineContract, subscribe } = aeolia;
+const { mount, defineComponent, bindImported, registerNativeQueryProfile, text } = hesperiaRuntime;
 const { withAeolia } = hesperiaAeolia;
 const { Window } = happyDom;
 const { createClient } = graphqlWs;
@@ -297,6 +301,7 @@ async function readFixtureState() {
 /** @param {string} route @param {string} session @param {string} id @param {{ method?: string, query?: Record<string, string>, body?: unknown }} [options] */
 async function requestSubscriptionControl(route, session, id, options = {}) {
   const url = new URL(`${controlUrl}/${route}`);
+
   url.searchParams.set("session", session);
   url.searchParams.set("id", id);
 
@@ -338,6 +343,574 @@ function readFixtureInstanceId(extensions) {
 
 /** @type {Record<string, unknown> | undefined} */
 let report;
+
+async function checkNativeCacheContract() {
+  const cache = new apollo.InMemoryCache();
+  const originalWatch = cache.watch;
+  /** @type {{ query: unknown, optimistic?: boolean, immediate?: boolean }[]} */
+  const registrations = [];
+  let requests = 0;
+  let incomplete = 0;
+  let callbackCount = 0;
+  let disposalCount = 0;
+
+  cache.watch = function (options) {
+    registrations.push({
+      query: options.query,
+      optimistic: options.optimistic,
+      immediate: options.immediate,
+    });
+    const callback = options.callback;
+    const dispose = Reflect.apply(originalWatch, this, [
+      {
+        ...options,
+        callback(...args) {
+          callbackCount++;
+
+          if (args[0]?.complete === false) incomplete++;
+          return Reflect.apply(callback, this, args);
+        },
+      },
+    ]);
+
+    return () => {
+      disposalCount++;
+      return dispose();
+    };
+  };
+  const client = createGraphQLClient({
+    link: new HttpLink({
+      uri: graphqlUrl,
+      fetch: new Proxy(globalThis.fetch, {
+        apply(target, receiver, args) {
+          requests++;
+          return Reflect.apply(target, receiver, args);
+        },
+      }),
+    }),
+    nativeCache: { cache },
+  });
+  const rejected = new Error("Cache validator rejected the current result");
+  const obsolete = new Error("Cache validator rejected the superseded result");
+  /** @type {PromiseWithResolvers<never>} */
+  const pending = Promise.withResolvers();
+  let started = false;
+  const query = client.query({
+    name: "installed-runtime.cache-registration",
+    document: partialDocument,
+    key: () => "cached-partial",
+    validation: {
+      output: {
+        "~standard": {
+          version: 1,
+          vendor: "installed-consumer",
+          validate(value) {
+            if (
+              typeof value === "object" &&
+              value !== null &&
+              "data" in value &&
+              typeof value.data === "object" &&
+              value.data !== null &&
+              "partial" in value.data &&
+              typeof value.data.partial === "object" &&
+              value.data.partial !== null &&
+              "ok" in value.data.partial &&
+              typeof value.data.partial.ok === "string"
+            ) {
+              if (value.data.partial.ok === "pending") {
+                started = true;
+                return pending.promise;
+              }
+
+              if (value.data.partial.ok === "rejected") return Promise.reject(rejected);
+
+              return { value: `bound:${value.data.partial.ok}` };
+            }
+
+            return { issues: [{ message: "Expected partial.ok" }] };
+          },
+        },
+      },
+    },
+  });
+  const contract = defineContract({ namespace: "installed-cache", operations: { query } });
+  const graph = createGraph({ contract });
+  const imported = withAeolia(graph, contract);
+  const window = new Window({ url: "https://installed-graphql.test/" });
+  const siblingWindow = new Window({ url: "https://installed-graphql.test/" });
+  /** @type {import("hesperia").DataBindingBootstrap} */
+  const dataBinding = {
+    application: hesperia.createDataApplication(),
+    security: () => ({ kind: "none" }),
+  };
+  /** @param {import("happy-dom").Window} target */
+  const mountConsumer = (target) => {
+    /** @type {{ view?: ReturnType<typeof imported.query> }} */
+    const mounted = {};
+    const Consumer = defineComponent((owner) => {
+      const api = /** @type {typeof imported} */ (bindImported(owner, imported));
+      const view = api.query({});
+
+      mounted.view = view;
+      return text(owner, () => view.value() ?? "pending");
+    });
+    const application = mount(
+      /** @type {Element} */ (/** @type {unknown} */ (target.document.body)),
+      Consumer,
+      {},
+      { dataBinding },
+    );
+
+    return { application, view: mounted.view };
+  };
+  /** @type {ReturnType<typeof mountConsumer> | undefined} */
+  let first;
+  /** @type {ReturnType<typeof mountConsumer> | undefined} */
+  let sibling;
+  /** @type {unknown[]} */
+  const failures = [];
+  let receipt;
+  /** @param {() => boolean} predicate @param {string} label */
+  const awaitCondition = async (predicate, label) => {
+    const deadline = Date.now() + 5_000;
+
+    while (!predicate()) {
+      if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${label}`);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
+
+  try {
+    first = mountConsumer(window);
+    const view = first.view;
+
+    if (!view) throw new Error("The installed Hesperia component did not bind its query");
+
+    assert.equal(await view.ready, "bound:partial-ok");
+    sibling = mountConsumer(siblingWindow);
+    const survivor = sibling.view;
+
+    if (!survivor) throw new Error("The second root did not bind the shared query");
+
+    assert.equal(await survivor.ready, "bound:partial-ok");
+    await Promise.all([first.application.settled(), sibling.application.settled()]);
+    assert.equal(requests, 1);
+    assert.equal(registrations.length, 1);
+    assert.equal(registrations[0].query, partialDocument);
+    assert.equal(registrations[0].optimistic, false);
+    assert.equal(registrations[0].immediate, true);
+    const raw = view.source;
+
+    if (!raw) throw new Error("The installed Hesperia query has no raw source");
+    assert.equal(graph.at(raw.key).value, raw.value);
+    assert.equal(survivor.source?.value, raw.value);
+    const original = raw.value.get();
+
+    assert.ok(original?.data);
+    assert.equal(original.data.partial.ok, "partial-ok");
+    assert.ok(original.errors?.length);
+    assert.equal(view.error(), undefined);
+    const previousError = console.error;
+    /** @type {unknown[]} */
+    const diagnostics = [];
+
+    try {
+      console.error = (...args) => {
+        if (args.length === 1 && (args[0] === rejected || args[0] === obsolete)) {
+          diagnostics.push(args[0]);
+          return;
+        }
+
+        Reflect.apply(previousError, console, args);
+      };
+      cache.writeQuery({
+        query: partialDocument,
+        variables: {},
+        data: { partial: { ok: "pending", broken: null } },
+      });
+      await awaitCondition(() => started, "pending cache validation");
+      cache.writeQuery({
+        query: partialDocument,
+        variables: {},
+        data: { partial: { ok: "rejected", broken: null } },
+      });
+      await awaitCondition(() => view.observationIssue()?.kind === "processing", "cache rejection");
+      const processing = view.observationIssue();
+
+      assert.ok(processing?.kind === "processing");
+      assert.equal(processing.phase, "validation");
+      assert.equal(processing.cause, rejected);
+      assert.equal(survivor.observationIssue(), processing);
+      pending.reject(obsolete);
+      started = false;
+      await pending.promise.catch(() => undefined);
+      await Promise.all([first.application.settled(), sibling.application.settled()]);
+      assert.equal(view.observationIssue(), processing);
+      assert.equal(survivor.observationIssue(), processing);
+      assert.equal(diagnostics.length, 1);
+      assert.equal(diagnostics[0], rejected);
+      assert.equal(raw.value.get(), original);
+      assert.equal(view.value(), "bound:partial-ok");
+      assert.equal(survivor.value(), "bound:partial-ok");
+      assert.equal(view.error(), undefined);
+      assert.equal(survivor.error(), undefined);
+      assert.equal(window.document.body.textContent, "bound:partial-ok");
+      assert.equal(siblingWindow.document.body.textContent, "bound:partial-ok");
+    } finally {
+      console.error = previousError;
+      if (started) pending.reject(obsolete);
+    }
+
+    cache.writeQuery({
+      query: partialDocument,
+      variables: {},
+      // @ts-expect-error Deliberately violate the query document to exercise cache validation.
+      data: { partial: { ok: 123, broken: null } },
+    });
+    await awaitCondition(() => view.observationIssue()?.kind === "schema", "invalid cache issue");
+    assert.equal(raw.value.get(), original);
+    assert.equal(view.value(), "bound:partial-ok");
+    assert.equal(view.error(), undefined);
+    assert.equal(window.document.body.textContent, "bound:partial-ok");
+    const issue = view.observationIssue();
+
+    assert.equal(issue?.kind, "schema");
+    assert.equal(survivor.observationIssue(), issue);
+    assert.equal(siblingWindow.document.body.textContent, "bound:partial-ok");
+    await first.application.dispose();
+    first = undefined;
+    assert.equal(disposalCount, 0);
+    const beforeEviction = incomplete;
+
+    assert.equal(cache.evict({ id: "ROOT_QUERY", fieldName: "partial" }), true);
+    await awaitCondition(() => incomplete > beforeEviction, "incomplete diff after root disposal");
+    await sibling.application.settled();
+    assert.equal(survivor.observationIssue(), issue);
+    assert.equal(raw.value.get(), original);
+    assert.equal(survivor.value(), "bound:partial-ok");
+    assert.equal(survivor.error(), undefined);
+    assert.equal(siblingWindow.document.body.textContent, "bound:partial-ok");
+    cache.writeQuery({
+      query: partialDocument,
+      variables: {},
+      data: { partial: { ok: "external-cache", broken: null } },
+    });
+    await awaitCondition(() => survivor.value() === "bound:external-cache", "valid cache value");
+    await sibling.application.settled();
+    const committed = raw.value.get();
+
+    assert.ok(committed?.data);
+    assert.equal(committed.data.partial.ok, "external-cache");
+    assert.equal(Object.hasOwn(committed, "errors"), false);
+    assert.equal(Object.hasOwn(committed, "extensions"), false);
+    assert.equal(await survivor.ready, "bound:external-cache");
+    assert.equal(survivor.observationIssue(), undefined);
+    assert.equal(survivor.error(), undefined);
+    assert.equal(siblingWindow.document.body.textContent, "bound:external-cache");
+    await sibling.application.dispose();
+    sibling = undefined;
+    assert.equal(disposalCount, 1);
+    const callbacksAtClose = callbackCount;
+
+    cache.writeQuery({
+      query: partialDocument,
+      variables: {},
+      data: { partial: { ok: "after-close", broken: null } },
+    });
+    await Promise.resolve();
+    assert.equal(callbackCount, callbacksAtClose);
+    assert.equal(raw.value.get(), committed);
+    receipt = {
+      sharedRaw: true,
+      sharedIssue: true,
+      validationDiagnostics: diagnostics.length,
+      incompleteAfterFirstClose: incomplete > beforeEviction,
+      requests,
+      invalidRetained: true,
+      recoveredRaw: committed.data.partial.ok,
+      recoveredView: "bound:external-cache",
+      watchRegistrations: registrations.length,
+      watchDisposals: disposalCount,
+      postCloseCallbacks: callbackCount - callbacksAtClose,
+      ownerClosed: true,
+      postCloseRetained: true,
+    };
+  } catch (cause) {
+    failures.push(cause);
+  }
+
+  for (const close of [
+    () => first?.application.dispose(),
+    () => sibling?.application.dispose(),
+    () => graph.dispose(),
+    () => client.stop(),
+    () => siblingWindow.close(),
+    () => window.close(),
+  ]) {
+    try {
+      await close();
+    } catch (cause) {
+      failures.push(cause);
+    }
+  }
+
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) throw new AggregateError(failures, "Installed cache check failed");
+
+  assert.ok(receipt);
+  return receipt;
+}
+
+async function checkBorrowedQueryRetirement() {
+  const window = new Window({ url: "https://installed-borrowed-query.test/" });
+  const heldContainer = window.document.createElement("div");
+  const siblingContainer = window.document.createElement("div");
+
+  window.document.body.append(heldContainer, siblingContainer);
+
+  /** @type {PromiseWithResolvers<string>} */
+  const original = Promise.withResolvers();
+  /** @type {PromiseWithResolvers<AbortSignal>} */
+  const originalStarted = Promise.withResolvers();
+  /** @type {PromiseWithResolvers<string>} */
+  const siblingResult = Promise.withResolvers();
+  /** @type {PromiseWithResolvers<void>} */
+  const siblingStarted = Promise.withResolvers();
+  /** @type {string[]} */
+  const calls = [];
+  const definition = createQuery({
+    name: "installed-borrowed-query",
+    key: (/** @type {string} */ input) => "installed-borrowed-query/" + input,
+    fetch(input, { abortSignal }) {
+      calls.push(input);
+
+      if (input === "held") {
+        originalStarted.resolve(abortSignal);
+
+        return original.promise;
+      }
+
+      if (input === "sibling") {
+        siblingStarted.resolve();
+
+        return siblingResult.promise;
+      }
+
+      return Promise.resolve("value:" + input);
+    },
+  });
+  const query = registerNativeQueryProfile(definition, {
+    output: {
+      "~standard": {
+        version: 1,
+        vendor: "installed-borrowed-query",
+        validate: (/** @type {unknown} */ value) =>
+          typeof value === "string" ? { value } : { issues: [{ message: "Expected text" }] },
+      },
+    },
+  });
+  const contract = defineContract({
+    namespace: "installed-borrowed-query",
+    operations: { query },
+  });
+  const graph = createGraph({ contract });
+  const imported = withAeolia(graph, contract);
+
+  /**
+   * @typedef {{
+   *   api?: typeof imported,
+   *   view?: ReturnType<typeof imported.query>
+   * }} QueryBinding
+   */
+
+  /** @type {QueryBinding} */
+  const firstBinding = {};
+  /** @type {QueryBinding} */
+  const siblingBinding = {};
+  /** @type {import("hesperia/runtime").MountedApplication | undefined} */
+  let first;
+  /** @type {import("hesperia/runtime").MountedApplication | undefined} */
+  let sibling;
+  /** @type {unknown[]} */
+  const failures = [];
+  let observation;
+
+  /**
+   * @param {Element} container
+   * @param {string} input
+   * @param {QueryBinding} binding
+   * @param {AbortSignal} [abortSignal]
+   */
+  function mountQuery(container, input, binding, abortSignal) {
+    const Consumer = defineComponent((owner) => {
+      const api = /** @type {typeof imported} */ (bindImported(owner, imported));
+      const view = abortSignal ? api.query(input, { abortSignal }) : api.query(input);
+
+      binding.api = api;
+      binding.view = view;
+
+      return text(owner, () => view.value() ?? "pending");
+    });
+
+    return mount(
+      container,
+      Consumer,
+      {},
+      {
+        dataBinding: {
+          application: hesperia.createDataApplication(),
+          security: () => ({ kind: "none" }),
+        },
+      },
+    );
+  }
+
+  try {
+    const caller = new AbortController();
+
+    first = mountQuery(
+      /** @type {Element} */ (/** @type {unknown} */ (heldContainer)),
+      "held",
+      firstBinding,
+      caller.signal,
+    );
+
+    const held = firstBinding.view;
+
+    if (!held) throw new Error("The installed first component did not acquire its Query");
+
+    assert.equal(held.graph, graph.id);
+
+    const readiness = held.ready.then(
+      () => ({ status: "fulfilled", name: undefined }),
+      (/** @type {unknown} */ reason) => ({
+        status: "rejected",
+        name: reason instanceof Error ? reason.name : undefined,
+      }),
+    );
+    const originalSignal = await originalStarted.promise;
+
+    sibling = mountQuery(
+      /** @type {Element} */ (/** @type {unknown} */ (siblingContainer)),
+      "sibling",
+      siblingBinding,
+    );
+
+    const live = siblingBinding.view;
+    const siblingApi = siblingBinding.api;
+
+    if (!live || !siblingApi)
+      throw new Error("The installed sibling component did not bind its Query");
+
+    assert.equal(live.graph, graph.id);
+
+    const siblingReady = live.ready;
+
+    void siblingReady.catch(() => undefined);
+    await siblingStarted.promise;
+
+    const nextTurn = () => new Promise((resolve) => setImmediate(() => resolve(undefined)));
+
+    assert.equal(await Promise.race([readiness, nextTurn()]), undefined);
+    const close = first.dispose(new Error("Close the installed Query view"));
+    let closeSettled = false;
+
+    void close.then(
+      () => {
+        closeSettled = true;
+      },
+      () => {
+        closeSettled = true;
+      },
+    );
+
+    const outcome = await Promise.race([readiness, nextTurn()]);
+
+    assert.ok(outcome);
+    assert.equal(outcome.status, "rejected");
+    assert.equal(outcome.name, "AbortError");
+    assert.equal(closeSettled, false);
+    const abortedAtViewClose = originalSignal.aborted;
+
+    assert.equal(abortedAtViewClose, false);
+    const reason = new Error("Cancel the installed caller's original request");
+
+    caller.abort(reason);
+    assert.equal(originalSignal.aborted, true);
+    assert.equal(originalSignal.reason, reason);
+
+    siblingResult.resolve("value:sibling");
+
+    const whileHeld = await siblingReady;
+
+    assert.equal(whileHeld, "value:sibling");
+    await sibling.settled();
+
+    const renderedSibling = siblingContainer.textContent;
+    const closeSettledBeforeRelease = closeSettled;
+
+    assert.equal(renderedSibling, "value:sibling");
+    assert.equal(closeSettledBeforeRelease, false);
+    assert.deepEqual(calls, ["held", "sibling"]);
+
+    original.resolve("original provider finished");
+    await close;
+
+    const callerOutcome = outcome.status;
+    const afterClose = await siblingApi.query("after-close").ready;
+
+    assert.equal(callerOutcome, "rejected");
+    assert.equal(afterClose, "value:after-close");
+    assert.deepEqual(calls, ["held", "sibling", "after-close"]);
+
+    observation = {
+      callerOutcome,
+      callerError: outcome.name,
+      abortedAtViewClose,
+      providerAborted: originalSignal.aborted,
+      providerReasonPreserved: originalSignal.reason === reason,
+      closeSettledBeforeRelease,
+      whileHeld,
+      renderedSibling,
+      afterClose,
+      calls,
+    };
+  } catch (cause) {
+    failures.push(cause);
+  }
+
+  original.resolve("released during cleanup");
+  siblingResult.resolve("released during cleanup");
+
+  const disposal = await Promise.allSettled([
+    Promise.resolve().then(() => first?.dispose()),
+    Promise.resolve().then(() => sibling?.dispose()),
+  ]);
+
+  for (const result of disposal) {
+    if (result.status === "rejected") failures.push(result.reason);
+  }
+
+  try {
+    await graph.retire();
+  } catch (cause) {
+    failures.push(cause);
+  }
+
+  try {
+    await window.happyDOM.close();
+  } catch (cause) {
+    failures.push(cause);
+  }
+
+  if (failures.length === 1) throw failures[0];
+
+  if (failures.length > 1)
+    throw new AggregateError(failures, "The installed borrowed Query or its cleanup failed");
+
+  assert.ok(observation);
+  return observation;
+}
 
 async function checkNativeSubscriptionContract() {
   const session = "installed-graphql-subscription";
@@ -596,7 +1169,7 @@ async function checkInstalledIncrementalQuery() {
     isObjectType,
   } = graphqlLanguage;
   const baseSchema = buildSchema(
-    "type Query { board: Board! } type Board { id: ID!, detail: String! }",
+    "type Query { board(initial: ID!): Board! } type Board { id: ID!, detail: String! } type Mutation { revise(initial: ID!): String! }",
   );
   const schema = new GraphQLSchema({
     ...baseSchema.toConfig(),
@@ -604,32 +1177,62 @@ async function checkInstalledIncrementalQuery() {
   });
   const board = schema.getType("Board");
   const boardField = schema.getQueryType()?.getFields().board;
-  if (!isObjectType(board) || !boardField) throw new Error("Missing incremental fixture fields");
+
+  const reviseField = schema.getMutationType()?.getFields().revise;
+
+  if (!isObjectType(board) || !boardField || !reviseField)
+    throw new Error("Missing incremental fixture fields");
+
   let release = () => {};
   const gate = new Promise((resolve) => {
     release = () => resolve(undefined);
   });
   let queryCalls = 0;
   let deferredCalls = 0;
-  boardField.resolve = () => {
+  let mutationCalls = 0;
+  let detail = "resolved";
+  /** @type {string[]} */
+  const received = [];
+
+  reviseField.resolve = (_source, { initial }) => {
+    mutationCalls += 1;
+    detail = "updated " + initial;
+    return detail;
+  };
+
+  boardField.resolve = (_source, { initial }) => {
     queryCalls += 1;
-    return { id: "installed" };
+    return { id: initial };
   };
   board.getFields().detail.resolve = async () => {
     deferredCalls += 1;
     await gate;
-    return "resolved";
+    return detail;
   };
   const server = createServer(async (request, response) => {
     try {
       let body = "";
+
       request.setEncoding("utf8");
       for await (const chunk of request) body += chunk;
       const input = JSON.parse(body);
+
+      assert.deepEqual(input.variables, { initial: "installed" });
+      received.push(input.operationName);
       const result = await experimentalExecuteIncrementally({
         schema,
         document: parse(input.query),
+        variableValues: input.variables,
       });
+
+      if (input.operationName === "Revise") {
+        assert.ok(!("initialResult" in result));
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(JSON.stringify(result));
+        return;
+      }
+
+      assert.equal(input.operationName, "Board");
       if (!("initialResult" in result)) throw new Error("Expected a deferred GraphQL response");
       response.writeHead(200, {
         "content-type": 'multipart/mixed; boundary="graphql"; incrementalSpec=v0.2',
@@ -637,38 +1240,63 @@ async function checkInstalledIncrementalQuery() {
       response.write(
         `--graphql\r\nContent-Type: application/json; charset=utf-8\r\n\r\n${JSON.stringify(result.initialResult)}\r\n--graphql\r\n`,
       );
+
       for await (const next of result.subsequentResults) {
         response.write(
           `Content-Type: application/json; charset=utf-8\r\n\r\n${JSON.stringify(next)}\r\n--graphql${next.hasNext ? "\r\n" : "--\r\n"}`,
         );
       }
+
       response.end();
     } catch (error) {
       response.destroy(error instanceof Error ? error : new Error(String(error)));
     }
   });
+
   await new Promise((resolve, reject) => {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", () => resolve(undefined));
   });
   const address = server.address();
+
   if (!address || typeof address === "string")
     throw new Error("Missing incremental server address");
+
   const client = createGraphQLClient({
     link: new HttpLink({ uri: `http://127.0.0.1:${address.port}/graphql` }),
     experimentalIncremental: { profile: "graphql17-v0.2" },
   });
   const document =
-    /** @type {import("@apollo/client").TypedDocumentNode<IncrementalData, Record<string, never>>} */ (
-      parse('query Board { board { id ... @defer(label: "detail") { detail } } }')
+    /** @type {import("@apollo/client").TypedDocumentNode<IncrementalData, { initial: string }>} */ (
+      parse(
+        'query Board($initial: ID!) { board(initial: $initial) { id ... @defer(label: "detail") { detail } } }',
+      )
     );
-  const query = client.query({ name: "installed-incremental", document, key: () => "board" });
-  const contract = defineContract({ namespace: "installed-incremental", operations: { query } });
+  const query = client.query({
+    name: "installed-incremental",
+    document,
+    key: ({ initial }) => initial,
+  });
+  const revisionDocument =
+    /** @type {import("@apollo/client").TypedDocumentNode<{ revise: string }, { initial: string }>} */ (
+      parse("mutation Revise($initial: ID!) { revise(initial: $initial) }")
+    );
+  const revise = client.mutation({
+    name: "installed-revise",
+    document: revisionDocument,
+    affects: [affects(query, { select: ({ initial }) => ({ initial }), on: "revalidate" })],
+  });
+  const contract = defineContract({
+    namespace: "installed-incremental",
+    operations: { query, revise },
+  });
   const graph = createGraph({ contract });
   const imported = withAeolia(graph, contract);
   const window = new Window({ url: "https://installed-incremental.test/" });
   /** @type {ReturnType<typeof imported.query> | undefined} */
   let view;
+  /** @type {ReturnType<typeof imported.revise> | undefined} */
+  let task;
   /** @type {{ value: () => boolean, status: () => string } | undefined} */
   let progress;
   let notifyStreaming = () => {};
@@ -677,12 +1305,18 @@ async function checkInstalledIncrementalQuery() {
   });
   const Consumer = defineComponent((owner) => {
     const api = /** @type {typeof imported} */ (bindImported(owner, imported));
-    view = api.query({});
+
+    view = api.query({ initial: "installed" });
+    task = api.revise();
     progress = view.project({
       kind: "reduce",
       initial: false,
       step(previous, value) {
-        if (value.dataState === "streaming") notifyStreaming();
+        if (value.dataState === "streaming") {
+          assert.equal(value.data?.board?.id, "installed");
+          notifyStreaming();
+        }
+
         return previous || value.dataState === "streaming";
       },
     });
@@ -693,9 +1327,13 @@ async function checkInstalledIncrementalQuery() {
     Consumer,
     {},
   );
+
   try {
-    if (!view || !progress) throw new Error("The installed component did not bind its query");
+    if (!view || !progress || !task)
+      throw new Error("The installed component did not bind its query");
+
     const ready = view.ready;
+
     await Promise.race([
       streaming,
       ready.then(() => {
@@ -703,9 +1341,11 @@ async function checkInstalledIncrementalQuery() {
       }),
     ]);
     const streamingBeforeCompletion = progress.value();
+
     release();
     const result = await ready;
-    return {
+
+    const first = {
       caller: "hesperia-bound",
       streamingBeforeCompletion,
       finalData: result.data,
@@ -713,6 +1353,43 @@ async function checkInstalledIncrementalQuery() {
       queryCalls,
       deferredCalls,
     };
+    const source = view.source;
+
+    if (!source) throw new Error("The installed Query lost its Store");
+    assert.equal(source.key, "installed");
+    let refreshed = () => {};
+    const update = new Promise((resolve) => {
+      refreshed = () => resolve(undefined);
+    });
+    const stop = subscribe(source.value, (value) => {
+      if (value?.data?.board.detail === "updated installed") refreshed();
+    });
+
+    try {
+      const write = await task.run({ initial: "installed" });
+
+      assert.equal(write.data?.revise, "updated installed");
+      await update;
+      const next = await view.ready;
+
+      assert.equal(view.source, source);
+      assert.equal(view.key, "installed");
+      assert.deepEqual(received, ["Board", "Revise", "Board"]);
+      return {
+        ...first,
+        refresh: {
+          result: write.data.revise,
+          key: view.key,
+          data: next.data,
+          queryCalls,
+          deferredCalls,
+          mutationCalls,
+          received,
+        },
+      };
+    } finally {
+      stop();
+    }
   } finally {
     release();
     application.dispose();
@@ -798,6 +1475,8 @@ try {
   assert.equal(serverAfter.revision, 1);
   assert.deepEqual(serverAfter.writes, ["installed-failed-write"]);
   assert.equal(serverAfter.resolverCalls.state, 1);
+  const nativeCache = await checkNativeCacheContract();
+  const borrowedQueryRetirement = await checkBorrowedQueryRetirement();
   const nativeSubscription = await checkNativeSubscriptionContract();
   const incremental = await checkInstalledIncrementalQuery();
 
@@ -814,6 +1493,8 @@ try {
       aeolia: entrypoints["hesperia/aeolia"].root,
     },
     nativeSubscription,
+    nativeCache,
+    borrowedQueryRetirement,
     incremental,
     partial: {
       ok: partialData.ok,
