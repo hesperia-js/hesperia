@@ -927,8 +927,17 @@ function generateAsyncBoundary(
   const fallback = child.props.find((prop) => prop.kind === "fallback");
   const content = child.props.find((prop) => prop.kind === "children");
   const boundaryOptions = options.asyncBody ? { ...options, asyncBody: false } : options;
-  const loadingOwner = identifier("loadingOwner", child.span, options.source);
-  const contentOwner = identifier("contentOwner", child.span, options.source);
+  const ownerNames = collectNames(child);
+  const loadingOwner = identifier(
+    uniqueName("loadingOwner", ownerNames),
+    child.span,
+    options.source,
+  );
+  const contentOwner = identifier(
+    uniqueName("contentOwner", ownerNames),
+    child.span,
+    options.source,
+  );
   const loading =
     fallback && fallback.kind === "fallback"
       ? generateChild(fallback.child, boundaryOptions, loadingOwner)
@@ -1006,7 +1015,11 @@ function generateChild(
     );
 
   if (child.kind === "raw-html") {
-    const rawOwner = identifier("rawOwner", child.span, options.source);
+    const rawOwner = identifier(
+      uniqueName("rawOwner", collectNames(child.host)),
+      child.span,
+      options.source,
+    );
     const host = child.host
       ? arrow(
           [rawOwner],
