@@ -57,26 +57,25 @@ async function run(command: string[], cwd: string, timeoutMs: number): Promise<s
 
 async function browserChannels(app: string, installed: string) {
   const entry = join(app, "emitted/package/fixtures/grpc-browser.mjs");
-  const build = await Bun.build({
-    entrypoints: [entry],
-    target: "browser",
-    format: "esm",
-    root: app,
-    metafile: true,
-  });
-
-  if (!build.success || !build.metafile || build.outputs.length !== 1)
-    throw new AggregateError(build.logs, "Installed gRPC browser application failed to bundle");
-
-  const files = Object.keys(build.metafile.inputs);
-  const base = [app, process.cwd()].find((root) =>
-    files.some((file) => resolve(root, file) === entry),
+  // The workspace and the consumer can be on different Windows drives.
+  // Build from the consumer so Bun's metafile paths share its working directory.
+  const builder = join(import.meta.dir, "fixtures/grpc-browser-build.ts");
+  const result = await run(
+    [process.execPath, "--no-env-file", "--no-install", builder],
+    app,
+    35_000,
   );
-
-  if (!base) throw new Error("Missing the installed browser consumer in the bundle");
-
-  const inputs = await Promise.all(files.map((file) => realpath(resolve(base, file))));
+  const build = JSON.parse(result) as {
+    metafile: { inputs: Record<string, unknown>; outputs: Record<string, { imports: unknown[] }> };
+    script: string;
+  };
+  const files = Object.keys(build.metafile.inputs);
+  const inputs = await Promise.all(files.map((file) => realpath(resolve(app, file))));
   const consumer = await realpath(app);
+  const actualEntry = await realpath(entry);
+
+  expect(inputs.filter((input) => input === actualEntry)).toHaveLength(1);
+
   const entries = inputs.filter(
     (input) => inside(installed, input) && input.endsWith(sep + "browser.js"),
   );
@@ -100,7 +99,7 @@ async function browserChannels(app: string, installed: string) {
   for (const output of Object.values(build.metafile.outputs))
     expect(output.imports).toHaveLength(0);
 
-  const script = await build.outputs[0]!.text();
+  const script = build.script;
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
