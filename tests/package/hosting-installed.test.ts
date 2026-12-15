@@ -1,10 +1,21 @@
+import { verifyPreviewInstall } from "../../scripts/ci/aeolia-preview.ts";
 import { browserLaunchOptions } from "../support/browser-launch.mjs";
 import { expect, test } from "bun:test";
-import { readPinnedAeoliaVersion } from "./package-manifest.ts";
+import { readAeoliaInstallSource } from "./package-manifest.ts";
 import { suppliedReleaseArchive } from "./release-candidate.ts";
 import { chromium } from "playwright";
 import { createRequire } from "node:module";
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import {
+  copyFile,
+  cp,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
@@ -124,14 +135,14 @@ test("packed hosting serves legacy mounts and renders a browser/static capture i
       private: true,
       type: "module",
       dependencies: {
-        aeolia: await readPinnedAeoliaVersion(packageRoot),
+        aeolia: await readAeoliaInstallSource(packageRoot),
         hesperia: tarballs.hesperia,
         "@hesperia/hosting": tarballs.hosting,
         "@hesperia/tooling": tarballs.tooling,
         "@hesperia/compiler": tarballs.compiler,
       },
       overrides: {
-        aeolia: await readPinnedAeoliaVersion(packageRoot),
+        aeolia: await readAeoliaInstallSource(packageRoot),
         hesperia: tarballs.hesperia,
         "@hesperia/hosting": tarballs.hosting,
         "@hesperia/tooling": tarballs.tooling,
@@ -166,6 +177,17 @@ test("packed hosting serves legacy mounts and renders a browser/static capture i
     );
 
     await run(application, "install", "--ignore-scripts");
+    await verifyPreviewInstall(application);
+
+    const buildDirectory = join(application, ".hesperia", "build");
+    const migrationError =
+      "Production builds require an explicit target in hesperia.config.ts or hesperia.config.json.";
+
+    await expect(stat(buildDirectory)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(run(application, cli, "build")).rejects.toThrow(migrationError);
+    await expect(stat(buildDirectory)).rejects.toMatchObject({ code: "ENOENT" });
+
+    await cp(join(hostingFixtures, "v1-capture-browser"), buildDirectory, { recursive: true });
 
     const require = createRequire(join(application, "package.json"));
 
@@ -245,6 +267,7 @@ test("packed hosting serves legacy mounts and renders a browser/static capture i
       readonly rootURL: string;
       readonly dashboardURL: string;
       readonly hosting: {
+        readonly version: 1;
         readonly standaloneMountURL: string;
         readonly assets: readonly {
           readonly path: string;
@@ -253,6 +276,8 @@ test("packed hosting serves legacy mounts and renders a browser/static capture i
         }[];
       };
     };
+
+    expect(serving.hosting.version).toBe(1);
 
     expect(serving.hosting.standaloneMountURL).toBe("/dashboard");
 
@@ -276,12 +301,12 @@ test("packed hosting serves legacy mounts and renders a browser/static capture i
       expect(document.status).toBe(200);
 
       expect(await document.text()).toContain(
-        '<script type="module" src="' + assetBase + '/startup.js">',
+        '<script type="module" crossorigin="anonymous" src="' + assetBase + '/startup.js">',
       );
 
       const wrapper = await fetch(new URL(assetBase + "/startup.js", fixture.url));
 
-      expect(await wrapper.text()).toContain('await start("' + (fixture.mount || "/") + '")');
+      expect(await wrapper.text()).toContain('await start("' + (fixture.mount || "/") + '",');
 
       for (const asset of serving.hosting.assets) {
         const response = await fetch(new URL(assetBase + asset.path, fixture.url));
@@ -413,7 +438,7 @@ test("packed hosting serves legacy mounts and renders a browser/static capture i
     expect(previewDocument.status).toBe(200);
 
     expect(await previewDocument.text()).toContain(
-      '<script type="module" src="/dashboard/_hesperia/startup.js">',
+      '<script type="module" crossorigin="anonymous" src="/dashboard/_hesperia/startup.js">',
     );
 
     for (const path of ["/hesperia-build.json", "/src/routes/+route.ts", "/package.json"]) {
@@ -446,6 +471,23 @@ test("packed hosting serves legacy mounts and renders a browser/static capture i
     preview = undefined;
 
     await writeFile(
+      join(application, "src/routes/+route.ts"),
+      `import { route } from "hesperia/routing";
+const guard = () => true;
+export default route({ guard, render: {
+  clientRender: "required", ssr: "forbidden", stream: "forbidden",
+  ssg: "forbidden", hydration: "forbidden",
+} });`,
+    );
+
+    const recordPath = join(application, ".hesperia", "build", "hesperia-build.json");
+    const legacyRecord = await readFile(recordPath);
+
+    await expect(run(application, cli, "build")).rejects.toThrow(migrationError);
+
+    expect(await readFile(recordPath)).toEqual(legacyRecord);
+
+    await writeFile(
       join(application, "hesperia.config.json"),
       JSON.stringify({
         mountURL: "/dashboard",
@@ -454,6 +496,12 @@ test("packed hosting serves legacy mounts and renders a browser/static capture i
     );
 
     await run(application, cli, "build");
+
+    await copyFile(
+      join(hostingFixtures, "read-targeted-build.ts"),
+      join(application, "read-targeted-build.ts"),
+    );
+    await run(application, "read-targeted-build.ts");
 
     preview = Bun.spawn(previewCommand, previewOptions);
 

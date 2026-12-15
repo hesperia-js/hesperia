@@ -1,3 +1,9 @@
+import {
+  verifyPreviewInstall,
+  previewArchive,
+  previewLocator,
+  previewIntegrity,
+} from "../../scripts/ci/aeolia-preview.ts";
 import assert from "node:assert/strict";
 import {
   copyFile,
@@ -415,6 +421,7 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
     const rootManifest = JSON.parse(rootManifestText) as PackageManifest;
     const graphqlManifest = JSON.parse(graphqlManifestText) as PackageManifest;
     const rootAeolia = await readPinnedAeoliaVersion(packageRoot);
+    const aeolia = await previewArchive(packageRoot, rootAeolia);
     const packageDependencies = graphqlManifest.dependencies ?? {};
     const packagePeers = graphqlManifest.peerDependencies ?? {};
     const packageName = graphqlManifest.name;
@@ -433,6 +440,7 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
           const rootVersion = name === "aeolia" ? rootAeolia : exactVersion(rootManifest, name);
 
           if (packagePeers[name] !== undefined) expect(packagePeers[name]).toBe(rootVersion);
+
           if (packageDependencies[name] !== undefined)
             expect(packageDependencies[name]).toBe(rootVersion);
 
@@ -444,6 +452,7 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
       await readFile(resolve(hesperiaPackageRoot, "package.json"), "utf8"),
     ) as PackageManifest;
     const hesperiaVersion = hesperiaManifest.version;
+
     assert.ok(hesperiaVersion, "Hesperia package manifest has no version");
     const versions = {
       [packageName]: packageVersion,
@@ -454,6 +463,7 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
     };
     const nativeOverrides = {
       ...nativeVersions,
+      aeolia,
       "@graphql-typed-document-node/core": "3.2.0",
       "@wry/caches": "1.0.1",
       "@wry/context": "0.7.4",
@@ -476,13 +486,16 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
     const cachePreparationRoot = join(workspace, "native-cache-preparation");
     const seedCache = process.env.HESPERIA_GRAPHQL_SEED_CACHE_DIR;
     let nativeCacheRoot = join(workspace, "native-install-cache");
+
     if (seedCache !== undefined) {
       const runnerTemp = process.env.RUNNER_TEMP;
+
       if (!isAbsolute(seedCache) || !runnerTemp || !isAbsolute(runnerTemp))
         throw new Error("The GraphQL seed cache and runner temp must be absolute paths");
 
       const expectedCache = await realpath(join(runnerTemp, "hesperia-graphql-package-cache"));
       const suppliedCache = await realpath(seedCache);
+
       if (suppliedCache !== expectedCache)
         throw new Error("The GraphQL seed cache is not the package job's dependency cache");
 
@@ -490,6 +503,7 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
       const lock = Bun.JSONC.parse(lockBytes.toString("utf8")) as {
         packages?: Record<string, unknown>;
       };
+
       if (!lock.packages) throw new Error("The workspace lock has no package records");
       const locked = new Set(
         Object.values(lock.packages).flatMap((entry) => {
@@ -505,16 +519,28 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
             : [];
         }),
       );
+      const sdk = lock.packages.aeolia;
+
+      if (
+        !Array.isArray(sdk) ||
+        sdk[0] !== "aeolia@" + previewLocator ||
+        sdk.at(-1) !== previewIntegrity
+      )
+        throw new Error("The preview cache must use the reviewed Aeolia archive");
+
       const cacheInputs = {
         ...nativeOverrides,
+        aeolia: previewLocator,
         "@standard-schema/spec": exactVersion(hesperiaManifest, "@standard-schema/spec"),
       };
+
       for (const [name, version] of Object.entries(cacheInputs)) {
         if (!locked.has(`${name}@${version}`))
           throw new Error(
             `The GraphQL cache input is not pinned in the workspace lock: ${name}@${version}`,
           );
       }
+
       nativeCacheRoot = suppliedCache;
       evidence.cacheSeed = {
         path: suppliedCache,
@@ -523,6 +549,7 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
       };
       console.info(`GraphQL installed runtime cache seed: ${JSON.stringify(evidence.cacheSeed)}`);
     }
+
     const nativeInstallEnv = { ...process.env, BUN_INSTALL_CACHE_DIR: nativeCacheRoot };
 
     await mkdir(cachePreparationRoot);
@@ -553,6 +580,9 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
       boundedTimeout(120_000, deadlineAt),
       nativeInstallEnv,
     );
+
+    await verifyPreviewInstall(cachePreparationRoot);
+
     const cachePreparationLock = await readFile(join(cachePreparationRoot, "bun.lock"), "utf8");
 
     evidence.cachePreparation = cachePreparation;
@@ -592,6 +622,7 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
       type: "module",
       dependencies: {
         ...nativeVersions,
+        aeolia,
         ...subscriptionVersions,
         "happy-dom": versions["happy-dom"],
         hesperia: hesperiaArchive,
@@ -624,10 +655,14 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
       boundedTimeout(25_000, deadlineAt),
       nativeInstallEnv,
     );
+
     evidence.install = install;
+
+    await verifyPreviewInstall(application);
 
     const generatedLock = await readFile(join(application, "bun.lock"), "utf8");
     const generatedLockIntegrity = archiveIntegrity(new TextEncoder().encode(generatedLock));
+
     evidence.phase = "installed";
     evidence.generatedLockIntegrity = generatedLockIntegrity;
 
@@ -658,6 +693,7 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
       application,
       boundedTimeout(12_000, deadlineAt),
     );
+
     evidence.consumerStdout = consumer.stdout;
     evidence.consumerStderr = consumer.stderr;
     evidence.phase = "consumer-complete";

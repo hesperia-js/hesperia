@@ -564,6 +564,7 @@ const requiredChecks = [
   "stream",
   "late-error",
   "early-return",
+  "cancelled-opening-returns-original-response",
 ];
 
 test("native gRPC works through the emitted package on Node 22.23.2", async () => {
@@ -834,6 +835,7 @@ test("native gRPC works through the emitted package on Node 22.23.2", async () =
       remainingMs,
       "Node consumer did not complete native gRPC scenarios and cleanup",
     );
+
     completedRecord = completed;
     exitCode = childExitCode;
 
@@ -922,6 +924,7 @@ test("native gRPC works through the emitted package on Node 22.23.2", async () =
     }
 
     let evidenceWriteError: string | undefined;
+
     try {
       await Promise.all([
         writeFile(compileStdoutPath, compilerRun?.stdout.text() ?? "", "utf8"),

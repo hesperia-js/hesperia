@@ -281,7 +281,10 @@ export default function Page() {
         (vscode.Location | vscode.LocationLink)[]
       >("vscode.executeDefinitionProvider", uri, document.positionAt(offset));
 
-      assert(results?.length, `Missing definition at ${counter.slice(offset, offset + 20)}`);
+      assert(
+        results?.length,
+        `Missing definition at ${document.getText().slice(offset, offset + 20)}`,
+      );
 
       const result = results[0]!;
       const targetUri = "targetUri" in result ? result.targetUri : result.uri;
@@ -290,6 +293,7 @@ export default function Page() {
           ? (result.targetSelectionRange ?? result.targetRange)
           : result.range;
       const targetDocument = await vscode.workspace.openTextDocument(targetUri);
+
       return { uri: targetUri, text: targetDocument.getText(targetRange) };
     };
 
@@ -413,6 +417,76 @@ export default function Page() {
 
     await until(() => vscode.languages.getDiagnostics(uri).length === 0);
 
+    const browserUri = vscode.Uri.joinPath(folder.uri, "browser-api.ts");
+    const browserSource = 'export const label = "browser";';
+    const browserConfig = { resolutionOverrides: { browser: { "../api": "./browser-api.ts" } } };
+
+    await vscode.workspace.fs.writeFile(browserUri, new TextEncoder().encode(browserSource));
+
+    const browserDocument = await vscode.workspace.openTextDocument(browserUri);
+    const missingMessage = () =>
+      vscode.languages
+        .getDiagnostics(uri)
+        .some((item) => item.source === "hesperia" && item.code === "TS2305");
+    const replaceBrowser = async (source: string) => {
+      const edit = new vscode.WorkspaceEdit();
+
+      edit.replace(
+        browserUri,
+        new vscode.Range(
+          browserDocument.positionAt(0),
+          browserDocument.positionAt(browserDocument.getText().length),
+        ),
+        source,
+      );
+
+      assert(await vscode.workspace.applyEdit(edit));
+    };
+    const checkMessageDefinition = async (expected: vscode.Uri) => {
+      const offset = document.getText().indexOf("{message}");
+
+      assert(offset >= 0);
+
+      const target = await definitionAt(offset + 1);
+
+      assert.equal(target.uri.toString(), expected.toString());
+
+      assert.equal(target.text, "message");
+    };
+
+    await vscode.workspace.fs.writeFile(
+      configurationUri,
+      new TextEncoder().encode(JSON.stringify(browserConfig)),
+    );
+
+    await until(missingMessage, "the browser replacement lacks the imported message");
+
+    await replaceBrowser('export const message = "browser";');
+
+    await until(
+      () => vscode.languages.getDiagnostics(uri).length === 0,
+      "the unsaved export repairs the import",
+    );
+
+    assert(browserDocument.isDirty);
+
+    assert.equal(await readFile(browserUri.fsPath, "utf8"), browserSource);
+
+    await checkMessageDefinition(browserUri);
+
+    await replaceBrowser(browserSource);
+
+    await until(missingMessage, "reverting the unsaved export restores the import error");
+
+    await vscode.workspace.fs.writeFile(configurationUri, new TextEncoder().encode("{}"));
+
+    await until(
+      () => vscode.languages.getDiagnostics(uri).length === 0,
+      "removing the override restores the original API",
+    );
+
+    await checkMessageDefinition(apiUri);
+
     const firstRoute = vscode.Uri.joinPath(folder.uri, "src/routes/(first)/+page.tsx");
     const secondRoute = vscode.Uri.joinPath(folder.uri, "src/routes/(second)/+page.tsx");
     const routeSource = new TextEncoder().encode(
@@ -515,7 +589,7 @@ export default function Page() {
           "native opening and closing tag types and definitions",
           "native event completion and insertion after on: and a partial name",
           "authored Outline symbols after unsaved edit",
-          "empty configuration diagnostics and recovery",
+          "empty configuration diagnostics and recovery with a relative browser override",
           "unsaved edit",
           "compiler diagnostics and authored ranges",
           "route collisions and file rename",

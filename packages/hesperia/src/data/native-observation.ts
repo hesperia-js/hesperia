@@ -4,9 +4,16 @@ import { internValidationProfile, type ValidationProfile } from "../validation/p
 
 declare const queryProfile: unique symbol;
 
-/** Type-only authored-input, completed-value, and raw progress identities. */
-export interface NativeQueryProfile<Raw, Completed, P = never> {
-  readonly [queryProfile]: (input: Raw) => readonly [Completed, P];
+type QueryProfileMode = "input" | "derived" | "observed";
+
+/** Authored input, derived value, progress and the corresponding Store domain. */
+export interface NativeQueryProfile<
+  Raw,
+  Completed,
+  P = never,
+  Mode extends QueryProfileMode = QueryProfileMode,
+> {
+  readonly [queryProfile]: (input: Raw) => readonly [Completed, P, Mode];
 }
 
 /**
@@ -21,7 +28,8 @@ export type NativeQueryDefinition<
   Raw = I,
   Completed = V,
   P = never,
-> = QueryDefinition<I, V, K, P> & NativeQueryProfile<Raw, Completed, P>;
+  Mode extends QueryProfileMode = QueryProfileMode,
+> = QueryDefinition<I, V, K, P> & NativeQueryProfile<Raw, Completed, P, Mode>;
 
 /** Exact operation schemas retained for input preparation and every observed output. */
 export interface NativeQuerySchemas<I, V, Raw = I, Completed = V> {
@@ -87,6 +95,41 @@ export function registerNativeQueryProfile<
   P = never,
 >(
   definition: QueryDefinition<I, V, K, P>,
+  schemas: NativeQuerySchemas<I, V, Raw, Completed> & { readonly output?: undefined },
+): NativeQueryDefinition<I, V, K, Raw, Completed, P, "input">;
+export function registerNativeQueryProfile<
+  I,
+  V,
+  K extends string,
+  Raw = I,
+  Completed = V,
+  P = never,
+>(
+  definition: QueryDefinition<I, V, K, P>,
+  schemas: NativeQuerySchemas<I, V, Raw, Completed> & {
+    readonly output: StandardSchemaV1<V, Completed>;
+  },
+): NativeQueryDefinition<I, V, K, Raw, Completed, P, "derived">;
+export function registerNativeQueryProfile<
+  I,
+  V,
+  K extends string,
+  Raw = I,
+  Completed = V,
+  P = never,
+>(
+  definition: QueryDefinition<I, V, K, P>,
+  schemas: NativeQuerySchemas<I, V, Raw, Completed>,
+): NativeQueryDefinition<I, V, K, Raw, Completed, P, "input" | "derived">;
+export function registerNativeQueryProfile<
+  I,
+  V,
+  K extends string,
+  Raw = I,
+  Completed = V,
+  P = never,
+>(
+  definition: QueryDefinition<I, V, K, P>,
   schemas: NativeQuerySchemas<I, V, Raw, Completed>,
 ): NativeQueryDefinition<I, V, K, Raw, Completed, P> {
   register(definition, schemas);
@@ -96,6 +139,7 @@ export function registerNativeQueryProfile<
 
 /**
  * Register the real provider used by an ordinary query definition.
+ * The Store keeps raw values. An output schema validates Watch candidates before publication and supplies the derived view's value.
  * @param definition - Exact original definition; registration performs no I/O.
  * @param observation - Captured provider, representation, callbacks and optional schemas.
  * @returns The identical definition, preserving native input, result and key types.
@@ -112,9 +156,53 @@ export function registerNativeQueryObservation<
 >(
   definition: QueryDefinition<I, V, K, P>,
   observation: NativeQueryObservation<I, Event> & {
+    readonly schemas: NativeQuerySchemas<I, V, Raw, Completed> & {
+      readonly output: StandardSchemaV1<V, Completed>;
+    };
+  },
+): NativeQueryDefinition<I, V, K, Raw, Completed, P, "derived">;
+export function registerNativeQueryObservation<
+  I,
+  V,
+  K extends string,
+  Event,
+  Raw = I,
+  Completed = V,
+  P = never,
+>(
+  definition: QueryDefinition<I, V, K, P>,
+  observation: NativeQueryObservation<I, Event> & {
+    readonly schemas?: NativeQuerySchemas<I, V, Raw, Completed> & { readonly output?: undefined };
+  },
+): NativeQueryDefinition<I, V, K, Raw, V, P, "observed">;
+export function registerNativeQueryObservation<
+  I,
+  V,
+  K extends string,
+  Event,
+  Raw = I,
+  Completed = V,
+  P = never,
+>(
+  definition: QueryDefinition<I, V, K, P>,
+  observation: NativeQueryObservation<I, Event> & {
     readonly schemas?: NativeQuerySchemas<I, V, Raw, Completed>;
   },
-): NativeQueryDefinition<I, V, K, Raw, Completed, P> {
+): NativeQueryDefinition<I, V, K, Raw, Completed, P, "observed" | "derived">;
+export function registerNativeQueryObservation<
+  I,
+  V,
+  K extends string,
+  Event,
+  Raw = I,
+  Completed = V,
+  P = never,
+>(
+  definition: QueryDefinition<I, V, K, P>,
+  observation: NativeQueryObservation<I, Event> & {
+    readonly schemas?: NativeQuerySchemas<I, V, Raw, Completed>;
+  },
+): NativeQueryDefinition<I, V, K, Raw, Completed, P, "observed" | "derived"> {
   const { provider, representation, map, start, schemas } = observation;
 
   if (
@@ -139,7 +227,7 @@ export function registerNativeQueryObservation<
     start,
   );
 
-  return definition as NativeQueryDefinition<I, V, K, Raw, Completed, P>;
+  return definition as NativeQueryDefinition<I, V, K, Raw, Completed, P, "observed" | "derived">;
 }
 
 function register<I, V, K extends string, Raw, Completed, P>(
@@ -169,6 +257,7 @@ function register<I, V, K extends string, Raw, Completed, P>(
   }
 
   const registered = Object.freeze({ profile, observation, mapIdentity, startIdentity });
+
   queries.set(definition, registered);
 }
 

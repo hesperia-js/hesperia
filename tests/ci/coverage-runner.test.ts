@@ -126,10 +126,11 @@ function artifactRecords(directory: string): CoverageArtifact[] {
 
 function lcovCount(record: string, name: "LH" | "FNH"): number {
   const match = record.match(new RegExp(`^${name}:(\\d+)$`, "mu"));
+
   return match ? Number(match[1]) : 0;
 }
 
-test("coverage runner separates Creator child fragments from ordinary parent template hits", () => {
+test("coverage runner captures Creator engine hits separately in CLI children and the ordinary parent", () => {
   const result = runCoverageOwner(creatorOwnerPath);
 
   expect(result.status, result.stdout + result.stderr).toBe(0);
@@ -161,9 +162,11 @@ test("coverage runner separates Creator child fragments from ordinary parent tem
   const creatorImplementationPath = resolve(repoPath, "packages/create-hesperia/src/creator.ts");
 
   expect(
-    creatorFragments.every(({ artifact }) =>
-      Object.values(artifact.coverage).every(
-        (file) => resolve(file.path) !== creatorImplementationPath,
+    creatorFragments.some(({ artifact }) =>
+      Object.values(artifact.coverage).some(
+        (file) =>
+          resolve(file.path) === creatorImplementationPath &&
+          Object.values(file.s).some((count) => count > 0),
       ),
     ),
   ).toBe(true);
@@ -252,16 +255,16 @@ test("coverage runner captures each compiled project worker process under its ow
 
   expect(receipt.untrackedSpawnCount).toBe(0);
 
-  expect(receipt.invocations).toHaveLength(8);
+  expect(receipt.invocations).toHaveLength(12);
 
-  expect(receipt.invocations.filter((item) => item.exitCode === 0)).toHaveLength(6);
+  expect(receipt.invocations.filter((item) => item.exitCode === 0)).toHaveLength(8);
 
   expect(
     receipt.invocations.filter(
       (item) =>
         item.exitCode === 1 && !item.abortErrorObserved && item.preTerminationKillCount === 0,
     ),
-  ).toHaveLength(1);
+  ).toHaveLength(3);
 
   const abortedInvocations = receipt.invocations.filter((item) => item.abortErrorObserved);
 
@@ -271,7 +274,7 @@ test("coverage runner captures each compiled project worker process under its ow
 
   expect(abortedInvocations[0]!.preTerminationKillCount).toBe(1);
 
-  expect(abortedInvocations[0]!.postTerminationKillCount).toBe(1);
+  expect(abortedInvocations[0]!.postTerminationKillCount).toBe(0);
 
   expect(abortedInvocations[0]!.terminationObserved).toBe(true);
 
@@ -393,6 +396,7 @@ test("coverage runner records the typing-evidence TypeScript process", () => {
 
   expect(result.status, result.stdout + result.stderr).toBe(0);
   const summary = result.summary;
+
   if (!summary?.outputDirectory || summary.status !== "completed")
     throw new Error(
       `Project analysis coverage did not complete: ${result.stdout}\n${result.stderr}`,
@@ -555,6 +559,7 @@ test("a fresh launcher Bun run captures CSS and driver sources into the full cur
       artifact.ownerId === "bun-tests" &&
       bootstrapSources.every((source) => {
         const authoredPath = resolve(repoPath, source.replaceAll("/", sep));
+
         return Object.values(artifact.coverage).some((file) => {
           if (resolve(file.path) !== authoredPath || !file.inputSourceMap) return false;
 
@@ -650,6 +655,7 @@ test("a fresh launcher Bun run captures CSS and driver sources into the full cur
       if (!line.startsWith("SF:")) return false;
 
       const source = line.slice(3).replaceAll("\\", "/");
+
       return (
         source === "packages/tooling/src/css-bundling.ts" ||
         source.endsWith("/packages/tooling/src/css-bundling.ts")

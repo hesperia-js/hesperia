@@ -47,6 +47,7 @@ test("custom import handlers share captured Blob bytes but retain each importer'
         inputs.push({ importer: input.importer, blob: input.file.blob });
 
         const value = `${await input.file.blob.text()}:${input.importer === first ? "first" : "second"}`;
+
         return {
           declaration: {
             code: "declare const value: string; export default value;",
@@ -249,6 +250,46 @@ test("generated component styles must use a compiler-discovered identity", async
   await expect(pipeline.generateStyles(new Map([[filename, source]]), compilation)).rejects.toThrow(
     "Unknown generated stylesheet component",
   );
+});
+
+test("a plugin warning cannot hide an error with the same message and location", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-plugin-"));
+
+  roots.push(root);
+
+  const filename = join(root, "src", "icon.ts");
+  const message = "Missing icon description";
+  const plugin: Plugin = {
+    name: "icon-check",
+
+    transformSource(input) {
+      const origin = { filename: input.filename };
+
+      return {
+        code: input.current,
+        diagnostics: [
+          { severity: "warning", message, origin },
+          { severity: "error", message, origin },
+          { severity: "error", message, origin },
+        ],
+      };
+    },
+  };
+  const diagnostics = await checkSources(
+    new Map([[filename, 'export const icon = "logo";']]),
+    root,
+    {
+      allowUnsafeHTML: false,
+      mountURL: "/",
+      resolutionOverrides: { browser: {} },
+      plugins: [plugin],
+    },
+  );
+
+  expect(diagnostics).toStrictEqual([
+    { code: "HES-PLUGIN", severity: "warning", filename, message },
+    { code: "HES-PLUGIN", severity: "error", filename, message },
+  ]);
 });
 
 test("an authored TypeScript error survives a source transform that removes it", async () => {
@@ -597,15 +638,34 @@ test("multi-stage source-map diagnostics keep their authored spans", async () =>
   expect(typeError?.span).toStrictEqual({ start: badSpan, end: badSpan + "broken".length });
 });
 
-test("a cross-source diagnostic keeps its error without highlighting transformed offsets", async () => {
+const identifier = {
+  authored: "export const broken: number = 1;",
+  generated: 'export const broken: number = "wrong";',
+  code: "TS2322",
+};
+const argument = {
+  authored: "export function take(value: number[]) { return value; }\ntake([\n  1\n]);",
+  generated: "export function take(value: number) { return value; }\ntake([\n  1\n]);",
+  code: "TS2345",
+};
+const diagnosticMaps = [
+  // "broken" spans columns [13, 19). The interior mappings change at 15 and 17.
+  ["a foreign endpoint", identifier, "AAAA,aAAa,MCAM", false],
+  ["a foreign interior", identifier, "AAAA,aAAa,ECAE,EDAE,EAAE", false],
+  ["an unmapped interior", identifier, "AAAA,aAAa,E,EAAI,EAAE", false],
+  ["foreign neighbors outside the span", identifier, "ACAA,aDAa,EAAE,EAAE,EAAE,CCAC", true],
+  // The array argument spans three lines. Its middle line has no mapping.
+  ["an unmapped line", argument, "AAAA;AACA,KAAK;;AAEL,CAAC", false],
+] as const;
+
+test.each(diagnosticMaps)("diagnostic with %s", async (_, input, mappings, attributable) => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-plugin-"));
 
   roots.push(root);
 
   const filename = join(root, "src", "cross-source.ts");
   const vendor = join(root, "vendor", "other.ts");
-  const authored = "export const broken: number = 1;";
-  const generated = 'export const broken: number = "wrong";';
+  const { authored, generated, code } = input;
   const plugin: Plugin = {
     name: "cross-source",
 
@@ -617,7 +677,7 @@ test("a cross-source diagnostic keeps its error without highlighting transformed
           sources: [filename, vendor],
           sourcesContent: [authored, generated],
           names: [],
-          mappings: "AAAA,aAAa,MCAM",
+          mappings,
         },
       };
     },
@@ -628,15 +688,19 @@ test("a cross-source diagnostic keeps its error without highlighting transformed
     resolutionOverrides: { browser: {} },
     plugins: [plugin],
   });
-  const error = diagnostics.find((item) => item.code === "TS2322");
+  const error = diagnostics.find((item) => item.code === code);
 
   expect(error?.severity).toBe("error");
 
   expect(error?.filename).toBe(filename);
 
-  expect(error?.message).toContain("location unavailable");
-
-  expect(error?.span).toBeUndefined();
+  if (attributable) {
+    expect(error?.span).toStrictEqual({ start: 13, end: 19 });
+    expect(error?.message).not.toContain("location unavailable");
+  } else {
+    expect(error?.span).toBeUndefined();
+    expect(error?.message).toContain("location unavailable");
+  }
 });
 
 test("a foreign source without original text retains its diagnostic without a span", async () => {
@@ -777,6 +841,7 @@ function mappedSourceStages(filename: string, vendor: string, vendorSource: stri
     (_match, drive: string) =>
       process.platform === "win32" ? `file:///${drive.toLowerCase()}:` : `file:///${drive}:`,
   );
+
   return [
     {
       name: "first-map",
@@ -837,5 +902,6 @@ function mappedSourceStages(filename: string, vendor: string, vendorSource: stri
 
 function positionAt(source: string, offset: number): { line: number; column: number } {
   const preceding = source.slice(0, offset);
+
   return { line: preceding.split("\n").length, column: offset - preceding.lastIndexOf("\n") - 1 };
 }

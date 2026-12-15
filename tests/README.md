@@ -92,7 +92,7 @@ python3 -B editors/vscode/tests/test_linux_observer.py -v
 ```
 
 The `package` suite runs through `bun run test:package` and the full `check` gate.
-It installs the exact published `aeolia@1.0.0-alpha.1` dependency and Hesperia
+It installs the Aeolia version pinned in the root manifest and the Hesperia
 package archives into a temporary application outside the repository. Local
 runs pack the built workspace packages. CI supplies
 `HESPERIA_RELEASE_CANDIDATE_DIR` so the installed fixtures use the same candidate
@@ -420,11 +420,15 @@ The separate capture tools each gather evidence from a specific owner:
 
 Selecting `tests/tooling/create-hesperia.test.ts` also captures its eight existing
 creator-command invocations. Each child contributes the command source, both
-template modules and the capture helper. This is separate from the four installed
-tooling-command invocations, whose fragments contain the tooling command and its
-helper. The runner checks both groups against the same run's source maps and
-population before saving its own counters. Existing failure cases retain their
-natural nonzero exits, and the installation test retains its supplied preload.
+template modules and the capture helper.
+
+When the coverage runner selects `tests/package/check-installed.test.ts`, it
+captures five installed tooling commands. Each fragment must include coverage hits
+from `cli-main.ts`, `check.ts`, and the capture helper. On a successful test run,
+the runner validates both groups against the run's source maps and population
+before saving the test owner's counters.
+Existing failure cases retain their natural nonzero exits, and the installation
+test retains its supplied preload.
 
 Run both owners together through the measured launcher:
 

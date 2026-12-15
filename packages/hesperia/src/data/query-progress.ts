@@ -171,6 +171,7 @@ function createQueryProgressProjection<T, P, V>(
 
   const stopListening = (): void => {
     const stop = listenerStop;
+
     listenerStop = undefined;
 
     if (!stop) return;
@@ -183,6 +184,7 @@ function createQueryProgressProjection<T, P, V>(
     if (currentObservation === source && listenerStop === stop) return;
 
     const previous = listenerStop;
+
     currentObservation = source;
     listenerStop = stop;
 
@@ -441,6 +443,7 @@ export function prepareQueryProgressPolicy<P, V>(
   policy: unknown,
 ): PreparedQueryProgressPolicy<P, V> {
   if (policy === undefined) return undefined;
+
   if (
     policy === null ||
     (typeof policy !== "object" && typeof policy !== "function") ||

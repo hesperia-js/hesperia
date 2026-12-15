@@ -37,6 +37,38 @@ unused DTD QName hook while retaining namespace-aware name validation. Both
 modified files carry Hesperia change notices. The other four TypeScript modules
 retain the upstream baseline.
 
+A checked SVG import accepts at most 10 MiB (10,485,760 bytes) of raw input.
+The limit is inclusive and is enforced before decoding and parsing.
+
+For checked SVG imports, the decoded-text ceiling is 10,000,000 UTF-16 code
+units per logical text run, after entity decoding and XML newline normalization.
+Adjacent ordinary text, references, and CDATA share a run across input chunks
+and parser callbacks. An element boundary, comment, or processing instruction
+ends the run. Attribute values are bounded separately.
+
 The parser and its options are internal to tooling. When updating the vendor,
 retain the license and notices and verify checked SVG import behavior through
 its public owner. Historical coverage captures do not qualify a new source tree.
+
+## Upstream contributions
+
+Hesperia can ship qualified vendored fixes while upstream review is pending.
+Contribute fixes that apply to Saxe to its upstream repository with a
+reproducible case and regression evidence. Requalify a local fix when upstream
+feedback identifies a correctness or security defect.
+[Saxe repository](https://github.com/federicocarboni/saxe)
+
+Upstream status checked on December 11, 2026.
+
+- The DTD-prohibited SVG profile and the removal of its unused namespace hook
+  are specific to Hesperia. The audited baseline already includes the upstream
+  fix for prohibiting DOCTYPE by default. The checked SVG import tests cover
+  DOCTYPE and external entity refusal.
+  [Upstream issue](https://github.com/federicocarboni/saxe/issues/29) ·
+  [Import control](https://github.com/hesperia-js/hesperia/blob/610705a9368af3689f01602c5cd43fcf23087578/tests/tooling/builtin-assets.test.ts#L1036-L1071)
+- The local decoded-text counter in `parser.ts` is a candidate for upstream
+  contribution. Hesperia has no recorded upstream submission for the counter
+  change. The checked SVG text-limit tests cover decoded references, line
+  endings and text joined across CDATA.
+  [Parser source](https://github.com/hesperia-js/hesperia/blob/610705a9368af3689f01602c5cd43fcf23087578/packages/tooling/src/vendor/saxe/parser.ts) ·
+  [Text-limit controls](https://github.com/hesperia-js/hesperia/blob/610705a9368af3689f01602c5cd43fcf23087578/tests/tooling/builtin-assets.test.ts#L487-L643)

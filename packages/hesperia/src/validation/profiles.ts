@@ -29,9 +29,11 @@ export function internValidationProfile(
     }
 
     const existing = byOutput.get(output);
+
     if (existing) return existing;
 
     const profile = Object.freeze({ input, output });
+
     byOutput.set(output, profile);
     return profile;
   }
@@ -39,9 +41,11 @@ export function internValidationProfile(
   const schema = input ?? output!;
   const table = input === undefined ? outputs : inputs;
   const existing = table.get(schema);
+
   if (existing) return existing;
 
   const profile = Object.freeze({ input, output });
+
   table.set(schema, profile);
   return profile;
 }

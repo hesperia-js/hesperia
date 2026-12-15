@@ -164,6 +164,8 @@ The adapter does not wrap errors. Connect `ConnectError` instances retain their 
 
 The adapter aborts the child signal synchronously before it waits for iterator delegation. This lets early return cancel a pending read without waiting for another `next()` call. Returning before the first `next()` does not start the native RPC. The adapter observes an already-aborted parent and removes the parent listener exactly once on normal end, failure, early return, or throw.
 
+If the transport supplies a response after cancellation, the adapter skips the metadata callbacks and does not request a message. It awaits the response iterator's `return()` when available. The pending read rejects with the original cancellation reason. If Connect rejects the open or read itself, the adapter propagates that error unchanged.
+
 Native cancellation is best effort. Local iterator cleanup does not prove successful server completion. Normal stream completion removes the abort listener without reporting local cancellation. Trailer callback failure after normal completion propagates without aborting the finished RPC.
 
 The adapter does not reconnect, replay, or synthesize a data gap on ordinary completion or transport failure. Aeolia and Hesperia retain their existing stream demand, retention, and feed projection behavior. Reading a feed does not control native transport capacity.

@@ -1,4 +1,4 @@
-import { AsyncBoundary } from "hesperia/runtime";
+import { AsyncBoundary } from "hesperia";
 
 async function Child() {
   // prettier-ignore

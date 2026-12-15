@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { absolutePathKey as pathKey } from "./utils.ts";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -117,7 +117,9 @@ interface PackageManifest {
   readonly packageRoot: string;
   readonly source: string;
   readonly packageName?: string;
+  readonly exportsPresent: boolean;
   readonly exports?: unknown;
+  readonly module?: unknown;
 }
 
 interface TargetSelection {
@@ -132,6 +134,10 @@ type TargetResult =
   | { readonly kind: "blocked" }
   | { readonly kind: "invalid-package" }
   | { readonly kind: "invalid" };
+
+type BrowserModuleFile =
+  | { readonly filename: string }
+  | Pick<ModuleResolutionFailure, "code" | "message">;
 
 type ManifestLookup =
   | { readonly kind: "missing" }
@@ -176,6 +182,24 @@ const HOST_BUILTINS = new Set([
 
 const MODULE_EXTENSIONS = [".ts", ".tsx", ".mts", ".js", ".mjs", ".cjs"] as const;
 
+/** @internal Preserve the regular resolver's spelling for aliases and virtual paths. */
+export function canonicalModuleFilename(absolute: string): string {
+  if (process.platform === "win32" && /^[A-Za-z]:\\/u.test(absolute)) {
+    try {
+      // Avoid a component-by-component walk only for an already canonical local path.
+      if (realpathSync.native(absolute) === absolute) return absolute;
+    } catch {
+      // Let the existing lookup distinguish links and inaccessible or unsaved files.
+    }
+  }
+
+  try {
+    return realpathSync(absolute);
+  } catch {
+    return absolute;
+  }
+}
+
 /**
  * Resolve dependencies against one build-local capture set. Each observed path is immutable
  * after its first read; distinct dependency paths and manifests are discovered lazily.
@@ -194,6 +218,7 @@ export class ModuleResolver {
   readonly #missingSources = new Set<string>();
   readonly #manifests = new Map<string, CapturedPackageManifest>();
   readonly #manifestLookups = new Map<string, ManifestLookup>();
+  readonly #browserModuleFiles = new Map<PackageManifest, BrowserModuleFile>();
   readonly #requests = new Map<string, ModuleResolution>();
   readonly #edges = new Map<string, ModuleResolutionEdge>();
   readonly #pathIdentities = new Map<string, string>();
@@ -355,6 +380,8 @@ export class ModuleResolver {
     copyMap(this.#manifests, fork.#manifests);
 
     copyMap(this.#manifestLookups, fork.#manifestLookups);
+
+    copyMap(this.#browserModuleFiles, fork.#browserModuleFiles);
 
     const deferredSpecifiers = [...generatedImports.keys()];
 
@@ -537,6 +564,15 @@ export class ModuleResolver {
     return selected;
   }
 
+  /** @internal Read the retained result without consulting the filesystem or adding a request. */
+  capturedResolution(from: string, specifier: string): ModuleResolution | undefined {
+    const importer = this.#pathIdentities.get(pathKey(resolve(this.#root, from)));
+
+    return importer === undefined
+      ? undefined
+      : this.#requests.get(`${pathKey(importer)}\0${specifier}`);
+  }
+
   /** Resolve and cache one import request from an authored or captured module. */
   resolve(from: string, specifier: string): ModuleResolution {
     const generated = this.#generatedImports.get(specifier);
@@ -717,7 +753,16 @@ export class ModuleResolver {
     from: string,
     specifier: string,
   ): ModuleResolution {
-    if (manifest.exports === undefined)
+    const moduleEntry =
+      !manifest.exportsPresent &&
+      subpath === "." &&
+      !specifier.endsWith("/") &&
+      this.#conditions.has("browser") &&
+      typeof manifest.module === "string"
+        ? manifest.module
+        : undefined;
+
+    if (manifest.exports === undefined && moduleEntry === undefined)
       return failure(
         "EXPORTS_NO_MATCH",
         from,
@@ -725,7 +770,10 @@ export class ModuleResolver {
         `Package ${manifest.packageName ?? manifest.packageRoot} has no exports entry for ${subpath}.`,
       );
 
-    const selected = selectExport(manifest.exports, subpath, this.#conditions);
+    const selected =
+      moduleEntry === undefined
+        ? selectExport(manifest.exports, subpath, this.#conditions)
+        : selectBrowserModuleEntry(moduleEntry);
 
     if (selected.kind === "blocked")
       return failure(
@@ -759,7 +807,7 @@ export class ModuleResolver {
         `Package ${manifest.packageName ?? manifest.packageRoot} has an invalid export target for ${subpath}.`,
       );
 
-    const target = validatePackageTarget(manifest.packageRoot, selected.target);
+    let target = validatePackageTarget(manifest.packageRoot, selected.target);
 
     if (!target)
       return failure(
@@ -768,6 +816,20 @@ export class ModuleResolver {
         specifier,
         `Package ${manifest.packageName ?? manifest.packageRoot} has an escaping export target for ${subpath}.`,
       );
+
+    if (moduleEntry !== undefined) {
+      let file = this.#browserModuleFiles.get(manifest);
+
+      if (!file) {
+        file = browserModuleFile(manifest.packageRoot, target);
+
+        this.#browserModuleFiles.set(manifest, file);
+      }
+
+      if ("code" in file) return failure(file.code, from, specifier, file.message);
+
+      target = file.filename;
+    }
 
     const source = this.captureSourceFromDisk(target);
 
@@ -865,12 +927,14 @@ export class ModuleResolver {
       return invalid;
     }
 
-    const fields = value as { name?: unknown; exports?: unknown };
+    const fields = value as { name?: unknown; exports?: unknown; module?: unknown };
     const manifest: PackageManifest = {
       filename: captured.filename,
       packageRoot: dirname(captured.filename),
       source: captured.source,
       ...(typeof fields.name === "string" ? { packageName: fields.name } : {}),
+      exportsPresent: captured.exportsPresent,
+      ...(Object.prototype.hasOwnProperty.call(fields, "module") ? { module: fields.module } : {}),
       ...(Object.prototype.hasOwnProperty.call(fields, "exports")
         ? { exports: fields.exports }
         : {}),
@@ -973,13 +1037,7 @@ export class ModuleResolver {
 
     if (existing !== undefined) return existing;
 
-    let canonical = absolute;
-
-    try {
-      canonical = realpathSync(absolute);
-    } catch {
-      // Unsaved and generated modules have no filesystem entry.
-    }
+    const canonical = canonicalModuleFilename(absolute);
 
     this.#pathIdentities.set(key, canonical);
 
@@ -993,6 +1051,50 @@ function copyMap<K, V>(source: ReadonlyMap<K, V>, target: Map<K, V>): void {
 
 function copySet<T>(source: ReadonlySet<T>, target: Set<T>): void {
   for (const value of source) target.add(value);
+}
+
+function browserModuleFile(packageRoot: string, declared: string): BrowserModuleFile {
+  let filename: string;
+  let isFile: boolean;
+
+  try {
+    filename = realpathSync(declared);
+    isFile = statSync(filename).isFile();
+  } catch {
+    return {
+      code: "MODULE_NOT_FOUND",
+      message: "The declared browser module could not be resolved.",
+    };
+  }
+
+  if (!isFile || !isBrowserModuleFile(declared) || !isBrowserModuleFile(filename))
+    return {
+      code: "INVALID_PACKAGE_TARGET",
+      message: "The declared browser module must be an ES module file.",
+    };
+
+  // A linked directory can take a syntactically valid entry outside the package.
+  const displacement = relative(packageRoot, filename);
+
+  if (!displacement || isAbsolute(displacement) || displacement.startsWith(".."))
+    return {
+      code: "INVALID_PACKAGE_TARGET",
+      message: "The declared browser module lies outside its package.",
+    };
+
+  return { filename };
+}
+
+function isBrowserModuleFile(filename: string): boolean {
+  return isSupportedModule(filename) && !/\.(?:cjs|d\.m?ts)$/u.test(filename);
+}
+
+function selectBrowserModuleEntry(entry: string): TargetResult {
+  if (!entry || entry.startsWith("/") || /[?#*:]/u.test(entry)) return { kind: "invalid" };
+
+  const target = entry.startsWith("./") ? entry : `./${entry}`;
+
+  return { kind: "target", target, conditionPath: [] };
 }
 
 function selectExport(

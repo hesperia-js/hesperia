@@ -80,8 +80,10 @@ function createQueryProgressForStore<T, P>(
     if (!isExecutingCleanup()) {
       const renderingOwner = currentRenderOwner();
       const consumer = renderingOwner ?? owner;
+
       consumer.assertReadable();
       const boundary = renderingOwner ? renderingOwner.asyncBoundary : owner.asyncBoundary;
+
       boundary?.assertQueryReadable(consumer, graph, store);
     }
 
@@ -89,8 +91,10 @@ function createQueryProgressForStore<T, P>(
   };
 
   if (policy === undefined) return createQueryProgressView(owner, observation, undefined, guard);
+
   if (policy.kind === "accumulate")
     return createQueryProgressView(owner, observation, policy, guard);
+
   return createQueryProgressView(owner, observation, policy, guard);
 }
 
@@ -124,6 +128,7 @@ export function createQueryView<T, P = never>(
     owner.assertActive();
     assertCurrent?.();
     const selected = prepareQueryProgressPolicy<P, any>(policy);
+
     return createQueryProgressForStore(owner, graph, store, selected, assertCurrent);
   }) as QueryProgressProject<P>;
 
@@ -217,10 +222,11 @@ export function createPreparedQueryView<Input, T, P = never>(
     assertCurrent: () => void,
   ) => PreparedQuerySource<T, P>,
   callerSignal?: AbortSignal,
-  assertAuthority: () => void = () => {},
+  scope?: { readonly assertCurrent: () => void },
 ): ValidationQueryView<T, P> {
   owner.assertActive();
 
+  const assertAuthority = scope?.assertCurrent ?? (() => {});
   const context = owner.context;
   const version = graph.resetVersion.get();
   const phase = signal<"validating" | "failed" | "acquired">("validating");
@@ -249,6 +255,7 @@ export function createPreparedQueryView<Input, T, P = never>(
   const preparationCompletion = new Promise<void>((resolve) => {
     resolvePreparation = resolve;
   });
+
   void preparationCompletion.catch(() => undefined);
 
   const settlePreparation = (): void => {
@@ -279,19 +286,35 @@ export function createPreparedQueryView<Input, T, P = never>(
   void ready.catch(() => undefined);
 
   const stop = (): void => {
-    stopReset?.();
+    const unsubscribe = stopReset;
+
     stopReset = undefined;
 
-    owner.signal.removeEventListener("abort", onOwnerAbort);
-    callerSignal?.removeEventListener("abort", onCallerAbort);
+    if (unsubscribe !== undefined) stopPreparedQueryListener(owner, () => acquisition, unsubscribe);
+    stopPreparedQueryListener(
+      owner,
+      () => acquisition,
+      () => {
+        owner.signal.removeEventListener("abort", onOwnerAbort);
+      },
+    );
+
+    if (callerSignal !== undefined)
+      stopPreparedQueryListener(
+        owner,
+        () => acquisition,
+        () => {
+          callerSignal.removeEventListener("abort", onCallerAbort);
+        },
+      );
   };
 
-  const fail = (reason: unknown): void => {
+  const fail = (reason: unknown, readyReason: unknown = reason): void => {
     if (finished) return;
 
     finished = true;
     failure = reason;
-    rejectReady(reason);
+    rejectReady(readyReason);
 
     stop();
     rejectAcquisition(reason);
@@ -299,7 +322,9 @@ export function createPreparedQueryView<Input, T, P = never>(
   };
 
   const onOwnerAbort = (): void => {
-    fail(owner.signal.reason ?? new RenderFault("cancelled", "Owner disposed"));
+    const reason = owner.signal.reason ?? new RenderFault("cancelled", "Owner disposed");
+
+    fail(reason, scope ? new DOMException("Query view closed", "AbortError") : reason);
   };
 
   const onCallerAbort = (): void => {
@@ -322,30 +347,37 @@ export function createPreparedQueryView<Input, T, P = never>(
 
   const assertProgressStoreCurrent = (store: QueryStore<T, P>): void => {
     if (finished && acquired === undefined) throw failure;
+
     if (cohortStore !== undefined && cohortStore !== store)
       throw new TypeError("Query progress cohort changed its source Store");
 
     if (acquired !== undefined) {
       owner.assertReadable();
       assertAuthority();
+
       if (acquired.store !== store)
         throw new TypeError("Query progress cohort did not retain its acquired Store");
+
       acquired.assertCurrent?.();
       return;
     }
 
     assertCurrent();
+
     if (returnedSource !== undefined && returnedSource.store !== store)
       throw new TypeError("Query progress cohort did not retain its acquired Store");
+
     returnedSource?.assertCurrent?.();
   };
 
   const assertProgressReadCurrent = (): void => {
     const store = cohortStore ?? acquired?.store ?? returnedSource?.store;
+
     if (store === undefined) {
       assertCurrent();
       return;
     }
+
     assertProgressStoreCurrent(store);
     (cohortObservation ?? observeQueryProgress(store)).capture();
   };
@@ -365,6 +397,7 @@ export function createPreparedQueryView<Input, T, P = never>(
     try {
       assertCurrent();
       const progressEntries: QueryProgressCohortEntry<T, P>[] = [];
+
       for (const projection of progressProjections.slice()) {
         if (projection.released) continue;
         assertCurrent();
@@ -374,10 +407,13 @@ export function createPreparedQueryView<Input, T, P = never>(
           assertProgressReadCurrent,
           (store, observation) => {
             if (finished && acquired === undefined) throw failure;
+
             if (cohortStore !== undefined && cohortStore !== store)
               throw new TypeError("Query progress cohort changed its source Store");
+
             if (returnedSource !== undefined && returnedSource.store !== store)
               throw new TypeError("Query progress cohort did not retain its acquired Store");
+
             cohortStore = store;
             cohortObservation = observation;
             assertProgressStoreCurrent(store);
@@ -385,13 +421,16 @@ export function createPreparedQueryView<Input, T, P = never>(
             assertProgressStoreCurrent(store);
           },
         );
+
         projection.preparedView = prepared.view;
         projection.joined = true;
         progressEntries.push(prepared.entry);
         assertCurrent();
       }
+
       source = acquire(input, preparationReceipt, Object.freeze(progressEntries), assertCurrent);
       returnedSource = source;
+
       if (cohortStore !== undefined && source.store !== cohortStore)
         throw new TypeError("Query progress cohort did not retain its acquired Store");
 
@@ -411,6 +450,7 @@ export function createPreparedQueryView<Input, T, P = never>(
         source.observationIssue,
         source.assertCurrent,
       );
+
       assertCurrent();
       source.assertCurrent?.();
 
@@ -466,6 +506,7 @@ export function createPreparedQueryView<Input, T, P = never>(
     const initial =
       selected === undefined ? undefined : selected.kind === "reduce" ? selected.initial : [];
     const store = cohortStore ?? acquired?.store ?? returnedSource?.store;
+
     if (store !== undefined && !(finished && acquired === undefined)) {
       assertProgressStoreCurrent(store);
       return createQueryProgressForStore(owner, graph, store, selected, () =>
@@ -474,6 +515,7 @@ export function createPreparedQueryView<Input, T, P = never>(
     }
 
     const projection = createPendingProjection(selected);
+
     progressProjections.push(projection);
     owner.onRelease(() => {
       projection.released = true;
@@ -482,6 +524,7 @@ export function createPreparedQueryView<Input, T, P = never>(
     void acquisition.then(
       (source) => {
         if (projection.released || projection.joined) return;
+
         try {
           const current = createQueryProgressForStore(
             owner,
@@ -490,6 +533,7 @@ export function createPreparedQueryView<Input, T, P = never>(
             selected,
             source.assertCurrent,
           );
+
           source.assertCurrent?.();
           projection.current.set(current);
         } catch (error) {
@@ -503,24 +547,30 @@ export function createPreparedQueryView<Input, T, P = never>(
       value: () => {
         const currentPhase = readPhase();
         const current = projection.current.get();
+
         if (currentPhase === "failed" || projection.localFailure.get() !== undefined)
           return initial;
+
         return current === undefined ? initial : current.value();
       },
       pending: () => {
         const currentPhase = readPhase();
+
         if (currentPhase === "failed" || projection.localFailure.get() !== undefined) return false;
         return projection.current.get()?.pending() ?? true;
       },
       error: () => {
         if (readPhase() === "failed") return failure;
         const local = projection.localFailure.get();
+
         return local === undefined ? projection.current.get()?.error() : local.error;
       },
       status: () => {
         const currentPhase = readPhase();
+
         if (currentPhase === "failed" || projection.localFailure.get() !== undefined)
           return "failed";
+
         return projection.current.get()?.status() ?? "pending";
       },
     });
@@ -554,7 +604,13 @@ export function createPreparedQueryView<Input, T, P = never>(
           if (settled) return;
 
           settled = true;
-          consumer.signal.removeEventListener("abort", abort);
+          stopPreparedQueryListener(
+            consumer,
+            () => waiting,
+            () => {
+              consumer.signal.removeEventListener("abort", abort);
+            },
+          );
           complete();
         };
 
@@ -577,6 +633,7 @@ export function createPreparedQueryView<Input, T, P = never>(
 
     return waiting.then((source) => {
       const { store, recover } = source;
+
       consumer.assertActive();
       assertAuthority();
       source.assertCurrent?.();
@@ -598,6 +655,7 @@ export function createPreparedQueryView<Input, T, P = never>(
       acquired?.assertCurrent?.();
 
       const store = acquired?.store ?? (finished ? undefined : cohortStore);
+
       if (store !== undefined && acquired === undefined) assertProgressStoreCurrent(store);
       return store?.key;
     },
@@ -605,9 +663,11 @@ export function createPreparedQueryView<Input, T, P = never>(
     get source() {
       owner.assertReadable();
       assertAuthority();
+      phase.get();
       acquired?.assertCurrent?.();
 
       const store = acquired?.store ?? (finished ? undefined : cohortStore);
+
       if (store !== undefined && acquired === undefined) assertProgressStoreCurrent(store);
       return store;
     },
@@ -651,6 +711,7 @@ export function createPreparedQueryView<Input, T, P = never>(
       return wait(owner, false).then(onfulfilled, onrejected);
     },
   } as ValidationQueryView<T, P>;
+
   Object.freeze(view);
 
   registerFrameworkAwaitable(
@@ -680,7 +741,7 @@ export function createPreparedQueryView<Input, T, P = never>(
           fail(new RenderFault("query-reset-expired", "Query input validation was superseded"));
       });
 
-      if (finished) unsubscribe();
+      if (finished) stopPreparedQueryListener(owner, () => acquisition, unsubscribe);
       else stopReset = unsubscribe;
 
       assertCurrent();
@@ -720,6 +781,37 @@ export function createPreparedQueryView<Input, T, P = never>(
   }
 
   return view;
+}
+
+function stopPreparedQueryListener(
+  owner: Owner,
+  settled: () => Promise<unknown>,
+  stop: () => void,
+): void {
+  try {
+    stop();
+  } catch (reason) {
+    // A synchronous abort can run before the waiting consumer's promise is assigned.
+    queueMicrotask(() => {
+      const report = () => {
+        try {
+          reportFault(owner, reason);
+        } catch (reportingFailure) {
+          console.error(
+            new AggregateError(
+              [reason, reportingFailure],
+              "Query listener cleanup reporting failed",
+              {
+                cause: reason,
+              },
+            ),
+          );
+        }
+      };
+
+      void settled().then(report, report);
+    });
+  }
 }
 
 function isPreparedPromise<T>(value: T | PromiseLike<T>): value is PromiseLike<T> {
@@ -862,6 +954,7 @@ function waitForCommitted<T, P = never>(
 
   const detachStatus = (): void => {
     const stop = stopStatus;
+
     stopStatus = undefined;
 
     stop?.();

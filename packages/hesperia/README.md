@@ -13,7 +13,7 @@ browser rendering.
 Add the runtime and its Aeolia peer dependency to your application:
 
 ```sh
-bun add hesperia@alpha aeolia@1.0.0-alpha.1
+bun add hesperia@alpha aeolia@1.0.0-alpha.2
 bun add --dev @hesperia/tooling@alpha typescript@7.0.2
 ```
 
@@ -52,6 +52,7 @@ component's lifetime.
 
 - [Component cleanup and disposal](https://github.com/hesperia-js/hesperia/blob/main/packages/hesperia/docs/lifecycle.md)
 - [Server environment values (`hesperia/env`)](https://github.com/hesperia-js/hesperia/blob/main/packages/hesperia/docs/env.md)
+- [Debounce and throttle (`hesperia/scheduling`)](https://github.com/hesperia-js/hesperia/blob/main/packages/hesperia/docs/scheduling.md)
 - [Native elements, bindings, and events](https://github.com/hesperia-js/hesperia/blob/main/docs/native-elements.md)
 - [Component props](https://github.com/hesperia-js/hesperia/blob/main/docs/component-props.md)
 - [Queries, mutations, and tasks](https://github.com/hesperia-js/hesperia/blob/main/docs/data.md)

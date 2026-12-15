@@ -17,6 +17,26 @@ test("browser builds preserve finite imports and component-owned dynamic import 
     await mkdir(join(root, "src/routes"), { recursive: true });
 
     await writeFile(
+      join(root, "hesperia.config.json"),
+      JSON.stringify({ target: { version: 1, runtime: "browser", profile: "static" } }),
+    );
+
+    await writeFile(
+      join(root, "src/routes/+route.ts"),
+      `import { route } from "hesperia/routing";
+
+export default route({
+  render: {
+    clientRender: "required",
+    ssr: "forbidden",
+    stream: "forbidden",
+    ssg: "forbidden",
+    hydration: "forbidden",
+  },
+});` + "\n",
+    );
+
+    await writeFile(
       join(root, "app.tsx"),
       `import { load } from "./src/loader.ts";
       import type { Component, Rendered } from "hesperia";
