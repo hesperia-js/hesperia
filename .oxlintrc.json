@@ -1,5 +1,9 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "ignorePatterns": [
+    "tests/package/fixtures/applications/hosting/v1-capture-browser/**",
+    "tests/package/fixtures/applications/hosting/v1-capture-http/**"
+  ],
   "plugins": ["typescript", "unicorn", "oxc"],
   "categories": {
     "correctness": "error"

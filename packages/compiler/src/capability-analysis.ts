@@ -1,7 +1,8 @@
 import { join, resolve as resolvePath } from "node:path";
 import { absolutePathKey as key } from "./utils.ts";
 import { parseSync } from "oxc-parser";
-import { analyzeModule } from "./compilation.ts";
+import { analyzeCapabilitySource } from "./compilation.ts";
+import type { CapabilityBindingKey, CapabilityBindingKeys } from "./resolve.ts";
 import { ModuleResolver } from "./module-resolution.ts";
 import { enumerateFiniteImportSpecifiers, enumerateFiniteStrings } from "./finite-imports.ts";
 import {
@@ -51,7 +52,8 @@ interface BindingEntry {
 }
 
 interface ModuleInfo extends ModuleSnapshot {
-  readonly valid: boolean;
+  readonly sourceError: CompilerDiagnostic | undefined;
+  readonly bindingKeys: readonly CapabilityBindingKey[];
   readonly constants: ReadonlyMap<string, CanonicalExpression>;
   readonly bindings: ReadonlyMap<string, BindingEntry>;
   readonly exports: ReadonlyMap<string, string>;
@@ -77,11 +79,13 @@ interface Reference {
   readonly id?: string;
   readonly name: string;
   readonly span: SourceSpan;
-  readonly refusal?: "reflected-global" | "unknown-constructor";
+  readonly refusal?: "reflected-global" | "unknown-constructor" | "unresolved-write";
   readonly lintOwnedNativeCall?: boolean;
   readonly callTarget?: boolean;
   /** A module assignment contributes a value when its destination binding is retained. */
   readonly assignedValue?: CanonicalExpression;
+  /** Destructuring reads are checked eagerly, including getters and escaping callbacks. */
+  readonly destructured?: { readonly source: CanonicalExpression; readonly key?: string };
   readonly importSource?: CanonicalExpression;
 }
 
@@ -371,23 +375,28 @@ class SourceTable {
 
     if (existing) return existing;
 
-    const analysis = analyzeModule(source.source, {
-      filename: source.filename,
-      documentShell: sourceKey === key(join(this.#root, "app.tsx")),
-    });
+    const bindingKeys: CapabilityBindingKeys = new Map();
+    const analysis = analyzeCapabilitySource(
+      source.source,
+      {
+        filename: source.filename,
+        documentShell: sourceKey === key(join(this.#root, "app.tsx")),
+      },
+      bindingKeys,
+    );
     const snapshot: ModuleSnapshot = {
       filename: source.filename,
       source: source.source,
       ir: analysis.result.ir,
       mapOffset: analysis.mapOffset,
     };
-    const valid = !analysis.result.diagnostics.some((item) => item.severity === "error");
     const bindings = new Map<string, BindingEntry>();
     const constants = new Map<string, CanonicalExpression>();
     const exports = new Map<string, string>();
     const info: ModuleInfo = {
       ...snapshot,
-      valid,
+      sourceError: analysis.result.diagnostics.find((item) => item.severity === "error"),
+      bindingKeys: [...bindingKeys.values()],
       bindings,
       constants,
       exports,
@@ -440,6 +449,7 @@ class ClosureAnalysis {
   readonly #checkedAuthoredImports = new Set<string>();
   readonly #queue: PendingBinding[] = [];
   readonly #assignedValues = new Map<string, CanonicalExpression[]>();
+  readonly #checkedDestructuringSources = new WeakSet<CanonicalExpression>();
   readonly #lintOwnedEvalAliases = new WeakMap<ModuleInfo, ReadonlyMap<number, number>>();
 
   constructor(sources: SourceTable, diagnostics: CapabilityDiagnostic[]) {
@@ -519,12 +529,15 @@ class ClosureAnalysis {
 
     this.#checkedModules.add(moduleKey);
 
-    if (!module.valid) {
+    if (module.sourceError) {
+      const { code, message, span } = module.sourceError;
+
       this.error(
         module,
         "HES-CAPABILITY-UNRESOLVED",
-        `Browser binding ${path.join(" -> ")} contains executable syntax whose provenance cannot be classified.`,
-        { start: 0, end: 0 },
+        `Browser binding ${path.join(" -> ")} contains executable syntax whose provenance cannot be classified. [${code}] ${message}`,
+        span ?? { start: 0, end: 0 },
+        true,
       );
 
       return;
@@ -568,6 +581,73 @@ class ClosureAnalysis {
 
     for (const [name, reference] of module.reexports)
       this.requiredExport(module, name, [...path, name], module, reference.span);
+
+    // Binding reads can run getters, including in otherwise unused declarations.
+    for (const key of module.bindingKeys) {
+      this.resolveReference(module, key, path);
+
+      if (!key.reads?.length || !this.isSymbolBinding(module, key, path)) {
+        this.error(
+          module,
+          "HES-CAPABILITY-UNRESOLVED",
+          `Browser binding ${path.join(" -> ")} cannot establish the source and constant Symbol.for key of a computed binding.`,
+          key.span,
+        );
+
+        continue;
+      }
+
+      for (const source of key.reads) this.checkDestructuringRead(module, { source }, path);
+    }
+  }
+
+  private isSymbolBinding(
+    module: ModuleInfo,
+    key: CapabilityBindingKey,
+    path: readonly string[],
+  ): boolean {
+    if (!key.id) return false;
+
+    const binding = module.bindings.get(key.id);
+    let value = module.constants.get(key.id);
+
+    if (binding?.statement.kind === "import" && binding.specifier?.kind === "named") {
+      const { source, span } = binding.statement;
+      const dependency = this.dependency(module, source, path, span);
+
+      if (!dependency) return false;
+
+      const target = this.requiredExport(
+        dependency,
+        binding.specifier.imported,
+        [...path, source],
+        module,
+        key.span,
+      );
+
+      if (!target?.bindingId) return false;
+
+      value = target.module.constants.get(target.bindingId);
+    }
+
+    if (value?.kind !== "call" || value.optional || value.arguments.length !== 1) return false;
+
+    const {
+      callee,
+      arguments: [argument],
+    } = value;
+
+    return (
+      callee.kind === "member" &&
+      !callee.computed &&
+      !callee.optional &&
+      callee.object.kind === "identifier" &&
+      unboundIdentifier(callee.object) === "Symbol" &&
+      callee.property.kind === "identifier" &&
+      callee.property.name === "for" &&
+      argument?.kind === "literal" &&
+      typeof argument.value === "string"
+    );
   }
 
   private checkAuthoredEnvImports(module: ModuleInfo, path: readonly string[]): void {
@@ -631,23 +711,34 @@ class ClosureAnalysis {
       return;
     }
 
-    if (reference.assignedValue && reference.id && module.bindings.has(reference.id)) {
+    const assignedValue = reference.destructured
+      ? this.checkDestructuringRead(module, reference.destructured, [...path, reference.name])
+      : reference.assignedValue;
+
+    if (assignedValue && reference.id && module.bindings.has(reference.id)) {
       const bindingKey = `${key(module.filename)}#${reference.id}`;
       const values = this.#assignedValues.get(bindingKey) ?? [];
 
-      values.push(reference.assignedValue);
+      values.push(assignedValue);
 
       this.#assignedValues.set(bindingKey, values);
 
       if (this.#queued.has(bindingKey))
-        for (const item of collectExpression(reference.assignedValue, [], module))
+        for (const item of collectExpression(assignedValue, [], module))
           this.resolveReference(module, item, [...path, reference.name]);
 
       return;
     }
 
     if (!reference.id || reference.id.startsWith("unresolved/")) {
-      if (reference.refusal === "unknown-constructor")
+      if (reference.refusal === "unresolved-write")
+        this.error(
+          module,
+          "HES-CAPABILITY-UNRESOLVED",
+          `Browser binding ${path.join(" -> ")} cannot resolve a destructuring assignment target.`,
+          reference.span,
+        );
+      else if (reference.refusal === "unknown-constructor")
         this.error(
           module,
           "HES-CAPABILITY-DYNAMIC",
@@ -686,6 +777,60 @@ class ClosureAnalysis {
 
     if (module.bindings.has(reference.id))
       this.enqueue(module, reference.id, [...path, reference.name]);
+  }
+
+  private checkDestructuringRead(
+    module: ModuleInfo,
+    { source, key }: NonNullable<Reference["destructured"]>,
+    path: readonly string[],
+  ): CanonicalExpression {
+    // Each key selects a different property, but the source runs only once.
+    if (!this.#checkedDestructuringSources.has(source)) {
+      this.#checkedDestructuringSources.add(source);
+
+      for (const item of collectExpression(source, [], module)) {
+        this.resolveReference(module, item, path);
+
+        if (item.span !== source.span || key === undefined) {
+          const value: CanonicalExpression = {
+            kind: "identifier",
+            name: item.name,
+            referenceId: item.id,
+            span: item.span,
+          };
+
+          if (isGlobalObjectExpression(value, module))
+            this.resolveReference(module, { name: "Reflect.get", span: item.span }, path);
+        }
+      }
+    }
+
+    if (key === undefined) return source;
+
+    const read: CanonicalExpression = {
+      kind: "member",
+      object: source,
+      property: { kind: "literal", value: key, span: source.span },
+      computed: true,
+      optional: false,
+      span: source.span,
+    };
+    const reference = isNativeFunctionConstructor(read, module)
+      ? { name: "Function", span: source.span }
+      : (unresolvedConstructorMember(read, module) ??
+        unresolvedFunctionMember(read, module) ??
+        nativeGlobalMember(read, module));
+
+    if (reference) this.resolveReference(module, reference, path);
+    else if (isGlobalObjectExpression(source, module))
+      this.error(
+        module,
+        "HES-CAPABILITY-UNRESOLVED",
+        `Browser binding ${path.join(" -> ")} cannot establish the value copied from a global object.`,
+        source.span,
+      );
+
+    return read;
   }
 
   private isLintOwnedEvalAlias(module: ModuleInfo, span: SourceSpan): boolean {
@@ -776,7 +921,7 @@ class ClosureAnalysis {
 
     this.checkModuleEvaluation(dependency, [...path, source]);
 
-    return dependency.valid ? dependency : undefined;
+    return dependency.sourceError ? undefined : dependency;
   }
 
   private enqueueNamespace(module: ModuleInfo, path: readonly string[]): void {
@@ -1210,9 +1355,11 @@ function indexNestedBindings(
   }
 
   if (record.kind === "class") {
-    // A static block's values can escape even when the containing class is unused.
+    // Static blocks execute at definition time. Method bodies also need their
+    // own bindings so a later read can retain a locally assigned callback.
     for (const element of (value as ClassContents).elements)
-      if (element.kind === "static-block") indexStatement(element.body, module, bindings, exports);
+      if (element.kind === "static-block" || element.kind === "method")
+        indexStatement(element.body, module, bindings, exports);
   }
 
   for (const item of Object.values(record))
@@ -1654,6 +1801,8 @@ function collectEvaluationExpression(
   }
 
   if (expression.kind === "assignment") {
+    if (collectDestructuringWrites(expression, visit, module)) return;
+
     if (expression.left.kind === "identifier" && expression.left.referenceId) {
       visit({
         id: expression.left.referenceId,
@@ -1682,8 +1831,18 @@ function collectEvaluationExpression(
     return;
   }
 
-  if (expression.kind === "unary")
+  if (expression.kind === "unary") {
+    if (
+      collectTypeofConstructorOperands(
+        expression,
+        (operand) => collectEvaluationExpression(operand, visit, module),
+        module,
+      )
+    )
+      return;
+
     return collectEvaluationExpression(expression.argument, visit, module);
+  }
 
   if (expression.kind === "conditional") {
     collectEvaluationExpression(expression.test, visit, module);
@@ -1765,6 +1924,88 @@ function collectSequencePrefixes(
     for (const child of expressionChildren(expression))
       collectSequencePrefixes(child, collectPrefix);
   }
+}
+
+function collectTypeofConstructorOperands(
+  expression: Extract<CanonicalExpression, { kind: "unary" }>,
+  collect: (operand: CanonicalExpression) => void,
+  module?: ModuleInfo,
+): boolean {
+  if (expression.operator !== "typeof") return false;
+
+  const constructor = unknownConstructorMember(expression.argument, module);
+
+  if (!constructor) return false;
+
+  let argument = expression.argument;
+
+  while (argument.kind === "sequence") {
+    for (const prefix of argument.expressions.slice(0, -1)) collect(prefix);
+
+    argument = argument.expressions.at(-1)!;
+  }
+
+  collect(constructor.object);
+
+  if (constructor.computed) collect(constructor.property);
+
+  return true;
+}
+
+function collectDestructuringWrites(
+  { left, right }: Extract<CanonicalExpression, { kind: "assignment" }>,
+  visit: (reference: Reference) => void,
+  module?: ModuleInfo,
+): boolean {
+  if (left.kind !== "object" && left.kind !== "array") return false;
+
+  const write = (target: CanonicalExpression, source: CanonicalExpression, key?: string) => {
+    if (
+      target.kind !== "identifier" ||
+      !target.referenceId ||
+      target.referenceId.startsWith("unresolved/")
+    ) {
+      visit({ name: "assignment", refusal: "unresolved-write", span: target.span });
+
+      return;
+    }
+
+    // An array literal can assign a dormant function to a known binding.
+    // Retain that exact value for later uses, just as for an ordinary assignment.
+    const deferred =
+      key === undefined &&
+      (source.kind === "arrow" || source.kind === "function-expression") &&
+      module?.bindings.has(target.referenceId);
+
+    visit({
+      name: target.name,
+      id: target.referenceId,
+      span: target.span,
+      ...(deferred ? { assignedValue: source } : { destructured: { source, key } }),
+    });
+  };
+
+  if (left.kind === "object") {
+    for (const property of left.properties) {
+      if (property.kind !== "property" || typeof property.key !== "string") {
+        visit({ name: "assignment", refusal: "unresolved-write", span: property.span });
+
+        continue;
+      }
+
+      write(property.value, right, property.key);
+    }
+  } else {
+    for (const [i, target] of left.elements.entries()) {
+      const value = right.kind === "array" && right.elements[i];
+
+      if (!target || target.kind === "spread" || !value || value.kind === "spread")
+        visit({ name: "assignment", refusal: "unresolved-write", span: left.span });
+      else write(target, value);
+    }
+  }
+
+  return true;
 }
 
 function collectAssignmentTarget(
@@ -1952,6 +2193,12 @@ function collectExpression(
     }
     case "binary":
     case "assignment":
+      if (
+        expression.kind === "assignment" &&
+        collectDestructuringWrites(expression, (reference) => references.push(reference), module)
+      )
+        break;
+
       if (expression.kind === "assignment")
         collectAssignmentTarget(expression.left, (reference) => references.push(reference), module);
       else collectExpression(expression.left, references, module);
@@ -1960,6 +2207,15 @@ function collectExpression(
 
       break;
     case "unary":
+      if (
+        collectTypeofConstructorOperands(
+          expression,
+          (operand) => collectExpression(operand, references, module),
+          module,
+        )
+      )
+        break;
+
       collectExpression(expression.argument, references, module);
 
       break;
@@ -2581,11 +2837,19 @@ function unknownFunctionMetadataConstructor(
   if (expression.kind !== "member") return;
 
   const names = memberNames(expression, module);
-  const constructor = sequenceValue(expression.object);
+
+  if (names === undefined || !names.every((name) => name === "name" || name === "length")) return;
+
+  return unknownConstructorMember(expression.object, module);
+}
+
+function unknownConstructorMember(
+  expression: CanonicalExpression,
+  module?: ModuleInfo,
+): Extract<CanonicalExpression, { kind: "member" }> | undefined {
+  const constructor = sequenceValue(expression);
 
   if (
-    names !== undefined &&
-    names.every((name) => name === "name" || name === "length") &&
     isConstructorMember(constructor, module) &&
     !isNativeFunctionConstructor(constructor, module) &&
     !isKnownOwnConstructorMember(constructor.object, module) &&

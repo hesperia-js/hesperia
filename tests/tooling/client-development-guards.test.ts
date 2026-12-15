@@ -29,6 +29,36 @@ export default function App() {
     );
 
     for (const development of [true, false]) {
+      if (!development) {
+        await mkdir(join(root, "src", "routes"));
+
+        await writeFile(
+          join(root, "hesperia.config.json"),
+          JSON.stringify({ target: { version: 1, runtime: "browser", profile: "static" } }),
+        );
+
+        await writeFile(
+          join(root, "src", "routes", "+page.tsx"),
+          "export default function Page() { return <main>Client callback guards</main>; }\n",
+        );
+
+        await writeFile(
+          join(root, "src", "routes", "+route.ts"),
+          `import { route } from "hesperia/routing";
+
+export default route({
+  render: {
+    clientRender: "required",
+    ssr: "forbidden",
+    stream: "forbidden",
+    ssg: "forbidden",
+    hydration: "forbidden",
+  },
+});
+`,
+        );
+      }
+
       const build = await prepareBuild(root, development);
       const modules = await Promise.all(
         [...build.files].filter(([path]) => path.endsWith(".js")).map(([, file]) => file.text()),

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { analyzeBrowserCapabilities, compile } from "../../packages/compiler/src/index.ts";
+import { analyzeModule } from "../../packages/compiler/src/tooling.ts";
 
 test.each([
   "switch (process.env.KEY) { default: break; } export const value = 1;",
@@ -48,6 +49,193 @@ test("generated startup makes app.config.ts a browser entry even without a shell
   expect(diagnostics[0]!.filename).toBe("app.config.ts");
 });
 
+test("an unclassified import reports the first compiler error at its authored location", () => {
+  const source =
+    "type Input = { value: string };\nexport function read(input: Input) { let value; ({value = 1} = input); return value; }";
+  const diagnostics = analyzeBrowserCapabilities(
+    [
+      {
+        filename: "startup.ts",
+        source: 'import { read } from "./used.ts"; export const value = read({ value: 2 });',
+      },
+      { filename: "used.ts", source },
+    ],
+    ".",
+    undefined,
+    ["startup.ts"],
+  );
+
+  expect(diagnostics).toHaveLength(1);
+  expect(diagnostics[0]).toMatchObject({
+    code: "HES-CAPABILITY-UNRESOLVED",
+    filename: "used.ts",
+    span: { start: source.indexOf("{value = 1}") },
+  });
+  expect(diagnostics[0]!.message).toContain("startup.ts -> ./used.ts");
+  expect(diagnostics[0]!.message).toContain("HES-ASSIGN");
+});
+
+function checkReader(source: string, constants = 'export const key = Symbol.for("sample.key");') {
+  return analyzeBrowserCapabilities(
+    [
+      {
+        filename: "startup.ts",
+        source: 'import { read } from "./reader.ts"; export const result = read({});',
+      },
+      { filename: "reader.ts", source },
+      { filename: "keys.ts", source: 'export { key as symbol } from "./constants.ts";' },
+      { filename: "constants.ts", source: constants },
+    ],
+    ".",
+    undefined,
+    ["startup.ts"],
+  );
+}
+
+test("empty statements in a browser dependency leave surrounding expressions visible", () => {
+  expect(checkReader("export function read() { return 1; };")).toEqual([]);
+  expect(checkReader("export function read() { if (process.env.KEY); return 1; };")).toContainEqual(
+    expect.objectContaining({ code: "HES-CAPABILITY", filename: "reader.ts" }),
+  );
+});
+
+test("browser analysis checks symbol bindings against the original receiver and lexical key", () => {
+  const header = 'import { symbol as token } from "./keys.ts"; ';
+  const inspect = (body: string, constants?: string) => checkReader(header + body, constants);
+  const nested =
+    "export function read(input) { const { info: { [token]: data, ...other }, ...rest } = input; return [data, other, rest]; }";
+
+  expect(inspect(nested)).toEqual([]);
+  expect(
+    inspect(
+      'const window = { [token]: () => "ok" }; const { [token]: read } = window; export { read };',
+    ),
+  ).toEqual([]);
+  expect(
+    analyzeModule(header + nested, { filename: "reader.ts" }).result.diagnostics,
+  ).toContainEqual(expect.objectContaining({ code: "HES-PATTERN" }));
+
+  for (const body of [
+    "const { [token]: read } = globalThis; export { read };",
+    "const scope = window; const { [token]: read } = scope; export { read };",
+    "const { info: { [token]: read } = self } = {}; export { read };",
+    "function f() {} const { [token]: read } = f; export { read };",
+    "const alias = self; const { [token]: scope } = { [token]: alias }; export const read = () => scope.process;",
+  ]) {
+    expect(inspect(body)).toContainEqual(
+      expect.objectContaining({ code: "HES-CAPABILITY-DYNAMIC", filename: "reader.ts" }),
+    );
+  }
+
+  for (const body of [
+    "const { [token]: read } = { get [token]() { return process.cwd; } }; export { read };",
+    "const { [token]: cb } = { [token]: () => process.cwd() }; export function read() { return cb(); }",
+    "const { [token]: data, ...rest } = { get extra() { return process.cwd; } }; export const read = () => rest;",
+    "const { [token]: data = process.env.KEY } = {}; export const read = () => data;",
+  ]) {
+    expect(inspect(body)).toContainEqual(
+      expect.objectContaining({ code: "HES-CAPABILITY", filename: "reader.ts" }),
+    );
+  }
+
+  for (const diagnostics of [
+    inspect(nested, 'export let key = Symbol.for("sample.key");'),
+    inspect(
+      nested,
+      'const Symbol = { for: (x) => x }; export const key = Symbol.for("sample.key");',
+    ),
+    inspect("export function read(token) { const { [token]: data } = {}; return data; }"),
+    inspect("export function read({ [token]: data } = window) { return data; }"),
+    inspect("export function read({ [token]: data }) { return data; }"),
+  ]) {
+    expect(diagnostics).toContainEqual(
+      expect.objectContaining({ code: "HES-CAPABILITY-UNRESOLVED", filename: "reader.ts" }),
+    );
+  }
+});
+
+test("browser analysis follows writes from object and array destructuring statements", () => {
+  const source = `export async function read(reader, buffer, index) {
+    let value, done, message;
+    ({ value, done } = await reader.read());
+    [message, buffer] = [buffer.slice(0, index), buffer.slice(index)];
+    return [value, done, message, buffer];
+  }`;
+
+  expect(checkReader(source)).toEqual([]);
+  expect(analyzeModule(source, { filename: "reader.ts" }).result.diagnostics).toContainEqual(
+    expect.objectContaining({ code: "HES-ASSIGN" }),
+  );
+
+  for (const body of [
+    "const scope = self; let Bun; ({ Bun } = scope); export const read = () => Bun;",
+    "let read; ({ read } = { read: () => process.cwd() }); export { read };",
+    "let next, read; [next, read] = [1, () => process.cwd()]; export { read };",
+    "let rest, message; [rest, message] = [process.env.X, '']; export const read = () => message;",
+    "let data; ({ data } = { get data() { return process.cwd(); } }); export const read = () => 1;",
+  ]) {
+    expect(checkReader(body)).toContainEqual(
+      expect.objectContaining({ code: "HES-CAPABILITY", filename: "reader.ts" }),
+    );
+  }
+
+  expect(
+    checkReader(
+      "let window; const globalThis = { window: { process: 1 } }; ({ window } = globalThis); export const read = () => window.process;",
+    ),
+  ).toEqual([]);
+
+  const callback = "let callback; [callback] = [() => process.cwd()];";
+  const shadow =
+    "export function read() { let callback; [callback] = [() => 1]; return callback(); }";
+
+  expect(checkReader(callback + shadow)).toEqual([]);
+  expect(checkReader(callback + " export function read() { return callback(); }")).toContainEqual(
+    expect.objectContaining({ code: "HES-CAPABILITY", filename: "reader.ts" }),
+  );
+
+  const method = (result: string) =>
+    `class Reader {
+      run() { let callback; [callback] = [() => process.cwd()]; return ${result}; }
+    }
+    export function read() { return new Reader().run(); }`;
+
+  expect(checkReader(method("1"))).toEqual([]);
+  expect(checkReader(method("callback()"))).toContainEqual(
+    expect.objectContaining({ code: "HES-CAPABILITY", filename: "reader.ts" }),
+  );
+
+  const globalRead = "let process; ({ process } = globalThis); export const read = () => process;";
+
+  expect(checkReader(globalRead)).toMatchObject([
+    { code: "HES-CAPABILITY", span: { start: globalRead.indexOf("globalThis") } },
+  ]);
+
+  for (const body of [
+    "let scope; [scope] = [globalThis]; export const read = () => scope.process;",
+    "let scope; ({scope} = {scope: window}); export const read = () => scope.process;",
+  ]) {
+    expect(checkReader(body)).toContainEqual(
+      expect.objectContaining({ code: "HES-CAPABILITY-DYNAMIC", filename: "reader.ts" }),
+    );
+  }
+
+  for (const body of [
+    "let window; ({ window } = globalThis);",
+    "const scope = window; let self; ({ self } = scope);",
+    "({ item } = {});",
+    "let item; ({ [key]: item } = {});",
+    "let item; ({ ...item } = {});",
+    "let item; [item] = input;",
+    "let item; [item] = [...input];",
+    "let item; [item.value] = [1];",
+  ]) {
+    expect(checkReader(body + " export function read() { return 0; }")).toContainEqual(
+      expect.objectContaining({ code: "HES-CAPABILITY-UNRESOLVED", filename: "reader.ts" }),
+    );
+  }
+});
+
 test("reachable generator yield operands retain host capability provenance", () => {
   const diagnostics = analyzeBrowserCapabilities([
     {
@@ -64,6 +252,46 @@ test("reachable generator yield operands retain host capability provenance", () 
   expect(diagnostics).toEqual(
     expect.arrayContaining([expect.objectContaining({ code: "HES-CAPABILITY" })]),
   );
+});
+
+test("browser analysis follows generator methods without enabling their emission", async () => {
+  const inspect = (source: string) =>
+    analyzeBrowserCapabilities(
+      [
+        {
+          filename: "startup.ts",
+          source: 'import { Queue } from "./queue.ts"; export const queue = new Queue();',
+        },
+        { filename: "queue.ts", source },
+      ],
+      ".",
+      undefined,
+      ["startup.ts"],
+    );
+  const safe = "export class Queue { async *read() { yield 1; } }";
+
+  expect(inspect(safe)).toEqual([]);
+  expect(inspect("export class Queue { async *read(process) { yield process.cwd(); } }")).toEqual(
+    [],
+  );
+  const compiled = await compile(safe, { filename: "queue.ts" });
+
+  expect(compiled.diagnostics).toContainEqual(expect.objectContaining({ code: "HES-CLASS" }));
+  expect(compiled.code).toBe("");
+
+  for (const source of [
+    "export class Queue { async *read() { yield process.cwd(); } }",
+    "export class Queue { *read(value = process.cwd()) { yield value; } }",
+    "export class Queue { async *read() { yield* process.argv; } }",
+  ]) {
+    expect(inspect(source)).toMatchObject([
+      {
+        code: "HES-CAPABILITY",
+        filename: "queue.ts",
+        span: { start: source.indexOf("process") },
+      },
+    ]);
+  }
 });
 
 test("generated async component continuations cannot conceal a yielded host operation", async () => {
@@ -1100,6 +1328,9 @@ test.each([
   'export function value(scope) { return scope.constructor("return 1")(); }',
   "export function value(scope) { return scope.constructor; }",
   "export function value(scope) { return scope.constructor?.(); }",
+  "export function value(scope) { return typeof scope.constructor(); }",
+  "export function value(scope) { return typeof new scope.constructor(); }",
+  "export function value(scope) { const constructor = scope.constructor; return typeof constructor; }",
 ])("unknown constructor values fail closed: %s", (source) => {
   expect(
     throughExports({
@@ -1113,6 +1344,7 @@ test.each([
 
 test.each([
   'export function value(scope, enabled) { return scope[enabled ? "constructor" : "other"]("return 1")(); }',
+  'export function value(scope, enabled) { return typeof scope[enabled ? "constructor" : "other"]; }',
   'export function value(replacement) { const scope = { constructor: () => 0 }; scope.constructor = replacement; return scope.constructor("return 1")(); }',
   'export function value(extra) { const scope = { constructor: () => 0, ...extra }; return scope.constructor("return 1")(); }',
 ])(
@@ -1135,6 +1367,8 @@ test.each([
   "export function value(scope) { return (0, scope.constructor).name; }",
   "export function value(scope) { return (0, scope.constructor).length; }",
   "export function value(scope) { return scope.constructor?.name; }",
+  'export function value(scope) { return typeof scope.constructor === "function" ? scope.constructor.name : ""; }',
+  'const scope = JSON.parse("{}"); typeof (0, scope["constructor"]); export const value = 1;',
 ])("unknown constructor metadata remains readable: %s", (source) => {
   expect(
     throughExports({
@@ -1142,6 +1376,25 @@ test.each([
       "operations.ts": source,
     }),
   ).toStrictEqual([]);
+});
+
+test.each([
+  "export function value() { return typeof process.cwd().constructor; }",
+  'export function value(scope) { return typeof scope[(process.cwd(), "constructor")]; }',
+  'const scope = JSON.parse("{}"); typeof (process.cwd(), scope.constructor); export const value = 1;',
+])("constructor type observations retain host capability checks: %s", (source) => {
+  const diagnostics = throughExports({
+    "barrel.ts": 'export { value } from "./operations.ts";',
+    "operations.ts": source,
+  });
+
+  expect(diagnostics).toEqual([
+    expect.objectContaining({
+      code: "HES-CAPABILITY",
+      filename: "operations.ts",
+      message: expect.stringContaining("host capability process"),
+    }),
+  ]);
 });
 
 test("a known own constructor after an uncertain spread remains ordinary", () => {

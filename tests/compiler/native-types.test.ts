@@ -61,10 +61,12 @@ export function App() {
     on:keydown={(event) => { if (event.name === "return") selected.set(1); }}>
     <text>{document.title}</text>
     <input bind={input} value="Hesperia" maxLength={40} placeholder={undefined}
+      on:keydown={(event) => { if (event.name === "tab") { event.preventDefault(); chooser().focus(); } }}
       on:input={(value) => { value.toUpperCase(); }} />
     <select bind={chooser} height={4}
       options={[{ key: "elysia", label: "Elysia", description: undefined }, { key: "none", label: "No host" }]}
       selectedIndex={selected()}
+      on:keydown={(event) => { if (event.name === "space" && !event.ctrl) event.preventDefault(); }}
       on:selectionChanged={(event) => { if (event.key !== null) selected.set(event.index); }} />
     {["first", "second"].map((label) => <Row key={label} label={label} />)}
   </box>;
@@ -93,8 +95,9 @@ test(
     const source = `export function App() {
   return <box on:keydown={(event) => event.clientX}>
     <div />
-    <input value="text" maxLength={-1} />
-    <select height={3} options={[]} />
+    <text on:keydown={() => {}}>No keyboard handler</text>
+    <input value="text" maxLength={-1} on:keydown={(event) => event.clientY} />
+    <select height={3} options={[]} on:keydown={(event) => event.pageX} />
     <select height={3} selectedIndex={2}
       options={[{ key: "same", label: "First" }, { key: "same", label: "Second" }]} />
   </box>;
@@ -144,11 +147,23 @@ test(
         ]),
       );
 
-      expect(
-        diagnostics.some(
-          (item) => item.code === "TS2339" && item.span?.start === source.indexOf("clientX"),
-        ),
-      ).toBe(true);
+      expect(diagnostics).toContainEqual(
+        expect.objectContaining({
+          code: "HES-TERMINAL-INTRINSIC",
+          message: "Event on:keydown is not supported on <text>.",
+          span: expect.objectContaining({
+            start: source.indexOf("on:keydown", source.indexOf("<text")),
+          }),
+        }),
+      );
+
+      for (const field of ["clientX", "clientY", "pageX"]) {
+        expect(
+          diagnostics.some(
+            (item) => item.code === "TS2339" && item.span?.start === source.indexOf(field),
+          ),
+        ).toBe(true);
+      }
 
       expect((await emitTerminalCliSession(session)).modules.size).toBe(0);
     } finally {

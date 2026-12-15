@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { ModuleResolver } from "../../packages/compiler/src/module-resolution.ts";
 import {
@@ -271,6 +271,16 @@ test("linked imports and the compiler entry share one captured module identity",
 
     const resolver = new ModuleResolver(root, new Map(), "development");
     const applicationImport = resolver.resolve(app, "shared");
+    const native = new NativeModuleResolver(
+      root,
+      new Map([
+        [app, ""],
+        [library, ""],
+      ]),
+      "development",
+      nativePolicy(),
+    );
+    const nativeImport = native.resolve(app, "shared");
 
     writeFileSync(entry, "throw new Error('must keep captured bytes');");
 
@@ -297,6 +307,36 @@ test("linked imports and the compiler entry share one captured module identity",
     expect(libraryImport.source).toBe("export const state = {};");
 
     expect(runtimeImport.source).toBe(applicationImport.source);
+
+    const selected = {
+      kind: "resolved",
+      filename: entry,
+      source: "export const state = {};",
+    };
+
+    expect(nativeImport).toMatchObject(selected);
+    expect(native.resolve(library, "shared")).toMatchObject(selected);
+    expect(
+      native.resolveCompilerEntry(
+        app,
+        "runtime",
+        join(root, "library/node_modules/shared/index.js"),
+      ),
+    ).toMatchObject(selected);
+
+    const virtual = join(root, ".hesperia/generated/entry.js");
+    const fork = native.forkWithGeneratedSources(
+      new Map([[virtual, "export {};"]]),
+      new Map([["generated-entry", virtual]]),
+    );
+
+    expect(fork.resolveGeneratedEntry(app, "generated-entry", virtual)).toMatchObject({
+      kind: "resolved",
+      filename: virtual,
+      source: "export {};",
+    });
+    expect(fork.resolve(app, "shared")).toMatchObject(selected);
+    expect(fork.snapshot().sources.filter((source) => source.filename === entry)).toHaveLength(1);
 
     expect(resolver.capturedSources).toHaveLength(1);
 
@@ -430,6 +470,227 @@ test("resolution does not treat a browser condition as a capability-safety claim
     expect(result.kind).toBe("resolved");
 
     if (result.kind === "resolved") expect(result.source).toContain("node:fs");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("bare packages without exports resolve their declared module within the package", () => {
+  const root = temporaryProject();
+
+  try {
+    const app = write(root, "app.tsx", "export default 1;");
+    const packages = [
+      ["graphql-tag", "./lib/index.js"],
+      ["@wry/equality", "lib/index.js"],
+      ["@wry/trie", "lib/index.js"],
+      ["@wry/caches", "lib/index.js"],
+      ["optimism", "lib/index.js"],
+    ] as const;
+
+    for (const [name, module] of packages)
+      writePackage(
+        root,
+        name,
+        { name, module },
+        { "lib/index.js": `export const name = ${JSON.stringify(name)};` },
+      );
+
+    const resolver = new ModuleResolver(root, new Map([[app, "export default 1;"]]), "production");
+
+    const node = new ModuleResolver(
+      root,
+      new Map([[app, "export default 1;"]]),
+      "production",
+      {},
+      new Map(),
+      ["node", "import", "default"],
+    );
+
+    expect(node.resolve(app, "graphql-tag")).toMatchObject({
+      kind: "failure",
+      code: "EXPORTS_NO_MATCH",
+    });
+
+    for (const [name] of packages) {
+      expect(resolver.resolve(app, name)).toMatchObject({
+        kind: "resolved",
+        filename: join(root, "node_modules", name, "lib/index.js"),
+        provenance: { packageName: name, packageSubpath: ".", conditionPath: [] },
+      });
+      expect(resolver.resolve(app, name + "/")).toMatchObject({
+        kind: "failure",
+        code: "EXPORTS_NO_MATCH",
+      });
+      expect(resolver.resolve(app, `${name}/lib/index.js`)).toMatchObject({
+        kind: "failure",
+        code: "EXPORTS_NO_MATCH",
+      });
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("browser module files stay pinned across importers and generated forks", () => {
+  const root = temporaryProject();
+
+  try {
+    const app = write(root, "app.ts", "");
+    const other = write(root, "other.ts", "");
+    const original = "export const marker = 148;";
+
+    writePackage(root, "early", { module: "entry.js" }, { "entry.js": original });
+
+    writePackage(root, "late", { module: "entry.js" }, {});
+
+    const resolver = new ModuleResolver(root, new Map(), "production");
+    const selected = resolver.resolve(app, "early");
+
+    expect(selected).toMatchObject({ kind: "resolved", source: original });
+
+    expect(resolver.resolve(app, "late")).toMatchObject({
+      kind: "failure",
+      code: "MODULE_NOT_FOUND",
+      from: app,
+    });
+
+    const generated = join(root, ".hesperia/generated.ts");
+    const fork = resolver.forkWithGeneratedSources(new Map([[generated, "export {};"]]), new Map());
+    const destination = join(root, "node_modules/late/entry.js");
+
+    renameSync(join(root, "node_modules/early/entry.js"), destination);
+
+    for (const [snapshot, importer] of [
+      [resolver, other],
+      [fork, generated],
+    ] as const) {
+      expect(snapshot.resolve(importer, "early")).toStrictEqual(selected);
+
+      expect(snapshot.resolve(importer, "late")).toMatchObject({
+        kind: "failure",
+        code: "MODULE_NOT_FOUND",
+        from: importer,
+        specifier: "late",
+      });
+    }
+
+    const fresh = new ModuleResolver(root, new Map(), "production");
+
+    expect(fresh.resolve(other, "early")).toMatchObject({
+      kind: "failure",
+      code: "MODULE_NOT_FOUND",
+    });
+
+    expect(fresh.resolve(other, "late")).toMatchObject({
+      kind: "resolved",
+      filename: destination,
+      source: original,
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("module fallback preserves project declaration selection and package self-reference rules", () => {
+  const root = temporaryProject();
+
+  try {
+    writePackage(
+      root,
+      "typed-module",
+      { module: "lib/index.js", types: "./lib/index.d.ts" },
+      {
+        "lib/index.js": "export const value = 1;",
+        "lib/index.d.ts": "export declare const value: number;",
+      },
+    );
+    const own = write(root, "own/src.js", "export default 1;");
+
+    write(root, "own/package.json", JSON.stringify({ name: "own", module: "src.js" }));
+    const resolver = new ModuleResolver(root, new Map([[own, "export default 1;"]]), "production");
+
+    expect(resolver.resolveProjectTypesTarget("typed-module")).toMatchObject({
+      kind: "resolved",
+      filename: join(root, "node_modules/typed-module/lib/index.d.ts"),
+    });
+    expect(resolver.resolve(own, "own")).toMatchObject({
+      kind: "failure",
+      code: "PACKAGE_NOT_FOUND",
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("module fallback preserves explicit exports and rejects invalid or escaping targets", () => {
+  const root = temporaryProject();
+
+  try {
+    const app = write(root, "app.tsx", "export default 1;");
+    const files = { "lib/index.js": "export const value = 1;" };
+
+    writePackage(root, "blocked-module", { exports: null, module: "lib/index.js" }, files);
+    writePackage(root, "unmatched-module", { exports: {}, module: "lib/index.js" }, files);
+    writePackage(root, "missing-module", { module: "lib/missing.js" }, files);
+    writePackage(root, "non-string-module", { module: 1 }, files);
+    writePackage(root, "escape-module", { module: "../outside.js" }, files);
+    writePackage(root, "encoded-module", { module: "%2e%2e/outside.js" }, files);
+    writePackage(root, "linked-module", { module: "linked/outside.js" }, {});
+    writePackage(
+      root,
+      "commonjs-entry",
+      { module: "entry.cjs" },
+      { "entry.cjs": "module.exports = 1;" },
+    );
+    writePackage(
+      root,
+      "types-entry",
+      { module: "entry.d.ts" },
+      { "entry.d.ts": "export declare const value: number;" },
+    );
+    writePackage(
+      root,
+      "directory-entry",
+      { module: "entry.js" },
+      { "entry.js/index.js": "export const value = 1;" },
+    );
+    const outside = write(root, "outside/outside.js", "export const outside = true;");
+
+    symlinkSync(dirname(outside), join(root, "node_modules/linked-module/linked"), "junction");
+    const resolver = new ModuleResolver(root, new Map([[app, "export default 1;"]]), "production");
+
+    expect(resolver.resolve(app, "blocked-module")).toMatchObject({
+      kind: "failure",
+      code: "EXPORTS_BLOCKED",
+    });
+    expect(resolver.resolve(app, "unmatched-module")).toMatchObject({
+      kind: "failure",
+      code: "EXPORTS_NO_MATCH",
+    });
+    expect(resolver.resolve(app, "missing-module")).toMatchObject({
+      kind: "failure",
+      code: "MODULE_NOT_FOUND",
+    });
+    expect(resolver.resolve(app, "non-string-module")).toMatchObject({
+      kind: "failure",
+      code: "EXPORTS_NO_MATCH",
+    });
+
+    for (const name of [
+      "escape-module",
+      "encoded-module",
+      "linked-module",
+      "commonjs-entry",
+      "types-entry",
+      "directory-entry",
+    ])
+      expect(resolver.resolve(app, name)).toMatchObject({
+        kind: "failure",
+        code: "INVALID_PACKAGE_TARGET",
+      });
+
+    expect(resolver.capturedSources.some((source) => source.filename === outside)).toBe(false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

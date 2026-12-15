@@ -81,7 +81,7 @@ const transport = createGrpcTransport({ baseUrl: "https://api.example.com" });
 
 The native subpath uses Node's HTTP/2 API and requires Node.js 22 or later. Keep that import in Node code. This package does not provide a browser transport or claim that a caller-supplied transport supports every gRPC method kind.
 
-Applications must provide `@connectrpc/connect` and `@bufbuild/protobuf`. Node applications using `./native` must also provide `@connectrpc/connect-node`. The package does not install a code generator, Buf CLI, or browser transport.
+Applications must provide `@connectrpc/connect` and `@bufbuild/protobuf`. Node applications importing `@hesperia/grpc/native` also need `@connectrpc/connect-node` and `hesperia`. The package does not install a code generator, Buf CLI, or browser transport.
 
 ## Declare operations
 
@@ -96,6 +96,55 @@ The builders validate method kind before declaring the operation. A query or mut
 Choose query or mutation from the operation's application behavior. The adapter does not infer that choice from the RPC name or Protobuf idempotency metadata. An `IDEMPOTENT` method may still change state. A `NO_SIDE_EFFECTS` annotation describes the method, but the caller still chooses which Aeolia definition to declare.
 
 Aeolia applies the existing query freshness and mutation effect rules. A successful mutation applies its declared effects. A failed native call does not prove that the server rolled back work. Aeolia handles the local mutation failure and skips its successful-settlement effects.
+
+## Browser transport
+
+Import `browserGrpcChannel` from `@hesperia/grpc/browser` to use the Channel
+declaration below with your browser transport. The browser entry also exports
+`BrowserGrpcChannelOptions`. It does not load Connect-Node. Check that the
+transport and server support client streaming or bidirectional streaming
+for the method you select. Your application owns the connection.
+
+## Send a stream of requests
+
+For client streaming or bidirectional streaming, import `nativeGrpcChannel` from
+`@hesperia/grpc/native`. Supply a Connect transport that supports the generated
+method. Your application creates the transport and owns its connection.
+
+For example, assume `UploadService.method.upload` accepts a stream of chunks
+and returns one response. Give each upload a stable key independent of its
+chunk contents.
+
+```ts
+import type { Transport } from "@connectrpc/connect";
+import { nativeGrpcChannel } from "@hesperia/grpc/native";
+import { createGraph, defineContract } from "aeolia";
+import { withAeolia } from "hesperia/aeolia";
+import { UploadService } from "./gen/upload_pb.js";
+
+export function createUploadApi(transport: Transport) {
+  const upload = nativeGrpcChannel(UploadService.method.upload, {
+    transport,
+    key: (uploadId: string) => uploadId,
+    maxPendingSends: 4,
+  });
+  const contract = defineContract({ namespace: "files", operations: { upload } });
+  const graph = createGraph({ contract });
+
+  return { graph, api: withAeolia(graph, contract) };
+}
+```
+
+Create the API once in your adapter module and export its `api` for components.
+The generated service and method names identify the Stream. Use separate
+contracts and Graphs for distinct declarations of the same method.
+
+After the component commits, `await channel.send(chunk)` waits for local
+handoff. Connect can take the message before serialization or network delivery.
+Call `await channel.finish()` to end input for everyone sharing the call.
+Use `await channel` for the server response or RPC failure. Bidirectional
+calls deliver messages through the Channel view and resolve to `void` on
+successful completion.
 
 ## Compose the Aeolia graph
 
@@ -163,6 +212,8 @@ The adapter does not wrap errors. Connect `ConnectError` instances retain their 
 `grpcStream` uses the parent operation's abort signal through a linked child signal. The adapter returns an `AsyncIterableIterator` that can stop an outstanding native read when the consumer calls `return()` or `throw()`.
 
 The adapter aborts the child signal synchronously before it waits for iterator delegation. This lets early return cancel a pending read without waiting for another `next()` call. Returning before the first `next()` does not start the native RPC. The adapter observes an already-aborted parent and removes the parent listener exactly once on normal end, failure, early return, or throw.
+
+If the transport supplies a response after cancellation, the adapter skips the metadata callbacks and does not request a message. It awaits the response iterator's `return()` when available. The pending read rejects with the original cancellation reason. If Connect rejects the open or read itself, the adapter propagates that error unchanged.
 
 Native cancellation is best effort. Local iterator cleanup does not prove successful server completion. Normal stream completion removes the abort listener without reporting local cancellation. Trailer callback failure after normal completion propagates without aborting the finished RPC.
 

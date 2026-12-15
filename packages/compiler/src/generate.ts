@@ -112,11 +112,38 @@ type IndexedGeneratedOptions = Omit<GeneratedOptions, "source" | "channelDefault
 
 const EMPTY_SOURCE_POSITIONS: SourcePositions = { source: "", lineStarts: [0] };
 
+declare const preparedGeneratedModuleBrand: unique symbol;
+
+interface PreparedGeneratedModule {
+  readonly [preparedGeneratedModuleBrand]: never;
+}
+
+interface PreparedGeneratedModuleState {
+  readonly program: GeneratedNode;
+  readonly language: ReturnType<typeof ts>;
+  readonly sourceMapOptions: { sourceMapSource: string; sourceMapContent: string };
+  readonly styleOwners: ReadonlyMap<string, string | undefined>;
+  consumed: boolean;
+}
+
+const preparedGeneratedModules = new WeakMap<
+  PreparedGeneratedModule,
+  PreparedGeneratedModuleState
+>();
+
 /** Generate fresh JavaScript ESTree nodes from canonical Hesperia meaning. */
 export function generateModule(
   module: CanonicalModule,
   options: GeneratedOptions,
-): { code: string; map: unknown; styleOwners: readonly { id: string; name?: string }[] } {
+): ReturnType<typeof printPreparedGeneratedModule> {
+  return printPreparedGeneratedModule(prepareGeneratedModule(module, options));
+}
+
+/** @internal Keep the original generated Program private until its one print. */
+export function prepareGeneratedModule(
+  module: CanonicalModule,
+  options: GeneratedOptions,
+): PreparedGeneratedModule {
   const sourcePositions = createSourcePositions(options.source);
   const channelDefaults =
     options.channelDefaults === undefined
@@ -213,16 +240,37 @@ export function generateModule(
     body.push(generateStatement(statement, generationOptions, runtime));
   }
 
-  const result = print(
-    { type: "Program", sourceType: "module", body } as GeneratedNode,
-    ts({ boundaryTokens: true }),
-    { sourceMapSource: options.filename, sourceMapContent: options.source },
-  );
+  const prepared = Object.freeze({}) as PreparedGeneratedModule;
+
+  preparedGeneratedModules.set(prepared, {
+    program: { type: "Program", sourceType: "module", body },
+    language: ts({ boundaryTokens: true }),
+    sourceMapOptions: { sourceMapSource: options.filename, sourceMapContent: options.source },
+    styleOwners,
+    consumed: false,
+  });
+
+  return prepared;
+}
+
+/** @internal Consume the handle before printing, including when the printer throws. */
+export function printPreparedGeneratedModule(prepared: PreparedGeneratedModule): {
+  code: string;
+  map: unknown;
+  styleOwners: readonly { id: string; name?: string }[];
+} {
+  const state = preparedGeneratedModules.get(prepared);
+
+  if (!state || state.consumed)
+    throw new TypeError("Prepared generated module is invalid or consumed");
+
+  state.consumed = true;
+  const result = print(state.program, state.language, state.sourceMapOptions);
 
   return {
     code: result.code,
     map: result.map,
-    styleOwners: [...styleOwners].map(([id, name]) => ({ id, ...(name ? { name } : {}) })),
+    styleOwners: [...state.styleOwners].map(([id, name]) => ({ id, ...(name ? { name } : {}) })),
   };
 }
 
@@ -532,6 +580,7 @@ function generateFunction(
   options: IndexedGeneratedOptions,
   runtime: GeneratedNode,
   exported: boolean | "named" | "default",
+  generatedName?: string,
 ): GeneratedNode {
   const component =
     !statement.generator && (statement.component === true || statement.props !== undefined)
@@ -661,7 +710,7 @@ function generateFunction(
     declarations: [
       {
         type: "VariableDeclarator",
-        id: identifier(statement.name, statement.span, options.source),
+        id: identifier(generatedName ?? statement.name, statement.span, options.source),
         init: definition,
         ...loc(statement.span, options.source),
       },
@@ -892,8 +941,17 @@ function generateAsyncBoundary(
   const fallback = child.props.find((prop) => prop.kind === "fallback");
   const content = child.props.find((prop) => prop.kind === "children");
   const boundaryOptions = options.asyncBody ? { ...options, asyncBody: false } : options;
-  const loadingOwner = identifier("loadingOwner", child.span, options.source);
-  const contentOwner = identifier("contentOwner", child.span, options.source);
+  const ownerNames = collectNames(child);
+  const loadingOwner = identifier(
+    uniqueName("loadingOwner", ownerNames),
+    child.span,
+    options.source,
+  );
+  const contentOwner = identifier(
+    uniqueName("contentOwner", ownerNames),
+    child.span,
+    options.source,
+  );
   const loading =
     fallback && fallback.kind === "fallback"
       ? generateChild(fallback.child, boundaryOptions, loadingOwner)
@@ -954,11 +1012,7 @@ function generateChild(
       options.source,
     );
 
-  if (
-    child.kind === "component" &&
-    child.reference.kind === "identifier" &&
-    child.reference.name === "AsyncBoundary"
-  )
+  if (child.kind === "component" && child.props.some((prop) => prop.kind === "fallback"))
     return generateAsyncBoundary(child, options, owner);
 
   if (child.kind === "component")
@@ -975,7 +1029,11 @@ function generateChild(
     );
 
   if (child.kind === "raw-html") {
-    const rawOwner = identifier("rawOwner", child.span, options.source);
+    const rawOwner = identifier(
+      uniqueName("rawOwner", collectNames(child.host)),
+      child.span,
+      options.source,
+    );
     const host = child.host
       ? arrow(
           [rawOwner],

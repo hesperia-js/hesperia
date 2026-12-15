@@ -79,8 +79,20 @@ runs:
         CODE_SHA256: ${{ steps.metadata.outputs.sha256 }}
         CODE_URL: ${{ steps.metadata.outputs.url }}
       run: |
-        sudo apt-get update
-        sudo apt-get install --yes python3 xvfb strace
+        set -euo pipefail
+        source scripts/ci/runner-apt.sh
+
+        install_editor_dependencies() {
+          sudo apt-get update
+          sudo apt-get install --yes python3 xvfb strace
+        }
+
+        if runner_has_microsoft_feed; then
+          without_runner_microsoft_feed install_editor_dependencies
+        else
+          install_editor_dependencies
+        fi
+
         code_deb="$RUNNER_TEMP/code_${CODE_VERSION}_amd64.deb"
         curl --fail --silent --show-error --location \
           --output "$code_deb" \

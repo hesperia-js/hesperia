@@ -36,6 +36,8 @@ creator engine was not invoked, `complete` when its owned file work and direct
 installer have finished, and `incomplete` when that could not be confirmed at
 the time of the result. An incomplete result is not updated later. Retirement
 does not report the lifetime of the caller's output streams or other processes.
+If the creator loses track of the installer after it starts, it requests a
+bounded stop, keeps the completed project and reports incomplete retirement.
 The command keeps its existing exit codes.
 
 Choose the frontend-only starter explicitly and install its dependencies later:

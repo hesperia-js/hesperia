@@ -256,6 +256,7 @@ declare global {
     readonly height?: never;
     readonly children?: never;
     readonly bind?: import("hesperia/runtime").Binding<HesperiaTerminalInputRenderable | undefined>;
+    readonly "on:keydown"?: (event: HesperiaTerminalKeyEvent) => unknown;
     readonly "on:input"?: (value: string) => unknown;
     readonly "on:change"?: (value: string) => unknown;
     readonly "on:enter"?: (value: string) => unknown;
@@ -280,6 +281,7 @@ declare global {
     readonly selectedIndex?: number;
     readonly children?: never;
     readonly bind?: import("hesperia/runtime").Binding<HesperiaTerminalSelectRenderable | undefined>;
+    readonly "on:keydown"?: (event: HesperiaTerminalKeyEvent) => unknown;
     readonly "on:selectionChanged"?: (event: HesperiaTerminalSelectionChanged) => unknown;
     readonly "on:itemSelected"?: (event: HesperiaTerminalItemSelected) => unknown;
   }
@@ -1212,8 +1214,8 @@ const terminalProperties = {
 const terminalEvents = {
   box: new Set(["keydown"]),
   text: new Set<string>(),
-  input: new Set(["input", "change", "enter"]),
-  select: new Set(["selectionChanged", "itemSelected"]),
+  input: new Set(["input", "change", "enter", "keydown"]),
+  select: new Set(["selectionChanged", "itemSelected", "keydown"]),
 } satisfies Readonly<Record<TerminalIntrinsicTag, ReadonlySet<string>>>;
 
 const terminalRequiredProperties = {

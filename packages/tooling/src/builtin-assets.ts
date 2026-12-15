@@ -7,6 +7,7 @@ import {
   toEncodedMap,
 } from "@jridgewell/gen-mapping";
 import { parse, parseFragment, type DefaultTreeAdapterTypes } from "parse5";
+import { collectMarkupSvgFacts, type SvgAdvisoryFacts } from "@hesperia/compiler/tooling";
 import type {
   CapturedPluginFile,
   PluginImportResult,
@@ -69,6 +70,7 @@ const svgPresentationAttributes = new Set([
 ]);
 
 export interface BuiltinMarkupMetadata {
+  readonly svgFacts?: SvgAdvisoryFacts;
   readonly ownerId: string;
   readonly resources: readonly string[];
   readonly styles: readonly {
@@ -168,7 +170,11 @@ export async function interpretBuiltinAsset(
   if (type === "html" || type === "svg") {
     const source = await decodeText(file, origin);
     const roots = type === "html" ? parseHTMLFragment(source) : parseSVGDocument(source);
-    const markup = validateMarkup(roots, type, file.filename, origin);
+    const validated = validateMarkup(roots, type, file.filename, origin);
+    const markup =
+      type === "svg"
+        ? { ...validated, svgFacts: collectMarkupSvgFacts(roots, validated.styles.length > 0) }
+        : validated;
 
     return {
       result: markupProjection(

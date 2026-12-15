@@ -11,6 +11,7 @@ import { compile } from "../../packages/compiler/src/index.ts";
 import { ProjectError } from "../../packages/tooling/src/project.ts";
 import { buildInProjectProcess } from "../../packages/tooling/src/project-worker-client.ts";
 import { mount } from "hesperia/runtime";
+import { writeBrowserStaticPage } from "../tooling/browser-static-fixture.ts";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "../tooling/fixture-dependencies.ts";
 import { installHistoryCloneAdapter } from "../routing/history-platform.ts";
 
@@ -158,6 +159,7 @@ export default function App() {
   const optionLikeImplicit = namedApi.optionLike(optionLikeInput);
   const optionLikeExplicit = namedApi.optionLike(optionLikeInput, { revalidateAfterMs: 5_000 });
   const optionalUndefined = namedApi.optionalInput(undefined);
+  const overlapImplicit = namedApi.overlap({ initial: "implicit overlap" });
   const overlapExplicit = namedApi.overlap({ initial: "overlap result" }, {});
   registerQueryViews({
     listWithOptions,
@@ -165,6 +167,7 @@ export default function App() {
     optionLikeImplicit,
     optionLikeExplicit,
     optionalUndefined,
+    overlapImplicit,
     overlapExplicit,
   });
   const save = defaultApi.save();
@@ -194,37 +197,59 @@ export { registerDeparture } from "hesperia/routing";
   );
 
   try {
-    const ambiguousCallSource = 'api.overlap({ initial: "overlap result" })';
+    const plainOptions = 'api.list({ initial: "plain options" })';
+    const brandedRequired = 'api.overlap(queryOptions({ initial: "required input" }))';
+    const rawBranded = 'graph.api.list(queryOptions({ initial: "raw initial" }))';
 
-    const overlapSource = `import { api } from "./${apiFile.split(/[\\/]/).pop()}";
+    const invalidSource = `import { api, graph } from "./${apiFile.split(/[\\/]/).pop()}";
+import { queryOptions } from "hesperia/aeolia";
 export function App() {
-  const ambiguous = ${ambiguousCallSource};
-  return <output>{ambiguous.value()}</output>;
+  const first = ${plainOptions};
+  const second = ${brandedRequired};
+  const raw = ${rawBranded};
+  void first;
+  void second;
+  return <output>{raw.value.get()}</output>;
 }`;
 
-    const overlapDiagnostic = await compile(overlapSource, {
-      filename: join(fixtureDirectory, `ambiguous-query-${randomUUID()}.tsx`),
+    const invalid = await compile(invalidSource, {
+      filename: join(fixtureDirectory, `invalid-query-options-${randomUUID()}.tsx`),
       runtimeModule: pathToFileURL(shimFile).href,
     });
 
-    const callDiagnostics = overlapDiagnostic.diagnostics.filter(
+    const callDiagnostics = invalid.diagnostics.filter(
       (diagnostic) => diagnostic.code === "HES-API-CALL",
     );
 
-    expect(callDiagnostics).toHaveLength(1);
+    const invalidCallRanges = [plainOptions, brandedRequired].map((call) => {
+      const start = invalidSource.indexOf(call);
 
-    expect(callDiagnostics[0]).toMatchObject({ severity: "error" });
-
-    expect(callDiagnostics[0]?.message).toContain("both the operation input and its options");
-
-    const expectedCallStart = overlapSource.indexOf(ambiguousCallSource);
-
-    expect(expectedCallStart).toBeGreaterThanOrEqual(0);
-
-    expect(callDiagnostics[0]?.span).toMatchObject({
-      start: expectedCallStart,
-      end: expectedCallStart + ambiguousCallSource.length,
+      return { start, end: start + call.length };
     });
+
+    expect(
+      invalid.diagnostics.filter(
+        ({ span }) =>
+          !span ||
+          !invalidCallRanges.some((range) => span.start >= range.start && span.end <= range.end),
+      ),
+    ).toStrictEqual([]);
+
+    expect(callDiagnostics).toHaveLength(2);
+
+    for (const [call, message] of [
+      [plainOptions, "Use queryOptions"],
+      [brandedRequired, "This operation declares an input"],
+    ] as const) {
+      const start = invalidSource.indexOf(call);
+      const diagnostic = callDiagnostics.find((item) => item.span?.start === start);
+
+      expect(diagnostic).toMatchObject({
+        severity: "error",
+        span: { start, end: start + call.length },
+      });
+      expect(diagnostic?.message).toContain(message);
+    }
 
     const componentSource = await Bun.file(componentFile).text();
 
@@ -279,6 +304,7 @@ export function App() {
         readonly optionLikeImplicit: { readonly key: unknown; readonly ready: Promise<string> };
         readonly optionLikeExplicit: { readonly key: unknown; readonly ready: Promise<string> };
         readonly optionalUndefined: { readonly key: unknown; readonly ready: Promise<string> };
+        readonly overlapImplicit: { readonly ready: Promise<string> };
         readonly overlapExplicit: { readonly ready: Promise<string> };
       }[];
 
@@ -313,6 +339,7 @@ export function App() {
         views.optionLikeImplicit.ready,
         views.optionLikeExplicit.ready,
         views.optionalUndefined.ready,
+        views.overlapImplicit.ready,
         views.overlapExplicit.ready,
       ]);
 
@@ -337,6 +364,8 @@ export function App() {
       optionLikeResolvers.shift()!.resolve("loaded option-like input");
 
       await Promise.all([listRefresh, ...queryReadiness]);
+
+      expect(apiModule.overlapFetchInputs).toContainEqual({ initial: "implicit overlap" });
 
       await Promise.all([first.settled(), second.settled()]);
 
@@ -414,6 +443,15 @@ test("a compiled Elysia client adapts real Treaty HTTP routes through owner-boun
     __hesperiaR16PreviewRefreshRun?: Promise<unknown>;
     __hesperiaR16ArrayRevalidateRun?: Promise<void>;
     __hesperiaR16EmptyMutationRun?: Promise<unknown>;
+    __hesperiaR16CaptureEmptyMutation?: (
+      task: object,
+      brandSignal: (signal: AbortSignal) => object,
+    ) => void;
+    __hesperiaR16CaptureRetainedGet?: (
+      seededGet: object,
+      guardedGet: object,
+      brandInitial: (initial: { position: string; id: string }) => object,
+    ) => void;
     __hesperiaR16PendingRun?: Promise<unknown>;
     __hesperiaR16QueryKeys?: unknown[];
     __hesperiaR16ArrayQueryKeys?: unknown[];
@@ -452,6 +490,10 @@ test("a compiled Elysia client adapts real Treaty HTTP routes through owner-boun
   const previousArrayRevalidateRun = globalBridge.__hesperiaR16ArrayRevalidateRun;
 
   const previousEmptyMutationRun = globalBridge.__hesperiaR16EmptyMutationRun;
+
+  const previousCaptureEmptyMutation = globalBridge.__hesperiaR16CaptureEmptyMutation;
+
+  const previousCaptureRetainedGet = globalBridge.__hesperiaR16CaptureRetainedGet;
 
   const previousPendingRun = globalBridge.__hesperiaR16PendingRun;
 
@@ -601,9 +643,10 @@ type _UserHeadersAreRequired = AssertFalse<
 type SaveTask = ReturnType<typeof api.save.post>;
 type SaveRequest = Parameters<SaveTask["run"]>[0];
 type SaveHeaders = NonNullable<SaveRequest["headers"]>;
+type SaveBody = { readonly name: string; readonly optimistic: string };
 type _SaveHeaderIsString = Assert<Equal<SaveHeaders["x-save"], string>>;
 type _SaveBodyHasName = Assert<
-  Equal<SaveRequest["body"], { readonly name: string }>
+  Equal<SaveRequest["body"], SaveBody>
 >;
 type _SaveQueryHasSource = Assert<
   Equal<NonNullable<SaveRequest["query"]>, { readonly source: string }>
@@ -616,7 +659,7 @@ type _SaveHeaderStillRequiresXSave = AssertFalse<IsAssignable<{}, SaveHeaders>>;
 type _SaveRequestHasDeclaredFields = Assert<
   IsAssignable<
     {
-      readonly body: { readonly name: string };
+      readonly body: SaveBody;
       readonly query: { readonly source: string };
       readonly headers: { readonly "x-save": string };
     },
@@ -624,7 +667,7 @@ type _SaveRequestHasDeclaredFields = Assert<
   >
 >;
 type _SaveQueryAndHeadersAreRequired = AssertFalse<
-  IsAssignable<{ readonly body: { readonly name: string } }, SaveRequest>
+  IsAssignable<{ readonly body: SaveBody }, SaveRequest>
 >;
 type _SaveBodyAndHeadersAreRequired = AssertFalse<
   IsAssignable<
@@ -634,7 +677,7 @@ type _SaveBodyAndHeadersAreRequired = AssertFalse<
 >;
 type _SaveBodyAndQueryAreRequired = AssertFalse<
   IsAssignable<
-    { readonly body: { readonly name: string }; readonly query: { readonly source: string } },
+    { readonly body: SaveBody; readonly query: { readonly source: string } },
     SaveRequest
   >
 >;
@@ -686,10 +729,8 @@ void assertNativeEffectHelperTypes;
 
     await writeFile(shellFilename, await readFile(join(importedApiFixtures, "app.tsx"), "utf8"));
 
-    await mkdir(join(root, "src/routes"), { recursive: true });
-
-    await writeFile(
-      join(root, "src/routes/+page.tsx"),
+    await writeBrowserStaticPage(
+      root,
       await readFile(join(importedApiFixtures, "src/routes/+page.tsx"), "utf8"),
     );
 
@@ -1307,7 +1348,7 @@ void assertNativeEffectHelperTypes;
     await mounted.settled();
 
     expect(serverModule!.requests.find(({ name }) => name === "save")?.data).toStrictEqual({
-      body: { name: "tea" },
+      body: { name: "tea", optimistic: "authored body" },
       query: { source: "button" },
       saveHeader: "save-fixed",
     });
@@ -1343,6 +1384,12 @@ void assertNativeEffectHelperTypes;
 
     const emptyMutationRequest = serverModule!.waitForRequest("empty-mutation");
 
+    const retainedMutation: { call?: readonly [object, (signal: AbortSignal) => object] } = {};
+
+    globalBridge.__hesperiaR16CaptureEmptyMutation = (task, brandSignal) => {
+      retainedMutation.call = [task, brandSignal];
+    };
+
     browserWindow.document.querySelector<HappyDOMHTMLButtonElement>("#empty-mutation")!.click();
 
     const [emptyMutationObserved, emptyMutationRecord] = await Promise.all([
@@ -1357,6 +1404,148 @@ void assertNativeEffectHelperTypes;
     await globalBridge.__hesperiaR16EmptyMutationRun;
 
     await mounted.settled();
+
+    const capturedMutation = retainedMutation.call;
+
+    if (!capturedMutation) throw new Error("The mounted Elysia Task was not retained");
+
+    const [task, brandSignal] = capturedMutation;
+    const run: unknown = Reflect.get(task, "run");
+
+    if (typeof run !== "function") throw new Error("The mounted Elysia Task has no run method");
+
+    const call = (...args: unknown[]): Promise<unknown> =>
+      Promise.resolve(Reflect.apply(run, task, args));
+    const countEmptyFetches = () =>
+      requests.filter(({ path }) => path === "/empty-mutation").length;
+    const countEmptyRequests = () =>
+      serverModule!.requests.filter(({ name }) => name === "empty-mutation").length;
+    const previousRequests = countEmptyRequests();
+    const brandedAbort = new AbortController();
+    const brandedReason = new DOMException("branded Elysia caller cancelled", "AbortError");
+
+    brandedAbort.abort(brandedReason);
+
+    await expect(call(brandSignal(brandedAbort.signal))).rejects.toBe(brandedReason);
+
+    expect(countEmptyRequests()).toBe(previousRequests);
+
+    const previousFetches = countEmptyFetches();
+    const olderCaller = new AbortController();
+    const winningCaller = new AbortController();
+    const attempts: { newer?: Promise<unknown> } = {};
+    let signalReads = 0;
+    const older = call(brandSignal(olderCaller.signal), {
+      get abortSignal() {
+        signalReads++;
+
+        const newer = call(brandSignal(brandedAbort.signal), { abortSignal: winningCaller.signal });
+
+        attempts.newer = newer;
+        void newer.catch(() => undefined);
+
+        return olderCaller.signal;
+      },
+    });
+
+    await expect(older).rejects.toMatchObject({
+      name: "AbortError",
+      message: "Task superseded by a newer invocation",
+    });
+    expect(signalReads).toBe(1);
+
+    const newer = attempts.newer;
+
+    if (!newer) throw new Error("The options getter did not start the newer Elysia Task");
+
+    await expect(newer).resolves.toStrictEqual({ called: true });
+    await mounted.settled();
+
+    expect(countEmptyFetches()).toBe(previousFetches + 1);
+    expect(countEmptyRequests()).toBe(previousRequests + 1);
+
+    const retainedGet: {
+      call?: Parameters<NonNullable<typeof globalBridge.__hesperiaR16CaptureRetainedGet>>;
+    } = {};
+
+    globalBridge.__hesperiaR16CaptureRetainedGet = (...call) => {
+      retainedGet.call = call;
+    };
+    secondTarget.querySelector<HappyDOMHTMLButtonElement>("#retain-get")!.click();
+
+    const capturedGet = retainedGet.call;
+
+    if (!capturedGet) throw new Error("The second mount did not retain its Elysia GET members");
+
+    const [seededGet, guardedGet, brandInitial] = capturedGet;
+
+    if (typeof seededGet !== "function" || typeof guardedGet !== "function")
+      throw new Error("The retained Elysia GET members are not callable");
+
+    const seed = { position: "from-options", id: "retained-seed" };
+
+    const seededView: unknown = Reflect.apply(seededGet, undefined, [brandInitial(seed)]);
+
+    if (
+      seededView === null ||
+      typeof seededView !== "object" ||
+      !("value" in seededView) ||
+      typeof seededView.value !== "function"
+    )
+      throw new Error("The branded Elysia GET did not return a query view");
+
+    expect(seededView.value()).toStrictEqual(seed);
+
+    const countGuardedFetches = () =>
+      requests.filter(({ path }) => path === "/foo/retained-guarded/bar").length;
+    const countGuardedRequests = () =>
+      serverModule!.requests.filter(
+        ({ name, data }) =>
+          name === "capture-first" &&
+          data !== null &&
+          typeof data === "object" &&
+          "id" in data &&
+          data.id === "retained-guarded",
+      ).length;
+
+    expect(countGuardedFetches()).toBe(0);
+    expect(countGuardedRequests()).toBe(0);
+
+    const getMount = secondMounted;
+
+    let initialReads = 0;
+    let laterReads = 0;
+    let disposalReturned = false;
+    let rejectedGet: unknown;
+
+    try {
+      Reflect.apply(guardedGet, undefined, [
+        undefined,
+        {
+          get initial() {
+            initialReads++;
+            getMount.dispose();
+            disposalReturned = true;
+            return seed;
+          },
+          get equals() {
+            laterReads++;
+            return Object.is;
+          },
+        },
+      ]);
+    } catch (error) {
+      rejectedGet = error;
+    }
+
+    if (disposalReturned) secondMounted = undefined;
+
+    expect(initialReads).toBe(1);
+    expect(disposalReturned).toBe(true);
+    expect(rejectedGet).toMatchObject({ name: "RenderFault", kind: "disposed" });
+    expect(laterReads).toBe(0);
+    expect(countGuardedFetches()).toBe(0);
+    expect(countGuardedRequests()).toBe(0);
 
     const pendingRequest = serverModule!.waitForRequest("pending");
 
@@ -1382,9 +1571,8 @@ void assertNativeEffectHelperTypes;
 
     serverModule!.releasePending();
 
-    secondMounted.dispose();
-
-    secondMounted = undefined;
+    expect(countGuardedFetches()).toBe(0);
+    expect(countGuardedRequests()).toBe(0);
 
     await serverModule!.app.stop(true);
 
@@ -1496,6 +1684,18 @@ void assertNativeEffectHelperTypes;
       });
 
       restore(() => {
+        if (previousCaptureEmptyMutation === undefined)
+          delete globalBridge.__hesperiaR16CaptureEmptyMutation;
+        else globalBridge.__hesperiaR16CaptureEmptyMutation = previousCaptureEmptyMutation;
+      });
+
+      restore(() => {
+        if (previousCaptureRetainedGet === undefined)
+          delete globalBridge.__hesperiaR16CaptureRetainedGet;
+        else globalBridge.__hesperiaR16CaptureRetainedGet = previousCaptureRetainedGet;
+      });
+
+      restore(() => {
         if (previousPendingRun === undefined) delete globalBridge.__hesperiaR16PendingRun;
         else globalBridge.__hesperiaR16PendingRun = previousPendingRun;
       });
@@ -1567,6 +1767,8 @@ test("public Elysia configuration rejects Eden-reserved subscribe routes", async
 
     await mkdir(sourceDirectory, { recursive: true });
 
+    await writeBrowserStaticPage(root);
+
     await writeFile(
       join(sourceDirectory, "client.ts"),
       `import { treaty } from "@elysia/eden";
@@ -1580,7 +1782,7 @@ export const api = withAeolia(treaty<App>("http://127.0.0.1:1"));
       join(root, "hesperia.config.ts"),
       `import { defineConfig } from "@hesperia/tooling";
 import { elysia } from "@hesperia/elysia";
-export default defineConfig({ plugins: [elysia({ serverModule: "./src/server.ts", appExport: "app" })] });
+export default defineConfig({ target: { version: 1, runtime: "browser", profile: "static" }, plugins: [elysia({ serverModule: "./src/server.ts", appExport: "app" })] });
 `,
     );
 
@@ -1813,11 +2015,13 @@ export const api = withAeolia(client);
 
         await mkdir(sourceDirectory, { recursive: true });
 
+        await writeBrowserStaticPage(root);
+
         await writeFile(
           join(root, "hesperia.config.ts"),
           `import { defineConfig } from "@hesperia/tooling";
 import { elysia } from "@hesperia/elysia";
-export default defineConfig({ plugins: [elysia({ serverModule: "./src/server.ts", appExport: "app" })] });
+export default defineConfig({ target: { version: 1, runtime: "browser", profile: "static" }, plugins: [elysia({ serverModule: "./src/server.ts", appExport: "app" })] });
 `,
         );
 

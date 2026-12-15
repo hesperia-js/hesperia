@@ -865,7 +865,16 @@ export function encodeCanonicalModule(module: CanonicalModule): string {
  * normalized offsets back to authored source as the compile result does.
  */
 export function canonicalDebugSidecar(module: CanonicalModule): CanonicalDebugSidecar {
+  return inspectCanonicalSource(module).debug;
+}
+
+/** @internal Record possible SVG observations during the existing complete span walk. */
+export function inspectCanonicalSource(module: CanonicalModule): {
+  readonly debug: CanonicalDebugSidecar;
+  readonly mayHaveSvgFacts: boolean;
+} {
   const spans: Record<string, SourceSpan> = {};
+  let mayHaveSvgFacts = false;
   let nextId = 0;
 
   const visit = (value: unknown): void => {
@@ -879,6 +888,17 @@ export function canonicalDebugSidecar(module: CanonicalModule): CanonicalDebugSi
 
     const nodeValue = value as Record<string, unknown>;
 
+    // Components and dynamic children can contribute unknowns even outside an SVG root.
+    if (
+      !mayHaveSvgFacts &&
+      ((nodeValue.kind === "element" && nodeValue.namespace === "svg") ||
+        nodeValue.kind === "component" ||
+        nodeValue.kind === "await-child" ||
+        nodeValue.kind === "dynamic-child" ||
+        nodeValue.kind === "raw-html")
+    )
+      mayHaveSvgFacts = true;
+
     if (typeof nodeValue.kind === "string" && isSourceSpan(nodeValue.span)) {
       spans[`n${String(nextId++).padStart(6, "0")}`] = nodeValue.span;
     }
@@ -890,7 +910,7 @@ export function canonicalDebugSidecar(module: CanonicalModule): CanonicalDebugSi
 
   visit(module.body);
 
-  return { version: HESPERIA_IR_VERSION, spans };
+  return { debug: { version: HESPERIA_IR_VERSION, spans }, mayHaveSvgFacts };
 }
 
 function isSourceSpan(value: unknown): value is SourceSpan {

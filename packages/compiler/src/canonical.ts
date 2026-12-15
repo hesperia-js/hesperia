@@ -1,4 +1,4 @@
-import type { Program } from "oxc-parser";
+import { parseSync, type Program } from "oxc-parser";
 import { parseFragment } from "parse5";
 import type {
   CanonicalArgument,
@@ -25,7 +25,7 @@ import type {
 } from "./ir.ts";
 import { isCanonicalChild } from "./ir.ts";
 import { childNamespace, namespaceForTag, type NamespaceContext } from "./namespace.ts";
-import { resolveCanonicalModule } from "./resolve.ts";
+import { resolveModuleBindings, type CapabilityBindingKeys } from "./resolve.ts";
 import { isConventionalComponentFilename } from "./component-analysis.ts";
 import { analyzeNativeEventOptions } from "./event-options.ts";
 
@@ -35,6 +35,7 @@ interface MarkerImports {
   readonly unsafeFunctions: ReadonlySet<string>;
   readonly clientNamespaces: ReadonlySet<string>;
   readonly documentShell: boolean;
+  readonly capabilityKeys?: CapabilityBindingKeys;
   readonly terminalCli?: boolean;
 }
 
@@ -71,6 +72,8 @@ function exportName(value: unknown): string | null {
 export interface CanonicalizeOptions {
   /** Permit the explicitly validated root document shell shape. */
   readonly documentShell?: boolean;
+  /** @internal Inspect executable dependencies without emitting a render module. */
+  readonly capabilityKeys?: CapabilityBindingKeys;
   /** @internal Select the fixed creator terminal schema before canonical lowering. */
   readonly terminalCli?: boolean;
 }
@@ -85,6 +88,7 @@ export function canonicalize(
   const markers = {
     ...markerImports(program),
     documentShell: options.documentShell === true,
+    capabilityKeys: options.capabilityKeys,
     terminalCli: options.terminalCli === true,
   };
   const body = list(program.body)
@@ -93,7 +97,11 @@ export function canonicalize(
   const marked = isConventionalComponentFilename(filename)
     ? markConventionalDefaultComponent(body)
     : body;
-  const resolved = resolveCanonicalModule({ version: 1, filename, body: marked, diagnostics });
+  const resolved = resolveModuleBindings(
+    { version: 1, filename, body: marked, diagnostics },
+    markers.capabilityKeys,
+    diagnostics,
+  );
   const validated = markers.documentShell ? validateDocumentShell(resolved) : resolved;
   const assigned = assignOccurrences(validated);
   const nativeEvents = markers.terminalCli
@@ -104,6 +112,196 @@ export function canonicalize(
     ...assigned,
     diagnostics: [...assigned.diagnostics, ...nativeEvents.diagnostics],
   };
+}
+
+function directEvalMayWrite(args: readonly CanonicalArgument[]): boolean {
+  const input = args[0];
+
+  if (!input) return false;
+  if (input.kind !== "literal") return true;
+  if (typeof input.value !== "string") return false;
+
+  const { program, errors } = parseSync("page-eval.js", input.value, { sourceType: "script" });
+
+  return (
+    errors.length !== 0 ||
+    program.body.some(
+      (statement) =>
+        statement.type !== "EmptyStatement" &&
+        (statement.type !== "ExpressionStatement" || statement.expression.type !== "Literal"),
+    )
+  );
+}
+
+/** Select the first parameter of the resolved conventional default component. @internal */
+export function conventionalDefaultComponent(
+  module: CanonicalModule,
+):
+  | Extract<
+      CanonicalStatement | CanonicalExpression,
+      { kind: "function" | "function-expression" | "arrow" }
+    >
+  | undefined {
+  if (module.diagnostics.some((diagnostic) => diagnostic.severity === "error")) return undefined;
+  const defaults: (CanonicalStatement | string)[] = [];
+
+  for (const statement of module.body) {
+    if (statement.kind === "export" && statement.exportKind === "default")
+      defaults.push(statement.declaration);
+
+    if (statement.kind === "export-list" && statement.source === null)
+      for (const specifier of statement.specifiers)
+        if (specifier.exported === "default" && specifier.referenceId)
+          defaults.push(specifier.referenceId);
+  }
+
+  if (defaults.length !== 1) return undefined;
+  const ids = new Set<string>();
+  const originals = new Set<CanonicalVariableDeclaration>();
+  let hasMutableDefaultBinding = false;
+  const statements = module.body.map((s) => (s.kind === "export" ? s.declaration : s));
+  const resolve = (id: string): CanonicalStatement | CanonicalExpression | undefined => {
+    if (ids.has(id)) return undefined;
+    ids.add(id);
+    const found: (CanonicalStatement | CanonicalExpression)[] = [];
+
+    for (const statement of statements) {
+      if (statement.kind === "function" && statement.bindingId === id) found.push(statement);
+      if (statement.kind !== "variable") continue;
+
+      for (const declaration of statement.declarations) {
+        if (
+          declaration.pattern.kind !== "identifier" ||
+          declaration.pattern.bindingId !== id ||
+          !declaration.initializer ||
+          isCanonicalChild(declaration.initializer)
+        )
+          continue;
+
+        originals.add(declaration);
+        if (statement.declarationKind !== "const") hasMutableDefaultBinding = true;
+        found.push(finalSequenceValue(declaration.initializer));
+      }
+    }
+
+    if (found.length !== 1) return undefined;
+    const value = found[0]!;
+
+    return value.kind === "identifier" && value.referenceId ? resolve(value.referenceId) : value;
+  };
+  let selected: CanonicalStatement | CanonicalExpression | string = defaults[0]!;
+
+  if (typeof selected === "string") selected = resolve(selected) ?? "";
+  if (typeof selected === "string") return undefined;
+  if (selected.kind === "expression") selected = finalSequenceValue(selected.expression);
+
+  if (selected.kind === "identifier")
+    selected = selected.referenceId ? (resolve(selected.referenceId) ?? "") : "";
+
+  if (typeof selected === "string") return undefined;
+
+  if (
+    selected.kind !== "function" &&
+    selected.kind !== "function-expression" &&
+    selected.kind !== "arrow"
+  )
+    return undefined;
+
+  if (!selected.component || !selected.parameters[0]) return undefined;
+
+  if (selected.kind === "function" && selected.bindingId) {
+    ids.add(selected.bindingId);
+    hasMutableDefaultBinding = true;
+  }
+
+  const targetWrites = (value: unknown): boolean => {
+    if (!value || typeof value !== "object") return false;
+    const target = value as Record<string, unknown>;
+
+    if (target.kind === "identifier")
+      return typeof target.referenceId === "string" && ids.has(target.referenceId);
+
+    if (target.kind === "member") return false;
+    if (target.kind === "spread" || target.kind === "rest") return targetWrites(target.argument);
+    if (target.kind === "assignment" || target.kind === "default") return targetWrites(target.left);
+
+    if (target.kind === "array")
+      return Array.isArray(target.elements) && target.elements.some(targetWrites);
+
+    if (target.kind === "object")
+      return (
+        Array.isArray(target.properties) &&
+        target.properties.some((property: Record<string, unknown>) =>
+          targetWrites(property.kind === "spread" ? property.argument : property.value),
+        )
+      );
+
+    return false;
+  };
+  const patternWrites = (value: unknown): boolean => {
+    if (!value || typeof value !== "object") return false;
+    if (Array.isArray(value)) return value.some(patternWrites);
+    const item = value as Record<string, unknown>;
+
+    if (item.kind === "identifier")
+      return typeof item.bindingId === "string" && ids.has(item.bindingId);
+
+    return Object.entries(item).some(([key, child]) => key !== "span" && patternWrites(child));
+  };
+  const hasWrite = (value: unknown): boolean => {
+    if (!value || typeof value !== "object") return false;
+    if (Array.isArray(value)) return value.some(hasWrite);
+    const item = value as Record<string, unknown>;
+    const callee = item.callee as Record<string, unknown> | undefined;
+
+    if (
+      hasMutableDefaultBinding &&
+      item.kind === "call" &&
+      item.optional !== true &&
+      callee?.kind === "identifier" &&
+      callee.referenceId === "unresolved/eval" &&
+      directEvalMayWrite(item.arguments as readonly CanonicalArgument[])
+    )
+      return true;
+
+    if (item.kind === "assignment" && targetWrites(item.left ?? item.target)) return true;
+
+    if (
+      item.kind === "unary" &&
+      (item.operator === "++" || item.operator === "--") &&
+      targetWrites(item.argument)
+    )
+      return true;
+
+    if (
+      (item.kind === "for-in" || item.kind === "for-of") &&
+      item.left &&
+      typeof item.left === "object"
+    ) {
+      const left = item.left as Record<string, unknown>;
+
+      if (left.kind === "assignment" && targetWrites(left.target)) return true;
+      if (left.kind === "declaration" && patternWrites(left.pattern)) return true;
+
+      if (
+        left.kind === "declaration" &&
+        Array.isArray(left.hoistedBindingIds) &&
+        left.hoistedBindingIds.some((id) => typeof id === "string" && ids.has(id))
+      )
+        return true;
+    }
+
+    if (item.kind === "variable" && Array.isArray(item.declarations))
+      for (const declaration of item.declarations as CanonicalVariableDeclaration[]) {
+        if (!declaration.initializer || originals.has(declaration)) continue;
+        if (patternWrites(declaration.pattern)) return true;
+        if (declaration.hoistedBindingIds?.some((id) => ids.has(id))) return true;
+      }
+
+    return Object.entries(item).some(([key, child]) => key !== "span" && hasWrite(child));
+  };
+
+  return hasWrite(module.body) ? undefined : selected;
 }
 
 function markConventionalDefaultComponent(
@@ -744,6 +942,9 @@ function statement(
 ): CanonicalStatement | null {
   if (!input) return null;
 
+  if (markers.capabilityKeys && input.type === "EmptyStatement")
+    return { kind: "block", body: [], span: span(input) };
+
   switch (input.type) {
     case "ImportDeclaration": {
       const source = node(input.source);
@@ -852,7 +1053,7 @@ function statement(
           continue;
         }
 
-        const pattern = patternOf(node(item.id), diagnostics, markers);
+        const pattern = patternOf(node(item.id), diagnostics, markers, markers.capabilityKeys);
 
         if (!pattern) {
           diagnostic(
@@ -950,7 +1151,12 @@ function statement(
       };
     }
     case "ExpressionStatement": {
-      const expr = expressionOf(node(input.expression), diagnostics, markers);
+      const value = node(input.expression);
+      const assignment =
+        markers.capabilityKeys && value
+          ? destructuringStatement(value, diagnostics, markers)
+          : null;
+      const expr = assignment ?? expressionOf(value, diagnostics, markers);
 
       return expr ? { kind: "expression", expression: expr, span: span(input) } : null;
     }
@@ -1457,7 +1663,8 @@ function classElements(
         return null;
       }
 
-      if (value.generator === true) {
+      // Capability analysis visits each parameter and yield without printing the method.
+      if (value.generator === true && !markers.capabilityKeys) {
         diagnostic(
           diagnostics,
           "HES-CLASS",
@@ -1553,10 +1760,73 @@ function classKey(
   return expressionOf(input, diagnostics, markers);
 }
 
+// This analysis-only form records writes to existing lexical names. A declaration
+// pattern would incorrectly introduce bindings for those names.
+function destructuringStatement(
+  input: AstNode,
+  diagnostics: CompilerDiagnostic[],
+  markers: MarkerImports,
+): CanonicalExpression | null {
+  if (input.type === "ParenthesizedExpression") {
+    const inner = node(input.expression);
+
+    return inner ? destructuringStatement(inner, diagnostics, markers) : null;
+  }
+
+  if (input.type !== "AssignmentExpression" || input.operator !== "=") return null;
+
+  const target = node(input.left);
+  const source = node(input.right);
+  let type: "ArrayExpression" | "ObjectExpression";
+
+  if (target?.type === "ObjectPattern") {
+    const properties = list(target.properties);
+
+    if (
+      !properties.length ||
+      !properties.every((raw) => {
+        const property = node(raw);
+
+        return (
+          property?.type === "Property" &&
+          property.shorthand === true &&
+          property.computed !== true &&
+          node(property.key)?.type === "Identifier" &&
+          node(property.value)?.type === "Identifier"
+        );
+      })
+    )
+      return null;
+
+    type = "ObjectExpression";
+  } else if (target?.type === "ArrayPattern" && source?.type === "ArrayExpression") {
+    const targets = list(target.elements);
+    const values = list(source.elements);
+
+    if (
+      !targets.length ||
+      targets.length !== values.length ||
+      !targets.every((raw) => node(raw)?.type === "Identifier") ||
+      !values.every((raw) => raw !== null && node(raw)?.type !== "SpreadElement")
+    )
+      return null;
+
+    type = "ArrayExpression";
+  } else return null;
+
+  const left = expressionOf({ ...target, type }, diagnostics, markers);
+  const right = expressionOf(source, diagnostics, markers);
+
+  return left && right
+    ? { kind: "assignment", operator: "=", left, right, span: span(input) }
+    : null;
+}
+
 function patternOf(
   input: AstNode | null,
   diagnostics: CompilerDiagnostic[],
   markers: MarkerImports,
+  bindingKeys?: CapabilityBindingKeys,
 ): CanonicalPattern | null {
   if (!input) return null;
 
@@ -1564,7 +1834,7 @@ function patternOf(
     return { kind: "identifier", name: input.name, span: span(input) };
 
   if (input.type === "AssignmentPattern") {
-    const left = patternOf(node(input.left), diagnostics, markers);
+    const left = patternOf(node(input.left), diagnostics, markers, bindingKeys);
     const right = expressionOf(node(input.right), diagnostics, markers);
 
     return left && right ? { kind: "default", left, right, span: span(input) } : null;
@@ -1618,7 +1888,7 @@ function patternOf(
       }
 
       const key = node(item.key);
-      const value = patternOf(node(item.value), diagnostics, markers);
+      const value = patternOf(node(item.value), diagnostics, markers, bindingKeys);
       const keyName =
         key && typeof key.name === "string"
           ? key.name
@@ -1628,7 +1898,11 @@ function patternOf(
               ? String(key.value)
               : null;
 
-      if (item.computed === true) {
+      const location = span(item);
+
+      if (item.computed === true && bindingKeys && key?.type === "Identifier" && keyName !== null) {
+        bindingKeys.set(location, { name: keyName, span: span(key) });
+      } else if (item.computed === true) {
         diagnostic(
           diagnostics,
           "HES-PATTERN",
@@ -1660,7 +1934,7 @@ function patternOf(
         continue;
       }
 
-      properties.push({ key: keyName, value, computed: item.computed === true, span: span(item) });
+      properties.push({ key: keyName, value, computed: item.computed === true, span: location });
     }
 
     if (!valid) return null;
@@ -2803,13 +3077,9 @@ function jsxElement(
     if (!(/^[A-Z]/.test(name) || name.includes(".")) && attrName === "key") continue;
 
     const value = node(attr.value);
-    const isAsyncFallback =
-      name === "AsyncBoundary" &&
-      attrName === "fallback" &&
-      value?.type === "JSXExpressionContainer";
     const componentTag = /^[A-Z]/.test(name) || name.includes(".");
     const incoming =
-      value?.type === "JSXExpressionContainer" && !isAsyncFallback
+      value?.type === "JSXExpressionContainer"
         ? componentTag
           ? expressionOrChild(node(value.expression), diagnostics, markers, parentNamespace)
           : expressionOf(node(value.expression), diagnostics, markers)
@@ -2818,25 +3088,6 @@ function jsxElement(
     const expression = incoming !== null && !isCanonicalChild(incoming) ? incoming : null;
 
     if (componentTag) {
-      if (
-        name === "AsyncBoundary" &&
-        attrName === "fallback" &&
-        value?.type === "JSXExpressionContainer"
-      ) {
-        const fallback = expressionOrChild(
-          node(value.expression),
-          diagnostics,
-          markers,
-          parentNamespace,
-        );
-
-        if (fallback && isCanonicalChild(fallback)) {
-          props.push({ kind: "fallback", child: fallback, span: span(attr) });
-
-          continue;
-        }
-      }
-
       if (value === null || value === undefined)
         props.push({
           kind: "value",
@@ -2858,17 +3109,9 @@ function jsxElement(
           lazy: false,
           span: span(attr),
         });
-      else if (rendered) {
-        const prop = {
-          kind: "rendered" as const,
-          name: attrName,
-          child: rendered,
-          span: span(attr),
-        };
-
-        props.push(prop);
-        diagnostics.push(renderedPropDiagnostic(prop));
-      } else if (expression)
+      else if (rendered)
+        props.push({ kind: "rendered", name: attrName, child: rendered, span: span(attr) });
+      else if (expression)
         props.push({
           kind: "value",
           name: attrName,
@@ -2945,14 +3188,6 @@ function jsxElement(
   );
 
   if (/^[A-Z]/.test(name) || name.includes(".")) {
-    if (name === "AsyncBoundary" && !props.some((prop) => prop.kind === "fallback"))
-      diagnostic(
-        diagnostics,
-        "HES-ASYNC-BOUNDARY",
-        "AsyncBoundary requires a JSX fallback prop.",
-        input,
-      );
-
     if (children.length) props.push({ kind: "children", children, span: span(input) });
 
     return {
@@ -2999,17 +3234,6 @@ function jsxElement(
   };
 
   return element;
-}
-
-function renderedPropDiagnostic(
-  prop: Extract<CanonicalComponentProp, { kind: "rendered" }>,
-): CompilerDiagnostic {
-  return {
-    code: "HES-EXPRESSION",
-    severity: "error",
-    message: "A JSX-valued component prop requires a checked ordinary Component.Props contract.",
-    span: prop.span,
-  };
 }
 
 function annotationChildHasUnknownNamespace(raw: unknown): boolean {

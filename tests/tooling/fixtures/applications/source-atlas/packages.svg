@@ -1,0 +1,227 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 740 312" role="img">
+  <title>TypeScript source files in each Hesperia package</title>
+  <g transform="translate(0 8)" fill="#16334c">
+    <text y="13" font-size="13">hesperia</text>
+    <rect x="125" width="8" height="15" fill="#4e99ad"><title>aeolia/index.ts · 1602 bytes</title></rect>
+    <rect x="135" width="8" height="15" fill="#4e99ad"><title>application.ts · 1399 bytes</title></rect>
+    <rect x="145" width="8" height="15" fill="#4e99ad"><title>client.ts · 8492 bytes</title></rect>
+    <rect x="155" width="8" height="15" fill="#98cddd"><title>config/public.ts · 117 bytes</title></rect>
+    <rect x="165" width="8" height="15" fill="#4e99ad"><title>data/api.ts · 5399 bytes</title></rect>
+    <rect x="175" width="8" height="15" fill="#176761"><title>data/channel-types.ts · 10264 bytes</title></rect>
+    <rect x="185" width="8" height="15" fill="#176761"><title>data/contract.ts · 15586 bytes</title></rect>
+    <rect x="195" width="8" height="15" fill="#4e99ad"><title>data/feed.ts · 9319 bytes</title></rect>
+    <rect x="205" width="8" height="15" fill="#98cddd"><title>data/index.ts · 454 bytes</title></rect>
+    <rect x="215" width="8" height="15" fill="#4e99ad"><title>data/protocol.ts · 2467 bytes</title></rect>
+    <rect x="225" width="8" height="15" fill="#4e99ad"><title>data/query.ts · 8586 bytes</title></rect>
+    <rect x="235" width="8" height="15" fill="#176761"><title>data/task.ts · 10396 bytes</title></rect>
+    <rect x="245" width="8" height="15" fill="#176761"><title>data/types.ts · 10032 bytes</title></rect>
+    <rect x="255" width="8" height="15" fill="#176761"><title>embed.ts · 11917 bytes</title></rect>
+    <rect x="265" width="8" height="15" fill="#4e99ad"><title>env.ts · 2479 bytes</title></rect>
+    <rect x="275" width="8" height="15" fill="#4e99ad"><title>events.ts · 2168 bytes</title></rect>
+    <rect x="285" width="8" height="15" fill="#98cddd"><title>index.ts · 801 bytes</title></rect>
+    <rect x="295" width="8" height="15" fill="#4e99ad"><title>navigation.ts · 3179 bytes</title></rect>
+    <rect x="305" width="8" height="15" fill="#176761"><title>routing/browser-history.ts · 28020 bytes</title></rect>
+    <rect x="315" width="8" height="15" fill="#4e99ad"><title>routing/development.ts · 1099 bytes</title></rect>
+    <rect x="325" width="8" height="15" fill="#176761"><title>routing/filesystem.ts · 14965 bytes</title></rect>
+    <rect x="335" width="8" height="15" fill="#176761"><title>routing/history.ts · 23398 bytes</title></rect>
+    <rect x="345" width="8" height="15" fill="#4e99ad"><title>routing/index.ts · 6394 bytes</title></rect>
+    <rect x="355" width="8" height="15" fill="#4e99ad"><title>routing/manifest.ts · 5642 bytes</title></rect>
+    <rect x="365" width="8" height="15" fill="#4e99ad"><title>routing/native-navigation.ts · 1133 bytes</title></rect>
+    <rect x="375" width="8" height="15" fill="#176761"><title>routing/navigation-api.ts · 73208 bytes</title></rect>
+    <rect x="385" width="8" height="15" fill="#98cddd"><title>routing/navigation-outcome.ts · 303 bytes</title></rect>
+    <rect x="395" width="8" height="15" fill="#4e99ad"><title>routing/navigation-url.ts · 2958 bytes</title></rect>
+    <rect x="405" width="8" height="15" fill="#176761"><title>routing/navigation.ts · 55120 bytes</title></rect>
+    <rect x="415" width="8" height="15" fill="#4e99ad"><title>routing/page-cache.ts · 5586 bytes</title></rect>
+    <rect x="425" width="8" height="15" fill="#4e99ad"><title>routing/presentation.ts · 7314 bytes</title></rect>
+    <rect x="435" width="8" height="15" fill="#4e99ad"><title>routing/query.ts · 3638 bytes</title></rect>
+    <rect x="445" width="8" height="15" fill="#176761"><title>routing/route-host.ts · 34824 bytes</title></rect>
+    <rect x="455" width="8" height="15" fill="#4e99ad"><title>routing/route-table.ts · 1871 bytes</title></rect>
+    <rect x="465" width="8" height="15" fill="#4e99ad"><title>runtime/application.ts · 9932 bytes</title></rect>
+    <rect x="475" width="8" height="15" fill="#176761"><title>runtime/async.ts · 39200 bytes</title></rect>
+    <rect x="485" width="8" height="15" fill="#176761"><title>runtime/binding.ts · 12855 bytes</title></rect>
+    <rect x="495" width="8" height="15" fill="#176761"><title>runtime/components.ts · 13810 bytes</title></rect>
+    <rect x="505" width="8" height="15" fill="#176761"><title>runtime/dom.ts · 38625 bytes</title></rect>
+    <rect x="515" width="8" height="15" fill="#4e99ad"><title>runtime/error-boundary.ts · 6053 bytes</title></rect>
+    <rect x="525" width="8" height="15" fill="#4e99ad"><title>runtime/generated-assets.ts · 5154 bytes</title></rect>
+    <rect x="535" width="8" height="15" fill="#4e99ad"><title>runtime/index.ts · 1966 bytes</title></rect>
+    <rect x="545" width="8" height="15" fill="#176761"><title>runtime/owner.ts · 35301 bytes</title></rect>
+    <rect x="555" width="8" height="15" fill="#4e99ad"><title>runtime/page.ts · 4364 bytes</title></rect>
+    <rect x="565" width="8" height="15" fill="#4e99ad"><title>runtime/project-policy.ts · 2471 bytes</title></rect>
+    <rect x="575" width="8" height="15" fill="#4e99ad"><title>runtime/raw.ts · 3433 bytes</title></rect>
+    <rect x="585" width="8" height="15" fill="#176761"><title>runtime/scheduler.ts · 14428 bytes</title></rect>
+    <rect x="595" width="8" height="15" fill="#176761"><title>runtime/structure.ts · 11153 bytes</title></rect>
+    <rect x="605" width="8" height="15" fill="#176761"><title>runtime/style.ts · 42114 bytes</title></rect>
+    <rect x="615" width="8" height="15" fill="#98cddd"><title>scheduling.ts · 232 bytes</title></rect>
+    <rect x="625" width="8" height="15" fill="#4e99ad"><title>scheduling/debounce.ts · 7258 bytes</title></rect>
+    <rect x="635" width="8" height="15" fill="#4e99ad"><title>scheduling/node.ts · 3509 bytes</title></rect>
+    <rect x="645" width="8" height="15" fill="#176761"><title>scheduling/throttle.ts · 10807 bytes</title></rect>
+    <rect x="655" width="8" height="15" fill="#176761"><title>scheduling/types.ts · 10982 bytes</title></rect>
+    <rect x="665" width="8" height="15" fill="#98cddd"><title>utils.ts · 461 bytes</title></rect>
+    <rect x="675" width="8" height="15" fill="#4e99ad"><title>validation/form.ts · 6419 bytes</title></rect>
+    <rect x="685" width="8" height="15" fill="#98cddd"><title>validation/standard-schema.ts · 770 bytes</title></rect>
+    <text x="706" y="13" font-size="13">57</text>
+  </g>
+  <g transform="translate(0 33)" fill="#16334c">
+    <text y="13" font-size="13">compiler</text>
+    <rect x="125" width="8" height="15" fill="#4e99ad"><title>authored-syntax.ts · 2454 bytes</title></rect>
+    <rect x="135" width="8" height="15" fill="#176761"><title>body-validation.ts · 22596 bytes</title></rect>
+    <rect x="145" width="8" height="15" fill="#176761"><title>canonical.ts · 109860 bytes</title></rect>
+    <rect x="155" width="8" height="15" fill="#176761"><title>capability-analysis.ts · 104210 bytes</title></rect>
+    <rect x="165" width="8" height="15" fill="#4e99ad"><title>checking-inputs.ts · 6096 bytes</title></rect>
+    <rect x="175" width="8" height="15" fill="#176761"><title>checking-origin.ts · 31090 bytes</title></rect>
+    <rect x="185" width="8" height="15" fill="#176761"><title>checking-view.ts · 32413 bytes</title></rect>
+    <rect x="195" width="8" height="15" fill="#176761"><title>checking.ts · 42504 bytes</title></rect>
+    <rect x="205" width="8" height="15" fill="#176761"><title>compilation.ts · 42803 bytes</title></rect>
+    <rect x="215" width="8" height="15" fill="#4e99ad"><title>component-analysis.ts · 5408 bytes</title></rect>
+    <rect x="225" width="8" height="15" fill="#98cddd"><title>editor.ts · 441 bytes</title></rect>
+    <rect x="235" width="8" height="15" fill="#176761"><title>event-options.ts · 24027 bytes</title></rect>
+    <rect x="245" width="8" height="15" fill="#4e99ad"><title>finite-imports.ts · 4700 bytes</title></rect>
+    <rect x="255" width="8" height="15" fill="#176761"><title>generate.ts · 90620 bytes</title></rect>
+    <rect x="265" width="8" height="15" fill="#4e99ad"><title>index.ts · 1270 bytes</title></rect>
+    <rect x="275" width="8" height="15" fill="#176761"><title>ir.ts · 37712 bytes</title></rect>
+    <rect x="285" width="8" height="15" fill="#176761"><title>module-resolution.ts · 37729 bytes</title></rect>
+    <rect x="295" width="8" height="15" fill="#4e99ad"><title>namespace.ts · 3079 bytes</title></rect>
+    <rect x="305" width="8" height="15" fill="#176761"><title>native-module-resolution.ts · 27437 bytes</title></rect>
+    <rect x="315" width="8" height="15" fill="#176761"><title>operation-call-analysis.ts · 11277 bytes</title></rect>
+    <rect x="325" width="8" height="15" fill="#4e99ad"><title>page-types.ts · 6846 bytes</title></rect>
+    <rect x="335" width="8" height="15" fill="#4e99ad"><title>project-compilation.ts · 5437 bytes</title></rect>
+    <rect x="345" width="8" height="15" fill="#176761"><title>props-analysis.ts · 23102 bytes</title></rect>
+    <rect x="355" width="8" height="15" fill="#176761"><title>resolve.ts · 38421 bytes</title></rect>
+    <rect x="365" width="8" height="15" fill="#176761"><title>route-analysis.ts · 74717 bytes</title></rect>
+    <rect x="375" width="8" height="15" fill="#4e99ad"><title>route-emission.ts · 4909 bytes</title></rect>
+    <rect x="385" width="8" height="15" fill="#98cddd"><title>runtime-keys.ts · 886 bytes</title></rect>
+    <rect x="395" width="8" height="15" fill="#4e99ad"><title>scanner.ts · 6298 bytes</title></rect>
+    <rect x="405" width="8" height="15" fill="#4e99ad"><title>semantics.ts · 5565 bytes</title></rect>
+    <rect x="415" width="8" height="15" fill="#176761"><title>svg-advisory-facts.ts · 47716 bytes</title></rect>
+    <rect x="425" width="8" height="15" fill="#4e99ad"><title>tooling.ts · 2179 bytes</title></rect>
+    <rect x="435" width="8" height="15" fill="#176761"><title>typing-inputs.ts · 90475 bytes</title></rect>
+    <rect x="445" width="8" height="15" fill="#98cddd"><title>utils.ts · 837 bytes</title></rect>
+    <text x="706" y="13" font-size="13">33</text>
+  </g>
+  <g transform="translate(0 58)" fill="#16334c">
+    <text y="13" font-size="13">tooling</text>
+    <rect x="125" width="8" height="15" fill="#176761"><title>builtin-assets.ts · 47197 bytes</title></rect>
+    <rect x="135" width="8" height="15" fill="#4e99ad"><title>check.ts · 2776 bytes</title></rect>
+    <rect x="145" width="8" height="15" fill="#4e99ad"><title>cli-arguments.ts · 1445 bytes</title></rect>
+    <rect x="155" width="8" height="15" fill="#4e99ad"><title>cli-main.ts · 2259 bytes</title></rect>
+    <rect x="165" width="8" height="15" fill="#98cddd"><title>cli.ts · 185 bytes</title></rect>
+    <rect x="175" width="8" height="15" fill="#176761"><title>configuration.ts · 17731 bytes</title></rect>
+    <rect x="185" width="8" height="15" fill="#176761"><title>css-bundling.ts · 20410 bytes</title></rect>
+    <rect x="195" width="8" height="15" fill="#4e99ad"><title>eslint-check.ts · 5211 bytes</title></rect>
+    <rect x="205" width="8" height="15" fill="#176761"><title>oxc-check.ts · 25771 bytes</title></rect>
+    <rect x="215" width="8" height="15" fill="#4e99ad"><title>page-types.ts · 2316 bytes</title></rect>
+    <rect x="225" width="8" height="15" fill="#176761"><title>plugin-pipeline.ts · 56646 bytes</title></rect>
+    <rect x="235" width="8" height="15" fill="#176761"><title>plugins.ts · 12222 bytes</title></rect>
+    <rect x="245" width="8" height="15" fill="#4e99ad"><title>project-service.ts · 1271 bytes</title></rect>
+    <rect x="255" width="8" height="15" fill="#176761"><title>project-worker-client.ts · 15814 bytes</title></rect>
+    <rect x="265" width="8" height="15" fill="#4e99ad"><title>project-worker.ts · 5701 bytes</title></rect>
+    <rect x="275" width="8" height="15" fill="#176761"><title>project.ts · 131779 bytes</title></rect>
+    <rect x="285" width="8" height="15" fill="#176761"><title>public-files.ts · 17155 bytes</title></rect>
+    <rect x="295" width="8" height="15" fill="#4e99ad"><title>public-values.ts · 7652 bytes</title></rect>
+    <rect x="305" width="8" height="15" fill="#176761"><title>route-build.ts · 17914 bytes</title></rect>
+    <rect x="315" width="8" height="15" fill="#176761"><title>route-plan.ts · 17718 bytes</title></rect>
+    <rect x="325" width="8" height="15" fill="#4e99ad"><title>route-style-topology.ts · 4609 bytes</title></rect>
+    <rect x="335" width="8" height="15" fill="#4e99ad"><title>route-table.ts · 7128 bytes</title></rect>
+    <rect x="345" width="8" height="15" fill="#176761"><title>server.ts · 59622 bytes</title></rect>
+    <rect x="355" width="8" height="15" fill="#4e99ad"><title>startup.ts · 1912 bytes</title></rect>
+    <rect x="365" width="8" height="15" fill="#4e99ad"><title>style-plan.ts · 3320 bytes</title></rect>
+    <rect x="375" width="8" height="15" fill="#176761"><title>style-topology.ts · 11412 bytes</title></rect>
+    <rect x="385" width="8" height="15" fill="#176761"><title>targeted-publication.ts · 32642 bytes</title></rect>
+    <rect x="395" width="8" height="15" fill="#98cddd"><title>utils.ts · 705 bytes</title></rect>
+    <text x="706" y="13" font-size="13">28</text>
+  </g>
+  <g transform="translate(0 83)" fill="#16334c">
+    <text y="13" font-size="13">hosting</text>
+    <rect x="125" width="8" height="15" fill="#4e99ad"><title>application-host.ts · 8912 bytes</title></rect>
+    <rect x="135" width="8" height="15" fill="#4e99ad"><title>browser-artifacts.ts · 3263 bytes</title></rect>
+    <rect x="145" width="8" height="15" fill="#4e99ad"><title>browser-module-preloads.ts · 2801 bytes</title></rect>
+    <rect x="155" width="8" height="15" fill="#176761"><title>build-control.ts · 13691 bytes</title></rect>
+    <rect x="165" width="8" height="15" fill="#176761"><title>captured-build.ts · 45675 bytes</title></rect>
+    <rect x="175" width="8" height="15" fill="#4e99ad"><title>captured-deployment.ts · 2888 bytes</title></rect>
+    <rect x="185" width="8" height="15" fill="#4e99ad"><title>deployment.ts · 5067 bytes</title></rect>
+    <rect x="195" width="8" height="15" fill="#4e99ad"><title>generated-asset-host.ts · 7426 bytes</title></rect>
+    <rect x="205" width="8" height="15" fill="#4e99ad"><title>generated-asset-publication.ts · 2341 bytes</title></rect>
+    <rect x="215" width="8" height="15" fill="#4e99ad"><title>generated-assets.ts · 6132 bytes</title></rect>
+    <rect x="225" width="8" height="15" fill="#4e99ad"><title>host-selection.ts · 2288 bytes</title></rect>
+    <rect x="235" width="8" height="15" fill="#176761"><title>index.ts · 13318 bytes</title></rect>
+    <rect x="245" width="8" height="15" fill="#4e99ad"><title>internal/index.ts · 1933 bytes</title></rect>
+    <rect x="255" width="8" height="15" fill="#4e99ad"><title>internal/mount.ts · 5750 bytes</title></rect>
+    <rect x="265" width="8" height="15" fill="#176761"><title>read-build.ts · 35582 bytes</title></rect>
+    <rect x="275" width="8" height="15" fill="#4e99ad"><title>route-capabilities.ts · 2124 bytes</title></rect>
+    <rect x="285" width="8" height="15" fill="#176761"><title>static-routing.ts · 13037 bytes</title></rect>
+    <rect x="295" width="8" height="15" fill="#4e99ad"><title>target-profile.ts · 4922 bytes</title></rect>
+    <rect x="305" width="8" height="15" fill="#4e99ad"><title>target.ts · 8540 bytes</title></rect>
+    <rect x="315" width="8" height="15" fill="#176761"><title>targeted-host.ts · 12306 bytes</title></rect>
+    <text x="706" y="13" font-size="13">20</text>
+  </g>
+  <g transform="translate(0 108)" fill="#16334c">
+    <text y="13" font-size="13">elysia</text>
+    <rect x="125" width="8" height="15" fill="#176761"><title>app-analysis.ts · 44947 bytes</title></rect>
+    <rect x="135" width="8" height="15" fill="#4e99ad"><title>client.ts · 1426 bytes</title></rect>
+    <rect x="145" width="8" height="15" fill="#176761"><title>effect-analysis.ts · 40109 bytes</title></rect>
+    <rect x="155" width="8" height="15" fill="#4e99ad"><title>effect-facts.ts · 1331 bytes</title></rect>
+    <rect x="165" width="8" height="15" fill="#4e99ad"><title>effects.ts · 6695 bytes</title></rect>
+    <rect x="175" width="8" height="15" fill="#176761"><title>http-adapter.ts · 30717 bytes</title></rect>
+    <rect x="185" width="8" height="15" fill="#4e99ad"><title>index.ts · 1752 bytes</title></rect>
+    <rect x="195" width="8" height="15" fill="#4e99ad"><title>package-resources.ts · 1720 bytes</title></rect>
+    <rect x="205" width="8" height="15" fill="#4e99ad"><title>project-plugin.ts · 4906 bytes</title></rect>
+    <rect x="215" width="8" height="15" fill="#98cddd"><title>route-facts.ts · 404 bytes</title></rect>
+    <rect x="225" width="8" height="15" fill="#98cddd"><title>utils.ts · 273 bytes</title></rect>
+    <text x="706" y="13" font-size="13">11</text>
+  </g>
+  <g transform="translate(0 133)" fill="#16334c">
+    <text y="13" font-size="13">language-server</text>
+    <rect x="125" width="8" height="15" fill="#98cddd"><title>cli-main.ts · 126 bytes</title></rect>
+    <rect x="135" width="8" height="15" fill="#98cddd"><title>cli.ts · 103 bytes</title></rect>
+    <rect x="145" width="8" height="15" fill="#4e99ad"><title>events.ts · 5313 bytes</title></rect>
+    <rect x="155" width="8" height="15" fill="#98cddd"><title>index.ts · 168 bytes</title></rect>
+    <rect x="165" width="8" height="15" fill="#176761"><title>project.ts · 10790 bytes</title></rect>
+    <rect x="175" width="8" height="15" fill="#4e99ad"><title>scope-completions.ts · 2237 bytes</title></rect>
+    <rect x="185" width="8" height="15" fill="#176761"><title>server.ts · 21710 bytes</title></rect>
+    <rect x="195" width="8" height="15" fill="#176761"><title>symbols.ts · 15111 bytes</title></rect>
+    <rect x="205" width="8" height="15" fill="#98cddd"><title>utils.ts · 351 bytes</title></rect>
+    <text x="706" y="13" font-size="13">9</text>
+  </g>
+  <g transform="translate(0 158)" fill="#16334c">
+    <text y="13" font-size="13">create-hesperia</text>
+    <rect x="125" width="8" height="15" fill="#176761"><title>cli.ts · 11694 bytes</title></rect>
+    <rect x="135" width="8" height="15" fill="#176761"><title>creator.ts · 17995 bytes</title></rect>
+    <rect x="145" width="8" height="15" fill="#98cddd"><title>package-resources.ts · 352 bytes</title></rect>
+    <rect x="155" width="8" height="15" fill="#98cddd"><title>templates/elysia.ts · 342 bytes</title></rect>
+    <rect x="165" width="8" height="15" fill="#98cddd"><title>templates/frontend.ts · 633 bytes</title></rect>
+    <text x="706" y="13" font-size="13">5</text>
+  </g>
+  <g transform="translate(0 183)" fill="#16334c">
+    <text y="13" font-size="13">graphql</text>
+    <rect x="125" width="8" height="15" fill="#176761"><title>client.ts · 13018 bytes</title></rect>
+    <rect x="135" width="8" height="15" fill="#98cddd"><title>index.ts · 276 bytes</title></rect>
+    <rect x="145" width="8" height="15" fill="#4e99ad"><title>response.ts · 5421 bytes</title></rect>
+    <rect x="155" width="8" height="15" fill="#4e99ad"><title>subscription.ts · 9220 bytes</title></rect>
+    <rect x="165" width="8" height="15" fill="#4e99ad"><title>types.ts · 1954 bytes</title></rect>
+    <text x="706" y="13" font-size="13">5</text>
+  </g>
+  <g transform="translate(0 208)" fill="#16334c">
+    <text y="13" font-size="13">grpc</text>
+    <rect x="125" width="8" height="15" fill="#98cddd"><title>index.ts · 569 bytes</title></rect>
+    <rect x="135" width="8" height="15" fill="#98cddd"><title>native.ts · 372 bytes</title></rect>
+    <rect x="145" width="8" height="15" fill="#4e99ad"><title>operations.ts · 4062 bytes</title></rect>
+    <rect x="155" width="8" height="15" fill="#4e99ad"><title>stream.ts · 6913 bytes</title></rect>
+    <rect x="165" width="8" height="15" fill="#4e99ad"><title>types.ts · 5665 bytes</title></rect>
+    <text x="706" y="13" font-size="13">5</text>
+  </g>
+  <g transform="translate(0 233)" fill="#16334c">
+    <text y="13" font-size="13">postcss</text>
+    <rect x="125" width="8" height="15" fill="#4e99ad"><title>index.ts · 9386 bytes</title></rect>
+    <text x="706" y="13" font-size="13">1</text>
+  </g>
+  <g transform="translate(0 258)" fill="#16334c">
+    <text y="13" font-size="13">stylex</text>
+    <rect x="125" width="8" height="15" fill="#176761"><title>index.ts · 21626 bytes</title></rect>
+    <text x="706" y="13" font-size="13">1</text>
+  </g>
+  <g transform="translate(0 283)" fill="#16334c">
+    <text y="13" font-size="13">tailwind</text>
+    <rect x="125" width="8" height="15" fill="#98cddd"><title>index.ts · 802 bytes</title></rect>
+    <text x="706" y="13" font-size="13">1</text>
+  </g>
+</svg>

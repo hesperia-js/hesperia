@@ -203,7 +203,23 @@ test("project-root worker reloads changed config and ignores plugin logging", as
 
   await linkFrameworkPackages(root);
 
-  await mkdir(join(root, "src"));
+  await mkdir(join(root, "src/routes"), { recursive: true });
+
+  await writeFile(
+    join(root, "src/routes/+route.ts"),
+    [
+      'import { route } from "hesperia/routing";',
+      "export default route({ render: {",
+      '  clientRender: "required", ssr: "forbidden", stream: "forbidden",',
+      '  ssg: "forbidden", hydration: "forbidden",',
+      "} });",
+    ].join("\n"),
+  );
+
+  await writeFile(
+    join(root, "src/routes/+page.tsx"),
+    "export default function Page() { return null; }",
+  );
 
   const source =
     'import { LABEL } from "hesperia/config/public"; export default function App() { return <html><head></head><body>{LABEL}</body></html>; }';
@@ -214,6 +230,7 @@ test("project-root worker reloads changed config and ignores plugin logging", as
 import { defineConfig } from "@hesperia/tooling";
 console.log("config log ${label}");
 export default defineConfig({
+  target: { version: 1, runtime: "browser", profile: "static" },
   mountURL: "/worker",
   public: { LABEL: "${label}", SPECIAL: { values: [undefined, Infinity, -Infinity, NaN, -0] } },
   plugins: [{ name: "logging", transformSource(input) {

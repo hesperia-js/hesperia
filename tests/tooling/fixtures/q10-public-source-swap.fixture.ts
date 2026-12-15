@@ -80,7 +80,31 @@ test("public capture rejects swaps before canonical resolution and final byte op
       join(root, "src", "routes", "+page.tsx"),
       "export default function Home() { return <main>Public file host</main>; }\n",
     );
-    await native.writeFile(join(root, "hesperia.config.json"), JSON.stringify({ mountURL: "/" }));
+    await native.writeFile(
+      join(root, "src", "routes", "+route.ts"),
+      [
+        'import { route } from "hesperia/routing";',
+        "",
+        "export default route({",
+        "  render: {",
+        '    clientRender: "required",',
+        '    ssr: "forbidden",',
+        '    stream: "forbidden",',
+        '    ssg: "forbidden",',
+        '    hydration: "forbidden",',
+        "  },",
+        "});",
+        "",
+      ].join("\n"),
+    );
+
+    await native.writeFile(
+      join(root, "hesperia.config.json"),
+      JSON.stringify({
+        mountURL: "/",
+        target: { version: 1, runtime: "browser", profile: "static" },
+      }),
+    );
 
     const publicRoot = join(root, "public");
     const directory = join(publicRoot, "swap");

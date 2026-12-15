@@ -30,6 +30,33 @@ export type { ComponentItem, RegionValue, NativeFactory, NativeScope } from "./s
 export { createClient } from "../client.ts";
 export { bindImported, markImportedApi } from "../data/api.ts";
 export { registerModuleImport } from "../data/protocol.ts";
+export {
+  nativeQueryRegistration,
+  registerNativeQueryObservation,
+  registerNativeQueryProfile,
+} from "../data/native-observation.ts";
+export type {
+  MappedObservation,
+  NativeObservationReceiver,
+  NativeQueryDefinition,
+  NativeQueryObservation,
+  NativeQueryProfile,
+  NativeQuerySchemas,
+} from "../data/native-observation.ts";
+export { createNativeOperationPolicy } from "../validation/native-operation.ts";
+export type {
+  NativeCallSelection,
+  NativeOperationCompletion,
+  NativeOperationPolicy,
+  OperationSchemaSelection,
+} from "../validation/native-operation.ts";
+export { createRegisteredChannel } from "../data/channel-registry.ts";
+export type {
+  NativeChannelRecipe,
+  NativeGrpcCall,
+  NativeGrpcSuccess,
+  NativeWriteWork,
+} from "../data/channel-registry.ts";
 export { bootstrapApplication } from "./application.ts";
 export {
   normalizeChannelProjectDefaults,
@@ -47,6 +74,8 @@ export type {
   PageProps,
   PagePropsBrand,
   PageQuerySchema,
+  PageRouteContext,
+  PageRouteData,
   PageRouteParams,
 } from "./page.ts";
 export { asyncBoundary, awaitComponent, runAsyncBody } from "./async.ts";

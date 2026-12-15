@@ -48,7 +48,7 @@ To produce a target-bound browser/static build, declare the target in the projec
 }
 ```
 
-The production build captures the scanned page routes, managed assets, and public files for the browser/static host. It requires at least one filesystem page. Preview uses the captured routes to return a 404 for an unmatched document request. Omitting `target` retains the existing browser build format. Development continues to use the browser development host.
+The production build captures the scanned page routes, managed assets, and public files for the browser/static host. It requires at least one filesystem page. Preview uses the captured routes to return a 404 for an unmatched document request. Every new production build requires an explicit `target`. Existing legacy browser build records can still be served through `readBuild` and `createHost`; this compatibility does not permit new targetless production builds. Development continues to use the browser development host.
 
 Each Page needs five explicit render constraints inherited from its route declarations. For a browser/static build, a root `src/routes/+route.ts` can supply them:
 
@@ -236,6 +236,10 @@ The importer, import span, import type, and captured file Blob are supplied to e
 `projectSources` adds captured TypeScript roots for server-side project analysis. These roots are type-checked and available through `analyzeProject`, but are not transformed, discovered, or emitted as browser modules. `projectDeclarations` declares stable private IDs before source transforms; `analyzeProject` receives authored and transformed source views plus bounded TypeScript query methods, then may return browser bodies for those IDs. Every returned body is checked for valid JavaScript, declared ownership, imports, and browser capabilities before the build can emit it. Keep query handles inside the hook: they expire when it settles, while returned bodies and evidence cross only as serializable data.
 
 `transformSource` receives the authored text and current stage text. It can return transformed code, a source map, diagnostics, watched files or directories, and data for its own `generateStyles` hook. Source transforms do not erase errors in the original TypeScript: checking includes the authored source. The compiler discovers component identities after transforms; `generateStyles` can attach application or component ownership to generated CSS. `transformCss` receives imported stylesheets without assigning one component owner; generated styles retain their declared owner. It can return another source map. Maps should relate generated positions to the immediate input stage so Hesperia can chain them back to authored files. These generic style artifacts are prepared by the build; runtime activation depends on the CSS ownership integration.
+
+If the final source map shows a diagnostic range crossing into another file
+or an unmapped region, Hesperia keeps the message and severity and omits
+the highlight. This also applies when both ends map to the same file.
 
 Source URLs and `<...>` placeholders retain their identities in final browser bundle maps. File sources resolve against their owning map's directory and `sourceRoot`, when supplied. Captured `sourcesContent` stays associated with the mapped source.
 

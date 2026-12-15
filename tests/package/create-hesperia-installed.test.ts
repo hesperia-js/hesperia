@@ -1,10 +1,24 @@
+import { verifyPreviewInstall } from "../../scripts/ci/aeolia-preview.ts";
 import { browserLaunchOptions } from "../support/browser-launch.mjs";
 import { expect, test } from "bun:test";
-import { readPinnedAeoliaVersion, writePackageManifest } from "./package-manifest.ts";
+import { readAeoliaInstallSource, writePackageManifest } from "./package-manifest.ts";
 import { suppliedReleaseArchive } from "./release-candidate.ts";
 import { chromium } from "playwright";
 import { createRequire } from "node:module";
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { writeFileSync } from "node:fs";
+import {
+  copyFile,
+  cp,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -548,6 +562,8 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
 
   const application = join(workspace, "Generated Frontend");
 
+  const targetlessApplication = join(workspace, "Targetless Frontend");
+
   const interactiveApplication = join(workspace, "Interactive Default Frontend");
 
   const noHostApplication = join(workspace, "Frontend Without Host");
@@ -585,7 +601,7 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
     };
 
     const overrides = {
-      aeolia: await readPinnedAeoliaVersion(packageRoot),
+      aeolia: await readAeoliaInstallSource(packageRoot),
       hesperia: tarballs.hesperia,
       "@hesperia/compiler": tarballs.compiler,
       "@hesperia/elysia": tarballs.elysia,
@@ -677,6 +693,7 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
     });
     expect(invalidJson.stderr).toContain('Unknown host integration "unknown"');
 
+    const observing = new Set<string>();
     let registryRequests = 0;
     let blockRegistry = false;
     let activeRegistryPath = "/";
@@ -699,6 +716,17 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
             live: Boolean(heldRequest && !heldRequest.signal.aborted),
             ageMs: heldAt ? Date.now() - heldAt : null,
           });
+        }
+
+        const failure = /^\/observe-(registration|access|rejection)\//u.exec(pathname)?.[1];
+
+        if (failure) {
+          if (!observing.has(failure)) {
+            observing.add(failure);
+            writeFileSync(join(driver, failure + ".requested"), "", { flag: "wx" });
+          }
+
+          return new Promise<Response>((resolve) => blockedRequests.push(resolve));
         }
 
         registryRequests++;
@@ -761,70 +789,66 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
       expect(failedJson.stderr).toContain("bun install");
       expect(failedJson.stderr).toContain("Dependency installation failed");
 
-      const observationPreload = join(workspace, "installer-observation-failure.mjs");
+      for (const failure of ["registration", "access", "rejection"]) {
+        const destination = join(workspace, "Unobserved " + failure);
 
-      await writeFile(
-        observationPreload,
-        `const spawn = Bun.spawn;
-let installerStarted = false;
-Bun.spawn = (...args) => {
-  const child = Reflect.apply(spawn, Bun, args);
-  if (Array.isArray(args[0]) && args[0][0] === process.execPath && args[0][1] === "install") {
-    installerStarted = true;
-    child.exited.then(() => process.stderr.write("__creator_installer_exited__\\n"));
-  }
-  return child;
-};
-const add = AbortSignal.prototype.addEventListener;
-AbortSignal.prototype.addEventListener = function (type, ...args) {
-  if (installerStarted && type === "abort") throw new Error("Installer observation registration failed");
-  return Reflect.apply(add, this, [type, ...args]);
-};
-`,
-      );
-      const unobservedApplication = join(workspace, "Unobserved JSON Frontend");
+        workspaceRemovable = false;
 
-      workspaceRemovable = false;
-      const unobservedJson = await runInstalledCreatorJson(
-        driver,
-        [unobservedApplication, "--json", "--host", "none"],
-        {
-          ...process.env,
-          BUN_CONFIG_REGISTRY: registry.url.href,
-          BUN_INSTALL_CACHE_DIR: join(workspace, "json-unobserved-cache"),
-        },
-        observationPreload,
-      );
-      const unobserved = parseCreatorJson(unobservedJson.stdout);
+        const result = await runInstalledCreatorJson(
+          driver,
+          [destination, "--json", "--host", "none"],
+          {
+            ...process.env,
+            BUN_CONFIG_REGISTRY: new URL("observe-" + failure + "/", registry.url).href,
+            BUN_INSTALL_CACHE_DIR: join(workspace, "json-cache-" + failure),
+            HESPERIA_INSTALLER_FAILURE: failure,
+          },
+          join(import.meta.dir, "fixtures/creator-installer-observation.mjs"),
+        );
+        const events = (await readFile(join(driver, failure + ".jsonl"), "utf8"))
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as { event: string; pid: number; detail?: unknown });
+        const pid = events[0]?.pid;
 
-      workspaceRemovable = unobservedJson.stderr.includes("__creator_installer_exited__");
+        if (!pid || !Number.isSafeInteger(pid) || pid < 1) throw new Error("Missing installer PID");
 
-      expect(unobservedJson.exitCode).toBe(1);
-      expect(unobserved.status).toBe("failed");
-      expect(unobserved.projectRoot).toBe(unobservedApplication);
-      expect(unobserved.packageName).toBe("unobserved-json-frontend");
-      expect(unobserved.message).toBe("Installer observation registration failed");
-      expect(unobserved.retirement).toBe("incomplete");
-      expect(Object.keys(unobserved).sort()).toStrictEqual(
-        [
-          "schemaVersion",
-          "status",
-          "projectRoot",
-          "packageName",
-          "message",
-          "cleanup",
-          "retirement",
-        ].sort(),
-      );
-      expect(unobserved.cleanup).toStrictEqual({
-        status: "retained",
-        retainedPaths: [unobservedApplication],
-        reason: "The scaffold was complete and remains available after a later operation failed.",
-      });
-      expect(unobservedJson.stderr).toContain(
-        "Creator operation retirement could not be confirmed",
-      );
-      expect(unobservedJson.stderr).toContain("__creator_installer_exited__");
+        expect(observing.has(failure)).toBe(true);
+        expect(events.every((event) => event.pid === pid)).toBe(true);
+        expect(events[0]?.event).toBe("observation-failed");
+        expect(events[1]).toStrictEqual({ event: "stop", pid, detail: "SIGINT" });
+        expect(events.filter((event) => event.event === "observation-failed")).toHaveLength(1);
+        expect(events.some((event) => event.event === "fallback")).toBe(false);
+
+        const exits = events.filter((event) => event.event === "exited");
+
+        expect(exits).toHaveLength(1);
+        expect(Number.isInteger(exits[0]?.detail)).toBe(true);
+        workspaceRemovable = true;
+
+        expect(result.exitCode).toBe(1);
+        expect(parseCreatorJson(result.stdout)).toStrictEqual({
+          schemaVersion: 1,
+          status: "failed",
+          projectRoot: destination,
+          packageName: "unobserved-" + failure,
+          message:
+            failure === "registration"
+              ? "Installer observation registration failed"
+              : "Installer exit " + failure + " failed",
+          retirement: "incomplete",
+          cleanup: {
+            status: "retained",
+            retainedPaths: [destination],
+            reason:
+              "The scaffold was complete and remains available after a later operation failed.",
+          },
+        });
+        expect(result.stderr).toContain("Creator operation retirement could not be confirmed");
+        expect(await readFile(join(destination, "app.tsx"), "utf8")).toContain(
+          "unobserved-" + failure,
+        );
+      }
 
       const cancelledApplication = join(workspace, "Cancelled JSON Frontend");
 
@@ -989,7 +1013,7 @@ AbortSignal.prototype.addEventListener = function (type, ...args) {
 
     expect(appManifest.dependencies["@elysia/eden"]).toBe("1.4.10");
 
-    appManifest.dependencies.aeolia = await readPinnedAeoliaVersion(packageRoot);
+    appManifest.dependencies.aeolia = await readAeoliaInstallSource(packageRoot);
 
     appManifest.dependencies.hesperia = tarballs.hesperia;
 
@@ -1001,7 +1025,7 @@ AbortSignal.prototype.addEventListener = function (type, ...args) {
 
     await writePackageManifest(appManifestPath, appManifest);
 
-    noHostManifest.dependencies.aeolia = await readPinnedAeoliaVersion(packageRoot);
+    noHostManifest.dependencies.aeolia = await readAeoliaInstallSource(packageRoot);
 
     noHostManifest.dependencies.hesperia = tarballs.hesperia;
 
@@ -1026,6 +1050,7 @@ AbortSignal.prototype.addEventListener = function (type, ...args) {
     await copyFile(join(creatorFixtures, "notes/+page.tsx"), join(notesRoute, "+page.tsx"));
 
     await run(application, "install", "--ignore-scripts");
+    await verifyPreviewInstall(application);
 
     const requireFromApplication = createRequire(appManifestPath);
 
@@ -1033,6 +1058,26 @@ AbortSignal.prototype.addEventListener = function (type, ...args) {
       application,
       resolve(requireFromApplication.resolve("oxfmt/package.json"), "../bin/oxfmt"),
       "src/routes/notes/+page.tsx",
+    );
+
+    const installedModules = join(application, "node_modules");
+    const targetlessModules = join(targetlessApplication, "node_modules");
+
+    await cp(application, targetlessApplication, {
+      recursive: true,
+      filter: (source) => source !== installedModules,
+    });
+    await symlink(
+      installedModules,
+      targetlessModules,
+      process.platform === "win32" ? "junction" : "dir",
+    );
+
+    expect(await realpath(targetlessModules)).toBe(await realpath(installedModules));
+    const requireFromTargetless = createRequire(join(targetlessApplication, "package.json"));
+
+    expect(await realpath(requireFromTargetless.resolve("@hesperia/tooling"))).toBe(
+      await realpath(requireFromApplication.resolve("@hesperia/tooling")),
     );
 
     expect(requireFromApplication.resolve("@hesperia/hosting")).toBe(
@@ -1082,9 +1127,34 @@ AbortSignal.prototype.addEventListener = function (type, ...args) {
 
     expect(await run(application, "run", "check")).toContain("Hesperia checking passed");
 
+    const configurationPath = join(targetlessApplication, "hesperia.config.ts");
+    const configuration = await readFile(configurationPath, "utf8");
+    const configuredTarget = '  target: { version: 1, runtime: "browser", profile: "static" },';
+    const targetless = configuration.replace(configuredTarget, "");
+    const targetlessBuild = join(targetlessApplication, ".hesperia", "build");
+    const buildRecordPath = join(application, ".hesperia/build/hesperia-build.json");
+
+    expect(targetless).not.toBe(configuration);
+    await expect(stat(targetlessBuild)).rejects.toMatchObject({ code: "ENOENT" });
+
+    await writeFile(configurationPath, targetless);
+
+    const refused = await runExpectingFailure(targetlessApplication, process.env, "run", "build");
+
+    expect(refused.exitCode).toBe(1);
+    expect(refused.output).toContain(
+      "Production builds require an explicit target in hesperia.config.ts or hesperia.config.json.",
+    );
+    expect(refused.output).toContain('{ version: 1, runtime: "browser", profile: "static" }');
+    await expect(stat(targetlessBuild)).rejects.toMatchObject({ code: "ENOENT" });
+
+    expect(await readFile(join(application, "hesperia.config.ts"), "utf8")).toBe(configuration);
+    await expect(stat(buildRecordPath)).rejects.toMatchObject({ code: "ENOENT" });
+
     expect(await run(application, "run", "build")).toContain("Built browser application");
 
     await run(noHostApplication, "install", "--ignore-scripts");
+    await verifyPreviewInstall(noHostApplication);
 
     const requireFromNoHostApplication = createRequire(noHostManifestPath);
 
@@ -1097,8 +1167,6 @@ AbortSignal.prototype.addEventListener = function (type, ...args) {
     expect(await run(noHostApplication, "run", "check")).toContain("Hesperia checking passed");
 
     expect(await run(noHostApplication, "run", "build")).toContain("Built browser application");
-
-    const buildRecordPath = join(application, ".hesperia/build/hesperia-build.json");
 
     const originalRecord = await readFile(buildRecordPath, "utf8");
 

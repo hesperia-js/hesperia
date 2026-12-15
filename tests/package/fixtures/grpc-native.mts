@@ -3,14 +3,28 @@ import { realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { isAbsolute } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { Code, ConnectError } from "@connectrpc/connect";
-import { withAeolia } from "hesperia/aeolia";
+import { Code, ConnectError, type Interceptor, type Transport } from "@connectrpc/connect";
+import { createDataApplication, createDataSecurityPartition } from "hesperia";
+import { bindChannel, withAeolia } from "hesperia/aeolia";
 import { bindImported, defineComponent, mount, text } from "hesperia/runtime";
 import { Http2SessionManager } from "@connectrpc/connect-node";
 import { create, type MessageShape } from "@bufbuild/protobuf";
-import { affects, createGraph, defineContract, storeKey, subscribe, type Readable } from "aeolia";
+import {
+  affects,
+  createGraph,
+  defineContract,
+  storeKey,
+  subscribe,
+  type Graph,
+  type Readable,
+} from "aeolia";
 import { grpcMutation, grpcQuery, grpcStream } from "@hesperia/grpc";
-import { createGrpcTransport, type GrpcTransportOptions } from "@hesperia/grpc/native";
+import { browserGrpcChannel, type BrowserGrpcChannelOptions } from "@hesperia/grpc/browser";
+import {
+  createGrpcTransport,
+  nativeGrpcChannel,
+  type GrpcTransportOptions,
+} from "@hesperia/grpc/native";
 import { ServiceAll } from "../../data/fixtures/grpc/service-all_pb.js";
 
 type FixtureEvent = "deadline-observed" | "unary-held" | "unary-cancelled" | "stream-cancelled";
@@ -55,6 +69,31 @@ type GrpcServerFixture = {
 
 type GrpcServerFixtureModule = {
   readonly startGrpcServerFixture: () => Promise<GrpcServerFixture>;
+};
+
+type ChannelPeerCall = {
+  readonly label: string;
+  readonly path: string;
+  readonly requestFrames: readonly string[];
+  readonly responseFrames: readonly string[];
+  readonly requestErrors: readonly string[];
+};
+
+type ChannelLabel = "success" | "held" | "isolated";
+
+type GrpcChannelPeer = {
+  readonly baseUrl: string;
+  readonly observations: {
+    readonly calls: readonly ChannelPeerCall[];
+    readonly serverErrors: readonly string[];
+  };
+  readonly waitForEvent: (
+    event: "request-started" | "request-ended" | "request-closed",
+    label: ChannelLabel,
+    timeoutMs: number,
+  ) => Promise<{ readonly path: string; readonly closeCode?: number }>;
+  releaseTerminal(label: "success" | "isolated"): void;
+  close(): Promise<void>;
 };
 
 type StreamOutput = MessageShape<typeof ServiceAll.method.serverStream.output>;
@@ -131,6 +170,15 @@ function waitFor<T>(
   });
 }
 
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((complete) => {
+    resolve = complete;
+  });
+
+  return { promise, resolve };
+}
+
 async function captureFailure<T>(promise: Promise<T>): Promise<unknown> {
   return promise.then(
     () => {
@@ -190,6 +238,418 @@ function expectConnectError(value: unknown, code: Code, rawMessage?: string): Co
   return value;
 }
 
+async function beforeChannelDeadline<T>(
+  work: PromiseLike<T>,
+  deadline: number,
+  description: string,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`Installed Channel timed out: ${description}`)),
+          Math.max(0, deadline - performance.now()),
+        );
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+async function exerciseInstalledChannel(peerPath: string, pendingCalls: Promise<unknown>[]) {
+  // Keep original work in the outer teardown even if the local deadline wins.
+  const retain = <T,>(work: Promise<T>): Promise<T> => {
+    pendingCalls.push(work);
+
+    return work;
+  };
+  const fixtureModule = (await import(pathToFileURL(peerPath).href)) as {
+    startGrpcChannelServerFixture(): Promise<GrpcChannelPeer>;
+  };
+  const domModule = import.meta.resolve("happy-dom");
+  const { Window } = await import(domModule);
+  const window = new Window({ url: "https://grpc-channel-bound.test/" });
+  let peer: GrpcChannelPeer | undefined;
+  let session: Http2SessionManager | undefined;
+  const receivedHeldResponse = deferred<void>();
+  const releaseHeldRead = deferred<void>();
+  const originalIteratorReturned = deferred<void>();
+  const allowIteratorCompletion = deferred<void>();
+  const issues: unknown[] = [];
+  const failures: unknown[] = [];
+  let iteratorReturns = 0;
+  // Connect 2.2.0 leaves return() off its outer iterator. Retain the actual response source.
+  const heldSources = new WeakMap<Headers, AsyncIterable<unknown>>();
+  const retainHeldSource: Interceptor = (next) => async (request) => {
+    if (!request.stream || request.header.get("x-fixture-case") !== "held") return next(request);
+
+    const response = await next(request);
+
+    assert.ok(response.stream);
+    heldSources.set(response.header, response.message);
+
+    return response;
+  };
+  const observeResponse = (connect: Transport): Transport => ({
+    unary: (...args) => connect.unary(...args),
+    stream: async (...args) => {
+      const response = await connect.stream(...args);
+
+      if (new Headers(args[3]).get("x-fixture-case") !== "held") return response;
+
+      const source = heldSources.get(response.header) as typeof response.message | undefined;
+
+      assert.ok(source, "The held call must match its intercepted Connect response");
+      heldSources.delete(response.header);
+
+      return {
+        ...response,
+        message: {
+          [Symbol.asyncIterator]() {
+            const original = source[Symbol.asyncIterator]();
+
+            return {
+              async next() {
+                const result = await original.next();
+
+                if (!result.done) {
+                  receivedHeldResponse.resolve(undefined);
+                  await releaseHeldRead.promise;
+                }
+
+                return result;
+              },
+              async return() {
+                const close = original.return;
+
+                assert.ok(close, "Connect must supply its actual iterator return");
+                iteratorReturns++;
+
+                const result = await close.call(original);
+
+                originalIteratorReturned.resolve(undefined);
+                await allowIteratorCompletion.promise;
+
+                return result;
+              },
+            };
+          },
+        },
+      };
+    },
+  });
+  let graph: Pick<Graph, "retire"> | undefined;
+  let application: ReturnType<typeof mount> | undefined;
+  let sibling: ReturnType<typeof mount> | undefined;
+  let siblingResult: number | undefined;
+  const standaloneLifetime = new AbortController();
+  const deadline = performance.now() + 9_000;
+  const wait = <T,>(work: PromiseLike<T>, description: string) =>
+    beforeChannelDeadline(work, deadline, description);
+
+  try {
+    peer = await fixtureModule.startGrpcChannelServerFixture();
+    session = new Http2SessionManager(peer.baseUrl);
+
+    const transport = observeResponse(
+      createGrpcTransport({
+        baseUrl: peer.baseUrl,
+        sessionManager: session,
+        interceptors: [retainHeldSource],
+      }),
+    );
+    const method = ServiceAll.method.clientStream;
+    const declaration = nativeGrpcChannel(method, {
+      transport,
+      // Keep the key and Graph identical across the two security partitions.
+      key: (label: ChannelLabel) => (label === "isolated" ? "held" : label),
+      nativeOptions: (label) => ({ headers: { "x-fixture-case": label }, timeoutMs: 6_000 }),
+    });
+    const contract = defineContract({
+      namespace: "installed-grpc-channel",
+      operations: { upload: declaration },
+    });
+    const actualGraph = createGraph({ contract });
+
+    graph = actualGraph;
+    const imported = withAeolia(actualGraph, contract);
+    const dataApplication = createDataApplication();
+    const partition = createDataSecurityPartition();
+    const open = (label: ChannelLabel) => {
+      const bound: { upload?: ReturnType<typeof imported.upload> } = {};
+      const Consumer = defineComponent((owner) => {
+        const api = bindImported(owner, imported) as typeof imported;
+
+        bound.upload = api.upload(label);
+
+        return text(owner, () => "upload");
+      });
+      const container = window.document.createElement("div");
+
+      window.document.body.append(container);
+      const mounted = mount(
+        container as unknown as Element,
+        Consumer,
+        {},
+        {
+          dataBinding: {
+            application: dataApplication,
+            security: () =>
+              label === "isolated" ? { kind: "partition", partition } : { kind: "none" },
+          },
+          onError: (cause) => issues.push(cause),
+        },
+      );
+
+      return { mounted, upload: bound.upload };
+    };
+    const successful = open("success");
+
+    application = successful.mounted;
+    await wait(application.settled(), "successful component commit");
+
+    const upload = successful.upload;
+
+    assert.ok(upload, "The mounted Owner must acquire the registered Channel");
+    let rpcSettled = false;
+    const terminal = retain(
+      Promise.resolve(upload).finally(() => {
+        rpcSettled = true;
+      }),
+    );
+
+    void terminal.catch(() => undefined);
+    await wait(upload.send(create(method.input, { value: "first" })), "first send");
+    const context = {
+      application: dataApplication,
+      security: { kind: "none" as const },
+      lifetime: standaloneLifetime.signal,
+    };
+    let foreignKeys = 0;
+    const foreign = nativeGrpcChannel(method, {
+      transport,
+      key: (input: ChannelLabel) => {
+        foreignKeys++;
+        return input;
+      },
+    });
+    const foreignContract = defineContract({
+      namespace: "foreign-grpc-channel",
+      operations: { upload: foreign },
+    });
+
+    assert.throws(
+      () => bindChannel(actualGraph, foreignContract, foreign, "success", context),
+      TypeError,
+    );
+    assert.equal(foreignKeys, 0, "A foreign Channel ran its key before rejection");
+    const shared = bindChannel(actualGraph, contract, declaration, "success", context);
+
+    assert.equal(shared.graph, upload.graph);
+    assert.equal(shared.key, upload.key);
+    await wait(shared.send(create(method.input, { value: "C" })), "shared standalone send");
+    shared.close();
+    standaloneLifetime.abort();
+    await wait(upload.send(create(method.input, { value: "second" })), "second send");
+    await wait(upload.finish(), "local finish");
+    await wait(peer.waitForEvent("request-ended", "success", 6_000), "peer input end");
+    assert.equal(rpcSettled, false, "Local finish cannot settle the held RPC");
+    peer.releaseTerminal("success");
+
+    assert.equal((await wait(terminal, "RPC result")).value, 7);
+    const successClose = await wait(
+      peer.waitForEvent("request-closed", "success", 6_000),
+      "successful HTTP/2 close",
+    );
+
+    assert.equal(successClose.closeCode, 0);
+    await wait(retain(application.dispose()), "successful Owner disposal");
+    application = undefined;
+
+    const pending = open("held");
+
+    application = pending.mounted;
+    await wait(application.settled(), "pending component commit");
+
+    const held = pending.upload;
+
+    assert.ok(held, "The mounted Owner must acquire the held Channel");
+    const heldFailure = retain(captureFailure(Promise.resolve(held)));
+
+    void heldFailure.catch(() => undefined);
+    await wait(held.send(create(method.input, { value: "held" })), "held send");
+    await wait(held.finish(), "held local finish");
+    await wait(peer.waitForEvent("request-ended", "held", 6_000), "held peer input end");
+    await wait(receivedHeldResponse.promise, "original response read");
+
+    const concurrent = open("isolated");
+
+    sibling = concurrent.mounted;
+    await wait(sibling.settled(), "sibling component commit");
+    const other = concurrent.upload;
+
+    assert.ok(other, "The second Owner must acquire its Channel");
+    assert.notEqual(other, held);
+    assert.equal(other.graph, actualGraph.id);
+    assert.equal(other.graph, held.graph);
+    assert.equal(other.key, held.key);
+    const otherTerminal = retain(Promise.resolve(other));
+
+    void otherTerminal.catch(() => undefined);
+    await wait(other.send(create(method.input, { value: "C" })), "sibling first send");
+    await wait(peer.waitForEvent("request-started", "isolated", 6_000), "sibling HTTP/2 start");
+
+    const closeCause = new ConnectError("installed Channel Owner closed", Code.Canceled);
+    let ownerDisposed = false;
+
+    const disposal = retain(
+      application.dispose(closeCause).finally(() => {
+        ownerDisposed = true;
+      }),
+    );
+
+    void disposal.catch(() => undefined);
+    const heldClose = await wait(
+      peer.waitForEvent("request-closed", "held", 6_000),
+      "cancelled HTTP/2 close",
+    );
+
+    assert.equal(heldClose.path, "/spec.ServiceAll/ClientStream");
+    assert.equal(heldClose.closeCode, 8);
+    assert.equal(ownerDisposed, false, "Owner disposal must wait for the held read");
+    releaseHeldRead.resolve(undefined);
+    await wait(originalIteratorReturned.promise, "original Connect iterator return");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(ownerDisposed, false, "Owner disposal must wait for the original iterator");
+    await wait(other.send(create(method.input, { value: "S" })), "sibling send during cleanup");
+    await wait(other.finish(), "sibling local finish");
+    await wait(peer.waitForEvent("request-ended", "isolated", 6_000), "sibling peer input end");
+    peer.releaseTerminal("isolated");
+    siblingResult = (await wait(otherTerminal, "sibling RPC result")).value;
+    assert.equal(siblingResult, 8);
+    const siblingClose = await wait(
+      peer.waitForEvent("request-closed", "isolated", 6_000),
+      "sibling HTTP/2 close",
+    );
+
+    assert.equal(siblingClose.closeCode, 0);
+    await wait(retain(sibling.dispose()), "sibling Owner disposal");
+    sibling = undefined;
+    assert.equal(ownerDisposed, false, "Sibling completion released the held iterator");
+    allowIteratorCompletion.resolve(undefined);
+    assert.equal(await wait(heldFailure, "cancelled RPC outcome"), closeCause);
+    await wait(disposal, "cancelled Owner disposal");
+    application = undefined;
+
+    assert.equal(iteratorReturns, 1);
+    assert.deepEqual(
+      peer.observations.calls.map(
+        ({ label, path, requestFrames, responseFrames, requestErrors }) => ({
+          label,
+          path,
+          requestFrames,
+          responseFrames,
+          requestErrors,
+        }),
+      ),
+      [
+        {
+          label: "success",
+          path: "/spec.ServiceAll/ClientStream",
+          requestFrames: ["00000000070a056669727374", frame.c, "00000000080a067365636f6e64"],
+          responseFrames: [frame.int32Seven],
+          requestErrors: [],
+        },
+        {
+          label: "held",
+          path: "/spec.ServiceAll/ClientStream",
+          requestFrames: ["00000000060a0468656c64"],
+          responseFrames: [frame.int32Seven],
+          requestErrors: [],
+        },
+        {
+          label: "isolated",
+          path: "/spec.ServiceAll/ClientStream",
+          requestFrames: [frame.c, frame.s],
+          responseFrames: [frame.int32Eight],
+          requestErrors: [],
+        },
+      ],
+    );
+  } catch (cause) {
+    failures.push(cause);
+  } finally {
+    releaseHeldRead.resolve(undefined);
+    allowIteratorCompletion.resolve(undefined);
+    peer?.releaseTerminal("success");
+    peer?.releaseTerminal("isolated");
+    standaloneLifetime.abort();
+
+    const cleanupDeadline = performance.now() + 3_000;
+
+    const owners = await Promise.allSettled(
+      [application, sibling].map(async (root, index) => {
+        if (!root) return;
+
+        await beforeChannelDeadline(
+          retain(root.dispose()),
+          cleanupDeadline,
+          index === 0 ? "Owner cleanup" : "sibling cleanup",
+        );
+      }),
+    );
+
+    for (const result of owners) {
+      if (result.status === "rejected") failures.push(result.reason);
+    }
+
+    try {
+      if (graph)
+        await beforeChannelDeadline(retain(graph.retire()), cleanupDeadline, "Graph retirement");
+    } catch (cause) {
+      failures.push(cause);
+    }
+
+    try {
+      if (session) {
+        session.abort();
+        assert.equal(session.state(), "closed");
+      }
+    } catch (cause) {
+      failures.push(cause);
+    }
+
+    try {
+      await peer?.close();
+    } catch (cause) {
+      failures.push(cause);
+    }
+
+    try {
+      window.close();
+    } catch (cause) {
+      failures.push(cause);
+    }
+  }
+
+  if (failures.length > 0)
+    throw new AggregateError(failures, "Installed Channel or cleanup failed");
+
+  assert.ok(peer);
+  assert.deepEqual(issues, []);
+  assert.deepEqual(peer.observations.serverErrors, []);
+
+  return {
+    calls: peer.observations.calls,
+    originalIteratorReturns: iteratorReturns,
+    siblingResult,
+  };
+}
+
 async function main(): Promise<void> {
   assert.equal(process.versions.node, "22.23.2");
 
@@ -198,6 +658,13 @@ async function main(): Promise<void> {
   if (fixtureModulePath === undefined || !isAbsolute(fixtureModulePath)) {
     throw new Error("Pass the absolute path to grpc-server.fixture.mjs as the first argument");
   }
+
+  const channelPeerPath = process.argv[3];
+
+  if (channelPeerPath === undefined || !isAbsolute(channelPeerPath))
+    throw new Error(
+      "Pass the absolute path to grpc-channel-server.fixture.mjs as the second argument",
+    );
 
   const fixtureModule = (await import(
     pathToFileURL(fixtureModulePath).href
@@ -211,6 +678,7 @@ async function main(): Promise<void> {
   const pendingCalls: Promise<unknown>[] = [];
   const checks: string[] = [];
   let moduleResolutions: Record<string, string> = {};
+  let channel: Awaited<ReturnType<typeof exerciseInstalledChannel>> | undefined;
   let scenarioError: unknown;
   let scenarioFailed = false;
   const cleanupErrors: unknown[] = [];
@@ -223,6 +691,15 @@ async function main(): Promise<void> {
       sessionManager,
     };
     const transport = createGrpcTransport(transportOptions);
+    const browserOptions: BrowserGrpcChannelOptions<void> = {
+      transport,
+      key: () => "installed-browser-entry",
+    };
+    const browserDeclaration = browserGrpcChannel(ServiceAll.method.clientStream, browserOptions);
+    const browserBidiDeclaration = browserGrpcChannel(ServiceAll.method.bidi, browserOptions);
+
+    assert.ok(browserDeclaration.incoming);
+    assert.ok(browserBidiDeclaration.incoming);
     const streamEvents = new Map<string, string[]>();
     const query = grpcQuery({
       transport,
@@ -279,6 +756,7 @@ async function main(): Promise<void> {
     moduleResolutions = {
       hesperiaGrpc: import.meta.resolve("@hesperia/grpc"),
       hesperiaGrpcNative: import.meta.resolve("@hesperia/grpc/native"),
+      hesperiaGrpcBrowser: import.meta.resolve("@hesperia/grpc/browser"),
       hesperiaRuntime: import.meta.resolve("hesperia/runtime"),
       hesperiaAeolia: import.meta.resolve("hesperia/aeolia"),
       connectNode: import.meta.resolve("@connectrpc/connect-node"),
@@ -623,7 +1101,200 @@ async function main(): Promise<void> {
 
     checks.push("early-return");
 
-    assert.equal(fixture.observations.calls.length, 9);
+    const lateCause = new Error("Return the original response after the stream is cancelled");
+    const lateParent = new AbortController();
+    const heldResponse = deferred<AbortSignal>();
+    const releaseResponse = deferred<void>();
+    const releaseReturn = deferred<void>();
+    const firstResponseEffect = deferred<"header" | "trailer" | "pull" | "return">();
+    const originalMessages = new WeakMap<Headers, AsyncIterable<unknown>>();
+    let headerReads = 0;
+    let headerCallbacks = 0;
+    let trailerCallbacks = 0;
+    let acquisitions = 0;
+    let pulls = 0;
+    let returnLookups = 0;
+    let returns = 0;
+    let originalReturned = false;
+    const retainResponse: Interceptor = (next) => async (request) => {
+      const response = await next(request);
+
+      if (!response.stream) throw new Error("The held opening must return a streaming response");
+
+      assert.equal(response.header.get("x-fixture-header"), "C-header");
+      originalMessages.set(response.header, response.message);
+
+      return response;
+    };
+    const lateConnect = createGrpcTransport({
+      ...transportOptions,
+      interceptors: [retainResponse],
+    });
+    const lateTransport: Transport = {
+      ...lateConnect,
+      async stream(method, signal, timeout, headers, input, contextValues) {
+        const response = await lateConnect.stream(
+          method,
+          signal,
+          timeout,
+          headers,
+          input,
+          contextValues,
+        );
+        const message = originalMessages.get(response.header) as
+          | typeof response.message
+          | undefined;
+
+        assert.ok(message, "The held response must retain the actual Connect iterator source");
+        originalMessages.delete(response.header);
+        assert.ok(signal, "The adapter must supply its owned cancellation signal");
+        heldResponse.resolve(signal);
+        await releaseResponse.promise;
+
+        return {
+          ...response,
+          get header() {
+            headerReads++;
+            firstResponseEffect.resolve("header");
+
+            return response.header;
+          },
+          message: {
+            [Symbol.asyncIterator]() {
+              acquisitions++;
+              const original = message[Symbol.asyncIterator]();
+
+              return {
+                next() {
+                  pulls++;
+                  firstResponseEffect.resolve("pull");
+
+                  return original.next();
+                },
+                get return() {
+                  returnLookups++;
+                  const close = original.return;
+
+                  assert.ok(close, "The actual Connect response iterator must support return");
+
+                  return async () => {
+                    returns++;
+                    const returned = close.call(original);
+
+                    firstResponseEffect.resolve("return");
+                    const [result] = await Promise.all([returned, releaseReturn.promise]);
+
+                    originalReturned = true;
+                    return result;
+                  };
+                },
+              };
+            },
+          },
+        };
+      },
+    };
+    const lateStream = grpcStream({
+      transport: lateTransport,
+      method: ServiceAll.method.serverStream,
+      name: "grpc.native.cancelled-opening",
+      key: () => "native-stream:cancelled-opening",
+      nativeOptions: () => ({
+        onHeader: () => {
+          headerCallbacks++;
+          firstResponseEffect.resolve("header");
+        },
+        onTrailer: () => {
+          trailerCallbacks++;
+          firstResponseEffect.resolve("trailer");
+        },
+      }),
+    });
+    const earlierCalls = fixture.observations.calls.length;
+
+    parents.push(lateParent);
+
+    const lateIterator = lateStream
+      .open(create(ServiceAll.method.serverStream.input, { value: "C" }), {
+        abortSignal: lateParent.signal,
+        graph: graph.id,
+        key: storeKey("native-stream:cancelled-opening"),
+        reportGap: () => undefined,
+      })
+      [Symbol.asyncIterator]();
+
+    iterators.push(lateIterator);
+
+    const lateFailure = captureFailure(lateIterator.next());
+
+    pendingCalls.push(lateFailure);
+    void lateFailure.catch(() => undefined);
+
+    try {
+      const nativeSignal = await Promise.race([
+        heldResponse.promise,
+        lateFailure.then((cause) => {
+          throw cause;
+        }),
+      ]);
+
+      lateParent.abort(lateCause);
+
+      assert.equal(nativeSignal.aborted, true);
+      assert.equal(nativeSignal.reason, lateCause);
+
+      const close = lateIterator.return;
+
+      assert.ok(close);
+
+      const returning = close.call(lateIterator);
+      let returnSettled = false;
+
+      pendingCalls.push(returning);
+      void returning.then(
+        () => {
+          returnSettled = true;
+        },
+        () => {
+          returnSettled = true;
+        },
+      );
+      releaseResponse.resolve(undefined);
+
+      assert.equal(
+        await Promise.race([firstResponseEffect.promise, lateFailure.then(() => "settled")]),
+        "return",
+      );
+      await new Promise<void>((resolve) => {
+        setImmediate(resolve);
+      });
+      assert.equal(returnSettled, false, "Stream teardown must wait for the original return");
+      assert.equal(originalReturned, false);
+
+      releaseReturn.resolve(undefined);
+
+      assert.equal(await lateFailure, lateCause);
+      assert.equal((await returning).done, true);
+      assert.equal(originalReturned, true);
+      assert.equal(acquisitions, 1);
+      assert.equal(returnLookups, 1);
+      assert.equal(returns, 1);
+      assert.equal(headerReads, 0);
+      assert.equal(headerCallbacks, 0);
+      assert.equal(trailerCallbacks, 0);
+      assert.equal(pulls, 0);
+
+      const lateCall = callFor(fixture.observations.calls.slice(earlierCalls), streamPath, frame.c);
+
+      assert.deepEqual(hex(lateCall.responseFrames), [frame.int32Fifteen]);
+      checks.push("cancelled-opening-returns-original-response");
+    } finally {
+      lateParent.abort(lateCause);
+      releaseResponse.resolve(undefined);
+      releaseReturn.resolve(undefined);
+    }
+
+    assert.equal(fixture.observations.calls.length, 10);
 
     for (const call of fixture.observations.calls) {
       assert.equal(call.requestError, undefined);
@@ -690,7 +1361,7 @@ async function main(): Promise<void> {
       assert.deepEqual(hex(boundCalls[0]!.responseFrames), [frame.int32Nine]);
       assert.equal(readHeader(boundCalls[0]!.responseTrailers, "grpc-status"), "0");
 
-      application.dispose();
+      await application.dispose();
       application = undefined;
 
       assert.equal(window.document.body.textContent, "");
@@ -699,9 +1370,20 @@ async function main(): Promise<void> {
 
       checks.push("hesperia-owned-query");
     } finally {
-      application?.dispose();
-      window.close();
+      try {
+        await application?.dispose();
+      } finally {
+        window.close();
+      }
     }
+
+    channel = await exerciseInstalledChannel(channelPeerPath, pendingCalls);
+    checks.push(
+      "hesperia-owned-client-streaming-channel",
+      "channel-shared-standalone",
+      "channel-foreign-member-before-key",
+      "channel-sibling-during-cleanup",
+    );
   } catch (error) {
     scenarioFailed = true;
     scenarioError = error;
@@ -785,6 +1467,7 @@ async function main(): Promise<void> {
       clientSessionState: sessionManager?.state() ?? "not-created",
       serverCleanup: "complete",
       checks,
+      channel,
       moduleResolutions,
       observations: {
         calls: fixture.observations.calls.map((call) => ({

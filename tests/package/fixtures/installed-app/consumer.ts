@@ -15,6 +15,15 @@ import { env } from "hesperia/env";
 import { SETTINGS } from "hesperia/config/public";
 import { defineConfig, type Plugin } from "@hesperia/tooling";
 import { checkProjectModules, type ProjectCheckingResult } from "@hesperia/compiler";
+import {
+  analyzeModule,
+  collectMarkupSvgFacts,
+  type SvgAdvisoryFacts,
+} from "@hesperia/compiler/tooling";
+import type {
+  editorInProjectProcess,
+  PreparedPluginEditor,
+} from "@hesperia/tooling/project-service";
 
 interface ValidationInput {
   readonly source: string;
@@ -232,6 +241,25 @@ clientCapability.navigation; // oxlint-disable-line no-unused-expressions
 const result: Promise<ProjectCheckingResult> = checkProjectModules([]);
 
 void result;
+
+const parsedSvg: SvgAdvisoryFacts = collectMarkupSvgFacts([
+  { kind: "element", namespace: "http://www.w3.org/2000/svg", localName: "svg" },
+]);
+const authoredSvg: SvgAdvisoryFacts | undefined = analyzeModule(
+  "export function Icon() { return <svg />; }",
+  { filename: "Icon.tsx" },
+).svgFacts;
+
+type EditorResult = Awaited<ReturnType<typeof editorInProjectProcess>>;
+declare const editorResult: EditorResult;
+
+const editorSvg: SvgAdvisoryFacts | undefined = editorResult.svgFacts?.[0]?.facts;
+
+declare const preparedEditor: PreparedPluginEditor;
+const preparedSvg: SvgAdvisoryFacts | undefined = preparedEditor.svgFacts?.[0]?.facts;
+
+void [parsedSvg, authoredSvg, editorSvg, preparedSvg];
+
 const required: string = env("TOKEN", "fallback");
 const optional: string | undefined = env("TOKEN", undefined, true);
 const numeric: number = env.num("PORT", 3000);

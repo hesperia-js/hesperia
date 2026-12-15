@@ -9,6 +9,7 @@ import { parseSync } from "oxc-parser";
 import type { NodeHandle } from "typescript/unstable/async";
 import { normalizeChannelProjectDefaults } from "hesperia/runtime";
 import {
+  decodedMappings,
   generatedPositionFor,
   originalPositionFor,
   sourceContentFor,
@@ -29,6 +30,7 @@ import {
   requestCheckingCancellation,
   registerMappedProjectCompilation,
   type CompilerDiagnostic,
+  type SvgAdvisoryFacts,
   type VirtualModule,
   type ProjectCompilation,
   type CheckingSession,
@@ -454,6 +456,8 @@ export interface PreparedPluginEditor {
   readonly diagnostics: readonly ProjectDiagnostic[];
   /** Inputs whose changes require a fresh editor revision. */
   readonly watch: readonly PluginWatch[];
+  /** SVG observations for this revision, when supplied by the project worker. */
+  readonly svgFacts?: readonly SvgAdvisorySourceRecord[];
 
   /** Translate an authored cursor offset into the transformed checking source. */
   generatedOffset(filename: string, offset: number): number;
@@ -475,6 +479,8 @@ export interface PreparedPluginEditor {
 /** Plain data transferred from a project-root worker for one editor revision. */
 export interface PreparedPluginEditorWire {
   readonly root: string;
+  /** The open configuration was pinned as source without a second plugin or asset role. */
+  readonly configurationSourceOnly?: true;
   readonly configuration: Omit<ProjectConfiguration, "plugins" | "public">;
   readonly publicData?: PublicWireValue;
   readonly modules: readonly VirtualModule[];
@@ -488,6 +494,80 @@ export interface PreparedPluginEditorWire {
   readonly transformed: readonly TransformedPluginSource[];
   readonly declarationOrigins: readonly (readonly [string, import("./plugins.ts").PluginOrigin])[];
   readonly declarationMaps: readonly (readonly [string, import("./plugins.ts").PluginSourceMap])[];
+  /** SVG observations for this revision. Older wire inputs may omit this field. */
+  readonly svgFacts?: readonly SvgAdvisorySourceRecord[];
+}
+
+/** One checked module or admitted SVG asset in a prepared editor revision. */
+interface SvgAdvisorySourceRecord {
+  /** Distinguishes the compiler input from an imported asset. */
+  readonly sourceKind: "compiler-module" | "imported-svg";
+  /** The module or asset that supplied this record. */
+  readonly filename: string;
+  /** Digest of that input when available. Recheck it before reusing a record. */
+  readonly sourceDigest?: string;
+  /** Compiler offsets refer to the possibly transformed input. Imported assets use filenames. */
+  readonly spanCoordinateSpace: "compiler-input" | "unavailable";
+  /** Observations and the reasons any source regions remain unknown. */
+  readonly facts: SvgAdvisoryFacts;
+}
+
+function collectSvgAdvisorySourceRecords(
+  analyses: ReadonlyMap<
+    string,
+    {
+      readonly authoredSourceDigest?: string;
+      readonly svgFacts?: SvgAdvisoryFacts;
+    }
+  >,
+  projections: readonly PluginImportProjection[],
+  capturedFiles: readonly { readonly filename: string; readonly digest: string }[],
+): readonly SvgAdvisorySourceRecord[] {
+  const records: SvgAdvisorySourceRecord[] = [...analyses].map(
+    ([filename, analysis]): SvgAdvisorySourceRecord => {
+      const facts = analysis.svgFacts ?? {
+        availability: "unavailable" as const,
+        roots: [],
+        unknowns: [{ reason: "analysis-facts-unavailable" }],
+      };
+
+      return {
+        sourceKind: "compiler-module",
+        filename,
+        ...(analysis.authoredSourceDigest ? { sourceDigest: analysis.authoredSourceDigest } : {}),
+        spanCoordinateSpace: facts.availability === "available" ? "compiler-input" : "unavailable",
+        facts,
+      };
+    },
+  );
+  const capturedByFilename = new Map(
+    capturedFiles.map((file) => [sourceKey(file.filename), file] as const),
+  );
+  const seenAssets = new Set<string>();
+
+  for (const projection of projections) {
+    const facts = projection.markup?.svgFacts;
+
+    if (!facts) continue;
+    const captured = capturedByFilename.get(sourceKey(projection.filename));
+    const key = `${sourceKey(projection.filename)}\0${captured?.digest ?? "unavailable"}`;
+
+    if (seenAssets.has(key)) continue;
+    seenAssets.add(key);
+    records.push({
+      sourceKind: "imported-svg",
+      filename: projection.filename,
+      ...(captured ? { sourceDigest: captured.digest } : {}),
+      spanCoordinateSpace: "unavailable",
+      facts,
+    });
+  }
+
+  return records.sort(
+    (left, right) =>
+      left.sourceKind.localeCompare(right.sourceKind) ||
+      left.filename.localeCompare(right.filename),
+  );
 }
 
 /** Create serializable editor inputs inside the project-root Bun process. */
@@ -496,9 +576,25 @@ export async function preparePluginEditorWire(
   root: string,
   configuration: ProjectConfiguration,
 ): Promise<PreparedPluginEditorWire> {
-  const result = await configuredCompilation(files, root, configuration, true);
+  const result = await configuredCompilation(files, root, configuration, "editor");
+  const config = resolve(root, "hesperia.config.ts");
+  const key = sourceKey(config);
+  const configurationSourceOnly =
+    files.has(config) &&
+    // Source hooks can read the open configuration without declaring a separate watch.
+    !configuration.plugins?.length &&
+    !result.pipeline.hasAssetInput(config) &&
+    !result.pipeline.watch.some((input) => {
+      if (input.kind === "file") return sourceKey(input.file) === key;
+
+      const path = relative(input.dir, config);
+
+      return path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path);
+    });
+
   return {
     root,
+    ...(configurationSourceOnly ? { configurationSourceOnly: true } : {}),
     configuration: {
       allowUnsafeHTML: configuration.allowUnsafeHTML,
       allowUnsafeEmbed: configuration.allowUnsafeEmbed ?? false,
@@ -521,6 +617,7 @@ export async function preparePluginEditorWire(
       ),
     ],
     transformed: [...result.transformed.values()],
+    svgFacts: result.svgFacts,
     declarationOrigins: result.projections.map(
       (projection) =>
         [sourceKey(projection.declarationFilename), projection.result.declaration.origin] as const,
@@ -555,6 +652,7 @@ export function hydratePluginEditor(wire: PreparedPluginEditorWire): PreparedPlu
     resolution,
     diagnostics: wire.diagnostics,
     watch: wire.watch,
+    ...(wire.svgFacts === undefined ? {} : { svgFacts: wire.svgFacts }),
 
     generatedOffset(filename, offset) {
       const source = transformed.get(filename) ?? mappedPluginSource(transformed, filename);
@@ -673,6 +771,14 @@ async function prepareBuildLocalAttempt(
 
   const configuration = await readConfiguration(root);
   signal?.throwIfAborted();
+
+  if (!development && !configuration.target)
+    throw new ProjectError(
+      "Production builds require an explicit target in hesperia.config.ts or hesperia.config.json. " +
+        "Declare the deployment target. For a browser-only static application, use target: " +
+        '{ version: 1, runtime: "browser", profile: "static" }.',
+    );
+
   let productionTarget:
     | Exclude<ResolvedProductionTarget, { readonly kind: "unavailable" }>
     | undefined;
@@ -691,9 +797,6 @@ async function prepareBuildLocalAttempt(
     if (!development) productionTarget = target;
   }
 
-  if (!development && !configuration.target && existsSync(resolve(root, ".hesperia/build")))
-    await withBuildPublication(root, cleanUnpublishedCaptures);
-
   const authored = await readProject(root);
   signal?.throwIfAborted();
   const projectRuntimeModule = `hesperia:compiler-runtime:project:${new Bun.CryptoHasher("sha256")
@@ -704,7 +807,7 @@ async function prepareBuildLocalAttempt(
     authored,
     root,
     configuration,
-    development,
+    development ? "development" : "production",
     projectRuntimeModule,
     signal,
   );
@@ -2345,6 +2448,7 @@ interface ConfiguredCompilation {
   readonly styleTopology?: StyleTopology;
   readonly styleRuntimeModule?: string;
   readonly projections: readonly PluginImportProjection[];
+  readonly svgFacts: readonly SvgAdvisorySourceRecord[];
   readonly publicFilename?: string;
 }
 
@@ -2352,10 +2456,11 @@ async function configuredCompilation(
   authored: ReadonlyMap<string, string>,
   root: string,
   configuration: ProjectConfiguration,
-  development = false,
+  mode: "production" | "development" | "editor" = "production",
   runtimeModule?: string,
   signal?: AbortSignal,
 ): Promise<ConfiguredCompilation> {
+  const development = mode !== "production";
   const pipeline = new PluginPipeline(configuration.plugins, {
     allowUnsafeHTML: configuration.allowUnsafeHTML,
   });
@@ -2669,6 +2774,7 @@ async function configuredCompilation(
           all.findIndex(
             (candidate) =>
               candidate.code === item.code &&
+              candidate.severity === item.severity &&
               candidate.filename === item.filename &&
               candidate.message === item.message &&
               candidate.span?.start === item.span?.start &&
@@ -2692,7 +2798,7 @@ async function configuredCompilation(
 
     if (!diagnostics.some((item) => item.severity === "error")) {
       compilation = mapPluginCompilation(
-        emitCheckingSession(session, emissionOptions),
+        emitCheckingSession(session, emissionOptions, runtimeModule ? "style-discovery" : "final"),
         transformed,
       );
       diagnostics = collectDiagnostics(compilation);
@@ -2815,6 +2921,15 @@ async function configuredCompilation(
     }
 
     diagnostics = [...collectDiagnostics(compilation), ...styleDiagnostics];
+    const svgFacts =
+      mode === "editor"
+        ? collectSvgAdvisorySourceRecords(
+            session.analyses,
+            prepared.projections,
+            pipeline.capturedFiles,
+          )
+        : [];
+
     return {
       pipeline,
       transformed,
@@ -2835,6 +2950,7 @@ async function configuredCompilation(
       ...(styleTopology ? { styleTopology } : {}),
       ...(styleRuntimeModule ? { styleRuntimeModule } : {}),
       projections: prepared.projections,
+      svgFacts,
       ...(publicFilename ? { publicFilename } : {}),
     };
   } finally {
@@ -3283,7 +3399,9 @@ interface MappedPluginDiagnostic extends CompilerDiagnostic {
 
 interface PluginSourcePosition {
   readonly filename: string;
-  readonly offset?: number;
+  readonly offset: number;
+  readonly generatedLine: number;
+  readonly generatedColumn: number;
 }
 
 function mapPluginDiagnostic(
@@ -3316,9 +3434,8 @@ function mapPluginDiagnostic(
     !start ||
     !end ||
     !samePluginSource(start.filename, end.filename) ||
-    start.offset === undefined ||
-    end.offset === undefined ||
-    end.offset < start.offset
+    end.offset < start.offset ||
+    !hasSingleDiagnosticSource(trace, source.filename, start, end)
   )
     return unavailable();
 
@@ -3355,13 +3472,50 @@ function pluginOriginalPosition(
     text = captured ?? knownSourceText(filename, knownSources);
   }
 
-  if (text === undefined) return { filename };
+  if (text === undefined) return undefined;
 
   const mappedOffset = sourceOffset(text, original.line, original.column);
 
-  if (mappedOffset === undefined) return { filename };
+  if (mappedOffset === undefined) return undefined;
 
-  return { filename, offset: mappedOffset };
+  return { filename, offset: mappedOffset, generatedLine: line, generatedColumn: column };
+}
+
+// A transform can leave one source and return to it inside a single diagnostic.
+function hasSingleDiagnosticSource(
+  trace: TraceMap,
+  filename: string,
+  start: PluginSourcePosition,
+  end: PluginSourcePosition,
+): boolean {
+  const mappings = decodedMappings(trace);
+  let checkedSource: number | undefined;
+
+  for (let line = start.generatedLine; line <= end.generatedLine; line++) {
+    const from = line === start.generatedLine ? start.generatedColumn : 0;
+    const until = line === end.generatedLine ? end.generatedColumn : Infinity;
+
+    if (from === until) continue;
+
+    const row = mappings[line - 1];
+
+    if (!row?.length || row[0]![0] > from) return false;
+
+    for (const segment of row) {
+      if (segment[0] >= until) break;
+      if (segment[0] < from) continue;
+      if (segment.length === 1) return false;
+      if (segment[1] === checkedSource) continue;
+
+      const name = trace.resolvedSources[segment[1]];
+      const mapped = name && pluginMappedFilename(name, filename);
+
+      if (!mapped || !samePluginSource(mapped, start.filename)) return false;
+      checkedSource = segment[1];
+    }
+  }
+
+  return true;
 }
 
 function pluginMappedFilename(source: string, currentFilename: string): string | undefined {
@@ -3715,7 +3869,7 @@ export async function initProject(destination: string): Promise<void> {
             preview: "hesperia preview",
             check: "hesperia check",
           },
-          dependencies: { hesperia: "1.0.0-alpha.3", aeolia: "1.0.0-alpha.1" },
+          dependencies: { hesperia: "1.0.0-alpha.3", aeolia: "1.0.0-alpha.2" },
           devDependencies: {
             "@hesperia/tooling": "1.0.0-alpha.3",
             typescript: "7.0.2",

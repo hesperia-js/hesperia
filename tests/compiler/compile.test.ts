@@ -5,7 +5,7 @@ import { resolve, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Window } from "happy-dom";
 import { mount } from "hesperia";
-import type { Component } from "hesperia";
+import type { Component, MountedApplication } from "hesperia";
 import { parseFragment } from "parse5";
 import {
   checkProjectModules,
@@ -30,6 +30,27 @@ async function importGenerated<T extends object>(code: string): Promise<T> {
     return await import(pathToFileURL(filename).href);
   } finally {
     await unlink(filename);
+  }
+}
+
+async function withMountedApp(
+  definition: Component<Record<string, never>>,
+  check: (target: Element, application: MountedApplication) => Promise<void>,
+): Promise<void> {
+  const window = new Window();
+  const target = window.document.createElement("div") as unknown as Element;
+  let application: MountedApplication | undefined;
+
+  try {
+    application = mount(target, definition, {});
+
+    await check(target, application);
+  } finally {
+    try {
+      await application?.dispose();
+    } finally {
+      await window.happyDOM.close();
+    }
   }
 }
 
@@ -1436,9 +1457,109 @@ export default function App(){ return <svg><foreignObject><div>{client.unsafeHTM
     expect(result.code).toContain("yield _$.awaitComponent");
   });
 
-  test("rejects unsafeHTML unless the project permission is explicit", async () => {
-    const source =
-      'import * as client from "hesperia/client"; export default function App(){ return client.unsafeHTML(<article />, html); }';
+  test("matches AsyncBoundary by import while mounting local components with the same names", async () => {
+    const result = await compile(
+      `import { AsyncBoundary as Boundary } from "hesperia";
+import * as Hesperia from "hesperia";
+
+function AsyncBoundary(){ return <span>local</span>; }
+function Local(props){ return <span>{props.fallback()}</span>; }
+function Shadowed(){
+  const Boundary = Local;
+  const Hesperia = { AsyncBoundary: Local };
+  return <><Boundary fallback="alias" /><Hesperia.AsyncBoundary fallback="member" /></>;
+}
+
+export default function App(){
+  return <main>
+    <Boundary fallback={<span>loading</span>}><span>named</span></Boundary>
+    <Hesperia.AsyncBoundary fallback={<span>waiting</span>}><span>namespace</span></Hesperia.AsyncBoundary>
+    <AsyncBoundary />
+    <Shadowed />
+  </main>;
+}`,
+      { filename: "boundary-imports.tsx" },
+    );
+
+    expect(result.diagnostics).toEqual([]);
+    const generated = await importGenerated<{ default: Component<Record<string, never>> }>(
+      result.code,
+    );
+    const window = new Window();
+    const target = window.document.createElement("div");
+    let application: ReturnType<typeof mount> | undefined;
+
+    try {
+      application = mount(target as unknown as Element, generated.default, {});
+      await application.settled();
+      expect(Array.from(target.querySelectorAll("span"), (item) => item.textContent)).toStrictEqual(
+        ["named", "namespace", "local", "alias", "member"],
+      );
+    } finally {
+      application?.dispose();
+      await window.happyDOM.close();
+    }
+  });
+
+  test("requires an imported boundary's fallback and checks a shadowing component's ordinary JSX prop", async () => {
+    const result = await compile(
+      `import { AsyncBoundary as Boundary } from "hesperia";
+function Shadowed(){ function Boundary(){ return <span />; } return <Boundary fallback={<span />} />; }
+export default function App(){ return <Boundary />; }`,
+      { filename: "boundary-diagnostics.tsx" },
+    );
+
+    expect(result.code).toBe("");
+    expect(result.diagnostics.map((item) => item.code).sort()).toStrictEqual([
+      "HES-ASYNC-BOUNDARY",
+      "HES-EXPRESSION",
+    ]);
+  });
+
+  test("preserves authored bindings in the fallback and content of an AsyncBoundary", async () => {
+    const result = await compile(
+      `import { AsyncBoundary } from "hesperia";
+import { effect } from "hesperia/client";
+const activation = Promise.withResolvers<void>();
+export const ready = activation.promise;
+async function Child(){
+  effect(() => activation.resolve());
+  return <span>ready</span>;
+}
+export default function App(){
+  const loadingOwner = "loading";
+  const loadingOwner_1 = " authored";
+  const contentOwner = "content";
+  const contentOwner_1 = " authored";
+  return <AsyncBoundary fallback={<span>{loadingOwner}{loadingOwner_1}</span>}><div><strong>{contentOwner}{contentOwner_1}</strong><Child /></div></AsyncBoundary>;
+}`,
+      { filename: "async-boundary-owner-name-collision.tsx" },
+    );
+
+    expect(result.diagnostics).toEqual([]);
+
+    const generated = await importGenerated<{
+      default: Component<Record<string, never>>;
+      ready: Promise<void>;
+    }>(result.code);
+
+    await withMountedApp(generated.default, async (target) => {
+      expect(target.textContent).toBe("loading authored");
+
+      await generated.ready;
+
+      expect(target.querySelector("strong")?.textContent).toBe("content authored");
+      expect(target.querySelector("span")?.textContent).toBe("ready");
+    });
+  });
+
+  test("requires permission for unsafeHTML and preserves authored host attributes", async () => {
+    const source = `import * as client from "hesperia/client";
+export default function App(){
+  const rawOwner = "authored";
+  const rawOwner_1 = "host";
+  return client.unsafeHTML(<article title={rawOwner} data-kind={rawOwner_1} />, "<span>text</span>");
+}`;
 
     const result = await compile(source, { filename: "raw.tsx" });
 
@@ -1450,9 +1571,19 @@ export default function App(){ return <svg><foreignObject><div>{client.unsafeHTM
 
     expect(allowed.diagnostics).toEqual([]);
 
-    expect(allowed.code).toContain("rawHTML");
+    const generated = await importGenerated<{ default: Component<Record<string, never>> }>(
+      allowed.code,
+    );
 
-    expect(allowed.code).toContain('"article"');
+    await withMountedApp(generated.default, async (target, application) => {
+      await application.settled();
+
+      const host = target.querySelector("article");
+
+      expect(host?.getAttribute("title")).toBe("authored");
+      expect(host?.getAttribute("data-kind")).toBe("host");
+      expect(host?.querySelector("span")?.textContent).toBe("text");
+    });
   });
 
   test("lowers the unsafeHTML fragment form without an implicit host", async () => {

@@ -1,6 +1,7 @@
 import { checkingView, type CheckingView } from "./checking-view.ts";
 import { analyzeModule, type ModuleAnalysis } from "./compilation.ts";
 import { analyzeNativeEventOptions } from "./event-options.ts";
+import { conventionalDefaultComponent } from "./canonical.ts";
 export type { CheckingView } from "./checking-view.ts";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
@@ -299,6 +300,22 @@ async function createCheckingSession(
             ];
           })
         : [];
+    const scopePageLoadersToDefault = pageRouteContext !== undefined && !options.browserTarget;
+    const defaultComponent =
+      scopePageLoadersToDefault && analysis
+        ? conventionalDefaultComponent(analysis.result.ir)
+        : undefined;
+    const defaultParameter = defaultComponent?.parameters[0];
+    const defaultPattern =
+      defaultParameter?.kind === "default" ? defaultParameter.left : defaultParameter;
+    const pageLoaderParameter =
+      defaultPattern && analysis?.mapOffset
+        ? {
+            start: analysis.mapOffset(defaultPattern.span.start),
+            declarationName:
+              defaultComponent?.kind === "function" ? defaultComponent.name : undefined,
+          }
+        : undefined;
     const view = checkingView(
       module.source,
       module.filename,
@@ -306,7 +323,14 @@ async function createCheckingSession(
       terminal || pageRouteContext || importReplacements || nativeEventHandlers.length
         ? {
             ...(terminal ? { terminalCli: true } : {}),
-            ...(pageRouteContext ? { pageRouteContext } : {}),
+            ...(pageRouteContext
+              ? {
+                  pageRouteContext,
+                  ...(scopePageLoadersToDefault
+                    ? { scopePageLoadersToDefault: true, pageLoaderParameter }
+                    : {}),
+                }
+              : {}),
             ...(importReplacements ? { importReplacements } : {}),
             ...(nativeEventHandlers.length ? { nativeEventHandlers } : {}),
           }

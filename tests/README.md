@@ -92,7 +92,7 @@ python3 -B editors/vscode/tests/test_linux_observer.py -v
 ```
 
 The `package` suite runs through `bun run test:package` and the full `check` gate.
-It installs the exact published `aeolia@1.0.0-alpha.1` dependency and Hesperia
+It installs the Aeolia version pinned in the root manifest and the Hesperia
 package archives into a temporary application outside the repository. Local
 runs pack the built workspace packages. CI supplies
 `HESPERIA_RELEASE_CANDIDATE_DIR` so the installed fixtures use the same candidate

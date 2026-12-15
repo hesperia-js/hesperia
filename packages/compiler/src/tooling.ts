@@ -43,3 +43,5 @@ export {
   type RouteSourceModule,
 } from "./route-analysis.ts";
 export { emitRouteGuardArtifact } from "./route-emission.ts";
+
+export { collectMarkupSvgFacts, type SvgAdvisoryFacts } from "./svg-advisory-facts.ts";

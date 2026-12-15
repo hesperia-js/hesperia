@@ -6,7 +6,17 @@ import {
   type Symbol,
   type Type,
 } from "typescript/unstable/async";
-import { SyntaxKind, type Node, type SourceFile } from "typescript/unstable/ast";
+import {
+  isArrowFunction,
+  isFunctionDeclaration,
+  isFunctionExpression,
+  isIdentifier,
+  SyntaxKind,
+  type FunctionLikeDeclaration,
+  type Node,
+  type ParameterDeclaration,
+  type SourceFile,
+} from "typescript/unstable/ast";
 import type { PropSchema } from "hesperia/runtime";
 import type {
   CanonicalChild,
@@ -116,14 +126,6 @@ function renderedPropCandidates(
   return candidates;
 }
 
-interface FunctionLikeNode extends Node {
-  readonly parameters?: readonly Node[];
-}
-
-interface ParameterNode extends Node {
-  readonly type?: Node;
-}
-
 interface NamedDeclarationNode extends Node {
   readonly name?: Node;
   readonly type?: Node;
@@ -172,15 +174,16 @@ export async function analyzeComponentProps(
 
   if (!source) return { byParameterStart: {}, diagnostics: [] };
 
-  const functions: FunctionLikeNode[] = [];
+  const functions: FunctionLikeDeclaration[] = [];
 
   const collectFunctions = (node: Node): void => {
+    // Overload signatures participate in checking. Only the implementation receives runtime props.
     if (
-      node.kind === SyntaxKind.FunctionDeclaration ||
-      node.kind === SyntaxKind.FunctionExpression ||
-      node.kind === SyntaxKind.ArrowFunction
+      (isFunctionDeclaration(node) && node.body !== undefined) ||
+      isFunctionExpression(node) ||
+      isArrowFunction(node)
     )
-      functions.push(node as FunctionLikeNode);
+      functions.push(node);
 
     node.forEachChild(collectFunctions);
   };
@@ -345,7 +348,7 @@ async function admitRenderedProps(
 }
 
 async function analyzeFunction(
-  functionNode: FunctionLikeNode,
+  functionNode: FunctionLikeDeclaration,
   source: SourceFile,
   project: Project,
   trusted: { readonly component: ReadonlySet<number>; readonly pageProps: ReadonlySet<number> },
@@ -355,7 +358,10 @@ async function analyzeFunction(
   diagnostics: CompilerDiagnostic[],
   mapOffset: (offset: number) => number,
 ): Promise<void> {
-  const parameter = functionNode.parameters?.[0] as ParameterNode | undefined;
+  // TypeScript erases a leading `this` parameter before the runtime props are attached.
+  const [first, second] = functionNode.parameters;
+  const parameter =
+    first && isIdentifier(first.name) && first.name.text === "this" ? second : first;
 
   if (!parameter) return;
 
@@ -461,7 +467,7 @@ async function analyzeFunction(
 }
 
 async function analyzePageFunction(
-  parameter: ParameterNode,
+  parameter: ParameterDeclaration,
   mapped: Type,
   pageBrand: Symbol,
   sourceFile: SourceFile,

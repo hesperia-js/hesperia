@@ -1,4 +1,7 @@
+import { verifyPreviewInstall, previewArchive } from "../../scripts/ci/aeolia-preview.ts";
+import { browserLaunchOptions } from "../support/browser-launch.mjs";
 import { expect, test } from "bun:test";
+import { chromium } from "playwright";
 import {
   copyFile,
   mkdir,
@@ -52,7 +55,132 @@ async function run(command: string[], cwd: string, timeoutMs: number): Promise<s
   }
 }
 
-test("installed gRPC archive serves the native HTTP/2 consumer", async () => {
+async function browserChannels(app: string, installed: string) {
+  const entry = join(app, "emitted/package/fixtures/grpc-browser.mjs");
+  const build = await Bun.build({
+    entrypoints: [entry],
+    target: "browser",
+    format: "esm",
+    root: app,
+    metafile: true,
+  });
+
+  if (!build.success || !build.metafile || build.outputs.length !== 1)
+    throw new AggregateError(build.logs, "Installed gRPC browser application failed to bundle");
+
+  const files = Object.keys(build.metafile.inputs);
+  const base = [app, process.cwd()].find((root) =>
+    files.some((file) => resolve(root, file) === entry),
+  );
+
+  if (!base) throw new Error("Missing the installed browser consumer in the bundle");
+
+  const inputs = await Promise.all(files.map((file) => realpath(resolve(base, file))));
+  const consumer = await realpath(app);
+  const entries = inputs.filter(
+    (input) => inside(installed, input) && input.endsWith(sep + "browser.js"),
+  );
+
+  expect(entries).toHaveLength(1);
+
+  const browserEntry = entries[0]!;
+
+  expect([
+    join(installed, "dist/browser.js"),
+    join(installed, "dist/development/browser.js"),
+  ]).toContain(browserEntry);
+
+  for (const input of inputs) {
+    expect(inside(consumer, input)).toBe(true);
+    expect(input.replaceAll("\\", "/")).not.toContain("/@connectrpc/connect-node/");
+
+    if (inside(installed, input)) expect(input.endsWith(sep + "native.js")).toBe(false);
+  }
+
+  for (const output of Object.values(build.metafile.outputs))
+    expect(output.imports).toHaveLength(0);
+
+  const script = await build.outputs[0]!.text();
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      if (new URL(request.url).pathname === "/app.js")
+        return new Response(script, { headers: { "Content-Type": "text/javascript" } });
+
+      return new Response(
+        `<!doctype html><div id="chat"></div><div id="peer"></div><div id="upload"></div><output></output>
+        <script type="module">
+          import { exercise } from "/app.js";
+          document.querySelector("output").textContent = JSON.stringify(await exercise());
+        </script>`,
+        { headers: { "Content-Type": "text/html" } },
+      );
+    },
+  });
+
+  const failures: unknown[] = [];
+  let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+  let receipt;
+
+  try {
+    browser = await chromium.launch({ ...browserLaunchOptions("chromium"), timeout: 10_000 });
+    const page = await browser.newPage();
+    const errors: string[] = [];
+
+    page.on("pageerror", (error) => errors.push(error.message));
+
+    await page.goto(server.url.href, { waitUntil: "domcontentloaded", timeout: 5_000 });
+
+    try {
+      await page
+        .locator("output")
+        .filter({ hasText: /\S/u })
+        .waitFor({ state: "visible", timeout: 10_000 });
+    } catch (cause) {
+      throw new Error(`Browser Channel failed to finish: ${JSON.stringify(errors)}`, { cause });
+    }
+
+    const result = JSON.parse(await page.locator("output").innerText());
+
+    expect(errors).toEqual([]);
+    expect(result).toEqual({
+      chats: ["hi", "hello"],
+      uploads: ["one", "three"],
+      rendered: ["waiting", "2", "5"],
+      peerText: "2",
+      chatHandlers: 1,
+      cancelled: [true, true],
+      cancelledByLastPanel: true,
+      aborted: true,
+      size: 8,
+    });
+
+    receipt = { browserEntry, chromium: browser.version(), result };
+  } catch (cause) {
+    failures.push(cause);
+  }
+
+  try {
+    await browser?.close();
+  } catch (cause) {
+    failures.push(cause);
+  }
+
+  try {
+    await server.stop(true);
+  } catch (cause) {
+    failures.push(cause);
+  }
+
+  if (failures.length === 1) throw failures[0];
+
+  if (failures.length) throw new AggregateError(failures, "Browser Channel and cleanup failed");
+
+  return receipt;
+}
+
+test("installed gRPC archive serves the native HTTP/2 consumer and browser Channels", async () => {
   const workspace = await mkdtemp(join(tmpdir(), "hesperia-grpc-installed-"));
   const workspaceReal = await realpath(workspace);
   const tempReal = await realpath(tmpdir());
@@ -128,9 +256,13 @@ test("installed gRPC archive serves the native HTTP/2 consumer", async () => {
       dependencies[name] = version;
     }
 
+    const aeolia = await previewArchive(root, dependencies.aeolia!);
+
+    dependencies.aeolia = aeolia;
+
     await writeFile(
       join(app, "package.json"),
-      `${JSON.stringify({ name: "grpc-installed-consumer", private: true, type: "module", dependencies }, null, 2)}\n`,
+      `${JSON.stringify({ name: "grpc-installed-consumer", private: true, type: "module", dependencies, overrides: { aeolia } }, null, 2)}\n`,
     );
     await run(
       [process.execPath, "install", "--ignore-scripts", "--backend", "copyfile"],
@@ -138,11 +270,17 @@ test("installed gRPC archive serves the native HTTP/2 consumer", async () => {
       90_000,
     );
 
+    await verifyPreviewInstall(app);
+
     const consumer = join(app, "tests/package/fixtures");
     const fixture = join(app, "tests/data/fixtures");
 
     await mkdir(consumer, { recursive: true });
     await mkdir(join(fixture, "grpc"), { recursive: true });
+    await copyFile(
+      join(root, "tests/package/fixtures/grpc-browser.mts"),
+      join(consumer, "grpc-browser.mts"),
+    );
     await copyFile(
       join(root, "tests/package/fixtures/grpc-native.mts"),
       join(consumer, "grpc-native.mts"),
@@ -155,11 +293,15 @@ test("installed gRPC archive serves the native HTTP/2 consumer", async () => {
       join(root, "tests/data/fixtures/grpc-server.fixture.mjs"),
       join(fixture, "grpc-server.fixture.mjs"),
     );
+    await copyFile(
+      join(root, "tests/data/fixtures/grpc-channel-server.fixture.mjs"),
+      join(fixture, "grpc-channel-server.fixture.mjs"),
+    );
     const config = join(app, "tsconfig.json");
 
     await writeFile(
       config,
-      `${JSON.stringify({ compilerOptions: { target: "ES2022", module: "NodeNext", moduleResolution: "NodeNext", strict: true, noEmitOnError: true, skipLibCheck: false, types: ["node"], rootDir: "tests", outDir: "emitted" }, files: ["tests/package/fixtures/grpc-native.mts", "tests/data/fixtures/grpc/service-all_pb.ts"] }, null, 2)}\n`,
+      `${JSON.stringify({ compilerOptions: { target: "ES2022", module: "NodeNext", moduleResolution: "NodeNext", strict: true, noEmitOnError: true, skipLibCheck: false, types: ["node"], rootDir: "tests", outDir: "emitted" }, files: ["tests/package/fixtures/grpc-native.mts", "tests/package/fixtures/grpc-browser.mts", "tests/data/fixtures/grpc/service-all_pb.ts"] }, null, 2)}\n`,
     );
     await run(
       [process.execPath, join(root, "node_modules/typescript/bin/tsc"), "--project", config],
@@ -178,6 +320,7 @@ test("installed gRPC archive serves the native HTTP/2 consumer", async () => {
         node,
         join(app, "emitted/package/fixtures/grpc-native.mjs"),
         join(fixture, "grpc-server.fixture.mjs"),
+        join(fixture, "grpc-channel-server.fixture.mjs"),
       ],
       app,
       35_000,
@@ -207,8 +350,36 @@ test("installed gRPC archive serves the native HTTP/2 consumer", async () => {
       "stream",
       "late-error",
       "early-return",
+      "cancelled-opening-returns-original-response",
+      "hesperia-owned-client-streaming-channel",
+      "channel-shared-standalone",
+      "channel-foreign-member-before-key",
+      "channel-sibling-during-cleanup",
     ])
       expect(result.checks).toContain(check);
+
+    expect(result.channel.originalIteratorReturns).toBe(1);
+    expect(result.channel.siblingResult).toBe(8);
+    expect(result.channel.calls.map(({ closeCode }: { closeCode: number }) => closeCode)).toEqual([
+      0, 8, 0,
+    ]);
+    expect(result.channel.calls.map(({ label }: { label: string }) => label)).toEqual([
+      "success",
+      "held",
+      "isolated",
+    ]);
+    expect(result.channel.calls[0]).toMatchObject({
+      path: "/spec.ServiceAll/ClientStream",
+      requestFrames: ["00000000070a056669727374", "00000000030a0143", "00000000080a067365636f6e64"],
+      responseFrames: ["00000000020807"],
+      requestErrors: [],
+    });
+    expect(result.channel.calls[2]).toMatchObject({
+      path: "/spec.ServiceAll/ClientStream",
+      requestFrames: ["00000000030a0143", "00000000030a0153"],
+      responseFrames: ["00000000020808"],
+      requestErrors: [],
+    });
 
     const installed = await realpath(join(app, "node_modules/@hesperia/grpc"));
 
@@ -218,6 +389,9 @@ test("installed gRPC archive serves the native HTTP/2 consumer", async () => {
     );
     expect(await realpath(fileURLToPath(result.moduleResolutions.hesperiaGrpcNative))).toBe(
       await realpath(join(installed, "dist/native.js")),
+    );
+    expect(await realpath(fileURLToPath(result.moduleResolutions.hesperiaGrpcBrowser))).toBe(
+      await realpath(join(installed, "dist/browser.js")),
     );
     const installedHesperia = await realpath(join(app, "node_modules/hesperia"));
 
@@ -231,7 +405,9 @@ test("installed gRPC archive serves the native HTTP/2 consumer", async () => {
     const installedAeolia = await realpath(fileURLToPath(result.moduleResolutions.aeolia));
 
     expect(inside(await realpath(app), installedAeolia)).toBe(true);
+    const browser = await browserChannels(await realpath(app), installed);
     const receipt = {
+      browser,
       hesperiaArchiveIntegrity: archiveIntegrity(await readFile(hesperiaArchive)),
       archiveIntegrity: archiveIntegrity(await readFile(archive)),
       consumerLockIntegrity: archiveIntegrity(await readFile(join(app, "bun.lock"))),
@@ -239,6 +415,7 @@ test("installed gRPC archive serves the native HTTP/2 consumer", async () => {
       nodeVersion: result.nodeVersion,
       moduleResolutions: result.moduleResolutions,
       checks: result.checks,
+      channel: result.channel,
       clientSessionState: result.clientSessionState,
       serverCleanup: result.serverCleanup,
     };

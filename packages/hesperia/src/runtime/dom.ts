@@ -24,6 +24,11 @@ import {
   type TargetEntryPreparation,
 } from "./style.ts";
 import { isNonArrayObject, isNonNullObject } from "../utils.ts";
+import {
+  bootstrapDataBindingRoot,
+  registerDataBindingRoot,
+  type DataBindingBootstrap,
+} from "../data/environment.ts";
 
 declare const __HESPERIA_DEV__: boolean;
 
@@ -165,8 +170,29 @@ interface OwnedObjectURL {
   readonly release: () => void;
 }
 
-/** Values accepted by the synchronous browser renderer. */
-export type Rendered = Node | string | number | boolean | null | undefined | readonly Rendered[];
+/** Native server output consumed by the host's HTML serializer. */
+export type ServerNode =
+  | {
+      readonly type: "element";
+      readonly key?: string;
+      readonly tag: string;
+      readonly namespace?: string;
+      readonly attributes: Readonly<Record<string, unknown>>;
+      readonly children: readonly Rendered[];
+    }
+  | { readonly type: "text"; readonly key?: string; readonly value: string }
+  | { readonly type: "child"; readonly key?: string; readonly children: readonly Rendered[] };
+
+/** Values produced by browser and server rendering. */
+export type Rendered =
+  | Node
+  | ServerNode
+  | string
+  | number
+  | boolean
+  | null
+  | undefined
+  | readonly Rendered[];
 
 export { defineComponent, dynamic } from "./components.ts";
 export type {
@@ -700,6 +726,8 @@ function append(parent: Node, value: Rendered, document: Document, owner?: Owner
 
 /** Browser mount configuration. */
 export interface MountOptions {
+  /** Application identity and security integration for this root's data bindings. */
+  readonly dataBinding?: DataBindingBootstrap;
   /** Receives unhandled rendering faults; defaults to throwing. */
   readonly onError?: (error: unknown) => void;
   /** Receives development warnings; defaults to console.warn. */
@@ -781,6 +809,7 @@ export function createRuntimeRoot(
   const owner = new Owner(context, null, "root");
 
   context.scheduler = new Scheduler(owner);
+  registerDataBindingRoot(owner, "MountOptions.dataBinding or app.config.ts");
   return { context, owner };
 }
 
@@ -1308,6 +1337,8 @@ export function mount<P>(
 
   try {
     installRootProjectPolicy(owner, definition as Component<unknown>);
+
+    bootstrapDataBindingRoot(owner, options.dataBinding);
 
     const styleBinding = internalStyleBindingFor(definition);
 

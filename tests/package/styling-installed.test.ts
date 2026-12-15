@@ -1,6 +1,7 @@
+import { verifyPreviewInstall } from "../../scripts/ci/aeolia-preview.ts";
 import { browserLaunchOptions } from "../support/browser-launch.mjs";
 import { expect, test } from "bun:test";
-import { readPinnedAeoliaVersion, writePackageManifest } from "./package-manifest.ts";
+import { readAeoliaInstallSource, writePackageManifest } from "./package-manifest.ts";
 import { suppliedReleaseArchive } from "./release-candidate.ts";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -316,6 +317,11 @@ test("packed PostCSS, Tailwind, and StyleX work in an installed development and 
     );
 
     await writeFile(
+      join(application, "src/routes/+route.ts"),
+      await readFile(join(stylingFixtureRoot, "src/routes/+route.ts"), "utf8"),
+    );
+
+    await writeFile(
       join(application, "hesperia.config.ts"),
       await readFile(join(stylingFixtureRoot, "hesperia.config.ts"), "utf8"),
     );
@@ -328,10 +334,12 @@ test("packed PostCSS, Tailwind, and StyleX work in an installed development and 
       overrides?: Record<string, string>;
     };
 
+    const aeolia = await readAeoliaInstallSource(packageRoot);
+
     applicationManifest.dependencies = {
       ...applicationManifest.dependencies,
       hesperia: tarballs.hesperia,
-      aeolia: await readPinnedAeoliaVersion(packageRoot),
+      aeolia,
       "@stylexjs/stylex": "0.19.1",
     };
 
@@ -347,6 +355,7 @@ test("packed PostCSS, Tailwind, and StyleX work in an installed development and 
 
     applicationManifest.overrides = {
       ...applicationManifest.overrides,
+      aeolia,
       ...tarballs,
     };
 
@@ -354,6 +363,7 @@ test("packed PostCSS, Tailwind, and StyleX work in an installed development and 
 
     stage("install application dependencies");
     await run(application, "install", "--ignore-scripts");
+    await verifyPreviewInstall(application);
 
     stage("check application");
     expect(await run(application, "run", "check")).toContain("Hesperia checking passed");

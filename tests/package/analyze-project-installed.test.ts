@@ -1,6 +1,7 @@
+import { verifyPreviewInstall } from "../../scripts/ci/aeolia-preview.ts";
 import { browserLaunchOptions } from "../support/browser-launch.mjs";
 import { expect, test } from "bun:test";
-import { readPinnedAeoliaVersion, writePackageManifest } from "./package-manifest.ts";
+import { readAeoliaInstallSource, writePackageManifest } from "./package-manifest.ts";
 import { suppliedReleaseArchive } from "./release-candidate.ts";
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -109,6 +110,8 @@ test("packed packages run an installed analyzeProject plugin against one pinned 
 
     await copyFixture("src/routes/+page.tsx");
 
+    await copyFixture("src/routes/+route.ts");
+
     await copyFile(
       join(applicationFixture, "analysis.config.ts"),
       join(application, "hesperia.config.ts"),
@@ -126,18 +129,19 @@ test("packed packages run an installed analyzeProject plugin against one pinned 
 
     manifest.dependencies = {
       hesperia: tarballs.hesperia,
-      aeolia: await readPinnedAeoliaVersion(packageRoot),
+      aeolia: await readAeoliaInstallSource(packageRoot),
     };
 
     manifest.devDependencies["@hesperia/tooling"] = tarballs["@hesperia/tooling"];
 
     manifest.devDependencies["@hesperia/language-server"] = tarballs["@hesperia/language-server"];
 
-    manifest.overrides = tarballs;
+    manifest.overrides = { ...tarballs, aeolia: manifest.dependencies.aeolia };
 
     await writePackageManifest(manifestPath, manifest);
 
     await run(application, "install", "--ignore-scripts");
+    await verifyPreviewInstall(application);
 
     expect(await run(application, "run", "build")).toContain("Built browser application");
 

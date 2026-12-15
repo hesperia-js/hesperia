@@ -35,7 +35,7 @@ COLD_HOST_SHA256 = "a704f0f36d07004396d49084312c05871dd911fe156a416e4f5de462ceda
 PAGE_BEFORE_SHA256 = "02a1ff39c54db3d07af65389d14fceda08fec00cd2269a02d9f97534cd50d7f7"
 PAGE_AFTER_SHA256 = "2d7caf8104734e502bd33cbaea1252e436a331ff5833172ecda5902115a37ba5"
 ESLINT_CONFIG_SHA256 = "77e9af6851fadbb4f05a9a1569410c3b011af83c0e5b0ac2943cf93208d315a4"
-OBSERVER_SHA256 = "599663e2a350bd2c29ddbe3dd76e2be8a43dd1df8ac068d7c565ec7f2f8e9ccc"
+OBSERVER_SHA256 = "af4a85e6d889b45f3f4bf7cbb3551607db9ccaef279d11cb8f204827a68b2f6b"
 TRACE_PREFIX = "installed-native-eslint-trace"
 INSTALL_TIMEOUT_SECONDS = 60
 EDITOR_TIMEOUT_SECONDS = 120
@@ -376,24 +376,25 @@ def record_late_eslint_parent_transition(
         }
 
     is_eslint = roles.get("eslint-language-server") == generation.pid
-    if is_eslint and trace_directory is None:
-        refuse("the original Host raw process-group closure has no live trace source")
-
     host_ready = host.check_exit()
-    if is_eslint and host_ready is False:
+    if is_eslint and host_ready is False and trace_directory is not None:
         defer_parent_sample()
         return None
 
     if host_ready is not True or host.ready_at is None or generation.check_exit():
         refuse("original host was not retired or the same ESLint PIDFD was not live at the transition")
 
-    if is_eslint:
-        trace = observer.scan_trace(trace_directory, TRACE_PREFIX)
-        if not original_host_group_closed_before_sample(
-            observer, host.pid, trace, tid_groups, time.time_ns(),
-        ):
+    if trace_directory is None:
+        refuse("the original host raw process-group closure has no live trace source")
+
+    trace = observer.scan_trace(trace_directory, TRACE_PREFIX)
+    if not original_host_group_closed_before_sample(
+        observer, host.pid, trace, tid_groups, time.time_ns(),
+    ):
+        if is_eslint:
             defer_parent_sample()
-            return None
+
+        return None
 
     try:
         capture_started_ns = time.time_ns()
@@ -971,6 +972,7 @@ def observe_roles(
     normal_stop: tuple[Any, Any] | None = None,
     *,
     trace_directory: pathlib.Path | None = None,
+    confirmed_oxlint_host: Any = None,
 ) -> None:
     try:
         host_generation = read_host_generation(pathlib.Path(expected["hostPidFile"]))
@@ -1077,7 +1079,12 @@ def observe_roles(
                             )
 
                     if incomplete is not None and roles.get("extension-host") == pid:
-                        if expected.get("nativeRole") == "oxlint-language-server":
+                        if expected.get("nativeRole") == "oxlint-language-server" and (
+                            confirmed_oxlint_host is not generation
+                            or generation.parent_transitions
+                            or role_for(proc, expected, host_generation) != "extension-host"
+                            or not incomplete.get("postStopRecheck", {}).get("liveRecoveryAllowed")
+                        ):
                             raise observer.CaptureError(
                                 f"Installed Oxlint Extension Host regained a live image after terminal evidence: PID {pid}"
                             )
@@ -1155,6 +1162,7 @@ def observe_roles(
                     ) from error
 
                 terminal = None
+                pending_recheck = None
 
                 if oxlint_host:
                     stage = "installed Oxlint Extension Host terminal executable recheck"
@@ -1163,11 +1171,25 @@ def observe_roles(
                         terminal = observer.read_proc_kernel_identity(pid, stage, allow_terminal=True)
                     except (FileNotFoundError, ProcessLookupError):
                         if not generation.check_exit():
-                            raise error
+                            pending_recheck = {"kernelIdentity": None, "liveRecoveryAllowed": True}
                     else:
                         observer.validate_retained_generation(terminal, pid, generation.start_ticks, stage)
 
-                        if terminal["ppid"] != generation.ppid or terminal["state"] not in {"Z", "X", "x"}:
+                        if terminal["ppid"] != generation.ppid:
+                            raise error
+
+                        if terminal["state"] not in {"Z", "X", "x"}:
+                            if not generation.check_exit():
+                                pending_recheck = {"kernelIdentity": terminal, "liveRecoveryAllowed": True}
+
+                            terminal = None
+
+                    if pending_recheck is not None:
+                        prior = getattr(generation, "installedIncompleteExecutableSample", None)
+
+                        if confirmed_oxlint_host is not generation or (
+                            prior is not None and not prior.get("postStopRecheck", {}).get("liveRecoveryAllowed")
+                        ):
                             raise error
 
                 # Losing /proc/exe can precede PIDFD readiness. This retains only the
@@ -1181,6 +1203,17 @@ def observe_roles(
 
                 if oxlint_host:
                     generation.installedIncompleteExecutableSample["terminalKernelIdentity"] = terminal
+
+                if pending_recheck is not None:
+                    generation.installedIncompleteExecutableSample["postStopRecheck"] = pending_recheck
+
+                    if not hasattr(generation, "observedOxlintPostStopRecheck"):
+                        generation.observedOxlintPostStopRecheck = {
+                            "stage": error.stage,
+                            "kernelIdentity": dict(error.proc),
+                            "secondKernelIdentity": pending_recheck["kernelIdentity"],
+                            "originalPidfdReady": False,
+                        }
 
                 generation.check_exit()
             except observer.ZombieProcSample as error:
@@ -1205,6 +1238,13 @@ def observe_roles(
                         expected=expected,
                         sample_started_ns=gui_sample_started_ns,
                     )
+
+                    if confirmed_oxlint_host is generation:
+                        incomplete = getattr(generation, "installedIncompleteExecutableSample", None)
+                        recheck = incomplete.get("postStopRecheck") if incomplete is not None else None
+
+                        if recheck is not None:
+                            recheck["liveRecoveryAllowed"] = False
                 elif not generation.check_exit():
                     raise observer.CaptureError(
                         f"Installed editor process {pid} zombie has no unique retained role before pidfd readiness "
@@ -1785,10 +1825,16 @@ def run_traced(
                     native_stop.pair if native_stop is not None
                     and native_stop.evidence is None and native_stop.error is None else None
                 )
+                confirmed_oxlint_host = (
+                    native_stop.pair[0]
+                    if native_stop is not None and native_stop.pair is not None
+                    and native_stop.evidence is not None and native_stop.error is None else None
+                )
+
                 try:
                     observe_roles(
                         observer, expected_roles, generations, roles, tid_groups, preferred_pid,
-                        pending_stop, trace_directory=trace_directory,
+                        pending_stop, trace_directory=trace_directory, confirmed_oxlint_host=confirmed_oxlint_host,
                     )
                 except observer.CaptureError as error:
                     observation_error = str(error)
@@ -1946,9 +1992,7 @@ def run_traced(
                     ):
                         raise observer.CaptureError("Installed ESLint late parent proof lost the exact host marker")
 
-                    if native_role == "eslint-language-server" and cancelled_process_creator_in_group(
-                        observer, retained_host.pid, trace, tid_groups,
-                    ):
+                    if cancelled_process_creator_in_group(observer, retained_host.pid, trace, tid_groups):
                         raise observer.CaptureError("Original Host group has an unresolved cancelled process creator")
 
                     owner_processes[native_role]["lateParentTransition"] = (
@@ -2143,6 +2187,10 @@ def run_traced(
                     observer.terminal_image_after_exec(retained_host, latest_host_exec, trace, tid_groups)
 
                 host["verifiedIncompleteExecutableSample"] = incomplete_host_sample
+
+            post_stop_recheck = getattr(retained_host, "observedOxlintPostStopRecheck", None)
+            if post_stop_recheck is not None:
+                host["observedOxlintPostStopRecheck"] = post_stop_recheck
 
             observer.require_traced_ancestor(host["pid"], code_gui_pid, trace, tid_groups)
             for role in ("hesperia-language-server", native_role):
