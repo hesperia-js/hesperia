@@ -1050,7 +1050,9 @@ test("a Watch issue survives the last listener leaving and follows recovery afte
     expect(receivers).toHaveLength(2);
 
     fail = true;
-    await expect(view.revalidate()).rejects.toBe(failure);
+    await view.revalidate();
+    expect(view.status()).toBe("failed");
+    expect(view.error()).toBe(failure);
     fail = false;
     await expect(Promise.resolve(view)).rejects.toMatchObject({ status: "failed", error: failure });
     expect(receivers).toHaveLength(3);
@@ -1961,8 +1963,10 @@ for (const stop of ["caller", "owner", "override"] as const) {
       if (stop === "owner") owner.dispose();
       else caller.abort(reason);
 
-      if (stop === "owner") await expect(handle).rejects.toHaveProperty("name", "AbortError");
-      else await expect(handle).rejects.toBe(reason);
+      if (stop === "owner") {
+        expect(owner.signal.reason).toMatchObject({ name: "RenderFault", kind: "cancelled" });
+        await expect(handle).rejects.toBe(owner.signal.reason);
+      } else await expect(handle).rejects.toBe(reason);
 
       expect(backend.calls[0]?.aborted).toBe(true);
       expect(caller.signal.aborted).toBe(stop !== "owner");
@@ -2792,11 +2796,18 @@ test("an interrupted reducer cannot publish over the manual query value", async 
     const view = createContractApi(owner, graph, contract).query("one");
     const observation = observeQueryProgress(view.source);
     const execution = observation.capture().execution;
+    const reason = new Error("cancel during reduction");
+    let statusAfterWrite: string | undefined;
     const projected = view.project({
       kind: "reduce",
       initial: 0,
       step: (total, value) => {
-        if (value === 2) view.set("manual");
+        if (value === 2) {
+          view.set("manual");
+          statusAfterWrite = observation.capture().status;
+          graph.cancelPending(reason);
+        }
+
         return total + value;
       },
     });
@@ -2804,8 +2815,10 @@ test("an interrupted reducer cannot publish over the manual query value", async 
     report(1);
     expect(projected.value()).toBe(1);
     report(2);
+    expect(statusAfterWrite).toBe("active");
     expect(observation.capture().execution).toBe(execution);
     expect(observation.capture().status).toBe("interrupted");
+    expect(observation.capture().error).toBe(reason);
     expect(projected.value()).toBe(1);
     expect(projected.status()).toBe("interrupted");
     expect(view.value()).toBe("manual");
