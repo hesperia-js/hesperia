@@ -1312,7 +1312,7 @@ async function main(): Promise<void> {
             http2StreamId: deadlineCall.http2StreamId,
           },
         ]);
-      } else {
+      } else if (call !== cancelledOpening) {
         assert.deepEqual(call.streamErrors ?? [], []);
 
         assert.deepEqual(call.streamErrorEvents, []);
@@ -1435,12 +1435,24 @@ async function main(): Promise<void> {
       const call = cancelledOpening;
 
       assert.ok(call);
-      assert.equal(call.closeCode, 8);
+
+      // The late abort uses a plain Error. Connect-Node 2.2.0 sends INTERNAL_ERROR
+      // for that reason, and the peer can observe the reset after iterator return.
+      assert.equal(call.requestError, undefined);
+      assert.equal(call.closeCode, 2);
+      assert.equal(call.streamErrors?.length, 1);
+      assert.deepEqual(call.streamErrorEvents, [
+        {
+          code: "ERR_HTTP2_STREAM_ERROR",
+          rstCode: 2,
+          http2StreamId: call.http2StreamId,
+        },
+      ]);
       assert.deepEqual(
         fixture.observations.events
           .filter((event) => event.name === "stream-cancelled" && event.callId === call.id)
           .map((event) => event.closeCode),
-        [8],
+        [2],
       );
     }
   } catch (error) {
