@@ -1890,76 +1890,119 @@ export async function captureTypingInputEnvironment(
   const sourceFiles: CapturedTypingSourceFile[] = [];
   let rootFiles: readonly string[] = Object.freeze([]);
 
+  let selected: Project["program"] | undefined;
+
   try {
     if (!sessionOwned()) gaps.add("final-program-owner-changed");
-
-    projectCompilerOptions = freezeCaptureValue(project.compilerOptions);
-    programCompilerOptions = freezeCaptureValue(project.program.getCompilerOptions());
-    rootFiles = Object.freeze([...project.rootFiles]);
+    else {
+      selected = project.program;
+      projectCompilerOptions = freezeCaptureValue(project.compilerOptions);
+      programCompilerOptions = freezeCaptureValue(selected.getCompilerOptions());
+      rootFiles = Object.freeze([...project.rootFiles]);
+    }
   } catch {
     gaps.add("final-compiler-options-unavailable");
   }
 
-  try {
-    if (sessionOwned()) {
-      const filenames = await project.program.getSourceFileNames();
+  const program = selected;
+  const ownsProgram = (): boolean => {
+    try {
+      return program !== undefined && sessionOwned() && project.program === program;
+    } catch {
+      return false;
+    }
+  };
 
-      if (!sessionOwned()) {
+  try {
+    if (program && ownsProgram()) {
+      const filenames = await program.getSourceFileNames();
+
+      if (!ownsProgram()) {
         gaps.add("final-program-owner-changed");
         gaps.add("final-program-inventory-abandoned");
       } else {
-        for (const filename of filenames) {
-          if (!sessionOwned()) {
+        // Join every in-flight read before checking ownership or starting the next phase.
+        // Keep the Program's order even when native requests complete out of order.
+        const batchSize = 128;
+
+        for (let start = 0; start < filenames.length; start += batchSize) {
+          const names = filenames.slice(start, start + batchSize);
+
+          if (!ownsProgram()) {
             gaps.add("final-program-owner-changed");
             break;
           }
 
-          try {
-            const source = await project.program.getSourceFile(filename);
+          const sources = await Promise.allSettled(
+            names.map(async (filename) => program.getSourceFile(filename)),
+          );
 
-            if (!sessionOwned()) {
-              gaps.add("final-program-owner-changed");
-              break;
+          if (!ownsProgram()) {
+            gaps.add("final-program-owner-changed");
+            break;
+          }
+
+          const details = await Promise.allSettled(
+            names.map(async (filename, index) =>
+              sources[index]!.status === "fulfilled"
+                ? program.getSourceFileMetadata(filename)
+                : undefined,
+            ),
+          );
+
+          if (!ownsProgram()) {
+            gaps.add("final-program-owner-changed");
+            break;
+          }
+
+          const captured: CapturedTypingSourceFile[] = [];
+
+          for (const [index, filename] of names.entries()) {
+            const file = sources[index]!;
+            const info = details[index]!;
+
+            if (file.status === "rejected" || info.status === "rejected") {
+              gaps.add("final-program-source-unavailable");
+              continue;
             }
 
-            const metadata = await project.program.getSourceFileMetadata(filename);
-
-            if (!sessionOwned()) {
-              gaps.add("final-program-owner-changed");
-              break;
-            }
+            const source = file.value;
+            const metadata = info.value;
 
             if (!source || !metadata) {
               gaps.add("final-program-source-missing");
               continue;
             }
 
-            sourceFiles.push(
-              Object.freeze({
-                filename,
-                source: source.text,
-                digest: sourceDigest(source.text),
-                isDefaultLibrary: metadata.isDefaultLibrary,
-                isFromExternalLibrary: metadata.isFromExternalLibrary,
-                packageJsonType: metadata.packageJsonType,
-                packageJsonDirectory: metadata.packageJsonDirectory,
-                impliedNodeFormat: metadata.impliedNodeFormat,
-              }),
-            );
-          } catch {
-            gaps.add(
-              sessionOwned() ? "final-program-source-unavailable" : "final-program-owner-changed",
-            );
-
-            if (!sessionOwned()) break;
+            try {
+              captured.push(
+                Object.freeze({
+                  filename,
+                  source: source.text,
+                  digest: sourceDigest(source.text),
+                  isDefaultLibrary: metadata.isDefaultLibrary,
+                  isFromExternalLibrary: metadata.isFromExternalLibrary,
+                  packageJsonType: metadata.packageJsonType,
+                  packageJsonDirectory: metadata.packageJsonDirectory,
+                  impliedNodeFormat: metadata.impliedNodeFormat,
+                }),
+              );
+            } catch {
+              gaps.add("final-program-source-unavailable");
+            }
           }
+
+          if (!ownsProgram()) {
+            gaps.add("final-program-owner-changed");
+            break;
+          }
+
+          sourceFiles.push(...captured);
         }
       }
     } else gaps.add("final-program-owner-changed");
   } catch {
-    gaps.add(
-      sessionOwned() ? "final-program-inventory-unavailable" : "final-program-owner-changed",
-    );
+    gaps.add(ownsProgram() ? "final-program-inventory-unavailable" : "final-program-owner-changed");
   }
 
   const hostSnapshot = host.snapshot();
