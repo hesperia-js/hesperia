@@ -403,6 +403,8 @@ describe("owner-bound data primitives", () => {
       expect(accessor()).toBe("ready");
 
       graph.dispose();
+      // Join work that can still hold the Store after logical disposal.
+      await graph.retire();
 
       return {
         reference: new WeakRef(store),
@@ -411,7 +413,6 @@ describe("owner-bound data primitives", () => {
     })();
 
     const heapUsedAfterGc: number[] = [];
-    let collected = false;
 
     for (let attempt = 0; attempt < 10; attempt++) {
       await new Promise<void>((resolve) => setImmediate(resolve));
@@ -419,11 +420,10 @@ describe("owner-bound data primitives", () => {
       Bun.gc(true);
 
       heapUsedAfterGc.push(process.memoryUsage().heapUsed);
-
-      collected = reference.deref() === undefined;
-
-      if (collected) break;
     }
+
+    // A successful deref keeps its target alive for the rest of the job.
+    const collected = reference.deref() === undefined;
 
     if (!collected) {
       console.error(
@@ -439,6 +439,7 @@ describe("owner-bound data primitives", () => {
       );
     }
 
+    expect(current.state).toBe("mounted");
     expect(collected).toBe(true);
   });
 

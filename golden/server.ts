@@ -1,6 +1,7 @@
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   createHost,
   createTargetedHost,
@@ -13,6 +14,7 @@ import {
   BROWSER_MODULE_PRELOADS_ASSET,
   BROWSER_STATIC_ROUTING_ASSET,
 } from "@hesperia/hosting/internal";
+import type { CompileResult, VirtualModule } from "@hesperia/compiler/tooling";
 import { prepareBuild, writeBuild } from "@hesperia/tooling/project-service";
 import { verifyAeoliaInputs } from "./verify-aeolia-inputs";
 import { verifyWorkspacePackages } from "./verify-packages";
@@ -120,7 +122,19 @@ try {
   await verifyWorkspacePackages();
   assertStartupActive();
 
-  const { compile } = await import("@hesperia/compiler");
+  const compilerTools = await realpath(
+    fileURLToPath(import.meta.resolve("@hesperia/compiler/tooling")),
+  );
+  const expectedTools = await realpath(
+    resolve(import.meta.dir, "../packages/compiler/dist/tooling.js"),
+  );
+
+  if (relative(expectedTools, compilerTools) !== "")
+    throw new Error(
+      `Golden compiler tools resolved to ${compilerTools}, expected ${expectedTools}`,
+    );
+
+  const { emitAnalysis, openCheckingProject } = await import("@hesperia/compiler/tooling");
 
   assertStartupActive();
 
@@ -310,6 +324,34 @@ try {
     ["lifecycle", resolve(import.meta.dir, "fixtures/lifecycle/lifecycle.fixture.ts")],
   ]);
 
+  async function compileFixtures(modules: VirtualModule[]) {
+    assertStartupActive();
+    const results = new Map<string, CompileResult>();
+    const session = await openCheckingProject(modules);
+
+    try {
+      assertStartupActive();
+
+      for (const { filename } of modules) {
+        const analysis = session.analyses.get(filename);
+
+        if (!analysis) throw new Error(`Golden TSX input was not analyzed: ${filename}`);
+
+        results.set(
+          filename,
+          emitAnalysis(analysis, {
+            filename,
+            allowUnsafeEmbed: filename.toLowerCase().endsWith("embedsecurity.tsx"),
+          }),
+        );
+      }
+
+      return results;
+    } finally {
+      await session.dispose();
+    }
+  }
+
   assertStartupActive();
   const built = await Bun.build({
     entrypoints: [...entrypoints.values()],
@@ -322,11 +364,27 @@ try {
         name: "hesperia-golden-tsx",
 
         setup(builder) {
-          builder.onLoad({ filter: /\.tsx$/u }, async ({ path }) => {
-            const result = await compile(await Bun.file(path).text(), {
-              filename: path,
-              allowUnsafeEmbed: path.toLowerCase().endsWith("embedsecurity.tsx"),
-            });
+          type Batch = { modules: VirtualModule[]; results?: ReturnType<typeof compileFixtures> };
+          let pending: Batch = { modules: [] };
+
+          builder.onLoad({ filter: /\.tsx$/u }, async ({ path, defer }) => {
+            const source = await Bun.file(path).text();
+            const batch = pending;
+
+            // Let Bun collect the other TSX imports before opening the checker.
+            batch.modules.push({ filename: path, source });
+            await defer();
+
+            // Imports discovered in emitted TSX belong to a later checking session.
+            if (!batch.results) {
+              pending = { modules: [] };
+              batch.results = compileFixtures(batch.modules);
+            }
+
+            const result = (await batch.results).get(path);
+
+            if (!result) throw new Error(`Golden TSX input was not emitted: ${path}`);
+
             const errors = result.diagnostics.filter(({ severity }) => severity === "error");
 
             if (errors.length > 0) {

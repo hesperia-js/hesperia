@@ -39,6 +39,14 @@ export async function exercise() {
   const chatClosed = new Promise<boolean>((resolve) => {
     finishChat = resolve;
   });
+  let allowUpload!: () => void;
+  let uploadEntered!: () => void;
+  const uploadAdmitted = new Promise<void>((resolve) => {
+    allowUpload = resolve;
+  });
+  const uploadAtTransport = new Promise<void>((resolve) => {
+    uploadEntered = resolve;
+  });
   let resumeRead!: () => void;
   const readingAgain = new Promise<void>((resolve) => {
     resumeRead = resolve;
@@ -85,8 +93,17 @@ export async function exercise() {
         },
       }),
       upload: browserGrpcChannel(ServiceAll.method.clientStream, {
-        transport,
+        transport: {
+          unary: (...args) => transport.unary(...args),
+          stream: async (...args) => {
+            uploadEntered();
+            await uploadAdmitted;
+            return transport.stream(...args);
+          },
+        },
         key: () => "upload",
+        maxPendingSends: 1,
+        sendTimeoutMs: 1_000,
       }),
     },
   });
@@ -172,6 +189,46 @@ export async function exercise() {
 
     rendered.push(panel.textContent ?? "");
 
+    await wait(uploadAtTransport, "upload transport admission");
+
+    const started = performance.now();
+    const pending = upload.send(create(ServiceAll.method.clientStream.input, { value: "expired" }));
+    const rejection = pending.then(
+      () => {
+        throw new Error("Upload completed before the transport read its input");
+      },
+      (cause: unknown) => cause,
+    );
+    let overflow: unknown;
+
+    try {
+      const extra = upload.send(
+        create(ServiceAll.method.clientStream.input, { value: "overflow" }),
+      );
+
+      void extra.then(undefined, () => undefined);
+    } catch (cause) {
+      overflow = cause;
+    }
+
+    if (!(overflow instanceof TypeError) || !overflow.message.includes("capacity is exhausted"))
+      throw new Error("The occupied upload slot admitted a second send", { cause: overflow });
+
+    const cause = await wait(rejection, "configured upload send deadline");
+
+    if (
+      !pending.signal.aborted ||
+      cause !== pending.signal.reason ||
+      !(cause instanceof DOMException) ||
+      cause.name !== "TimeoutError" ||
+      cause.message !== "Channel send deadline expired" ||
+      performance.now() - started >= 10_000
+    )
+      throw new Error("The original send did not expire before the built-in deadline", { cause });
+
+    await wait(upload.waitForCapacity(), "upload capacity after expiry");
+    allowUpload();
+
     await wait(
       upload.send(create(ServiceAll.method.clientStream.input, { value: "one" })),
       "first upload",
@@ -245,6 +302,7 @@ export async function exercise() {
     failures.push(cause);
   }
 
+  allowUpload();
   const cleanup = timeLimit(2_000);
 
   for (const root of [peerRoot, chatRoot, uploadRoot]) {
