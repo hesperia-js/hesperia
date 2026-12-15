@@ -22,9 +22,8 @@ import { joinRawQueryObservation, type ObservationIssueTable } from "./observati
 import { createPreparedQueryView } from "./query.ts";
 import {
   deriveQueryView,
-  trackQueryCompletion,
+  createQueryCompletionTracker,
   type DerivedQueryView,
-  type QueryCompletion,
 } from "./query-validation.ts";
 import type { ValidationQueryView } from "./types.ts";
 
@@ -42,7 +41,7 @@ interface QueryContext {
     }
   >;
   readonly observationIssues: ObservationIssueTable;
-  readonly completions: WeakMap<object, QueryCompletion<unknown>>;
+  readonly trackCompletion: ReturnType<typeof createQueryCompletionTracker<unknown>>;
   readonly observationRetirements: Set<Promise<void>>;
   readonly validationRetirements: Set<Promise<void>>;
   readonly providerScopes: Set<QueryProviderScope>;
@@ -236,7 +235,7 @@ function queryContext(graph: Graph, environment: DataBindingEnvironment): QueryC
     },
     environments: new Map(),
     observationIssues: new WeakMap(),
-    completions: new WeakMap(),
+    trackCompletion: createQueryCompletionTracker<unknown>(),
     observationRetirements: new Set(),
     validationRetirements: new Set(),
     providerScopes: new Set(),
@@ -417,7 +416,7 @@ export function createRegisteredRawQuery(
   };
 
   const { profile } = registration;
-  let completion: ReturnType<typeof trackQueryCompletion<unknown>> | undefined;
+  let completion: ReturnType<QueryContext["trackCompletion"]> | undefined;
 
   const bindLifetime = (
     current: QueryContext,
@@ -428,7 +427,7 @@ export function createRegisteredRawQuery(
 
     if (profile.output !== undefined) {
       completion?.stop();
-      completion = trackQueryCompletion(store, current.completions);
+      completion = current.trackCompletion(store, lease);
     }
   };
 

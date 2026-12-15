@@ -45,16 +45,55 @@ export type DerivedQueryView<Source, Output, Progress> = DerivedQueryViewCore<
 > &
   ([Progress] extends [never] ? {} : { readonly project: QueryProgressProject<Progress> });
 
-/** The native result is shared, while output validation belongs to each caller. @internal */
-export interface QueryCompletion<T> {
+interface QueryCompletion<T> {
   readonly execution: object;
   readonly hasProgress: boolean;
   readonly value: T;
 }
 
-/** Capture the committed base for the current progress execution. @internal */
-export function trackQueryCompletion<T>(
+/** Remember only results observed in the owning application and security context. @internal */
+export function createQueryCompletionTracker<T>() {
+  const completions = new WeakMap<object, QueryCompletion<T>>();
+  const active = new WeakMap<object, ReturnType<typeof observeCompletion<T>>>();
+
+  return (store: QueryStore<T, unknown>, lease: QueryStoreLifetime) => {
+    const identity = store.value;
+    const existing = active.get(identity);
+    // Equal writes can skip commit notifications. A later view must use the
+    // observer that was already present when the request ran.
+    const current = existing?.lease.isCurrent()
+      ? existing
+      : observeCompletion(store, lease, completions);
+
+    if (current !== existing) active.set(identity, current);
+
+    current.views++;
+    let stopped = false;
+
+    return {
+      read: current.read,
+      stop() {
+        if (stopped) return;
+
+        stopped = true;
+        current.views--;
+
+        if (current.views !== 0) return;
+        if (active.get(identity) === current) active.delete(identity);
+
+        try {
+          if (current.lease.isCurrent()) current.read();
+        } finally {
+          current.stop();
+        }
+      },
+    };
+  };
+}
+
+function observeCompletion<T>(
   store: QueryStore<T, unknown>,
+  lease: QueryStoreLifetime,
   completions: WeakMap<object, QueryCompletion<T>>,
 ) {
   const progress = observeQueryProgress(store);
@@ -105,7 +144,7 @@ export function trackQueryCompletion<T>(
     }
   });
 
-  return { read, stop };
+  return { lease, views: 0, read, stop };
 }
 
 /** Validate the displayed value for this caller; keep its ordinary writable Store as source. @internal */

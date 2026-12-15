@@ -893,8 +893,12 @@ test("incremental progress reports terminal null only for a completed response",
 
         await heldView.revalidate();
         expect(await source.ready).toBe(original);
+        const joined = api.query({}, options);
+        const unread = joined.project();
+
+        expect(unread.status()).toBe("streaming");
         expect(heldProgress.status()).toBe("streaming");
-        expect(calls).toBe(2);
+        expect(calls).toBe(3);
         const retry = captureFailure(heldView.ready);
 
         second.resolve({ issues: [{ message: "repeated output rejected" }] });
@@ -903,7 +907,11 @@ test("incremental progress reports terminal null only for a completed response",
         expect(rejected).toBeDefined();
         expect(heldProgress.status()).toBe("failed");
         expect(heldProgress.error()).toBe(rejected);
-        expect(calls).toBe(2);
+        expect(unread.status()).toBe("failed");
+        expect(unread.error()).toMatchObject({
+          issues: [{ message: "repeated output rejected" }],
+        });
+        expect(calls).toBe(3);
       } else {
         const failure = await observedReady;
 
