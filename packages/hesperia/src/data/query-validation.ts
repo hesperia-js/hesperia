@@ -1,11 +1,15 @@
-import { computed, observeQueryCommits, signal, subscribe } from "aeolia";
+import { computed, observeQueryCommits, observeQueryProgress, signal, subscribe } from "aeolia";
 import type { Graph, QueryStore, QueryStoreLifetime, Readable, StoreStatus } from "aeolia";
 import type { StandardSchemaV1 } from "@standard-schema/spec";
 import { RenderFault, reportFault, type Owner } from "../runtime/owner.ts";
 import { requireOperationValue } from "../validation/operation.ts";
 import { mapStandardSchema, type ValidationWorkTracker } from "../validation/standard-schema.ts";
 import { frameworkAwaitRegistration, registerFrameworkAwaitable } from "./protocol.ts";
-import type { QueryProgressProject } from "./query-progress.ts";
+import type {
+  PreparedQueryProgressPolicy,
+  QueryProgressProject,
+  QueryProgressView,
+} from "./query-progress.ts";
 import type { Accessor, ObservationIssue, ValidationQueryView } from "./types.ts";
 
 type DerivedState<T> =
@@ -41,6 +45,69 @@ export type DerivedQueryView<Source, Output, Progress> = DerivedQueryViewCore<
 > &
   ([Progress] extends [never] ? {} : { readonly project: QueryProgressProject<Progress> });
 
+/** The native result is shared, while output validation belongs to each caller. @internal */
+export interface QueryCompletion<T> {
+  readonly execution: object;
+  readonly hasProgress: boolean;
+  readonly value: T;
+}
+
+/** Capture the committed base for the current progress execution. @internal */
+export function trackQueryCompletion<T>(
+  store: QueryStore<T, unknown>,
+  completions: WeakMap<object, QueryCompletion<T>>,
+) {
+  const progress = observeQueryProgress(store);
+  const initial = progress.capture();
+  const previous = initial.status === "complete" ? initial.execution : undefined;
+  let base: { readonly value: T } | undefined;
+
+  function read() {
+    const { status, execution, hasValue } = progress.capture();
+
+    if (status !== "complete" || !execution) return undefined;
+
+    const saved = completions.get(execution);
+
+    if (saved) return saved;
+
+    // A complete seed can predate this view and a subsequent manual write.
+    if (!base || execution === previous) return undefined;
+
+    const completion = { execution, hasProgress: hasValue, value: base.value };
+
+    completions.set(execution, completion);
+
+    return completion;
+  }
+
+  const stop = observeQueryCommits(store, (next) => {
+    if (base) read();
+
+    base = next.hasValue ? next : undefined;
+
+    // Provider settlement clears pending before announcing progress completion.
+    // A direct write during the request leaves pending set.
+    const snapshot = progress.capture();
+
+    if (
+      base &&
+      snapshot.status === "active" &&
+      snapshot.execution &&
+      !store.pending.peek() &&
+      !completions.has(snapshot.execution)
+    ) {
+      completions.set(snapshot.execution, {
+        execution: snapshot.execution,
+        hasProgress: snapshot.hasValue,
+        value: base.value,
+      });
+    }
+  });
+
+  return { read, stop };
+}
+
 /** Validate the displayed value for this caller; keep its ordinary writable Store as source. @internal */
 export function deriveQueryView<Source, Output, Progress>(
   owner: Owner,
@@ -50,12 +117,14 @@ export function deriveQueryView<Source, Output, Progress>(
   assertCurrent: () => void,
   extraLifetimes: readonly AbortSignal[],
   acquisitionLifetime: () => QueryStoreLifetime | undefined,
+  completedResult: () => QueryCompletion<Source> | undefined,
   track: ValidationWorkTracker,
   observedValue?: (input: Source) => { readonly value: Output } | undefined,
 ): DerivedQueryView<Source, Output, Progress> {
   type State = DerivedState<Output>;
   interface ValidationSample {
     readonly value: Source;
+    readonly execution: object | undefined;
     readonly epoch: number;
     readonly lease: QueryStoreLifetime | undefined;
     readonly observed: { readonly value: Output } | undefined;
@@ -108,12 +177,22 @@ export function deriveQueryView<Source, Output, Progress>(
     lease?: QueryStoreLifetime,
   ): ValidationSample {
     const observed = lease?.isCurrent() ? observedValue?.(value) : undefined;
+    const source = lease?.isCurrent() ? raw.source : undefined;
+    const snapshot = source?.progress.get();
+    // A refresh can finish with the same committed object and a new execution.
+    // The landing batch clears pending before it announces progress completion.
+    const execution =
+      snapshot?.hasValue &&
+      (snapshot.status === "complete" || (snapshot.status === "active" && !source?.pending.peek()))
+        ? snapshot.execution
+        : undefined;
 
     function matches(sample: ValidationSample | undefined): sample is ValidationSample {
       return (
         sample?.epoch === epoch &&
         sample.lease === lease &&
         sample.observed === observed &&
+        (execution === undefined || sample.execution === execution) &&
         Object.is(sample.value, value)
       );
     }
@@ -126,7 +205,7 @@ export function deriveQueryView<Source, Output, Progress>(
       ? signal<State>({ kind: "value", value: observed.value })
       : validate(value, epoch, lease);
 
-    lastValidation = { value, epoch, lease, observed, state };
+    lastValidation = { value, execution, epoch, lease, observed, state };
 
     return lastValidation;
   }
@@ -443,7 +522,78 @@ export function deriveQueryView<Source, Output, Progress>(
     },
   };
 
-  if ("project" in raw) Object.assign(view, { project: raw.project });
+  if ("project" in raw) {
+    let last: { completion: QueryCompletion<Source>; sample: ValidationSample } | undefined;
+
+    const interrupted = { state: { kind: "interrupted" }, hasProgress: false } as const;
+    const projectRaw = raw.project as (
+      policy?: PreparedQueryProgressPolicy<Progress>,
+    ) => QueryProgressView<unknown>;
+    const project = ((policy?: PreparedQueryProgressPolicy<Progress>) => {
+      const progress = projectRaw(policy);
+      let unavailable: RenderFault | undefined;
+      const checked = () => {
+        if (progress.status() !== "complete") return undefined;
+
+        const lease = acquisitionLifetime();
+
+        if (!lease?.active.get() || !lease.isCurrent()) return interrupted;
+
+        const completion = completedResult();
+
+        if (!completion) {
+          unavailable ??= new RenderFault(
+            "query-unavailable",
+            "The completed request predates output observation",
+          );
+
+          return { state: { kind: "failed" as const, reason: unavailable }, hasProgress: false };
+        }
+
+        if (last?.completion !== completion) {
+          const sample = validateSample(completion.value, graph.resetVersion.get(), lease);
+
+          // A synchronous schema can refresh the query before returning.
+          if (!lease.isCurrent() || completedResult() !== completion)
+            return progress.status() === "complete" ? interrupted : undefined;
+
+          last = { completion, sample };
+        }
+
+        return { state: last.sample.state.get(), hasProgress: completion.hasProgress };
+      };
+
+      return Object.freeze({
+        value: progress.value,
+        pending() {
+          const validation = checked();
+
+          return validation?.state.kind === "validating"
+            ? !validation.hasProgress
+            : progress.pending();
+        },
+        status() {
+          const validation = checked();
+
+          if (validation?.state.kind === "interrupted") return "interrupted";
+
+          if (validation?.state.kind === "failed") return "failed";
+
+          if (validation?.state.kind === "validating")
+            return validation.hasProgress ? "streaming" : "pending";
+
+          return progress.status();
+        },
+        error() {
+          const validation = checked();
+
+          return validation?.state.kind === "failed" ? validation.state.reason : progress.error();
+        },
+      });
+    }) as QueryProgressProject<Progress>;
+
+    Object.assign(view, { project });
+  }
 
   return registerFrameworkAwaitable(
     Object.freeze(view) as DerivedQueryView<Source, Output, Progress>,

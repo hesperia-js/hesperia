@@ -814,6 +814,144 @@ test("incremental progress reports terminal null only for a completed response",
   expect(outputRejectedProgress.status()).toBe("failed");
   expect(outputRejectedProgress.pending()).toBe(false);
 
+  for (const outcome of ["success", "failure"] as const) {
+    const first = Promise.withResolvers<StandardSchemaV1.Result<RootFailureData>>();
+    const second = Promise.withResolvers<StandardSchemaV1.Result<RootFailureData>>();
+    const started = Promise.withResolvers<void>();
+    let calls = 0;
+    const heldOutput: StandardSchemaV1<GraphQLResult<RootFailureData>, RootFailureData> = {
+      "~standard": {
+        version: 1,
+        vendor: "graphql-held-output-test",
+        validate(value: unknown) {
+          const raw = value as GraphQLResult<RootFailureData>;
+
+          if (raw.data) return { value: raw.data };
+
+          calls++;
+          started.resolve();
+
+          return outcome === "failure" || calls === 1 ? first.promise : second.promise;
+        },
+      },
+    };
+    const query = registerNativeQueryProfile(
+      client.query({
+        name: `graphql-incremental.terminal-null-held-${outcome}`,
+        document: rootFailureDocument,
+        key: () => `terminal-null/held-${outcome}`,
+        errorPolicy: "all",
+      }),
+      { output: heldOutput },
+    );
+    const heldContract = defineContract({
+      namespace: `graphql-incremental-terminal-held-${outcome}`,
+      operations: { query },
+    });
+    const heldGraph = ownGraph(heldContract);
+    const api = bindOwner(mountQueryOwner(), heldGraph, heldContract);
+    const options = {
+      equals: (left: GraphQLResult<RootFailureData>, right: GraphQLResult<RootFailureData>) =>
+        left.data === right.data,
+    };
+    const heldView = api.query({}, options);
+    const heldProgress = heldView.project();
+    const ready = heldView.ready;
+    const observedReady = captureFailure(ready);
+
+    try {
+      await Promise.race([
+        started.promise,
+        ready.then(() => {
+          throw new Error("The Query became ready before output validation");
+        }),
+      ]);
+      const source = heldView.source;
+      const keyed = heldGraph.at(`terminal-null/held-${outcome}`);
+
+      if (!source || !keyed) throw new Error("Expected the completed raw terminal-null Store");
+
+      expect(Object.is(source.value, keyed.value)).toBe(true);
+      expect(source.available.get()).toBe(true);
+      const original = await source.ready;
+
+      expect(original).toMatchObject({ data: null });
+      expect(heldProgress.value()?.dataState).toBe("empty");
+      expect(heldProgress.value()?.data).toBeNull();
+      expect(heldProgress.status()).toBe("streaming");
+      expect(heldProgress.pending()).toBe(false);
+
+      const value = { rootFailure: "validated" };
+
+      first.resolve(
+        outcome === "success" ? { value } : { issues: [{ message: "held output rejected" }] },
+      );
+
+      if (outcome === "success") {
+        expect(await ready).toStrictEqual(value);
+        expect(heldProgress.status()).toBe("complete");
+
+        await heldView.revalidate();
+        expect(await source.ready).toBe(original);
+        expect(heldProgress.status()).toBe("streaming");
+        expect(calls).toBe(2);
+        const retry = captureFailure(heldView.ready);
+
+        second.resolve({ issues: [{ message: "repeated output rejected" }] });
+        const rejected = await retry;
+
+        expect(rejected).toBeDefined();
+        expect(heldProgress.status()).toBe("failed");
+        expect(heldProgress.error()).toBe(rejected);
+        expect(calls).toBe(2);
+      } else {
+        const failure = await observedReady;
+
+        expect(failure).toBeDefined();
+        expect(heldProgress.status()).toBe("failed");
+        expect(heldProgress.error()).toBe(failure);
+        const manual = { rootFailure: "local edit" };
+
+        source.set({ data: manual });
+        await expect(heldView.ready).resolves.toBe(manual);
+        expect(heldView.project().error()).toBe(failure);
+        expect(heldProgress.status()).toBe("failed");
+        const late = api.query({}, options);
+        const lateProgress = late.project();
+
+        await expect(late.ready).resolves.toBe(manual);
+        expect(lateProgress.value()?.data).toBeNull();
+        expect(await observed(lateProgress.status, (status) => status !== "streaming")).toBe(
+          "failed",
+        );
+        expect(lateProgress.error()).toMatchObject({
+          issues: [{ message: "held output rejected" }],
+        });
+
+        const unobserved = ownGraph(heldContract);
+        const direct = unobserved.api.query({}, options);
+
+        await expect(direct.ready).resolves.toMatchObject({ data: null });
+        direct.set({ data: manual });
+        const joined = bindOwner(mountQueryOwner(), unobserved, heldContract).query({}, options);
+        const historical = joined.project();
+
+        await expect(joined.ready).resolves.toBe(manual);
+        expect(historical.value()?.data).toBeNull();
+        expect(historical.status()).toBe("failed");
+        expect(historical.error()).toMatchObject({ kind: "query-unavailable" });
+      }
+
+      expect(heldProgress.value()?.dataState).toBe("empty");
+      expect(heldProgress.value()?.data).toBeNull();
+      expect(heldProgress.pending()).toBe(false);
+    } finally {
+      first.resolve({ issues: [{ message: "held output cleanup" }] });
+      second.resolve({ issues: [{ message: "held refresh cleanup" }] });
+      await observedReady;
+    }
+  }
+
   const missingDataView = api.missingData({});
   const missingDataProgress = missingDataView.project();
   const missingDataFailure = await captureFailure(missingDataView.ready);

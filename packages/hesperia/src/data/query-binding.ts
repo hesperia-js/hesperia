@@ -20,7 +20,12 @@ import {
 import type { RegisteredNativeQuery } from "./native-observation.ts";
 import { joinRawQueryObservation, type ObservationIssueTable } from "./observation.ts";
 import { createPreparedQueryView } from "./query.ts";
-import { deriveQueryView, type DerivedQueryView } from "./query-validation.ts";
+import {
+  deriveQueryView,
+  trackQueryCompletion,
+  type DerivedQueryView,
+  type QueryCompletion,
+} from "./query-validation.ts";
 import type { ValidationQueryView } from "./types.ts";
 
 type QueryProviderScope = Pick<ReturnType<typeof prepareQueryProviderCall>, "close" | "retired">;
@@ -37,6 +42,7 @@ interface QueryContext {
     }
   >;
   readonly observationIssues: ObservationIssueTable;
+  readonly completions: WeakMap<object, QueryCompletion<unknown>>;
   readonly observationRetirements: Set<Promise<void>>;
   readonly validationRetirements: Set<Promise<void>>;
   readonly providerScopes: Set<QueryProviderScope>;
@@ -230,6 +236,7 @@ function queryContext(graph: Graph, environment: DataBindingEnvironment): QueryC
     },
     environments: new Map(),
     observationIssues: new WeakMap(),
+    completions: new WeakMap(),
     observationRetirements: new Set(),
     validationRetirements: new Set(),
     providerScopes: new Set(),
@@ -410,6 +417,34 @@ export function createRegisteredRawQuery(
   };
 
   const { profile } = registration;
+  let completion: ReturnType<typeof trackQueryCompletion<unknown>> | undefined;
+
+  const bindLifetime = (
+    current: QueryContext,
+    store: QueryStore<unknown, unknown>,
+    lease: QueryStoreLifetime,
+  ) => {
+    lifetime = lease;
+
+    if (profile.output !== undefined) {
+      completion?.stop();
+      completion = trackQueryCompletion(store, current.completions);
+    }
+  };
+
+  if (profile.output !== undefined) {
+    const stop = () => {
+      environment.lifetime.removeEventListener("abort", stop);
+      callerSignal?.removeEventListener("abort", stop);
+      completion?.stop();
+      completion = undefined;
+    };
+
+    owner.onRelease(stop);
+    environment.lifetime.addEventListener("abort", stop, { once: true });
+    callerSignal?.addEventListener("abort", stop, { once: true });
+  }
+
   const raw = createPreparedQueryView<
     Awaited<ReturnType<typeof prepareProfileQueryInput>>,
     unknown,
@@ -437,7 +472,7 @@ export function createRegisteredRawQuery(
       if (!captured.isCurrent())
         throw new RenderFault("query-reset-expired", "The acquired query Store was retired");
 
-      lifetime = captured;
+      bindLifetime(selected, store, captured);
 
       const openObservation = (source: QueryStore<unknown, unknown>, active: QueryStoreLifetime) =>
         joinRawQueryObservation(
@@ -485,9 +520,9 @@ export function createRegisteredRawQuery(
             watch.peek().release();
             const replacement = openObservation(recovered, next);
 
-            lifetime = next;
+            bindLifetime(selected, recovered, next);
             watch.set(replacement);
-          } else lifetime = next;
+          } else bindLifetime(selected, recovered, next);
         },
         ...(observation
           ? {
@@ -511,6 +546,7 @@ export function createRegisteredRawQuery(
     assertCurrent,
     callerSignal ? [environment.lifetime, callerSignal] : [environment.lifetime],
     () => lifetime,
+    () => completion?.read(),
     (completion) => {
       assertCurrent();
       const active = context;
