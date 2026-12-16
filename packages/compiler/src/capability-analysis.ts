@@ -13369,7 +13369,7 @@ function verifyDevelopmentDefinitionsFactoryHelper(source: {
     invalidSomeCallback.async === true ||
     !invalidSomeParameter ||
     expressionShape(unwrap(functionBodyExpression(invalidSomeCallback))) !==
-      `${invalidSomeParameter}===actualPort` ||
+      `(${invalidSomeParameter}===actualPort)` ||
     !sameStrings(
       invalidTerms
         .filter((term) => term !== invalidSomeTerms[0])

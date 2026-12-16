@@ -3017,16 +3017,16 @@ async function capturePairedDeclarationInputs(
           if (visited.has(symbol) || symbol.declarations.length === 0) return false;
           visited.add(symbol);
           for (const handle of symbol.declarations) {
-            const read = await queryBindingProject(
+            const read: BindingQueryResult<Node | undefined> = await queryBindingProject(
               context,
               contexts,
               issues,
               filename,
               undefined,
-              () => handle.resolve(project),
+              (): Promise<Node | undefined> => handle.resolve(project),
             );
             if (!read.ok || !read.value) return false;
-            const declaration = read.value;
+            const declaration: Node = read.value;
             const source = declaration.getSourceFile();
             const stored = files.get(source.fileName);
             if (!stored || stored.text !== source.text) return false;
@@ -3092,21 +3092,21 @@ async function capturePairedDeclarationInputs(
         selectors.set(request.specifierNode, allExports ? undefined : names);
       }
       for (const [selector, requiredNames] of selectors) {
-        const bound = await queryBindingProject(
+        const bound: BindingQueryResult<NativeSymbol | undefined> = await queryBindingProject(
           context,
           contexts,
           issues,
           filename,
           undefined,
-          () => project.checker.getSymbolAtLocation(selector),
+          (): Promise<NativeSymbol | undefined> => project.checker.getSymbolAtLocation(selector),
         );
         if (!bound.ok || !bound.value || !(await recordSymbol(selector, bound.value)))
           return fail(
             filename,
             "The native module or augmentation declaration is not fully owned.",
           );
-        const moduleSymbol = bound.value;
-        let table = exportTables.get(moduleSymbol);
+        const moduleSymbol: NativeSymbol = bound.value;
+        let table: readonly NativeSymbol[] | undefined = exportTables.get(moduleSymbol);
         if (!table) {
           const exports = await queryBindingProject(
             context,
@@ -3121,12 +3121,12 @@ async function capturePairedDeclarationInputs(
           exportTables.set(moduleSymbol, table);
         }
         const members = requiredNames
-          ? table.filter((member) => requiredNames.has(member.name))
+          ? table.filter((member: NativeSymbol) => requiredNames.has(member.name))
           : table;
         if (
           requiredNames &&
           (members.length !== requiredNames.size ||
-            new Set(members.map((member) => member.name)).size !== requiredNames.size)
+            new Set(members.map((member: NativeSymbol) => member.name)).size !== requiredNames.size)
         )
           return fail(
             filename,
