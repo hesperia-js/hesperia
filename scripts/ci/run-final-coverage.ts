@@ -10,6 +10,7 @@ import {
   rmSync,
   statSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { basename, join, relative, resolve } from "node:path";
 import {
@@ -795,6 +796,100 @@ function expectedRunDirectory(root: string, runId: string, outputDirectory: unkn
   return actual;
 }
 
+function ordinaryCoverageProgress(
+  selectedPaths: readonly string[],
+): (stream: ReadableStream<Uint8Array<ArrayBuffer>>) => ReadableStream<Uint8Array<ArrayBuffer>> {
+  const selected = new Set(selectedPaths);
+  let remaining = 512;
+
+  return (stream) => {
+    const buffer = Buffer.alloc(1024);
+    let size = 0;
+    let tooLong = false;
+    let file: string | undefined;
+    let last: string | undefined;
+    let observed = 0;
+
+    function report(phase: "file" | "progress" | "failure" | "file-end"): void {
+      if (remaining === 0 || file === undefined) return;
+
+      remaining--;
+
+      const record = Buffer.from(
+        JSON.stringify({ ordinaryCoverageProgress: phase, file, observed, last })
+          .replaceAll("##[", "\\u0023\\u0023[")
+          .replaceAll("::", "\\u003a\\u003a") + "\n",
+      );
+
+      try {
+        if (writeSync(2, record) !== record.length) remaining = 0;
+      } catch {
+        // A closed log sink must not affect the original child or its result.
+        remaining = 0;
+      }
+    }
+
+    function handleLine(line: string): void {
+      const group = /^##\[group\](tests[\\/].+):$/u.exec(line)?.[1]?.replaceAll("\\", "/");
+
+      if (group !== undefined) {
+        file = selected.has(group) ? group : undefined;
+        last = undefined;
+        observed = 0;
+        report("file");
+        return;
+      }
+
+      if (line === "##[endgroup]") {
+        report("file-end");
+        file = undefined;
+        return;
+      }
+
+      const result = /^\((pass|fail|skip|todo)\) (.+)$/u.exec(line);
+
+      if (file === undefined || !result) return;
+
+      observed++;
+      last = result[0].slice(0, 256);
+
+      if (result[1] === "fail") report("failure");
+      else if (observed % 16 === 0) report("progress");
+    }
+
+    return stream.pipeThrough(
+      new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({
+        transform(chunk, controller) {
+          controller.enqueue(chunk);
+
+          if (remaining === 0) return;
+
+          const bytes = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+
+          let from = 0;
+
+          while (from < bytes.length && remaining > 0) {
+            const newline = bytes.indexOf(10, from);
+            const end = newline === -1 ? bytes.length : newline;
+
+            if (!tooLong && size + end - from <= buffer.length) {
+              bytes.copy(buffer, size, from, end);
+              size += end - from;
+            } else tooLong = true;
+
+            if (newline === -1) break;
+            if (!tooLong) handleLine(buffer.toString("utf8", 0, size).replace(/\r$/u, ""));
+
+            size = 0;
+            tooLong = false;
+            from = newline + 1;
+          }
+        },
+      }),
+    );
+  };
+}
+
 async function runFamily(options: {
   readonly family: FamilyId;
   readonly driver: string;
@@ -827,10 +922,14 @@ async function runFamily(options: {
       stderr: "pipe",
     },
   );
+  const progress =
+    options.family === "bun-tests-ordinary" && process.env.GITHUB_ACTIONS === "true"
+      ? ordinaryCoverageProgress(options.arguments)
+      : undefined;
   const [status, stdout, stderr] = await Promise.all([
     child.exited,
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
+    new Response(progress ? progress(child.stdout) : child.stdout).text(),
+    new Response(progress ? progress(child.stderr) : child.stderr).text(),
   ]);
 
   if (stdout) process.stderr.write(stdout);
