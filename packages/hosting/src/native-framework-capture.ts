@@ -2162,30 +2162,57 @@ async function resolveInstalledSpecifier(
       manifest.digest === manifestDigest &&
       sameBytes(packageRecord.manifestBytes, new TextEncoder().encode(manifest.source));
 
-    if (
-      edges.length !== 1 ||
-      !edge ||
-      edge.observed.outcome !== "resolved" ||
-      edge.result.kind !== "resolved" ||
-      pathIdentity(edge.observed.resolvedFilename) !== pathIdentity(expectedPath) ||
-      pathIdentity(edge.result.filename) !== pathIdentity(expectedPath) ||
-      edge.observed.resolvedDigest !== targetDigest ||
-      edge.result.digest !== targetDigest ||
-      !sameBytes(target.bytes, new TextEncoder().encode(edge.result.source)) ||
-      JSON.stringify(edge.result.provenance.conditions) !== JSON.stringify(effectiveConditions) ||
-      (!ordinaryExport && !capturedEntry) ||
-      issuerSources.length !== 1 ||
-      issuerSources[0]!.digest !== issuerDigest ||
-      !sameBytes(issuer.bytes, new TextEncoder().encode(issuerSources[0]!.source)) ||
-      targetSources.length !== 1 ||
-      targetSources[0]!.digest !== targetDigest ||
-      !sameBytes(target.bytes, new TextEncoder().encode(targetSources[0]!.source)) ||
-      (ordinaryExport && (manifests.length !== 1 || !manifestMatches)) ||
-      (capturedEntry && manifests.length > 0 && (manifests.length !== 1 || !manifestMatches))
-    )
-      throw new TypeError(
-        `Native resolver evidence differs from the installed issuer selection: ${specifier}`,
+    const issuerMismatch = (predicate: string): TypeError =>
+      new TypeError(
+        `Native resolver evidence differs from the installed issuer selection: ${specifier} (${predicate})`,
       );
+
+    if (edges.length !== 1) throw issuerMismatch("edge-count");
+
+    if (!edge) throw issuerMismatch("edge-missing");
+
+    if (edge.observed.outcome !== "resolved") throw issuerMismatch("observed-outcome");
+
+    if (edge.result.kind !== "resolved") throw issuerMismatch("result-kind");
+
+    if (pathIdentity(edge.observed.resolvedFilename) !== pathIdentity(expectedPath))
+      throw issuerMismatch("observed-target");
+
+    if (pathIdentity(edge.result.filename) !== pathIdentity(expectedPath))
+      throw issuerMismatch("result-target");
+
+    if (edge.observed.resolvedDigest !== targetDigest)
+      throw issuerMismatch("observed-target-digest");
+
+    if (edge.result.digest !== targetDigest) throw issuerMismatch("result-target-digest");
+
+    if (!sameBytes(target.bytes, new TextEncoder().encode(edge.result.source)))
+      throw issuerMismatch("result-target-bytes");
+
+    if (JSON.stringify(edge.result.provenance.conditions) !== JSON.stringify(effectiveConditions))
+      throw issuerMismatch("condition-set");
+
+    if (!ordinaryExport && !capturedEntry) throw issuerMismatch("export-provenance");
+
+    if (issuerSources.length !== 1) throw issuerMismatch("issuer-source-count");
+
+    if (issuerSources[0]!.digest !== issuerDigest) throw issuerMismatch("issuer-source-digest");
+
+    if (!sameBytes(issuer.bytes, new TextEncoder().encode(issuerSources[0]!.source)))
+      throw issuerMismatch("issuer-source-bytes");
+
+    if (targetSources.length !== 1) throw issuerMismatch("target-source-count");
+
+    if (targetSources[0]!.digest !== targetDigest) throw issuerMismatch("target-source-digest");
+
+    if (!sameBytes(target.bytes, new TextEncoder().encode(targetSources[0]!.source)))
+      throw issuerMismatch("target-source-bytes");
+
+    if (ordinaryExport && (manifests.length !== 1 || !manifestMatches))
+      throw issuerMismatch("ordinary-export-manifest");
+
+    if (capturedEntry && manifests.length > 0 && (manifests.length !== 1 || !manifestMatches))
+      throw issuerMismatch("captured-entry-manifest");
   }
 
   return { pathname: expectedPath, requestedPath, packageRecord };

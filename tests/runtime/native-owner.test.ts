@@ -11,6 +11,8 @@ import {
   configuredStaticScopeFor,
   createNativeModuleEntryBridge,
   createNativeModuleRuntime,
+  prepareCheckedResumeSourceProof,
+  runCheckedSourcePlanPreparation,
   runWithServerScope,
   type NativeModuleRuntimeV1,
   type OwnedProviderInvocation,
@@ -24,6 +26,7 @@ import {
   NativeHttpWorkLedger,
   type NativeHttpRequestUseV1,
 } from "../../packages/hesperia/src/runtime/native-http-work.ts";
+import { readServerSourceOwnerBinding } from "../../packages/hesperia/src/runtime/server-policy.ts";
 import type { PhysicalNativeRequestLifetime } from "../../packages/hesperia/src/runtime/retirement.ts";
 
 function createRequestScopedEntry(configuredProvider?: {
@@ -905,6 +908,152 @@ test("close waits for an admitted construction and preserves its first failure",
 
   expect(runtime.drain()).toBe(drain);
 });
+
+test.each([false, true])(
+  "a pending empty response retains its own capture across close (prepare after close: %s)",
+  async (afterClose) => {
+    const { bridge, entry, requestScope } = createRequestScopedEntry();
+    const uses: TrackedNativeUse[] = [];
+    const release = Promise.withResolvers<void>();
+    const foreignRequest = new Request("https://example.test/other");
+    const controller = new AbortController();
+    const request = new Request("https://example.test/held", { signal: controller.signal });
+    const runtime = bridge.nativeRuntime;
+    const admit = (input: Request) => {
+      const tracked = trackNativeUse(uses, runtime.acquireHttpRequestUse(entry, input));
+
+      expect(runtime.claimHttpRequestUse(entry, input)).toBe(tracked.use);
+      return tracked.use;
+    };
+
+    await runWithTestCleanup(
+      "held response capture",
+      async () => {
+        const foreign = bridge.runRequestSessionLifetime(
+          bridge.moduleCustody,
+          entry,
+          foreignRequest,
+          admit(foreignRequest),
+          (lifetime, requestExecutionContext) => {
+            const session = lifetime.create("foreign", { requestExecutionContext });
+
+            return {
+              binding: readServerSourceOwnerBinding(session.owner),
+              retired: release.promise.then(() => lifetime.retire()),
+            };
+          },
+        );
+        const use = admit(request);
+        const scopeRetired = use.requestScopeRetired;
+        const operation = bridge.runRequestSessionLifetime(
+          bridge.moduleCustody,
+          entry,
+          request,
+          use,
+          (lifetime, requestExecutionContext, actual) => {
+            const result = Promise.resolve().then(async () => {
+              if (afterClose) runtime.beginClose();
+
+              const { owner } = lifetime.create("held", {
+                requestExecutionContext,
+                dataBinding: {
+                  application: createDataApplication(),
+                  security: () => ({ kind: "none" }),
+                },
+              });
+              const binding = readServerSourceOwnerBinding(owner);
+
+              if (binding?.kind !== "request" || foreign.binding?.kind !== "request")
+                throw new Error("Missing admitted request bindings");
+
+              const other = foreign.binding;
+
+              expect(() => prepareCheckedResumeSourceProof(owner, [], other)).toThrow(TypeError);
+              expect(() => prepareCheckedResumeSourceProof(owner, [], { ...binding })).toThrow(
+                TypeError,
+              );
+              expect(() =>
+                requestScope.exit(() => prepareCheckedResumeSourceProof(owner, [], binding)),
+              ).toThrow(TypeError);
+
+              const capture = prepareCheckedResumeSourceProof(owner, [], binding);
+
+              if (!capture) throw new Error("The empty request capture was not prepared");
+
+              const { plan, recheck } = capture;
+              let published = false;
+
+              try {
+                expect(recheck()).toBe(true);
+                runtime.beginClose();
+                expect(recheck()).toBe(true);
+                expect(requestScope.exit(recheck)).toBe(false);
+                expect(() => prepareCheckedResumeSourceProof(owner, [], binding)).toThrow(
+                  TypeError,
+                );
+
+                let calls = 0;
+                const unexpected = () => {
+                  calls++;
+                  throw new Error("Unexpected post-close callback");
+                };
+
+                expect(() => runWithServerScope(actual.execution, unexpected)).toThrow(TypeError);
+                expect(() => runCheckedSourcePlanPreparation(owner, unexpected)).toThrow(TypeError);
+                expect(() =>
+                  runtime.acquireHttpRequestUse(entry, new Request("https://example.test/late")),
+                ).toThrow(TypeError);
+                expect(calls).toBe(0);
+                expect(plan.sources).toHaveLength(0);
+                expect(recheck()).toBe(true);
+
+                if (!afterClose) {
+                  controller.abort();
+                  expect(recheck()).toBe(false);
+                  return;
+                }
+
+                const commit = plan.seal();
+
+                if (!commit) throw new Error("The pending capture did not seal");
+
+                commit.publish();
+                published = true;
+                commit.notifications.deliver();
+              } finally {
+                if (!published) plan.discard();
+                await plan.retired;
+              }
+            });
+            const retired = result.then(
+              () => lifetime.retire(),
+              () => lifetime.retire(),
+            );
+
+            return { result, retired };
+          },
+        );
+
+        await withTestDeadline(operation.result, "held response source proof");
+        await withTestDeadline(operation.retired, "held response retirement");
+        expect(use.requestScopeRetired).toBe(scopeRetired);
+        await withTestDeadline(scopeRetired, "held physical request retirement");
+        release.resolve();
+        await withTestDeadline(foreign.retired, "foreign session retirement");
+      },
+      async () => {
+        release.resolve();
+
+        for (const tracked of uses) failTrackedUse(tracked, new Error("End held response control"));
+
+        runtime.beginClose();
+        await withTestDeadline(Promise.all(uses.map((tracked) => tracked.outcome)), "HTTP uses");
+        await withTestDeadline(runtime.drain(), "held response module retirement");
+      },
+    );
+  },
+  20_000,
+);
 
 test("serving build matches only the live configured request's native parent", async () => {
   const configuration = Object.freeze({

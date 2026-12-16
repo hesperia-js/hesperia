@@ -2082,6 +2082,33 @@ function serializeError(cause) {
   };
 }
 
+/**
+ * @param {"backend-post" | "backend-error" | "hosting-route-error"} probe
+ * @param {Response} response
+ */
+async function readFixtureJson(probe, response) {
+  try {
+    return await response.json();
+  } catch (cause) {
+    try {
+      process.stderr.write(
+        JSON.stringify({
+          responseJsonFailure: {
+            probe,
+            status: response.status,
+            contentType: response.headers.get("content-type")?.slice(0, 160) ?? null,
+            redirected: response.redirected,
+          },
+        }) + "\n",
+      );
+    } catch {
+      // Keep the original body decoding failure if the observation cannot be emitted.
+    }
+
+    throw cause;
+  }
+}
+
 /** @template Value @param {Promise<Value>} promise */
 async function settle(promise) {
   try {
@@ -3814,7 +3841,7 @@ async function run() {
       body: createChunkedJsonBody(JSON.stringify(expectedBody)),
       duplex: "half",
     });
-    const backendBody = await backendResponse.json();
+    const backendBody = await readFixtureJson("backend-post", backendResponse);
 
     assert.equal(backendResponse.status, 200);
     assert.deepEqual(backendBody.body, expectedBody);
@@ -3823,7 +3850,7 @@ async function run() {
     assert.equal(String(backendBody.transferEncoding).toLowerCase(), "chunked");
 
     const backendErrorResponse = await fetch(urlFor(origin, backendErrorPath));
-    const backendErrorBody = await backendErrorResponse.json();
+    const backendErrorBody = await readFixtureJson("backend-error", backendErrorResponse);
 
     assert.equal(backendErrorResponse.status, 500);
     assert.equal(backendErrorBody.handledBy, "express-error-middleware");
@@ -4137,7 +4164,7 @@ async function run() {
       urlFor(`http://127.0.0.1:${hostErrorAddress.port}`, "/app/fault"),
       { headers: { accept: "text/html" } },
     );
-    const hostErrorBody = await hostErrorResponse.json();
+    const hostErrorBody = await readFixtureJson("hosting-route-error", hostErrorResponse);
 
     assert.equal(hostErrorResponse.status, 500);
     assert.equal(hostErrorBody.handledBy, "express-error-middleware");

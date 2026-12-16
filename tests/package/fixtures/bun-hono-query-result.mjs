@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { isAbsolute } from "node:path";
+import { isAbsolute, posix, relative, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { createTargetedHost, readTargetedBuild } from "@hesperia/hosting";
 import { createBunHostServer } from "@hesperia/hosting/bun";
@@ -70,7 +70,29 @@ for (const files of [capture.inventory.files, capture.inventory.publicFiles]) {
   }
 }
 
-const resource = await createTargetedHost(capture);
+let resource;
+
+try {
+  resource = await createTargetedHost(capture);
+} catch (error) {
+  if (
+    error?.message ===
+    "A delivered native Graph bridge request is absent from the captured external output graph"
+  ) {
+    try {
+      await reportNativeBridge(capture.inventory.serverFiles);
+    } catch {
+      try {
+        console.error("Installed Query native bridge readback unavailable");
+      } catch {
+        // Preserve the original Hosting rejection.
+      }
+    }
+  }
+
+  throw error;
+}
+
 const failures = [];
 let listener;
 
@@ -122,3 +144,148 @@ if (failures.length > 1)
   });
 
 if (failures.length === 1) throw failures[0];
+
+async function reportNativeBridge(files) {
+  const evidenceFile = files.get("closure-evidence.json");
+
+  if (!evidenceFile || evidenceFile.size > 32 * 1024 * 1024) {
+    console.error(
+      "Installed Query native bridge evidence unavailable",
+      evidenceFile?.size ?? "missing",
+    );
+    return;
+  }
+
+  const digest = (data) => new Bun.CryptoHasher("sha256").update(data).digest("hex");
+  const bytes = new Uint8Array(await evidenceFile.arrayBuffer());
+  const evidence = JSON.parse(new TextDecoder().decode(bytes));
+  const { bundle, outputGraph, stagedFiles } = evidence.outputCapture.native;
+  const [bridge] = stagedFiles.filter(({ kind }) => kind === "native-owner-bridge");
+  const alias = `hesperia:native-graph-bridge:${evidence.buildIdentity}`;
+  const { final } = bundle.sourceEmission;
+  const leaf = posix.basename(bridge.artifactPath);
+  const relevant = (path) =>
+    path === alias ||
+    (typeof path === "string" &&
+      posix.basename(path.replaceAll("\\", "/").split(/[?#]/u, 1)[0]) === leaf);
+  // Keep literal spellings for safe paths and pin any redacted spelling by its full digest.
+  const label = (path) => {
+    if (typeof path !== "string") return null;
+
+    if (
+      path.length <= 144 &&
+      (path === alias ||
+        (/^[\w./-]+$/u.test(path) && !isAbsolute(path) && !path.startsWith("../")) ||
+        /^(?:\.\.\/)+__hesperia_native_owner_v1\.mjs$/u.test(path))
+    )
+      return path;
+
+    return { sha256: digest(path) };
+  };
+  const pathKey = (path) => resolve(root, path);
+  const callbacks = final.requests.filter(
+    ({ specifier, returned }) => specifier === alias || relevant(returned?.path),
+  );
+  const bridgeRows = (outputs) => {
+    let count = 0;
+    const rows = [];
+
+    for (const [output, { imports }] of outputs) {
+      for (const { path, external, kind } of imports) {
+        if (!relevant(path)) continue;
+        count++;
+
+        if (rows.length < 2) rows.push([label(output), label(path), external ?? null, kind]);
+      }
+    }
+
+    return [count, ...rows];
+  };
+  const scanner = new Bun.Transpiler({ loader: "js" });
+  const emitted = {
+    scanned: 0,
+    missing: 0,
+    limited: 0,
+    invalid: 0,
+    byteMismatches: 0,
+    hits: 0,
+    imports: [],
+  };
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let scannedBytes = 0;
+
+  for (const output of final.outputs) {
+    if (!/\.[cm]?js$/u.test(output.path)) continue;
+    const file = files.get(output.path);
+
+    if (!file) {
+      emitted.missing++;
+      continue;
+    }
+
+    if (emitted.scanned + emitted.invalid >= 24 || scannedBytes + file.size > 8 * 1024 * 1024) {
+      emitted.limited++;
+      continue;
+    }
+
+    scannedBytes += file.size;
+    const data = new Uint8Array(await file.arrayBuffer());
+    const sha256 = digest(data);
+
+    if (sha256 !== output.sha256) emitted.byteMismatches++;
+
+    try {
+      const imports = scanner.scanImports(decoder.decode(data));
+
+      for (const item of imports) {
+        if (!relevant(item.path)) continue;
+        emitted.hits++;
+
+        if (emitted.imports.length < 2)
+          emitted.imports.push([
+            label(output.path),
+            label(item.path),
+            item.kind,
+            sha256,
+            output.sha256,
+          ]);
+      }
+
+      emitted.scanned++;
+    } catch {
+      emitted.invalid++;
+    }
+  }
+
+  console.error(
+    "Installed Query native bridge evidence",
+    JSON.stringify({
+      evidenceSha256: digest(bytes),
+      bridge: [label(bridge.artifactPath), bridge.sha256],
+      callbacks: [
+        callbacks.length,
+        ...callbacks.slice(0, 2).map((request) => [
+          label(request.specifier),
+          label(request.importer && relative(root, pathKey(request.importer))),
+          request.namespace,
+          request.kind,
+          label(request.selection?.filename && relative(root, pathKey(request.selection.filename))),
+          label(request.returned?.path),
+          request.returned?.external ?? null,
+          ...final.loads
+            .filter(
+              (load) =>
+                request.importer &&
+                load.namespace === request.namespace &&
+                pathKey(load.filename) === pathKey(request.importer),
+            )
+            .slice(0, 1)
+            .map((load) => [label(load.filename), load.loader, load.sha256]),
+        ]),
+      ],
+      metadata: bridgeRows(Object.entries(final.metafile.outputs)),
+      outputGraph: bridgeRows(outputGraph.map((row) => [row.path, row])),
+      emitted,
+    }),
+  );
+}

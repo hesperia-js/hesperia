@@ -18,51 +18,21 @@ interface BrowserBuild {
   readonly prepareBrowserInputs: (application: string) => Promise<readonly DependencyInput[]>;
 }
 
-/** Compare resolution only after refusal. Never load another module or disclose its location. */
-async function selectionEvidence(root: string, entry: string): Promise<string> {
-  const installed = resolve(root, "node_modules/@hesperia/graphql/dist");
-  const canonical = async (filename: string): Promise<string | undefined> => {
-    try {
-      return sourceKey(await realpath(filename));
-    } catch {
-      return undefined;
-    }
-  };
-  const standard = await canonical(resolve(installed, "browser-build.js"));
-  const development = await canonical(resolve(installed, "development/browser-build.js"));
-  const selected = sourceKey(entry);
-  const profile = (key: string): string =>
-    key === standard ? "default" : key === development ? "development" : "other";
-  const probe = async (config: boolean): Promise<string> => {
-    try {
-      const anchor = pathToFileURL(resolve(root, "hesperia.config.ts")).href;
-      const url = config ? import.meta.resolve(specifier, anchor) : import.meta.resolve(specifier);
-      const key = await canonical(fileURLToPath(url));
+/** Verify the application URL still identifies the file selected before loading. */
+async function checkAppEntry(
+  url: string,
+  entry: string,
+  spelling: "alias" | "canonical",
+  phase: "before" | "after",
+): Promise<void> {
+  const current = await realpath(fileURLToPath(url)).catch(() => undefined);
 
-      if (!key) return "unavailable";
-      if (key !== selected) return "different-" + profile(key);
-      return url === pathToFileURL(entry).href ? "same-url" : "same-file";
-    } catch {
-      return "unavailable";
-    }
-  };
+  if (current !== entry) {
+    const coherence = current === undefined ? "unavailable" : "changed";
 
-  // The runtime may ignore the parent URL. This probe cannot identify the loaded module.
-  const configProbe = await probe(true);
-
-  return `selected=${profile(selected)} configProbe=${configProbe} worker=${await probe(false)}`;
-}
-
-/** Use the config's bare request only when it identifies the application's exact file. */
-async function matchesAppEntry(entry: string, applicationURL: string): Promise<boolean> {
-  try {
-    const workerURL = import.meta.resolve(specifier);
-
-    if (workerURL !== applicationURL) return false;
-
-    return (await realpath(fileURLToPath(workerURL))) === entry;
-  } catch {
-    return false;
+    throw new TypeError(
+      `GraphQL browser adapter refused (spelling=${spelling} phase=${phase} coherence=${coherence})`,
+    );
   }
 }
 
@@ -76,14 +46,23 @@ export async function selectGraphQLBrowserInputs(
   if (!selections?.length) return undefined;
   if (selections.length !== 1) throw new TypeError("Select the GraphQL browser build only once");
 
-  const entry = await realpath(Bun.resolveSync(specifier, root));
-  const applicationURL = pathToFileURL(entry).href;
-  const bare = process.platform === "win32" && (await matchesAppEntry(entry, applicationURL));
-  const adapter = (
-    bare ? await import("@hesperia/graphql/browser-build") : await import(applicationURL)
-  ) as {
+  const resolved = Bun.resolveSync(specifier, root);
+
+  if (!isAbsolute(resolved)) throw new TypeError("Expected an absolute GraphQL adapter entry");
+
+  const entry = await realpath(resolved);
+  const windows = process.platform === "win32";
+  const spelling = windows && resolved !== entry ? "alias" : "canonical";
+  const applicationURL = pathToFileURL(spelling === "alias" ? resolved : entry).href;
+
+  if (windows) await checkAppEntry(applicationURL, entry, spelling, "before");
+
+  const adapter = (await import(applicationURL)) as {
     readonly graphqlBrowser: () => BrowserBuild;
   };
+
+  if (windows) await checkAppEntry(applicationURL, entry, spelling, "after");
+
   const selected = adapter.graphqlBrowser();
 
   const same = selected === selections[0];
@@ -98,12 +77,11 @@ export async function selectGraphQLBrowserInputs(
   }
 
   if (!same || frozen !== true) {
-    const request = bare ? "bare" : "application-url";
-    const evidence = await selectionEvidence(root, entry).catch(() => "resolution=unavailable");
+    const coherence = windows ? "stable" : "unchecked";
 
     throw new TypeError(
       "The GraphQL browser build must come from the application's adapter " +
-        `(same=${same} frozen=${frozen} request=${request} ${evidence})`,
+        `(same=${same} frozen=${frozen} spelling=${spelling} coherence=${coherence})`,
     );
   }
 

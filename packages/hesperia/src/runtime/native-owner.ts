@@ -13,7 +13,12 @@ import {
   type RouteSegment,
 } from "../routing/manifest.ts";
 import { readNativeRequestImportCarrier } from "hesperia/internal/native-request-import-carrier";
-import type { Contract, Graph, GraphOptions } from "aeolia";
+import {
+  prepareRequiredTransferCapture,
+  type Contract,
+  type Graph,
+  type GraphOptions,
+} from "aeolia";
 import type {
   DataApplication,
   DataBindingBootstrap,
@@ -117,6 +122,8 @@ import {
 
 const nativeReflectApply = Reflect.apply;
 const nativeReflectGet = Reflect.get;
+const requestSignal = Object.getOwnPropertyDescriptor(Request.prototype, "signal")?.get;
+const signalAborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, "aborted")?.get;
 const NativePromise = Promise;
 const nativePromiseThen = Promise.prototype.then;
 const RequestImportTypeError = TypeError;
@@ -1787,6 +1794,8 @@ interface NativeRequestExecutionRecord {
   readonly requestUse: NativeHttpRequestUseV1;
   readonly carrier: PhysicalNativeRequestLifetime;
   readonly uses: Set<ProviderOperationUseRecord>;
+  readonly admittedBeforeClose: boolean;
+  emptyResponseStarted?: boolean;
   staticCacheAssociation?: RequestStaticCacheAssociationRecord;
   selectedArrivalAttempted?: boolean;
   selectedArrival?: {
@@ -4151,6 +4160,7 @@ class NativeModuleParent {
         request,
         requestUse: use,
         carrier: reservation,
+        admittedBeforeClose: !this.closing,
         uses: new Set(),
         producer: producerRecord,
         frame,
@@ -4332,6 +4342,65 @@ class NativeModuleParent {
       throw new TypeError("A checked source requires its exact admitted native execution");
 
     this.assertProviderProducerFrame(record.actual, record);
+
+    return record;
+  }
+
+  // Host close fences provider calls immediately. The original request can still
+  // finish its source-free response while its own physical child remains open.
+  assertEmptyResponseCapture(
+    owner: Owner<RuntimeServices>,
+    binding: RequestSourceBinding,
+  ): NativeRequestExecutionRecord {
+    owner.assertActive();
+
+    if (
+      readOwnerCleanupDisposition(owner).state !== "not-started" ||
+      !physicalOwnerAdmissionOpen(owner) ||
+      readServerSourceOwnerBinding(owner) !== binding ||
+      physicalNativeRequestForOwner(owner) !== binding.reservation ||
+      physicalNativeExecutionForOwner(owner) !== undefined ||
+      readServerRequestExecutionOwner(binding.context, binding.reservation) !== owner
+    )
+      throw new TypeError("A response capture requires its original live Host Owner");
+
+    const record = this.executionFor(binding.execution);
+    const frame = this.currentExecutionFrame();
+
+    if (
+      record.executionKind !== "request" ||
+      !record.admittedBeforeClose ||
+      !record.retired ||
+      record.observerFailure ||
+      record.failure ||
+      !requestSignal ||
+      !signalAborted ||
+      nativeReflectApply(
+        signalAborted,
+        nativeReflectApply(requestSignal, record.request, []),
+        [],
+      ) ||
+      (record.backend.kind === "configured" && record.settlementState !== "pending") ||
+      !this.activeRequestExecutions.has(record) ||
+      binding.parent !== this ||
+      binding.entry !== record.entry ||
+      binding.custody !== record.custody ||
+      binding.context !== record.policyContext ||
+      binding.reservation !== record.nativeLifetime ||
+      frame?.executionKind !== "request" ||
+      frame !== record.frame ||
+      frame.actual !== record.actual ||
+      frame.request !== record.request ||
+      frame.requestUse !== record.requestUse ||
+      record.producer?.frame !== frame ||
+      record.state !== (this.closing ? "closing" : "running") ||
+      record.admissionClosed !== this.closing ||
+      record.producer.admission !== (this.closing ? "closed" : "open")
+    )
+      throw new TypeError("A response capture requires its original pending request frame");
+
+    this.httpWork.assertRequestUse(record.entry, record.request, record.requestUse);
+    this.assertRequestResponseProductionAdmission(record.requestUse);
 
     return record;
   }
@@ -7371,6 +7440,14 @@ export function runCheckedSourcePlanPreparation<T extends { readonly retired: Pr
   if (typeof prepare !== "function")
     throw new TypeError("A checked source preparation requires its actual fixed call");
 
+  return retainSourcePlan(owner, execution, prepare);
+}
+
+function retainSourcePlan<T extends { readonly retired: Promise<void> }>(
+  owner: Owner<RuntimeServices>,
+  execution: NativeExecutionRecord | undefined,
+  prepare: () => T,
+): T {
   const work =
     execution === undefined
       ? undefined
@@ -8590,6 +8667,71 @@ function checkedOwnerLineageStartsWith(
   );
 }
 
+type RequestSourceBinding = Extract<ServerSourceOwnerBinding, { kind: "request" }>;
+
+interface EmptyResponseCapture {
+  readonly plan: ReturnType<typeof prepareRequiredTransferCapture>;
+  readonly recheck: () => boolean;
+}
+
+function prepareEmptyResponseCapture(
+  owner: Owner<RuntimeServices>,
+  binding: RequestSourceBinding,
+): EmptyResponseCapture | undefined {
+  if (readServerSourceOwnerBinding(owner) !== binding)
+    throw new TypeError("A complete response requires its issued request binding");
+
+  const execution = boundServerExecutions.get(binding.execution);
+
+  if (!execution || execution.executionKind !== "request")
+    throw new TypeError("A complete response requires its original execution");
+
+  if (checkedSourcePopulation(owner).some((entry) => entry.calls.length)) return;
+
+  const check = () => {
+    execution.parent.assertEmptyResponseCapture(owner, binding);
+  };
+  const recheck = prepareReadyCheckedResumeSourceGuard(owner, [], check);
+
+  if (execution.emptyResponseStarted)
+    throw new TypeError("A request can prepare its empty response only once");
+
+  execution.emptyResponseStarted = true;
+
+  // Never run a supplied encoder or provider after close, even on an unexpected SDK call.
+  const refuseValue = (): never => {
+    throw new TypeError("A source-free response cannot transfer a value");
+  };
+  const plan = retainSourcePlan(owner, execution, () =>
+    prepareRequiredTransferCapture({
+      graphs: [],
+      roots: [],
+      positioned: [],
+      streamBindings: [],
+      codec: {
+        encodeValue: refuseValue,
+        encodeFailure: refuseValue,
+        decodeValue: refuseValue,
+        decodeFailure: refuseValue,
+      },
+    }),
+  );
+
+  return { plan, recheck };
+}
+
+type ProofRoots = readonly {
+  readonly owner: Owner<RuntimeServices>;
+  readonly use: CheckedResumeSourceUse;
+  readonly value: unknown;
+}[];
+
+/** @internal Only the complete request path may prepare a fixed source-free capture. */
+export function prepareCheckedResumeSourceProof(
+  scopeOwner: Owner<RuntimeServices>,
+  roots: readonly [],
+  request: RequestSourceBinding,
+): EmptyResponseCapture | undefined;
 /**
  * @internal Snapshot exact reactive issuer receipts alongside the ordinary full-population guard.
  * The returned proof is only source/Owner/execution provenance. Host code must keep it candidate
@@ -8597,12 +8739,19 @@ function checkedOwnerLineageStartsWith(
  */
 export function prepareCheckedResumeSourceProof(
   scopeOwner: Owner<RuntimeServices>,
-  roots: readonly {
-    readonly owner: Owner<RuntimeServices>;
-    readonly use: CheckedResumeSourceUse;
-    readonly value: unknown;
-  }[],
-): PreparedCheckedResumeSourceProof {
+  roots: ProofRoots,
+): PreparedCheckedResumeSourceProof;
+export function prepareCheckedResumeSourceProof(
+  scopeOwner: Owner<RuntimeServices>,
+  roots: ProofRoots,
+  request?: RequestSourceBinding,
+): PreparedCheckedResumeSourceProof | EmptyResponseCapture | undefined {
+  if (request !== undefined) {
+    if (roots.length) throw new TypeError("A source-free response cannot admit checked roots");
+
+    return prepareEmptyResponseCapture(scopeOwner, request);
+  }
+
   for (const root of roots)
     if (
       root.owner.context !== scopeOwner.context ||
@@ -8742,8 +8891,9 @@ function prepareReadyCheckedResumeSourceGuard(
     readonly use: CheckedResumeSourceUse;
     readonly value: unknown;
   }[],
+  checkScope: (owner: Owner<RuntimeServices>) => void = checkedSourceExecutionForOwner,
 ): () => boolean {
-  checkedSourceExecutionForOwner(scopeOwner);
+  checkScope(scopeOwner);
   const population = checkedSourcePopulation(scopeOwner);
   const expected = roots.map((root) => {
     const declaration = checkedSourceDeclaration(root.owner, root.use);
@@ -8880,7 +9030,7 @@ function prepareReadyCheckedResumeSourceGuard(
     if (recheckFailed || current === undefined) return false;
 
     try {
-      checkedSourceExecutionForOwner(scopeOwner);
+      checkScope(scopeOwner);
 
       if (current.length !== population.length) return false;
 
