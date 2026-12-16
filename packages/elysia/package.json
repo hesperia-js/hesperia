@@ -54,7 +54,7 @@
     "@elysia/eden": "1.4.10",
     "@hesperia/compiler": "workspace:*",
     "@hesperia/tooling": "workspace:*",
-    "aeolia": "1.0.0-alpha.1",
+    "aeolia": "1.0.0-alpha.2",
     "hesperia": "workspace:*",
     "typescript": "7.0.2"
   }

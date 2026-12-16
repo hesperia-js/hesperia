@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import remapping, { type SourceMapInput } from "@jridgewell/remapping";
 import { parseSync } from "oxc-parser";
 import type { NodeHandle } from "typescript/unstable/async";
+import { normalizeChannelProjectDefaults } from "hesperia/runtime";
 import {
   decodedMappings,
   generatedPositionFor,
@@ -337,6 +338,7 @@ export async function checkSources(
   root = process.cwd(),
   configuration: ProjectConfiguration = {
     allowUnsafeHTML: false,
+    channelDefaults: normalizeChannelProjectDefaults(),
     mountURL: "/",
     resolutionOverrides: { browser: {} },
   },
@@ -596,6 +598,7 @@ export async function preparePluginEditorWire(
     configuration: {
       allowUnsafeHTML: configuration.allowUnsafeHTML,
       allowUnsafeEmbed: configuration.allowUnsafeEmbed ?? false,
+      channelDefaults: configuration.channelDefaults,
       mountURL: configuration.mountURL,
       resolutionOverrides: configuration.resolutionOverrides,
     },
@@ -1001,6 +1004,7 @@ async function prepareBuildLocalAttempt(
   const startupEmission = emitGeneratedModule(
     browserStartupSource(
       sources.has(configurationEntrypoint),
+      configuration.channelDefaults,
       projectRuntimeModule,
       publicCapture.records.map((record) => record.urlPath),
     ),
@@ -1730,6 +1734,7 @@ async function prepareBuildLocalAttempt(
       ? {
           allowUnsafeHTML: configuration.allowUnsafeHTML,
           allowUnsafeEmbed: configuration.allowUnsafeEmbed ?? false,
+          channelDefaults: configuration.channelDefaults,
           mountURL: configuration.mountURL,
           ...(configuration.target ? { target: configuration.target } : {}),
           resolutionOverrides: configuration.resolutionOverrides,
@@ -1991,6 +1996,7 @@ function styleSemanticKey(
     configuration: {
       allowUnsafeHTML: configuration.allowUnsafeHTML,
       allowUnsafeEmbed: configuration.allowUnsafeEmbed,
+      channelDefaults: configuration.channelDefaults,
       mountURL: configuration.mountURL,
       resolutionOverrides: configuration.resolutionOverrides,
       plugins: configuration.plugins?.map((plugin) => plugin.name),
@@ -3863,7 +3869,7 @@ export async function initProject(destination: string): Promise<void> {
             preview: "hesperia preview",
             check: "hesperia check",
           },
-          dependencies: { hesperia: "1.0.0-alpha.3", aeolia: "1.0.0-alpha.1" },
+          dependencies: { hesperia: "1.0.0-alpha.3", aeolia: "1.0.0-alpha.2" },
           devDependencies: {
             "@hesperia/tooling": "1.0.0-alpha.3",
             typescript: "7.0.2",

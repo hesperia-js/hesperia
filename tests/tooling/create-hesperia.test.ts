@@ -164,7 +164,7 @@ test("creates the default Elysia frontend without installing when requested", as
       "@elysia/eden": "1.4.10",
       "@hesperia/elysia": "1.0.0-alpha.3",
       "@hesperia/hosting": "1.0.0-alpha.3",
-      aeolia: "1.0.0-alpha.1",
+      aeolia: "1.0.0-alpha.2",
       elysia: "1.4.30",
       hesperia: "1.0.0-alpha.3",
     });
@@ -328,7 +328,7 @@ test("--host none creates the frontend-only starter without installing", async (
     };
 
     expect(manifest.dependencies).toStrictEqual({
-      aeolia: "1.0.0-alpha.1",
+      aeolia: "1.0.0-alpha.2",
       hesperia: "1.0.0-alpha.3",
     });
 

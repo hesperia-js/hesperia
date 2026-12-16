@@ -21,8 +21,10 @@ import {
 import type { Binding, MountedApplication } from "../../packages/hesperia/src/runtime/index.ts";
 import type { EmbedProps } from "../../packages/hesperia/src/embed.ts";
 import type { RouteTable } from "../../packages/hesperia/src/routing/route-table.ts";
+import { projectPolicyFor } from "../../packages/hesperia/src/runtime/project-policy.ts";
 import { installHistoryCloneAdapter } from "../routing/history-platform.ts";
 
+const channelDefaults = { sendTimeoutMs: 10_000, maxPendingSends: 64 };
 const windows: Window[] = [];
 const supportedSandboxTokens = new Set([
   "allow-downloads",
@@ -234,7 +236,10 @@ function createHarness(options: HarnessOptions = {}): Harness {
   const definition =
     options.allowUnsafeEmbed === undefined
       ? Root
-      : registerProjectPolicy(Root, { allowUnsafeEmbed: options.allowUnsafeEmbed });
+      : registerProjectPolicy(Root, {
+          allowUnsafeEmbed: options.allowUnsafeEmbed,
+          channelDefaults,
+        });
   const app = mount(target, definition, {}, { onError: (error) => errors.push(error) });
 
   return {
@@ -350,17 +355,27 @@ test("a detached-document Embed publishes its native wrapper and still guards or
 test("root registration is same-identity, idempotent, and rejects conflicts", () => {
   const Root = defineComponent(() => null);
 
-  expect(registerProjectPolicy(Root, { allowUnsafeEmbed: true })).toBe(Root);
+  expect(registerProjectPolicy(Root, { allowUnsafeEmbed: true, channelDefaults })).toBe(Root);
 
-  expect(registerProjectPolicy(Root, { allowUnsafeEmbed: true })).toBe(Root);
+  expect(registerProjectPolicy(Root, { allowUnsafeEmbed: true, channelDefaults })).toBe(Root);
 
-  expect(() => registerProjectPolicy(Root, { allowUnsafeEmbed: false })).toThrow(
+  expect(() => registerProjectPolicy(Root, { allowUnsafeEmbed: false, channelDefaults })).toThrow(
     "conflicting project policies",
   );
 
   expect(() =>
-    registerProjectPolicy(Root, { allowUnsafeEmbed: "true" as unknown as boolean }),
+    registerProjectPolicy(Root, {
+      allowUnsafeEmbed: "true" as unknown as boolean,
+      channelDefaults,
+    }),
   ).toThrow("allowUnsafeEmbed must be a boolean");
+
+  expect(() =>
+    registerProjectPolicy(Root, {
+      allowUnsafeEmbed: true,
+      channelDefaults: { ...channelDefaults, maxPendingSends: 8 },
+    }),
+  ).toThrow("conflicting project policies");
 });
 
 test("missing policy is strict, allow-scripts stays opaque, and sandbox tokens normalize case", () => {
@@ -433,7 +448,7 @@ test("separate roots keep separate project policies and nested registrations can
         "embed",
       ),
     ),
-    { allowUnsafeEmbed: true },
+    { allowUnsafeEmbed: true, channelDefaults },
   );
   const Root = defineComponent((owner) => component(owner, Elevated, {}, "elevated"));
   const nested = mount(
@@ -484,9 +499,12 @@ test("bootstrap installs the compiled shell policy before the shell body runs", 
     children: [],
   } as const;
   const routes: RouteTable = { version: 1, root: pageNode, routes: [pageNode] };
+  let shellRuns = 0;
   const Shell = registerProjectPolicy(
-    defineComponent<{ children: Rendered }>((owner, props) =>
-      element(owner, "html", {}, [
+    defineComponent<{ children: Rendered }>((owner, props) => {
+      shellRuns++;
+
+      return element(owner, "html", {}, [
         element(owner, "head", {}, [element(owner, "title", {}, ["Embed policy test"])]),
         element(owner, "body", {}, [
           component(
@@ -497,20 +515,115 @@ test("bootstrap installs the compiled shell policy before the shell body runs", 
           ),
           props.children(),
         ]),
-      ]),
-    ),
-    { allowUnsafeEmbed: true },
+      ]);
+    }),
+    { allowUnsafeEmbed: true, channelDefaults },
   );
-  const app = await bootstrapApplication(window as unknown as globalThis.Window, {
+  const modules = {
     configuration: () => ({}),
     shell: () => Shell,
     routes: () => routes,
-  });
+  };
+  const conflictingWindow = createWindow();
+
+  conflictingWindow.happyDOM.setURL("https://example.test/");
+  installHistoryCloneAdapter(conflictingWindow as unknown as globalThis.Window);
+
+  await expect(
+    bootstrapApplication(conflictingWindow as unknown as globalThis.Window, modules, {
+      channelDefaults: { ...channelDefaults, maxPendingSends: channelDefaults.maxPendingSends + 1 },
+    }),
+  ).rejects.toMatchObject({ name: "RenderFault", kind: "project-policy-conflict" });
+  expect(shellRuns).toBe(0);
+
+  const app = await bootstrapApplication(window as unknown as globalThis.Window, modules);
   const frame = currentFrame(window.document as unknown as Element);
 
+  expect(shellRuns).toBe(1);
   expect(frame.getAttribute("sandbox")).toBe("allow-same-origin");
 
   app.dispose();
+});
+
+test("bootstrap snapshots generated channel defaults before an unregistered shell renders", async () => {
+  const window = createWindow();
+
+  window.happyDOM.setURL("https://example.test/");
+  installHistoryCloneAdapter(window as unknown as globalThis.Window);
+  window.document.removeChild(window.document.documentElement);
+
+  const Page = defineComponent(() => null);
+  const pageNode = {
+    id: "/",
+    pattern: "/",
+    segments: [],
+    files: {
+      page: { filename: "routes/+page.tsx", load: async () => Page },
+    },
+    children: [],
+  } as const;
+  const routes: RouteTable = { version: 1, root: pageNode, routes: [pageNode] };
+  let observed: ReturnType<typeof projectPolicyFor>["channelDefaults"] | undefined;
+  const Shell = defineComponent<{ children: Rendered }>((owner, props) => {
+    observed = projectPolicyFor(owner).channelDefaults;
+
+    return element(owner, "html", {}, [
+      element(owner, "head", {}, [element(owner, "title", {}, ["Channel defaults"])]),
+      element(owner, "body", {}, [props.children()]),
+    ]);
+  });
+  const modules = {
+    configuration: () => ({}),
+    shell: () => Shell,
+    routes: () => routes,
+  };
+  const browserWindow = window as unknown as globalThis.Window;
+
+  const generated = { sendTimeoutMs: 1250, maxPendingSends: 8 };
+  let getterRan = false;
+  const accessorDefaults = {
+    maxPendingSends: generated.maxPendingSends,
+    get sendTimeoutMs() {
+      getterRan = true;
+      return generated.sendTimeoutMs;
+    },
+  };
+  const invalidDefaults = [
+    [null as unknown as typeof generated, "channels must be an object with own data fields"],
+    [{ ...generated, timeoutMs: 500 }, "channels has an unknown field: timeoutMs"],
+    [accessorDefaults, "Project policy field sendTimeoutMs must not be an accessor"],
+    [
+      { ...generated, sendTimeoutMs: Number.POSITIVE_INFINITY },
+      "channels.sendTimeoutMs must be finite and positive",
+    ],
+    [
+      { ...generated, maxPendingSends: 1.5 },
+      "channels.maxPendingSends must be a positive safe integer",
+    ],
+  ] as const;
+
+  for (const [channelDefaults, message] of invalidDefaults) {
+    await expect(
+      bootstrapApplication(browserWindow, modules, { channelDefaults }),
+    ).rejects.toMatchObject({ name: "RenderFault", kind: "project-policy-value", message });
+    expect(observed).toBeUndefined();
+  }
+
+  expect(getterRan).toBe(false);
+
+  const app = await bootstrapApplication(browserWindow, modules, { channelDefaults: generated });
+
+  try {
+    expect(observed).toStrictEqual({ sendTimeoutMs: 1250, maxPendingSends: 8 });
+    expect(observed).not.toBe(generated);
+
+    generated.sendTimeoutMs = 2500;
+    generated.maxPendingSends = 16;
+
+    expect(observed).toStrictEqual({ sendTimeoutMs: 1250, maxPendingSends: 8 });
+  } finally {
+    app.dispose();
+  }
 });
 
 test("unsupported or unauthorized sandbox tokens fault before either source is assigned", () => {
@@ -545,7 +658,10 @@ test("unsupported or unauthorized sandbox tokens fault before either source is a
       "embed",
     ),
   );
-  const unsupportedRoot = registerProjectPolicy(Unsupported, { allowUnsafeEmbed: true });
+  const unsupportedRoot = registerProjectPolicy(Unsupported, {
+    allowUnsafeEmbed: true,
+    channelDefaults,
+  });
   const unsupported = mount(
     unsupportedTarget as unknown as HTMLElement,
     unsupportedRoot,
@@ -592,7 +708,7 @@ test("missing sandbox token support produces a typed fault instead of a native T
         "embed",
       ),
     ),
-    { allowUnsafeEmbed: true },
+    { allowUnsafeEmbed: true, channelDefaults },
   );
   const app = mount(
     target as unknown as HTMLElement,

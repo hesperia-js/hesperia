@@ -60,6 +60,7 @@
     "@hesperia/language-server": "workspace:*",
     "@hesperia/tooling": "workspace:*",
     "@jridgewell/trace-mapping": "0.3.31",
+    "@opentui/core": "0.6.6",
     "@playwright/test": "1.65.0",
     "@standard-schema/spec": "1.1.0",
     "@stylistic/eslint-plugin": "6.0.1",
@@ -67,7 +68,7 @@
     "@types/node": "22.20.2",
     "@types/ws": "8.18.1",
     "@vscode/vsce": "4.0.0",
-    "aeolia": "1.0.0-alpha.1",
+    "aeolia": "1.0.0-alpha.2",
     "elysia": "1.4.30",
     "graphql": "17.0.2",
     "graphql-ws": "6.4.1",
@@ -90,7 +91,7 @@
     "ws": "8.22.0"
   },
   "overrides": {
-    "aeolia": "1.0.0-alpha.1"
+    "aeolia": "file:./.hesperia/aeolia-e84b2e32/aeolia.tgz"
   },
   "packageManager": "bun@1.4.4"
 }

@@ -16,7 +16,7 @@ bun add @hesperia/elysia@alpha elysia@1.4.30 @elysia/eden@1.4.10
 ```
 
 Use matching `hesperia`, `@hesperia/compiler`, and `@hesperia/tooling` alpha
-packages, with `aeolia@1.0.0-alpha.1` and `typescript@7.0.2`. The
+packages, with `aeolia@1.0.0-alpha.2` and `typescript@7.0.2`. The
 [Elysia guide](https://github.com/hesperia-js/hesperia/blob/main/packages/elysia/docs/elysia.md)
 describes the server host, request shapes, effects, and current transport limits.
 
