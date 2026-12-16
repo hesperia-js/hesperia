@@ -1,4 +1,4 @@
-import { signal, subscribe } from "aeolia";
+import { callQueryWithProgress, normalizeOperationArguments, signal, subscribe } from "aeolia";
 import type {
   Contract,
   ContractApi,
@@ -17,16 +17,31 @@ import type {
   ValueOptions,
   queryOptions,
 } from "aeolia";
-import { RenderFault, type Owner } from "../runtime/owner.ts";
+import { RenderFault, reportFault, type Owner } from "../runtime/owner.ts";
 import { isNonArrayObject, isNonNullObject } from "../utils.ts";
 import { createFeed } from "./feed.ts";
-import { createQueryView } from "./query.ts";
+import { createPreparedQueryView, createQueryView } from "./query.ts";
 import { createTask } from "./task.ts";
-import type { Accessor, Cell, Feed, QueryView, Task, TaskRun } from "./types.ts";
+import type { NativeOperationPolicy } from "../validation/native-operation.ts";
+import { nativeQueryRegistration, type NativeQueryProfile } from "./native-observation.ts";
+import { currentDataBindingEnvironment } from "./environment.ts";
+import { createRegisteredRawQuery } from "./query-binding.ts";
+import type { DerivedQueryView } from "./query-validation.ts";
+import type {
+  Accessor,
+  Cell,
+  Feed,
+  QueryView,
+  Task,
+  TaskRun,
+  ValidationQueryView,
+} from "./types.ts";
 
 type BrandedOperationOptions<Options extends StoreOptions<any> | MutationOptions> = ReturnType<
   typeof queryOptions<Options>
 >;
+type FiniteOperation = Extract<OperationDefinition, { readonly kind: "query" | "mutation" }>;
+type OperationPolicies = ReadonlyMap<FiniteOperation, NativeOperationPolicy>;
 
 /**
  * Owner-bound mutation controller returned by an adapted contract member.
@@ -49,28 +64,58 @@ export type MutationTask<Input, Output> = Omit<Task<Input, Output>, "run"> & {
   readonly run: ((input: Input, options?: MutationOptions) => TaskRun<Output>) &
     ([Input] extends [void | undefined]
       ? (() => TaskRun<Output>) &
-          ((options: MutationOptions | BrandedOperationOptions<MutationOptions>) => TaskRun<Output>)
+          ((
+            options: BrandedOperationOptions<MutationOptions>,
+            overrides?: MutationOptions,
+          ) => TaskRun<Output>)
       : {});
 };
 
 interface MutationInvocation {
   readonly sequence: number;
   readonly version: number;
+  readonly context: Owner["context"];
   handle?: TaskRun<unknown>;
   resetReason?: unknown;
   finished?: boolean;
 }
 
+type RawProfileResult<Source, Output, P, Mode> = Mode extends "input"
+  ? ValidationQueryView<Source, P>
+  : DerivedQueryView<Source, Output, P>;
+
+type RegisteredMember<Input, Source, Output, P, Mode> = Mode extends "observed"
+  ? ((input: Input, options?: StoreOptions<Output>) => ValidationQueryView<Output, P>) &
+      ([Input] extends [void | undefined] ? () => ValidationQueryView<Output, P> : {})
+  : ((input: Input, options?: StoreOptions<Source>) => RawProfileResult<Source, Output, P, Mode>) &
+      ([Input] extends [void | undefined]
+        ? (() => RawProfileResult<Source, Output, P, Mode>) &
+            ((
+              options: BrandedOperationOptions<StoreOptions<Source>>,
+              overrides?: StoreOptions<Source>,
+            ) => RawProfileResult<Source, Output, P, Mode>)
+        : {});
+
 /** Map an Aeolia contract declaration to Hesperia's owner-bound member shape. */
-export type HesperiaMember<D> =
-  D extends QueryDefinition<infer I, infer T, any>
-    ? ((input: I, options?: StoreOptions<T>) => QueryView<T>) &
-        ([I] extends [void | undefined]
-          ? (() => QueryView<T>) &
-              ((
-                options: StoreOptions<T> | BrandedOperationOptions<StoreOptions<T>>,
-              ) => QueryView<T>)
-          : {})
+export type HesperiaMember<D, Validating extends boolean = false> =
+  D extends QueryDefinition<infer I, infer T, any, infer Progress>
+    ? D extends NativeQueryProfile<infer Raw, infer Completed, infer P, infer Mode>
+      ? RegisteredMember<Raw, T, Completed, P, Mode>
+      : ((
+          input: I,
+          options?: StoreOptions<T>,
+        ) => Validating extends true ? ValidationQueryView<T, Progress> : QueryView<T, Progress>) &
+          ([I] extends [void | undefined]
+            ? (() => Validating extends true
+                ? ValidationQueryView<T, Progress>
+                : QueryView<T, Progress>) &
+                ((
+                  options: BrandedOperationOptions<StoreOptions<T>>,
+                  overrides?: StoreOptions<T>,
+                ) => Validating extends true
+                  ? ValidationQueryView<T, Progress>
+                  : QueryView<T, Progress>)
+            : {})
     : D extends MutationDefinition<infer I, infer R>
       ? () => MutationTask<I, R>
       : D extends StreamDefinition<infer I, infer T, any>
@@ -78,12 +123,14 @@ export type HesperiaMember<D> =
         : D extends StoreDefinition<infer T, any>
           ? () => Cell<T>
           : D extends OperationTree
-            ? { readonly [K in keyof D]: HesperiaMember<D[K]> }
+            ? { readonly [K in keyof D]: HesperiaMember<D[K], Validating> }
             : never;
 
 /** Hesperia's owner-bound projection of an Aeolia contract tree. */
-export type HesperiaContractApi<C extends Contract> =
-  C extends Contract<infer T> ? { readonly [K in keyof T]: HesperiaMember<T[K]> } : never;
+export type HesperiaContractApi<C extends Contract, Validating extends boolean = false> =
+  C extends Contract<infer T>
+    ? { readonly [K in keyof T]: HesperiaMember<T[K], Validating> }
+    : never;
 
 /**
  * Adapt the public Aeolia graph API to Hesperia's owner-bound data handles.
@@ -98,12 +145,37 @@ export function createContractApi<C extends Contract>(
   owner: Owner,
   graph: Graph<C>,
   contract: C,
+  policies?: OperationPolicies,
 ): HesperiaContractApi<C> {
   owner.assertActive();
 
   const rawApi = graph.api as ContractApi<C>;
 
-  return buildTree(owner, graph, rawApi, contract.operations) as HesperiaContractApi<C>;
+  return buildTree(owner, graph, rawApi, contract.operations, policies) as HesperiaContractApi<C>;
+}
+
+type InputProjection = (input: unknown) => unknown;
+type OperationBindings = Map<string, (mapInput: InputProjection) => unknown>;
+type QueryArguments = [input?: unknown, options?: StoreOptions<unknown>];
+
+export type BindOperation = (operation: string, mapInput: InputProjection) => unknown;
+
+/** Bind a provider's route projection to members captured on this Owner's API. @internal */
+export function createProviderBinding(owner: Owner, graph: Graph, contract: Contract) {
+  owner.assertActive();
+  const operations: OperationBindings = new Map();
+  const bound = buildTree(owner, graph, graph.api, contract.operations, undefined, operations);
+  const bindOperation: BindOperation = (name, mapInput) => {
+    owner.assertActive();
+    const bind = operations.get(name);
+
+    if (!bind || typeof mapInput !== "function")
+      throw new TypeError("Expected an ordinary bound query or mutation and an input projection");
+
+    return bind(mapInput);
+  };
+
+  return { bound, bindOperation };
 }
 
 function buildTree(
@@ -111,7 +183,9 @@ function buildTree(
   graph: Graph,
   rawApi: unknown,
   declarations: OperationTree,
-): unknown {
+  policies: OperationPolicies | undefined,
+  operations?: OperationBindings,
+): object {
   if (rawApi === null || typeof rawApi !== "object")
     throw new TypeError("Aeolia graph API must be an object");
 
@@ -132,25 +206,109 @@ function buildTree(
     } else if (isQueryDefinition(declaration)) {
       if (typeof member !== "function") throw malformedMember(property);
 
-      result[property] = (...args: [input?: unknown, options?: StoreOptions<unknown>]) => {
+      const query = (args: QueryArguments, mapInput?: InputProjection) => {
         owner.assertActive();
 
         const queryMember = member as (
           ...args: [input?: unknown, options?: StoreOptions<unknown>]
         ) => QueryStore<unknown>;
+
+        const registration = nativeQueryRegistration(declaration);
+
+        if (registration) {
+          if (mapInput) throw new TypeError("Registered queries require their authored input");
+          const environment = currentDataBindingEnvironment(owner.context);
+
+          return createRegisteredRawQuery(
+            owner,
+            graph,
+            queryMember,
+            args,
+            registration,
+            environment,
+          );
+        }
+
+        const policy = policies?.get(declaration);
+
+        if (mapInput) {
+          const assertPreparing = queryInputGuard(owner, graph);
+          const call = normalizeOperationArguments("query", args[0], args[1], assertPreparing);
+          const options = call.options as StoreOptions<unknown> | undefined;
+          const input = mapInput(call.input);
+
+          assertPreparing();
+          const acquire = (assertCurrent: () => void) =>
+            callQueryWithProgress(queryMember, [input, options], [], assertCurrent);
+          const store = acquire(assertPreparing);
+
+          return createQueryView(owner, graph, store, () => {
+            owner.assertActive();
+            acquire(queryInputGuard(owner, graph));
+          });
+        }
+
+        if (policy) {
+          const assertPreparing = queryInputGuard(owner, graph);
+          const call = normalizeOperationArguments("query", args[0], args[1], assertPreparing);
+          const options = call.options as StoreOptions<unknown> | undefined;
+          const callerSignal = options?.abortSignal;
+
+          assertPreparing();
+
+          return createPreparedQueryView(
+            owner,
+            graph,
+            (track) => policy.prepare(call.input, track),
+            (input, _receipt, progressCohort, acquisitionCurrent) => {
+              const preparedArgs: [input: unknown, options: StoreOptions<unknown> | undefined] = [
+                input,
+                options,
+              ];
+              const store = progressCohort.length
+                ? callQueryWithProgress(
+                    queryMember,
+                    preparedArgs,
+                    progressCohort,
+                    acquisitionCurrent,
+                  )
+                : queryMember(...preparedArgs);
+
+              return {
+                store,
+                recover: () => {
+                  queryMember(...preparedArgs);
+                },
+              };
+            },
+            callerSignal,
+          );
+        }
+
         const store = queryMember(...args);
 
         return createQueryView(owner, graph, store, () => {
           queryMember(...args);
         });
       };
+
+      result[property] = (...args: QueryArguments) => query(args);
+
+      if (operations && !nativeQueryRegistration(declaration))
+        operations.set(
+          property,
+          (mapInput) =>
+            (...args: QueryArguments) =>
+              query(args, mapInput),
+        );
     } else if (isMutationDefinition(declaration)) {
       if (typeof member !== "function") throw malformedMember(property);
 
-      result[property] = () => {
+      const policy = policies?.get(declaration);
+
+      const mutation = (mapInput?: InputProjection) => {
         type Invocation = {
-          readonly input: unknown;
-          readonly options?: MutationOptions;
+          readonly args: [input?: unknown, options?: MutationOptions];
           readonly record: MutationInvocation;
         };
 
@@ -171,24 +329,94 @@ function buildTree(
             (invocation) => {
               const { record } = invocation;
 
-              if (record.resetReason !== undefined || record.version !== graph.resetVersion.get()) {
-                throw record.resetReason ?? cancellationReason();
-              }
+              const assertAttempt = (): void => {
+                owner.assertActive();
+                if (taskSignal.aborted) throw taskSignal.reason ?? cancellationReason();
 
-              const linked = linkAbortSignals(taskSignal, invocation.options?.abortSignal);
+                if (
+                  latest !== record ||
+                  owner.context !== record.context ||
+                  record.resetReason !== undefined ||
+                  record.version !== graph.resetVersion.get()
+                )
+                  throw record.resetReason ?? cancellationReason();
+              };
+
+              assertAttempt();
+              const call = normalizeOperationArguments(
+                "mutation",
+                invocation.args[0],
+                invocation.args[1],
+                assertAttempt,
+              );
+              const options = call.options as MutationOptions | undefined;
+              const callerSignal = isNonArrayObject(options) ? options.abortSignal : undefined;
+
+              assertAttempt();
+
+              if (
+                callerSignal !== undefined &&
+                !acceptsMutationAbortSignal(callerSignal, assertAttempt)
+              )
+                throw new TypeError("Invalid mutation options.");
+
+              const linked = linkAbortSignals(taskSignal, callerSignal, assertAttempt, (reason) =>
+                reportMutationListenerCleanup(owner, record, reason),
+              );
+
+              const assertCurrent = (): void => {
+                assertAttempt();
+                if (linked.signal.aborted) throw linked.signal.reason ?? cancellationReason();
+              };
+
+              const dispatch = (input: unknown): Promise<unknown> => {
+                assertAttempt();
+
+                // Preserve invalid containers for the native member's own validation.
+                const operationOptions =
+                  options === undefined || isNonArrayObject(options)
+                    ? { optimistic: options?.optimistic, abortSignal: linked.signal }
+                    : options;
+
+                assertAttempt();
+                const operation = (
+                  member as (value: unknown, callOptions: unknown) => Promise<unknown>
+                )(input, operationOptions);
+
+                return rejectOnAbort(
+                  operation,
+                  callerSignal === undefined ? undefined : linked.signal,
+                );
+              };
 
               try {
-                const operationOptions =
-                  invocation.options === undefined
-                    ? { abortSignal: linked.signal }
-                    : { ...invocation.options, abortSignal: linked.signal };
-                const operation = (
-                  member as (value: unknown, callOptions: MutationOptions) => Promise<unknown>
-                )(invocation.input, operationOptions);
+                if (policy === undefined) {
+                  if (!mapInput) return dispatch(call.input).finally(linked.stop);
+                  assertAttempt();
+                  const input = mapInput(call.input);
 
-                return rejectOnAbort(operation, invocation.options?.abortSignal).finally(
-                  linked.stop,
+                  assertAttempt();
+                  return dispatch(input).finally(linked.stop);
+                }
+
+                assertCurrent();
+                const prepared = policy.prepare(call.input, (completion) =>
+                  owner.onRelease(() => completion),
                 );
+                const dispatchPrepared = (input: unknown): Promise<unknown> => {
+                  assertCurrent();
+                  return dispatch(input);
+                };
+                let operation: Promise<unknown>;
+
+                if (isPreparedPromise(prepared)) {
+                  const preparation = Promise.resolve(prepared);
+
+                  void preparation.catch(() => undefined);
+                  operation = rejectOnAbort(preparation, linked.signal).then(dispatchPrepared);
+                } else operation = dispatchPrepared(prepared);
+
+                return operation.finally(linked.stop);
               } catch (error) {
                 linked.stop();
 
@@ -257,17 +485,10 @@ function buildTree(
         };
 
         const run = (...args: [input?: unknown, options?: MutationOptions]) => {
-          let [input, options] = args;
-
           owner.assertActive();
 
           if (owner.executingBody)
             throw new RenderFault("task-body", "Task dispatch is forbidden in a component body");
-
-          if (args.length < 2 && options === undefined && hasMutationOptionsLikeField(input)) {
-            options = input as MutationOptions;
-            input = undefined;
-          }
 
           const previous = latest;
 
@@ -282,10 +503,11 @@ function buildTree(
           const record: MutationInvocation = {
             sequence: ++sequence,
             version: graph.resetVersion.get(),
+            context: owner.context,
           };
 
           latest = record;
-          const handle = task.run({ input, options, record });
+          const handle = task.run({ args, record });
 
           record.handle = handle;
 
@@ -312,6 +534,9 @@ function buildTree(
 
         return Object.freeze({ ...task, value, run });
       };
+
+      result[property] = () => mutation();
+      operations?.set(property, (mapInput) => () => mutation(mapInput));
     } else if (isStreamDefinition(declaration)) {
       if (typeof member !== "function") throw malformedMember(property);
 
@@ -323,13 +548,33 @@ function buildTree(
           graph.resetVersion,
         );
     } else if (isOperationTree(declaration)) {
-      result[property] = buildTree(owner, graph, member, declaration);
+      result[property] = buildTree(owner, graph, member, declaration, policies);
     } else {
       throw malformedMember(property);
     }
   }
 
   return Object.freeze(result);
+}
+
+function queryInputGuard(owner: Owner, graph: Graph): () => void {
+  const context = owner.context;
+  const version = graph.resetVersion.get();
+
+  return () => {
+    owner.assertActive();
+
+    if (owner.context !== context || graph.resetVersion.get() !== version)
+      throw new RenderFault("query-reset-expired", "Query input validation was superseded");
+  };
+}
+
+function isPreparedPromise<T>(value: T | PromiseLike<T>): value is PromiseLike<T> {
+  return (
+    value !== null &&
+    (typeof value === "object" || typeof value === "function") &&
+    typeof Reflect.get(value, "then") === "function"
+  );
 }
 
 function createCellView<T>(owner: Owner, store: Store<T>): Cell<T> {
@@ -384,7 +629,9 @@ function isStoreDefinition(value: unknown): value is StoreDefinition<unknown> {
   return isNonNullObject(value) && (value as { kind?: unknown }).kind === "store";
 }
 
-function isQueryDefinition(value: unknown): value is QueryDefinition<unknown, unknown, string> {
+function isQueryDefinition(
+  value: unknown,
+): value is QueryDefinition<unknown, unknown, string, any> {
   return isOperationDefinition(value) && value.kind === "query";
 }
 
@@ -396,13 +643,6 @@ function isStreamDefinition(value: unknown): value is StreamDefinition<unknown, 
   return isOperationDefinition(value) && value.kind === "stream";
 }
 
-function hasMutationOptionsLikeField(value: unknown): value is object {
-  return (
-    isNonArrayObject(value) &&
-    ["abortSignal", "optimistic"].some((field) => Object.hasOwn(value, field))
-  );
-}
-
 function malformedMember(property: string): RenderFault {
   return new RenderFault(
     "contract",
@@ -410,9 +650,39 @@ function malformedMember(property: string): RenderFault {
   );
 }
 
+// Match Aeolia's portable signal check before replacing it with the linked signal.
+function acceptsMutationAbortSignal(
+  value: unknown,
+  assertCurrent: () => void,
+): value is AbortSignal {
+  if (!isNonNullObject(value) && typeof value !== "function") return false;
+
+  const read = (field: keyof AbortSignal): unknown => {
+    const member: unknown = Reflect.get(value, field);
+
+    assertCurrent();
+
+    return member;
+  };
+
+  if (typeof read("aborted") !== "boolean") return false;
+
+  const onabort = read("onabort");
+
+  return (
+    (onabort === null || typeof onabort === "function") &&
+    typeof read("addEventListener") === "function" &&
+    typeof read("removeEventListener") === "function" &&
+    typeof read("dispatchEvent") === "function" &&
+    typeof read("throwIfAborted") === "function"
+  );
+}
+
 function linkAbortSignals(
   primary: AbortSignal,
   secondary: AbortSignal | undefined,
+  assertCurrent: () => void,
+  reportCleanupFailure: (reason: unknown) => void,
 ): {
   readonly signal: AbortSignal;
   readonly stop: () => void;
@@ -420,42 +690,94 @@ function linkAbortSignals(
   if (secondary === undefined) return { signal: primary, stop: () => undefined };
 
   const controller = new AbortController();
+  const listeners: Array<() => void> = [];
   let active = true;
 
   const forward = (source: AbortSignal): void => {
-    if (!controller.signal.aborted) controller.abort(source.reason);
+    if (active && !controller.signal.aborted) controller.abort(source.reason);
   };
 
   const onPrimary = (): void => forward(primary);
-
   const onSecondary = (): void => forward(secondary);
+  const stop = (): void => {
+    if (!active) return;
 
-  primary.addEventListener("abort", onPrimary, { once: true });
+    active = false;
 
-  secondary.addEventListener("abort", onSecondary, { once: true });
-
-  if (primary.aborted) onPrimary();
-  else if (secondary.aborted) onSecondary();
-
-  return {
-    signal: controller.signal,
-    stop: () => {
-      if (!active) return;
-
-      active = false;
-
-      primary.removeEventListener("abort", onPrimary);
-
-      secondary.removeEventListener("abort", onSecondary);
-    },
+    for (const remove of listeners) {
+      try {
+        remove();
+      } catch (reason) {
+        reportCleanupFailure(reason);
+      }
+    }
   };
+
+  try {
+    const addSecondary = secondary.addEventListener;
+
+    assertCurrent();
+
+    // Registration can throw after adding the listener.
+    listeners.push(() => primary.removeEventListener("abort", onPrimary));
+    primary.addEventListener("abort", onPrimary, { once: true });
+    assertCurrent();
+
+    listeners.push(() => secondary.removeEventListener("abort", onSecondary));
+    Reflect.apply(addSecondary, secondary, ["abort", onSecondary, { once: true }]);
+    assertCurrent();
+
+    if (primary.aborted) onPrimary();
+    else {
+      const aborted = secondary.aborted;
+
+      assertCurrent();
+
+      if (aborted) onSecondary();
+    }
+
+    assertCurrent();
+    return { signal: controller.signal, stop };
+  } catch (reason) {
+    stop();
+
+    throw reason;
+  }
+}
+
+function reportMutationListenerCleanup(
+  owner: Owner,
+  invocation: MutationInvocation,
+  reason: unknown,
+): void {
+  // The task can finish synchronously before its handle is assigned.
+  queueMicrotask(() => {
+    const report = () => {
+      try {
+        reportFault(owner, reason);
+      } catch (reportingFailure) {
+        console.error(
+          new AggregateError(
+            [reason, reportingFailure],
+            "Mutation listener cleanup reporting failed",
+            {
+              cause: reason,
+            },
+          ),
+        );
+      }
+    };
+
+    if (invocation.handle === undefined) report();
+    else void invocation.handle.then(report, report);
+  });
 }
 
 function rejectOnAbort<T>(operation: PromiseLike<T>, signal: AbortSignal | undefined): Promise<T> {
   if (signal === undefined) return Promise.resolve(operation);
 
   if (signal.aborted) {
-    // The mutation can abort the caller before returning its original operation.
+    // The dispatched operation can still reject after synchronous cancellation.
     void Promise.resolve(operation).catch(() => undefined);
 
     return Promise.reject(signal.reason ?? cancellationReason());

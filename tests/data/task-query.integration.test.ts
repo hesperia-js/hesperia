@@ -403,6 +403,8 @@ describe("owner-bound data primitives", () => {
       expect(accessor()).toBe("ready");
 
       graph.dispose();
+      // Join work that can still hold the Store after logical disposal.
+      await graph.retire();
 
       return {
         reference: new WeakRef(store),
@@ -411,7 +413,6 @@ describe("owner-bound data primitives", () => {
     })();
 
     const heapUsedAfterGc: number[] = [];
-    let collected = false;
 
     for (let attempt = 0; attempt < 10; attempt++) {
       await new Promise<void>((resolve) => setImmediate(resolve));
@@ -419,11 +420,10 @@ describe("owner-bound data primitives", () => {
       Bun.gc(true);
 
       heapUsedAfterGc.push(process.memoryUsage().heapUsed);
-
-      collected = reference.deref() === undefined;
-
-      if (collected) break;
     }
+
+    // A successful deref keeps its target alive for the rest of the job.
+    const collected = reference.deref() === undefined;
 
     if (!collected) {
       console.error(
@@ -439,6 +439,7 @@ describe("owner-bound data primitives", () => {
       );
     }
 
+    expect(current.state).toBe("mounted");
     expect(collected).toBe(true);
   });
 
@@ -697,10 +698,14 @@ describe("owner-bound data primitives", () => {
     const current = owner();
     let reject!: (reason: unknown) => void;
     const failure = new Error("query failed");
+    let attempts = 0;
     const query = createQuery({
       name: "data.recovery-order",
       key: () => "data/recovery-order",
-      fetch: () => new Promise<string>((_resolve, fail) => (reject = fail)),
+      fetch: () =>
+        ++attempts === 1
+          ? new Promise<string>((_resolve, fail) => (reject = fail))
+          : Promise.resolve("recovered by the provider"),
     });
     const graph = createGraph({
       contract: defineContract({ namespace: "data", operations: { query } }),
@@ -713,10 +718,14 @@ describe("owner-bound data primitives", () => {
 
     await expect(waiting).rejects.toBe(failure);
 
+    const removal = new Error("owner removed during recovery");
+    let disposal: Promise<void> | undefined;
     const failedView = createQueryView(current, graph, store as QueryStore<string>, () => {
       expect(store.status.get()).toBe("failed");
 
       store.set("recovered synchronously");
+      // If the wait is still attached, disposal will replace the original failure.
+      disposal = current.dispose(removal);
     });
 
     await expect(Promise.resolve(failedView)).rejects.toStrictEqual({
@@ -724,9 +733,17 @@ describe("owner-bound data primitives", () => {
       error: failure,
     });
 
-    expect(store.status.get()).toBe("ready");
-
+    expect(current.signal.reason).toBe(removal);
+    expect(disposal).toBeDefined();
+    await disposal;
     expect(store.value.get()).toBe("recovered synchronously");
+    expect(store.status.get()).toBe("failed");
+    expect(store.error.get()).toBe(failure);
+
+    await store.revalidate();
+    expect(attempts).toBe(2);
+    expect(store.status.get()).toBe("ready");
+    expect(store.value.get()).toBe("recovered by the provider");
 
     graph.dispose();
   });
