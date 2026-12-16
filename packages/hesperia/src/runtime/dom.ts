@@ -5069,7 +5069,7 @@ export function prepareTree(owner: Owner, render: () => Rendered): PreparedTree 
 
           if (document.documentElement) document.replaceChild(html, document.documentElement);
           else document.appendChild(html);
-        } else target.appendChild(fragment);
+        } else append(target, fragment, fragment.ownerDocument, owner);
 
         installed = true;
 

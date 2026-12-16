@@ -427,48 +427,18 @@ test("packed hosting serves legacy mounts and renders a browser/static capture i
       await page.close();
     }
 
+    const recordPath = join(application, ".hesperia", "build", "hesperia-build.json");
+    const legacyRecord = await readFile(recordPath);
+
     preview = Bun.spawn(previewCommand, previewOptions);
 
-    const previewURL = await readPreviewURL(preview);
-
-    const previewDocument = await fetch(new URL("/dashboard/early", previewURL), {
-      headers: { accept: "text/html" },
-    });
-
-    expect(previewDocument.status).toBe(200);
-
-    expect(await previewDocument.text()).toContain(
-      '<script type="module" crossorigin="anonymous" src="/dashboard/_hesperia/startup.js">',
+    await expect(readPreviewURL(preview)).rejects.toThrow(
+      "missing-production-target: This legacy targetless build requires an explicit production target and a rebuild before preview.",
     );
-
-    for (const path of ["/hesperia-build.json", "/src/routes/+route.ts", "/package.json"]) {
-      expect(
-        (
-          await fetch(new URL(path, previewURL), {
-            headers: { accept: "application/json" },
-          })
-        ).status,
-      ).toBe(404);
-    }
-
-    for (const path of [
-      "/dashboard/hesperia-build.json",
-      "/dashboard/src/routes/+route.ts",
-      "/dashboard/package.json",
-      "/dashboard/.hesperia/build/hesperia-build.json",
-    ]) {
-      expect(
-        (
-          await fetch(new URL(path, previewURL), {
-            headers: { accept: "application/json" },
-          })
-        ).status,
-      ).toBe(404);
-    }
-
-    preview.kill();
-    await preview.exited;
+    expect(await preview.exited).toBe(1);
     preview = undefined;
+
+    expect(await readFile(recordPath)).toEqual(legacyRecord);
 
     await writeFile(
       join(application, "src/routes/+route.ts"),
@@ -479,9 +449,6 @@ export default route({ guard, render: {
   ssg: "forbidden", hydration: "forbidden",
 } });`,
     );
-
-    const recordPath = join(application, ".hesperia", "build", "hesperia-build.json");
-    const legacyRecord = await readFile(recordPath);
 
     await expect(run(application, cli, "build")).rejects.toThrow(migrationError);
 
@@ -506,6 +473,41 @@ export default route({ guard, render: {
     preview = Bun.spawn(previewCommand, previewOptions);
 
     const targetedURL = await readPreviewURL(preview);
+    const previewDocument = await fetch(new URL("/dashboard/early", targetedURL), {
+      headers: { accept: "text/html" },
+    });
+
+    expect(previewDocument.status).toBe(200);
+
+    expect(await previewDocument.text()).toContain(
+      '<script type="module" crossorigin="anonymous" src="/dashboard/_hesperia/startup.js">',
+    );
+
+    for (const path of ["/hesperia-build.json", "/src/routes/+route.ts", "/package.json"]) {
+      expect(
+        (
+          await fetch(new URL(path, targetedURL), {
+            headers: { accept: "application/json" },
+          })
+        ).status,
+      ).toBe(404);
+    }
+
+    for (const path of [
+      "/dashboard/hesperia-build.json",
+      "/dashboard/src/routes/+route.ts",
+      "/dashboard/package.json",
+      "/dashboard/.hesperia/build/hesperia-build.json",
+    ]) {
+      expect(
+        (
+          await fetch(new URL(path, targetedURL), {
+            headers: { accept: "application/json" },
+          })
+        ).status,
+      ).toBe(404);
+    }
+
     const missing = await fetch(new URL("/dashboard/missing-targeted-route", targetedURL), {
       headers: { accept: "text/html" },
     });

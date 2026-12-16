@@ -116,6 +116,7 @@ export {
   verifyNativePairedClosureRecords,
 } from "../native-closure-record.ts";
 export type { NativeClosureBrowserCapture } from "../native-closure-record.ts";
+export { assertNodeRuntimeEmission } from "../native-closure-output.ts";
 export { verifyNativeFrameworkCapture } from "../native-framework-capture.ts";
 export { rewriteNativeWorkerdSpecifiers } from "../native-module-closure.ts";
 export type { VerifiedNativeFrameworkCaptureV1 } from "../native-framework-capture.ts";

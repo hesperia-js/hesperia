@@ -298,9 +298,16 @@ assert.ok(Object.isFrozen(selection));
 assert.equal(selection.name, "@hesperia/graphql/browser-build");
 
 const anchor = join(appRoot, "hesperia.config.ts");
+const language = installedEntry("graphql");
+const languageRoot = language.root;
+
+assert.equal(
+  dirname(language.entry),
+  developmentCondition ? join(languageRoot, "__dev__") : languageRoot,
+);
+
 const dependencyInputs = await selection.prepareBrowserInputs(anchor);
 const apolloRoot = installedEntry("@apollo/client").root;
-const languageRoot = installedEntry("graphql").root;
 const expectedInputs = new Set([
   join(apolloRoot, "utilities/internal/globals/global.js"),
   join(apolloRoot, "cache/inmemory/writeToStore.js"),

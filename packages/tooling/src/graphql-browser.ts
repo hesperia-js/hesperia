@@ -53,6 +53,19 @@ async function selectionEvidence(root: string, entry: string): Promise<string> {
   return `selected=${profile(selected)} configProbe=${configProbe} worker=${await probe(false)}`;
 }
 
+/** Use the config's bare request only when it identifies the application's exact file. */
+async function matchesAppEntry(entry: string, applicationURL: string): Promise<boolean> {
+  try {
+    const workerURL = import.meta.resolve(specifier);
+
+    if (workerURL !== applicationURL) return false;
+
+    return (await realpath(fileURLToPath(workerURL))) === entry;
+  } catch {
+    return false;
+  }
+}
+
 /** Select the configured adapter from the application's own package graph. */
 export async function selectGraphQLBrowserInputs(
   root: string,
@@ -64,7 +77,11 @@ export async function selectGraphQLBrowserInputs(
   if (selections.length !== 1) throw new TypeError("Select the GraphQL browser build only once");
 
   const entry = await realpath(Bun.resolveSync(specifier, root));
-  const adapter = (await import(pathToFileURL(entry).href)) as {
+  const applicationURL = pathToFileURL(entry).href;
+  const bare = process.platform === "win32" && (await matchesAppEntry(entry, applicationURL));
+  const adapter = (
+    bare ? await import("@hesperia/graphql/browser-build") : await import(applicationURL)
+  ) as {
     readonly graphqlBrowser: () => BrowserBuild;
   };
   const selected = adapter.graphqlBrowser();
@@ -81,11 +98,12 @@ export async function selectGraphQLBrowserInputs(
   }
 
   if (!same || frozen !== true) {
+    const request = bare ? "bare" : "application-url";
     const evidence = await selectionEvidence(root, entry).catch(() => "resolution=unavailable");
 
     throw new TypeError(
       "The GraphQL browser build must come from the application's adapter " +
-        `(same=${same} frozen=${frozen} ${evidence})`,
+        `(same=${same} frozen=${frozen} request=${request} ${evidence})`,
     );
   }
 

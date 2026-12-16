@@ -1,4 +1,5 @@
-import { isAbsolute, resolve } from "node:path";
+import { realpathSync } from "node:fs";
+import { basename, isAbsolute, relative, resolve } from "node:path";
 import { compile } from "@hesperia/compiler";
 import { createHost } from "../../packages/hosting/src/index.ts";
 import { prepareBuild, ProjectError } from "../../packages/tooling/src/project.ts";
@@ -416,6 +417,16 @@ const startupJournal = createBrowserCssStartupJournal("fixture-server");
 startupJournal.mark("fixture-body-enter");
 
 const browserCoverageBuildPlugin = createBrowserCssCoverageBuildPlugin();
+const browserFixtureDirectory = resolve(import.meta.dir, "fixtures");
+const browserFixtureDevelopmentDist = realpathSync(
+  resolve(import.meta.dir, "../../packages/hesperia/dist/development"),
+);
+const routeHostFixtures = new Set([
+  "async.fixture.mts",
+  "blob-attributes.fixture.mts",
+  "event-options-cache.fixture.mts",
+  "route-host.fixture.mts",
+]);
 
 startupJournal.mark("initial-build-begin");
 
@@ -443,11 +454,38 @@ const built = await Bun.build({
   target: "browser",
   format: "esm",
   sourcemap: "inline",
+  metafile: true,
   plugins: [
     {
       name: "hesperia-browser-fixtures",
 
       setup(builder) {
+        // The fixtures use the common declarations, but the browser build selects
+        // development through the public Runtime export. Join the private helpers
+        // to that same component registry without redirecting the public imports.
+        builder.onResolve(
+          {
+            filter:
+              /^\.\.\/\.\.\/\.\.\/packages\/hesperia\/dist\/(?:runtime\/(?:dom|error-boundary)|routing\/route-host)\.js$/u,
+            namespace: "file",
+          },
+          ({ importer, path }) => {
+            if (!importer) return;
+
+            const fixture = relative(browserFixtureDirectory, resolve(importer));
+            const helper = path.slice("../../../packages/hesperia/dist/".length);
+
+            if (
+              helper === "runtime/error-boundary.js"
+                ? fixture !== "error-boundary.fixture.mts"
+                : !routeHostFixtures.has(fixture)
+            )
+              return;
+
+            return { path: resolve(browserFixtureDevelopmentDist, helper), namespace: "file" };
+          },
+        );
+
         builder.onLoad({ filter: /\.tsx$/u }, async ({ path }) => {
           const result = await compile(await Bun.file(path).text(), {
             filename: path,
@@ -553,6 +591,77 @@ if (
   !graphqlOutput
 )
   throw new Error("The browser fixture build produced no entry point");
+
+const observedFixtureOutputs = new Set(
+  [
+    output,
+    asyncOutput,
+    eventOptionsCacheOutput,
+    routeHostOutput,
+    blobAttributesOutput,
+    errorBoundaryOutput,
+  ].map((artifact) => basename(artifact.path)),
+);
+const runtimeGraphInput =
+  /(?:^|\/)(?:runtime\/(?:components|dom|index|compiler-runtime|error-boundary)|routing\/(?:route-host|index))\.[cm]?[jt]s$/u;
+const registrationInput = /(?:^|\/)(?:Async|EventCache|RouteLayouts|ErrorViews|counter)\.tsx$/u;
+const runtimeSpecifier = /^hesperia(?:\/(?:runtime|routing|internal\/compiler-runtime))?$/u;
+
+function isObservedFixtureInput(path: string): boolean {
+  const normalized = path.replaceAll("\\", "/");
+
+  return (
+    runtimeGraphInput.test(normalized) ||
+    registrationInput.test(normalized) ||
+    observedFixtureOutputs.has(basename(normalized).replace(/\.mts$/u, ".js"))
+  );
+}
+
+function fixtureInputRealpath(path: string): string | null {
+  try {
+    return realpathSync(resolve(path));
+  } catch {
+    return null;
+  }
+}
+
+try {
+  const metadata = built.metafile;
+  const graphs = Object.entries(metadata?.outputs ?? {})
+    .filter(([path]) => observedFixtureOutputs.has(basename(path)))
+    .map(([path, { entryPoint, bytes, inputs }]) => ({
+      path,
+      entryPoint,
+      bytes,
+      inputs: Object.entries(inputs)
+        .filter(([input]) => isObservedFixtureInput(input))
+        .map(([input, { bytesInOutput }]) => ({
+          input,
+          realpath: fixtureInputRealpath(input),
+          bytesInOutput,
+          imports: metadata?.inputs[input]?.imports.filter(
+            ({ path, original }) =>
+              isObservedFixtureInput(path) ||
+              runtimeSpecifier.test(path) ||
+              (original !== undefined && runtimeSpecifier.test(original)),
+          ),
+        })),
+    }));
+
+  console.error(
+    "Browser fixture Runtime graph",
+    JSON.stringify({
+      bunVersion: Bun.version,
+      cwd: process.cwd(),
+      coverage: browserCssCoverageEnabled,
+      metafile: metadata !== undefined,
+      selectedOutputs: [...observedFixtureOutputs],
+      graphs,
+    }),
+  );
+} catch (error) {
+  console.error("Browser fixture Runtime graph observation failed", error);
+}
 
 const importedMarkupRoot = resolve(import.meta.dir, "fixtures/imported-markup");
 

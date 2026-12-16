@@ -365,7 +365,33 @@ async function main(): Promise<void> {
     if (existsSync(modules)) dependencyPaths.push(modules);
   }
 
+  const postcssPackage = join("packages", "postcss");
+
+  // The Elysia owner runs analyze-project.test.ts against the workspace source.
+  if (selection === "elysia") {
+    dependencyPaths.push(join(ordinary, postcssPackage, "node_modules"));
+  }
+
   const dependencies = copyDependencyTrees(ordinary, stage, dependencyPaths);
+
+  if (selection === "elysia") {
+    const stockImporter = join(ordinary, postcssPackage, "src");
+    const stagedImporter = join(stage, postcssPackage, "src");
+
+    for (const dependency of ["postcss", "@jridgewell/trace-mapping"]) {
+      const stockEntry = realpathSync(Bun.resolveSync(dependency, stockImporter));
+      const stagedEntry = realpathSync(Bun.resolveSync(dependency, stagedImporter));
+
+      if (
+        !inside(ordinary, stockEntry) ||
+        stagedEntry !== resolve(stage, relative(ordinary, stockEntry)) ||
+        !readFileSync(stagedEntry).equals(readFileSync(stockEntry))
+      ) {
+        throw new Error(`Isolated Native worker PostCSS dependency changed: ${dependency}`);
+      }
+    }
+  }
+
   const input = await previewArchive(ordinary, "1.0.0-alpha.2");
   const staged = resolve(stage, previewLocator);
 

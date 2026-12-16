@@ -271,8 +271,8 @@ const SELECTED_NEUTRAL_SOURCE_PINS: readonly SelectedNeutralSourcePin[] = Object
   {
     packageName: "@hesperia/tooling",
     sourcePath: "cli-startup.ts",
-    bytes: 56512,
-    sha256: "4C305D6A8F2EAA6BEB3D484A12F979A8AA94B9C11816A82EDC7F032BB2CD79A5",
+    bytes: 57064,
+    sha256: "44BECD02312846C829D8FFE8A501664BA25B7B2F298A666019DC4F9F6D82A94D",
   },
   {
     packageName: "@hesperia/tooling",
@@ -289,14 +289,14 @@ const SELECTED_NEUTRAL_SOURCE_PINS: readonly SelectedNeutralSourcePin[] = Object
   {
     packageName: "@hesperia/tooling",
     sourcePath: "project-worker-client.ts",
-    bytes: 248852,
-    sha256: "6A3A712949963BA56B364E90648F463CD40B2FC8C92021B8D2C414E9B9C7121E",
+    bytes: 258819,
+    sha256: "5D7459DA5790096D057D170F28B510286CDB3486DDC7AE8A5531537E73AE3FC5",
   },
   {
     packageName: "@hesperia/tooling",
     sourcePath: "project-worker.ts",
-    bytes: 25076,
-    sha256: "8C485CA0236F79317772F5C04A8570AA15C423451D442188DC02295069F52425",
+    bytes: 26238,
+    sha256: "1BC61E5B4B860FBDABB6101096E812F142A66DFE992B9CAE62F9B308F4BEABCE",
   },
   {
     packageName: "create-hesperia",

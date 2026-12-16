@@ -6843,6 +6843,30 @@ test(
 
     expect(serving.hosting.standaloneMountURL).toBe("/dashboard");
 
+    const recordPath = join(application, ".hesperia", "build", "hesperia-build.json");
+    const legacyRecord = await guardedOperation(privateTestGuard, () => readFile(recordPath));
+    const { assetDirectory } = JSON.parse(legacyRecord.toString("utf8")) as {
+      readonly assetDirectory: string;
+    };
+    const preloadBytes = await guardedOperation(privateTestGuard, () =>
+      readFile(
+        join(hostingFixtures, "v1-capture-http", assetDirectory, "browser-module-preloads.json"),
+      ),
+    );
+    const preload = serving.hosting.assets.find(
+      (asset) => asset.path === "/assets/browser-module-preloads.json",
+    );
+
+    expect(preload?.sha256).toBe(sha256(preloadBytes));
+
+    const manifest = JSON.parse(preloadBytes.toString("utf8")) as {
+      readonly version: number;
+      readonly imports: Readonly<Record<string, readonly string[]>>;
+    };
+
+    expect(manifest.version).toBe(2);
+    expect(manifest.imports).toBeDefined();
+
     const mounts = [
       { url: serving.rootURL, mount: "", path: "/early" },
       { url: serving.dashboardURL, mount: "/dashboard", path: "/dashboard/early" },
@@ -6872,7 +6896,7 @@ test(
       };
 
       expect(await wrapper.text()).toContain(
-        `await start(${JSON.stringify(fixture.mount || "/")}, ${JSON.stringify(generatedAssets)});`,
+        `await start(${JSON.stringify(fixture.mount || "/")}, ${JSON.stringify(generatedAssets)}, ${JSON.stringify(manifest.imports)});`,
       );
 
       for (const asset of serving.hosting.assets) {
@@ -6951,13 +6975,36 @@ test(
       }
     }
 
-    const previewCommand = [
-      process.execPath,
-      join(getInstalledModuleRoot(), "node_modules", "@hesperia", "tooling", "dist", "cli.js"),
-      "preview",
-      "--port",
-      "0",
-    ];
+    const cli = join(
+      getInstalledModuleRoot(),
+      "node_modules",
+      "@hesperia",
+      "tooling",
+      "dist",
+      "cli.js",
+    );
+    const previewCommand = [process.execPath, cli, "preview", "--port", "0"];
+
+    if (admittedConsumer) await assertNoLocalNodeModules(workspace, application);
+    await expect(
+      run(application, [cli, "preview", "--port", "0"], admittedConsumer),
+    ).rejects.toThrow(
+      "failed (1)\n\nmissing-production-target: This legacy targetless build requires an explicit production target and a rebuild before preview.",
+    );
+    const afterRefusal = await guardedOperation(privateTestGuard, () => readFile(recordPath));
+
+    expect(afterRefusal).toEqual(legacyRecord);
+
+    await writeTestFile(
+      join(application, "src/routes/+route.ts"),
+      `import { route } from "hesperia/routing";
+const guard = () => true;
+export default route({ guard, render: {
+  clientRender: "required", ssr: "forbidden", stream: "forbidden",
+  ssg: "forbidden", hydration: "forbidden",
+} });`,
+    );
+    await run(application, [cli, "build"], admittedConsumer);
 
     if (admittedConsumer) await assertNoLocalNodeModules(workspace, application);
     const preview = admittedConsumer
@@ -7344,6 +7391,14 @@ interface ElysiaNativeCloseResult {
   readonly returnedObserved: boolean;
   readonly heldStatus: number | null;
   readonly heldIncludesMarker: boolean;
+  readonly heldFailure?: {
+    readonly outcome: string;
+    readonly status: number | null;
+    readonly contentType: string | null;
+    readonly bodyPrefix: string | null;
+    readonly messages: readonly string[];
+    readonly nativeErrors: readonly string[];
+  };
   readonly stopStatus?: string;
   readonly closeStatus?: string;
   readonly cachedClosePromise?: boolean;
@@ -7468,6 +7523,25 @@ test(
         routeHeader: "route",
       },
     });
+
+    if (result.hostingClose.heldFailure) {
+      console.error(
+        "Installed Elysia held response during Hosting close",
+        JSON.stringify({
+          held: result.hostingClose.heldFailure,
+          progressive: {
+            status: result.progressive.status,
+            frame: result.progressive.frame,
+            closeStatus: result.progressive.closeStatus,
+          },
+          cancellation: {
+            returnedObserved: result.cancellation.returnedObserved,
+            requestSignalAborted: result.cancellation.requestSignalAborted,
+            closeStatus: result.cancellation.closeStatus,
+          },
+        }),
+      );
+    }
 
     for (const close of [result.applicationClose, result.hostingClose]) {
       expect(close).toMatchObject({

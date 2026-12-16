@@ -857,6 +857,7 @@ async function main(): Promise<void> {
     Object.assign(childEnvironment, {
       HESPERIA_BROWSER_PORT: String(port),
       HESPERIA_BROWSER_COVERAGE_RUN_ID: runId,
+      HESPERIA_BROWSER_COVERAGE_PRELOAD: browserPreloadBootstrapPath,
       HESPERIA_BROWSER_COVERAGE_POPULATION: graph.sourcePopulation.fingerprint,
       HESPERIA_BROWSER_COVERAGE_OUTPUT_DIR: outputDirectory,
       HESPERIA_BROWSER_COVERAGE_TEMPLATE: templatePath,

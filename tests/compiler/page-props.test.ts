@@ -828,7 +828,7 @@ export default route({ load: () => ({ label: "loaded" as const }) });`,
 test("only an eligible Page implementation receives the selected request loader", async () => {
   const route = "src/routes/+route.ts";
   const declaration = `import type { Page } from "hesperia";
-type Inputs = Page.Props<{ routeData?: { value: "authored" } }>;`;
+type Inputs = Page.Props<{ queryParams: {}; routeData?: { value: "authored" } }>;`;
   const overloaded = `${declaration}
 function Screen(props: Inputs): unknown;
 function Screen(props: Inputs) {
@@ -1074,11 +1074,11 @@ test("native route loader evidence retains the original configuration for explic
   try {
     expect(session.result.diagnostics).toStrictEqual([]);
 
-    for (const { filename } of cases)
-      expect(await analyzeCheckedRouteLoad(session, filename)).toMatchObject({
-        kind: "callable",
-        diagnostics: [],
-      });
+    for (const { filename } of cases) {
+      const { kind, diagnostics } = await analyzeCheckedRouteLoad(session, filename);
+
+      expect({ kind, diagnostics }).toStrictEqual({ kind: "callable", diagnostics: [] });
+    }
   } finally {
     await session.dispose();
   }

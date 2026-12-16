@@ -12,6 +12,27 @@ import type {
 } from "./native-framework-capture.ts";
 import type { NativeTargetPolicyV1 } from "./native-target-policy.ts";
 
+/** One paired Node/fetch chunk whose only module import of node:module is Bun's unused prelude. */
+export interface VerifiedBunRuntimeImport {
+  readonly path: string;
+  readonly sha256: string;
+}
+
+/** Match only bytes already verified by the paired native output reader. */
+export function matchesBunRuntimeImport(
+  proof: VerifiedBunRuntimeImport | undefined,
+  filename: string,
+  bytes: Uint8Array,
+  specifier: string,
+): boolean {
+  return (
+    proof !== undefined &&
+    specifier === "node:module" &&
+    filename === proof.path &&
+    createHash("sha256").update(bytes).digest("hex") === proof.sha256
+  );
+}
+
 interface NativeModuleExports {
   readonly localNames: ReadonlySet<string>;
   readonly reExports: ReadonlyMap<
@@ -89,8 +110,18 @@ export function validateNativeModuleClosure(
   directory: string,
   policy: NativeTargetPolicyV1,
   framework?: VerifiedNativeFrameworkCaptureV1,
+  bunRuntimeImport?: VerifiedBunRuntimeImport,
 ): void {
-  validateNativeModuleClosureRoots([entryPath], files, directory, policy, framework);
+  validateNativeModuleClosureRoots(
+    [entryPath],
+    files,
+    directory,
+    policy,
+    framework,
+    undefined,
+    undefined,
+    bunRuntimeImport,
+  );
 }
 
 /** Validate both already selected Workerd roots before either is imported. @internal */
@@ -129,6 +160,7 @@ function validateNativeModuleClosureRoots(
   framework?: VerifiedNativeFrameworkCaptureV1,
   compilerRuntimeImport?: NativeStaticEntriesCompilerRuntimeImportV1,
   isolatedRoot?: string,
+  bunRuntimeImport?: VerifiedBunRuntimeImport,
 ): void {
   if (!entryPaths.length || new Set(entryPaths).size !== entryPaths.length)
     throw new TypeError("Native ESM closure requires distinct captured entry roots");
@@ -183,6 +215,12 @@ function validateNativeModuleClosureRoots(
         specifier === compilerRuntimeImport.specifier;
 
       if (policy.externalModules.includes(specifier) && !compilerRuntimeImportEdge) continue;
+
+      if (
+        policy.binding.descriptorIdentity === "hesperia.target/node-fetch/1" &&
+        matchesBunRuntimeImport(bunRuntimeImport, filename, bytes, specifier)
+      )
+        continue;
 
       const packageImporter = framework?.packagePaths.has(filename) ?? false;
       const dependency =

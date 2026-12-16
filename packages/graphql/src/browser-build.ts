@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { lstatSync } from "node:fs";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { basename, dirname, isAbsolute, join } from "node:path";
@@ -116,9 +117,16 @@ async function dependencyRoots(
 ): Promise<Record<"@apollo/client" | "graphql", string>> {
   const resolve = createRequire(entry).resolve;
   const apollo = await realpath(resolve("@apollo/client/package.json"));
-  const graphql = await realpath(resolve("graphql"));
+  const directory = dirname(await realpath(resolve("graphql")));
 
-  return { "@apollo/client": dirname(apollo), graphql: dirname(graphql) };
+  // GraphQL's development entry sits one level below its owning manifest.
+  const graphql =
+    basename(directory) === "__dev__" &&
+    !lstatSync(join(directory, "package.json"), { throwIfNoEntry: false })
+      ? dirname(directory)
+      : directory;
+
+  return { "@apollo/client": dirname(apollo), graphql };
 }
 
 /** One dependency source selected for GraphQL browser compilation. */
