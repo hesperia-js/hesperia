@@ -4,7 +4,6 @@ import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promi
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { threadId } from "node:worker_threads";
-import { readTargetedBuild } from "../../packages/hosting/src/index.ts";
 import { prepareBuild, ProjectError, writeBuild } from "../../packages/tooling/src/project.ts";
 import { previewProject } from "../../packages/tooling/src/server.ts";
 import {
@@ -220,13 +219,15 @@ export default route({
         build = await prepareBuild(root);
       }
 
-      const output = await writeBuild(root, build);
-      const capture = await readTargetedBuild(output);
-
-      if (capture.control.kind !== "browser")
+      if (
+        build.buildKind !== "production-browser-v1" &&
+        build.buildKind !== "production-browser-v2"
+      )
         throw new Error("The public routing journey requires a production browser build");
 
-      expect(capture.control.productionTarget.declaration).toStrictEqual(target);
+      expect(build.control.productionTarget.declaration).toStrictEqual(target);
+
+      await writeBuild(root, build);
     } catch (error) {
       if (error instanceof ProjectError)
         throw new Error(JSON.stringify(error.diagnostics, null, 2), { cause: error });

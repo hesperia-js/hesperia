@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
+import { nativeProgressivePolicyV1 } from "../../packages/hosting/src/progressive-policy.ts";
 import { createClient, type State } from "../../packages/hesperia/src/client.ts";
 import {
   component,
@@ -7,6 +8,7 @@ import {
   dynamic,
   element,
   mount,
+  progressiveNativeOutputDigest,
 } from "../../packages/hesperia/src/runtime/index.ts";
 import type { WritableBinding } from "../../packages/hesperia/src/runtime/binding.ts";
 
@@ -24,132 +26,35 @@ function container(): Element {
   return window.document.body as unknown as Element;
 }
 
-test("ARIA values and native attribute aliases retain their DOM semantics", async () => {
+test("native progressive digest counts the template content fragment at the fixed node limit", async () => {
   const target = container();
-  const svgNamespace = "http://www.w3.org/2000/svg";
-  let pressed!: State<boolean | undefined>;
-  const App = defineComponent((owner) => {
-    pressed = createClient(owner).state<boolean | undefined>(false);
+  const document = target.ownerDocument;
+  const region = document.createDocumentFragment();
+  const template = document.createElement("template");
 
-    return [
-      element(owner, "button", {
-        "aria-pressed": dynamic(pressed),
-        "ARIA-hidden": true,
-        disabled: true,
-      }),
-      element(owner, "label", { htmlFor: "subject", className: "label" }),
-      element(owner, "output", { htmlFor: "subject" }),
-      element(owner, "div", { htmlFor: "subject" }),
-      element(
-        owner,
-        "svg",
-        { className: "graphic", htmlFor: "named", "aria-hidden": false },
-        [],
-        svgNamespace,
-      ),
-    ];
-  });
-  const app = mount(target, App, {});
+  for (let index = 0; index < 2_046; index++) {
+    const span = document.createElement("span");
 
-  try {
-    const button = target.querySelector("button")!;
-    const label = target.querySelector("label")!;
-    const output = target.querySelector("output")!;
-    const div = target.querySelector("div")!;
-    const svg = target.querySelector("svg")!;
-
-    expect(button.getAttribute("aria-pressed")).toBe("false");
-    expect(button.getAttribute("aria-hidden")).toBe("true");
-    expect(button.getAttribute("disabled")).toBe("");
-
-    pressed.set(true);
-
-    expect(button.getAttribute("aria-pressed")).toBe("true");
-
-    pressed.set(undefined);
-
-    expect(button.hasAttribute("aria-pressed")).toBe(false);
-
-    expect(label.getAttribute("for")).toBe("subject");
-    expect(label.hasAttribute("htmlfor")).toBe(false);
-    expect(label.getAttribute("class")).toBe("label");
-    expect(output.getAttribute("for")).toBe("subject");
-    expect(div.getAttribute("for")).toBeNull();
-    expect(div.getAttribute("htmlfor")).toBe("subject");
-    expect(svg.namespaceURI).toBe(svgNamespace);
-    expect(svg.getAttribute("class")).toBe("graphic");
-    expect(svg.getAttribute("htmlFor")).toBe("named");
-    expect(svg.getAttribute("for")).toBeNull();
-    expect(svg.getAttribute("aria-hidden")).toBe("false");
-  } finally {
-    await app.dispose();
-  }
-});
-
-test("native textContent replaces DOM children without retiring their component owner", async () => {
-  const target = container();
-  let text!: State<string | null>;
-  let section!: HTMLElement;
-  let button!: HTMLButtonElement;
-  let releases = 0;
-  let clicks = 0;
-  const Child = defineComponent((owner) => {
-    owner.onRelease(() => {
-      releases++;
-    });
-
-    button = element(
-      owner,
-      "button",
-      {
-        "on:click": () => {
-          clicks++;
-        },
-      },
-      ["child"],
-    );
-
-    return button;
-  });
-  const App = defineComponent((owner) => {
-    text = createClient(owner).state<string | null>("prefix-");
-    section = element(owner, "section", { textContent: dynamic(text) }, [
-      component(owner, Child, {}, "text-content-child"),
-    ]);
-
-    return section;
-  });
-  const app = mount(target, App, {});
-
-  try {
-    expect(section.textContent).toBe("prefix-child");
-    expect(section.firstChild?.nodeValue).toBe("prefix-");
-    expect(section.querySelector("button")).toBe(button);
-    expect(section.hasAttribute("textcontent")).toBe(false);
-
-    text.set("replacement");
-
-    expect(section.textContent).toBe("replacement");
-    expect(button.isConnected).toBe(false);
-    expect(releases).toBe(0);
-
-    button.click();
-
-    expect(clicks).toBe(1);
-
-    text.set(null);
-
-    expect(section.childNodes).toHaveLength(0);
-    expect(section.hasAttribute("textcontent")).toBe(false);
-  } finally {
-    await app.dispose();
+    span.appendChild(document.createTextNode("x"));
+    template.content.appendChild(span);
   }
 
-  expect(releases).toBe(1);
+  region.appendChild(template);
+  region.appendChild(document.createTextNode("x"));
 
-  button.click();
+  await expect(progressiveNativeOutputDigest(region, nativeProgressivePolicyV1)).resolves.toMatch(
+    /^[0-9a-f]{64}$/u,
+  );
 
-  expect(clicks).toBe(1);
+  template.content.appendChild(document.createComment(""));
+
+  await expect(
+    progressiveNativeOutputDigest(region, nativeProgressivePolicyV1),
+  ).rejects.toMatchObject({
+    name: "RenderFault",
+    kind: "resume-progressive",
+    message: "A progressive template exceeded its finite node limit",
+  });
 });
 
 test("native event callbacks receive the element and are released with its owner", () => {
@@ -234,6 +139,403 @@ test("dynamic native properties reset and ordinary attributes are removed", () =
   expect(input.hasAttribute("title")).toBe(false);
 
   app.dispose();
+});
+
+test("ARIA booleans use string values and HTML aliases follow native context", async () => {
+  const target = container();
+  let pressed!: State<boolean | undefined>;
+  let button!: HTMLButtonElement;
+  let label!: HTMLLabelElement;
+  let generic!: HTMLDivElement;
+  let svg!: SVGSVGElement;
+  let svgTitle!: SVGTitleElement;
+  let dispose: (() => Promise<void>) | undefined;
+  let hasPrimaryFailure = false;
+  let primaryFailure: unknown;
+  const cleanupFailures: unknown[] = [];
+
+  try {
+    const App = defineComponent((owner) => {
+      const client = createClient(owner);
+
+      pressed = client.state<boolean | undefined>(false);
+      button = element(owner, "button", {
+        "aria-pressed": dynamic(pressed),
+        "ARIA-hidden": true,
+        disabled: true,
+      });
+      label = element(owner, "label", { htmlFor: "field", className: "field-label" });
+      generic = element(owner, "div", { htmlFor: "not-a-label", className: "group" });
+      svg = element(
+        owner,
+        "svg",
+        {
+          className: "shape",
+          htmlFor: "svg-target",
+          "aria-label": false,
+          "ARIA-hidden": true,
+        },
+        [],
+        "http://www.w3.org/2000/svg",
+      ) as SVGSVGElement;
+      svgTitle = element(
+        owner,
+        "title",
+        {},
+        ["SVG title"],
+        "http://www.w3.org/2000/svg",
+      ) as SVGTitleElement;
+
+      return [
+        button,
+        label,
+        element(owner, "output", { htmlFor: "field" }),
+        generic,
+        svg,
+        svgTitle,
+      ];
+    });
+
+    const application = mount(target, App, {});
+
+    dispose = () => application.dispose();
+
+    expect(button.getAttribute("aria-pressed")).toBe("false");
+
+    expect(button.getAttribute("aria-hidden")).toBe("true");
+    expect(button.getAttribute("disabled")).toBe("");
+
+    pressed.set(true);
+
+    expect(button.getAttribute("aria-pressed")).toBe("true");
+
+    pressed.set(undefined);
+
+    expect(button.hasAttribute("aria-pressed")).toBe(false);
+
+    expect(label.getAttribute("for")).toBe("field");
+
+    expect(label.hasAttribute("htmlfor")).toBe(false);
+
+    expect(label.getAttribute("class")).toBe("field-label");
+    expect(target.querySelector("output")?.getAttribute("for")).toBe("field");
+
+    expect(generic.getAttribute("for")).toBeNull();
+
+    expect(generic.getAttribute("htmlfor")).toBe("not-a-label");
+
+    expect(generic.getAttribute("class")).toBe("group");
+
+    expect(svg.getAttribute("class")).toBe("shape");
+
+    expect(svg.getAttribute("className")).toBeNull();
+
+    expect(svg.getAttribute("for")).toBeNull();
+
+    expect(svg.getAttribute("htmlFor")).toBe("svg-target");
+
+    expect(svg.getAttribute("aria-label")).toBe("false");
+
+    expect(svg.getAttribute("ARIA-hidden")).toBe("");
+
+    expect(svg.getAttribute("aria-hidden")).toBeNull();
+
+    expect(svgTitle.namespaceURI).toBe("http://www.w3.org/2000/svg");
+
+    expect(svgTitle.textContent).toBe("SVG title");
+  } catch (failure) {
+    hasPrimaryFailure = true;
+    primaryFailure = failure;
+  } finally {
+    try {
+      await dispose?.();
+    } catch (failure) {
+      cleanupFailures.push(failure);
+    }
+  }
+
+  if (hasPrimaryFailure) {
+    if (cleanupFailures.length > 0)
+      throw new AggregateError(
+        [primaryFailure, ...cleanupFailures],
+        "ARIA Runtime assertions and cleanup failed",
+        { cause: primaryFailure },
+      );
+
+    throw primaryFailure;
+  }
+
+  if (cleanupFailures.length > 0)
+    throw new AggregateError(cleanupFailures, "ARIA Runtime test cleanup failed", {
+      cause: cleanupFailures[0],
+    });
+});
+
+test("textContent uses native prop-before-child order and replaces children on updates", async () => {
+  const target = container();
+  let value!: State<string | undefined>;
+  let child!: HTMLSpanElement;
+  let childless!: HTMLDivElement;
+  let booleanText!: HTMLParagraphElement;
+  let parent!: HTMLDivElement;
+  let dispose: (() => Promise<void>) | undefined;
+  let hasPrimaryFailure = false;
+  let primaryFailure: unknown;
+  const cleanupFailures: unknown[] = [];
+
+  try {
+    const App = defineComponent((owner) => {
+      value = createClient(owner).state<string | undefined>("prefix");
+      childless = element(owner, "div", { textContent: dynamic(value) }) as HTMLDivElement;
+      booleanText = element(owner, "p", { textContent: false }) as HTMLParagraphElement;
+      child = element(owner, "span", {}, ["child"]);
+      parent = element(owner, "div", { textContent: dynamic(value) }, [child]) as HTMLDivElement;
+
+      return [childless, booleanText, parent];
+    });
+
+    const application = mount(target, App, {});
+
+    dispose = () => application.dispose();
+
+    expect(childless.textContent).toBe("prefix");
+
+    expect(childless.hasAttribute("textContent")).toBe(false);
+
+    expect(booleanText.textContent).toBe("false");
+
+    expect(booleanText.hasAttribute("textContent")).toBe(false);
+
+    expect(parent.textContent).toBe("prefixchild");
+
+    expect(child.parentNode).toBe(parent);
+
+    value.set("replacement");
+
+    expect(childless.textContent).toBe("replacement");
+
+    expect(parent.textContent).toBe("replacement");
+
+    expect(child.parentNode).toBeNull();
+
+    expect(target.contains(parent)).toBe(true);
+
+    value.set(undefined);
+
+    expect(childless.textContent).toBe("");
+
+    expect(parent.textContent).toBe("");
+  } catch (failure) {
+    hasPrimaryFailure = true;
+    primaryFailure = failure;
+  } finally {
+    try {
+      await dispose?.();
+    } catch (failure) {
+      cleanupFailures.push(failure);
+    }
+  }
+
+  if (hasPrimaryFailure) {
+    if (cleanupFailures.length > 0)
+      throw new AggregateError(
+        [primaryFailure, ...cleanupFailures],
+        "textContent Runtime assertions and cleanup failed",
+        { cause: primaryFailure },
+      );
+
+    throw primaryFailure;
+  }
+
+  if (cleanupFailures.length > 0)
+    throw new AggregateError(cleanupFailures, "textContent Runtime test cleanup failed", {
+      cause: cleanupFailures[0],
+    });
+});
+
+test("native textContent replaces DOM children without retiring their component owner", async () => {
+  const target = container();
+  let text!: State<string | null>;
+  let section!: HTMLElement;
+  let button!: HTMLButtonElement;
+  let releases = 0;
+  let clicks = 0;
+  const Child = defineComponent((owner) => {
+    owner.onRelease(() => {
+      releases++;
+    });
+
+    button = element(
+      owner,
+      "button",
+      {
+        "on:click": () => {
+          clicks++;
+        },
+      },
+      ["child"],
+    );
+
+    return button;
+  });
+  const App = defineComponent((owner) => {
+    text = createClient(owner).state<string | null>("prefix-");
+    section = element(owner, "section", { textContent: dynamic(text) }, [
+      component(owner, Child, {}, "text-content-child"),
+    ]);
+
+    return section;
+  });
+  const app = mount(target, App, {});
+
+  try {
+    expect(section.textContent).toBe("prefix-child");
+    expect(section.firstChild?.nodeValue).toBe("prefix-");
+    expect(section.querySelector("button")).toBe(button);
+    expect(section.hasAttribute("textcontent")).toBe(false);
+
+    text.set("replacement");
+
+    expect(section.textContent).toBe("replacement");
+    expect(button.isConnected).toBe(false);
+    expect(releases).toBe(0);
+
+    button.click();
+
+    expect(clicks).toBe(1);
+
+    text.set(null);
+
+    expect(section.childNodes).toHaveLength(0);
+    expect(section.hasAttribute("textcontent")).toBe(false);
+  } finally {
+    await app.dispose();
+  }
+
+  expect(releases).toBe(1);
+
+  button.click();
+
+  expect(clicks).toBe(1);
+});
+
+test("direct Runtime adoption preserves template bindings across suspension", async () => {
+  const target = container();
+  const errors: unknown[] = [];
+  let title!: State<string>;
+  let requiredId!: State<string>;
+  let optionalId!: State<string>;
+  let suspendOwner!: () => void;
+  let resumeOwner!: () => void;
+  let template!: HTMLTemplateElement;
+  let button!: HTMLButtonElement;
+  let optionalButton!: HTMLButtonElement;
+  let calls = 0;
+  const App = defineComponent((owner) => {
+    const client = createClient(owner);
+
+    title = client.state("initial");
+    const required = client.bind<HTMLButtonElement>();
+    const optional = client.unsafeBind<HTMLButtonElement>();
+
+    suspendOwner = () => owner.suspend();
+    resumeOwner = () => owner.resume();
+
+    requiredId = client.state("");
+
+    optionalId = client.state("");
+
+    client.effect(() => requiredId.set(required().id));
+
+    client.effect(() => optionalId.set(optional()?.id ?? "absent"));
+
+    button = element(
+      owner,
+      "button",
+      {
+        id: "runtime-template-button",
+        bind: required,
+        title: dynamic(title),
+        "on:click": () => calls++,
+      },
+      ["authored"],
+    );
+    optionalButton = element(owner, "button", {
+      id: "runtime-template-optional",
+      bind: optional,
+    });
+    template = element(owner, "template", {}, [button, optionalButton]) as HTMLTemplateElement;
+
+    return template;
+  });
+
+  const app = mount(target, App, {}, { onError: (error) => errors.push(error) });
+
+  await app.settled();
+
+  expect(template.content.childNodes[0]).toBe(button);
+
+  expect(template.content.childNodes[1]).toBe(optionalButton);
+
+  expect(button.ownerDocument).toBe(template.content.ownerDocument);
+
+  expect(requiredId()).toBe("runtime-template-button");
+
+  expect(optionalId()).toBe("runtime-template-optional");
+
+  expect(button.title).toBe("initial");
+
+  suspendOwner();
+
+  expect(errors).toStrictEqual([]);
+
+  resumeOwner();
+
+  await app.settled();
+
+  expect(requiredId()).toBe("runtime-template-button");
+
+  expect(optionalId()).toBe("runtime-template-optional");
+
+  button.click();
+
+  expect(calls).toBe(1);
+
+  title.set("updated");
+
+  expect(button.title).toBe("updated");
+
+  optionalButton.remove();
+
+  await windows.at(-1)!.happyDOM.whenAsyncComplete();
+
+  await app.settled();
+
+  expect(optionalId()).toBe("absent");
+
+  expect(errors).toHaveLength(1);
+
+  expect((errors[0] as Error).message).toContain("removed from its rendered tree");
+
+  await app.dispose();
+
+  expect(template.parentNode).toBeNull();
+
+  expect(template.content.childNodes).toHaveLength(0);
+
+  expect(button.parentNode).toBeNull();
+
+  button.click();
+
+  expect(calls).toBe(1);
+
+  template.content.appendChild(button);
+
+  button.remove();
+
+  await windows.at(-1)!.happyDOM.whenAsyncComplete();
+
+  expect(errors).toHaveLength(1);
 });
 
 test("unsafe bindings publish absence after external removal", async () => {

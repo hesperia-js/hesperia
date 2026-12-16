@@ -229,7 +229,10 @@ describe("configured Oxc project checks", () => {
     expect(
       checked.diagnostics
         .filter(
-          (item) => item.code.includes("prefer-const") && item.filename.startsWith(sourceDirectory),
+          (item) =>
+            item.code.includes("prefer-const") &&
+            item.filename !== undefined &&
+            item.filename.startsWith(sourceDirectory),
         )
         .map((item) => item.filename)
         .sort(),
@@ -237,7 +240,12 @@ describe("configured Oxc project checks", () => {
 
     expect(
       checked.diagnostics
-        .filter((item) => item.code === "OXFMT" && item.filename.startsWith(sourceDirectory))
+        .filter(
+          (item) =>
+            item.code === "OXFMT" &&
+            item.filename !== undefined &&
+            item.filename.startsWith(sourceDirectory),
+        )
         .map((item) => item.filename)
         .sort(),
     ).toStrictEqual(files.map(({ filename }) => filename).sort());

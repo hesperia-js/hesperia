@@ -85,6 +85,9 @@ export interface NavigationReservation {
   /** @internal Transfer native traversal interception to the installed browser-history adapter. */
   historyAdapterInstalled(): void;
 
+  /** @internal Recheck root authority around the cancelable event, then request native reload. */
+  requestDevelopmentReload(isCurrent: () => boolean): "cancelled" | "stale" | "requested";
+
   release(reason?: unknown): void;
 }
 
@@ -265,6 +268,7 @@ class WindowNavigationReservation implements NavigationReservation {
 
   private readonly observedNavigation: Navigation | undefined;
   private readonly nativeNavigation: Navigation | undefined;
+  private readonly reloadNativeDocument: (token: object) => void;
   private readonly fallbackTarget: EventTarget;
   private readonly fallbackRecords = new Map<string, FallbackEntryRecord>();
   private nextFallbackEntryId = 0;
@@ -293,6 +297,7 @@ class WindowNavigationReservation implements NavigationReservation {
   private readonly nativeNavigateListener: ((event: Event) => void) | undefined;
   private readonly devHardReloadRequestListener: ((event: Event) => void) | undefined;
   private readonly pendingDevHardReloads = new Map<object, DevHardReloadRequest>();
+  private readonly rootBoundReloadEvents = new WeakSet<Event>();
   private pendingDocumentReload: PendingDocumentReload | undefined;
 
   constructor(window: Window, mountPath: string, publicFiles: readonly string[]) {
@@ -301,7 +306,21 @@ class WindowNavigationReservation implements NavigationReservation {
     this.mountPath = mountPath;
     this.native = supportsNativeNavigation(window);
     this.nativeNavigation = nativeNavigationFor(window);
-    const observed = (window as Window & { navigation?: Navigation }).navigation;
+    const nativeReload = this.nativeNavigation?.reload.bind(this.nativeNavigation);
+    const locationReload = window.location.reload.bind(window.location);
+
+    this.reloadNativeDocument = nativeReload
+      ? (token) => {
+          nativeReload({ info: token });
+        }
+      : () => {
+          locationReload();
+        };
+    const observed =
+      this.nativeNavigation ??
+      (this.publicFiles.size
+        ? (window as Window & { navigation?: Navigation }).navigation
+        : undefined);
 
     this.observedNavigation =
       observed && typeof observed.addEventListener === "function" ? observed : undefined;
@@ -633,52 +652,65 @@ class WindowNavigationReservation implements NavigationReservation {
       "AbortError",
     ),
   ): void {
-    this.observedNavigation?.removeEventListener("navigate", this.nativeNavigateListener!);
+    const failures: unknown[] = [];
+    const attempt = (release: () => void) => {
+      try {
+        release();
+      } catch (error) {
+        failures.push(error);
+      }
+    };
+    const router = this.router;
+
+    this.router = undefined;
+    this.initialStarted();
+    attempt(() =>
+      this.observedNavigation?.removeEventListener("navigate", this.nativeNavigateListener!),
+    );
 
     if (this.devHardReloadRequestListener)
-      this.window.removeEventListener(devHardReloadEvent, this.devHardReloadRequestListener);
+      attempt(() =>
+        this.window.removeEventListener(devHardReloadEvent, this.devHardReloadRequestListener!),
+      );
 
     this.pendingDevHardReloads.clear();
-
     const pendingReload = this.pendingDocumentReload;
 
     if (pendingReload) {
       this.pendingDocumentReload = undefined;
-
-      pendingReload.controller.abort(reason);
-
-      this.rejectFallback(pendingReload.result, reason);
+      attempt(() => pendingReload.controller.abort(reason));
+      attempt(() => this.rejectFallback(pendingReload.result, reason));
     }
 
-    this.removeRouterObserver?.();
-
+    attempt(() => this.removeRouterObserver?.());
     this.removeRouterObserver = undefined;
-
-    this.removeHistoryTrackerObserver?.();
-
+    attempt(() => this.removeHistoryTrackerObserver?.());
     this.removeHistoryTrackerObserver = undefined;
+    attempt(() => router?.cancel(reason));
 
-    this.router?.cancel(reason);
-
-    if (this.pendingFallback) this.rejectFallback(this.pendingFallback.result, reason);
+    if (this.pendingFallback)
+      attempt(() => this.rejectFallback(this.pendingFallback!.result, reason));
 
     this.pendingFallback = undefined;
+    attempt(() => this.activeFallbackController?.abort(reason));
 
-    this.activeFallbackController?.abort(reason);
-
-    if (this.activeFallbackCall) this.rejectFallback(this.activeFallbackCall.result, reason);
+    if (this.activeFallbackCall)
+      attempt(() => this.rejectFallback(this.activeFallbackCall!.result, reason));
 
     this.activeFallbackCall = undefined;
     this.activeFallbackController = undefined;
 
     if (this.pendingFallbackTraversal)
-      this.rejectFallback(this.pendingFallbackTraversal.result, reason);
+      attempt(() => this.rejectFallback(this.pendingFallbackTraversal!.result, reason));
 
-    this.pendingFallbackTraversal?.signalController.abort(reason);
-
+    attempt(() => this.pendingFallbackTraversal?.signalController.abort(reason));
     this.pendingFallbackTraversal = undefined;
 
     if (reservations.get(this.window) === this) reservations.delete(this.window);
+
+    if (failures.length === 1) throw failures[0];
+
+    if (failures.length > 1) throw new AggregateError(failures, "Navigation release failed");
   }
 
   private assertActive(): void {
@@ -2121,7 +2153,38 @@ class WindowNavigationReservation implements NavigationReservation {
     );
   }
 
+  requestDevelopmentReload(isCurrent: () => boolean): "cancelled" | "stale" | "requested" {
+    const current = () =>
+      !this.disposed &&
+      this.applicationOwner !== undefined &&
+      !this.applicationOwner.signal.aborted &&
+      isCurrent();
+
+    if (!current()) return "stale";
+
+    const Constructor = (this.window as Window & { CustomEvent: typeof CustomEvent }).CustomEvent;
+    const event = new Constructor(devHardReloadEvent, { cancelable: true });
+    const token = {};
+    const request = { consumed: false };
+
+    this.rootBoundReloadEvents.add(event);
+
+    const allowed = this.window.dispatchEvent(event);
+
+    if (!current()) return "stale";
+
+    if (!allowed) return "cancelled";
+
+    if (this.nativeNavigation) this.pendingDevHardReloads.set(token, request);
+
+    this.reloadNativeDocument(token);
+
+    return "requested";
+  }
+
   private handleDevHardReloadRequest(event: Event): void {
+    if (this.rootBoundReloadEvents.has(event)) return;
+
     if (this.disposed) return;
 
     const detail = (

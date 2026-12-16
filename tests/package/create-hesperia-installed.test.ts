@@ -1,14 +1,21 @@
-import { verifyPreviewInstall } from "../../scripts/ci/aeolia-preview.ts";
+import {
+  previewArchive,
+  previewLocator,
+  verifyPreviewInstall,
+} from "../../scripts/ci/aeolia-preview.ts";
 import { browserLaunchOptions } from "../support/browser-launch.mjs";
 import { expect, test } from "bun:test";
-import { readAeoliaInstallSource, writePackageManifest } from "./package-manifest.ts";
+import { readPinnedAeoliaVersion, writePackageManifest } from "./package-manifest.ts";
 import { suppliedReleaseArchive } from "./release-candidate.ts";
+import { packedFile } from "../../scripts/ci/release-candidate.ts";
 import { chromium } from "playwright";
-import { createRequire } from "node:module";
+import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import {
   copyFile,
   cp,
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
@@ -20,7 +27,8 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 
 const packageRoot = resolve(import.meta.dir, "../..");
 
@@ -28,48 +36,1266 @@ const creatorFixtures = join(import.meta.dir, "fixtures", "applications", "creat
 
 const ansiEscapeSequence = new RegExp(`${String.fromCharCode(27)}\\[[0-?]*[ -/]*[@-~]`, "gu");
 
-async function run(cwd: string, ...args: string[]): Promise<string> {
+function privateFixtureMembers(version: string) {
+  // The diagnostic P2 fixture requires its separate development entry.
+  const entries =
+    version === "1.0.0-alpha.1-build101320260219"
+      ? [{ path: "dist/index.js" }, { path: "dist/development/index.js" }]
+      : [
+          { specifier: "aeolia", path: "dist/index.js" },
+          { specifier: "aeolia/contract", path: "dist/contract/index.js" },
+          { specifier: "aeolia/reactive", path: "dist/reactive/index.js" },
+        ];
+
+  return [
+    { owner: "aeolia", path: "package.json" },
+    ...entries.map((entry) => ({ owner: "aeolia" as const, ...entry })),
+    { owner: "hesperia", path: "dist/index.js" },
+    { owner: "hesperia", path: "dist/development/index.js" },
+  ] as const;
+}
+
+interface PrivateAeoliaFixture {
+  readonly archive: string;
+  readonly hesperiaArchive: string;
+  readonly version: string;
+  readonly members: readonly {
+    readonly owner: "aeolia" | "hesperia";
+    readonly path: string;
+    readonly specifier?: string;
+    readonly bytes: Uint8Array;
+  }[];
+}
+
+function isInside(parent: string, child: string): boolean {
+  const path = relative(parent, child);
+
+  return path !== "" && path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path);
+}
+
+async function privateAeoliaArchive(): Promise<string | undefined> {
+  const rootManifest = JSON.parse(await readFile(join(packageRoot, "package.json"), "utf8")) as {
+    readonly overrides?: { readonly aeolia?: unknown };
+  };
+  const override = rootManifest.overrides?.aeolia;
+
+  if (typeof override !== "string" || !override.startsWith("file:")) return undefined;
+
+  const reference = override.slice("file:".length);
+
+  if (!reference) throw new Error("The private Aeolia archive override is empty");
+
+  const inputRoot = dirname(resolve(packageRoot, previewLocator));
+  const archive = resolve(packageRoot, reference);
+
+  if (
+    !isInside(inputRoot, archive) ||
+    !(await lstat(inputRoot)).isDirectory() ||
+    !(await lstat(archive)).isFile()
+  ) {
+    throw new Error("The private Aeolia archive must be a regular owned dependency input");
+  }
+
+  const [resolvedCheckout, resolvedRoot, resolvedArchive] = await Promise.all([
+    realpath(packageRoot),
+    realpath(inputRoot),
+    realpath(archive),
+  ]);
+
+  if (!isInside(resolvedCheckout, resolvedRoot) || !isInside(resolvedRoot, resolvedArchive)) {
+    throw new Error("The private Aeolia archive resolves outside the owned dependency inputs");
+  }
+
+  return resolvedArchive.replaceAll("\\", "/");
+}
+
+function installedPackageRoot(entry: string): string {
+  const directory = dirname(entry);
+
+  if (basename(entry) !== "index.js") throw new Error("Unexpected installed package entry");
+  if (basename(directory) === "dist") return dirname(directory);
+
+  if (basename(directory) === "development" && basename(dirname(directory)) === "dist")
+    return dirname(dirname(directory));
+
+  throw new Error("Installed package entry is outside the expected dist layout");
+}
+
+async function assertPrivateFixturePayload(
+  fixtureManifest: string,
+  hesperiaOwnerManifest: string,
+  expected: PrivateAeoliaFixture,
+  additionalPeer?: string,
+): Promise<void> {
+  const fixtureRoot = await realpath(dirname(fixtureManifest));
+
+  await verifyPreviewInstall(fixtureRoot);
+  const modulesRoot = await realpath(join(fixtureRoot, "node_modules"));
+  const resolvedFixtureManifest = await realpath(fixtureManifest);
+  const resolvedOwnerManifest = await realpath(hesperiaOwnerManifest);
+
+  if (
+    !isInside(fixtureRoot, modulesRoot) ||
+    (resolvedOwnerManifest !== resolvedFixtureManifest &&
+      !isInside(modulesRoot, resolvedOwnerManifest))
+  ) {
+    throw new Error("The Creator fixture owner is outside its installed node_modules");
+  }
+
+  const fixtureRequire = createRequire(fixtureManifest);
+  const ownerRequire = createRequire(hesperiaOwnerManifest);
+  const hesperiaEntry = await realpath(ownerRequire.resolve("hesperia"));
+  const directAeoliaEntry = await realpath(fixtureRequire.resolve("aeolia"));
+  const peerAeoliaEntry = await realpath(createRequire(hesperiaEntry).resolve("aeolia"));
+
+  for (const entry of [hesperiaEntry, directAeoliaEntry, peerAeoliaEntry]) {
+    if (!isInside(modulesRoot, entry))
+      throw new Error("The Creator fixture resolved a package outside its node_modules");
+  }
+
+  expect(peerAeoliaEntry).toBe(directAeoliaEntry);
+
+  let additionalPeerEntry: string | undefined;
+  let additionalAeoliaEntry: string | undefined;
+
+  if (additionalPeer !== undefined) {
+    additionalPeerEntry = await realpath(fixtureRequire.resolve(additionalPeer));
+    additionalAeoliaEntry = await realpath(createRequire(additionalPeerEntry).resolve("aeolia"));
+
+    if (
+      !isInside(modulesRoot, additionalPeerEntry) ||
+      !isInside(modulesRoot, additionalAeoliaEntry)
+    )
+      throw new Error("The Creator fixture resolved an additional peer outside its node_modules");
+
+    expect(additionalAeoliaEntry).toBe(directAeoliaEntry);
+  }
+
+  const roots = {
+    aeolia: installedPackageRoot(directAeoliaEntry),
+    hesperia: installedPackageRoot(hesperiaEntry),
+  };
+  const members: { owner: string; path: string; installedPath: string; sha256: string }[] = [];
+
+  for (const member of expected.members) {
+    const installedPath = await realpath(join(roots[member.owner], member.path));
+
+    if (!isInside(modulesRoot, installedPath))
+      throw new Error("The Creator fixture payload resolves outside its node_modules");
+
+    if (member.specifier !== undefined) {
+      const callers = [fixtureManifest, hesperiaEntry];
+
+      if (additionalPeerEntry !== undefined) callers.push(additionalPeerEntry);
+
+      for (const caller of callers) {
+        const entry = await realpath(createRequire(caller).resolve(member.specifier));
+
+        expect(entry).toBe(installedPath);
+      }
+    }
+
+    const bytes = await readFile(installedPath);
+
+    expect(bytes.equals(Buffer.from(member.bytes))).toBe(true);
+
+    if (member.owner === "aeolia" && member.path === "package.json") {
+      const manifest = JSON.parse(bytes.toString("utf8")) as { name?: unknown; version?: unknown };
+
+      expect(manifest.name).toBe("aeolia");
+      expect(manifest.version).toBe(expected.version);
+    }
+
+    members.push({
+      owner: member.owner,
+      path: member.path,
+      installedPath,
+      sha256: createHash("sha256").update(bytes).digest("hex"),
+    });
+  }
+
+  console.error(
+    JSON.stringify({
+      kind: "creator-private-fixture-payload",
+      fixtureManifest: resolvedFixtureManifest,
+      hesperiaOwnerManifest: resolvedOwnerManifest,
+      modulesRoot,
+      aeoliaArchive: expected.archive,
+      hesperiaArchive: expected.hesperiaArchive,
+      hesperiaEntry,
+      directAeoliaEntry,
+      peerAeoliaEntry,
+      additionalPeerEntry,
+      additionalAeoliaEntry,
+      members,
+    }),
+  );
+}
+
+interface CapturedCommandOptions {
+  readonly env?: Record<string, string | undefined>;
+  readonly timeoutMs: number;
+  readonly onUnconfirmedRetirement: () => void;
+}
+
+interface CapturedCommandOutput {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+const capturedCommandSettlementReserveMs = 5_000;
+
+function run(cwd: string, ...args: string[]): Promise<string>;
+function run(
+  cwd: string,
+  options: CapturedCommandOptions,
+  ...args: string[]
+): Promise<CapturedCommandOutput>;
+async function run(
+  cwd: string,
+  first?: string | CapturedCommandOptions,
+  ...remainingArgs: string[]
+): Promise<string | CapturedCommandOutput> {
+  const captureOptions = typeof first === "string" ? undefined : first;
+  const args = typeof first === "string" ? [first, ...remainingArgs] : remainingArgs;
+
+  if (
+    captureOptions !== undefined &&
+    (!Number.isSafeInteger(captureOptions.timeoutMs) ||
+      captureOptions.timeoutMs <= capturedCommandSettlementReserveMs)
+  ) {
+    throw new RangeError(
+      "Captured creator command needs a finite operation and settlement budget.",
+    );
+  }
+
+  const startedAt = captureOptions === undefined ? 0 : performance.now();
   const child = Bun.spawn([process.execPath, ...args], {
     cwd,
+    ...(captureOptions?.env ? { env: captureOptions.env } : {}),
     stdout: "pipe",
     stderr: "pipe",
   });
 
-  const [exitCode, stdout, stderr] = await Promise.all([
-    child.exited,
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-  ]);
+  if (captureOptions === undefined) {
+    const [exitCode, stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
 
-  if (exitCode !== 0) {
-    throw new Error(`${args.join(" ")} failed (${exitCode})\n${stdout}\n${stderr}`);
+    if (exitCode !== 0) {
+      throw new Error(`${args.join(" ")} failed (${exitCode})\n${stdout}\n${stderr}`);
+    }
+
+    return stdout;
   }
 
-  return stdout;
+  const stdoutTask = new Response(child.stdout).text();
+  const stderrTask = new Response(child.stderr).text();
+  const completion = Promise.allSettled([child.exited, stdoutTask, stderrTask]);
+  const capturedOptions = captureOptions;
+  const operationBudgetMs = captureOptions.timeoutMs - capturedCommandSettlementReserveMs;
+  const operationWaitMs = Math.max(0, operationBudgetMs - (performance.now() - startedAt));
+
+  function preserveWorkspace(): unknown[] {
+    try {
+      capturedOptions.onUnconfirmedRetirement();
+
+      return [];
+    } catch (error) {
+      return [error];
+    }
+  }
+
+  function rejectedReasons(settled: Awaited<typeof completion>): unknown[] {
+    const [exitResult, stdoutResult, stderrResult] = settled;
+    const failures: unknown[] = [];
+
+    if (exitResult.status === "rejected") failures.push(exitResult.reason);
+    if (stdoutResult.status === "rejected") failures.push(stdoutResult.reason);
+    if (stderrResult.status === "rejected") failures.push(stderrResult.reason);
+
+    return failures;
+  }
+
+  let operationTimer: ReturnType<typeof setTimeout> | undefined;
+  const operationResult = await Promise.race([
+    completion.then((settled) => ({ kind: "settled" as const, settled })),
+    new Promise<{ kind: "deadline" }>((resolveDeadline) => {
+      operationTimer = setTimeout(() => resolveDeadline({ kind: "deadline" }), operationWaitMs);
+    }),
+  ]);
+
+  if (operationTimer !== undefined) clearTimeout(operationTimer);
+
+  if (operationResult.kind === "settled") {
+    const [exitResult, stdoutResult, stderrResult] = operationResult.settled;
+
+    if (
+      exitResult.status === "rejected" ||
+      stdoutResult.status === "rejected" ||
+      stderrResult.status === "rejected"
+    ) {
+      const failures = rejectedReasons(operationResult.settled);
+
+      if (exitResult.status === "rejected") {
+        if (performance.now() - startedAt < captureOptions.timeoutMs) {
+          try {
+            child.kill();
+          } catch (error) {
+            failures.push(error);
+          }
+        } else {
+          failures.push(
+            new Error("The child exit remained unconfirmed after the total stop deadline."),
+          );
+        }
+      }
+
+      failures.push(...preserveWorkspace());
+
+      throw new AggregateError(
+        failures,
+        "The captured Creator command did not confirm process exit and both output streams.",
+      );
+    }
+
+    if (performance.now() - startedAt >= operationBudgetMs) {
+      throw new AggregateError(
+        [
+          new Error(
+            `The captured Creator command completed after its ${operationBudgetMs} ms operation cutoff.`,
+          ),
+        ],
+        "The captured Creator command completed after its operation cutoff.",
+      );
+    }
+
+    return {
+      exitCode: exitResult.value,
+      stdout: stdoutResult.value,
+      stderr: stderrResult.value,
+    };
+  }
+
+  const failures: unknown[] = [
+    new Error(
+      `The captured Creator command exceeded its ${operationBudgetMs} ms operation budget.`,
+    ),
+  ];
+
+  try {
+    child.kill();
+  } catch (error) {
+    failures.push(error);
+  }
+
+  const settlementWaitMs = Math.max(0, captureOptions.timeoutMs - (performance.now() - startedAt));
+
+  if (settlementWaitMs === 0) {
+    failures.push(
+      new Error("No bounded settlement time remained after requesting child termination."),
+    );
+    failures.push(...preserveWorkspace());
+
+    throw new AggregateError(
+      failures,
+      `The captured Creator command exceeded its ${captureOptions.timeoutMs} ms total budget.`,
+    );
+  }
+
+  let settlementTimer: ReturnType<typeof setTimeout> | undefined;
+  const settlementResult = await Promise.race([
+    completion.then((settled) => ({ kind: "settled" as const, settled })),
+    new Promise<{ kind: "deadline" }>((resolveDeadline) => {
+      settlementTimer = setTimeout(() => resolveDeadline({ kind: "deadline" }), settlementWaitMs);
+    }),
+  ]);
+
+  if (settlementTimer !== undefined) clearTimeout(settlementTimer);
+
+  if (settlementResult.kind === "deadline") {
+    failures.push(
+      new Error(
+        `Process exit and EOF on both output streams remained unconfirmed at ${captureOptions.timeoutMs} ms.`,
+      ),
+    );
+    failures.push(...preserveWorkspace());
+  } else {
+    const settlementFailures = rejectedReasons(settlementResult.settled);
+
+    if (settlementFailures.length > 0) {
+      failures.push(...settlementFailures, ...preserveWorkspace());
+    }
+  }
+
+  throw new AggregateError(
+    failures,
+    `The captured Creator command exceeded its ${operationBudgetMs} ms operation budget; termination was requested.`,
+  );
 }
 
 function normalizeTerminalOutput(output: string): string {
   return output.replace(ansiEscapeSequence, "").replace(/\r\n?/gu, "\n");
 }
 
+interface InteractiveCreatorAction {
+  readonly keys: string;
+  readonly screenAfter?: InteractiveScreenExpectation;
+}
+
+interface InteractiveCreatorOptions {
+  readonly args?: readonly string[];
+  readonly initialScreen: InteractiveScreenExpectation;
+  readonly actions: readonly InteractiveCreatorAction[];
+  readonly expectedExitCode?: number;
+}
+
+interface InteractiveScreenExpectation {
+  readonly visible: readonly string[];
+  readonly selectedOption?: string;
+  readonly notSelectedOptions?: readonly string[];
+}
+
+interface InteractiveOutputWaiter {
+  readonly afterFrame: number;
+  readonly afterChunk: number;
+  readonly expected: InteractiveScreenExpectation;
+  readonly resolve: () => void;
+  readonly reject: (error: Error) => void;
+}
+
+interface InteractiveTerminalSave {
+  readonly cells: string[][];
+  readonly row: number;
+  readonly column: number;
+  readonly wrap: boolean;
+}
+
+// The Creator screen uses ASCII plus Select's one-cell `▶` marker and its following space.
+class InteractiveTerminalScreen {
+  private cells: string[][];
+  private row = 0;
+  private column = 0;
+  private wrap = true;
+  private wrapPending = false;
+  private alternateScreen = false;
+  private savedScreen: InteractiveTerminalSave | undefined;
+  private savedCursor: { readonly row: number; readonly column: number } | undefined;
+  private state:
+    | "ground"
+    | "escape"
+    | "csi"
+    | "osc"
+    | "osc-escape"
+    | "dcs"
+    | "dcs-escape"
+    | "apc"
+    | "apc-escape"
+    | "charset"
+    | "percent" = "ground";
+
+  private sequence = "";
+  private stringSequence = "";
+  private synchronizedUpdate = false;
+  private frames = 0;
+  private completedLines: readonly string[];
+  onCompletedFrame?: (frame: number, lines: readonly string[]) => void;
+
+  constructor(
+    private readonly columns: number,
+    private readonly rows: number,
+  ) {
+    this.cells = this.blankScreen();
+    this.completedLines = this.screenLines();
+  }
+
+  get completedFrames(): number {
+    return this.frames;
+  }
+
+  get liveIsPresented(): boolean {
+    return !this.synchronizedUpdate && this.state === "ground";
+  }
+
+  get diagnosticState() {
+    return {
+      parserState: this.state,
+      synchronizedUpdate: this.synchronizedUpdate,
+      alternateScreen: this.alternateScreen,
+      row: this.row,
+      column: this.column,
+      wrapPending: this.wrapPending,
+    };
+  }
+
+  finish(): void {
+    if (this.state !== "ground")
+      throw new Error(`PTY output ended during terminal sequence ${this.state}`);
+
+    if (this.synchronizedUpdate)
+      throw new Error("PTY output ended before the terminal frame closed");
+  }
+
+  write(input: string): void {
+    for (const character of input) this.consume(character);
+  }
+
+  matches(expectation: InteractiveScreenExpectation): boolean {
+    const lines = this.liveIsPresented ? this.screenLines() : this.completedLines;
+
+    if (!expectation.visible.every((text) => lines.some((line) => line.includes(text))))
+      return false;
+
+    const markerLines = lines.filter((line) => line.includes("▶"));
+
+    if (expectation.selectedOption !== undefined) {
+      const optionLines = lines.filter((line) => line.includes(expectation.selectedOption!));
+
+      if (markerLines.length !== 1 || optionLines.length !== 1 || optionLines[0] !== markerLines[0])
+        return false;
+    }
+
+    return (expectation.notSelectedOptions ?? []).every((option) => {
+      const optionLines = lines.filter((line) => line.includes(option));
+
+      return optionLines.length === 1 && !optionLines[0]!.includes("▶");
+    });
+  }
+
+  visibleText(): string {
+    return this.screenLines().join("\n");
+  }
+
+  private screenLines(): string[] {
+    return this.cells.map((line) => line.join("").trimEnd());
+  }
+
+  private blankScreen(): string[][] {
+    return Array.from({ length: this.rows }, () => Array.from({ length: this.columns }, () => " "));
+  }
+
+  private consume(character: string): void {
+    switch (this.state) {
+      case "escape":
+        this.consumeEscape(character);
+        return;
+      case "csi":
+        this.consumeCsi(character);
+        return;
+      case "osc":
+        if (character === "\u0007") {
+          this.finishOsc();
+        } else if (character === "\u001b") {
+          this.state = "osc-escape";
+        } else {
+          this.appendString(character);
+        }
+
+        return;
+      case "osc-escape":
+        if (character === "\\") {
+          this.finishOsc();
+        } else {
+          this.appendString("\u001b" + character);
+          this.state = "osc";
+        }
+
+        return;
+      case "dcs":
+        if (character === "\u001b") this.state = "dcs-escape";
+        else this.appendString(character);
+
+        return;
+      case "dcs-escape":
+        if (character === "\\") this.finishDcs();
+        else {
+          this.appendString("\u001b" + character);
+          this.state = "dcs";
+        }
+
+        return;
+      case "apc":
+        if (character === "\u001b") this.state = "apc-escape";
+        else this.appendString(character);
+
+        return;
+      case "apc-escape":
+        if (character === "\\") this.finishApc();
+        else {
+          this.appendString("\u001b" + character);
+          this.state = "apc";
+        }
+
+        return;
+      case "charset":
+        if (character !== "B") {
+          throw new Error(`Unsupported terminal character set ${JSON.stringify(character)}`);
+        }
+
+        this.state = "ground";
+        return;
+      case "percent":
+        if (character !== "G") {
+          throw new Error(`Unsupported terminal encoding selector ${JSON.stringify(character)}`);
+        }
+
+        this.state = "ground";
+        return;
+      case "ground":
+        break;
+    }
+
+    if (character === "\u001b") {
+      this.state = "escape";
+    } else if (character === "\r") {
+      this.column = 0;
+      this.wrapPending = false;
+    } else if (character === "\n") {
+      this.lineFeed();
+    } else if (character === "\b") {
+      this.column = Math.max(0, this.column - 1);
+      this.wrapPending = false;
+    } else if (character === "\t") {
+      this.column = Math.min(this.columns - 1, (Math.floor(this.column / 8) + 1) * 8);
+      this.wrapPending = false;
+    } else if (character === "\u0007" || character === "\u0000" || character === "\u007f") {
+      return;
+    } else if (character.codePointAt(0)! >= 0x20) {
+      this.print(character);
+    } else {
+      throw new Error(`Unsupported terminal control ${JSON.stringify(character)}`);
+    }
+  }
+
+  private consumeEscape(character: string): void {
+    this.state = "ground";
+
+    if (character === "[") {
+      this.sequence = "";
+      this.state = "csi";
+    } else if (character === "]") {
+      this.stringSequence = "";
+      this.state = "osc";
+    } else if (character === "P") {
+      this.stringSequence = "";
+      this.state = "dcs";
+    } else if (character === "_") {
+      this.stringSequence = "";
+      this.state = "apc";
+    } else if (character === "(" || character === ")" || character === "*" || character === "+") {
+      this.state = "charset";
+    } else if (character === "%") {
+      this.state = "percent";
+    } else if (character === "7") {
+      this.savedCursor = { row: this.row, column: this.column };
+    } else if (character === "8") {
+      if (this.savedCursor) this.moveTo(this.savedCursor.row, this.savedCursor.column);
+    } else if (character === "D") {
+      this.lineFeed();
+    } else if (character === "E") {
+      this.column = 0;
+      this.lineFeed();
+    } else if (character === "M") {
+      this.reverseIndex();
+    } else if (character === "c") {
+      throw new Error("Unsupported terminal reset ESC c");
+    } else if (character !== "=" && character !== ">" && character !== "\\") {
+      throw new Error(`Unsupported terminal escape ${JSON.stringify(character)}`);
+    }
+  }
+
+  private consumeCsi(character: string): void {
+    const code = character.codePointAt(0)!;
+
+    if (code >= 0x40 && code <= 0x7e) {
+      this.applyCsi(this.sequence, character);
+      this.sequence = "";
+      this.state = "ground";
+    } else if (code >= 0x20 && code <= 0x3f) {
+      this.sequence += character;
+
+      if (this.sequence.length > 128) throw new Error("Terminal CSI sequence exceeded its bound");
+    } else {
+      throw new Error(`Invalid terminal CSI byte ${JSON.stringify(character)}`);
+    }
+  }
+
+  private finishOsc(): void {
+    const explicitWidth = /^66;w=1;( |▶)$/u.exec(this.stringSequence);
+    const scaledTextQuery = this.stringSequence === "66;s=2; ";
+
+    if (explicitWidth) {
+      this.print(explicitWidth[1]!);
+    } else if (
+      !scaledTextQuery &&
+      !/^(?:0;|2;)/u.test(this.stringSequence) &&
+      this.stringSequence !== "10;?" &&
+      this.stringSequence !== "11;?" &&
+      !/^12;(?:#[0-9a-fA-F]{6}|default)$/u.test(this.stringSequence) &&
+      this.stringSequence !== "22;" &&
+      this.stringSequence !== "22;default" &&
+      this.stringSequence !== "99;i=opentui-notifications:p=?;" &&
+      this.stringSequence !== "1337;Capabilities" &&
+      this.stringSequence !== "7501;?" &&
+      this.stringSequence !== "112"
+    ) {
+      throw new Error(`Unsupported terminal OSC sequence ${this.stringSequence.slice(0, 32)}`);
+    }
+
+    this.stringSequence = "";
+    this.state = "ground";
+  }
+
+  private finishDcs(): void {
+    if (this.stringSequence !== "+q4d73") {
+      throw new Error(`Unsupported terminal DCS sequence ${this.stringSequence.slice(0, 32)}`);
+    }
+
+    this.stringSequence = "";
+    this.state = "ground";
+  }
+
+  private finishApc(): void {
+    if (!/^Gi=31337,s=1,v=1,a=q,t=d,f=24;AAAA$/u.test(this.stringSequence)) {
+      throw new Error(`Unsupported terminal APC sequence ${this.stringSequence.slice(0, 32)}`);
+    }
+
+    this.stringSequence = "";
+    this.state = "ground";
+  }
+
+  private appendString(value: string): void {
+    this.stringSequence += value;
+
+    if (this.stringSequence.length > 4096)
+      throw new Error("Terminal string sequence exceeded its bound");
+  }
+
+  private applyCsi(sequence: string, final: string): void {
+    const prefix = /^[?<>!=]/u.test(sequence) ? sequence[0]! : "";
+    const parameterText = prefix ? sequence.slice(1) : sequence;
+
+    if (final === "m") {
+      if (prefix === ">" && (parameterText === "4;0" || parameterText === "4;1")) return;
+
+      if (prefix !== "" || !/^[0-9;]*$/u.test(parameterText))
+        throw new Error(`Unsupported terminal SGR ${JSON.stringify(sequence)}`);
+
+      const codes =
+        parameterText === "" ? [0] : parameterText.split(";").map((part) => Number(part) || 0);
+
+      for (let index = 0; index < codes.length; index += 1) {
+        const code = codes[index]!;
+
+        if (code === 8) throw new Error("The screen observer does not support concealed SGR text");
+
+        if (code === 38 || code === 48) {
+          const colorMode = codes[index + 1];
+
+          if (colorMode === 2 && index + 4 < codes.length) index += 4;
+          else if (colorMode === 5 && index + 2 < codes.length) index += 2;
+          else throw new Error(`Unsupported terminal color SGR ${JSON.stringify(sequence)}`);
+
+          continue;
+        }
+
+        if (
+          code !== 0 &&
+          ![1, 2, 3, 4, 5, 7, 9, 22, 23, 24, 25, 27, 29, 39, 49].includes(code) &&
+          !(code >= 30 && code <= 37) &&
+          !(code >= 40 && code <= 47) &&
+          !(code >= 90 && code <= 97) &&
+          !(code >= 100 && code <= 107)
+        )
+          throw new Error(`Unsupported terminal SGR code ${code}`);
+      }
+
+      return;
+    }
+
+    if (final === "q") {
+      if (prefix === ">" && parameterText === "0") return;
+      if (prefix === "" && /^(?:[0-6]|[0-6] )?$/u.test(sequence)) return;
+      throw new Error(`Unsupported terminal CSI q sequence ${JSON.stringify(sequence)}`);
+    }
+
+    if (final === "n" || final === "c") return;
+    if (final === "p" && sequence.endsWith("$")) return;
+
+    if (
+      (prefix === "?" && final === "u") ||
+      (prefix === "?" && final === "S" && parameterText === "2;1;0")
+    )
+      return;
+
+    if (final === "t" && prefix === "" && parameterText === "14") return;
+
+    if (final === "h" || final === "l") {
+      this.setModes(prefix, parameterText, final === "h");
+      return;
+    }
+
+    if ((prefix === ">" || prefix === "<") && final === "u") return;
+
+    switch (final) {
+      case "H":
+      case "f": {
+        if (prefix !== "" || !/^\d{0,4}(?:;\d{0,4})?$/u.test(sequence)) {
+          throw new Error(
+            `Unsupported terminal cursor-position sequence ${JSON.stringify(sequence)}${final}`,
+          );
+        }
+
+        const parameters =
+          sequence === "" ? [] : sequence.split(";").map((part) => Number(part) || 0);
+        const targetRow = Math.max(0, (parameters[0] || 1) - 1);
+        const targetColumn = Math.max(0, (parameters[1] || 1) - 1);
+
+        this.moveTo(targetRow, targetColumn);
+        return;
+      }
+      case "C": {
+        if (prefix !== "" || !/^\d*$/u.test(sequence) || Number(sequence) > 32_767) {
+          throw new Error(
+            `Unsupported terminal cursor-forward sequence ${JSON.stringify(sequence)}`,
+          );
+        }
+
+        this.moveTo(this.row, this.column + (Number(sequence) || 1));
+        return;
+      }
+      case "X": {
+        if (prefix !== "" || !/^\d*$/u.test(sequence) || Number(sequence) > 32_767) {
+          throw new Error(
+            `Unsupported terminal erase-character sequence ${JSON.stringify(sequence)}`,
+          );
+        }
+
+        const end = Math.min(this.columns, this.column + (Number(sequence) || 1));
+
+        this.cells[this.row]!.fill(" ", this.column, end);
+        this.wrapPending = false;
+        return;
+      }
+      case "J": {
+        if (prefix !== "" || !/^(?:[012])?$/u.test(sequence)) {
+          throw new Error(
+            `Unsupported terminal erase-display sequence ${JSON.stringify(sequence)}`,
+          );
+        }
+
+        this.eraseDisplay(sequence === "" ? 0 : Number(sequence));
+        return;
+      }
+      case "K": {
+        if (prefix !== "" || !/^(?:[012])?$/u.test(sequence)) {
+          throw new Error(`Unsupported terminal erase-line sequence ${JSON.stringify(sequence)}`);
+        }
+
+        this.eraseLine(sequence === "" ? 0 : Number(sequence));
+        return;
+      }
+      case "s": {
+        if (sequence !== "")
+          throw new Error(`Unsupported terminal cursor-save sequence ${JSON.stringify(sequence)}`);
+
+        this.savedCursor = { row: this.row, column: this.column };
+        return;
+      }
+      case "u": {
+        if (sequence !== "")
+          throw new Error(
+            `Unsupported terminal cursor-restore sequence ${JSON.stringify(sequence)}`,
+          );
+
+        if (this.savedCursor) this.moveTo(this.savedCursor.row, this.savedCursor.column);
+        return;
+      }
+      default:
+        throw new Error(`Unsupported terminal CSI ${JSON.stringify(sequence)}${final}`);
+    }
+  }
+
+  private setModes(prefix: string, parameterText: string, enabled: boolean): void {
+    if (!/^[0-9;]*$/u.test(parameterText)) {
+      throw new Error(`Unsupported terminal mode parameters ${JSON.stringify(parameterText)}`);
+    }
+
+    const modes =
+      parameterText === "" ? [0] : parameterText.split(";").map((part) => Number(part) || 0);
+
+    if (prefix === "?") {
+      for (const mode of modes) {
+        if (mode === 7) this.wrap = enabled;
+        else if (
+          mode === 25 ||
+          mode === 1 ||
+          mode === 9 ||
+          mode === 12 ||
+          mode === 1000 ||
+          mode === 1002 ||
+          mode === 1003 ||
+          mode === 1004 ||
+          mode === 1005 ||
+          mode === 1006 ||
+          mode === 1007 ||
+          mode === 1015 ||
+          mode === 1016 ||
+          mode === 2004 ||
+          mode === 2027 ||
+          mode === 2031 ||
+          mode === 9001
+        ) {
+          // These modes affect cursor visibility, keyboard or pointer input, not screen cells.
+        } else if (mode === 1049) {
+          if (enabled) this.enterAlternateScreen();
+          else this.leaveAlternateScreen();
+        } else if (mode === 2026) {
+          if (enabled) this.synchronizedUpdate = true;
+          else if (this.synchronizedUpdate) {
+            this.synchronizedUpdate = false;
+            this.frames += 1;
+            this.completedLines = this.screenLines();
+            this.onCompletedFrame?.(this.frames, this.completedLines);
+          }
+        } else {
+          throw new Error(`Unsupported terminal private mode ${mode}`);
+        }
+      }
+
+      return;
+    }
+
+    if (prefix !== "") throw new Error(`Unsupported terminal mode prefix ${prefix}`);
+
+    throw new Error(`Unsupported terminal mode ${modes.join(";")}`);
+  }
+
+  private enterAlternateScreen(): void {
+    if (this.alternateScreen) return;
+
+    this.savedScreen = {
+      cells: this.cells,
+      row: this.row,
+      column: this.column,
+      wrap: this.wrap,
+    };
+    this.cells = this.blankScreen();
+    this.row = 0;
+    this.column = 0;
+    this.wrapPending = false;
+    this.alternateScreen = true;
+  }
+
+  private leaveAlternateScreen(): void {
+    if (!this.alternateScreen || !this.savedScreen) return;
+
+    const saved = this.savedScreen;
+
+    this.cells = saved.cells;
+    this.row = saved.row;
+    this.column = saved.column;
+    this.wrap = saved.wrap;
+    this.wrapPending = false;
+    this.savedScreen = undefined;
+    this.alternateScreen = false;
+  }
+
+  private print(character: string): void {
+    if (this.wrapPending) {
+      if (this.wrap) {
+        this.column = 0;
+        this.lineFeed();
+      } else {
+        this.column = this.columns - 1;
+      }
+
+      this.wrapPending = false;
+    }
+
+    this.characterWidth(character);
+
+    this.cells[this.row]![this.column] = character;
+
+    if (this.column + 1 >= this.columns) {
+      this.column = this.columns - 1;
+      this.wrapPending = true;
+    } else {
+      this.column += 1;
+    }
+  }
+
+  private characterWidth(character: string): number {
+    if (character === "▶") return 1;
+    const point = character.codePointAt(0)!;
+
+    if (point >= 0x20 && point <= 0x7e) return 1;
+    throw new Error(`Unsupported fixture character ${JSON.stringify(character)}`);
+  }
+
+  private moveTo(row: number, column: number): void {
+    this.row = Math.max(0, Math.min(this.rows - 1, row));
+    this.column = Math.max(0, Math.min(this.columns - 1, column));
+    this.wrapPending = false;
+  }
+
+  private lineFeed(): void {
+    this.wrapPending = false;
+
+    if (this.row === this.rows - 1) {
+      this.cells.shift();
+      this.cells.push(Array.from({ length: this.columns }, () => " "));
+    } else this.row += 1;
+  }
+
+  private reverseIndex(): void {
+    this.wrapPending = false;
+
+    if (this.row === 0) {
+      this.cells.pop();
+      this.cells.unshift(Array.from({ length: this.columns }, () => " "));
+    } else this.row -= 1;
+  }
+
+  private eraseLine(mode: number): void {
+    const start = mode === 0 ? this.column : 0;
+    const end = mode === 1 ? this.column + 1 : this.columns;
+
+    if (mode < 0 || mode > 2) throw new Error(`Unsupported erase-line mode ${mode}`);
+
+    for (let column = start; column < end; column += 1) this.cells[this.row]![column] = " ";
+  }
+
+  private eraseDisplay(mode: number): void {
+    if (mode === 2) {
+      this.cells = this.blankScreen();
+      return;
+    }
+
+    if (mode === 0) {
+      this.eraseLine(0);
+
+      for (let row = this.row + 1; row < this.rows; row += 1) this.cells[row]!.fill(" ");
+
+      return;
+    }
+
+    if (mode === 1) {
+      for (let row = 0; row < this.row; row += 1) this.cells[row]!.fill(" ");
+
+      this.eraseLine(1);
+
+      return;
+    }
+
+    if (mode === 3) throw new Error("CSI 3J saved-line erasure is outside the observed screen");
+
+    throw new Error(`Unsupported erase-display mode ${mode}`);
+  }
+}
+
+test("interactive screen matches only presented updates", () => {
+  const screen = new InteractiveTerminalScreen(16, 2);
+  const expected = { visible: ["ready"] };
+
+  screen.write("\u001b[?2026hready");
+  expect(screen.matches(expected)).toBe(false);
+
+  screen.write("\u001b[?2026l");
+  expect(screen.matches(expected)).toBe(true);
+
+  screen.write("\u001b[?2026h\u001b[2J");
+  expect(screen.matches(expected)).toBe(true);
+
+  screen.write("\u001b[?2026l");
+  expect(screen.matches(expected)).toBe(false);
+
+  screen.write("\u001b[Hready\u001b[");
+  expect(screen.matches(expected)).toBe(false);
+
+  screen.write("0m");
+  expect(screen.matches(expected)).toBe(true);
+
+  const eraseScreen = new InteractiveTerminalScreen(8, 2);
+
+  eraseScreen.write("\u001b[1;1Habcdefgh\u001b[2;1H12345678\u001b[1;3H\u001b[3X");
+  expect(eraseScreen.visibleText()).toBe("ab   fgh\n12345678");
+
+  eraseScreen.write("Z\u001b[1;1H\u001b[X");
+  expect(eraseScreen.visibleText()).toBe(" bZ  fgh\n12345678");
+
+  eraseScreen.write("\u001b[1;2H\u001b[0X");
+  expect(eraseScreen.visibleText()).toBe("  Z  fgh\n12345678");
+
+  eraseScreen.write("\u001b[1;6H\u001b[2");
+  expect(eraseScreen.visibleText()).toBe("  Z  fgh\n12345678");
+
+  eraseScreen.write("X");
+  expect(eraseScreen.visibleText()).toBe("  Z    h\n12345678");
+
+  eraseScreen.write("\u001b[1;8H\u001b[28XQ\u001b[XR");
+  expect(eraseScreen.visibleText()).toBe("  Z    R\n12345678");
+});
+
 async function runInteractiveCreator(
   cwd: string,
   destination: string,
-  answer: string,
+  options: InteractiveCreatorOptions,
 ): Promise<string> {
-  const command = [process.execPath, "x", "create-hesperia", destination, "--no-install"];
-
+  const command = [
+    process.execPath,
+    "x",
+    "create-hesperia",
+    destination,
+    "--interactive",
+    ...(options.args ?? []),
+  ];
   const decoder = new TextDecoder();
+  const screen = new InteractiveTerminalScreen(100, 30);
+  let outputChunk = 0;
+  let decodedOutputChunk = 0;
+  const initialChunk = decodedOutputChunk;
+  let initialWaitPending = true;
+  let diagnosticCaptureFailed = false;
+  let omittedFrames = 0;
+  let omittedEvaluations = 0;
+  const frames: { frame: number; chunk: number; lines: readonly string[] }[] = [];
+  const evaluations: {
+    frame: number;
+    chunk: number;
+    afterFrame: number;
+    result: boolean;
+    liveRows: readonly string[];
+    parserState: string;
+    synchronizedUpdate: boolean;
+    alternateScreen: boolean;
+    row: number;
+    column: number;
+    wrapPending: boolean;
+  }[] = [];
 
+  function initialEvidence() {
+    return { frames, evaluations, omittedFrames, omittedEvaluations, diagnosticCaptureFailed };
+  }
+
+  screen.onCompletedFrame = (frame, lines) => {
+    if (!initialWaitPending) return;
+
+    try {
+      if (frames.length < 4) frames.push({ frame, chunk: outputChunk, lines: [...lines] });
+      else omittedFrames += 1;
+    } catch {
+      diagnosticCaptureFailed = true;
+    }
+  };
+
+  function observedMatch(waiter: InteractiveOutputWaiter, screenText: string): boolean {
+    const result = screen.matches(waiter.expected);
+
+    if (initialWaitPending && waiter.expected === options.initialScreen) {
+      try {
+        if (evaluations.length < 16) {
+          evaluations.push({
+            frame: screen.completedFrames,
+            chunk: outputChunk,
+            afterFrame: waiter.afterFrame,
+            result,
+            liveRows: screenText.split("\n"),
+            ...screen.diagnosticState,
+          });
+        } else omittedEvaluations += 1;
+      } catch {
+        diagnosticCaptureFailed = true;
+      }
+
+      if (result) initialWaitPending = false;
+    }
+
+    return result;
+  }
+
+  const outputWaiters: InteractiveOutputWaiter[] = [];
   let output = "";
-
-  let answered = false;
-
+  let screenFailure: Error | undefined;
+  let driverStopped: Error | undefined;
+  let outputIsClosed = false;
   let finishOutput!: () => void;
-
   const outputClosed = new Promise<void>((resolve) => {
     finishOutput = resolve;
   });
+
+  function reportInteractiveFailure(error: unknown): void {
+    try {
+      const transcript = normalizeTerminalOutput(output);
+
+      console.error(
+        "Interactive creator failed before settlement: " +
+          String(error).slice(0, 4_096) +
+          "\n" +
+          JSON.stringify({
+            completedFrames: screen.completedFrames,
+            initialScreenEvidence: initialEvidence(),
+            transcriptTruncated: transcript.length > 16_384,
+          }) +
+          "\n" +
+          transcript.slice(-16_384),
+      );
+    } catch {}
+  }
+
+  function notifyOutputWaiters(): void {
+    const pendingWaiters = [...outputWaiters];
+
+    for (const waiter of pendingWaiters) {
+      const screenText = screen.visibleText();
+      const index = outputWaiters.indexOf(waiter);
+
+      if (screenFailure) {
+        if (index >= 0) outputWaiters.splice(index, 1);
+
+        waiter.reject(screenFailure);
+      } else if (
+        (screen.completedFrames > waiter.afterFrame ||
+          (!outputIsClosed && decodedOutputChunk > waiter.afterChunk && screen.liveIsPresented)) &&
+        observedMatch(waiter, screenText)
+      ) {
+        if (index >= 0) outputWaiters.splice(index, 1);
+
+        waiter.resolve();
+      } else if (outputIsClosed) {
+        if (index >= 0) outputWaiters.splice(index, 1);
+
+        waiter.reject(
+          new Error(
+            "Interactive creator closed PTY output before rendering the expected screen " +
+              waiter.expected.visible.join(", ") +
+              "\n" +
+              screenText,
+          ),
+        );
+      }
+    }
+  }
+
+  function waitForScreen(
+    afterFrame: number,
+    afterChunk: number,
+    expected: InteractiveScreenExpectation,
+  ): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      if (driverStopped) {
+        reject(driverStopped);
+
+        return;
+      }
+
+      outputWaiters.push({ afterFrame, afterChunk, expected, resolve, reject });
+      notifyOutputWaiters();
+    });
+  }
 
   const child = Bun.spawn(command, {
     cwd,
@@ -77,61 +1303,231 @@ async function runInteractiveCreator(
       cols: 100,
       rows: 30,
 
-      data(terminal, data) {
-        output += decoder.decode(data, { stream: true });
+      data(_terminal, data) {
+        outputChunk += 1;
+        const decoded = decoder.decode(data, { stream: true });
 
-        const visibleOutput = normalizeTerminalOutput(output);
+        if (decoded.length > 0) decodedOutputChunk += 1;
 
-        if (!answered && visibleOutput.includes("Host [1]:")) {
-          answered = true;
+        output += decoded;
 
-          terminal.write(answer);
+        try {
+          screen.write(decoded);
+        } catch (error) {
+          if (!screenFailure) {
+            screenFailure = error instanceof Error ? error : new Error(String(error));
+            reportInteractiveFailure(screenFailure);
+          }
         }
+
+        notifyOutputWaiters();
       },
 
       exit() {
-        output += decoder.decode();
+        outputChunk += 1;
+        const decoded = decoder.decode();
 
+        output += decoded;
+
+        try {
+          screen.write(decoded);
+          screen.finish();
+        } catch (error) {
+          if (!screenFailure) {
+            screenFailure = error instanceof Error ? error : new Error(String(error));
+            reportInteractiveFailure(screenFailure);
+          }
+        }
+
+        outputIsClosed = true;
+        notifyOutputWaiters();
         finishOutput();
       },
     },
   });
 
   let timeout: ReturnType<typeof setTimeout> | undefined;
+  let terminalCloseRequested = false;
+  let childSettlement = "pending";
+  let driverSettlement = "pending";
+  let driverProgress = "initial-screen";
 
-  const timedOut = new Promise<never>((_, reject) => {
-    timeout = setTimeout(() => {
-      child.kill();
+  async function driveInteractiveInput(): Promise<void> {
+    const terminal = child.terminal;
 
-      reject(new Error(`Interactive creator timed out\n${normalizeTerminalOutput(output)}`));
-    }, 30_000);
-  });
+    if (!terminal) throw new Error("Interactive creator did not start a PTY terminal.");
+
+    await waitForScreen(0, initialChunk, options.initialScreen);
+
+    for (const [index, action] of options.actions.entries()) {
+      if (driverStopped) throw driverStopped;
+
+      driverProgress = `action-${index}`;
+
+      const frameStart = screen.completedFrames;
+      const chunkStart = decodedOutputChunk;
+      const visibleAfter =
+        action.screenAfter === undefined
+          ? undefined
+          : waitForScreen(frameStart, chunkStart, action.screenAfter);
+
+      try {
+        terminal.write(action.keys);
+      } catch (error) {
+        if (visibleAfter !== undefined) void visibleAfter.catch(() => {});
+
+        throw error;
+      }
+
+      if (visibleAfter !== undefined) await visibleAfter;
+    }
+
+    driverProgress = "complete";
+  }
+
+  const childExit = child.exited.then(
+    (value) => {
+      childSettlement = "fulfilled";
+
+      return value;
+    },
+    (error: unknown) => {
+      childSettlement = "rejected";
+
+      throw error;
+    },
+  );
+  const driver = driveInteractiveInput().then(
+    () => {
+      driverSettlement = "fulfilled";
+    },
+    (error: unknown) => {
+      driverSettlement = "rejected";
+
+      if (!screenFailure && error !== driverStopped) reportInteractiveFailure(error);
+
+      throw error;
+    },
+  );
+  const completion = Promise.allSettled([childExit, outputClosed, driver]);
+
+  function closeTerminal(failures: unknown[]): void {
+    if (child.terminal && !child.terminal.closed) {
+      terminalCloseRequested = true;
+
+      try {
+        child.terminal.close();
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+  }
+
+  function failureDetail(): string {
+    const transcript = normalizeTerminalOutput(output);
+    const transcriptLimit = 16_384;
+    const facts = {
+      childSettlement,
+      childExitCode: child.exitCode,
+      terminalOutputClosed: outputIsClosed,
+      terminalCloseRequested,
+      terminalClosed: child.terminal?.closed ?? null,
+      driverSettlement,
+      driverProgress,
+      completedFrames: screen.completedFrames,
+      initialScreenEvidence: initialEvidence(),
+      transcriptTruncated: transcript.length > transcriptLimit,
+    };
+
+    return JSON.stringify(facts) + "\n" + transcript.slice(-transcriptLimit);
+  }
 
   try {
-    const exitCode = await Promise.race([
-      Promise.all([child.exited, outputClosed]).then(([code]) => code),
-      timedOut,
+    const result = await Promise.race([
+      completion.then((settled) => ({ kind: "settled" as const, settled })),
+      new Promise<{ kind: "deadline" }>((resolveDeadline) => {
+        timeout = setTimeout(() => resolveDeadline({ kind: "deadline" }), 30_000);
+      }),
     ]);
 
+    if (result.kind === "deadline") {
+      const failures: unknown[] = [];
+      const deadlineSnapshot = failureDetail();
+
+      try {
+        console.error("Interactive creator deadline snapshot before cleanup:\n" + deadlineSnapshot);
+      } catch (error) {
+        failures.push(error);
+      }
+
+      driverStopped = new Error("Interactive creator input stopped at its deadline.");
+
+      for (const waiter of outputWaiters.splice(0)) waiter.reject(driverStopped);
+
+      if (child.exitCode === null) {
+        try {
+          child.kill();
+        } catch (error) {
+          failures.push(error);
+        }
+      }
+
+      closeTerminal(failures);
+
+      throw new AggregateError(
+        failures,
+        "Interactive creator exceeded its 30000 ms deadline; descendant retirement is unconfirmed.\n" +
+          deadlineSnapshot,
+      );
+    }
+
+    const [exitResult, , driverResult] = result.settled;
+
+    const failures: unknown[] = [];
+
+    if (exitResult.status === "rejected") {
+      failures.push(exitResult.reason);
+
+      if (child.exitCode === null) {
+        try {
+          child.kill();
+        } catch (error) {
+          failures.push(error);
+        }
+      }
+    }
+
+    if (driverResult.status === "rejected") failures.push(driverResult.reason);
+    if (screenFailure) failures.push(screenFailure);
+
+    closeTerminal(failures);
+
+    if (failures.length > 0 || exitResult.status === "rejected") {
+      throw new AggregateError(
+        failures,
+        "Interactive creator did not confirm its requested settlement.\n" + failureDetail(),
+      );
+    }
+
+    const exitCode = exitResult.value;
     const visibleOutput = normalizeTerminalOutput(output);
+    const expectedExitCode = options.expectedExitCode ?? 0;
 
-    if (!answered)
-      throw new Error(`Interactive creator did not show its host prompt\n${visibleOutput}`);
-
-    if (exitCode !== 0)
-      throw new Error(`${command.join(" ")} failed (${exitCode})\n${visibleOutput}`);
+    if (exitCode !== expectedExitCode) {
+      throw new Error(
+        command.join(" ") +
+          " exited with " +
+          exitCode +
+          "; expected " +
+          expectedExitCode +
+          "\n" +
+          failureDetail(),
+      );
+    }
 
     return visibleOutput;
   } finally {
     if (timeout) clearTimeout(timeout);
-
-    if (child.exitCode === null) {
-      child.kill();
-
-      await child.exited;
-    }
-
-    if (child.terminal && !child.terminal.closed) child.terminal.close();
   }
 }
 
@@ -170,7 +1566,351 @@ async function pack(
 interface IntegratedServer {
   readonly child: ReturnType<typeof Bun.spawn>;
   readonly url: URL;
-  readonly serverLabel: "Elysia" | "preview";
+}
+
+interface GeneratedEntryMessage {
+  readonly kind: string;
+  readonly [key: string]: unknown;
+}
+
+interface GeneratedEntryWaiter {
+  readonly kind: string;
+  readonly resolve: (message: GeneratedEntryMessage) => void;
+  readonly reject: (error: Error) => void;
+}
+
+interface GeneratedEntryServer {
+  readonly child: ReturnType<typeof Bun.spawn>;
+  readonly url: URL;
+  readonly stdoutTask: Promise<string>;
+  readonly stderrTask: Promise<string>;
+  send(message: { readonly kind: string }): void;
+  waitForMessage(kind: string, timeoutMs?: number): Promise<GeneratedEntryMessage>;
+}
+
+const generatedEntryDriver = `
+const send = (message) => {
+  if (typeof process.send !== "function") throw new Error("Bun IPC is not available");
+  process.send(message);
+};
+
+const serializeError = (error) => ({
+  name: error instanceof Error ? error.name : "Error",
+  message: error instanceof Error ? error.message : String(error),
+});
+
+let entry;
+let response;
+let shutdownSettled = false;
+
+try {
+  const internals = await import(process.env.HESPERIA_INTERNALS_URL);
+  const serverModule = await import(process.env.HESPERIA_SERVER_MODULE_URL);
+  const app = serverModule.app;
+
+  if (typeof app.onStop !== "function") throw new Error("Elysia does not expose its stop hook");
+
+  app.onStop(() =>
+    send({
+      kind: "listener-stopped",
+      serverCleared: app.server === undefined || app.server === null,
+    }),
+  );
+
+  entry = await import(process.env.HESPERIA_ENTRY_URL);
+  const serverURL = serverModule.app.server?.url;
+
+  if (!serverURL) throw new Error("The generated Elysia entry did not start its listener");
+
+  const asset = new URL("/dashboard/_hesperia/startup.js", serverURL);
+  response = internals.handleHesperiaRequest(new Request(asset));
+
+  if (!response || response.status !== 200 || !response.body)
+    throw new Error("The targeted host did not claim its startup asset");
+
+  process.on("message", (message) => {
+    if (!message || typeof message !== "object" || typeof message.kind !== "string") return;
+
+    if (message.kind === "shutdown") {
+      const first = entry.shutdown();
+      const second = entry.shutdown();
+
+      void first.then(
+        () => {
+          shutdownSettled = true;
+          send({ kind: "shutdown-result", status: "fulfilled" });
+        },
+        (reason) => {
+          shutdownSettled = true;
+          send({ kind: "shutdown-result", status: "rejected", error: serializeError(reason) });
+        },
+      );
+
+      send({ kind: "shutdown-started", samePromise: first === second });
+    } else if (message.kind === "probe-shutdown") {
+      send({ kind: "shutdown-probe", settled: shutdownSettled });
+    } else if (message.kind === "cancel-body") {
+      const wasSettled = shutdownSettled;
+
+      void response.body.cancel().then(
+        () => send({ kind: "body-cancelled", shutdownWasSettled: wasSettled }),
+        (reason) =>
+          send({ kind: "body-cancel-failed", shutdownWasSettled: wasSettled, error: serializeError(reason) }),
+      );
+    } else if (message.kind === "disconnect") process.disconnect?.();
+  });
+
+  send({ kind: "ready", url: serverURL.href });
+  send({ kind: "claimed-body", status: response.status });
+} catch (error) {
+  send({ kind: "startup-error", error: serializeError(error) });
+
+  try {
+    await entry?.shutdown();
+  } catch {}
+
+  process.disconnect?.();
+}
+`;
+
+function asGeneratedEntryMessage(value: unknown): GeneratedEntryMessage | undefined {
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    !("kind" in value) ||
+    typeof value.kind !== "string"
+  )
+    return undefined;
+
+  return value as GeneratedEntryMessage;
+}
+
+async function startGeneratedEntry(
+  application: string,
+  driver: string,
+): Promise<GeneratedEntryServer> {
+  const driverFile = join(driver, "generated-entry-driver.mjs");
+
+  await writeFile(driverFile, generatedEntryDriver);
+
+  const waiters: GeneratedEntryWaiter[] = [];
+  const messages: GeneratedEntryMessage[] = [];
+  let driverFailure: Error | undefined;
+
+  const rejectWaiters = (error: Error): void => {
+    for (const waiter of waiters.splice(0)) waiter.reject(error);
+  };
+
+  const deliverMessage = (message: GeneratedEntryMessage): void => {
+    if (message.kind === "startup-error" || message.kind === "body-cancel-failed") {
+      const error = message.error as { name?: unknown; message?: unknown } | undefined;
+      const phase = message.kind === "startup-error" ? "start" : "cancel the claimed body";
+
+      driverFailure = new Error(
+        `Generated entry could not ${phase}: ${String(error?.name ?? "Error")}: ${String(error?.message ?? "unknown error")}`,
+      );
+      rejectWaiters(driverFailure);
+
+      return;
+    }
+
+    const index = waiters.findIndex((waiter) => waiter.kind === message.kind);
+
+    if (index < 0) {
+      messages.push(message);
+
+      return;
+    }
+
+    waiters.splice(index, 1)[0]!.resolve(message);
+  };
+
+  const child = Bun.spawn([process.execPath, driverFile], {
+    cwd: application,
+    env: {
+      ...process.env,
+      PORT: "0",
+      HESPERIA_ENTRY_URL: pathToFileURL(join(application, "src/server-entry.ts")).href,
+      HESPERIA_INTERNALS_URL: pathToFileURL(join(application, "src/server-internals.ts")).href,
+      HESPERIA_SERVER_MODULE_URL: pathToFileURL(join(application, "src/server.ts")).href,
+    },
+    stdout: "pipe",
+    stderr: "pipe",
+    ipc(message) {
+      const parsed = asGeneratedEntryMessage(message);
+
+      if (parsed) deliverMessage(parsed);
+    },
+  });
+
+  const stdoutTask = new Response(child.stdout).text();
+  const stderrTask = new Response(child.stderr).text();
+
+  void child.exited.then((exitCode) => {
+    rejectWaiters(new Error(`Generated entry process exited before IPC response (${exitCode})`));
+  });
+
+  const waitForMessage = (kind: string, timeoutMs = 10_000): Promise<GeneratedEntryMessage> => {
+    if (driverFailure) return Promise.reject(driverFailure);
+
+    const existing = messages.findIndex((message) => message.kind === kind);
+
+    if (existing >= 0) return Promise.resolve(messages.splice(existing, 1)[0]!);
+
+    return new Promise((resolveMessage, rejectMessage) => {
+      let waiter: GeneratedEntryWaiter | undefined;
+      const timer = setTimeout(() => {
+        const index = waiter ? waiters.indexOf(waiter) : -1;
+
+        if (index >= 0) waiters.splice(index, 1);
+
+        rejectMessage(new Error(`Generated entry did not send ${kind} within ${timeoutMs} ms`));
+      }, timeoutMs);
+
+      waiter = {
+        kind,
+        resolve(message) {
+          clearTimeout(timer);
+          resolveMessage(message);
+        },
+        reject(error) {
+          clearTimeout(timer);
+          rejectMessage(error);
+        },
+      };
+
+      waiters.push(waiter);
+    });
+  };
+
+  try {
+    const ready = await waitForMessage("ready");
+    const claimedBody = await waitForMessage("claimed-body");
+
+    if (typeof ready.url !== "string") throw new Error("Generated entry did not report its URL");
+
+    if (claimedBody.status !== 200)
+      throw new Error(`Generated target host returned ${String(claimedBody.status)} for its asset`);
+
+    return {
+      child,
+      url: new URL(ready.url),
+      stdoutTask,
+      stderrTask,
+      send(message) {
+        child.send(message);
+      },
+      waitForMessage,
+    };
+  } catch (error) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const exited = await Promise.race([
+      child.exited.then(() => true),
+      new Promise<boolean>((resolveExit) => {
+        timer = setTimeout(() => resolveExit(false), 2_000);
+      }),
+    ]);
+
+    if (timer) clearTimeout(timer);
+
+    if (!exited) {
+      try {
+        child.kill("SIGKILL");
+      } catch {}
+    }
+
+    await child.exited;
+
+    throw error;
+  }
+}
+
+async function waitForListenerClose(url: URL): Promise<void> {
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(2_000) });
+
+    await response.body?.cancel();
+
+    throw new Error(`Generated Elysia listener still accepted HTTP at ${url}`);
+  } catch (error) {
+    const connectionCode = (value: unknown) =>
+      value !== null && typeof value === "object" && "code" in value ? value.code : undefined;
+
+    if (
+      error instanceof Error &&
+      ["ECONNREFUSED", "ConnectionRefused"].includes(String(connectionCode(error)))
+    )
+      return;
+
+    if (
+      error instanceof Error &&
+      "cause" in error &&
+      ["ECONNREFUSED", "ConnectionRefused"].includes(String(connectionCode(error.cause)))
+    )
+      return;
+
+    throw error;
+  }
+}
+
+async function containGeneratedEntryFailure(server: GeneratedEntryServer): Promise<void> {
+  if (server.child.exitCode !== null) {
+    await server.child.exited;
+
+    return;
+  }
+
+  try {
+    server.send({ kind: "shutdown" });
+  } catch {}
+
+  try {
+    await server.waitForMessage("shutdown-started", 1_000);
+  } catch {}
+
+  try {
+    server.send({ kind: "cancel-body" });
+  } catch {}
+
+  try {
+    await server.waitForMessage("body-cancelled", 1_000);
+  } catch {}
+
+  try {
+    server.send({ kind: "disconnect" });
+  } catch {}
+
+  const stopped = await Promise.race([
+    server.child.exited.then(() => true),
+    new Promise<boolean>((resolveStop) => setTimeout(() => resolveStop(false), 2_000)),
+  ]);
+
+  if (!stopped) server.child.kill("SIGKILL");
+
+  await server.child.exited;
+}
+
+async function waitForGeneratedEntryExit(
+  server: GeneratedEntryServer,
+  timeoutMs = 5_000,
+): Promise<number> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  try {
+    const outcome = await Promise.race([
+      server.child.exited.then((exitCode) => ({ kind: "exit" as const, exitCode })),
+      new Promise<{ readonly kind: "timeout" }>((resolveTimeout) => {
+        timer = setTimeout(() => resolveTimeout({ kind: "timeout" }), timeoutMs);
+      }),
+    ]);
+
+    if (outcome.kind === "timeout")
+      throw new Error(`Generated entry process did not exit within ${timeoutMs} ms`);
+
+    return outcome.exitCode;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 async function startIntegratedServer(
@@ -178,9 +1918,7 @@ async function startIntegratedServer(
   serverLabel: "Elysia" | "preview" = "Elysia",
   ...args: string[]
 ): Promise<IntegratedServer> {
-  const script = serverLabel === "Elysia" ? "start" : "preview";
-
-  const child = Bun.spawn([process.execPath, "run", script, ...args], {
+  const child = Bun.spawn([process.execPath, "run", "preview", ...args], {
     cwd: application,
     env: { ...process.env, PORT: "0" },
     stdout: "pipe",
@@ -213,7 +1951,7 @@ async function startIntegratedServer(
           ? output.match(/Hesperia Elysia: (https?:\/\/[^\s]+)/u)
           : output.match(/Hesperia preview: (https?:\/\/[^\s]+)/u);
 
-      if (match) return { child, url: new URL(match[1]!), serverLabel };
+      if (match) return { child, url: new URL(match[1]!) };
     }
   } catch (error) {
     if (child.exitCode === null) await terminateIntegratedServerProcess(child);
@@ -258,29 +1996,7 @@ async function terminateIntegratedServerProcess(
 }
 
 async function stopIntegratedServer(server: IntegratedServer): Promise<void> {
-  if (server.serverLabel !== "Elysia" || process.platform === "win32") {
-    await terminateIntegratedServerProcess(server.child);
-
-    return;
-  }
-
-  server.child.kill("SIGTERM");
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const outcome = await Promise.race([
-    server.child.exited.then((exitCode) => ({ kind: "exited" as const, exitCode })),
-    new Promise<{ readonly kind: "timeout" }>((resolve) => {
-      timer = setTimeout(() => resolve({ kind: "timeout" }), 5_000);
-    }),
-  ]);
-
-  if (timer) clearTimeout(timer);
-
-  if (outcome.kind === "timeout") {
-    await terminateIntegratedServerProcess(server.child);
-    throw new Error("The installed Elysia server did not finish its awaited host drain.");
-  }
-
-  expect(outcome.exitCode).toBe(0);
+  await terminateIntegratedServerProcess(server.child);
 }
 
 async function runExpectingFailure(
@@ -304,40 +2020,109 @@ async function runExpectingFailure(
   return { exitCode, output: stdout + stderr };
 }
 
-async function runInstalledCreatorJson(
-  cwd: string,
-  args: readonly string[],
-  env: Record<string, string | undefined> = process.env,
-  preload?: string,
-): Promise<{ readonly exitCode: number | null; readonly stdout: string; readonly stderr: string }> {
-  const command =
-    preload === undefined
-      ? [process.execPath, "x", "create-hesperia", ...args]
-      : [
-          process.execPath,
-          "--preload",
-          preload,
-          join(cwd, "node_modules/create-hesperia/dist/cli.js"),
-          ...args,
-        ];
-  const child = Bun.spawn(command, {
-    cwd,
-    env,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [exitCode, stdout, stderr] = await Promise.all([
-    child.exited,
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-  ]);
+async function prepareInstalledCreatorFixture(workspace: string) {
+  const driver = join(workspace, "command driver");
 
-  return { exitCode, stdout, stderr };
+  await mkdir(driver);
+
+  const tarballs = {
+    hesperia: await pack(workspace, resolve(packageRoot, "packages/hesperia"), "dist/index.js"),
+    compiler: await pack(workspace, resolve(packageRoot, "packages/compiler"), "dist/index.js"),
+    elysia: await pack(workspace, resolve(packageRoot, "packages/elysia"), "dist/index.js"),
+    hosting: await pack(workspace, resolve(packageRoot, "packages/hosting"), "dist/index.js"),
+    tooling: await pack(
+      workspace,
+      resolve(packageRoot, "packages/tooling"),
+      "dist/project-service.js",
+    ),
+    languageServer: await pack(
+      workspace,
+      resolve(packageRoot, "packages/language-server"),
+      "dist/cli.js",
+    ),
+    creator: await pack(workspace, resolve(packageRoot, "packages/create-hesperia"), "dist/cli.js"),
+  };
+
+  const aeoliaVersion = await readPinnedAeoliaVersion(packageRoot);
+  const aeoliaArchive = await privateAeoliaArchive();
+
+  const reviewed = await realpath(await previewArchive(packageRoot, aeoliaVersion));
+
+  expect(aeoliaArchive).toBe(reviewed.replaceAll("\\", "/"));
+
+  const aeoliaSource = aeoliaArchive ?? aeoliaVersion;
+  let privateFixture: PrivateAeoliaFixture | undefined;
+
+  if (aeoliaArchive) {
+    const members: PrivateAeoliaFixture["members"][number][] = [];
+
+    for (const member of privateFixtureMembers(aeoliaVersion)) {
+      const archive = member.owner === "aeolia" ? aeoliaArchive : tarballs.hesperia;
+
+      members.push({ ...member, bytes: await packedFile(archive, member.path) });
+    }
+
+    privateFixture = {
+      archive: aeoliaArchive,
+      hesperiaArchive: tarballs.hesperia,
+      version: aeoliaVersion,
+      members,
+    };
+  }
+
+  const overrides = {
+    aeolia: aeoliaSource,
+    hesperia: tarballs.hesperia,
+    "@hesperia/compiler": tarballs.compiler,
+    "@hesperia/elysia": tarballs.elysia,
+    "@hesperia/hosting": tarballs.hosting,
+    "@hesperia/tooling": tarballs.tooling,
+    "@hesperia/language-server": tarballs.languageServer,
+  };
+
+  await writeFile(
+    join(driver, "package.json"),
+    JSON.stringify(
+      {
+        name: "hesperia-create-command-driver",
+        private: true,
+        type: "module",
+        dependencies: {
+          "create-hesperia": tarballs.creator,
+          ...(privateFixture ? { aeolia: aeoliaSource } : {}),
+        },
+        ...(privateFixture ? { overrides } : {}),
+      },
+      null,
+      2,
+    ),
+  );
+
+  await run(driver, "install", "--ignore-scripts");
+
+  if (privateFixture) {
+    const driverManifest = join(driver, "package.json");
+    const creatorManifest = createRequire(driverManifest).resolve("create-hesperia/package.json");
+
+    await assertPrivateFixturePayload(driverManifest, creatorManifest, privateFixture);
+  }
+
+  return { driver, tarballs, aeoliaVersion, aeoliaSource, overrides, privateFixture };
 }
 
-function parseCreatorJson(stdout: string): Record<string, unknown> {
-  expect(stdout).toMatch(/^[^\r\n]+\r?\n$/u);
-  return JSON.parse(stdout) as Record<string, unknown>;
+function readCreatorJson(output: string, terminal = false): Record<string, unknown> {
+  const lines = output.trim().split(/\r?\n/u);
+  // A PTY combines progress on stderr and the final stdout frame.
+  const frames = terminal ? lines.filter((line) => line.trimStart().startsWith("{")) : lines;
+
+  expect(frames).toHaveLength(1);
+
+  const parsed: unknown = JSON.parse(frames[0]!);
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+    throw new Error("Expected one Creator JSON object");
+
+  return parsed as Record<string, unknown>;
 }
 
 async function cancelInstalledCreatorJson(
@@ -346,7 +2131,6 @@ async function cancelInstalledCreatorJson(
   destination: string,
   env: Record<string, string | undefined>,
   installerStarted: Promise<void>,
-  preload?: string,
 ): Promise<{
   readonly exitCode: number;
   readonly output: string;
@@ -355,6 +2139,9 @@ async function cancelInstalledCreatorJson(
 }> {
   const decoder = new TextDecoder();
   let output = "";
+  let outputBytes = 0;
+  let outputOverflow = false;
+  const outputLimit = 1_048_576;
   let registryReady = false;
   let interruptAttempted = false;
   let interruptBytes: number | undefined;
@@ -366,10 +2153,7 @@ async function cancelInstalledCreatorJson(
   const outputClosed = new Promise<void>((resolve) => {
     finishOutput = resolve;
   });
-  const command = [process.execPath];
-
-  if (preload) command.push("--preload", preload);
-  command.push(entry, destination, "--json", "--host", "none");
+  const command = [process.execPath, entry, destination, "--json", "--host", "none"];
   const child = Bun.spawn(command, {
     cwd,
     env,
@@ -377,13 +2161,18 @@ async function cancelInstalledCreatorJson(
       cols: 100,
       rows: 30,
       data(_terminal, data) {
-        output = (output + decoder.decode(data, { stream: true })).slice(-8192);
+        outputBytes += data.byteLength;
+
+        if (outputBytes > outputLimit) outputOverflow = true;
+        else output += decoder.decode(data, { stream: true });
       },
       exit(_terminal, code, signal) {
         terminalExitObserved = true;
         terminalExitCode = code;
         terminalExitSignal = signal;
-        output = (output + decoder.decode()).slice(-8192);
+
+        if (!outputOverflow) output += decoder.decode();
+
         finishOutput();
       },
     },
@@ -417,6 +2206,8 @@ async function cancelInstalledCreatorJson(
       timedOut,
     ]);
 
+    if (outputOverflow) throw new Error("Creator JSON terminal output exceeded its capture limit");
+
     return {
       exitCode,
       output: normalizeTerminalOutput(output),
@@ -436,6 +2227,8 @@ async function cancelInstalledCreatorJson(
         terminalExitCode,
         terminalExitSignal,
         terminalHandleClosed: child.terminal?.closed,
+        outputBytes,
+        outputOverflow,
         outputTail: normalizeTerminalOutput(output).slice(-2048),
       })}`,
     );
@@ -555,145 +2348,150 @@ async function cancelWindowsInstalledCreator(
   return result;
 }
 
-test("packed creator defaults to Elysia and builds a selectable no-host application", async () => {
-  const workspace = await mkdtemp(join(tmpdir(), "hesperia-create-installed-"));
-
-  const driver = join(workspace, "command driver");
-
-  const application = join(workspace, "Generated Frontend");
-
-  const targetlessApplication = join(workspace, "Targetless Frontend");
-
-  const interactiveApplication = join(workspace, "Interactive Default Frontend");
-
-  const noHostApplication = join(workspace, "Frontend Without Host");
-
-  let passed = false;
+test("packed Creator reports installer failure separately from unconfirmed exit", async () => {
+  const workspace = await mkdtemp(join(tmpdir(), "hesperia-create-installer-failures-"));
   let workspaceRemovable = true;
 
-  let server: IntegratedServer | undefined;
+  try {
+    const { driver } = await prepareInstalledCreatorFixture(workspace);
+    let registryRequests = 0;
+    const observing = new Set<string>();
+    const held: ((response: Response) => void)[] = [];
+    const registry = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const fault = /^\/observe-(access|rejection)\//u.exec(new URL(request.url).pathname)?.[1];
 
-  let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+        if (fault) {
+          return new Promise<Response>((resolveRequest) => {
+            held.push(resolveRequest);
+
+            if (!observing.has(fault)) {
+              observing.add(fault);
+              writeFileSync(join(driver, fault + ".requested"), "", { flag: "wx" });
+            }
+          });
+        }
+
+        registryRequests++;
+
+        return new Response("Not found", { status: 404 });
+      },
+    });
+
+    try {
+      for (const fault of ["registry", "access", "rejection"]) {
+        const unobserved = fault !== "registry";
+        const destination = join(workspace, unobserved ? "Unobserved " + fault : "Failed Frontend");
+        const command = unobserved
+          ? [
+              "--preload",
+              join(import.meta.dir, "fixtures/creator-installer-observation.mjs"),
+              join(driver, "node_modules/create-hesperia/dist/cli.js"),
+            ]
+          : ["x", "create-hesperia"];
+
+        workspaceRemovable = false;
+
+        const result = await run(
+          driver,
+          {
+            timeoutMs: 30_000,
+            env: {
+              ...process.env,
+              HESPERIA_INSTALLER_FAILURE: fault,
+              BUN_CONFIG_REGISTRY: unobserved
+                ? new URL("observe-" + fault + "/", registry.url).href
+                : registry.url.href,
+              BUN_INSTALL_CACHE_DIR: join(
+                workspace,
+                unobserved ? "observer-cache-" + fault : "failure-cache",
+              ),
+            },
+            onUnconfirmedRetirement: () => {
+              workspaceRemovable = false;
+            },
+          },
+          ...command,
+          destination,
+          "--json",
+          "--host",
+          "none",
+        );
+
+        expect(result.exitCode).toBe(1);
+
+        const failure = readCreatorJson(result.stdout);
+
+        expect(failure).toStrictEqual({
+          schemaVersion: 1,
+          status: "failed",
+          projectRoot: destination,
+          packageName: unobserved ? "unobserved-" + fault : "failed-frontend",
+          message: unobserved
+            ? "Installer exit " + fault + " failed"
+            : expect.stringContaining("Dependency installation failed"),
+          cleanup: {
+            status: "retained",
+            retainedPaths: [destination],
+            reason: "The scaffold was complete and remains available after installation failed.",
+          },
+          retirement: unobserved ? "incomplete" : "complete",
+        });
+        expect((await stat(join(destination, "package.json"))).isFile()).toBe(true);
+
+        if (unobserved) {
+          expect(observing.has(fault)).toBe(true);
+
+          const text = await readFile(join(driver, fault + ".jsonl"), "utf8");
+          const events = text
+            .trim()
+            .split("\n")
+            .map((line) => JSON.parse(line) as { event: string; pid: number; detail?: unknown });
+          const pid = events[0]?.pid;
+
+          if (!pid || !Number.isSafeInteger(pid)) throw new Error("Missing installer PID");
+
+          expect(pid).toBeGreaterThan(0);
+          expect(events.every((event) => event.pid === pid)).toBe(true);
+          expect(events.filter((event) => event.event === "observation-failed")).toHaveLength(1);
+          expect(events[0]?.event).toBe("observation-failed");
+          expect(events[1]).toStrictEqual({ event: "stop", pid, detail: "SIGINT" });
+
+          expect(events.some((event) => event.event === "fallback")).toBe(false);
+
+          const exits = events.filter((event) => event.event === "exited");
+
+          expect(exits).toHaveLength(1);
+          expect(events.at(-1)?.event).toBe("exited");
+          expect(Number.isInteger(exits[0]?.detail)).toBe(true);
+          expect(result.stderr).toContain("Creator retirement is still incomplete");
+          expect(result.stderr).toContain("Bun install may still be active with PID " + pid);
+        } else {
+          expect(registryRequests).toBeGreaterThan(0);
+          expect(result.stderr).not.toContain("Creator retirement is still incomplete");
+        }
+
+        workspaceRemovable = true;
+      }
+    } finally {
+      for (const release of held) release(new Response("Not found", { status: 404 }));
+
+      registry.stop(true);
+    }
+  } finally {
+    if (workspaceRemovable) await rm(workspace, { recursive: true, force: true });
+    else console.error("Retained installer observation fixture at " + workspace);
+  }
+}, 240_000);
+
+test("packed creator retires its blocked JSON installer after an actual interrupt", async () => {
+  const workspace = await mkdtemp(join(tmpdir(), "hesperia-create-cancel-"));
+  let workspaceRemovable = true;
 
   try {
-    await mkdir(driver);
-
-    const tarballs = {
-      hesperia: await pack(workspace, resolve(packageRoot, "packages/hesperia"), "dist/index.js"),
-      compiler: await pack(workspace, resolve(packageRoot, "packages/compiler"), "dist/index.js"),
-      elysia: await pack(workspace, resolve(packageRoot, "packages/elysia"), "dist/index.js"),
-      hosting: await pack(workspace, resolve(packageRoot, "packages/hosting"), "dist/index.js"),
-      tooling: await pack(
-        workspace,
-        resolve(packageRoot, "packages/tooling"),
-        "dist/project-service.js",
-      ),
-      languageServer: await pack(
-        workspace,
-        resolve(packageRoot, "packages/language-server"),
-        "dist/cli.js",
-      ),
-      creator: await pack(
-        workspace,
-        resolve(packageRoot, "packages/create-hesperia"),
-        "dist/cli.js",
-      ),
-    };
-
-    const overrides = {
-      aeolia: await readAeoliaInstallSource(packageRoot),
-      hesperia: tarballs.hesperia,
-      "@hesperia/compiler": tarballs.compiler,
-      "@hesperia/elysia": tarballs.elysia,
-      "@hesperia/hosting": tarballs.hosting,
-      "@hesperia/tooling": tarballs.tooling,
-      "@hesperia/language-server": tarballs.languageServer,
-    };
-
-    await writeFile(
-      join(driver, "package.json"),
-      JSON.stringify(
-        {
-          name: "hesperia-create-command-driver",
-          private: true,
-          type: "module",
-          dependencies: { "create-hesperia": tarballs.creator },
-        },
-        null,
-        2,
-      ),
-    );
-
-    await run(driver, "install", "--ignore-scripts");
-
-    const help = await run(driver, "x", "create-hesperia", "--help");
-
-    expect(help).toContain("Usage: bun create hesperia <destination>");
-    expect(help).toContain("--host <elysia|none>");
-    expect(help).toContain("--no-install");
-    expect(help).toContain("--version");
-    expect(await run(driver, "x", "create-hesperia", "-h")).toBe(help);
-
-    const creatorManifest = JSON.parse(
-      await readFile(join(driver, "node_modules/create-hesperia/package.json"), "utf8"),
-    ) as { version: string };
-    const sourceManifest = JSON.parse(
-      await readFile(join(packageRoot, "packages/create-hesperia/package.json"), "utf8"),
-    ) as { version: string };
-
-    expect(creatorManifest.version).toBe(sourceManifest.version);
-    expect((await run(driver, "x", "create-hesperia", "--version")).trim()).toBe(
-      creatorManifest.version,
-    );
-
-    const mixedMetadata = await runExpectingFailure(
-      driver,
-      process.env,
-      "x",
-      "create-hesperia",
-      "unexpected",
-      "--version",
-    );
-
-    expect(mixedMetadata.exitCode).not.toBe(0);
-    expect(mixedMetadata.output).toContain("Unknown option: --version");
-    expect(await readdir(workspace)).not.toContain("unexpected");
-    expect(await readdir(driver)).not.toContain("unexpected");
-
-    const jsonApplication = join(workspace, "JSON Frontend");
-    const createdJson = await runInstalledCreatorJson(driver, [
-      jsonApplication,
-      "--json",
-      "--host",
-      "none",
-      "--no-install",
-    ]);
-
-    expect(createdJson.exitCode).toBe(0);
-    expect(parseCreatorJson(createdJson.stdout)).toStrictEqual({
-      schemaVersion: 1,
-      status: "created",
-      projectRoot: jsonApplication,
-      packageName: "json-frontend",
-      installation: "skipped",
-      cleanup: { status: "not-needed", retainedPaths: [] },
-      retirement: "complete",
-    });
-    expect(createdJson.stderr).toContain("Created json-frontend");
-    expect(createdJson.stderr).toContain("Dependencies were not installed");
-
-    const invalidJson = await runInstalledCreatorJson(driver, ["--json", "--host", "unknown"]);
-
-    expect(invalidJson.exitCode).toBe(1);
-    expect(parseCreatorJson(invalidJson.stdout)).toStrictEqual({
-      schemaVersion: 1,
-      status: "failed",
-      message: `Unknown host integration "unknown". Choose "elysia" or "none".\nUsage: bun create hesperia <destination> [--no-install] [--host <elysia|none>] [--json]`,
-      retirement: "not-started",
-    });
-    expect(invalidJson.stderr).toContain('Unknown host integration "unknown"');
-
-    const observing = new Set<string>();
+    const { driver } = await prepareInstalledCreatorFixture(workspace);
     let registryRequests = 0;
     let blockRegistry = false;
     let activeRegistryPath = "/";
@@ -718,17 +2516,6 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
           });
         }
 
-        const failure = /^\/observe-(registration|access|rejection)\//u.exec(pathname)?.[1];
-
-        if (failure) {
-          if (!observing.has(failure)) {
-            observing.add(failure);
-            writeFileSync(join(driver, failure + ".requested"), "", { flag: "wx" });
-          }
-
-          return new Promise<Response>((resolve) => blockedRequests.push(resolve));
-        }
-
         registryRequests++;
 
         if (blockRegistry) {
@@ -749,113 +2536,17 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
     });
 
     try {
-      const failedApplication = join(workspace, "Failed JSON Frontend");
-
-      workspaceRemovable = false;
-      const failedJson = await runInstalledCreatorJson(
-        driver,
-        [failedApplication, "--json", "--host", "none"],
-        {
-          ...process.env,
-          BUN_CONFIG_REGISTRY: registry.url.href,
-          BUN_INSTALL_CACHE_DIR: join(workspace, "json-install-cache"),
-        },
-      );
-      const failed = parseCreatorJson(failedJson.stdout);
-
-      workspaceRemovable = failed.retirement === "complete";
-
-      expect(failedJson.exitCode).toBe(1);
-      expect(registryRequests).toBeGreaterThan(0);
-      expect(failed.schemaVersion).toBe(1);
-      expect(failed.status).toBe("failed");
-      expect(failed.projectRoot).toBe(failedApplication);
-      expect(failed.packageName).toBe("failed-json-frontend");
-      expect(failed.message).toEqual(expect.stringContaining("Dependency installation failed"));
-      expect(failed.cleanup).toStrictEqual({ status: "not-needed", retainedPaths: [] });
-      expect(failed.retirement).toBe("complete");
-      expect(failed).not.toHaveProperty("installation");
-      expect(Object.keys(failed).sort()).toStrictEqual(
-        [
-          "schemaVersion",
-          "status",
-          "projectRoot",
-          "packageName",
-          "message",
-          "cleanup",
-          "retirement",
-        ].sort(),
-      );
-      expect(failedJson.stderr).toContain("bun install");
-      expect(failedJson.stderr).toContain("Dependency installation failed");
-
-      for (const failure of ["registration", "access", "rejection"]) {
-        const destination = join(workspace, "Unobserved " + failure);
-
-        workspaceRemovable = false;
-
-        const result = await runInstalledCreatorJson(
-          driver,
-          [destination, "--json", "--host", "none"],
-          {
-            ...process.env,
-            BUN_CONFIG_REGISTRY: new URL("observe-" + failure + "/", registry.url).href,
-            BUN_INSTALL_CACHE_DIR: join(workspace, "json-cache-" + failure),
-            HESPERIA_INSTALLER_FAILURE: failure,
-          },
-          join(import.meta.dir, "fixtures/creator-installer-observation.mjs"),
-        );
-        const events = (await readFile(join(driver, failure + ".jsonl"), "utf8"))
-          .trim()
-          .split("\n")
-          .map((line) => JSON.parse(line) as { event: string; pid: number; detail?: unknown });
-        const pid = events[0]?.pid;
-
-        if (!pid || !Number.isSafeInteger(pid) || pid < 1) throw new Error("Missing installer PID");
-
-        expect(observing.has(failure)).toBe(true);
-        expect(events.every((event) => event.pid === pid)).toBe(true);
-        expect(events[0]?.event).toBe("observation-failed");
-        expect(events[1]).toStrictEqual({ event: "stop", pid, detail: "SIGINT" });
-        expect(events.filter((event) => event.event === "observation-failed")).toHaveLength(1);
-        expect(events.some((event) => event.event === "fallback")).toBe(false);
-
-        const exits = events.filter((event) => event.event === "exited");
-
-        expect(exits).toHaveLength(1);
-        expect(Number.isInteger(exits[0]?.detail)).toBe(true);
-        workspaceRemovable = true;
-
-        expect(result.exitCode).toBe(1);
-        expect(parseCreatorJson(result.stdout)).toStrictEqual({
-          schemaVersion: 1,
-          status: "failed",
-          projectRoot: destination,
-          packageName: "unobserved-" + failure,
-          message:
-            failure === "registration"
-              ? "Installer observation registration failed"
-              : "Installer exit " + failure + " failed",
-          retirement: "incomplete",
-          cleanup: {
-            status: "retained",
-            retainedPaths: [destination],
-            reason:
-              "The scaffold was complete and remains available after a later operation failed.",
-          },
-        });
-        expect(result.stderr).toContain("Creator operation retirement could not be confirmed");
-        expect(await readFile(join(destination, "app.tsx"), "utf8")).toContain(
-          "unobserved-" + failure,
-        );
-      }
-
       const cancelledApplication = join(workspace, "Cancelled JSON Frontend");
 
       blockRegistry = true;
       workspaceRemovable = false;
       const creatorEntry = join(driver, "node_modules/create-hesperia/dist/cli.js");
-      let cancelled: { readonly exitCode: number; readonly output: string };
+      let cancelled: {
+        readonly exitCode: number;
+        readonly output: string;
+        readonly jsonOutput: string;
+        readonly mergedTerminal: boolean;
+      };
 
       if (process.platform === "win32") {
         activeRegistryPath = "/direct/";
@@ -869,7 +2560,12 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
           join(workspace, "windows-cancellation-observation"),
         );
 
-        cancelled = { exitCode: windows.exitCode, output: windows.stderr + windows.stdout };
+        cancelled = {
+          exitCode: windows.exitCode,
+          output: windows.stderr,
+          jsonOutput: windows.stdout,
+          mergedTerminal: false,
+        };
       } else {
         const terminal = await cancelInstalledCreatorJson(
           driver,
@@ -885,16 +2581,10 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
 
         expect(terminal.interruptBytes).toBe(1);
         expect(terminal.terminalExitObserved).toBe(true);
-        cancelled = terminal;
+        cancelled = { ...terminal, jsonOutput: terminal.output, mergedTerminal: true };
       }
 
-      const jsonStart = cancelled.output.lastIndexOf('{"schemaVersion":');
-
-      expect(jsonStart).toBeGreaterThanOrEqual(0);
-      const cancelledResult = JSON.parse(cancelled.output.slice(jsonStart).trim()) as Record<
-        string,
-        unknown
-      >;
+      const cancelledResult = readCreatorJson(cancelled.jsonOutput, cancelled.mergedTerminal);
 
       workspaceRemovable = cancelledResult.retirement === "complete";
 
@@ -910,6 +2600,7 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
         });
       }
 
+      expect(registryRequests).toBeGreaterThan(0);
       expect(cancelled.exitCode).toBe(130);
       expect(cancelled.output).not.toContain("Choose a host integration:");
       expect(cancelled.output).toContain("Creation cancelled.");
@@ -932,24 +2623,159 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
       for (const release of blockedRequests) release(new Response("Not found", { status: 404 }));
       registry.stop(true);
     }
+  } finally {
+    if (workspaceRemovable) await rm(workspace, { recursive: true, force: true });
+    else console.error("Retained creator cancellation fixture at " + workspace);
+  }
+}, 240_000);
 
-    await run(driver, "x", "create-hesperia", application, "--no-install");
+test("packed creator reports the completed interactive result", async () => {
+  const workspace = await mkdtemp(join(tmpdir(), "hesperia-create-installed-"));
+  const interactiveInitialDestination = join(workspace, "Interactive Frontend");
+  const interactiveApplication = join(workspace, "Interactive Frontend Edited");
+  let passed = false;
+  let preserveWorkspaceAfterUnconfirmedCommand = false;
 
-    const interactiveOutput = await runInteractiveCreator(driver, interactiveApplication, "\r");
+  try {
+    const { driver } = await prepareInstalledCreatorFixture(workspace);
 
-    expect(interactiveOutput).toContain("Choose a host integration:");
+    preserveWorkspaceAfterUnconfirmedCommand = true;
 
-    expect(interactiveOutput).toContain("Created interactive-default-frontend");
+    const interactiveOutput = await runInteractiveCreator(driver, interactiveInitialDestination, {
+      args: ["--host", "elysia", "--no-install"],
+      initialScreen: {
+        visible: [
+          "Development runtime: Bun (supported by these starters).",
+          "Deployment runtime is unavailable for the current browser/static starters.",
+          "[x] Include Elysia server",
+          "[ ] Install dependencies",
+        ],
+        selectedOption: "[x] Include Elysia server",
+        notSelectedOptions: ["[ ] Install dependencies"],
+      },
+      actions: [
+        {
+          keys: " Edited",
+          screenAfter: {
+            visible: ["Edited", "[x] Include Elysia server", "[ ] Install dependencies"],
+            selectedOption: "[x] Include Elysia server",
+            notSelectedOptions: ["[ ] Install dependencies"],
+          },
+        },
+        {
+          keys: "\t\u001b[B",
+          screenAfter: {
+            visible: ["[x] Include Elysia server", "[ ] Install dependencies"],
+            selectedOption: "[ ] Install dependencies",
+            notSelectedOptions: ["[x] Include Elysia server"],
+          },
+        },
+        {
+          keys: " ",
+          screenAfter: {
+            visible: ["[x] Include Elysia server", "[x] Install dependencies"],
+            selectedOption: "[x] Install dependencies",
+            notSelectedOptions: ["[x] Include Elysia server"],
+          },
+        },
+        {
+          keys: " ",
+          screenAfter: {
+            visible: ["[x] Include Elysia server", "[ ] Install dependencies"],
+            selectedOption: "[ ] Install dependencies",
+            notSelectedOptions: ["[x] Include Elysia server"],
+          },
+        },
+        {
+          keys: "\u001b[A",
+          screenAfter: {
+            visible: ["[x] Include Elysia server", "[ ] Install dependencies"],
+            selectedOption: "[x] Include Elysia server",
+            notSelectedOptions: ["[ ] Install dependencies"],
+          },
+        },
+        {
+          keys: " ",
+          screenAfter: {
+            visible: ["[ ] Include Elysia server", "[ ] Install dependencies"],
+            selectedOption: "[ ] Include Elysia server",
+            notSelectedOptions: ["[ ] Install dependencies"],
+          },
+        },
+        {
+          keys: "\u001b[B",
+          screenAfter: {
+            visible: ["[ ] Include Elysia server", "[ ] Install dependencies"],
+            selectedOption: "[ ] Install dependencies",
+            notSelectedOptions: ["[ ] Include Elysia server"],
+          },
+        },
+        {
+          keys: " ",
+          screenAfter: {
+            visible: ["[ ] Include Elysia server", "[x] Install dependencies"],
+            selectedOption: "[x] Install dependencies",
+            notSelectedOptions: ["[ ] Include Elysia server"],
+          },
+        },
+        {
+          keys: "\u001b[A",
+          screenAfter: {
+            visible: ["[ ] Include Elysia server", "[x] Install dependencies"],
+            selectedOption: "[ ] Include Elysia server",
+            notSelectedOptions: ["[x] Install dependencies"],
+          },
+        },
+        {
+          keys: " ",
+          screenAfter: {
+            visible: ["[x] Include Elysia server", "[x] Install dependencies"],
+            selectedOption: "[x] Include Elysia server",
+            notSelectedOptions: ["[x] Install dependencies"],
+          },
+        },
+        {
+          keys: "\u001b[B",
+          screenAfter: {
+            visible: ["[x] Include Elysia server", "[x] Install dependencies"],
+            selectedOption: "[x] Install dependencies",
+            notSelectedOptions: ["[x] Include Elysia server"],
+          },
+        },
+        {
+          keys: " ",
+          screenAfter: {
+            visible: ["[x] Include Elysia server", "[ ] Install dependencies"],
+            selectedOption: "[ ] Install dependencies",
+            notSelectedOptions: ["[x] Include Elysia server"],
+          },
+        },
+        { keys: "\u001b[Z" },
+        { keys: "\r" },
+      ],
+    });
+
+    preserveWorkspaceAfterUnconfirmedCommand = false;
+
+    expect(interactiveOutput).toContain("Created interactive-frontend-edited");
+
+    expect(interactiveOutput).toContain(
+      "Created interactive-frontend-edited at " + resolve(interactiveApplication) + ".",
+    );
+
+    expect(interactiveOutput).toContain("Dependencies were not installed.");
 
     const interactiveManifest = JSON.parse(
       await readFile(join(interactiveApplication, "package.json"), "utf8"),
-    ) as { dependencies: Record<string, string> };
+    ) as { name: string; dependencies: Record<string, string> };
+
+    expect(interactiveManifest.name).toBe("interactive-frontend-edited");
 
     expect(interactiveManifest.dependencies["@hesperia/hosting"]).toBe("1.0.0-alpha.3");
 
-    expect(interactiveManifest.dependencies["@elysia/eden"]).toBe("1.4.10");
+    expect(interactiveManifest.dependencies["@elysia/eden"]).toBe("2.0.0-rc.1");
 
-    expect(interactiveManifest.dependencies.elysia).toBe("1.4.30");
+    expect(interactiveManifest.dependencies.elysia).toBe("2.0.0-rc.1");
 
     const interactiveSourceFiles = await readdir(join(interactiveApplication, "src"));
 
@@ -959,11 +2785,306 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
 
     expect(interactiveSourceFiles).toContain("server-entry.ts");
 
-    const noHostOutput = await runInteractiveCreator(driver, noHostApplication, "2\r");
+    passed = true;
+  } finally {
+    if (
+      !preserveWorkspaceAfterUnconfirmedCommand &&
+      (passed || process.env.HESPERIA_PACKAGE_TEST_KEEP_TEMP_ON_FAILURE !== "1")
+    ) {
+      await rm(workspace, { recursive: true, force: true });
+    } else {
+      console.error("Retained failed creator fixture at " + workspace);
+    }
+  }
+}, 240_000);
 
-    expect(noHostOutput).toContain("Choose a host integration:");
+async function checkInstalledCreatorMetadata(
+  workspace: string,
+  driver: string,
+  options: CapturedCommandOptions,
+): Promise<void> {
+  const command = (...args: string[]) => run(driver, options, "x", "create-hesperia", ...args);
+  const help = await command("--help");
+
+  expect(help.exitCode).toBe(0);
+  expect(help.stdout).toContain("Usage: bun create hesperia <destination>");
+  expect(help.stdout).toContain("--host <elysia|none>");
+  expect(help.stdout).toContain("--no-install");
+  expect(help.stdout).toContain("--development-runtime <bun|deployment>");
+  expect(help.stdout).toContain("--version");
+
+  const shortHelp = await command("-h");
+
+  expect(shortHelp.exitCode).toBe(0);
+  expect(shortHelp.stdout).toBe(help.stdout);
+
+  const installed = JSON.parse(
+    await readFile(join(driver, "node_modules/create-hesperia/package.json"), "utf8"),
+  ) as { version: string };
+  const source = JSON.parse(
+    await readFile(join(packageRoot, "packages/create-hesperia/package.json"), "utf8"),
+  ) as { version: string };
+  const version = await command("--version");
+
+  expect(installed.version).toBe(source.version);
+  expect(version.exitCode).toBe(0);
+  expect(version.stdout.trim()).toBe(installed.version);
+
+  const mixed = await command("unexpected", "--version");
+
+  expect(mixed.exitCode).toBe(1);
+  expect(mixed.stdout).toBe("");
+  expect(mixed.stderr).toContain("Unknown option: --version");
+  expect(await readdir(workspace)).not.toContain("unexpected");
+  expect(await readdir(driver)).not.toContain("unexpected");
+
+  const invalid = await command("--json", "--host", "unknown");
+
+  expect(invalid.exitCode).toBe(1);
+  expect(readCreatorJson(invalid.stdout)).toStrictEqual({
+    schemaVersion: 1,
+    status: "failed",
+    message:
+      'Unknown host integration "unknown". Choose "elysia" or "none".\n' +
+      "Usage: bun create hesperia <destination> [--no-install] [--host <elysia|none>] " +
+      "[--development-runtime <bun|deployment>] [--interactive | --no-interactive] [--json]",
+    retirement: "not-started",
+  });
+  expect(invalid.stderr).toContain('Unknown host integration "unknown"');
+}
+
+test("packed creator defaults to Elysia and builds a selectable no-host application", async () => {
+  const chromeExecutablePath = process.env.HESPERIA_CHROME_EXECUTABLE_PATH;
+
+  if (
+    chromeExecutablePath !== undefined &&
+    (!chromeExecutablePath || !isAbsolute(chromeExecutablePath))
+  )
+    throw new Error("HESPERIA_CHROME_EXECUTABLE_PATH must be a nonempty absolute path");
+
+  const workspace = await mkdtemp(join(tmpdir(), "hesperia-create-installed-"));
+
+  const application = join(workspace, "Generated Frontend");
+
+  const targetlessApplication = join(workspace, "Targetless Frontend");
+
+  const jsonApplication = join(workspace, "JSON Frontend");
+
+  const noHostApplication = join(workspace, "Frontend Without Host");
+
+  let passed = false;
+
+  let preserveWorkspaceAfterUnconfirmedCommand = false;
+
+  let server: IntegratedServer | undefined;
+
+  let generatedEntry: GeneratedEntryServer | undefined;
+
+  let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+
+  try {
+    const { driver, tarballs, aeoliaVersion, aeoliaSource, overrides, privateFixture } =
+      await prepareInstalledCreatorFixture(workspace);
+
+    await run(driver, "x", "create-hesperia", application, "--no-install");
+
+    preserveWorkspaceAfterUnconfirmedCommand = true;
+
+    const options: CapturedCommandOptions = {
+      timeoutMs: 30_000,
+      onUnconfirmedRetirement: () => {
+        preserveWorkspaceAfterUnconfirmedCommand = true;
+      },
+    };
+
+    await checkInstalledCreatorMetadata(workspace, driver, options);
+
+    const jsonCommand = await run(
+      driver,
+      options,
+      "x",
+      "create-hesperia",
+      jsonApplication,
+      "--no-install",
+      "--json",
+      "--development-runtime",
+      "bun",
+    );
+
+    if (jsonCommand.exitCode !== 0) {
+      throw new Error(
+        `Installed Creator JSON command exited with ${jsonCommand.exitCode}\n` +
+          `stdout:\n${jsonCommand.stdout}\nstderr:\n${jsonCommand.stderr}`,
+      );
+    }
+
+    let parsedJsonResult: unknown;
+
+    try {
+      parsedJsonResult = JSON.parse(jsonCommand.stdout);
+    } catch (error) {
+      throw new Error(
+        `Installed Creator stdout was not one JSON result object.\n` +
+          `stdout:\n${jsonCommand.stdout}\nstderr:\n${jsonCommand.stderr}`,
+        { cause: error },
+      );
+    }
+
+    if (
+      typeof parsedJsonResult !== "object" ||
+      parsedJsonResult === null ||
+      Array.isArray(parsedJsonResult)
+    ) {
+      throw new Error("Installed Creator JSON stdout was not a result object.");
+    }
+
+    const jsonResult = parsedJsonResult as Record<string, unknown>;
+    const requiredJsonKeys = [
+      "installation",
+      "packageName",
+      "projectRoot",
+      "retirement",
+      "schemaVersion",
+      "status",
+    ];
+    const hasCleanupReport = Object.prototype.hasOwnProperty.call(jsonResult, "cleanup");
+
+    expect(hasCleanupReport).toBe(true);
+
+    expect(Object.keys(jsonResult).sort()).toStrictEqual(
+      [...requiredJsonKeys, ...(hasCleanupReport ? ["cleanup"] : [])].sort(),
+    );
+
+    expect(jsonResult.schemaVersion).toBe(1);
+
+    expect(jsonResult.status).toBe("created");
+
+    expect(jsonResult.projectRoot).toBe(resolve(jsonApplication));
+
+    expect(jsonResult.packageName).toBe("json-frontend");
+
+    expect(jsonResult.installation).toBe("skipped");
+
+    expect(jsonResult.retirement).toBe("complete");
+
+    if (hasCleanupReport) {
+      const cleanup = jsonResult.cleanup;
+
+      if (typeof cleanup !== "object" || cleanup === null || Array.isArray(cleanup)) {
+        throw new Error("Installed Creator JSON cleanup report was not an object.");
+      }
+
+      const cleanupReport = cleanup as Record<string, unknown>;
+
+      expect(
+        Object.keys(cleanupReport).every((key) =>
+          ["reason", "retainedPaths", "status"].includes(key),
+        ),
+      ).toBe(true);
+
+      expect(cleanupReport.status).toBe("not-needed");
+
+      expect(cleanupReport.retainedPaths).toStrictEqual([]);
+
+      if (cleanupReport.reason !== undefined) expect(typeof cleanupReport.reason).toBe("string");
+    }
+
+    preserveWorkspaceAfterUnconfirmedCommand = false;
+
+    const jsonManifest = JSON.parse(
+      await readFile(join(jsonApplication, "package.json"), "utf8"),
+    ) as { name?: unknown; dependencies?: Record<string, unknown> };
+
+    expect(jsonManifest.name).toBe("json-frontend");
+    expect(jsonManifest.dependencies?.aeolia).toBe(aeoliaVersion);
+
+    const jsonConfiguration = await readFile(join(jsonApplication, "hesperia.config.ts"), "utf8");
+
+    expect(jsonConfiguration).toContain('developmentRuntime: "bun"');
+    expect(jsonConfiguration).toContain(
+      'target: { version: 1, runtime: "browser", profile: "static" }',
+    );
+
+    const jsonAppSource = await readFile(join(jsonApplication, "app.tsx"), "utf8");
+
+    expect(jsonAppSource).toContain("<title>json-frontend</title>");
+
+    const jsonRouteSource = await readFile(join(jsonApplication, "src/routes/+page.tsx"), "utf8");
+
+    expect(jsonRouteSource).toContain("Welcome to Hesperia");
+
+    expect(await readdir(jsonApplication)).not.toContain("node_modules");
+
+    preserveWorkspaceAfterUnconfirmedCommand = true;
+
+    const noHostOutput = await runInteractiveCreator(driver, noHostApplication, {
+      args: ["--host", "none", "--no-install"],
+      initialScreen: {
+        visible: [
+          "Development runtime: Bun (supported by these starters).",
+          "Deployment runtime is unavailable for the current browser/static starters.",
+          "[ ] Include Elysia server",
+          "[ ] Install dependencies",
+        ],
+        selectedOption: "[ ] Include Elysia server",
+        notSelectedOptions: ["[ ] Install dependencies"],
+      },
+      actions: [
+        {
+          keys: "\t\u001b[B",
+          screenAfter: {
+            visible: ["[ ] Include Elysia server", "[ ] Install dependencies"],
+            selectedOption: "[ ] Install dependencies",
+            notSelectedOptions: ["[ ] Include Elysia server"],
+          },
+        },
+        {
+          keys: " ",
+          screenAfter: {
+            visible: ["[ ] Include Elysia server", "[x] Install dependencies"],
+            selectedOption: "[x] Install dependencies",
+            notSelectedOptions: ["[ ] Include Elysia server"],
+          },
+        },
+        {
+          keys: " ",
+          screenAfter: {
+            visible: ["[ ] Include Elysia server", "[ ] Install dependencies"],
+            selectedOption: "[ ] Install dependencies",
+            notSelectedOptions: ["[ ] Include Elysia server"],
+          },
+        },
+        { keys: "\t" },
+        { keys: "\r" },
+      ],
+    });
+
+    preserveWorkspaceAfterUnconfirmedCommand = false;
 
     expect(noHostOutput).toContain("Created frontend-without-host");
+
+    expect(noHostOutput).toContain("Dependencies were not installed.");
+
+    const cancelledApplication = join(workspace, "Cancelled Frontend");
+
+    preserveWorkspaceAfterUnconfirmedCommand = true;
+
+    const cancellationOutput = await runInteractiveCreator(driver, cancelledApplication, {
+      args: ["--no-install"],
+      initialScreen: {
+        visible: ["[x] Include Elysia server", "[ ] Install dependencies"],
+        selectedOption: "[x] Include Elysia server",
+        notSelectedOptions: ["[ ] Install dependencies"],
+      },
+      actions: [{ keys: "\u001b" }],
+      expectedExitCode: 130,
+    });
+
+    preserveWorkspaceAfterUnconfirmedCommand = false;
+
+    expect(cancellationOutput).toContain("Creation cancelled.");
+    expect(cancellationOutput).not.toContain("Created ");
+    expect(await readdir(workspace)).not.toContain("Cancelled Frontend");
 
     const noHostManifestPath = join(noHostApplication, "package.json");
 
@@ -1009,11 +3130,14 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
 
     expect(appManifest.dependencies["@hesperia/elysia"]).toBe("1.0.0-alpha.3");
 
-    expect(appManifest.dependencies.elysia).toBe("1.4.30");
+    expect(appManifest.dependencies.elysia).toBe("2.0.0-rc.1");
 
-    expect(appManifest.dependencies["@elysia/eden"]).toBe("1.4.10");
+    expect(appManifest.dependencies["@elysia/eden"]).toBe("2.0.0-rc.1");
 
-    appManifest.dependencies.aeolia = await readAeoliaInstallSource(packageRoot);
+    expect(appManifest.dependencies.aeolia).toBe(aeoliaVersion);
+    expect(noHostManifest.dependencies.aeolia).toBe(aeoliaVersion);
+
+    appManifest.dependencies.aeolia = aeoliaSource;
 
     appManifest.dependencies.hesperia = tarballs.hesperia;
 
@@ -1025,7 +3149,7 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
 
     await writePackageManifest(appManifestPath, appManifest);
 
-    noHostManifest.dependencies.aeolia = await readAeoliaInstallSource(packageRoot);
+    noHostManifest.dependencies.aeolia = aeoliaSource;
 
     noHostManifest.dependencies.hesperia = tarballs.hesperia;
 
@@ -1049,35 +3173,24 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
 
     await copyFile(join(creatorFixtures, "notes/+page.tsx"), join(notesRoute, "+page.tsx"));
 
+    await cp(application, targetlessApplication, { recursive: true });
+
     await run(application, "install", "--ignore-scripts");
-    await verifyPreviewInstall(application);
 
     const requireFromApplication = createRequire(appManifestPath);
+
+    if (privateFixture)
+      await assertPrivateFixturePayload(
+        appManifestPath,
+        appManifestPath,
+        privateFixture,
+        "@hesperia/elysia",
+      );
 
     await run(
       application,
       resolve(requireFromApplication.resolve("oxfmt/package.json"), "../bin/oxfmt"),
       "src/routes/notes/+page.tsx",
-    );
-
-    const installedModules = join(application, "node_modules");
-    const targetlessModules = join(targetlessApplication, "node_modules");
-
-    await cp(application, targetlessApplication, {
-      recursive: true,
-      filter: (source) => source !== installedModules,
-    });
-    await symlink(
-      installedModules,
-      targetlessModules,
-      process.platform === "win32" ? "junction" : "dir",
-    );
-
-    expect(await realpath(targetlessModules)).toBe(await realpath(installedModules));
-    const requireFromTargetless = createRequire(join(targetlessApplication, "package.json"));
-
-    expect(await realpath(requireFromTargetless.resolve("@hesperia/tooling"))).toBe(
-      await realpath(requireFromApplication.resolve("@hesperia/tooling")),
     );
 
     expect(requireFromApplication.resolve("@hesperia/hosting")).toBe(
@@ -1104,9 +3217,9 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
       await readFile(join(application, "node_modules/@elysia/eden/package.json"), "utf8"),
     ) as { version: string };
 
-    expect(elysiaManifest.version).toBe("1.4.30");
+    expect(elysiaManifest.version).toBe("2.0.0-rc.1");
 
-    expect(edenManifest.version).toBe("1.4.10");
+    expect(edenManifest.version).toBe("2.0.0-rc.1");
 
     const toolingManifest = JSON.parse(
       await readFile(join(application, "node_modules/@hesperia/tooling/package.json"), "utf8"),
@@ -1131,32 +3244,55 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
     const configuration = await readFile(configurationPath, "utf8");
     const configuredTarget = '  target: { version: 1, runtime: "browser", profile: "static" },';
     const targetless = configuration.replace(configuredTarget, "");
-    const targetlessBuild = join(targetlessApplication, ".hesperia", "build");
-    const buildRecordPath = join(application, ".hesperia/build/hesperia-build.json");
 
     expect(targetless).not.toBe(configuration);
-    await expect(stat(targetlessBuild)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(targetless).not.toContain(configuredTarget);
 
     await writeFile(configurationPath, targetless);
 
-    const refused = await runExpectingFailure(targetlessApplication, process.env, "run", "build");
+    await symlink(
+      join(application, "node_modules"),
+      join(targetlessApplication, "node_modules"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+
+    const targetlessBuildDirectory = join(targetlessApplication, ".hesperia", "build");
+
+    await expect(stat(targetlessBuildDirectory)).rejects.toMatchObject({ code: "ENOENT" });
+
+    const refused = await run(
+      targetlessApplication,
+      {
+        timeoutMs: 30_000,
+        onUnconfirmedRetirement: () => {
+          preserveWorkspaceAfterUnconfirmedCommand = true;
+        },
+      },
+      "run",
+      "build",
+    );
+    const migration = refused.stdout + refused.stderr;
 
     expect(refused.exitCode).toBe(1);
-    expect(refused.output).toContain(
-      "Production builds require an explicit target in hesperia.config.ts or hesperia.config.json.",
+    expect(migration).toContain(
+      "missing-production-target: Production builds require an explicit target",
     );
-    expect(refused.output).toContain('{ version: 1, runtime: "browser", profile: "static" }');
-    await expect(stat(targetlessBuild)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(migration).toContain("hesperia.config.ts or hesperia.config.json");
+    expect(migration).toContain('{ version: 1, runtime: "browser", profile: "static" }');
+    await expect(stat(targetlessBuildDirectory)).rejects.toMatchObject({ code: "ENOENT" });
 
-    expect(await readFile(join(application, "hesperia.config.ts"), "utf8")).toBe(configuration);
+    const buildRecordPath = join(application, ".hesperia/build/hesperia-build.json");
+
     await expect(stat(buildRecordPath)).rejects.toMatchObject({ code: "ENOENT" });
 
     expect(await run(application, "run", "build")).toContain("Built browser application");
 
     await run(noHostApplication, "install", "--ignore-scripts");
-    await verifyPreviewInstall(noHostApplication);
 
     const requireFromNoHostApplication = createRequire(noHostManifestPath);
+
+    if (privateFixture)
+      await assertPrivateFixturePayload(noHostManifestPath, noHostManifestPath, privateFixture);
 
     expect(() => requireFromNoHostApplication.resolve("@hesperia/elysia")).toThrow();
 
@@ -1170,41 +3306,43 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
 
     const originalRecord = await readFile(buildRecordPath, "utf8");
 
-    type TargetedBuildRecord = {
-      version: 4;
+    type TargetedBrowserRecord = {
+      version: number;
       assetDirectory: string;
       control: {
-        kind: "browser";
-        productionTarget: {
-          declaration: { version: 1; runtime: "browser"; profile: "static" };
-        };
+        productionTarget: { descriptorIdentity: string; declaration: unknown };
         hosting: {
           mode: string;
+          standaloneMountURL: string;
           startupAsset: string;
           assets: { path: string; sha256: string; contentType: string }[];
         };
       };
       deployment: { mountPathname: string };
     };
-    const buildRecord = JSON.parse(originalRecord) as TargetedBuildRecord;
+    const buildRecord = JSON.parse(originalRecord) as TargetedBrowserRecord;
 
     expect(buildRecord.version).toBe(4);
-    expect(buildRecord.deployment.mountPathname).toBe("/");
+    expect(buildRecord.control.productionTarget.descriptorIdentity).toBe(
+      "hesperia.target/browser-static/1",
+    );
     expect(buildRecord.control.productionTarget.declaration).toStrictEqual({
       version: 1,
       runtime: "browser",
       profile: "static",
     });
+    expect(buildRecord.control.hosting.standaloneMountURL).toBe("/");
+    expect(buildRecord.deployment.mountPathname).toBe("/");
 
     const rejectEditedRecord = async (
-      edit: (record: TargetedBuildRecord) => void,
+      edit: (record: TargetedBrowserRecord) => void,
       expectedFailure: string | RegExp,
     ): Promise<void> => {
-      const record = JSON.parse(originalRecord) as TargetedBuildRecord;
+      const record = JSON.parse(originalRecord) as TargetedBrowserRecord;
 
       edit(record);
 
-      await writeFile(buildRecordPath, JSON.stringify(record, null, 2));
+      await writeFile(buildRecordPath, JSON.stringify(record, null, 2) + "\n");
 
       try {
         const result = await runExpectingFailure(application, process.env, "run", "start");
@@ -1235,7 +3373,7 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
       application,
       ".hesperia",
       "build",
-      ...(buildRecord.assetDirectory ?? "assets").split("/"),
+      ...buildRecord.assetDirectory.split("/"),
       ...startupAssetPath.slice("/assets/".length).split("/"),
     );
 
@@ -1396,20 +3534,28 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
 
     expect(await run(application, "run", "build")).toContain("Built browser application");
 
-    const nestedBuildRecord = JSON.parse(
+    const nestedRecord = JSON.parse(
       await readFile(buildRecordPath, "utf8"),
-    ) as TargetedBuildRecord;
+    ) as TargetedBrowserRecord;
 
-    expect(nestedBuildRecord.deployment.mountPathname).toBe("/dashboard");
+    expect(nestedRecord.control.hosting.mode).toBe("production");
 
-    const nestedStartupAssetPath = nestedBuildRecord.control.hosting.startupAsset;
+    expect(nestedRecord.control.hosting.standaloneMountURL).toBe("/dashboard");
+    expect(nestedRecord.deployment.mountPathname).toBe("/dashboard");
+
+    const nestedStartupAssetPath = nestedRecord.control.hosting.startupAsset;
+
+    if (!nestedStartupAssetPath.startsWith("/assets/"))
+      throw new Error("Nested production build has no canonical startup asset");
+
     const nestedStartupFile = join(
       application,
       ".hesperia",
       "build",
-      ...nestedBuildRecord.assetDirectory.split("/"),
+      ...nestedRecord.assetDirectory.split("/"),
       ...nestedStartupAssetPath.slice("/assets/".length).split("/"),
     );
+
     const nestedStartupBytes = await readFile(nestedStartupFile);
 
     server = await startIntegratedServer(application);
@@ -1417,8 +3563,6 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
     const nestedWrapper = await fetch(new URL("/dashboard/_hesperia/startup.js", server.url));
 
     expect(nestedWrapper.status).toBe(200);
-
-    expect(await nestedWrapper.text()).toContain('await start("/dashboard",');
 
     const nestedStartupAsset = await fetch(
       new URL(
@@ -1454,6 +3598,53 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
     await stopIntegratedServer(server);
 
     server = undefined;
+
+    generatedEntry = await startGeneratedEntry(application, driver);
+
+    generatedEntry.send({ kind: "shutdown" });
+
+    const shutdownStarted = await generatedEntry.waitForMessage("shutdown-started");
+
+    expect(shutdownStarted.samePromise).toBe(true);
+
+    const listenerStopped = await generatedEntry.waitForMessage("listener-stopped");
+
+    expect(listenerStopped.serverCleared).toBe(true);
+
+    generatedEntry.send({ kind: "probe-shutdown" });
+
+    const shutdownProbe = await generatedEntry.waitForMessage("shutdown-probe");
+
+    expect(shutdownProbe.settled).toBe(false);
+
+    generatedEntry.send({ kind: "cancel-body" });
+
+    const bodyCancelled = await generatedEntry.waitForMessage("body-cancelled");
+
+    expect(bodyCancelled.shutdownWasSettled).toBe(false);
+
+    const shutdownResult = await generatedEntry.waitForMessage("shutdown-result");
+
+    expect(shutdownResult.status).toBe("fulfilled");
+
+    generatedEntry.send({ kind: "disconnect" });
+
+    const generatedEntryExit = await waitForGeneratedEntryExit(generatedEntry);
+
+    if (generatedEntryExit !== 0) {
+      const [stdout, stderr] = await Promise.all([
+        generatedEntry.stdoutTask,
+        generatedEntry.stderrTask,
+      ]);
+
+      throw new Error(
+        `Generated Elysia entry exited with ${generatedEntryExit} after shutdown\n${stdout}\n${stderr}`,
+      );
+    }
+
+    await waitForListenerClose(generatedEntry.url);
+
+    generatedEntry = undefined;
 
     server = await startIntegratedServer(noHostApplication, "preview", "--port", "0");
 
@@ -1503,10 +3694,12 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
   } finally {
     if (server) await stopIntegratedServer(server);
 
+    if (generatedEntry) await containGeneratedEntryFailure(generatedEntry);
+
     await browser?.close();
 
     if (
-      workspaceRemovable &&
+      !preserveWorkspaceAfterUnconfirmedCommand &&
       (passed || process.env.HESPERIA_PACKAGE_TEST_KEEP_TEMP_ON_FAILURE !== "1")
     ) {
       await rm(workspace, { recursive: true, force: true });

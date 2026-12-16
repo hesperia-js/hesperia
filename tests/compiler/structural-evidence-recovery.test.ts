@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { openCheckingProject } from "../../packages/compiler/src/checking.ts";
 import { emitCheckingSession } from "../../packages/compiler/src/project-compilation.ts";
 import {
+  type CheckedComponentTypingEvidence,
   issuedProjectTypingEvidence,
   requestTypingEvidenceCapture,
 } from "../../packages/compiler/src/typing-inputs.ts";
@@ -27,6 +28,24 @@ async function capture(source: string, filename: string) {
   } finally {
     await session.dispose();
   }
+}
+
+function callbackSignature(component: CheckedComponentTypingEvidence | undefined, name: string) {
+  if (component?.props.kind !== "props") throw new Error("Expected checked component props");
+  const entry = component.props.entries.find((item) => item.name === name);
+  const callback = entry?.mappedType;
+
+  if (
+    entry?.category !== "callback" ||
+    callback?.kind !== "structural" ||
+    callback.shape.kind !== "reference"
+  )
+    throw new Error("Expected a checked callback for " + name);
+
+  const calls = callback.shape.surface.calls;
+
+  expect(calls).toHaveLength(1);
+  return calls[0]!;
 }
 
 test("checked props distinguish the intrinsic iterator from a local lookalike", async () => {
@@ -90,7 +109,7 @@ type Mode = "open" | "closed";
 class Account { private token = "secret"; name = "customer"; }
 const account = new Account();
 function handler<T extends string>(value: T): Uppercase<T> { return value.toUpperCase() as Uppercase<T>; }
-function View(props: Component.Props<{ account: Account; mode: Mode; handler: Handler }>) { return <span>{props.account().name}:{props.mode()}</span>; }
+function View(props: Component.Props<{ account: Account; mode: Mode; handler: Handler }>) { return <span>{props.account().name}:{props.mode()}:{props.handler("open")}</span>; }
 export function App() { return <View account={account} mode="open" handler={handler} />; }`,
     "generic-callback-props.tsx",
   );
@@ -157,25 +176,56 @@ export function App() { return <View account={account} mode="open" handler={hand
       ],
     },
   });
+
+  const signature = callbackSignature(result.module.components[0], "handler");
+  const parameter = signature.typeParameters[0];
+  const input = signature.parameters[0]?.type;
+  const output = signature.returns;
+
+  if (
+    parameter?.kind !== "type-parameter" ||
+    input?.kind !== "type-parameter" ||
+    output.kind !== "string-mapping" ||
+    output.target.kind !== "type-parameter"
+  )
+    throw new Error("Expected one generic parameter for the intrinsic mapping");
+
+  expect(parameter.identity).toBeTruthy();
+  expect(input.identity).toBe(parameter.identity);
+  expect(output.target.identity).toBe(parameter.identity);
 }, 120_000);
 
 test("erroneous JSX cannot join its component to trusted checked props", async () => {
-  const result = await capture(
-    `import type { Component } from "hesperia";
+  const source = `import type { Component } from "hesperia";
 function View(props: Component.Props<{ label: string }>) { return <span>{props.label()}</span>; }
-export function App() { return <View label={12} />; }`,
+export function App() { return <View label={12} />; }`;
+  const invalid = await capture(source, "invalid-component-props.tsx");
+
+  expect(
+    invalid.diagnostics.some((item) => item.code === "TS2769" && item.severity === "error"),
+  ).toBe(true);
+  expect(invalid.evidence.checkingHasErrors).toBe(true);
+  expect(invalid.module.sourceJoin).toBe(false);
+  expect(invalid.module.emittedModuleAvailable).toBe(false);
+  expect(invalid.module.components).toHaveLength(1);
+  expect(invalid.module.components[0]).toMatchObject({
+    emittedComponentJoin: "ambiguous",
+    props: { kind: "unproved", reason: "ambiguous-join" },
+  });
+
+  const valid = await capture(
+    source.replace("label={12}", 'label={"checked"}'),
     "invalid-component-props.tsx",
   );
 
-  expect(
-    result.diagnostics.some((item) => item.code === "TS2769" && item.severity === "error"),
-  ).toBe(true);
-  expect(result.evidence.checkingHasErrors).toBe(true);
-  expect(result.module.sourceJoin).toBe(false);
-  expect(result.module.components).toHaveLength(1);
-  expect(result.module.components[0]).toMatchObject({
-    emittedComponentJoin: "ambiguous",
-    props: { kind: "unproved", reason: "ambiguous-join" },
+  expect(valid.diagnostics).toStrictEqual([]);
+  expect(valid.evidence.checkingHasErrors).toBe(false);
+  expect(valid.module.sourceJoin).toBe(true);
+  expect(valid.module.emittedModuleAvailable).toBe(true);
+  expect(valid.module.components).toHaveLength(1);
+  expect(valid.module.components[0]).toMatchObject({
+    emittedComponentJoin: "matched",
+    props: { kind: "props" },
   });
 }, 120_000);
 
@@ -268,31 +318,26 @@ export function App() { return <View select={select} pair={["a", 1]} values={["x
     },
   });
 
-  const signature = (
-    result.module.components[0] as unknown as {
-      props: {
-        entries: {
-          name: string;
-          mappedType: {
-            shape: {
-              surface: {
-                calls: {
-                  typeParameters: { identity: string }[];
-                  parameters: { type: { identity?: string; index?: { identity: string } } }[];
-                  returns: { check: { identity: string } };
-                }[];
-              };
-            };
-          };
-        }[];
-      };
-    }
-  ).props.entries.find((entry) => entry.name === "select")!.mappedType.shape.surface.calls[0]!;
-  const identity = signature.typeParameters[0]!.identity;
+  const signature = callbackSignature(result.module.components[0], "select");
+  const typeParameter = signature.typeParameters[0];
+  const key = signature.parameters[0]?.type;
+  const value = signature.parameters[1]?.type;
+  const resultType = signature.returns;
 
-  expect(signature.parameters[0]!.type.identity).toBe(identity);
-  expect(signature.parameters[1]!.type.index!.identity).toBe(identity);
-  expect(signature.returns.check.identity).toBe(identity);
+  if (
+    typeParameter?.kind !== "type-parameter" ||
+    key?.kind !== "type-parameter" ||
+    value?.kind !== "indexed-access" ||
+    value.index.kind !== "type-parameter" ||
+    resultType.kind !== "conditional" ||
+    resultType.check.kind !== "type-parameter"
+  )
+    throw new Error("Expected a correlated generic callback");
+
+  expect(typeParameter.identity).toBeTruthy();
+  expect(key.identity).toBe(typeParameter.identity);
+  expect(value.index.identity).toBe(typeParameter.identity);
+  expect(resultType.check.identity).toBe(typeParameter.identity);
 
   const invalid = await capture(
     source.replace('props.select("title", "x")', 'props.select("title", 1)'),

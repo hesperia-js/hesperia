@@ -34,18 +34,75 @@ describe("document-shell compilation mode", () => {
 
     expect(result.code).toContain('element(owner, "meta"');
 
-    expect(result.code).toContain('element(owner, "title"');
+    expect(result.code).toContain('scalarElement(owner, "title"');
 
     expect(result.code).toContain('element(owner, "link"');
   }, 30000);
 
-  test("admits an SVG title in the body while keeping HTML titles in the head", async () => {
-    const source = shell.replace("<main>Ready</main>", "<svg><title>Graphic</title></svg>");
-    const result = await compile(source, { filename: "app.tsx", documentShell: true });
+  test("accepts an SVG title as body content outside the HTML head", async () => {
+    const source = [
+      "export default function App(){",
+      "  return <html><head><title>Document</title></head>",
+      "<body><svg><title>Graphic</title></svg></body></html>;",
+      "}",
+    ].join("");
+    const result = await compile(source, {
+      filename: "svg-title-shell.tsx",
+      documentShell: true,
+    });
+
+    expect(result.diagnostics).toEqual([]);
+  });
+
+  test("allows style and inert JSON script content in the document head", async () => {
+    const source = [
+      "export default function App(){",
+      "  return <html><head><style>body</style>",
+      "<script type=' APPLICATION/JSON '>{'  true  '}</script>",
+      "<title>Re<>ad</>y</title></head><body/></html>;",
+      "}",
+    ].join("");
+    const result = await compile(source, {
+      filename: "shell-raw-text.tsx",
+      documentShell: true,
+    });
+
+    expect(result.diagnostics).toEqual([]);
+  });
+
+  test("allows inert template content in the document-shell body", async () => {
+    const source = [
+      "export default function App(){",
+      "<html><head><title>Template</title></head>",
+      "<body><template><span>Ready</span>",
+      "<script type='application/json'>{'  true  '}</script>",
+      "</template></body></html>;",
+      "}",
+    ].join("");
+    const result = await compile(source, {
+      filename: "shell-template.tsx",
+      documentShell: true,
+    });
 
     expect(result.diagnostics).toEqual([]);
     expect(result.code).not.toBe("");
-  }, 30000);
+  });
+
+  test("keeps executable scripts outside the released scalar-text baseline", async () => {
+    const source = [
+      "export default function App(){",
+      "  return <html><head><script type='text/javascript'>window.run()</script></head>",
+      "<body/></html>;",
+      "}",
+    ].join("");
+    const result = await compile(source, {
+      filename: "shell-active-script.tsx",
+      documentShell: true,
+    });
+
+    expect(result.code).toBe("");
+    expect(result.diagnostics.some((item) => item.code === "HES-HTML-CONTEXT")).toBe(true);
+  });
 
   test("enables shell validation for the root app only in a project snapshot", async () => {
     const result = await checkProjectModules(
@@ -53,7 +110,8 @@ describe("document-shell compilation mode", () => {
         { filename: "app.tsx", source: shell },
         {
           filename: "Child.tsx",
-          source: "export default function Child(){ return <title>x</title>; }",
+          source:
+            "export default function Child(){ return <html><head><title>x</title></head><body><main/></body></html>; }",
         },
       ],
       { root: ".", documentShell: true },
@@ -69,7 +127,7 @@ describe("document-shell compilation mode", () => {
     "export default function App(){ return <html><head/><main/></html>; }",
     "export default function App(){ return <html><head/><head/><body/></html>; }",
     "export default function App(){ return <html><head/><body><head/></body></html>; }",
-    "export default function App(){ return <html><head><script>serverOnly()</script></head><body/></html>; }",
+    "export default function App(){ return <html><head><div>invalid metadata</div></head><body/></html>; }",
   ])("rejects malformed shell: %s", async (source) => {
     const result = await compile(source, { filename: "app.tsx", documentShell: true });
 

@@ -1,31 +1,88 @@
-import { afterEach, expect, test } from "bun:test";
-import { affects, computed, createGraph, defineContract, storeKey, subscribe } from "aeolia";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import {
+  affects,
+  captureReactiveConstruction,
+  computed,
+  createGraph,
+  createMutation,
+  defineContract,
+  Fault,
+  prepareRequiredTransferAdoption,
+  prepareRequiredTransferCapture,
+  observeQueryCommits,
+  queryStoreLifetime,
+  type RequiredTransferCodec,
+  signal,
+  storeKey,
+  subscribe,
+} from "aeolia";
 import type { Contract, Graph, OpenOptions } from "aeolia";
 import { ApolloLink } from "@apollo/client/link";
 import { HttpLink } from "@apollo/client/link/http";
 import { GraphQLWsLink } from "@apollo/client/link/subscriptions";
-import type { TypedDocumentNode } from "@apollo/client";
+import { ApolloClient, InMemoryCache } from "@apollo/client";
+import { DocumentTransform } from "@apollo/client/utilities";
+import type { IgnoreModifier } from "@apollo/client/cache";
+import type { ApolloCache, Cache, OperationVariables, TypedDocumentNode } from "@apollo/client";
 import type { StandardSchemaV1 } from "@standard-schema/spec";
 import { GraphQLError, parse } from "graphql";
 import { Window } from "happy-dom";
 import { createClient as createNativeWebSocketClient } from "graphql-ws";
 import { Observable, tap } from "rxjs";
 import { randomUUID } from "node:crypto";
-import { createGraphQLClient } from "../../packages/graphql/src/index.ts";
-import type { GraphQLResult, GraphQLResultError } from "../../packages/graphql/src/index.ts";
-import { withAeolia } from "../../packages/hesperia/src/aeolia/index.ts";
-import type { ImportedApi } from "../../packages/hesperia/src/aeolia/index.ts";
-import { bindImported } from "../../packages/hesperia/src/data/api.ts";
-import { Owner, type RuntimeContext } from "../../packages/hesperia/src/runtime/owner.ts";
+import { isAbsolute, resolve } from "node:path";
 import {
+  createGraphQLClient,
+  GraphQLNativeOptimismCache,
+  createGraphQLNativeOptimismApolloDriver,
+  createGraphQLNativeOptimismDirectCacheDriver,
+  createGraphQLNativeOptimismGraph,
+  createGraphQLNativeOptimismWriter,
+  enrollGraphQLNativeOptimismQuery,
+} from "../../packages/graphql/src/index.ts";
+import type { GraphQLResult, GraphQLResultError } from "../../packages/graphql/src/index.ts";
+import { withAeolia } from "hesperia/aeolia";
+import type { ImportedApi } from "hesperia/aeolia";
+import {
+  bindImported,
+  registerNativeQueryProfile,
+  component,
   defineComponent,
   mount,
+  Owner,
   text,
   type MountedApplication,
-} from "../../packages/hesperia/src/runtime/index.ts";
-import { createDataApplication } from "../../packages/hesperia/src/data/environment.ts";
-import { registerNativeQueryProfile } from "../../packages/hesperia/src/data/native-observation.ts";
-import { isAbsolute, resolve } from "node:path";
+  type RuntimeContext,
+} from "hesperia/runtime";
+import { createDataApplication, type DataBindingRootControl } from "hesperia";
+
+// Passive Query registrations belong to the same runtime instance as the mounted Owner.
+const runtimeEntry = new URL(import.meta.resolve("hesperia/runtime"));
+
+if (runtimeEntry.protocol !== "file:" || !runtimeEntry.pathname.endsWith("/runtime/index.js"))
+  throw new Error("GraphQL integration requires the active Hesperia runtime entry");
+
+const runtimeOwner = await import(new URL("./owner.js", runtimeEntry).href);
+
+if (runtimeOwner.Owner !== Owner)
+  throw new Error("The mounted GraphQL Owner must use the selected runtime");
+
+const { prepareResumeQuery }: typeof import("../../packages/hesperia/dist/data/contract.js") =
+  await import(new URL("../data/contract.js", runtimeEntry).href);
+const {
+  bindRawWatchNotificationDelivery,
+  composePassiveQueryObservationPublication,
+  createPassiveQueryObservationCohort,
+  discardPassiveQueryObservationCohort,
+}: typeof import("../../packages/hesperia/dist/data/observation.js") = await import(
+  new URL("../data/observation.js", runtimeEntry).href
+);
+const {
+  prepareAdoptedQueryOutcome,
+  prepareQueryResumeSource,
+}: typeof import("../../packages/hesperia/dist/data/query.js") = await import(
+  new URL("../data/query.js", runtimeEntry).href
+);
 
 type EmptyVariables = Record<string, never>;
 
@@ -49,13 +106,13 @@ type PartialData = {
 
 type RootFailureData = { readonly rootFailure: string };
 type DeferredRootFailureData = { readonly __typename: "Query"; readonly rootFailure: string };
-type IncrementalFailureData = {
-  readonly incrementalFailureItems: readonly (string | null)[] | null;
-};
 
 type ServerStateData = {
   readonly state: { readonly revision: number; readonly writes: readonly string[] };
+  readonly gate?: string;
 };
+
+type ServerStateVariables = { readonly gateId?: string; readonly holdGate?: boolean };
 
 type WriteData = {
   readonly writeThenFail: { readonly value: string; readonly failure: string | null } | null;
@@ -64,6 +121,25 @@ type WriteData = {
 type CleanWriteData = { readonly writeThenFail: { readonly value: string } | null };
 
 type GateData = { readonly waitAtGate: string };
+
+type WriteAtGateVariables = { readonly id: string };
+
+type WriteAtGateData = { readonly writeAtGate: ServerStateData["state"] };
+
+type IncrementalBoardData = {
+  readonly incrementalBoard: {
+    readonly items: readonly {
+      readonly __typename?: "IncrementalItem";
+      readonly id: string;
+      readonly title: string;
+      readonly details: string;
+    }[];
+  };
+};
+
+type IncrementalFailureData = {
+  readonly incrementalFailureItems: readonly (string | null)[] | null;
+};
 
 type NativeEventsData = {
   readonly events: {
@@ -105,6 +181,7 @@ type FixtureSnapshot = {
     readonly echo: number;
     readonly contextEcho: number;
     readonly state: number;
+    readonly incrementalBoard: number;
   };
   readonly gates: readonly GateSnapshot[];
 };
@@ -126,13 +203,13 @@ type NativeChild = ReturnType<typeof Bun.spawn>;
 type ChildResource = { readonly child: NativeChild; controlUrl?: string };
 
 const owners = new Set<Owner>();
+const mounts: MountedApplication[] = [];
+const windows: Window[] = [];
 const graphs = new Set<{ dispose(): void }>();
 const clients: Array<{ stop(): void }> = [];
 const children: ChildResource[] = [];
 const subscriptions: Array<() => void> = [];
 const webSocketClients: Array<{ dispose(): void | Promise<void> }> = [];
-const mounts: MountedApplication[] = [];
-const windows: Window[] = [];
 
 const fullDocument = parse(`
   query Full($value: String!) {
@@ -161,48 +238,18 @@ const rootFailureDocument = parse(`query RootFailure { rootFailure }`) as TypedD
 const deferredRootFailureDocument = parse(`
   query IncrementalDeferredRootFailure {
     __typename
-    ... @defer(label: "deferred-root-failure") { rootFailure }
+    ... @defer(label: "deferred-root-failure") {
+      rootFailure
+    }
   }
 `) as TypedDocumentNode<DeferredRootFailureData, EmptyVariables>;
 
-const incrementalPartialErrorDocument = parse(`
-  query IncrementalPartialError {
-    ... @defer(label: "partial-error") { partial { ok broken } }
-  }
-`) as TypedDocumentNode<PartialData, EmptyVariables>;
-
-const incrementalStreamErrorDocument = parse(`
-  query IncrementalStreamError {
-    incrementalFailureItems @stream(initialCount: 1, label: "failure-items")
-  }
-`) as TypedDocumentNode<IncrementalFailureData, EmptyVariables>;
-
-const incrementalBoardDocument = parse(`
-  query IncrementalBoard {
-    incrementalBoard {
-      items @stream(initialCount: 1, label: "board-items") {
-        id
-        title
-        ... @defer(label: "item-details") { details }
-      }
-    }
-  }
-`) as TypedDocumentNode<
-  {
-    readonly incrementalBoard: {
-      readonly items: readonly {
-        readonly id: string;
-        readonly title: string;
-        readonly details: string;
-      }[];
-    };
-  },
-  EmptyVariables
->;
-
 const serverStateDocument = parse(
-  `query ServerState { state { revision writes } }`,
-) as TypedDocumentNode<ServerStateData, EmptyVariables>;
+  `query ServerState($gateId: ID! = "", $holdGate: Boolean! = false) {
+    state { revision writes }
+    gate(id: $gateId) @include(if: $holdGate)
+  }`,
+) as TypedDocumentNode<ServerStateData, ServerStateVariables>;
 
 const writeDocument = parse(`
   mutation WriteThenFail($value: String!) {
@@ -226,6 +273,41 @@ const gateDocument = parse(`
     waitAtGate(id: $id)
   }
 `) as TypedDocumentNode<GateData, { readonly id: string }>;
+
+const writeAtGateDocument = parse(
+  "mutation WriteAtGate($id: ID!) { writeAtGate(id: $id) { revision writes } }",
+) as TypedDocumentNode<WriteAtGateData, WriteAtGateVariables>;
+
+const incrementalBoardDocument = parse(`
+  query IncrementalBoard {
+    incrementalBoard {
+      items @stream(initialCount: 1, label: "board-items") {
+        id
+        title
+        ... @defer(label: "item-details") {
+          details
+        }
+      }
+    }
+  }
+`) as TypedDocumentNode<IncrementalBoardData, EmptyVariables>;
+
+const incrementalPartialErrorDocument = parse(`
+  query IncrementalPartialError {
+    ... @defer(label: "partial-error") {
+      partial {
+        ok
+        broken
+      }
+    }
+  }
+`) as TypedDocumentNode<PartialData, EmptyVariables>;
+
+const incrementalStreamErrorDocument = parse(`
+  query IncrementalStreamError {
+    incrementalFailureItems @stream(initialCount: 1, label: "failure-items")
+  }
+`) as TypedDocumentNode<IncrementalFailureData, EmptyVariables>;
 
 const nativeEventsDocument = parse(`
   subscription NativeEvents($id: ID!) {
@@ -266,31 +348,62 @@ function makeOwner(): Owner {
   return owner;
 }
 
-function bindOwner<C extends Contract>(owner: Owner, graph: Graph<C>, contract: C): ImportedApi<C> {
-  return bindImported(owner, withAeolia(graph, contract)) as ImportedApi<C>;
-}
-
-function mountQueryOwner(): Owner {
+function mountQueryOwners(
+  setup: readonly ((owner: Owner, root: Owner) => void)[] = [() => undefined],
+  dataApplication = createDataApplication(),
+): {
+  readonly application: MountedApplication;
+  readonly owners: readonly Owner[];
+  readonly root: Owner;
+  readonly control: DataBindingRootControl;
+} {
   const window = new Window({ url: "https://graphql.test/" });
+  const mountedOwners: Owner[] = [];
+  const captured: { root?: Owner; control?: DataBindingRootControl } = {};
 
   windows.push(window);
-  let captured: Owner | undefined;
-  const Consumer = defineComponent((owner) => {
-    captured = owner;
-    return text(owner, () => "");
+
+  const Body = defineComponent((owner) => {
+    const root = owner;
+
+    captured.root = root;
+
+    return setup.map((initialize, index) => {
+      const Consumer = defineComponent((consumer) => {
+        mountedOwners.push(consumer);
+        initialize(consumer, root);
+
+        return text(consumer, () => "");
+      });
+
+      return component(owner, Consumer, {}, `query-consumer/${index}`);
+    });
   });
   const application = mount(
     window.document.body as unknown as Element,
-    Consumer,
+    Body,
     {},
     {
-      dataBinding: { application: createDataApplication(), security: () => ({ kind: "none" }) },
+      dataBinding: {
+        application: dataApplication,
+        security: () => ({ kind: "none" }),
+        attach: (control) => {
+          captured.control = control;
+        },
+      },
     },
   );
 
   mounts.push(application);
-  if (!captured) throw new Error("The public mount did not prepare its query owner");
-  return captured;
+
+  if (!captured.root || !captured.control || mountedOwners.length !== setup.length)
+    throw new Error("The public mount did not prepare every query consumer and root control");
+
+  return { application, owners: mountedOwners, root: captured.root, control: captured.control };
+}
+
+function bindOwner<C extends Contract>(owner: Owner, graph: Graph<C>, contract: C): ImportedApi<C> {
+  return bindImported(owner, withAeolia(graph, contract)) as ImportedApi<C>;
 }
 
 function makeClient(uri: string, context?: { readonly headers: Record<string, string> }) {
@@ -455,8 +568,9 @@ async function waitForGate(
   fixture: FixtureReady,
   id: string,
   phase: "started" | "aborted" | "completed" | "lateCompletion",
+  count = 1,
 ): Promise<GateSnapshot> {
-  const search = new URLSearchParams({ gate: id, phase });
+  const search = new URLSearchParams({ gate: id, phase, count: String(count) });
 
   return controlRequest<GateSnapshot>(fixture, `wait?${search}`, "GET");
 }
@@ -594,32 +708,9 @@ async function stopChild(resource: ChildResource): Promise<void> {
   }
 }
 
-function observed<T>(read: () => T, accept: (value: T) => boolean): Promise<T> {
-  const result = Promise.withResolvers<T>();
-  const value = computed(read);
-  let done = false;
-  let stop: (() => void) | undefined;
-
-  const check = (next: T): void => {
-    if (done || !accept(next)) return;
-
-    done = true;
-    stop?.();
-    result.resolve(next);
-  };
-
-  stop = subscribe(value, check);
-
-  if (done) stop();
-  else check(value.get());
-
-  subscriptions.push(stop);
-
-  return result.promise;
-}
-
 afterEach(async () => {
   for (const stop of subscriptions.splice(0)) stop();
+
   for (const application of mounts.splice(0)) application.dispose();
 
   for (const owner of owners) {
@@ -639,7 +730,538 @@ afterEach(async () => {
   for (const client of webSocketClients.splice(0)) await client.dispose();
 
   for (const child of children.splice(0)) await stopChild(child);
+
   for (const window of windows.splice(0)) window.close();
+});
+
+test("native GraphQL execution preserves full, partial, null, error, and extension results", async () => {
+  const fixture = await startFixture();
+  const native = makeClient(fixture.graphqlUrl, { headers: { "x-fixture-identity": "author-17" } });
+  const operations = {
+    full: native.query({
+      name: "graphql-envelope.full",
+      document: fullDocument,
+      key: ({ value }) => value,
+    }),
+    partial: native.query({
+      name: "graphql-envelope.partial",
+      document: partialDocument,
+      key: () => "partial",
+    }),
+    rootFailure: native.query({
+      name: "graphql-envelope.root-failure",
+      document: rootFailureDocument,
+      key: () => "root-failure",
+    }),
+  };
+  const contract = defineContract({ namespace: "graphql-envelope", operations });
+  const graph = ownGraph(contract);
+  const owner = makeOwner();
+  const api = bindOwner(owner, graph, contract);
+  const full = await api.full({ value: "Ada" }).ready;
+
+  expect(full.data).toMatchObject({
+    echo: "Ada",
+    contextEcho: { value: "Ada", identity: "author-17" },
+  });
+
+  expect(full.errors).toBeUndefined();
+
+  expect(full.extensions).toStrictEqual({ fixture: { instanceId: fixture.instanceId } });
+
+  const partial = await api.partial({}).ready;
+
+  expect(partial.data).toMatchObject({ partial: { ok: "partial-ok", broken: null } });
+
+  expect(partial.errors?.map(({ message, path }) => ({ message, path }))).toStrictEqual([
+    { message: "fixture partial field failure", path: ["partial", "broken"] },
+  ]);
+
+  expect(partial.extensions).toStrictEqual({ fixture: { instanceId: fixture.instanceId } });
+
+  const rootFailure = await api.rootFailure({}).ready;
+
+  expect(rootFailure.data).toBeNull();
+
+  expect(rootFailure.errors?.map(({ message, path }) => ({ message, path }))).toStrictEqual([
+    { message: "fixture root failure", path: ["rootFailure"] },
+  ]);
+
+  expect(rootFailure.extensions).toStrictEqual({ fixture: { instanceId: fixture.instanceId } });
+});
+
+test("native cache policies are factory-wide and distinguish cache results from requests", async () => {
+  const fixture = await startFixture();
+  const cache = new InMemoryCache();
+  const cachedFull: FullData = {
+    echo: "cached",
+    contextEcho: { value: "cache-hit", identity: "cache" },
+  };
+
+  cache.writeQuery({ query: fullDocument, variables: { value: "cache-hit" }, data: cachedFull });
+  const partialCacheData = { partial: { ok: "cached partial" } } as unknown as PartialData;
+
+  cache.writeQuery({ query: partialDocument, data: partialCacheData });
+
+  const cacheFirstClient = createGraphQLClient({
+    link: new HttpLink({ uri: fixture.graphqlUrl }),
+    nativeCache: { cache, fetchPolicy: "cache-first" },
+  });
+  const cacheOnlyClient = createGraphQLClient({
+    link: new HttpLink({ uri: fixture.graphqlUrl }),
+    nativeCache: { cache, fetchPolicy: "cache-only" },
+  });
+  const networkOnlyCache = new InMemoryCache();
+  const networkOnlyClient = createGraphQLClient({
+    link: new HttpLink({ uri: fixture.graphqlUrl }),
+    nativeCache: { cache: networkOnlyCache, fetchPolicy: "network-only" },
+  });
+  const defaultCache = new InMemoryCache();
+  const defaultNoCacheClient = createGraphQLClient({
+    link: new HttpLink({ uri: fixture.graphqlUrl }),
+    nativeCache: { cache: defaultCache },
+  });
+
+  clients.push(cacheFirstClient, cacheOnlyClient, networkOnlyClient, defaultNoCacheClient);
+
+  expect(() =>
+    createGraphQLClient({
+      link: new HttpLink({ uri: fixture.graphqlUrl }),
+      nativeCache: { cache: new InMemoryCache(), fetchPolicy: "standby" as never },
+    }),
+  ).toThrow("Unsupported GraphQL native cache fetch policy: standby");
+
+  const cacheFirstFull = cacheFirstClient.query({
+    name: "graphql-cache-policy.cache-first",
+    document: fullDocument,
+    key: ({ value }) => value,
+  });
+  const cacheFirstPartial = cacheFirstClient.query({
+    name: "graphql-cache-policy.cache-first-partial",
+    document: partialDocument,
+    key: () => "partial",
+  });
+  const cacheOnlyFull = cacheOnlyClient.query({
+    name: "graphql-cache-policy.cache-only",
+    document: fullDocument,
+    key: ({ value }) => value,
+  });
+  const cacheOnlyPartial = cacheOnlyClient.query({
+    name: "graphql-cache-policy.cache-only-partial",
+    document: partialDocument,
+    key: () => "partial",
+  });
+  const networkOnlyFull = networkOnlyClient.query({
+    name: "graphql-cache-policy.network-only",
+    document: fullDocument,
+    key: ({ value }) => value,
+  });
+  const networkOnlyRootFailure = networkOnlyClient.query({
+    name: "graphql-cache-policy.network-only-null",
+    document: rootFailureDocument,
+    key: () => "root-failure",
+  });
+  const defaultNoCacheFull = defaultNoCacheClient.query({
+    name: "graphql-cache-policy.default-no-cache",
+    document: fullDocument,
+    key: ({ value }) => value,
+  });
+  const contract = defineContract({
+    namespace: "graphql-cache-policy",
+    operations: {
+      cacheFirstFull,
+      cacheFirstPartial,
+      cacheOnlyFull,
+      cacheOnlyPartial,
+      networkOnlyFull,
+      networkOnlyRootFailure,
+      defaultNoCacheFull,
+    },
+  });
+  const graph = ownGraph(contract);
+  const [owner] = mountQueryOwners().owners;
+
+  if (!owner) throw new Error("Expected a real mounted cache-policy owner");
+
+  const api = bindOwner(owner, graph, contract);
+
+  const cacheFirstHit = await api.cacheFirstFull({ value: "cache-hit" }).ready;
+
+  expect(Object.keys(cacheFirstHit)).toStrictEqual(["data"]);
+  expect(cacheFirstHit.data).toMatchObject(cachedFull);
+  expect(cacheFirstHit.errors).toBeUndefined();
+  expect(cacheFirstHit.extensions).toBeUndefined();
+
+  const cacheOnlyView = api.cacheOnlyFull({ value: "cache-hit" });
+  const cacheOnlyReady = cacheOnlyView.ready;
+  const cacheOnlyHit = await cacheOnlyReady;
+
+  expect(Object.keys(cacheOnlyHit)).toStrictEqual(["data"]);
+  expect(cacheOnlyHit.data).toMatchObject(cachedFull);
+  expect(cacheOnlyHit.errors).toBeUndefined();
+  expect(cacheOnlyHit.extensions).toBeUndefined();
+
+  cache.evict({ id: "ROOT_QUERY", fieldName: "echo", args: { value: "cache-hit" } });
+  await cacheOnlyView.revalidate();
+  const retainedCacheOnlyError = cacheOnlyView.error();
+
+  expect(retainedCacheOnlyError).toBeInstanceOf(Error);
+  expect((retainedCacheOnlyError as Error).name).toBe("GraphQLCacheMissError");
+  expect((retainedCacheOnlyError as Error).message).toBe(
+    "The Apollo cache does not contain a complete result for fetchPolicy cache-only",
+  );
+  expect(cacheOnlyView.value()).toEqual({ data: cachedFull });
+  expect(cacheOnlyView.status()).toBe("failed");
+  expect(cacheOnlyView.pending()).toBe(false);
+  expect(await cacheOnlyReady).toBe(cacheOnlyHit);
+
+  const cacheOnlyEmptyMiss = await captureFailure(
+    api.cacheOnlyFull({ value: "cache-only-miss" }).ready,
+  );
+
+  expect(cacheOnlyEmptyMiss).toBeInstanceOf(Error);
+  expect((cacheOnlyEmptyMiss as Error).name).toBe("GraphQLCacheMissError");
+  expect((cacheOnlyEmptyMiss as Error).message).toBe(
+    "The Apollo cache does not contain a complete result for fetchPolicy cache-only",
+  );
+  expect(cacheOnlyEmptyMiss).not.toHaveProperty("result");
+
+  const cacheOnlyPartialMiss = await captureFailure(api.cacheOnlyPartial({}).ready);
+
+  expect(cacheOnlyPartialMiss).toBeInstanceOf(Error);
+  expect((cacheOnlyPartialMiss as Error).message).toBe(
+    "The Apollo cache does not contain a complete result for fetchPolicy cache-only",
+  );
+  expect(cacheOnlyPartialMiss).not.toHaveProperty("result");
+  expect((await readFixtureState(fixture)).resolverCalls.echo).toBe(0);
+
+  const cacheFirstNetworkResult = await api.cacheFirstFull({ value: "cache-first-miss" }).ready;
+
+  expect(cacheFirstNetworkResult.data?.echo).toBe("cache-first-miss");
+  expect(cacheFirstNetworkResult.errors).toBeUndefined();
+  expect(cacheFirstNetworkResult.extensions).toStrictEqual({
+    fixture: { instanceId: fixture.instanceId },
+  });
+
+  const cacheFirstPartialResult = await api.cacheFirstPartial({}).ready;
+
+  expect(cacheFirstPartialResult.data).toMatchObject({
+    partial: { ok: "partial-ok", broken: null },
+  });
+  expect(
+    cacheFirstPartialResult.errors?.map(({ message, path }) => ({ message, path })),
+  ).toStrictEqual([{ message: "fixture partial field failure", path: ["partial", "broken"] }]);
+  expect(cacheFirstPartialResult.extensions).toStrictEqual({
+    fixture: { instanceId: fixture.instanceId },
+  });
+
+  const networkOnlyNull = await api.networkOnlyRootFailure({}).ready;
+
+  expect(networkOnlyNull.data).toBeNull();
+  expect(networkOnlyNull.errors?.map(({ message, path }) => ({ message, path }))).toStrictEqual([
+    { message: "fixture root failure", path: ["rootFailure"] },
+  ]);
+  expect(networkOnlyNull.extensions).toStrictEqual({
+    fixture: { instanceId: fixture.instanceId },
+  });
+
+  const networkOnlyResult = await api.networkOnlyFull({ value: "network-only" }).ready;
+
+  expect(networkOnlyResult.data?.echo).toBe("network-only");
+  expect(networkOnlyResult.extensions).toStrictEqual({
+    fixture: { instanceId: fixture.instanceId },
+  });
+  const networkOnlyDiff = networkOnlyCache.diff({
+    query: fullDocument,
+    variables: { value: "network-only" },
+    returnPartialData: true,
+    optimistic: false,
+  });
+
+  expect(networkOnlyDiff.complete).toBe(true);
+
+  if (networkOnlyResult.data === null || networkOnlyResult.data === undefined)
+    throw new Error("Expected the network-only query to return data");
+
+  expect(networkOnlyDiff.result).toMatchObject(networkOnlyResult.data);
+
+  const defaultNoCacheResult = await api.defaultNoCacheFull({ value: "default-no-cache" }).ready;
+
+  expect(defaultNoCacheResult.data?.echo).toBe("default-no-cache");
+  expect(defaultNoCacheResult.extensions).toStrictEqual({
+    fixture: { instanceId: fixture.instanceId },
+  });
+  expect(
+    defaultCache.diff({
+      query: fullDocument,
+      variables: { value: "default-no-cache" },
+      returnPartialData: true,
+      optimistic: false,
+    }).complete,
+  ).toBe(false);
+  expect((await readFixtureState(fixture)).resolverCalls.echo).toBe(3);
+});
+
+test("opt-in GraphQL incremental progress follows one execution through prepared projections", async () => {
+  const fixture = await startFixture();
+
+  expect(() =>
+    createGraphQLClient({
+      link: new HttpLink({ uri: fixture.graphqlUrl }),
+      experimentalIncremental: { profile: "graphql17-v0.1" } as never,
+    }),
+  ).toThrow("Unsupported GraphQL incremental profile: graphql17-v0.1");
+  expect(() =>
+    createGraphQLClient({
+      link: new HttpLink({ uri: fixture.graphqlUrl }),
+      experimentalIncremental: {} as never,
+    }),
+  ).toThrow("Unsupported GraphQL incremental profile: undefined");
+
+  const client = createGraphQLClient({
+    link: new HttpLink({
+      uri: fixture.graphqlUrl.replace(/\/graphql$/, "/graphql-incremental"),
+    }),
+    experimentalIncremental: { profile: "graphql17-v0.2" },
+  });
+
+  clients.push(client);
+
+  const preparations = new Map<
+    string,
+    {
+      readonly started: PromiseWithResolvers<void>;
+      readonly result: PromiseWithResolvers<StandardSchemaV1.Result<EmptyVariables>>;
+    }
+  >();
+
+  for (const value of ["wait-for-stream", "reject-before-acquisition"])
+    preparations.set(value, {
+      started: Promise.withResolvers<void>(),
+      result: Promise.withResolvers<StandardSchemaV1.Result<EmptyVariables>>(),
+    });
+
+  const input: StandardSchemaV1<string, EmptyVariables> = {
+    "~standard": {
+      version: 1,
+      vendor: "graphql-incremental-test",
+      validate(value) {
+        const preparation = typeof value === "string" ? preparations.get(value) : undefined;
+
+        if (!preparation) return { issues: [{ message: "unexpected input" }] };
+
+        preparation.started.resolve();
+
+        return preparation.result.promise;
+      },
+    },
+  };
+  const outputIssues: readonly StandardSchemaV1.Issue[] = [
+    { message: "incremental output validation rejected the completed response" },
+  ];
+  const rejectedOutput: StandardSchemaV1<
+    GraphQLResult<IncrementalBoardData>,
+    IncrementalBoardData
+  > = {
+    "~standard": {
+      version: 1,
+      vendor: "graphql-incremental-test",
+      validate() {
+        return { issues: outputIssues };
+      },
+    },
+  };
+  const query = client.query({
+    name: "graphql-incremental.board",
+    document: incrementalBoardDocument,
+    key: () => "incremental-board",
+    validation: { input },
+    revalidateAfterMs: 60_000,
+  });
+  const outputRejected = client.query({
+    name: "graphql-incremental.output-rejected",
+    document: incrementalBoardDocument,
+    key: () => "incremental-board-output-rejected",
+    validation: { output: rejectedOutput },
+    revalidateAfterMs: 60_000,
+  });
+  const contract = defineContract({
+    namespace: "graphql-incremental",
+    operations: { query, outputRejected },
+  });
+  const graph = ownGraph(contract);
+  const [owner] = mountQueryOwners().owners;
+
+  if (!owner) throw new Error("Expected a mounted query owner");
+
+  const view = bindOwner(owner, graph, contract).query("wait-for-stream");
+  let nativeReadySettled = false;
+  const nativeReady = view.ready.then(
+    () => {
+      nativeReadySettled = true;
+    },
+    () => {
+      nativeReadySettled = true;
+    },
+  );
+  let coldAwaitSettled = false;
+  const coldAwait = Promise.resolve(view).then(
+    () => {
+      coldAwaitSettled = true;
+    },
+    () => {
+      coldAwaitSettled = true;
+    },
+  );
+  const latest = view.project();
+  const reducerInitial: Readonly<{ reports: number }> = Object.freeze({ reports: 0 });
+  const reduced = view.project({
+    kind: "reduce",
+    initial: reducerInitial,
+    step: (current) => ({ reports: current.reports + 1 }),
+  });
+  const accumulated = view.project({ kind: "accumulate", max: 8 });
+
+  await preparations.get("wait-for-stream")!.started.promise;
+
+  expect(latest.status()).toBe("pending");
+  expect(latest.pending()).toBe(true);
+  expect(reduced.value()).toBe(reducerInitial);
+  expect(reduced.status()).toBe("pending");
+  expect(reduced.pending()).toBe(true);
+  expect(accumulated.value()).toEqual([]);
+  expect(accumulated.status()).toBe("pending");
+  expect(accumulated.pending()).toBe(true);
+  expect((await readFixtureState(fixture)).resolverCalls.incrementalBoard).toBe(0);
+
+  const preparation = preparations.get("wait-for-stream")!;
+
+  preparation.result.resolve({ value: {} });
+
+  const [initialProgress, firstGate] = await Promise.all([
+    observed(latest.value, (value) => value?.dataState === "streaming"),
+    waitForGate(fixture, "incremental-streamed-details", "started"),
+  ]);
+
+  if (initialProgress === undefined)
+    throw new Error("Expected an initial streaming progress event");
+
+  expect(initialProgress.data).toHaveProperty("incrementalBoard.items");
+  expect(firstGate.started).toBe(1);
+  expect(nativeReadySettled).toBe(false);
+  expect(view.value()).toBeUndefined();
+  expect(view.pending()).toBe(true);
+  expect(latest.pending()).toBe(false);
+  expect(reduced.value().reports).toBeGreaterThan(0);
+  expect(accumulated.value().length).toBeGreaterThan(0);
+
+  const source = view.source;
+
+  if (!source) throw new Error("Expected the prepared query to acquire its native source");
+
+  expect(coldAwaitSettled).toBe(false);
+
+  await controlRequest(fixture, "release?gate=incremental-streamed-details", "POST");
+
+  const result = await view.ready;
+
+  await Promise.all([nativeReady, coldAwait]);
+  const completeProgress = latest.value();
+  const finalState = await readFixtureState(fixture);
+
+  expect(result.data?.incrementalBoard.items).toHaveLength(2);
+  expect(nativeReadySettled).toBe(true);
+  expect(coldAwaitSettled).toBe(true);
+  expect(result.data?.incrementalBoard.items[1]).toStrictEqual({
+    __typename: "IncrementalItem",
+    id: "streamed",
+    title: "Streamed item",
+    details: "released:incremental-streamed-details",
+  });
+  expect(result.extensions?.fixture).toStrictEqual({
+    instanceId: fixture.instanceId,
+    phase: "subsequent",
+  });
+  expect(completeProgress?.dataState).toBe("complete");
+  expect(latest.status()).toBe("complete");
+  expect(latest.pending()).toBe(false);
+  expect(reduced.status()).toBe("complete");
+  expect(accumulated.status()).toBe("complete");
+  expect(accumulated.value().at(-1)?.dataState).toBe("complete");
+  expect(finalState.resolverCalls.incrementalBoard).toBe(1);
+  expect(finalState.gates.find(({ id }) => id === "incremental-streamed-details")).toMatchObject({
+    started: 1,
+    completed: 1,
+    pending: false,
+  });
+
+  const rejectedView = bindOwner(owner, graph, contract).outputRejected({});
+  const rejectedProgress = rejectedView.project();
+  const rejectedReady = captureFailure(rejectedView.ready);
+  const [rawStreaming, secondGate] = await Promise.all([
+    observed(rejectedProgress.value, (value) => value?.dataState === "streaming"),
+    waitForGate(fixture, "incremental-streamed-details", "started", 2),
+  ]);
+
+  if (rawStreaming === undefined)
+    throw new Error("Expected streaming progress before output validation completed");
+
+  expect(rawStreaming.data).toHaveProperty("incrementalBoard.items");
+  expect(secondGate.started).toBe(2);
+  expect(rejectedView.value()).toBeUndefined();
+  expect(rejectedView.pending()).toBe(true);
+
+  await controlRequest(fixture, "release?gate=incremental-streamed-details", "POST");
+
+  expect(await rejectedReady).toBeDefined();
+  expect(rejectedProgress.value()?.dataState).toBe("complete");
+  expect(rejectedProgress.status()).toBe("failed");
+  expect(rejectedProgress.pending()).toBe(false);
+  expect(rejectedView.value()).toBeUndefined();
+
+  const rejectedSource = rejectedView.source;
+  const rejectedKeyed = graph.at("incremental-board-output-rejected");
+
+  if (!rejectedSource || !rejectedKeyed) throw new Error("Expected the completed raw board Store");
+
+  expect(Object.is(rejectedSource.value, rejectedKeyed.value)).toBe(true);
+  expect(rejectedSource.available.get()).toBe(true);
+  expect(await rejectedSource.ready).toMatchObject({
+    data: {
+      incrementalBoard: {
+        items: expect.arrayContaining([expect.objectContaining({ id: "streamed" })]),
+      },
+    },
+  });
+  expect((await readFixtureState(fixture)).resolverCalls.incrementalBoard).toBe(2);
+
+  const failedPreparation = bindOwner(owner, graph, contract).query("reject-before-acquisition");
+  const failedReduced = failedPreparation.project({
+    kind: "reduce",
+    initial: reducerInitial,
+    step: (current) => ({ reports: current.reports + 1 }),
+  });
+  const failedAccumulated = failedPreparation.project({ kind: "accumulate", max: 8 });
+
+  await preparations.get("reject-before-acquisition")!.started.promise;
+
+  expect(failedReduced.value()).toBe(reducerInitial);
+  expect(failedReduced.pending()).toBe(true);
+  expect(failedAccumulated.value()).toEqual([]);
+  expect(failedAccumulated.pending()).toBe(true);
+
+  preparations
+    .get("reject-before-acquisition")!
+    .result.resolve({ issues: [{ message: "input rejected" }] });
+
+  expect(await captureFailure(failedPreparation.ready)).toBeDefined();
+  expect(failedReduced.status()).toBe("failed");
+  expect(failedReduced.pending()).toBe(false);
+  expect(failedReduced.value()).toBe(reducerInitial);
+  expect(failedAccumulated.status()).toBe("failed");
+  expect(failedAccumulated.pending()).toBe(false);
+  expect(failedAccumulated.value()).toEqual([]);
+  expect((await readFixtureState(fixture)).resolverCalls.incrementalBoard).toBe(2);
 });
 
 test("incremental progress reports terminal null only for a completed response", async () => {
@@ -724,14 +1346,12 @@ test("incremental progress reports terminal null only for a completed response",
     key: () => "terminal-null/none",
     errorPolicy: "none",
   });
-  const terminalNullOutputRejected = registerNativeQueryProfile(
-    client.query({
-      name: "graphql-incremental.terminal-null-output-rejected",
-      document: rootFailureDocument,
-      key: () => "terminal-null/output-rejected",
-    }),
-    { output: rejectedNullOutput },
-  );
+  const terminalNullOutputRejected = client.query({
+    name: "graphql-incremental.terminal-null-output-rejected",
+    document: rootFailureDocument,
+    key: () => "terminal-null/output-rejected",
+    validation: { output: rejectedNullOutput },
+  });
   const missingData = client.query({
     name: "graphql-incremental.missing-data",
     document: missingDataDocument,
@@ -748,7 +1368,9 @@ test("incremental progress reports terminal null only for a completed response",
     },
   });
   const graph = ownGraph(contract);
-  const owner = mountQueryOwner();
+  const [owner] = mountQueryOwners().owners;
+
+  if (!owner) throw new Error("Expected a mounted terminal-null query owner");
 
   const api = bindOwner(owner, graph, contract);
   const terminalNullCases = [
@@ -814,6 +1436,17 @@ test("incremental progress reports terminal null only for a completed response",
   expect(outputRejectedProgress.status()).toBe("failed");
   expect(outputRejectedProgress.pending()).toBe(false);
 
+  const outputRejectedSource = outputRejectedView.source;
+  const outputRejectedKeyed = graph.at("terminal-null/output-rejected");
+
+  if (!outputRejectedSource || !outputRejectedKeyed)
+    throw new Error("Expected the completed raw terminal-null Store");
+
+  expect(Object.is(outputRejectedSource.value, outputRejectedKeyed.value)).toBe(true);
+  expect(outputRejectedSource.available.get()).toBe(true);
+  expect(await outputRejectedSource.ready).toMatchObject({ data: null });
+  expect(outputRejectedView.value()).toBeUndefined();
+
   for (const outcome of ["success", "failure"] as const) {
     const first = Promise.withResolvers<StandardSchemaV1.Result<RootFailureData>>();
     const second = Promise.withResolvers<StandardSchemaV1.Result<RootFailureData>>();
@@ -849,7 +1482,7 @@ test("incremental progress reports terminal null only for a completed response",
       operations: { query },
     });
     const heldGraph = ownGraph(heldContract);
-    const api = bindOwner(mountQueryOwner(), heldGraph, heldContract);
+    const api = bindOwner(owner, heldGraph, heldContract);
     const options = {
       equals: (left: GraphQLResult<RootFailureData>, right: GraphQLResult<RootFailureData>) =>
         left.data === right.data,
@@ -941,7 +1574,7 @@ test("incremental progress reports terminal null only for a completed response",
 
         await expect(direct.ready).resolves.toMatchObject({ data: null });
         direct.set({ data: manual });
-        const joined = bindOwner(mountQueryOwner(), unobserved, heldContract).query({}, options);
+        const joined = bindOwner(owner, unobserved, heldContract).query({}, options);
         const historical = joined.project();
 
         await expect(joined.ready).resolves.toBe(manual);
@@ -1248,21 +1881,22 @@ test("a completed deferred error preserves Apollo streaming progress", async () 
     }
   }
 
-  const outputRejectedQuery = registerNativeQueryProfile(
-    client.query({
-      name: "graphql-incremental.deferred-root-failure.output-rejected",
-      document: deferredRootFailureDocument,
-      key: () => "deferred-root-failure/output-rejected",
-      errorPolicy: "all",
-    }),
-    { output: rejectedDeferredOutput },
-  );
+  const outputRejectedQuery = client.query({
+    name: "graphql-incremental.deferred-root-failure.output-rejected",
+    document: deferredRootFailureDocument,
+    key: () => "deferred-root-failure/output-rejected",
+    errorPolicy: "all",
+    validation: { output: rejectedDeferredOutput },
+  });
   const outputRejectedContract = defineContract({
     namespace: "graphql-incremental-deferred-failure-output",
     operations: { query: outputRejectedQuery },
   });
   const outputRejectedGraph = ownGraph(outputRejectedContract);
-  const outputRejectedOwner = mountQueryOwner();
+  const outputRejectedOwner = mountQueryOwners().owners[0];
+
+  if (!outputRejectedOwner)
+    throw new Error("Expected a mounted output-rejected deferred query owner");
 
   const previousOutputFrameCount = deferredFrames.length;
   const previousOutputCompletionCount = deferredLinkCompletions;
@@ -1301,6 +1935,20 @@ test("a completed deferred error preserves Apollo streaming progress", async () 
   expect(outputRejectedProgress.status()).toBe("failed");
   expect(outputRejectedProgress.pending()).toBe(false);
 
+  const outputRejectedSource = outputRejectedView.source;
+  const outputRejectedKeyed = outputRejectedGraph.at("deferred-root-failure/output-rejected");
+
+  if (!outputRejectedSource || !outputRejectedKeyed)
+    throw new Error("Expected the completed raw deferred-failure Store");
+
+  expect(Object.is(outputRejectedSource.value, outputRejectedKeyed.value)).toBe(true);
+  expect(outputRejectedSource.available.get()).toBe(true);
+  expect(await outputRejectedSource.ready).toMatchObject({
+    errors: expect.arrayContaining([expect.objectContaining({ message: "fixture root failure" })]),
+    extensions: outputExtensions,
+  });
+  expect(outputRejectedView.value()).toBeUndefined();
+
   const noneQuery = client.query({
     name: "graphql-incremental.deferred-root-failure.none",
     document: deferredRootFailureDocument,
@@ -1332,9 +1980,357 @@ test("a completed deferred error preserves Apollo streaming progress", async () 
   expect(noneProgress.status()).toBe("failed");
   expect(noneProgress.pending()).toBe(false);
 });
-
-test("incremental queries preserve transport and Link failures", async () => {
+test("an incremental response ending before a complete emission rejects instead of casting partial data", async () => {
   const fixture = await startFixture();
+  const client = createGraphQLClient({
+    link: new HttpLink({
+      uri: fixture.graphqlUrl.replace(/\/graphql$/, "/graphql-incremental-truncated"),
+    }),
+    experimentalIncremental: { profile: "graphql17-v0.2" },
+  });
+
+  clients.push(client);
+
+  const query = client.query({
+    name: "graphql-incremental.truncated",
+    document: incrementalBoardDocument,
+    key: () => "incremental-board-truncated",
+    revalidateAfterMs: 60_000,
+  });
+  const contract = defineContract({
+    namespace: "graphql-incremental-truncated",
+    operations: { query },
+  });
+  const graph = ownGraph(contract);
+  const owner = makeOwner();
+  const view = bindOwner(owner, graph, contract).query({});
+  const progress = view.project();
+  const ready = view.ready;
+  const readyFailure = captureFailure(ready);
+
+  const [partial, gate] = await Promise.all([
+    observed(progress.value, (value) => value?.dataState === "streaming"),
+    waitForGate(fixture, "incremental-streamed-details", "started"),
+  ]);
+
+  if (partial === undefined)
+    throw new Error("Expected streaming progress before the truncated response ended");
+
+  expect(partial.data).toHaveProperty("incrementalBoard.items");
+  expect(gate.started).toBe(1);
+  expect(await readyFailure).toBeInstanceOf(Error);
+  expect(progress.value()?.dataState).toBe("streaming");
+  expect(progress.status()).toBe("failed");
+  expect(progress.pending()).toBe(false);
+
+  const finalState = await readFixtureState(fixture);
+
+  expect(finalState.resolverCalls.incrementalBoard).toBe(1);
+  expect(finalState.gates.find(({ id }) => id === "incremental-streamed-details")).toMatchObject({
+    started: 1,
+    completed: 1,
+    pending: false,
+  });
+});
+
+test("a preseeded Apollo cache cannot supply the complete witness for an interrupted execution", async () => {
+  const fixture = await startFixture();
+  const cache = new InMemoryCache();
+  const cachedData: IncrementalBoardData = {
+    incrementalBoard: {
+      items: [{ id: "cached", title: "Cached item", details: "Cached details" }],
+    },
+  };
+
+  cache.writeQuery({ query: incrementalBoardDocument, data: cachedData });
+
+  const client = createGraphQLClient({
+    link: new HttpLink({
+      uri: fixture.graphqlUrl.replace(/\/graphql$/, "/graphql-incremental-truncated"),
+    }),
+    nativeCache: { cache },
+    experimentalIncremental: { profile: "graphql17-v0.2" },
+  });
+
+  clients.push(client);
+
+  const query = client.query({
+    name: "graphql-incremental.cache-witness",
+    document: incrementalBoardDocument,
+    key: () => "incremental-cache-witness",
+    revalidateAfterMs: 60_000,
+  });
+  const contract = defineContract({
+    namespace: "graphql-incremental-cache-witness",
+    operations: { query },
+  });
+  const graph = ownGraph(contract);
+  const store = graph.api.query({});
+  const progressStates: string[] = [];
+
+  subscriptions.push(
+    subscribe(store.progress, (snapshot) => {
+      if (snapshot.hasValue) progressStates.push(snapshot.value!.dataState);
+    }),
+  );
+  const ready = captureFailure(store.ready);
+  const [streaming, gate] = await Promise.all([
+    observed(
+      () => store.progress.get(),
+      (snapshot) => snapshot.hasValue && snapshot.value?.dataState === "streaming",
+    ),
+    waitForGate(fixture, "incremental-streamed-details", "started"),
+  ]);
+
+  expect(streaming.value?.dataState).toBe("streaming");
+  expect(gate.started).toBe(1);
+  expect(progressStates).toContain("streaming");
+  expect(progressStates).not.toContain("complete");
+  expect(await ready).toBeInstanceOf(Error);
+  expect(store.progress.peek().status).toBe("failed");
+  expect(store.progress.peek().value?.dataState).toBe("streaming");
+  expect(store.progress.peek().status).not.toBe("complete");
+  expect(cache.readQuery({ query: incrementalBoardDocument })).toStrictEqual(cachedData);
+});
+
+test("finite Link nesting keeps captures separate and preserves caller context", async () => {
+  const fixture = await startFixture();
+  const callerSymbol = Symbol("caller context");
+  const reservedStringKey = "__hesperia_graphql_response_capture__";
+  const callerStringValue = "caller string value";
+  const callerSymbolValue = "caller symbol value";
+  const callerContext = {
+    headers: { "x-fixture-identity": "caller" },
+    [reservedStringKey]: callerStringValue,
+  };
+
+  Reflect.set(callerContext, callerSymbol, callerSymbolValue);
+  let nestedQueryStarted = false;
+  let nestedOutcome: "resolved" | "rejected" | undefined;
+  let nestedResult: unknown;
+  let nestedError: unknown;
+  let nestedSettlement: Promise<void> | undefined;
+  let downstreamLinkInvocations = 0;
+  const linkContexts: Array<{
+    readonly value: unknown;
+    readonly reservedString: unknown;
+    readonly callerSymbol: unknown;
+    readonly identity: unknown;
+  }> = [];
+  const wireResults: Array<{
+    readonly value: unknown;
+    readonly data: unknown;
+    readonly extensions: unknown;
+  }> = [];
+  const read = (target: unknown, key: PropertyKey): unknown =>
+    typeof target === "object" && target !== null ? Reflect.get(target, key) : undefined;
+  const reenteringLink = new ApolloLink((operation, forward) => {
+    if (!forward) throw new Error("The nested-query Link has no forwarded link");
+
+    downstreamLinkInvocations += 1;
+    const operationContext = operation.getContext();
+    const value = read(operation.variables, "value");
+
+    linkContexts.push({
+      value,
+      reservedString: read(operationContext, reservedStringKey),
+      callerSymbol: read(operationContext, callerSymbol),
+      identity: read(read(operationContext, "headers"), "x-fixture-identity"),
+    });
+
+    if (value === "parent" && !nestedQueryStarted) {
+      nestedQueryStarted = true;
+      const nestedQuery = operation.client.query({
+        query: operation.query,
+        variables: { ...operation.variables, value: "nested" },
+        context: operation.getContext(),
+        fetchPolicy: "no-cache",
+        errorPolicy: "all",
+      });
+
+      nestedSettlement = nestedQuery.then(
+        (result) => {
+          nestedOutcome = "resolved";
+          nestedResult = result;
+        },
+        (error: unknown) => {
+          nestedOutcome = "rejected";
+          nestedError = error;
+        },
+      );
+    }
+
+    if (value === "nested") {
+      operation.setContext({
+        uri: fixture.graphqlUrl.replace("/graphql", "/graphql-incremental"),
+      });
+    }
+
+    return forward(operation).pipe(
+      tap({
+        next(result) {
+          wireResults.push({
+            value,
+            data: read(result, "data"),
+            extensions: read(result, "extensions"),
+          });
+        },
+      }),
+    );
+  });
+  const makeLink = () =>
+    ApolloLink.from([reenteringLink, new HttpLink({ uri: fixture.graphqlUrl })]);
+  const client = createGraphQLClient({ link: makeLink(), context: callerContext });
+
+  clients.push(client);
+
+  const query = client.query({
+    name: "graphql-capture-isolation.finite-parent",
+    document: fullDocument,
+    key: ({ value }) => value,
+  });
+  const contract = defineContract({
+    namespace: "graphql-capture-isolation-finite-parent",
+    operations: { query },
+  });
+  const graph = ownGraph(contract);
+  const owner = makeOwner();
+  const view = bindOwner(owner, graph, contract).query({ value: "parent" });
+  const parentResult = await view.ready;
+
+  if (!nestedSettlement) throw new Error("Expected the Link to settle its nested Apollo query");
+
+  await nestedSettlement;
+
+  expect(nestedOutcome).toBe("resolved");
+  expect(nestedError).toBeUndefined();
+  expect(nestedResult).toBeDefined();
+  expect(downstreamLinkInvocations).toBe(2);
+  expect(linkContexts).toHaveLength(2);
+  expect(read(nestedResult, "data")).toMatchObject({
+    echo: "nested",
+    contextEcho: { value: "nested", identity: "caller" },
+  });
+  expect(parentResult.data).toMatchObject({
+    echo: "parent",
+    contextEcho: { value: "parent", identity: "caller" },
+  });
+
+  const parentWire = wireResults.find(({ value }) => value === "parent");
+  const nestedWire = wireResults.find(({ value }) => value === "nested");
+
+  if (!parentWire || !nestedWire) throw new Error("Expected both real HTTP responses");
+
+  expect(wireResults).toHaveLength(2);
+  expect<unknown>(parentResult.extensions).toStrictEqual(parentWire.extensions);
+  expect(parentWire.extensions).not.toStrictEqual(nestedWire.extensions);
+  expect(read(read(parentWire.extensions, "fixture"), "instanceId")).toBe(fixture.instanceId);
+  expect(read(read(parentWire.extensions, "fixture"), "phase")).toBeUndefined();
+  expect(read(read(nestedWire.extensions, "fixture"), "instanceId")).toBe(fixture.instanceId);
+  expect(read(read(nestedWire.extensions, "fixture"), "phase")).toBe("complete");
+  expect(linkContexts).toContainEqual(
+    expect.objectContaining({
+      value: "parent",
+      reservedString: callerStringValue,
+      callerSymbol: callerSymbolValue,
+      identity: "caller",
+    }),
+  );
+  expect(linkContexts).toContainEqual(
+    expect.objectContaining({
+      value: "nested",
+      reservedString: callerStringValue,
+      callerSymbol: callerSymbolValue,
+      identity: "caller",
+    }),
+  );
+});
+test("an incremental Link cannot reobserve its Hesperia-owned query", async () => {
+  const fixture = await startFixture();
+  let reobserveScheduled = false;
+  let downstreamLinkInvocations = 0;
+  let refetchSettlement: Promise<void> | undefined;
+  const reobservingLink = new ApolloLink((operation, forward) => {
+    if (!forward) throw new Error("The reobserving Link has no forwarded link");
+
+    downstreamLinkInvocations += 1;
+
+    return forward(operation).pipe(
+      tap({
+        complete() {
+          if (operation.operationName !== "Full" || reobserveScheduled) return;
+
+          reobserveScheduled = true;
+          queueMicrotask(() => {
+            const activeQueries = [...operation.client.getObservableQueries()];
+
+            if (activeQueries.length !== 1) {
+              throw new Error("Expected the owned query to be active");
+            }
+
+            const activeQuery = activeQueries[0];
+
+            if (!activeQuery) throw new Error("Expected the active query to exist");
+
+            refetchSettlement = activeQuery.refetch().then(
+              () => undefined,
+              () => undefined,
+            );
+          });
+        },
+      }),
+    );
+  });
+  const client = createGraphQLClient({
+    link: ApolloLink.from([reobservingLink, new HttpLink({ uri: fixture.graphqlUrl })]),
+    experimentalIncremental: { profile: "graphql17-v0.2" },
+  });
+
+  clients.push(client);
+
+  const query = client.query({
+    name: "graphql-incremental.link-reobserve",
+    document: fullDocument,
+    key: ({ value }) => value,
+  });
+  const contract = defineContract({
+    namespace: "graphql-incremental-link-reobserve",
+    operations: { query },
+  });
+  const graph = ownGraph(contract);
+  const owner = makeOwner();
+  const view = bindOwner(owner, graph, contract).query({ value: "capture-reuse" });
+  const progress = view.project();
+  const failure = await captureFailure(view.ready);
+
+  if (!refetchSettlement) throw new Error("Expected the Link to reobserve the owned query");
+
+  await refetchSettlement;
+
+  expect(failure).toBeInstanceOf(Error);
+  expect((failure as Error).message).toBe(
+    "The incremental GraphQL operation reused its Link capture",
+  );
+  expect(downstreamLinkInvocations).toBe(2);
+  expect(progress.value()).toBeUndefined();
+  expect(progress.status()).toBe("failed");
+  expect(progress.pending()).toBe(false);
+});
+
+test("incremental factories require no-cache and preserve Link failures", async () => {
+  const fixture = await startFixture();
+  const incrementalUri = fixture.graphqlUrl.replace("/graphql", "/graphql-incremental");
+
+  for (const fetchPolicy of ["cache-first", "cache-only", "network-only"] as const) {
+    expect(() =>
+      createGraphQLClient({
+        link: new HttpLink({ uri: incrementalUri }),
+        nativeCache: { cache: new InMemoryCache(), fetchPolicy },
+        experimentalIncremental: { profile: "graphql17-v0.2" },
+      }),
+    ).toThrow("Incremental GraphQL queries require nativeCache.fetchPolicy to be no-cache");
+  }
+
   let incrementalTransportLinkError: unknown;
   const incrementalTransportObserver = new ApolloLink((operation, forward) => {
     if (!forward) throw new Error("The incremental transport observer has no forwarded link");
@@ -1353,6 +2349,7 @@ test("incremental queries preserve transport and Link failures", async () => {
       new HttpLink({ uri: fixture.controlUrl + "/transport-error" }),
     ]),
     queryErrorPolicy: "ignore",
+    nativeCache: { cache: new InMemoryCache(), fetchPolicy: "no-cache" },
     experimentalIncremental: { profile: "graphql17-v0.2" },
   });
 
@@ -1381,6 +2378,7 @@ test("incremental queries preserve transport and Link failures", async () => {
   const incrementalPostFrameClient = createGraphQLClient({
     link: incrementalPostFrameLink,
     queryErrorPolicy: "ignore",
+    nativeCache: { cache: new InMemoryCache(), fetchPolicy: "no-cache" },
     experimentalIncremental: { profile: "graphql17-v0.2" },
   });
 
@@ -1388,7 +2386,7 @@ test("incremental queries preserve transport and Link failures", async () => {
 
   const ignoredTransportQuery = incrementalIgnoredTransportClient.query({
     name: "graphql-incremental-policy.ignored-transport",
-    document: rootFailureDocument,
+    document: incrementalBoardDocument,
     key: () => "ignored-transport",
     revalidateAfterMs: 60_000,
   });
@@ -1409,7 +2407,9 @@ test("incremental queries preserve transport and Link failures", async () => {
     operations: { ignoredTransportQuery, incrementalPostFrameQuery, incrementalUndefinedLinkQuery },
   });
   const graph = ownGraph(contract);
-  const owner = mountQueryOwner();
+  const owner = mountQueryOwners().owners[0];
+
+  if (!owner) throw new Error("Expected a mounted incremental policy query owner");
 
   const api = bindOwner(owner, graph, contract);
 
@@ -1484,172 +2484,197 @@ test("aborting an incremental HTTP execution interrupts its observed progress", 
   });
   const graph = ownGraph(contract);
   const caller = new AbortController();
-  const view = bindOwner(mountQueryOwner(), graph, contract).query(
-    {},
-    { abortSignal: caller.signal },
-  );
+  const {
+    application,
+    owners: [owner],
+  } = mountQueryOwners();
+
+  if (!owner) throw new Error("Expected a mounted incremental query owner");
+
+  const view = bindOwner(owner, graph, contract).query({}, { abortSignal: caller.signal });
   const progress = view.project();
   const failure = captureFailure(view.ready);
-  const partial = await observed(progress.value, (value) => value?.dataState === "streaming");
-  const started = await waitForGate(fixture, "incremental-streamed-details", "started");
 
-  expect(partial?.dataState).toBe("streaming");
-  expect(started).toMatchObject({ started: 1, completed: 0, pending: true });
-  if (!nativeSignal) throw new Error("The native HTTP request did not receive its abort signal");
-  expect(nativeSignal.aborted).toBe(false);
+  try {
+    const [partial, started] = await Promise.all([
+      observed(progress.value, (value) => value?.dataState === "streaming"),
+      waitForGate(fixture, "incremental-streamed-details", "started"),
+    ]);
 
-  const reason = new DOMException("caller interrupted incremental query", "AbortError");
+    expect(partial?.dataState).toBe("streaming");
+    expect(started).toMatchObject({ started: 1, completed: 0, pending: true });
+    if (!nativeSignal) throw new Error("The native HTTP request did not receive its abort signal");
+    expect(nativeSignal.aborted).toBe(false);
+    expect(view.value()).toBeUndefined();
+    expect(progress.status()).toBe("streaming");
 
-  caller.abort(reason);
-  expect(caller.signal.reason).toBe(reason);
-  expect(nativeSignal.aborted).toBe(true);
-  expect(await failure).toBe(nativeSignal.reason);
-  const aborted = await waitForGate(fixture, "incremental-streamed-details", "aborted");
+    const reason = new DOMException("caller interrupted incremental query", "AbortError");
 
-  expect(aborted.aborted).toBe(1);
-  expect(progress.status()).toBe("interrupted");
-  expect(progress.value()?.dataState).toBe("streaming");
-  expect(progress.pending()).toBe(false);
+    caller.abort(reason);
+    expect(caller.signal.reason).toBe(reason);
+    expect(nativeSignal.aborted).toBe(true);
+    expect(nativeSignal.reason).toBe(reason);
+    expect(await failure).toBe(nativeSignal.reason);
+    const aborted = await waitForGate(fixture, "incremental-streamed-details", "aborted");
+
+    expect(aborted.aborted).toBe(1);
+    expect(progress.status()).toBe("interrupted");
+    expect(progress.value()?.dataState).toBe("streaming");
+    expect(progress.pending()).toBe(false);
+    expect(view.value()).toBeUndefined();
+  } finally {
+    if (!caller.signal.aborted) caller.abort();
+    await application.dispose();
+  }
 });
 
-test("native GraphQL execution preserves full, partial, null, error, and extension results", async () => {
+test("a synchronous progress reducer can revalidate without letting the old report replace the new execution", async () => {
   const fixture = await startFixture();
-  const native = makeClient(fixture.graphqlUrl, { headers: { "x-fixture-identity": "author-17" } });
-  const operations = {
-    full: native.query({
-      name: "graphql-envelope.full",
-      document: fullDocument,
-      key: ({ value }) => value,
+  const client = createGraphQLClient({
+    link: new HttpLink({
+      uri: fixture.graphqlUrl.replace(/\/graphql$/, "/graphql-incremental"),
     }),
-    partial: native.query({
-      name: "graphql-envelope.partial",
-      document: partialDocument,
-      key: () => "partial",
-    }),
-    rootFailure: native.query({
-      name: "graphql-envelope.root-failure",
-      document: rootFailureDocument,
-      key: () => "root-failure",
-    }),
-  };
-  const contract = defineContract({ namespace: "graphql-envelope", operations });
-  const graph = ownGraph(contract);
-  const owner = makeOwner();
-  const api = bindOwner(owner, graph, contract);
-  const full = await api.full({ value: "Ada" }).ready;
-
-  expect(full.data).toMatchObject({
-    echo: "Ada",
-    contextEcho: { value: "Ada", identity: "author-17" },
+    experimentalIncremental: { profile: "graphql17-v0.2" },
   });
 
-  expect(full.errors).toBeUndefined();
+  clients.push(client);
 
-  expect(full.extensions).toStrictEqual({ fixture: { instanceId: fixture.instanceId } });
-
-  const partial = await api.partial({}).ready;
-
-  expect(partial.data).toMatchObject({ partial: { ok: "partial-ok", broken: null } });
-
-  expect(partial.errors?.map(({ message, path }) => ({ message, path }))).toStrictEqual([
-    { message: "fixture partial field failure", path: ["partial", "broken"] },
-  ]);
-
-  expect(partial.extensions).toStrictEqual({ fixture: { instanceId: fixture.instanceId } });
-
-  const rootFailure = await api.rootFailure({}).ready;
-
-  expect(rootFailure.data).toBeNull();
-
-  expect(rootFailure.errors?.map(({ message, path }) => ({ message, path }))).toStrictEqual([
-    { message: "fixture root failure", path: ["rootFailure"] },
-  ]);
-
-  expect(rootFailure.extensions).toStrictEqual({ fixture: { instanceId: fixture.instanceId } });
-});
-
-test("explicit native error policies preserve only the result fields each policy permits", async () => {
-  const fixture = await startFixture();
-  const native = makeClient(fixture.graphqlUrl);
+  const query = client.query({
+    name: "graphql-incremental.revalidate-from-reducer",
+    document: fullDocument,
+    key: ({ value }) => `incremental-revalidate/${value}`,
+    revalidateAfterMs: 60_000,
+  });
   const contract = defineContract({
-    namespace: "graphql-error-policy",
-    operations: {
-      all: native.query({
-        name: "graphql-policy.all",
-        document: partialDocument,
-        key: () => "all",
-        errorPolicy: "all",
-      }),
-      none: native.query({
-        name: "graphql-policy.none",
-        document: partialDocument,
-        key: () => "none",
-        errorPolicy: "none",
-      }),
-      ignore: native.query({
-        name: "graphql-policy.ignore",
-        document: partialDocument,
-        key: () => "ignore",
-        errorPolicy: "ignore",
-      }),
-      mutationAll: native.mutation({
-        name: "graphql-policy.mutation-all",
-        document: writeDocument,
-        affects: [],
-        errorPolicy: "all",
-      }),
-      mutationIgnore: native.mutation({
-        name: "graphql-policy.mutation-ignore",
-        document: writeDocument,
-        affects: [],
-        errorPolicy: "ignore",
-      }),
+    namespace: "graphql-incremental-revalidate",
+    operations: { query },
+  });
+  const graph = ownGraph(contract);
+  const owner = makeOwner();
+  const view = bindOwner(owner, graph, contract).query({ value: "revalidate" });
+  let revalidation: ReturnType<typeof view.revalidate> | undefined;
+  let requested = false;
+  const reduced = view.project({
+    kind: "reduce",
+    initial: [] as string[],
+    step: (previous, progress) => {
+      if (!requested && progress.dataState === "complete") {
+        requested = true;
+        revalidation = view.revalidate();
+      }
+
+      return [...previous, progress.dataState];
     },
   });
-  const graph = ownGraph(contract);
-  const owner = makeOwner();
-  const api = bindOwner(owner, graph, contract);
 
-  const all = await api.all({}).ready;
+  const initial = await view.ready;
 
-  expect(all.data).toMatchObject({ partial: { ok: "partial-ok", broken: null } });
+  expect(initial.data?.echo).toBe("revalidate");
+  expect(requested).toBe(true);
 
-  expect(all.errors?.[0]?.message).toBe("fixture partial field failure");
+  if (!revalidation) throw new Error("The complete progress reducer did not request revalidation");
 
-  const noneFailure = await captureFailure(api.none({}).ready);
+  await revalidation;
 
-  expect(noneFailure).toBeInstanceOf(Error);
+  const finalState = await readFixtureState(fixture);
 
-  const noneResult = (noneFailure as GraphQLResultError<PartialData>).result;
-
-  expect(noneResult?.data).toMatchObject({ partial: { ok: "partial-ok", broken: null } });
-
-  expect(noneResult?.errors?.[0]?.message).toBe("fixture partial field failure");
-
-  const ignored = await api.ignore({}).ready;
-
-  expect(ignored.data).toMatchObject({ partial: { ok: "partial-ok", broken: null } });
-
-  expect("errors" in ignored).toBe(false);
-
-  expect(ignored.extensions).toStrictEqual({ fixture: { instanceId: fixture.instanceId } });
-
-  const mutationAll = await api.mutationAll().run({ value: "mutation-all" });
-
-  expect(mutationAll.data).toMatchObject({
-    writeThenFail: { value: "mutation-all", failure: null },
-  });
-
-  expect(mutationAll.errors?.[0]?.message).toBe("fixture mutation field failure");
-
-  const mutationIgnore = await api.mutationIgnore().run({ value: "mutation-ignore" });
-
-  expect(mutationIgnore.data).toMatchObject({
-    writeThenFail: { value: "mutation-ignore", failure: null },
-  });
-
-  expect("errors" in mutationIgnore).toBe(false);
+  expect(finalState.resolverCalls.echo).toBe(2);
+  expect(finalState.resolverCalls.contextEcho).toBe(2);
+  expect(reduced.value()).toStrictEqual(["complete"]);
+  expect(reduced.status()).toBe("complete");
+  expect(reduced.pending()).toBe(false);
 });
+
+for (const mutationPolicy of ["all", "none"] as const) {
+  test(`factory error policies preserve native result fields (mutation ${mutationPolicy === "all" ? "default" : "override"})`, async () => {
+    const fixture = await startFixture();
+    const native = createGraphQLClient({
+      link: new HttpLink({ uri: fixture.graphqlUrl }),
+      queryErrorPolicy: "none",
+      mutationErrorPolicy: mutationPolicy,
+    });
+
+    clients.push(native);
+
+    const contract = defineContract({
+      namespace: "graphql-error-policy",
+      operations: {
+        all: native.query({
+          name: "graphql-policy.all",
+          document: partialDocument,
+          key: () => "all",
+          errorPolicy: "all",
+        }),
+        none: native.query({
+          name: "graphql-policy.none",
+          document: partialDocument,
+          key: () => "none",
+        }),
+        ignore: native.query({
+          name: "graphql-policy.ignore",
+          document: partialDocument,
+          key: () => "ignore",
+          errorPolicy: "ignore",
+        }),
+        mutationAll: native.mutation({
+          name: "graphql-policy.mutation-all",
+          document: writeDocument,
+          affects: [],
+          ...(mutationPolicy === "none" ? { errorPolicy: "all" as const } : {}),
+        }),
+        mutationIgnore: native.mutation({
+          name: "graphql-policy.mutation-ignore",
+          document: writeDocument,
+          affects: [],
+          errorPolicy: "ignore",
+        }),
+      },
+    });
+    const graph = ownGraph(contract);
+    const owner = makeOwner();
+    const api = bindOwner(owner, graph, contract);
+
+    const all = await api.all({}).ready;
+
+    expect(all.data).toMatchObject({ partial: { ok: "partial-ok", broken: null } });
+
+    expect(all.errors?.[0]?.message).toBe("fixture partial field failure");
+
+    const noneFailure = await captureFailure(api.none({}).ready);
+
+    expect(noneFailure).toBeInstanceOf(Error);
+
+    const noneResult = (noneFailure as GraphQLResultError<PartialData>).result;
+
+    expect(noneResult?.data).toMatchObject({ partial: { ok: "partial-ok", broken: null } });
+
+    expect(noneResult?.errors?.[0]?.message).toBe("fixture partial field failure");
+
+    const ignored = await api.ignore({}).ready;
+
+    expect(ignored.data).toMatchObject({ partial: { ok: "partial-ok", broken: null } });
+
+    expect("errors" in ignored).toBe(false);
+
+    expect(ignored.extensions).toStrictEqual({ fixture: { instanceId: fixture.instanceId } });
+
+    const mutationAll = await api.mutationAll().run({ value: "mutation-all" });
+
+    expect(mutationAll.data).toMatchObject({
+      writeThenFail: { value: "mutation-all", failure: null },
+    });
+
+    expect(mutationAll.errors?.[0]?.message).toBe("fixture mutation field failure");
+
+    const mutationIgnore = await api.mutationIgnore().run({ value: "mutation-ignore" });
+
+    expect(mutationIgnore.data).toMatchObject({
+      writeThenFail: { value: "mutation-ignore", failure: null },
+    });
+
+    expect("errors" in mutationIgnore).toBe(false);
+  });
+}
 
 test("native GraphQL WebSocket subscriptions preserve ordered execution envelopes and completion", async () => {
   const fixture = await startFixture();
@@ -2462,6 +3487,63 @@ test("request, malformed-response, and transport failures stay rejected without 
   });
   const decodeClient = makeClient(`${fixture.controlUrl}/decode-error`);
   const transportClient = makeClient(`${fixture.controlUrl}/transport-error`);
+  const ignoredTransportCache = new InMemoryCache();
+  let ignoredTransportLinkError: unknown;
+  const ignoredTransportObserver = new ApolloLink((operation, forward) => {
+    if (!forward) throw new Error("The ignored transport observer has no forwarded link");
+
+    return forward(operation).pipe(
+      tap({
+        error(error) {
+          ignoredTransportLinkError = error;
+        },
+      }),
+    );
+  });
+  const ignoredTransportClient = createGraphQLClient({
+    link: ApolloLink.from([
+      ignoredTransportObserver,
+      new HttpLink({ uri: fixture.controlUrl + "/transport-error" }),
+    ]),
+    queryErrorPolicy: "ignore",
+    nativeCache: { cache: ignoredTransportCache, fetchPolicy: "cache-first" },
+  });
+
+  const postFrameLinkError = new Error("fixture Link error after a response frame");
+  let undefinedLinkErrorObserved = false;
+  const postFrameErrorLink = new ApolloLink(
+    (operation) =>
+      new Observable<ApolloLink.Result>((observer) => {
+        const value = operation.variables.value as string;
+
+        observer.next({
+          data: { echo: value, contextEcho: { value, identity: null } },
+        } as unknown as ApolloLink.Result);
+
+        if (value === "undefined-error") {
+          undefinedLinkErrorObserved = true;
+          observer.error(undefined);
+        } else {
+          observer.error(postFrameLinkError);
+        }
+      }),
+  );
+  const postFrameErrorClient = createGraphQLClient({
+    link: postFrameErrorLink,
+    queryErrorPolicy: "ignore",
+    nativeCache: { cache: new InMemoryCache(), fetchPolicy: "network-only" },
+  });
+
+  const synchronousLinkError = new Error("fixture Link request threw synchronously");
+  const synchronousThrowClient = createGraphQLClient({
+    link: new ApolloLink(() => {
+      throw synchronousLinkError;
+    }),
+    queryErrorPolicy: "ignore",
+    nativeCache: { cache: new InMemoryCache(), fetchPolicy: "network-only" },
+  });
+
+  clients.push(ignoredTransportClient, postFrameErrorClient, synchronousThrowClient);
   const requestDocument = parse(`query InvalidField { absentField }`) as TypedDocumentNode<
     EmptyVariables,
     EmptyVariables
@@ -2484,10 +3566,33 @@ test("request, malformed-response, and transport failures stay rejected without 
         document: fullDocument,
         key: ({ value }) => value,
       }),
+      ignoredTransport: ignoredTransportClient.query({
+        name: "graphql-request.transport-ignored",
+        document: fullDocument,
+        key: ({ value }) => value,
+      }),
+      postFrameFailure: postFrameErrorClient.query({
+        name: "graphql-request.post-frame-link-error",
+        document: fullDocument,
+        key: ({ value }) => "post-frame/" + value,
+      }),
+      undefinedPostFrameFailure: postFrameErrorClient.query({
+        name: "graphql-request.undefined-link-error",
+        document: fullDocument,
+        key: ({ value }) => "undefined-post-frame/" + value,
+      }),
+      synchronousThrow: synchronousThrowClient.query({
+        name: "graphql-request.synchronous-link-throw",
+        document: fullDocument,
+        key: ({ value }) => "sync-throw/" + value,
+      }),
     },
   });
   const graph = ownGraph(contract);
-  const owner = makeOwner();
+  const [owner] = mountQueryOwners().owners;
+
+  if (!owner) throw new Error("Expected a real mounted request-failure owner");
+
   const api = bindOwner(owner, graph, contract);
   const requestFailure = await captureFailure(api.request({}).ready);
 
@@ -2510,6 +3615,45 @@ test("request, malformed-response, and transport failures stay rejected without 
   expect(transportFailure).toBeInstanceOf(Error);
 
   expect(transportFailure).not.toHaveProperty("result");
+
+  const ignoredTransportFailure = await captureFailure(
+    api.ignoredTransport({ value: "ignored" }).ready,
+  );
+
+  expect(ignoredTransportFailure).toBeInstanceOf(Error);
+  expect((ignoredTransportFailure as Error).message).toBe(
+    "The GraphQL request did not produce an execution result",
+  );
+  expect(ignoredTransportFailure).not.toHaveProperty("result");
+  expect((ignoredTransportFailure as GraphQLResultError).cause).toBe(ignoredTransportLinkError);
+  expect(ignoredTransportLinkError).toBeInstanceOf(Error);
+
+  const synchronousLinkFailure = await captureFailure(
+    api.synchronousThrow({ value: "sync-throw" }).ready,
+  );
+
+  expect(synchronousLinkFailure).toBeInstanceOf(Error);
+  expect((synchronousLinkFailure as GraphQLResultError).cause).toBe(synchronousLinkError);
+  expect(synchronousLinkFailure).not.toHaveProperty("result");
+  const postFrameFailure = await captureFailure(
+    api.postFrameFailure({ value: "post-frame-error" }).ready,
+  );
+
+  expect(postFrameFailure).toBeInstanceOf(Error);
+  expect((postFrameFailure as GraphQLResultError).cause).toBe(postFrameLinkError);
+  expect(postFrameFailure).not.toHaveProperty("result");
+
+  const undefinedPostFrameFailure = await captureFailure(
+    api.undefinedPostFrameFailure({ value: "undefined-error" }).ready,
+  );
+
+  expect(undefinedLinkErrorObserved).toBe(true);
+  expect(undefinedPostFrameFailure).toBeInstanceOf(Error);
+  expect((undefinedPostFrameFailure as Error).message).toBe(
+    "The GraphQL request did not produce an execution result",
+  );
+  expect((undefinedPostFrameFailure as GraphQLResultError).cause).toBeUndefined();
+  expect(undefinedPostFrameFailure).not.toHaveProperty("result");
 });
 
 test("native request sharing stays graph-scoped while fixed auth contexts stay isolated", async () => {
@@ -2570,9 +3714,29 @@ test("native request sharing stays graph-scoped while fixed auth contexts stay i
 
   expect((await readFixtureState(fixture)).resolverCalls.contextEcho).toBe(2);
 
-  const sharedClient = makeClient(fixture.graphqlUrl, {
-    headers: { "x-fixture-identity": "shared" },
+  const sharedCache = new InMemoryCache();
+  let sharedDispatches = 0;
+  const sharedIdentityLink = new ApolloLink((operation, forward) => {
+    if (!forward) throw new Error("The shared cache link chain has no HTTP link");
+
+    const identity = `shared-${++sharedDispatches}`;
+
+    operation.setContext((current) => ({
+      headers: {
+        ...(current.headers as Record<string, string> | undefined),
+        "x-fixture-identity": identity,
+      },
+    }));
+
+    return forward(operation);
   });
+  const sharedClient = createGraphQLClient({
+    link: ApolloLink.from([sharedIdentityLink, link]),
+    context: { headers: { "x-fixture-identity": "shared" } },
+    nativeCache: { cache: sharedCache, fetchPolicy: "network-only" },
+  });
+
+  clients.push(sharedClient);
   const sharedDefinition = sharedClient.query({
     name: "graphql-context.shared",
     document: fullDocument,
@@ -2584,9 +3748,15 @@ test("native request sharing stays graph-scoped while fixed auth contexts stay i
   });
   const sharedGraph = ownGraph(sharedContract);
   const separateGraph = ownGraph(sharedContract);
-  const firstOwner = makeOwner();
-  const secondOwner = makeOwner();
-  const separateGraphOwner = makeOwner();
+  const [firstOwner, secondOwner, separateGraphOwner] = mountQueryOwners([
+    () => undefined,
+    () => undefined,
+    () => undefined,
+  ]).owners;
+
+  if (!firstOwner || !secondOwner || !separateGraphOwner)
+    throw new Error("Expected three real mounted shared-cache owners");
+
   const first = bindOwner(firstOwner, sharedGraph, sharedContract).identity(variables);
   const second = bindOwner(secondOwner, sharedGraph, sharedContract).identity(variables);
   const third = bindOwner(separateGraphOwner, separateGraph, sharedContract).identity(variables);
@@ -2596,9 +3766,15 @@ test("native request sharing stays graph-scoped while fixed auth contexts stay i
     third.ready,
   ]);
 
+  expect(firstResult.data?.contextEcho.identity).toBe(secondResult.data?.contextEcho.identity);
+  expect(firstResult.data?.contextEcho.identity).not.toBe(thirdResult.data?.contextEcho.identity);
+  expect(firstResult.data?.contextEcho.identity).toMatch(/^shared-\d+$/);
+  expect(thirdResult.data?.contextEcho.identity).toMatch(/^shared-\d+$/);
+  expect(sharedDispatches).toBe(2);
+
   for (const result of [firstResult, secondResult, thirdResult]) {
     expect(result.data).toMatchObject({
-      contextEcho: { value: variables.value, identity: "shared" },
+      contextEcho: { value: variables.value },
     });
 
     expect(result.errors).toBeUndefined();
@@ -2607,6 +3783,22 @@ test("native request sharing stays graph-scoped while fixed auth contexts stay i
   }
 
   expect((await readFixtureState(fixture)).resolverCalls.contextEcho).toBe(4);
+
+  const sharedDiff = sharedCache.diff({
+    query: fullDocument,
+    variables,
+    returnPartialData: true,
+    optimistic: false,
+  });
+
+  expect(sharedDiff.complete).toBe(true);
+  expect(sharedDiff.result).toMatchObject({
+    contextEcho: { value: variables.value },
+  });
+  expect([
+    firstResult.data?.contextEcho.identity,
+    thirdResult.data?.contextEcho.identity,
+  ]).toContain((sharedDiff.result as FullData).contextEcho.identity);
 });
 
 test("mutation failure retires its prediction without pretending the server write rolled back", async () => {
@@ -2817,4 +4009,4883 @@ test("caller abort cancels a held native mutation and a late resolver cannot pub
   expect(task.error()).toBeUndefined();
 
   expect(task.value()).toBeUndefined();
+});
+
+class WatchedCache extends InMemoryCache {
+  starts = 0;
+  active = 0;
+  stops = 0;
+  private readonly stopWaiters: Array<{ readonly after: number; readonly resolve: () => void }> =
+    [];
+
+  waitForStopAfter(count: number): Promise<void> {
+    if (this.stops > count) return Promise.resolve();
+
+    return new Promise((resolve) => this.stopWaiters.push({ after: count, resolve }));
+  }
+
+  override watch<TData = unknown, TVariables extends OperationVariables = OperationVariables>(
+    options: Cache.WatchOptions<TData, TVariables>,
+  ): () => void {
+    this.starts++;
+    const detach = super.watch(options);
+    let live = true;
+
+    this.active++;
+
+    return () => {
+      if (!live) return;
+
+      live = false;
+      this.active--;
+      this.stops++;
+
+      try {
+        detach();
+      } finally {
+        for (let index = this.stopWaiters.length - 1; index >= 0; index--) {
+          const waiter = this.stopWaiters[index]!;
+
+          if (this.stops > waiter.after) {
+            this.stopWaiters.splice(index, 1);
+            waiter.resolve();
+          }
+        }
+      }
+    };
+  }
+}
+
+function observed<T>(read: () => T, accept: (value: T) => boolean): Promise<T> {
+  const result = Promise.withResolvers<T>();
+  const value = computed(read);
+  let done = false;
+  let stop: (() => void) | undefined;
+
+  const check = (next: T): void => {
+    if (done || !accept(next)) return;
+
+    done = true;
+    stop?.();
+    result.resolve(next);
+  };
+
+  stop = subscribe(value, check);
+
+  if (done) stop();
+  else check(value.get());
+
+  subscriptions.push(stop);
+
+  return result.promise;
+}
+
+test("real base-cache observations share a publisher without completing or repairing native requests", async () => {
+  const fixture = await startFixture();
+  const cache = new WatchedCache();
+  const client = createGraphQLClient({
+    link: new HttpLink({ uri: fixture.graphqlUrl }),
+    nativeCache: { cache },
+  });
+
+  clients.push(client);
+
+  const document = parse(`query CacheGate($id: ID!) { gate(id: $id) }`) as TypedDocumentNode<
+    { readonly gate: string },
+    { readonly id: string }
+  >;
+  const query = client.query({
+    name: "cache.gate",
+    document,
+    key: ({ id }) => `cache-gate/${id}` as const,
+    errorPolicy: "none",
+    revalidateAfterMs: 60_000,
+  });
+  const contract = defineContract({ namespace: "graphql-cache-gate", operations: { query } });
+  const graph = ownGraph(contract);
+  const [firstOwner, secondOwner] = mountQueryOwners([() => undefined, () => undefined]).owners;
+
+  if (!firstOwner || !secondOwner) throw new Error("Expected two mounted cache consumers");
+
+  const first = bindOwner(firstOwner, graph, contract).query({ id: "observation" });
+  const second = bindOwner(secondOwner, graph, contract).query({ id: "observation" });
+  let readySettled = false;
+  const ready = first.ready.then((value) => {
+    readySettled = true;
+
+    return value;
+  });
+
+  await waitForGate(fixture, "observation", "started");
+  expect(cache.starts).toBe(1);
+  expect(cache.active).toBe(1);
+
+  const firstSource = first.source;
+  const secondSource = second.source;
+  const keyed = graph.at("cache-gate/observation");
+
+  if (!firstSource || !secondSource || !keyed)
+    throw new Error("Expected two active callers of the keyed raw query");
+
+  expect(firstSource).not.toBe(secondSource);
+  expect(Object.is(firstSource.value, keyed.value)).toBe(true);
+  expect(Object.is(secondSource.value, keyed.value)).toBe(true);
+
+  expect(first.status()).toBe("fetching");
+  expect(firstSource.status.get()).toBe("fetching");
+
+  cache.writeQuery({
+    query: document,
+    variables: { id: "observation" },
+    data: { gate: "base-one" },
+  });
+  await observed(first.value, (value) => value?.data?.gate === "base-one");
+  expect(keyed.value.get()).toStrictEqual({ data: { gate: "base-one" } });
+  expect(second.value()).toEqual({ data: { gate: "base-one" } });
+  expect(Object.keys(first.value() ?? {})).toEqual(["data"]);
+  expect(first.pending()).toBe(true);
+  expect(first.status()).toBe("revalidating");
+  expect(firstSource.status.get()).toBe("revalidating");
+  expect(readySettled).toBe(false);
+
+  cache.recordOptimisticTransaction((layer) => {
+    layer.writeQuery({
+      query: document,
+      variables: { id: "observation" },
+      data: { gate: "optimistic" },
+    });
+  }, "cache-optimism");
+  expect(first.value()).toEqual({ data: { gate: "base-one" } });
+  expect(keyed.value.get()).toStrictEqual({ data: { gate: "base-one" } });
+  cache.removeOptimistic("cache-optimism");
+
+  await controlRequest(fixture, "release?gate=observation", "POST");
+  const result = await ready;
+
+  expect(result.data?.gate).toBe("released:observation");
+  expect(result.extensions).toBeDefined();
+  expect(await firstSource.ready).toBe(result);
+  expect(await secondSource.ready).toBe(result);
+
+  const failedRefresh = first.revalidate();
+
+  await waitForGate(fixture, "observation", "started", 2);
+  await controlRequest(fixture, "release?gate=observation&outcome=fail", "POST");
+
+  await failedRefresh;
+
+  const retainedError = first.error();
+  const failedStatus = first.status();
+
+  expect(retainedError).toBeInstanceOf(Error);
+  expect(failedStatus).toBe("failed");
+
+  cache.writeQuery({
+    query: document,
+    variables: { id: "observation" },
+    data: { gate: "base-two" },
+  });
+  await observed(first.value, (value) => value?.data?.gate === "base-two");
+  expect(keyed.value.get()).toStrictEqual({ data: { gate: "base-two" } });
+  expect(first.error()).toBe(retainedError);
+  expect(first.status()).toBe(failedStatus);
+  expect(first.pending()).toBe(false);
+
+  firstOwner.dispose();
+  expect(cache.active).toBe(1);
+  cache.writeQuery({
+    query: document,
+    variables: { id: "observation" },
+    data: { gate: "second-owner" },
+  });
+  await observed(second.value, (value) => value?.data?.gate === "second-owner");
+  expect(second.source).toBe(secondSource);
+  expect(keyed.value.get()).toStrictEqual({ data: { gate: "second-owner" } });
+  secondOwner.dispose();
+  expect(cache.active).toBe(0);
+  expect(cache.stops).toBe(1);
+});
+
+test("direct-cache confirmation skips the Apollo client default prediction", async () => {
+  const fixture = await startFixture();
+  const cache = new InMemoryCache();
+  const link = new HttpLink({ uri: fixture.graphqlUrl });
+  const adapter = createGraphQLClient({ link, nativeCache: { cache } });
+
+  clients.push(adapter);
+  const client = new ApolloClient({ cache, link });
+
+  clients.push(client);
+  const source = adapter.mutation({
+    name: "driver-defaults.write",
+    affects: [],
+    document: writeAtGateDocument,
+  });
+  const update: NonNullable<
+    ApolloClient.MutateOptions<WriteAtGateData, WriteAtGateVariables>["update"]
+  > = (target, result) => {
+    const state = result.data?.writeAtGate;
+
+    if (state) target.writeQuery({ query: serverStateDocument, variables: {}, data: { state } });
+  };
+  const options = { source, cache, client, options: { update } };
+  const direct = createGraphQLNativeOptimismDirectCacheDriver({
+    ...options,
+    optimistic(target, input) {
+      target.writeQuery({
+        query: serverStateDocument,
+        variables: {},
+        data: { state: { revision: 0, writes: [input.id] } },
+      });
+    },
+  });
+  const apollo = createGraphQLNativeOptimismApolloDriver(options);
+  const graph = ownGraph(
+    defineContract({
+      namespace: "driver-defaults",
+      operations: {
+        direct: createMutation({ name: "confirm-direct", affects: [], run: direct.run }),
+        apollo: createMutation({ name: "confirm-apollo", affects: [], run: apollo.run }),
+      },
+    }),
+  );
+  const predictions: string[] = [];
+
+  client.defaultOptions.mutate = {
+    optimisticResponse: ({ id }: WriteAtGateVariables): WriteAtGateData => {
+      predictions.push(id);
+
+      return { writeAtGate: { revision: 0, writes: ["predicted"] } };
+    },
+  };
+
+  const read = (optimistic: boolean) =>
+    cache.readQuery({ query: serverStateDocument, variables: {}, optimistic })?.state.writes;
+
+  for (const id of ["direct", "apollo"] as const) {
+    const pending = graph.api[id]({ id });
+    const gate = await Promise.race([
+      waitForGate(fixture, id, "started"),
+      pending.then(() => {
+        throw new Error("Confirmation completed before the server released " + id);
+      }),
+    ]);
+    const visible = read(true);
+    const committed = read(false);
+
+    await controlRequest(fixture, "release?gate=" + id, "POST");
+    const result = await pending;
+    const writes = id === "direct" ? ["direct"] : ["direct", "apollo"];
+
+    expect(gate.started).toBe(1);
+    expect(predictions).toStrictEqual(id === "direct" ? [] : ["apollo"]);
+    expect(visible).toStrictEqual(id === "direct" ? undefined : ["predicted"]);
+    expect(committed).toStrictEqual(id === "direct" ? undefined : ["direct"]);
+    expect(result.data?.writeAtGate.writes).toStrictEqual(writes);
+    expect(read(true)).toStrictEqual(writes);
+    expect(read(false)).toStrictEqual(writes);
+  }
+});
+
+test("normal native optimism joins real adapter and Apollo cache publications", async () => {
+  const fixture = await startFixture();
+  const cache = new GraphQLNativeOptimismCache();
+  const stateCalls = signal(0);
+  const stateResponses = signal(0);
+  const pendingStateRequests = signal(0);
+  const baseWriteCount = signal(0);
+  const auditStateRequests = new ApolloLink((operation, forward) => {
+    if (!forward) throw new Error("The GraphQL link chain did not provide its next link");
+    if (operation.operationName !== "ServerState") return forward(operation);
+
+    stateCalls.set(stateCalls.get() + 1);
+    pendingStateRequests.set(pendingStateRequests.get() + 1);
+
+    return new Observable((observer) => {
+      let terminal = false;
+      const finish = (): void => {
+        if (terminal) return;
+        terminal = true;
+        pendingStateRequests.set(pendingStateRequests.get() - 1);
+      };
+      const subscription = forward(operation).subscribe({
+        next(value) {
+          stateResponses.set(stateResponses.get() + 1);
+          observer.next(value);
+        },
+        error(cause) {
+          finish();
+          observer.error(cause);
+        },
+        complete() {
+          finish();
+          observer.complete();
+        },
+      });
+
+      return () => {
+        finish();
+        subscription.unsubscribe();
+      };
+    });
+  });
+  const adapter = createGraphQLClient({
+    link: ApolloLink.from([auditStateRequests, new HttpLink({ uri: fixture.graphqlUrl })]),
+    nativeCache: { cache },
+  });
+
+  clients.push(adapter);
+  const apollo = new ApolloClient({
+    cache,
+    link: new HttpLink({ uri: fixture.graphqlUrl }),
+    queryDeduplication: false,
+  });
+
+  clients.push(apollo);
+
+  const stateKey = "q226-normal-state";
+  let onNextKey: (() => void) | undefined;
+  let redirectAtLookup = 0;
+  const queryInputChecks = { count: 0 };
+  const stateInput: StandardSchemaV1<string, ServerStateVariables> = {
+    "~standard": {
+      version: 1,
+      vendor: "graphql-native-optimism-query-input-test",
+      validate(value) {
+        queryInputChecks.count += 1;
+
+        if (typeof value !== "string" || value.trim().length === 0)
+          return { issues: [{ message: "A query enrollment name is required" }] };
+
+        return { value: {} };
+      },
+    },
+  };
+  const stateOutput: StandardSchemaV1<GraphQLResult<ServerStateData>, ServerStateData["state"]> = {
+    "~standard": {
+      version: 1,
+      vendor: "graphql-native-optimism-test",
+      validate(value) {
+        if (value === null || typeof value !== "object")
+          return { issues: [{ message: "Expected the server state result object" }] };
+
+        const data = Reflect.get(value, "data");
+
+        if (data === null || typeof data !== "object")
+          return { issues: [{ message: "Expected the server state data" }] };
+
+        const state = Reflect.get(data, "state");
+
+        if (state === null || typeof state !== "object")
+          return { issues: [{ message: "Expected the server state value" }] };
+
+        const revision = Reflect.get(state, "revision");
+        const writesValue = Reflect.get(state, "writes");
+
+        if (
+          typeof revision !== "number" ||
+          !Number.isInteger(revision) ||
+          !Array.isArray(writesValue)
+        )
+          return { issues: [{ message: "Expected an integer revision and write list" }] };
+
+        const writes: string[] = [];
+
+        for (const item of writesValue) {
+          if (typeof item !== "string")
+            return { issues: [{ message: "Expected string write ids" }] };
+
+          writes.push(item);
+        }
+
+        return { value: { revision, writes } };
+      },
+    },
+  };
+  const stateQuery = adapter.query({
+    name: "graphql.native-optimism.state",
+    document: serverStateDocument,
+    key: () => {
+      const inspect = onNextKey;
+
+      onNextKey = undefined;
+      inspect?.();
+
+      if (redirectAtLookup > 0 && --redirectAtLookup === 0) return "q226-other-state";
+
+      return stateKey;
+    },
+    errorPolicy: "none",
+    revalidateAfterMs: 60_000,
+    validation: { input: stateInput, output: stateOutput },
+  });
+  const appendState = (
+    current: ServerStateData["state"],
+    id: string,
+  ): ServerStateData["state"] => ({
+    revision: current.revision + 1,
+    writes: [...current.writes, id],
+  });
+  const selectState = (_input: WriteAtGateVariables): EmptyVariables => ({});
+  const rawPrediction = (
+    current: GraphQLResult<ServerStateData> | undefined,
+    input: WriteAtGateVariables,
+  ): GraphQLResult<ServerStateData> => {
+    const state = current?.data?.state;
+
+    if (state === undefined) throw new Error("The native state prediction has no current base");
+
+    return { ...current, data: { state: appendState(state, input.id) } };
+  };
+  const boundPrediction = (
+    current: ServerStateData["state"] | undefined,
+    input: WriteAtGateVariables,
+  ): ServerStateData["state"] => {
+    if (current === undefined) throw new Error("The profile prediction has no current base");
+
+    return appendState(current, input.id);
+  };
+  const sourceMutation = adapter.mutation({
+    name: "graphql.native-optimism.write-at-gate",
+    document: writeAtGateDocument,
+    errorPolicy: "none",
+    affects: [
+      affects(stateQuery, {
+        select: selectState,
+        on: "revalidate",
+        optimistic: rawPrediction,
+      }),
+    ],
+  });
+  const apolloSourceMutation = adapter.mutation({
+    name: "graphql.native-optimism.apollo-write-at-gate",
+    document: writeAtGateDocument,
+    errorPolicy: "none",
+    affects: [affects(stateQuery, { select: selectState, on: "revalidate" })],
+  });
+  const adapterSourceMutation = adapter.mutation({
+    name: "graphql.native-optimism.adapter-write-at-gate",
+    document: writeAtGateDocument,
+    errorPolicy: "none",
+    affects: [
+      affects(stateQuery, {
+        select: selectState,
+        on: "invalidate",
+        optimistic: rawPrediction,
+      }),
+    ],
+  });
+  const failureSelect = (_input: ValueVariables): EmptyVariables => ({});
+  const failureRawPrediction = (
+    current: GraphQLResult<ServerStateData> | undefined,
+    input: ValueVariables,
+  ): GraphQLResult<ServerStateData> => {
+    const state = current?.data?.state;
+
+    if (state === undefined) throw new Error("The failure prediction has no current base");
+
+    return { ...current, data: { state: appendState(state, input.value) } };
+  };
+  const failureSourceMutation = adapter.mutation({
+    name: "graphql.native-optimism.write-then-fail",
+    document: writeDocument,
+    errorPolicy: "none",
+    affects: [
+      affects(stateQuery, {
+        select: failureSelect,
+        on: "revalidate",
+        optimistic: failureRawPrediction,
+      }),
+    ],
+  });
+  const inputChecks = { count: 0 };
+  const writerInputSchema: StandardSchemaV1<string, WriteAtGateVariables> = {
+    "~standard": {
+      version: 1,
+      vendor: "graphql-native-optimism-test",
+      validate(value) {
+        inputChecks.count += 1;
+
+        if (typeof value !== "string" || value.trim().length === 0)
+          return Promise.resolve({ issues: [{ message: "A nonempty write gate id is required" }] });
+
+        return Promise.resolve({ value: { id: value.trim() } });
+      },
+    },
+  };
+  let readRawState = (): ServerStateData["state"] | undefined => undefined;
+  let readBoundState = (): ServerStateData["state"] | undefined => undefined;
+  const unsettledResults = new Set<string>();
+  const actualPromises = new Map<string, Promise<unknown>>();
+  const actualStates = new Map<string, "pending" | "fulfilled" | "rejected">();
+  const observeActualPromise = (id: string, actual: Promise<unknown>): void => {
+    actualPromises.set(id, actual);
+    actualStates.set(id, "pending");
+    void actual.then(
+      () => actualStates.set(id, "fulfilled"),
+      () => actualStates.set(id, "rejected"),
+    );
+  };
+  const awaitActualPromise = async (id: string): Promise<void> => {
+    const actual = actualPromises.get(id);
+
+    if (actual === undefined) throw new Error("Expected actual native promise for " + id);
+    await actual;
+    expect(actualStates.get(id)).toBe("fulfilled");
+  };
+  const basePublications: Array<{
+    readonly baseWrites: readonly string[];
+    readonly visibleWrites: readonly string[] | undefined;
+    readonly actualStates: readonly (readonly [string, "pending" | "fulfilled" | "rejected"])[];
+    readonly pendingActuals: readonly string[];
+    readonly unsettledResults: readonly string[];
+  }> = [];
+  let equalValuedPhase:
+    | {
+        readonly cache: ServerStateData["state"] | undefined;
+        readonly raw: ServerStateData["state"] | undefined;
+        readonly bound: ServerStateData["state"] | undefined;
+        readonly actualStates: readonly (readonly [string, "pending" | "fulfilled" | "rejected"])[];
+      }
+    | undefined;
+  const viewTransitionCount = signal(0);
+  const viewTransitions: Array<{
+    readonly phase: "seed" | "change";
+    readonly view: "raw" | "bound";
+    readonly writes: readonly string[] | undefined;
+    readonly unsettledResults: readonly string[];
+    readonly actualStates: readonly (readonly [string, "pending" | "fulfilled" | "rejected"])[];
+    readonly baseWrites: readonly string[];
+  }> = [];
+  const readCacheBase = (target: ApolloCache): ServerStateData["state"] | undefined => {
+    const diff = target.diff({
+      query: serverStateDocument,
+      variables: {},
+      optimistic: false,
+    });
+
+    return diff.complete ? diff.result.state : undefined;
+  };
+  const recordViewTransition = (
+    view: "raw" | "bound",
+    writes: readonly string[] | undefined,
+    phase: "seed" | "change" = "change",
+  ): void => {
+    viewTransitions.push({
+      phase,
+      view,
+      writes: writes === undefined ? undefined : [...writes],
+      unsettledResults: [...unsettledResults],
+      actualStates: [...actualStates.entries()].map(([id, state]) => [id, state] as const),
+      baseWrites: [...(readCacheBase(cache)?.writes ?? [])],
+    });
+    viewTransitionCount.set(viewTransitions.length);
+  };
+  const updateActualCache: NonNullable<
+    ApolloClient.MutateOptions<WriteAtGateData, WriteAtGateVariables>["update"]
+  > = (target, result, options) => {
+    const variables = options.variables;
+
+    if (variables === undefined || typeof variables.id !== "string")
+      throw new TypeError("A native write response must retain its actual variables");
+
+    const state = result.data?.writeAtGate;
+
+    if (state === undefined) return;
+
+    target.writeQuery({
+      query: serverStateDocument,
+      variables: {},
+      data: { state },
+    });
+
+    // The base watch records the post-broadcast view; this callback may run in an optimistic layer.
+  };
+  const optimisticResponse = (variables: WriteAtGateVariables): WriteAtGateData => {
+    const current = cache.readQuery({
+      query: serverStateDocument,
+      variables: {},
+      optimistic: true,
+    })?.state;
+
+    if (current === undefined) throw new Error("The Apollo prediction has no preceding cache data");
+
+    return { writeAtGate: appendState(current, variables.id) };
+  };
+  const apolloDriver = createGraphQLNativeOptimismApolloDriver({
+    source: apolloSourceMutation,
+    cache,
+    client: apollo,
+    options: {
+      optimisticResponse,
+      update: updateActualCache,
+    },
+  });
+  const directDriver = createGraphQLNativeOptimismDirectCacheDriver({
+    source: sourceMutation,
+    cache,
+    client: apollo,
+    options: { update: updateActualCache },
+    optimistic: (target, input) => {
+      const current = target.readQuery({ query: serverStateDocument, variables: {} });
+
+      if (current === null) throw new Error("The direct cache transaction has no seeded base");
+
+      target.writeQuery({
+        query: serverStateDocument,
+        variables: {},
+        data: { state: appendState(current.state, input.id) },
+      });
+    },
+  });
+  const failedDirectDriver = createGraphQLNativeOptimismDirectCacheDriver({
+    source: failureSourceMutation,
+    cache,
+    client: apollo,
+    optimistic: (target, input) => {
+      const current = target.readQuery({ query: serverStateDocument, variables: {} });
+
+      if (current === null) throw new Error("The failing direct transaction has no seeded base");
+
+      target.writeQuery({
+        query: serverStateDocument,
+        variables: {},
+        data: { state: appendState(current.state, input.value) },
+      });
+    },
+  });
+  const effect = {
+    query: stateQuery,
+    select: selectState,
+    rawOptimistic: rawPrediction,
+  };
+  const failureEffect = {
+    query: stateQuery,
+    select: failureSelect,
+    rawOptimistic: failureRawPrediction,
+  };
+
+  type RuntimeWriterOptions = {
+    readonly cache: InMemoryCache;
+    readonly source: typeof sourceMutation;
+    readonly effect: typeof effect;
+  };
+  const createWriterOptions = (
+    prototype: object | null,
+    additionalProperties: PropertyDescriptorMap = {},
+  ): RuntimeWriterOptions =>
+    Object.create(prototype, {
+      cache: { enumerable: true, value: cache },
+      source: { enumerable: true, value: sourceMutation },
+      effect: { enumerable: true, value: effect },
+      ...additionalProperties,
+    }) as RuntimeWriterOptions;
+  const getterReads = { inheritedInputSchema: 0, inheritedDriver: 0, inputSchema: 0, driver: 0 };
+  const inheritedSchemaOptions = createWriterOptions({
+    get inputSchema() {
+      getterReads.inheritedInputSchema += 1;
+      return writerInputSchema;
+    },
+  });
+  const inheritedDriverOptions = createWriterOptions({
+    get driver() {
+      getterReads.inheritedDriver += 1;
+      return apolloDriver;
+    },
+  });
+  const accessorSchemaOptions = createWriterOptions(null, {
+    inputSchema: {
+      configurable: true,
+      get() {
+        getterReads.inputSchema += 1;
+        return writerInputSchema;
+      },
+    },
+  });
+  const accessorDriverOptions = createWriterOptions(null, {
+    driver: {
+      configurable: true,
+      get() {
+        getterReads.driver += 1;
+        return apolloDriver;
+      },
+    },
+  });
+
+  for (const options of [
+    inheritedSchemaOptions,
+    inheritedDriverOptions,
+    accessorSchemaOptions,
+    accessorDriverOptions,
+  ])
+    expect(() => createGraphQLNativeOptimismWriter(options)).toThrow(TypeError);
+
+  expect(getterReads).toEqual({
+    inheritedInputSchema: 0,
+    inheritedDriver: 0,
+    inputSchema: 0,
+    driver: 0,
+  });
+
+  const rejectedApolloDriver = createGraphQLNativeOptimismApolloDriver({
+    source: sourceMutation,
+    cache,
+    client: apollo,
+    options: { optimisticResponse, update: updateActualCache },
+  });
+
+  // Compatibility fields are refused before an operation can dispatch.
+  expect(() =>
+    createGraphQLNativeOptimismWriter({
+      cache,
+      source: adapterSourceMutation,
+      effect: { ...effect, boundOptimistic: boundPrediction },
+    } as never),
+  ).toThrow(TypeError);
+  expect(() =>
+    createGraphQLNativeOptimismWriter({
+      cache,
+      source: sourceMutation,
+      effect,
+      driver: rejectedApolloDriver,
+    } as never),
+  ).toThrow(TypeError);
+
+  expect((await readFixtureState(fixture)).gates).toEqual([]);
+
+  const adapterWriter = createGraphQLNativeOptimismWriter({
+    cache,
+    source: adapterSourceMutation,
+    effect,
+    name: "graphql.native-optimism.adapter",
+    inputSchema: writerInputSchema,
+  });
+  const apolloWriter = createGraphQLNativeOptimismWriter({
+    cache,
+    source: apolloSourceMutation,
+    effect: { query: stateQuery, select: selectState },
+    name: "graphql.native-optimism.apollo",
+    driver: apolloDriver,
+    inputSchema: writerInputSchema,
+  });
+  const directWriter = createGraphQLNativeOptimismWriter({
+    cache,
+    source: sourceMutation,
+    effect,
+    name: "graphql.native-optimism.direct",
+    driver: directDriver,
+    inputSchema: writerInputSchema,
+  });
+  const failedWriter = createGraphQLNativeOptimismWriter({
+    cache,
+    source: failureSourceMutation,
+    effect: failureEffect,
+    name: "graphql.native-optimism.failure",
+    driver: failedDirectDriver,
+  });
+  const contract = defineContract({
+    namespace: "graphql-native-optimism",
+    operations: {
+      state: stateQuery,
+      source: sourceMutation,
+      apolloSource: apolloSourceMutation,
+      adapterSource: adapterSourceMutation,
+      adapterCarrier: adapterWriter.definition,
+      apolloCarrier: apolloWriter.definition,
+      directCarrier: directWriter.definition,
+      failure: failureSourceMutation,
+      failureCarrier: failedWriter.definition,
+    },
+  });
+  const graph = createGraphQLNativeOptimismGraph({ contract });
+
+  graphs.add(graph);
+  const stateBinding: { view?: ReturnType<ImportedApi<typeof contract>["state"]> } = {};
+  const mounted = mountQueryOwners([
+    (consumer) => {
+      stateBinding.view = bindOwner(consumer, graph, contract).state(" q226-authored-state ");
+    },
+  ]);
+  const owner = mounted.owners[0];
+  const stateView = stateBinding.view;
+
+  if (!owner || !stateView) throw new Error("Expected the real mounted GraphQL query owner");
+  await stateView.ready;
+
+  const enrolledSource = stateView.source;
+
+  if (!enrolledSource) throw new Error("Expected the acquired Query source");
+  const rawCaller = graph.api.state({});
+
+  await rawCaller.ready;
+  const rawAt = graph.at(stateKey);
+
+  const original = queryStoreLifetime(rawCaller);
+  const sameStore = (store: { readonly value: object } | undefined) =>
+    original.isCurrent() && store?.value === rawCaller.value;
+
+  if (!sameStore(rawAt) || !sameStore(enrolledSource))
+    throw new Error("The raw graph query caller did not retain its canonical store");
+
+  const enrollment = await enrollGraphQLNativeOptimismQuery(
+    graph,
+    owner,
+    contract,
+    "state",
+    cache,
+    enrolledSource,
+  );
+  const enrolledAt = graph.at(stateKey);
+
+  if (!sameStore(enrolledAt))
+    throw new Error("Native optimism enrollment changed the raw query incarnation");
+
+  const rawStore = rawCaller;
+
+  const rawInitial = rawStore.value.get();
+  const initialState = rawInitial?.data?.state;
+
+  if (initialState === undefined) throw new Error("The raw query did not retain its actual result");
+  const matchesState = (
+    actual: ServerStateData["state"] | undefined,
+    expected: ServerStateData["state"],
+  ): boolean =>
+    actual?.revision === expected.revision &&
+    JSON.stringify(actual?.writes) === JSON.stringify(expected.writes);
+
+  readRawState = () => rawStore.value.get()?.data?.state;
+  readBoundState = () => stateView.value();
+  cache.writeQuery({
+    query: serverStateDocument,
+    variables: {},
+    data: { state: initialState },
+  });
+  const seededBoundValue = stateView.value();
+
+  if (seededBoundValue === undefined)
+    throw new Error("The bound query did not retain its actual seeded result");
+
+  const seededRawWrites = [...initialState.writes];
+
+  expect(matchesState(seededBoundValue, initialState)).toBe(true);
+  recordViewTransition("raw", seededRawWrites, "seed");
+  recordViewTransition("bound", seededBoundValue.writes, "seed");
+  let valueStops: Array<() => void> = [];
+  let valueStopsActive = false;
+  const startValueObservers = (): void => {
+    if (valueStopsActive) return;
+    const started: Array<() => void> = [];
+
+    try {
+      started.push(
+        subscribe(rawStore.value, (value) =>
+          recordViewTransition("raw", value?.data?.state?.writes),
+        ),
+      );
+      started.push(
+        subscribe(computed(stateView.value), (value) =>
+          recordViewTransition("bound", value?.writes),
+        ),
+      );
+      valueStops = started;
+      valueStopsActive = true;
+    } catch (cause) {
+      const cleanupErrors: unknown[] = [];
+
+      for (const stop of started) {
+        try {
+          stop();
+        } catch (cleanup) {
+          cleanupErrors.push(cleanup);
+        }
+      }
+
+      if (cleanupErrors.length > 0)
+        throw new AggregateError(
+          [cause, ...cleanupErrors],
+          "Could not install both value observers",
+        );
+
+      throw cause;
+    }
+  };
+  const stopValueObservers = (): void => {
+    if (!valueStopsActive) return;
+    valueStopsActive = false;
+    const stops = valueStops;
+
+    valueStops = [];
+    const failures: unknown[] = [];
+
+    for (const stop of stops) {
+      try {
+        stop();
+      } catch (cause) {
+        failures.push(cause);
+      }
+    }
+
+    if (failures.length === 1) throw failures[0];
+
+    if (failures.length > 1)
+      throw new AggregateError(failures, "Could not stop both value observers");
+  };
+
+  startValueObservers();
+  subscriptions.push(stopValueObservers);
+  subscriptions.push(
+    cache.watch<ServerStateData, ServerStateVariables>({
+      query: serverStateDocument,
+      variables: {},
+      optimistic: false,
+      immediate: false,
+      callback(diff) {
+        if (!diff.complete) return;
+        const state = diff.result.state;
+
+        if (state === undefined) return;
+        const actualStateSnapshot = [...actualStates.entries()].map(
+          ([id, state]) => [id, state] as const,
+        );
+
+        const visible = cache.readQuery({
+          query: serverStateDocument,
+          variables: {},
+          optimistic: true,
+        });
+
+        basePublications.push({
+          baseWrites: [...state.writes],
+          visibleWrites: visible ? [...visible.state.writes] : undefined,
+          actualStates: actualStateSnapshot,
+          pendingActuals: actualStateSnapshot
+            .filter(([, state]) => state === "pending")
+            .map(([id]) => id),
+          unsettledResults: [...unsettledResults],
+        });
+        baseWriteCount.set(basePublications.length);
+      },
+    }),
+  );
+
+  const adapterRegistered = adapterWriter.register(
+    graph,
+    owner,
+    contract,
+    { source: "adapterSource", carrier: "adapterCarrier", query: "state" },
+    enrollment,
+  );
+  const apolloRegistered = apolloWriter.register(
+    graph,
+    owner,
+    contract,
+    { source: "apolloSource", carrier: "apolloCarrier", query: "state" },
+    enrollment,
+  );
+  const directRegistered = directWriter.register(
+    graph,
+    owner,
+    contract,
+    { source: "source", carrier: "directCarrier", query: "state" },
+    enrollment,
+  );
+  const failedRegistered = failedWriter.register(
+    graph,
+    owner,
+    contract,
+    { source: "failure", carrier: "failureCarrier", query: "state" },
+    enrollment,
+  );
+
+  await expect(Promise.resolve(adapterRegistered.prepare("  "))).rejects.toThrow();
+  expect(inputChecks.count).toBe(1);
+  expect((await readFixtureState(fixture)).gates).toEqual([]);
+
+  for (const timing of ["before-start", "in-key"] as const) {
+    const abort = new AbortController();
+    const cause = new Error(timing);
+    const cancelled = await adapterRegistered.prepare(timing, { abortSignal: abort.signal });
+    let keyCalls = 0;
+
+    onNextKey = () => {
+      keyCalls++;
+      abort.abort(cause);
+    };
+    if (timing === "before-start") abort.abort(cause);
+
+    expect(() => cancelled.start()).toThrow(cause);
+    await expect(cancelled.operation.result).rejects.toBe(cause);
+    expect(keyCalls).toBe(timing === "before-start" ? 0 : 1);
+    onNextKey = undefined;
+    expect(cancelled.operation.raw).toBeUndefined();
+    expect("bound" in cancelled.operation).toBe(false);
+    expect(cancelled.operation.actual).toBeUndefined();
+    expect(() => cancelled.start()).toThrow(
+      "Prepared native optimism operation can start only once",
+    );
+  }
+
+  expect((await readFixtureState(fixture)).gates).toEqual([]);
+
+  const misdirected = await adapterRegistered.prepare("redirect-at-effect");
+
+  // The admission check sees the enrolled key. Only the SDK's own effect lookup disagrees.
+  redirectAtLookup = 2;
+  const refused = misdirected.start();
+  const refusal = await captureFailure(refused.raw);
+
+  expect(redirectAtLookup).toBe(0);
+  expect(refusal).toBeInstanceOf(TypeError);
+  expect(await captureFailure(refused.result)).toBe(refusal);
+  expect(refused.actual).toBeUndefined();
+  expect((await readFixtureState(fixture)).gates).toEqual([]);
+  expect(readRawState()).toStrictEqual(initialState);
+  expect(readBoundState()).toStrictEqual(initialState);
+  await refused.retirement;
+
+  const adapterPrepared = await adapterRegistered.prepare(" adapter ");
+
+  let inspected = false;
+
+  onNextKey = () => {
+    expect(adapterPrepared.operation.raw).toBeUndefined();
+    expect(adapterPrepared.operation.actual).toBeUndefined();
+    expect(() => adapterPrepared.start()).toThrow(
+      "Prepared native optimism operation can start only once",
+    );
+    inspected = true;
+  };
+
+  unsettledResults.add("adapter");
+  const adapterExecution = adapterPrepared.start();
+
+  expect(inspected).toBe(true);
+
+  void adapterExecution.result.then(
+    () => unsettledResults.delete("adapter"),
+    () => unsettledResults.delete("adapter"),
+  );
+  void adapterExecution.raw.catch(() => undefined);
+  expect("bound" in adapterExecution).toBe(false);
+
+  // An application transaction between the two writers must keep its own public name.
+  const appName = "application-between-writers";
+  const appDocument = parse("query LocalMarker { marker }") as TypedDocumentNode<
+    { marker: string },
+    EmptyVariables
+  >;
+  const appMarker = (optimistic: boolean) =>
+    cache.readQuery({ query: appDocument, variables: {}, optimistic })?.marker;
+
+  cache.recordOptimisticTransaction((target) => {
+    const earlier = target.readQuery({
+      query: serverStateDocument,
+      variables: {},
+      optimistic: true,
+    });
+
+    if (!earlier) throw new Error("The application layer lost the enrolled Query");
+
+    target.writeQuery({
+      query: appDocument,
+      variables: {},
+      data: { marker: earlier.state.writes.join("/") },
+    });
+  }, appName);
+  subscriptions.push(() => cache.removeOptimistic(appName));
+  expect(appMarker(true)).toBe("adapter");
+  expect(appMarker(false)).toBeUndefined();
+
+  const apolloPrepared = await apolloRegistered.prepare(" apollo ");
+
+  unsettledResults.add("apollo");
+  const apolloExecution = apolloPrepared.start();
+
+  void apolloExecution.result.then(
+    () => unsettledResults.delete("apollo"),
+    () => unsettledResults.delete("apollo"),
+  );
+  void apolloExecution.raw.catch(() => undefined);
+  expect("bound" in apolloExecution).toBe(false);
+
+  const rollbackId = "apollo-rollback";
+  const rollbackAbort = new AbortController();
+  const rollback = (
+    await apolloRegistered.prepare(rollbackId, { abortSignal: rollbackAbort.signal })
+  ).start();
+
+  if (!rollback.actual || !rollback.retirement)
+    throw new Error("The rollback control requires an actual Apollo mutation and its cleanup");
+
+  const rollbackOutcomes = Promise.allSettled([
+    rollback.actual,
+    rollback.result,
+    rollback.raw,
+    rollback.retirement,
+  ] as const);
+  const directPrepared = await directRegistered.prepare(" direct ");
+
+  unsettledResults.add("direct");
+  const directExecution = directPrepared.start();
+
+  void directExecution.result.then(
+    () => unsettledResults.delete("direct"),
+    () => unsettledResults.delete("direct"),
+  );
+  void directExecution.raw.catch(() => undefined);
+  expect("bound" in directExecution).toBe(false);
+
+  const gateStarts = await Promise.all([
+    waitForGate(fixture, "adapter", "started"),
+    waitForGate(fixture, "apollo", "started"),
+    waitForGate(fixture, "direct", "started"),
+  ]);
+
+  expect((await waitForGate(fixture, rollbackId, "started")).started).toBe(1);
+
+  const visibleWrites = () =>
+    cache.readQuery({ query: serverStateDocument, variables: {}, optimistic: true })?.state.writes;
+  const withRollback = ["adapter", "apollo", rollbackId, "direct"];
+
+  expect(visibleWrites()).toEqual(withRollback);
+  expect(readBoundState()?.writes).toEqual(withRollback);
+  expect(matchesState(await stateView.ready, initialState)).toBe(true);
+
+  rollbackAbort.abort(new DOMException("Cancel only the second Apollo write", "AbortError"));
+  const [actual, result, raw, cleanup] = await rollbackOutcomes;
+
+  if (actual.status !== "rejected" || result.status !== "rejected")
+    throw new Error("The cancelled Apollo mutation unexpectedly fulfilled");
+
+  expect(result.reason).toBe(actual.reason);
+  expect(raw.status).toBe("rejected");
+  expect(cleanup.status).toBe("fulfilled");
+  expect(rollback.retirementFailure).toBeUndefined();
+  expect((await waitForGate(fixture, rollbackId, "aborted")).aborted).toBe(1);
+  expect(visibleWrites()).toEqual(["adapter", "apollo", "direct"]);
+  expect(readBoundState()?.writes).toEqual(["adapter", "apollo", "direct"]);
+  expect(matchesState(await stateView.ready, initialState)).toBe(true);
+
+  if (adapterExecution.actual === undefined)
+    throw new Error("The adapter driver did not expose its actual promise");
+
+  if (apolloExecution.actual === undefined)
+    throw new Error("The Apollo driver did not expose its actual promise");
+
+  if (directExecution.actual === undefined)
+    throw new Error("The direct-cache driver did not expose its actual promise");
+
+  observeActualPromise("adapter", adapterExecution.actual);
+  observeActualPromise("apollo", apolloExecution.actual);
+  observeActualPromise("direct", directExecution.actual);
+  expect(actualStates.get("adapter")).toBe("pending");
+  expect(actualStates.get("apollo")).toBe("pending");
+  expect(actualStates.get("direct")).toBe("pending");
+  // The validated committed result is distinct from any pending prediction.
+  expect(matchesState(await stateView.ready, initialState)).toBe(true);
+  await observed(
+    () => readBoundState()?.writes,
+    (writes) =>
+      writes?.includes("adapter") === true &&
+      writes.includes("apollo") &&
+      writes.includes("direct"),
+  );
+  const rawBeforeFailure = readRawState();
+  const boundBeforeFailure = readBoundState();
+  const baseBeforeFailure = readCacheBase(cache);
+
+  if (
+    rawBeforeFailure === undefined ||
+    boundBeforeFailure === undefined ||
+    baseBeforeFailure === undefined
+  )
+    throw new Error("The failed-query control requires complete raw, bound, and base values");
+
+  await controlRequest(fixture, "fail-next-state", "POST");
+  const failedCalls = stateCalls.get();
+  const failedResponses = stateResponses.get();
+  const failedRefresh = rawCaller.revalidate();
+
+  void failedRefresh.catch(() => undefined);
+  await observed(
+    () => stateCalls.get(),
+    (count) => count > failedCalls,
+  );
+  await observed(
+    () => stateResponses.get(),
+    (count) => count > failedResponses,
+  );
+  await observed(
+    () => pendingStateRequests.get(),
+    (count) => count === 0,
+  );
+  await observed(
+    () => rawStore.status.get(),
+    (status) => status === "failed",
+  );
+  await Promise.allSettled([failedRefresh]);
+  expect(await captureFailure(rawStore.ready)).toBeInstanceOf(Error);
+  expect(matchesState(readRawState(), rawBeforeFailure)).toBe(true);
+  expect(matchesState(readBoundState(), boundBeforeFailure)).toBe(true);
+  expect(matchesState(readCacheBase(cache), baseBeforeFailure)).toBe(true);
+  expect([...actualStates.entries()]).toEqual([
+    ["adapter", "pending"],
+    ["apollo", "pending"],
+    ["direct", "pending"],
+  ]);
+  const olderQueryCalls = stateCalls.get();
+  const olderQueryResponses = stateResponses.get();
+  const olderQueryRefresh = stateView.revalidate();
+
+  await observed(
+    () => stateResponses.get(),
+    (count) => count > olderQueryResponses,
+  );
+  await olderQueryRefresh;
+  expect(stateCalls.get()).toBeGreaterThan(olderQueryCalls);
+  const rawRecoveryCalls = stateCalls.get();
+  const rawRecoveryCaller = graph.api.state({});
+
+  if (!sameStore(rawRecoveryCaller) || !queryStoreLifetime(rawRecoveryCaller).isCurrent())
+    throw new Error("The failed raw query did not recover on the same target");
+
+  await observed(
+    () => stateCalls.get(),
+    (count) => count > rawRecoveryCalls,
+  );
+  const rawRecoveryResult = await rawRecoveryCaller.ready;
+
+  await observed(
+    () => pendingStateRequests.get(),
+    (count) => count === 0,
+  );
+  expect(stateCalls.get()).toBe(rawRecoveryCalls + 1);
+  const serverAfterRawRecovery = await readFixtureState(fixture);
+
+  expect(
+    matchesState(rawRecoveryResult.data?.state, {
+      revision: serverAfterRawRecovery.revision,
+      writes: serverAfterRawRecovery.writes,
+    }),
+  ).toBe(true);
+  const pendingEqualValue: ServerStateData["state"] = {
+    revision: 3,
+    writes: ["adapter", "apollo", "direct"],
+  };
+
+  const pendingRawValue: ServerStateData["state"] = {
+    revision: 2,
+    writes: ["adapter", "direct"],
+  };
+
+  expect(matchesState(readRawState(), pendingRawValue)).toBe(true);
+  expect(matchesState(readBoundState(), pendingEqualValue)).toBe(true);
+  expect(matchesState(readCacheBase(cache), { revision: 0, writes: [] })).toBe(true);
+  expect([...actualStates.entries()]).toEqual([
+    ["adapter", "pending"],
+    ["apollo", "pending"],
+    ["direct", "pending"],
+  ]);
+  const optimisticStateDiff = cache.diff({
+    query: serverStateDocument,
+    variables: {},
+    optimistic: true,
+  });
+
+  equalValuedPhase = {
+    cache: optimisticStateDiff.complete ? optimisticStateDiff.result.state : undefined,
+    raw: readRawState(),
+    bound: readBoundState(),
+    actualStates: [...actualStates.entries()].map(([id, state]) => [id, state] as const),
+  };
+
+  const supersededGateId = "q226-superseded-raw-state";
+  const serverBeforeSuperseded = await readFixtureState(fixture);
+
+  expect(serverBeforeSuperseded).toMatchObject({ revision: 0, writes: [] });
+  const supersededRawCaller = graph.api.state({ gateId: supersededGateId, holdGate: true });
+
+  if (!sameStore(supersededRawCaller) || !queryStoreLifetime(supersededRawCaller).isCurrent())
+    throw new Error("The superseded request did not reuse the exact raw query target");
+
+  const supersededCalls = stateCalls.get();
+  const supersededRawRefresh = supersededRawCaller.revalidate();
+
+  void supersededRawRefresh.catch(() => undefined);
+  const supersededGateStarted = await waitForGate(fixture, supersededGateId, "started");
+
+  expect(supersededGateStarted.started).toBe(1);
+  await observed(
+    () => stateCalls.get(),
+    (count) => count > supersededCalls,
+  );
+
+  const apolloUpdates = baseWriteCount.get();
+
+  await controlRequest(fixture, "release?gate=apollo", "POST");
+  await waitForGate(fixture, "apollo", "completed");
+  const apolloPublication = await observed(
+    () => baseWriteCount.get(),
+    (count) => count > apolloUpdates,
+  );
+
+  expect(apolloPublication).toBeGreaterThan(apolloUpdates);
+  const apolloBaseWrite = basePublications.find(
+    ({ baseWrites, actualStates }) =>
+      baseWrites.includes("apollo") &&
+      actualStates.some(([id, state]) => id === "apollo" && state === "pending"),
+  );
+
+  if (!apolloBaseWrite)
+    throw new Error("Expected an Apollo base change while its actual promise was pending");
+
+  await awaitActualPromise("apollo");
+  const apolloResult = await apolloExecution.result;
+  const apolloCommittedState = apolloResult.data?.writeAtGate;
+
+  if (apolloCommittedState === undefined)
+    throw new Error("The Apollo driver omitted its actual committed state");
+
+  await apolloExecution.raw;
+
+  if (apolloExecution.retirement === undefined)
+    throw new Error("The started operation did not retain retirement");
+
+  await apolloExecution.retirement;
+  expect(appMarker(true)).toBe("apollo/adapter");
+  expect(appMarker(false)).toBeUndefined();
+  expect(visibleWrites()).toEqual(["apollo", "adapter", "direct"]);
+
+  cache.removeOptimistic(appName);
+
+  expect(appMarker(true)).toBeUndefined();
+  expect(visibleWrites()).toEqual(["apollo", "adapter", "direct"]);
+  expect(readBoundState()?.writes).toEqual(["apollo", "adapter", "direct"]);
+
+  const boundCommittedAfterApollo = await stateView.ready;
+
+  expect(matchesState(boundCommittedAfterApollo, apolloCommittedState)).toBe(true);
+  const currentRawCaller = graph.api.state({});
+
+  if (!sameStore(currentRawCaller) || !queryStoreLifetime(currentRawCaller).isCurrent())
+    throw new Error("The current raw caller did not reuse the enrolled query target");
+
+  const currentRawResponses = stateResponses.get();
+  const currentRawRefresh = currentRawCaller.revalidate();
+
+  void currentRawRefresh.catch(() => undefined);
+  await observed(
+    () => stateResponses.get(),
+    (count) => count > currentRawResponses,
+  );
+  await currentRawRefresh;
+  const currentRawCommittedAfterApollo = await currentRawCaller.ready;
+
+  expect(matchesState(currentRawCommittedAfterApollo.data?.state, apolloCommittedState)).toBe(true);
+  await waitForGate(fixture, supersededGateId, "aborted");
+  const responsesBeforeLateSupersededCompletion = stateResponses.get();
+
+  await controlRequest(fixture, "release?gate=" + supersededGateId, "POST");
+  const lateSupersededCompletion = await waitForGate(fixture, supersededGateId, "lateCompletion");
+
+  expect(lateSupersededCompletion.aborted).toBeGreaterThan(0);
+  expect(stateResponses.get()).toBe(responsesBeforeLateSupersededCompletion);
+  await Promise.allSettled([supersededRawRefresh, apolloExecution.raw]);
+  await observed(
+    () => pendingStateRequests.get(),
+    (count) => count === 0,
+  );
+  expect(matchesState(readCacheBase(cache), apolloCommittedState)).toBe(true);
+  const rebased = [...apolloCommittedState.writes, "adapter", "direct"];
+
+  expect(visibleWrites()).toEqual(rebased);
+  expect(readBoundState()?.writes).toEqual(rebased);
+  expect(readRawState()?.writes).toEqual(rebased);
+
+  for (const pending of [readRawState(), readBoundState()]) {
+    if (pending === undefined)
+      throw new Error("The superseded response removed a pending query value");
+
+    expect(pending.revision).toBe(apolloCommittedState.revision + 2);
+    expect(pending.writes.filter((id) => id === "apollo")).toHaveLength(1);
+    expect(pending.writes.filter((id) => id === "direct")).toHaveLength(1);
+    expect(pending.writes.filter((id) => id === "adapter")).toHaveLength(1);
+  }
+
+  expect([...actualStates.entries()]).toEqual([
+    ["adapter", "pending"],
+    ["apollo", "fulfilled"],
+    ["direct", "pending"],
+  ]);
+  const directUpdates = baseWriteCount.get();
+  const directResponses = stateResponses.get();
+
+  await controlRequest(fixture, "release?gate=direct", "POST");
+  await waitForGate(fixture, "direct", "completed");
+  await observed(
+    () => baseWriteCount.get(),
+    (count) => count > directUpdates,
+  );
+  const directBaseWrite = basePublications.find(
+    ({ baseWrites, actualStates }) =>
+      baseWrites.includes("direct") &&
+      actualStates.some(([id, state]) => id === "direct" && state === "pending"),
+  );
+
+  if (!directBaseWrite)
+    throw new Error("Expected a direct-cache base change while its actual promise was pending");
+
+  await awaitActualPromise("direct");
+  const directResult = await directExecution.result;
+
+  await directExecution.raw;
+  await observed(
+    () => stateResponses.get(),
+    (count) => count > directResponses,
+  );
+  await observed(
+    () => pendingStateRequests.get(),
+    (count) => count === 0,
+  );
+  expect(directExecution.retirement).toBeDefined();
+  await directExecution.retirement;
+  expect(directExecution.retirementFailure).toBeUndefined();
+
+  const directCommittedState = directResult.data?.writeAtGate;
+
+  if (!directCommittedState) throw new Error("The direct mutation has no committed state");
+
+  const confirmedDirect = [...directCommittedState.writes, "adapter"];
+
+  expect(visibleWrites()).toEqual(confirmedDirect);
+  expect(readBoundState()?.writes).toEqual(confirmedDirect);
+  expect(readRawState()?.writes).toEqual(confirmedDirect);
+  expect(matchesState(await stateView.ready, directCommittedState)).toBe(true);
+  const observedStatuses: string[] = [];
+
+  subscriptions.push(subscribe(rawStore.status, (status) => observedStatuses.push(status)));
+  const statusStart = observedStatuses.length;
+  const adapterOlderGateId = "q226-adapter-old-raw-state";
+
+  stopValueObservers();
+  const serverBeforeAdapter = await readFixtureState(fixture);
+
+  expect(serverBeforeAdapter).toMatchObject({ revision: 2, writes: ["apollo", "direct"] });
+  const adapterOlderRawCaller = graph.api.state({ gateId: adapterOlderGateId, holdGate: true });
+
+  if (!sameStore(adapterOlderRawCaller) || !queryStoreLifetime(adapterOlderRawCaller).isCurrent())
+    throw new Error("The adapter older request did not reuse the exact raw query target");
+
+  const adapterOlderCalls = stateCalls.get();
+  const adapterOlderRefresh = adapterOlderRawCaller.revalidate();
+
+  void adapterOlderRefresh.catch(() => undefined);
+  const adapterOlderGateStarted = await waitForGate(fixture, adapterOlderGateId, "started");
+
+  expect(adapterOlderGateStarted.started).toBe(1);
+  await observed(
+    () => stateCalls.get(),
+    (count) => count > adapterOlderCalls,
+  );
+
+  const stateCallsBeforeAdapterSuccess = stateCalls.get();
+
+  await controlRequest(fixture, "release?gate=adapter", "POST");
+  const adapterResult = await adapterExecution.result;
+
+  await awaitActualPromise("adapter");
+  expect(adapterResult.data?.writeAtGate.writes).toEqual(["apollo", "direct", "adapter"]);
+  expect(adapterResult.extensions?.fixture).toStrictEqual({ instanceId: fixture.instanceId });
+  const serverAfterAdapterSuccess = await readFixtureState(fixture);
+
+  expect(serverAfterAdapterSuccess).toMatchObject({
+    revision: 3,
+    writes: ["apollo", "direct", "adapter"],
+  });
+  expect(serverAfterAdapterSuccess.gates.find(({ id }) => id === adapterOlderGateId)).toMatchObject(
+    {
+      started: 1,
+      aborted: 0,
+      pending: true,
+    },
+  );
+  expect(stateCalls.get()).toBe(stateCallsBeforeAdapterSuccess);
+  const adapterOlderResponses = stateResponses.get();
+
+  await controlRequest(fixture, "release?gate=" + adapterOlderGateId, "POST");
+  const acceptedOlderGateCompletion = await waitForGate(fixture, adapterOlderGateId, "completed");
+
+  expect(acceptedOlderGateCompletion.aborted).toBe(0);
+  expect(acceptedOlderGateCompletion.lateCompletions).toBe(0);
+  await adapterOlderRefresh;
+  await observed(
+    () => stateResponses.get(),
+    (count) => count > adapterOlderResponses,
+  );
+  const expectedFinalState: ServerStateData["state"] = {
+    revision: 3,
+    writes: ["apollo", "direct", "adapter"],
+  };
+  const acceptedOlderRaw = await adapterOlderRawCaller.ready;
+  const stateBeforeAdapter = {
+    revision: serverBeforeAdapter.revision,
+    writes: serverBeforeAdapter.writes,
+  };
+
+  expect(matchesState(acceptedOlderRaw.data?.state, stateBeforeAdapter)).toBe(true);
+  expect(enrolledSource.status.get()).toBe("stale");
+  expect(stateView.status()).toBe("stale");
+  expect(matchesState(readBoundState(), expectedFinalState)).toBe(true);
+
+  expect(matchesState(readRawState(), expectedFinalState)).toBe(true);
+  expect(matchesState(readBoundState(), expectedFinalState)).toBe(true);
+  expect(readRawState()?.writes.filter((id) => id === "adapter")).toHaveLength(1);
+  expect(readBoundState()?.writes.filter((id) => id === "adapter")).toHaveLength(1);
+  const laterRawCaller = graph.api.state({});
+
+  if (!sameStore(laterRawCaller) || !queryStoreLifetime(laterRawCaller).isCurrent())
+    throw new Error("The later current raw caller did not reuse the enrolled query target");
+
+  const laterResponses = stateResponses.get();
+  const laterRawRefresh = laterRawCaller.revalidate();
+  const laterBoundRefresh = stateView.revalidate();
+
+  void laterRawRefresh.catch(() => undefined);
+  void laterBoundRefresh.catch(() => undefined);
+  await Promise.all([laterRawRefresh, laterBoundRefresh]);
+  await observed(
+    () => stateResponses.get(),
+    (count) => count > laterResponses,
+  );
+  await observed(
+    () => pendingStateRequests.get(),
+    (count) => count === 0,
+  );
+  const rawCommitted = await laterRawCaller.ready;
+  const boundCommitted = await stateView.ready;
+
+  expect(matchesState(rawCommitted.data?.state, expectedFinalState)).toBe(true);
+  expect(matchesState(boundCommitted, expectedFinalState)).toBe(true);
+  expect(matchesState(readRawState(), expectedFinalState)).toBe(true);
+  expect(matchesState(readBoundState(), expectedFinalState)).toBe(true);
+  startValueObservers();
+  await adapterExecution.raw;
+
+  if (adapterExecution.retirement === undefined)
+    throw new Error("The started operation did not retain retirement");
+
+  await adapterExecution.retirement;
+  await observed(
+    () => rawStore.status.get(),
+    (status) =>
+      status === "ready" &&
+      observedStatuses
+        .slice(statusStart)
+        .some((value) => value === "fetching" || value === "revalidating"),
+  );
+  expect(rawStore.value.get()?.extensions?.fixture).toStrictEqual({
+    instanceId: fixture.instanceId,
+  });
+  expect(apolloResult.data?.writeAtGate.writes).toEqual(["apollo"]);
+  expect(directResult.data?.writeAtGate.writes).toEqual(["apollo", "direct"]);
+  expect(gateStarts.map(({ started }) => started)).toEqual([1, 1, 1]);
+  expect([...actualStates.entries()]).toEqual([
+    ["adapter", "fulfilled"],
+    ["apollo", "fulfilled"],
+    ["direct", "fulfilled"],
+  ]);
+  expect(stateCalls.get()).toBeGreaterThan(0);
+  expect(unsettledResults.size).toBe(0);
+
+  const survivorPrepared = await adapterRegistered.prepare(" survivor ");
+
+  unsettledResults.add("survivor");
+  const survivorExecution = survivorPrepared.start();
+
+  void survivorExecution.result.then(
+    () => unsettledResults.delete("survivor"),
+    () => unsettledResults.delete("survivor"),
+  );
+  void survivorExecution.raw.catch(() => undefined);
+  expect("bound" in survivorExecution).toBe(false);
+  const survivorGate = await waitForGate(fixture, "survivor", "started");
+
+  if (survivorExecution.actual === undefined)
+    throw new Error("The surviving adapter operation did not expose its actual promise");
+
+  observeActualPromise("survivor", survivorExecution.actual);
+
+  const failedPrepared = await failedRegistered.prepare({ value: "external-failure" });
+
+  unsettledResults.add("external-failure");
+  const failedExecution = failedPrepared.start();
+
+  void failedExecution.result.then(
+    () => unsettledResults.delete("external-failure"),
+    () => unsettledResults.delete("external-failure"),
+  );
+  void failedExecution.raw.catch(() => undefined);
+  expect("bound" in failedExecution).toBe(false);
+
+  if (failedExecution.actual === undefined)
+    throw new Error("The failing direct-cache operation did not expose its actual promise");
+
+  observeActualPromise("external-failure", failedExecution.actual);
+  const pairedPrediction = readBoundState()?.writes;
+  const failedOutcomes = await Promise.allSettled([
+    failedExecution.actual,
+    failedExecution.result,
+    failedExecution.raw,
+  ]);
+
+  if (failedExecution.retirement === undefined)
+    throw new Error("The failing direct-cache operation did not retain its layer retirement");
+
+  await failedExecution.retirement;
+  const failedRetirementFailure = failedExecution.retirementFailure;
+  const serverAfterFailure = await readFixtureState(fixture);
+  const survivorAfterFailure = readBoundState()?.writes;
+  const responsesBeforeSurvivor = stateResponses.get();
+
+  await controlRequest(fixture, "release?gate=survivor", "POST");
+  const survivorCompleted = await waitForGate(fixture, "survivor", "completed");
+  const survivorResult = await survivorExecution.result;
+
+  await awaitActualPromise("survivor");
+  await survivorExecution.raw;
+
+  if (survivorExecution.retirement === undefined)
+    throw new Error("The started operation did not retain retirement");
+
+  await survivorExecution.retirement;
+  await observed(
+    () => stateResponses.get(),
+    (count) => count > responsesBeforeSurvivor,
+  );
+  await observed(
+    () => pendingStateRequests.get(),
+    (count) => count === 0,
+  );
+  const rawAfterSurvivor = await rawStore.ready;
+  const boundAfterSurvivor = await stateView.ready;
+  const serverAfterSurvivor = await readFixtureState(fixture);
+  const expectedAfterFailure: ServerStateData["state"] = {
+    revision: expectedFinalState.revision + 1,
+    writes: [...expectedFinalState.writes, "external-failure"],
+  };
+  const expectedAfterSurvivor: ServerStateData["state"] = {
+    revision: expectedAfterFailure.revision + 1,
+    writes: [...expectedAfterFailure.writes, "survivor"],
+  };
+
+  expect(failedOutcomes.map(({ status }) => status)).toEqual(["rejected", "rejected", "rejected"]);
+  expect(actualStates.get("external-failure")).toBe("rejected");
+  expect(failedExecution.protocolFailure).toBeUndefined();
+  expect(failedRetirementFailure).toBeUndefined();
+  expect(serverAfterFailure).toMatchObject({
+    revision: expectedAfterFailure.revision,
+    writes: expectedAfterFailure.writes,
+  });
+  expect(pairedPrediction?.filter((id) => id === "external-failure")).toHaveLength(1);
+  expect(survivorAfterFailure?.filter((id) => id === "survivor")).toHaveLength(1);
+  expect(survivorAfterFailure?.includes("external-failure")).toBe(false);
+  expect(survivorGate.started).toBe(1);
+  expect(survivorCompleted.completed).toBe(1);
+  expect(survivorResult.data?.writeAtGate.writes).toEqual(expectedAfterSurvivor.writes);
+  expect(actualStates.get("survivor")).toBe("fulfilled");
+  expect(matchesState(rawAfterSurvivor.data?.state, expectedAfterSurvivor)).toBe(true);
+  expect(matchesState(boundAfterSurvivor, expectedAfterSurvivor)).toBe(true);
+  expect(serverAfterSurvivor).toMatchObject({
+    revision: expectedAfterSurvivor.revision,
+    writes: expectedAfterSurvivor.writes,
+  });
+  expect(unsettledResults.size).toBe(0);
+  const traceFaults: string[] = [];
+  const expectedEqualValue: ServerStateData["state"] = {
+    revision: 3,
+    writes: ["adapter", "apollo", "direct"],
+  };
+  const matchesExpectedState = (actual: ServerStateData["state"] | undefined): boolean =>
+    actual?.revision === expectedEqualValue.revision &&
+    JSON.stringify(actual?.writes) === JSON.stringify(expectedEqualValue.writes);
+
+  if (equalValuedPhase === undefined)
+    traceFaults.push("missing concurrent public cache/raw/view phase");
+  else {
+    const pendingEqualPromises: readonly (readonly [string, "pending"])[] = [
+      ["adapter", "pending"],
+      ["apollo", "pending"],
+      ["direct", "pending"],
+    ];
+
+    if (JSON.stringify(equalValuedPhase.actualStates) !== JSON.stringify(pendingEqualPromises))
+      traceFaults.push(
+        "concurrent cache/raw/view phase was not held by all three original Promises",
+      );
+
+    if (!matchesExpectedState(equalValuedPhase.cache))
+      traceFaults.push("the Apollo cache did not retain its actual ordered layers");
+
+    if (!matchesState(equalValuedPhase.raw, { revision: 2, writes: ["adapter", "direct"] }))
+      traceFaults.push(
+        "the raw Store did not retain its SDK predictions without an Apollo prediction",
+      );
+
+    if (!matchesExpectedState(equalValuedPhase.bound))
+      traceFaults.push("the validated Query view did not preserve the complete shared order");
+  }
+
+  const actualDriverPromises = ["adapter", "apollo", "direct"].map((id) => actualPromises.get(id));
+
+  if (
+    actualDriverPromises.some((actual) => actual === undefined) ||
+    new Set(actualDriverPromises).size !== 3
+  )
+    traceFaults.push("the three driver calls did not retain three distinct original Promises");
+
+  for (const [operationId, expectedWrites, expectedSiblings] of [
+    ["apollo", ["apollo"], ["adapter", "direct"]],
+    ["direct", ["apollo", "direct"], ["adapter"]],
+  ] as const) {
+    const publication = operationId === "apollo" ? apolloBaseWrite : directBaseWrite;
+
+    if (publication === undefined) {
+      traceFaults.push(
+        operationId + " has no public base-watch record while its actual Promise was pending",
+      );
+      continue;
+    }
+
+    if (!publication.pendingActuals.includes(operationId))
+      traceFaults.push(
+        operationId + " base change did not precede its actual Promise confirmation",
+      );
+
+    if (!expectedSiblings.every((sibling) => publication.pendingActuals.includes(sibling)))
+      traceFaults.push(operationId + " lost a pending sibling at base change");
+
+    if (JSON.stringify(publication.baseWrites) !== JSON.stringify(expectedWrites))
+      traceFaults.push(operationId + " exposed an unexpected public base-watch state");
+
+    const expectedOrder = JSON.stringify([...expectedWrites, ...expectedSiblings]);
+
+    if (JSON.stringify(publication.visibleWrites) !== expectedOrder)
+      traceFaults.push(operationId + " cache layers hid or reordered an edit during confirmation");
+
+    for (const view of ["raw", "bound"] as const) {
+      const pendingTransitions = viewTransitions.filter(
+        (transition) =>
+          transition.phase === "change" &&
+          transition.view === view &&
+          transition.baseWrites.includes(operationId) &&
+          transition.actualStates.some(
+            ([pendingId, state]) => pendingId === operationId && state === "pending",
+          ),
+      );
+
+      if (pendingTransitions.length === 0) {
+        traceFaults.push(
+          operationId + " had no " + view + " contribution while its actual Promise was pending",
+        );
+        continue;
+      }
+
+      for (const transition of pendingTransitions) {
+        if (JSON.stringify(transition.writes) !== expectedOrder)
+          traceFaults.push(operationId + " changed the pending edit order in " + view);
+
+        const count = transition.writes?.filter((writeId) => writeId === operationId).length ?? 0;
+
+        if (count !== 1)
+          traceFaults.push(
+            operationId +
+              " appeared " +
+              count +
+              " times in " +
+              view +
+              " while its actual Promise was pending",
+          );
+      }
+    }
+  }
+
+  // The cancelled resolver can still complete remotely after the other writes.
+  await controlRequest(fixture, "release?gate=" + rollbackId, "POST");
+  const late = await waitForGate(fixture, rollbackId, "lateCompletion");
+
+  expect(late.lateCompletions).toBe(1);
+  expect((await readFixtureState(fixture)).writes).toEqual([
+    ...expectedAfterSurvivor.writes,
+    rollbackId,
+  ]);
+  expect(visibleWrites()).not.toContain(rollbackId);
+  expect(matchesState(readRawState(), expectedAfterSurvivor)).toBe(true);
+  expect(matchesState(readBoundState(), expectedAfterSurvivor)).toBe(true);
+  expect(matchesState(await stateView.ready, expectedAfterSurvivor)).toBe(true);
+  expect(inputChecks.count).toBe(9);
+  expect(queryInputChecks.count).toBe(1);
+
+  if (traceFaults.length > 0)
+    throw new Error(
+      "Native optimistic base/prediction trace failed: " +
+        JSON.stringify(
+          {
+            traceFaults,
+            equalValuedPhase,
+            actualStates: [...actualStates.entries()],
+            basePublications,
+            viewTransitions,
+          },
+          null,
+          2,
+        ),
+    );
+});
+
+const bounded = async <T>(work: Promise<T>): Promise<T> => {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(
+          () => reject(new Error("The confirmation control did not settle")),
+          5_000,
+        );
+      }),
+    ]);
+  } finally {
+    if (timeout !== undefined) clearTimeout(timeout);
+  }
+};
+
+test.each([
+  "supplied",
+  "copied",
+  "first complete",
+  "overlap",
+  "equivalent",
+  "omitted",
+  "partial",
+  "no entity",
+  "list match",
+  "list unrelated",
+  "list overlap",
+  "split aliases",
+  "custom list",
+] as const)(
+  "a normalized mutation confirms only supplied fields in the %s cache result",
+  async (mode) => {
+    type Read = {
+      state: { __typename: "MutationState"; id: string; shade: string; revision: number };
+      gate: string;
+    };
+    type Item = { __typename: "MutationState"; id?: string; paint: string };
+    type Write = {
+      writeAtGate: {
+        __typename: "MutationState";
+        id?: string;
+        paint?: string;
+        cards?: Item[];
+        references?: { __typename: "MutationState"; id: string }[];
+      };
+    };
+    type Input = {
+      id: string;
+      supply: boolean;
+      anonymous?: boolean;
+      list?: boolean;
+      split?: boolean;
+      ids?: string[];
+    };
+    const query = parse(`
+      query CurrentColor($gateId: ID!) {
+        state { __typename id revision ...CardColor }
+        gate(id: $gateId)
+      }
+      fragment CardColor on MutationState { shade: color }
+    `) as TypedDocumentNode<Read, { gateId: string }>;
+    const mutation = parse(`
+      mutation ConfirmColor(
+        $id: ID!
+        $supply: Boolean!
+        $anonymous: Boolean! = false
+        $list: Boolean! = false
+        $split: Boolean! = false
+        $ids: [ID!]! = []
+      ) {
+        writeAtGate(id: $id) {
+          __typename
+          id @skip(if: $anonymous)
+          paint: color @include(if: $supply)
+          cards: related(ids: $ids) @include(if: $list) {
+            __typename
+            id @skip(if: $split)
+            ... on MutationState { paint: color }
+          }
+          references: related(ids: $ids) @include(if: $split) { __typename id }
+        }
+      }
+    `) as TypedDocumentNode<Write, Input>;
+    const fixture = await startFixture();
+    const custom = mode === "custom list";
+    const cache = new GraphQLNativeOptimismCache(
+      custom
+        ? {
+            typePolicies: {
+              MutationState: {
+                fields: {
+                  related: {
+                    merge(_previous, incoming: readonly unknown[], { toReference }) {
+                      const current = toReference({
+                        __typename: "MutationState",
+                        id: fixture.instanceId,
+                      });
+
+                      if (!current || incoming.length !== 2)
+                        throw new Error("Expected two related cards");
+
+                      return [incoming[0], current];
+                    },
+                  },
+                },
+              },
+            },
+          }
+        : undefined,
+    );
+    const client = createGraphQLClient({
+      link: new HttpLink({ uri: fixture.graphqlUrl }),
+      nativeCache: { cache },
+    });
+    const responses: unknown[] = [];
+    const transforms: string[] = [];
+    const wire = new ApolloLink((operation, forward) => {
+      if (!forward) throw new Error("The color mutation requires its HTTP link");
+
+      return forward(operation).pipe(
+        tap({
+          next(result) {
+            responses.push(structuredClone(result.data));
+          },
+        }),
+      );
+    });
+    const actualClient = new ApolloClient({
+      cache,
+      link: ApolloLink.from([wire, new HttpLink({ uri: fixture.graphqlUrl })]),
+      documentTransform: new DocumentTransform(
+        (document) => {
+          transforms.push(responses.length ? "after response" : "before response");
+
+          // Returning the input itself would hit Apollo's result-identity cache.
+          return { ...document };
+        },
+        { cache: false },
+      ),
+      queryDeduplication: false,
+    });
+
+    clients.push(client, actualClient);
+
+    const variables = { gateId: "refresh-" + mode };
+    const anonymous = mode === "no entity";
+    const omitted = mode === "omitted" || anonymous;
+    const split = mode === "split aliases";
+    const list =
+      split ||
+      custom ||
+      mode === "list match" ||
+      mode === "list unrelated" ||
+      mode === "list overlap";
+    const unrelated = custom || mode === "list unrelated";
+    const ids = ["other-card", unrelated ? "another-card" : fixture.instanceId];
+    const input = {
+      id: "color-" + mode,
+      supply: !list && mode !== "copied" && !omitted,
+      anonymous,
+      ...(list ? { list: true, split, ids } : {}),
+    };
+    const expectedWrite = {
+      __typename: "MutationState",
+      ...(anonymous ? {} : { id: fixture.instanceId }),
+      ...(input.supply ? { paint: "red" } : {}),
+      ...(list
+        ? {
+            cards: ids.map((id) => ({
+              __typename: "MutationState",
+              ...(split ? {} : { id }),
+              paint: "red",
+            })),
+          }
+        : {}),
+      ...(split ? { references: ids.map((id) => ({ __typename: "MutationState", id })) } : {}),
+    };
+    const select = (_input: Input) => variables;
+    let heldBase: GraphQLResult<Read> | undefined;
+    const equivalent = Promise.withResolvers<GraphQLResult<Read>>();
+    const sameResult = (a: GraphQLResult<Read>, b: GraphQLResult<Read>): boolean => {
+      if (a === b) return true;
+
+      if (
+        !a.data?.state ||
+        !b.data?.state ||
+        a.errors !== b.errors ||
+        a.extensions !== b.extensions
+      )
+        return false;
+
+      const left = a.data.state;
+      const right = b.data.state;
+      const equal =
+        a.data.gate === b.data.gate &&
+        left.__typename === right.__typename &&
+        left.id === right.id &&
+        left.shade === right.shade &&
+        left.revision === right.revision;
+
+      // The Watch wraps a cache hit in a new envelope. Observe its comparison with the actual base.
+      if (equal && responses.length === 1 && a === heldBase) equivalent.resolve(b);
+      return equal;
+    };
+    const state = client.query({
+      name: "graphql.normalized.state",
+      document: query,
+      key: () => "normalized-state",
+      ...(mode === "equivalent" ? { equals: sameResult } : {}),
+    });
+    const partial = mode === "partial" || mode === "list overlap";
+    const overlap = mode === "overlap" || mode === "equivalent" || omitted || partial;
+    const siblingInput = { id: "revision-overlap", supply: false };
+    const predict = (current: Read, change: Input): Read => ({
+      ...current,
+      state:
+        change.id === input.id
+          ? { ...current.state, shade: "blue", ...(partial ? { revision: -2 } : {}) }
+          : { ...current.state, revision: -1 },
+    });
+    const rawOptimistic = (
+      current: GraphQLResult<Read> | undefined,
+      change: Input,
+    ): GraphQLResult<Read> => {
+      if (!current?.data) throw new Error("The prediction needs the committed Query");
+      return { ...current, data: predict(current.data, change) };
+    };
+    const source = client.mutation({
+      name: "graphql.normalized.confirm",
+      document: mutation,
+      affects: [
+        affects(state, {
+          select,
+          on: "revalidate",
+          ...(overlap ? { optimistic: rawOptimistic } : {}),
+        }),
+      ],
+    });
+    const copied: string[] = [];
+    const confirming = Promise.withResolvers<void>();
+    const complete = Promise.withResolvers<void>();
+    let selectedWatch: object | undefined;
+    let confirmations = 0;
+    const driver = overlap
+      ? createGraphQLNativeOptimismDirectCacheDriver({
+          source,
+          cache,
+          client: actualClient,
+          optimistic(target, change) {
+            const prior = target.readQuery({ query, variables, optimistic: true });
+
+            if (!prior) throw new Error("The prediction needs a normalized Query");
+            target.writeQuery({ query, variables, data: predict(prior, change) });
+          },
+          options: {
+            // Explicit inclusion keeps the actual mutation open even if Apollo skips an equal diff.
+            refetchQueries: ["CurrentColor"],
+            onQueryUpdated(watch) {
+              if (watch !== selectedWatch) return false;
+              confirmations++;
+              confirming.resolve();
+              return complete.promise;
+            },
+          },
+        })
+      : createGraphQLNativeOptimismApolloDriver({
+          source,
+          cache,
+          client: actualClient,
+          options: {
+            update(target) {
+              const prior = target.readQuery({ query, variables, optimistic: false });
+
+              if (!prior) throw new Error("The normalized Query must already be cached");
+
+              expect(transforms).toContain("before response");
+              expect(transforms).not.toContain("after response");
+              copied.push(prior.state.shade);
+              target.writeQuery({
+                query,
+                variables,
+                data: { ...prior, state: { ...prior.state } },
+              });
+            },
+          },
+        });
+    const writer = createGraphQLNativeOptimismWriter({
+      cache,
+      source,
+      effect: { query: state, select, ...(overlap ? { rawOptimistic } : {}) },
+      name: "graphql.normalized.writer",
+      driver,
+    });
+    const contract = defineContract({
+      namespace: "graphql-normalized",
+      operations: { state, source, carrier: writer.definition },
+    });
+    const graph = createGraphQLNativeOptimismGraph({ contract });
+
+    graphs.add(graph);
+
+    const binding: { view?: ReturnType<ImportedApi<typeof contract>["state"]> } = {};
+    const mounted = mountQueryOwners([
+      (owner) => {
+        binding.view = bindOwner(owner, graph, contract).state(variables);
+      },
+    ]);
+    const owner = mounted.owners[0];
+    const view = binding.view;
+
+    if (!owner || !view) throw new Error("Expected a mounted normalized Query");
+
+    const controller = new AbortController();
+    const failures: unknown[] = [];
+    let operation:
+      | Awaited<ReturnType<ReturnType<typeof writer.register>["prepare"]>>["operation"]
+      | undefined;
+
+    const siblingAbort = new AbortController();
+    let sibling: typeof operation;
+
+    try {
+      await waitForGate(fixture, variables.gateId, "started");
+      await controlRequest(fixture, "release?gate=" + variables.gateId, "POST");
+      await bounded(view.ready);
+
+      const raw = view.source;
+      const seed = raw?.value.get()?.data;
+
+      if (!raw || !seed) throw new Error("Missing normalized Query seed");
+
+      expect(seed.state).toStrictEqual({
+        __typename: "MutationState",
+        id: fixture.instanceId,
+        shade: "red",
+        revision: 0,
+      });
+
+      if (mode === "first complete") {
+        // Keep the entity linked, but let the HTTP mutation supply the missing color.
+        cache.writeQuery({
+          query: parse(`query Partial($gateId: ID!) {
+            state { __typename id revision }
+            gate(id: $gateId)
+          }`),
+          variables,
+          data: seed,
+        });
+        expect(cache.diff({ query, variables, optimistic: false }).complete).toBe(false);
+      } else cache.writeQuery({ query, variables, data: seed });
+
+      const entity = cache.identify(seed.state);
+
+      if (!entity) throw new Error("Apollo must normalize the seeded entity");
+
+      if (mode === "first complete")
+        expect(cache.extract(false)[entity]).not.toHaveProperty("color");
+      else expect(cache.extract(false)[entity]).toMatchObject({ color: "red" });
+
+      const enrollment = await enrollGraphQLNativeOptimismQuery(
+        graph,
+        owner,
+        contract,
+        "state",
+        cache,
+        raw,
+      );
+      const registered = writer.register(
+        graph,
+        owner,
+        contract,
+        { source: "source", carrier: "carrier", query: "state" },
+        enrollment,
+      );
+      const committed: string[] = [];
+      const observedBase: string[] = [];
+
+      subscriptions.push(
+        observeQueryCommits(raw, (value) => {
+          if (value.hasValue && value.value.data) committed.push(value.value.data.state.shade);
+        }),
+        cache.watch<Read, typeof variables>({
+          query,
+          variables,
+          optimistic: false,
+          immediate: true,
+          callback(result) {
+            if (result.complete) observedBase.push(result.result.state.shade);
+          },
+        }),
+      );
+
+      if (overlap) {
+        const watching = actualClient.watchQuery({ query, variables, fetchPolicy: "cache-first" });
+
+        selectedWatch = watching;
+        const ready = Promise.withResolvers<void>();
+        const subscription = watching.subscribe({
+          next(result) {
+            if (result.data?.state?.shade === "red") ready.resolve();
+          },
+          error: ready.reject,
+        });
+
+        subscriptions.push(() => subscription.unsubscribe());
+        await bounded(ready.promise);
+      }
+
+      const prepared = await registered.prepare(input, { abortSignal: controller.signal });
+
+      operation = prepared.operation;
+
+      const execution = prepared.start();
+      const settled = Promise.allSettled([
+        execution.actual,
+        execution.result,
+        execution.raw,
+        execution.retirement,
+      ]);
+
+      if (!execution.actual || !execution.retirement)
+        throw new Error("Expected the actual mutation and cleanup");
+
+      expect(operation.raw).toBe(execution.raw);
+      expect(operation.result).toBe(execution.result);
+
+      await waitForGate(fixture, input.id, "started");
+
+      if (overlap) {
+        let done = false;
+        const markDone = () => {
+          done = true;
+        };
+
+        void execution.actual.then(markDone, markDone);
+
+        if (partial) {
+          const firstPrediction = { ...seed.state, shade: "blue", revision: -2 };
+
+          expect(cache.readQuery({ query, variables, optimistic: true })?.state).toStrictEqual(
+            firstPrediction,
+          );
+          expect(raw.value.get()?.data?.state).toStrictEqual(firstPrediction);
+          expect(view.value()?.data?.state).toStrictEqual(firstPrediction);
+        }
+
+        const next = await registered.prepare(siblingInput, { abortSignal: siblingAbort.signal });
+
+        sibling = next.operation;
+        const other = next.start();
+        const otherSettled = Promise.allSettled([
+          other.actual,
+          other.result,
+          other.raw,
+          other.retirement,
+        ] as const);
+
+        if (!other.actual || !other.retirement)
+          throw new Error("Missing second actual mutation or cleanup");
+
+        expect(other.actual).not.toBe(execution.actual);
+        await waitForGate(fixture, siblingInput.id, "started");
+        const currentCommit = () => {
+          let envelope: GraphQLResult<Read> | undefined;
+          const stop = observeQueryCommits(raw, (snapshot) => {
+            if (snapshot.hasValue) envelope = snapshot.value;
+          });
+
+          stop();
+          if (!envelope) throw new Error("Expected an active committed Query");
+          return envelope;
+        };
+        const committedState = () => currentCommit().data?.state;
+        const display = () => cache.readQuery({ query, variables, optimistic: true })?.state;
+        const both = { ...seed.state, shade: "blue", revision: -1 };
+
+        expect(display()).toStrictEqual(both);
+        expect(committedState()).toStrictEqual(seed.state);
+        expect(raw.value.get()?.data?.state).toStrictEqual(both);
+        expect(view.value()?.data?.state).toStrictEqual(both);
+        expect((await bounded(view.ready))?.data?.state).toStrictEqual(seed.state);
+
+        heldBase = currentCommit();
+
+        if (mode === "equivalent") {
+          expect(heldBase.errors).toBeUndefined();
+          expect(heldBase.extensions).toBeUndefined();
+          expect(heldBase.data).toStrictEqual(seed);
+        }
+
+        await controlRequest(fixture, "release?gate=" + input.id, "POST");
+        await bounded(confirming.promise);
+        expect(responses).toStrictEqual([{ writeAtGate: expectedWrite }]);
+        expect(confirmations).toBe(1);
+        expect(observedBase).toEqual(["red"]);
+        expect(cache.readQuery({ query, variables, optimistic: false })?.state).toStrictEqual(
+          seed.state,
+        );
+        // The first callback is still pending. Only the fields in the response
+        // can leave its prediction, even while a later edit hides the revision.
+        const first = {
+          ...seed.state,
+          shade: omitted ? "blue" : "red",
+          revision: partial ? -2 : 0,
+        };
+        const remaining = { ...first, revision: -1 };
+
+        expect(display()).toStrictEqual(remaining);
+
+        if (mode === "equivalent") {
+          const equalBase = await bounded(equivalent.promise);
+
+          expect(equalBase).not.toBe(heldBase);
+          expect(equalBase.errors).toBeUndefined();
+          expect(equalBase.extensions).toBeUndefined();
+          expect(equalBase.data?.state).toStrictEqual(seed.state);
+          expect(equalBase.data?.gate).toBe(seed.gate);
+          expect(currentCommit()).toBe(heldBase);
+        } else {
+          await bounded(
+            observed(
+              () => view.value()?.data?.state,
+              (state) => state?.shade === remaining.shade && state?.revision === -1,
+            ),
+          );
+        }
+
+        expect(committedState()).toStrictEqual(seed.state);
+        expect(committed).not.toContain("blue");
+        expect((await bounded(view.ready))?.data?.state).toStrictEqual(seed.state);
+        expect(view.value()?.data?.state).toStrictEqual(remaining);
+        expect(raw.value.get()?.data?.state).toStrictEqual(remaining);
+        expect(done).toBe(false);
+        expect(
+          (await readFixtureState(fixture)).gates.find((gate) => gate.id === siblingInput.id),
+        ).toMatchObject({ started: 1, completed: 0, pending: true });
+
+        siblingAbort.abort(new DOMException("Discard the pending revision", "AbortError"));
+        const [actual, result, carrier, retirement] = await bounded(otherSettled);
+
+        expect(actual.status).toBe("rejected");
+        expect(result.status).toBe("rejected");
+        expect(carrier.status).toBe("rejected");
+        expect(retirement.status).toBe("fulfilled");
+        await waitForGate(fixture, siblingInput.id, "aborted");
+        expect(display()).toStrictEqual(first);
+        expect(committedState()).toStrictEqual(seed.state);
+        expect((await bounded(view.ready))?.data?.state).toStrictEqual(seed.state);
+        expect(raw.value.get()?.data?.state).toStrictEqual(first);
+        expect(view.value()?.data?.state).toStrictEqual(first);
+        expect(done).toBe(false);
+        await controlRequest(fixture, "release?gate=" + siblingInput.id, "POST");
+        await waitForGate(fixture, siblingInput.id, "lateCompletion");
+        complete.resolve();
+        await waitForGate(fixture, variables.gateId, "started", 2);
+        await controlRequest(fixture, "release?gate=" + variables.gateId, "POST");
+
+        for (const outcome of await bounded(settled))
+          if (outcome.status === "rejected") throw outcome.reason;
+
+        expect(done).toBe(true);
+        expect(confirmations).toBe(1);
+        expect(view.source).toBe(raw);
+        expect(display()).toStrictEqual(
+          cache.readQuery({ query, variables, optimistic: false })?.state,
+        );
+        const server = await readFixtureState(fixture);
+        const refreshed = { ...seed.state, revision: server.revision };
+
+        expect(server.writes).toContain(input.id);
+        expect(server.revision).toBeGreaterThan(0);
+        expect((await bounded(view.ready))?.data?.state).toStrictEqual(refreshed);
+        expect(committedState()).toStrictEqual(refreshed);
+        expect(raw.value.get()?.data?.state).toStrictEqual(refreshed);
+        expect(view.value()?.data?.state).toStrictEqual(refreshed);
+        return;
+      }
+
+      raw.update((current) => {
+        if (!current?.data) throw new Error("Expected the original Query value");
+
+        return {
+          ...current,
+          data: { ...current.data, state: { ...current.data.state, shade: "blue", revision: -1 } },
+        };
+      });
+
+      expect(committed.at(-1)).toBe("blue");
+      expect(view.value()?.data?.state.shade).toBe("blue");
+
+      const local = committed.length - 1;
+
+      if (mode === "first complete")
+        expect(cache.readQuery({ query, variables, optimistic: false })).toBeNull();
+      else
+        expect(cache.readQuery({ query, variables, optimistic: false })?.state.shade).toBe("red");
+
+      await controlRequest(fixture, "release?gate=" + input.id, "POST");
+
+      const refresh = await waitForGate(fixture, variables.gateId, "started", 2);
+
+      expect(refresh).toMatchObject({ started: 2, completed: 1, pending: true });
+
+      const result = (await bounded(execution.actual)).data?.writeAtGate;
+
+      if (!result) throw new Error("The mutation did not return the selected entity");
+
+      expect(responses).toStrictEqual([{ writeAtGate: expectedWrite }]);
+      expect(cache.identify(result)).toBe(entity);
+      expect(copied).toEqual(["red"]);
+      expect(observedBase).toEqual(["red"]);
+      expect(cache.readQuery({ query, variables, optimistic: false })?.state.shade).toBe("red");
+
+      if (list) {
+        const selected = cache.readFragment<{ related: { id: string }[] }>({
+          id: entity,
+          fragment: parse(
+            "fragment Related on MutationState { related(ids: $ids) { __typename id } }",
+          ),
+          variables: { ids },
+          optimistic: false,
+        });
+
+        expect(selected?.related.map((item) => item.id)).toStrictEqual(
+          custom ? ["other-card", fixture.instanceId] : ids,
+        );
+      }
+
+      const expected = mode === "copied" || unrelated || split ? "blue" : "red";
+
+      await bounded(
+        observed(
+          () => view.value()?.data?.state.shade,
+          (shade) => shade === expected,
+        ),
+      );
+
+      if (expected === "blue") expect(committed.slice(local)).not.toContain("red");
+
+      expect(committed.at(-1)).toBe(expected);
+      expect(view.value()?.data?.state.shade).toBe(expected);
+      expect(view.value()?.data?.state.revision).toBe(-1);
+      expect(cache.readQuery({ query, variables, optimistic: false })?.state.revision).toBe(0);
+
+      await controlRequest(fixture, "release?gate=" + variables.gateId, "POST");
+
+      for (const outcome of await bounded(settled))
+        if (outcome.status === "rejected") throw outcome.reason;
+
+      expect(view.source).toBe(raw);
+      expect((await bounded(view.ready))?.data?.state.shade).toBe("red");
+      expect(
+        (await readFixtureState(fixture)).gates.find((gate) => gate.id === input.id),
+      ).toMatchObject({ started: 1, completed: 1, pending: false });
+    } catch (cause) {
+      failures.push(cause);
+    }
+
+    if (failures.length) {
+      complete.resolve();
+      siblingAbort.abort();
+      controller.abort();
+
+      const joinSibling = sibling
+        ? Promise.allSettled([sibling.actual, sibling.result, sibling.raw, sibling.retirement])
+        : undefined;
+      const join = operation
+        ? Promise.allSettled([
+            operation.actual,
+            operation.result,
+            operation.raw,
+            operation.retirement,
+          ])
+        : undefined;
+
+      try {
+        const snapshot = await readFixtureState(fixture);
+
+        for (const gate of snapshot.gates) {
+          if (
+            !gate.pending ||
+            (gate.id !== input.id &&
+              gate.id !== variables.gateId &&
+              (!overlap || gate.id !== siblingInput.id))
+          )
+            continue;
+
+          try {
+            await controlRequest(fixture, "release?gate=" + gate.id, "POST");
+          } catch (cause) {
+            failures.push(cause);
+          }
+        }
+      } catch (cause) {
+        failures.push(cause);
+      }
+
+      try {
+        await bounded(Promise.all([join, joinSibling]));
+      } catch (cause) {
+        failures.push(cause);
+      }
+
+      if (failures.length === 1) throw failures[0];
+
+      throw new AggregateError(failures, "Normalized confirmation and cleanup failed");
+    }
+  },
+);
+
+test("a delayed normalized confirmation cannot replace a new prediction after Graph reset", async () => {
+  type Read = {
+    state: { __typename: "MutationState"; id: string; shade: string; revision: number };
+  };
+  type Write = { writeAtGate: { __typename: "MutationState"; id: string; paint: string } };
+  type Input = { id: string };
+  const query = parse(
+    `query ResetColor { state { __typename id shade: color revision } }`,
+  ) as TypedDocumentNode<Read, Record<string, never>>;
+  const mutation = parse(`
+    mutation ResetWrite($id: ID!) {
+      writeAtGate(id: $id) { __typename id paint: color }
+    }
+  `) as TypedDocumentNode<Write, Input>;
+  const fixture = await startFixture();
+  const cache = new GraphQLNativeOptimismCache();
+  const client = createGraphQLClient({
+    link: new HttpLink({ uri: fixture.graphqlUrl }),
+    nativeCache: { cache },
+  });
+  const oldInput = { id: "before-reset" };
+  const responses: unknown[] = [];
+  const received = Promise.withResolvers<AbortSignal>();
+  const wire = new ApolloLink((operation, forward) => {
+    if (!forward) throw new Error("The reset mutation requires its HTTP link");
+    if (operation.variables.id !== oldInput.id) return forward(operation);
+
+    const signal: unknown = operation.getContext().fetchOptions?.signal;
+
+    if (!(signal instanceof AbortSignal)) throw new Error("Expected the mutation's own signal");
+
+    return forward(operation).pipe(
+      tap({
+        next(result) {
+          responses.push(structuredClone(result.data));
+        },
+        complete() {
+          received.resolve(signal);
+        },
+      }),
+    );
+  });
+  const actualClient = new ApolloClient({
+    cache,
+    link: ApolloLink.from([wire, new HttpLink({ uri: fixture.graphqlUrl })]),
+    queryDeduplication: false,
+  });
+
+  clients.push(client, actualClient);
+
+  const variables = {};
+  const newInput = { id: "after-reset" };
+  const validating = Promise.withResolvers<Read["state"]>();
+  const resume = Promise.withResolvers<void>();
+  let returned = false;
+  const confirming = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  let delayed = 0;
+  const output: StandardSchemaV1<GraphQLResult<Read>, GraphQLResult<Read>> = {
+    "~standard": {
+      version: 1,
+      vendor: "graphql-reset",
+      validate(input) {
+        const value = input as GraphQLResult<Read>;
+        const item = value.data?.state;
+
+        // Only the matched confirmation can combine the server color with
+        // a local revision that was never written to Apollo.
+        if (item?.shade !== "red" || item.revision !== -17) return { value };
+
+        delayed++;
+        validating.resolve(item);
+        return resume.promise.then(() => {
+          returned = true;
+          return { value };
+        });
+      },
+    },
+  };
+  const state = client.query({
+    name: "graphql.reset.state",
+    document: query,
+    key: () => "normalized-reset",
+    validation: { output },
+  });
+  const select = (_input: Input) => variables;
+  const predict = (current: Read, input: Input): Read => ({
+    state: { ...current.state, shade: input.id === oldInput.id ? "blue" : "yellow" },
+  });
+  const rawOptimistic = (
+    value: GraphQLResult<Read> | undefined,
+    input: Input,
+  ): GraphQLResult<Read> => {
+    if (!value?.data) throw new Error("Expected the original Query data");
+    return { ...value, data: predict(value.data, input) };
+  };
+  const source = client.mutation({
+    name: "graphql.reset.write",
+    document: mutation,
+    affects: [affects(state, { select, on: "revalidate", optimistic: rawOptimistic })],
+  });
+  let activeWatch: object | undefined;
+  const driver = createGraphQLNativeOptimismDirectCacheDriver({
+    cache,
+    source,
+    client: actualClient,
+    optimistic(target, input) {
+      const prior = target.readQuery({ query, variables, optimistic: true });
+
+      if (!prior) throw new Error("Expected the active normalized entity");
+      target.writeQuery({ query, variables, data: predict(prior, input) });
+    },
+    options: {
+      refetchQueries: ["ResetColor"],
+      onQueryUpdated(watch) {
+        if (watch !== activeWatch) return false;
+        confirming.resolve();
+        return finish.promise;
+      },
+    },
+  });
+  const declare = (name: string) =>
+    createGraphQLNativeOptimismWriter({
+      name,
+      cache,
+      source,
+      driver,
+      effect: { query: state, select, rawOptimistic },
+    });
+  const oldWriter = declare("graphql.reset.original");
+  const successor = declare("graphql.reset.successor");
+  const contract = defineContract({
+    namespace: "graphql-reset",
+    operations: { state, source, original: oldWriter.definition, successor: successor.definition },
+  });
+  const graph = createGraphQLNativeOptimismGraph({ contract });
+
+  graphs.add(graph);
+
+  const dataApplication = createDataApplication();
+  const firstRoot = mountQueryOwners(undefined, dataApplication);
+  const owner = firstRoot.owners[0];
+
+  if (!owner) throw new Error("Expected the original mounted Query consumer");
+
+  const original = bindOwner(owner, graph, contract).state(variables);
+  const oldAbort = new AbortController();
+  const newAbort = new AbortController();
+  const failures: unknown[] = [];
+  const joins: Promise<unknown>[] = [];
+
+  try {
+    const seed = (await bounded(original.ready))?.data;
+    const raw = original.source;
+
+    if (!seed || !raw) throw new Error("Expected the initial Query source");
+
+    const committed = (store: NonNullable<typeof original.source>) => {
+      let state: Read["state"] | undefined;
+      const stop = observeQueryCommits(store, (value) => {
+        if (value.hasValue) state = value.value.data?.state;
+      });
+
+      stop();
+      return state;
+    };
+    const lifetime = queryStoreLifetime(raw);
+    const epoch = graph.resetVersion.get();
+
+    expect(lifetime.isCurrent()).toBe(true);
+    expect(seed.state).toStrictEqual({
+      __typename: "MutationState",
+      id: fixture.instanceId,
+      shade: "red",
+      revision: 0,
+    });
+    cache.writeQuery({ query, variables, data: seed });
+
+    const before = await enrollGraphQLNativeOptimismQuery(
+      graph,
+      owner,
+      contract,
+      "state",
+      cache,
+      raw,
+    );
+    const oldRegistration = oldWriter.register(
+      graph,
+      owner,
+      contract,
+      {
+        source: "source",
+        carrier: "original",
+        query: "state",
+      },
+      before,
+    );
+    const watched = actualClient.watchQuery({ query, variables, fetchPolicy: "cache-first" });
+    const reading = Promise.withResolvers<void>();
+
+    activeWatch = watched;
+    const subscription = watched.subscribe({
+      next(result) {
+        if (result.data?.state?.shade === "red") reading.resolve();
+      },
+      error: reading.reject,
+    });
+
+    subscriptions.push(() => subscription.unsubscribe());
+    await bounded(reading.promise);
+    raw.update((current) => {
+      if (!current?.data) throw new Error("Expected the original committed value");
+      return {
+        ...current,
+        data: { state: { ...current.data.state, shade: "orange", revision: -17 } },
+      };
+    });
+    expect((await bounded(original.ready))?.data?.state).toMatchObject({
+      shade: "orange",
+      revision: -17,
+    });
+    expect(cache.readQuery({ query, variables, optimistic: false })).toStrictEqual(seed);
+
+    expect(committed(raw)).toStrictEqual({ ...seed.state, shade: "orange", revision: -17 });
+
+    const first = await oldRegistration.prepare(oldInput, { abortSignal: oldAbort.signal });
+    const old = first.start();
+    const completed = Promise.allSettled([
+      old.actual,
+      old.result,
+      old.raw,
+      old.retirement,
+    ] as const);
+
+    joins.push(completed);
+
+    if (!old.actual || !old.retirement) throw new Error("Expected original dispatch and cleanup");
+
+    await waitForGate(fixture, oldInput.id, "started");
+    expect(cache.readQuery({ query, variables, optimistic: true })?.state.shade).toBe("blue");
+    expect(delayed).toBe(0);
+    await controlRequest(fixture, "release?gate=" + oldInput.id, "POST");
+    // HttpLink removes its abort listener at completion. The Apollo callback
+    // still owns the mutation Promise when reset cancels the old signal.
+    const originalSignal = await bounded(received.promise);
+    const response: Write["writeAtGate"] = {
+      __typename: "MutationState",
+      id: fixture.instanceId,
+      paint: "red",
+    };
+
+    await bounded(confirming.promise);
+    expect(responses).toStrictEqual([{ writeAtGate: response }]);
+    expect(originalSignal.aborted).toBe(false);
+    expect(await bounded(validating.promise)).toStrictEqual({ ...seed.state, revision: -17 });
+    expect(delayed).toBe(1);
+    expect(returned).toBe(false);
+    expect(committed(raw)).toStrictEqual({ ...seed.state, shade: "orange", revision: -17 });
+    expect(cache.readQuery({ query, variables, optimistic: false })).toStrictEqual(seed);
+
+    const reset = graph.reset();
+
+    joins.push(Promise.allSettled([reset]));
+    expect(originalSignal.aborted).toBe(true);
+    finish.resolve();
+    await bounded(reset);
+    expect(graph.resetVersion.get()).toBeGreaterThan(epoch);
+    expect(lifetime.isCurrent()).toBe(false);
+    expect(() => oldRegistration.prepare(newInput)).toThrow("graph was reset");
+
+    const [actualBefore, sharedBefore, rawBefore, cleanupBefore] = await bounded(completed);
+
+    if (actualBefore.status === "rejected") throw actualBefore.reason;
+    if (sharedBefore.status === "rejected") throw sharedBefore.reason;
+    if (rawBefore.status === "rejected") throw rawBefore.reason;
+    if (cleanupBefore.status === "rejected") throw cleanupBefore.reason;
+
+    if (!actualBefore.value) throw new Error("The original mutation did not return a result");
+
+    expect(actualBefore.value.data?.writeAtGate).toStrictEqual(response);
+    expect(sharedBefore.value).toBe(actualBefore.value);
+    expect(rawBefore.value).toBe(actualBefore.value);
+    const nextRoot = mountQueryOwners(undefined, dataApplication);
+    const replacement = nextRoot.owners[0];
+
+    if (!replacement) throw new Error("Expected a new mounted Query consumer");
+
+    const next = bindOwner(replacement, graph, contract).state(variables);
+
+    await bounded(next.ready);
+    const current = next.source;
+
+    if (!current) throw new Error("Expected a post-reset Query source");
+
+    const nextLifetime = queryStoreLifetime(current);
+    const base = { ...seed.state, shade: "green", revision: 7 };
+    const prediction = { ...base, shade: "yellow" };
+
+    expect(current.key).toBe(raw.key);
+    expect(nextLifetime.isCurrent()).toBe(true);
+    cache.writeQuery({ query, variables, data: { state: base } });
+    await bounded(
+      observed(
+        () => next.value()?.data?.state.shade,
+        (shade) => shade === "green",
+      ),
+    );
+    expect((await bounded(next.ready))?.data?.state).toStrictEqual(base);
+
+    const after = await enrollGraphQLNativeOptimismQuery(
+      graph,
+      replacement,
+      contract,
+      "state",
+      cache,
+      current,
+    );
+    const nextRegistration = successor.register(
+      graph,
+      replacement,
+      contract,
+      {
+        source: "source",
+        carrier: "successor",
+        query: "state",
+      },
+      after,
+    );
+    const pending = await nextRegistration.prepare(newInput, { abortSignal: newAbort.signal });
+    const active = pending.start();
+    const discarded = Promise.allSettled([
+      active.actual,
+      active.result,
+      active.raw,
+      active.retirement,
+    ] as const);
+
+    joins.push(discarded);
+
+    if (!active.actual || !active.retirement)
+      throw new Error("Expected successor dispatch and cleanup");
+
+    expect(active.actual).not.toBe(old.actual);
+    await waitForGate(fixture, newInput.id, "started");
+    const commits: (Read["state"] | undefined)[] = [];
+    const stop = observeQueryCommits(current, (snapshot) => {
+      commits.push(snapshot.hasValue ? snapshot.value.data?.state : undefined);
+    });
+
+    subscriptions.push(stop);
+    const assertSuccessor = async () => {
+      expect(nextLifetime.isCurrent()).toBe(true);
+      expect(next.source).toBe(current);
+      expect(committed(current)).toStrictEqual(base);
+      expect(cache.readQuery({ query, variables, optimistic: true })?.state).toStrictEqual(
+        prediction,
+      );
+      expect(cache.readQuery({ query, variables, optimistic: false })?.state).toStrictEqual(base);
+      expect(current.value.get()?.data?.state).toStrictEqual(prediction);
+      expect(next.value()?.data?.state).toStrictEqual(prediction);
+      expect((await bounded(next.ready))?.data?.state).toStrictEqual(base);
+    };
+
+    // Disposing this root joins the old Watch's processed result. The
+    // successor uses its own root in the same application and partition.
+    let disposed = false;
+    const closing = firstRoot.application.dispose().then(() => {
+      disposed = true;
+    });
+
+    joins.push(Promise.allSettled([closing]));
+    await bounded(firstRoot.application.settled());
+    await assertSuccessor();
+    expect(disposed).toBe(false);
+    expect(returned).toBe(false);
+    resume.resolve();
+    await bounded(closing);
+    expect(returned).toBe(true);
+    expect(disposed).toBe(true);
+    const status = await readFixtureState(fixture);
+
+    expect(delayed).toBe(1);
+    expect(status.gates.find((gate) => gate.id === newInput.id)).toMatchObject({
+      started: 1,
+      pending: true,
+      completed: 0,
+    });
+    await assertSuccessor();
+    expect(commits.length).toBeGreaterThan(0);
+
+    for (const value of commits) expect(value).toStrictEqual(base);
+
+    newAbort.abort(new DOMException("Discard only the successor", "AbortError"));
+    const [actual, result, carrier, cleanup] = await bounded(discarded);
+
+    expect(actual.status).toBe("rejected");
+    expect(result.status).toBe("rejected");
+    expect(carrier.status).toBe("rejected");
+    expect(cleanup.status).toBe("fulfilled");
+    await waitForGate(fixture, newInput.id, "aborted");
+    await controlRequest(fixture, "release?gate=" + newInput.id, "POST");
+    await waitForGate(fixture, newInput.id, "lateCompletion");
+    expect(cache.readQuery({ query, variables, optimistic: true })?.state).toStrictEqual(base);
+    expect(committed(current)).toStrictEqual(base);
+    expect(current.value.get()?.data?.state).toStrictEqual(base);
+    expect(next.value()?.data?.state).toStrictEqual(base);
+    expect((await bounded(next.ready))?.data?.state).toStrictEqual(base);
+    await bounded(nextRoot.application.dispose());
+  } catch (cause) {
+    failures.push(cause);
+  }
+
+  if (failures.length) {
+    resume.resolve();
+    finish.resolve();
+    oldAbort.abort();
+    newAbort.abort();
+
+    for (const input of [oldInput, newInput]) {
+      try {
+        const snapshot = await readFixtureState(fixture);
+
+        if (snapshot.gates.some((gate) => gate.id === input.id && gate.pending))
+          await controlRequest(fixture, "release?gate=" + input.id, "POST");
+      } catch (cause) {
+        failures.push(cause);
+      }
+    }
+
+    try {
+      await bounded(Promise.allSettled(joins));
+    } catch (cause) {
+      failures.push(cause);
+    }
+
+    if (failures.length === 1) throw failures[0];
+    throw new AggregateError(failures, "Reset confirmation and cleanup failed");
+  }
+});
+
+test("registered native optimism preserves actual lifecycle outcomes across scope changes", async () => {
+  const fixture = await startFixture();
+
+  for (const invalidation of [
+    "park",
+    "reset",
+    "dispose",
+    "context",
+    "watch-failure",
+    "occupied-layer",
+    "reused-layer",
+    "skipped-layer",
+    "resumed-park",
+    "callback-commit",
+    "callback-prediction",
+    "local-commit",
+    "copied-commit",
+    "validation-commit",
+  ] as const) {
+    const validating = invalidation === "validation-commit";
+    const copy = invalidation === "copied-commit" || validating;
+    const predicted = invalidation === "callback-prediction";
+    const override = invalidation === "callback-commit" || predicted;
+    const localCommit = invalidation === "local-commit" || copy || override;
+    const layerIds: string[] = [];
+
+    class RecordingCache extends GraphQLNativeOptimismCache {
+      override recordOptimisticTransaction(
+        update: Parameters<GraphQLNativeOptimismCache["recordOptimisticTransaction"]>[0],
+        id: string,
+      ): void {
+        layerIds.push(id);
+
+        if (invalidation === "occupied-layer") {
+          // Occupy the actual ID Apollo selected, independent of its internal counter.
+          this.batch({
+            optimistic: id,
+            update(target) {
+              target.writeQuery({
+                query: serverStateDocument,
+                variables: {},
+                data: { state: { revision: 98, writes: ["application"] } },
+              });
+            },
+          });
+        }
+
+        super.recordOptimisticTransaction(update, id);
+      }
+    }
+
+    const cache =
+      invalidation === "watch-failure" ||
+      invalidation === "occupied-layer" ||
+      invalidation === "reused-layer" ||
+      predicted
+        ? new RecordingCache()
+        : new GraphQLNativeOptimismCache();
+    const client = createGraphQLClient({
+      link: new HttpLink({ uri: fixture.graphqlUrl }),
+      nativeCache: { cache },
+    });
+
+    clients.push(client);
+    const actualClient = new ApolloClient({
+      cache,
+      link: new HttpLink({ uri: fixture.graphqlUrl }),
+      queryDeduplication: false,
+    });
+
+    clients.push(actualClient);
+
+    const key = "q226-inactive-" + invalidation;
+    const checking = Promise.withResolvers<void>();
+    const releaseValidation = Promise.withResolvers<void>();
+    let heldValidation = false;
+    const output: StandardSchemaV1<
+      GraphQLResult<ServerStateData>,
+      GraphQLResult<ServerStateData>
+    > = {
+      "~standard": {
+        version: 1,
+        vendor: "graphql-watch",
+        validate(input) {
+          const value = input as GraphQLResult<ServerStateData>;
+
+          if (!heldValidation && value.data?.state.revision === -4) {
+            heldValidation = true;
+            checking.resolve();
+
+            return releaseValidation.promise.then(() => ({ value }));
+          }
+
+          return { value };
+        },
+      },
+    };
+    const state = client.query({
+      name: "graphql.native-optimism.inactive-state-" + invalidation,
+      document: serverStateDocument,
+      ...(validating ? { validation: { output } } : {}),
+      key: () => key,
+    });
+    const queryGate =
+      copy || override ? "confirm-full-query-" + invalidation : "confirm-full-query";
+    const variables: ServerStateVariables = localCommit
+      ? { gateId: queryGate, holdGate: true }
+      : {};
+    const select = (_input: WriteAtGateVariables): ServerStateVariables => variables;
+    const source = client.mutation({
+      name: "graphql.native-optimism.inactive-write-" + invalidation,
+      document: writeAtGateDocument,
+      errorPolicy: "none",
+      affects: [affects(state, { select, on: "revalidate" })],
+    });
+    const updates: Array<{
+      target: ApolloCache;
+      result: ServerStateData["state"];
+      write: {
+        query: typeof serverStateDocument;
+        variables: ServerStateVariables;
+        data: ServerStateData;
+      };
+    }> = [];
+    const actualUpdate: NonNullable<
+      ApolloClient.MutateOptions<WriteAtGateData, WriteAtGateVariables>["update"]
+    > = (target, result) => {
+      const actualState = result.data?.writeAtGate;
+
+      if (actualState === undefined) return;
+
+      if (invalidation === "skipped-layer" && actualState.revision === -7) {
+        const before = target.readQuery({
+          query: serverStateDocument,
+          variables,
+          optimistic: true,
+        });
+
+        if (!before) throw new Error("The earlier callback lost its Query");
+
+        target.writeQuery({
+          query: serverStateDocument,
+          variables,
+          data: {
+            state: {
+              revision: before.state.revision + 1,
+              writes: [...before.state.writes, ...actualState.writes],
+            },
+          },
+        });
+
+        return;
+      }
+
+      if (predicted && actualState.revision === -3) {
+        target.writeQuery({
+          query: serverStateDocument,
+          variables,
+          data: { state: actualState, gate: "prediction" },
+        });
+
+        return;
+      }
+
+      // Only the callback can change the sibling field here. The mutation returns state alone.
+      const data: ServerStateData = { state: actualState };
+      const write = {
+        query: serverStateDocument,
+        variables: copy || override ? variables : {},
+        data,
+      };
+
+      if (copy) {
+        const current = target.readQuery({
+          query: serverStateDocument,
+          variables,
+          optimistic: false,
+        });
+
+        if (!current?.gate) throw new Error("The Apollo callback needs the original cached gate");
+
+        write.data = { ...current, state: actualState };
+      } else if (override) {
+        write.data = {
+          state: { ...actualState, revision: -2 },
+          gate: "callback-only",
+        };
+      }
+
+      if (localCommit) updates.push({ target, result: actualState, write });
+
+      target.writeQuery(write);
+    };
+    const confirming = Promise.withResolvers<void>();
+    const allowCompletion = Promise.withResolvers<void>();
+    let selectedQuery: object | undefined;
+    const driver =
+      invalidation === "reused-layer"
+        ? createGraphQLNativeOptimismDirectCacheDriver({
+            source,
+            cache,
+            client: actualClient,
+            options: { update: actualUpdate },
+            optimistic(target, input) {
+              target.writeQuery({
+                query: serverStateDocument,
+                variables: {},
+                data: { state: { revision: 99, writes: [input.id] } },
+              });
+            },
+          })
+        : createGraphQLNativeOptimismApolloDriver({
+            source,
+            cache,
+            client: actualClient,
+            options: {
+              update: actualUpdate,
+              ...(override
+                ? {
+                    onQueryUpdated(query: object) {
+                      if (query !== selectedQuery) return false;
+
+                      if (predicted)
+                        expect(() => cache.restore(cache.extract(false))).toThrow(
+                          "Cannot replace the cache during a cache transaction",
+                        );
+
+                      confirming.resolve();
+                      return allowCompletion.promise;
+                    },
+                  }
+                : {}),
+              ...(invalidation === "skipped-layer"
+                ? {
+                    optimisticResponse(
+                      input: WriteAtGateVariables,
+                      { IGNORE }: { IGNORE: IgnoreModifier },
+                    ) {
+                      return input.id === "pending-before-skip"
+                        ? { writeAtGate: { revision: -7, writes: [input.id] } }
+                        : IGNORE;
+                    },
+                  }
+                : {}),
+              ...(predicted
+                ? { optimisticResponse: { writeAtGate: { revision: -3, writes: ["prediction"] } } }
+                : {}),
+              ...(invalidation === "watch-failure" || invalidation === "occupied-layer"
+                ? { optimisticResponse: { writeAtGate: { revision: 99, writes: ["unconfirmed"] } } }
+                : {}),
+            },
+          });
+    const writer = createGraphQLNativeOptimismWriter({
+      cache,
+      source,
+      effect: { query: state, select },
+      name: "graphql.native-optimism.inactive-writer-" + invalidation,
+      driver,
+    });
+    const contract = defineContract({
+      namespace: "graphql-native-optimism-inactive-" + invalidation,
+      operations: { state, source, carrier: writer.definition },
+    });
+    const graph = createGraphQLNativeOptimismGraph({ contract });
+
+    graphs.add(graph);
+    const binding: {
+      view?: ReturnType<ImportedApi<typeof contract>["state"]>;
+      cohort?: ReturnType<typeof createPassiveQueryObservationCohort>;
+    } = {};
+    const mounted = mountQueryOwners([
+      (consumer) => {
+        const api = bindOwner(consumer, graph, contract);
+
+        if (invalidation !== "resumed-park") {
+          binding.view = api.state(variables);
+          return;
+        }
+
+        binding.cohort = createPassiveQueryObservationCohort(consumer);
+        binding.view = prepareResumeQuery(
+          consumer,
+          Object.freeze({ kind: "query", id: "graphql/state" }),
+          () => api.state({}),
+          binding.cohort,
+        );
+      },
+    ]);
+    const owner = mounted.owners[0];
+    const stateView = binding.view;
+
+    if (!owner || !stateView)
+      throw new Error("Expected the inactive control to bind a real mounted owner");
+
+    if (binding.cohort) {
+      const cohort = binding.cohort;
+      const server = createGraphQLNativeOptimismGraph({ contract });
+      const codec: RequiredTransferCodec = {
+        encodeValue: (value) => JSON.stringify(value),
+        decodeValue: (value) => JSON.parse(String(value)),
+        encodeFailure() {
+          throw new Error("Unexpected Query capture failure");
+        },
+        decodeFailure() {
+          throw new Error("Unexpected Query adoption failure");
+        },
+      };
+
+      try {
+        const seed = server.api.state({});
+
+        await seed.ready;
+        expect(seed.status.get()).toBe("ready");
+        const capture = prepareRequiredTransferCapture({
+          graphs: [server],
+          roots: [{ source: seed.status, construction: captureReactiveConstruction(seed.status) }],
+          codec,
+        });
+        const sender = capture.seal();
+
+        if (!sender) {
+          capture.discard();
+          throw new Error("Could not seal the original GraphQL Query");
+        }
+
+        sender.publish();
+        sender.notifications.deliver();
+        const source = prepareQueryResumeSource(owner, stateView);
+
+        if (!source?.preparationDelivered) throw new Error("Missing passive Query delivery");
+        await source.preparationDelivered;
+        const prepared = source.snapshot();
+        const passive = prepared.passivePreparation;
+
+        if (!prepared.primaryWatch || !passive?.activate)
+          throw new Error("Missing the registered passive Watch");
+
+        const claim = passive.prepareSourceClaim("raw");
+        const outcome = prepareAdoptedQueryOutcome(owner, stateView, {
+          phase: "acquired",
+          hasFailure: false,
+        });
+        const publication = composePassiveQueryObservationPublication(cohort);
+
+        expect(capture.image.callers).toHaveLength(1);
+        expect(capture.image.stores[0]?.hasValue).toBe(true);
+        const adoption = prepareRequiredTransferAdoption(capture.image, {
+          graphs: [graph],
+          sources: capture.image.callers.map(({ slot }) => ({ slot, claim })),
+          reactive: [],
+          mappedStateWrites: [],
+          codec,
+        });
+
+        try {
+          passive.recheck();
+          outcome.recheck();
+          publication.recheck();
+          const receiver = adoption.seal();
+
+          if (!receiver) throw new Error("Could not seal the resumed GraphQL Query");
+          const deliver = bindRawWatchNotificationDelivery(cohort, receiver.notifications);
+
+          receiver.publish();
+          publication.publish();
+          passive.publish();
+          outcome.publish();
+          deliver();
+          passive.activate();
+          await Promise.all([adoption.retired, passive.retired]);
+          expect(Object.is(stateView.source, claim.store)).toBe(true);
+          expect(stateView.source?.value.get()).toEqual(seed.value.get());
+        } finally {
+          adoption.discard();
+        }
+      } finally {
+        discardPassiveQueryObservationCohort(cohort);
+        await server.retire();
+      }
+    }
+
+    if (localCommit) {
+      await waitForGate(fixture, queryGate, "started");
+
+      await controlRequest(fixture, "release?gate=" + queryGate, "POST");
+    }
+
+    await stateView.ready;
+    const enrolledSource = stateView.source;
+
+    if (enrolledSource === undefined) throw new Error("The inactive control has no Query source");
+    const rawStore = graph.api.state(variables);
+
+    await Promise.all([rawStore.ready, stateView.ready]);
+
+    if (invalidation === "resumed-park") {
+      expect(enrolledSource.value).not.toBe(rawStore.value);
+      expect(queryStoreLifetime(enrolledSource).isCurrent()).toBe(true);
+      expect(enrolledSource.value.get()).toEqual(rawStore.value.get());
+    } else expect(enrolledSource.value).toBe(rawStore.value);
+
+    const rawInitial = rawStore.value.get()?.data?.state;
+
+    if (rawInitial === undefined)
+      throw new Error("The invalidation control has no actual raw seed");
+
+    cache.writeQuery({
+      query: serverStateDocument,
+      variables,
+      data: localCommit ? rawStore.value.get()!.data! : { state: rawInitial },
+    });
+    const enrollment = await enrollGraphQLNativeOptimismQuery(
+      graph,
+      owner,
+      contract,
+      "state",
+      cache,
+      enrolledSource,
+    );
+    const registered = writer.register(
+      graph,
+      owner,
+      contract,
+      { source: "source", carrier: "carrier", query: "state" },
+      enrollment,
+    );
+    const operationId = "inactive-" + invalidation;
+
+    if (localCommit) {
+      const initial = "released:" + queryGate;
+
+      expect(rawStore.value.get()?.data?.gate).toBe(initial);
+
+      const committed: ServerStateData[] = [];
+      const cacheBases: Array<{
+        data: ServerStateData;
+        update: (typeof updates)[number] | undefined;
+      }> = [];
+      const stops: Array<() => void> = [];
+      const controller = new AbortController();
+      let operation: Awaited<ReturnType<typeof registered.prepare>>["operation"] | undefined;
+      const failures: unknown[] = [];
+
+      try {
+        if (override) {
+          // Apollo waits for onQueryUpdated before settling the original mutation.
+          const query = actualClient.watchQuery({
+            query: serverStateDocument,
+            variables,
+            fetchPolicy: "cache-first",
+          });
+          const subscribed = Promise.withResolvers<void>();
+
+          selectedQuery = query;
+          const subscription = query.subscribe({
+            next(value) {
+              if (value.data?.gate === initial) subscribed.resolve();
+            },
+            error: subscribed.reject,
+          });
+
+          stops.push(() => subscription.unsubscribe());
+          await bounded(subscribed.promise);
+        }
+
+        stops.push(
+          observeQueryCommits(rawStore, (snapshot) => {
+            if (snapshot.hasValue && snapshot.value.data) committed.push(snapshot.value.data);
+          }),
+        );
+        stops.push(
+          cache.watch<ServerStateData, ServerStateVariables>({
+            query: serverStateDocument,
+            variables,
+            optimistic: false,
+            immediate: false,
+            callback(diff) {
+              if (diff.complete) cacheBases.push({ data: diff.result, update: updates.at(-1) });
+            },
+          }),
+        );
+
+        const waiting = { revision: -4, writes: ["before-admission"] };
+
+        if (validating) {
+          // Start checking a cache change before the shared mutation joins.
+          cache.writeQuery({
+            query: serverStateDocument,
+            variables,
+            data: { state: waiting, gate: initial },
+          });
+
+          await bounded(checking.promise);
+        }
+
+        const prepared = await registered.prepare(
+          { id: operationId },
+          { abortSignal: controller.signal },
+        );
+
+        operation = prepared.operation;
+        const execution = prepared.start();
+        const completion = Promise.allSettled([
+          execution.actual,
+          execution.result,
+          execution.raw,
+          execution.retirement,
+        ] as const);
+
+        if (!execution.actual || !execution.retirement)
+          throw new Error("The confirmation control needs a real Apollo mutation and cleanup");
+
+        let retired = false;
+        let settled = false;
+
+        if (override) {
+          const markRetired = () => {
+            retired = true;
+          };
+          const markSettled = () => {
+            settled = true;
+          };
+
+          void execution.retirement.then(markRetired, markRetired);
+          void execution.actual.then(markSettled, markSettled);
+        }
+
+        const held = await waitForGate(fixture, operationId, "started");
+
+        expect(held.started).toBe(1);
+
+        rawStore.update((current) => {
+          if (!current?.data?.state) throw new Error("The enrolled Query lost its committed state");
+
+          return {
+            ...current,
+            data: {
+              ...current.data,
+              state: { ...current.data.state, revision: -1 },
+              gate: "local-only",
+            },
+          };
+        });
+
+        expect(committed.at(-1)).toMatchObject({ state: { revision: -1 }, gate: "local-only" });
+        expect(stateView.value()?.data).toMatchObject(
+          predicted
+            ? { state: { revision: -3 }, gate: "prediction" }
+            : { state: { revision: -1 }, gate: "local-only" },
+        );
+        expect(
+          cache.readQuery({ query: serverStateDocument, variables, optimistic: false }),
+        ).toMatchObject({ state: validating ? waiting : rawInitial, gate: initial });
+
+        if (validating) {
+          releaseValidation.resolve();
+
+          await bounded(
+            observed(
+              () => stateView.value()?.data?.state.writes,
+              (writes) => writes?.[0] === "before-admission",
+            ),
+          );
+          expect(committed.at(-1)).toMatchObject({
+            state: { revision: -1, writes: ["before-admission"] },
+            gate: "local-only",
+          });
+          expect(committed.some((data) => data.state.revision === -4)).toBe(false);
+        }
+
+        await controlRequest(fixture, "release?gate=" + operationId, "POST");
+
+        if (override) {
+          await bounded(confirming.promise);
+          await bounded(
+            observed(
+              () => stateView.value()?.data?.gate,
+              (gate) => gate === "callback-only",
+            ),
+          );
+          expect(committed.at(-1)).toMatchObject({
+            state: { revision: -2 },
+            gate: "callback-only",
+          });
+          expect(settled).toBe(false);
+          expect(retired).toBe(false);
+
+          rawStore.update((current) => {
+            if (!current?.data) throw new Error("The confirmed Query must still be present");
+
+            return { ...current, data: { ...current.data, gate: "after-confirmation" } };
+          });
+
+          expect(committed.at(-1)?.gate).toBe("after-confirmation");
+          await bounded(
+            observed(
+              () => stateView.value()?.data?.gate,
+              (gate) => gate === "after-confirmation",
+            ),
+          );
+          expect(
+            cache.readQuery({ query: serverStateDocument, variables, optimistic: false })?.gate,
+          ).toBe("callback-only");
+          expect(settled).toBe(false);
+          expect(retired).toBe(false);
+          const watch = prepareQueryResumeSource(owner, stateView)?.snapshot().primaryWatch;
+
+          if (!watch) throw new Error("The edited Query has no transfer check");
+
+          expect(() => watch.prepareTransferCheck()).toThrow(
+            "The observed Query has unresolved or changed mutation work",
+          );
+
+          if (predicted) {
+            const [id] = layerIds;
+
+            if (!id) throw new Error("The client supplied no layer name");
+
+            let reused = false;
+
+            expect(() =>
+              cache.recordOptimisticTransaction(() => {
+                reused = true;
+              }, id),
+            ).toThrow("The Apollo layer must have a unique identity");
+            expect(reused).toBe(false);
+          }
+
+          allowCompletion.resolve();
+        }
+
+        // The mutation supplies state only. The complete Query is still held by the server.
+        const refresh = await waitForGate(fixture, queryGate, "started", 2);
+
+        expect(refresh).toMatchObject({ started: 2, completed: 1, pending: true });
+
+        const actual = await bounded(execution.actual);
+        const confirmed = actual?.data?.writeAtGate;
+
+        if (!confirmed) throw new Error("The mutation supplied no confirmed state");
+
+        expect(confirmed.writes).toContain(operationId);
+        expect(updates).toHaveLength(1);
+
+        const [confirmedUpdate] = updates;
+
+        expect(confirmedUpdate!.target).toBe(cache);
+        expect(confirmedUpdate!.result).toEqual(confirmed);
+        expect(confirmedUpdate!.write.query).toBe(serverStateDocument);
+        expect(confirmedUpdate!.write.variables).toStrictEqual(copy || override ? variables : {});
+
+        const expectedState = override ? { ...confirmed, revision: -2 } : confirmed;
+        const apolloGate = override ? "callback-only" : initial;
+        const localGate = override ? "after-confirmation" : "local-only";
+
+        expect(confirmed.revision).not.toBe(-2);
+        expect(confirmedUpdate!.write.data.state).toEqual(expectedState);
+
+        if (!override) expect(confirmedUpdate!.write.data.state).toBe(confirmedUpdate!.result);
+
+        expect(Object.hasOwn(confirmedUpdate!.write.data, "gate")).toBe(copy || override);
+
+        if (copy || override) expect(confirmedUpdate!.write.data.gate).toBe(apolloGate);
+
+        expect(cacheBases.at(-1)?.update).toBe(confirmedUpdate);
+        expect(cacheBases.at(-1)?.data).toMatchObject({ state: expectedState, gate: apolloGate });
+        expect(
+          cache.readQuery({ query: serverStateDocument, variables, optimistic: false }),
+        ).toMatchObject({
+          state: expectedState,
+          gate: apolloGate,
+        });
+        expect(committed.at(-1)).toMatchObject({ state: expectedState, gate: localGate });
+        expect(stateView.value()?.data).toMatchObject({ state: expectedState, gate: localGate });
+
+        // The full response now explicitly supplies gate as well as state.
+        await controlRequest(fixture, "release?gate=" + queryGate, "POST");
+
+        const outcomes = await bounded(completion);
+
+        for (const outcome of outcomes) if (outcome.status === "rejected") throw outcome.reason;
+
+        expect(execution.retirementFailure).toBeUndefined();
+        expect(updates).toHaveLength(1);
+        expect(queryStoreLifetime(rawStore).isCurrent()).toBe(true);
+        expect(stateView.source?.value).toBe(rawStore.value);
+        expect((await bounded(stateView.ready))?.data).toMatchObject({
+          state: confirmed,
+          gate: initial,
+        });
+        expect(committed.at(-1)).toMatchObject({ state: confirmed, gate: initial });
+
+        if (predicted) {
+          const [id] = layerIds;
+
+          if (!id) throw new Error("The completed mutation lost its layer name");
+
+          let reused = false;
+
+          cache.recordOptimisticTransaction(() => {
+            reused = true;
+          }, id);
+          expect(reused).toBe(true);
+          cache.removeOptimistic(id);
+        }
+
+        if (invalidation === "copied-commit") {
+          // The writer has retired. An ordinary explicit cache write takes effect in full.
+          rawStore.update((current) => {
+            if (!current?.data) throw new Error("The refreshed Query is absent");
+
+            return { ...current, data: { ...current.data, gate: "after-retirement" } };
+          });
+
+          expect(stateView.value()?.data?.gate).toBe("after-retirement");
+
+          const ordinary = { ...confirmed, revision: -5 };
+
+          cache.writeQuery({
+            query: serverStateDocument,
+            variables,
+            data: { state: ordinary, gate: initial },
+          });
+
+          await bounded(
+            observed(
+              () => stateView.value()?.data?.state.revision,
+              (revision) => revision === -5,
+            ),
+          );
+          expect(cacheBases.at(-1)?.data).toMatchObject({ state: ordinary, gate: initial });
+          expect(committed.at(-1)).toMatchObject({ state: ordinary, gate: initial });
+          expect(stateView.value()?.data?.gate).toBe(initial);
+        }
+
+        const stateAfter = await readFixtureState(fixture);
+
+        for (const [id, count] of [
+          [operationId, 1],
+          [queryGate, 2],
+        ] as const)
+          expect(stateAfter.gates.find((gate) => gate.id === id)).toMatchObject({
+            started: count,
+            completed: count,
+            pending: false,
+          });
+      } catch (cause) {
+        failures.push(cause);
+      }
+
+      allowCompletion.resolve();
+      releaseValidation.resolve();
+
+      for (const stop of stops.reverse()) {
+        try {
+          stop();
+        } catch (cause) {
+          failures.push(cause);
+        }
+      }
+
+      if (failures.length) {
+        controller.abort();
+
+        try {
+          const current = await readFixtureState(fixture);
+
+          for (const gate of current.gates)
+            if (gate.pending && (gate.id === operationId || gate.id === queryGate))
+              await controlRequest(fixture, "release?gate=" + gate.id, "POST");
+        } catch (cause) {
+          failures.push(cause);
+        }
+
+        try {
+          if (operation)
+            await bounded(
+              Promise.allSettled([
+                operation.actual,
+                operation.result,
+                operation.raw,
+                operation.retirement,
+              ]),
+            );
+        } catch (cause) {
+          failures.push(cause);
+        }
+
+        if (failures.length === 1) throw failures[0];
+
+        throw new AggregateError(failures, "Concurrent confirmation and cleanup failed");
+      }
+
+      continue;
+    }
+
+    if (invalidation === "skipped-layer") {
+      const earlier = "pending-before-skip";
+      const abortEarlier = new AbortController();
+      const abortLater = new AbortController();
+      const visible = () =>
+        cache.readQuery({ query: serverStateDocument, variables, optimistic: true })?.state;
+      const failures: unknown[] = [];
+      const issued: Array<Awaited<ReturnType<typeof registered.prepare>>["operation"]> = [];
+
+      try {
+        const pendingEdit = await registered.prepare(
+          { id: earlier },
+          { abortSignal: abortEarlier.signal },
+        );
+
+        issued.push(pendingEdit.operation);
+
+        const first = pendingEdit.start();
+        const pending = Promise.allSettled([
+          first.actual,
+          first.result,
+          first.raw,
+          first.retirement,
+        ] as const);
+
+        if (!first.actual || !first.retirement) throw new Error("Missing the pending operation");
+
+        await waitForGate(fixture, earlier, "started");
+        expect(visible()?.writes).toEqual([...rawInitial.writes, earlier]);
+
+        const confirmingEdit = await registered.prepare(
+          { id: operationId },
+          { abortSignal: abortLater.signal },
+        );
+
+        issued.push(confirmingEdit.operation);
+
+        const second = confirmingEdit.start();
+        const completion = Promise.allSettled([
+          second.actual,
+          second.result,
+          second.raw,
+          second.retirement,
+        ] as const);
+
+        if (!second.actual || !second.retirement)
+          throw new Error("Missing the confirming operation");
+
+        await waitForGate(fixture, operationId, "started");
+        expect(visible()?.writes).toEqual([...rawInitial.writes, earlier]);
+
+        await controlRequest(fixture, "release?gate=" + operationId, "POST");
+        const outcomes = await bounded(completion);
+
+        for (const outcome of outcomes) if (outcome.status === "rejected") throw outcome.reason;
+
+        const confirmed = (await second.actual).data?.writeAtGate;
+
+        if (!confirmed) throw new Error("The second operation supplied no state");
+
+        expect(confirmed.writes).toEqual([...rawInitial.writes, operationId]);
+        expect(
+          cache.readQuery({ query: serverStateDocument, variables, optimistic: false })?.state,
+        ).toEqual(confirmed);
+        expect(visible()?.writes).toEqual([...confirmed.writes, earlier]);
+        expect(stateView.value()?.data?.state.writes).toEqual([...confirmed.writes, earlier]);
+
+        abortEarlier.abort(new DOMException("Cancel the earlier edit", "AbortError"));
+        const [actual, result, raw, retired] = await bounded(pending);
+
+        if (actual.status !== "rejected" || result.status !== "rejected")
+          throw new Error("The earlier operation did not cancel");
+
+        expect(result.reason).toBe(actual.reason);
+        expect(raw.status).toBe("rejected");
+        expect(retired.status).toBe("fulfilled");
+        expect(visible()).toEqual(confirmed);
+        expect(stateView.value()?.data?.state).toEqual(confirmed);
+      } catch (cause) {
+        failures.push(cause);
+      }
+
+      if (failures.length) {
+        abortEarlier.abort();
+        abortLater.abort();
+
+        const join = Promise.allSettled(
+          issued.flatMap((entry) => [entry.actual, entry.result, entry.raw, entry.retirement]),
+        );
+
+        try {
+          const current = await readFixtureState(fixture);
+
+          for (const gate of current.gates) {
+            if (!gate.pending || (gate.id !== earlier && gate.id !== operationId)) continue;
+
+            try {
+              await controlRequest(fixture, "release?gate=" + gate.id, "POST");
+            } catch (cause) {
+              failures.push(cause);
+            }
+          }
+        } catch (cause) {
+          failures.push(cause);
+        }
+
+        try {
+          await bounded(join);
+        } catch (cause) {
+          failures.push(cause);
+        }
+
+        if (failures.length === 1) throw failures[0];
+
+        throw new AggregateError(failures, "Skipped prediction and cleanup failed");
+      }
+
+      continue;
+    }
+
+    if (invalidation === "reused-layer") {
+      const watch = prepareQueryResumeSource(owner, stateView)?.snapshot().primaryWatch;
+
+      if (!watch) throw new Error("The mounted Query has no transfer check");
+
+      const visible = () =>
+        cache.readQuery({ query: serverStateDocument, variables: {}, optimistic: true })?.state;
+      const base = () =>
+        cache.readQuery({ query: serverStateDocument, variables: {}, optimistic: false })?.state;
+
+      for (const mode of ["success", "fail", "reset", "restore"] as const) {
+        const outcome = mode === "fail" ? "fail" : "success";
+        const gate = operationId + "-" + mode;
+        const index = layerIds.length;
+        const priorBase = base();
+        const controller = new AbortController();
+        const prepared = await registered.prepare({ id: gate }, { abortSignal: controller.signal });
+        const started = prepared.operation;
+        const failures: unknown[] = [];
+
+        try {
+          const execution = prepared.start();
+
+          if (!started.raw) throw new Error("The writer did not retain its issued raw promise");
+
+          expect(execution.raw).toBe(started.raw);
+          expect(execution.actual).toBe(started.actual);
+          expect(execution.result).toBe(started.result);
+          expect(execution.retirement).toBe(started.retirement);
+        } catch (cause) {
+          failures.push(cause);
+          controller.abort(cause);
+        }
+
+        // The carrier can throw from start after issuing some of the original handles.
+        const completed = Promise.allSettled([
+          started.actual,
+          started.result,
+          started.raw,
+          started.retirement,
+        ] as const);
+        const replacement = { revision: 100, writes: ["later-" + gate] };
+
+        try {
+          if (!started.actual || !started.raw || !started.retirement)
+            throw new Error("The direct writer lost an execution or retirement promise");
+
+          const activity = await waitForGate(fixture, gate, "started");
+          const id = layerIds[index];
+
+          if (!id || layerIds.length !== index + 1)
+            throw new Error("Expected one original direct-cache transaction");
+
+          expect(activity.started).toBe(1);
+          expect(visible()).toEqual({ revision: 99, writes: [gate] });
+          let ran = false;
+
+          expect(() =>
+            cache.recordOptimisticTransaction(() => {
+              ran = true;
+            }, id),
+          ).toThrow("The Apollo layer must have a unique identity");
+          expect(ran).toBe(false);
+          expect(visible()).toEqual({ revision: 99, writes: [gate] });
+
+          if (mode === "reset") await cache.reset();
+          else if (mode === "restore") cache.restore(cache.extract(false));
+          else cache.removeOptimistic(id);
+
+          const remaining = mode === "reset" ? undefined : priorBase;
+
+          expect(visible()).toEqual(remaining);
+          cache.recordOptimisticTransaction((target) => {
+            target.writeQuery({
+              query: serverStateDocument,
+              variables: {},
+              data: { state: replacement },
+            });
+          }, id);
+          expect(visible()).toEqual(replacement);
+          expect(base()).toEqual(remaining);
+          expect(() => watch.prepareTransferCheck()).toThrow(
+            "The observed Query has unresolved or changed mutation work",
+          );
+        } catch (cause) {
+          failures.push(cause);
+        }
+
+        try {
+          await controlRequest(fixture, "release?gate=" + gate + "&outcome=" + outcome, "POST");
+        } catch (cause) {
+          failures.push(cause);
+          controller.abort(cause);
+        }
+
+        let timer: ReturnType<typeof setTimeout> | undefined;
+
+        try {
+          const [actual, result, raw, cleanup] = await Promise.race([
+            completed,
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(
+                () => reject(new Error("The direct writer did not retire")),
+                5_000,
+              );
+            }),
+          ]);
+          const expected = outcome === "success" ? "fulfilled" : "rejected";
+
+          expect(actual.status).toBe(expected);
+          expect(result.status).toBe(expected);
+          expect(raw.status).toBe(expected);
+          expect(cleanup.status).toBe("fulfilled");
+          expect(started.retirementFailure).toBeUndefined();
+          expect(visible()).toEqual(replacement);
+
+          if (actual.status === "fulfilled") {
+            expect(actual.value?.data?.writeAtGate?.writes).toContain(gate);
+            expect(base()).toEqual(actual.value?.data?.writeAtGate);
+          } else {
+            if (result.status !== "rejected") throw new Error("A failed mutation resolved");
+
+            expect(result.reason).toBe(actual.reason);
+            expect(base()).toEqual(priorBase);
+          }
+        } catch (cause) {
+          failures.push(cause);
+          controller.abort(cause);
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+        }
+
+        try {
+          const id = layerIds[index];
+
+          if (id) cache.removeOptimistic(id);
+
+          expect(visible()).toEqual(base());
+        } catch (cause) {
+          failures.push(cause);
+        }
+
+        if (failures.length === 1) throw failures[0];
+
+        if (failures.length)
+          throw new AggregateError(failures, "Direct-cache layer reuse and cleanup failed");
+      }
+
+      continue;
+    }
+
+    if (invalidation === "occupied-layer") {
+      const watch = prepareQueryResumeSource(owner, stateView)?.snapshot().primaryWatch;
+
+      if (!watch) throw new Error("The mounted Query has no transfer check");
+
+      const before = watch.prepareTransferCheck();
+      const pending = "The observed Query has unresolved or changed mutation work";
+
+      try {
+        const started = (await registered.prepare({ id: operationId })).start();
+
+        if (!started.actual || !started.retirement)
+          throw new Error("Missing the refused Apollo mutation or its cleanup");
+
+        const completion = Promise.allSettled([
+          started.actual,
+          started.result,
+          started.raw,
+          started.retirement,
+        ]);
+
+        expect(() => watch.prepareTransferCheck()).toThrow(pending);
+        const outcomes = await completion;
+        const cause = started.retirementFailure?.cause;
+
+        expect(cause).toBeInstanceOf(TypeError);
+        expect(cause).toHaveProperty("message", "The Apollo layer must have a unique identity");
+
+        for (const outcome of outcomes) {
+          if (outcome.status !== "rejected") throw new Error("Expected an Apollo ID collision");
+
+          expect(outcome.reason).toBe(cause);
+        }
+
+        expect(layerIds).toHaveLength(1);
+        expect((await readFixtureState(fixture)).gates.map(({ id }) => id)).not.toContain(
+          operationId,
+        );
+        expect(
+          cache.readQuery({ query: serverStateDocument, variables: {}, optimistic: true })?.state
+            .writes,
+        ).toEqual(["application"]);
+        expect(
+          cache.readQuery({ query: serverStateDocument, variables: {}, optimistic: false })?.state
+            .writes,
+        ).toEqual(rawInitial.writes);
+        expect(before).toThrow(pending);
+        watch.recheck();
+        watch.prepareTransferCheck()();
+      } finally {
+        for (const id of layerIds) cache.removeOptimistic(id);
+      }
+
+      continue;
+    }
+
+    if (invalidation === "watch-failure") {
+      const watch = prepareQueryResumeSource(owner, stateView)?.snapshot().primaryWatch;
+
+      if (!watch) throw new Error("The mounted Query has no transfer check");
+
+      watch.recheck();
+      const before = watch.prepareTransferCheck();
+      const cause = new Error("watch failed during optimistic recording");
+      let removed = false;
+
+      subscriptions.push(() => {
+        if (removed) return;
+
+        for (const layer of layerIds) cache.removeOptimistic(layer);
+      });
+
+      const stop = cache.watch({
+        query: serverStateDocument,
+        variables: {},
+        optimistic: true,
+        immediate: false,
+        callback(diff) {
+          if (diff.complete && diff.result.state?.writes.includes("unconfirmed")) throw cause;
+        },
+      });
+
+      try {
+        const started = (await registered.prepare({ id: operationId })).start();
+
+        if (!started.actual || !started.retirement)
+          throw new Error("Missing the actual mutation or its cleanup");
+
+        const outcomes = await Promise.allSettled([
+          started.actual,
+          started.result,
+          started.raw,
+          started.retirement,
+        ]);
+
+        for (const outcome of outcomes) {
+          if (outcome.status !== "rejected") throw new Error("Expected original watch failure");
+
+          expect(outcome.reason).toBe(cause);
+        }
+
+        expect(started.retirementFailure?.cause).toBe(cause);
+        expect(
+          cache.readQuery({ query: serverStateDocument, variables: {}, optimistic: true })?.state
+            .writes,
+        ).toEqual(["unconfirmed"]);
+        expect(
+          cache.readQuery({ query: serverStateDocument, variables: {}, optimistic: false })?.state
+            .writes,
+        ).toEqual(rawInitial.writes);
+        expect((await readFixtureState(fixture)).gates.map(({ id }) => id)).not.toContain(
+          operationId,
+        );
+
+        const [id] = layerIds;
+
+        if (!id || layerIds.length !== 1) throw new Error("Expected one actual Apollo layer");
+
+        const pending = "The observed Query has unresolved or changed mutation work";
+
+        expect(() => watch.prepareTransferCheck()).toThrow(pending);
+
+        cache.removeOptimistic("other-" + id);
+        expect(() => watch.prepareTransferCheck()).toThrow(pending);
+
+        cache.batch({
+          optimistic: false,
+          update(target) {
+            target.removeOptimistic(id);
+          },
+        });
+
+        expect(
+          cache.readQuery({ query: serverStateDocument, variables: {}, optimistic: true })?.state
+            .writes,
+        ).toEqual(["unconfirmed"]);
+        expect(() => watch.prepareTransferCheck()).toThrow(pending);
+
+        cache.removeOptimistic(id);
+        removed = true;
+
+        expect(
+          cache.readQuery({ query: serverStateDocument, variables: {}, optimistic: true })?.state
+            .writes,
+        ).toEqual(rawInitial.writes);
+        expect(before).toThrow(pending);
+        watch.recheck();
+        const after = watch.prepareTransferCheck();
+
+        after();
+        expect(started.retirementFailure?.cause).toBe(cause);
+        await expect(started.retirement).rejects.toBe(cause);
+        await expect(started.actual).rejects.toBe(cause);
+      } finally {
+        stop();
+      }
+
+      continue;
+    }
+
+    const prepared = await registered.prepare({ id: operationId });
+    const heldId = "held-" + invalidation;
+    const heldPrepared = await registered.prepare({ id: heldId });
+    const heldExecution = heldPrepared.start();
+
+    if (heldExecution.actual === undefined)
+      throw new Error("The held external operation did not retain its actual Promise");
+
+    let actualState: "pending" | "fulfilled" | "rejected" = "pending";
+    const readActualState = (): "pending" | "fulfilled" | "rejected" => actualState;
+
+    void heldExecution.actual.then(
+      () => {
+        actualState = "fulfilled";
+      },
+      () => {
+        actualState = "rejected";
+      },
+    );
+    void heldExecution.result.catch(() => undefined);
+    void heldExecution.raw.catch(() => undefined);
+    expect("bound" in heldExecution).toBe(false);
+    const heldGate = await waitForGate(fixture, heldId, "started");
+
+    expect(heldGate.started).toBe(1);
+    expect(readActualState()).toBe("pending");
+
+    if (invalidation === "park" || invalidation === "resumed-park") owner.suspend();
+    else if (invalidation === "reset") await graph.reset();
+    else if (invalidation === "dispose") owner.dispose();
+    else
+      await mounted.control.replaceSecurity(mounted.control.generation, { kind: "none" }, () => {});
+
+    expect(() => prepared.start()).toThrow();
+
+    if (invalidation === "reset") {
+      await waitForGate(fixture, heldId, "aborted");
+      await expect(heldExecution.actual).rejects.toThrow();
+      expect(readActualState()).toBe("rejected");
+    } else {
+      expect(readActualState()).toBe("pending");
+    }
+
+    const gateWhileInvalidated = (await readFixtureState(fixture)).gates.find(
+      ({ id }) => id === heldId,
+    );
+
+    expect(gateWhileInvalidated).toMatchObject({
+      started: 1,
+      aborted: invalidation === "reset" ? 1 : 0,
+      pending: true,
+    });
+    const gateIds = (await readFixtureState(fixture)).gates.map(({ id }) => id);
+
+    expect(gateIds).not.toContain(operationId);
+
+    await controlRequest(fixture, "release?gate=" + heldId, "POST");
+    const completed = await waitForGate(fixture, heldId, "completed");
+    const lateCompletion =
+      invalidation === "reset" ? await waitForGate(fixture, heldId, "lateCompletion") : undefined;
+
+    expect(completed.completed).toBe(1);
+
+    if (invalidation === "reset") {
+      expect(lateCompletion?.lateCompletions).toBe(1);
+      expect(readActualState()).toBe("rejected");
+    } else {
+      const actualResult = await heldExecution.actual;
+
+      expect(readActualState()).toBe("fulfilled");
+      expect(actualResult.data?.writeAtGate.writes).toContain(heldId);
+    }
+
+    const serverAfterGate = await readFixtureState(fixture);
+
+    expect(serverAfterGate.gates.find(({ id }) => id === heldId)).toMatchObject({
+      started: 1,
+      aborted: invalidation === "reset" ? 1 : 0,
+      completed: 1,
+      lateCompletions: invalidation === "reset" ? 1 : 0,
+    });
+    expect(serverAfterGate.writes).toContain(heldId);
+    const cacheResult = cache.readQuery<ServerStateData, ServerStateVariables>({
+      query: serverStateDocument,
+      variables: {},
+    });
+
+    if (invalidation === "reset") expect(cacheResult?.state?.writes).not.toContain(heldId);
+    else expect(cacheResult?.state?.writes).toEqual(serverAfterGate.writes);
+
+    const outcomes = await Promise.allSettled([
+      heldExecution.actual,
+      heldExecution.result,
+      heldExecution.raw,
+    ]);
+
+    if (heldExecution.retirement === undefined)
+      throw new Error("The started operation did not retain retirement");
+
+    await heldExecution.retirement;
+    const [actualOutcome, sharedOutcome, rawOutcome] = outcomes;
+    const expectedActualOutcome = invalidation === "reset" ? "rejected" : "fulfilled";
+
+    expect(actualOutcome?.status).toBe(expectedActualOutcome);
+    expect(sharedOutcome?.status).toBe(expectedActualOutcome);
+    expect(rawOutcome?.status).toBe(expectedActualOutcome);
+  }
+});
+
+test("cache values use retained schemas, shared issues and ordered async validation without borrowing request authority", async () => {
+  const fixture = await startFixture();
+  const cache = new WatchedCache();
+  const client = createGraphQLClient({
+    link: new HttpLink({ uri: fixture.graphqlUrl }),
+    nativeCache: { cache },
+  });
+
+  clients.push(client);
+  const document = parse(
+    `query CacheEcho($value: String!) { echo(value: $value) }`,
+  ) as TypedDocumentNode<EchoData, ValueVariables>;
+  const schemaIssues: readonly StandardSchemaV1.Issue[] = [
+    { message: "cache echo is invalid", path: ["data", "echo"] },
+  ];
+  const processingCause = new Error("cache validator threw");
+  const slow = Promise.withResolvers<StandardSchemaV1.Result<string | undefined>>();
+  const slowStarted = Promise.withResolvers<void>();
+  const incomplete = Promise.withResolvers<StandardSchemaV1.Result<string | undefined>>();
+  const incompleteStarted = Promise.withResolvers<void>();
+  const disposalValidation = Promise.withResolvers<StandardSchemaV1.Result<string | undefined>>();
+  const disposalValidationStarted = Promise.withResolvers<void>();
+  const keys: string[] = [];
+  const diagnostics: unknown[] = [];
+  let inputValidations = 0;
+  const input: StandardSchemaV1<string, ValueVariables> = {
+    "~standard": {
+      version: 1,
+      vendor: "graphql-cache-test",
+      validate(value) {
+        inputValidations++;
+
+        return typeof value === "string"
+          ? { value: { value: value.trim() } }
+          : { issues: [{ message: "expected variables text" }] };
+      },
+    },
+  };
+  const output: StandardSchemaV1<GraphQLResult<EchoData>, string | undefined> = {
+    "~standard": {
+      version: 1,
+      vendor: "graphql-cache-test",
+      validate(value) {
+        const data =
+          typeof value === "object" && value !== null ? Reflect.get(value, "data") : undefined;
+        const echo =
+          typeof data === "object" && data !== null ? Reflect.get(data, "echo") : undefined;
+
+        if (typeof echo !== "string" || echo === "invalid") return { issues: schemaIssues };
+        if (echo === "fault") throw processingCause;
+
+        if (echo === "dispose-held") {
+          disposalValidationStarted.resolve();
+
+          return disposalValidation.promise;
+        }
+
+        if (echo === "slow") {
+          slowStarted.resolve();
+
+          return slow.promise;
+        }
+
+        if (echo === "incomplete-after") {
+          incompleteStarted.resolve();
+
+          return incomplete.promise;
+        }
+
+        return { value: echo === "undefined" ? undefined : echo };
+      },
+    },
+  };
+  const query = client.query({
+    name: "cache.schema",
+    document,
+    key: ({ value }) => {
+      keys.push(value);
+
+      return `cache-schema/${value}` as const;
+    },
+    validation: { input, output },
+    revalidateAfterMs: 60_000,
+  });
+  const contract = defineContract({ namespace: "graphql-cache-schema", operations: { query } });
+  const graph = createGraph({ contract, onUnobservedFault: (cause) => diagnostics.push(cause) });
+
+  graphs.add(graph);
+  const mounted = mountQueryOwners([() => undefined, () => undefined]);
+  const [firstOwner, secondOwner] = mounted.owners;
+
+  if (!firstOwner || !secondOwner) throw new Error("Expected two mounted schema consumers");
+
+  const first = bindOwner(firstOwner, graph, contract).query(" network ");
+  const second = bindOwner(secondOwner, graph, contract).query("network");
+
+  expect(await first.ready).toBe("network");
+  expect(await second.ready).toBe("network");
+  expect(inputValidations).toBe(2);
+  expect(keys.every((key) => key === "network")).toBe(true);
+
+  const source = first.source;
+  const secondSource = second.source;
+  const keyed = graph.at("cache-schema/network");
+
+  if (!source || !secondSource || !keyed)
+    throw new Error("Expected two acquired raw queries and their shared keyed Store");
+
+  expect(source).not.toBe(secondSource);
+  expect(Object.is(source.value, keyed.value)).toBe(true);
+  expect(Object.is(secondSource.value, keyed.value)).toBe(true);
+  expect(await source.ready).toMatchObject({ data: { echo: "network" } });
+  expect(await secondSource.ready).toBe(await source.ready);
+
+  const published: Array<string | undefined> = [];
+  const rawPublications: unknown[] = [];
+  const stopDisplay = subscribe(computed(first.value), (value) => published.push(value));
+
+  firstOwner.onRelease(stopDisplay);
+  subscriptions.push(
+    stopDisplay,
+    subscribe(keyed.value, (value) => rawPublications.push(value)),
+  );
+
+  const write = (echo: string): void => {
+    cache.writeQuery({ query: document, variables: { value: "network" }, data: { echo } });
+  };
+
+  write("valid");
+  await observed(first.value, (value) => value === "valid");
+  expect(keyed.value.get()).toStrictEqual({ data: { echo: "valid" } });
+  expect(second.value()).toBe("valid");
+  write("invalid");
+  const issue = await observed(first.observationIssue, (value) => value?.kind === "schema");
+
+  expect(second.observationIssue()).toBe(issue);
+
+  if (issue?.kind !== "schema") throw new Error("Expected the native shared schema issue");
+
+  expect(issue.issues).toBe(schemaIssues);
+  expect(first.value()).toBe("valid");
+  expect(keyed.value.get()).toStrictEqual({ data: { echo: "valid" } });
+  expect(rawPublications).not.toContainEqual({ data: { echo: "invalid" } });
+  await first.revalidate();
+  expect(first.observationIssue()).toBe(issue);
+  const originalReport = console.error;
+  const applicationDiagnostics: unknown[] = [];
+  const reporter = spyOn(console, "error").mockImplementation((...args) => {
+    if (args.length === 1 && args[0] === processingCause)
+      applicationDiagnostics.push(processingCause);
+    else Reflect.apply(originalReport, console, args);
+  });
+
+  try {
+    write("fault");
+    const fault = await observed(first.observationIssue, (value) => value?.kind === "processing");
+
+    if (fault?.kind !== "processing") throw new Error("Expected processing classification");
+
+    expect(fault.cause).toBe(processingCause);
+    expect(applicationDiagnostics).toHaveLength(1);
+    expect(applicationDiagnostics[0]).toBe(processingCause);
+    expect(diagnostics).not.toContain(processingCause);
+    expect(rawPublications).not.toContainEqual({ data: { echo: "fault" } });
+  } finally {
+    reporter.mockRestore();
+  }
+
+  write("recovered");
+  await observed(first.value, (value) => value === "recovered");
+  expect(first.observationIssue()).toBeUndefined();
+
+  write("slow");
+  await slowStarted.promise;
+  write("newer");
+  await observed(first.value, (value) => value === "newer");
+  slow.resolve({ value: "obsolete-slow" });
+  await readFixtureState(fixture);
+  expect(first.value()).toBe("newer");
+  expect(published.includes("obsolete-slow")).toBe(false);
+  expect(keyed.value.get()).toStrictEqual({ data: { echo: "newer" } });
+  expect(rawPublications).not.toContainEqual({ data: { echo: "slow" } });
+
+  write("incomplete-after");
+  await incompleteStarted.promise;
+  cache.evict({ id: "ROOT_QUERY", fieldName: "echo" });
+  incomplete.resolve({ value: "obsolete-before-missing" });
+  await readFixtureState(fixture);
+  expect(first.value()).toBe("newer");
+  expect(published.includes("obsolete-before-missing")).toBe(false);
+  expect(keyed.value.get()).toStrictEqual({ data: { echo: "newer" } });
+  expect(rawPublications).not.toContainEqual({ data: { echo: "incomplete-after" } });
+
+  write("undefined");
+  await observed(first.value, (value) => value === undefined);
+  expect(source.available.get()).toBe(true);
+  expect(source.value.get()).toStrictEqual({ data: { echo: "undefined" } });
+  expect(Object.is(await source.ready, source.value.get())).toBe(true);
+  expect(await first.ready).toBeUndefined();
+  expect(await second.ready).toBeUndefined();
+
+  type ApplicationDisposalOutcome =
+    | { readonly status: "fulfilled" }
+    | { readonly status: "rejected"; readonly cause: unknown };
+
+  let applicationDisposalOutcome: Promise<ApplicationDisposalOutcome> | undefined;
+  let disposalDiagnosticStart: number | undefined;
+  let applicationDisposalSettled = false;
+
+  const retirementCauses = (
+    cause: unknown,
+    actualDiagnostics: ReadonlySet<unknown>,
+  ): readonly unknown[] => {
+    if (actualDiagnostics.has(cause)) return [cause];
+    if (!(cause instanceof AggregateError)) return [cause];
+
+    if (
+      cause.message !== "Component cleanup failed" &&
+      cause.message !== "Raw Query pool retirement failed" &&
+      cause.message !== "Native query observation retirement failed" &&
+      cause.message !== "Native retirement cleanup failed"
+    )
+      return [cause];
+
+    return [...cause.errors].flatMap((nested) => retirementCauses(nested, actualDiagnostics));
+  };
+
+  const assertDisposalDiagnostic = (cause: unknown): void => {
+    if (cause instanceof Fault) {
+      expect(cause.kind).toBe("disposed");
+      expect(cause.involved).toStrictEqual(["cache-schema/network"]);
+
+      return;
+    }
+
+    if (!(cause instanceof AggregateError))
+      throw new Error("Expected a disposed cache-schema/network cleanup fault");
+
+    expect(cause.errors.length).toBeGreaterThan(0);
+
+    for (const nested of cause.errors) assertDisposalDiagnostic(nested);
+  };
+
+  try {
+    write("dispose-held");
+    await disposalValidationStarted.promise;
+
+    expect(cache.active).toBe(1);
+
+    const stopsBeforeDisposal = cache.stops;
+    const watchStopped = cache.waitForStopAfter(stopsBeforeDisposal);
+
+    disposalDiagnosticStart = diagnostics.length;
+
+    let disposalOutcomePromise: Promise<ApplicationDisposalOutcome>;
+
+    try {
+      disposalOutcomePromise = mounted.application.dispose().then(
+        () => {
+          applicationDisposalSettled = true;
+
+          return { status: "fulfilled" } as const;
+        },
+        (cause: unknown) => {
+          applicationDisposalSettled = true;
+
+          return { status: "rejected", cause } as const;
+        },
+      );
+    } catch (cause) {
+      applicationDisposalSettled = true;
+      disposalOutcomePromise = Promise.resolve({ status: "rejected", cause } as const);
+    }
+
+    applicationDisposalOutcome = disposalOutcomePromise;
+
+    await watchStopped;
+    await mounted.application.settled();
+
+    expect(cache.active).toBe(0);
+    expect(cache.stops).toBe(cache.starts);
+    expect(applicationDisposalSettled).toBe(false);
+
+    disposalValidation.resolve({ value: "obsolete-after-application-dispose" });
+    await disposalOutcomePromise;
+    expect(published.includes("obsolete-after-application-dispose")).toBe(false);
+    expect(rawPublications).not.toContainEqual({ data: { echo: "dispose-held" } });
+  } finally {
+    disposalValidation.resolve({ value: "obsolete-after-application-dispose" });
+
+    if (applicationDisposalOutcome && disposalDiagnosticStart !== undefined) {
+      const outcome = await applicationDisposalOutcome;
+      const disposalDiagnostics = diagnostics.slice(disposalDiagnosticStart);
+
+      expect(applicationDisposalSettled).toBe(true);
+
+      for (const diagnostic of disposalDiagnostics) assertDisposalDiagnostic(diagnostic);
+
+      if (outcome.status === "fulfilled") {
+        expect(disposalDiagnostics).toStrictEqual([]);
+      } else {
+        const causes = retirementCauses(outcome.cause, new Set(disposalDiagnostics));
+
+        expect(causes.length).toBeGreaterThan(0);
+        expect(disposalDiagnostics).toHaveLength(causes.length);
+
+        for (const [index, cause] of causes.entries())
+          expect(disposalDiagnostics[index]).toBe(cause);
+      }
+    }
+  }
+});
+
+test("real cache validations cannot cross owner parking, security replacement, or graph reset", async () => {
+  const fixture = await startFixture();
+  const cache = new WatchedCache();
+  const client = createGraphQLClient({
+    link: new HttpLink({ uri: fixture.graphqlUrl }),
+    nativeCache: { cache },
+  });
+
+  clients.push(client);
+
+  const { owners: mountedOwners, control } = mountQueryOwners();
+  const owner = mountedOwners[0];
+
+  if (!owner) throw new Error("Expected a mounted lifecycle consumer");
+
+  const document = parse(
+    `query FencedEcho($value: String!) { echo(value: $value) }`,
+  ) as TypedDocumentNode<EchoData, ValueVariables>;
+  const pending = new Map<
+    string,
+    {
+      readonly started: PromiseWithResolvers<void>;
+      readonly result: PromiseWithResolvers<StandardSchemaV1.Result<string>>;
+    }
+  >();
+
+  for (const label of ["obsolete-park", "obsolete-context", "obsolete-reset"]) {
+    pending.set(label, {
+      started: Promise.withResolvers<void>(),
+      result: Promise.withResolvers<StandardSchemaV1.Result<string>>(),
+    });
+  }
+
+  const output: StandardSchemaV1<GraphQLResult<EchoData>, string> = {
+    "~standard": {
+      version: 1,
+      vendor: "graphql-cache-test",
+      validate(value) {
+        const data =
+          typeof value === "object" && value !== null ? Reflect.get(value, "data") : undefined;
+        const echo =
+          typeof data === "object" && data !== null ? Reflect.get(data, "echo") : undefined;
+
+        if (typeof echo !== "string") return { issues: [{ message: "expected echo" }] };
+
+        const held = pending.get(echo);
+
+        if (held) {
+          held.started.resolve();
+
+          return held.result.promise;
+        }
+
+        return { value: echo };
+      },
+    },
+  };
+  const query = client.query({
+    name: "cache.fences",
+    document,
+    key: ({ value }) => `cache-fences/${value}` as const,
+    validation: { output },
+    revalidateAfterMs: 60_000,
+  });
+  const contract = defineContract({ namespace: "graphql-cache-fences", operations: { query } });
+  const graph = ownGraph(contract);
+  const api = bindOwner(owner, graph, contract);
+  const first = api.query({ value: "network" });
+  const keyed = graph.at("cache-fences/network");
+
+  if (!keyed) throw new Error("Expected the original keyed raw Store");
+
+  const expectCurrent = async (view: typeof first, echo: string): Promise<void> => {
+    const source = view.source;
+
+    if (!source) throw new Error("Expected an active raw query after the lifecycle change");
+
+    expect(Object.is(source.value, keyed.value)).toBe(true);
+    expect(source.available.get()).toBe(true);
+    expect(source.value.get()).toMatchObject({ data: { echo } });
+    expect(view.value()).toBe(echo);
+    expect(await view.ready).toBe(echo);
+    expect(Object.is(await source.ready, source.value.get())).toBe(true);
+  };
+
+  expect(await first.ready).toBe("network");
+  await expectCurrent(first, "network");
+
+  const write = (echo: string): void => {
+    cache.writeQuery({ query: document, variables: { value: "network" }, data: { echo } });
+  };
+  const park = pending.get("obsolete-park")!;
+
+  write("obsolete-park");
+
+  await park.started.promise;
+
+  owner.suspend();
+
+  expect(cache.active).toBe(0);
+
+  write("after-park");
+  owner.resume();
+
+  await observed(first.value, (value) => value === "after-park");
+
+  park.result.resolve({ value: "obsolete-park" });
+
+  await readFixtureState(fixture);
+
+  await expectCurrent(first, "after-park");
+  expect(cache.active).toBe(1);
+
+  const context = pending.get("obsolete-context")!;
+
+  write("obsolete-context");
+
+  await context.started.promise;
+  await control.replaceSecurity(control.generation, { kind: "none" }, () => {});
+
+  expect(cache.active).toBe(0);
+  expect(() => first.value()).toThrow("environment");
+
+  write("context-seed");
+
+  const second = api.query({ value: "network" });
+
+  await second.ready;
+
+  write("after-context");
+
+  await observed(second.value, (value) => value === "after-context");
+
+  context.result.resolve({ value: "obsolete-context" });
+
+  await readFixtureState(fixture);
+
+  await expectCurrent(second, "after-context");
+
+  const reset = pending.get("obsolete-reset")!;
+
+  write("obsolete-reset");
+
+  await reset.started.promise;
+  await graph.reset();
+
+  expect(cache.active).toBe(0);
+
+  write("reset-seed");
+
+  const third = api.query({ value: "network" });
+
+  await third.ready;
+
+  write("after-reset");
+
+  await observed(third.value, (value) => value === "after-reset");
+
+  reset.result.resolve({ value: "obsolete-reset" });
+
+  await readFixtureState(fixture);
+
+  await expectCurrent(third, "after-reset");
+  expect(cache.active).toBe(1);
+
+  owner.dispose();
+
+  expect(cache.active).toBe(0);
+  expect(cache.starts).toBe(cache.stops);
+});
+
+test("an immediate real cache delivery releases its late-returned watch when schema validation disposes the root", async () => {
+  const fixture = await startFixture();
+  const cache = new WatchedCache();
+  const document = parse(
+    `query ImmediateEcho($value: String!) { echo(value: $value) }`,
+  ) as TypedDocumentNode<EchoData, ValueVariables>;
+
+  cache.writeQuery({ query: document, variables: { value: "network" }, data: { echo: "dispose" } });
+  let root: Owner | undefined;
+  const disposalInputs: unknown[] = [];
+  const rawPublications: unknown[] = [];
+  const client = createGraphQLClient({
+    link: new HttpLink({ uri: fixture.graphqlUrl }),
+    nativeCache: { cache },
+  });
+
+  clients.push(client);
+  const output: StandardSchemaV1<GraphQLResult<EchoData>, string> = {
+    "~standard": {
+      version: 1,
+      vendor: "graphql-cache-test",
+      validate(value) {
+        const data =
+          typeof value === "object" && value !== null ? Reflect.get(value, "data") : undefined;
+        const echo =
+          typeof data === "object" && data !== null ? Reflect.get(data, "echo") : undefined;
+
+        if (typeof echo !== "string") return { issues: [{ message: "expected echo" }] };
+
+        if (echo === "dispose") {
+          if (!root) throw new Error("The cache delivery preceded public root preparation");
+
+          disposalInputs.push(value);
+          root.dispose();
+        }
+
+        return { value: echo };
+      },
+    },
+  };
+  const query = client.query({
+    name: "cache.immediate",
+    key: ({ value }) => `cache-immediate/${value}` as const,
+    document,
+    validation: { output },
+  });
+  const contract = defineContract({ namespace: "graphql-cache-immediate", operations: { query } });
+  const graph = ownGraph(contract);
+  const mounted = mountQueryOwners([
+    (owner, actualRoot) => {
+      root = actualRoot;
+      const view = bindOwner(owner, graph, contract).query({ value: "network" });
+      const source = view.source;
+      const keyed = graph.at("cache-immediate/network");
+
+      if (!source || !keyed) throw new Error("Expected the mounted caller's raw Store");
+
+      expect(Object.is(source.value, keyed.value)).toBe(true);
+
+      subscriptions.push(subscribe(keyed.value, (value) => rawPublications.push(value)));
+      void view.ready.catch(() => undefined);
+
+      expect(cache.starts).toBe(0);
+    },
+  ]);
+
+  await readFixtureState(fixture);
+  expect(mounted.root.signal.aborted).toBe(true);
+  expect(disposalInputs).toStrictEqual([{ data: { echo: "dispose" } }]);
+  expect(rawPublications).not.toContainEqual({ data: { echo: "dispose" } });
+  expect(cache.starts).toBe(1);
+  expect(cache.active).toBe(0);
+  expect(cache.stops).toBe(1);
 });

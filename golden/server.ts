@@ -232,7 +232,12 @@ try {
     return fixture;
   }
 
-  function captureHostingBuild(build: Awaited<ReturnType<typeof prepareBuild>>): CapturedBuild {
+  function captureHostingBuild(
+    build: Awaited<ReturnType<typeof prepareBuild>> | typeof optionalStylingDevelopmentBuild,
+  ): CapturedBuild {
+    if ("serverFiles" in build)
+      throw new TypeError("Golden hosting fixtures require a browser build");
+
     const files = new Map<string, Blob>();
 
     for (const asset of build.hosting.assets) {
@@ -243,9 +248,14 @@ try {
       files.set(asset.path, file);
     }
 
-    return "publicFiles" in build
-      ? { hosting: build.hosting, files, publicFiles: build.publicFiles }
-      : { hosting: build.hosting, files };
+    if ("publicFiles" in build)
+      return {
+        hosting: build.hosting,
+        files,
+        publicFiles: build.publicFiles,
+      };
+
+    return { hosting: build.hosting, files };
   }
 
   const browserAssets = new Map<string, Blob>();

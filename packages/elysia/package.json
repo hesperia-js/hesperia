@@ -24,16 +24,28 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
+      "development": {
+        "import": "./dist/development/index.js",
+        "default": "./dist/development/index.js"
+      },
       "import": "./dist/index.js",
       "default": "./dist/index.js"
     },
     "./client": {
       "types": "./dist/client.d.ts",
+      "development": {
+        "import": "./dist/development/client.js",
+        "default": "./dist/development/client.js"
+      },
       "import": "./dist/client.js",
       "default": "./dist/client.js"
     },
     "./effects": {
       "types": "./dist/effects.d.ts",
+      "development": {
+        "import": "./dist/development/effects.js",
+        "default": "./dist/development/effects.js"
+      },
       "import": "./dist/effects.js",
       "default": "./dist/effects.js"
     }
@@ -51,7 +63,7 @@
     "hesperia": "workspace:*"
   },
   "peerDependencies": {
-    "@elysia/eden": "1.4.10",
+    "@elysia/eden": "2.0.0-rc.1",
     "@hesperia/compiler": "workspace:*",
     "@hesperia/tooling": "workspace:*",
     "aeolia": "1.0.0-alpha.2",

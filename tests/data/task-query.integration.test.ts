@@ -6,6 +6,7 @@ import {
   createMutation,
   createQuery,
   defineContract,
+  queryOptions,
   subscribe,
   type QueryStore,
 } from "aeolia";
@@ -13,6 +14,7 @@ import { Window } from "happy-dom";
 import { createClient } from "../../packages/hesperia/src/client.ts";
 import { createContractApi } from "../../packages/hesperia/src/data/contract.ts";
 import { createQueryView, createTask } from "../../packages/hesperia/src/data/index.ts";
+import { createPreparedQueryView } from "../../packages/hesperia/src/data/query.ts";
 import { asyncBoundary } from "../../packages/hesperia/src/runtime/async.ts";
 import { defineComponent, mount, text } from "../../packages/hesperia/src/runtime/index.ts";
 import { Scheduler } from "../../packages/hesperia/src/runtime/scheduler.ts";
@@ -692,6 +694,298 @@ describe("owner-bound data primitives", () => {
     await expect(waiting).rejects.toBe(failure);
 
     graph.dispose();
+  });
+
+  test("prepared readiness retains native disposal between acquisition and its ready handoff", async () => {
+    const current = owner();
+    const preparation = Promise.withResolvers<string>();
+    const acquired = Promise.withResolvers<void>();
+    let fetches = 0;
+    const query = createQuery({
+      name: "data.ready-lifetime",
+      key: (input: string) => `data/ready-lifetime/${input}`,
+      fetch: async (_input: string) => {
+        fetches++;
+
+        return "finite";
+      },
+    });
+    const graph = createGraph({
+      contract: defineContract({ namespace: "data", operations: { query } }),
+    });
+
+    try {
+      const view = createPreparedQueryView(
+        current,
+        graph,
+        () => preparation.promise,
+        (input) => {
+          const store = graph.api.query(input, { initial: "seed" });
+
+          acquired.resolve();
+
+          return {
+            store,
+            recover: () => {
+              graph.api.query(input);
+            },
+          };
+        },
+      );
+      const readiness = view.ready;
+      const outcome = readiness.then(
+        (value) => ({ kind: "resolved" as const, value }),
+        (error: unknown) => ({ kind: "rejected" as const, error }),
+      );
+
+      preparation.resolve("value");
+
+      await acquired.promise;
+
+      expect(view.status()).toBe("ready");
+      expect(fetches).toBe(0);
+
+      graph.dispose();
+
+      const settled = await outcome;
+
+      expect(settled.kind).toBe("rejected");
+
+      if (settled.kind !== "rejected" || !(settled.error instanceof Error))
+        throw new Error("Expected the captured readiness promise to retain native disposal");
+
+      expect(Reflect.get(settled.error, "kind")).toBe("disposed");
+      expect(Reflect.get(settled.error, "involved")).toStrictEqual(["data/ready-lifetime/value"]);
+    } finally {
+      preparation.resolve("value");
+      graph.dispose();
+    }
+  });
+
+  test("prepared acquisition releases its source when the owner is disposed before publication", async () => {
+    const current = owner();
+    let resolvePrepared!: (input: string) => void;
+    const preparedInput = new Promise<string>((resolve) => {
+      resolvePrepared = resolve;
+    });
+    let resolveFetch!: (value: string) => void;
+    let nativeSignal: AbortSignal | undefined;
+    let nativeRequest: Promise<unknown> | undefined;
+    let store: QueryStore<string> | undefined;
+    let releaseCalls = 0;
+    const retainedRecords = new Set<object>();
+    const query = createQuery({
+      name: "data.disposed-during-acquisition",
+      key: (input: string) => `data/${input}`,
+      fetch: (_input: string, { abortSignal }) => {
+        nativeSignal = abortSignal;
+
+        return new Promise<string>((resolve) => {
+          resolveFetch = resolve;
+        });
+      },
+    });
+    const graph = createGraph({
+      contract: defineContract({ namespace: "data", operations: { query } }),
+    });
+    const reason = new Error("owner disposed during prepared acquisition");
+
+    try {
+      const view = createPreparedQueryView(
+        current,
+        graph,
+        () => preparedInput,
+        (input) => {
+          store = graph.api.query(input) as QueryStore<string>;
+          nativeRequest = store.revalidate();
+          const record = {};
+
+          retainedRecords.add(record);
+
+          current.dispose(reason);
+
+          return {
+            store,
+            recover: () => {
+              graph.api.query(input);
+            },
+            release: () => {
+              releaseCalls += 1;
+              retainedRecords.delete(record);
+            },
+          };
+        },
+      );
+      const acquisitionReady = view.ready;
+      const outcome = acquisitionReady.then(
+        () => ({ kind: "resolved" as const }),
+        (error: unknown) => ({ kind: "rejected" as const, error }),
+      );
+
+      resolvePrepared("validated");
+
+      expect(await outcome).toStrictEqual({ kind: "rejected", error: reason });
+
+      expect(releaseCalls).toBe(1);
+
+      expect(retainedRecords.size).toBe(0);
+
+      expect(store).toBeDefined();
+
+      expect(view.key).toBeUndefined();
+
+      expect(nativeSignal).toBeDefined();
+
+      expect(nativeSignal?.aborted).toBe(false);
+
+      resolveFetch("survives");
+
+      await nativeRequest;
+
+      expect(store?.status.get()).toBe("ready");
+
+      expect(store?.value.get()).toBe("survives");
+    } finally {
+      resolveFetch?.("survives");
+
+      await nativeRequest?.catch(() => undefined);
+
+      graph.dispose();
+    }
+  });
+
+  test("prepared queries snapshot options once and stop when a getter disposes the Owner", async () => {
+    const current = owner();
+    const inputs: unknown[] = [];
+    const keys: string[] = [];
+    let reads = 0;
+    let fetches = 0;
+    const query = createQuery<void, string, string>({
+      name: "data.prepared-options",
+      key() {
+        keys.push("prepared");
+        return "prepared";
+      },
+      fetch: async () => {
+        fetches++;
+        return "unexpected";
+      },
+    });
+    const contract = defineContract({ namespace: "data", operations: { query } });
+    const graph = createGraph({ contract });
+    const policy = {
+      prepare(input: unknown) {
+        inputs.push(input);
+        return undefined;
+      },
+    };
+    const api = createContractApi(current, graph, contract, new Map([[query, policy]]));
+
+    try {
+      const seeded = api.query(queryOptions({ initial: "first" }), { initial: "override" });
+
+      expect(await seeded.ready).toBe("override");
+
+      const next = api.query(undefined, {
+        get abortSignal() {
+          reads++;
+          return undefined;
+        },
+      });
+
+      expect(await next.ready).toBe("override");
+      expect(reads).toBe(1);
+      expect(() =>
+        api.query(undefined, {
+          get revalidateAfterMs() {
+            current.dispose();
+            return 0;
+          },
+        }),
+      ).toThrow("no longer active");
+      expect(inputs).toStrictEqual([undefined, undefined]);
+      expect(keys).toStrictEqual(["prepared", "prepared"]);
+      expect(fetches).toBe(0);
+      expect(graph.active).toBe(true);
+    } finally {
+      graph.dispose();
+    }
+  });
+
+  test("a reentrant caller abort during prepared acquisition cannot revive the query view", async () => {
+    const current = owner();
+    const controller = new AbortController();
+    const reason = new Error("caller cancelled during query-key evaluation");
+    let resolvePrepared!: (input: string) => void;
+    let fetches = 0;
+    let prepareCalls = 0;
+    const preparedInput = new Promise<string>((resolve) => {
+      resolvePrepared = resolve;
+    });
+    const query = createQuery({
+      name: "data.reentrant-abort",
+      key: (input: string) => {
+        controller.abort(reason);
+
+        return `data/${input}`;
+      },
+      fetch: async (input: string) => {
+        fetches++;
+        return input;
+      },
+    });
+    const contract = defineContract({ namespace: "data", operations: { query } });
+    const graph = createGraph({ contract });
+    const policy = {
+      prepare: () => {
+        prepareCalls += 1;
+
+        return preparedInput;
+      },
+    };
+    const api = createContractApi(current, graph, contract, new Map([[query, policy]]));
+
+    try {
+      const view = api.query("raw", { abortSignal: controller.signal });
+      const acquisitionReady = view.ready;
+      const readyOutcome = acquisitionReady.then(
+        () => ({ kind: "resolved" as const }),
+        (error: unknown) => ({ kind: "rejected" as const, error }),
+      );
+
+      resolvePrepared("validated");
+
+      const outcome = await readyOutcome;
+
+      expect(outcome).toStrictEqual({ kind: "rejected", error: reason });
+
+      expect(view.ready).toBe(acquisitionReady);
+
+      expect(view.status()).toBe("failed");
+
+      expect(view.error()).toBe(reason);
+
+      expect(view.pending()).toBe(false);
+
+      expect(view.key).toBeUndefined();
+
+      expect(view.source).toBeUndefined();
+
+      await expect(Promise.resolve(view)).rejects.toBe(reason);
+
+      expect(view.ready).toBe(acquisitionReady);
+
+      expect(view.status()).toBe("failed");
+
+      expect(view.key).toBeUndefined();
+
+      expect(view.source).toBeUndefined();
+
+      expect(prepareCalls).toBe(1);
+      expect(fetches).toBe(0);
+    } finally {
+      graph.dispose();
+    }
   });
 
   test("failed query waits settle before invoking synchronous recovery callbacks", async () => {

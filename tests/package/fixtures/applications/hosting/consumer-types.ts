@@ -14,6 +14,9 @@ declare const build: Awaited<ReturnType<typeof prepareBuild>>;
 const files = new Map(
   build.hosting.assets.map((asset) => [asset.path, build.files.get(asset.path)!] as const),
 );
+
+const nativeCapture: CapturedBrowserBuild = { hosting: build.hosting, files };
+
 let captured: CapturedBuild;
 
 if ("publicFiles" in build) {
@@ -32,14 +35,25 @@ if ("publicFiles" in build) {
 
 const selection: HostSelection = { mountURL: "/dashboard" };
 
-const configuration: ProjectConfiguration = {
+const nativeConfiguration: ProjectConfiguration = {
   allowUnsafeHTML: false,
-  channelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 64 },
   mountURL: "/",
-  target: { version: 1, runtime: "browser", profile: "static" },
+  developmentRuntime: "bun",
+  channelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 64 },
   resolutionOverrides: { browser: {} },
+};
+
+const targetedConfiguration: ProjectConfiguration = {
+  ...nativeConfiguration,
+  target: { version: 1, runtime: "browser", profile: "static" },
 };
 
 const targeted = await readTargetedBuild(".hesperia/build");
 
-void [createHost(captured, selection), createTargetedHost(targeted, selection), configuration];
+void [
+  createHost(nativeCapture, selection),
+  createHost(captured, selection),
+  createTargetedHost(targeted, selection),
+  nativeConfiguration,
+  targetedConfiguration,
+];

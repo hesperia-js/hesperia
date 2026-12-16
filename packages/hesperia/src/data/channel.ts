@@ -1,4 +1,4 @@
-import { computed, project, signal, subscribe } from "aeolia";
+import { captureReactiveConstruction, computed, project, signal, subscribe } from "aeolia";
 import {
   createStreamScope,
   type ScopedStreamBinding,
@@ -11,6 +11,7 @@ import type {
   Graph,
   MemberOf,
   OpenOptions,
+  PassiveTransferClaim,
   Projection,
   ReducePolicy,
   StreamDefinition,
@@ -53,6 +54,7 @@ import {
   completePhysicalBindingContext,
   failPhysicalBindingContext,
   failPhysicalNativeWork,
+  physicalNativeRequestForOwner,
   recordPhysicalBindingContextCleanupFailure,
   retainPhysicalNativeWork,
   type NativeBindingContextRetirement,
@@ -100,6 +102,8 @@ interface ChannelScope {
   resolveClose?: () => void;
   rejectClose?: (cause: unknown) => void;
   readonly bindings: Map<IncomingDefinition, Map<object, ChannelBinding>>;
+  latestOperations?: WeakMap<object, Map<string, AnyOperation>>;
+  latestRequest?: ReturnType<typeof physicalNativeRequestForOwner>;
   readonly operations: Set<AnyOperation>;
   readonly cleanup: Set<object>;
   readonly failures: unknown[];
@@ -129,6 +133,7 @@ interface OperationSlot {
   readonly ledger: ChannelSendLedger;
   readonly cleanup: Set<object>;
   operation?: AnyOperation;
+  pageClaim?: PassiveTransferClaim<any, never, StreamStore<any>>;
 }
 
 interface ViewMembership {
@@ -518,6 +523,7 @@ function acquireScope(
   input: DataBindingEnvironmentInput,
   lifetime: AbortSignal,
   ownerEnvironment?: DataBindingEnvironment,
+  trackingOwner?: Owner,
 ): ScopeLease {
   if (signalAborted.call(lifetime)) throw signalReason.call(lifetime);
 
@@ -593,12 +599,29 @@ function acquireScope(
       closeFailures: [],
       closeInitiated: false,
       bindings: new Map(),
+      ...(trackingOwner && physicalNativeRequestForOwner(trackingOwner)
+        ? {
+            latestOperations: new WeakMap<object, Map<string, AnyOperation>>(),
+            latestRequest: physicalNativeRequestForOwner(trackingOwner),
+          }
+        : {}),
       operations: new Set(),
       cleanup: new Set(),
       failures: [],
     };
     reservation.scope = scope;
     reservation.state = "ready";
+
+    if (trackingOwner && scope.latestOperations) {
+      const tracked = scope;
+      const stopTracking = (): void => {
+        tracked.latestOperations = undefined;
+        tracked.latestRequest = undefined;
+      };
+      const request = scope.latestRequest;
+
+      if (request) void request.retired.then(stopTracking, stopTracking);
+    }
 
     const lease = createScopeLease(scope, key, lifetime, join);
     const handleInactive = (): void => {
@@ -860,6 +883,7 @@ function prepareOperation<Opening, Incoming, Message, Result>(
   opening: Opening,
   defaults: ChannelDefaults,
   assertCurrent: () => void,
+  savedKey?: string,
 ): ChannelOperation<Opening, Incoming, Message, Result> {
   const assertPreparation = (): void => {
     assertCurrent();
@@ -873,7 +897,7 @@ function prepareOperation<Opening, Incoming, Message, Result>(
   assertPreparation();
 
   const resolveKey = registration.recipe.key;
-  const key = resolveKey(opening);
+  const key = savedKey === undefined ? resolveKey(opening) : savedKey;
 
   assertPreparation();
 
@@ -941,6 +965,19 @@ function prepareOperation<Opening, Incoming, Message, Result>(
     maxPendingSends: registration.recipe.maxPendingSends ?? defaults.maxPendingSends,
   };
   slot.operation = operation;
+  const history = binding.scope.latestOperations;
+
+  if (history) {
+    let byKey = history.get(binding.native);
+
+    if (!byKey) {
+      byKey = new Map();
+      history.set(binding.native, byKey);
+    }
+
+    byKey.set(key, operation);
+  }
+
   binding.scope.operations.add(operation);
 
   void terminal.catch(() => undefined);
@@ -1166,6 +1203,7 @@ function createView<Opening, Incoming, Message, Result>(
   operation: ChannelOperation<Opening, Incoming, Message, Result>,
   defaults: ChannelDefaults,
   owner?: Owner,
+  passiveTarget?: ReturnType<typeof signal<StreamStore<Incoming> | undefined>>,
 ): ChannelView<Incoming, Message, Result> | StandaloneChannel<Incoming, Message, Result> {
   // Physical cleanup can outlive every view of the operation.
   const context = owner?.context;
@@ -1211,7 +1249,7 @@ function createView<Opening, Incoming, Message, Result>(
     if (operation.phase !== "active") throw lifecycle("The channel is not active for sending");
   };
   const assertDispatchEligible = (): void => {
-    if (owner && (!owner.isCommitted() || !owner.isDispatchEligible())) {
+    if (owner && !owner.isCommitted()) {
       throw lifecycle("The channel owner is not eligible to dispatch");
     }
   };
@@ -1326,7 +1364,9 @@ function createView<Opening, Incoming, Message, Result>(
       assertReadable();
       operation.changed.get();
 
-      return operation.store ? read(operation.store) : dormant;
+      const store = operation.store ?? passiveTarget?.get();
+
+      return store ? read(store) : dormant;
     };
   const reads = {
     value: facet((store) => store.value.get(), undefined),
@@ -1482,10 +1522,11 @@ function createView<Opening, Incoming, Message, Result>(
  * @param graph - Actual request-substituted native graph.
  * @param declaration - Genuine registered one-leaf contract declaration.
  * @param incomingMember - Exact raw member at that declaration's contract path.
- * @param opening - Authored opening input; the key is evaluated once for this acquisition.
+ * @param opening - Original opening input for this view.
  * @param resolveEnvironment - Current root environment resolver for this fresh acquisition only.
  * @param defaults - Resolved actual compiled project policy.
- * @returns A view fixed to the reserved operation, including after a successor opens.
+ * @param savedKey - Original key from the verified passive call, when resuming a page.
+ * @returns The fixed view and its binding. Reading the session checks membership without opening it.
  * @internal
  */
 export function createChannelView<Opening, Incoming, Message, Result>(
@@ -1496,7 +1537,25 @@ export function createChannelView<Opening, Incoming, Message, Result>(
   opening: Opening,
   resolveEnvironment: () => DataBindingEnvironment,
   defaults: ChannelDefaults,
-): ChannelView<Incoming, Message, Result> {
+  savedKey?: string,
+): {
+  readonly view: ChannelView<Incoming, Message, Result>;
+  readonly environment: DataBindingEnvironment;
+  readonly binding: ScopedStreamBinding<ChannelCarrier<Opening>, Incoming>;
+  readonly key: string;
+  readonly opening: Opening;
+  readonly session: () => ScopedStreamSession<Incoming> | undefined;
+  readonly preparePageAdoption: (
+    existing?: PassiveTransferClaim<Incoming, never, StreamStore<Incoming>>,
+  ) => {
+    readonly claim: PassiveTransferClaim<Incoming, never, StreamStore<Incoming>>;
+    readonly target: ReturnType<typeof signal<StreamStore<Incoming> | undefined>>;
+    readonly construction: ReturnType<
+      typeof captureReactiveConstruction<StreamStore<Incoming> | undefined>
+    >;
+    readonly recheck: () => void;
+  };
+} {
   owner.assertActive();
   validateDefaults(defaults);
 
@@ -1521,7 +1580,9 @@ export function createChannelView<Opening, Incoming, Message, Result>(
 
   if (!registration) throw new TypeError("The contract leaf is not a registered channel");
 
-  const lease = acquireScope(graph, environment, environment.lifetime, environment);
+  const epoch = graph.resetVersion.peek();
+  const trackingOwner = owner.context.target === "server" ? owner : undefined;
+  const lease = acquireScope(graph, environment, environment.lifetime, environment, trackingOwner);
   const operation = prepareOperation(
     lease,
     registration,
@@ -1529,11 +1590,125 @@ export function createChannelView<Opening, Incoming, Message, Result>(
     opening,
     defaults,
     assertCurrent,
+    savedKey,
   );
 
   assertCurrent();
 
-  return createView(lease, operation, defaults, owner) as ChannelView<Incoming, Message, Result>;
+  const passiveTarget =
+    savedKey === undefined ? undefined : signal<StreamStore<Incoming> | undefined>(undefined);
+  const view = createView(lease, operation, defaults, owner, passiveTarget) as ChannelView<
+    Incoming,
+    Message,
+    Result
+  >;
+  const { slot } = operation;
+  const { scope } = lease;
+
+  const session = (): ScopedStreamSession<Incoming> | undefined => {
+    owner.assertActive();
+    const liveSlot = slot.binding.slots.get(slot.key);
+    const completed =
+      operation.phase === "ended" &&
+      operation.retired === true &&
+      operation.detachment?.status === "closed" &&
+      operation.outcome?.ok === true &&
+      scope.latestRequest !== undefined &&
+      scope.latestRequest === physicalNativeRequestForOwner(owner) &&
+      scope.latestOperations?.get(slot.binding.native)?.get(slot.key) === operation &&
+      (liveSlot === undefined || liveSlot === slot) &&
+      (slot.operation === undefined || slot.operation === operation);
+
+    if (
+      signalAborted.call(lease.lifetime) ||
+      graph.resetVersion.peek() !== epoch ||
+      scope.slot.state !== "ready" ||
+      scope.slot.scope !== scope ||
+      scope.leases.get(environment) !== lease ||
+      scope.bindings.get(declaration.incoming)?.get(incomingMember) !== slot.binding ||
+      (!completed &&
+        (liveSlot !== slot || slot.operation !== operation || !scope.operations.has(operation))) ||
+      operation.registration !== registration ||
+      ![...operation.members].some(
+        (member) => member.close === view.close && lease.views.has(member),
+      )
+    )
+      throw lifecycle("The checked Channel view no longer owns its original operation");
+
+    const session = operation.session;
+
+    if (
+      session === undefined
+        ? operation.phase !== "prepared" || operation.store !== undefined
+        : session.store !== operation.store ||
+          (!completed &&
+            ((operation.phase !== "active" && operation.phase !== "draining") ||
+              !session.isCurrent()))
+    )
+      throw lifecycle("The checked Channel session changed during capture");
+
+    return session;
+  };
+
+  return {
+    view,
+    environment,
+    binding: slot.binding.native,
+    key: slot.key,
+    opening,
+    session,
+    preparePageAdoption(existing) {
+      if (!passiveTarget)
+        throw lifecycle("Only a prepared browser Channel can reserve a page value");
+
+      session();
+
+      if (existing !== undefined && slot.pageClaim !== existing)
+        throw lifecycle("The Channel page claim belongs to another operation");
+
+      if (existing === undefined && slot.pageClaim !== undefined)
+        throw lifecycle("The Channel operation already owns a page claim");
+
+      const construction = captureReactiveConstruction(passiveTarget);
+      const claim = existing ?? slot.binding.native.prepareAdoption(slot.key);
+
+      try {
+        session();
+      } catch (cause) {
+        if (existing === undefined) {
+          try {
+            claim.discard();
+          } catch (cleanup) {
+            throw new AggregateError([cause, cleanup], "Channel page claim preparation failed");
+          }
+        }
+
+        throw cause;
+      }
+
+      if (existing === undefined) {
+        slot.pageClaim = claim;
+        void claim.retired.then(
+          () => {
+            if (slot.pageClaim === claim) slot.pageClaim = undefined;
+          },
+          () => {
+            if (slot.pageClaim === claim) slot.pageClaim = undefined;
+          },
+        );
+      }
+
+      return Object.freeze({
+        claim,
+        target: passiveTarget,
+        construction,
+        recheck() {
+          session();
+          if (slot.pageClaim !== claim) throw lifecycle("The Channel page claim has retired");
+        },
+      });
+    },
+  };
 }
 
 function originalMember(
@@ -1544,10 +1719,10 @@ function originalMember(
   const visit = (declarations: object, api: object): MemberOf<IncomingDefinition> | undefined => {
     for (const property of Reflect.ownKeys(declarations)) {
       const declared = Object.getOwnPropertyDescriptor(declarations, property);
-      const actual = Object.getOwnPropertyDescriptor(api, property);
 
       // Only own data entries can lead to a Channel. Never invoke a sibling getter here.
       if (!declared || !("value" in declared)) continue;
+      const actual = Object.getOwnPropertyDescriptor(api, property);
 
       if (!actual || !("value" in actual))
         throw new TypeError("Channel lookup requires matching own-data contract members");

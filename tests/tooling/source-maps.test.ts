@@ -24,30 +24,23 @@ test("browser bundle maps authored TSX and imported HTML after CRLF and Unicode"
     ["src/App.tsx", source],
     ["src/Panel.html", markup],
     [
+      "src/routes/+route.ts",
+      'import { route } from "hesperia/routing"; export default route({ render: { clientRender: "required", ssr: "forbidden", stream: "forbidden", ssg: "forbidden", hydration: "forbidden" } });',
+    ],
+    [
+      "src/routes/+page.tsx",
+      `import Content from "../App.tsx"; import Panel from "../Panel.html" with { type: "html" }; export default function Page() { return <main><Content /><Panel /></main>; }`,
+    ],
+    [
       "app.tsx",
       'import Content from "./src/App.tsx"; import Panel from "./src/Panel.html" with { type: "html" }; export default function App() { return <html><head></head><body><Content /><Panel /></body></html>; }',
     ],
     [
       "hesperia.config.json",
-      '{"allowUnsafeHTML":true,"target":{"version":1,"runtime":"browser","profile":"static"}}',
-    ],
-    [
-      "src/routes/+route.ts",
-      `import { route } from "hesperia/routing";
-
-export default route({
-  render: {
-    clientRender: "required",
-    ssr: "forbidden",
-    stream: "forbidden",
-    ssg: "forbidden",
-    hydration: "forbidden",
-  },
-});` + "\n",
-    ],
-    [
-      "src/routes/+page.tsx",
-      `import Content from "../App.tsx"; import Panel from "../Panel.html" with { type: "html" }; export default function Page() { return <main><Content /><Panel /></main>; }`,
+      JSON.stringify({
+        allowUnsafeHTML: true,
+        target: { version: 1, runtime: "browser", profile: "static" },
+      }),
     ],
     [
       "tsconfig.json",

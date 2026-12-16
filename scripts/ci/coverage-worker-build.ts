@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   realpathSync,
@@ -8,22 +9,24 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import remapping, { type EncodedSourceMap } from "@jridgewell/remapping";
+import { decodedMappings, TraceMap } from "@jridgewell/trace-mapping";
 import { parseSync } from "oxc-parser";
+import { specializeAssertions } from "../assertion-specialization.ts";
 import {
   seedCoverageSources,
   type CoverageFile,
   type CoveragePopulation,
   type PreparedCoverageSource,
+  type SourceMapData,
 } from "./coverage-collector.ts";
 
 const defaultCoveragePackages = ["tooling", "compiler", "hosting"] as const;
-const coveragePackages = [
-  ...defaultCoveragePackages,
-  "elysia",
-  "hesperia",
-  "language-server",
-] as const;
+
+export const elysiaWorkerCoveragePackages = [...defaultCoveragePackages, "elysia"] as const;
+const coveragePackages = [...elysiaWorkerCoveragePackages, "hesperia", "language-server"] as const;
 
 export interface WorkerCoverageOutput {
   readonly originalPath: string;
@@ -83,7 +86,7 @@ function coverageCompilerEnvironment(): NodeJS.ProcessEnv {
   return environment;
 }
 
-function filesBelow(directory: string, extension: string): string[] {
+function filesBelow(directory: string, extension: string, requirePhysical = false): string[] {
   if (!existsSync(directory)) return [];
 
   const files: string[] = [];
@@ -91,6 +94,14 @@ function filesBelow(directory: string, extension: string): string[] {
   const visit = (current: string) => {
     for (const entry of readdirSync(current, { withFileTypes: true })) {
       const path = join(current, entry.name);
+
+      if (
+        requirePhysical &&
+        ((!entry.isDirectory() && !entry.isFile()) ||
+          canonicalPath(realpathSync(path)) !== canonicalPath(path))
+      ) {
+        throw new Error(`Coverage profile inventory contains a non-physical path: ${path}`);
+      }
 
       if (entry.isDirectory()) visit(path);
       else if (entry.isFile() && path.endsWith(extension)) files.push(path);
@@ -100,6 +111,293 @@ function filesBelow(directory: string, extension: string): string[] {
   visit(directory);
 
   return files.sort();
+}
+
+const toolingCommonJavaScript = new Set([
+  "cli.js",
+  "cli-child.js",
+  "cli-startup.js",
+  "cli-arguments.js",
+]);
+
+function readPairedRuntimeMap(javaScriptPath: string, code: string): EncodedSourceMap {
+  const mapPath = `${javaScriptPath}.map`;
+  const map = JSON.parse(readFileSync(mapPath, "utf8")) as EncodedSourceMap;
+
+  if (
+    !code.trimEnd().endsWith(`\n//# sourceMappingURL=${basename(mapPath)}`) ||
+    map?.version !== 3 ||
+    typeof map.file !== "string" ||
+    new URL(map.file, pathToFileURL(mapPath)).href !== pathToFileURL(javaScriptPath).href ||
+    !Array.isArray(map.sources) ||
+    map.sources.length !== 1 ||
+    typeof map.sources[0] !== "string" ||
+    !Array.isArray(map.sourcesContent) ||
+    map.sourcesContent.length !== 1 ||
+    typeof map.sourcesContent[0] !== "string" ||
+    !Array.isArray(map.names) ||
+    typeof map.mappings !== "string"
+  ) {
+    throw new Error(`Native worker coverage has an unpaired JavaScript map: ${mapPath}`);
+  }
+
+  decodedMappings(new TraceMap(map, pathToFileURL(mapPath).href));
+
+  return map;
+}
+
+interface ElysiaCoveragePrivateInputs {
+  readonly manifestPath: string;
+  readonly manifestBytes: Buffer;
+  readonly stagedManifest: string;
+  readonly declarationPath: string;
+  readonly declarationBytes: Buffer;
+  readonly stagedDeclaration: string;
+}
+
+function assertElysiaCoveragePrivateInputs(inputs: ElysiaCoveragePrivateInputs): void {
+  if (
+    !readFileSync(inputs.manifestPath).equals(inputs.manifestBytes) ||
+    !readFileSync(inputs.stagedManifest).equals(inputs.manifestBytes) ||
+    !readFileSync(inputs.declarationPath).equals(inputs.declarationBytes) ||
+    !readFileSync(inputs.stagedDeclaration).equals(inputs.declarationBytes)
+  ) {
+    throw new Error("Coverage worker changed its Elysia private import inputs");
+  }
+}
+
+function stageNativeWorkerProfiles(options: {
+  readonly packageName: string;
+  readonly packagePath: string;
+  readonly buildDirectory: string;
+  readonly currentDist: string;
+  readonly outDirectory: string;
+  readonly prepared: ReadonlyMap<string, PreparedCoverageSource>;
+  readonly cookedSourceMaps: ReadonlyMap<string, SourceMapData>;
+  readonly elysiaPrivateInputs: ElysiaCoveragePrivateInputs | undefined;
+}): ReadonlySet<string> {
+  const { packageName, packagePath, buildDirectory, currentDist, outDirectory } = options;
+  const stock = filesBelow(currentDist, "", true);
+  const emitted = filesBelow(outDirectory, "", true);
+  const relativeTo = (root: string, path: string) => relative(root, path).split(sep).join("/");
+  const stockPaths = new Set(stock.map((path) => relativeTo(currentDist, path)));
+  const emittedPaths = new Set(emitted.map((path) => relativeTo(outDirectory, path)));
+  const emittedJavaScript = emitted.filter((path) => path.endsWith(".js"));
+  const stockJavaScript = stock.filter((path) => path.endsWith(".js"));
+  const stockDefault = stockJavaScript
+    .map((path) => relativeTo(currentDist, path))
+    .filter((path) => !path.startsWith("development/"));
+  const retained = new Set<string>();
+  const authoredPairs = new Map<string, string>();
+  const common = packageName === "tooling" ? toolingCommonJavaScript : new Set<string>();
+  const privateInputs = options.elysiaPrivateInputs;
+  const stagedManifest = join(buildDirectory, "package.json");
+  const stockManifest = join(packagePath, "package.json");
+
+  if (
+    (packageName === "elysia") !== (privateInputs !== undefined) ||
+    (privateInputs &&
+      (privateInputs.stagedManifest !== stagedManifest ||
+        privateInputs.manifestPath !== stockManifest ||
+        privateInputs.stagedDeclaration !== join(outDirectory, "package-resources.d.ts") ||
+        privateInputs.declarationPath !== join(currentDist, "package-resources.d.ts") ||
+        !emittedPaths.has("package-resources.d.ts") ||
+        !stockPaths.has("package-resources.d.ts")))
+  ) {
+    throw new Error("Native worker coverage has no exact Elysia private resource inputs");
+  }
+
+  if (privateInputs) assertElysiaCoveragePrivateInputs(privateInputs);
+
+  const compilerInputCount = privateInputs ? 1 : 0;
+
+  if (
+    emittedJavaScript.length === 0 ||
+    emittedJavaScript.length !== stockDefault.length ||
+    emitted.length !== 2 * emittedJavaScript.length + compilerInputCount ||
+    stockDefault.some((path) => !emittedPaths.has(path) || !emittedPaths.has(`${path}.map`)) ||
+    [...common].some((path) => !stockPaths.has(path))
+  ) {
+    throw new Error(
+      `Native worker coverage default inventory differs from the stock ${packageName} profile`,
+    );
+  }
+
+  for (const stockPath of stockJavaScript) {
+    const relativePath = relativeTo(currentDist, stockPath);
+    const development = relativePath.startsWith("development/");
+    const defaultPath = development ? relativePath.slice("development/".length) : relativePath;
+    const stockMap = readPairedRuntimeMap(stockPath, readFileSync(stockPath, "utf8"));
+    const stockTrace = new TraceMap(stockMap, pathToFileURL(`${stockPath}.map`).href);
+    const authoredPath = fileURLToPath(stockTrace.resolvedSources[0]!);
+    const item = options.prepared.get(canonicalPath(authoredPath));
+    const authored = item?.sourceMap.sourcesContent?.[0];
+    const pairedSource = authoredPairs.get(defaultPath);
+
+    if (
+      !item ||
+      !item.relativePath.startsWith(`packages/${packageName}/src/`) ||
+      stockTrace.sourcesContent?.[0] !== authored ||
+      authored !== readFileSync(item.path, "utf8") ||
+      !emittedPaths.has(defaultPath) ||
+      (pairedSource !== undefined && pairedSource !== item.path)
+    ) {
+      throw new Error(`Native worker coverage stock profile lost its authored pair: ${stockPath}`);
+    }
+
+    authoredPairs.set(defaultPath, item.path);
+
+    if (development) {
+      if (common.has(defaultPath) && defaultPath !== "cli-arguments.js") {
+        throw new Error(
+          `Native worker coverage found a development copy of a common-only file: ${stockPath}`,
+        );
+      }
+
+      retained.add(relativePath);
+
+      continue;
+    }
+
+    if (
+      (!common.has(defaultPath) || defaultPath === "cli-arguments.js") &&
+      !stockPaths.has(`development/${defaultPath}`)
+    ) {
+      throw new Error(
+        `Native worker coverage default is missing its development pair: ${stockPath}`,
+      );
+    }
+
+    const javaScript = join(outDirectory, defaultPath);
+    const javaScriptMap = `${javaScript}.map`;
+    const cookedPath = join(buildDirectory, "src", relative(join(packagePath, "src"), item.path));
+    const bytes = readFileSync(javaScript);
+    const code = bytes.toString("utf8");
+    const emittedMap = readPairedRuntimeMap(javaScript, code);
+    const emittedTrace = new TraceMap(emittedMap, pathToFileURL(javaScriptMap).href);
+    const cookedUrl = pathToFileURL(cookedPath).href;
+    const authoredUrl = pathToFileURL(item.path).href;
+
+    if (
+      canonicalPath(fileURLToPath(emittedTrace.resolvedSources[0]!)) !==
+        canonicalPath(cookedPath) ||
+      emittedTrace.sourcesContent?.[0] !== item.instrumentedCode ||
+      readFileSync(cookedPath, "utf8") !== item.instrumentedCode
+    ) {
+      throw new Error(`Native worker coverage emit lost its exact cooked input: ${javaScript}`);
+    }
+
+    if (common.has(defaultPath)) {
+      retained.add(relativePath);
+
+      continue;
+    }
+
+    // A default that needs a semantic profile edit cannot use this direct coverage projection.
+    const production = specializeAssertions({
+      filename: stockPath,
+      sourceBytes: bytes,
+      sourceMap: emittedMap,
+      originalJavaScriptUrl: pathToFileURL(javaScript).href,
+      originalMapUrl: pathToFileURL(javaScriptMap).href,
+      productionJavaScriptUrl: pathToFileURL(stockPath).href,
+      productionMapUrl: pathToFileURL(`${stockPath}.map`).href,
+      developmentJavaScriptUrl: pathToFileURL(join(currentDist, "development", defaultPath)).href,
+      developmentMapUrl: pathToFileURL(join(currentDist, "development", `${defaultPath}.map`)).href,
+    }).production;
+
+    if (production.code !== code) {
+      throw new Error(
+        `Native worker coverage does not support the default profile edit for ${stockPath}`,
+      );
+    }
+
+    const cooked = options.cookedSourceMaps.get(item.relativePath);
+    const inputMap = { ...emittedMap, sources: [cookedUrl], sourceRoot: undefined };
+    let composed: EncodedSourceMap;
+
+    if (cooked) {
+      const authoredMap = {
+        ...cooked,
+        version: 3 as const,
+        names: [...(cooked.names ?? [])],
+        sources: [...cooked.sources],
+        sourcesContent: [...(cooked.sourcesContent ?? [])],
+        file: cookedUrl,
+      };
+      const result = remapping([inputMap, authoredMap], () => null);
+
+      if (typeof result.mappings !== "string")
+        throw new Error(
+          `Native worker coverage remapping returned decoded mappings for ${javaScript}`,
+        );
+
+      composed = { ...result, mappings: result.mappings };
+    } else {
+      if (item.instrumentedCode !== authored) {
+        throw new Error(`Native worker coverage lacks the cooked-to-authored map for ${item.path}`);
+      }
+
+      composed = { ...inputMap, sources: [authoredUrl] };
+    }
+
+    if (
+      composed.sources.length !== 1 ||
+      composed.sources[0] !== authoredUrl ||
+      composed.sourcesContent?.length !== 1 ||
+      composed.sourcesContent[0] !== authored
+    ) {
+      throw new Error(`Native worker coverage composed map lost its authored input: ${javaScript}`);
+    }
+
+    writeFileSync(javaScriptMap, JSON.stringify({ ...composed, file: basename(javaScript) }));
+  }
+
+  for (const stockPath of stock) {
+    const relativePath = relativeTo(currentDist, stockPath);
+    const retainedJavaScript = relativePath.endsWith(".map")
+      ? relativePath.slice(0, -".map".length)
+      : relativePath;
+
+    if (relativePath.endsWith(".js.map") && !stockPaths.has(retainedJavaScript)) {
+      throw new Error(
+        `Native worker coverage stock profile contains an unpaired map: ${stockPath}`,
+      );
+    }
+
+    if (!emittedPaths.has(relativePath) || retained.has(retainedJavaScript)) {
+      const target = join(outDirectory, relativePath);
+
+      mkdirSync(dirname(target), { recursive: true });
+
+      copyFileSync(stockPath, target);
+
+      if (!readFileSync(target).equals(readFileSync(stockPath))) {
+        throw new Error(
+          `Native worker coverage failed to preserve a stock profile file: ${stockPath}`,
+        );
+      }
+    }
+  }
+
+  const assembled = filesBelow(outDirectory, "", true);
+
+  if (
+    assembled.length !== stockPaths.size ||
+    assembled.some((path) => !stockPaths.has(relativeTo(outDirectory, path)))
+  ) {
+    throw new Error(
+      `Native worker coverage assembled inventory differs from the stock ${packageName} package`,
+    );
+  }
+
+  if (!privateInputs) copyFileSync(stockManifest, stagedManifest);
+
+  if (!readFileSync(stagedManifest).equals(readFileSync(stockManifest))) {
+    throw new Error(`Native worker coverage changed the stock ${packageName} manifest`);
+  }
+
+  return retained;
 }
 
 function declarationShape(path: string, source: string): string {
@@ -249,6 +547,7 @@ export async function buildCoverageWorkerGraph(options: {
   readonly packages?: readonly (typeof coveragePackages)[number][];
   readonly additionalSeededSources?: readonly string[];
   readonly exposePreparedSourcePaths?: readonly string[];
+  readonly nativeWorkerDefaultProfile?: true;
 }): Promise<{
   readonly outputs: readonly WorkerCoverageOutput[];
   readonly seedCoverage: Record<string, CoverageFile>;
@@ -298,7 +597,25 @@ export async function buildCoverageWorkerGraph(options: {
     throw new Error("Coverage worker additional seed selection is duplicated or unknown");
   }
 
-  const seeded = await seedCoverageSources(options.sources, repoPath);
+  const nativeWorkerDefaultProfile = options.nativeWorkerDefaultProfile === true;
+
+  if (
+    nativeWorkerDefaultProfile &&
+    (!packageSources.includes("packages/tooling/src/project-worker.ts") ||
+      (options.packages !== undefined &&
+        (packageNames.length !== elysiaWorkerCoveragePackages.length ||
+          packageNames.some((name, index) => name !== elysiaWorkerCoveragePackages[index]))))
+  ) {
+    throw new Error(
+      "Native default worker coverage requires the focused or Elysia worker package graph",
+    );
+  }
+
+  const seeded = await seedCoverageSources(
+    options.sources,
+    repoPath,
+    nativeWorkerDefaultProfile ? new Set(packageSources) : undefined,
+  );
   const preparedByRelativePath = new Map(
     seeded.prepared.map((item) => [item.relativePath, item] as const),
   );
@@ -387,6 +704,12 @@ export async function buildCoverageWorkerGraph(options: {
 
       writeFileSync(destination, item.instrumentedCode);
 
+      const cookedSourceMap = seeded.cookedSourceMaps?.get(item.relativePath);
+
+      if (cookedSourceMap) {
+        writeFileSync(`${destination}.cooked.map`, JSON.stringify(cookedSourceMap), { flag: "wx" });
+      }
+
       if (packageName === "elysia") {
         sourceOutputs.push({
           originalPath: resolve(item.path),
@@ -406,7 +729,7 @@ export async function buildCoverageWorkerGraph(options: {
       writeFileSync(destination, readFileSync(declarationPath));
     }
 
-    const elysiaPrivateInputs = (() => {
+    const elysiaPrivateInputs = ((): ElysiaCoveragePrivateInputs | undefined => {
       if (packageName !== "elysia") return undefined;
 
       const manifestPath = join(packagePath, "package.json");
@@ -477,7 +800,8 @@ export async function buildCoverageWorkerGraph(options: {
             noEmitOnError: true,
             declaration: false,
             declarationMap: false,
-            sourceMap: false,
+            sourceMap: nativeWorkerDefaultProfile,
+            ...(nativeWorkerDefaultProfile ? { inlineSources: true } : {}),
             inlineSourceMap: false,
             rootDir: "./src",
             outDir: "./dist",
@@ -639,6 +963,18 @@ export async function buildCoverageWorkerGraph(options: {
       );
     }
 
+    const retainedProfileFiles = nativeWorkerDefaultProfile
+      ? stageNativeWorkerProfiles({
+          packageName,
+          packagePath,
+          buildDirectory,
+          currentDist,
+          outDirectory,
+          prepared,
+          cookedSourceMaps: seeded.cookedSourceMaps!,
+          elysiaPrivateInputs,
+        })
+      : undefined;
     const outputJs = filesBelow(outDirectory, ".js");
     const currentJs = filesBelow(currentDist, ".js");
     const relativeOutputs = outputJs.map((path) =>
@@ -676,7 +1012,9 @@ export async function buildCoverageWorkerGraph(options: {
         }
       }
 
-      outputs.push({ originalPath: resolve(originalPath), compiledPath: resolve(compiledPath) });
+      if (!retainedProfileFiles?.has(relativeOutput.split(sep).join("/"))) {
+        outputs.push({ originalPath: resolve(originalPath), compiledPath: resolve(compiledPath) });
+      }
     }
 
     if (elysiaPrivateInputs) {
@@ -688,19 +1026,9 @@ export async function buildCoverageWorkerGraph(options: {
           canonicalPath(item.compiledPath) === resourceCompiled,
       );
 
-      if (
-        resourceOutputs.length !== 1 ||
-        !readFileSync(elysiaPrivateInputs.manifestPath).equals(elysiaPrivateInputs.manifestBytes) ||
-        !readFileSync(elysiaPrivateInputs.stagedManifest).equals(
-          elysiaPrivateInputs.manifestBytes,
-        ) ||
-        !readFileSync(elysiaPrivateInputs.declarationPath).equals(
-          elysiaPrivateInputs.declarationBytes,
-        ) ||
-        !readFileSync(elysiaPrivateInputs.stagedDeclaration).equals(
-          elysiaPrivateInputs.declarationBytes,
-        )
-      ) {
+      assertElysiaCoveragePrivateInputs(elysiaPrivateInputs);
+
+      if (resourceOutputs.length !== 1) {
         throw new Error(
           "Coverage worker changed its Elysia private import inputs or output mapping",
         );

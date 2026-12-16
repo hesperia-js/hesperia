@@ -14,6 +14,8 @@ import {
 } from "../../packages/compiler/src/index.ts";
 import { analyzeModule, emitAnalysis } from "../../packages/compiler/src/compilation.ts";
 import { openCheckingProject } from "../../packages/compiler/src/checking.ts";
+import { emitCheckingSession } from "../../packages/compiler/src/project-compilation.ts";
+import { checkedRenderPair } from "../../packages/compiler/src/render-emission.ts";
 
 const runtimeFixtureRoot = join(import.meta.dir, "fixtures/applications/runtime-semantics");
 
@@ -36,13 +38,14 @@ async function importGenerated<T extends object>(code: string): Promise<T> {
 async function withMountedApp(
   definition: Component<Record<string, never>>,
   check: (target: Element, application: MountedApplication) => Promise<void>,
+  onError?: (cause: unknown) => void,
 ): Promise<void> {
   const window = new Window();
   const target = window.document.createElement("div") as unknown as Element;
   let application: MountedApplication | undefined;
 
   try {
-    application = mount(target, definition, {});
+    application = mount(target, definition, {}, onError ? { onError } : {});
 
     await check(target, application);
   } finally {
@@ -55,20 +58,30 @@ async function withMountedApp(
 }
 
 describe("compiler foundation", () => {
-  test("renders checked named JSX props through the caller's component", async () => {
-    const source = `import { type Component, type Rendered } from "hesperia";
-function Slot(props: Component.Props<{ icon: Rendered }>) {
-  return <main>{props.icon()}</main>;
+  test("renders checked named JSX props through ordinary component accessors", async () => {
+    const source = `import { AsyncBoundary as Boundary, type Component, type Rendered } from "hesperia";
+let bodies = 0;
+export function bodyCount() { return bodies; }
+function Slot(props: Component.Props<{ icon: Rendered; other: Rendered; __proto__: Rendered; children: Rendered }>) {
+  bodies++;
+  return <main>{props.icon()}{props.other()}{props.children()}{props.__proto__()}</main>;
 }
 export function App() {
-  return <Slot icon={<svg id="named-icon"><path d="M0 0 1 1" /></svg>} />;
+  function Boundary(props: Component.Props<{ icon: Rendered }>) {
+    return <section>{props.icon()}</section>;
+  }
+  return <Slot icon={<svg id="named-icon"><path d="M0 0 1 1" /></svg>}
+    other={<><span id="named-other">named</span></>}
+    __proto__={<b id="named-own">own</b>}><Boundary icon={<i id="named-child">child</i>} /></Slot>;
 }`;
     const compiled = await compile(source, { filename: "named-rendered-props.tsx" });
 
     expect(compiled.diagnostics).toEqual([]);
-    const generated = await importGenerated<{ App: Component<Record<string, never>> }>(
-      compiled.code,
-    );
+
+    const generated = await importGenerated<{
+      App: Component<Record<string, never>>;
+      bodyCount(): number;
+    }>(compiled.code);
     const window = new Window();
     const target = window.document.createElement("div");
     let application: ReturnType<typeof mount> | undefined;
@@ -76,15 +89,119 @@ export function App() {
     try {
       application = mount(target as unknown as Element, generated.App, {});
       await application.settled();
+
+      expect(target.querySelector("main")?.textContent).toBe("namedchildown");
       expect(target.querySelectorAll("#named-icon")).toHaveLength(1);
       expect(target.querySelector("#named-icon")?.namespaceURI).toBe("http://www.w3.org/2000/svg");
+      expect(target.querySelectorAll("#named-other, #named-own, #named-child")).toHaveLength(3);
+      expect(generated.bodyCount()).toBe(1);
     } finally {
       application?.dispose();
       await window.happyDOM.close();
     }
   });
 
-  test("refuses named JSX emission without a checked ordinary prop contract", async () => {
+  test("retains checked named JSX props through the project's server and resume projections", async () => {
+    const filename = "paired-rendered-props.tsx";
+    const source = `import { type Component, type Rendered } from "hesperia";
+function Slot(props: Component.Props<{ icon: Rendered }>) { return <main>{props.icon()}</main>; }
+export function App() { return <Slot icon={<svg><path d="M0 0 1 1" /></svg>} />; }`;
+    const session = await openCheckingProject([{ filename, source }], {
+      root: resolve(import.meta.dir, "../.."),
+    });
+
+    try {
+      const server = emitCheckingSession(session, {
+        renderTarget: "server",
+        renderIdentity: "paired-rendered-props",
+      });
+      const resume = emitCheckingSession(session, {
+        renderTarget: "resume",
+        renderIdentity: "paired-rendered-props",
+      });
+
+      expect(server.checking.diagnostics).toEqual([]);
+      expect(resume.checking.diagnostics).toEqual([]);
+      expect(checkedRenderPair(server, resume)?.modules.map((module) => module.filename)).toContain(
+        filename,
+      );
+
+      const analysis = session.analyses.get(filename);
+
+      if (!analysis) throw new Error("Missing paired analysis");
+
+      const ir = analysis.result.ir;
+      const member = Object.getOwnPropertyDescriptor(ir.body, "0");
+
+      if (!member) throw new Error("Missing paired module statement");
+
+      try {
+        Object.defineProperty(ir.body, "0", { ...member, value: ir });
+        expect(checkedRenderPair(server, resume)).toBeUndefined();
+      } finally {
+        Object.defineProperty(ir.body, "0", member);
+      }
+
+      expect(checkedRenderPair(server, resume)).toBeDefined();
+
+      const original = Object.getOwnPropertyDescriptor(ir, "filename");
+      const modules = Object.getOwnPropertyDescriptor(server, "modules");
+      const inputs = Object.getOwnPropertyDescriptor(server.checking, "checkingInputs");
+
+      if (!original || !modules || !inputs) throw new Error("Missing original pair inputs");
+
+      let reads = 0;
+
+      try {
+        Object.defineProperty(server.checking, "checkingInputs", {
+          ...inputs,
+          value: Object.freeze([...server.checking.checkingInputs]),
+        });
+
+        expect(checkedRenderPair(server, resume)).toBeUndefined();
+        Object.defineProperty(server.checking, "checkingInputs", inputs);
+
+        // A module getter must not be able to repair an already stale analysis before validation.
+        Object.defineProperty(ir, "filename", { ...original, value: "another-page.tsx" });
+        Object.defineProperty(server, "modules", {
+          configurable: true,
+          get() {
+            reads++;
+            Object.defineProperty(ir, "filename", original);
+
+            return modules.value;
+          },
+        });
+
+        expect(checkedRenderPair(server, resume)).toBeUndefined();
+        expect(reads).toBe(0);
+        Object.defineProperty(server, "modules", modules);
+        Object.defineProperty(ir, "filename", { ...original, enumerable: !original.enumerable });
+        expect(checkedRenderPair(server, resume)).toBeUndefined();
+        Object.defineProperty(ir, "filename", {
+          configurable: true,
+          get() {
+            reads++;
+
+            return filename;
+          },
+        });
+
+        expect(checkedRenderPair(server, resume)).toBeUndefined();
+        expect(reads).toBe(0);
+      } finally {
+        Object.defineProperty(server.checking, "checkingInputs", inputs);
+        Object.defineProperty(server, "modules", modules);
+        Object.defineProperty(ir, "filename", original);
+      }
+
+      expect(checkedRenderPair(server, resume)).toBeDefined();
+    } finally {
+      await session.dispose();
+    }
+  });
+
+  test("refuses named JSX emission without the actual checked ordinary prop contract", async () => {
     for (const parameter of ["{ icon: unknown }", "Component.Props<{ icon: string }>"]) {
       const compiled = await compile(
         `import { type Component } from "hesperia";
@@ -118,18 +235,38 @@ function Slot(props: Component.Props<{ icon: Rendered }>) { return <main>{props.
 export function App() { return <Slot icon={<svg />} />; }`;
     const session = await openCheckingProject([{ filename, source }]);
     const analysis = session.analyses.get(filename);
-
-    expect(analysis).toBeDefined();
-    if (!analysis) throw new Error("The checking session did not retain its analysis.");
+    let server: ReturnType<typeof emitCheckingSession>;
+    let resume: ReturnType<typeof emitCheckingSession>;
 
     try {
-      expect(emitAnalysis(analysis).diagnostics).toEqual([]);
+      if (!analysis) throw new Error("The checking session did not retain its analysis.");
+
+      const live = emitAnalysis(analysis);
+
+      expect(live.diagnostics).toEqual([]);
+      expect(live.code.length).toBeGreaterThan(0);
       const copied = emitAnalysis({ ...analysis });
 
       expect(copied.diagnostics).toContainEqual(
         expect.objectContaining({ code: "HES-EXPRESSION" }),
       );
       expect(copied.code).toBe("");
+      expect(emitAnalysis(analysis).code).toBe(live.code);
+
+      server = emitCheckingSession(session, {
+        renderTarget: "server",
+        renderIdentity: "rendered-prop-issuer",
+      });
+      resume = emitCheckingSession(session, {
+        renderTarget: "resume",
+        renderIdentity: "rendered-prop-issuer",
+      });
+
+      expect(server.checking.diagnostics).toStrictEqual([]);
+      expect(resume.checking.diagnostics).toStrictEqual([]);
+      expect(checkedRenderPair(server, resume)?.modules.map((item) => item.filename)).toStrictEqual(
+        [filename],
+      );
     } finally {
       await session.dispose();
     }
@@ -138,6 +275,9 @@ export function App() { return <Slot icon={<svg />} />; }`;
 
     expect(retired.diagnostics).toContainEqual(expect.objectContaining({ code: "HES-EXPRESSION" }));
     expect(retired.code).toBe("");
+    expect(checkedRenderPair(server, resume)?.modules.map((item) => item.filename)).toStrictEqual([
+      filename,
+    ]);
   });
 
   test("retains lazy native generator and delegated-yield semantics", async () => {
@@ -238,15 +378,488 @@ export function Counter() {
     expect(result.diagnostics.some((item) => item.severity === "error")).toBe(true);
   });
 
-  test("rejects parser-sensitive HTML composition", async () => {
-    const result = await compile(
-      "export function Table() { return <table><tr><td>x</td></tr></table>; }",
-      { filename: "table.tsx" },
+  test("creates explicit native row groups for contiguous static table runs", async () => {
+    const source = [
+      "export default function App(){ return <table>",
+      "<caption>Items</caption><colgroup><col /></colgroup>",
+      "<thead><tr><th>H</th></tr></thead>",
+      "<tr><td>A<table><tr><td>N</td></tr></table></td></tr><><tr><td>B</td></tr></><tr><td>C</td></tr>",
+      "<tbody><tr><td>C</td></tr></tbody><tr><td>D</td></tr>",
+      "<tfoot><tr><td>F</td></tr></tfoot></table>; }",
+    ].join("");
+    const result = await compile(source, { filename: "static-table-rows.tsx" });
+
+    expect(result.diagnostics).toEqual([]);
+
+    const generated = await importGenerated<{
+      default: Component<Record<string, never>>;
+    }>(result.code);
+    const window = new Window();
+    let application: ReturnType<typeof mount> | undefined;
+    const cleanupFailures: unknown[] = [];
+    let hasPrimaryFailure = false;
+    let primaryFailure: unknown;
+
+    try {
+      const target = window.document.createElement("div");
+      const mountedApplication = mount(target as unknown as Element, generated.default, {});
+
+      application = mountedApplication;
+      await mountedApplication.settled();
+
+      const table = target.querySelector("table")!;
+      const bodies = Array.from(table.children).filter((child) => child.localName === "tbody");
+      const rows = Array.from(table.querySelectorAll("tr")).filter(
+        (row) => row.closest("table") === table,
+      );
+
+      expect(table.querySelector("caption")?.textContent).toBe("Items");
+      expect(bodies).toHaveLength(3);
+      expect(rows).toHaveLength(7);
+      expect(table.querySelector("colgroup > col")).not.toBeNull();
+      expect(table.querySelector("thead")?.textContent).toBe("H");
+      expect(table.querySelector("tfoot")?.textContent).toBe("F");
+      expect(rows.filter((row) => row.parentElement === bodies[0])).toHaveLength(3);
+      expect(bodies[0]?.textContent).toBe("ANBC");
+      expect(bodies[1]?.textContent).toBe("C");
+      expect(bodies[2]?.textContent).toBe("D");
+      expect(rows[0]?.parentElement).toBe(table.querySelector("thead"));
+      expect(rows[1]?.parentElement).toBe(bodies[0]);
+      expect(rows[2]?.parentElement).toBe(bodies[0]);
+      expect(rows[3]?.parentElement).toBe(bodies[0]);
+      expect(rows[4]?.parentElement).toBe(bodies[1]);
+      expect(rows[5]?.parentElement).toBe(bodies[2]);
+      expect(rows[6]?.parentElement).toBe(table.querySelector("tfoot"));
+      expect(rows[1]).not.toBe(rows[2]);
+
+      const nestedTable = rows[1]?.querySelector("table");
+
+      if (!nestedTable) throw new Error("The nested table was not created");
+
+      const nestedBodies = Array.from(nestedTable.children).filter(
+        (child) => child.localName === "tbody",
+      );
+      const nestedRow = nestedTable.querySelector("tr")!;
+
+      expect(nestedBodies).toHaveLength(1);
+      const nestedBody = nestedBodies[0];
+
+      if (!nestedBody) throw new Error("The nested table body was not created");
+
+      expect(nestedRow.parentElement).toBe(nestedBody);
+    } catch (failure) {
+      hasPrimaryFailure = true;
+      primaryFailure = failure;
+    } finally {
+      try {
+        if (application) await application.dispose();
+      } catch (failure) {
+        cleanupFailures.push(failure);
+      }
+
+      try {
+        await window.happyDOM.close();
+      } catch (failure) {
+        cleanupFailures.push(failure);
+      }
+    }
+
+    if (hasPrimaryFailure) {
+      if (cleanupFailures.length > 0)
+        throw new AggregateError(
+          [primaryFailure, ...cleanupFailures],
+          "static table compiler test assertions and cleanup failed",
+          { cause: primaryFailure },
+        );
+
+      throw primaryFailure;
+    }
+
+    if (cleanupFailures.length > 0)
+      throw new AggregateError(cleanupFailures, "static table compiler test cleanup failed", {
+        cause: cleanupFailures[0],
+      });
+  });
+
+  test("composes static, conditional, opaque, and async rows with a shared initializer", async () => {
+    const source = [
+      'import { AsyncBoundary } from "hesperia";',
+      "function OpaqueRow(){ return <tr><td>opaque</td></tr>; }",
+      'export default function App(){ const visible = true; const rows = [{id: "a",label: "A",details: ["1"]},{id: "b",label: "B",details: ["2"]}]; const renderedRows = rows.map((row) => <tr key={row.id}><td>{row.label}</td></tr>); const asynchronousRows = rows.map((row) => <AsyncBoundary fallback={<tr><td colSpan={2}>loading {row.label}</td></tr>}><tr><td>{row.label}</td>{row.details.map((detail) => <td>{detail}</td>)}</tr></AsyncBoundary>); if (visible) return <table>',
+      "<caption>Rows</caption><tr><td>before</td></tr>",
+      "{visible ? <tr><td>conditional</td></tr> : null}",
+      "{renderedRows}",
+      "{asynchronousRows}",
+      "<OpaqueRow /><tr><td>after</td></tr></table>;",
+      "return <table><tbody>{renderedRows}{asynchronousRows}</tbody></table>; }",
+    ].join("");
+    const result = await compile(source, { filename: "mixed-table-rows.tsx" });
+
+    expect(result.diagnostics).toEqual([]);
+
+    const resumable = await compile(source, {
+      filename: "mixed-table-rows.tsx",
+      renderTarget: "resume",
+    });
+
+    expect(resumable.diagnostics).toEqual([]);
+
+    const generated = await importGenerated<{ default: Component<Record<string, never>> }>(
+      result.code,
     );
+    const window = new Window();
+    let application: ReturnType<typeof mount> | undefined;
+    const cleanupFailures: unknown[] = [];
+    let hasPrimaryFailure = false;
+    let primaryFailure: unknown;
+
+    try {
+      const target = window.document.createElement("div");
+      const mountedApplication = mount(target as unknown as Element, generated.default, {});
+
+      application = mountedApplication;
+      await mountedApplication.settled();
+
+      const table = target.querySelector("table")!;
+      const rows = Array.from(table.querySelectorAll("tr")).filter(
+        (row) => row.closest("table") === table,
+      );
+      const bodies = Array.from(table.children).filter((child) => child.localName === "tbody");
+
+      expect(rows.map((row) => row.textContent)).toEqual([
+        "before",
+        "conditional",
+        "A",
+        "B",
+        "A1",
+        "B2",
+        "opaque",
+        "after",
+      ]);
+      expect(bodies).toHaveLength(1);
+      expect(rows.every((row) => row.parentElement === bodies[0])).toBe(true);
+    } catch (failure) {
+      hasPrimaryFailure = true;
+      primaryFailure = failure;
+    } finally {
+      try {
+        if (application) await application.dispose();
+      } catch (failure) {
+        cleanupFailures.push(failure);
+      }
+
+      try {
+        await window.happyDOM.close();
+      } catch (failure) {
+        cleanupFailures.push(failure);
+      }
+    }
+
+    if (hasPrimaryFailure) {
+      if (cleanupFailures.length > 0)
+        throw new AggregateError(
+          [primaryFailure, ...cleanupFailures],
+          "mixed table compiler test assertions and cleanup failed",
+          { cause: primaryFailure },
+        );
+
+      throw primaryFailure;
+    }
+
+    if (cleanupFailures.length > 0)
+      throw new AggregateError(cleanupFailures, "mixed table compiler test cleanup failed", {
+        cause: cleanupFailures[0],
+      });
+  });
+
+  test("reuses a structural site when component children are reread", async () => {
+    const source = [
+      'import * as client from "hesperia/client";',
+      "export let opaqueConstructions = 0;",
+      "function OpaqueRow(){ opaqueConstructions += 1; return <tr><td>opaque</td></tr>; }",
+      "function Slot(props){ return <section>{props.children}</section>; }",
+      'export default function App(){ const version = client.state("before"); const rows = [{id: "a",label: "A"}]; return <div><button on:click={() => version.set("after")}>update</button><Slot><p>{version()}</p><table><tr><td>before</td></tr>{rows.map((row) => <tr key={row.id}><td>{row.label}</td></tr>)}<OpaqueRow /><tr><td>after</td></tr></table></Slot></div>; }',
+    ].join("");
+    const result = await compile(source, { filename: "repeated-structural-site.tsx" });
+
+    expect(result.diagnostics).toEqual([]);
+
+    const generated = await importGenerated<{
+      default: Component<Record<string, never>>;
+      opaqueConstructions: number;
+    }>(result.code);
+    const window = new Window();
+    let application: ReturnType<typeof mount> | undefined;
+    const cleanupFailures: unknown[] = [];
+    let hasPrimaryFailure = false;
+    let primaryFailure: unknown;
+
+    try {
+      const target = window.document.createElement("div");
+      const mountedApplication = mount(target as unknown as Element, generated.default, {});
+
+      application = mountedApplication;
+      await mountedApplication.settled();
+      const originalRows = Array.from(target.querySelectorAll("table tr"));
+
+      expect(generated.opaqueConstructions).toBe(1);
+
+      target.querySelector("button")!.click();
+      await mountedApplication.settled();
+
+      const rows = Array.from(target.querySelectorAll("table tr"));
+
+      expect(target.querySelector("section > p")?.textContent).toBe("after");
+      expect(rows).toHaveLength(4);
+      expect(rows.every((row, index) => row === originalRows[index])).toBe(true);
+      expect(generated.opaqueConstructions).toBe(1);
+    } catch (failure) {
+      hasPrimaryFailure = true;
+      primaryFailure = failure;
+    } finally {
+      try {
+        if (application) await application.dispose();
+      } catch (failure) {
+        cleanupFailures.push(failure);
+      }
+
+      try {
+        await window.happyDOM.close();
+      } catch (failure) {
+        cleanupFailures.push(failure);
+      }
+    }
+
+    if (hasPrimaryFailure) {
+      if (cleanupFailures.length > 0)
+        throw new AggregateError(
+          [primaryFailure, ...cleanupFailures],
+          "repeated structural site compiler test assertions and cleanup failed",
+          { cause: primaryFailure },
+        );
+
+      throw primaryFailure;
+    }
+
+    if (cleanupFailures.length > 0)
+      throw new AggregateError(
+        cleanupFailures,
+        "repeated structural site compiler test cleanup failed",
+        { cause: cleanupFailures[0] },
+      );
+  });
+
+  test("uses only component-owned local table projections to select table context", async () => {
+    const cases = [
+      {
+        filename: "table-slot-projected/+page.tsx",
+        accepted: true,
+        rowMarkers: [],
+        source: [
+          'import { AsyncBoundary } from "hesperia";',
+          "async function LateRow() { return <tr><td>late</td></tr>; }",
+          "function TableSlot(props) {",
+          "  const children = props.children();",
+          "  return <table>{children}</table>;",
+          "}",
+          "export default function App() {",
+          "  return <section><TableSlot>",
+          "    <tr><td>row</td></tr>",
+          "    <AsyncBoundary fallback={<tr><td>loading</td></tr>}>",
+          "      <LateRow />",
+          "    </AsyncBoundary>",
+          "  </TableSlot></section>;",
+          "}",
+        ].join("\n"),
+      },
+      {
+        filename: "table-slot-wrong-root/+page.tsx",
+        accepted: false,
+        rowMarkers: ["<tr>"],
+        source: [
+          "function SectionSlot(props) {",
+          "  const children = props.children();",
+          "  return <section>{children}</section>;",
+          "}",
+          "export default function App() {",
+          "  return <section><SectionSlot><tr><td>row</td></tr></SectionSlot></section>;",
+          "}",
+        ].join("\n"),
+      },
+      {
+        filename: "table-slot-reassigned/+page.tsx",
+        accepted: false,
+        rowMarkers: ["<tr>"],
+        source: [
+          "function TableSlot(props) {",
+          "  let children = props.children();",
+          "  children = props.children();",
+          "  return <table>{children}</table>;",
+          "}",
+          "export default function App() {",
+          "  return <section><TableSlot><tr><td>row</td></tr></TableSlot></section>;",
+          "}",
+        ].join("\n"),
+      },
+      {
+        filename: "table-slot-escaped/+page.tsx",
+        accepted: false,
+        rowMarkers: ["<tr>"],
+        source: [
+          "function TableSlot(props) {",
+          "  const children = props.children();",
+          "  return <table>{children}</table>;",
+          "}",
+          "const Alias = TableSlot;",
+          "export default function App() {",
+          "  return <section><Alias><tr><td>row</td></tr></Alias></section>;",
+          "}",
+        ].join("\n"),
+      },
+      {
+        filename: "table-slot-shadowed/+page.tsx",
+        accepted: false,
+        rowMarkers: ["<tr>"],
+        source: [
+          "function TableSlot(props) {",
+          "  const children = props.children();",
+          "  return <table>{children}</table>;",
+          "}",
+          "export default function App() {",
+          "  function TableSlot(props) {",
+          "    const children = props.children();",
+          "    return <section>{children}</section>;",
+          "  }",
+          "  return <section><TableSlot><tr><td>row</td></tr></TableSlot></section>;",
+          "}",
+        ].join("\n"),
+      },
+      {
+        filename: "table-slot-arrow-component/+page.tsx",
+        accepted: true,
+        rowMarkers: [],
+        source: [
+          "function TableSlot(props) {",
+          "  const children = props.children();",
+          "  return <table>{children}</table>;",
+          "}",
+          "const App = () => <section><TableSlot><tr><td>arrow component</td></tr></TableSlot></section>;",
+          "export default App;",
+        ].join("\n"),
+      },
+      {
+        filename: "table-slot-event-handler/+page.tsx",
+        accepted: false,
+        rowMarkers: ["<tr>"],
+        source: [
+          "function TableSlot(props) {",
+          "  const children = props.children();",
+          "  return <table>{children}</table>;",
+          "}",
+          "function onClick() {",
+          "  return <section><TableSlot><tr><td>event result</td></tr></TableSlot></section>;",
+          "}",
+          "export default function App() { return <button on:click={onClick}>open</button>; }",
+        ].join("\n"),
+      },
+      {
+        filename: "table-slot-explicit-children/+page.tsx",
+        accepted: false,
+        rowMarkers: ['<tr id="override">', '<tr id="authored">'],
+        source: [
+          "function TableSlot(props) {",
+          "  const children = props.children();",
+          "  return <table>{children}</table>;",
+          "}",
+          "export default function App() {",
+          '  return <section><TableSlot children={<tr id="override"><td>override</td></tr>}>',
+          '    <tr id="authored"><td>authored</td></tr>',
+          "  </TableSlot></section>;",
+          "}",
+        ].join("\n"),
+      },
+      {
+        filename: "table-slot-mixed-parents/+page.tsx",
+        accepted: false,
+        rowMarkers: ['<tr id="safe-parent">', '<tr id="invalid-parent">'],
+        source: [
+          "function TableSlot(props) {",
+          "  const children = props.children();",
+          "  return <table>{children}</table>;",
+          "}",
+          "export default function App() {",
+          '  return <><main><TableSlot><tr id="safe-parent"><td>safe</td></tr></TableSlot></main>',
+          '    <select><TableSlot><tr id="invalid-parent"><td>invalid</td></tr></TableSlot></select></>;',
+          "}",
+        ].join("\n"),
+      },
+    ];
+
+    for (const sample of cases) {
+      const result = await compile(sample.source, { filename: sample.filename });
+
+      if (sample.accepted) {
+        expect(result.diagnostics).toEqual([]);
+        expect(result.code).not.toBe("");
+
+        continue;
+      }
+
+      expect(result.code).toBe("");
+      const contextDiagnosticStarts = result.diagnostics
+        .filter((item) => item.code === "HES-HTML-CONTEXT")
+        .map((item) => item.span?.start);
+
+      for (const marker of sample.rowMarkers)
+        expect(contextDiagnosticStarts).toContain(sample.source.indexOf(marker));
+    }
+  });
+
+  test("HTML template contents accept direct rows only in a row-only sequence", async () => {
+    const row = "<tr><td>cell</td></tr>";
+    const valid = "<template><template>" + row + " " + row + "</template></template>";
+
+    for (const renderTarget of [undefined, "server", "resume"] as const) {
+      const result = await compile("export default function App(){return " + valid + ";}", {
+        filename: "template-rows.tsx",
+        renderTarget,
+      });
+
+      expect(result.diagnostics).toEqual([]);
+      expect(result.code).not.toBe("");
+    }
+
+    for (const invalid of [
+      "<div>" + row + "</div>",
+      "<template><div />" + row + "</template>",
+      "<template>" + row + "<div /></template>",
+      "<template><tr><div /></tr></template>",
+      "<template><td>cell</td></template>",
+    ]) {
+      const result = await compile("export default function App(){return " + invalid + ";}", {
+        filename: "invalid-template-rows.tsx",
+      });
+
+      expect(result.code).toBe("");
+      expect(result.diagnostics).toContainEqual(
+        expect.objectContaining({ code: "HES-HTML-CONTEXT" }),
+      );
+    }
+  });
+
+  test("rejects a static nonsection table child at the table span", async () => {
+    const source = "export default function App(){ return <table><div>invalid</div></table>; }";
+    const result = await compile(source, { filename: "invalid-table-child.tsx" });
+    const diagnostic = result.diagnostics.find((item) => item.code === "HES-HTML-CONTEXT");
+    const start = source.indexOf("<table");
+    const end = source.indexOf("</table>") + "</table>".length;
 
     expect(result.code).toBe("");
-
-    expect(result.diagnostics.some((item) => item.code === "HES-HTML-CONTEXT")).toBe(true);
+    expect(diagnostic).toMatchObject({
+      severity: "error",
+      code: "HES-HTML-CONTEXT",
+      span: { start, end },
+    });
   });
 
   test("accepts scalar textarea content and rejects nested native elements", async () => {
@@ -1049,6 +1662,101 @@ export function App(){ const value = makeState(1); return <span>{value()}</span>
     application.dispose();
   });
 
+  test("preserves template content with live component and list values", async () => {
+    const result = await compile(
+      [
+        'import * as client from "hesperia/client";',
+        "export default function App() {",
+        '  const prefix = client.state("P");',
+        '  const rows = client.state([{ id: "a", label: "A" }]);',
+        "  return <>",
+        "    {rows().map(({ id, label }) => <template key={id}><span>{prefix()}{label}</span></template>)}",
+        '    <button id="update-prefix" on:click={() => prefix.set("Q")}>prefix</button>',
+        '    <button id="update-label" on:click={() => rows.set([{ id: "a", label: "B" }])}>label</button>',
+        "  </>;",
+        "}",
+      ].join("\n"),
+      { filename: "template-content.tsx" },
+    );
+
+    expect(result.diagnostics).toEqual([]);
+
+    const generated = await importGenerated<{ default: Component<Record<string, never>> }>(
+      result.code,
+    );
+    const window = new Window();
+    let application: ReturnType<typeof mount> | undefined;
+
+    try {
+      const target = window.document.createElement("div");
+
+      application = mount(target as unknown as Element, generated.default, {});
+      await application.settled();
+
+      const template = target.querySelector("template");
+
+      if (!template) throw new Error("The template node was not created");
+
+      const span = template.content.querySelector("span");
+
+      if (!span) throw new Error("The template span was not created");
+
+      expect(span.textContent).toBe("PA");
+
+      const updatePrefix = Array.from(target.querySelectorAll("button")).find(
+        (button) => button.id === "update-prefix",
+      );
+
+      if (!updatePrefix) throw new Error("The prefix update button was not created");
+
+      updatePrefix.click();
+      await application.settled();
+
+      const templateAfterPrefixUpdate = target.querySelector("template");
+
+      if (!templateAfterPrefixUpdate)
+        throw new Error("The template node was removed after the prefix update");
+
+      const spanAfterPrefixUpdate = templateAfterPrefixUpdate.content.querySelector("span");
+
+      if (!spanAfterPrefixUpdate)
+        throw new Error("The template span was removed after the prefix update");
+
+      expect(templateAfterPrefixUpdate).toBe(template);
+      expect(spanAfterPrefixUpdate).toBe(span);
+      expect(span.textContent).toBe("QA");
+
+      const updateLabel = Array.from(target.querySelectorAll("button")).find(
+        (button) => button.id === "update-label",
+      );
+
+      if (!updateLabel) throw new Error("The label update button was not created");
+
+      updateLabel.click();
+      await application.settled();
+
+      const templateAfterLabelUpdate = target.querySelector("template");
+
+      if (!templateAfterLabelUpdate)
+        throw new Error("The template node was removed after the label update");
+
+      const spanAfterLabelUpdate = templateAfterLabelUpdate.content.querySelector("span");
+
+      if (!spanAfterLabelUpdate)
+        throw new Error("The template span was removed after the label update");
+
+      expect(templateAfterLabelUpdate).toBe(template);
+      expect(spanAfterLabelUpdate).toBe(span);
+      expect(span.textContent).toBe("QB");
+    } finally {
+      try {
+        if (application) await application.dispose();
+      } finally {
+        await window.happyDOM.close();
+      }
+    }
+  });
+
   test("keeps shadowed outer and inner keyed-list bindings distinct", async () => {
     const result = await compile(
       await readFile(join(runtimeFixtureRoot, "shadowed-nested-lists.tsx"), "utf8"),
@@ -1237,7 +1945,7 @@ export function App() {
 
   test("creates nested SVG, foreignObject, and MathML descendants in their authored namespaces", async () => {
     const markup =
-      `<svg><a><circle></circle></a><math><mi></mi></math><foreignObject><math><mi></mi></math><div><span></span><math><mi></mi></math></div></foreignObject><desc><em></em></desc></svg>` +
+      `<svg><title>Graphic</title><a><circle></circle></a><math><mi></mi></math><foreignObject><math><mi></mi></math><div><span></span><math><mi></mi></math></div></foreignObject><desc><em></em></desc></svg>` +
       `<math><mrow><svg><circle></circle></svg></mrow><mtext><math><mrow></mrow></math></mtext><mi><span></span><math><mrow></mrow></math></mi><mo><mglyph></mglyph></mo><annotation-xml encoding="text/html"><div></div></annotation-xml><annotation-xml><svg><circle></circle></svg></annotation-xml></math>`;
 
     const result = await compile(`export default function App(){ return <>${markup}</>; }`, {
@@ -1261,6 +1969,10 @@ export function App() {
     const svg = target.querySelector("svg")!;
 
     expect(svg.namespaceURI).toBe("http://www.w3.org/2000/svg");
+
+    expect(svg.querySelector("title")?.namespaceURI).toBe("http://www.w3.org/2000/svg");
+
+    expect(svg.querySelector("title")?.textContent).toBe("Graphic");
 
     expect(svg.querySelector("a")?.namespaceURI).toBe("http://www.w3.org/2000/svg");
 
@@ -1341,6 +2053,115 @@ export function App() {
     expect(generatedElements).toEqual(parsed);
 
     application.dispose();
+  });
+
+  test("lowers HTML scalar text parents without child ranges and keeps native property order", async () => {
+    const source = [
+      'import * as client from "hesperia/client";',
+      "export default function App(){",
+      '  const titleText = client.state("document");',
+      '  const styleText = client.state("body");',
+      '  const textareaText = client.state("default");',
+      '  const jsonText = client.state("true");',
+      '  const prefix = client.state("prefix");',
+      '  const child = client.state("child");',
+      "  return <>",
+      "    <title>{titleText()}</title>",
+      '    <style>{"  body  "}</style>',
+      "    <style>{styleText()}</style>",
+      "    <textarea>{textareaText()}</textarea>",
+      '    <script type="application/json">{"  true  "}</script>',
+      '    <script type="application/json">{jsonText()}</script>',
+      "    <title textContent={prefix()}>{child()}</title>",
+      '    <section><div textContent="fixed">tail</div></section>',
+      "    <button on:click={() => {",
+      '      titleText.set("updated");',
+      '      styleText.set(".updated");',
+      '      textareaText.set("changed");',
+      '      jsonText.set("false");',
+      '      prefix.set("next");',
+      '      child.set("later");',
+      "    }}>update</button>",
+      "  </>",
+      "}",
+    ].join("\n");
+    const result = await compile(source, { filename: "scalar-text.tsx" });
+
+    expect(result.diagnostics).toEqual([]);
+
+    const generated = await importGenerated<{
+      default: Component<Record<string, never>>;
+    }>(result.code);
+    const window = new Window();
+    let application: ReturnType<typeof mount> | undefined;
+    const cleanupFailures: unknown[] = [];
+    let hasPrimaryFailure = false;
+    let primaryFailure: unknown;
+
+    try {
+      const target = window.document.createElement("div");
+      const mountedApplication = mount(target as unknown as Element, generated.default, {});
+
+      application = mountedApplication;
+      await mountedApplication.settled();
+
+      const titles = target.querySelectorAll("title");
+      const styles = target.querySelectorAll("style");
+      const textareas = target.querySelectorAll("textarea");
+      const scripts = target.querySelectorAll("script");
+
+      expect(titles[0]?.textContent).toBe("document");
+      expect(titles[0]?.childNodes).toHaveLength(1);
+      expect(titles[0]?.firstChild?.nodeType).toBe(3);
+      expect(styles[0]?.textContent).toBe("  body  ");
+      expect(styles[1]?.textContent).toBe("body");
+      expect(textareas[0]?.textContent).toBe("default");
+      expect(scripts[0]?.textContent).toBe("  true  ");
+      expect(scripts[1]?.textContent).toBe("true");
+      expect(titles[1]?.textContent).toBe("prefixchild");
+      expect(target.querySelector("section > div")?.textContent).toBe("fixedtail");
+      expect(target.querySelector("section > div")?.getAttribute("textcontent")).toBeNull();
+
+      target.querySelector("button")?.click();
+      await application.settled();
+
+      expect(titles[0]?.textContent).toBe("updated");
+      expect(styles[1]?.textContent).toBe(".updated");
+      expect(textareas[0]?.textContent).toBe("changed");
+      expect(scripts[1]?.textContent).toBe("false");
+      expect(titles[1]?.textContent).toBe("next");
+    } catch (failure) {
+      hasPrimaryFailure = true;
+      primaryFailure = failure;
+    } finally {
+      try {
+        if (application) await application.dispose();
+      } catch (failure) {
+        cleanupFailures.push(failure);
+      }
+
+      try {
+        await window.happyDOM.close();
+      } catch (failure) {
+        cleanupFailures.push(failure);
+      }
+    }
+
+    if (hasPrimaryFailure) {
+      if (cleanupFailures.length > 0)
+        throw new AggregateError(
+          [primaryFailure, ...cleanupFailures],
+          "scalar text compiler test assertions and cleanup failed",
+          { cause: primaryFailure },
+        );
+
+      throw primaryFailure;
+    }
+
+    if (cleanupFailures.length > 0)
+      throw new AggregateError(cleanupFailures, "scalar text compiler test cleanup failed", {
+        cause: cleanupFailures[0],
+      });
   });
 
   test("lowers native bind attributes as raw binding endpoints", async () => {
@@ -1440,7 +2261,7 @@ export default function App(){ return <svg><foreignObject><div>{client.unsafeHTM
     expect(result.code).toContain("yield load()");
   });
 
-  test("lowers awaited child renders and AsyncBoundary trees through explicit runtime APIs", async () => {
+  test("resolves AsyncBoundary imports by binding and preserves ordinary same-name components", async () => {
     const result = await compile(
       await readFile(join(runtimeFixtureRoot, "async-boundary.tsx"), "utf8"),
       { filename: "async-boundary.tsx" },
@@ -1455,65 +2276,209 @@ export default function App(){ return <svg><foreignObject><div>{client.unsafeHTM
     expect(result.code).toContain("function* ()");
 
     expect(result.code).toContain("yield _$.awaitComponent");
+
+    const cases = [
+      {
+        filename: "async-boundary-named-alias.tsx",
+        source: `import { AsyncBoundary as Boundary } from "hesperia";
+export default function App(){ return <Boundary fallback={<span>loading</span>}><span>named alias</span></Boundary>; }`,
+        expected: "named alias",
+      },
+      {
+        filename: "async-boundary-namespace.tsx",
+        source: `import * as Hesperia from "hesperia";
+export default function App(){ return <Hesperia.AsyncBoundary fallback={<span>loading</span>}><span>namespace</span></Hesperia.AsyncBoundary>; }`,
+        expected: "namespace",
+      },
+      {
+        filename: "async-boundary-local-name.tsx",
+        source: `function AsyncBoundary(props){ return <span>{props.fallback()}</span>; }
+export default function App(){ return <AsyncBoundary fallback="ordinary component" />; }`,
+        expected: "ordinary component",
+      },
+      {
+        filename: "async-boundary-shadowed-alias.tsx",
+        source: `import { AsyncBoundary as Boundary } from "hesperia";
+export default function App(){ function Boundary(props){ return <span>{props.fallback()}</span>; } return <Boundary fallback="shadowed alias" />; }`,
+        expected: "shadowed alias",
+      },
+      {
+        filename: "async-boundary-shadowed-namespace.tsx",
+        source: `import * as Hesperia from "hesperia";
+function LocalBoundary(props){ return <span>{props.fallback()}</span>; }
+export default function App(){ const Hesperia = { AsyncBoundary: LocalBoundary }; return <Hesperia.AsyncBoundary fallback="shadowed namespace" />; }`,
+        expected: "shadowed namespace",
+      },
+    ];
+
+    for (const { filename, source, expected } of cases) {
+      const compiled = await compile(source, { filename });
+
+      expect(compiled.diagnostics).toEqual([]);
+
+      const generated = await importGenerated<{
+        default: Component<Record<string, never>>;
+      }>(compiled.code);
+
+      const window = new Window();
+      const target = window.document.createElement("div");
+      let application: ReturnType<typeof mount> | undefined;
+
+      try {
+        const mountedApplication = mount(target as unknown as Element, generated.default, {});
+
+        application = mountedApplication;
+
+        await mountedApplication.settled();
+
+        expect(target.textContent).toBe(expected);
+      } finally {
+        application?.dispose();
+
+        await window.happyDOM.close();
+      }
+    }
+
+    const shadowedJsxFallback = await compile(
+      `import { AsyncBoundary as Boundary } from "hesperia";
+export default function App(){ function Boundary(){ return <span>ordinary</span>; } return <Boundary fallback={<span>unsupported prop</span>} />; }`,
+      { filename: "async-boundary-shadowed-jsx-fallback.tsx" },
+    );
+
+    expect(shadowedJsxFallback.diagnostics).toContainEqual(
+      expect.objectContaining({ code: "HES-EXPRESSION" }),
+    );
   });
 
-  test("matches AsyncBoundary by import while mounting local components with the same names", async () => {
-    const result = await compile(
-      `import { AsyncBoundary as Boundary } from "hesperia";
-import * as Hesperia from "hesperia";
+  test("compiles and imports an AsyncBoundary with an awaited fallback", async () => {
+    const awaitedFallback = await compile(
+      `import { AsyncBoundary } from "hesperia";
+async function Loading(){ return <span>loading</span>; }
+export async function App(){ return <AsyncBoundary fallback={await <Loading/>}><span>ready</span></AsyncBoundary>; }`,
+      { filename: "async-boundary-awaited-fallback.tsx" },
+    );
 
-function AsyncBoundary(){ return <span>local</span>; }
-function Local(props){ return <span>{props.fallback()}</span>; }
-function Shadowed(){
-  const Boundary = Local;
-  const Hesperia = { AsyncBoundary: Local };
-  return <><Boundary fallback="alias" /><Hesperia.AsyncBoundary fallback="member" /></>;
+    expect(awaitedFallback.diagnostics).toEqual([]);
+
+    const awaitedFallbackModule = await importGenerated<{ App: () => unknown }>(
+      awaitedFallback.code,
+    );
+
+    expect(awaitedFallbackModule.App).toBeTypeOf("function");
+  });
+
+  test("mounts consecutive child awaits in both AsyncBoundary views", async () => {
+    const compiled = await compile(
+      `import { AsyncBoundary } from "hesperia";
+import { effect } from "hesperia/client";
+import { createGraph, createQuery, defineContract } from "aeolia";
+import { withAeolia } from "hesperia/aeolia";
+
+const detailStarted = Promise.withResolvers<void>();
+const detail = Promise.withResolvers<string>();
+const pending = Promise.withResolvers<string>();
+const loading = Promise.withResolvers<void>();
+const complete = Promise.withResolvers<void>();
+const message = createQuery({
+  name: "message",
+  key: (key: string) => key,
+  fetch: (key) => {
+    if (key === "content") return pending.promise;
+    detailStarted.resolve();
+    return detail.promise;
+  },
+});
+const contract = defineContract({ namespace: "boundary-waits", operations: { message } });
+const graph = createGraph({ contract });
+const api = withAeolia(graph, contract);
+
+export const waiting = detailStarted.promise;
+export let loadingEffects = 0;
+export function reveal(){ detail.resolve("detail"); }
+export const loadingReady = loading.promise;
+export const contentReady = complete.promise;
+export function release() { pending.resolve("done"); }
+export function retire() { return graph.retire(); }
+
+async function Loading(){
+  effect(() => { loadingEffects++; });
+  return <span>loading</span>;
 }
-
+async function Detail(){
+  const value = await api.message("detail");
+  effect(() => loading.resolve());
+  return <span>{value()}</span>;
+}
+async function Content(){
+  const value = await api.message("content");
+  return <span>{value()}</span>;
+}
+async function Tail(){
+  effect(() => complete.resolve());
+  return <span>tail</span>;
+}
+export async function Inner(){
+  return <AsyncBoundary fallback={<>{await <Loading/>}{await <Detail/>}</>}>{await <Content/>}{await <Tail/>}</AsyncBoundary>;
+}
 export default function App(){
-  return <main>
-    <Boundary fallback={<span>loading</span>}><span>named</span></Boundary>
-    <Hesperia.AsyncBoundary fallback={<span>waiting</span>}><span>namespace</span></Hesperia.AsyncBoundary>
-    <AsyncBoundary />
-    <Shadowed />
-  </main>;
+  return <AsyncBoundary fallback={<span>outer</span>}><Inner /></AsyncBoundary>;
 }`,
-      { filename: "boundary-imports.tsx" },
+      { filename: "boundary-waits.tsx" },
     );
 
-    expect(result.diagnostics).toEqual([]);
-    const generated = await importGenerated<{ default: Component<Record<string, never>> }>(
-      result.code,
-    );
-    const window = new Window();
-    const target = window.document.createElement("div");
-    let application: ReturnType<typeof mount> | undefined;
+    expect(compiled.diagnostics).toEqual([]);
+
+    const app = await importGenerated<{
+      default: Component<Record<string, never>>;
+      waiting: Promise<void>;
+      loadingEffects: number;
+      reveal(): void;
+      loadingReady: Promise<void>;
+      contentReady: Promise<void>;
+      release(): void;
+      retire(): Promise<void>;
+    }>(compiled.code);
+    const failure = Promise.withResolvers<never>();
+    const errors: unknown[] = [];
+    const timeout = setTimeout(() => {
+      failure.reject(new Error("The loading view or its content did not finish"));
+    }, 10_000);
+
+    void failure.promise.catch(() => undefined);
 
     try {
-      application = mount(target as unknown as Element, generated.default, {});
-      await application.settled();
-      expect(Array.from(target.querySelectorAll("span"), (item) => item.textContent)).toStrictEqual(
-        ["named", "namespace", "local", "alias", "member"],
+      await withMountedApp(
+        app.default,
+        async (target, application) => {
+          try {
+            await Promise.race([app.waiting, failure.promise]);
+            await Promise.race([application.settled(), failure.promise]);
+            expect(app.loadingEffects).toBe(0);
+            app.reveal();
+            await Promise.race([app.loadingReady, failure.promise]);
+            expect(target.textContent).toBe("loadingdetail");
+            expect(app.loadingEffects).toBe(1);
+          } finally {
+            app.reveal();
+            app.release();
+          }
+
+          await Promise.race([app.contentReady, failure.promise]);
+          expect(target.textContent).toBe("donetail");
+        },
+        (cause) => {
+          errors.push(cause);
+          failure.reject(cause);
+        },
       );
     } finally {
-      application?.dispose();
-      await window.happyDOM.close();
+      clearTimeout(timeout);
+      app.reveal();
+      app.release();
+      await app.retire();
     }
-  });
 
-  test("requires an imported boundary's fallback and checks a shadowing component's ordinary JSX prop", async () => {
-    const result = await compile(
-      `import { AsyncBoundary as Boundary } from "hesperia";
-function Shadowed(){ function Boundary(){ return <span />; } return <Boundary fallback={<span />} />; }
-export default function App(){ return <Boundary />; }`,
-      { filename: "boundary-diagnostics.tsx" },
-    );
-
-    expect(result.code).toBe("");
-    expect(result.diagnostics.map((item) => item.code).sort()).toStrictEqual([
-      "HES-ASYNC-BOUNDARY",
-      "HES-EXPRESSION",
-    ]);
+    expect(errors).toEqual([]);
   });
 
   test("preserves authored bindings in the fallback and content of an AsyncBoundary", async () => {

@@ -1,11 +1,18 @@
 import { afterEach, expect, test } from "bun:test";
+import { createGraph, createQuery, defineContract } from "aeolia";
 import { Window } from "happy-dom";
+import { createContractApi } from "../../packages/hesperia/src/data/contract.ts";
 import { createClient } from "../../packages/hesperia/src/client.ts";
 import {
   createRouteHost,
   type RouteHostModule,
+  type RouteHostStyles,
 } from "../../packages/hesperia/src/routing/route-host.ts";
 import { createQueryParams } from "../../packages/hesperia/src/routing/query.ts";
+import {
+  associateRouteLoadValues,
+  type MatchedRouteLoadValueV1,
+} from "../../packages/hesperia/src/runtime/route-data.ts";
 import {
   child,
   createRuntimeRoot,
@@ -20,9 +27,35 @@ import {
   type ComponentProps,
 } from "../../packages/hesperia/src/runtime/components.ts";
 import { createBinding } from "../../packages/hesperia/src/runtime/binding.ts";
-import type { RouteInputs } from "../../packages/hesperia/src/routing/navigation.ts";
+import { readRetainedRouteData } from "../../packages/hesperia/src/routing/navigation.ts";
+import type { PreparedRoute, RouteInputs } from "../../packages/hesperia/src/routing/navigation.ts";
+import type { PreparedStyleGroupLease } from "../../packages/hesperia/src/runtime/style.ts";
+import { createCssLifecycleFixture, entryIds, styleIds } from "../runtime/css-lifecycle.fixture.ts";
+
+function requireRouteDataObject(value: unknown): object {
+  if (typeof value !== "object" || value === null)
+    throw new TypeError("The plain routeData input must be an object");
+
+  return value;
+}
+
+function isRouteDataReader(value: unknown): value is () => unknown {
+  return typeof value === "function";
+}
 
 const windows: Window[] = [];
+
+function readRouteDataReader(routeData: object, routeId: string): () => unknown {
+  const reader: unknown = Reflect.get(routeData, routeId);
+
+  if (!isRouteDataReader(reader)) throw new Error("The routeData map is missing its route reader");
+
+  return reader;
+}
+
+function readRouteDataValue(routeData: unknown, routeId: string): unknown {
+  return readRouteDataReader(requireRouteDataObject(routeData), routeId)();
+}
 
 afterEach(() => {
   for (const window of windows.splice(0)) window.close();
@@ -39,6 +72,16 @@ function browser(): { window: globalThis.Window; runtime: RuntimeRoot; events: s
   runtime.owner.commit();
 
   return { window: window as unknown as globalThis.Window, runtime, events: [] };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+
+  const promise = new Promise<T>((accept) => {
+    resolve = accept;
+  });
+
+  return { promise, resolve };
 }
 
 type LayoutProps = { children: Rendered };
@@ -141,6 +184,492 @@ function routeInputs(
   };
 }
 
+type AbortListenerRegistration = readonly [
+  string,
+  EventListenerOrEventListenerObject | null,
+  boolean | AddEventListenerOptions | undefined,
+];
+
+function overrideMethod<T extends object, K extends keyof T>(
+  target: T,
+  key: K,
+  replacement: T[K],
+): () => void {
+  const descriptor = Object.getOwnPropertyDescriptor(target, key);
+  let restored = false;
+
+  Object.defineProperty(target, key, {
+    configurable: true,
+    enumerable: descriptor?.enumerable ?? false,
+    writable: true,
+    value: replacement,
+  });
+
+  return () => {
+    if (restored) return;
+
+    if (descriptor) Object.defineProperty(target, key, descriptor);
+    else if (!Reflect.deleteProperty(target, key))
+      throw new TypeError(`Could not restore ${String(key)}`);
+
+    restored = true;
+  };
+}
+
+function captureAbortListener(signal: AbortSignal): {
+  readonly nativeRemove: AbortSignal["removeEventListener"];
+  readonly registration: AbortListenerRegistration | undefined;
+  restore(): void;
+} {
+  const nativeAdd = signal.addEventListener;
+  const nativeRemove = signal.removeEventListener;
+  let registration: AbortListenerRegistration | undefined;
+  const restore = overrideMethod(signal, "addEventListener", function (
+    this: AbortSignal,
+    type: string,
+    listener: EventListenerOrEventListenerObject | null,
+    options?: boolean | AddEventListenerOptions,
+  ): void {
+    if (type === "abort") registration = [type, listener, options];
+
+    Reflect.apply(nativeAdd, this, [type, listener, options]);
+  } as AbortSignal["addEventListener"]);
+
+  return {
+    nativeRemove,
+    get registration() {
+      return registration;
+    },
+    restore,
+  };
+}
+
+function routeStyles(lease: PreparedStyleGroupLease, runtime: RuntimeRoot): RouteHostStyles {
+  return {
+    activate() {
+      lease.activate(runtime.owner);
+    },
+    release() {
+      lease.release();
+    },
+  };
+}
+
+async function createStyledRouteCandidates(): Promise<{
+  readonly fixture: ReturnType<typeof createCssLifecycleFixture>;
+  readonly runtime: RuntimeRoot;
+  readonly host: ReturnType<typeof createRouteHost>;
+  readonly redController: AbortController;
+  readonly blueController: AbortController;
+  readonly redRegistration: ReturnType<typeof captureAbortListener>;
+  readonly blueRegistration: ReturnType<typeof captureAbortListener>;
+  readonly redLease: PreparedStyleGroupLease;
+  readonly blueLease: PreparedStyleGroupLease;
+  readonly redPrepared: PreparedRoute;
+  readonly bluePrepared: PreparedRoute;
+  readonly redLink: HTMLLinkElement;
+  readonly blueLink: HTMLLinkElement;
+  readonly nativeRemoveChild: Node["removeChild"];
+}> {
+  const fixture = createCssLifecycleFixture();
+
+  windows.push(fixture.window);
+
+  const nativeRemoveChild = fixture.head.removeChild;
+  let redLease: PreparedStyleGroupLease | undefined;
+  let blueLease: PreparedStyleGroupLease | undefined;
+  let runtime: RuntimeRoot | undefined;
+  let host: ReturnType<typeof createRouteHost> | undefined;
+  let redController: AbortController | undefined;
+  let blueController: AbortController | undefined;
+  let redRegistration: ReturnType<typeof captureAbortListener> | undefined;
+  let blueRegistration: ReturnType<typeof captureAbortListener> | undefined;
+  let redPrepared: PreparedRoute | undefined;
+  let bluePrepared: PreparedRoute | undefined;
+  let redLink: HTMLLinkElement | undefined;
+  let blueLink: HTMLLinkElement | undefined;
+
+  try {
+    const redReady = fixture.runtime.preloadEntry(entryIds.red, fixture.head);
+
+    redLink = fixture.link(styleIds.red, "r1");
+    fixture.completeLoad(redLink);
+    redLease = await redReady;
+
+    const blueReady = fixture.runtime.preloadEntry(entryIds.blue, fixture.head);
+
+    blueLink = fixture.link(styleIds.blue, "r1");
+    fixture.completeLoad(blueLink);
+    blueLease = await blueReady;
+
+    runtime = createRuntimeRoot(fixture.document.body, { development: false });
+
+    runtime.owner.commit();
+
+    host = createRouteHost(runtime, fixture.document.body);
+    redController = new AbortController();
+    blueController = new AbortController();
+    const redQuery = createQueryParams("", redController.signal);
+    const blueQuery = createQueryParams("", blueController.signal);
+
+    redRegistration = captureAbortListener(redController.signal);
+    blueRegistration = captureAbortListener(blueController.signal);
+    const Page = defineComponent(() => null);
+
+    redPrepared = host.prepare({
+      layouts: [],
+      page: moduleOf(Page as Component<unknown>, { candidate: "red" }),
+      inputs: {
+        params: { label: "red" },
+        queryParams: redQuery.read,
+        signal: redController.signal,
+      },
+      styles: routeStyles(redLease, runtime),
+    });
+
+    bluePrepared = host.prepare({
+      layouts: [],
+      page: moduleOf(Page as Component<unknown>, { candidate: "blue" }),
+      inputs: {
+        params: { label: "blue" },
+        queryParams: blueQuery.read,
+        signal: blueController.signal,
+      },
+      styles: routeStyles(blueLease, runtime),
+    });
+
+    if (
+      !redLease ||
+      !blueLease ||
+      !runtime ||
+      !host ||
+      !redController ||
+      !blueController ||
+      !redRegistration ||
+      !blueRegistration ||
+      !redPrepared ||
+      !bluePrepared ||
+      !redLink ||
+      !blueLink
+    )
+      throw new Error("Route candidate setup did not retain every prepared resource");
+
+    redRegistration.restore();
+    blueRegistration.restore();
+
+    return {
+      fixture,
+      runtime,
+      host,
+      redController,
+      blueController,
+      redRegistration,
+      blueRegistration,
+      redLease,
+      blueLease,
+      redPrepared,
+      bluePrepared,
+      redLink,
+      blueLink,
+      nativeRemoveChild,
+    };
+  } catch (setupFailure) {
+    const cleanupFailures: unknown[] = [];
+
+    try {
+      redRegistration?.restore();
+    } catch (error) {
+      cleanupFailures.push(error);
+    }
+
+    try {
+      blueRegistration?.restore();
+    } catch (error) {
+      cleanupFailures.push(error);
+    }
+
+    if (host) {
+      try {
+        await host.dispose();
+      } catch (error) {
+        cleanupFailures.push(error);
+      }
+    }
+
+    for (const lease of [redLease, blueLease]) {
+      if (!lease) continue;
+
+      try {
+        lease.release();
+      } catch (error) {
+        cleanupFailures.push(error);
+      }
+    }
+
+    for (const [signal, registration] of [
+      [redController?.signal, redRegistration],
+      [blueController?.signal, blueRegistration],
+    ] as const) {
+      const args = registration?.registration;
+
+      if (!signal || !registration || !args) continue;
+
+      try {
+        Reflect.apply(registration.nativeRemove, signal, [...args]);
+      } catch (error) {
+        cleanupFailures.push(error);
+      }
+    }
+
+    for (const link of fixture.links()) {
+      if (!link.parentNode) continue;
+
+      try {
+        Reflect.apply(nativeRemoveChild, link.parentNode, [link]);
+      } catch (error) {
+        cleanupFailures.push(error);
+      }
+    }
+
+    if (runtime) {
+      try {
+        runtime.owner.disposeSync();
+      } catch (error) {
+        cleanupFailures.push(error);
+      }
+    }
+
+    if (cleanupFailures.length)
+      throw new AggregateError(
+        [setupFailure, ...cleanupFailures],
+        "Route candidate setup and cleanup failed",
+      );
+
+    throw setupFailure;
+  }
+}
+
+function restoreOverrides(restorers: readonly (() => void)[]): unknown[] {
+  const failures: unknown[] = [];
+
+  for (const restore of [...restorers].reverse()) {
+    try {
+      restore();
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+
+  return failures;
+}
+
+function observeCandidateCleanup(
+  candidates: Awaited<ReturnType<typeof createStyledRouteCandidates>>,
+  restorers: Array<() => void>,
+  faults: { readonly abort?: unknown; readonly style?: unknown } = {},
+): {
+  readonly events: string[];
+  readonly calls: { redAbort: number; redStyle: number; blueAbort: number; blueStyle: number };
+} {
+  const events: string[] = [];
+  const calls = { redAbort: 0, redStyle: 0, blueAbort: 0, blueStyle: 0 };
+  const redSignal = candidates.redController.signal;
+  const blueSignal = candidates.blueController.signal;
+  const redTarget = candidates.redRegistration.registration;
+  const blueTarget = candidates.blueRegistration.registration;
+
+  if (!redTarget || redTarget[0] !== "abort" || typeof redTarget[1] !== "function")
+    throw new Error("The red route candidate did not register its abort listener");
+
+  if (!blueTarget || blueTarget[0] !== "abort" || typeof blueTarget[1] !== "function")
+    throw new Error("The blue route candidate did not register its abort listener");
+
+  try {
+    restorers.push(
+      overrideMethod(redSignal, "removeEventListener", function (
+        this: AbortSignal,
+        type: string,
+        listener: EventListenerOrEventListenerObject | null,
+        options?: boolean | EventListenerOptions,
+      ): void {
+        if (this !== redSignal || type !== redTarget[0] || listener !== redTarget[1]) {
+          Reflect.apply(candidates.redRegistration.nativeRemove, this, [type, listener, options]);
+
+          return;
+        }
+
+        calls.redAbort++;
+        events.push("red:abort");
+
+        if (faults.abort !== undefined && calls.redAbort === 1) throw faults.abort;
+
+        Reflect.apply(candidates.redRegistration.nativeRemove, this, [type, listener, options]);
+      } as AbortSignal["removeEventListener"]),
+    );
+
+    restorers.push(
+      overrideMethod(blueSignal, "removeEventListener", function (
+        this: AbortSignal,
+        type: string,
+        listener: EventListenerOrEventListenerObject | null,
+        options?: boolean | EventListenerOptions,
+      ): void {
+        if (this !== blueSignal || type !== blueTarget[0] || listener !== blueTarget[1]) {
+          Reflect.apply(candidates.blueRegistration.nativeRemove, this, [type, listener, options]);
+
+          return;
+        }
+
+        calls.blueAbort++;
+        events.push("blue:abort");
+
+        Reflect.apply(candidates.blueRegistration.nativeRemove, this, [type, listener, options]);
+      } as AbortSignal["removeEventListener"]),
+    );
+
+    restorers.push(
+      overrideMethod(candidates.fixture.head, "removeChild", function <T extends Node>(
+        this: Node,
+        child: T,
+      ): T {
+        const removedChild: Node = child;
+
+        if (this === candidates.fixture.head && removedChild === candidates.redLink) {
+          calls.redStyle++;
+          events.push("red:style");
+
+          if (faults.style !== undefined && calls.redStyle === 1) throw faults.style;
+        } else if (this === candidates.fixture.head && removedChild === candidates.blueLink) {
+          calls.blueStyle++;
+          events.push("blue:style");
+        }
+
+        return Reflect.apply(candidates.nativeRemoveChild, this, [child]) as T;
+      } as Node["removeChild"]),
+    );
+  } catch (setupFailure) {
+    const restorationFailures = restoreOverrides(restorers);
+
+    if (restorationFailures.length)
+      throw new AggregateError(
+        [setupFailure, ...restorationFailures],
+        "Cleanup observation setup and restoration failed",
+      );
+
+    throw setupFailure;
+  }
+
+  return {
+    events,
+    calls,
+  };
+}
+
+function aggregateCauses(error: unknown, originalCauses: readonly unknown[]): unknown[] {
+  if (originalCauses.some((cause) => Object.is(error, cause))) return [error];
+
+  return error instanceof AggregateError && error.errors.length > 0
+    ? error.errors.flatMap((cause: unknown) => aggregateCauses(cause, originalCauses))
+    : [error];
+}
+
+function expectPreparedRouteDestroyed(prepared: PreparedRoute): void {
+  expect(prepared.owners.length).toBeGreaterThan(0);
+
+  expect(prepared.owners.every((owner) => owner.state === "destroyed")).toBe(true);
+}
+
+async function cleanStyledRouteCandidates(
+  candidates: Awaited<ReturnType<typeof createStyledRouteCandidates>>,
+  restoreObservation: () => void,
+  disposalObserved: boolean,
+): Promise<unknown[]> {
+  const failures: unknown[] = [];
+
+  try {
+    restoreObservation();
+  } catch (error) {
+    failures.push(error);
+  }
+
+  if (!disposalObserved) {
+    try {
+      await candidates.host.dispose();
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+
+  const registrations = [
+    [candidates.redController.signal, candidates.redRegistration],
+    [candidates.blueController.signal, candidates.blueRegistration],
+  ] as const;
+
+  for (const [signal, registration] of registrations) {
+    const args = registration.registration;
+
+    if (!args) continue;
+
+    try {
+      Reflect.apply(registration.nativeRemove, signal, [...args]);
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+
+  for (const lease of [candidates.redLease, candidates.blueLease]) {
+    try {
+      lease.release();
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+
+  for (const link of [candidates.redLink, candidates.blueLink]) {
+    if (!link.parentNode) continue;
+
+    try {
+      Reflect.apply(candidates.nativeRemoveChild, link.parentNode, [link]);
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+
+  try {
+    candidates.runtime.owner.disposeSync();
+  } catch (error) {
+    failures.push(error);
+  }
+
+  return failures;
+}
+
+async function finishStyledRouteTest(
+  candidates: Awaited<ReturnType<typeof createStyledRouteCandidates>>,
+  restoreObservation: () => void,
+  disposalObserved: boolean,
+  testFailure: { readonly error: unknown } | undefined,
+): Promise<void> {
+  const cleanupFailures = await cleanStyledRouteCandidates(
+    candidates,
+    restoreObservation,
+    disposalObserved,
+  );
+
+  if (testFailure) {
+    if (cleanupFailures.length)
+      throw new AggregateError(
+        [testFailure.error, ...cleanupFailures],
+        "Route candidate assertion and cleanup failed",
+      );
+
+    throw testFailure.error;
+  }
+
+  if (cleanupFailures.length)
+    throw new AggregateError(cleanupFailures, "Route candidate test cleanup failed");
+}
+
 function clientEffect(
   owner: import("../../packages/hesperia/src/runtime/owner.ts").Owner,
   props: ComponentProps<LayoutProps>,
@@ -155,6 +684,131 @@ function clientEffect(
 
   createClient(owner).cleanup(() => events.push(`cleanup:${label}`));
 }
+
+test("route disposal continues through real abort and stylesheet release failures", async () => {
+  const candidates = await createStyledRouteCandidates();
+  const abortInnerFailure = new Error("abort listener removal inner failure");
+  const abortFailure = new AggregateError([abortInnerFailure], "abort listener removal failed");
+  const styleFailure = new Error("stylesheet removal failed");
+  const restorers: Array<() => void> = [];
+  const restoreObservation = (): void => {
+    const failures = restoreOverrides(restorers);
+
+    if (failures.length)
+      throw new AggregateError(failures, "Cleanup observation restoration failed");
+  };
+  let disposalObserved = false;
+  let testFailure: { readonly error: unknown } | undefined;
+
+  try {
+    const observation = observeCandidateCleanup(candidates, restorers, {
+      abort: abortFailure,
+      style: styleFailure,
+    });
+
+    const disposal = candidates.host.dispose(new Error("leave route"));
+    const repeatedDisposal = candidates.host.dispose(new Error("repeat leave"));
+
+    expect(repeatedDisposal).toBe(disposal);
+
+    const failure = await disposal.then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+    disposalObserved = true;
+
+    expect(failure).toBeInstanceOf(AggregateError);
+
+    const causes = aggregateCauses(failure, [abortFailure, styleFailure]);
+
+    expect(causes).toHaveLength(2);
+
+    expect(causes[0]).toBe(abortFailure);
+
+    expect(causes[1]).toBe(styleFailure);
+
+    expect(observation.events).toStrictEqual([
+      "red:abort",
+      "red:style",
+      "blue:abort",
+      "blue:style",
+    ]);
+
+    expect(observation.calls).toStrictEqual({
+      redAbort: 1,
+      redStyle: 1,
+      blueAbort: 1,
+      blueStyle: 1,
+    });
+
+    expect(candidates.redLink.parentNode).toBe(candidates.fixture.head);
+
+    expect(candidates.blueLink.parentNode).toBeNull();
+
+    expect(candidates.fixture.links()).toStrictEqual([candidates.redLink]);
+
+    expectPreparedRouteDestroyed(candidates.redPrepared);
+
+    expectPreparedRouteDestroyed(candidates.bluePrepared);
+  } catch (error) {
+    testFailure = { error };
+  } finally {
+    await finishStyledRouteTest(candidates, restoreObservation, disposalObserved, testFailure);
+  }
+});
+
+test("route disposal removes real prepared stylesheets when platform releases succeed", async () => {
+  const candidates = await createStyledRouteCandidates();
+  const restorers: Array<() => void> = [];
+  const restoreObservation = (): void => {
+    const failures = restoreOverrides(restorers);
+
+    if (failures.length)
+      throw new AggregateError(failures, "Cleanup observation restoration failed");
+  };
+  let disposalObserved = false;
+  let testFailure: { readonly error: unknown } | undefined;
+
+  try {
+    const observation = observeCandidateCleanup(candidates, restorers);
+    const disposal = candidates.host.dispose();
+
+    try {
+      await disposal;
+    } finally {
+      disposalObserved = true;
+    }
+
+    expect(observation.events).toStrictEqual([
+      "red:abort",
+      "red:style",
+      "blue:abort",
+      "blue:style",
+    ]);
+
+    expect(observation.calls).toStrictEqual({
+      redAbort: 1,
+      redStyle: 1,
+      blueAbort: 1,
+      blueStyle: 1,
+    });
+
+    expect(candidates.fixture.links()).toHaveLength(0);
+
+    expect(candidates.redLink.parentNode).toBeNull();
+
+    expect(candidates.blueLink.parentNode).toBeNull();
+
+    expectPreparedRouteDestroyed(candidates.redPrepared);
+
+    expectPreparedRouteDestroyed(candidates.bluePrepared);
+  } catch (error) {
+    testFailure = { error };
+  } finally {
+    await finishStyledRouteTest(candidates, restoreObservation, disposalObserved, testFailure);
+  }
+});
 
 test("stages a fresh page, retains common layout owners, and publishes a live query accessor", async () => {
   const { window, runtime, events } = browser();
@@ -232,6 +886,177 @@ test("stages a fresh page, retains common layout owners, and publishes a live qu
   expect(events).toContain("cleanup:/nested/one:true");
 
   host.dispose();
+});
+
+test("publishes refreshed routeData Maps into retained roles without replacing their readers", async () => {
+  const { window, runtime } = browser();
+  let frameBodies = 0;
+  let pageBodies = 0;
+  let frameData!: object;
+  let pageData!: object;
+  const Frame = defineComponent<{ children: Rendered; routeData: Record<string, () => unknown> }>(
+    (owner, props) => {
+      frameBodies++;
+      frameData = requireRouteDataObject(props.routeData);
+      const clicks = createClient(owner).state(0);
+
+      return element(owner, "section", { id: "route-data-frame" }, [
+        element(
+          owner,
+          "button",
+          {
+            id: "route-data-click",
+            "on:click": () => clicks.update((value) => value + 1),
+          },
+          [text(owner, clicks)],
+        ),
+        child(owner, props.children),
+      ]);
+    },
+    {
+      props: {
+        children: { kind: "value", optional: false },
+        routeData: { kind: "plain", optional: false },
+      },
+    },
+  );
+  const Page = defineComponent<{ routeData: Record<string, () => unknown> }>(
+    (owner, props) => {
+      pageBodies++;
+      pageData = requireRouteDataObject(props.routeData);
+
+      return element(owner, "main", { id: "route-data-page" }, [
+        text(owner, () => {
+          const value = readRouteDataValue(props.routeData, "/");
+
+          if (
+            typeof value !== "object" ||
+            value === null ||
+            !("label" in value) ||
+            typeof value.label !== "string"
+          )
+            throw new Error("The root route data value has no string label");
+
+          return value.label;
+        }),
+      ]);
+    },
+    { props: { routeData: { kind: "plain", optional: false } } },
+  );
+  const host = createRouteHost(runtime, window.document.body);
+  const input = routeInputs("/items/1", "?tab=first");
+  const rootValue = { label: "first" };
+  const parentValue = { parent: rootValue, label: "parent-first" };
+  const firstValues: readonly MatchedRouteLoadValueV1[] = [
+    { producingRouteId: "/", value: rootValue },
+    { producingRouteId: "/items/[id]", value: parentValue },
+    { producingRouteId: "/items/[id]/details", value: undefined },
+  ];
+
+  associateRouteLoadValues(input.inputs, firstValues);
+
+  const first = host.prepare({
+    layouts: [moduleOf(Frame as Component<unknown>, { id: "/" })],
+    page: moduleOf(Page as Component<unknown>, { id: "/items/[id]/details" }),
+    inputs: input.inputs,
+    selectedPageRouteNodeId: "/items/[id]/details",
+  });
+
+  first.install();
+  await runtime.context.scheduler.settled();
+
+  const retainedBeforePublish = readRetainedRouteData(first);
+
+  expect(retainedBeforePublish).toBeDefined();
+  expect([...retainedBeforePublish!.values.keys()]).toStrictEqual([
+    "/",
+    "/items/[id]",
+    "/items/[id]/details",
+  ]);
+  expect(retainedBeforePublish!.values.has("/items/[id]/details")).toBe(true);
+  expect(retainedBeforePublish!.values.get("/items/[id]/details")).toBeUndefined();
+  expect(retainedBeforePublish!.isCurrent()).toBe(true);
+
+  const frameNode = window.document.querySelector("#route-data-frame");
+  const pageNode = window.document.querySelector("#route-data-page");
+  const frameDataObject = frameData;
+  const pageDataObject = pageData;
+  const frameRootReader = readRouteDataReader(frameData, "/");
+  const pageRootReader = readRouteDataReader(pageData, "/");
+  const parentReader = readRouteDataReader(pageData, "/items/[id]");
+  const detailsReader = readRouteDataReader(pageData, "/items/[id]/details");
+
+  expect(Object.keys(frameData)).toStrictEqual(["/"]);
+  expect(Object.keys(pageData)).toStrictEqual(["/", "/items/[id]", "/items/[id]/details"]);
+  expect(pageRootReader()).toBe(rootValue);
+  expect(window.document.querySelector("#route-data-page")?.textContent).toBe("first");
+  expect((parentReader() as { parent: unknown }).parent).toBe(rootValue);
+  expect(detailsReader()).toBeUndefined();
+
+  window.document.querySelector<HTMLButtonElement>("#route-data-click")!.click();
+  expect(window.document.querySelector("#route-data-click")?.textContent).toBe("1");
+
+  const nextRootValue = { label: "second" };
+  const nextParentValue = { parent: nextRootValue, label: "parent-second" };
+  const nextValues: readonly MatchedRouteLoadValueV1[] = [
+    { producingRouteId: "/", value: nextRootValue },
+    { producingRouteId: "/items/[id]", value: nextParentValue },
+    { producingRouteId: "/items/[id]/details", value: undefined },
+  ];
+  const publication = first.prepareRouteData!(nextValues);
+
+  publication.recheck();
+
+  expect(frameRootReader()).toBe(rootValue);
+  expect(pageRootReader()).toBe(rootValue);
+  expect((parentReader() as { label: string }).label).toBe("parent-first");
+  expect(detailsReader()).toBeUndefined();
+
+  publication.publish();
+  await runtime.context.scheduler.settled();
+
+  expect(frameData).toBe(frameDataObject);
+  expect(pageData).toBe(pageDataObject);
+  expect(Reflect.get(pageData, "/")).toBe(pageRootReader);
+  expect(Reflect.get(pageData, "/items/[id]")).toBe(parentReader);
+  expect(Reflect.get(pageData, "/items/[id]/details")).toBe(detailsReader);
+  expect(frameRootReader()).toBe(nextRootValue);
+  expect(pageRootReader()).toBe(nextRootValue);
+  expect(window.document.querySelector("#route-data-page")?.textContent).toBe("second");
+  expect((parentReader() as { parent: unknown }).parent).toBe(nextRootValue);
+  expect(detailsReader()).toBeUndefined();
+  expect(window.document.querySelector("#route-data-frame")).toBe(frameNode);
+  expect(window.document.querySelector("#route-data-page")).toBe(pageNode);
+  expect(window.document.querySelector("#route-data-click")?.textContent).toBe("1");
+  expect(frameBodies).toBe(1);
+  expect(pageBodies).toBe(1);
+
+  window.document.querySelector<HTMLButtonElement>("#route-data-click")!.click();
+  expect(window.document.querySelector("#route-data-click")?.textContent).toBe("2");
+
+  expect(retainedBeforePublish!.isCurrent()).toBe(false);
+  const retainedAfterPublish = readRetainedRouteData(first);
+
+  expect(retainedAfterPublish).toBeDefined();
+  expect(retainedAfterPublish!.values).toBe(retainedBeforePublish!.values);
+  expect(retainedAfterPublish!.values.get("/")).toBe(nextRootValue);
+  expect(retainedAfterPublish!.values.has("/items/[id]/details")).toBe(true);
+  expect(retainedAfterPublish!.values.get("/items/[id]/details")).toBeUndefined();
+  expect(retainedAfterPublish!.isCurrent()).toBe(true);
+
+  first.park?.();
+  const retainedWhileParked = readRetainedRouteData(first);
+
+  expect(retainedWhileParked?.values).toBe(retainedAfterPublish!.values);
+  expect(retainedWhileParked?.isCurrent()).toBe(true);
+  first.restore?.();
+  const retainedAfterRestore = readRetainedRouteData(first);
+
+  expect(retainedAfterRestore?.values).toBe(retainedAfterPublish!.values);
+  expect(retainedAfterRestore?.isCurrent()).toBe(true);
+
+  host.disposeSync();
+  expect(retainedAfterRestore?.isCurrent()).toBe(false);
 });
 
 test("a canceled staged candidate disposes only its suffix and reports retained departure roots", async () => {
@@ -1094,58 +1919,329 @@ test("a failing layout body prevents the descendant page body from executing", (
   host.dispose();
 });
 
-test("an applicable loading module supplies an implicit async route boundary", async () => {
+test("an implicit async route keeps retained data current while revoking its live view", async () => {
   const { window, runtime } = browser();
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  let ready!: () => void;
-  const pageReady = new Promise<void>((resolve) => {
-    ready = resolve;
-  });
+  const gate = deferred<void>();
+  const pageMounted = deferred<void>();
   const loading = defineComponent((_owner) => "wait");
-  const page = defineComponent(
-    async (owner) => {
-      await gate;
+  const page = defineComponent<{ routeData: Record<string, () => unknown> }>(
+    async (owner, props) => {
+      await gate.promise;
 
-      ready();
+      const pageNode = element(owner, "main", { id: "route-ready" }, [
+        text(owner, () => String(readRouteDataValue(props.routeData, "/"))),
+      ]);
 
-      return element(owner, "main", { id: "route-ready" }, ["ready"]);
+      createClient(owner).effect(() => {
+        if (pageNode.isConnected) pageMounted.resolve(undefined);
+      });
+
+      return pageNode;
     },
-    { async: true },
+    {
+      async: true,
+      props: { routeData: { kind: "plain", optional: false } },
+    },
   );
   const controller = new AbortController();
   const query = createQueryParams("", controller.signal);
-  const host = createRouteHost(runtime, window.document.body);
+  const inputs = { params: {}, queryParams: query.read, signal: controller.signal };
 
-  host
-    .prepare({
-      layouts: [],
-      page: {
-        node: {},
-        definition: page as Component<unknown>,
-        loading: loading as Component<unknown>,
-      },
-      inputs: { params: {}, queryParams: query.read, signal: controller.signal },
-    })
-    .install();
+  associateRouteLoadValues(inputs, [{ producingRouteId: "/", value: undefined }]);
+  const host = createRouteHost(runtime, window.document.body);
+  const prepared = host.prepare({
+    layouts: [],
+    page: {
+      node: { id: "/" },
+      definition: page as Component<unknown>,
+      loading: loading as Component<unknown>,
+    },
+    inputs,
+    selectedPageRouteNodeId: "/",
+  });
+
+  prepared.install();
 
   await runtime.context.scheduler.settled();
 
   expect(window.document.body.textContent).toContain("wait");
+  expect(readRetainedRouteData(prepared)).toBeUndefined();
 
-  release();
+  gate.resolve(undefined);
 
-  await pageReady;
+  await pageMounted.promise;
+  await runtime.context.scheduler.settled();
 
-  await Promise.resolve();
+  expect(window.document.querySelector("#route-ready")?.textContent).toBe("undefined");
+  const retained = readRetainedRouteData(prepared);
 
-  await Promise.resolve();
+  expect(retained).toBeDefined();
+  expect(retained!.values.has("/")).toBe(true);
+  expect(retained!.values.get("/")).toBeUndefined();
+  expect(retained!.isCurrent()).toBe(true);
+
+  const replacement = host.captureReplacement();
+
+  expect(replacement?.terminal?.kind).toBe("page");
+  expect(replacement?.terminal?.async?.kind).toBe("content");
+  const liveView = replacement!.terminal!.async!;
+
+  expect(liveView.isCurrent()).toBe(true);
+  expect(liveView.invalidationSignal.aborted).toBe(false);
+
+  const pageNode = window.document.querySelector("#route-ready");
+  const away = host.prepare({
+    layouts: [],
+    page: moduleOf(defineComponent((_owner) => "away") as Component<unknown>, {}),
+    inputs: routeInputs("away", "").inputs,
+  });
+
+  away.install({ preserving: new Set(prepared.owners) });
 
   await runtime.context.scheduler.settled();
 
-  expect(window.document.querySelector("#route-ready")?.textContent).toBe("ready");
+  expect(window.document.body.textContent).toContain("away");
+  expect(pageNode?.isConnected).toBe(false);
+  expect(liveView.invalidationSignal.aborted).toBe(true);
+  expect(liveView.isCurrent()).toBe(false);
+  const retainedWhileParked = readRetainedRouteData(prepared);
 
-  host.dispose();
+  expect(retainedWhileParked?.values).toBe(retained!.values);
+  expect(retainedWhileParked?.isCurrent()).toBe(true);
+  expect(retained!.isCurrent()).toBe(true);
+
+  away.park?.();
+  prepared.restore?.();
+  await runtime.context.scheduler.settled();
+  expect(pageNode?.isConnected).toBe(true);
+  expect(liveView.isCurrent()).toBe(false);
+  const retainedAfterRestore = readRetainedRouteData(prepared);
+
+  expect(retainedAfterRestore?.values).toBe(retained!.values);
+  expect(retainedAfterRestore?.isCurrent()).toBe(true);
+
+  host.disposeSync();
+  expect(retained!.isCurrent()).toBe(false);
+});
+
+test("a parked implicit async route rejects retained data after its consumed graph resets", async () => {
+  const { window, runtime } = browser();
+  const initialPageMounted = deferred<void>();
+  const freshPageMounted = deferred<void>();
+  const initialContentDisposed = deferred<void>();
+  const freshRequestStarted = deferred<void>();
+  const freshResponse = deferred<string>();
+  let fetchCount = 0;
+  let initialCleanupCount = 0;
+  const query = createQuery({
+    name: "route-host.parked-reset",
+    key: () => "route-host/parked-reset",
+    fetch: () => {
+      fetchCount++;
+
+      if (fetchCount === 1) return Promise.resolve("initial");
+
+      freshRequestStarted.resolve(undefined);
+
+      return freshResponse.promise;
+    },
+  });
+  const contract = defineContract({
+    namespace: "route-host-parked-reset",
+    operations: { query },
+  });
+  const graph = createGraph({ contract });
+
+  expect(await graph.api.query(undefined).ready).toBe("initial");
+
+  const loading = defineComponent((_owner) => "wait");
+  const page = defineComponent<{ routeData: Record<string, () => unknown> }>(
+    async (owner, props) => {
+      const pageQuery = createContractApi(owner, graph, contract).query(undefined);
+      const valueWhenCreated = pageQuery.value();
+      const client = createClient(owner);
+
+      client.cleanup(() => {
+        if (valueWhenCreated === "initial") {
+          initialCleanupCount++;
+          initialContentDisposed.resolve(undefined);
+        }
+      });
+
+      const pageNode = element(owner, "main", { id: "route-query-page" }, [
+        text(owner, () => String(readRouteDataValue(props.routeData, "/"))),
+        text(owner, () => ":" + String(pageQuery.value())),
+      ]);
+
+      client.effect(() => {
+        const value = pageQuery.value();
+
+        if (!pageNode.isConnected) return;
+
+        if (value === "initial") initialPageMounted.resolve(undefined);
+        if (value === "fresh") freshPageMounted.resolve(undefined);
+      });
+
+      return pageNode;
+    },
+    {
+      async: true,
+      props: { routeData: { kind: "plain", optional: false } },
+    },
+  );
+  const controller = new AbortController();
+  const routeQuery = createQueryParams("", controller.signal);
+  const inputs = { params: {}, queryParams: routeQuery.read, signal: controller.signal };
+
+  associateRouteLoadValues(inputs, [{ producingRouteId: "/", value: undefined }]);
+  const host = createRouteHost(runtime, window.document.body);
+  let hostDisposed = false;
+  let reset: ReturnType<typeof graph.reset> | undefined;
+  let failure: { readonly value: unknown } | undefined;
+
+  try {
+    const prepared = host.prepare({
+      layouts: [],
+      page: {
+        node: { id: "/" },
+        definition: page as Component<unknown>,
+        loading: loading as Component<unknown>,
+      },
+      inputs,
+      selectedPageRouteNodeId: "/",
+    });
+
+    prepared.install();
+
+    await initialPageMounted.promise;
+    await runtime.context.scheduler.settled();
+
+    const initialNode = window.document.querySelector("#route-query-page");
+
+    expect(initialNode?.textContent).toBe("undefined:initial");
+    const replacement = host.captureReplacement();
+
+    expect(replacement?.terminal?.kind).toBe("page");
+    expect(replacement?.terminal?.async?.kind).toBe("content");
+    const liveView = replacement!.terminal!.async!;
+
+    expect(liveView.isCurrent()).toBe(true);
+
+    const retained = readRetainedRouteData(prepared);
+
+    expect(retained).toBeDefined();
+    expect(retained!.values.has("/")).toBe(true);
+    expect(retained!.values.get("/")).toBeUndefined();
+    expect(retained!.isCurrent()).toBe(true);
+
+    const away = host.prepare({
+      layouts: [],
+      page: moduleOf(defineComponent((_owner) => "away") as Component<unknown>, {}),
+      inputs: routeInputs("away", "").inputs,
+    });
+
+    away.install({ preserving: new Set(prepared.owners) });
+
+    await runtime.context.scheduler.settled();
+
+    expect(window.document.body.textContent).toContain("away");
+    expect(initialNode?.isConnected).toBe(false);
+    expect(initialCleanupCount).toBe(0);
+    expect(liveView.invalidationSignal.aborted).toBe(true);
+    expect(liveView.isCurrent()).toBe(false);
+    const retainedWhileParked = readRetainedRouteData(prepared);
+
+    expect(retainedWhileParked?.values).toBe(retained!.values);
+    expect(retainedWhileParked?.isCurrent()).toBe(true);
+    expect(retained!.isCurrent()).toBe(true);
+
+    reset = graph.reset();
+    const resetOutcome = await Promise.race([
+      reset.then(() => "reset" as const),
+      freshRequestStarted.promise.then(() => "request" as const),
+    ]);
+
+    expect(resetOutcome).toBe("reset");
+    expect(fetchCount).toBe(1);
+    expect(initialCleanupCount).toBe(1);
+    await initialContentDisposed.promise;
+    expect(window.document.body.textContent).toContain("away");
+    expect(retained!.isCurrent()).toBe(false);
+    expect(readRetainedRouteData(prepared)).toBeUndefined();
+    expect(window.document.querySelector("#route-query-page")).toBeNull();
+
+    away.park?.();
+    prepared.restore?.();
+    await freshRequestStarted.promise;
+    await runtime.context.scheduler.settled();
+
+    expect(window.document.body.textContent).toContain("wait");
+    expect(window.document.body.textContent).not.toContain("initial");
+    expect(window.document.querySelector("#route-query-page")).toBeNull();
+
+    freshResponse.resolve("fresh");
+    await freshPageMounted.promise;
+    await runtime.context.scheduler.settled();
+
+    const freshNode = window.document.querySelector("#route-query-page");
+
+    expect(freshNode?.textContent).toBe("undefined:fresh");
+    expect(freshNode).not.toBe(initialNode);
+    const retainedAfterRecovery = readRetainedRouteData(prepared);
+
+    expect(retainedAfterRecovery).toBeDefined();
+    expect(retainedAfterRecovery!.values).toBe(retained!.values);
+    expect(retainedAfterRecovery!.values.has("/")).toBe(true);
+    expect(retainedAfterRecovery!.values.get("/")).toBeUndefined();
+    expect(retainedAfterRecovery!.isCurrent()).toBe(true);
+    expect(retained!.isCurrent()).toBe(false);
+
+    const resumedReplacement = host.captureReplacement();
+
+    expect(resumedReplacement?.terminal?.kind).toBe("page");
+    expect(resumedReplacement?.terminal?.async?.kind).toBe("content");
+    expect(resumedReplacement?.terminal?.async?.isCurrent()).toBe(true);
+
+    host.disposeSync();
+    hostDisposed = true;
+    expect(retainedAfterRecovery!.isCurrent()).toBe(false);
+  } catch (value) {
+    failure = { value };
+  } finally {
+    const cleanupFailures: unknown[] = [];
+
+    try {
+      if (!hostDisposed) host.disposeSync();
+    } catch (error) {
+      cleanupFailures.push(error);
+    }
+
+    freshResponse.resolve("fresh");
+    await freshResponse.promise;
+
+    try {
+      graph.dispose();
+    } catch (error) {
+      cleanupFailures.push(error);
+    }
+
+    try {
+      await reset;
+    } catch (error) {
+      if (!failure || error !== failure.value) cleanupFailures.push(error);
+    }
+
+    if (failure && cleanupFailures.length)
+      // oxlint-disable-next-line no-unsafe-finally -- The captured failure and cleanup errors are reported after host, graph, and reset cleanup completes.
+      throw new AggregateError(
+        [failure.value, ...cleanupFailures],
+        "Parked reset and cleanup failed",
+      );
+
+    if (cleanupFailures.length)
+      // oxlint-disable-next-line no-unsafe-finally -- Cleanup errors are reported after host, graph, and reset cleanup completes.
+      throw new AggregateError(cleanupFailures, "Parked reset cleanup failed");
+  }
+
+  if (failure) throw failure.value;
 });

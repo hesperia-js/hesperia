@@ -1,0 +1,15 @@
+{
+  "compilerOptions": {
+    "lib": ["ESNext", "DOM"],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "strict": true,
+    "esModuleInterop": true,
+    "types": ["bun", "node"]
+  },
+  "files": ["h3-bun-consumer-types.ts", "h3-bun-native-runtime.mjs", "hosting-h3-build.ts"]
+}

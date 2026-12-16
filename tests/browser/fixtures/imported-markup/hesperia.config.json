@@ -1,7 +1,4 @@
 {
-  "target": {
-    "version": 1,
-    "runtime": "browser",
-    "profile": "static"
-  }
+  "allowUnsafeHTML": false,
+  "target": { "version": 1, "runtime": "browser", "profile": "static" }
 }

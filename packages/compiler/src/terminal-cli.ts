@@ -134,12 +134,12 @@ export function terminalOptionDiagnostics(
 
   const diagnostics: CompilerDiagnostic[] = [];
 
-  if (hasDefinedOption(options, "renderTarget"))
+  if (options.renderTarget !== undefined)
     diagnostics.push(
       optionError("The terminal profile cannot select a server or resume render target."),
     );
 
-  if (hasDefinedOption(options, "renderIdentity"))
+  if (options.renderIdentity !== undefined)
     diagnostics.push(
       optionError("The terminal profile cannot use a server/resume render identity."),
     );
@@ -152,12 +152,12 @@ export function terminalOptionDiagnostics(
       optionError("The terminal profile requires its fixed private runtime module."),
     );
 
-  if (hasDefinedOption(options, "nativeGraphBridgeSpecifier"))
+  if (options.nativeGraphBridgeSpecifier !== undefined)
     diagnostics.push(
       optionError("The terminal profile cannot use the server-only native Graph bridge."),
     );
 
-  if (hasDefinedOption(options, "compatible"))
+  if (hasDefinedOption(options, "compatible") || hasDefinedOption(options, "compatibleByModule"))
     diagnostics.push(
       optionError("The terminal profile does not support compatible-update metadata."),
     );
@@ -266,10 +266,6 @@ declare global {
     readonly label: string;
     readonly description?: string;
   }
-  interface HesperiaTerminalSelectionChanged {
-    readonly key: string | null;
-    readonly index: number;
-  }
   interface HesperiaTerminalItemSelected {
     readonly key: string;
     readonly index: number;
@@ -282,7 +278,10 @@ declare global {
     readonly children?: never;
     readonly bind?: import("hesperia/runtime").Binding<HesperiaTerminalSelectRenderable | undefined>;
     readonly "on:keydown"?: (event: HesperiaTerminalKeyEvent) => unknown;
-    readonly "on:selectionChanged"?: (event: HesperiaTerminalSelectionChanged) => unknown;
+    readonly "on:selectionChanged"?: (event: {
+      readonly key: string | null;
+      readonly index: number;
+    }) => unknown;
     readonly "on:itemSelected"?: (event: HesperiaTerminalItemSelected) => unknown;
   }
   type HesperiaTerminalElementProps<K extends "box" | "input" | "select"> =
@@ -306,7 +305,8 @@ declare global {
     state<Value>(initial: Value, options?: import("aeolia").SignalOptions<Value>): HesperiaTerminalState<Value>;
     derived<Value>(compute: () => Value, options?: import("aeolia").SignalOptions<Value>): HesperiaTerminalDerived<Value>;
     effect(run: HesperiaTerminalEffect): void;
-    cleanup(run: () => void): void;
+    /** Register cleanup; a returned Promise is joined by owner disposal. */
+    cleanup(run: () => unknown): void;
     bind<Value>(): import("hesperia/runtime").Binding<Value>;
     unsafeBind<Value>(): import("hesperia/runtime").Binding<Value | undefined>;
   }
@@ -1467,9 +1467,8 @@ function terminalStaticValue(expression: CanonicalExpression): unknown | Unknown
       const key = typeof property.key === "string" ? property.key : staticPropertyKey(property.key);
       const entry = terminalStaticValue(property.value);
 
-      if (typeof key !== "string") return UNKNOWN_STATIC;
-
-      if (entry === UNKNOWN_STATIC || key === "__proto__") return UNKNOWN_STATIC;
+      if (key === UNKNOWN_STATIC || entry === UNKNOWN_STATIC || key === "__proto__")
+        return UNKNOWN_STATIC;
 
       value[key] = entry;
     }
@@ -1667,6 +1666,13 @@ export async function emitTerminalCliSession(
     };
 
   const emitter = await import("./project-compilation.ts");
+
+  if (session.result.diagnostics.some((item) => item.severity === "error"))
+    return emitter.emitCheckingSession(session, terminalOptions);
+
+  const checking = await import("./checking.ts");
+
+  await checking.prepareNativeFactoryTypeContext(session, terminalOptions.renderTarget);
 
   return emitter.emitCheckingSession(session, terminalOptions);
 }

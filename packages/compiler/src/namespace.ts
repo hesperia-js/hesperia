@@ -7,6 +7,8 @@ export interface NamespaceContext {
   readonly namespace: Namespace;
   /** Lowercase-insensitive intrinsic tag that established this context. */
   readonly tag?: string;
+  /** The immediate HTML template contains only literal rows and whitespace. */
+  readonly templateRows?: true;
   /** Static `encoding` value on an `annotation-xml` element, when known. */
   readonly encoding?: string;
   /** Foreign-content integration point that changes child token handling. */

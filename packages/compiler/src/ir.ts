@@ -395,9 +395,11 @@ export interface CanonicalElement {
   readonly occurrence: string;
   /** Native tag spelling within the selected compiler profile. */
   readonly tag: string;
+  /** Selects the parent-owned scalar text operation for a validated HTML text context. */
+  readonly contentMode?: "scalar-text";
+  /** Direct-child static row runs supplied as hints to whole-table layout planning. */
+  readonly impliedTbodyRanges?: readonly { readonly start: number; readonly end: number }[];
   readonly namespace: "html" | "svg" | "mathml" | "terminal";
-  /** Text-only HTML content lowered without structural child ranges. */
-  readonly contentMode?: "scalar";
   /** Attribute, property, binding, and listener operations in source order. */
   readonly attributes: readonly CanonicalAttribute[];
   /** Children in rendered order, including structural regions. */
@@ -495,6 +497,23 @@ export interface CanonicalConditionalChild {
   readonly span: SourceSpan;
 }
 
+/** Canonical slot name for a compiler-owned structural native factory. */
+export type CanonicalStructuralFactorySlot = "body" | "consequent" | "alternate";
+
+/** One source branch that can create native output for a structural site. */
+export interface CanonicalStructuralFactorySlotLayout {
+  readonly slot: CanonicalStructuralFactorySlot;
+  readonly captures: readonly CanonicalCapture[];
+}
+
+/** Source-derived layout shared by the Definition manifest and generated site binding. */
+export interface CanonicalStructuralSite {
+  readonly occurrence: string;
+  readonly kind: "list" | "conditional";
+  readonly captures: readonly CanonicalCapture[];
+  readonly factorySlots: readonly CanonicalStructuralFactorySlotLayout[];
+}
+
 /** A keyed collection whose row factory is hoisted and receives a scope accessor. */
 export interface CanonicalListChild {
   readonly kind: "list";
@@ -518,6 +537,8 @@ export interface CanonicalCapture {
   readonly bindingId: string;
   /** The authored spelling used as the generated scope property. */
   readonly name: string;
+  /** The normalized identifier span of the captured list parameter binding. */
+  readonly bindingSpan: SourceSpan;
 }
 
 /** Distinguish render-tree children from ordinary expressions with the same kind tag. */
@@ -570,8 +591,11 @@ export type CanonicalComponentProp =
   | {
       /** Caller-owned JSX retained pending the native ordinary-prop contract check. */
       readonly kind: "rendered";
+      /** Original incoming name; it grants no intrinsic component behavior. */
       readonly name: string;
+      /** Output generated under the caller Owner and visited before the callee slot claim. */
       readonly child: CanonicalChild;
+      /** Canonical attribute range joined to the actual native checked property. */
       readonly span: SourceSpan;
     }
   | {

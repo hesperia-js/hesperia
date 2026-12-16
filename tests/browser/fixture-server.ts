@@ -164,26 +164,37 @@ function parseNativeGraphQLReady(line: string): NativeGraphQLReady {
 }
 
 function startNativeGraphQLFixture(): NativeGraphQLFixture {
-  const nodeOverride = process.env.HESPERIA_GRAPHQL_NODE;
+  const nodePath = process.env.HESPERIA_GRAPHQL_NODE;
 
-  if (nodeOverride !== undefined && !isAbsolute(nodeOverride))
+  if (nodePath !== undefined && (!nodePath || !isAbsolute(nodePath)))
     throw new Error(
-      "HESPERIA_GRAPHQL_NODE must be an absolute Node 22.23.2 executable path when supplied",
+      "HESPERIA_GRAPHQL_NODE must be a nonempty absolute Node 22.23.2 executable path when supplied",
     );
 
   if (!isAbsolute(process.execPath) || Bun.version !== "1.4.4")
     throw new Error("The GraphQL fixture launcher requires the pinned Bun 1.4.4 executable");
 
-  const command =
-    nodeOverride === undefined
-      ? [process.execPath, "--no-env-file", "--no-install", nativeGraphQLPath, "bun"]
-      : [nodeOverride, nativeGraphQLPath, "node"];
-  const child = Bun.spawn(command, {
-    cwd: resolve(import.meta.dir, "../.."),
-    stdout: "pipe",
-    stderr: "pipe",
-    windowsHide: true,
-  });
+  const runtime = nodePath === undefined ? "bun" : "node";
+  const fixtureEnvironment = { ...process.env };
+
+  if (runtime === "bun" && fixtureEnvironment.HESPERIA_BROWSER_COVERAGE_PRELOAD !== undefined)
+    delete fixtureEnvironment.BUN_OPTIONS;
+
+  const child = Bun.spawn(
+    [
+      nodePath ?? process.execPath,
+      ...(runtime === "bun" ? ["--no-env-file", "--no-install"] : []),
+      nativeGraphQLPath,
+      runtime,
+    ],
+    {
+      cwd: resolve(import.meta.dir, "../.."),
+      env: fixtureEnvironment,
+      stdout: "pipe",
+      stderr: "pipe",
+      windowsHide: true,
+    },
+  );
   const stdout: CapturedOutput = { tail: "" };
   const stderr: CapturedOutput = { tail: "" };
   let readySettled = false;
@@ -441,6 +452,7 @@ const built = await Bun.build({
           const result = await compile(await Bun.file(path).text(), {
             filename: path,
             allowUnsafeHTML: path.endsWith("Structure.tsx"),
+            allowUnsafeEmbed: path === resolve(import.meta.dir, "Async.tsx"),
             documentShell: path.endsWith("AppShell.tsx"),
           });
 
@@ -511,6 +523,7 @@ const embedOutput = built.outputs.find(
 const formOutput = built.outputs.find(
   (artifact) => artifact.kind === "entry-point" && artifact.path.endsWith("form.js"),
 );
+
 const schedulingOutput = built.outputs.find(
   (artifact) => artifact.kind === "entry-point" && artifact.path.endsWith("scheduling.js"),
 );
@@ -550,6 +563,13 @@ const importedMarkupBuild = await withBrowserCssCoverageFixtureBuild(importedMar
 );
 
 startupJournal.mark("markup-prepare-end");
+
+if (
+  importedMarkupBuild.buildKind !== "production-browser-v1" &&
+  importedMarkupBuild.buildKind !== "production-browser-v2"
+)
+  throw new Error("The imported markup fixture must produce a browser build");
+
 const importedMarkupFiles = new Map(
   importedMarkupBuild.hosting.assets.map((asset) => {
     const file = importedMarkupBuild.files.get(asset.path);
@@ -560,17 +580,23 @@ const importedMarkupFiles = new Map(
   }),
 );
 
+const importedMarkupCapture = (() => {
+  if (importedMarkupBuild.buildKind === "production-browser-v1")
+    return { hosting: importedMarkupBuild.hosting, files: importedMarkupFiles };
+
+  if (importedMarkupBuild.buildKind === "production-browser-v2")
+    return {
+      hosting: importedMarkupBuild.hosting,
+      files: importedMarkupFiles,
+      publicFiles: importedMarkupBuild.publicFiles,
+    };
+
+  throw new Error("The imported markup fixture must produce a browser build");
+})();
+
 startupJournal.mark("host-create-begin");
 
-const importedMarkupHost = await createHost(
-  "publicFiles" in importedMarkupBuild
-    ? {
-        hosting: importedMarkupBuild.hosting,
-        files: importedMarkupFiles,
-        publicFiles: importedMarkupBuild.publicFiles,
-      }
-    : { hosting: importedMarkupBuild.hosting, files: importedMarkupFiles },
-);
+const importedMarkupHost = await createHost(importedMarkupCapture);
 
 startupJournal.mark("host-create-end");
 
@@ -872,6 +898,15 @@ const browserServerOptions = {
 
     if (path === "/form.js")
       return new Response(formOutput, { headers: { "content-type": "text/javascript" } });
+
+    if (path === "/scheduling.js")
+      return new Response(schedulingOutput, { headers: { "content-type": "text/javascript" } });
+
+    if (path === "/scheduling")
+      return new Response(
+        '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Scheduling utilities</title></head><body><div id="app"></div><script type="module" src="/scheduling.js"></script></body></html>',
+        { headers: { "content-type": "text/html" } },
+      );
 
     if (path === "/form")
       return new Response(

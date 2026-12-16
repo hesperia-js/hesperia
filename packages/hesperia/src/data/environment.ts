@@ -1,4 +1,4 @@
-import { Owner, RenderFault, type RuntimeContext } from "../runtime/owner.ts";
+import { Owner, RenderFault, type RuntimeServices } from "../runtime/owner.ts";
 import {
   normalizeChannelProjectDefaults,
   projectPolicyFor,
@@ -47,6 +47,23 @@ export interface StaticCacheAssociation {
   readonly scope: StaticCacheScope;
 }
 
+/** Read-only inputs owned by one requestless static generation. */
+export interface DataBindingForGenerationContext<
+  Params extends object = Readonly<Record<string, string | readonly string[] | undefined>>,
+  Inputs extends object = Readonly<Record<string, unknown>>,
+> {
+  /** Checked route identifier selected for this generation. */
+  readonly routeId: string;
+  /** Resolved route parameters retained by the selected static row. */
+  readonly params: Params;
+  /** Resolved page inputs retained by the selected static row. */
+  readonly inputs: Inputs;
+  /** Logical identifiers of the exact installed static-cache scope. */
+  readonly scope: StaticCacheScope;
+  /** The actual Host Owner signal for this generation. */
+  readonly signal: AbortSignal;
+}
+
 /** Root creator's authority to fence security changes before credentials mutate. */
 export interface DataBindingRootControl {
   /** Last published generation, retained during revocation or replacement. */
@@ -93,6 +110,32 @@ export interface DataBindingBootstrap {
   readonly attach?: (control: DataBindingRootControl) => void | (() => void);
 }
 
+/** Request Data with an optional explicit association for static-cache use. */
+export type DataBindingForRequestResult =
+  | DataBindingBootstrap
+  | {
+      /** Provider-neutral Data binding installed on the request Owner. */
+      readonly data: DataBindingBootstrap;
+      /** Explicit association with the installed static-cache scope. */
+      readonly staticCache: StaticCacheAssociation;
+    };
+
+/** A generation may omit Data explicitly or bind Data to its actual static-cache scope. */
+export type DataBindingForGenerationResult = {
+  /** Provider-neutral Data binding installed on the generation's actual Host Owner. */
+  readonly data: DataBindingBootstrap;
+  /** Explicit authorization for the installed static-cache scope. */
+  readonly staticCache: StaticCacheAssociation;
+} | null;
+
+/** Supply requestless Data for one static generation using its actual Owner signal. */
+export type DataBindingForGeneration<
+  Params extends object = Readonly<Record<string, string | readonly string[] | undefined>>,
+  Inputs extends object = Readonly<Record<string, unknown>>,
+> = (
+  context: DataBindingForGenerationContext<Params, Inputs>,
+) => DataBindingForGenerationResult | PromiseLike<DataBindingForGenerationResult>;
+
 /** @internal Validated identity input; undefined security represents explicit none. */
 export interface DataBindingEnvironmentInput {
   /** Genuine realm-local application identity. */
@@ -111,7 +154,7 @@ export interface DataBindingEnvironment extends DataBindingEnvironmentInput {
   readonly lifetime: AbortSignal;
 }
 
-/** @internal One shared binding-context membership reserved under an issued root generation. */
+/** @internal One shared BindingContext membership reserved under an issued root generation. */
 export interface DataBindingContextJoin {
   complete(): void;
   waitFor(completion: Promise<void>): void;
@@ -124,7 +167,7 @@ export interface DataBindingTransition {
 }
 
 interface RootRecord {
-  readonly owner: Owner;
+  readonly owner: Owner<RuntimeServices>;
   readonly route: string;
   readonly cleanupErrors: unknown[];
   eligible: boolean;
@@ -132,6 +175,7 @@ interface RootRecord {
   generation: number;
   reservedGeneration: number;
   application?: DataApplication;
+  staticCache?: StaticCacheAssociation;
   channelDefaults?: ChannelProjectDefaults;
   current?: DataBindingEnvironment;
   controller?: AbortController;
@@ -158,7 +202,7 @@ interface TransitionRecord {
 
 const applications = new WeakMap<object, (cause: unknown) => void>();
 const partitions = new WeakSet<object>();
-const roots = new WeakMap<RuntimeContext, RootRecord>();
+const roots = new WeakMap<RuntimeServices, RootRecord>();
 const transitions = new WeakMap<DataBindingTransition, TransitionRecord>();
 const issuedContextLifetimes = new WeakMap<DataBindingEnvironment, IssuedContextLifetime>();
 
@@ -174,12 +218,12 @@ export function createDataApplication(): DataApplication {
   return application;
 }
 
-/** Retrieve the shared application's observation diagnostic. @internal */
+/** Retrieve the shared application's observation diagnostic for an acquired raw Watch. @internal */
 export function observationReporter(application: DataApplication): (cause: unknown) => void {
-  const report = applications.get(application);
+  const notify = applications.get(application);
 
-  if (report === undefined) throw new TypeError("Expected a genuine Data application");
-  return report;
+  if (!notify) throw new TypeError("Expected a genuine Data application");
+  return notify;
 }
 
 /**
@@ -231,7 +275,7 @@ export function normalizeDataBindingBootstrap(value: unknown): DataBindingBootst
  * @throws RenderFault for a reused context, component owner or ended root.
  * @internal
  */
-export function registerDataBindingRoot(owner: Owner, route: string): void {
+export function registerDataBindingRoot(owner: Owner<RuntimeServices>, route: string): void {
   if (
     !(owner instanceof Owner) ||
     owner.parent !== null ||
@@ -262,15 +306,17 @@ export function registerDataBindingRoot(owner: Owner, route: string): void {
  * @param owner - Actual root registered by its browser, server or host creator.
  * @param input - Optional explicit descriptor; absence creates no environment.
  * @param mode - Async bootstraps may await an attach-initiated replacement.
+ * @param staticCache - Optional fixed declaration for this browser root.
  * @returns Completion only when asynchronous setup must finish before rendering.
  * @throws The original setup cause, or an aggregate retaining cleanup failures.
  * A synchronous root rejects an unfinished attach-initiated replacement.
  * @internal
  */
 export function bootstrapDataBindingRoot(
-  owner: Owner,
+  owner: Owner<RuntimeServices>,
   input: DataBindingBootstrap | undefined,
   mode: "sync" | "async" = "sync",
+  staticCache?: StaticCacheAssociation,
 ): void | Promise<void> {
   const root = rootFor(owner.context);
 
@@ -288,8 +334,10 @@ export function bootstrapDataBindingRoot(
   root.setup = setup;
 
   try {
-    const channelDefaults = projectPolicyFor(owner).channelDefaults;
+    const channelDefaults = snapshotChannelProjectDefaults(projectPolicyFor(owner).channelDefaults);
     const descriptor = normalizeDataBindingBootstrap(input);
+
+    root.staticCache = snapshotStaticCacheAssociation(staticCache);
 
     assertEligible(root);
 
@@ -360,7 +408,7 @@ export function bootstrapDataBindingRoot(
  * @internal
  */
 export function registerDataBindingEnvironment(
-  runtime: RuntimeContext,
+  runtime: RuntimeServices,
   input: DataBindingEnvironmentInput,
   rootSignal: AbortSignal,
 ): DataBindingEnvironment {
@@ -388,7 +436,7 @@ export function registerDataBindingEnvironment(
  * @throws RenderFault when configuration is missing, replacing, revoked or disposed.
  * @internal
  */
-export function currentDataBindingEnvironment(runtime: RuntimeContext): DataBindingEnvironment {
+export function currentDataBindingEnvironment(runtime: RuntimeServices): DataBindingEnvironment {
   const root = rootFor(runtime);
 
   assertEligible(root);
@@ -403,7 +451,7 @@ export function currentDataBindingEnvironment(runtime: RuntimeContext): DataBind
 
 /** @internal Read the current environment while preserving a genuinely unbound bootstrapped root. */
 export function currentDataBindingEnvironmentOrNone(
-  runtime: RuntimeContext,
+  runtime: RuntimeServices,
 ): DataBindingEnvironment | undefined {
   const root = rootFor(runtime);
 
@@ -420,6 +468,72 @@ export function currentDataBindingEnvironmentOrNone(
 }
 
 /**
+ * Retain the actual root and, when used, its fixed static-cache Data association.
+ * @param owner - The actual browser root Owner.
+ * @param binding - The checked carrier's Data requirement and logical scope.
+ * @returns A recheck bound to the captured root and environment lifetime.
+ * @throws RenderFault if the root or its required association is not current.
+ * A caller selecting `none` must separately reject graph sources that require Data.
+ * @internal
+ */
+export function captureStaticCacheRoot(
+  owner: Owner<RuntimeServices>,
+  binding:
+    | { readonly kind: "none" }
+    | { readonly kind: "associated"; readonly scope: StaticCacheScope },
+): { readonly recheck: () => void } {
+  const root = rootFor(owner.context);
+
+  if (root.owner !== owner || !root.bootstrapped || root.setup)
+    throw fault("Static adoption requires its completed actual Data root");
+
+  assertEligible(root);
+
+  if (binding.kind === "none") {
+    return Object.freeze({
+      recheck() {
+        assertEligible(root);
+
+        if (root.owner !== owner || !root.bootstrapped || root.setup)
+          throw fault("The static adoption root is no longer current");
+      },
+    });
+  }
+
+  const association = root.staticCache;
+  const environment = currentDataBindingEnvironmentOrNone(owner.context);
+  const expectedScope = Object.freeze({ ...binding.scope });
+
+  if (!association || !environment)
+    throw fault("Static Data adoption requires its fixed root association");
+
+  const generation = root.generation;
+  const matches = (): boolean =>
+    root.staticCache === association &&
+    root.current === environment &&
+    root.generation === generation &&
+    environment.generation === generation &&
+    !environment.lifetime.aborted &&
+    root.application === environment.application &&
+    association.application === environment.application &&
+    normalizeSecurity(association.security) === environment.security &&
+    association.scope.applicationId === expectedScope.applicationId &&
+    association.scope.publicationId === expectedScope.publicationId &&
+    association.scope.partitionId === expectedScope.partitionId;
+
+  const recheck = (): void => {
+    assertEligible(root);
+
+    if (root.owner !== owner || !root.bootstrapped || root.setup || root.transition || !matches())
+      throw fault("The static-cache Data association no longer matches its actual root");
+  };
+
+  recheck();
+
+  return Object.freeze({ recheck });
+}
+
+/**
  * Fence one environment and reserve exact ownership before credential mutation.
  * @param runtime - Actual root services.
  * @param expectedGeneration - Last published generation; stale attempts have no effect.
@@ -431,7 +545,7 @@ export function currentDataBindingEnvironmentOrNone(
  * @internal
  */
 export function beginDataBindingReplacement(
-  runtime: RuntimeContext,
+  runtime: RuntimeServices,
   expectedGeneration: number,
   input: DataBindingEnvironmentInput,
   reason?: unknown,
@@ -531,7 +645,7 @@ export function finishDataBindingReplacement(
  * @throws RenderFault if the actual root has ended.
  * @internal
  */
-export function revokeDataBindingEnvironment(runtime: RuntimeContext, reason?: unknown): void {
+export function revokeDataBindingEnvironment(runtime: RuntimeServices, reason?: unknown): void {
   const root = rootFor(runtime);
 
   assertEligible(root);
@@ -549,7 +663,10 @@ export function revokeDataBindingEnvironment(runtime: RuntimeContext, reason?: u
  * Repeated calls can drain a detach returned after reentrant destruction.
  * @internal
  */
-export function retireDataBindingRoot(owner: Owner, reason: unknown): readonly unknown[] {
+export function retireDataBindingRoot(
+  owner: Owner<RuntimeServices>,
+  reason: unknown,
+): readonly unknown[] {
   const root = roots.get(owner.context);
 
   if (!root || root.owner !== owner) return [];
@@ -669,7 +786,7 @@ function publish(
   return environment;
 }
 
-/** @internal Reserve one pool membership against the exact current root generation. */
+/** @internal Reserve a pool join only for the exact environment issued by a live root. */
 export function reserveDataBindingContextJoin(
   environment: DataBindingEnvironment,
 ): DataBindingContextJoin {
@@ -768,7 +885,7 @@ function assertTransition(record: TransitionRecord): void {
     throw fault("Security replacement no longer owns its root slot");
 }
 
-function rootFor(runtime: RuntimeContext): RootRecord {
+function rootFor(runtime: RuntimeServices): RootRecord {
   const root = roots.get(runtime);
 
   if (!root) throw fault("Data binding requires actual registered root runtime services");
@@ -780,6 +897,7 @@ function assertEligible(root: RootRecord): void {
   if (
     !root.eligible ||
     root.owner.signal.aborted ||
+    root.owner.context.executionGate?.open === false ||
     root.owner.state === "cleaning" ||
     root.owner.state === "destroyed"
   )
@@ -793,7 +911,7 @@ function reserveGeneration(root: RootRecord): number {
   return ++root.reservedGeneration;
 }
 
-function failSetup(owner: Owner, cause: unknown): unknown {
+function failSetup(owner: Owner<RuntimeServices>, cause: unknown): unknown {
   const errors = owner.disposeWithErrors(cause);
 
   return errors.length
@@ -801,8 +919,12 @@ function failSetup(owner: Owner, cause: unknown): unknown {
     : cause;
 }
 
-function normalizeSecurity(value: unknown): DataSecurityPartition | undefined {
-  const fields = ownFields(value, ["kind", "partition"]);
+function normalizeSecurity(value: unknown, context?: string): DataSecurityPartition | undefined {
+  const fields = ownFields(
+    value,
+    ["kind", "partition"],
+    context === undefined ? undefined : `${context} options`,
+  );
 
   if (fields.kind === "none" && !Object.hasOwn(fields, "partition")) return undefined;
 
@@ -811,9 +933,50 @@ function normalizeSecurity(value: unknown): DataSecurityPartition | undefined {
     !isObject(fields.partition) ||
     !partitions.has(fields.partition)
   )
-    throw new TypeError("dataBinding security must explicitly select none or a genuine partition");
+    throw new TypeError(
+      `${context ?? "dataBinding security"} must explicitly select none or a genuine partition`,
+    );
 
   return fields.partition as DataSecurityPartition;
+}
+
+/** @internal Validate and copy an authored association without changing its Data identities. */
+export function snapshotStaticCacheAssociation(value: unknown): StaticCacheAssociation | undefined {
+  if (value === undefined) return undefined;
+
+  const fields = ownFields(value, ["application", "security", "scope"], "staticCache options");
+
+  assertApplication(fields.application, "staticCache");
+
+  const partition = normalizeSecurity(fields.security, "staticCache security");
+  const scope = ownFields(
+    fields.scope,
+    ["applicationId", "publicationId", "partitionId"],
+    "staticCache scope options",
+  );
+
+  if (
+    typeof scope.applicationId !== "string" ||
+    scope.applicationId.length === 0 ||
+    typeof scope.publicationId !== "string" ||
+    scope.publicationId.length === 0 ||
+    typeof scope.partitionId !== "string" ||
+    scope.partitionId.length === 0
+  )
+    throw new TypeError("A static-cache association requires nonempty scope identifiers");
+
+  return Object.freeze({
+    application: fields.application,
+    security:
+      partition === undefined
+        ? Object.freeze({ kind: "none" as const })
+        : Object.freeze({ kind: "partition" as const, partition }),
+    scope: Object.freeze({
+      applicationId: scope.applicationId,
+      publicationId: scope.publicationId,
+      partitionId: scope.partitionId,
+    }),
+  });
 }
 
 function normalizeEnvironment(value: DataBindingEnvironmentInput): DataBindingEnvironmentInput {
@@ -841,9 +1004,9 @@ function normalizeEnvironment(value: DataBindingEnvironmentInput): DataBindingEn
 }
 
 /**
- * Validate a caller-owned standalone Channel context and retain its original lifetime.
+ * Snapshot and validate the caller-owned standalone channel context.
  * @param value - Own-data application, explicit security and genuine lifetime signal.
- * @returns Frozen identities, built-in defaults and the original signal.
+ * @returns Frozen native identities, built-in defaults and the original lifetime signal.
  * @throws TypeError for malformed fields or fabricated application, security or signal values.
  * @internal
  */
@@ -868,9 +1031,12 @@ export function normalizeStandaloneChannelContext(value: {
   });
 }
 
-function assertApplication(value: unknown): asserts value is DataApplication {
+function assertApplication(
+  value: unknown,
+  context = "dataBinding",
+): asserts value is DataApplication {
   if (!isObject(value) || !applications.has(value))
-    throw new TypeError("dataBinding requires a genuine DataApplication");
+    throw new TypeError(`${context} requires a genuine DataApplication`);
 }
 
 function assertAbortSignal(value: unknown): asserts value is AbortSignal {
@@ -889,9 +1055,13 @@ function assertAbortSignal(value: unknown): asserts value is AbortSignal {
   }
 }
 
-function ownFields(value: unknown, allowed: readonly string[]): Record<string, unknown> {
+function ownFields(
+  value: unknown,
+  allowed: readonly string[],
+  context = "Data binding options",
+): Record<string, unknown> {
   if (!isObject(value) || Array.isArray(value))
-    throw new TypeError("Data binding options require own data fields");
+    throw new TypeError(`${context} require own data fields`);
 
   const fields: Record<string, unknown> = Object.create(null);
 
@@ -904,7 +1074,7 @@ function ownFields(value: unknown, allowed: readonly string[]): Record<string, u
       !descriptor ||
       !("value" in descriptor)
     )
-      throw new TypeError("Data binding options contain an unsupported field or accessor");
+      throw new TypeError(`${context} contain an unsupported field or accessor`);
 
     Object.defineProperty(fields, key, { value: descriptor.value, enumerable: true });
   }

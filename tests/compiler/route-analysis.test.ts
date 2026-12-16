@@ -33,25 +33,6 @@ export default route({ render: { clientRender: "required", ssr: "forbidden" }, l
   expect(invalid.renderPolicy).toBeUndefined();
 });
 
-test("projects literal route tags without treating dynamic declarations as literals", () => {
-  const inspect = (member: string) =>
-    analyzeRouteModule(
-      `import { route } from "hesperia/routing"; export default route({ ${member} });`,
-      { filename: "src/routes/+route.ts" },
-    ).tagProjection;
-
-  expect(inspect("")).toStrictEqual({ version: 1, kind: "none" });
-  expect(inspect('tags: ["a", " a ", "A", "a"]')).toStrictEqual({
-    version: 1,
-    kind: "literal",
-    tags: ["a", " a ", "A"],
-  });
-  expect(inspect("tags: []")).toStrictEqual({ version: 1, kind: "literal", tags: [] });
-
-  for (const member of ['tags: ["a", ""]', 'tags: ["a", 1]', 'tags: [, "a"]', "tags: value"])
-    expect(inspect(member)).toStrictEqual({ version: 1, kind: "unproved" });
-});
-
 test("a generated guard retains dependencies reached through yield and yield delegation", async () => {
   const result = analyzeRouteModule(
     routeSource(`
@@ -312,6 +293,238 @@ export default route({ load: async () => ({ value: 1 }), headers: { "cache-contr
   expect(result.artifact).toBeUndefined();
 });
 
+test("captures own route entries declarations and distinguishes proved absence", () => {
+  const filename = "src/routes/[slug]/+route.ts";
+  const declaredSource = [
+    'import { route } from "hesperia/routing";',
+    `const buildEntries = async () => [{ params: { slug: "intro" }, search: {}, inputs: {} }];`,
+    "export default route({ entries: buildEntries });",
+  ].join("\n");
+  const declaration = "entries: buildEntries";
+  const declarationStart = declaredSource.indexOf(declaration);
+  const declared = analyzeRouteModule(declaredSource, { filename });
+
+  expect(declared.diagnostics).toStrictEqual([]);
+  expect(declared.entries).toStrictEqual({
+    version: 1,
+    declarations: [
+      {
+        filename,
+        span: { start: declarationStart, end: declarationStart + declaration.length },
+      },
+    ],
+  });
+  expect(Object.isFrozen(declared.entries)).toBe(true);
+  expect(Object.isFrozen(declared.entries?.declarations)).toBe(true);
+  expect(Object.isFrozen(declared.entries?.declarations[0])).toBe(true);
+
+  const absent = analyzeRouteModule(
+    'import { route } from "hesperia/routing"; export default route({});',
+    { filename },
+  );
+
+  expect(absent.diagnostics).toStrictEqual([]);
+  expect(absent.entries).toStrictEqual({ version: 1, declarations: [] });
+
+  const duplicateSource = [
+    'import { route } from "hesperia/routing";',
+    "const first = async () => [];",
+    "const second = async () => [];",
+    "export default route({ entries: first, entries: second });",
+  ].join("\n");
+  const duplicate = analyzeRouteModule(duplicateSource, { filename });
+
+  expect(duplicate.entries?.declarations).toHaveLength(2);
+  expect(
+    duplicate.entries?.declarations.map(({ span }) => duplicateSource.slice(span.start, span.end)),
+  ).toStrictEqual(["entries: first", "entries: second"]);
+});
+
+test("projects own inputs declarations without interpreting their schema behavior", () => {
+  const filename = "src/routes/[slug]/+route.ts";
+  const declaration = "inputs: resolveInputs()";
+  const declaredSource = [
+    'import { route } from "hesperia/routing";',
+    `export default route({ ${declaration} });`,
+  ].join("\n");
+  const declarationStart = declaredSource.indexOf(declaration);
+  const declared = analyzeRouteModule(declaredSource, { filename });
+
+  expect(declared.diagnostics).toStrictEqual([]);
+  expect(declared.inputs).toStrictEqual({
+    version: 1,
+    declarations: [
+      {
+        filename,
+        span: { start: declarationStart, end: declarationStart + declaration.length },
+      },
+    ],
+  });
+
+  const absent = analyzeRouteModule(
+    'import { route } from "hesperia/routing"; export default route({});',
+    { filename },
+  );
+
+  expect(absent.diagnostics).toStrictEqual([]);
+  expect(absent.inputs).toStrictEqual({ version: 1, declarations: [] });
+
+  const uninspectable = analyzeRouteModule(
+    'import { route } from "hesperia/routing"; export default route({ ...configuration, inputs: resolveInputs() });',
+    { filename },
+  );
+
+  expect(uninspectable.diagnostics).toContainEqual(
+    expect.objectContaining({ code: "HES-ROUTE-SHAPE", severity: "error" }),
+  );
+  expect(uninspectable.inputs).toBeUndefined();
+
+  const duplicateSource = [
+    'import { route } from "hesperia/routing";',
+    "const guard = () => true;",
+    "export default route({ inputs: firstInputs, inputs: secondInputs, guard });",
+  ].join("\n");
+  const duplicateDeclaration = "inputs: secondInputs";
+  const duplicate = analyzeRouteModule(duplicateSource, { filename });
+
+  expect(duplicate.diagnostics).toContainEqual(
+    expect.objectContaining({
+      code: "HES-ROUTE-INPUTS",
+      severity: "error",
+      span: {
+        start: duplicateSource.indexOf(duplicateDeclaration),
+        end: duplicateSource.indexOf(duplicateDeclaration) + duplicateDeclaration.length,
+      },
+    }),
+  );
+  expect(duplicate.inputs?.declarations).toHaveLength(2);
+  expect(duplicate.artifact).toBeUndefined();
+});
+
+test("captures exact literal tags and refuses unproved route declarations", () => {
+  const filename = "src/routes/+route.ts";
+  const inspect = (member: string) =>
+    analyzeRouteModule(
+      `import { route } from "hesperia/routing"; export default route({ ${member} });`,
+      { filename },
+    ).tagProjection;
+
+  expect(inspect("")).toStrictEqual({ version: 1, kind: "none" });
+  expect(inspect('tags: ["a", " a ", "A", "a"]')).toStrictEqual({
+    version: 1,
+    kind: "literal",
+    tags: ["a", " a ", "A"],
+  });
+  expect(inspect("tags: []")).toStrictEqual({ version: 1, kind: "literal", tags: [] });
+
+  const localConstant = analyzeRouteModule(
+    'import { route } from "hesperia/routing"; const name = "fixed"; export default route({ tags: [name, "fixed"] });',
+    { filename },
+  );
+
+  expect(localConstant.tagProjection).toStrictEqual({
+    version: 1,
+    kind: "literal",
+    tags: ["fixed"],
+  });
+  const laterConstant = analyzeRouteModule(
+    'import { route } from "hesperia/routing"; export default route({ tags: [name] }); const name = "late";',
+    { filename },
+  );
+
+  expect(laterConstant.tagProjection).toStrictEqual({ version: 1, kind: "unproved" });
+
+  for (const member of ['tags: ["a", ""]', 'tags: ["a", 1]', 'tags: [, "a"]', "tags: value"])
+    expect(inspect(member)).toStrictEqual({ version: 1, kind: "unproved" });
+});
+
+test("projects only literal route headers with authored source correlation", () => {
+  const filename = "src/routes/+route.ts";
+  const absentSource = `import { route } from "hesperia/routing";
+export default route({});
+`;
+  const absent = analyzeRouteModule(absentSource, { filename });
+
+  expect(absent.headerProjection).toStrictEqual({ version: 1, kind: "none" });
+  expect(Object.isFrozen(absent.headerProjection)).toBe(true);
+
+  const emptySource = `import { route } from "hesperia/routing";
+export default route({ headers: {} });
+`;
+  const empty = analyzeRouteModule(emptySource, { filename });
+
+  expect(empty.headerProjection).toMatchObject({ version: 1, kind: "literal", entries: [] });
+
+  if (empty.headerProjection?.kind !== "literal") throw new Error("Expected empty literal headers");
+
+  expect(Object.isFrozen(empty.headerProjection.entries)).toBe(true);
+
+  const headerDeclaration = [
+    'headers: { "X-First": "one", ',
+    '"Set-Cookie": "sid=one; Expires=Wed, 21 Oct 2030 07:28:00 GMT", ',
+    '"set-cookie": "prefs=dark; Expires=Wed, 21 Oct 2030 07:28:00 GMT", ',
+    '"x-first": "two" }',
+  ].join("");
+  const literalSource = `import { route } from "hesperia/routing";
+export default route({ ${headerDeclaration} });
+`;
+  const literal = analyzeRouteModule(literalSource, { filename });
+  const literalProjection = literal.headerProjection;
+  const headerStart = literalSource.indexOf(headerDeclaration);
+
+  expect(literal.diagnostics).toStrictEqual([]);
+  expect(literalProjection).toMatchObject({
+    version: 1,
+    kind: "literal",
+    entries: [
+      ["X-First", "one"],
+      ["Set-Cookie", "sid=one; Expires=Wed, 21 Oct 2030 07:28:00 GMT"],
+      ["set-cookie", "prefs=dark; Expires=Wed, 21 Oct 2030 07:28:00 GMT"],
+      ["x-first", "two"],
+    ],
+  });
+
+  if (literalProjection?.kind !== "literal") throw new Error("Expected literal header projection");
+
+  expect(literalProjection.declaration).toStrictEqual({
+    source: `${filename}:${headerStart}-${headerStart + headerDeclaration.length}`,
+    filename,
+    span: { start: headerStart, end: headerStart + headerDeclaration.length },
+  });
+  expect(Object.isFrozen(literalProjection)).toBe(true);
+  expect(Object.isFrozen(literalProjection.declaration)).toBe(true);
+  expect(Object.isFrozen(literalProjection.declaration.span)).toBe(true);
+  expect(Object.isFrozen(literalProjection.entries)).toBe(true);
+  expect(literalProjection.entries.every((entry) => Object.isFrozen(entry))).toBe(true);
+
+  for (const headers of [
+    "headers: headerValues",
+    "headers: { ...headerValues }",
+    'headers: { ["x-custom"]: "private" }',
+    'headers: { get "x-custom"() { return "private"; } }',
+    "headers: { xCustom }",
+    'headers: { "__proto__": null }',
+    'headers: { "x-custom": 1 }',
+    'headers: { "x-first": "one" }, headers: { "x-last": "two" }',
+    'headers: { "Set-Cookie": "sid=one", "Set-Cookie": "sid=two" }',
+    '__proto__: { headers: { "x-custom": "private" } }',
+  ]) {
+    const source = `import { route } from "hesperia/routing";
+export default route({ ${headers} });
+`;
+    const result = analyzeRouteModule(source, { filename });
+
+    expect(result.diagnostics).toStrictEqual([]);
+    expect(result.headerProjection?.kind).toBe("unproved");
+
+    if (result.headerProjection?.kind === "unproved") {
+      expect("entries" in result.headerProjection).toBe(false);
+      expect(Object.isFrozen(result.headerProjection)).toBe(true);
+      expect(Object.isFrozen(result.headerProjection.declarations)).toBe(true);
+    }
+  }
+});
+
 test("rejects route configuration spreads and computed properties instead of hiding a guard", () => {
   const spread = `import { route } from "hesperia/routing";
 const guard = () => true;
@@ -329,6 +542,8 @@ export default route({ ["guard"]: guard });
     expect(result.diagnostics).toContainEqual(
       expect.objectContaining({ code: "HES-ROUTE-SHAPE", severity: "error" }),
     );
+
+    expect(result.headerProjection).toBeUndefined();
 
     expect(result.artifact).toBeUndefined();
   }

@@ -16,7 +16,11 @@ import {
 import { canonicalize } from "./canonical.ts";
 import { collectFiniteImportConstants, enumerateFiniteImportSpecifiers } from "./finite-imports.ts";
 import { canonicalDebugSidecar, isCanonicalChild, type CanonicalDebugSidecar } from "./ir.ts";
-import type { ModuleResolutionFailure, ModuleResolver } from "./module-resolution.ts";
+import type {
+  ModuleResolutionEdge,
+  ModuleResolutionFailure,
+  ModuleResolver,
+} from "./module-resolution.ts";
 import type {
   CanonicalArgument,
   CanonicalChild,
@@ -102,22 +106,79 @@ export interface SourcedRouteRenderPolicy {
   readonly hydration?: SourcedRouteRenderConstraint;
 }
 
-/** Request-only members present in a statically inspected route declaration. */
+/** Complete declaration-presence facts for request-only members of one route configuration. */
 export interface RouteRequestMembers {
-  /** Projection format version. */
+  /** Version of this source declaration projection. */
   readonly version: 1;
-  /** Each request-only member, including duplicate declarations. */
+  /** Every matching literal member, including duplicates, methods, accessors and undefined values. */
   readonly declarations: readonly {
-    /** Authored member name. */
+    /** Authored member name; presence does not prove that its value executes. */
     readonly field: "load" | "headers";
-    /** Module containing the member. */
+    /** Authored module owning this declaration. */
     readonly filename: string;
-    /** Authored range of the member declaration. */
+    /** Exact authored range of the complete property declaration. */
     readonly span: SourceSpan;
   }[];
 }
 
-/** The literal tag values proved from one route declaration. */
+/** One authored route header declaration retained as correlation metadata. */
+export interface SourcedRouteHeaderDeclaration {
+  /** Opaque filename-and-span correlation identity; it is not semantic authority. */
+  readonly source: string;
+  /** Authored module containing this declaration. */
+  readonly filename: string;
+  /** Exact authored range of the route configuration property. */
+  readonly span: SourceSpan;
+}
+
+/** One exact own-property declaration of the route's entries member. */
+export interface RouteEntriesDeclarationV1 {
+  /** Authored module containing this entries property. */
+  readonly filename: string;
+  /** Exact authored range of the own configuration property. */
+  readonly span: SourceSpan;
+}
+
+/** Complete syntax-only projection of the own route's entries member population. */
+export interface RouteEntriesProjectionV1 {
+  /** Projection schema version. */
+  readonly version: 1;
+  /** Empty proves no own declaration; omitted means the complete route shape was not proven. */
+  readonly declarations: readonly RouteEntriesDeclarationV1[];
+}
+
+/** One exact own-property declaration of the route's inputs member. */
+export interface RouteInputsDeclarationV1 {
+  /** Authored module containing this inputs property. */
+  readonly filename: string;
+  /** Exact authored range of the own configuration property. */
+  readonly span: SourceSpan;
+}
+
+/** Complete syntax-only projection of the own route's inputs member population. */
+export interface RouteInputsProjectionV1 {
+  /** Projection schema version. */
+  readonly version: 1;
+  /** Empty proves no own declaration; omitted means the complete route shape was not proven. */
+  readonly declarations: readonly RouteInputsDeclarationV1[];
+}
+
+/** Literal-only projection of one route's authored headers configuration. */
+export type RouteHeaderProjectionV1 =
+  | { readonly version: 1; readonly kind: "none" }
+  | {
+      readonly version: 1;
+      readonly kind: "literal";
+      readonly declaration: SourcedRouteHeaderDeclaration;
+      readonly entries: readonly (readonly [name: string, value: string])[];
+    }
+  | {
+      readonly version: 1;
+      readonly kind: "unproved";
+      readonly declarations: readonly SourcedRouteHeaderDeclaration[];
+    };
+
+/** Checked literal tags on one authored route declaration. */
 export type RouteTagProjectionV1 =
   | { readonly version: 1; readonly kind: "none" }
   | { readonly version: 1; readonly kind: "literal"; readonly tags: readonly string[] }
@@ -133,11 +194,17 @@ export interface RouteAnalysisResult {
   readonly debug: CanonicalDebugSidecar;
   /** Build errors and refusal diagnostics. A route without a guard has no artifact and no error. */
   readonly diagnostics: readonly RouteDiagnostic[];
-  /** Authored render constraints, when present and statically proved. */
+  /** Authored partial render constraints; absent unless this route declares `render`. */
   readonly renderPolicy?: SourcedRouteRenderPolicy;
-  /** Complete request-member presence facts for a proved route shape. */
+  /** Complete inspected request-member list; absence means configuration shape was not proven. */
   readonly requestMembers?: RouteRequestMembers;
-  /** Literal tag projection; absent when the route shape itself was not proved. */
+  /** Complete syntax-only entries declarations; an empty list proves no own member, not callback behavior. */
+  readonly entries?: RouteEntriesProjectionV1;
+  /** Complete syntax-only inputs declarations; this does not interpret descriptor or schema behavior. */
+  readonly inputs?: RouteInputsProjectionV1;
+  /** Literal-only request-header projection; absence means route shape was not proven. */
+  readonly headerProjection?: RouteHeaderProjectionV1;
+  /** Absent when the route shape itself was not proved. */
   readonly tagProjection?: RouteTagProjectionV1;
   /** Present only when route shape and the complete guard closure pass fail-closed analysis. */
   readonly artifact?: RouteGuardArtifact;
@@ -218,22 +285,275 @@ const SERVER_BUILTINS = new Set([
   "worker_threads",
 ]);
 
+/** @internal Route discovery retains guard presence before its Program is open. */
+export interface RouteModulePlan {
+  readonly analysis: RouteAnalysisResult;
+  readonly hasGuard: boolean;
+  readonly needsGlobalProof: boolean;
+}
+
+/** @internal One exact occurrence in the guard closure, before global admission. */
+export interface GuardGlobalReference {
+  readonly filename: string;
+  readonly source: string;
+  readonly name: string;
+  readonly span: SourceSpan;
+}
+
+interface GuardClosureCapture {
+  readonly inputs: Map<string, RouteSourceModule>;
+  readonly edges: Set<ModuleResolutionEdge>;
+  inconsistent: boolean;
+}
+
+interface PendingGuardPlan {
+  readonly artifact: RouteGuardArtifact;
+  readonly references: readonly GuardGlobalReference[];
+  readonly capture: GuardClosureCapture;
+}
+
+interface IssuedGuardAnalysis {
+  readonly resolver: ModuleResolver;
+  readonly inputs: readonly (RouteSourceModule & { readonly authored: boolean })[];
+  readonly edges: ReadonlySet<ModuleResolutionEdge>;
+  readonly fingerprint: string;
+  readonly verifySdk?: () => boolean;
+}
+
+const pendingGuardPlans = new WeakMap<RouteModulePlan, PendingGuardPlan>();
+const checkedGuardPlans = new WeakMap<RouteAnalysisResult, PendingGuardPlan>();
+const issuedGuardAnalyses = new WeakMap<RouteAnalysisResult, IssuedGuardAnalysis>();
+
+/** @internal Discover route facts without granting a pending guard an executable closure. */
+export function planRouteModule(source: string, options: RouteAnalysisOptions): RouteModulePlan {
+  const references: GuardGlobalReference[] = [];
+  const capture: GuardClosureCapture = {
+    inputs: new Map(),
+    edges: new Set(),
+    inconsistent: false,
+  };
+  const { artifact, ...analysis } = analyzeRouteModuleInternal(
+    source,
+    options,
+    references,
+    capture,
+  );
+  const plan = Object.freeze({
+    analysis: Object.freeze(analysis),
+    hasGuard: artifact !== undefined,
+    needsGlobalProof: references.length > 0 && artifact !== undefined,
+  });
+
+  if (artifact) pendingGuardPlans.set(plan, { artifact, references, capture });
+
+  return plan;
+}
+
+/** @internal Check every exact global occurrence before retaining a provisional closure. */
+export async function checkRouteModulePlan(
+  plan: RouteModulePlan,
+  prove: (reference: GuardGlobalReference) => Promise<boolean>,
+): Promise<RouteAnalysisResult> {
+  const pending = pendingGuardPlans.get(plan);
+
+  if (!pending) return plan.analysis;
+
+  const unresolved: RouteDiagnostic[] = [];
+
+  for (const reference of pending.references) {
+    if (!(await prove(reference)))
+      unresolved.push(
+        routeDiagnostic(
+          "HES-ROUTE-UNRESOLVED",
+          "Route guard reference " + reference.name + " cannot be proven client-eligible.",
+          reference.span,
+          reference.filename,
+        ),
+      );
+  }
+
+  if (unresolved.length > 0)
+    return { ...plan.analysis, diagnostics: [...plan.analysis.diagnostics, ...unresolved] };
+
+  const result = Object.freeze({ ...plan.analysis, artifact: pending.artifact });
+
+  checkedGuardPlans.set(result, pending);
+
+  return result;
+}
+
+/** @internal Retain the closures checked by the live Program owner. */
+export function issueCheckedRouteGuardAnalyses(
+  results: Iterable<RouteAnalysisResult>,
+  modules: readonly RouteSourceModule[],
+  resolver: ModuleResolver,
+  verifySdk: (() => boolean) | undefined,
+): void {
+  const population = guardSourcePopulation(modules, resolver);
+  const issued = new Map<RouteAnalysisResult, IssuedGuardAnalysis>();
+  let needsSdk = false;
+
+  for (const result of results) {
+    const pending = checkedGuardPlans.get(result);
+
+    if (!pending) continue;
+
+    const inputs = [...pending.capture.inputs.values()].map((item) => ({
+      ...item,
+      authored: population.authored?.has(guardSourceKey(item.filename, resolver)) === true,
+    }));
+    const origin: IssuedGuardAnalysis = {
+      resolver,
+      inputs,
+      edges: pending.capture.edges,
+      fingerprint: routeGuardFingerprint(result),
+      ...(pending.references.length && verifySdk ? { verifySdk } : {}),
+    };
+
+    if (
+      pending.capture.inconsistent ||
+      !inputs.some((item) => key(item.filename) === key(result.filename) && item.authored) ||
+      pending.artifact.modules.some(
+        (module) => !pending.capture.inputs.has(key(module.filename)),
+      ) ||
+      ![...pending.capture.edges].every((edge) => population.edges.has(edge)) ||
+      !guardSourcesAgree(origin, population, resolver)
+    )
+      throw new Error(
+        "The checked route guard lost its exact source or resolver evidence: " + result.filename,
+      );
+
+    needsSdk ||= pending.references.length > 0;
+    issued.set(result, origin);
+  }
+
+  if (needsSdk && !verifySdk?.())
+    throw new Error("The checked route guard SDK or default library changed before issuance.");
+
+  for (const [result, origin] of issued) issuedGuardAnalyses.set(result, origin);
+}
+
+/** @internal Admit only guards still bound to the publication inputs. */
+export function readIssuedRouteGuardAnalyses(
+  results: Iterable<RouteAnalysisResult>,
+  modules: readonly RouteSourceModule[],
+  resolution: ModuleResolver,
+): ReadonlyMap<string, RouteAnalysisResult> {
+  const admitted = new Map<string, RouteAnalysisResult>();
+  const sdkChecks = new Map<() => boolean, boolean>();
+  let population: ReturnType<typeof guardSourcePopulation> | undefined;
+
+  for (const result of results) {
+    const origin = issuedGuardAnalyses.get(result);
+
+    if (!origin || !resolution.preservesGeneratedForkOf(origin.resolver)) continue;
+
+    const selected = (population ??= guardSourcePopulation(modules, resolution));
+
+    if (
+      origin.fingerprint !== routeGuardFingerprint(result) ||
+      ![...origin.edges].every((edge) => selected.edges.has(edge)) ||
+      !guardSourcesAgree(origin, selected, resolution)
+    )
+      continue;
+
+    if (origin.verifySdk) {
+      if (!sdkChecks.has(origin.verifySdk)) sdkChecks.set(origin.verifySdk, origin.verifySdk());
+      if (!sdkChecks.get(origin.verifySdk)) continue;
+    }
+
+    admitted.set(key(result.filename), result);
+  }
+
+  return admitted;
+}
+
+function guardSourceKey(filename: string, resolver: ModuleResolver): string {
+  return key(resolver.capturedPathIdentity(filename)?.canonicalPath ?? filename);
+}
+
+function guardSourcePopulation(modules: readonly RouteSourceModule[], resolver: ModuleResolver) {
+  const collect = (
+    sources: readonly RouteSourceModule[],
+  ): ReadonlyMap<string, string> | undefined => {
+    const byPath = new Map<string, string>();
+
+    for (const item of sources) {
+      const filename = guardSourceKey(item.filename, resolver);
+      const previous = byPath.get(filename);
+
+      if (previous !== undefined && previous !== item.source) return undefined;
+      byPath.set(filename, item.source);
+    }
+
+    return byPath;
+  };
+
+  return {
+    authored: collect(modules),
+    captured: collect(resolver.capturedSources),
+    edges: new Set(resolver.capturedEdges),
+  };
+}
+
+function guardSourcesAgree(
+  origin: IssuedGuardAnalysis,
+  population: ReturnType<typeof guardSourcePopulation>,
+  resolution: ModuleResolver,
+): boolean {
+  const { authored, captured } = population;
+
+  if (!authored || !captured) return false;
+
+  return origin.inputs.every((item) => {
+    const filename = guardSourceKey(item.filename, resolution);
+    const callerSource = authored.get(filename);
+
+    return (
+      captured.get(filename) === item.source &&
+      (callerSource === item.source || (!item.authored && callerSource === undefined))
+    );
+  });
+}
+
+function routeGuardFingerprint(result: RouteAnalysisResult): string {
+  return JSON.stringify([
+    result.artifact,
+    result.renderPolicy,
+    result.requestMembers,
+    result.headerProjection,
+    result.tagProjection,
+    result.entries,
+    result.inputs,
+  ]);
+}
+
 /**
  * Inspect a +route.ts source without evaluating it. Only the referenced guard binding and the
- * declarations it reaches are returned; the route object, loaders, headers, and unrelated module
- * side effects never enter the artifact. A route declaration without `guard` is valid and returns no
- * artifact; an unproven or forbidden guard dependency returns an error diagnostic instead. Route
- * shape diagnostics and whole import/re-export dependency diagnostics use authored Oxc AST spans;
- * other canonical dependency diagnostics use the normalized-source map. The selected module body
- * is executable closure data; its retained source/map sidecar is kept separately for later
- * generated-module map composition.
+ * declarations it reaches are returned; route render constraints are retained as literal sourced
+ * facts, while the route object, loaders, headers, and unrelated module side effects never enter
+ * the artifact. A route declaration without `guard` is valid and returns no artifact; an unproven
+ * or forbidden guard dependency returns an error diagnostic instead. Route shape diagnostics and
+ * whole import/re-export dependency diagnostics use authored Oxc AST spans; other canonical
+ * dependency diagnostics use the normalized-source map. The selected module body is executable
+ * closure data; its retained source/map sidecar is kept separately for later generated-module map
+ * composition.
  */
 export function analyzeRouteModule(
   source: string,
   options: RouteAnalysisOptions = {},
 ): RouteAnalysisResult {
+  return analyzeRouteModuleInternal(source, options);
+}
+
+function analyzeRouteModuleInternal(
+  source: string,
+  options: RouteAnalysisOptions,
+  references?: GuardGlobalReference[],
+  capture?: GuardClosureCapture,
+): RouteAnalysisResult {
   const filename = options.filename ?? "+route.ts";
-  const sources = new SourceTable(source, filename, options.modules, options.resolution);
+  const sources = new SourceTable(source, filename, options.modules, options.resolution, capture);
   const root = sources.load(filename);
 
   if (!root)
@@ -328,7 +648,6 @@ export function analyzeRouteModule(
     return resultWithDiagnostics(root, diagnostics);
   }
 
-  const tagProjection = extractRouteTagProjection(root, configuration);
   const occurrences = { load: 0, headers: 0 };
   const declarations: RouteRequestMembers["declarations"][number][] = [];
 
@@ -349,20 +668,83 @@ export function analyzeRouteModule(
   }
 
   const requestMembers: RouteRequestMembers = { version: 1, declarations };
+  const entriesProjection: RouteEntriesProjectionV1 = Object.freeze({
+    version: 1,
+    declarations: Object.freeze(
+      configuration.properties.flatMap((property) => {
+        if (property.kind !== "property" || property.computed || property.key !== "entries")
+          return [];
+
+        const span = authoredSpan(root, property.span);
+
+        return [Object.freeze({ filename: root.filename, span: Object.freeze(span) })];
+      }),
+    ),
+  });
+  const inputsProjection: RouteInputsProjectionV1 = Object.freeze({
+    version: 1,
+    declarations: Object.freeze(
+      configuration.properties.flatMap((property) => {
+        if (property.kind !== "property" || property.computed || property.key !== "inputs")
+          return [];
+
+        const span = authoredSpan(root, property.span);
+
+        return [Object.freeze({ filename: root.filename, span: Object.freeze(span) })];
+      }),
+    ),
+  });
+  const headerProjection = extractRouteHeaderProjection(
+    root,
+    configuration,
+    declarations.filter((declaration) => declaration.field === "headers"),
+  );
+  const tagProjection = extractRouteTagProjection(root, configuration);
+  const duplicateInputs = inputsProjection.declarations[1];
+
+  if (duplicateInputs)
+    diagnostics.push(
+      routeDiagnostic(
+        "HES-ROUTE-INPUTS",
+        "The route configuration may declare inputs only once.",
+        duplicateInputs.span,
+        duplicateInputs.filename,
+      ),
+    );
+
   const renderExtraction = extractRouteRenderPolicy(root, configuration);
 
   diagnostics.push(...renderExtraction.diagnostics);
 
-  if (renderExtraction.diagnostics.length > 0)
-    return resultWithDiagnostics(root, diagnostics, tagProjection, undefined, requestMembers);
+  if (renderExtraction.diagnostics.length > 0 || duplicateInputs)
+    return resultWithDiagnostics(
+      root,
+      diagnostics,
+      undefined,
+      requestMembers,
+      headerProjection,
+      entriesProjection,
+      inputsProjection,
+      tagProjection,
+    );
 
   const renderPolicy = renderExtraction.policy;
+
   const guardProperty = configuration.properties.find(
     (property) => property.kind === "property" && !property.computed && property.key === "guard",
   );
 
   if (!guardProperty || guardProperty.kind !== "property")
-    return resultWithDiagnostics(root, diagnostics, tagProjection, renderPolicy, requestMembers);
+    return resultWithDiagnostics(
+      root,
+      diagnostics,
+      renderPolicy,
+      requestMembers,
+      headerProjection,
+      entriesProjection,
+      inputsProjection,
+      tagProjection,
+    );
 
   if (!isIdentifier(guardProperty.value)) {
     diagnostics.push(
@@ -374,7 +756,16 @@ export function analyzeRouteModule(
       ),
     );
 
-    return resultWithDiagnostics(root, diagnostics, tagProjection, renderPolicy, requestMembers);
+    return resultWithDiagnostics(
+      root,
+      diagnostics,
+      renderPolicy,
+      requestMembers,
+      headerProjection,
+      entriesProjection,
+      inputsProjection,
+      tagProjection,
+    );
   }
 
   const guardId = guardProperty.value.referenceId;
@@ -389,23 +780,232 @@ export function analyzeRouteModule(
       ),
     );
 
-    return resultWithDiagnostics(root, diagnostics, tagProjection, renderPolicy, requestMembers);
+    return resultWithDiagnostics(
+      root,
+      diagnostics,
+      renderPolicy,
+      requestMembers,
+      headerProjection,
+      entriesProjection,
+      inputsProjection,
+      tagProjection,
+    );
   }
 
-  const analysis = new ClosureAnalysis(sources, diagnostics);
+  const analysis = new ClosureAnalysis(sources, diagnostics, false, references);
   const entry = analysis.add(root, guardId, guardProperty.value.name);
 
   diagnostics.push(...analysis.relevantDiagnostics());
 
   if (!entry || diagnostics.some((item) => item.severity === "error"))
-    return resultWithDiagnostics(root, diagnostics, tagProjection, renderPolicy, requestMembers);
+    return resultWithDiagnostics(
+      root,
+      diagnostics,
+      renderPolicy,
+      requestMembers,
+      headerProjection,
+      entriesProjection,
+      inputsProjection,
+      tagProjection,
+    );
 
   const artifact = analysis.artifact(entry);
 
+  capture?.inputs.set(key(root.filename), { filename: root.filename, source: root.source });
   return {
-    ...resultWithDiagnostics(root, diagnostics, tagProjection, renderPolicy, requestMembers),
+    ...resultWithDiagnostics(
+      root,
+      diagnostics,
+      renderPolicy,
+      requestMembers,
+      headerProjection,
+      entriesProjection,
+      inputsProjection,
+      tagProjection,
+    ),
     artifact,
   };
+}
+
+function extractRouteTagProjection(
+  root: ModuleInfo,
+  configuration: Extract<CanonicalExpression, { kind: "object" }>,
+): RouteTagProjectionV1 {
+  const unproved = () => Object.freeze({ version: 1 as const, kind: "unproved" as const });
+
+  if (
+    root.module.diagnostics.some(
+      (diagnostic) =>
+        diagnostic.span !== undefined && overlaps(diagnostic.span, configuration.span),
+    ) ||
+    configuration.properties.some(
+      (property) =>
+        property.kind === "property" &&
+        !property.computed &&
+        property.key === "__proto__" &&
+        property.propertyKind === undefined &&
+        property.method !== true &&
+        !property.shorthand,
+    )
+  )
+    return unproved();
+
+  const declarations = configuration.properties.filter(
+    (property): property is CanonicalKeyedProperty =>
+      property.kind === "property" && !property.computed && property.key === "tags",
+  );
+
+  if (declarations.length === 0) return Object.freeze({ version: 1, kind: "none" });
+
+  const declaration = declarations[0];
+
+  if (
+    declarations.length !== 1 ||
+    !declaration ||
+    declaration.propertyKind !== undefined ||
+    declaration.method === true ||
+    declaration.shorthand ||
+    declaration.value.kind !== "array"
+  )
+    return unproved();
+
+  const tags = new Set<string>();
+
+  for (const element of declaration.value.elements) {
+    if (!element) return unproved();
+    let value: unknown;
+
+    if (element.kind === "literal") value = element.value;
+    else if (element.kind === "identifier" && element.referenceId) {
+      const binding = root.bindings.get(element.referenceId);
+      const initializer = binding?.declaration?.initializer;
+
+      if (
+        !binding ||
+        binding.statement.kind !== "variable" ||
+        binding.statement.declarationKind !== "const" ||
+        binding.statement.span.end > configuration.span.start ||
+        binding.declaration?.pattern.kind !== "identifier" ||
+        !initializer ||
+        initializer.kind !== "literal"
+      )
+        return unproved();
+
+      value = initializer.value;
+    } else return unproved();
+
+    if (typeof value !== "string" || !value) return unproved();
+    tags.add(value);
+  }
+
+  return Object.freeze({ version: 1, kind: "literal", tags: Object.freeze([...tags]) });
+}
+
+function extractRouteHeaderProjection(
+  root: ModuleInfo,
+  configuration: Extract<CanonicalExpression, { kind: "object" }>,
+  declarations: readonly RouteRequestMembers["declarations"][number][],
+): RouteHeaderProjectionV1 {
+  const declarationRefs = Object.freeze(
+    declarations.map((declaration) =>
+      sourcedRouteHeaderDeclaration(declaration.filename, declaration.span),
+    ),
+  );
+  const prototypeSetter = configuration.properties.find(
+    (property): property is CanonicalKeyedProperty =>
+      property.kind === "property" &&
+      !property.computed &&
+      property.key === "__proto__" &&
+      property.propertyKind === undefined &&
+      property.method !== true &&
+      !property.shorthand,
+  );
+  const configurationHasDiagnostics = root.module.diagnostics.some(
+    (diagnostic) => diagnostic.span !== undefined && overlaps(diagnostic.span, configuration.span),
+  );
+
+  if (declarations.length === 0) {
+    if (!prototypeSetter && !configurationHasDiagnostics)
+      return Object.freeze({ version: 1, kind: "none" });
+
+    const sourceSpan = prototypeSetter
+      ? authoredSpan(root, prototypeSetter.span)
+      : authoredSpan(root, configuration.span);
+    const sourceRefs = Object.freeze([sourcedRouteHeaderDeclaration(root.filename, sourceSpan)]);
+
+    return Object.freeze({ version: 1, kind: "unproved", declarations: sourceRefs });
+  }
+
+  if (declarations.length !== 1)
+    return Object.freeze({ version: 1, kind: "unproved", declarations: declarationRefs });
+
+  const headerProperties = configuration.properties.filter(
+    (property): property is CanonicalKeyedProperty =>
+      property.kind === "property" && !property.computed && property.key === "headers",
+  );
+  const headerProperty = headerProperties[0];
+
+  if (
+    headerProperties.length !== 1 ||
+    !headerProperty ||
+    headerProperty.propertyKind !== undefined ||
+    headerProperty.method === true ||
+    headerProperty.shorthand ||
+    headerProperty.value.kind !== "object"
+  )
+    return Object.freeze({ version: 1, kind: "unproved", declarations: declarationRefs });
+
+  if (
+    root.module.diagnostics.some(
+      (diagnostic) =>
+        diagnostic.span !== undefined && overlaps(diagnostic.span, headerProperty.value.span),
+    )
+  )
+    return Object.freeze({ version: 1, kind: "unproved", declarations: declarationRefs });
+
+  const entries: (readonly [name: string, value: string])[] = [];
+  const names = new Set<string>();
+
+  for (const property of headerProperty.value.properties) {
+    if (
+      property.kind !== "property" ||
+      property.computed ||
+      typeof property.key !== "string" ||
+      property.key === "__proto__" ||
+      property.propertyKind !== undefined ||
+      property.method === true ||
+      property.shorthand ||
+      property.value.kind !== "literal" ||
+      typeof property.value.value !== "string"
+    )
+      return Object.freeze({ version: 1, kind: "unproved", declarations: declarationRefs });
+
+    if (names.has(property.key))
+      return Object.freeze({ version: 1, kind: "unproved", declarations: declarationRefs });
+
+    names.add(property.key);
+    entries.push(Object.freeze([property.key, property.value.value] as const));
+  }
+
+  return Object.freeze({
+    version: 1,
+    kind: "literal",
+    declaration: declarationRefs[0]!,
+    entries: Object.freeze(entries),
+  });
+}
+
+function sourcedRouteHeaderDeclaration(
+  filename: string,
+  span: SourceSpan,
+): SourcedRouteHeaderDeclaration {
+  const frozenSpan = Object.freeze({ start: span.start, end: span.end });
+
+  return Object.freeze({
+    source: `${filename}:${frozenSpan.start}-${frozenSpan.end}`,
+    filename,
+    span: frozenSpan,
+  });
 }
 
 function extractRouteRenderPolicy(
@@ -582,65 +1182,6 @@ function extractRouteRenderPolicy(
   return diagnostics.length > 0 ? { diagnostics } : { diagnostics, policy: fields };
 }
 
-function extractRouteTagProjection(
-  root: ModuleInfo,
-  configuration: Extract<CanonicalExpression, { kind: "object" }>,
-): RouteTagProjectionV1 {
-  const unproved = () => Object.freeze({ version: 1 as const, kind: "unproved" as const });
-
-  if (
-    root.module.diagnostics.some(
-      (diagnostic) =>
-        diagnostic.span !== undefined && overlaps(diagnostic.span, configuration.span),
-    ) ||
-    configuration.properties.some(
-      (property) =>
-        property.kind === "property" &&
-        !property.computed &&
-        property.key === "__proto__" &&
-        property.propertyKind === undefined &&
-        property.method !== true &&
-        !property.shorthand,
-    )
-  )
-    return unproved();
-
-  const declarations = configuration.properties.filter(
-    (property): property is CanonicalKeyedProperty =>
-      property.kind === "property" && !property.computed && property.key === "tags",
-  );
-
-  if (declarations.length === 0) return Object.freeze({ version: 1, kind: "none" });
-
-  const declaration = declarations[0];
-
-  if (
-    declarations.length !== 1 ||
-    !declaration ||
-    declaration.propertyKind !== undefined ||
-    declaration.method === true ||
-    declaration.shorthand ||
-    declaration.value.kind !== "array"
-  )
-    return unproved();
-
-  const tags = new Set<string>();
-
-  for (const element of declaration.value.elements) {
-    if (
-      !element ||
-      element.kind !== "literal" ||
-      typeof element.value !== "string" ||
-      !element.value
-    )
-      return unproved();
-
-    tags.add(element.value);
-  }
-
-  return Object.freeze({ version: 1, kind: "literal", tags: Object.freeze([...tags]) });
-}
-
 /**
  * Select checker-resolved top-level bindings and their shared used dependencies.
  *
@@ -744,14 +1285,17 @@ class SourceTable {
   readonly #sources = new Map<string, RouteSourceModule>();
   readonly #snapshots = new Map<string, ModuleInfo>();
   readonly #resolution?: ModuleResolver;
+  readonly #guardCapture?: GuardClosureCapture;
 
   constructor(
     source: string,
     filename: string,
     modules: readonly RouteSourceModule[] | undefined,
     resolution: ModuleResolver | undefined,
+    capture?: GuardClosureCapture,
   ) {
     this.#resolution = resolution;
+    this.#guardCapture = capture;
 
     this.add({ filename, source });
 
@@ -924,12 +1468,20 @@ class SourceTable {
       if (result.kind === "failure") return { failure: result };
 
       const existing = this.#sources.get(key(result.filename));
+      const item = existing ?? { filename: result.filename, source: result.source };
 
-      if (existing) return { module: this.load(existing.filename) };
+      if (!existing) this.add(item);
 
-      this.add({ filename: result.filename, source: result.source });
+      if (this.#guardCapture) {
+        const edge = this.#resolution.capturedRequestEdge(from, specifier);
 
-      return { module: this.load(result.filename) };
+        if (edge) this.#guardCapture.edges.add(edge);
+        if (!edge || result.source !== item.source) this.#guardCapture.inconsistent = true;
+
+        this.#guardCapture.inputs.set(key(item.filename), item);
+      }
+
+      return { module: this.load(item.filename) };
     }
 
     if (!specifier.startsWith(".")) return {};
@@ -969,6 +1521,7 @@ class ClosureAnalysis {
   readonly #sources: SourceTable;
   readonly #diagnostics: RouteDiagnostic[];
   readonly #bindingClosure: boolean;
+  readonly #globalReferences: GuardGlobalReference[] | undefined;
   readonly #selected = new Map<string, Set<string>>();
   readonly #selectedExports = new Map<string, SelectedExportList>();
   readonly #entries = new Map<string, BindingEntry>();
@@ -986,10 +1539,16 @@ class ClosureAnalysis {
     }
   >();
 
-  constructor(sources: SourceTable, diagnostics: RouteDiagnostic[], bindingClosure = false) {
+  constructor(
+    sources: SourceTable,
+    diagnostics: RouteDiagnostic[],
+    bindingClosure = false,
+    globalReferences?: GuardGlobalReference[],
+  ) {
     this.#sources = sources;
     this.#diagnostics = diagnostics;
     this.#bindingClosure = bindingClosure;
+    this.#globalReferences = globalReferences;
   }
 
   add(
@@ -1198,6 +1757,15 @@ class ClosureAnalysis {
           "HES-ROUTE-CAPABILITY",
           `Route guard references server capability ${reference.name}.`,
           reference.span,
+        );
+      else if (this.#globalReferences)
+        this.#globalReferences.push(
+          Object.freeze({
+            filename: module.filename,
+            source: module.source,
+            name: reference.name,
+            span: Object.freeze(authoredSpan(module, reference.span)),
+          }),
         );
       else
         this.error(
@@ -2168,51 +2736,32 @@ function authoredRouteSpan(
     if (declaration?.type !== "CallExpression") continue;
 
     const configuration = unwrapRawExpression(rawList(declaration.arguments)[0]);
-    const guard =
+    const routeProperties =
       configuration?.type === "ObjectExpression"
-        ? rawList(configuration.properties)
-            .map(rawNode)
-            .find((property) => {
-              if (!property || property.type !== "Property") return false;
-
-              const key = rawNode(property.key);
-
-              return key?.name === "guard" || key?.value === "guard";
-            })
-        : undefined;
-    const render =
-      configuration?.type === "ObjectExpression"
-        ? rawList(configuration.properties)
-            .map(rawNode)
-            .find((property) => {
-              if (!property || property.type !== "Property") return false;
-              const key = rawNode(property.key);
-
-              return key?.name === "render" || key?.value === "render";
-            })
-        : undefined;
+        ? rawList(configuration.properties).map(rawNode)
+        : [];
+    const guard = routeProperties.find(
+      (property) => property?.type === "Property" && rawPropertyName(property) === "guard",
+    );
+    const render = routeProperties.find(
+      (property) => property?.type === "Property" && rawPropertyName(property) === "render",
+    );
     const requestMember =
-      part === "request-member" && configuration?.type === "ObjectExpression"
-        ? rawList(configuration.properties)
-            .map(rawNode)
-            .filter((property) => {
-              if (!property || property.type !== "Property") return false;
-              const key = rawNode(property.key);
-
-              return key?.name === renderField || key?.value === renderField;
-            })[occurrence]
+      part === "request-member"
+        ? routeProperties.filter(
+            (property) =>
+              property?.type === "Property" && rawPropertyName(property) === renderField,
+          )[occurrence]
         : undefined;
     const renderObject = unwrapRawExpression(render?.value);
-    const field =
+    const renderPolicyField =
       renderObject?.type === "ObjectExpression"
         ? rawList(renderObject.properties)
             .map(rawNode)
-            .find((property) => {
-              if (!property || property.type !== "Property") return false;
-              const key = rawNode(property.key);
-
-              return key?.name === renderField || key?.value === renderField;
-            })
+            .find(
+              (property) =>
+                property?.type === "Property" && rawPropertyName(property) === renderField,
+            )
         : undefined;
     const selected =
       part === "request-member"
@@ -2227,7 +2776,7 @@ function authoredRouteSpan(
                 ? rawNode(guard?.value)
                 : part === "render"
                   ? rawNode(render?.value)
-                  : rawNode(field?.value);
+                  : rawNode(renderPolicyField?.value);
 
     return selected && typeof selected.start === "number" && typeof selected.end === "number"
       ? { start: selected.start, end: selected.end }
@@ -2235,6 +2784,14 @@ function authoredRouteSpan(
   }
 
   return undefined;
+}
+
+function rawPropertyName(property: RawNode): string | undefined {
+  const key = rawNode(property.key);
+
+  if (typeof key?.name === "string") return key.name;
+
+  return typeof key?.value === "string" ? key.value : undefined;
 }
 
 function rawNode(value: unknown): RawNode | null {
@@ -2344,18 +2901,24 @@ function overlaps(a: SourceSpan, b: SourceSpan): boolean {
 function resultWithDiagnostics(
   root: ModuleInfo,
   diagnostics: readonly RouteDiagnostic[],
-  tagProjection?: RouteTagProjectionV1,
   renderPolicy?: SourcedRouteRenderPolicy,
   requestMembers?: RouteRequestMembers,
+  headerProjection?: RouteHeaderProjectionV1,
+  entries?: RouteEntriesProjectionV1,
+  inputs?: RouteInputsProjectionV1,
+  tagProjection?: RouteTagProjectionV1,
 ): RouteAnalysisResult {
   return {
     filename: root.filename,
     ir: root.module,
     debug: root.debug,
     diagnostics,
-    ...(tagProjection === undefined ? {} : { tagProjection }),
     ...(renderPolicy === undefined ? {} : { renderPolicy }),
     ...(requestMembers === undefined ? {} : { requestMembers }),
+    ...(headerProjection === undefined ? {} : { headerProjection }),
+    ...(entries === undefined ? {} : { entries }),
+    ...(inputs === undefined ? {} : { inputs }),
+    ...(tagProjection === undefined ? {} : { tagProjection }),
   };
 }
 

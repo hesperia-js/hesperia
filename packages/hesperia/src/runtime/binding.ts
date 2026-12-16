@@ -1,5 +1,14 @@
 import { signal, type WritableSignal } from "aeolia";
-import { Owner, RenderFault, reportFault, isExecutingBody } from "./owner.ts";
+import {
+  isDocumentOwner,
+  Owner,
+  ownerContainsNode,
+  ownerNativeObservationRoots,
+  RenderFault,
+  reportFault,
+  isExecutingBody,
+  type RuntimeServices,
+} from "./owner.ts";
 
 /** Read-only, callable reference held by the creating component. */
 export interface Binding<T> {
@@ -14,12 +23,12 @@ export interface WritableBinding<T> extends Binding<T> {
 }
 
 interface Attachment {
-  readonly owner: Owner;
+  readonly owner: Owner<RuntimeServices>;
   readonly target: object;
 }
 
 interface BindingRecord {
-  readonly creator: Owner;
+  readonly creator: Owner<RuntimeServices>;
   readonly optional: boolean;
   readonly value: WritableSignal<unknown>;
   attachment: Attachment | undefined;
@@ -34,7 +43,15 @@ interface ElementBindingObserver {
 
   observe(): void;
 
+  disconnect(): void;
+
   check(): void;
+}
+
+interface HostBindingMembership {
+  refresh(): void;
+
+  suspend(): void;
 }
 
 interface DetachedDocumentElementBrand {
@@ -47,16 +64,21 @@ const endpoints = new WeakMap<
   WritableBinding<unknown>,
   { reassign(binding: Binding<unknown>): void }
 >();
-const elementObservers = new WeakMap<Owner, Set<ElementBindingObserver>>();
+const elementObservers = new WeakMap<Owner<RuntimeServices>, Set<ElementBindingObserver>>();
+const hostMemberships = new WeakMap<Owner<RuntimeServices>, Set<HostBindingMembership>>();
 const detachedDocumentElementBrands = new WeakMap<Document, DetachedDocumentElementBrand | null>();
 
 /** @internal Disconnect native binding membership observers while an owner is cached. */
-export function suspendBindings(owner: Owner): void {
-  for (const binding of elementObservers.get(owner) ?? []) binding.observer.disconnect();
+export function suspendBindings(owner: Owner<RuntimeServices>): void {
+  for (const binding of elementObservers.get(owner) ?? []) binding.disconnect();
+
+  for (const membership of hostMemberships.get(owner) ?? []) membership.suspend();
 }
 
 /** @internal Reconnect native binding observers and report a genuinely missing target. */
-export function resumeBindings(owner: Owner): void {
+export function resumeBindings(owner: Owner<RuntimeServices>): void {
+  for (const membership of hostMemberships.get(owner) ?? []) membership.refresh();
+
   for (const binding of elementObservers.get(owner) ?? []) {
     if (!owner.isCommitted()) continue;
 
@@ -66,13 +88,60 @@ export function resumeBindings(owner: Owner): void {
   }
 }
 
+/** @internal Publish a native target only while its exact host handle is installed. */
+export function attachHostBinding<T extends object>(
+  binding: Binding<T>,
+  owner: Owner<RuntimeServices>,
+  target: T,
+  isInstalled: () => boolean,
+): () => void {
+  const record = attach(binding, owner, target);
+  const attachment = record.attachment;
+  const memberships = hostMemberships.get(owner) ?? new Set<HostBindingMembership>();
+
+  const publish = (published: boolean): void => {
+    if (record.attachment !== attachment || record.published === published) return;
+
+    record.published = published;
+
+    record.value.set(published ? target : undefined);
+  };
+
+  const membership: HostBindingMembership = {
+    refresh: () => publish(owner.isDispatchEligible() && isInstalled()),
+    suspend: () => publish(false),
+  };
+
+  memberships.add(membership);
+
+  hostMemberships.set(owner, memberships);
+
+  owner.onCommit(membership.refresh);
+
+  owner.onRelease(() => {
+    membership.suspend();
+
+    memberships.delete(membership);
+
+    if (!memberships.size) hostMemberships.delete(owner);
+  });
+
+  return membership.refresh;
+}
+
 /** Create an owned reference; optional references permit absence and warn at creation. */
-export function createBinding<T>(owner: Owner, optional: false): Binding<T>;
+export function createBinding<T>(owner: Owner<RuntimeServices>, optional: false): Binding<T>;
 
 /** Create the unsafe absence-permitting reference form. */
-export function createBinding<T>(owner: Owner, optional: true): Binding<T | undefined>;
+export function createBinding<T>(
+  owner: Owner<RuntimeServices>,
+  optional: true,
+): Binding<T | undefined>;
 
-export function createBinding<T>(owner: Owner, optional: boolean): Binding<T | undefined> {
+export function createBinding<T>(
+  owner: Owner<RuntimeServices>,
+  optional: boolean,
+): Binding<T | undefined> {
   owner.assertActive();
 
   if (optional) owner.context.warn("unsafeBind permits missing targets; check absence before use");
@@ -86,6 +155,12 @@ export function createBinding<T>(owner: Owner, optional: boolean): Binding<T | u
   };
   const read = (() => {
     owner.assertReadable();
+
+    if (owner.context.target === "server")
+      throw new RenderFault(
+        "binding-server-read",
+        "Bindings cannot be read during server rendering",
+      );
 
     if (owner.executingBody || isExecutingBody()) {
       throw new RenderFault("binding-body-read", "Bindings cannot be read in a component body");
@@ -126,6 +201,19 @@ function getRecord(binding: Binding<unknown>): BindingRecord {
   return record;
 }
 
+/** @internal Identify only recorded creator bindings without invoking their public read. */
+export function bindingResumeOrigin(
+  value: unknown,
+): { readonly owner: Owner; readonly optional: boolean } | undefined {
+  if (typeof value !== "function") return undefined;
+
+  const record = records.get(value as Binding<unknown>);
+
+  if (!record || !isDocumentOwner(record.creator)) return undefined;
+
+  return { owner: record.creator, optional: record.optional };
+}
+
 /** Validate a generated binding attachment and report whether it guarantees existence. */
 export function isRequiredBinding(binding: unknown): boolean {
   if (binding === undefined) return false;
@@ -136,7 +224,11 @@ export function isRequiredBinding(binding: unknown): boolean {
   return !getRecord(binding as Binding<unknown>).optional;
 }
 
-function attach(binding: Binding<unknown>, owner: Owner, target: object): BindingRecord {
+function attach(
+  binding: Binding<unknown>,
+  owner: Owner<RuntimeServices>,
+  target: object,
+): BindingRecord {
   const record = getRecord(binding);
 
   record.creator.assertActive();
@@ -166,63 +258,15 @@ function attach(binding: Binding<unknown>, owner: Owner, target: object): Bindin
 }
 
 /** Install the child's publication endpoint without exposing creator write access. */
-export function attachComponentBinding<T>(binding: Binding<T>, owner: Owner): WritableBinding<T> {
-  let current = binding;
-  let record = attach(binding, owner, owner);
-  let attachment = record.attachment;
-  let published: T | undefined;
-  let hasPublished = false;
-  const read = (() => current()) as WritableBinding<T>;
+export function attachComponentBinding<T>(
+  binding: Binding<T>,
+  owner: Owner<RuntimeServices>,
+): WritableBinding<T> {
+  const prepared = prepareComponentBinding<T>(owner);
 
-  read.set = (value: T) => {
-    owner.assertActive();
+  prepared.attach(binding);
 
-    if (record.attachment !== attachment) {
-      throw new RenderFault("binding-stale", "The binding publication endpoint is stale");
-    }
-
-    if (value === undefined) {
-      throw new RenderFault("binding-publication", "A component must publish a defined interface");
-    }
-
-    published = value;
-    hasPublished = true;
-    record.published = true;
-
-    record.value.set(exposePublishedValue(value, owner));
-  };
-
-  endpoints.set(read, {
-    reassign(next) {
-      owner.assertActive();
-
-      if (next === current) return;
-
-      const nextRecord = getRecord(next);
-
-      nextRecord.creator.assertActive();
-
-      if (nextRecord.attachment)
-        throw new RenderFault(
-          "binding-duplicate",
-          "A binding cannot attach to multiple live targets",
-        );
-
-      record.attachment = undefined;
-      record.published = false;
-
-      if (record.optional) record.value.set(undefined);
-      else if (record.creator.state === "mounted") owner.context.scheduler.requestEffects();
-
-      current = next as Binding<T>;
-      record = attach(current, owner, owner);
-      attachment = record.attachment;
-
-      if (hasPublished) read.set(published as T);
-    },
-  });
-
-  return read;
+  return prepared.endpoint;
 }
 
 /** @internal Exact, idempotent release for one prepared component endpoint. */
@@ -231,7 +275,7 @@ export interface ComponentBindingAttachmentV1 {
 }
 
 /** @internal Allocate the actual endpoint before cyclic route inputs are hydrated. */
-export function prepareComponentBinding<T>(owner: Owner): {
+export function prepareComponentBinding<T>(owner: Owner<RuntimeServices>): {
   readonly endpoint: WritableBinding<T>;
   attach(binding: Binding<T>): ComponentBindingAttachmentV1;
 } {
@@ -391,9 +435,13 @@ export function attachElementBinding<T extends Element>(
 
   record.value.set(element);
 
+  if (owner.context.target === "server") return;
+
   const Observer = owner.context.document.defaultView?.MutationObserver;
 
   if (!Observer) throw new RenderFault("dom-observer", "The document has no MutationObserver");
+
+  let observedRoots: readonly Node[] = [];
 
   const bindingObserver: ElementBindingObserver = {
     owner,
@@ -402,21 +450,41 @@ export function attachElementBinding<T extends Element>(
     observer: new Observer(() => {
       if (!owner.isCommitted() || record.attachment?.target !== element) return;
 
-      if (!owner.context.container.contains(element)) {
+      bindingObserver.observe();
+
+      if (!ownerContainsNode(owner, element)) {
         bindingObserver.check();
       }
     }),
 
     observe() {
-      bindingObserver.observer.observe(owner.context.container, { childList: true, subtree: true });
+      const roots = ownerNativeObservationRoots(owner, element);
+
+      if (
+        roots.length === observedRoots.length &&
+        roots.every((root, index) => root === observedRoots[index])
+      )
+        return;
+
+      bindingObserver.observer.disconnect();
+
+      for (const root of roots)
+        bindingObserver.observer.observe(root, { childList: true, subtree: true });
+
+      observedRoots = roots;
+    },
+
+    disconnect() {
+      bindingObserver.observer.disconnect();
+      observedRoots = [];
     },
 
     check() {
       if (record.attachment?.target !== element || owner.state === "suspended") return;
 
-      if (owner.context.container.contains(element)) return;
+      if (ownerContainsNode(owner, element)) return;
 
-      bindingObserver.observer.disconnect();
+      bindingObserver.disconnect();
 
       record.attachment = undefined;
       record.published = false;
@@ -432,6 +500,8 @@ export function attachElementBinding<T extends Element>(
 
   bindingObserver.observe();
 
+  owner.onCommit(() => bindingObserver.observe());
+
   const observers = elementObservers.get(owner) ?? new Set<ElementBindingObserver>();
 
   observers.add(bindingObserver);
@@ -439,18 +509,21 @@ export function attachElementBinding<T extends Element>(
   elementObservers.set(owner, observers);
 
   owner.onRelease(() => {
-    bindingObserver.observer.disconnect();
+    bindingObserver.disconnect();
 
     observers.delete(bindingObserver);
   });
 }
 
-function exposePublishedValue<T>(value: T, owner: Owner): T {
-  const ElementConstructor = owner.context.document.defaultView?.Element;
+function exposePublishedValue<T>(value: T, owner: Owner<RuntimeServices>): T {
+  if (!isDocumentOwner(owner)) return guardExposed(value, owner);
+
+  const document = owner.context.document;
+  const ElementConstructor = document.defaultView?.Element;
 
   if (ElementConstructor) {
     if (value instanceof ElementConstructor) return value;
-  } else if (isElementInDetachedDocument(value, owner.context.document)) {
+  } else if (isElementInDetachedDocument(value, document)) {
     return value;
   }
 
@@ -526,7 +599,9 @@ function hasPrototype(value: object, expected: object): boolean {
   return false;
 }
 
-function guardExposed<T>(value: T, owner: Owner): T {
+const ordinaryCallablePrototype: object = Object.getPrototypeOf(guardExposed);
+
+function guardExposed<T>(value: T, owner: Owner<RuntimeServices>): T {
   const cache = new WeakMap<object, object>();
 
   function wrap<V>(input: V): V {
@@ -551,7 +626,7 @@ function guardExposed<T>(value: T, owner: Owner): T {
     const properties = new Map<PropertyKey, PropertyDescriptor>();
     let prototype: object | null = object;
 
-    while (prototype && prototype !== Object.prototype && prototype !== Function.prototype) {
+    while (prototype && prototype !== Object.prototype && prototype !== ordinaryCallablePrototype) {
       for (const key of Reflect.ownKeys(prototype)) {
         if (!properties.has(key))
           properties.set(key, Object.getOwnPropertyDescriptor(prototype, key)!);

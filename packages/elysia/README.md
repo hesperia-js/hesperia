@@ -9,14 +9,15 @@ This package is part of Hesperia's alpha release channel.
 
 ## Install
 
-Add the integration, Elysia, and Eden to a Hesperia application:
+This adapter targets Elysia and Eden `2.0.0-rc.1`. Before installing, check that
+the Hesperia `alpha` packages require `aeolia@1.0.0-alpha.2`.
 
 ```sh
-bun add @hesperia/elysia@alpha elysia@1.4.30 @elysia/eden@1.4.10
+bun add @hesperia/elysia@alpha elysia@2.0.0-rc.1 @elysia/eden@2.0.0-rc.1 aeolia@1.0.0-alpha.2
 ```
 
 Use matching `hesperia`, `@hesperia/compiler`, and `@hesperia/tooling` alpha
-packages, with `aeolia@1.0.0-alpha.2` and `typescript@7.0.2`. The
+packages with `typescript@7.0.2`. The
 [Elysia guide](https://github.com/hesperia-js/hesperia/blob/main/packages/elysia/docs/elysia.md)
 describes the server host, request shapes, effects, and current transport limits.
 
@@ -32,13 +33,17 @@ export const app = new Elysia().get("/api/message", () => "Hello from Elysia");
 export type App = typeof app;
 ```
 
-Select that export in `hesperia.config.ts`:
+Select that export in `hesperia.config.ts`. This example builds a static browser
+application. Keep your existing target if you deploy to another runtime.
 
 ```ts
 import { elysia } from "@hesperia/elysia";
 import { defineConfig } from "@hesperia/tooling";
 
 export default defineConfig({
+  mountURL: "/",
+  developmentRuntime: "bun",
+  target: { version: 1, runtime: "browser", profile: "static" },
   plugins: [elysia({ serverModule: "./src/server.ts", appExport: "app" })],
 });
 ```

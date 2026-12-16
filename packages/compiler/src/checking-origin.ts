@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { isAbsolute, resolve } from "node:path";
 import type { Project } from "typescript/unstable/async";
 import type { CheckingView } from "./checking-view.ts";
-import type { CheckingInputSnapshot } from "./checking-inputs.ts";
+import { isImmutableInputList, type CheckingInputSnapshot } from "./checking-inputs.ts";
 import type { ModuleAnalysis } from "./compilation.ts";
 import type { CheckingSession, ProjectCheckingResult, VirtualModule } from "./checking.ts";
 import { normalizeFilename } from "./utils.ts";
@@ -22,7 +22,17 @@ export interface CheckedAnalysisOrigin {
   readonly emissionAnalysis: ModuleAnalysis;
   readonly sourceDigest: string;
   readonly fingerprint: string;
+  readonly emissionFingerprint: string;
+  readonly originalNodeForEmission: (node: object) => object | undefined;
   readonly mapOffset: ModuleAnalysis["mapOffset"];
+  readonly normalized: ModuleAnalysis["normalized"];
+  readonly normalizedCode: string | undefined;
+  readonly normalizedMap: unknown;
+  readonly normalizedMapEncoding: string;
+  readonly componentProps: ModuleAnalysis["componentProps"];
+  readonly checkingView: CheckingView;
+  readonly checkingViewSource: string;
+  readonly checkingViewMapOffset: CheckingView["mapOffset"];
 }
 
 export interface CheckedSourceOrigin {
@@ -54,43 +64,13 @@ interface Owner extends CheckedSourceOrigin {
   readonly viewMap: ReadonlyMap<string, CheckingView>;
   readonly dispose: CheckingSession["dispose"];
   readonly fixedResult: string;
+  readonly checkingDependencyIntact: () => boolean;
 }
 
-interface DiagnosticOwner {
-  readonly project: Project;
-  readonly session: CheckingSession;
-  readonly inputSnapshot: CheckingInputSnapshot;
-  readonly isActive: () => boolean;
-  readonly sessionShape: string;
-  readonly analysisMap: ReadonlyMap<string, ModuleAnalysis>;
-  readonly viewMap: ReadonlyMap<string, CheckingView>;
-  readonly analysisEntries: readonly (readonly [string, ModuleAnalysis])[];
-  readonly viewEntries: readonly (readonly [string, CheckingView])[];
-  readonly analysisFacts: readonly {
-    readonly analysis: ModuleAnalysis;
-    readonly fingerprint: string;
-    readonly mapOffset: ModuleAnalysis["mapOffset"];
-  }[];
-  readonly viewFacts: readonly {
-    readonly nativeKey: string;
-    readonly view: CheckingView;
-    readonly source: string;
-    readonly diagnostics: string;
-    readonly mapOffset: CheckingView["mapOffset"];
-    readonly generatedOffset: CheckingView["generatedOffset"];
-  }[];
-  readonly finalFiles: ReadonlyMap<string, string>;
-  readonly dispose: CheckingSession["dispose"];
-  readonly fixedResult: string;
-}
-
-interface DiagnosticResultRecord {
-  readonly owner: DiagnosticOwner;
-  readonly result: ProjectCheckingResult;
-  readonly checkingInputs: ProjectCheckingResult["checkingInputs"];
-  readonly encoding: string;
-}
-
+const failedResults = new WeakMap<
+  CheckingSession,
+  (result: ProjectCheckingResult, inputs: CheckingInputSnapshot) => boolean
+>();
 const projectOwners = new WeakMap<Project, Owner>();
 const sessionOwners = new WeakMap<CheckingSession, Owner>();
 const analysisOwners = new WeakMap<
@@ -98,9 +78,14 @@ const analysisOwners = new WeakMap<
   { readonly owner: Owner; readonly fact: CheckedAnalysisOrigin }
 >();
 const resultOwners = new WeakMap<ProjectCheckingResult, ResultRecord>();
-const diagnosticProjectOwners = new WeakMap<Project, DiagnosticOwner>();
-const diagnosticSessionOwners = new WeakMap<CheckingSession, DiagnosticOwner>();
-const diagnosticResultOwners = new WeakMap<ProjectCheckingResult, DiagnosticResultRecord>();
+const frozenEmissionAnalyses = new WeakMap<
+  ModuleAnalysis,
+  {
+    readonly fingerprint: string;
+    readonly emissionFingerprint: string;
+    readonly shape: AnalysisShape;
+  }
+>();
 const objectIds = new WeakMap<object, number>();
 const symbolIds = new Map<symbol, number>();
 let nextId = 1;
@@ -187,14 +172,27 @@ export function nativePopulation(
     return undefined;
   }
 }
-/** Identify project modules that also need executable analysis. */
+/** Identify project modules that need executable analysis in addition to TypeScript checking. */
 export function isExecutableCheckedModule(filename: string): boolean {
   return /\.(?:ts|tsx|mts)$/u.test(filename) && !/\.d\.(?:ts|mts)$/u.test(filename);
 }
 
+/** @internal Recognize only an original failing result while its checking session is active. */
+export function isCurrentCheckingFailure(
+  session: CheckingSession,
+  result: ProjectCheckingResult,
+  inputs: CheckingInputSnapshot,
+): boolean {
+  try {
+    return failedResults.get(session)?.(result, inputs) === true;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Constructor-only issuer, called in createCheckingSession after successful native checking and
- * before returning the session. It captures fixed result/session baselines once.
+ * Capture the original session and result before returning from createCheckingSession.
+ * Only successful checks can issue source and analysis origins.
  */
 export function issueNativeCheckingOrigin(
   project: Project,
@@ -206,6 +204,8 @@ export function issueNativeCheckingOrigin(
   inputSnapshot: CheckingInputSnapshot,
   internalResult: ProjectCheckingResult,
   isActive: () => boolean,
+  checkingDependencyIntact: () => boolean,
+  captureTypingEvidence: boolean,
 ): (
   result: ProjectCheckingResult,
   checkingInputs: ProjectCheckingResult["checkingInputs"],
@@ -217,18 +217,42 @@ export function issueNativeCheckingOrigin(
 
   if (!population || session.project !== project) return refuse;
 
-  if (internalResult.diagnostics.some((item) => item.severity === "error"))
-    return issueDiagnosticCheckingSession(
-      project,
+  if (internalResult.diagnostics.some((item) => item.severity === "error")) {
+    if (!captureTypingEvidence) return refuse;
+
+    // Diagnostics can describe the failed check without authorizing a source or analysis.
+    const baseline = encodeFixedResult(internalResult);
+    const shape = encodeSessionShape(session);
+
+    if (!baseline || !shape) return refuse;
+    const originalAnalyses = freezeEntries(analyses);
+    const originalViews = freezeEntries(views);
+
+    const originalInputs = new WeakMap<
+      ProjectCheckingResult,
+      ProjectCheckingResult["checkingInputs"]
+    >();
+
+    failedResults.set(
       session,
-      population,
-      analyses,
-      views,
-      finalFiles,
-      inputSnapshot,
-      internalResult,
-      isActive,
+      (result, snapshot) =>
+        snapshot === inputSnapshot &&
+        isActive() &&
+        checkingDependencyIntact() &&
+        session.project === project &&
+        originalInputs.get(result) === result.checkingInputs &&
+        snapshot.ownsCaptured(result.checkingInputs) &&
+        encodeSessionShape(session) === shape &&
+        sameEntries(analyses, originalAnalyses) &&
+        sameEntries(views, originalViews) &&
+        encodeFixedResult(internalResult) === baseline &&
+        encodeFixedResult(result) === baseline,
     );
+
+    return (result, inputs) => {
+      originalInputs.set(result, inputs);
+    };
+  }
 
   const analysisFacts = new Map<string, CheckedAnalysisOrigin>();
   const expectedAnalysisNames: string[] = [];
@@ -243,6 +267,10 @@ export function issueNativeCheckingOrigin(
     const analysis = analyses.get(module.filename);
 
     if (!analysis || analysis.authoredSourceDigest !== module.sourceDigest) return refuse;
+    const normalized = analysis.normalized;
+    const normalizedMapEncoding = checkedDataEncoding(normalized?.map, true);
+
+    if (normalizedMapEncoding === undefined) return refuse;
     const emission = captureEmissionAnalysis(analysis);
 
     if (!emission) return refuse;
@@ -254,7 +282,17 @@ export function issueNativeCheckingOrigin(
         emissionAnalysis: emission.analysis,
         sourceDigest: module.sourceDigest,
         fingerprint: emission.fingerprint,
+        emissionFingerprint: emission.emissionFingerprint,
+        originalNodeForEmission: emission.originalNodeForEmission,
         mapOffset: analysis.mapOffset,
+        normalized,
+        normalizedCode: normalized?.code,
+        normalizedMap: normalized?.map,
+        normalizedMapEncoding,
+        componentProps: analysis.componentProps,
+        checkingView: view,
+        checkingViewSource: view.source,
+        checkingViewMapOffset: view.mapOffset,
       }),
     );
   }
@@ -286,6 +324,7 @@ export function issueNativeCheckingOrigin(
     viewMap: views,
     dispose: session.dispose,
     fixedResult,
+    checkingDependencyIntact,
   });
 
   projectOwners.set(project, owner);
@@ -340,42 +379,6 @@ export function checkedSourceOrigin(
     return undefined;
   }
 }
-
-/** Keep the admitted owner live while the private typing inventory is being collected. */
-export function nativeCheckingSessionGuard(
-  session: CheckingSession,
-  initialResult: ProjectCheckingResult,
-  inputSnapshot: CheckingInputSnapshot,
-  internalResult: ProjectCheckingResult,
-): (() => boolean) | undefined {
-  try {
-    const owner = sessionOwners.get(session);
-
-    if (
-      !owner ||
-      owner.inputSnapshot !== inputSnapshot ||
-      checkedSourceOrigin(session, initialResult) !== owner ||
-      !inputSnapshot.ownsCaptured(initialResult.checkingInputs) ||
-      encodeFixedResult(internalResult) !== owner.fixedResult
-    )
-      return undefined;
-
-    return (): boolean => {
-      try {
-        return (
-          owner.isActive() &&
-          sourceOwnerIntact(session, owner) &&
-          encodeFixedResult(internalResult) === owner.fixedResult &&
-          inputSnapshot.ownsCaptured(inputSnapshot.captured)
-        );
-      } catch {
-        return false;
-      }
-    };
-  } catch {
-    return undefined;
-  }
-}
 /** New emissions may enroll only from an unchanged active native session. */
 export function checkedAnalysisOrigin(
   analysis: ModuleAnalysis,
@@ -390,6 +393,7 @@ export function checkedAnalysisOrigin(
       !mapOffset.ok ||
       found.fact.analysis !== analysis ||
       mapOffset.value !== found.fact.mapOffset ||
+      !analysisFieldsMatch(analysis, found.fact) ||
       analysisFingerprint(analysis) !== found.fact.fingerprint ||
       !sourceOwnerIntact(found.owner.session, found.owner)
     )
@@ -401,205 +405,39 @@ export function checkedAnalysisOrigin(
   }
 }
 
-function issueDiagnosticCheckingSession(
-  project: Project,
-  session: CheckingSession,
-  population: CheckedSourceOrigin["population"],
-  analyses: ReadonlyMap<string, ModuleAnalysis>,
-  views: ReadonlyMap<string, CheckingView>,
-  finalFiles: ReadonlyMap<string, string>,
-  inputSnapshot: CheckingInputSnapshot,
-  internalResult: ProjectCheckingResult,
-  isActive: () => boolean,
-): (
-  result: ProjectCheckingResult,
-  checkingInputs: ProjectCheckingResult["checkingInputs"],
-) => void {
-  const refuse = (): void => {};
+function analysisFieldsMatch(analysis: ModuleAnalysis, fact: CheckedAnalysisOrigin): boolean {
+  const normalized = ownData(analysis, "normalized");
+  const componentProps = ownData(analysis, "componentProps");
+  const checkingSource = ownData(fact.checkingView, "source");
+  const checkingMapOffset = ownData(fact.checkingView, "mapOffset");
 
-  try {
-    const analysisFacts: DiagnosticOwner["analysisFacts"][number][] = [];
-    const viewFacts: DiagnosticOwner["viewFacts"][number][] = [];
-    const expectedAnalysisNames: string[] = [];
-
-    for (const module of population) {
-      const view = views.get(module.nativeKey);
-      const diagnostics = view && checkedDataEncoding(view.diagnostics, false);
-
-      if (!view || view.source !== finalFiles.get(module.nativeKey) || diagnostics === undefined)
-        return refuse;
-
-      viewFacts.push(
-        Object.freeze({
-          nativeKey: module.nativeKey,
-          view,
-          source: view.source,
-          diagnostics,
-          mapOffset: view.mapOffset,
-          generatedOffset: view.generatedOffset,
-        }),
-      );
-
-      if (!isExecutableCheckedModule(module.filename)) continue;
-      expectedAnalysisNames.push(module.filename);
-      const analysis = analyses.get(module.filename);
-      const fingerprint = analysis && analysisFingerprint(analysis);
-
-      if (!analysis || analysis.authoredSourceDigest !== module.sourceDigest || !fingerprint)
-        return refuse;
-
-      analysisFacts.push(Object.freeze({ analysis, fingerprint, mapOffset: analysis.mapOffset }));
-    }
-
-    if (
-      analyses.size !== expectedAnalysisNames.length ||
-      !sameMapKeys(analyses, expectedAnalysisNames)
-    )
-      return refuse;
-
-    const fixedResult = encodeFixedResult(internalResult);
-    const sessionShape = encodeSessionShape(session);
-
-    if (!fixedResult || !sessionShape) return refuse;
-
-    const owner: DiagnosticOwner = Object.freeze({
-      project,
-      session,
-      inputSnapshot,
-      isActive,
-      sessionShape,
-      analysisMap: analyses,
-      viewMap: views,
-      analysisEntries: freezeEntries(analyses),
-      viewEntries: freezeEntries(views),
-      analysisFacts: Object.freeze(analysisFacts),
-      viewFacts: Object.freeze(viewFacts),
-      finalFiles,
-      dispose: session.dispose,
-      fixedResult,
-    });
-
-    diagnosticProjectOwners.set(project, owner);
-    diagnosticSessionOwners.set(session, owner);
-
-    return (result, checkingInputs): void => {
-      try {
-        if (
-          !diagnosticOwnerIntact(session, owner) ||
-          result.checkingInputs !== checkingInputs ||
-          !inputSnapshot.ownsCaptured(checkingInputs) ||
-          encodeFixedResult(internalResult) !== owner.fixedResult ||
-          encodeFixedResult(result) !== owner.fixedResult
-        )
-          return;
-
-        const encoding = encodeIssuedResult(result);
-
-        if (encoding === undefined) return;
-
-        diagnosticResultOwners.set(
-          result,
-          Object.freeze({ owner, result, checkingInputs, encoding }),
-        );
-      } catch {
-        return;
-      }
-    };
-  } catch {
-    return refuse;
-  }
-}
-
-function diagnosticOwnerIntact(session: CheckingSession, owner: DiagnosticOwner): boolean {
   if (
-    !owner.isActive() ||
-    diagnosticProjectOwners.get(owner.project) !== owner ||
-    diagnosticSessionOwners.get(session) !== owner ||
-    session !== owner.session ||
-    session.project !== owner.project ||
-    session.analyses !== owner.analysisMap ||
-    session.views !== owner.viewMap ||
-    session.dispose !== owner.dispose ||
-    encodeSessionShape(session) !== owner.sessionShape ||
-    !sameEntries(session.analyses, owner.analysisEntries) ||
-    !sameEntries(session.views, owner.viewEntries)
+    !normalized.ok ||
+    !componentProps.ok ||
+    !checkingSource.ok ||
+    !checkingMapOffset.ok ||
+    normalized.value !== fact.normalized ||
+    componentProps.value !== fact.componentProps ||
+    checkingSource.value !== fact.checkingViewSource ||
+    checkingMapOffset.value !== fact.checkingViewMapOffset
   )
     return false;
 
-  for (const fact of owner.analysisFacts) {
-    const mapOffset = ownData(fact.analysis, "mapOffset");
+  if (normalized.value === undefined)
+    return (
+      fact.normalizedCode === undefined &&
+      fact.normalizedMap === undefined &&
+      checkedDataEncoding(undefined, true) === fact.normalizedMapEncoding
+    );
 
-    if (
-      !mapOffset.ok ||
-      mapOffset.value !== fact.mapOffset ||
-      analysisFingerprint(fact.analysis) !== fact.fingerprint
-    )
-      return false;
-  }
+  if (typeof normalized.value !== "object" || normalized.value === null) return false;
+  const code = ownData(normalized.value, "code");
+  const map = ownData(normalized.value, "map");
 
-  return owner.viewFacts.every(
-    (fact) =>
-      fact.view.source === fact.source &&
-      owner.finalFiles.get(fact.nativeKey) === fact.source &&
-      fact.view.mapOffset === fact.mapOffset &&
-      fact.view.generatedOffset === fact.generatedOffset &&
-      checkedDataEncoding(fact.view.diagnostics, false) === fact.diagnostics,
-  );
-}
+  if (!code.ok || !map.ok || code.value !== fact.normalizedCode || map.value !== fact.normalizedMap)
+    return false;
 
-function diagnosticResultIntact(
-  result: ProjectCheckingResult,
-  record: DiagnosticResultRecord,
-): boolean {
-  return (
-    diagnosticResultOwners.get(result) === record &&
-    record.result === result &&
-    result.checkingInputs === record.checkingInputs &&
-    encodeIssuedResult(result) === record.encoding
-  );
-}
-
-/** Bind diagnostic capture to the same active error-bearing session without issuing an origin. */
-export function diagnosticCheckingSessionGuard(
-  session: CheckingSession,
-  initialResult: ProjectCheckingResult,
-  inputSnapshot: CheckingInputSnapshot,
-): ((current: ProjectCheckingResult) => boolean) | undefined {
-  try {
-    const owner = diagnosticSessionOwners.get(session);
-    const initial = diagnosticResultOwners.get(initialResult);
-
-    if (
-      !owner ||
-      owner.inputSnapshot !== inputSnapshot ||
-      !initial ||
-      initial.owner !== owner ||
-      !diagnosticOwnerIntact(session, owner) ||
-      !diagnosticResultIntact(initialResult, initial) ||
-      !inputSnapshot.ownsCaptured(initialResult.checkingInputs)
-    )
-      return undefined;
-
-    return (current): boolean => {
-      try {
-        const record = diagnosticResultOwners.get(current);
-
-        return Boolean(
-          owner.inputSnapshot === inputSnapshot &&
-          diagnosticOwnerIntact(session, owner) &&
-          diagnosticResultIntact(initialResult, initial) &&
-          record &&
-          record.owner === owner &&
-          diagnosticResultIntact(current, record) &&
-          inputSnapshot.ownsCaptured(current.checkingInputs),
-        );
-      } catch {
-        return false;
-      }
-    };
-  } catch {
-    return undefined;
-  }
+  return checkedDataEncoding(map.value, true) === fact.normalizedMapEncoding;
 }
 
 export function checkedDataEncoding(value: unknown, includeIdentity = true): string | undefined {
@@ -612,7 +450,27 @@ export function checkedDataEncoding(value: unknown, includeIdentity = true): str
   }
 }
 
+/** @internal Identify original compiler-owned metadata objects without admitting them as data. */
+export function checkedObjectIdentity(value: object): number {
+  return objectId(value);
+}
+
 export function analysisFingerprint(analysis: ModuleAnalysis): string | undefined {
+  // Only the compiler's deep-frozen emission copy can reuse its recorded fingerprint.
+  const frozen = frozenEmissionAnalyses.get(analysis);
+
+  if (frozen) return frozen.emissionFingerprint;
+
+  const projection = analysisProjection(analysis);
+
+  if (!projection) return undefined;
+
+  const encoded = checkedDataEncoding(projection, false);
+
+  return encoded === undefined ? undefined : digest(encoded);
+}
+
+function analysisProjection(analysis: ModuleAnalysis) {
   const result = ownData(analysis, "result");
 
   if (!result.ok || typeof result.value !== "object" || result.value === null) return undefined;
@@ -648,37 +506,41 @@ export function analysisFingerprint(analysis: ModuleAnalysis): string | undefine
     return undefined;
   }
 
-  const encoded = checkedDataEncoding(
-    {
-      sourceDigest: sourceDigest.value,
-      canonical: canonical.value,
-      semanticHash: semanticHash.value,
-      diagnostics: diagnostics.value,
-      normalized: normalizedCode,
-      props: props.value,
-      operations: operations.value,
-    },
-    false,
-  );
-
-  return encoded === undefined ? undefined : digest(encoded);
+  return {
+    sourceDigest: sourceDigest.value,
+    canonical: canonical.value,
+    semanticHash: semanticHash.value,
+    diagnostics: diagnostics.value,
+    normalized: normalizedCode,
+    props: props.value,
+    operations: operations.value,
+  };
 }
 
-function captureEmissionAnalysis(
-  analysis: ModuleAnalysis,
-): { readonly analysis: ModuleAnalysis; readonly fingerprint: string } | undefined {
+function captureEmissionAnalysis(analysis: ModuleAnalysis):
+  | {
+      readonly analysis: ModuleAnalysis;
+      readonly fingerprint: string;
+      readonly emissionFingerprint: string;
+      readonly originalNodeForEmission: (node: object) => object | undefined;
+    }
+  | undefined {
   try {
     const result = analysis.result;
     const normalized = analysis.normalized;
-    const projection = copyPlainData({
-      sourceDigest: analysis.authoredSourceDigest,
-      canonical: result.ir,
-      semanticHash: result.semanticHash,
-      diagnostics: result.diagnostics,
-      normalized: normalized?.code,
-      props: analysis.componentProps,
-      operations: analysis.operationCalls,
-    });
+    const originalByEmissionNode = new WeakMap<object, object>();
+    const projection = copyPlainData(
+      {
+        sourceDigest: analysis.authoredSourceDigest,
+        canonical: result.ir,
+        semanticHash: result.semanticHash,
+        diagnostics: result.diagnostics,
+        normalized: normalized?.code,
+        props: analysis.componentProps,
+        operations: analysis.operationCalls,
+      },
+      originalByEmissionNode,
+    );
     const encoded = checkedDataEncoding(projection, false);
 
     if (encoded === undefined) return undefined;
@@ -687,33 +549,48 @@ function captureEmissionAnalysis(
     if (fingerprint !== analysisFingerprint(analysis)) return undefined;
 
     // Freeze only our descriptor copy, after recording its original descriptor shape.
-    freezePlainData(projection);
+    const shape = freezePlainData(projection);
+
+    const emissionAnalysis = Object.freeze({
+      ...analysis,
+      result: Object.freeze({
+        ...result,
+        ir: projection.canonical,
+        semanticHash: projection.semanticHash,
+        diagnostics: projection.diagnostics,
+      }),
+      authoredSourceDigest: projection.sourceDigest,
+      normalized:
+        projection.normalized === undefined
+          ? undefined
+          : Object.freeze({ ...normalized, code: projection.normalized }),
+      componentProps: projection.props,
+      operationCalls: projection.operations,
+    });
+    const emissionFingerprint = analysisFingerprint(emissionAnalysis);
+
+    if (emissionFingerprint === undefined) return undefined;
+
+    // The encoded fields come from the deeply frozen copy, not from the live Analysis.
+    if (shape)
+      frozenEmissionAnalyses.set(emissionAnalysis, { fingerprint, emissionFingerprint, shape });
 
     return {
       fingerprint,
-      analysis: Object.freeze({
-        ...analysis,
-        result: Object.freeze({
-          ...result,
-          ir: projection.canonical,
-          semanticHash: projection.semanticHash,
-          diagnostics: projection.diagnostics,
-        }),
-        authoredSourceDigest: projection.sourceDigest,
-        normalized:
-          projection.normalized === undefined
-            ? undefined
-            : Object.freeze({ ...normalized, code: projection.normalized }),
-        componentProps: projection.props,
-        operationCalls: projection.operations,
-      }),
+      emissionFingerprint,
+      originalNodeForEmission: (node) => originalByEmissionNode.get(node),
+      analysis: emissionAnalysis,
     };
   } catch {
     return undefined;
   }
 }
 
-function copyPlainData<T>(value: T, active = new WeakSet<object>()): T {
+function copyPlainData<T>(
+  value: T,
+  originalByCopy: WeakMap<object, object>,
+  active = new WeakSet<object>(),
+): T {
   if (value === null || typeof value !== "object") {
     if (typeof value === "function" || typeof value === "symbol" || typeof value === "bigint")
       throw new TypeError("Unsupported checked analysis value.");
@@ -730,6 +607,8 @@ function copyPlainData<T>(value: T, active = new WeakSet<object>()): T {
 
   const copied: object = array ? [] : Object.create(prototype);
 
+  originalByCopy.set(copied, value);
+
   active.add(value);
 
   for (const key of Reflect.ownKeys(value)) {
@@ -740,7 +619,7 @@ function copyPlainData<T>(value: T, active = new WeakSet<object>()): T {
 
     Object.defineProperty(copied, key, {
       ...descriptor,
-      value: copyPlainData(descriptor.value, active),
+      value: copyPlainData(descriptor.value, originalByCopy, active),
     });
   }
 
@@ -748,16 +627,101 @@ function copyPlainData<T>(value: T, active = new WeakSet<object>()): T {
   return copied as T;
 }
 
-function freezePlainData(value: unknown): void {
-  if (value === null || typeof value !== "object") return;
+// Retain the original data descriptors before freezing the compiler's private copy.
+// A live analysis can change between any two checks, including within one emission.
+interface AnalysisShape {
+  readonly prototype: object | null;
+  readonly fields: readonly {
+    readonly key: string;
+    readonly descriptor: PropertyDescriptor;
+    readonly child: AnalysisShape | undefined;
+  }[];
+}
+
+function freezePlainData(value: object): AnalysisShape | undefined {
+  const fields: AnalysisShape["fields"][number][] = [];
+  let cacheable = true;
 
   for (const key of Reflect.ownKeys(value)) {
     const descriptor = Object.getOwnPropertyDescriptor(value, key);
 
-    if (descriptor && "value" in descriptor) freezePlainData(descriptor.value);
+    if (!descriptor || !("value" in descriptor)) throw new TypeError("Invalid analysis copy");
+
+    const nested = descriptor.value !== null && typeof descriptor.value === "object";
+    const child = nested ? freezePlainData(descriptor.value) : undefined;
+
+    if (typeof key !== "string" || (nested && !child)) cacheable = false;
+    else fields.push({ key, descriptor, child });
   }
 
   Object.freeze(value);
+
+  return cacheable ? { prototype: Object.getPrototypeOf(value), fields } : undefined;
+}
+
+function matchesAnalysisShape(
+  value: unknown,
+  shape: AnalysisShape,
+  active: object[] | WeakSet<object>,
+): boolean {
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    (Array.isArray(active) ? active.includes(value) : active.has(value)) ||
+    Object.getPrototypeOf(value) !== shape.prototype
+  )
+    return false;
+
+  const keys = Reflect.ownKeys(value);
+
+  if (keys.length !== shape.fields.length) return false;
+
+  // Most paths are short. Bound linear ancestor scans on deeply nested inputs.
+  const path = Array.isArray(active) && active.length === 64 ? new WeakSet(active) : active;
+
+  if (Array.isArray(path)) path.push(value);
+  else path.add(value);
+
+  for (let index = 0; index < keys.length; index++) {
+    const { key, descriptor, child } = shape.fields[index]!;
+
+    if (keys[index] !== key) return false;
+
+    const current = Object.getOwnPropertyDescriptor(value, key);
+
+    if (
+      !current ||
+      !("value" in current) ||
+      current.enumerable !== descriptor.enumerable ||
+      current.configurable !== descriptor.configurable ||
+      current.writable !== descriptor.writable ||
+      (child
+        ? !matchesAnalysisShape(current.value, child, path)
+        : !Object.is(current.value, descriptor.value))
+    )
+      return false;
+  }
+
+  if (Array.isArray(path)) path.pop();
+  else path.delete(value);
+
+  return true;
+}
+
+function analysisIntact(fact: CheckedAnalysisOrigin): boolean {
+  const copy = frozenEmissionAnalyses.get(fact.emissionAnalysis);
+
+  if (!copy)
+    return (
+      analysisFingerprint(fact.analysis) === fact.fingerprint &&
+      analysisFingerprint(fact.emissionAnalysis) === fact.emissionFingerprint
+    );
+
+  return (
+    copy.fingerprint === fact.fingerprint &&
+    copy.emissionFingerprint === fact.emissionFingerprint &&
+    matchesAnalysisShape(analysisProjection(fact.analysis), copy.shape, [])
+  );
 }
 
 function ownData(
@@ -777,6 +741,7 @@ function ownData(
 }
 function sourceOwnerIntact(session: CheckingSession, owner: Owner): boolean {
   if (
+    !owner.checkingDependencyIntact() ||
     projectOwners.get(owner.project) !== owner ||
     sessionOwners.get(session) !== owner ||
     session !== owner.session ||
@@ -796,7 +761,8 @@ function sourceOwnerIntact(session: CheckingSession, owner: Owner): boolean {
     if (
       !mapOffset.ok ||
       mapOffset.value !== fact.mapOffset ||
-      analysisFingerprint(fact.analysis) !== fact.fingerprint
+      !analysisFieldsMatch(fact.analysis, fact) ||
+      !analysisIntact(fact)
     )
       return false;
   }
@@ -863,8 +829,13 @@ function encodeResultFields(
         descriptor.writable,
       ];
 
-      if (omitCheckingInputValue && key === "checkingInputs")
-        return [shape, "dynamic-checking-inputs"];
+      if (key === "checkingInputs") {
+        if (omitCheckingInputValue) return [shape, "dynamic-checking-inputs"];
+
+        // The snapshot owns the immutable rows. Still bind the issued array and property flags.
+        if (isImmutableInputList(descriptor.value))
+          return [shape, "captured-inputs", objectId(descriptor.value)];
+      }
 
       const value = encodeData(descriptor.value);
 

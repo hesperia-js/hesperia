@@ -1,36 +1,62 @@
-import { snapshotDeployment } from "./deployment.ts";
-import type { TargetedDeploymentCapturedBuildV4 } from "./build-control.ts";
-import { snapshotHostSelection } from "./host-selection.ts";
+import { canonicalizeMountURL } from "./internal/mount.ts";
 import {
-  assertCanonicalPublicFilePath,
-  canonicalizeMountURL,
-  canonicalizePublicFilePath,
-} from "./internal/mount.ts";
+  assertCanonicalAssetPath,
+  assertExactKeys,
+  assertSafeServerArtifactPath,
+  assertString,
+  dataArray,
+  dataProperties,
+  digestHex,
+  immutableBlobMap,
+  isRecord,
+  jsonRecord,
+  ownDataFields,
+  sha256Pattern,
+  snapshotJsonData,
+  snapshotPublicFileMetadata,
+  snapshotTargetedHosting,
+  snapshotTargetedStaticHosting,
+  validateContentType,
+} from "./hosting-record.ts";
 import type {
   CapturedBuild,
   CapturedServerBuild,
+  CapturedStaticBuildV1,
+  HostingStaticRecordV1,
   HostSelection,
-  HostingRecordV1,
   HostingRecordV2,
-  HostingRecordV3,
   HostingServerArtifactRecord,
   HostingServerPagePlan,
+  HostingStaticServingPagePlanV1,
+  HostingRouteLoadProgramV1,
+  HostingRouteDataEntryV1,
 } from "./index.ts";
-import type { TargetedCapturedBuild, TargetedControlRecordV3 } from "./build-control.ts";
+import type {
+  TargetedCapturedBuild,
+  TargetedControlRecordV3,
+  TargetedDeploymentCapturedBuildV4,
+  StaticControlV1,
+  TargetedStaticCapturedBuildV1,
+} from "./build-control.ts";
 import { snapshotCapturedProductionTarget } from "./target.ts";
+import { snapshotHostSelection } from "./host-selection.ts";
+import type { GeneratedAssetSelection } from "./generated-assets.ts";
+import { snapshotDeployment } from "./deployment.ts";
+import type { HostingPublicFileMetadataSnapshot } from "./hosting-record.ts";
+import { readWorkerdOutputRecord } from "./workerd-output.ts";
+
+export {
+  assertCanonicalAssetPath,
+  assertSafeServerArtifactPath,
+  isRecord,
+  snapshotPublicFileMetadata,
+};
 
 interface HostingAssetSnapshot {
   readonly path: unknown;
   readonly sha256: unknown;
   readonly contentType: unknown;
   readonly blob: Blob;
-}
-
-interface HostingPublicFileMetadataSnapshot {
-  readonly relativePath: string;
-  readonly urlPath: string;
-  readonly sha256: unknown;
-  readonly contentType: unknown;
 }
 
 interface HostingPublicFileSnapshot extends HostingPublicFileMetadataSnapshot {
@@ -45,9 +71,41 @@ interface CapturedSnapshot {
   readonly assets: readonly HostingAssetSnapshot[];
   readonly publicFiles: readonly HostingPublicFileSnapshot[];
   readonly selectedMountURL: unknown;
+  readonly generatedAssetSelection: GeneratedAssetSelection | undefined;
 }
 
 type HostingServerArtifactSnapshot = HostingServerArtifactRecord;
+
+interface TargetedClosureEvidenceBlobAuthority {
+  readonly path: "closure-evidence.json";
+  readonly sha256: string;
+  readonly size: number;
+  readonly type: string;
+}
+
+const targetedClosureEvidenceBlobAuthorities = new WeakMap<
+  Blob,
+  TargetedClosureEvidenceBlobAuthority
+>();
+const NativeBlob = Blob;
+
+/** Mint the one Tooling-owned closure artifact with digest authority tied to its exact bytes. */
+export async function createTargetedClosureEvidenceBlob(
+  source: string,
+): Promise<{ readonly blob: Blob; readonly sha256: string }> {
+  const bytes = new TextEncoder().encode(source);
+  const sha256 = await digestHex(bytes.buffer as ArrayBuffer);
+  const blob = Object.freeze(new NativeBlob([bytes], { type: "application/json" }));
+  const authority = Object.freeze({
+    path: "closure-evidence.json" as const,
+    sha256,
+    size: blob.size,
+    type: blob.type,
+  });
+
+  targetedClosureEvidenceBlobAuthorities.set(blob, authority);
+  return Object.freeze({ blob, sha256 });
+}
 
 /** One synchronous V3 admission snapshot used by the managed, public, and private validators. */
 export interface CapturedServerSnapshot {
@@ -55,6 +113,14 @@ export interface CapturedServerSnapshot {
   readonly browserInput: CapturedSnapshot;
   /** Deep copies of the admitted per-route SSR plans. */
   readonly serverPages: readonly HostingServerPagePlan[];
+  /** Deep copies of the selected request-served static plans, when present. */
+  readonly staticServingPages?: readonly HostingStaticServingPagePlanV1[];
+  /** Build identity shared by the separate data-only entry, when selected. */
+  readonly buildIdentity?: string;
+  /** Actual captured dispatcher for route data without an SSR page plan. */
+  readonly routeData?: HostingRouteDataEntryV1;
+  /** Complete checked data-only Host capability, when the capture proves it. */
+  readonly routeLoadPrograms?: readonly HostingRouteLoadProgramV1[];
   /** Deep copies of the exact private artifact inventory. */
   readonly serverArtifacts: readonly HostingServerArtifactSnapshot[];
   /** Copy of the private artifact map keyed by its raw slash-relative storage path. */
@@ -65,8 +131,6 @@ interface VerifiedAsset {
   readonly blob: Blob;
   readonly contentType: string;
 }
-
-const sha256Pattern = /^[0-9a-f]{64}$/u;
 
 /**
  * Copy an in-memory outer-V3 control using only own data properties.
@@ -81,6 +145,27 @@ const sha256Pattern = /^[0-9a-f]{64}$/u;
  */
 export function snapshotTargetedControl(value: unknown): TargetedControlRecordV3 {
   const control = jsonRecord(snapshotJsonData(value, "control"), "control");
+
+  if (control.version === 1 && control.kind === "static") {
+    assertExactKeys(control, ["version", "kind", "productionTarget", "hosting"], "static control");
+    const productionTarget = snapshotCapturedProductionTarget(control.productionTarget);
+
+    if (
+      productionTarget.descriptorIdentity !== "hesperia.target/bun-hono/1" ||
+      productionTarget.declaration.runtime !== "bun" ||
+      productionTarget.declaration.profile !== "hono"
+    )
+      throw new TypeError("static control requires the Bun/Hono production target");
+
+    const hosting = snapshotTargetedStaticHosting(control.hosting);
+
+    return Object.freeze({
+      version: 1,
+      kind: "static",
+      productionTarget,
+      hosting,
+    });
+  }
 
   if (control.version !== 3 || (control.kind !== "browser" && control.kind !== "server"))
     throw new TypeError("unsupported targeted control version or kind");
@@ -120,6 +205,92 @@ export function snapshotTargetedControl(value: unknown): TargetedControlRecordV3
   return Object.freeze({ ...control, productionTarget, hosting }) as TargetedControlRecordV3;
 }
 
+/** A validated static source snapshot with its four exact captured maps. */
+export interface CapturedStaticSnapshotV1 {
+  readonly hosting: HostingStaticRecordV1;
+  readonly files: ReadonlyMap<string, Blob>;
+  readonly publicFiles: ReadonlyMap<string, Blob>;
+  readonly serverFiles: ReadonlyMap<string, Blob>;
+  readonly staticFiles: ReadonlyMap<string, Blob>;
+}
+
+/** Narrow a validated targeted control to its Bun/Hono static branch. */
+export function snapshotTargetedStaticControl(value: unknown): StaticControlV1 {
+  const control = snapshotTargetedControl(value);
+
+  if (control.kind !== "static")
+    throw new TypeError("A production-static-v1 capture requires a static control");
+
+  return control;
+}
+
+/** Snapshot static Hosting metadata and retain only the exact four-map inventory. */
+export function captureStaticInput(build: CapturedStaticBuildV1): CapturedStaticSnapshotV1 {
+  return snapshotCapturedStaticInput(build);
+}
+
+function snapshotCapturedStaticInput(value: unknown): CapturedStaticSnapshotV1 {
+  const input = ownDataFields(value, "captured static build");
+
+  assertExactKeys(
+    input,
+    ["hosting", "files", "publicFiles", "serverFiles", "staticFiles"],
+    "captured static build",
+  );
+
+  const hosting = snapshotTargetedStaticHosting(
+    snapshotJsonData(input.hosting, "captured static hosting"),
+  );
+  const files = snapshotBlobMap(input.files, "files");
+  const publicFiles = snapshotBlobMap(input.publicFiles, "publicFiles");
+  const serverFiles = snapshotBlobMap(input.serverFiles, "serverFiles");
+  const staticFiles = snapshotBlobMap(input.staticFiles, "staticFiles");
+
+  assertStaticMapKeys(
+    files,
+    hosting.managedFiles.map((file) => file.path),
+    "managed asset",
+  );
+  assertStaticMapKeys(
+    publicFiles,
+    hosting.publicFiles.map((file) => file.urlPath),
+    "public file",
+  );
+  assertStaticMapKeys(
+    serverFiles,
+    hosting.serverArtifacts.map((file) => file.path),
+    "server artifact",
+  );
+  assertStaticMapKeys(
+    staticFiles,
+    hosting.staticPages.map((page) => page.path),
+    "static page",
+  );
+
+  return Object.freeze({
+    hosting,
+    files: immutableBlobMap(files),
+    publicFiles: immutableBlobMap(publicFiles),
+    serverFiles: immutableBlobMap(serverFiles),
+    staticFiles: immutableBlobMap(staticFiles),
+  });
+}
+
+function assertStaticMapKeys(
+  files: ReadonlyMap<string, Blob>,
+  expectedKeys: readonly string[],
+  label: string,
+): void {
+  const expected = new Set(expectedKeys);
+
+  if (
+    expected.size !== expectedKeys.length ||
+    files.size !== expected.size ||
+    [...expected].some((key) => !files.has(key))
+  )
+    throw new TypeError(label + " inventory and file map do not match");
+}
+
 /**
  * Encode the normalized in-memory control as two-space JSON followed by one newline.
  *
@@ -151,6 +322,108 @@ export function decodeTargetedControlRecord(source: string): TargetedControlReco
 }
 
 /**
+ * Verify the distinct static wrapper and all four byte maps without executing private modules.
+ */
+export async function validateTargetedStaticCapturedBuild(
+  value: unknown,
+): Promise<TargetedStaticCapturedBuildV1> {
+  const wrapper = ownDataFields(value, "targeted static captured build");
+
+  assertExactKeys(wrapper, ["control", "inventory"], "targeted static captured build");
+
+  const control = snapshotTargetedStaticControl(wrapper.control);
+
+  const snapshot = snapshotCapturedStaticInput(wrapper.inventory);
+
+  if (JSON.stringify(control.hosting) !== JSON.stringify(snapshot.hosting))
+    throw new TypeError("targeted static control and inventory hosting records do not match");
+
+  const verifiedFiles = await verifyStaticBlobRows(
+    control.hosting.managedFiles,
+    control.hosting.managedFiles.map((file) => file.path),
+    snapshot.files,
+    "managed asset",
+    control.hosting.managedFiles.map((file) => file.contentType),
+  );
+  const verifiedPublicFiles = await verifyStaticBlobRows(
+    control.hosting.publicFiles,
+    control.hosting.publicFiles.map((file) => file.urlPath),
+    snapshot.publicFiles,
+    "public file",
+    control.hosting.publicFiles.map((file) => file.contentType),
+  );
+  const verifiedServerFiles = await verifyStaticBlobRows(
+    control.hosting.serverArtifacts,
+    control.hosting.serverArtifacts.map((file) => file.path),
+    snapshot.serverFiles,
+    "server artifact",
+  );
+
+  for (const page of control.hosting.staticPages) {
+    const blob = snapshot.staticFiles.get(page.path);
+
+    if (page.terminalResponse?.body === "null" && blob && blob.size !== 0)
+      throw new TypeError("A null-body terminal response has captured body bytes: " + page.path);
+  }
+
+  const verifiedStaticFiles = await verifyStaticBlobRows(
+    control.hosting.staticPages,
+    control.hosting.staticPages.map((page) => page.path),
+    snapshot.staticFiles,
+    "static page",
+    control.hosting.staticPages.map((page) =>
+      page.terminalResponse === undefined ? "text/html; charset=utf-8" : undefined,
+    ),
+  );
+
+  const normalizedInventory: CapturedStaticBuildV1 = Object.freeze({
+    hosting: control.hosting,
+    files: verifiedFiles,
+    publicFiles: verifiedPublicFiles,
+    serverFiles: verifiedServerFiles,
+    staticFiles: verifiedStaticFiles,
+  });
+
+  return Object.freeze({ control, inventory: normalizedInventory });
+}
+
+async function verifyStaticBlobRows(
+  rows: readonly { readonly sha256: string }[],
+  keys: readonly string[],
+  files: ReadonlyMap<string, Blob>,
+  label: string,
+  contentTypes?: readonly (string | undefined)[],
+): Promise<ReadonlyMap<string, Blob>> {
+  if (
+    keys.length !== rows.length ||
+    files.size !== rows.length ||
+    rows.some((_, index) => !files.has(keys[index]!))
+  )
+    throw new TypeError(label + " inventory and file map do not match");
+
+  const verified = new Map<string, Blob>();
+
+  for (const [index, row] of rows.entries()) {
+    const key = keys[index]!;
+    const blob = files.get(key);
+
+    if (!(blob instanceof Blob))
+      throw new TypeError(label + " is missing or is not a Blob: " + key);
+
+    const bytes = await blob.arrayBuffer();
+
+    if ((await digestHex(bytes)) !== row.sha256)
+      throw new TypeError(label + " digest mismatch: " + key);
+
+    const contentType = contentTypes?.[index];
+
+    verified.set(key, new Blob([bytes], contentType ? { type: contentType } : undefined));
+  }
+
+  return immutableBlobMap(verified);
+}
+
+/**
  * Verify a source-free targeted wrapper and return its owned artifact snapshot.
  *
  * The exact wrapper, both hosting records and every map entry are captured before
@@ -171,6 +444,10 @@ export async function validateTargetedCapturedBuild(
   assertExactKeys(wrapper, ["control", "inventory"], "targeted captured build");
 
   const control = snapshotTargetedControl(wrapper.control);
+
+  if (control.kind === "static")
+    throw new TypeError("static captures require the production-static-v1 validator");
+
   const inventory = ownDataFields(wrapper.inventory, "targeted inventory");
   const inventoryHosting = snapshotTargetedHosting(
     snapshotJsonData(inventory.hosting, "inventory.hosting"),
@@ -218,6 +495,9 @@ export async function validateTargetedCapturedBuild(
     const verifiedPublic = await validatePublicFiles(browserSnapshot);
     const verifiedServer = await validateServerFiles(serverSnapshot);
 
+    if (control.productionTarget.declaration.runtime === "workerd")
+      await readWorkerdOutputRecord(control, verifiedServer);
+
     return Object.freeze({
       control,
       inventory: Object.freeze({
@@ -256,6 +536,18 @@ export async function validateTargetedCapturedBuild(
   throw new TypeError("targeted control and inventory variants do not match");
 }
 
+/**
+ * Verify a V4 targeted wrapper while retaining its explicit resolved deployment.
+ *
+ * The exact outer fields and deployment are snapshotted before the existing artifact validator
+ * reaches its first byte read. V4 adds no selector alias or compatibility default; the inner V3
+ * control and inventory retain their existing correlation and digest rules.
+ *
+ * @param value - Exactly V4 version, correlated control and inventory, and resolved deployment.
+ * @returns A frozen V4 wrapper containing the existing validated inventory and captured deployment.
+ * @throws TypeError through rejection for malformed wrappers, deployment bindings, or artifacts.
+ * Blob and digest failures retain their original asynchronous rejection.
+ */
 export async function validateTargetedDeploymentCapturedBuild(
   value: unknown,
 ): Promise<TargetedDeploymentCapturedBuildV4> {
@@ -271,7 +563,15 @@ export async function validateTargetedDeploymentCapturedBuild(
     throw new TypeError("unsupported targeted deployment captured build version");
 
   const control = snapshotTargetedControl(wrapper.control);
+
+  if (control.kind === "static")
+    throw new TypeError("static captures use the production-static-v1 record branch");
+
   const deployment = snapshotDeployment(wrapper.deployment);
+
+  if (control.kind !== "browser" && deployment.version !== 1)
+    throw new TypeError("Application origin requires a browser deployment");
+
   const captured = await validateTargetedCapturedBuild({
     control,
     inventory: wrapper.inventory,
@@ -285,6 +585,8 @@ export async function validateTargetedDeploymentCapturedBuild(
 }
 
 export function captureInput(build: CapturedBuild, selection?: HostSelection): CapturedSnapshot {
+  const selected = snapshotHostSelection(selection);
+
   if (!isRecord(build)) throw new TypeError("build must be a captured browser build");
 
   const hosting = build.hosting;
@@ -386,8 +688,6 @@ export function captureInput(build: CapturedBuild, selection?: HostSelection): C
       throw new TypeError("public file inventory and file map do not match");
   }
 
-  const selectedMountURL = snapshotHostSelection(selection)?.mountURL;
-
   return {
     version,
     mode,
@@ -398,7 +698,8 @@ export function captureInput(build: CapturedBuild, selection?: HostSelection): C
       ...file,
       blob: publicFileMap.get(file.urlPath) as Blob,
     })),
-    selectedMountURL,
+    selectedMountURL: selected?.mountURL,
+    generatedAssetSelection: selected?.generatedAssets,
   };
 }
 
@@ -414,6 +715,8 @@ export function captureServerInput(
   build: CapturedServerBuild,
   selection?: HostSelection,
 ): CapturedServerSnapshot {
+  const selected = snapshotHostSelection(selection);
+
   if (!isRecord(build)) throw new TypeError("build must be a captured server build");
 
   assertExactKeys(
@@ -422,29 +725,16 @@ export function captureServerInput(
     "captured server build",
   );
 
-  const hosting = build.hosting;
-
-  if (!isRecord(hosting)) throw new TypeError("hosting must be a record");
+  const hosting = snapshotTargetedHosting(build.hosting);
 
   if (hosting.version !== 3) throw new TypeError("unsupported hosting record version");
 
-  assertExactKeys(
-    hosting,
-    [
-      "version",
-      "mode",
-      "standaloneMountURL",
-      "startupAsset",
-      "assets",
-      "publicFiles",
-      "serverPages",
-      "serverArtifacts",
-    ],
-    "hosting record",
-  );
-
-  const serverPages = snapshotServerPages(hosting.serverPages);
-  const serverArtifacts = snapshotServerArtifacts(hosting.serverArtifacts);
+  const serverPages = hosting.serverPages;
+  const staticServingPages = hosting.staticServingPages;
+  const buildIdentity = hosting.buildIdentity;
+  const routeData = hosting.routeData;
+  const routeLoadPrograms = hosting.routeLoadPrograms;
+  const serverArtifacts = hosting.serverArtifacts;
   const serverFileSource = build.serverFiles;
 
   if (
@@ -481,15 +771,16 @@ export function captureServerInput(
       files: build.files,
       publicFiles: build.publicFiles,
     },
-    selection,
+    selected,
   );
-  const managedPaths = new Set(browserInput.assets.map((asset) => asset.path));
-
-  validateServerPlanReferences(serverPages, artifactPaths, managedPaths);
 
   return Object.freeze({
     browserInput,
     serverPages,
+    ...(staticServingPages ? { staticServingPages } : {}),
+    ...(buildIdentity ? { buildIdentity } : {}),
+    ...(routeData ? { routeData } : {}),
+    ...(routeLoadPrograms ? { routeLoadPrograms } : {}),
     serverArtifacts,
     serverFiles,
   });
@@ -519,6 +810,26 @@ export async function validateServerFiles(
 
     if (!(blob instanceof Blob))
       throw new TypeError(`server artifact is missing or is not a Blob: ${artifact.path}`);
+
+    const authority = targetedClosureEvidenceBlobAuthorities.get(blob);
+
+    if (authority && authority.path === artifact.path) {
+      if (
+        authority.size !== blob.size ||
+        authority.type !== blob.type ||
+        authority.sha256 !== artifact.sha256
+      )
+        throw new TypeError(`server artifact digest mismatch: ${artifact.path}`);
+
+      // Bun inherits the source MIME type when slice receives an empty type.
+      const verifiedBlob = new NativeBlob([blob], { type: "" });
+
+      if (verifiedBlob.size !== authority.size || verifiedBlob.type !== "")
+        throw new TypeError(`server artifact digest mismatch: ${artifact.path}`);
+
+      verified.set(artifact.path, verifiedBlob);
+      continue;
+    }
 
     const bytes = await blob.arrayBuffer();
     const digest = await digestHex(bytes);
@@ -631,461 +942,6 @@ export async function validatePublicFiles(
   return files;
 }
 
-export function assertCanonicalAssetPath(path: string, label: string): void {
-  if (!path.startsWith("/assets/")) throw new TypeError(`${label} must begin with /assets/`);
-
-  let canonical: string;
-
-  try {
-    if (
-      path.includes("?") ||
-      path.includes("#") ||
-      path.includes("\\") ||
-      containsControlCharacters(path)
-    )
-      throw new TypeError();
-
-    const segments = path
-      .slice(1)
-      .split("/")
-      .map((segment) => {
-        const decoded = decodeURIComponent(segment);
-
-        if (
-          !decoded ||
-          decoded === "." ||
-          decoded === ".." ||
-          decoded.includes("/") ||
-          decoded.includes("\\") ||
-          containsControlCharacters(decoded)
-        )
-          throw new TypeError();
-
-        encodeURIComponent(decoded);
-
-        return decoded.replaceAll("%", "%25");
-      });
-    const url = new URL("https://hesperia.invalid");
-
-    url.pathname = `/${segments.join("/")}`;
-    canonical = url.pathname;
-  } catch {
-    throw new TypeError(`${label} is not a safe canonical path`);
-  }
-
-  if (canonical !== path) throw new TypeError(`${label} must already be canonical`);
-}
-
-export function snapshotPublicFileMetadata(value: unknown): HostingPublicFileMetadataSnapshot[] {
-  if (!Array.isArray(value)) throw new TypeError("hosting.publicFiles must be an array");
-
-  const files = value.map((file, index): HostingPublicFileMetadataSnapshot => {
-    if (!isRecord(file)) throw new TypeError(`hosting.publicFiles[${index}] must be a record`);
-
-    assertExactKeys(
-      file,
-      ["relativePath", "urlPath", "sha256", "contentType"],
-      `hosting.publicFiles[${index}]`,
-    );
-
-    return {
-      relativePath: file.relativePath as string,
-      urlPath: file.urlPath as string,
-      sha256: file.sha256,
-      contentType: file.contentType,
-    };
-  });
-
-  if (
-    files.some((file) => typeof file.relativePath !== "string" || typeof file.urlPath !== "string")
-  )
-    throw new TypeError("public file paths must be strings");
-
-  validatePublicFileRecords(files);
-
-  return files;
-}
-
-function snapshotServerPages(value: unknown): readonly HostingServerPagePlan[] {
-  if (!Array.isArray(value) || value.length === 0)
-    throw new TypeError("hosting.serverPages must be a non-empty array");
-
-  return Object.freeze(value.map((page, index) => snapshotServerPage(page, index)));
-}
-
-function snapshotServerPage(value: unknown, index: number): HostingServerPagePlan {
-  if (!isRecord(value)) throw new TypeError(`hosting.serverPages[${index}] must be a record`);
-
-  if (value.version !== 1 || value.format !== "document")
-    throw new TypeError(`hosting.serverPages[${index}] has an unsupported plan`);
-
-  if (typeof value.routeId !== "string" || value.routeId.length === 0)
-    throw new TypeError(`hosting.serverPages[${index}].routeId must be a non-empty string`);
-
-  if (typeof value.buildIdentity !== "string" || value.buildIdentity.length === 0)
-    throw new TypeError(`hosting.serverPages[${index}].buildIdentity must be a non-empty string`);
-
-  if (!isRecord(value.serverEntry))
-    throw new TypeError(`hosting.serverPages[${index}].serverEntry must be a record`);
-
-  assertExactKeys(
-    value.serverEntry,
-    ["path", "exportName"],
-    `hosting.serverPages[${index}].serverEntry`,
-  );
-
-  const entryPath = value.serverEntry.path;
-  const exportName = value.serverEntry.exportName;
-
-  assertSafeServerArtifactPath(entryPath, `hosting.serverPages[${index}].serverEntry.path`);
-
-  if (typeof exportName !== "string" || exportName.length === 0)
-    throw new TypeError(`hosting.serverPages[${index}].serverEntry.exportName must be non-empty`);
-
-  if (!isRecord(value.projection))
-    throw new TypeError(`hosting.serverPages[${index}].projection must be a record`);
-
-  assertExactKeys(
-    value.projection,
-    ["producer", "activation", "delivery", "hydrationMismatch"],
-    `hosting.serverPages[${index}].projection`,
-  );
-
-  if (value.projection.producer !== "ssr" || value.projection.delivery !== "complete")
-    throw new TypeError(`hosting.serverPages[${index}] has an unsupported route projection`);
-
-  if (value.projection.activation !== "hydrate" && value.projection.activation !== "none")
-    throw new TypeError(`hosting.serverPages[${index}] has an unsupported activation mode`);
-
-  if (
-    value.projection.hydrationMismatch !== "client-remount" &&
-    value.projection.hydrationMismatch !== "fatal"
-  )
-    throw new TypeError(
-      `hosting.serverPages[${index}] has an unsupported hydration mismatch policy`,
-    );
-
-  const base = {
-    version: 1 as const,
-    routeId: value.routeId,
-    buildIdentity: value.buildIdentity,
-    format: "document" as const,
-    serverEntry: Object.freeze({ path: entryPath, exportName }),
-  };
-
-  if (value.projection.activation === "hydrate") {
-    assertExactKeys(
-      value,
-      ["version", "routeId", "buildIdentity", "format", "serverEntry", "projection", "resumeAsset"],
-      `hosting.serverPages[${index}]`,
-    );
-
-    if (typeof value.resumeAsset !== "string")
-      throw new TypeError(`hosting.serverPages[${index}].resumeAsset must be a string`);
-
-    const projection = Object.freeze({
-      producer: "ssr" as const,
-      activation: "hydrate" as const,
-      delivery: "complete" as const,
-      hydrationMismatch: value.projection.hydrationMismatch,
-    });
-
-    return Object.freeze({ ...base, projection, resumeAsset: value.resumeAsset });
-  }
-
-  assertExactKeys(
-    value,
-    ["version", "routeId", "buildIdentity", "format", "serverEntry", "projection"],
-    `hosting.serverPages[${index}]`,
-  );
-
-  const projection = Object.freeze({
-    producer: "ssr" as const,
-    activation: "none" as const,
-    delivery: "complete" as const,
-    hydrationMismatch: value.projection.hydrationMismatch,
-  });
-
-  return Object.freeze({ ...base, projection });
-}
-
-function snapshotServerArtifacts(value: unknown): readonly HostingServerArtifactSnapshot[] {
-  if (!Array.isArray(value) || value.length === 0)
-    throw new TypeError("hosting.serverArtifacts must be a non-empty array");
-
-  const artifacts = value.map((artifact, index): HostingServerArtifactSnapshot => {
-    if (!isRecord(artifact))
-      throw new TypeError(`hosting.serverArtifacts[${index}] must be a record`);
-
-    assertExactKeys(artifact, ["path", "sha256"], `hosting.serverArtifacts[${index}]`);
-
-    assertSafeServerArtifactPath(artifact.path, `hosting.serverArtifacts[${index}].path`);
-
-    if (typeof artifact.sha256 !== "string" || !sha256Pattern.test(artifact.sha256))
-      throw new TypeError(`hosting.serverArtifacts[${index}].sha256 must be lowercase SHA-256 hex`);
-
-    return Object.freeze({ path: artifact.path, sha256: artifact.sha256 });
-  });
-  const paths = new Set(artifacts.map((artifact) => artifact.path));
-
-  if (paths.size !== artifacts.length) throw new TypeError("duplicate server artifact path");
-
-  for (const path of paths) {
-    const segments = path.split("/");
-    let ancestor = "";
-
-    for (const segment of segments.slice(0, -1)) {
-      ancestor = ancestor === "" ? segment : `${ancestor}/${segment}`;
-
-      if (paths.has(ancestor))
-        throw new TypeError(`server artifact paths conflict as a file and directory: ${path}`);
-    }
-  }
-
-  return Object.freeze(artifacts);
-}
-
-export function assertSafeServerArtifactPath(
-  value: unknown,
-  label: string,
-): asserts value is string {
-  if (typeof value !== "string") throw new TypeError(`${label} must be a string`);
-
-  try {
-    canonicalizePublicFilePath(value);
-  } catch {
-    throw new TypeError(`${label} must be a safe slash-separated relative path`);
-  }
-
-  for (const segment of value.split("/")) {
-    if (/[<>:"|?*]/u.test(segment) || /[ .]$/u.test(segment))
-      throw new TypeError(`${label} contains a path segment unsafe on Windows`);
-
-    const deviceName = segment.split(".", 1)[0]!.replace(/[ .]+$/u, "");
-
-    if (/^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])$/iu.test(deviceName))
-      throw new TypeError(`${label} contains a reserved Windows device name`);
-  }
-}
-
-function validatePublicFileRecords(files: readonly HostingPublicFileMetadataSnapshot[]): void {
-  const storagePaths = new Set<string>();
-  const urlPaths = new Set<string>();
-
-  for (const file of files) {
-    const canonicalURL = canonicalizePublicFilePath(file.relativePath);
-
-    assertCanonicalPublicFilePath(file.urlPath);
-
-    if (canonicalURL !== file.urlPath)
-      throw new TypeError(
-        `public file URL path does not match its storage path: ${file.relativePath}`,
-      );
-
-    if (storagePaths.has(file.relativePath))
-      throw new TypeError(`duplicate public file storage path: ${file.relativePath}`);
-
-    if (urlPaths.has(file.urlPath))
-      throw new TypeError(`duplicate public file URL path: ${file.urlPath}`);
-
-    storagePaths.add(file.relativePath);
-    urlPaths.add(file.urlPath);
-  }
-
-  for (const path of storagePaths) {
-    const segments = path.split("/");
-    let ancestor = "";
-
-    for (const segment of segments.slice(0, -1)) {
-      ancestor = ancestor === "" ? segment : `${ancestor}/${segment}`;
-
-      if (storagePaths.has(ancestor))
-        throw new TypeError(`public file storage paths conflict as a file and directory: ${path}`);
-    }
-  }
-}
-
-function validateContentType(value: unknown, path: string, label = "asset"): string {
-  if (
-    typeof value !== "string" ||
-    value.length === 0 ||
-    value.trim() !== value ||
-    containsControlCharacters(value)
-  )
-    throw new TypeError(`${label} contentType is invalid: ${path}`);
-
-  try {
-    const headers = new Headers([["content-type", value]]);
-
-    if (!headers.get("content-type")) throw new TypeError();
-  } catch {
-    throw new TypeError(`${label} contentType is invalid: ${path}`);
-  }
-
-  return value;
-}
-
-function containsControlCharacters(value: string): boolean {
-  for (const character of value) {
-    const codePoint = character.codePointAt(0)!;
-
-    if (codePoint <= 0x1f || (codePoint >= 0x7f && codePoint <= 0x9f)) return true;
-  }
-
-  return false;
-}
-
-async function digestHex(bytes: ArrayBuffer): Promise<string> {
-  const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
-
-  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
-export function isRecord(value: unknown): value is Record<PropertyKey, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function assertExactKeys(
-  record: Record<PropertyKey, unknown>,
-  keys: string[],
-  label: string,
-): void {
-  const actual = Reflect.ownKeys(record);
-
-  if (
-    actual.length !== keys.length ||
-    actual.some((key) => typeof key !== "string" || !keys.includes(key))
-  )
-    throw new TypeError(`${label} has unexpected fields`);
-}
-
-function snapshotTargetedHosting(
-  value: unknown,
-): (HostingRecordV1 | HostingRecordV2 | HostingRecordV3) & { readonly mode: "production" } {
-  const hosting = jsonRecord(value, "hosting");
-  const version = hosting.version;
-
-  if (version !== 1 && version !== 2 && version !== 3)
-    throw new TypeError("unsupported hosting record version");
-
-  const keys = ["version", "mode", "standaloneMountURL", "startupAsset", "assets"];
-
-  if (version !== 1) keys.push("publicFiles");
-
-  if (version === 3) keys.push("serverPages", "serverArtifacts");
-
-  assertExactKeys(hosting, keys, "hosting record");
-
-  if (hosting.mode !== "production")
-    throw new TypeError("targeted hosting must use production mode");
-
-  assertString(hosting.standaloneMountURL, "standaloneMountURL");
-
-  if (canonicalizeMountURL(hosting.standaloneMountURL) !== hosting.standaloneMountURL)
-    throw new TypeError("standaloneMountURL must already be canonical");
-
-  assertString(hosting.startupAsset, "startupAsset");
-  assertCanonicalAssetPath(hosting.startupAsset, "startupAsset");
-
-  const assets = Object.freeze(
-    dataArray(hosting.assets, "hosting.assets").map((item, index) => {
-      const asset = jsonRecord(item, `hosting.assets[${index}]`);
-
-      assertExactKeys(asset, ["path", "sha256", "contentType"], `hosting.assets[${index}]`);
-      assertString(asset.path, "asset path");
-      assertCanonicalAssetPath(asset.path, "asset path");
-      assertDigest(asset.sha256, `asset digest: ${asset.path}`);
-
-      return Object.freeze({
-        path: asset.path,
-        sha256: asset.sha256,
-        contentType: validateContentType(asset.contentType, asset.path),
-      });
-    }),
-  );
-  const managedPaths = new Set(assets.map((asset) => asset.path));
-
-  if (!assets.length || managedPaths.size !== assets.length)
-    throw new TypeError("asset inventory must be non-empty and contain unique paths");
-
-  if (!managedPaths.has(hosting.startupAsset))
-    throw new TypeError("startupAsset is missing from the captured asset inventory");
-
-  const base = {
-    mode: "production" as const,
-    standaloneMountURL: hosting.standaloneMountURL,
-    startupAsset: hosting.startupAsset,
-    assets,
-  };
-
-  if (version === 1) return Object.freeze({ version, ...base });
-
-  const publicFiles = Object.freeze(
-    snapshotPublicFileMetadata(hosting.publicFiles).map((file) => {
-      assertDigest(file.sha256, `public file digest: ${file.urlPath}`);
-
-      return Object.freeze({
-        relativePath: file.relativePath,
-        urlPath: file.urlPath,
-        sha256: file.sha256,
-        contentType: validateContentType(file.contentType, file.urlPath, "public file"),
-      });
-    }),
-  );
-
-  if (version === 2) return Object.freeze({ version, ...base, publicFiles });
-
-  const serverPages = snapshotServerPages(hosting.serverPages);
-  const serverArtifacts = snapshotServerArtifacts(hosting.serverArtifacts);
-
-  validateServerPlanReferences(
-    serverPages,
-    new Set(serverArtifacts.map((artifact) => artifact.path)),
-    managedPaths,
-  );
-
-  return Object.freeze({ version, ...base, publicFiles, serverPages, serverArtifacts });
-}
-
-function validateServerPlanReferences(
-  serverPages: readonly HostingServerPagePlan[],
-  artifactPaths: ReadonlySet<string>,
-  managedPaths: ReadonlySet<unknown>,
-): void {
-  const routeIds = new Set<string>();
-  const firstPage = serverPages[0];
-
-  for (const page of serverPages) {
-    if (routeIds.has(page.routeId))
-      throw new TypeError(`duplicate server route plan: ${page.routeId}`);
-
-    routeIds.add(page.routeId);
-
-    if (
-      firstPage &&
-      (page.buildIdentity !== firstPage.buildIdentity ||
-        page.serverEntry.path !== firstPage.serverEntry.path ||
-        page.serverEntry.exportName !== firstPage.serverEntry.exportName)
-    )
-      throw new TypeError("server pages must share one build identity and dispatcher entry");
-
-    if (page.projection.activation === "hydrate") {
-      const resumeAsset = page.resumeAsset;
-
-      if (typeof resumeAsset !== "string")
-        throw new TypeError(`resumeAsset for route ${page.routeId} must be a string`);
-
-      assertCanonicalAssetPath(resumeAsset, `resumeAsset for route ${page.routeId}`);
-
-      if (!managedPaths.has(resumeAsset))
-        throw new TypeError(`resumeAsset is missing from the managed inventory: ${resumeAsset}`);
-    }
-  }
-
-  if (firstPage && !artifactPaths.has(firstPage.serverEntry.path))
-    throw new TypeError("server dispatcher entry is missing from the artifact inventory");
-}
-
 function validateBrowserProvenance(control: Record<PropertyKey, unknown>): void {
   if (control.target !== "browser")
     throw new TypeError("browser control must retain its browser compilation marker");
@@ -1123,9 +979,25 @@ function validateBrowserProvenance(control: Record<PropertyKey, unknown>): void 
     "runtimeKeyRegistry",
   );
 
-  for (const key of ["capturedSources", "capturedManifests"]) {
-    for (const row of dataArray(resolution[key], `resolution.${key}`))
-      stringRow(row, ["filename", "digest"], [], `resolution.${key}`);
+  for (const row of dataArray(resolution.capturedSources, "resolution.capturedSources"))
+    stringRow(row, ["filename", "digest"], [], "resolution.capturedSources");
+
+  for (const row of dataArray(resolution.capturedManifests, "resolution.capturedManifests")) {
+    const manifest = stringRow(
+      row,
+      ["filename", "digest"],
+      ["packageName"],
+      "resolution.capturedManifests",
+      ["exportsPresent", "importsPresent"],
+    );
+
+    if (
+      (Object.hasOwn(manifest, "packageName") ||
+        Object.hasOwn(manifest, "exportsPresent") ||
+        Object.hasOwn(manifest, "importsPresent")) &&
+      (typeof manifest.exportsPresent !== "boolean" || typeof manifest.importsPresent !== "boolean")
+    )
+      throw new TypeError("resolution.capturedManifests has invalid manifest fields");
   }
 
   const failureCodes = [
@@ -1205,99 +1077,6 @@ function stringDictionary(value: unknown, label: string): void {
   for (const item of Object.values(jsonRecord(value, label))) assertString(item, label);
 }
 
-function assertString(value: unknown, label: string): asserts value is string {
-  if (typeof value !== "string") throw new TypeError(`${label} must be a string`);
-}
-
-function assertDigest(value: unknown, label: string): asserts value is string {
-  if (typeof value !== "string" || !sha256Pattern.test(value))
-    throw new TypeError(`${label} must be lowercase SHA-256 hex`);
-}
-
-function jsonRecord(value: unknown, label: string): Record<PropertyKey, unknown> {
-  if (!isRecord(value)) throw new TypeError(`${label} must be a record`);
-
-  return value;
-}
-
-function dataArray(value: unknown, label: string): readonly unknown[] {
-  if (!Array.isArray(value)) throw new TypeError(`${label} must be an array`);
-
-  return value;
-}
-
-function ownDataFields(value: unknown, label: string): Record<PropertyKey, unknown> {
-  const record = jsonRecord(value, label);
-
-  return dataProperties(record, label);
-}
-
-function dataProperties(value: object, label: string): Record<PropertyKey, unknown> {
-  const entries: [string, unknown][] = [];
-
-  for (const key of Reflect.ownKeys(value)) {
-    if (typeof key !== "string") throw new TypeError(`${label} cannot contain symbol keys`);
-
-    const descriptor = Reflect.getOwnPropertyDescriptor(value, key);
-
-    if (!descriptor || !("value" in descriptor))
-      throw new TypeError(`${label}.${key} must be an own data property`);
-
-    entries.push([key, descriptor.value]);
-  }
-
-  return Object.fromEntries(entries);
-}
-
-function snapshotJsonData(value: unknown, label: string, ancestors = new Set<object>()): unknown {
-  if (value === null || typeof value === "string" || typeof value === "boolean") return value;
-
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-
-  if (typeof value !== "object" || value === null)
-    throw new TypeError(`${label} must contain only JSON data`);
-
-  if (ancestors.has(value)) throw new TypeError(`${label} cannot contain cycles`);
-
-  ancestors.add(value);
-
-  try {
-    const fields = dataProperties(value, label);
-
-    if (Array.isArray(value)) {
-      const length = fields.length;
-
-      if (
-        typeof length !== "number" ||
-        !Number.isSafeInteger(length) ||
-        length < 0 ||
-        Reflect.ownKeys(fields).length !== length + 1 ||
-        Array.from({ length }, (_, index) => String(index)).some(
-          (key) => !Object.hasOwn(fields, key),
-        )
-      )
-        throw new TypeError(`${label} must be a dense data array without extra fields`);
-
-      return Object.freeze(
-        Array.from({ length }, (_, index) =>
-          snapshotJsonData(fields[index], `${label}[${index}]`, ancestors),
-        ),
-      );
-    }
-
-    return Object.freeze(
-      Object.fromEntries(
-        Object.entries(fields).map(([key, item]) => [
-          key,
-          snapshotJsonData(item, `${label}.${key}`, ancestors),
-        ]),
-      ),
-    );
-  } finally {
-    ancestors.delete(value);
-  }
-}
-
 function snapshotBlobMap(value: unknown, label: string): Map<string, Blob> {
   if (typeof value !== "object" || value === null)
     throw new TypeError(`${label} must be a ReadonlyMap`);
@@ -1327,24 +1106,4 @@ function snapshotBlobMap(value: unknown, label: string): Map<string, Blob> {
   }
 
   return files;
-}
-
-function immutableBlobMap(files: Map<string, Blob>): ReadonlyMap<string, Blob> {
-  const view: ReadonlyMap<string, Blob> = Object.freeze({
-    size: files.size,
-    get: (key: string) => files.get(key),
-    has: (key: string) => files.has(key),
-    entries: () => files.entries(),
-    keys: () => files.keys(),
-    values: () => files.values(),
-    [Symbol.iterator]: () => files[Symbol.iterator](),
-    forEach(
-      callback: (value: Blob, key: string, map: ReadonlyMap<string, Blob>) => void,
-      thisArg?: unknown,
-    ) {
-      files.forEach((value, key) => callback.call(thisArg, value, key, view));
-    },
-  });
-
-  return view;
 }

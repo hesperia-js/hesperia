@@ -8,8 +8,8 @@ export type {
   Feed,
   FeedPolicy,
   FeedProjection,
-  ObservationIssue,
   QueryView,
+  ObservationIssue,
   ValidationQueryView,
   Task,
   TaskContext,
@@ -18,9 +18,5 @@ export type {
   TaskRun,
   TaskStatus,
 } from "./types.ts";
+export type { QueryProgressStatus, QueryProgressView } from "./query-progress.ts";
 export type { HesperiaContractApi, HesperiaMember, MutationTask } from "./contract.ts";
-export type {
-  QueryProgressProject,
-  QueryProgressStatus,
-  QueryProgressView,
-} from "./query-progress.ts";

@@ -1,12 +1,21 @@
 import { afterEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
-import { bootstrapApplication } from "../../packages/hesperia/src/runtime/application.ts";
 import { createClient } from "../../packages/hesperia/src/client.ts";
+import {
+  bindApplicationRoutes,
+  bootstrapApplication,
+  bootstrapDevelopmentAuthorityApplication,
+} from "../../packages/hesperia/src/runtime/application.ts";
+import { defineComponent } from "../../packages/hesperia/src/runtime/components.ts";
+import {
+  createRuntimeRoot,
+  element,
+  text,
+  type Rendered,
+} from "../../packages/hesperia/src/runtime/dom.ts";
+import { Router, type NavigationContext } from "../../packages/hesperia/src/routing/navigation.ts";
 import { createDataApplication } from "../../packages/hesperia/src/index.ts";
 import { currentDataBindingEnvironment } from "../../packages/hesperia/src/data/environment.ts";
-import { defineComponent } from "../../packages/hesperia/src/runtime/components.ts";
-import { element, text, type Rendered } from "../../packages/hesperia/src/runtime/dom.ts";
-import { Router, type NavigationContext } from "../../packages/hesperia/src/routing/navigation.ts";
 import {
   navigationReservationFor,
   reserveNavigation,
@@ -1639,6 +1648,332 @@ test("one compiled filesystem table starts and navigates correctly under two hos
   }
 });
 
+for (const entry of ["application", "root", "development", "listener failure"] as const) {
+  const title =
+    entry === "application"
+      ? "routed disposal closes navigation before cleanup and joins its rejection"
+      : "routed disposal closes navigation and joins cleanup through " + entry;
+
+  test(title, async () => {
+    const window = createWindow();
+
+    window.document.documentElement.remove();
+    const originalPush = window.history.pushState;
+    const cleanupFailure = new Error("route cleanup failed");
+    const removeFailure = new Error("click listener cleanup failed");
+    let rejectCleanup!: (reason: unknown) => void;
+    const pending = new Promise<void>((_resolve, reject) => {
+      rejectCleanup = reject;
+    });
+    let facade!: NonNullable<ReturnType<typeof navigationReservationFor>>["facade"];
+    let navigationError: unknown;
+    let disconnectError: unknown;
+    let disconnectCalls = 0;
+    let closeRoot!: () => Promise<void>;
+    const tryNavigation = (): unknown => {
+      try {
+        const attempt = facade.navigate("/again");
+
+        void attempt.committed.catch(() => undefined);
+        void attempt.finished.catch(() => undefined);
+
+        return undefined;
+      } catch (error) {
+        return error;
+      }
+    };
+    let link!: HTMLAnchorElement;
+    let click!: MouseEvent;
+    let cleanupCalls = 0;
+    const page = defineComponent((owner) => {
+      let rootOwner = owner;
+
+      while (rootOwner.parent) rootOwner = rootOwner.parent;
+
+      closeRoot = () => rootOwner.dispose();
+
+      createClient(owner).cleanup(() => {
+        cleanupCalls++;
+
+        navigationError = tryNavigation();
+        link.dispatchEvent(click);
+        return pending;
+      });
+      return element(owner, "main", {}, ["ready"]);
+    });
+    const root: RouteTableNode = {
+      id: "root",
+      pattern: "/",
+      segments: [],
+      files: { page: { filename: "/routes/+page.tsx", load: async () => page } },
+      children: [],
+    };
+    const shell = defineComponent<{ children: Rendered }>((owner, props) =>
+      element(owner, "html", {}, [
+        element(owner, "head", {}, []),
+        element(owner, "body", {}, [props.children()]),
+      ]),
+    );
+    const modules = {
+      configuration: () => ({}),
+      shell: () => shell,
+      routes: () => ({ version: 1 as const, root, routes: [root] }),
+    };
+
+    if (entry === "development") {
+      Object.defineProperty(window, "EventSource", {
+        configurable: true,
+        value: class {
+          close(): void {
+            disconnectCalls++;
+            disconnectError = tryNavigation();
+          }
+        },
+      });
+    }
+
+    const development =
+      entry === "development"
+        ? await bootstrapDevelopmentAuthorityApplication(window, modules, {
+            kind: "authority-only",
+            publication: {
+              epoch: "route-disposal",
+              sequence: 0,
+              buildIdentity: "sha256-" + "a".repeat(64),
+            },
+          })
+        : undefined;
+    const app = development?.application ?? (await bootstrapApplication(window, modules));
+
+    development?.updates.connect(new URL("/events", window.location.href));
+    facade = navigationReservationFor(window)!.facade;
+    link = window.document.createElement("a");
+    link.href = "/again";
+    window.document.body.appendChild(link);
+    const MouseEventConstructor = (window as unknown as { MouseEvent: typeof MouseEvent })
+      .MouseEvent;
+
+    click = new MouseEventConstructor("click", { bubbles: true, cancelable: true, button: 0 });
+
+    if (entry === "listener failure") {
+      const remove = window.document.removeEventListener.bind(window.document);
+
+      Object.defineProperty(window.document, "removeEventListener", {
+        configurable: true,
+        value(
+          type: string,
+          listener: EventListenerOrEventListenerObject,
+          options?: boolean | EventListenerOptions,
+        ) {
+          remove(type, listener, options);
+
+          if (type === "click") {
+            Reflect.deleteProperty(window.document, "removeEventListener");
+
+            throw removeFailure;
+          }
+        },
+      });
+    }
+
+    const rootDisposal = entry === "root" ? closeRoot() : undefined;
+
+    void rootDisposal?.catch(() => undefined);
+    const disposal = app.dispose();
+    let settled = false;
+    const outcome = disposal.then(
+      () => {
+        settled = true;
+      },
+      (error: unknown) => {
+        settled = true;
+        return error;
+      },
+    );
+
+    try {
+      expect(app.dispose()).toBe(disposal);
+      expect(cleanupCalls).toBe(1);
+      expect(navigationError).toMatchObject({ kind: "navigation-inactive" });
+      expect(click.defaultPrevented).toBe(false);
+
+      if (entry === "development") {
+        expect(disconnectCalls).toBe(1);
+        expect(disconnectError).toMatchObject({ kind: "navigation-inactive" });
+      }
+
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(settled).toBe(false);
+      rejectCleanup(cleanupFailure);
+      const failure = await outcome;
+
+      expect(failure).toBeInstanceOf(AggregateError);
+      expect((failure as AggregateError).errors).toStrictEqual(
+        entry === "listener failure" ? [cleanupFailure, removeFailure] : [cleanupFailure],
+      );
+      expect(navigationReservationFor(window)).toBeUndefined();
+      expect(window.history.pushState).toBe(originalPush);
+      expect((failure as AggregateError).errors[0]).toBe(cleanupFailure);
+
+      if (entry === "listener failure")
+        expect((failure as AggregateError).errors[1]).toBe(removeFailure);
+
+      expect(cleanupCalls).toBe(1);
+    } finally {
+      if (entry === "listener failure")
+        Reflect.deleteProperty(window.document, "removeEventListener");
+
+      rejectCleanup(cleanupFailure);
+      await outcome;
+    }
+  });
+}
+
+test("routed disposal joins cleanup of a pending route canceled during admission close", async () => {
+  const window = createWindow();
+
+  window.document.documentElement.remove();
+  const failure = new Error("pending route cleanup failed");
+  let notifyStarted!: () => void;
+  const started = new Promise<void>((resolve) => {
+    notifyStarted = resolve;
+  });
+  let releasePage!: () => void;
+  const pendingPage = new Promise<void>((resolve) => {
+    releasePage = resolve;
+  });
+  let cleanupCalls = 0;
+  const home = defineComponent((owner) => element(owner, "main", {}, ["home"]));
+  const next = defineComponent(
+    async (owner) => {
+      createClient(owner).cleanup(() => {
+        cleanupCalls++;
+        throw failure;
+      });
+      notifyStarted();
+      await pendingPage;
+      return element(owner, "main", {}, ["next"]);
+    },
+    { async: true },
+  );
+  const loading = defineComponent((owner) => element(owner, "span", {}, ["loading"]));
+  const child: RouteTableNode = {
+    id: "next",
+    pattern: "/next",
+    segments: [{ kind: "static", value: "next" }],
+    files: {
+      page: { filename: "/routes/next/+page.tsx", load: async () => next },
+      loading: { filename: "/routes/next/+loading.tsx", load: async () => loading },
+    },
+    children: [],
+  };
+  const root: RouteTableNode = {
+    id: "root",
+    pattern: "/",
+    segments: [],
+    files: { page: { filename: "/routes/+page.tsx", load: async () => home } },
+    children: [child],
+  };
+  const shell = defineComponent<{ children: Rendered }>((owner, props) =>
+    element(owner, "html", {}, [
+      element(owner, "head", {}, []),
+      element(owner, "body", {}, [props.children()]),
+    ]),
+  );
+  const app = await bootstrapApplication(window, {
+    configuration: () => ({}),
+    shell: () => shell,
+    routes: () => ({ version: 1, root, routes: [root, child] }),
+  });
+  const navigation = navigationReservationFor(window)!.facade.navigate("/next");
+
+  void navigation.committed.catch(() => undefined);
+  void navigation.finished.catch(() => undefined);
+
+  try {
+    await started;
+    const disposal = app.dispose();
+    const outcome = disposal.then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    const result = await outcome;
+
+    expect(result).toBeInstanceOf(AggregateError);
+    expect((result as AggregateError).errors).toStrictEqual([failure]);
+    expect((result as AggregateError).errors[0]).toBe(failure);
+    expect(cleanupCalls).toBe(1);
+    expect(app.dispose()).toBe(disposal);
+  } finally {
+    releasePage();
+    await navigation.finished.catch(() => undefined);
+  }
+});
+
+test("routed disposal joins cleanup already superseded by another navigation", async () => {
+  const window = createWindow();
+  const runtime = createRuntimeRoot(window.document.body);
+  const history = installHistoryTracking(window);
+  const reservation = reserveNavigation(window);
+  const preloading = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<void>();
+  const fault = new Error("replaced route preload release failed");
+  let releases = 0;
+  const router = new Router({
+    window,
+    resolve: (url) => ({
+      params: {},
+      preload() {
+        if (url.pathname === "/first") preloading.resolve();
+
+        return held.promise;
+      },
+      release() {
+        if (url.pathname === "/first") {
+          releases++;
+
+          throw fault;
+        }
+      },
+      prepare() {
+        throw new Error("An aborted preload cannot install a page");
+      },
+    }),
+  });
+
+  reservation.setHistoryTracker(history);
+  reservation.attachRouter(router, runtime.context.scheduler, runtime.owner);
+  bindApplicationRoutes(runtime.owner, reservation, router, () => history.release());
+  const first = router.navigate("/first", { history: "push" });
+
+  void first.catch(() => undefined);
+  let second: Promise<unknown> | undefined;
+
+  try {
+    await Promise.race([preloading.promise, first]);
+    // Supersede and close on the same stack, before the first finally runs.
+    second = router.navigate("/second", { history: "push" });
+    void second.catch(() => undefined);
+    expect(releases).toBe(0);
+
+    const outcome = await runtime.owner.dispose().then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+    expect(outcome).toBeInstanceOf(AggregateError);
+    expect((outcome as AggregateError).errors).toHaveLength(1);
+    expect((outcome as AggregateError).errors[0]).toBe(fault);
+    expect(releases).toBe(1);
+    await expect(first).rejects.toBe(fault);
+    await expect(second).resolves.toMatchObject({ status: "cancelled" });
+  } finally {
+    held.resolve();
+    await Promise.allSettled([first, second, runtime.owner.dispose()]);
+    history.release();
+  }
+});
+
 test("routed disposal retires the data environment before route cleanup", async () => {
   const window = createWindow();
 
@@ -1776,166 +2111,12 @@ test("routed disposal retires the data environment before route cleanup", async 
 
     expect(failure).toBeInstanceOf(AggregateError);
     expect((failure as AggregateError).errors).toStrictEqual([cleanupFailure]);
+    expect((failure as AggregateError).errors[0]).toBe(cleanupFailure);
     expect(app.dispose()).toBe(disposal);
     expect(cleanupCalls).toBe(1);
     expect(detachCalls).toBe(1);
   } finally {
     rejectCleanup(cleanupFailure);
     await outcome;
-  }
-});
-
-test("routed disposal closes navigation before cleanup and joins its rejection", async () => {
-  const window = createWindow();
-
-  window.document.documentElement.remove();
-  const cleanupFailure = new Error("route cleanup failed");
-  let rejectCleanup!: (reason: unknown) => void;
-  const pending = new Promise<void>((_resolve, reject) => {
-    rejectCleanup = reject;
-  });
-  let facade!: NonNullable<ReturnType<typeof navigationReservationFor>>["facade"];
-  let navigationError: unknown;
-  let link!: HTMLAnchorElement;
-  let click!: MouseEvent;
-  let cleanupCalls = 0;
-  const page = defineComponent((owner) => {
-    createClient(owner).cleanup(() => {
-      cleanupCalls++;
-
-      try {
-        facade.navigate("/again");
-      } catch (error) {
-        navigationError = error;
-      }
-
-      link.dispatchEvent(click);
-      return pending;
-    });
-    return element(owner, "main", {}, ["ready"]);
-  });
-  const root: RouteTableNode = {
-    id: "root",
-    pattern: "/",
-    segments: [],
-    files: { page: { filename: "/routes/+page.tsx", load: async () => page } },
-    children: [],
-  };
-  const shell = defineComponent<{ children: Rendered }>((owner, props) =>
-    element(owner, "html", {}, [
-      element(owner, "head", {}, []),
-      element(owner, "body", {}, [props.children()]),
-    ]),
-  );
-  const app = await bootstrapApplication(window, {
-    configuration: () => ({}),
-    shell: () => shell,
-    routes: () => ({ version: 1, root, routes: [root] }),
-  });
-
-  facade = navigationReservationFor(window)!.facade;
-  link = window.document.createElement("a");
-  link.href = "/again";
-  window.document.body.appendChild(link);
-  const MouseEventConstructor = (window as unknown as { MouseEvent: typeof MouseEvent }).MouseEvent;
-
-  click = new MouseEventConstructor("click", { bubbles: true, cancelable: true, button: 0 });
-
-  const disposal = app.dispose();
-  const outcome = disposal.then(
-    () => undefined,
-    (error: unknown) => error,
-  );
-
-  expect(app.dispose()).toBe(disposal);
-  expect(cleanupCalls).toBe(1);
-  expect(navigationError).toMatchObject({ kind: "navigation-inactive" });
-  expect(click.defaultPrevented).toBe(false);
-
-  rejectCleanup(cleanupFailure);
-  const failure = await outcome;
-
-  expect(failure).toBeInstanceOf(AggregateError);
-  expect((failure as AggregateError).errors).toStrictEqual([cleanupFailure]);
-  expect(cleanupCalls).toBe(1);
-});
-
-test("routed disposal joins cleanup of a pending route canceled during admission close", async () => {
-  const window = createWindow();
-
-  window.document.documentElement.remove();
-  const failure = new Error("pending route cleanup failed");
-  let notifyStarted!: () => void;
-  const started = new Promise<void>((resolve) => {
-    notifyStarted = resolve;
-  });
-  let releasePage!: () => void;
-  const pendingPage = new Promise<void>((resolve) => {
-    releasePage = resolve;
-  });
-  let cleanupCalls = 0;
-  const home = defineComponent((owner) => element(owner, "main", {}, ["home"]));
-  const next = defineComponent(
-    async (owner) => {
-      createClient(owner).cleanup(() => {
-        cleanupCalls++;
-        throw failure;
-      });
-      notifyStarted();
-      await pendingPage;
-      return element(owner, "main", {}, ["next"]);
-    },
-    { async: true },
-  );
-  const loading = defineComponent((owner) => element(owner, "span", {}, ["loading"]));
-  const child: RouteTableNode = {
-    id: "next",
-    pattern: "/next",
-    segments: [{ kind: "static", value: "next" }],
-    files: {
-      page: { filename: "/routes/next/+page.tsx", load: async () => next },
-      loading: { filename: "/routes/next/+loading.tsx", load: async () => loading },
-    },
-    children: [],
-  };
-  const root: RouteTableNode = {
-    id: "root",
-    pattern: "/",
-    segments: [],
-    files: { page: { filename: "/routes/+page.tsx", load: async () => home } },
-    children: [child],
-  };
-  const shell = defineComponent<{ children: Rendered }>((owner, props) =>
-    element(owner, "html", {}, [
-      element(owner, "head", {}, []),
-      element(owner, "body", {}, [props.children()]),
-    ]),
-  );
-  const app = await bootstrapApplication(window, {
-    configuration: () => ({}),
-    shell: () => shell,
-    routes: () => ({ version: 1, root, routes: [root, child] }),
-  });
-  const navigation = navigationReservationFor(window)!.facade.navigate("/next");
-
-  void navigation.committed.catch(() => undefined);
-  void navigation.finished.catch(() => undefined);
-
-  try {
-    await started;
-    const disposal = app.dispose();
-    const outcome = disposal.then(
-      () => undefined,
-      (error: unknown) => error,
-    );
-    const result = await outcome;
-
-    expect(result).toBeInstanceOf(AggregateError);
-    expect((result as AggregateError).errors).toStrictEqual([failure]);
-    expect(cleanupCalls).toBe(1);
-    expect(app.dispose()).toBe(disposal);
-  } finally {
-    releasePage();
-    await navigation.finished.catch(() => undefined);
   }
 });

@@ -1,3 +1,4 @@
+import type { ApplicationHost } from "@hesperia/hosting";
 import { randomUUID } from "node:crypto";
 import type { BigIntStats } from "node:fs";
 import {
@@ -13,40 +14,184 @@ import {
 } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
-  type ApplicationHost,
+  type BrowserControlV3,
+  type CapturedBrowserBuild,
   type CapturedBuild,
+  type CapturedPublicBuild,
   type CapturedServerBuild,
   type HostSelection,
+  type HostingPublicFileRecord,
+  type HostingRecordV1,
+  type HostingRecordV2,
+  type PersistedTargetedBuildV3,
+  type PersistedTargetedDeploymentV4,
+  type ServerControlV3,
+  type TargetedCapturedBuild,
+  type TargetedDeploymentCapturedBuildV4,
+  type TargetedStaticCapturedBuildV1,
 } from "@hesperia/hosting";
+import { promisify } from "node:util";
+import { brotliCompress, constants } from "node:zlib";
+import type { ResolvedStaticInstanceV1 } from "./static-instances.ts";
 import {
   createBrowserArtifacts,
-  BROWSER_MODULE_PRELOADS_ASSET,
-  BROWSER_STATIC_ROUTING_ASSET,
-  classifyBrowserStaticPath,
-  type BrowserStaticRoutingV1,
   encodeTargetedControlRecord,
   createHostForDeployment,
   readBrowserStaticRouting,
-  readBrowserModulePreloads,
   resolveCapturedDeployment,
+  readCompletedBuildDirectory,
   readDevelopmentBuildRecord,
   readManagedBuildRecord,
   readRetainedManagedCapture,
   snapshotHostSelection,
+  type DeploymentOriginV1,
   type ResolvedDeployment,
+  type ManagedBuildCapture,
+  type BrowserStaticRoutingV1,
+  BROWSER_STATIC_ROUTING_ASSET,
+  BROWSER_MODULE_PRELOADS_ASSET,
+  readBrowserModulePreloads,
+  classifyBrowserStaticPath,
   snapshotTargetedControl,
   validateTargetedCapturedBuild,
+  validateTargetedStaticCapturedBuild,
 } from "@hesperia/hosting/internal";
 
+// Only disk storage changes. Larger inputs retain the existing representation.
+const compressedEvidenceName = "closure-evidence.v1.json.br";
+const maxEvidenceBytes = 1024 * 1024 * 1024;
+const compressEvidence = promisify(brotliCompress);
 const controlPath = "/hesperia-build.json";
 const captureIdPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u;
 
-type RetainedManagedBuild = Awaited<ReturnType<typeof readRetainedManagedCapture>>;
-type DeploymentOrigin = NonNullable<RetainedManagedBuild["deploymentOrigin"]>;
+type StaticPublicationCapture = {
+  readonly kind: "static";
+  readonly captured: TargetedStaticCapturedBuildV1;
+};
+
+type TargetedPublicationCapture = {
+  readonly kind: "targeted";
+  readonly captured: TargetedCapturedBuild;
+};
+
+type VerifiedPublicationCapture = StaticPublicationCapture | TargetedPublicationCapture;
+
+type TargetedBrowserV1Capture = Extract<
+  TargetedCapturedBuild,
+  {
+    readonly control: BrowserControlV3<HostingRecordV1>;
+    readonly inventory: CapturedBrowserBuild;
+  }
+>;
+
+type TargetedBrowserV2Capture = Extract<
+  TargetedCapturedBuild,
+  {
+    readonly control: BrowserControlV3<HostingRecordV2>;
+    readonly inventory: CapturedPublicBuild;
+  }
+>;
+
+type TargetedServerV3Capture = Extract<
+  TargetedCapturedBuild,
+  {
+    readonly control: ServerControlV3;
+    readonly inventory: CapturedServerBuild;
+  }
+>;
+
+function isTargetedBrowserV1Capture(
+  captured: TargetedCapturedBuild,
+): captured is TargetedBrowserV1Capture {
+  return (
+    captured.control.kind === "browser" &&
+    captured.control.hosting.version === 1 &&
+    captured.inventory.hosting.version === 1 &&
+    !("publicFiles" in captured.inventory) &&
+    !("serverFiles" in captured.inventory)
+  );
+}
+
+function isTargetedBrowserV2Capture(
+  captured: TargetedCapturedBuild,
+): captured is TargetedBrowserV2Capture {
+  return (
+    captured.control.kind === "browser" &&
+    captured.control.hosting.version === 2 &&
+    captured.inventory.hosting.version === 2 &&
+    "publicFiles" in captured.inventory &&
+    !("serverFiles" in captured.inventory)
+  );
+}
+
+function isTargetedServerV3Capture(
+  captured: TargetedCapturedBuild,
+): captured is TargetedServerV3Capture {
+  return (
+    captured.control.kind === "server" &&
+    captured.control.hosting.version === 3 &&
+    captured.inventory.hosting.version === 3 &&
+    "publicFiles" in captured.inventory &&
+    "serverFiles" in captured.inventory
+  );
+}
+
+function resolvePublicationDeployment(
+  inventory: CapturedBuild | CapturedServerBuild,
+  selected: HostSelection | undefined,
+  inherited: ResolvedDeployment | undefined,
+  previousOrigin: DeploymentOriginV1 | undefined,
+): { deployment: ResolvedDeployment; deploymentOrigin: DeploymentOriginV1 } {
+  const configuredMount = inventory.hosting.standaloneMountURL;
+  const mount =
+    selected?.mountURL !== undefined
+      ? "explicit"
+      : inherited
+        ? (previousOrigin?.mount ?? "unknown")
+        : "configuration";
+  const inheritedAssetRoot = inherited
+    ? (previousOrigin?.generatedAssetRoot ?? "unknown")
+    : "default";
+  const generatedAssetRoot =
+    selected?.generatedAssets !== undefined ||
+    (selected?.mountURL !== undefined && inherited && inheritedAssetRoot === "default")
+      ? "explicit"
+      : inheritedAssetRoot;
+  const deploymentOrigin = { mount, generatedAssetRoot } satisfies DeploymentOriginV1;
+
+  if (!inherited || mount !== "configuration" || inherited.mountPathname === configuredMount)
+    return {
+      deployment: resolveCapturedDeployment(inventory, selected, inherited),
+      deploymentOrigin,
+    };
+
+  const generatedAssets =
+    selected?.generatedAssets ??
+    (generatedAssetRoot === "default"
+      ? { moduleCredentials: inherited.generatedAssets.moduleCredentials }
+      : undefined);
+
+  return {
+    deployment: resolveCapturedDeployment(
+      inventory,
+      {
+        ...selected,
+        mountURL: configuredMount,
+        ...(generatedAssets ? { generatedAssets } : {}),
+      },
+      inherited,
+    ),
+    deploymentOrigin,
+  };
+}
+
+type RetainedManagedBuild = ManagedBuildCapture;
 
 interface ObservedPublication {
   readonly source: string;
   readonly assetDirectory: string;
+  readonly deployment?: ResolvedDeployment;
+  readonly deploymentOrigin?: DeploymentOriginV1;
   readonly managed?: RetainedManagedBuild;
 }
 
@@ -58,8 +203,10 @@ export interface BuildPublication {
   readonly history: readonly RetainedManagedBuild[];
   /** Prior validated asset directory, relative to the completed-build directory. */
   readonly previousDirectory?: string;
-  /** The prior publication's verified inventory and any recorded deployment. */
-  readonly previousManaged?: RetainedManagedBuild;
+  /** Prior validated V4 deployment, inherited unless the caller replaces generated settings. */
+  readonly deployment?: ResolvedDeployment;
+  /** Prior recorded origin, absent for older V4 records. */
+  readonly deploymentOrigin?: DeploymentOriginV1;
   /** Capture IDs whose published assets cannot be removed by staging cleanup. */
   readonly retainedCaptureIds: ReadonlySet<string>;
   /**
@@ -130,7 +277,8 @@ export async function withBuildPublication<T>(
       output,
       history,
       ...(previous ? { previousDirectory: previous.assetDirectory } : {}),
-      ...(previousManaged ? { previousManaged } : {}),
+      ...(previous?.deployment ? { deployment: previous.deployment } : {}),
+      ...(previous?.deploymentOrigin ? { deploymentOrigin: previous.deploymentOrigin } : {}),
       retainedCaptureIds: new Set(history.map((item) => item.captureId)),
       async replace(temporary) {
         if (replaced)
@@ -205,8 +353,8 @@ export async function withBuildPublication<T>(
  *
  * @param root - Project whose `.hesperia/build` directory receives the completed capture.
  * @param build - Untrusted selected production prepared-build variant, including its control Blob.
- * @param selection - Optional actual Hosting deployment selection persisted in the V4 record and
- * used by any generated static startup artifacts.
+ * @param selection - Optional Hosting deployment selection for deployment-bearing V4 records.
+ * The distinct static V3 record keeps its captured mount and has no deployment binding.
  * @returns The absolute build directory after the completed record is replaced.
  * @throws {TypeError} Through rejection for malformed, untargeted, crossed or unchecked inputs.
  * Byte and filesystem failures retain their cause; cleanup failures aggregate with the original.
@@ -216,6 +364,10 @@ export async function publishTargetedBuild(
   root: string,
   build: unknown,
   selection?: HostSelection,
+  writeCloudflarePackage?: (
+    capture: TargetedDeploymentCapturedBuildV4,
+    captureDirectory: string,
+  ) => Promise<void>,
 ): Promise<string> {
   const selected = snapshotHostSelection(selection);
   const fields = preparedFields(build);
@@ -227,19 +379,21 @@ export async function publishTargetedBuild(
 
   const buildKind = fields.get("buildKind");
   const control = snapshotTargetedControl(fields.get("control"));
+  const staticBuild = buildKind === "production-static-v1";
   const expectedVersion =
-    buildKind === "production-browser-v1"
+    staticBuild || buildKind === "production-browser-v1"
       ? 1
       : buildKind === "production-browser-v2"
         ? 2
         : buildKind === "production-server-v3"
           ? 3
           : undefined;
+  const expectedKind = staticBuild ? "static" : expectedVersion === 3 ? "server" : "browser";
 
   if (
     expectedVersion === undefined ||
     control.hosting.version !== expectedVersion ||
-    control.kind !== (expectedVersion === 3 ? "server" : "browser")
+    control.kind !== expectedKind
   )
     throw new TypeError("Prepared build kind does not match its typed control");
 
@@ -248,8 +402,13 @@ export async function publishTargetedBuild(
 
   const hasPublic = fields.has("publicFiles");
   const hasServer = fields.has("serverFiles");
+  const hasStatic = fields.has("staticFiles");
 
-  if (hasPublic !== (expectedVersion !== 1) || hasServer !== (expectedVersion === 3))
+  if (
+    hasPublic !== (expectedVersion !== 1 || staticBuild) ||
+    hasServer !== (expectedVersion === 3 || staticBuild) ||
+    hasStatic !== staticBuild
+  )
     throw new TypeError("Prepared build maps do not match its targeted variant");
 
   if (!Array.isArray(fields.get("sources")))
@@ -282,10 +441,24 @@ export async function publishTargetedBuild(
     ...(hasServer
       ? { serverFiles: snapshotPreparedMap(fields.get("serverFiles"), "serverFiles") }
       : {}),
+    ...(hasStatic
+      ? { staticFiles: snapshotPreparedMap(fields.get("staticFiles"), "staticFiles") }
+      : {}),
   };
   const source = encodeTargetedControlRecord(control);
   const expectedBytes = new TextEncoder().encode(source);
-  const verification = validateTargetedCapturedBuild({ control, inventory });
+  const tagStatic = (captured: TargetedStaticCapturedBuildV1): StaticPublicationCapture => ({
+    kind: "static",
+    captured,
+  });
+  const tagTargeted = (captured: TargetedCapturedBuild): TargetedPublicationCapture => ({
+    kind: "targeted",
+    captured,
+  });
+  const verification: Promise<VerifiedPublicationCapture> =
+    control.kind === "static"
+      ? validateTargetedStaticCapturedBuild({ control, inventory }).then(tagStatic)
+      : validateTargetedCapturedBuild({ control, inventory }).then(tagTargeted);
   const controlVerification = (async () => {
     const bytes = new Uint8Array(await record.arrayBuffer());
 
@@ -296,23 +469,52 @@ export async function publishTargetedBuild(
       throw new TypeError("Prepared control Blob does not match its typed canonical control");
   })();
   const [captured] = await Promise.all([verification, controlVerification]);
-  const staticTarget =
-    captured.control.productionTarget.descriptorIdentity === "hesperia.target/browser-static/1" &&
-    !("serverFiles" in captured.inventory);
+  const browserStaticInventory: CapturedBuild | undefined =
+    captured.kind === "targeted" &&
+    captured.captured.control.productionTarget.descriptorIdentity ===
+      "hesperia.target/browser-static/1" &&
+    !("serverFiles" in captured.captured.inventory)
+      ? captured.captured.inventory
+      : undefined;
+
+  if (!browserStaticInventory && selected?.applicationOrigin !== undefined)
+    throw new TypeError("Application origin requires a browser deployment");
 
   return withBuildPublication(root, async (publication) => {
     const { output } = publication;
-    const { deployment, deploymentOrigin } = resolvePublicationDeployment(
-      captured.inventory,
-      selected,
-      publication.previousManaged,
-    );
-    const staticFiles = staticTarget
-      ? await browserStaticFiles(captured.inventory, deployment, publication.history)
-      : undefined;
+    let deployment: ResolvedDeployment | undefined;
+    let deploymentOrigin: DeploymentOriginV1 | undefined;
+    let browserFiles: Map<string, Blob> | undefined;
 
-    if (staticFiles)
-      includeRetainedStaticFiles(staticFiles, captured.inventory.files, publication.history);
+    if (captured.kind === "targeted") {
+      const ordinary = captured.captured;
+      const previous = publication.deployment;
+      const inherited =
+        !browserStaticInventory && previous?.version === 2
+          ? Object.freeze({
+              version: 1 as const,
+              mountPathname: previous.mountPathname,
+              generatedAssets: previous.generatedAssets,
+            })
+          : previous;
+
+      ({ deployment, deploymentOrigin } = resolvePublicationDeployment(
+        ordinary.inventory,
+        selected,
+        inherited,
+        publication.deploymentOrigin,
+      ));
+      browserFiles = browserStaticInventory
+        ? await browserStaticFiles(browserStaticInventory, deployment, publication.history)
+        : undefined;
+    }
+
+    if (browserFiles && captured.kind === "targeted")
+      includeRetainedStaticFiles(
+        browserFiles,
+        captured.captured.inventory.files,
+        publication.history,
+      );
 
     const captures = join(output, ".captures");
 
@@ -339,50 +541,143 @@ export async function publishTargetedBuild(
 
       await ensureRealDirectory(assetRoot);
 
-      for (const asset of captured.inventory.hosting.assets)
+      const inventory = captured.captured.inventory;
+      const managedAssets =
+        captured.kind === "static"
+          ? captured.captured.inventory.hosting.managedFiles
+          : captured.captured.inventory.hosting.assets;
+
+      for (const asset of managedAssets)
         await writeArtifact(
           assetRoot,
           asset.path.slice("/assets/".length),
-          captured.inventory.files.get(asset.path)!,
+          inventory.files.get(asset.path)!,
         );
 
-      if ("publicFiles" in captured.inventory) {
+      if ("publicFiles" in inventory) {
         await ensureRealDirectory(publicRoot);
 
-        for (const file of captured.inventory.hosting.publicFiles)
+        for (const file of inventory.hosting.publicFiles)
           await writeArtifact(
             publicRoot,
             file.relativePath,
-            captured.inventory.publicFiles.get(file.urlPath)!,
+            inventory.publicFiles.get(file.urlPath)!,
           );
       }
 
-      if ("serverFiles" in captured.inventory) {
+      if ("serverFiles" in inventory) {
         await ensureRealDirectory(serverRoot);
 
-        for (const artifact of captured.inventory.hosting.serverArtifacts)
-          await writeArtifact(
-            serverRoot,
-            artifact.path,
-            captured.inventory.serverFiles.get(artifact.path)!,
-          );
+        const storageAvailable = !inventory.hosting.serverArtifacts.some(
+          ({ path }) => path.split("/", 1)[0]?.toLowerCase() === compressedEvidenceName,
+        );
+
+        for (const artifact of inventory.hosting.serverArtifacts) {
+          const blob = inventory.serverFiles.get(artifact.path)!;
+
+          if (
+            storageAvailable &&
+            artifact.path === "closure-evidence.json" &&
+            blob.size <= maxEvidenceBytes
+          ) {
+            const compressed = await compressEvidence(new Uint8Array(await blob.arrayBuffer()), {
+              params: {
+                [constants.BROTLI_PARAM_QUALITY]: 4,
+                [constants.BROTLI_PARAM_LGWIN]: 24,
+              },
+            });
+
+            if (compressed.byteLength < blob.size) {
+              await writeArtifact(serverRoot, compressedEvidenceName, new Blob([compressed]));
+              continue;
+            }
+          }
+
+          await writeArtifact(serverRoot, artifact.path, blob);
+        }
       }
 
-      if (staticFiles) {
+      if (browserFiles) {
         await ensureRealDirectory(staticRoot);
 
-        for (const [path, blob] of staticFiles) await writeArtifact(staticRoot, path, blob);
+        for (const [path, blob] of browserFiles) await writeArtifact(staticRoot, path, blob);
       }
 
-      const completed = {
-        version: 4 as const,
-        control: captured.control,
-        deployment,
-        deploymentOrigin,
-        assetDirectory: `.captures/${captureId}/assets`,
-        ...(expectedVersion !== 1 ? { publicDirectory: `.captures/${captureId}/public` } : {}),
-        ...(expectedVersion === 3 ? { serverDirectory: `.captures/${captureId}/server` } : {}),
-      };
+      if (captured.kind === "static") {
+        await ensureRealDirectory(staticRoot);
+
+        for (const [path, blob] of captured.captured.inventory.staticFiles)
+          await writeArtifact(staticRoot, path, blob);
+      }
+
+      if (captured.kind === "targeted" && deployment && writeCloudflarePackage)
+        await writeCloudflarePackage(
+          {
+            ...captured.captured,
+            version: 4,
+            deployment,
+          },
+          capture,
+        );
+
+      let completed:
+        | PersistedTargetedBuildV3
+        | (PersistedTargetedDeploymentV4 & { readonly deploymentOrigin: DeploymentOriginV1 });
+
+      if (captured.kind === "static") {
+        const staticCapture = captured.captured;
+
+        completed = {
+          version: 3 as const,
+          buildKind: "production-static-v1" as const,
+          control: staticCapture.control,
+          assetDirectory: ".captures/" + captureId + "/assets",
+          publicDirectory: ".captures/" + captureId + "/public",
+          serverDirectory: ".captures/" + captureId + "/server",
+          staticDirectory: ".captures/" + captureId + "/static",
+        };
+      } else {
+        if (!deployment || !deploymentOrigin)
+          throw new TypeError("Targeted deployment and origin were not resolved");
+
+        const ordinary = captured.captured;
+        const resolvedDeployment = deployment;
+
+        if (isTargetedBrowserV1Capture(ordinary)) {
+          completed = {
+            version: 4 as const,
+            control: ordinary.control,
+            deployment: resolvedDeployment,
+            deploymentOrigin,
+            assetDirectory: ".captures/" + captureId + "/assets",
+          };
+        } else if (isTargetedBrowserV2Capture(ordinary)) {
+          completed = {
+            version: 4 as const,
+            control: ordinary.control,
+            deployment: resolvedDeployment,
+            deploymentOrigin,
+            assetDirectory: ".captures/" + captureId + "/assets",
+            publicDirectory: ".captures/" + captureId + "/public",
+          };
+        } else if (isTargetedServerV3Capture(ordinary)) {
+          if (resolvedDeployment.version !== 1)
+            throw new TypeError("Application origin requires a browser deployment");
+
+          completed = {
+            version: 4 as const,
+            control: ordinary.control,
+            deployment: resolvedDeployment,
+            deploymentOrigin,
+            assetDirectory: ".captures/" + captureId + "/assets",
+            publicDirectory: ".captures/" + captureId + "/public",
+            serverDirectory: ".captures/" + captureId + "/server",
+          };
+        } else {
+          throw new TypeError("Validated targeted capture has no supported persisted branch");
+        }
+      }
+
       const completedBytes = new TextEncoder().encode(JSON.stringify(completed, null, 2) + "\n");
 
       temporaryHandle = await open(temporary, "wx");
@@ -430,56 +725,6 @@ export async function publishTargetedBuild(
 
     return output;
   });
-}
-
-function resolvePublicationDeployment(
-  inventory: CapturedBuild | CapturedServerBuild,
-  selected: HostSelection | undefined,
-  previous: RetainedManagedBuild | undefined,
-): { deployment: ResolvedDeployment; deploymentOrigin: DeploymentOrigin } {
-  const inherited = previous?.deployment;
-  const previousOrigin = previous?.deploymentOrigin;
-  const configuredMount = inventory.hosting.standaloneMountURL;
-  const mount =
-    selected?.mountURL !== undefined
-      ? "explicit"
-      : inherited
-        ? (previousOrigin?.mount ?? "unknown")
-        : "configuration";
-  const inheritedAssetRoot = inherited
-    ? (previousOrigin?.generatedAssetRoot ?? "unknown")
-    : "default";
-  const generatedAssetRoot =
-    selected?.generatedAssets !== undefined ||
-    (selected?.mountURL !== undefined && inherited && inheritedAssetRoot === "default")
-      ? "explicit"
-      : inheritedAssetRoot;
-  const deploymentOrigin = { mount, generatedAssetRoot } satisfies DeploymentOrigin;
-
-  if (!inherited || mount !== "configuration" || inherited.mountPathname === configuredMount)
-    return {
-      deployment: resolveCapturedDeployment(inventory, selected, inherited),
-      deploymentOrigin,
-    };
-
-  const generatedAssets =
-    selected?.generatedAssets ??
-    (generatedAssetRoot === "default"
-      ? { moduleCredentials: inherited.generatedAssets.moduleCredentials }
-      : undefined);
-
-  return {
-    deployment: resolveCapturedDeployment(
-      inventory,
-      {
-        ...selected,
-        mountURL: configuredMount,
-        ...(generatedAssets ? { generatedAssets } : {}),
-      },
-      inherited,
-    ),
-    deploymentOrigin,
-  };
 }
 
 /**
@@ -547,11 +792,38 @@ async function observePublishedRecord(output: string): Promise<ObservedPublicati
       typeof hosting === "object" &&
       Reflect.getOwnPropertyDescriptor(hosting, "mode")?.value === "development";
     let managed: RetainedManagedBuild | undefined;
+    let deployment: ResolvedDeployment | undefined;
+    let deploymentOrigin: DeploymentOriginV1 | undefined;
     let assetDirectory: string;
 
     if (targeted) {
-      managed = await readManagedBuildRecord(output, source);
-      assetDirectory = `.captures/${managed.captureId}/assets`;
+      if (
+        recordVersion === 3 &&
+        Reflect.getOwnPropertyDescriptor(record, "buildKind")?.value === "production-static-v1"
+      ) {
+        const captured = await readCompletedBuildDirectory(output);
+
+        if (!("control" in captured) || captured.control.kind !== "static")
+          throw new TypeError(
+            "The current production-static-v1 record did not read back as static",
+          );
+
+        const staticAssetDirectory = Reflect.getOwnPropertyDescriptor(
+          record,
+          "assetDirectory",
+        )?.value;
+
+        if (typeof staticAssetDirectory !== "string")
+          throw new TypeError("The static asset directory must be a string");
+
+        assetDirectory = staticAssetDirectory;
+      } else {
+        managed = await readManagedBuildRecord(output, source);
+        assetDirectory = `.captures/${managed.captureId}/assets`;
+
+        deployment = managed.deployment;
+        deploymentOrigin = managed.deploymentOrigin;
+      }
     } else if (development) {
       await readDevelopmentBuildRecord(output, source);
 
@@ -563,25 +835,19 @@ async function observePublishedRecord(output: string): Promise<ObservedPublicati
 
       assetDirectory = directory;
     } else {
-      if (recordVersion !== undefined && recordVersion !== 1)
-        throw new TypeError("Browser publication cannot replace this legacy server record");
+      await readCompletedBuildDirectory(output);
 
-      const directory =
-        Reflect.getOwnPropertyDescriptor(record, "assetDirectory")?.value ?? "assets";
-
-      if (
-        typeof directory !== "string" ||
-        !/^(?:assets|\.captures\/[0-9a-f-]{36}\/assets)$/u.test(directory)
-      )
-        throw new TypeError("The previous legacy asset directory is invalid");
-
-      assetDirectory = directory;
+      throw new TypeError(
+        "The legacy production record cannot be retained by this publication format; replacement was refused",
+      );
     }
 
     if ((await readOptionalRecordSource(recordPath)) === source)
       return {
         source,
         assetDirectory,
+        ...(deployment ? { deployment } : {}),
+        ...(deploymentOrigin ? { deploymentOrigin } : {}),
         ...(managed ? { managed } : {}),
       };
   }
@@ -680,6 +946,113 @@ async function existingRealDirectory(path: string): Promise<boolean> {
   }
 }
 
+/**
+ * Resolve the fixed variant-to-physical layout for already admitted static instances.
+ *
+ * This checks exact application-relative URL collisions against authored public files and file/directory
+ * collisions inside the generated static directory. Public files live in a sibling directory, so their
+ * storage paths are not compared with generated output paths. Managed application URLs must be checked
+ * by the caller using the actual resolved hosting binding.
+ *
+ * @param instances Canonical instances produced by the shared static instance resolver.
+ * @param publicFiles Captured authored public-file inventory with resolved application-relative URLs.
+ * @returns A map from canonical variant identity to its generated static-relative path.
+ * @throws {TypeError} If route identities, canonical paths, output identities or exact public URLs collide.
+ * @internal
+ */
+export function createStaticOutputLayout(
+  instances: readonly ResolvedStaticInstanceV1[],
+  publicFiles: readonly HostingPublicFileRecord[],
+): ReadonlyMap<string, string> {
+  if (!Array.isArray(instances) || !Array.isArray(publicFiles))
+    throw new TypeError("Static layout inputs must be arrays");
+
+  const publicByURL = new Map<string, HostingPublicFileRecord>();
+
+  for (const file of publicFiles) {
+    if (!file || typeof file.urlPath !== "string" || !file.urlPath.startsWith("/"))
+      throw new TypeError("Static layout public file URL must be an absolute application path");
+
+    if (publicByURL.has(file.urlPath))
+      throw new TypeError("Static layout repeats public URL " + file.urlPath);
+
+    publicByURL.set(file.urlPath, file);
+  }
+
+  const variantToPhysical = new Map<string, string>();
+  const physicalOwners = new Map<string, string>();
+
+  for (const instance of instances) {
+    if (
+      !instance ||
+      instance.version !== 1 ||
+      !instance.variant ||
+      instance.variant.pageId !== instance.variant.routeId ||
+      instance.routeNodeId !== instance.variant.routeId ||
+      instance.variant.renderTarget?.producer !== "ssg"
+    )
+      throw new TypeError("Static layout instance has an invalid route identity or render target");
+
+    const logicalPath = instance.destinationPath;
+    const variantId = instance.variant.variantId;
+
+    if (
+      typeof logicalPath !== "string" ||
+      !logicalPath.startsWith("/") ||
+      logicalPath.includes(String.fromCharCode(92)) ||
+      logicalPath.includes("?") ||
+      logicalPath.includes("#") ||
+      typeof variantId !== "string" ||
+      !/^[0-9a-f]{64}$/u.test(variantId)
+    )
+      throw new TypeError("Static layout instance has an invalid logical path or variant identity");
+
+    const parsed = new URL(logicalPath, "https://hesperia.invalid");
+
+    if (
+      parsed.origin !== "https://hesperia.invalid" ||
+      parsed.pathname !== logicalPath ||
+      parsed.search.length !== 0 ||
+      parsed.hash.length !== 0
+    )
+      throw new TypeError("Static layout logical path must already be canonical");
+
+    if (publicByURL.has(logicalPath))
+      throw new TypeError("Static page conflicts with authored public URL " + logicalPath);
+
+    const physicalPath = "pages/" + variantId + ".html";
+    const previousOwner = physicalOwners.get(physicalPath);
+
+    if (previousOwner)
+      throw new TypeError(
+        "Static instances " +
+          previousOwner +
+          " and " +
+          instance.variant.routeId +
+          " share output " +
+          physicalPath,
+      );
+
+    physicalOwners.set(physicalPath, instance.variant.routeId);
+    variantToPhysical.set(variantId, physicalPath);
+  }
+
+  const physicalPaths = new Set(physicalOwners.keys());
+
+  for (const physicalPath of physicalPaths) {
+    const segments = physicalPath.split("/");
+
+    for (let end = 1; end < segments.length; end++) {
+      const ancestor = segments.slice(0, end).join("/");
+
+      if (physicalPaths.has(ancestor))
+        throw new TypeError("Static output has a file/directory collision at " + ancestor);
+    }
+  }
+
+  return variantToPhysical;
+}
+
 function includeRetainedStaticFiles(
   files: Map<string, Blob>,
   current: ReadonlyMap<string, Blob>,
@@ -689,7 +1062,12 @@ function includeRetainedStaticFiles(
 
   for (const build of history) {
     for (const asset of build.inventory.hosting.assets) {
-      if (asset.path === BROWSER_MODULE_PRELOADS_ASSET || current.has(asset.path)) continue;
+      if (
+        asset.path === BROWSER_STATIC_ROUTING_ASSET ||
+        asset.path === BROWSER_MODULE_PRELOADS_ASSET ||
+        current.has(asset.path)
+      )
+        continue;
 
       const previous = retained.get(asset.path);
 
@@ -802,6 +1180,8 @@ async function browserStaticFiles(
     host.mount.pathname,
     inventory.hosting.startupAsset,
     host.generatedAssets,
+    undefined,
+    undefined,
     await readBrowserModulePreloads(
       inventory.files.get(BROWSER_MODULE_PRELOADS_ASSET),
       inventory.hosting.startupAsset,
@@ -857,6 +1237,7 @@ function preparedFields(value: unknown): ReadonlyMap<string, unknown> {
     "files",
     "publicFiles",
     "serverFiles",
+    "staticFiles",
     "sources",
     "diagnostics",
     "styles",
@@ -964,6 +1345,13 @@ async function assertRecordDestination(path: string): Promise<void> {
   }
 }
 
+async function* artifactChunks(blob: Blob) {
+  const chunkSize = 1024 * 1024;
+
+  for (let offset = 0; offset < blob.size; offset += chunkSize)
+    yield new Uint8Array(await blob.slice(offset, offset + chunkSize).arrayBuffer());
+}
+
 async function writeArtifact(root: string, path: string, blob: Blob): Promise<void> {
   const destination = containedDestination(root, path);
   const directories = relative(root, dirname(destination)).split(sep).filter(Boolean);
@@ -975,7 +1363,7 @@ async function writeArtifact(root: string, path: string, blob: Blob): Promise<vo
     await ensureRealDirectory(parent);
   }
 
-  await writeFile(destination, new Uint8Array(await blob.arrayBuffer()), { flag: "wx" });
+  await writeFile(destination, artifactChunks(blob), { flag: "wx" });
 
   const stats = await lstat(destination);
 

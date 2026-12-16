@@ -1,4 +1,5 @@
 import * as client from "hesperia/client";
+import type { MountedApplication } from "hesperia/runtime";
 import {
   client as clientCapability,
   type Form,
@@ -90,8 +91,6 @@ const ordinaryTask = client.task(() => (input: string) => input);
 // @ts-expect-error reset is part of form validation, not ordinary tasks
 ordinaryTask.reset();
 
-void [directRunId, directRunSignal, directResult, formResult, validation.value()];
-
 const scheduledOptional = debounce((value = "default") => value.length, 10);
 const scheduledNumber: Promise<number> = scheduledOptional();
 const scheduledRest = throttle(
@@ -116,6 +115,8 @@ scheduledRest.flush();
 const scheduledWrong: Promise<string> = scheduledOptional();
 
 void [scheduledNumber, scheduledAsyncNumber, scheduledSame, scheduledPending, scheduledWrong];
+
+void [directRunId, directRunSignal, directResult, formResult, validation.value()];
 
 const plugin: Plugin<{ value: string }> = { name: "typed" };
 const configured = defineConfig({ plugins: [plugin] });
@@ -236,12 +237,128 @@ beforeLeave(() => true);
 
 void typedNavigation;
 void Router;
+
+function checkLiteralRouteTagTypes(): void {
+  const withoutLoader = route({ tags: ["catalog"] });
+  const declaration = route({
+    tags: ["products", "catalog"],
+    load: () => ({ kind: "product" as const }),
+  });
+  const tags: readonly string[] = declaration.tags;
+  const fixedTags: readonly string[] = withoutLoader.tags;
+  const result: "product" = declaration.load().kind;
+
+  // @ts-expect-error tags on a route without a loader remain readonly
+  withoutLoader.tags = [];
+  // @ts-expect-error literal route tags cannot be replaced through the returned declaration
+  declaration.tags = [];
+  // @ts-expect-error literal route tag elements cannot be replaced
+  declaration.tags[0] = "other";
+  // @ts-expect-error literal route tags cannot be extended
+  declaration.tags.push("other");
+
+  void [tags, fixedTags, result];
+}
+
+void checkLiteralRouteTagTypes;
+
+function checkInstalledRouteDeclarationTypes(): void {
+  const declaration = route({ tags: ["products", "catalog"], load: () => "product" as const });
+  const tags: readonly ["products", "catalog"] = declaration.tags;
+  const values = ["mutable"];
+  const fromArray = route({ tags: values });
+  const optional = route({});
+  const optionalGuard: Route.Guard | undefined = optional.guard;
+  const optionalHeaders: Readonly<Record<string, string>> | undefined = optional.headers;
+  const optionalLoad: unknown = optional.load;
+  const optionalTags: readonly string[] | undefined = optional.tags;
+  const pattern = route<"products/[id]">({ guard: ({ params }) => params.id.length > 0 });
+  const typedGuard: Route.Guard<"products/[id]"> | undefined = pattern.guard;
+
+  // @ts-expect-error misspelled untagged declaration fields remain errors
+  route({ load: () => "", gaurd: () => false });
+  // @ts-expect-error misspelled tagged declaration fields remain errors
+  route({ tags: ["products"], gaurd: () => false });
+  // @ts-expect-error route tag declarations are readonly
+  declaration.tags = [];
+  // @ts-expect-error route tag elements cannot be replaced
+  declaration.tags[0] = "other";
+  // @ts-expect-error route tag arrays cannot be extended
+  declaration.tags.push("other");
+  // @ts-expect-error a mutable input array is readonly through the declaration
+  fromArray.tags.push("other");
+  void [tags, optionalGuard, optionalHeaders, optionalLoad, optionalTags, typedGuard];
+}
+
+void checkInstalledRouteDeclarationTypes;
+
+function checkExplicitRouteTypes(): void {
+  type Tags = readonly ["catalog", "products"];
+  const load = () => ({ kind: "product" as const });
+  const explicitTags = route<Tags>({ tags: ["catalog", "products"] });
+  const explicitLoader = route<typeof load>({ load });
+  const explicitPair = route<Tags, typeof load>({ tags: ["catalog", "products"], load });
+  const tags: Tags = explicitTags.tags;
+  const pairTags: Tags = explicitPair.tags;
+  const loader: "product" = explicitLoader.load().kind;
+  const pairLoader: "product" = explicitPair.load().kind;
+
+  // @ts-expect-error an authored tag tuple must match the declaration
+  route<Tags, typeof load>({ tags: ["products", "catalog"], load });
+  // @ts-expect-error the authored loader type is retained by the tagged overload
+  route<Tags, typeof load>({ tags: ["catalog", "products"], load: () => ({ kind: "other" }) });
+
+  const nestedResponse = () => ({ nested: new Response() });
+
+  // @ts-expect-error tags must not open an inferred overload for unsupported loader results
+  route({ tags: ["catalog"], load: nestedResponse });
+  // @ts-expect-error explicit loader types do not waive response admission
+  route<typeof nestedResponse>({ load: nestedResponse });
+  // @ts-expect-error explicit tagged loader types do not waive response admission
+  route<Tags, typeof nestedResponse>({ tags: ["catalog", "products"], load: nestedResponse });
+
+  const invalid = { load: () => ({ hidden: Symbol("hidden") }) };
+
+  // @ts-expect-error static overload defaults must not admit an invalid request result
+  route<"/products", typeof invalid>(invalid);
+
+  const request = { load };
+  const product: "product" = route<"/products", typeof request>(request).load().kind;
+
+  route<"/products", { load: string }>({
+    freshness: "retain",
+    load: ({ inputs }) => inputs.load.toUpperCase(),
+  });
+
+  route<"/optional", { load?: () => symbol }>({
+    freshness: "retain",
+    load: ({ inputs }) => inputs.load === undefined,
+  });
+
+  void [tags, pairTags, loader, pairLoader, product];
+}
+
+void checkExplicitRouteTypes;
+
+function checkStaticLoaderTagTypes(context: Route.StaticLoadContext): void {
+  context.tags.set(["item"]);
+  context.tags.update((current) => {
+    // @ts-expect-error updater snapshots are readonly
+    current.push("invalid");
+    return [...current, "another"];
+  });
+  // @ts-expect-error dynamic tag values are strings
+  context.tags.set([1]);
+  // @ts-expect-error the context's tag handle cannot be replaced
+  context.tags = { set() {}, update() {} };
+}
+
+void checkStaticLoaderTagTypes;
 // @ts-expect-error beforeLeave is not a Client capability.
 clientCapability.navigation; // oxlint-disable-line no-unused-expressions
 const result: Promise<ProjectCheckingResult> = checkProjectModules([]);
 
 void result;
-
 const parsedSvg: SvgAdvisoryFacts = collectMarkupSvgFacts([
   { kind: "element", namespace: "http://www.w3.org/2000/svg", localName: "svg" },
 ]);
@@ -271,37 +388,20 @@ void [required, optional, numeric, optionalNumeric, boolean];
 const wrongOptional: string = env("TOKEN", undefined, true);
 
 void wrongOptional;
+
+const cleanupEvents: string[] = [];
+
+function checkMountedCleanupTypes(application: MountedApplication): void {
+  const cleanupRegistration: void = client.cleanup(() => cleanupEvents.push("cleanup"));
+  const disposal: Promise<void> = application.dispose();
+  const synchronousDisposal: void = application.disposeSync();
+  const settled: Promise<void> = application.settled();
+
+  void [cleanupRegistration, disposal, synchronousDisposal, settled];
+}
+
+void checkMountedCleanupTypes;
 // @ts-expect-error numeric state is not a string
 const wrong: string = count();
 
 void wrong;
-
-function checkLiteralRouteTagTypes(): void {
-  const declaration = route({ tags: ["products", "catalog"], load: () => "product" as const });
-  const tags: readonly ["products", "catalog"] = declaration.tags;
-  const values = ["mutable"];
-  const fromArray = route({ tags: values });
-  const optional = route({});
-  const optionalGuard: Route.Guard | undefined = optional.guard;
-  const optionalHeaders: Readonly<Record<string, string>> | undefined = optional.headers;
-  const optionalLoad: unknown = optional.load;
-  const optionalTags: readonly string[] | undefined = optional.tags;
-  const pattern = route<"products/[id]">({ guard: ({ params }) => params.id.length > 0 });
-  const typedGuard: Route.Guard<"products/[id]"> | undefined = pattern.guard;
-
-  // @ts-expect-error misspelled untagged declaration fields remain errors
-  route({ load: () => "", gaurd: () => false });
-  // @ts-expect-error misspelled tagged declaration fields remain errors
-  route({ tags: ["products"], gaurd: () => false });
-  // @ts-expect-error route tag declarations are readonly
-  declaration.tags = [];
-  // @ts-expect-error route tag elements cannot be replaced
-  declaration.tags[0] = "other";
-  // @ts-expect-error route tag arrays cannot be extended
-  declaration.tags.push("other");
-  // @ts-expect-error a mutable input array is readonly through the declaration
-  fromArray.tags.push("other");
-  void [tags, optionalGuard, optionalHeaders, optionalLoad, optionalTags, typedGuard];
-}
-
-void checkLiteralRouteTagTypes;

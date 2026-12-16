@@ -2,7 +2,20 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { analyzeBrowserCapabilities, compile } from "../../packages/compiler/src/index.ts";
-import { analyzeModule } from "../../packages/compiler/src/tooling.ts";
+import { compatibleStateSiteCapture } from "../../packages/compiler/src/compatible-state-sites.ts";
+import { ModuleResolver } from "../../packages/compiler/src/module-resolution.ts";
+import {
+  openCheckingProject,
+  analyzeModule,
+  emitAnalysis,
+  readEmittedAnalysisReferenceSource,
+  readEmittedManagedFunctionCreationReferences,
+  readFinalManagedImportExpressionSites,
+  readFinalManagedNativeUseFactoryScope,
+  readFinalManagedNativeUseReservations,
+  readFinalManagedQualifiedNativeUseCalls,
+  requestTypingEvidenceCapture,
+} from "../../packages/compiler/src/tooling.ts";
 
 test.each([
   "switch (process.env.KEY) { default: break; } export const value = 1;",
@@ -48,6 +61,56 @@ test("generated startup makes app.config.ts a browser entry even without a shell
 
   expect(diagnostics[0]!.filename).toBe("app.config.ts");
 });
+
+test.each([
+  { source: "export function read() { return process.cwd(); }", code: "HES-CAPABILITY" },
+  { source: "export function read(", code: "HES-CAPABILITY-UNRESOLVED" },
+])(
+  "explicit browser roots analyze their imports without reading disconnected sources: $code",
+  ({ source, code }) => {
+    const root = resolve(".");
+    const startup = {
+      filename: "fixture/startup.ts",
+      source: 'import { read } from "./used.ts"; export const value = read();',
+    };
+    const used = {
+      filename: "fixture/used.ts",
+      source,
+    };
+    const unrelatedSource = "export {";
+    let unrelatedReads = 0;
+    const unrelated = {
+      filename: "fixture/unrelated.ts",
+      get source() {
+        unrelatedReads += 1;
+        return unrelatedSource;
+      },
+    };
+    const resolver = new ModuleResolver(
+      root,
+      new Map([
+        [startup.filename, startup.source],
+        [used.filename, used.source],
+        [unrelated.filename, unrelatedSource],
+      ]),
+      "development",
+    );
+
+    const diagnostics = analyzeBrowserCapabilities([startup, used, unrelated], root, resolver, [
+      "./fixture/startup.ts",
+      "fixture/missing.ts",
+    ]);
+
+    expect(diagnostics[0]).toMatchObject({
+      code: "HES-CAPABILITY-RESOLVE",
+      filename: "fixture/missing.ts",
+    });
+    expect(diagnostics).toContainEqual(expect.objectContaining({ code, filename: used.filename }));
+    expect(unrelatedReads).toBe(0);
+    expect(analyzeBrowserCapabilities([startup, used, unrelated], root, resolver, [])).toEqual([]);
+    expect(unrelatedReads).toBe(0);
+  },
+);
 
 test("an unclassified import reports the first compiler error at its authored location", () => {
   const source =
@@ -1629,3 +1692,384 @@ test("a rendered list's destructuring default retains its host dependency", () =
 
   expect(diagnostics[0]).toMatchObject({ code: "HES-CAPABILITY", filename: "list.tsx" });
 });
+
+test("compatible emission preserves distinct checked state types after JSX", async () => {
+  const filename = resolve("managed-exported-state.tsx");
+  const source = `import { state } from "hesperia/client";
+export default function Page() {
+  const marker = <i />;
+  const count = state(123);
+  const label = state("ready");
+  return <div tabIndex={count()} title={label()} />;
+}`;
+  const session = await openCheckingProject(
+    [{ filename, source }],
+    requestTypingEvidenceCapture({ browserTarget: true }),
+  );
+
+  try {
+    expect(session.result.diagnostics).toStrictEqual([]);
+
+    const analysis = session.analyses.get(filename);
+
+    if (!analysis) throw new Error("The state fixture has no original checked analysis");
+
+    const result = emitAnalysis(analysis, {
+      filename,
+      browserTarget: true,
+      assetAttemptId: "11111111-1111-4111-8111-111111111111",
+      compatible: { identity: "exported-state-test", revision: "candidate-1" },
+    });
+
+    expect(result.diagnostics).toStrictEqual([]);
+    const factory = readEmittedAnalysisReferenceSource(analysis, result)?.useShape;
+
+    expect(factory?.actualFactory).toBeDefined();
+    expect(factory?.factoryBoundary?.actualFactory).toBe(factory?.actualFactory);
+
+    const capture = compatibleStateSiteCapture(result);
+
+    expect(capture?.links).toHaveLength(2);
+    expect(analysis.mapOffset).toBeDefined();
+
+    const typesByStart = new Map(
+      capture!.links.map((link) => [analysis.mapOffset!(link.callAnchor!.start), link.valueType]),
+    );
+
+    expect(typesByStart.size).toBe(2);
+    expect(typesByStart.get(source.indexOf("state(123)"))).toMatchObject({
+      kind: "structural",
+      shape: { kind: "primitive", name: "number" },
+    });
+    expect(typesByStart.get(source.indexOf('state("ready")'))).toMatchObject({
+      kind: "structural",
+      shape: { kind: "primitive", name: "string" },
+    });
+    expect(result.compatible?.facts.evaluationSafe).toBe(true);
+    expect(result.compatible?.factoryCode).toBeDefined();
+
+    const page = result.ir.body.find((node) => node.kind === "export")?.declaration;
+
+    if (page?.kind !== "function") throw new Error("The state fixture did not emit its Page");
+
+    const bindings = page.body.body
+      .flatMap((node) => (node.kind === "variable" ? node.declarations : []))
+      .filter((binding) => capture!.links.some((link) => link.call === binding.initializer));
+    const [first, second] = bindings;
+
+    if (bindings.length !== 2 || !first?.initializer || !second?.initializer)
+      throw new Error("The state fixture did not emit both bound calls");
+
+    const firstCall = first.initializer;
+    const secondCall = second.initializer;
+
+    try {
+      Object.defineProperty(first, "initializer", { value: secondCall });
+      Object.defineProperty(second, "initializer", { value: firstCall });
+
+      expect(compatibleStateSiteCapture(result)).toBeUndefined();
+    } finally {
+      Object.defineProperty(first, "initializer", { value: firstCall });
+      Object.defineProperty(second, "initializer", { value: secondCall });
+    }
+
+    expect(compatibleStateSiteCapture(result)).toBe(capture);
+  } finally {
+    await session.dispose();
+  }
+}, 180_000);
+
+test("managed emission with unproved state facts exposes no factory use shape", async () => {
+  const filename = resolve("managed-unproved-state.tsx");
+  const source = `import { state } from "hesperia/client";
+declare class Opaque {
+  private readonly member: number;
+}
+export default function Page() {
+  const value = state<Opaque | undefined>(undefined);
+  return <div title={value() === undefined ? "empty" : "set"} />;
+}`;
+  const session = await openCheckingProject(
+    [{ filename, source }],
+    requestTypingEvidenceCapture({ browserTarget: true }),
+  );
+
+  try {
+    expect(session.result.diagnostics).toStrictEqual([]);
+
+    const analysis = session.analyses.get(filename);
+
+    if (!analysis) throw new Error("The unproved state fixture has no original checked analysis");
+
+    const assetAttemptId = "11111111-1111-4111-8111-111111111111";
+    const result = emitAnalysis(analysis, {
+      filename,
+      browserTarget: true,
+      assetAttemptId,
+      compatible: { identity: "unproved-state-test", revision: "candidate-1" },
+    });
+
+    expect(result.diagnostics).toStrictEqual([]);
+    expect(result.compatible?.factoryCode).toBeDefined();
+    expect(result.compatible?.facts.evaluationSafe).toBe(false);
+    const reference = readEmittedAnalysisReferenceSource(analysis, result);
+
+    expect(reference?.actualCompileResult).toBe(result);
+    expect(reference?.useShape).toBeUndefined();
+    expect(
+      readEmittedManagedFunctionCreationReferences(analysis, result, assetAttemptId),
+    ).toMatchObject({
+      kind: "unproved",
+    });
+  } finally {
+    await session.dispose();
+  }
+}, 180_000);
+
+test("compatible state evidence uses actual client import receivers", async () => {
+  const filename = resolve("managed-state-receivers.tsx");
+  const source = `import * as framework from "hesperia/client";
+import { client as authoredClient } from "hesperia";
+
+export default function Page(receiver: typeof framework) {
+  const alias = framework;
+  const count = alias.state(123);
+  const label = authoredClient.state("ready");
+  receiver.state(false);
+  return <div tabIndex={count()} title={label()} />;
+}`;
+  const session = await openCheckingProject(
+    [{ filename, source }],
+    requestTypingEvidenceCapture({ browserTarget: true }),
+  );
+
+  try {
+    expect(session.result.diagnostics).toStrictEqual([]);
+
+    const analysis = session.analyses.get(filename);
+
+    if (!analysis?.mapOffset) throw new Error("The state fixture has no original checked analysis");
+
+    const mapOffset = analysis.mapOffset;
+    const result = emitAnalysis(analysis, {
+      filename,
+      browserTarget: true,
+      assetAttemptId: "11111111-1111-4111-8111-111111111111",
+      compatible: { identity: "state-receiver-test", revision: "candidate-1" },
+    });
+
+    expect(result.diagnostics).toStrictEqual([]);
+    expect(result.compatible?.factoryCode).toBeDefined();
+
+    const capture = compatibleStateSiteCapture(result);
+
+    expect(capture?.stateValuesComplete).toBe(true);
+    expect(capture?.links).toHaveLength(2);
+
+    const typesByStart = new Map(
+      capture!.links.map((link) => [mapOffset(link.callAnchor!.start), link.valueType]),
+    );
+
+    expect(typesByStart.get(source.indexOf("alias.state(123)"))).toMatchObject({
+      kind: "structural",
+      shape: { kind: "primitive", name: "number" },
+    });
+    expect(typesByStart.get(source.indexOf('authoredClient.state("ready")'))).toMatchObject({
+      kind: "structural",
+      shape: { kind: "primitive", name: "string" },
+    });
+  } finally {
+    await session.dispose();
+  }
+}, 180_000);
+
+test("compatible emission binds an async native import child edge to the production use readers", async () => {
+  const filename = resolve("managed-native-use-page.tsx");
+  const source = `async function loadPart() {
+    return await import("./part.ts");
+  }
+  async function usePart(Reflect: unknown) {
+    return await loadPart();
+  }
+  export default function Page() { return <div />; }`;
+  const options = {
+    filename,
+    browserTarget: true,
+    assetAttemptId: "11111111-1111-4111-8111-111111111111",
+    compatible: { identity: "native-use-test", revision: "candidate-1" },
+  } as const;
+  const session = await openCheckingProject(
+    [
+      { filename, source },
+      { filename: resolve("part.ts"), source: "export const part = 1;" },
+    ],
+    requestTypingEvidenceCapture({ browserTarget: true }),
+  );
+
+  try {
+    expect(session.result.diagnostics).toStrictEqual([]);
+    const analysis = session.analyses.get(filename);
+
+    if (!analysis) throw new Error("The native-use fixture has no original checked analysis");
+
+    const result = emitAnalysis(analysis, options);
+    const captured = readEmittedAnalysisReferenceSource(analysis, result);
+    const factoryCode = result.compatible?.factoryCode;
+    const shape = captured?.useShape;
+
+    expect(result.diagnostics).toStrictEqual([]);
+    expect(factoryCode).toBeDefined();
+    expect(captured).toBeDefined();
+    expect(shape?.complete).toBe(true);
+    expect(shape?.factoryBoundary).toBeDefined();
+    expect(shape?.nativeSites).toHaveLength(1);
+    expect(shape?.qualifiedCalls).toHaveLength(1);
+
+    const boundary = shape!.factoryBoundary!;
+    const scope = readFinalManagedNativeUseFactoryScope(
+      filename,
+      factoryCode!,
+      boundary.factoryName,
+      boundary.portName,
+      boundary.spanName,
+    );
+    const reservations = readFinalManagedNativeUseReservations(filename, factoryCode!);
+    const imports = readFinalManagedImportExpressionSites(filename, factoryCode!);
+    const qualifiedCallInputs = shape!.qualifiedCalls.map((edge) => ({
+      edgeId: edge.edgeId,
+      portName: edge.portName,
+      parentSpanName: edge.parentSpanName,
+      callerName: shape!.callableEntries.find(
+        (callable) => callable.actualSource === edge.actualCaller,
+      )!.name,
+      calleeName: shape!.callableEntries.find(
+        (callable) => callable.actualSource === edge.actualCallee,
+      )!.name,
+    }));
+    const qualifiedCalls = readFinalManagedQualifiedNativeUseCalls(
+      filename,
+      factoryCode!,
+      qualifiedCallInputs,
+    );
+
+    expect(scope).toBeDefined();
+    expect(reservations).toHaveLength(1);
+    expect(reservations![0]!.siteId).toBe(shape!.nativeSites[0]!.siteId);
+    expect(
+      imports?.filter(
+        (site) =>
+          site.byteSpan.start === reservations![0]!.importSpan.start &&
+          site.byteSpan.end === reservations![0]!.importSpan.end,
+      ),
+    ).toHaveLength(1);
+    expect(qualifiedCalls).toHaveLength(1);
+
+    const tampered = factoryCode!.replace(
+      `${boundary.portName}.observe`,
+      `${boundary.portName}.observed`,
+    );
+
+    expect(tampered).not.toBe(factoryCode);
+    expect(readFinalManagedNativeUseReservations(filename, tampered)).toBeUndefined();
+    const invocation = qualifiedCalls![0]!.invocationSpan;
+    const factoryBytes = new TextEncoder().encode(factoryCode!);
+    const invocationStart = new TextDecoder().decode(
+      factoryBytes.subarray(0, invocation.start),
+    ).length;
+    const invocationEnd = new TextDecoder().decode(factoryBytes.subarray(0, invocation.end)).length;
+    const tamperedReflectInvocation = `${factoryCode!.slice(0, invocationStart)}Reflect.apply(() => undefined, void 0, [])${factoryCode!.slice(invocationEnd)}`;
+
+    expect(tamperedReflectInvocation).not.toBe(factoryCode);
+    expect(
+      readFinalManagedQualifiedNativeUseCalls(
+        filename,
+        tamperedReflectInvocation,
+        qualifiedCallInputs,
+      ),
+    ).toBeUndefined();
+
+    const qualifiedCall = qualifiedCalls![0]!;
+    const byteOffsetToCharacter = (offset: number): number =>
+      new TextDecoder("utf-8", { fatal: true }).decode(factoryBytes.subarray(0, offset)).length;
+    const wrapperStart = byteOffsetToCharacter(qualifiedCall.wrapperSpan.start);
+    const wrapperEnd = byteOffsetToCharacter(qualifiedCall.wrapperSpan.end);
+    const markerEnd = byteOffsetToCharacter(qualifiedCall.markerSpan.end);
+    const markerWithExtraDeclarator = `${factoryCode!.slice(0, markerEnd)}, __markerSideEffect = sideEffect()${factoryCode!.slice(markerEnd)}`;
+
+    expect(markerWithExtraDeclarator).not.toBe(factoryCode);
+    expect(
+      readFinalManagedQualifiedNativeUseCalls(
+        filename,
+        markerWithExtraDeclarator,
+        qualifiedCallInputs,
+      ),
+    ).toBeUndefined();
+
+    const wrapperText = factoryCode!.slice(wrapperStart, wrapperEnd);
+    const markerTerminator = wrapperText.indexOf(";", markerEnd - wrapperStart);
+    const declarations = [...wrapperText.matchAll(/\bconst\b/gu)].map((match) => match.index!);
+    const pendingStart = declarations[1] ?? -1;
+    const pendingTerminator = wrapperText.indexOf(";", pendingStart);
+
+    expect(markerTerminator).toBeGreaterThanOrEqual(0);
+    expect(pendingStart).toBeGreaterThan(markerTerminator);
+    expect(pendingTerminator).toBeGreaterThan(pendingStart);
+    const pendingInsert = wrapperStart + pendingTerminator;
+    const pendingWithExtraDeclarator = `${factoryCode!.slice(0, pendingInsert)}, __pendingSideEffect = sideEffect()${factoryCode!.slice(pendingInsert)}`;
+
+    expect(pendingWithExtraDeclarator).not.toBe(factoryCode);
+    expect(
+      readFinalManagedQualifiedNativeUseCalls(
+        filename,
+        pendingWithExtraDeclarator,
+        qualifiedCallInputs,
+      ),
+    ).toBeUndefined();
+  } finally {
+    await session.dispose();
+  }
+}, 180_000);
+
+test("qualified child use is incomplete when callee parameters can run authored code before body entry", async () => {
+  const filename = resolve("managed-native-use-effectful-parameter.tsx");
+  const source = `async function loadPart({ x }: { x: unknown }) {
+    return await import("./part.ts");
+  }
+  async function usePart(value: { x: unknown }) {
+    return await loadPart(value);
+  }
+  export default function Page() { return <div />; }`;
+  const options = {
+    filename,
+    browserTarget: true,
+    assetAttemptId: "11111111-1111-4111-8111-111111111111",
+    compatible: { identity: "native-use-test", revision: "effectful-parameter" },
+  } as const;
+  const session = await openCheckingProject(
+    [
+      { filename, source },
+      { filename: resolve("part.ts"), source: "export const part = 1;" },
+    ],
+    requestTypingEvidenceCapture({ browserTarget: true }),
+  );
+
+  try {
+    expect(session.result.diagnostics).toStrictEqual([]);
+    const analysis = session.analyses.get(filename);
+
+    if (!analysis) throw new Error("The native-use fixture has no original checked analysis");
+
+    const result = emitAnalysis(analysis, options);
+    const captured = readEmittedAnalysisReferenceSource(analysis, result);
+
+    expect(result.diagnostics).toStrictEqual([]);
+    expect(result.compatible?.factoryCode).toBeDefined();
+    expect(captured).toBeDefined();
+    expect(captured?.useShape?.complete).toBe(false);
+    expect(captured?.useShape?.unprovedReasons).toContain(
+      "A native-use callable has parameter initialization that may run authored code before body entry.",
+    );
+  } finally {
+    await session.dispose();
+  }
+}, 180_000);

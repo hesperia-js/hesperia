@@ -60,7 +60,7 @@ interface AsyncFixture {
   readonly refusedChildBodies: number;
   readonly recovery: RecoverySnapshot;
 
-  dispose(): void;
+  dispose(): Promise<void>;
 }
 
 interface RecoverySnapshot {
@@ -69,11 +69,19 @@ interface RecoverySnapshot {
   readonly outsideBodies: number;
   readonly probeReady: boolean;
   readonly errors: readonly string[];
+  readonly errorDetails: readonly {
+    readonly name: string;
+    readonly message: string;
+    readonly isDOMException: boolean;
+    readonly aggregateErrors: readonly unknown[];
+    readonly cause?: unknown;
+  }[];
   readonly lifecycle: {
     readonly parentEffects: number;
     readonly childEffects: number;
     readonly parentDisposals: number;
     readonly childDisposals: number;
+    readonly tableRowDisposals: number;
     readonly outsideEffects: number;
     readonly probeHandlerCalls: number;
     readonly probeHandlerFaults: number;
@@ -81,6 +89,110 @@ interface RecoverySnapshot {
     readonly probeTaskRuns: number;
     readonly probeTaskFaults: number;
     readonly probeTaskFaultKind: string;
+  };
+}
+
+interface NativeTableReentrySnapshot {
+  readonly armed: boolean;
+  readonly callbackCount: number;
+  readonly lastEventOrdinal: number;
+  readonly callbackEventOrdinal: number;
+  readonly callbackDuringMove: boolean;
+  readonly callbackInSetterStack: boolean;
+  readonly moveActive: boolean;
+  readonly moveReturned: boolean;
+  readonly callbackFrameMatches: boolean;
+  readonly callbackRowMatches: boolean;
+  readonly callbackTableConnected: boolean;
+  readonly callbackRowConnected: boolean;
+  readonly callbackRowParentMatchesOriginal: boolean;
+  readonly callbackRowInTable: boolean;
+  readonly callbackRowParentName: string | null;
+  readonly callbackRowText: string | null;
+  readonly callbackParentBodies: number;
+  readonly callbackParentDisposals: number;
+  readonly callbackRowDisposals: number;
+  readonly resetId: number | null;
+}
+
+interface NativeDisposalObservation {
+  readonly callbackCount: number;
+  readonly callbackEventOrdinal: number;
+  readonly callbackDuringMove: boolean;
+  readonly callbackInSetterStack: boolean;
+  readonly moveActive: boolean;
+  readonly moveReturned: boolean;
+  readonly settlementSentinelRan: boolean;
+  readonly ownerDisposalStarted: boolean;
+  readonly tablePresent: boolean;
+}
+
+interface NativeDOMTraceReference {
+  readonly id: number | null;
+  readonly role: string | null;
+  readonly kind: string;
+  readonly primitive?: string | number | boolean | null;
+}
+
+interface NativeDOMTraceEvent {
+  readonly sequence: number;
+  readonly kind: string;
+  readonly method?: "appendChild" | "insertBefore" | "removeChild";
+  readonly callId?: number;
+  readonly receiver?: NativeDOMTraceReference;
+  readonly args?: readonly NativeDOMTraceReference[];
+  readonly result?: NativeDOMTraceReference;
+  readonly error?: {
+    readonly id: number | null;
+    readonly detail: {
+      readonly name: string;
+      readonly message: string;
+      readonly isDOMException: boolean;
+      readonly aggregateErrors: readonly unknown[];
+      readonly cause?: unknown;
+    };
+  };
+  readonly eventOrdinal?: number;
+  readonly activeCallIds: readonly number[];
+  readonly pagehideStack: readonly number[];
+}
+
+interface NativeDOMTraceSnapshot {
+  readonly targets: readonly { readonly role: string; readonly id: number | null }[];
+  readonly events: readonly NativeDOMTraceEvent[];
+}
+
+interface AsyncNativeDisposalControl {
+  arm(): boolean;
+
+  schedulerSettled(): Promise<void>;
+
+  ownerDisposalJoin(): Promise<void>;
+
+  armNativeTrace(): void;
+
+  beginNativeSetterTrace(): boolean;
+
+  endNativeSetterTrace(): void;
+
+  nativeTraceSnapshot(): NativeDOMTraceSnapshot;
+
+  restoreNativeTrace(): void;
+
+  snapshot(): {
+    readonly disposalMode: boolean;
+    readonly ownerDisposalStarted: boolean;
+    readonly schedulerSettledCaptured: boolean;
+    readonly callback: NativeTableReentrySnapshot;
+    readonly ownerDisposalObservation: NativeDisposalObservation | undefined;
+    readonly schedulerObservation: NativeDisposalObservation | undefined;
+    readonly errors: readonly {
+      readonly name: string;
+      readonly message: string;
+      readonly isDOMException: boolean;
+      readonly aggregateErrors: readonly unknown[];
+      readonly cause?: unknown;
+    }[];
   };
 }
 
@@ -113,6 +225,31 @@ interface AsyncRecoveryControl {
   probeDisposedViewSource(name: string): { readonly threw: boolean; readonly kind?: string };
 
   probeStaleAccessor(name: string): { readonly threw: boolean; readonly kind?: string };
+
+  armNativeTableReentry(): boolean;
+
+  armNativeLatestPlan(): boolean;
+
+  nativeTableReentrySnapshot(): NativeTableReentrySnapshot;
+
+  nativeResetSettled(): Promise<void>;
+
+  nativeResetSnapshot(): {
+    readonly schedulerSettledCaptured: boolean;
+    readonly observation?: {
+      readonly callbackDuringMove: boolean;
+      readonly callbackInSetterStack: boolean;
+      readonly moveActive: boolean;
+      readonly moveReturned: boolean;
+      readonly settlementSentinelRan: boolean;
+      readonly tablePresent: boolean;
+      readonly rowOrder: readonly string[];
+      readonly sameFrame: boolean;
+    };
+    readonly errors: readonly unknown[];
+  };
+
+  settled(): Promise<void>;
 }
 
 interface AsyncCacheControl {
@@ -306,23 +443,153 @@ test("reset recovers consumed async sources and leaves unrelated rendered owners
     outsideBodies: 1,
     probeReady: true,
     errors: [],
+    errorDetails: [],
     lifecycle: {
       parentEffects: 1,
       childEffects: 1,
       outsideEffects: 1,
       parentDisposals: 0,
       childDisposals: 0,
+      tableRowDisposals: 0,
       probeHandlerCalls: 0,
       probeTaskRuns: 0,
     },
   });
 
+  await expect(
+    page.frameLocator('iframe[name="recovery-native-frame"]').locator("html"),
+  ).toHaveAttribute("data-recovery-embed-ready", "true");
+
+  const originalNativeTable = await page.locator("#recovery-native-table").elementHandle();
+  const originalNativeFrame = await page
+    .locator('iframe[name="recovery-native-frame"]')
+    .elementHandle();
+  const originalNativeFrameRow = await page.locator("#recovery-native-row-frame").elementHandle();
+
+  if (!originalNativeTable || !originalNativeFrame || !originalNativeFrameRow)
+    throw new Error("The recovery native table, frame, or frame row is missing");
+
+  await page.locator("#recovery-native-row-local-frame").click();
+  await expect(page.locator("#recovery-native-row-local-frame")).toHaveText("frame:1");
+
+  expect(
+    await page.evaluate(() =>
+      (
+        globalThis as unknown as { asyncRecoveryControl: AsyncRecoveryControl }
+      ).asyncRecoveryControl.armNativeTableReentry(),
+    ),
+  ).toBe(true);
+
   const parentB = waitForRequest("parent:2");
   const childB = waitForRequest("child:2");
-  const resetB = await page.evaluate(() =>
+
+  await page.evaluate(() =>
+    (
+      globalThis as unknown as { asyncNativeDisposalControl: AsyncNativeDisposalControl }
+    ).asyncNativeDisposalControl.armNativeTrace(),
+  );
+  let resetTrace: NativeDOMTraceSnapshot | undefined;
+
+  try {
+    await page.locator("#recovery-native-table-reorder").click();
+    resetTrace = await page.evaluate(() =>
+      (
+        globalThis as unknown as { asyncNativeDisposalControl: AsyncNativeDisposalControl }
+      ).asyncNativeDisposalControl.nativeTraceSnapshot(),
+    );
+  } finally {
+    await page.evaluate(() =>
+      (
+        globalThis as unknown as { asyncNativeDisposalControl: AsyncNativeDisposalControl }
+      ).asyncNativeDisposalControl.restoreNativeTrace(),
+    );
+  }
+
+  const resetPagehide = resetTrace?.events.find((event) => event.kind === "pagehide-enter");
+  const resetCallId = resetPagehide?.activeCallIds.at(-1);
+  const resetCallEnter = resetTrace?.events.find(
+    (event) => event.kind === "native-enter" && event.callId === resetCallId,
+  );
+  const resetCallExit = resetTrace?.events.find(
+    (event) =>
+      (event.kind === "native-return" || event.kind === "native-throw") &&
+      event.callId === resetCallId,
+  );
+
+  expect(resetCallId).toBeDefined();
+  expect(
+    resetCallEnter &&
+      resetPagehide &&
+      resetCallExit &&
+      resetCallEnter.sequence < resetPagehide.sequence &&
+      resetPagehide.sequence < resetCallExit.sequence,
+  ).toBe(true);
+  expect(
+    [resetCallEnter?.receiver, ...(resetCallEnter?.args ?? [])].some((reference) =>
+      ["table", "row", "row-parent", "frame"].includes(reference?.role ?? ""),
+    ),
+  ).toBe(true);
+
+  const nativeReentry = await page.evaluate(() =>
     (
       globalThis as unknown as { asyncRecoveryControl: AsyncRecoveryControl }
-    ).asyncRecoveryControl.beginReset("bridge"),
+    ).asyncRecoveryControl.nativeTableReentrySnapshot(),
+  );
+
+  expect(nativeReentry).toMatchObject({
+    armed: true,
+    callbackCount: expect.any(Number),
+    lastEventOrdinal: expect.any(Number),
+    callbackEventOrdinal: 1,
+    callbackDuringMove: true,
+    callbackInSetterStack: true,
+    callbackFrameMatches: true,
+    callbackRowMatches: true,
+    callbackTableConnected: true,
+    callbackRowConnected: false,
+    callbackRowParentMatchesOriginal: false,
+    callbackRowInTable: false,
+    callbackRowText: expect.stringContaining("frame:1"),
+    moveReturned: true,
+    callbackParentBodies: 1,
+    callbackParentDisposals: 0,
+    callbackRowDisposals: 0,
+    resetId: expect.any(Number),
+  });
+
+  expect(nativeReentry.callbackCount).toBeGreaterThan(0);
+
+  expect(nativeReentry.callbackCount).toBe(nativeReentry.lastEventOrdinal);
+
+  if (typeof nativeReentry.resetId !== "number")
+    throw new Error("The native frame callback did not start the bridge reset");
+
+  const resetB = nativeReentry.resetId;
+
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        (
+          globalThis as unknown as { asyncRecoveryControl: AsyncRecoveryControl }
+        ).asyncRecoveryControl.nativeResetSnapshot(),
+      ),
+    )
+    .toMatchObject({
+      schedulerSettledCaptured: true,
+      observation: {
+        callbackDuringMove: true,
+        callbackInSetterStack: true,
+        moveActive: false,
+        moveReturned: true,
+        settlementSentinelRan: true,
+        tablePresent: false,
+      },
+      errors: [],
+    });
+  await page.evaluate(() =>
+    (
+      globalThis as unknown as { asyncRecoveryControl: AsyncRecoveryControl }
+    ).asyncRecoveryControl.nativeResetSettled(),
   );
   const [heldParentB, heldChildB] = await Promise.all([parentB, childB]);
 
@@ -450,6 +717,7 @@ test("reset recovers consumed async sources and leaves unrelated rendered owners
       outsideEffects: 1,
       parentDisposals: 1,
       childDisposals: 1,
+      tableRowDisposals: 2,
       probeHandlerCalls: 1,
       probeHandlerFaults: 1,
       probeHandlerFaultKind: "query-reset-unavailable",
@@ -519,6 +787,28 @@ test("reset recovers consumed async sources and leaves unrelated rendered owners
 
   await expect(page.locator("#recovery-child-local")).toHaveText("child:0");
 
+  await page.evaluate(async () =>
+    (
+      globalThis as unknown as { asyncRecoveryControl: AsyncRecoveryControl }
+    ).asyncRecoveryControl.settled(),
+  );
+
+  await expect(
+    page.frameLocator('iframe[name="recovery-native-frame"]').locator("html"),
+  ).toHaveAttribute("data-recovery-embed-ready", "true");
+
+  const currentNativeRows = await page
+    .locator("#recovery-native-table")
+    .evaluate((table) => Array.from(table.querySelectorAll("tr"), (row) => row.id));
+
+  expect(currentNativeRows).toEqual(["recovery-native-row-frame", "recovery-native-row-sibling"]);
+
+  expect(await originalNativeTable.evaluate((node) => node.isConnected)).toBe(false);
+
+  expect(await originalNativeFrame.evaluate((node) => node.isConnected)).toBe(false);
+
+  expect(await originalNativeFrameRow.evaluate((node) => node.isConnected)).toBe(false);
+
   const recovered = await page.evaluate(
     () => (globalThis as unknown as { asyncFixture: AsyncFixture }).asyncFixture.recovery,
   );
@@ -529,12 +819,14 @@ test("reset recovers consumed async sources and leaves unrelated rendered owners
     outsideBodies: 1,
     probeReady: true,
     errors: [],
+    errorDetails: [],
     lifecycle: {
       parentEffects: 2,
       childEffects: 2,
       outsideEffects: 1,
       parentDisposals: 1,
       childDisposals: 1,
+      tableRowDisposals: 2,
       probeHandlerCalls: 1,
       probeHandlerFaults: 1,
       probeHandlerFaultKind: "query-reset-unavailable",
@@ -718,6 +1010,14 @@ test("reset recovers consumed async sources and leaves unrelated rendered owners
 
   expect(failedRecovery.errors).toContain("fresh child refresh failed");
 
+  expect(failedRecovery.errorDetails).toContainEqual(
+    expect.objectContaining({
+      name: "Error",
+      message: "fresh child refresh failed",
+      isDOMException: false,
+    }),
+  );
+
   expect(
     await page.evaluate(() =>
       (
@@ -737,4 +1037,483 @@ test("reset recovers consumed async sources and leaves unrelated rendered owners
   );
 
   await captureAsyncPageCoverage(page, browserCssCoverageOwnerIds.asyncRecovery);
+});
+
+test("a native table callback settles only after its latest row plan is installed", async ({
+  page,
+}) => {
+  await page.route("**/api/async-recovery/**", async (route) => {
+    const name = new URL(route.request().url()).pathname.split("/").pop() ?? "unknown";
+
+    await route.fulfill({ json: { value: "latest-" + name } });
+  });
+  await page.goto("/async?reset=1");
+  await expect(page.locator("html")).toHaveAttribute("data-ready", "true");
+  await expect(page.locator("#recovery-parent-value")).toHaveText("latest-parent");
+  await expect(page.locator("#recovery-child-value")).toHaveText("latest-child");
+  await expect(
+    page.frameLocator('iframe[name="recovery-native-frame"]').locator("html"),
+  ).toHaveAttribute("data-recovery-embed-ready", "true");
+  await page.evaluate(() =>
+    (
+      globalThis as unknown as { asyncRecoveryControl: AsyncRecoveryControl }
+    ).asyncRecoveryControl.settled(),
+  );
+  await page.locator("#recovery-native-row-local-frame").click();
+  const frame = await page.locator('iframe[name="recovery-native-frame"]').elementHandle();
+
+  if (!frame) throw new Error("The recovery frame is missing");
+  expect(
+    await page.evaluate(() =>
+      (
+        globalThis as unknown as { asyncRecoveryControl: AsyncRecoveryControl }
+      ).asyncRecoveryControl.armNativeLatestPlan(),
+    ),
+  ).toBe(true);
+  await page.evaluate(() =>
+    (
+      globalThis as unknown as { asyncNativeDisposalControl: AsyncNativeDisposalControl }
+    ).asyncNativeDisposalControl.armNativeTrace(),
+  );
+  let trace: NativeDOMTraceSnapshot | undefined;
+
+  try {
+    await page.locator("#recovery-native-table-reorder").click();
+    trace = await page.evaluate(() =>
+      (
+        globalThis as unknown as { asyncNativeDisposalControl: AsyncNativeDisposalControl }
+      ).asyncNativeDisposalControl.nativeTraceSnapshot(),
+    );
+  } finally {
+    await page.evaluate(() =>
+      (
+        globalThis as unknown as { asyncNativeDisposalControl: AsyncNativeDisposalControl }
+      ).asyncNativeDisposalControl.restoreNativeTrace(),
+    );
+  }
+
+  const pagehide = trace?.events.find((event) => event.kind === "pagehide-enter");
+  const callId = pagehide?.activeCallIds.at(-1);
+  const enter = trace?.events.find(
+    (event) => event.kind === "native-enter" && event.callId === callId,
+  );
+  const exit = trace?.events.find(
+    (event) => event.kind === "native-return" && event.callId === callId,
+  );
+
+  expect(callId).toBeDefined();
+  expect(
+    enter &&
+      pagehide &&
+      exit &&
+      enter.sequence < pagehide.sequence &&
+      pagehide.sequence < exit.sequence,
+  ).toBe(true);
+  expect(
+    [enter?.receiver, ...(enter?.args ?? [])].some((reference) =>
+      ["table", "row", "row-parent", "frame"].includes(reference?.role ?? ""),
+    ),
+  ).toBe(true);
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        (
+          globalThis as unknown as { asyncRecoveryControl: AsyncRecoveryControl }
+        ).asyncRecoveryControl.nativeResetSnapshot(),
+      ),
+    )
+    .toMatchObject({
+      schedulerSettledCaptured: true,
+      observation: {
+        callbackDuringMove: true,
+        callbackInSetterStack: true,
+        moveActive: false,
+        moveReturned: true,
+        settlementSentinelRan: true,
+        tablePresent: true,
+        rowOrder: [
+          "recovery-native-row-sibling",
+          "recovery-native-row-added",
+          "recovery-native-row-frame",
+        ],
+        sameFrame: true,
+      },
+      errors: [],
+    });
+  await page.evaluate(() =>
+    (
+      globalThis as unknown as { asyncRecoveryControl: AsyncRecoveryControl }
+    ).asyncRecoveryControl.nativeResetSettled(),
+  );
+  expect(
+    await page.evaluate(
+      (node) => node === document.querySelector('iframe[name="recovery-native-frame"]'),
+      frame,
+    ),
+  ).toBe(true);
+  await expect(page.locator("#recovery-native-row-local-frame")).toHaveText("frame:1");
+  expect(
+    (
+      await page.evaluate(
+        () => (globalThis as unknown as { asyncFixture: AsyncFixture }).asyncFixture.recovery,
+      )
+    ).errors,
+  ).toEqual([]);
+  await page.evaluate(() =>
+    (globalThis as unknown as { asyncFixture: AsyncFixture }).asyncFixture.dispose(),
+  );
+});
+
+test("an in-flight native table disposal joins the actual recovery runtime", async ({ page }) => {
+  await page.route("**/api/async-recovery/**", async (route) => {
+    const name = new URL(route.request().url()).pathname.split("/").pop() ?? "unknown";
+
+    await route.fulfill({ json: { value: "settled-" + name } });
+  });
+
+  await page.goto("/async?reset=1");
+
+  await expect(page.locator("html")).toHaveAttribute("data-ready", "true");
+  await expect(page.locator("#recovery-parent-value")).toHaveText("settled-parent");
+  await expect(page.locator("#recovery-child-value")).toHaveText("settled-child");
+  await expect(
+    page.frameLocator('iframe[name="recovery-native-frame"]').locator("html"),
+  ).toHaveAttribute("data-recovery-embed-ready", "true");
+
+  await page.evaluate(async () =>
+    (
+      globalThis as unknown as { asyncRecoveryControl: AsyncRecoveryControl }
+    ).asyncRecoveryControl.settled(),
+  );
+
+  await page.locator("#recovery-native-row-local-frame").click();
+  await expect(page.locator("#recovery-native-row-local-frame")).toHaveText("frame:1");
+
+  expect(
+    await page.evaluate(() =>
+      (
+        globalThis as unknown as { asyncNativeDisposalControl: AsyncNativeDisposalControl }
+      ).asyncNativeDisposalControl.arm(),
+    ),
+  ).toBe(true);
+
+  await page.locator("#recovery-native-table-reorder").click();
+
+  await expect
+    .poll(async () => {
+      const snapshot = await page.evaluate(() =>
+        (
+          globalThis as unknown as { asyncNativeDisposalControl: AsyncNativeDisposalControl }
+        ).asyncNativeDisposalControl.snapshot(),
+      );
+
+      return snapshot.callback.callbackCount;
+    })
+    .toBeGreaterThan(0);
+
+  const entered = await page.evaluate(() =>
+    (
+      globalThis as unknown as { asyncNativeDisposalControl: AsyncNativeDisposalControl }
+    ).asyncNativeDisposalControl.snapshot(),
+  );
+
+  await page.evaluate(async () =>
+    (
+      globalThis as unknown as { asyncNativeDisposalControl: AsyncNativeDisposalControl }
+    ).asyncNativeDisposalControl.schedulerSettled(),
+  );
+
+  const settled = await page.evaluate(() =>
+    (
+      globalThis as unknown as { asyncNativeDisposalControl: AsyncNativeDisposalControl }
+    ).asyncNativeDisposalControl.snapshot(),
+  );
+
+  await page.evaluate(async () =>
+    (
+      globalThis as unknown as { asyncNativeDisposalControl: AsyncNativeDisposalControl }
+    ).asyncNativeDisposalControl.ownerDisposalJoin(),
+  );
+
+  const disposed = await page.evaluate(() =>
+    (
+      globalThis as unknown as { asyncNativeDisposalControl: AsyncNativeDisposalControl }
+    ).asyncNativeDisposalControl.snapshot(),
+  );
+
+  expect({
+    disposalMode: disposed.disposalMode,
+    ownerDisposalStarted: disposed.ownerDisposalStarted,
+    schedulerSettledCaptured: disposed.schedulerSettledCaptured,
+    callbackCount: entered.callback.callbackCount,
+    callbackMatchesEventCount: entered.callback.callbackCount === entered.callback.lastEventOrdinal,
+    finalCallbackCount: disposed.callback.callbackCount,
+    finalCallbackMatchesEventCount:
+      disposed.callback.callbackCount === disposed.callback.lastEventOrdinal,
+    callback: entered.callback,
+    schedulerObservation: settled.schedulerObservation,
+    ownerDisposalObservation: disposed.ownerDisposalObservation,
+    errors: disposed.errors,
+  }).toMatchObject({
+    disposalMode: true,
+    ownerDisposalStarted: true,
+    schedulerSettledCaptured: true,
+    callbackCount: expect.any(Number),
+    callbackMatchesEventCount: true,
+    finalCallbackCount: expect.any(Number),
+    finalCallbackMatchesEventCount: true,
+    callback: {
+      callbackDuringMove: true,
+      callbackInSetterStack: true,
+      callbackFrameMatches: true,
+      callbackRowMatches: true,
+      callbackTableConnected: true,
+      callbackRowConnected: false,
+      callbackRowParentMatchesOriginal: false,
+      callbackRowInTable: false,
+      callbackRowText: expect.stringContaining("frame:1"),
+      callbackParentBodies: 1,
+      callbackParentDisposals: 0,
+      callbackRowDisposals: 0,
+      moveReturned: true,
+    },
+    schedulerObservation: {
+      callbackDuringMove: true,
+      callbackInSetterStack: true,
+      moveActive: false,
+      moveReturned: true,
+      settlementSentinelRan: true,
+      ownerDisposalStarted: true,
+      tablePresent: false,
+    },
+    ownerDisposalObservation: {
+      callbackDuringMove: true,
+      callbackInSetterStack: true,
+      moveReturned: true,
+      ownerDisposalStarted: true,
+      tablePresent: false,
+    },
+    errors: [],
+  });
+
+  await expect(page.locator("#recovery-native-table")).toHaveCount(0);
+
+  const recovery = await page.evaluate(
+    () => (globalThis as unknown as { asyncFixture: AsyncFixture }).asyncFixture.recovery,
+  );
+
+  expect(recovery.lifecycle).toMatchObject({
+    parentDisposals: 1,
+    tableRowDisposals: 2,
+  });
+  expect(recovery.errors).toEqual([]);
+  expect(recovery.errorDetails).toEqual([]);
+
+  await page.evaluate(async () =>
+    (globalThis as unknown as { asyncFixture: AsyncFixture }).asyncFixture.dispose(),
+  );
+});
+
+test("native Node calls bracket the real Embed pagehide during row movement", async ({ page }) => {
+  await page.route("**/api/async-recovery/**", async (route) => {
+    const name = new URL(route.request().url()).pathname.split("/").pop() ?? "unknown";
+
+    await route.fulfill({ json: { value: "trace-" + name } });
+  });
+
+  await page.goto("/async?reset=1");
+
+  await expect(page.locator("html")).toHaveAttribute("data-ready", "true");
+  await expect(page.locator("#recovery-parent-value")).toHaveText("trace-parent");
+  await expect(page.locator("#recovery-child-value")).toHaveText("trace-child");
+  await expect(
+    page.frameLocator('iframe[name="recovery-native-frame"]').locator("html"),
+  ).toHaveAttribute("data-recovery-embed-ready", "true");
+
+  await page.evaluate(async () =>
+    (
+      globalThis as unknown as { asyncRecoveryControl: AsyncRecoveryControl }
+    ).asyncRecoveryControl.settled(),
+  );
+
+  await page.locator("#recovery-native-row-local-frame").click();
+  await expect(page.locator("#recovery-native-row-local-frame")).toHaveText("frame:1");
+
+  expect(
+    await page.evaluate(() =>
+      (
+        globalThis as unknown as { asyncNativeDisposalControl: AsyncNativeDisposalControl }
+      ).asyncNativeDisposalControl.arm(),
+    ),
+  ).toBe(true);
+
+  let entered: ReturnType<AsyncNativeDisposalControl["snapshot"]> | undefined;
+  let settled: ReturnType<AsyncNativeDisposalControl["snapshot"]> | undefined;
+  let disposed: ReturnType<AsyncNativeDisposalControl["snapshot"]> | undefined;
+  let nativeTrace: NativeDOMTraceSnapshot | undefined;
+
+  await page.evaluate(() =>
+    (
+      globalThis as unknown as { asyncNativeDisposalControl: AsyncNativeDisposalControl }
+    ).asyncNativeDisposalControl.armNativeTrace(),
+  );
+
+  try {
+    await page.locator("#recovery-native-table-reorder").click();
+
+    await expect
+      .poll(async () => {
+        const snapshot = await page.evaluate(() =>
+          (
+            globalThis as unknown as {
+              asyncNativeDisposalControl: AsyncNativeDisposalControl;
+            }
+          ).asyncNativeDisposalControl.snapshot(),
+        );
+
+        return snapshot.callback.callbackCount;
+      })
+      .toBeGreaterThan(0);
+
+    entered = await page.evaluate(() =>
+      (
+        globalThis as unknown as { asyncNativeDisposalControl: AsyncNativeDisposalControl }
+      ).asyncNativeDisposalControl.snapshot(),
+    );
+
+    await page.evaluate(async () =>
+      (
+        globalThis as unknown as { asyncNativeDisposalControl: AsyncNativeDisposalControl }
+      ).asyncNativeDisposalControl.schedulerSettled(),
+    );
+
+    settled = await page.evaluate(() =>
+      (
+        globalThis as unknown as { asyncNativeDisposalControl: AsyncNativeDisposalControl }
+      ).asyncNativeDisposalControl.snapshot(),
+    );
+
+    await page.evaluate(async () =>
+      (
+        globalThis as unknown as { asyncNativeDisposalControl: AsyncNativeDisposalControl }
+      ).asyncNativeDisposalControl.ownerDisposalJoin(),
+    );
+
+    disposed = await page.evaluate(() =>
+      (
+        globalThis as unknown as { asyncNativeDisposalControl: AsyncNativeDisposalControl }
+      ).asyncNativeDisposalControl.snapshot(),
+    );
+  } finally {
+    try {
+      nativeTrace = await page.evaluate(() =>
+        (
+          globalThis as unknown as { asyncNativeDisposalControl: AsyncNativeDisposalControl }
+        ).asyncNativeDisposalControl.nativeTraceSnapshot(),
+      );
+    } finally {
+      await page.evaluate(() =>
+        (
+          globalThis as unknown as { asyncNativeDisposalControl: AsyncNativeDisposalControl }
+        ).asyncNativeDisposalControl.restoreNativeTrace(),
+      );
+    }
+
+    if (nativeTrace)
+      await test.info().attach("native-dom-call-trace", {
+        body: JSON.stringify(nativeTrace, null, 2),
+        contentType: "application/json",
+      });
+  }
+
+  const pagehideEnter = nativeTrace?.events.find((event) => event.kind === "pagehide-enter");
+  const activeCallIds = pagehideEnter?.activeCallIds ?? [];
+  const activeCallId = activeCallIds[activeCallIds.length - 1];
+  const nativeCallEnter = nativeTrace?.events.find(
+    (event) => event.kind === "native-enter" && event.callId === activeCallId,
+  );
+  const nativeCallExit = nativeTrace?.events.find(
+    (event) =>
+      (event.kind === "native-return" || event.kind === "native-throw") &&
+      event.callId === activeCallId,
+  );
+  const nativeCallReferences = [nativeCallEnter?.receiver, ...(nativeCallEnter?.args ?? [])];
+  const nativeCallTouchesTarget = nativeCallReferences.some((reference) =>
+    ["table", "row", "row-parent", "frame"].includes(reference?.role ?? ""),
+  );
+  const nativeCallBracketsCallback = Boolean(
+    nativeCallEnter &&
+    pagehideEnter &&
+    nativeCallExit &&
+    nativeCallEnter.sequence < pagehideEnter.sequence &&
+    pagehideEnter.sequence < nativeCallExit.sequence,
+  );
+
+  expect({
+    callback: entered?.callback,
+    schedulerObservation: settled?.schedulerObservation,
+    ownerDisposalObservation: disposed?.ownerDisposalObservation,
+    nativeTrace,
+    nativeCallEnter,
+    pagehideEnter,
+    nativeCallExit,
+    nativeCallTouchesTarget,
+    nativeCallBracketsCallback,
+  }).toMatchObject({
+    callback: {
+      callbackDuringMove: true,
+      callbackInSetterStack: true,
+      callbackFrameMatches: true,
+      callbackRowMatches: true,
+      callbackRowConnected: false,
+    },
+    schedulerObservation: {
+      callbackInSetterStack: true,
+      ownerDisposalStarted: true,
+    },
+    ownerDisposalObservation: {
+      moveReturned: true,
+      ownerDisposalStarted: true,
+      tablePresent: false,
+    },
+    nativeTrace: {
+      targets: expect.arrayContaining([
+        expect.objectContaining({ role: "table" }),
+        expect.objectContaining({ role: "frame" }),
+        expect.objectContaining({ role: "row" }),
+        expect.objectContaining({ role: "row-parent" }),
+      ]),
+      events: expect.arrayContaining([
+        expect.objectContaining({
+          kind: "native-enter",
+          method: expect.stringMatching(/^(appendChild|insertBefore|removeChild)$/),
+        }),
+        expect.objectContaining({ kind: "pagehide-enter" }),
+        expect.objectContaining({
+          kind: expect.stringMatching(/^native-(return|throw)$/),
+        }),
+      ]),
+    },
+    pagehideEnter: {
+      kind: "pagehide-enter",
+      eventOrdinal: expect.any(Number),
+      activeCallIds: expect.arrayContaining([expect.any(Number)]),
+    },
+    nativeCallEnter: {
+      method: expect.stringMatching(/^(appendChild|insertBefore|removeChild)$/),
+      receiver: expect.objectContaining({ id: expect.any(Number) }),
+      args: expect.arrayContaining([expect.objectContaining({ id: expect.any(Number) })]),
+    },
+    nativeCallExit: {
+      callId: activeCallId,
+    },
+    nativeCallTouchesTarget: true,
+    nativeCallBracketsCallback: true,
+  });
+
+  await expect(page.locator("#recovery-native-table")).toHaveCount(0);
+
+  await page.evaluate(async () =>
+    (globalThis as unknown as { asyncFixture: AsyncFixture }).asyncFixture.dispose(),
+  );
 });

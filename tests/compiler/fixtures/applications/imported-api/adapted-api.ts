@@ -5,6 +5,8 @@ export const queryResolvers = [];
 
 export const saveCalls = [];
 
+export const inputlessSaveCalls: { readonly input: void; readonly aborted: boolean }[] = [];
+
 export const activeTasks = [];
 
 export const listResolvers: ((value: string) => void)[] = [];
@@ -62,6 +64,12 @@ const list = createQuery({
   fetch: () => new Promise<string>((resolve) => listResolvers.push(resolve)),
 });
 
+const listOverride = createQuery({
+  name: "fixture.list-override",
+  key: () => "fixture.list-override",
+  fetch: async () => "fetched override",
+});
+
 const optionLike = createQuery({
   name: "fixture.option-like",
   key: (input: { readonly revalidateAfterMs: string }) =>
@@ -102,9 +110,35 @@ const save = createMutation({
   affects: [],
 });
 
+const saveInputless = createMutation<void, string>({
+  name: "fixture.save-inputless",
+  run: async (input, { abortSignal }) => {
+    inputlessSaveCalls.push({ input, aborted: abortSignal.aborted });
+
+    return "saved";
+  },
+  affects: [],
+});
+
+const saveOverlap = createMutation({
+  name: "fixture.save-overlap",
+  run: async (input: { readonly abortSignal: AbortSignal }) => input.abortSignal.aborted,
+  affects: [],
+});
+
 export const contract = defineContract({
   namespace: "fixture",
-  operations: { user: { get: user }, list, optionLike, overlap, optionalInput, save },
+  operations: {
+    user: { get: user },
+    list,
+    listOverride,
+    optionLike,
+    overlap,
+    optionalInput,
+    save,
+    saveInputless,
+    saveOverlap,
+  },
 });
 
 export const graph = createGraph({ contract });

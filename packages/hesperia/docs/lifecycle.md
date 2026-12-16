@@ -8,10 +8,11 @@ A cleanup callback can return a native Promise. Hesperia observes that Promise
 and retains its rejection as a cleanup failure. Primitive return values are
 ignored. An object or function that cannot be observed by the native Promise
 operation produces a cleanup-observation fault. Hesperia does not read its
-`then` property or retry the callback.
+`then` property or retry the callback. In a native server request, Hesperia records
+that cleanup as incomplete because the work may still be running.
 
-When you explicitly mount an application, the returned `MountedApplication`
-provides two disposal methods:
+When you mount an application, the returned `MountedApplication` gives you two ways
+to dispose of it.
 
 - `dispose()` revokes the application immediately and returns a Promise that
   joins its owned cleanup. If it starts disposal, the Promise rejects with an
@@ -23,8 +24,8 @@ provides two disposal methods:
   `dispose()` joins the same cleanup outcome without running callbacks again.
 
 The first method called determines how failures are reported. Neither method
-runs a final render or effect pass. `settled()` continues to wait for rendering
-and effects; use `dispose()` to wait for cleanup.
+runs a final render or effect pass. `settled()` waits for rendering and effects.
+Use `dispose()` to wait for cleanup.
 
 Owner-bound state writes are revoked when disposal begins, including writes
 attempted after an `await` in a cleanup callback. Effect cleanup retains its

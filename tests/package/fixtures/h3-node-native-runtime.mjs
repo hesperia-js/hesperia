@@ -1,0 +1,630 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { readFile, realpath } from "node:fs/promises";
+import http from "node:http";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { H3 } from "h3";
+import { NodeResponse } from "srvx/node";
+import { createTargetedHost, readTargetedBuild } from "@hesperia/hosting";
+import { createH3NodeHostServer } from "@hesperia/hosting/h3/node";
+
+const nativeRequestUrlGetter = Object.getOwnPropertyDescriptor(Request.prototype, "url")?.get;
+
+if (!nativeRequestUrlGetter) throw new TypeError("The native Request url getter is unavailable");
+
+/** @param {unknown} value */
+const isNativeRequest = (value) => {
+  try {
+    Reflect.apply(nativeRequestUrlGetter, value, []);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/** @returns {{ readonly promise: Promise<void>; readonly resolve: () => void }} */
+function deferred() {
+  /** @type {() => void} */
+  let resolvePromise = () => undefined;
+  /** @type {Promise<void>} */
+  const promise = new Promise((resolve) => {
+    resolvePromise = () => resolve();
+  });
+
+  return { promise, resolve: resolvePromise };
+}
+
+/** @param {Promise<unknown>} promise */
+async function settle(promise) {
+  try {
+    await promise;
+    return { status: "fulfilled" };
+  } catch (cause) {
+    return {
+      status: "rejected",
+      error: cause instanceof Error ? { name: cause.name, message: cause.message } : String(cause),
+    };
+  }
+}
+
+/** @param {string} specifier @param {string} expectedName */
+async function readInstalledManifest(specifier, expectedName) {
+  let directory = dirname(await realpath(fileURLToPath(import.meta.resolve(specifier))));
+
+  while (true) {
+    try {
+      const manifest = JSON.parse(await readFile(join(directory, "package.json"), "utf8"));
+
+      if (manifest.name === expectedName) return manifest;
+    } catch (cause) {
+      if (!(cause instanceof Error) || !("code" in cause) || cause.code !== "ENOENT") throw cause;
+    }
+
+    const parent = dirname(directory);
+
+    if (parent === directory) break;
+    directory = parent;
+  }
+
+  throw new TypeError("Could not find the installed " + expectedName + " manifest");
+}
+
+const [buildDirectoryArgument, expectedHostingVersion] = process.argv.slice(2);
+
+if (!buildDirectoryArgument || !expectedHostingVersion)
+  throw new TypeError("Expected the completed Node/H3 build and installed Hosting version");
+
+const buildDirectory = await realpath(buildDirectoryArgument);
+const [hostingManifest, h3Manifest, srvxManifest] = await Promise.all([
+  readInstalledManifest("@hesperia/hosting/h3/node", "@hesperia/hosting"),
+  readInstalledManifest("h3", "h3"),
+  readInstalledManifest("srvx/node", "srvx"),
+]);
+
+assert.equal(hostingManifest.version, expectedHostingVersion);
+assert.equal(h3Manifest.version, "2.0.8");
+assert.equal(srvxManifest.version, "1.0.6");
+
+const captured = await readTargetedBuild(buildDirectory);
+
+if (!("control" in captured) || captured.control.kind !== "server")
+  throw new TypeError("The installed capture must contain a targeted server build");
+
+assert.deepEqual(captured.control.productionTarget.declaration, {
+  version: 1,
+  runtime: "node",
+  profile: "fetch",
+});
+
+const resource = await createTargetedHost(captured);
+
+if (resource.kind !== "server")
+  throw new TypeError("The Node/H3 capture did not create a server resource");
+
+const loaderReady = deferred();
+const releaseLoader = deferred();
+const lateFinalReady = deferred();
+const releaseLateFinal = deferred();
+const onResponseReady = deferred();
+const releaseOnResponse = deferred();
+const afterSelectionReady = deferred();
+const releaseAfterSelection = deferred();
+const beforeHostReady = deferred();
+const releaseBeforeHost = deferred();
+const beforeHostFinalReady = deferred();
+const releaseBeforeHostFinal = deferred();
+let loaderWaiting = false;
+let lateFinalWaiting = false;
+let beforeHostWaiting = false;
+let beforeHostFinalCompleted = false;
+let onResponseWaiting = false;
+let onResponseCompleted = false;
+let afterSelectionWaiting = false;
+let afterSelectionCompleted = false;
+let closeSettled = false;
+let lateFinalObserved = false;
+let originalBodyPullStarted = false;
+let originalBodyCompleted = false;
+let originalBodyCancelled = false;
+let fallbackCalls = 0;
+/** @type {ReturnType<typeof createH3NodeHostServer> | undefined} */
+let host;
+/** @type {import("node:http").Server | undefined} */
+let controlServer;
+
+try {
+  controlServer = http.createServer(async (request, response) => {
+    const url = new URL(request.url ?? "/", "http://127.0.0.1");
+
+    if (url.pathname === "/wait-loader") {
+      loaderWaiting = true;
+      loaderReady.resolve();
+      await releaseLoader.promise;
+      response.writeHead(200, { "content-type": "text/plain" }).end("released");
+      return;
+    }
+
+    if (url.pathname === "/state") {
+      response.writeHead(200, { "content-type": "application/json" }).end(
+        JSON.stringify({
+          loaderWaiting,
+          lateFinalWaiting,
+          beforeHostWaiting,
+          beforeHostFinalCompleted,
+          onResponseWaiting,
+          onResponseCompleted,
+          afterSelectionWaiting,
+          afterSelectionCompleted,
+          closeSettled,
+          lateFinalObserved,
+          originalBodyPullStarted,
+          originalBodyCompleted,
+          originalBodyCancelled,
+        }),
+      );
+      return;
+    }
+
+    response.writeHead(404).end();
+  });
+  controlServer.listen(0, "127.0.0.1");
+  await once(controlServer, "listening");
+  const controlAddress = controlServer.address();
+
+  if (!controlAddress || typeof controlAddress === "string")
+    throw new TypeError("The H3 control service did not bind an IPv4 TCP listener");
+
+  const controlOrigin = "http://127.0.0.1:" + controlAddress.port;
+  /** @type {string[]} */
+  const errors = [];
+
+  const app = new H3({
+    async onResponse(response, event) {
+      const project = event.url.searchParams.get("project");
+      const eventRequestKind = isNativeRequest(event.req) ? "web" : "node-wrapper";
+
+      response.headers.set("x-h3-event-request-kind", eventRequestKind);
+      response.headers.set("x-h3-event-url-path", event.url.pathname);
+
+      if (project === "on-response-gate") {
+        onResponseWaiting = true;
+        onResponseReady.resolve();
+        await releaseOnResponse.promise;
+      }
+
+      if (project === "before-host-final") {
+        beforeHostFinalReady.resolve();
+        await releaseBeforeHostFinal.promise;
+        beforeHostFinalCompleted = true;
+      }
+
+      if (project === "after-selection") {
+        afterSelectionWaiting = true;
+        afterSelectionReady.resolve();
+        await releaseAfterSelection.promise;
+        afterSelectionCompleted = true;
+      }
+
+      response.headers.set("x-h3-on-response", "awaited");
+      response.headers.append("set-cookie", "h3-terminal=awaited; Path=/; HttpOnly");
+      onResponseCompleted = true;
+      if (project === "late-final") lateFinalObserved = true;
+    },
+
+    onError(error, event) {
+      errors.push(error instanceof Error ? error.message : String(error));
+      event.res.errHeaders.set("x-h3-error-hook", "handled");
+      event.res.errHeaders.append("set-cookie", "h3-error-hook=1; Path=/; HttpOnly");
+    },
+  });
+
+  app.use(async (event, next) => {
+    if (event.url.pathname === "/__h3/pre-claim-error") throw new Error("H3_PRE_CLAIM_FAILURE");
+
+    if (event.url.pathname === "/__h3/before-host") {
+      beforeHostWaiting = true;
+      beforeHostReady.resolve();
+      await releaseBeforeHost.promise;
+      event.url.pathname = "/app/child";
+    } else if (event.url.pathname === "/__h3/rewrite") {
+      event.url.pathname = "/app/child";
+    }
+
+    if (event.url.pathname === "/app/child") {
+      event.req.headers.set("x-h3-set", "set-value");
+      event.req.headers.append("x-h3-append", "first");
+      event.req.headers.append("x-h3-append", "second");
+      event.req.headers.delete("x-h3-delete");
+      event.req.headers.set("x-h3-control-origin", controlOrigin);
+    }
+
+    return next();
+  });
+
+  app.use(async (event, next) => {
+    const response = await next();
+
+    if (!response) return response;
+    assert.ok(response instanceof Response, "Expected a response from the installed middleware");
+
+    const project = event.url.searchParams.get("project");
+
+    if (project !== "post-error") {
+      if (response.status >= 400) {
+        event.res.errHeaders.set("x-h3-prepared-error", "error-view");
+        event.res.errHeaders.append("set-cookie", "h3-error-prepared=1; Path=/; HttpOnly");
+      } else {
+        event.res.headers.set("x-h3-prepared-success", "success-view");
+        event.res.headers.append("set-cookie", "h3-success-prepared=1; Path=/; HttpOnly");
+      }
+    }
+
+    const headers = new Headers(response.headers);
+
+    headers.set("x-h3-after-next", "ran");
+    headers.append("set-cookie", "h3-after-next=1; Path=/; HttpOnly");
+
+    if (project === "post-error") throw new Error("H3_POST_CLAIM_FAILURE");
+
+    if (project === "late-final") {
+      if (!response.body) throw new TypeError("The claimed H3 response has no body to forward");
+      const originalReader = response.body.getReader();
+      const finalBody = new ReadableStream(
+        {
+          async pull(controller) {
+            originalBodyPullStarted = true;
+            const next = await originalReader.read();
+
+            if (next.done) {
+              originalReader.releaseLock();
+              originalBodyCompleted = true;
+              controller.close();
+              return;
+            }
+
+            controller.enqueue(next.value);
+          },
+          async cancel(reason) {
+            try {
+              await originalReader.cancel(reason);
+            } finally {
+              originalReader.releaseLock();
+            }
+
+            originalBodyCancelled = true;
+          },
+        },
+        { highWaterMark: 0 },
+      );
+
+      lateFinalWaiting = true;
+      lateFinalReady.resolve();
+      await releaseLateFinal.promise;
+      return new Response(finalBody, { status: response.status, headers });
+    }
+
+    if (project === "node-response") {
+      headers.set("x-h3-node-response", "srvx-node-response");
+      return new NodeResponse(response.body, { status: response.status, headers });
+    }
+
+    if (project === "replace")
+      return new Response("H3_REPLACED_RESPONSE", { status: 200, headers });
+
+    if (project === "consume") {
+      await response.arrayBuffer();
+      return new Response("H3_CONSUMED_RESPONSE", { status: 200, headers });
+    }
+
+    if (project === "transform") {
+      const body = await response.text();
+
+      return new Response(body.toUpperCase(), { status: response.status, headers });
+    }
+
+    if (project === "same")
+      return new Response(response.body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers,
+      });
+
+    return response;
+  });
+
+  host = createH3NodeHostServer(resource, app, { keepAliveTimeout: 5_000 });
+  app.use(async (event) => {
+    if (event.url.pathname === "/__h3_backend/unread-post") {
+      const body = await event.req.text();
+
+      return new Response("fallthrough:" + body, { status: 200 });
+    }
+
+    if (event.url.pathname === "/app/missing") {
+      fallbackCalls++;
+      return new Response("backend fallback", { status: 200 });
+    }
+
+    return undefined;
+  });
+
+  let nativeServerClosed = false;
+
+  host.server.once("close", () => {
+    nativeServerClosed = true;
+  });
+  host.server.listen(0, "127.0.0.1");
+  await once(host.server, "listening");
+  const address = host.server.address();
+
+  if (!address || typeof address === "string")
+    throw new TypeError("The Node/H3 host did not bind an IPv4 TCP listener");
+
+  const origin = "http://127.0.0.1:" + address.port;
+
+  /** @param {string} pathname @param {RequestInit} [init] */
+  async function readResponse(pathname, init = {}) {
+    const response = await fetch(new URL(pathname, origin), init);
+    const body = await response.text();
+
+    return {
+      status: response.status,
+      headers: {
+        afterNext: response.headers.get("x-h3-after-next"),
+        eventRequestKind: response.headers.get("x-h3-event-request-kind"),
+        eventUrlPath: response.headers.get("x-h3-event-url-path"),
+        onResponse: response.headers.get("x-h3-on-response"),
+        preparedSuccess: response.headers.get("x-h3-prepared-success"),
+        preparedError: response.headers.get("x-h3-prepared-error"),
+        errorHook: response.headers.get("x-h3-error-hook"),
+        nodeResponse: response.headers.get("x-h3-node-response"),
+      },
+      cookies: response.headers.getSetCookie(),
+      body,
+    };
+  }
+
+  const same = await readResponse("/__h3/rewrite?project=same", {
+    headers: { "x-h3-delete": "remove-me" },
+  });
+
+  assert.equal(same.status, 200);
+  assert.ok(same.body.includes("/app/child|true|set-value|first, second|true|true"));
+  assert.deepEqual(same.headers, {
+    afterNext: "ran",
+    eventRequestKind: "node-wrapper",
+    eventUrlPath: "/app/child",
+    onResponse: "awaited",
+    preparedSuccess: "success-view",
+    preparedError: null,
+    errorHook: null,
+  });
+  assert.ok(same.cookies.includes("h3-success-prepared=1; Path=/; HttpOnly"));
+  assert.ok(same.cookies.includes("h3-after-next=1; Path=/; HttpOnly"));
+  assert.ok(same.cookies.includes("h3-terminal=awaited; Path=/; HttpOnly"));
+
+  let onResponseReturned = false;
+  const onResponseGate = readResponse("/__h3/rewrite?project=on-response-gate").then((result) => {
+    onResponseReturned = true;
+    return result;
+  });
+
+  await onResponseReady.promise;
+  const onResponseState = await (await fetch(new URL("/state", controlOrigin))).json();
+
+  assert.equal(onResponseState.onResponseCompleted, false);
+  assert.equal(onResponseReturned, false);
+  releaseOnResponse.resolve();
+  const onResponseResult = await onResponseGate;
+
+  assert.equal(onResponseResult.headers.onResponse, "awaited");
+  assert.equal(onResponseReturned, true);
+
+  const transformed = await readResponse("/__h3/rewrite?project=transform");
+
+  assert.equal(transformed.status, 200);
+  assert.match(transformed.body, /H3-REQUEST-STATE/u);
+
+  const nodeResponse = await readResponse("/__h3/rewrite?project=node-response");
+
+  assert.equal(nodeResponse.status, 200);
+  assert.ok(nodeResponse.body.includes("/app/child|true|set-value"));
+  assert.equal(nodeResponse.headers.nodeResponse, "srvx-node-response");
+
+  const replaced = await readResponse("/__h3/rewrite?project=replace");
+
+  assert.equal(replaced.body, "H3_REPLACED_RESPONSE");
+
+  const consumed = await readResponse("/__h3/rewrite?project=consume");
+
+  assert.equal(consumed.body, "H3_CONSUMED_RESPONSE");
+
+  const head = await fetch(new URL("/__h3/rewrite?project=same", origin), { method: "HEAD" });
+  const headBody = await head.arrayBuffer();
+
+  assert.equal(head.status, 200);
+  assert.equal(headBody.byteLength, 0);
+
+  const unreadPost = await readResponse("/__h3_backend/unread-post", {
+    method: "POST",
+    body: "unread-post-body",
+  });
+
+  assert.equal(unreadPost.body, "fallthrough:unread-post-body");
+
+  const claimedNotFound = await readResponse("/app/missing");
+
+  assert.equal(claimedNotFound.status, 404);
+  assert.equal(fallbackCalls, 0);
+  assert.equal(claimedNotFound.headers.preparedError, "error-view");
+  assert.ok(claimedNotFound.cookies.includes("h3-error-prepared=1; Path=/; HttpOnly"));
+
+  const preClaimError = await readResponse("/__h3/pre-claim-error");
+
+  assert.equal(preClaimError.status, 500);
+  assert.equal(preClaimError.headers.errorHook, "handled");
+  assert.ok(preClaimError.cookies.includes("h3-error-hook=1; Path=/; HttpOnly"));
+  assert.ok(errors.includes("H3_PRE_CLAIM_FAILURE"));
+
+  const postClaimError = await readResponse("/__h3/rewrite?project=post-error");
+
+  assert.equal(postClaimError.status, 500);
+  assert.equal(postClaimError.headers.errorHook, "handled");
+  assert.equal(postClaimError.headers.preparedSuccess, null);
+  assert.ok(errors.includes("H3_POST_CLAIM_FAILURE"));
+
+  const afterSelectionAbort = new AbortController();
+  const afterSelectionRequest = fetch(new URL("/__h3/rewrite?project=after-selection", origin), {
+    signal: afterSelectionAbort.signal,
+  }).then(
+    () => "completed",
+    (cause) => (cause instanceof Error ? cause.name : String(cause)),
+  );
+
+  await afterSelectionReady.promise;
+
+  const beforeHostAbort = new AbortController();
+  const beforeHostRequest = fetch(new URL("/__h3/before-host?project=before-host-final", origin), {
+    signal: beforeHostAbort.signal,
+  }).then(
+    () => "completed",
+    (cause) => (cause instanceof Error ? cause.name : String(cause)),
+  );
+
+  await beforeHostReady.promise;
+
+  const abortController = new AbortController();
+  const lateRequest = fetch(new URL("/__h3/rewrite?hold=loader&project=late-final", origin), {
+    signal: abortController.signal,
+  }).then(
+    () => "completed",
+    (cause) => (cause instanceof Error ? cause.name : String(cause)),
+  );
+
+  await loaderReady.promise;
+  afterSelectionAbort.abort();
+  beforeHostAbort.abort();
+  abortController.abort();
+
+  const closePromise = host.close();
+
+  closePromise.then(
+    () => {
+      closeSettled = true;
+    },
+    () => {
+      closeSettled = true;
+    },
+  );
+  assert.strictEqual(host.close(), closePromise);
+  const beforeHostRelease = await (await fetch(new URL("/state", controlOrigin))).json();
+
+  assert.equal(beforeHostRelease.closeSettled, false);
+  releaseBeforeHost.resolve();
+  await beforeHostFinalReady.promise;
+  const beforeHostFinalRelease = await (await fetch(new URL("/state", controlOrigin))).json();
+
+  assert.equal(beforeHostFinalRelease.closeSettled, false);
+  releaseBeforeHostFinal.resolve();
+  const afterSelectionRelease = await (await fetch(new URL("/state", controlOrigin))).json();
+
+  assert.equal(afterSelectionRelease.closeSettled, false);
+  assert.equal(afterSelectionRelease.afterSelectionCompleted, false);
+  releaseAfterSelection.resolve();
+
+  const beforeLoaderRelease = await (await fetch(new URL("/state", controlOrigin))).json();
+
+  assert.equal(beforeLoaderRelease.closeSettled, false);
+  releaseLoader.resolve();
+  await lateFinalReady.promise;
+  const beforeFinalSelection = await (await fetch(new URL("/state", controlOrigin))).json();
+
+  assert.equal(beforeFinalSelection.closeSettled, false);
+  assert.equal(beforeFinalSelection.originalBodyPullStarted, false);
+  assert.equal(beforeFinalSelection.originalBodyCompleted, false);
+  assert.equal(beforeFinalSelection.originalBodyCancelled, false);
+  releaseLateFinal.resolve();
+
+  const closeOutcome = await settle(closePromise);
+
+  await lateRequest;
+  const afterClose = await (await fetch(new URL("/state", controlOrigin))).json();
+
+  assert.equal(nativeServerClosed, true);
+  assert.equal(afterClose.lateFinalObserved, true);
+  assert.equal(afterClose.beforeHostFinalCompleted, true);
+  assert.equal(afterClose.afterSelectionCompleted, true);
+  assert.ok(afterClose.originalBodyCompleted || afterClose.originalBodyCancelled);
+  await beforeHostRequest;
+  await afterSelectionRequest;
+
+  const completedControl = controlServer;
+
+  await new Promise((resolve, reject) => {
+    completedControl.close((cause) => (cause ? reject(cause) : resolve(undefined)));
+  });
+
+  process.stdout.write(
+    JSON.stringify({
+      nodeVersion: process.version,
+      hostingVersion: hostingManifest.version,
+      h3Version: h3Manifest.version,
+      srvxVersion: srvxManifest.version,
+      target: captured.control.productionTarget.declaration,
+      same,
+      onResponseGate: {
+        completedBeforeRelease: onResponseState.onResponseCompleted,
+        returnedBeforeRelease: false,
+        finalHeader: onResponseResult.headers.onResponse,
+      },
+      transformed: {
+        status: transformed.status,
+        includesUppercaseMarker: transformed.body.includes("H3-REQUEST-STATE"),
+      },
+      nodeResponse: {
+        status: nodeResponse.status,
+        bodyIncludesLoaderState: nodeResponse.body.includes("/app/child|true|set-value"),
+        header: nodeResponse.headers.nodeResponse,
+      },
+      replaced: { status: replaced.status, body: replaced.body },
+      consumed: { status: consumed.status, body: consumed.body },
+      head: { status: head.status, bodyBytes: headBody.byteLength },
+      unreadPost: { status: unreadPost.status, body: unreadPost.body },
+      claimedNotFound,
+      preClaimError,
+      postClaimError,
+      close: {
+        cachedPromise: true,
+        settledBeforeHostEntry: beforeHostRelease.closeSettled,
+        settledBeforeHostFinalResponse: beforeHostFinalRelease.closeSettled,
+        settledBeforeLoaderRelease: beforeLoaderRelease.closeSettled,
+        settledBeforeFinalSelection: beforeFinalSelection.closeSettled,
+        status: closeOutcome.status,
+        error: closeOutcome.error,
+        nativeServerClosed,
+        lateFinalObserved: afterClose.lateFinalObserved,
+        beforeHostFinalCompleted: afterClose.beforeHostFinalCompleted,
+        afterSelectionCompleted: afterClose.afterSelectionCompleted,
+        originalBodyPullStarted: afterClose.originalBodyPullStarted,
+        originalBodyCompleted: afterClose.originalBodyCompleted,
+        originalBodyCancelled: afterClose.originalBodyCancelled,
+      },
+      beforeHostRequestOutcome: await beforeHostRequest,
+      afterSelectionRequestOutcome: await afterSelectionRequest,
+      lateRequestOutcome: await lateRequest,
+    }) + "\n",
+  );
+} finally {
+  releaseLoader.resolve();
+  releaseLateFinal.resolve();
+  releaseOnResponse.resolve();
+  releaseBeforeHost.resolve();
+  releaseBeforeHostFinal.resolve();
+  releaseAfterSelection.resolve();
+  if (host) await host.close().catch(() => {});
+  const remainingControl = controlServer;
+
+  if (remainingControl?.listening)
+    await new Promise((resolve) => remainingControl.close(() => resolve(undefined)));
+}

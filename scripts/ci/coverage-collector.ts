@@ -12,6 +12,13 @@ import {
   sep,
   win32,
 } from "node:path";
+import { pathToFileURL } from "node:url";
+import {
+  decodedMappings,
+  encodedMappings,
+  TraceMap,
+  type SourceMapSegment,
+} from "@jridgewell/trace-mapping";
 import { plugin } from "bun";
 import { coverageSourceFiles } from "./coverage-inventory.ts";
 
@@ -220,6 +227,7 @@ export interface SeededCoverageSources {
   readonly coverage: Record<string, CoverageFile>;
   readonly ownerFiles: readonly CoverageOwnerFile[];
   readonly population: CoveragePopulation;
+  readonly cookedSourceMaps?: ReadonlyMap<string, SourceMapData>;
 }
 
 export interface CoverageMap {
@@ -644,9 +652,62 @@ function normalizeInstrumentedSourceMap(
   };
 }
 
+function mapCookedCoverageSource(
+  sourcePath: string,
+  sourceMap: SourceMapData,
+  textBeforeInsertion: string,
+  insertionLength: number,
+): SourceMapData {
+  const prefixLines = textBeforeInsertion.split(/\r\n|[\r\n\u2028\u2029]/u);
+  const line = prefixLines.length - 1;
+  const column = prefixLines[line]!.length;
+  const map = {
+    ...sourceMap,
+    version: 3 as const,
+    file: basename(sourcePath),
+    sources: [pathToFileURL(sourcePath).href],
+    names: [...(sourceMap.names ?? [])],
+  };
+  const mappings = [...decodedMappings(new TraceMap(map))];
+  const segments = mappings[line];
+
+  if (segments?.length) {
+    const preceding: SourceMapSegment[] = [];
+    const following: SourceMapSegment[] = [];
+
+    for (const segment of segments) {
+      const copy: SourceMapSegment = [...segment];
+
+      if (copy[0] < column) preceding.push(copy);
+      else {
+        copy[0] += insertionLength;
+
+        following.push(copy);
+      }
+    }
+
+    const previous = preceding.at(-1);
+    const resumeColumn = column + insertionLength;
+
+    // Restore the mapping active at the original column after the unmapped insertion.
+    if (previous && previous.length > 1 && following[0]?.[0] !== resumeColumn) {
+      const resumed: SourceMapSegment = [...previous];
+
+      resumed[0] = resumeColumn;
+
+      following.unshift(resumed);
+    }
+
+    mappings[line] = [...preceding, [column], ...following];
+  }
+
+  return { ...map, mappings: encodedMappings(new TraceMap({ ...map, mappings })) };
+}
+
 export async function prepareCoverageSource(
   source: string,
   repoPath: string,
+  captureCookedSourceMap?: (map: SourceMapData) => void,
 ): Promise<PreparedCoverageSource> {
   const root = resolve(repoPath);
   const sourcePath = resolve(root, source);
@@ -701,13 +762,29 @@ export async function prepareCoverageSource(
 
     instrumentedSource = bootstrap.source;
     bootstrapHash = bootstrap.bootstrapHash;
+    const globalInitializer = "var global=globalThis";
+    const globalAnnotation = " as any";
     const typedBootstrap = instrumentedSource.replace(
-      "var global=globalThis;",
-      "var global=globalThis as any;",
+      `${globalInitializer};`,
+      `${globalInitializer}${globalAnnotation};`,
     );
 
     if (typedBootstrap === instrumentedSource) {
       throw new Error(`Istanbul generated no typed coverage bootstrap for ${relativePath}`);
+    }
+
+    if (captureCookedSourceMap) {
+      const annotationOffset =
+        instrumentedSource.indexOf(`${globalInitializer};`) + globalInitializer.length;
+
+      captureCookedSourceMap(
+        mapCookedCoverageSource(
+          sourcePath,
+          sourceMap,
+          instrumentedSource.slice(0, annotationOffset),
+          globalAnnotation.length,
+        ),
+      );
     }
 
     instrumentedSource = typedBootstrap;
@@ -843,9 +920,11 @@ function mergeCoverageFragment(
 export async function seedCoverageSources(
   sources: readonly string[],
   repoPath: string,
+  cookedSourceMapPaths?: ReadonlySet<string>,
 ): Promise<SeededCoverageSources> {
   const prepared: PreparedCoverageSource[] = [];
   const errors: unknown[] = [];
+  const cookedSourceMaps = new Map<string, SourceMapData>();
   let nextIndex = 0;
 
   const prepareNext = async () => {
@@ -855,7 +934,17 @@ export async function seedCoverageSources(
       if (index >= sources.length) return;
 
       try {
-        prepared[index] = await prepareCoverageSource(sources[index]!, repoPath);
+        const source = sources[index]!;
+
+        prepared[index] = await prepareCoverageSource(
+          source,
+          repoPath,
+          cookedSourceMapPaths?.has(source)
+            ? (map) => {
+                cookedSourceMaps.set(source, map);
+              }
+            : undefined,
+        );
       } catch (error) {
         errors[index] = error;
       }
@@ -898,7 +987,13 @@ export async function seedCoverageSources(
     files: populationFiles,
   };
 
-  return { prepared, coverage, ownerFiles: prepared.map((item) => item.ownerFile), population };
+  return {
+    prepared,
+    coverage,
+    ownerFiles: prepared.map((item) => item.ownerFile),
+    population,
+    ...(cookedSourceMapPaths === undefined ? {} : { cookedSourceMaps }),
+  };
 }
 
 export function installCoverageInstrumentation(options: {

@@ -4,12 +4,16 @@ import {
   ModuleResolver,
   canonicalModuleFilename,
   isHostImport,
+  copyModuleResolutionEdgeV2,
+  sameModuleResolutionProvenanceV2,
+  samePackageImportScopeV2,
   type BrowserBuildMode,
   type CapturedModuleSource,
   type CapturedPackageManifest,
   type ModuleResolution,
-  type ModuleResolutionEdge,
+  type ModuleResolutionEdgeV2,
   type ModuleResolutionFailure,
+  type PackageImportScopeV2,
 } from "./module-resolution.ts";
 import { absolutePathKey as pathKey } from "./utils.ts";
 
@@ -65,6 +69,22 @@ export type NativeResolutionPolicy = NativePolicyData &
         /** Captured module contract associated with this descriptor. */
         readonly moduleABI: "bun-captured-esm-v1";
       }
+    | {
+        /** Correlated explicit Bun/H3 declaration and descriptor. */
+        readonly binding: NativeBinding<"bun", "h3", "hesperia.target/bun-h3/1">;
+        /** Captured module contract associated with this descriptor. */
+        readonly moduleABI: "bun-captured-esm-v1";
+      }
+    | {
+        /** Correlated explicit Workerd/module-worker declaration and descriptor. */
+        readonly binding: NativeBinding<
+          "workerd",
+          "module-worker",
+          "hesperia.target/workerd-module-worker/1"
+        >;
+        /** Captured module contract associated with this descriptor. */
+        readonly moduleABI: "workerd-module-worker-v1";
+      }
   );
 
 /** An exact native-policy decision, without fabricated source or filesystem identity. */
@@ -105,15 +125,18 @@ export interface NativeExternalModuleEdge {
 /** One unique actual request and its immutable result, in first-observation order. */
 export interface NativeModuleResolutionRecord {
   /** Observed request, including the selected package path or refusal class. */
-  readonly observed: ModuleResolutionEdge | NativeExternalModuleEdge;
+  readonly observed: NativeObservedModuleEdge | NativeExternalModuleEdge;
   /** Captured source, refusal, or native policy decision for this request. */
   readonly result: NativeModuleResolution;
 }
 
+/** Resolver edge data with the full facts returned by the same successful lookup. */
+export type NativeObservedModuleEdge = ModuleResolutionEdgeV2;
+
 /** Source-selection evidence to be bound to an actual server build by its producer. */
 export interface NativeModuleResolutionSnapshot {
   /** Native resolver snapshot format. */
-  readonly version: 1;
+  readonly version: 2;
   /** This snapshot describes the server source graph only. */
   readonly target: "server";
   /** Captured build mode, independent of the native condition set. */
@@ -132,11 +155,26 @@ export interface NativeModuleResolutionSnapshot {
   readonly edges: readonly NativeModuleResolutionRecord[];
 }
 
+/** @internal Passive read from the exact fork. It performs no lookup or path enrollment. */
+export let readConfiguredNativeLookup: (
+  resolver: NativeModuleResolver,
+  from: string,
+  specifier: string,
+) => NativeModuleResolution | undefined;
+
 /**
  * Resolve a native captured graph while retaining the ordinary resolver's package decisions.
  * Policy conditions and exact externals are source-selection facts, not host availability.
  */
 export class NativeModuleResolver {
+  static {
+    readConfiguredNativeLookup = (resolver, from, specifier) => {
+      const importer = resolver.#paths.get(pathKey(resolve(resolver.#root, from)));
+      return resolver.#conflict || importer === undefined
+        ? undefined
+        : resolver.#requests.get(requestKey(importer, specifier))?.result;
+    };
+  }
   readonly #root: string;
   readonly #policy: NativeResolutionPolicy;
   readonly #policyDigest: string;
@@ -171,6 +209,7 @@ export class NativeModuleResolver {
     mode: BrowserBuildMode,
     policy: NativeResolutionPolicy,
     generatedImports: ReadonlyMap<string, string> = new Map(),
+    checked?: ModuleResolver,
   ) {
     if (mode !== "development" && mode !== "production")
       throw new TypeError("Native module resolution requires development or production mode");
@@ -187,6 +226,7 @@ export class NativeModuleResolver {
       {},
       this.#generatedImports,
       this.#policy.conditions,
+      this.#policy.binding.declaration.runtime === "bun" ? checked : undefined,
     );
 
     for (const source of this.#resolver.capturedSources) this.remember(source);
@@ -217,6 +257,11 @@ export class NativeModuleResolver {
     return freezeCopy(this.#resolver.capturedManifests);
   }
 
+  /** Require the original package source selected by this Native graph. */
+  capturedPackageRequires(filename: string, source: string): readonly string[] | undefined {
+    return this.#resolver.capturedPackageRequires(this.canonicalPath(filename), source);
+  }
+
   /**
    * Resolve one request only after its importer has actually been captured.
    * @param from - Authored, generated or compiler-captured importer path.
@@ -233,7 +278,12 @@ export class NativeModuleResolver {
     if (!this.#importers.has(pathKey(importer))) {
       this.#missingImporterRequests.add(key);
 
-      return this.retain(importer, specifier, missingImporter(importer, specifier));
+      return this.retain(
+        importer,
+        specifier,
+        missingImporter(importer, specifier),
+        specifier.startsWith("#") ? this.uncapturedPackageImportScope(from, importer) : undefined,
+      );
     }
 
     if (this.#externals.has(specifier))
@@ -248,7 +298,7 @@ export class NativeModuleResolver {
         provenance: this.#policy.provenance,
       });
 
-    return this.retain(importer, specifier, this.#resolver.resolve(importer, specifier));
+    return this.retain(importer, specifier, this.#resolver.resolve(from, specifier));
   }
 
   /**
@@ -391,7 +441,7 @@ export class NativeModuleResolver {
     this.assertConsistent();
 
     const snapshot: NativeModuleResolutionSnapshot = {
-      version: 1,
+      version: 2,
       target: "server",
       mode: this.mode,
       policy: this.#policy,
@@ -415,6 +465,23 @@ export class NativeModuleResolver {
     const canonical = this.canonicalPath(filename);
     const key = requestKey(importer, specifier);
     const previous = this.#requests.get(key);
+
+    if (specifier.startsWith("#")) {
+      const refused = generated
+        ? this.#resolver.resolveGeneratedEntry(from, specifier, canonical)
+        : this.#resolver.resolveCompilerEntry(from, specifier, canonical);
+
+      if (previous)
+        return {
+          kind: "failure",
+          code: "PACKAGE_IMPORT_UNSUPPORTED",
+          from: importer,
+          specifier,
+          message: `Compiler-selected entry ${specifier} cannot replace a package-private import.`,
+        };
+
+      return this.retain(importer, specifier, refused);
+    }
 
     if (previous) {
       const entry = this.#entryTargets.get(key);
@@ -440,7 +507,12 @@ export class NativeModuleResolver {
     if (!this.#importers.has(pathKey(importer))) {
       this.#missingImporterRequests.add(key);
 
-      return this.retain(importer, specifier, missingImporter(importer, specifier));
+      return this.retain(
+        importer,
+        specifier,
+        missingImporter(importer, specifier),
+        specifier.startsWith("#") ? this.uncapturedPackageImportScope(from, importer) : undefined,
+      );
     }
 
     const alias = this.#generatedImports.get(specifier);
@@ -456,11 +528,11 @@ export class NativeModuleResolver {
       );
 
     if (isHostImport(specifier) || specifier === "hesperia/env")
-      return this.retain(importer, specifier, this.#resolver.resolve(importer, specifier));
+      return this.retain(importer, specifier, this.#resolver.resolve(from, specifier));
 
     const result = generated
-      ? this.#resolver.resolveGeneratedEntry(importer, specifier, canonical)
-      : this.#resolver.resolveCompilerEntry(importer, specifier, canonical);
+      ? this.#resolver.resolveGeneratedEntry(from, specifier, canonical)
+      : this.#resolver.resolveCompilerEntry(from, specifier, canonical);
 
     return this.retain(importer, specifier, result);
   }
@@ -469,6 +541,7 @@ export class NativeModuleResolver {
     from: string,
     specifier: string,
     result: NativeModuleResolution,
+    packageImportScope?: PackageImportScopeV2,
   ): NativeModuleResolution {
     const key = requestKey(from, specifier);
 
@@ -481,23 +554,77 @@ export class NativeModuleResolver {
 
     if (result.kind === "resolved") this.remember(result);
 
-    const observed: ModuleResolutionEdge | NativeExternalModuleEdge =
+    const resolverEdge =
       result.kind === "external"
-        ? { from, specifier, outcome: "external", policyDigest: result.policyDigest }
-        : result.kind === "resolved"
-          ? {
-              from,
-              specifier,
-              outcome: "resolved",
-              resolvedFilename: result.filename,
-              conditionPath: result.provenance.conditionPath,
-            }
-          : { from, specifier, outcome: "failed", failureCode: result.code };
+        ? undefined
+        : this.#resolver.capturedEdges.find(
+            (edge) => edge.from === from && edge.specifier === specifier,
+          );
+    let observed: NativeObservedModuleEdge | NativeExternalModuleEdge;
+
+    if (result.kind === "external") {
+      observed = { from, specifier, outcome: "external", policyDigest: result.policyDigest };
+    } else if (resolverEdge) {
+      const resultMatchesEdge =
+        result.kind === "resolved"
+          ? resolverEdge.outcome === "resolved" &&
+            resolverEdge.resolvedFilename === result.filename &&
+            resolverEdge.resolvedDigest === result.digest &&
+            sameModuleResolutionProvenanceV2(resolverEdge.provenance, result.provenance) &&
+            resolverEdge.conditionPath.length === result.provenance.conditionPath.length &&
+            resolverEdge.conditionPath.every(
+              (condition, index) => condition === result.provenance.conditionPath[index],
+            )
+          : resolverEdge.outcome === "failed" && resolverEdge.failureCode === result.code;
+
+      if (
+        !resultMatchesEdge ||
+        (packageImportScope !== undefined &&
+          !samePackageImportScopeV2(resolverEdge.packageImportScope, packageImportScope)) ||
+        (specifier.startsWith("#") && resolverEdge.packageImportScope === undefined)
+      )
+        throw new Error(`Native request ${specifier} disagrees with the retained module edge.`);
+
+      observed = copyModuleResolutionEdgeV2(resolverEdge);
+    } else if (result.kind === "resolved") {
+      if (result.provenance.packageImport !== undefined)
+        throw new Error(`Native package import ${specifier} has no retained scope edge.`);
+
+      observed = {
+        from,
+        specifier,
+        outcome: "resolved",
+        resolvedFilename: result.filename,
+        resolvedDigest: result.digest,
+        conditionPath: result.provenance.conditionPath,
+        provenance: result.provenance,
+      };
+    } else {
+      if (specifier.startsWith("#") && packageImportScope === undefined)
+        throw new Error(`Native private import ${specifier} has no retained scope decision.`);
+
+      observed = {
+        from,
+        specifier,
+        outcome: "failed",
+        failureCode: result.code,
+        ...(packageImportScope === undefined ? {} : { packageImportScope }),
+      };
+    }
+
     const request = freezeCopy({ observed, result });
 
     this.#requests.set(key, request);
 
     return request.result;
+  }
+
+  private uncapturedPackageImportScope(from: string, importer: string): PackageImportScopeV2 {
+    return {
+      kind: "not-walked",
+      issuer: { requested: resolve(this.#root, from), canonical: importer },
+      reason: "uncaptured-issuer",
+    };
   }
 
   private conflict(from: string, specifier: string, message: string): ModuleResolutionFailure {
@@ -647,10 +774,29 @@ function snapshotPolicy(value: unknown): NativeResolutionPolicy {
     runtime === "bun" &&
     abi === "bun-captured-esm-v1" &&
     ((profile === "elysia" && identity === "hesperia.target/bun-elysia/1") ||
-      (profile === "hono" && identity === "hesperia.target/bun-hono/1"));
+      (profile === "hono" && identity === "hesperia.target/bun-hono/1") ||
+      (profile === "h3" && identity === "hesperia.target/bun-h3/1"));
+  const workerd =
+    runtime === "workerd" &&
+    profile === "module-worker" &&
+    identity === "hesperia.target/workerd-module-worker/1" &&
+    abi === "workerd-module-worker-v1";
 
-  if (!node && !bun)
+  if (!node && !bun && !workerd)
     throw new TypeError("Native declaration, descriptor and module ABI do not match");
+
+  const runtimeVersion = nonemptyString(fields.get("runtimeVersion"), "Native runtime version");
+  const conditions = stringArray(fields.get("conditions"), "Native conditions", true);
+  const externalModules = stringArray(fields.get("externalModules"), "Native externals", false);
+
+  if (
+    workerd &&
+    (runtimeVersion !== workerdRuntimeVersion ||
+      !sameStrings(conditions, workerdConditions) ||
+      (!sameStrings(externalModules, workerdExternalModules) &&
+        !sameStrings(externalModules, cloudflareWorkerdExternalModules)))
+  )
+    throw new TypeError("Workerd native policy does not match the fixed module-worker cohort");
 
   return freezeCopy({
     version: 1,
@@ -661,11 +807,25 @@ function snapshotPolicy(value: unknown): NativeResolutionPolicy {
       descriptorRevision: 1,
     },
     moduleABI: abi,
-    runtimeVersion: nonemptyString(fields.get("runtimeVersion"), "Native runtime version"),
-    conditions: stringArray(fields.get("conditions"), "Native conditions", true),
-    externalModules: stringArray(fields.get("externalModules"), "Native externals", false),
+    runtimeVersion,
+    conditions,
+    externalModules,
     provenance: nonemptyString(fields.get("provenance"), "Native policy provenance"),
   }) as NativeResolutionPolicy;
+}
+
+const workerdRuntimeVersion = "1.20261024.1";
+// Closed source-selection checks only; these constants do not issue package or alias ownership.
+const workerdConditions = Object.freeze(["workerd", "worker", "browser", "import", "default"]);
+const workerdExternalModules = Object.freeze(["node:async_hooks", "node:util/types"]);
+const cloudflareWorkerdExternalModules = Object.freeze([
+  "node:async_hooks",
+  "node:util/types",
+  "cloudflare:workers",
+]);
+
+function sameStrings(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((value, index) => value === right[index]);
 }
 
 function dataFields(

@@ -11,12 +11,14 @@ import {
   isFunctionDeclaration,
   isFunctionExpression,
   isIdentifier,
+  NodeFlags,
   SyntaxKind,
   type FunctionLikeDeclaration,
   type Node,
   type ParameterDeclaration,
   type SourceFile,
 } from "typescript/unstable/ast";
+import { skipOuterExpressions } from "typescript/unstable/ast/is";
 import type { PropSchema } from "hesperia/runtime";
 import type {
   CanonicalChild,
@@ -24,13 +26,19 @@ import type {
   CanonicalModule,
   CompilerDiagnostic,
 } from "./ir.ts";
-import { checkedDataEncoding } from "./checking-origin.ts";
+import { checkedDataEncoding } from "./checked-emission.ts";
+import { readNativeDefaultPageParameter } from "./route-load-analysis.ts";
 import {
   captureStructuralEvidence,
   retainComponentPropsTypeEvidence,
   type CheckedTypeEvidence,
   type ComponentPropTypeEvidence,
 } from "./typing-inputs.ts";
+import {
+  retainNativeStateValueQueries,
+  type NativeStateQueryCapture,
+  type NativeStateValueQuery,
+} from "./compatible-state-sites.ts";
 
 /** Prop metadata for one authored component parameter. */
 export interface ComponentPropsMetadata {
@@ -52,6 +60,7 @@ export interface ComponentPropsAnalysis {
 
 type RenderedProp = Extract<CanonicalComponentProp, { kind: "rendered" }>;
 type RenderedComponent = Extract<CanonicalChild, { kind: "component" | "await-child" }>;
+type CheckOrdinaryPageParameter = (parameter: Node) => Promise<boolean>;
 
 const checkedRenderedProps = new WeakMap<
   ComponentPropsAnalysis,
@@ -64,10 +73,19 @@ const checkedRenderedProps = new WeakMap<
 const renderedPropMessage =
   "A JSX-valued component prop requires a checked ordinary Component.Props contract.";
 
+/** @internal Identify the pending diagnostic marker; this check never grants admission. */
 export function isPendingRenderedPropDiagnostic(diagnostic: CompilerDiagnostic): boolean {
   return diagnostic.code === "HES-EXPRESSION" && diagnostic.message === renderedPropMessage;
 }
 
+/**
+ * @internal Diagnose retained JSX inputs without an unchanged native-issued contract.
+ * Copied plain prop metadata cannot discharge a diagnostic.
+ * @param analysis Prop analysis issued while checking the exact native Project.
+ * @param module Original canonical graph supplied to that analysis.
+ * @param mapOffset Converts canonical attribute offsets to the diagnostic source view.
+ * @returns Blocking diagnostics for inputs outside the retained native association.
+ */
 export function unprovedRenderedPropDiagnostics(
   analysis: ComponentPropsAnalysis | undefined,
   module: CanonicalModule,
@@ -145,6 +163,37 @@ interface CallExpressionNode extends Node {
   readonly arguments?: readonly Node[];
 }
 
+interface PropertyAccessNode extends Node {
+  readonly expression?: Node;
+  readonly name?: Node;
+}
+
+interface StateReceiverDeclaration extends Node {
+  readonly initializer?: Node;
+}
+
+interface ImportDeclarationNode extends Node {
+  readonly moduleSpecifier?: Node;
+  readonly importClause?: Node;
+}
+
+interface ImportClauseNode extends Node {
+  readonly phaseModifier?: SyntaxKind;
+  readonly name?: Node;
+  readonly namedBindings?: Node;
+}
+
+interface NamedBindingsNode extends Node {
+  readonly name?: Node;
+  readonly elements?: readonly Node[];
+}
+
+interface ImportSpecifierNode extends Node {
+  readonly isTypeOnly?: boolean;
+  readonly propertyName?: Node;
+  readonly name?: Node;
+}
+
 /**
  * Recover runtime prop contracts from the native TypeScript checker.
  *
@@ -155,6 +204,9 @@ interface CallExpressionNode extends Node {
  * @param project Native TypeScript project from an open checking session.
  * @param filename Absolute authored source filename in that project.
  * @param mapOffset Converts checking-view offsets back to authored source offsets.
+ * @param captureType Optional structural type reader owned by this checking session.
+ * @param rendered Exact canonical input and checking view for named JSX prop admission.
+ * @param ordinaryPageActive Live owner of a request Page view that scopes loaders to its default.
  * @returns A promise for serializable prop metadata and diagnostics. Native checker failures reject
  * the promise and must be followed by disposal of the owning checking session.
  */
@@ -162,13 +214,15 @@ export async function analyzeComponentProps(
   project: Project,
   filename: string,
   mapOffset: (offset: number) => number = (offset) => offset,
-  includeStructuralEvidence = false,
+  captureType?: (type: Type) => Promise<CheckedTypeEvidence>,
   rendered?: {
     readonly module: CanonicalModule;
     readonly mapOffset: (offset: number) => number;
     readonly checkingSource: string;
-    readonly helperFilename: string;
+    readonly pageLoaderParameterStart?: number;
+    readonly configuredPageParameter?: Node;
   },
+  ordinaryPageActive?: () => boolean,
 ): Promise<ComponentPropsAnalysis> {
   const source = await project.program.getSourceFile(filename);
 
@@ -195,6 +249,30 @@ export async function analyzeComponentProps(
     Object.create(null);
   const diagnostics: CompilerDiagnostic[] = [];
   const trusted = await findTrustedBrands(project);
+  let ordinaryDefault: ReturnType<typeof readNativeDefaultPageParameter> | undefined;
+  const checkOrdinaryPageParameter: CheckOrdinaryPageParameter | undefined = ordinaryPageActive
+    ? async (parameter) => {
+        if (
+          !ordinaryPageActive() ||
+          source.text !== rendered?.checkingSource ||
+          rendered.pageLoaderParameterStart === undefined ||
+          mapOffset(parameter.getStart(source)) !== rendered.pageLoaderParameterStart
+        )
+          return false;
+
+        if (rendered.configuredPageParameter) return parameter === rendered.configuredPageParameter;
+
+        ordinaryDefault ??= readNativeDefaultPageParameter(
+          project,
+          source,
+          ordinaryPageActive,
+          "implementation",
+        );
+        const bound = await ordinaryDefault;
+
+        return ordinaryPageActive() && bound.kind === "bound" && bound.parameter === parameter;
+      }
+    : undefined;
 
   for (const functionNode of functions)
     await analyzeFunction(
@@ -204,9 +282,10 @@ export async function analyzeComponentProps(
       trusted,
       byParameterStart,
       typeEvidenceByParameterStart,
-      includeStructuralEvidence,
+      captureType,
       diagnostics,
       mapOffset,
+      checkOrdinaryPageParameter,
     );
 
   const result = { byParameterStart, diagnostics };
@@ -215,13 +294,7 @@ export async function analyzeComponentProps(
       ? checkedDataEncoding(rendered.module, true)
       : undefined;
 
-  if (
-    rendered &&
-    encoding !== undefined &&
-    source.text === rendered.checkingSource &&
-    trusted.helperSource?.fileName.replaceAll("\\", "/") ===
-      rendered.helperFilename.replaceAll("\\", "/")
-  ) {
+  if (rendered && encoding !== undefined && source.text === rendered.checkingSource) {
     const props = await admitRenderedProps(
       project,
       source,
@@ -235,10 +308,20 @@ export async function analyzeComponentProps(
       checkedRenderedProps.set(result, { module: rendered.module, encoding, props });
   }
 
-  if (includeStructuralEvidence)
+  if (captureType) {
     retainComponentPropsTypeEvidence(result, {
       byParameterStart: typeEvidenceByParameterStart,
     });
+    let stateQueries: NativeStateQueryCapture;
+
+    try {
+      stateQueries = await captureStateValueQueries(project, source);
+    } catch {
+      stateQueries = { source, sourceText: source.text, queries: [], complete: false };
+    }
+
+    retainNativeStateValueQueries(result, stateQueries);
+  }
 
   return result;
 }
@@ -347,16 +430,274 @@ async function admitRenderedProps(
   return admitted;
 }
 
+async function captureStateValueQueries(
+  project: Project,
+  source: SourceFile,
+): Promise<NativeStateQueryCapture> {
+  const sourceText = source.text;
+  const targets = await trustedStateFactorySymbols(project, source);
+  const queries: NativeStateValueQuery[] = [];
+  let complete = targets.complete;
+
+  const visit = async (node: Node, enclosingFunction?: Node): Promise<void> => {
+    const owner = isFunctionLike(node) ? node : enclosingFunction;
+
+    if (node.kind === SyntaxKind.CallExpression && owner) {
+      const call = node as CallExpressionNode;
+      const callee = call.expression;
+      const arguments_ = call.arguments;
+
+      if (callee && arguments_ && (await isTrustedStateCall(project, callee, source, targets))) {
+        queries.push({
+          source,
+          sourceText,
+          owner,
+          call,
+          callee,
+          arguments: arguments_,
+          factoryVerified: true,
+          valueType: await stateAccessorValueType(project, call),
+        });
+      }
+    }
+
+    const children: Node[] = [];
+
+    node.forEachChild(
+      (child) => {
+        children.push(child);
+      },
+      (nodes) => {
+        children.push(...nodes);
+      },
+    );
+    for (const child of children) await visit(child, owner);
+  };
+
+  await visit(source);
+
+  return { source, sourceText, queries, complete };
+}
+
+function isFunctionLike(node: Node): boolean {
+  return (
+    node.kind === SyntaxKind.FunctionDeclaration ||
+    node.kind === SyntaxKind.FunctionExpression ||
+    node.kind === SyntaxKind.ArrowFunction
+  );
+}
+
+interface TrustedStateFactorySymbols {
+  readonly direct: ReadonlySet<number>;
+  readonly clientMembers: ReadonlyMap<number, number>;
+  readonly complete: boolean;
+}
+
+async function trustedStateFactorySymbols(
+  project: Project,
+  source: SourceFile,
+): Promise<TrustedStateFactorySymbols> {
+  const direct = new Set<number>();
+  const clientMembers = new Map<number, number>();
+  let complete = true;
+
+  const addStateMember = async (local: Node | undefined): Promise<void> => {
+    if (!local) {
+      complete = false;
+      return;
+    }
+
+    try {
+      const receiver = await project.checker.getSymbolAtLocation(local);
+      const type = await project.checker.getTypeAtLocation(local);
+
+      if (!receiver || !type) {
+        complete = false;
+        return;
+      }
+
+      const members = (await project.checker.getPropertiesOfType(type)).filter(
+        (property) => property.name === "state",
+      );
+
+      if (members.length !== 1) {
+        complete = false;
+        return;
+      }
+
+      clientMembers.set(receiver.id, members[0]!.id);
+    } catch {
+      // Missing or unsupported checker symbols leave the query unavailable.
+      complete = false;
+    }
+  };
+
+  for (const statement of source.statements ?? []) {
+    if (statement.kind !== SyntaxKind.ImportDeclaration) continue;
+
+    const declaration = statement as ImportDeclarationNode;
+    const specifierText = declaration.moduleSpecifier?.getText(source);
+    const moduleName = specifierText?.slice(1, -1);
+
+    if (moduleName !== "hesperia" && moduleName !== "hesperia/client") continue;
+
+    const clause = declaration.importClause as ImportClauseNode | undefined;
+
+    if (clause?.phaseModifier === SyntaxKind.TypeKeyword) continue;
+
+    const namedBindings = clause?.namedBindings as NamedBindingsNode | undefined;
+
+    if (moduleName === "hesperia/client" && namedBindings?.kind === SyntaxKind.NamespaceImport)
+      await addStateMember(namedBindings.name);
+
+    if (moduleName === "hesperia/client" && clause?.name) await addStateMember(clause.name);
+
+    if (namedBindings?.kind !== SyntaxKind.NamedImports) continue;
+
+    for (const rawSpecifier of namedBindings.elements ?? []) {
+      const imported = rawSpecifier as ImportSpecifierNode;
+      const local = imported.name;
+      const importedName = imported.propertyName?.getText(source) ?? local?.getText(source);
+
+      if (imported.isTypeOnly || !local || !importedName) continue;
+
+      if (moduleName === "hesperia/client" && importedName === "state") {
+        try {
+          const symbol = await project.checker.getSymbolAtLocation(local);
+          const target =
+            symbol && symbol.flags & SymbolFlags.Alias
+              ? await project.checker.getAliasedSymbol(symbol)
+              : symbol;
+
+          if (target) direct.add(target.id);
+          else complete = false;
+        } catch {
+          // The unresolved import cannot establish a state factory identity.
+          complete = false;
+        }
+      }
+
+      if (importedName === "client") await addStateMember(local);
+    }
+  }
+
+  return { direct, clientMembers, complete };
+}
+
+async function isTrustedStateCall(
+  project: Project,
+  callee: Node,
+  source: SourceFile,
+  targets: TrustedStateFactorySymbols,
+): Promise<boolean> {
+  try {
+    if (callee.kind === SyntaxKind.Identifier) {
+      const symbol = await project.checker.getSymbolAtLocation(callee);
+      const target =
+        symbol && symbol.flags & SymbolFlags.Alias
+          ? await project.checker.getAliasedSymbol(symbol)
+          : symbol;
+
+      return target !== undefined && targets.direct.has(target.id);
+    }
+
+    if (callee.kind === SyntaxKind.PropertyAccessExpression) {
+      const { expression, name } = callee as PropertyAccessNode;
+
+      if (!expression || !name || name.getText(source) !== "state") return false;
+
+      const member = await importedStateMember(project, source, targets.clientMembers, expression);
+
+      if (member === undefined) return false;
+
+      return (await project.checker.getSymbolAtLocation(name))?.id === member;
+    }
+  } catch {
+    return false;
+  }
+
+  return false;
+}
+
+async function importedStateMember(
+  project: Project,
+  source: SourceFile,
+  importedMembers: ReadonlyMap<number, number>,
+  receiver: Node,
+): Promise<number | undefined> {
+  const visited = new Set<number>();
+  let expression: Node | undefined = skipOuterExpressions(receiver);
+
+  while (expression?.kind === SyntaxKind.Identifier) {
+    const symbol = await project.checker.getSymbolAtLocation(expression);
+
+    if (!symbol || visited.has(symbol.id)) return undefined;
+
+    const member = importedMembers.get(symbol.id);
+
+    if (member !== undefined) return member;
+    if (symbol.declarations.length !== 1) return undefined;
+
+    visited.add(symbol.id);
+
+    const declaration = (await symbol.declarations[0]!.resolve(project)) as
+      | StateReceiverDeclaration
+      | undefined;
+
+    if (
+      declaration?.kind !== SyntaxKind.VariableDeclaration ||
+      declaration.getSourceFile() !== source ||
+      declaration.parent.kind !== SyntaxKind.VariableDeclarationList ||
+      !(declaration.parent.flags & NodeFlags.Const)
+    )
+      return undefined;
+
+    expression = declaration.initializer && skipOuterExpressions(declaration.initializer);
+  }
+}
+
+async function stateAccessorValueType(
+  project: Project,
+  call: CallExpressionNode,
+): Promise<CheckedTypeEvidence> {
+  try {
+    const factorySignature = await project.checker.getResolvedSignature(call);
+    const stateType = factorySignature
+      ? await project.checker.getReturnTypeOfSignature(factorySignature)
+      : undefined;
+
+    if (!stateType) return { kind: "unproved", reason: "checker-error" };
+
+    const accessors = await project.checker.getSignaturesOfType(stateType, SignatureKind.Call);
+
+    if (accessors.length !== 1) return { kind: "unproved", reason: "unsupported-type" };
+
+    const valueType = await project.checker.getReturnTypeOfSignature(accessors[0]!);
+
+    return valueType
+      ? await captureStructuralEvidence(project, valueType)
+      : { kind: "unproved", reason: "checker-error" };
+  } catch {
+    return { kind: "unproved", reason: "checker-error" };
+  }
+}
+
 async function analyzeFunction(
   functionNode: FunctionLikeDeclaration,
   source: SourceFile,
   project: Project,
-  trusted: { readonly component: ReadonlySet<number>; readonly pageProps: ReadonlySet<number> },
+  trusted: {
+    readonly component: ReadonlySet<number>;
+    readonly pageProps: ReadonlySet<number>;
+    readonly staticPageProps: ReadonlySet<number>;
+    readonly pageRouteDataSources: ReadonlySet<SourceFile>;
+  },
   byParameterStart: Record<string, ComponentPropsMetadata>,
   typeEvidenceByParameterStart: Record<string, ComponentPropTypeEvidence>,
-  includeStructuralEvidence: boolean,
+  captureType: ((type: Type) => Promise<CheckedTypeEvidence>) | undefined,
   diagnostics: CompilerDiagnostic[],
   mapOffset: (offset: number) => number,
+  checkOrdinaryPageParameter: CheckOrdinaryPageParameter | undefined,
 ): Promise<void> {
   // TypeScript erases a leading `this` parameter before the runtime props are attached.
   const [first, second] = functionNode.parameters;
@@ -369,10 +710,30 @@ async function analyzeFunction(
 
   if (!mapped) return;
 
+  const staticPageBrand = await findBrandProperty(project, mapped, trusted.staticPageProps);
   const pageBrand = await findBrandProperty(project, mapped, trusted.pageProps);
   const brand = await findBrandProperty(project, mapped, trusted.component);
 
-  if (!pageBrand && !brand) return;
+  if (!staticPageBrand && !pageBrand && !brand) return;
+
+  if (staticPageBrand) {
+    await analyzePageFunction(
+      parameter,
+      mapped,
+      staticPageBrand,
+      source,
+      project,
+      byParameterStart,
+      typeEvidenceByParameterStart,
+      captureType,
+      diagnostics,
+      mapOffset,
+      trusted.pageRouteDataSources,
+      true,
+    );
+
+    return;
+  }
 
   if (pageBrand) {
     await analyzePageFunction(
@@ -383,9 +744,12 @@ async function analyzeFunction(
       project,
       byParameterStart,
       typeEvidenceByParameterStart,
-      includeStructuralEvidence,
+      captureType,
       diagnostics,
       mapOffset,
+      trusted.pageRouteDataSources,
+      false,
+      checkOrdinaryPageParameter,
     );
 
     return;
@@ -433,9 +797,9 @@ async function analyzeFunction(
     const name = String(property.name);
     const type = await project.checker.getTypeOfSymbol(property);
 
-    if (includeStructuralEvidence)
+    if (captureType)
       mappedEvidence[name] = type
-        ? await captureStructuralEvidence(project, type)
+        ? await captureType(type)
         : { kind: "unproved", reason: "checker-error" };
 
     Object.defineProperty(props, name, {
@@ -462,7 +826,7 @@ async function analyzeFunction(
     props,
   };
 
-  if (includeStructuralEvidence)
+  if (captureType)
     typeEvidenceByParameterStart[String(parameterStart)] = { mapped: mappedEvidence };
 }
 
@@ -474,9 +838,12 @@ async function analyzePageFunction(
   project: Project,
   byParameterStart: Record<string, ComponentPropsMetadata>,
   typeEvidenceByParameterStart: Record<string, ComponentPropTypeEvidence>,
-  includeStructuralEvidence: boolean,
+  captureType: ((type: Type) => Promise<CheckedTypeEvidence>) | undefined,
   diagnostics: CompilerDiagnostic[],
   mapOffset: (offset: number) => number,
+  pageRouteDataSources: ReadonlySet<SourceFile>,
+  staticPage: boolean,
+  checkOrdinaryPageParameter?: CheckOrdinaryPageParameter,
 ): Promise<void> {
   const authoredType = await project.checker.getTypeOfSymbol(pageBrand);
   const authored = authoredType
@@ -541,27 +908,48 @@ async function analyzePageFunction(
 
     if (name.startsWith("__@")) continue;
 
-    if (includeStructuralEvidence) {
+    if (captureType) {
       const mappedType = await project.checker.getTypeOfSymbol(property);
 
       mappedEvidence[name] = mappedType
-        ? await captureStructuralEvidence(project, mappedType)
+        ? await captureType(mappedType)
         : { kind: "unproved", reason: "checker-error" };
     }
 
-    const authoredProperty = authoredProperties.find(
-      (candidate) => String(candidate.name) === name,
-    );
+    const hasFrameworkRouteData =
+      name === "routeData" &&
+      (await hasFrameworkRouteDataDeclaration(project, property, pageRouteDataSources));
+    const frameworkRouteData =
+      hasFrameworkRouteData &&
+      (!checkOrdinaryPageParameter || (await checkOrdinaryPageParameter(parameter)));
+    const authoredProperty = frameworkRouteData
+      ? undefined
+      : authoredProperties.find((candidate) => String(candidate.name) === name);
 
-    if (includeStructuralEvidence && authoredProperty) {
+    if (hasFrameworkRouteData && !frameworkRouteData && !authoredProperty) {
+      diagnostics.push(
+        unsupported(
+          parameter,
+          mapOffset,
+          "Framework route data requires the checked default Page parameter.",
+        ),
+      );
+      return;
+    }
+
+    if (captureType && authoredProperty) {
       const authoredPropType = await project.checker.getTypeOfSymbol(authoredProperty);
 
       authoredEvidence[name] = authoredPropType
-        ? await captureStructuralEvidence(project, authoredPropType)
+        ? await captureType(authoredPropType)
         : { kind: "unproved", reason: "checker-error" };
     }
 
-    const plain = name === "params" || name === "queryParams";
+    const plain =
+      name === "params" ||
+      name === "queryParams" ||
+      frameworkRouteData ||
+      (staticPage && name === "inputs");
     let callback = false;
 
     if (!plain && name !== "bind" && authoredProperty) {
@@ -591,11 +979,41 @@ async function analyzePageFunction(
     props,
   };
 
-  if (includeStructuralEvidence)
+  if (captureType)
     typeEvidenceByParameterStart[String(parameterStart)] = {
       mapped: mappedEvidence,
       ...(Object.keys(authoredEvidence).length ? { authored: authoredEvidence } : {}),
     };
+}
+
+async function hasFrameworkRouteDataDeclaration(
+  project: Project,
+  property: Symbol,
+  pageSources: ReadonlySet<SourceFile>,
+): Promise<boolean> {
+  for (const handle of property.declarations) {
+    const declaration = await handle.resolve(project);
+
+    if (declaration?.kind !== SyntaxKind.PropertySignature) continue;
+
+    const source = declaration.getSourceFile();
+
+    if (!pageSources.has(source)) continue;
+
+    const literal = declaration.parent;
+    const conditional = literal.parent;
+    const alias = conditional.parent as NamedDeclarationNode;
+
+    if (
+      literal.kind === SyntaxKind.TypeLiteral &&
+      conditional.kind === SyntaxKind.ConditionalType &&
+      alias.kind === SyntaxKind.TypeAliasDeclaration &&
+      alias.name?.getText(source) === "PageRouteDataProps"
+    )
+      return true;
+  }
+
+  return false;
 }
 
 async function findBrandProperty(
@@ -626,19 +1044,23 @@ async function findBrandProperty(
 async function findTrustedBrands(project: Project): Promise<{
   readonly component: ReadonlySet<number>;
   readonly pageProps: ReadonlySet<number>;
+  readonly staticPageProps: ReadonlySet<number>;
+  readonly pageRouteDataSources: ReadonlySet<SourceFile>;
   readonly helperSource?: SourceFile;
 }> {
   const component = new Set<number>();
   const pageProps = new Set<number>();
+  const staticPageProps = new Set<number>();
+  const pageRouteDataSources = new Set<SourceFile>();
   const virtualSource = (await project.program.getSourceFileNames()).find((filename) =>
     filename.replaceAll("\\", "/").endsWith("/.hesperia/jsx.d.ts"),
   );
 
-  if (!virtualSource) return { component, pageProps };
+  if (!virtualSource) return { component, pageProps, staticPageProps, pageRouteDataSources };
 
   const source = await project.program.getSourceFile(virtualSource);
 
-  if (!source) return { component, pageProps };
+  if (!source) return { component, pageProps, staticPageProps, pageRouteDataSources };
 
   const imports: { readonly qualifier: Node; readonly name: string }[] = [];
 
@@ -651,7 +1073,7 @@ async function findTrustedBrands(project: Project): Promise<{
       if (
         qualifier &&
         importType.argument?.getText(source) === '"hesperia/runtime"' &&
-        (name === "ComponentProps" || name === "PagePropsBrand")
+        (name === "ComponentProps" || name === "PagePropsBrand" || name === "StaticPagePropsBrand")
       )
         imports.push({ qualifier, name });
     }
@@ -666,18 +1088,29 @@ async function findTrustedBrands(project: Project): Promise<{
 
     if (!exported) continue;
 
-    const target = item.name === "ComponentProps" ? component : pageProps;
+    const target =
+      item.name === "ComponentProps"
+        ? component
+        : item.name === "PagePropsBrand"
+          ? pageProps
+          : staticPageProps;
 
-    await addBrandSymbols(project, await project.checker.getAliasedSymbol(exported), target);
+    await addBrandSymbols(
+      project,
+      await project.checker.getAliasedSymbol(exported),
+      target,
+      item.name === "ComponentProps" ? undefined : pageRouteDataSources,
+    );
   }
 
-  return { component, pageProps, helperSource: source };
+  return { component, pageProps, staticPageProps, pageRouteDataSources, helperSource: source };
 }
 
 async function addBrandSymbols(
   project: Project,
   target: Symbol,
   brands: Set<number>,
+  declarationSources?: Set<SourceFile>,
 ): Promise<void> {
   for (const handle of target.declarations) {
     const declaration = (await handle.resolve(project)) as NamedDeclarationNode | undefined;
@@ -685,6 +1118,7 @@ async function addBrandSymbols(
     if (!declaration || declaration.kind !== SyntaxKind.TypeAliasDeclaration || !declaration.type)
       continue;
 
+    declarationSources?.add(declaration.getSourceFile());
     const expressions: Node[] = [];
 
     const collectBrandExpressions = (node: Node): void => {

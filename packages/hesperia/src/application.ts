@@ -1,5 +1,10 @@
 import { isNonArrayObject } from "./utils.ts";
-import { normalizeDataBindingBootstrap, type DataBindingBootstrap } from "./data/environment.ts";
+import {
+  normalizeDataBindingBootstrap,
+  snapshotStaticCacheAssociation,
+  type DataBindingBootstrap,
+  type StaticCacheAssociation,
+} from "./data/environment.ts";
 
 /** Application settings exported by the root app.config.ts module. */
 export interface AppConfiguration {
@@ -13,14 +18,25 @@ export interface AppConfiguration {
    */
   readonly pageCacheSize?: number;
 
-  /** Optional application identity and root security supplier for adapted data. */
+  /**
+   * Optional application identity and per-root security supplier for adapted data.
+   * Omitting this field does not select a security mode.
+   */
   readonly dataBinding?: DataBindingBootstrap;
+
+  /**
+   * The application, security identity, and static-cache scope declared for this browser root.
+   * The declaration is fixed for the root lifetime; it does not authorize server delivery.
+   * Static Data adoption is not yet supported.
+   */
+  readonly staticCache?: StaticCacheAssociation;
 }
 
-/** Configuration consumed by application startup after validating authored fields. */
+/** Configuration values consumed by application bootstrap. */
 interface ResolvedAppConfiguration {
   readonly pageCacheSize: number;
   readonly dataBinding?: DataBindingBootstrap;
+  readonly staticCache?: StaticCacheAssociation;
 }
 
 /** Validate runtime settings before creating any application component lifetime. */
@@ -29,7 +45,7 @@ export function resolveAppConfiguration(value: unknown): ResolvedAppConfiguratio
     throw new TypeError("app.config.ts must default-export a configuration object");
 
   for (const key of Object.keys(value)) {
-    if (key !== "pageCacheSize" && key !== "dataBinding")
+    if (key !== "pageCacheSize" && key !== "dataBinding" && key !== "staticCache")
       throw new TypeError(`Unknown application setting: ${key}`);
   }
 
@@ -46,8 +62,16 @@ export function resolveAppConfiguration(value: unknown): ResolvedAppConfiguratio
     throw new TypeError("app.config.ts dataBinding must be an own data property");
 
   const dataBinding = normalizeDataBindingBootstrap(dataBindingDescriptor?.value);
+  const staticCacheDescriptor = Object.getOwnPropertyDescriptor(value, "staticCache");
 
-  return dataBinding === undefined
-    ? Object.freeze({ pageCacheSize: size })
-    : Object.freeze({ pageCacheSize: size, dataBinding });
+  if (staticCacheDescriptor && !Object.hasOwn(staticCacheDescriptor, "value"))
+    throw new TypeError("app.config.ts staticCache must be an own data property");
+
+  const staticCache = snapshotStaticCacheAssociation(staticCacheDescriptor?.value);
+
+  return Object.freeze({
+    pageCacheSize: size,
+    ...(dataBinding === undefined ? {} : { dataBinding }),
+    ...(staticCache === undefined ? {} : { staticCache }),
+  });
 }

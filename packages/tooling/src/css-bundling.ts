@@ -32,6 +32,65 @@ interface NativeCssCapturedFile {
   readonly stylesheet: boolean;
 }
 
+/** Exact served bytes retained with their original CSS producer. */
+export interface BundledCssResource {
+  readonly path: string;
+  readonly blob: Blob;
+  readonly mediaType: string;
+  readonly bytes: Uint8Array;
+}
+
+export interface BundledCssInput {
+  readonly filename: string;
+  readonly loader: "css" | "file";
+  readonly bytes: Uint8Array;
+  readonly source?: string;
+  readonly captured?: NativeCssCapturedFile["captured"];
+  readonly transformation?: Awaited<ReturnType<PluginPipeline["transformCss"]>>;
+  readonly generated?: PluginStyleArtifact;
+}
+
+/** Native captures have no fabricated Bun output or emission identity. */
+export type BundledCssBuildOrigin =
+  | {
+      readonly kind: "external-css";
+      readonly root: BundledCssRoot;
+      readonly declaration: PreparedMarkupNativeStyle;
+    }
+  | {
+      readonly kind: "native-css";
+      readonly root: BundledCssRoot;
+      readonly declaration: PreparedMarkupNativeStyle;
+      readonly sources: readonly {
+        readonly filename: string;
+        readonly relativeSource: string;
+        readonly captured: NativeCssCapturedFile["captured"];
+        readonly stylesheet: boolean;
+        readonly resource: BundledCssResource;
+      }[];
+    }
+  | {
+      readonly kind: "bun-css";
+      readonly root: BundledCssRoot;
+      readonly buildResult: Bun.BuildOutput;
+      readonly inputs: readonly BundledCssInput[];
+      readonly resources: readonly BundledCssResource[];
+    };
+
+const bundledCssBuildOrigins = new WeakMap<
+  BundledCss,
+  { readonly origins: readonly BundledCssBuildOrigin[]; readonly isCurrent: () => boolean }
+>();
+
+/** Read the original complete resources only for their unchanged bundle object. */
+export function readBundledCssBuildOrigins(
+  bundled: BundledCss,
+): readonly BundledCssBuildOrigin[] | undefined {
+  const retained = bundledCssBuildOrigins.get(bundled);
+
+  return retained?.isCurrent() ? retained.origins : undefined;
+}
+
 const nativeCssResponseTypes = new WeakMap<
   ReadonlyMap<string, Blob>,
   ReadonlyMap<string, string>
@@ -68,6 +127,7 @@ export async function bundleCssRoots(
   const files = new Map<string, Blob>();
   const responseTypes = new Map<string, string>();
   const roots: BundledCssRoot[] = [];
+  const origins: BundledCssBuildOrigin[] = [];
   const inputs = new Map<
     string,
     {
@@ -76,9 +136,11 @@ export async function bundleCssRoots(
       css?: string;
       assetOrigins?: ReadonlyMap<string, PluginDiagnosticOrigin>;
       native?: PreparedMarkupNativeStyle;
+      generated?: PluginStyleArtifact;
     }
   >();
   const transformedImports = new Map<string, Promise<string>>();
+  const transformedCssInputs = new Map<string, BundledCssInput>();
   const nativeByStyleId = new Map(nativeMarkupStyles.map((item) => [item.styleId, item]));
 
   for (const item of imports) {
@@ -115,6 +177,7 @@ export async function bundleCssRoots(
       id,
       css: style.css,
       assetOrigins,
+      generated: style,
       ...(nativeByStyleId.has(id) ? { native: nativeByStyleId.get(id)! } : {}),
     });
   }
@@ -127,7 +190,8 @@ export async function bundleCssRoots(
     if (existing) return existing;
 
     const pending = (async () => {
-      const css = await (await pipeline.capture(absolute)).blob.text();
+      const captured = await pipeline.capture(absolute);
+      const css = await captured.blob.text();
       const transformed = await pipeline.transformCss({
         kind: "import",
         id: `css:${relative(projectRoot, absolute).replaceAll("\\", "/")}`,
@@ -135,6 +199,19 @@ export async function bundleCssRoots(
         css,
         origin: { filename: absolute, start: 0, end: css.length },
       });
+
+      transformedCssInputs.set(
+        key,
+        Object.freeze({
+          filename: absolute,
+          loader: "css",
+          bytes: new TextEncoder().encode(transformed.css),
+          source: transformed.css,
+          captured,
+          transformation: transformed,
+        }),
+      );
+
       return transformed.css;
     })();
 
@@ -153,7 +230,18 @@ export async function bundleCssRoots(
         const revision = digest(href);
         const path = `/assets/native-css/${token}/${revision}/external.css`;
 
-        roots.push({ id: input.id, source, path, revision, href, dependencies: [], outputs: [] });
+        const root: BundledCssRoot = {
+          id: input.id,
+          source,
+          path,
+          revision,
+          href,
+          dependencies: [],
+          outputs: [],
+        };
+
+        roots.push(root);
+        origins.push(Object.freeze({ kind: "external-css", root, declaration: native }));
 
         continue;
       }
@@ -180,12 +268,33 @@ export async function bundleCssRoots(
         ),
       );
       const prefix = `/assets/native-css/${token}/${revision}`;
+      const sourceResources: Extract<
+        BundledCssBuildOrigin,
+        { kind: "native-css" }
+      >["sources"][number][] = [];
 
-      for (const { encodedRelative, file, responseType, stylesheet } of members) {
+      for (const {
+        filename,
+        relative: relativeSource,
+        encodedRelative,
+        file,
+        responseType,
+        stylesheet,
+      } of members) {
         const bytes = new Uint8Array(await file.captured.blob.arrayBuffer());
         const path = `${prefix}/${encodedRelative}`;
+        const blob = new Blob([bytes], { type: responseType });
 
-        files.set(path, new Blob([bytes], { type: responseType }));
+        files.set(path, blob);
+        sourceResources.push(
+          Object.freeze({
+            filename,
+            relativeSource,
+            captured: file.captured,
+            stylesheet,
+            resource: Object.freeze({ path, blob, mediaType: responseType, bytes }),
+          }),
+        );
 
         if (stylesheet) responseTypes.set(path, responseType);
       }
@@ -193,7 +302,7 @@ export async function bundleCssRoots(
       const encodedStylesheet = encodePathSegments(relative(sourceRoot, native.sourceFilename));
       const path = `${prefix}/${encodedStylesheet}`;
 
-      roots.push({
+      const root: BundledCssRoot = {
         id: input.id,
         source,
         path,
@@ -201,7 +310,17 @@ export async function bundleCssRoots(
         dependencies: [...closure.keys()],
         outputs: members.map(({ encodedRelative }) => `${prefix}/${encodedRelative}`),
         href: `./native-css/${token}/${revision}/${encodedStylesheet}${native.suffix}`,
-      });
+      };
+
+      roots.push(root);
+      origins.push(
+        Object.freeze({
+          kind: "native-css",
+          root,
+          declaration: native,
+          sources: Object.freeze(sourceResources),
+        }),
+      );
 
       continue;
     }
@@ -210,6 +329,7 @@ export async function bundleCssRoots(
     const importedCssPaths = new Set<string>();
     const dependencies = new Set<string>();
     const generatedAssetOrigins = input.assetOrigins ?? new Map<string, PluginDiagnosticOrigin>();
+    const loadedInputs: BundledCssInput[] = [];
     const result = await Bun.build({
       entrypoints: [source],
       root: projectRoot,
@@ -262,18 +382,40 @@ export async function bundleCssRoots(
                   (isEntry && (input.imported === true || input.css !== undefined)) ||
                   importedCssPaths.has(pathKey(absolute)) ||
                   absolute.toLowerCase().endsWith(".css");
-                return {
-                  contents:
-                    isEntry && input.css !== undefined
-                      ? input.css
-                      : css
-                        ? await importedCss(absolute)
-                        : new Uint8Array(
-                            await (await pipeline.capture(absolute)).blob.arrayBuffer(),
-                          ),
-                  loader: css ? "css" : "file",
-                  resolveDir: dirname(absolute),
-                };
+                if (isEntry && input.css !== undefined) {
+                  loadedInputs.push(
+                    Object.freeze({
+                      filename: absolute,
+                      loader: "css",
+                      source: input.css,
+                      bytes: new TextEncoder().encode(input.css),
+                      ...(input.generated ? { generated: input.generated } : {}),
+                    }),
+                  );
+
+                  return { contents: input.css, loader: "css", resolveDir: dirname(absolute) };
+                }
+
+                if (css) {
+                  const source = await importedCss(absolute);
+                  const capturedInput = transformedCssInputs.get(pathKey(absolute));
+
+                  if (!capturedInput)
+                    throw new TypeError(`CSS transform lost its original input: ${absolute}`);
+
+                  loadedInputs.push(capturedInput);
+
+                  return { contents: source, loader: "css", resolveDir: dirname(absolute) };
+                }
+
+                const captured = await pipeline.capture(absolute);
+                const bytes = new Uint8Array(await captured.blob.arrayBuffer());
+
+                loadedInputs.push(
+                  Object.freeze({ filename: absolute, loader: "file", captured, bytes }),
+                );
+
+                return { contents: bytes, loader: "file", resolveDir: dirname(absolute) };
               } catch (error) {
                 const origin = generatedAssetOrigins.get(pathKey(absolute));
                 loadFailure ??= new CssBundleError(
@@ -306,21 +448,127 @@ export async function bundleCssRoots(
     const path = outputPath(css.path);
     const contents = new Uint8Array(await css.arrayBuffer());
 
-    roots.push({
+    const bundledRoot: BundledCssRoot = {
       id: input.id,
       source,
       path,
       revision: digest(contents),
       dependencies: [...dependencies],
       outputs: result.outputs.map((item) => outputPath(item.path)),
-    });
+    };
 
-    for (const artifact of result.outputs) files.set(outputPath(artifact.path), artifact);
+    roots.push(bundledRoot);
+    const resources: BundledCssResource[] = [];
+
+    for (const artifact of result.outputs) {
+      const path = outputPath(artifact.path);
+
+      files.set(path, artifact);
+      resources.push(
+        Object.freeze({
+          path,
+          blob: artifact,
+          mediaType: artifact.type,
+          bytes: new Uint8Array(await artifact.arrayBuffer()),
+        }),
+      );
+    }
+
+    origins.push(
+      Object.freeze({
+        kind: "bun-css",
+        root: bundledRoot,
+        buildResult: result,
+        inputs: Object.freeze(loadedInputs),
+        resources: Object.freeze(resources),
+      }),
+    );
   }
 
   nativeCssResponseTypes.set(files, responseTypes);
 
-  return { roots, files };
+  const bundled: BundledCss = { roots, files };
+  const retainedOrigins = Object.freeze(origins);
+  const rootMembers = [...roots];
+  const rootSnapshot = JSON.stringify(roots);
+  const fileSnapshot = [...files];
+  const resourceSnapshots = retainedOrigins.flatMap((origin) =>
+    (origin.kind === "native-css"
+      ? origin.sources.map((source) => source.resource)
+      : origin.kind === "bun-css"
+        ? origin.resources
+        : []
+    ).map((resource) => ({ resource, bytes: resource.bytes.slice() })),
+  );
+  const buildSnapshots = retainedOrigins.flatMap((origin) =>
+    origin.kind === "bun-css"
+      ? [
+          {
+            result: origin.buildResult,
+            outputs: [...origin.buildResult.outputs],
+            metadata: JSON.stringify(origin.buildResult.metafile),
+          },
+        ]
+      : [],
+  );
+  const inputSnapshots = retainedOrigins.flatMap((origin) =>
+    origin.kind === "bun-css"
+      ? origin.inputs.map((input) => ({
+          input,
+          bytes: input.bytes.slice(),
+          transformation: JSON.stringify(input.transformation),
+          generated: JSON.stringify(input.generated),
+        }))
+      : [],
+  );
+  const nativeSnapshots = retainedOrigins.flatMap((origin) =>
+    origin.kind !== "bun-css"
+      ? [{ declaration: origin.declaration, snapshot: JSON.stringify(origin.declaration) }]
+      : [],
+  );
+
+  bundledCssBuildOrigins.set(bundled, {
+    origins: retainedOrigins,
+    isCurrent: () => {
+      try {
+        return (
+          bundled.roots === roots &&
+          bundled.files === files &&
+          roots.length === rootMembers.length &&
+          roots.every((root, index) => root === rootMembers[index]) &&
+          JSON.stringify(roots) === rootSnapshot &&
+          files.size === fileSnapshot.length &&
+          fileSnapshot.every(([path, blob]) => files.get(path) === blob) &&
+          resourceSnapshots.every(
+            ({ resource, bytes }) =>
+              resource.bytes.length === bytes.length &&
+              resource.bytes.every((byte, index) => byte === bytes[index]),
+          ) &&
+          buildSnapshots.every(
+            ({ result, outputs, metadata }) =>
+              result.success &&
+              result.outputs.length === outputs.length &&
+              result.outputs.every((output, index) => output === outputs[index]) &&
+              JSON.stringify(result.metafile) === metadata,
+          ) &&
+          nativeSnapshots.every(
+            ({ declaration, snapshot }) => JSON.stringify(declaration) === snapshot,
+          ) &&
+          inputSnapshots.every(
+            ({ input, bytes, transformation, generated }) =>
+              input.bytes.length === bytes.length &&
+              input.bytes.every((byte, index) => byte === bytes[index]) &&
+              JSON.stringify(input.transformation) === transformation &&
+              JSON.stringify(input.generated) === generated,
+          )
+        );
+      } catch {
+        return false;
+      }
+    },
+  });
+
+  return bundled;
 }
 
 async function captureNativeCssClosure(
