@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import { parseSync } from "oxc-parser";
 import {
@@ -93,6 +94,7 @@ import {
   captureTypingInputEnvironment,
   captureNativeExecutableSelection,
   finalizeCheckingSessionTypingInputCapturePair,
+  ownsFinalBindingInputs,
   finalizeCheckingSessionTypingInputCapture,
   hasRequestedTypingEvidenceCapture,
   readLiveTypingInputCapture,
@@ -2511,6 +2513,785 @@ export interface CapturedResolverObservation {
   };
 }
 
+interface PairedBindingState {
+  readonly context: BindingSessionContext;
+  readonly program: Project["program"];
+  readonly capture: MutableBindingTargetCapture;
+  readonly environment: TypingInputEnvironment;
+  readonly resultRows: readonly CapturedCheckingInput[];
+}
+
+function actualPairedOptions(project: Project) {
+  return {
+    project: structuredClone(project.compilerOptions),
+    program: structuredClone(project.program.getCompilerOptions()),
+  };
+}
+
+declare const checkedWorkerdBindingScope: unique symbol;
+export interface CheckedWorkerdBindingScope {
+  readonly [checkedWorkerdBindingScope]: true;
+}
+
+type WorkerdBindingCaptureResult =
+  | { readonly kind: "unproved"; readonly issues: readonly BindingReadIssue[] }
+  | { readonly kind: "complete"; readonly capture: CheckedWorkerdBindingScope };
+
+const issuedWorkerdScopes = new WeakMap<
+  CheckedWorkerdBindingScope,
+  {
+    readonly input: NativeModuleBindingReadInput;
+    readonly selectors: NativeModuleBindingReadInput["browserRoots"];
+    readonly roots: readonly PairedBindingRoot[];
+    readonly evidence: Readonly<{
+      roots: readonly PairedBindingRoot[];
+      browser: TargetBindingCapture;
+      native: TargetBindingCapture;
+    }>;
+    readonly browser: PairedBindingState;
+    readonly native: PairedBindingState;
+  }
+>();
+
+function pairedScopeCurrent(state: PairedBindingState, issues: BindingReadIssue[]): boolean {
+  const { context, capture, environment, resultRows } = state;
+  const { session, project, origin, resolver } = context;
+  if (
+    !session ||
+    !project ||
+    !origin ||
+    !resolver ||
+    !capture.resolver ||
+    !isCheckingSessionActive(session) ||
+    !origin.isActive() ||
+    session.project !== project ||
+    project.program !== state.program ||
+    checkedSessionModuleResolver(session) !== resolver
+  )
+    return false;
+  if (
+    !context.pairedOptions ||
+    !isDeepStrictEqual(actualPairedOptions(project), context.pairedOptions)
+  )
+    return false;
+  const result = session.result;
+  if (
+    result.snapshotId !== environment.snapshotId ||
+    checkedSourceOrigin(session, result) !== origin ||
+    !origin.inputSnapshot.ownsCaptured(result.checkingInputs) ||
+    !sameCapturedCheckingInputInventory(resultRows, result.checkingInputs)
+  )
+    return false;
+  const live = readLiveTypingInputCapture(session);
+  if (
+    !live ||
+    live.environment !== environment ||
+    live.currentHost.delegated ||
+    live.currentHost.lateObservation ||
+    !sameTypingHostObservation(capture.liveTyping.currentHost, live.currentHost)
+  )
+    return false;
+  context.liveTyping = live;
+  validateBrowserBindingTypingInputs(context, issues, true);
+  const baseline = capture.resolver;
+  const fresh = snapshotBindingResolver(
+    context,
+    baseline.pathIdentities.map((item) => item.lexicalPath),
+    issues,
+    baseline,
+  );
+  return (
+    !!fresh &&
+    fresh.generatedAliasOrigins.state === "captured" &&
+    !fresh.generatedAliasOrigins.retainedPriorCapture &&
+    sameResolverObservation(baseline, fresh) &&
+    sameResolverPathIdentityPopulation(baseline, fresh) &&
+    capturedResolverPathIdentitiesIntact(resolver, baseline.pathIdentities) &&
+    issues.length === 0
+  );
+}
+
+function bothBindingOwnersCurrent(
+  browser: PairedBindingState,
+  native: PairedBindingState,
+  issues: BindingReadIssue[],
+): boolean {
+  if (!pairedScopeCurrent(browser, issues) || !pairedScopeCurrent(native, issues)) return false;
+  return [browser, native].every(
+    ({ context, environment, resultRows, program }) =>
+      context.session !== undefined &&
+      context.project !== undefined &&
+      context.project.program === program &&
+      ownsFinalBindingInputs(context.session, context.project, environment, resultRows),
+  );
+}
+
+function comparePairedInputs(
+  left: TypingInputEnvironment,
+  right: TypingInputEnvironment,
+  typed: readonly (readonly TypedBindingFile[])[],
+  issues: BindingReadIssue[],
+): void {
+  const mismatch = (message: string, filename?: string): void =>
+    pushBindingIssue(issues, {
+      target: "both",
+      code: "PROGRAM_SOURCE_MISMATCH",
+      message,
+      ...(filename ? { filename } : {}),
+    });
+  for (const key of ["projectCompilerOptions", "programCompilerOptions"] as const) {
+    for (const name of new Set([...Object.keys(left[key]), ...Object.keys(right[key])])) {
+      if (
+        name !== "customConditions" &&
+        (Object.hasOwn(left[key], name) !== Object.hasOwn(right[key], name) ||
+          !sameBrowserStructuredValue(left[key][name], right[key][name]))
+      )
+        mismatch("The two final Projects differ in " + key + "." + name);
+    }
+  }
+  if (
+    !sameStrings(left.rootFiles, right.rootFiles) ||
+    left.projectInputs.root !== right.projectInputs.root ||
+    left.configFileName !== right.configFileName ||
+    left.typeScriptVersion !== right.typeScriptVersion ||
+    !left.nativeExecutableIdentity.final ||
+    !right.nativeExecutableIdentity.final ||
+    !sameExecutableIdentity(
+      left.nativeExecutableIdentity.final,
+      right.nativeExecutableIdentity.final,
+    )
+  )
+    mismatch("The final Projects have different roots, configurations, SDKs or executable inputs.");
+  const { browserTarget: browser, ...leftInputs } = left.projectInputs;
+  const { browserTarget: native, ...rightInputs } = right.projectInputs;
+  if (!browser || native)
+    mismatch("The captured browser and native project roles do not match their sessions.");
+  for (const key of new Set([...Object.keys(leftInputs), ...Object.keys(rightInputs)])) {
+    if (!sameBrowserStructuredValue(Reflect.get(leftInputs, key), Reflect.get(rightInputs, key)))
+      mismatch("The two role captures differ in projectInputs." + key);
+  }
+  if (!sameBrowserStructuredValue(left.checkingInputs, right.checkingInputs))
+    mismatch("The final captured filesystem input rows differ between roles.");
+  if (left.sourceFiles.length !== right.sourceFiles.length || typed.length !== 2)
+    mismatch("The final Program inventories have different populations.");
+  const leftNames = new Set(left.sourceFiles.map((file) => file.filename));
+  const rightNames = new Set(right.sourceFiles.map((file) => file.filename));
+  for (const name of leftNames)
+    if (!rightNames.has(name))
+      mismatch("A browser Program source has no native counterpart.", name);
+  for (const name of rightNames)
+    if (!leftNames.has(name)) mismatch("A native Program source has no browser counterpart.", name);
+  for (const [role, environment] of [left, right].entries()) {
+    const facts = typed[role];
+    if (!facts || facts.length !== environment.sourceFiles.length)
+      mismatch("The typed query inventory does not cover the final Program.");
+    else
+      for (const [index, file] of environment.sourceFiles.entries()) {
+        if (
+          facts[index]?.filename !== file.filename ||
+          facts[index]?.source !== file.source ||
+          bindingDigest(file.source) !== file.digest
+        )
+          mismatch(
+            "The source consumed by the typed queries differs from the final Program.",
+            file.filename,
+          );
+      }
+  }
+  for (const [index, file] of left.sourceFiles.entries()) {
+    if (!sameBrowserStructuredValue(file, right.sourceFiles[index]))
+      mismatch("The ordered final Program source bytes or module metadata differ.", file.filename);
+    else if (
+      !sameStrings(typed[0]?.[index]?.declarations ?? [], typed[1]?.[index]?.declarations ?? [])
+    )
+      mismatch(
+        "The original Projects selected different declarations for the same checked source.",
+        file.filename,
+      );
+  }
+}
+
+/** @internal Prove only the exact supplied ordered checked scope on the two retained Projects. */
+export async function captureWorkerdBindingScope(
+  input: NativeModuleBindingReadInput,
+): Promise<WorkerdBindingCaptureResult> {
+  const refuse = (issues: readonly BindingReadIssue[]): WorkerdBindingCaptureResult =>
+    Object.freeze({ kind: "unproved", issues: Object.freeze(deduplicateBindingIssues(issues)) });
+  try {
+    const { browserSession, nativeSession, browserRoots } = input;
+    const {
+      browser,
+      native,
+      browserCapture,
+      nativeCapture,
+      rootFacts,
+      typed,
+      issues,
+      observation,
+    } = await observePairedBindings({ browserSession, nativeSession, browserRoots }, true);
+    const left = browser.liveTyping?.environment;
+    const right = native.liveTyping?.environment;
+    if (
+      browser.session === native.session ||
+      browser.project === native.project ||
+      browser.resolver === native.resolver ||
+      !left ||
+      !right ||
+      !typed
+    )
+      pushBindingIssue(issues, {
+        target: "both",
+        code: "LIVE_WITNESS_INCOMPLETE",
+        message: "Two distinct live role owners and complete typed query inventories are required.",
+      });
+    if (!left || !right || !typed || issues.length > 0) return refuse(issues);
+    for (const key of ["project", "program"] as const) {
+      const leftOptions = browser.pairedOptions?.[key];
+      const rightOptions = native.pairedOptions?.[key];
+      if (!leftOptions || !rightOptions)
+        throw new Error("Missing original native compiler options.");
+      const { customConditions: leftConditions, ...leftCommon } = leftOptions;
+      const { customConditions: rightConditions, ...rightCommon } = rightOptions;
+      if (
+        !isDeepStrictEqual(leftCommon, rightCommon) ||
+        !isDeepStrictEqual(leftConditions, left.projectCompilerOptions.customConditions) ||
+        !isDeepStrictEqual(rightConditions, right.projectCompilerOptions.customConditions)
+      )
+        pushBindingIssue(issues, {
+          target: "both",
+          code: "LIVE_WITNESS_INCOMPLETE",
+          message:
+            "Raw " + key + " compiler options differ outside the authenticated customConditions.",
+        });
+    }
+    comparePairedInputs(left, right, typed, issues);
+    if (
+      !sameBrowserStructuredValue(browserCapture.roots, nativeCapture.roots) ||
+      !sameBrowserStructuredValue(browserCapture.analyses, nativeCapture.analyses)
+    )
+      pushBindingIssue(issues, {
+        target: "both",
+        code: "PROGRAM_SOURCE_MISMATCH",
+        message: "The selected roots, Program paths, or checked analysis projections differ.",
+      });
+    const rightResolution = nativeCapture.resolver!;
+    const leftResolution = browserCapture.resolver!;
+    const manifests = new Map(
+      rightResolution.manifests.map((manifest) => [manifest.filename, manifest]),
+    );
+    if (
+      leftResolution.manifests.length !== rightResolution.manifests.length ||
+      leftResolution.manifests.some(
+        (manifest) => !sameBrowserStructuredValue(manifest, manifests.get(manifest.filename)),
+      )
+    )
+      pushBindingIssue(issues, {
+        target: "both",
+        code: "RESOLUTION_MANIFEST_ASSOCIATION_UNAVAILABLE",
+        message: "The final role resolvers captured different package manifests.",
+      });
+    const nativeAliases = new Map(
+      nativeCapture.generatedAliasAnchors.map((anchor) => [anchor.origin.aliasSpecifier, anchor]),
+    );
+    for (const anchor of browserCapture.generatedAliasAnchors) {
+      const other = nativeAliases.get(anchor.origin.aliasSpecifier);
+      const selected = leftResolution.sources.find(
+        (source) => source.filename === anchor.origin.resolvedFilename,
+      );
+      const paired =
+        other &&
+        rightResolution.sources.find((source) => source.filename === other.origin.resolvedFilename);
+      if (
+        anchor.state !== "observed" ||
+        other?.state !== "observed" ||
+        !selected ||
+        !paired ||
+        selected.filename !== paired.filename ||
+        selected.source !== paired.source ||
+        bindingDigest(selected.source) !== anchor.origin.resolvedDigest ||
+        bindingDigest(paired.source) !== other.origin.resolvedDigest
+      )
+        pushBindingIssue(issues, {
+          target: "both",
+          code: "GENERATED_ALIAS_ANCHOR_UNAVAILABLE",
+          specifier: anchor.origin.aliasSpecifier,
+          message: "The generated aliases do not select the same owned canonical runtime bytes.",
+        });
+    }
+    const nativeRequests = new Map(
+      nativeCapture.requestRecords.map((record) => [record.key, record.observation]),
+    );
+    for (const { key, observation } of browserCapture.requestRecords) {
+      const other = nativeRequests.get(key);
+      const selected = observation.selectedSource;
+      const browserSource =
+        selected &&
+        browserCapture.resolver?.sources.find((row) => row.filename === selected.filename);
+      const nativeSource =
+        selected &&
+        nativeCapture.resolver?.sources.find((row) => row.filename === selected.filename);
+      if (
+        !other ||
+        observation.edge?.provenance?.packageManifest !== other.edge?.provenance?.packageManifest ||
+        observation.edge?.provenance?.packageName !== other.edge?.provenance?.packageName ||
+        observation.edge?.provenance?.packageSubpath !== other.edge?.provenance?.packageSubpath ||
+        observation.edge?.provenance?.packageImport !== other.edge?.provenance?.packageImport ||
+        (selected &&
+          (!browserSource ||
+            !nativeSource ||
+            browserSource.source !== nativeSource.source ||
+            bindingDigest(browserSource.source) !== selected.digest)) ||
+        !sameBindingDeclarations(observation.declarations, other.declarations) ||
+        !sameBindingExportedMembers(observation.exportedMembers, other.exportedMembers) ||
+        observation.selectedSource?.filename !== other.selectedSource?.filename ||
+        observation.selectedSource?.digest !== other.selectedSource?.digest
+      )
+        pushBindingIssue(issues, {
+          target: "both",
+          code: "PROGRAM_SOURCE_MISMATCH",
+          filename: observation.importer.filename,
+          ...(observation.request.specifier ? { specifier: observation.request.specifier } : {}),
+          message: "The role-selected runtime source or native declarations differ.",
+        });
+    }
+    const state = (
+      context: BindingSessionContext,
+      capture: MutableBindingTargetCapture,
+      environment: TypingInputEnvironment,
+    ): PairedBindingState => ({
+      context,
+      capture,
+      environment,
+      program: context.project!.program,
+      resultRows: Object.freeze([...context.session!.result.checkingInputs]),
+    });
+    const browserState = state(browser, browserCapture, left);
+    const nativeState = state(native, nativeCapture, right);
+    if (!bothBindingOwnersCurrent(browserState, nativeState, issues))
+      pushBindingIssue(issues, {
+        target: "both",
+        code: "HOST_OBSERVATION_CHANGED",
+        message: "The original paired input owners changed before issuance.",
+      });
+    if (issues.length) return refuse(issues);
+    const handle = Object.freeze({}) as CheckedWorkerdBindingScope;
+    const evidence = Object.freeze({
+      roots: rootFacts,
+      browser: observation.browser,
+      native: observation.native,
+    });
+    issuedWorkerdScopes.set(handle, {
+      input,
+      selectors: browserRoots,
+      roots: rootFacts,
+      browser: browserState,
+      native: nativeState,
+      evidence,
+    });
+    if (readWorkerdBindingScope(input, handle) !== evidence) {
+      issuedWorkerdScopes.delete(handle);
+      return refuse([
+        {
+          target: "both",
+          code: "HOST_OBSERVATION_CHANGED",
+          message: "The supplied Workerd sessions or ordered roots changed during capture.",
+        },
+      ]);
+    }
+    return Object.freeze({ kind: "complete", capture: handle });
+  } catch (error) {
+    return refuse([
+      {
+        target: "both",
+        code: "QUERY_FAILED",
+        message: "Paired binding capture failed: " + String(error),
+      },
+    ]);
+  }
+}
+
+/** @internal Revalidate the same sessions and the caller's original complete roster before use. */
+export function readWorkerdBindingScope(
+  input: NativeModuleBindingReadInput,
+  capture: CheckedWorkerdBindingScope,
+) {
+  try {
+    const issued = issuedWorkerdScopes.get(capture);
+    if (
+      !issued ||
+      issued.input !== input ||
+      !Array.isArray(input.browserRoots) ||
+      issued.selectors !== input.browserRoots ||
+      issued.browser.context.session !== input.browserSession ||
+      issued.native.context.session !== input.nativeSession
+    )
+      return undefined;
+    const current = captureCheckingModules(input.browserRoots);
+    if (
+      !current ||
+      current.sourceFacts.length !== issued.roots.length ||
+      !current.sourceFacts.every(
+        (root, index) =>
+          root.filename === issued.roots[index]?.filename &&
+          root.source === issued.roots[index]?.source &&
+          root.sourceDigest === issued.roots[index]?.sourceDigest,
+      )
+    )
+      return undefined;
+    const issues: BindingReadIssue[] = [];
+    return bothBindingOwnersCurrent(issued.browser, issued.native, issues)
+      ? issued.evidence
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+type PairedBindingRoot = CapturedCheckingModules["sourceFacts"][number];
+type TypedBindingFile = {
+  readonly filename: string;
+  readonly source: string;
+  readonly declarations: readonly string[];
+};
+
+async function capturePairedDeclarationInputs(
+  contexts: readonly BindingSessionContext[],
+  issues: BindingReadIssue[],
+): Promise<readonly (readonly TypedBindingFile[])[] | undefined> {
+  const result: TypedBindingFile[][] = [];
+  for (const context of contexts) {
+    const project = context.project;
+    if (!project) return undefined;
+    const fail = (filename: string, message: string): undefined => {
+      pushBindingIssue(issues, {
+        target: context.target,
+        code: "DECLARATION_SOURCE_UNAVAILABLE",
+        filename,
+        message,
+      });
+      return undefined;
+    };
+    const names = await queryBindingProject(
+      context,
+      contexts,
+      issues,
+      project.configFileName,
+      undefined,
+      () => project.program.getSourceFileNames(),
+    );
+    if (!names.ok) return undefined;
+    const root = context.liveTyping?.environment.projectInputs.root;
+    if (
+      !root ||
+      new Set(names.value.map((name) => bindingPathKey(name, root))).size !== names.value.length
+    )
+      return fail(project.configFileName, "The native Program has ambiguous source identities.");
+    const files = new Map<string, SourceFile>();
+    for (const filename of names.value) {
+      const read = await queryBindingProject(context, contexts, issues, filename, undefined, () =>
+        project.program.getSourceFile(filename),
+      );
+      if (!read.ok || !read.value || read.value.fileName !== filename)
+        return fail(
+          filename,
+          "The declared Program source is unavailable on the original Project.",
+        );
+      files.set(filename, read.value);
+    }
+    const rows: TypedBindingFile[] = [];
+    // Handles and export tables belong to this one native Project and snapshot.
+    const resolvedChains = new WeakMap<NativeSymbol, readonly string[]>();
+    const exportTables = new WeakMap<NativeSymbol, readonly NativeSymbol[]>();
+    for (const [filename, file] of files) {
+      const declarations: string[] = [];
+      const recordSymbol = async (node: Node, symbol: NativeSymbol): Promise<boolean> => {
+        const site = JSON.stringify([node.kind, node.getStart(file), node.getEnd()]);
+        const initial = symbol;
+        const known = resolvedChains.get(initial);
+        if (known) {
+          declarations.push(site, ...known);
+          return true;
+        }
+        const chain: string[] = [];
+        const visited = new Set<NativeSymbol>();
+        for (;;) {
+          if (visited.has(symbol) || symbol.declarations.length === 0) return false;
+          visited.add(symbol);
+          for (const handle of symbol.declarations) {
+            const read = await queryBindingProject(
+              context,
+              contexts,
+              issues,
+              filename,
+              undefined,
+              () => handle.resolve(project),
+            );
+            if (!read.ok || !read.value) return false;
+            const declaration = read.value;
+            const source = declaration.getSourceFile();
+            const stored = files.get(source.fileName);
+            if (!stored || stored.text !== source.text) return false;
+            const start = declaration.getStart(source);
+            const end = declaration.getEnd();
+            if (
+              !Number.isSafeInteger(start) ||
+              !Number.isSafeInteger(end) ||
+              start < 0 ||
+              end < start ||
+              end > source.text.length
+            )
+              return false;
+            chain.push(
+              JSON.stringify([
+                symbol.name,
+                symbol.flags,
+                source.fileName,
+                declaration.kind,
+                start,
+                end,
+              ]),
+            );
+          }
+          if ((symbol.flags & SymbolFlags.Alias) === 0) {
+            resolvedChains.set(initial, chain);
+            declarations.push(site, ...chain);
+            return true;
+          }
+          const current = symbol;
+          const target = await queryBindingProject(
+            context,
+            contexts,
+            issues,
+            filename,
+            undefined,
+            () => project.checker.getAliasedSymbol(current),
+          );
+          if (!target.ok || !target.value) return false;
+          symbol = target.value;
+        }
+      };
+      if (file.typeReferenceDirectives.length !== 0)
+        return fail(
+          filename,
+          "A type-reference directive has no captured same-Project resolved declaration.",
+        );
+      const selectors = new Map<Node, Set<string> | undefined>();
+      for (const imported of file.imports) selectors.set(imported, undefined);
+      for (const augmentation of file.moduleAugmentations) selectors.set(augmentation, undefined);
+      for (const request of collectBindingRequests(file)) {
+        if (!request.specifier)
+          return fail(
+            filename,
+            "An unresolved module expression prevents complete declaration comparison.",
+          );
+        const names = new Set<string>();
+        let allExports = request.bindings.length === 0;
+        for (const binding of request.bindings) {
+          if (binding.importedName && binding.importedName !== "*") names.add(binding.importedName);
+          else allExports = true;
+        }
+        selectors.set(request.specifierNode, allExports ? undefined : names);
+      }
+      for (const [selector, requiredNames] of selectors) {
+        const bound = await queryBindingProject(
+          context,
+          contexts,
+          issues,
+          filename,
+          undefined,
+          () => project.checker.getSymbolAtLocation(selector),
+        );
+        if (!bound.ok || !bound.value || !(await recordSymbol(selector, bound.value)))
+          return fail(
+            filename,
+            "The native module or augmentation declaration is not fully owned.",
+          );
+        const moduleSymbol = bound.value;
+        let table = exportTables.get(moduleSymbol);
+        if (!table) {
+          const exports = await queryBindingProject(
+            context,
+            contexts,
+            issues,
+            filename,
+            undefined,
+            () => project.checker.getExportsOfModule(moduleSymbol),
+          );
+          if (!exports.ok) return undefined;
+          table = exports.value;
+          exportTables.set(moduleSymbol, table);
+        }
+        const members = requiredNames
+          ? table.filter((member) => requiredNames.has(member.name))
+          : table;
+        if (
+          requiredNames &&
+          (members.length !== requiredNames.size ||
+            new Set(members.map((member) => member.name)).size !== requiredNames.size)
+        )
+          return fail(
+            filename,
+            "The selected module does not supply the requested named declarations.",
+          );
+        for (const member of members) {
+          if (!(await recordSymbol(selector, member)))
+            return fail(
+              filename,
+              "The native module export or its alias target has no complete declaration.",
+            );
+        }
+      }
+      rows.push({ filename, source: file.text, declarations });
+    }
+    result.push(rows);
+  }
+  return result;
+}
+
+function validatePairedTarget(
+  context: BindingSessionContext,
+  capture: MutableBindingTargetCapture,
+  roots: readonly PairedBindingRoot[],
+  issues: BindingReadIssue[],
+): void {
+  const fail = (code: BindingReadIssueCode, message: string, filename?: string): void =>
+    pushBindingIssue(issues, {
+      code,
+      target: context.target,
+      message,
+      ...(filename ? { filename } : {}),
+    });
+  const { session, project, origin, resolver, liveTyping } = context;
+  if (
+    context.halted ||
+    !session ||
+    !project ||
+    project.program !== context.pairedProgram ||
+    !origin ||
+    !resolver ||
+    !liveTyping ||
+    !capture.resolver ||
+    !capture.nativeOwnerAssociation
+  ) {
+    fail(
+      "NATIVE_OWNER_ASSOCIATION_UNAVAILABLE",
+      "The paired witness requires both original sessions and their checked owners.",
+    );
+    return;
+  }
+  const env = liveTyping.environment;
+  const conditions =
+    context.target === "browser"
+      ? ["browser", "default", "import", "production"]
+      : ["browser", "default", "import", "worker", "workerd"];
+  const selected = capture.resolver;
+  const association = context.externalResolverAssociation;
+  const current = snapshotBindingResolver(
+    context,
+    selected.pathIdentities.map((path) => path.lexicalPath),
+    issues,
+    selected,
+  );
+  if (
+    !current ||
+    !sameResolverObservation(selected, current) ||
+    !sameResolverPathIdentityPopulation(selected, current) ||
+    !capturedResolverPathIdentitiesIntact(resolver, selected.pathIdentities) ||
+    selected.generatedAliasOrigins.state !== "captured" ||
+    selected.generatedAliasOrigins.retainedPriorCapture ||
+    !sameStrings([...resolver.activeConditions].sort(), conditions) ||
+    !sameStrings([...selected.effectiveConditions].sort(), conditions) ||
+    !sameStrings([...(env.resolutionConditions ?? [])].sort(), conditions) ||
+    checkedSessionModuleResolver(session) !== resolver ||
+    !association ||
+    association.resolver !== resolver ||
+    !env.projectInputs.externalResolverProvided
+  ) {
+    fail(
+      "RESOLVER_SNAPSHOT_UNAVAILABLE",
+      "The supplied role resolver and its final captured population cannot be authenticated.",
+    );
+    return;
+  }
+  const extensions = resolver.activeConditions.filter(
+    (value) => value !== "default" && value !== "import",
+  );
+  for (const options of [env.projectCompilerOptions, env.programCompilerOptions]) {
+    if (!sameBrowserStructuredValue(options.customConditions, extensions))
+      fail(
+        "LIVE_WITNESS_INCOMPLETE",
+        "The native compiler options do not carry the selected role conditions.",
+      );
+  }
+  association.state = "closed";
+  for (const gap of env.gaps) {
+    if (gap !== "external-resolution-object-unowned" && !isBrowserModuleOutOfScopeTypingGap(gap))
+      fail("LIVE_WITNESS_INCOMPLETE", "Unresolved final paired input: " + gap);
+  }
+  if (!sameTypingHostObservation(env.host, liveTyping.currentHost))
+    fail(
+      "HOST_OBSERVATION_CHANGED",
+      "The live recorder differs from the finalized role observations.",
+    );
+  if (
+    roots.length === 0 ||
+    roots.length !== capture.roots.length ||
+    new Set(roots.map((item) => bindingPathKey(item.filename, env.projectInputs.root))).size !==
+      roots.length
+  )
+    fail(
+      "ROOT_SELECTOR_AMBIGUOUS",
+      "The checked scope needs a nonempty ordered population of distinct roots.",
+    );
+  for (const [index, root] of roots.entries()) {
+    const checked = capture.roots[index];
+    const finalSource =
+      checked && env.sourceFiles.find((row) => row.filename === checked.programFilename);
+    if (
+      !checked ||
+      checked.filename !== root.filename ||
+      checked.sourceDigest !== root.sourceDigest ||
+      !checked.programSourceDigest ||
+      !checked.programFilename ||
+      !finalSource ||
+      finalSource.digest !== checked.programSourceDigest ||
+      (checked.owner !== "checked-module" && checked.owner !== "checking-root")
+    )
+      fail(
+        "ROOT_SELECTOR_UNOWNED",
+        "The selected root has no exact Program and input owner.",
+        root.filename,
+      );
+  }
+  const keys = new Set<string>();
+  for (const record of capture.requestRecords) {
+    const observation = record.observation;
+    if (
+      keys.has(record.key) ||
+      !observation.request.specifier ||
+      !observation.importer.sourceDigest ||
+      observation.declarations.length === 0 ||
+      observation.exportedMembers.some((member) => member.state !== "observed")
+    )
+      fail(
+        "DECLARATION_MISSING",
+        "A typed request lacks a unique complete same-Project observation.",
+        observation.importer.filename,
+      );
+    keys.add(record.key);
+    if (
+      isRuntimeBindingRequest(observation.request) &&
+      (!observation.selectedSource ||
+        observation.edge?.outcome !== "resolved" ||
+        observation.selectedSource.filename !== observation.edge.resolvedFilename ||
+        observation.selectedSource.digest !== observation.edge.resolvedDigest)
+    )
+      fail(
+        "RESOLUTION_EDGE_NOT_CAPTURED",
+        "A runtime request lacks its exact resolver-selected file.",
+        observation.importer.filename,
+      );
+  }
+}
 /** @internal Stable issue classes retained with caller-facing path and source-span context. */
 export type BindingReadIssueCode =
   | "SESSION_INACTIVE"
@@ -2571,9 +3352,35 @@ export interface BindingReadIssue {
  * @param input The two live checker sessions and original browser root selectors.
  * @returns Frozen partial observations with every incomplete, changed, or mismatched fact retained.
  */
-export async function readBrowserNativeModuleBindings(
+export function readBrowserNativeModuleBindings(
   input: NativeModuleBindingReadInput,
 ): Promise<NativeModuleBindingReadResult> {
+  return observePairedBindings(input, false);
+}
+
+interface PairedBindingObservation {
+  readonly browser: BindingSessionContext;
+  readonly native: BindingSessionContext;
+  readonly browserCapture: MutableBindingTargetCapture;
+  readonly nativeCapture: MutableBindingTargetCapture;
+  readonly rootFacts: readonly PairedBindingRoot[];
+  readonly typed: readonly (readonly TypedBindingFile[])[] | undefined;
+  readonly issues: BindingReadIssue[];
+  readonly observation: NativeModuleBindingReadResult;
+}
+
+function observePairedBindings(
+  input: NativeModuleBindingReadInput,
+  forIssuance: false,
+): Promise<NativeModuleBindingReadResult>;
+function observePairedBindings(
+  input: NativeModuleBindingReadInput,
+  forIssuance: true,
+): Promise<PairedBindingObservation>;
+async function observePairedBindings(
+  input: NativeModuleBindingReadInput,
+  forIssuance: boolean,
+): Promise<NativeModuleBindingReadResult | PairedBindingObservation> {
   const issues: BindingReadIssue[] = [];
   const capturedRoots = captureCheckingModules(input.browserRoots);
 
@@ -2590,8 +3397,20 @@ export async function readBrowserNativeModuleBindings(
       message: "At least one original browser root selector is required to read module bindings.",
     });
 
-  const browser = createBindingSessionContext("browser", input.browserSession, issues);
-  const native = createBindingSessionContext("native", input.nativeSession, issues);
+  const browser = createBindingSessionContext(
+    "browser",
+    input.browserSession,
+    issues,
+    false,
+    forIssuance,
+  );
+  const native = createBindingSessionContext(
+    "native",
+    input.nativeSession,
+    issues,
+    false,
+    forIssuance,
+  );
   const contexts = [browser, native];
   const rootFacts = capturedRoots?.sourceFacts ?? [];
   const browserNativeOwnerCandidate = await observeNativeOwnerBindingAssociation(
@@ -2607,6 +3426,14 @@ export async function readBrowserNativeModuleBindings(
   const browserCapture = await captureBindingTarget(browser, rootFacts, contexts, issues);
   const nativeCapture = await captureBindingTarget(native, rootFacts, contexts, issues);
 
+  const initialBrowserEnvironment = forIssuance ? browser.liveTyping?.environment : undefined;
+  const initialNativeEnvironment = forIssuance ? native.liveTyping?.environment : undefined;
+  const initialBrowserProgram = forIssuance ? browser.project?.program : undefined;
+  const initialNativeProgram = forIssuance ? native.project?.program : undefined;
+  const typed =
+    forIssuance && issues.length === 0
+      ? await capturePairedDeclarationInputs(contexts, issues)
+      : undefined;
   await finalizeCheckingSessionTypingInputCapturePair(input.browserSession, input.nativeSession);
 
   refreshBindingSessionContext(browser, issues);
@@ -2628,17 +3455,38 @@ export async function readBrowserNativeModuleBindings(
 
   compareBindingTargets(browser, native, browserCapture, nativeCapture, issues);
   compareNativeOwnerBindingAssociations(browserNativeOwner, nativeNativeOwner, issues);
+  if (forIssuance) {
+    if (
+      !initialBrowserEnvironment ||
+      !initialNativeEnvironment ||
+      browser.liveTyping?.environment === initialBrowserEnvironment ||
+      native.liveTyping?.environment === initialNativeEnvironment ||
+      browser.project?.program !== initialBrowserProgram ||
+      native.project?.program !== initialNativeProgram
+    )
+      pushBindingIssue(issues, {
+        code: "LIVE_WITNESS_INCOMPLETE",
+        target: "both",
+        message:
+          "Both original Programs require a fresh post-query capture from the paired finalizer.",
+      });
+    validatePairedTarget(browser, browserCapture, rootFacts, issues);
+    validatePairedTarget(native, nativeCapture, rootFacts, issues);
+  }
   finishBindingSessionContext(browser, issues);
   finishBindingSessionContext(native, issues);
   browserCapture.liveTyping = liveTypingView(browser);
   nativeCapture.liveTyping = liveTypingView(native);
 
-  return Object.freeze({
+  const observation: NativeModuleBindingReadResult = Object.freeze({
     kind: "unproved",
     browser: freezeBindingTarget(browserCapture),
     native: freezeBindingTarget(nativeCapture),
     issues: Object.freeze(deduplicateBindingIssues(issues)),
   });
+  return forIssuance
+    ? { browser, native, browserCapture, nativeCapture, rootFacts, typed, issues, observation }
+    : observation;
 }
 
 /**
@@ -6947,6 +7795,9 @@ interface BindingSessionContext {
   halted: boolean;
   ready: boolean;
   browserBindingEvidenceScope: boolean;
+  pairedBindingEvidenceScope: boolean;
+  pairedProgram?: Project["program"];
+  pairedOptions?: ReturnType<typeof actualPairedOptions>;
   externalResolverAssociation?: {
     readonly resolver: ModuleResolver;
     state: "pending" | "closed";
@@ -7039,6 +7890,7 @@ function createBindingSessionContext(
   session: CheckingSession | undefined,
   issues: BindingReadIssue[],
   browserBindingEvidenceScope = false,
+  pairedBindingEvidenceScope = false,
 ): BindingSessionContext {
   const context: BindingSessionContext = {
     target,
@@ -7047,6 +7899,7 @@ function createBindingSessionContext(
     halted: false,
     ready: false,
     browserBindingEvidenceScope,
+    pairedBindingEvidenceScope,
   };
 
   try {
@@ -7086,6 +7939,10 @@ function createBindingSessionContext(
     }
 
     context.project = project;
+    if (pairedBindingEvidenceScope) {
+      context.pairedProgram = project.program;
+      context.pairedOptions = actualPairedOptions(project);
+    }
     context.result = result;
     context.origin = origin;
     context.baselineInputs = Object.freeze([...result.checkingInputs]);
@@ -7094,7 +7951,7 @@ function createBindingSessionContext(
     context.ready = true;
 
     if (
-      browserBindingEvidenceScope &&
+      (browserBindingEvidenceScope || pairedBindingEvidenceScope) &&
       context.resolver &&
       context.resolver === checkedSessionModuleResolver(session) &&
       context.liveTyping?.environment.projectInputs.externalResolverProvided === true &&
@@ -7113,7 +7970,7 @@ function createBindingSessionContext(
       });
     } else if (context.browserBindingEvidenceScope) {
       validateBrowserBindingTypingInputs(context, issues);
-    } else {
+    } else if (!pairedBindingEvidenceScope) {
       const environmentGaps = bindingTypingEnvironmentGaps(
         context,
         context.liveTyping.environment,
@@ -9849,7 +10706,9 @@ function isRuntimeValueImport(request: ParsedBindingRequest): boolean {
   return request.bindings.length === 0 || request.bindings.some((binding) => !binding.typeOnly);
 }
 
-function isRuntimeBindingRequest(request: ParsedBindingRequest): boolean {
+function isRuntimeBindingRequest(
+  request: Pick<ParsedBindingRequest, "kind" | "bindings" | "typeOnly">,
+): boolean {
   if (request.typeOnly) return false;
 
   if (request.kind === "import" || request.kind === "export" || request.kind === "require-literal")
@@ -11915,6 +12774,7 @@ function bindingSessionsIntact(
       if (
         !isCheckingSessionActive(context.session) ||
         context.session.project !== context.project ||
+        (context.pairedBindingEvidenceScope && context.project.program !== context.pairedProgram) ||
         !context.origin.isActive()
       ) {
         context.halted = true;
@@ -13087,7 +13947,7 @@ function finishBindingSessionContext(
   if (current) {
     context.liveTyping = current;
 
-    if (context.browserBindingEvidenceScope) {
+    if (context.browserBindingEvidenceScope || context.pairedBindingEvidenceScope) {
       validateBrowserBindingTypingInputs(context, issues, true);
     } else {
       const unresolvedEnvironmentGaps = bindingTypingEnvironmentGaps(context, current.environment);
@@ -13152,7 +14012,7 @@ function validateBrowserBindingTypingInputs(
   if (!session || !project || !origin || !liveTyping || !environment) {
     pushBindingIssue(issues, {
       code: "LIVE_WITNESS_UNAVAILABLE",
-      target: "browser",
+      target: context.target,
       message:
         "Binding-scope input checks require the exact active session and typing-input owner.",
     });
@@ -13171,7 +14031,7 @@ function validateBrowserBindingTypingInputs(
   )
     pushBindingIssue(issues, {
       code: "RESULT_ORIGIN_UNOWNED",
-      target: "browser",
+      target: context.target,
       message: "The same-session Project and checking-input owner are no longer current.",
     });
 
@@ -13186,7 +14046,7 @@ function validateBrowserBindingTypingInputs(
   )
     pushBindingIssue(issues, {
       code: "LIVE_WITNESS_INCOMPLETE",
-      target: "browser",
+      target: context.target,
       message:
         "The browser binding capture lacks a conflict-free current filesystem-input population.",
     });
@@ -13202,7 +14062,7 @@ function validateBrowserBindingTypingInputs(
   )
     pushBindingIssue(issues, {
       code: "LIVE_WITNESS_INCOMPLETE",
-      target: "browser",
+      target: context.target,
       message:
         "The selected TypeScript SDK and native executable inputs lack matching initial and final identities.",
     });
@@ -13218,7 +14078,7 @@ function validateBrowserBindingTypingInputs(
     )
       pushBindingIssue(issues, {
         code: "LIVE_WITNESS_INCOMPLETE",
-        target: "browser",
+        target: context.target,
         message:
           "The selected SDK and executable bytes changed or became unavailable during browser binding queries.",
       });
@@ -13240,7 +14100,7 @@ function validateBrowserBindingTypingInputs(
   )
     pushBindingIssue(issues, {
       code: "BROWSER_GRAPH_INCOMPLETE",
-      target: "browser",
+      target: context.target,
       message:
         "The live Project options or root inventory differ from the finalized binding inputs.",
     });
@@ -13259,7 +14119,7 @@ function validateBrowserBindingTypingInputs(
   )
     pushBindingIssue(issues, {
       code: "RESOLVER_SNAPSHOT_UNAVAILABLE",
-      target: "browser",
+      target: context.target,
       message:
         "The exact session resolver or its browser conditions changed during module binding capture.",
     });
@@ -13272,7 +14132,7 @@ function validateBrowserBindingTypingInputs(
   )
     pushBindingIssue(issues, {
       code: "LIVE_WITNESS_INCOMPLETE",
-      target: "browser",
+      target: context.target,
       message: "The same-session host observed delegated filesystem access or a late operation.",
     });
 }

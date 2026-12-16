@@ -356,9 +356,15 @@ interface ObservedProgress {
     | "progress"
     | "failure"
     | "file-end"
-    | "creator-refusal";
+    | "creator-refusal"
+    | "routing-phase";
   readonly creatorReceiptField?: string;
+  readonly creatorCaptureStage?: string;
+  readonly routingPhase?: string;
   readonly file: string;
+  readonly frames?: readonly string[];
+  readonly clipped?: boolean;
+  readonly support?: unknown;
   readonly observed: number;
   readonly last?: string;
 }
@@ -532,6 +538,430 @@ test("ordinary progress reports only the first recognized Creator receipt field 
       last: "(fail) original failure",
     },
   ]);
+});
+
+test("ordinary progress attaches only a recognized stage to the first Creator capture error", async () => {
+  const creator = "tests/tooling/create-hesperia.test.ts";
+  const { observe, observations } = collectOrdinaryProgress([ordinaryTestPath, creator]);
+  const encoder = new TextEncoder();
+  const error =
+    "error: Creator CLI coverage failed after natural child exit 1: Creator CLI child capture receipt is missing, malformed, or stale";
+  const first = encoder.encode(
+    `::group::${ordinaryTestPath}:\n${error} (captureErrors) [stage=profile]\n::endgroup::\n` +
+      `::group::${win32.normalize(creator)}:\r\n` +
+      `${error} (captureErrors) [stage=raw-message]\r\n` +
+      `${error} (cwd) [stage=owner]\r\n` +
+      `${error} (captureErrors) [stage=source-hits] extra\r\n` +
+      `${error} (captureErrors) [stage=source-maps]\r\n(fail) original failure\r\n::endgroup::\r\n`,
+  );
+  const second = encoder.encode(
+    `##[group]${creator}:\n${error} (captureErrors) [stage=source-hits]\n##[endgroup]\n`,
+  );
+
+  expect(await readObservedBytes(observe, first, 1)).toEqual(first);
+  expect(await readObservedBytes(observe, second, 17)).toEqual(second);
+  expect(
+    observations().filter((row) => row.ordinaryCoverageProgress === "creator-refusal"),
+  ).toEqual([
+    {
+      ordinaryCoverageProgress: "creator-refusal",
+      file: creator,
+      observed: 0,
+      creatorReceiptField: "captureErrors",
+      creatorCaptureStage: "source-maps",
+    },
+  ]);
+  expect(observations().filter((row) => row.ordinaryCoverageProgress === "failure")).toEqual([
+    {
+      ordinaryCoverageProgress: "failure",
+      file: creator,
+      observed: 1,
+      last: "(fail) original failure",
+    },
+  ]);
+});
+
+const routingFlowsTestPath = "tests/tooling/routing-public-flows.test.ts";
+const routingFlowsMarker = "HESPERIA_ROUTING_PUBLIC_FLOWS_V1 ";
+
+test("ordinary progress streams only ordered routing milestones from the selected file", async () => {
+  const { observe, observations } = collectOrdinaryProgress([
+    routingFlowsTestPath,
+    ordinaryTestPath,
+  ]);
+  const encoder = new TextEncoder();
+  const routingGroup = "::group::" + routingFlowsTestPath + ":\n";
+  const start = routingFlowsMarker + "setup-start\n";
+  const build = routingFlowsMarker + "build-start\n";
+  const other = encoder.encode("::group::" + ordinaryTestPath + ":\n" + start + "::endgroup::\n");
+
+  expect(await readObservedBytes(observe, other, 5)).toEqual(other);
+
+  const stream = new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>();
+  const writer = stream.writable.getWriter();
+  const received = new Response(observe(stream.readable)).arrayBuffer();
+  const opening = encoder.encode(
+    routingGroup + build + routingFlowsMarker + "setup-start extra\n" + start + start + build,
+  );
+  const ending = encoder.encode(
+    "x".repeat(1025) +
+      "\n" +
+      routingFlowsMarker +
+      "preview-ready\n" +
+      "::endgroup::\n" +
+      routingFlowsMarker +
+      "cleanup-done\n",
+  );
+
+  try {
+    for (let offset = 0; offset < opening.length; offset += 7) {
+      await writer.write(opening.subarray(offset, offset + 7));
+    }
+
+    expect(
+      observations().filter((row) => row.ordinaryCoverageProgress === "routing-phase"),
+    ).toEqual([
+      {
+        ordinaryCoverageProgress: "routing-phase",
+        file: routingFlowsTestPath,
+        observed: 0,
+        routingPhase: "setup-start",
+      },
+      {
+        ordinaryCoverageProgress: "routing-phase",
+        file: routingFlowsTestPath,
+        observed: 0,
+        routingPhase: "build-start",
+      },
+    ]);
+
+    await writer.write(ending);
+  } finally {
+    await writer.close();
+  }
+
+  expect(new Uint8Array(await received)).toEqual(new Uint8Array(Buffer.concat([opening, ending])));
+  expect(
+    observations().filter((row) => row.ordinaryCoverageProgress === "routing-phase"),
+  ).toHaveLength(2);
+});
+
+test("ordinary progress shares its record limit with routing milestones across streams", async () => {
+  const { observe, observations } = collectOrdinaryProgress([
+    routingFlowsTestPath,
+    ordinaryTestPath,
+  ]);
+  const encoder = new TextEncoder();
+  const otherGroup = "::group::" + ordinaryTestPath + ":\n::endgroup::\n";
+  const other = encoder.encode(otherGroup.repeat(255));
+  const routing = encoder.encode(
+    "::group::" +
+      routingFlowsTestPath +
+      ":\n" +
+      routingFlowsMarker +
+      "setup-start\n" +
+      routingFlowsMarker +
+      "build-start\n::endgroup::\n",
+  );
+
+  expect(await readObservedBytes(observe, other, 407)).toEqual(other);
+  expect(await readObservedBytes(observe, routing, 17)).toEqual(routing);
+  expect(observations()).toHaveLength(512);
+  expect(observations().slice(-2)).toEqual([
+    { ordinaryCoverageProgress: "file", file: routingFlowsTestPath, observed: 0 },
+    {
+      ordinaryCoverageProgress: "routing-phase",
+      file: routingFlowsTestPath,
+      observed: 0,
+      routingPhase: "setup-start",
+    },
+  ]);
+});
+
+const conditionalCaptureTestPath = "tests/compiler/conditional-capture.test.ts";
+const archivedQueryFailure =
+  "(fail) ordinary generated Query rejects a projected marker before invoking its projector [1113.99ms]";
+const nearbyFeedFailure =
+  "(fail) ordinary generated metadata restores two Feed calls sharing one positioned Store [1345.06ms]";
+
+test("ordinary progress attaches the archived Query locations only on their own stream", async () => {
+  const creatorPath = "tests/tooling/create-hesperia.test.ts";
+  const { observe, observations, written } = collectOrdinaryProgress([
+    conditionalCaptureTestPath,
+    creatorPath,
+  ]);
+  const encoder = new TextEncoder();
+  const archive = String.raw`RenderFault: A source event stream cannot preserve checked call order
+      at D:\a\hesperia\hesperia\packages\hesperia\dist\runtime\host.js:10190:27
+      at map (native:1:11)
+      at buildOrdinaryResumeCapture (D:\a\hesperia\hesperia\packages\hesperia\dist\runtime\host.js:11165:32)
+      at prepareOrdinaryResumeCapture (D:\a\hesperia\hesperia\packages\hesperia\dist\runtime\host.js:11290:16)
+      at renderBufferedServer (D:\a\hesperia\hesperia\packages\hosting\src\server-render.ts:50855:28)
+      at D:\a\hesperia\hesperia\tests\compiler\conditional-capture.test.ts:1959:28`;
+  const stderrOpening = encoder.encode(
+    `::group::${win32.normalize(conditionalCaptureTestPath)}:\r\n` +
+      `${archive.replaceAll("\n", "\r\n")}\r\n`,
+  );
+  const stderrEnding = encoder.encode(`${archivedQueryFailure}\r\n::endgroup::\r\n`);
+  const stdout = encoder.encode(
+    `##[group]${conditionalCaptureTestPath}:\n${nearbyFeedFailure}\n##[endgroup]\n` +
+      `::group::${creatorPath}:\n` +
+      "error: Creator CLI coverage failed after natural child exit 1: " +
+      "Creator CLI child capture receipt is missing, malformed, or stale (cwd)\n" +
+      "::endgroup::\n",
+  );
+  const stderr = new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>();
+  const stderrWriter = stderr.writable.getWriter();
+  const receivedStderr = new Response(observe(stderr.readable)).arrayBuffer();
+
+  try {
+    for (let offset = 0; offset < stderrOpening.length; offset += 11) {
+      await stderrWriter.write(stderrOpening.subarray(offset, offset + 11));
+    }
+
+    expect(await readObservedBytes(observe, stdout, 7)).toEqual(stdout);
+    expect(observations().find((row) => row.last === archivedQueryFailure)).toBeUndefined();
+    const otherFailure = observations().find(
+      (row) => row.ordinaryCoverageProgress === "failure" && row.last === nearbyFeedFailure,
+    );
+
+    expect(otherFailure).toMatchObject({
+      file: conditionalCaptureTestPath,
+      observed: 1,
+      frames: [],
+    });
+    expect(
+      observations().find((row) => row.ordinaryCoverageProgress === "creator-refusal"),
+    ).toEqual({
+      ordinaryCoverageProgress: "creator-refusal",
+      file: creatorPath,
+      observed: 0,
+      creatorReceiptField: "cwd",
+    });
+
+    for (let offset = 0; offset < stderrEnding.length; offset += 13) {
+      await stderrWriter.write(stderrEnding.subarray(offset, offset + 13));
+    }
+
+    expect(
+      observations().filter(
+        (row) => row.ordinaryCoverageProgress === "failure" && row.last === archivedQueryFailure,
+      ),
+    ).toEqual([
+      {
+        ordinaryCoverageProgress: "failure",
+        file: conditionalCaptureTestPath,
+        observed: 1,
+        last: archivedQueryFailure,
+        frames: [
+          "runtime/host.js:10190:27",
+          "runtime/host.js:11165:32",
+          "runtime/host.js:11290:16",
+          "server-render.ts:50855:28",
+          "conditional-capture.test.ts:1959:28",
+        ],
+        clipped: false,
+      },
+    ]);
+    const diagnostics = written.join("");
+
+    expect(diagnostics).not.toContain("A source event stream cannot preserve checked call order");
+    expect(diagnostics).not.toContain("D:\\");
+  } finally {
+    await stderrWriter.close();
+  }
+
+  expect(new Uint8Array(await receivedStderr)).toEqual(
+    new Uint8Array(Buffer.concat([stderrOpening, stderrEnding])),
+  );
+});
+
+test.each(["result", "raw group", "rendered group"] as const)(
+  "ordinary progress drops stale locations after discarding an overlong %s line",
+  async (boundary) => {
+    const { observe, observations } = collectOrdinaryProgress([conditionalCaptureTestPath]);
+    const group = `::group::${conditionalCaptureTestPath}:\n`;
+    const longText = "x".repeat(1024);
+    const groupHeader = boundary === "raw group" ? "::group::" : "##[group]";
+    const discarded =
+      boundary === "result"
+        ? `(pass) ${longText}\n`
+        : `${groupHeader}tests/compiler/${longText}.test.ts:\n`;
+    const unownedFrame =
+      boundary === "result" ? "" : "    at step (/other/dist/runtime/async.js:4:5)\n";
+    const input = new TextEncoder().encode(
+      group +
+        "    at step (/workspace/dist/runtime/host.js:3:4)\n" +
+        discarded +
+        unownedFrame +
+        `${nearbyFeedFailure}\n::endgroup::\n` +
+        group +
+        "    at step (/workspace/dist/runtime/resume.js:9:4)\n" +
+        `${archivedQueryFailure}\n::endgroup::\n`,
+    );
+
+    expect(await readObservedBytes(observe, input, 31)).toEqual(input);
+
+    const failures = observations().filter((row) => row.ordinaryCoverageProgress === "failure");
+    const afterDiscard = failures.find((row) => row.last === nearbyFeedFailure);
+
+    expect(afterDiscard).toMatchObject({ file: conditionalCaptureTestPath, observed: 1 });
+
+    if (boundary === "result") expect(afterDiscard).toMatchObject({ frames: [], clipped: true });
+    else expect(afterDiscard?.frames).toBeUndefined();
+
+    expect(failures.filter((row) => row.last === archivedQueryFailure)).toEqual([
+      {
+        ordinaryCoverageProgress: "failure",
+        file: conditionalCaptureTestPath,
+        observed: 1,
+        last: archivedQueryFailure,
+        frames: ["runtime/resume.js:9:4"],
+        clipped: false,
+      },
+    ]);
+  },
+);
+
+const supportMarker = "HESPERIA_SUPPORT_RESUME_V1 ";
+const supportAbsentTitle =
+  "a page adopts the existing Support Channel and leaves it live after unmount";
+const supportCommittedTitle =
+  "an already active empty Support call keeps its absence over a committed server value";
+const supportAbsent = {
+  serverBase: "absent",
+  stage: "checking",
+  initial: "empty",
+  readerSamples: ["empty", "7"],
+  readerTruncated: true,
+  readerUnavailable: false,
+  subscriptionSamples: ["7"],
+  subscriptionTruncated: false,
+  receiverAvailable: "yes",
+  receiverValue: "7",
+  dom: "empty",
+  sameOutput: "yes",
+};
+const supportCommitted = {
+  ...supportAbsent,
+  serverBase: "committed",
+  initial: "8",
+  readerSamples: [],
+  readerTruncated: false,
+  readerUnavailable: true,
+  subscriptionSamples: [],
+  receiverAvailable: "no",
+  receiverValue: "empty",
+  dom: "8",
+};
+
+test("ordinary progress relays the two original Support failures on their own pipes", async () => {
+  const { observe, observations, written } = collectOrdinaryProgress([conditionalCaptureTestPath]);
+  const encoder = new TextEncoder();
+  const absentFailure = `(fail) ${supportAbsentTitle} [565.82ms]`;
+  const committedFailure = `(fail) ${supportCommittedTitle} [0.54s]`;
+  const stderrStart = encoder.encode(
+    `::group::${win32.normalize(conditionalCaptureTestPath)}:\r\n` +
+      `${supportMarker}${JSON.stringify(supportAbsent)}\n`,
+  );
+  const stderrEnd = encoder.encode(`${absentFailure}\r\n::endgroup::\r\n`);
+  const stdout = encoder.encode(
+    `##[group]${conditionalCaptureTestPath}:\n${absentFailure}\n` +
+      `${supportMarker}${JSON.stringify(supportCommitted)}\n` +
+      `${committedFailure}\n##[endgroup]\n`,
+  );
+  const stderr = new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>();
+  const writer = stderr.writable.getWriter();
+  const received = new Response(observe(stderr.readable)).arrayBuffer();
+
+  try {
+    for (let offset = 0; offset < stderrStart.length; offset += 9) {
+      await writer.write(stderrStart.subarray(offset, offset + 9));
+    }
+
+    expect(await readObservedBytes(observe, stdout, 11)).toEqual(stdout);
+    expect(observations().filter((row) => row.ordinaryCoverageProgress === "failure")).toEqual([
+      {
+        ordinaryCoverageProgress: "failure",
+        file: conditionalCaptureTestPath,
+        observed: 1,
+        last: absentFailure,
+      },
+      {
+        ordinaryCoverageProgress: "failure",
+        file: conditionalCaptureTestPath,
+        observed: 2,
+        last: committedFailure,
+        support: supportCommitted,
+      },
+    ]);
+
+    for (let offset = 0; offset < stderrEnd.length; offset += 13) {
+      await writer.write(stderrEnd.subarray(offset, offset + 13));
+    }
+
+    expect(
+      observations()
+        .filter((row) => row.ordinaryCoverageProgress === "failure")
+        .at(-1),
+    ).toEqual({
+      ordinaryCoverageProgress: "failure",
+      file: conditionalCaptureTestPath,
+      observed: 1,
+      last: absentFailure,
+      support: supportAbsent,
+    });
+    expect(written.join("")).not.toContain(supportMarker);
+  } finally {
+    await writer.close();
+  }
+
+  expect(new Uint8Array(await received)).toEqual(
+    new Uint8Array(Buffer.concat([stderrStart, stderrEnd])),
+  );
+});
+
+const absentSupportLine = `${supportMarker}${JSON.stringify(supportAbsent)}\n`;
+
+test.each([
+  ["a mismatched server base", `${supportMarker}${JSON.stringify(supportCommitted)}\n`],
+  ["a duplicate line", absentSupportLine.repeat(2)],
+  ["an intervening result", `${absentSupportLine}(pass) other test [1ms]\n`],
+  ["an overlong intervening result", `${absentSupportLine}(pass) ${"x".repeat(1024)}\n`],
+  ["a new file group", `${absentSupportLine}::group::${conditionalCaptureTestPath}:\n`],
+  ["noncanonical JSON", `${supportMarker}${JSON.stringify(supportAbsent)} \n`],
+  ["an oversized marker", `${supportMarker}${" ".repeat(512)}${JSON.stringify(supportAbsent)}\n`],
+  [
+    "an extra field",
+    `${supportMarker}${JSON.stringify({ ...supportAbsent, privateText: "omitted" })}\n`,
+  ],
+  [
+    "an unavailable reader with samples",
+    `${supportMarker}${JSON.stringify({ ...supportAbsent, readerUnavailable: true })}\n`,
+  ],
+  [
+    "too many reader samples",
+    `${supportMarker}${JSON.stringify({ ...supportAbsent, readerSamples: Array(5).fill("7") })}\n`,
+  ],
+  [
+    "an unrecognized sample",
+    `${supportMarker}${JSON.stringify({ ...supportAbsent, readerSamples: ["omitted"] })}\n`,
+  ],
+] as const)("ordinary progress refuses Support attribution after %s", async (_label, prelude) => {
+  const { observe, observations, written } = collectOrdinaryProgress([conditionalCaptureTestPath]);
+  const failure = `(fail) ${supportAbsentTitle} [565.82ms]`;
+  const input = new TextEncoder().encode(
+    `::group::${conditionalCaptureTestPath}:\n${prelude}${failure}\n::endgroup::\n`,
+  );
+
+  expect(await readObservedBytes(observe, input, 17)).toEqual(input);
+
+  const failures = observations().filter((row) => row.ordinaryCoverageProgress === "failure");
+
+  expect(failures).toHaveLength(1);
+  expect(failures[0]).toMatchObject({ file: conditionalCaptureTestPath, last: failure });
+  expect(failures[0]?.support).toBeUndefined();
+  expect(written.join("")).not.toContain("omitted");
 });
 
 test("ordinary progress shares its bounded record budget across both stream readers", async () => {

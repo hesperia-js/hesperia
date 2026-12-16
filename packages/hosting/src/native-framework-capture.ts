@@ -54,6 +54,8 @@ const bootstrapPrefix = "__hesperia_native_bootstrap_v1/node_modules";
 const evidencePath = "closure-evidence.json";
 const nativeOwnerBridgePath = "__hesperia_native_owner_v1.mjs";
 const nativeRequestImportCarrier = "hesperia/internal/native-request-import-carrier";
+const nativeServerIntrinsics = "hesperia/internal/server-intrinsics";
+const nativeOwnerRetirementImport = "./retirement.js";
 
 /** Installed framework paths whose bytes were read for parsing and staged comparison. */
 export interface VerifiedNativeFrameworkCaptureV1 {
@@ -987,6 +989,7 @@ interface ActualPackageImportScope {
  * @param stagedFiles - Digest-verified raw captured bytes keyed by relative path.
  * @param policy - Native runtime conditions and exact builtin-module allowlist.
  * @param expectedBuildIdentity - Identity bound to the selected native closure records.
+ * @param replayScope - Private selector from the ordinary packed Workerd verifier.
  * @returns Installed source paths and the matching raw bytes without executing them.
  * @throws TypeError if installed exports, package paths, staged bytes, or the full bridge Program disagree.
  */
@@ -996,6 +999,7 @@ export async function verifyNativeFrameworkCapture(
   stagedFiles: ReadonlyMap<string, Uint8Array>,
   policy: NativeTargetPolicyV1,
   expectedBuildIdentity: string,
+  replayScope?: "standalone-workerd",
 ): Promise<VerifiedNativeFrameworkCaptureV1> {
   return verifyNativeFrameworkCaptureCore(
     stagingDirectory,
@@ -1004,6 +1008,10 @@ export async function verifyNativeFrameworkCapture(
     policy,
     expectedBuildIdentity,
     "ordinary",
+    undefined,
+    undefined,
+    undefined,
+    replayScope,
   );
 }
 
@@ -1066,6 +1074,7 @@ async function verifyNativeFrameworkCaptureCore(
   preRowEvidence?: NativeStaticEntriesPreRowEvidenceV1,
   applicationRoot?: string,
   closureRead?: OrdinaryNativeClosureRead,
+  replayScope?: "standalone-workerd",
 ): Promise<VerifiedNativeFrameworkCaptureV1> {
   const directory = await realpath(stagingDirectory);
   const entry = normalizeCapturePath(entryPath, "native entry path");
@@ -1083,7 +1092,7 @@ async function verifyNativeFrameworkCaptureCore(
 
   const targets =
     preRowEvidence?.targets ??
-    readCapturedTargets(evidenceBytes, expectedBuildIdentity, policy, closureRead);
+    readCapturedTargets(evidenceBytes, expectedBuildIdentity, policy, closureRead, replayScope);
   const graphVersion = assertNativeGraphCohort(targets);
   const nativeRequestGraph = targets.server.checked.nativeRequestGraph.graph;
 
@@ -1270,6 +1279,12 @@ async function verifyNativeFrameworkCaptureCore(
   }
 
   const visited = new Set<string>();
+  const ordinaryWindowsV2 =
+    process.platform === "win32" &&
+    factoryRole === "ordinary" &&
+    policy.binding.declaration.runtime !== "workerd" &&
+    nativeRequestGraph.version === 2;
+  let ownerRetirementPathname: string | undefined;
 
   while (pending.length > 0) {
     const current = pending.pop()!;
@@ -1327,6 +1342,13 @@ async function verifyNativeFrameworkCaptureCore(
             ),
           );
 
+        if (
+          ordinaryWindowsV2 &&
+          pathname === ownerPathname &&
+          specifier === nativeOwnerRetirementImport
+        )
+          ownerRetirementPathname = dependency.pathname;
+
         pending.push({ ...dependency, packageRecord });
         continue;
       }
@@ -1353,7 +1375,12 @@ async function verifyNativeFrameworkCaptureCore(
           factoryRole === "ordinary" &&
           policy.binding.declaration.runtime !== "workerd" &&
           packageRecord === runtimePackage
-            ? { packageRecord: runtimePackage, ownerPathname }
+            ? {
+                packageRecord: runtimePackage,
+                ownerPathname,
+                ownerBytes: ownerModule.bytes,
+                ownerRetirementPathname,
+              }
             : undefined;
 
         dependency = await resolveInstalledSpecifier(
@@ -1774,6 +1801,7 @@ function readCapturedTargets(
   expectedBuildIdentity: string,
   policy: NativeTargetPolicyV1,
   closureRead?: OrdinaryNativeClosureRead,
+  replayScope?: "standalone-workerd",
 ): NativeClosureTargetsV2 {
   const encodingError = "Native closure metadata must retain its exact single-line JSON encoding";
   const parsed =
@@ -1792,7 +1820,7 @@ function readCapturedTargets(
   )
     throw new TypeError("Native closure metadata does not belong to the selected build");
 
-  return readNativeClosureTargets(parsed.targets, expectedBuildIdentity, policy);
+  return readNativeClosureTargets(parsed.targets, expectedBuildIdentity, policy, replayScope);
 }
 
 function assertNativeGraphCohort(targets: NativeClosureTargetsV2): 1 | 2 {
@@ -2117,14 +2145,15 @@ interface InstalledPackageRequestFiles {
  * Bind alternate Windows names of the same selected package, while retaining
  * the ordered graph and every exact comparison in the captured coordinates.
  */
-function proveWindowsCarrierAlias(
+function proveWindowsRuntimeSelfAlias(
   graph: NativeModuleResolutionGraphV2,
   pkg: PackageRecord,
+  specifier: typeof nativeRequestImportCarrier | typeof nativeServerIntrinsics,
+  subpath: string,
   installed: InstalledPackageRequestFiles,
+  owner?: Readonly<{ ownerPathname: string; ownerBytes: Uint8Array }>,
 ) {
-  const rows = graph.edges.filter(
-    ({ observed }) => observed.specifier === nativeRequestImportCarrier,
-  );
+  const rows = graph.edges.filter(({ observed }) => observed.specifier === specifier);
   const edge = rows[0];
 
   if (rows.length !== 1 || !edge) return undefined;
@@ -2148,14 +2177,14 @@ function proveWindowsCarrierAlias(
       localPath.test(path),
     ) ||
     result.provenance.packageName !== pkg.name ||
-    result.provenance.packageSubpath !== "./internal/native-request-import-carrier" ||
+    result.provenance.packageSubpath !== subpath ||
     result.provenance.packageImport !== undefined ||
     pathIdentity(observed.resolvedFilename) !== pathIdentity(targetPath)
   )
     return undefined;
 
   const capturedRoot = dirname(manifestPath);
-  const files: readonly WindowsPackagePathPair[] = [
+  const files: WindowsPackagePathPair[] = [
     { captured: capturedRoot, installed: pkg.root },
     { captured: manifestPath, installed: installed.manifestPath, bytes: pkg.manifestBytes },
     { captured: issuerPath, installed: installed.issuerPath, bytes: installed.issuerBytes },
@@ -2174,10 +2203,78 @@ function proveWindowsCarrierAlias(
   )
     return undefined;
 
+  if (specifier === nativeServerIntrinsics) {
+    if (!owner) return undefined;
+
+    const nativeOwner = verifyWindowsRetirementIssuer(
+      graph,
+      pkg,
+      capturedRoot,
+      issuerPath,
+      installed.issuerBytes,
+      owner,
+    );
+
+    if (!nativeOwner) return undefined;
+
+    files.push(nativeOwner);
+  }
+
   const isCurrent = proveWindowsPackageFiles(files);
 
   if (isCurrent) return { edge, issuerPath, targetPath, manifestPath, isCurrent };
   return undefined;
+}
+
+function verifyWindowsRetirementIssuer(
+  graph: NativeModuleResolutionGraphV2,
+  pkg: PackageRecord,
+  capturedRoot: string,
+  retirementPath: string,
+  retirementBytes: Uint8Array,
+  owner: Readonly<{ ownerPathname: string; ownerBytes: Uint8Array }>,
+): WindowsPackagePathPair | undefined {
+  const displacement = relative(pkg.root, owner.ownerPathname);
+
+  if (!isContainedPath(displacement)) return undefined;
+
+  const ownerIdentity = pathIdentity(join(capturedRoot, displacement));
+  const links = graph.edges.filter(
+    ({ observed }) =>
+      observed.specifier === nativeOwnerRetirementImport &&
+      pathIdentity(observed.from) === ownerIdentity,
+  );
+  const link = links[0];
+
+  if (links.length !== 1 || !link) return undefined;
+
+  const observed = link.observed;
+
+  if (observed.outcome !== "resolved") return undefined;
+
+  const result = link.result;
+
+  if (result.kind !== "resolved") return undefined;
+
+  if (
+    !/^[A-Za-z]:[\\/]/u.test(observed.from) ||
+    pathIdentity(observed.resolvedFilename) !== pathIdentity(retirementPath) ||
+    pathIdentity(result.filename) !== pathIdentity(retirementPath) ||
+    !sameBytes(retirementBytes, new TextEncoder().encode(result.source))
+  )
+    return undefined;
+
+  const sources = graph.sources.filter(({ filename }) => pathIdentity(filename) === ownerIdentity);
+  const source = sources[0];
+
+  if (
+    sources.length !== 1 ||
+    !source ||
+    !sameBytes(owner.ownerBytes, new TextEncoder().encode(source.source))
+  )
+    return undefined;
+
+  return { captured: observed.from, installed: owner.ownerPathname, bytes: owner.ownerBytes };
 }
 
 /**
@@ -2358,7 +2455,12 @@ async function resolveInstalledSpecifier(
   cache: Map<string, PackageRecord>,
   installedModules: Map<string, InstalledModule>,
   graph: NativeModuleResolutionGraphV2 | { readonly version: 1 },
-  ordinaryRuntime?: Readonly<{ packageRecord: PackageRecord; ownerPathname: string }>,
+  ordinaryRuntime?: Readonly<{
+    packageRecord: PackageRecord;
+    ownerPathname: string;
+    ownerBytes: Uint8Array;
+    ownerRetirementPathname?: string;
+  }>,
 ): Promise<ResolvedInstalledPath & { readonly packageRecord: PackageRecord }> {
   const { packageName, subpath } = splitPackageSpecifier(specifier);
   const importerPackage = await nearestPackage(importer, cache);
@@ -2410,7 +2512,24 @@ async function resolveInstalledSpecifier(
       specifier === nativeRequestImportCarrier &&
       ordinaryRuntime?.ownerPathname === importer &&
       ordinaryRuntime?.packageRecord === packageRecord
-        ? proveWindowsCarrierAlias(graph, packageRecord, installed)
+        ? proveWindowsRuntimeSelfAlias(graph, packageRecord, specifier, subpath, installed)
+        : undefined;
+    const intrinsicsAlias =
+      alternate &&
+      specifier === nativeServerIntrinsics &&
+      ordinaryRuntime?.ownerRetirementPathname === importer &&
+      ordinaryRuntime?.packageRecord === packageRecord &&
+      selection.conditionPath.length === 2 &&
+      selection.conditionPath[0] === "./internal/server-intrinsics" &&
+      (selection.conditionPath[1] === "node" || selection.conditionPath[1] === "bun")
+        ? proveWindowsRuntimeSelfAlias(
+            graph,
+            packageRecord,
+            specifier,
+            subpath,
+            installed,
+            ordinaryRuntime,
+          )
         : undefined;
     const aeoliaAlias =
       alternate &&
@@ -2425,7 +2544,7 @@ async function resolveInstalledSpecifier(
             installed,
           )
         : undefined;
-    const alias = carrierAlias ?? aeoliaAlias;
+    const alias = carrierAlias ?? intrinsicsAlias ?? aeoliaAlias;
     const edge = edges[0] ?? alias?.edge;
     const capturedIssuerPath = alias?.issuerPath ?? importer;
     const capturedTargetPath = alias?.targetPath ?? expectedPath;
@@ -2561,6 +2680,10 @@ async function resolveInstalledSpecifier(
       throw issuerMismatch("captured-entry-manifest");
 
     if (carrierAlias && !carrierAlias.isCurrent()) throw issuerMismatch("carrier-alias-changed");
+
+    if (intrinsicsAlias && !intrinsicsAlias.isCurrent())
+      throw issuerMismatch("server-intrinsics-alias-changed");
+
     if (aeoliaAlias && !aeoliaAlias.isCurrent()) throw issuerMismatch("aeolia-alias-changed");
   }
 

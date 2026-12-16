@@ -84,6 +84,19 @@ interface CreatorChildConfiguration {
   readonly expectedArgs: readonly string[];
 }
 
+const creatorCaptureErrorStages = [
+  "profile",
+  "owner",
+  "counter-store",
+  "source-set",
+  "source-maps",
+  "source-hits",
+  "artifact-create",
+  "artifact-write",
+] as const;
+
+type CreatorCaptureErrorStage = (typeof creatorCaptureErrorStages)[number];
+
 interface CreatorChildReceipt {
   readonly format: "hesperia-creator-cli-capture";
   readonly version: 1;
@@ -1098,9 +1111,9 @@ function validateCreatorChildReceipt(
   childPid: number,
   status: number,
 ): asserts value is CreatorChildReceipt {
-  function invalid(field: string): never {
+  function invalid(field: string, detail = ""): never {
     throw new Error(
-      "Creator CLI child capture receipt is missing, malformed, or stale (" + field + ")",
+      "Creator CLI child capture receipt is missing, malformed, or stale (" + field + ")" + detail,
     );
   }
 
@@ -1124,7 +1137,18 @@ function validateCreatorChildReceipt(
   if (!isStringArray(value.bunArgv)) invalid("bunArgv");
   if (!isStringArray(value.capturedSources)) invalid("capturedSources");
   if (!Array.isArray(value.captureErrors)) invalid("captureErrorsShape");
-  if (value.captureErrors.length !== 0) invalid("captureErrors");
+
+  if (value.captureErrors.length !== 0) {
+    const stage = value.captureErrorStage;
+    const detail =
+      typeof stage === "string" &&
+      creatorCaptureErrorStages.some((candidate) => candidate === stage)
+        ? " [stage=" + stage + "]"
+        : "";
+
+    invalid("captureErrors", detail);
+  }
+
   if (typeof value.hitArtifactPath !== "string") invalid("hitArtifactPath");
   if (typeof value.hitArtifactSha256 !== "string") invalid("hitArtifactSha256");
 
@@ -1775,7 +1799,15 @@ function installCreatorChildCapture(): void {
     capturedSources: [],
   };
 
-  if (!configuration) state.errors.push("Creator CLI child configuration is missing or malformed");
+  let captureErrorStage: CreatorCaptureErrorStage = "profile";
+  let firstCaptureErrorStage: CreatorCaptureErrorStage | undefined;
+
+  function recordCaptureError(error: unknown): void {
+    firstCaptureErrorStage ??= captureErrorStage;
+    state.errors.push(error instanceof Error ? error.message : String(error));
+  }
+
+  if (!configuration) recordCaptureError("Creator CLI child configuration is missing or malformed");
 
   if (configuration) {
     try {
@@ -1786,6 +1818,8 @@ function installCreatorChildCapture(): void {
         configuration.ownerId,
         configuration.outputDirectory,
       );
+
+      captureErrorStage = "owner";
 
       if (
         state.profile.populationFingerprint !== configuration.populationFingerprint ||
@@ -1800,7 +1834,7 @@ function installCreatorChildCapture(): void {
         );
       }
     } catch (error) {
-      state.errors.push(error instanceof Error ? error.message : String(error));
+      recordCaptureError(error);
     }
   }
 
@@ -1814,6 +1848,7 @@ function installCreatorChildCapture(): void {
 
     if (state.errors.length === 0 && state.profile) {
       try {
+        captureErrorStage = "counter-store";
         const raw = Reflect.get(globalThis, coverageVariable) as
           | Record<string, CoverageFile>
           | undefined;
@@ -1825,6 +1860,7 @@ function installCreatorChildCapture(): void {
         const captured = new Map<string, CoverageFile>();
 
         for (const prepared of state.profile.sources) {
+          captureErrorStage = "source-set";
           const expectedPath = canonicalPath(prepared.path);
           const records = Object.entries(raw).filter(
             ([path, coverage]) =>
@@ -1837,7 +1873,12 @@ function installCreatorChildCapture(): void {
 
           const coverage = records[0]![1];
 
-          if (!matchesCreatorPreparedSource(coverage, prepared) || !hasCoverageHits(coverage)) {
+          captureErrorStage = "source-maps";
+          const mapsMatch = matchesCreatorPreparedSource(coverage, prepared);
+
+          if (mapsMatch) captureErrorStage = "source-hits";
+
+          if (!mapsMatch || !hasCoverageHits(coverage)) {
             throw new Error(
               `Creator CLI child runtime maps, source identity, or genuine hits differ for ${prepared.source}`,
             );
@@ -1848,6 +1889,7 @@ function installCreatorChildCapture(): void {
           state.capturedSources.push(prepared.source);
         }
 
+        captureErrorStage = "artifact-create";
         const coverage = Object.fromEntries(
           state.profile.sources.map((prepared) => {
             const record = captured.get(canonicalPath(prepared.path));
@@ -1867,6 +1909,7 @@ function installCreatorChildCapture(): void {
           coverage,
         });
 
+        captureErrorStage = "artifact-write";
         hitArtifactPath = writeCoverageFragment({
           directory: state.profile.outputDirectory,
           contextId: `${configuration.contextId}-hits`,
@@ -1878,30 +1921,32 @@ function installCreatorChildCapture(): void {
         });
         hitArtifactSha256 = sha256(readFileSync(hitArtifactPath));
       } catch (error) {
-        state.errors.push(error instanceof Error ? error.message : String(error));
+        recordCaptureError(error);
       }
     }
 
-    const receipt: CreatorChildReceipt = {
-      format: "hesperia-creator-cli-capture",
-      version: 1,
-      runId: configuration.runId,
-      ownerId: configuration.ownerId,
-      populationFingerprint: configuration.populationFingerprint,
-      contextId: configuration.contextId,
-      invocationId: configuration.invocationId,
-      parentPid: process.ppid,
-      pid: process.pid,
-      execPath: process.execPath,
-      cwd: process.cwd(),
-      processArgv: [...process.argv],
-      bunArgv: [...Bun.argv],
-      naturalExitCode,
-      capturedSources: [...state.capturedSources].sort(),
-      captureErrors: [...state.errors],
-      ...(hitArtifactPath ? { hitArtifactPath } : {}),
-      ...(hitArtifactSha256 ? { hitArtifactSha256 } : {}),
-    };
+    const receipt: CreatorChildReceipt & { readonly captureErrorStage?: CreatorCaptureErrorStage } =
+      {
+        format: "hesperia-creator-cli-capture",
+        version: 1,
+        runId: configuration.runId,
+        ownerId: configuration.ownerId,
+        populationFingerprint: configuration.populationFingerprint,
+        contextId: configuration.contextId,
+        invocationId: configuration.invocationId,
+        parentPid: process.ppid,
+        pid: process.pid,
+        execPath: process.execPath,
+        cwd: process.cwd(),
+        processArgv: [...process.argv],
+        bunArgv: [...Bun.argv],
+        naturalExitCode,
+        capturedSources: [...state.capturedSources].sort(),
+        captureErrors: [...state.errors],
+        ...(firstCaptureErrorStage ? { captureErrorStage: firstCaptureErrorStage } : {}),
+        ...(hitArtifactPath ? { hitArtifactPath } : {}),
+        ...(hitArtifactSha256 ? { hitArtifactSha256 } : {}),
+      };
 
     try {
       writeFileSync(configuration.receiptPath, JSON.stringify(receipt), { flag: "wx" });

@@ -150,3 +150,231 @@ test("failed delivery waits for body cancellation and retains both original caus
     await retirement;
   }
 });
+
+function admitPlatformDelivery(method: string) {
+  const completed: NativeHttpRequestUseV1[] = [];
+  const unsupported = (): never => {
+    throw new Error("This handoff has no server session or execution producer");
+  };
+  const ledger = new NativeHttpWorkLedger(
+    (use) => completed.push(use),
+    unsupported,
+    unsupported,
+    unsupported,
+  );
+  const entry = {};
+  const request = new Request("https://example.test/platform-delivery", { method });
+  const use = ledger.acquire(entry, request, "platform-handoff");
+  const scope = Promise.withResolvers<void>();
+
+  ledger.bindRequestScopeRetirement(entry, request, use, scope.promise);
+  ledger.beginClose();
+  const claimed = ledger.claim(entry, request);
+
+  const state = { retired: false };
+  const retirement = use.retired.then(
+    () => {
+      state.retired = true;
+      return { kind: "fulfilled" as const };
+    },
+    (reason: unknown) => {
+      state.retired = true;
+      return { kind: "rejected" as const, reason };
+    },
+  );
+
+  return { ledger, use, claimed, completed, state, retirement, scope };
+}
+
+function boundedDelivery<T>(operation: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("Native handoff did not settle")), 2_000);
+  });
+
+  return Promise.race([operation, deadline]).finally(() => clearTimeout(timer));
+}
+
+async function withDeliveryCleanup(
+  body: () => Promise<void>,
+  cleanup: (failure: { readonly error: unknown } | undefined) => Promise<void>,
+): Promise<void> {
+  let failure: { readonly error: unknown } | undefined;
+
+  try {
+    await body();
+  } catch (error) {
+    failure = { error };
+  }
+
+  try {
+    await cleanup(failure);
+  } catch (error) {
+    if (!failure) throw error;
+
+    try {
+      console.error("Native handoff cleanup failed after the primary failure", error);
+    } catch {
+      // Preserve the original assertion if reporting fails.
+    }
+  }
+
+  if (failure) throw failure.error;
+}
+
+test("platform handoff preserves metadata and joins the original stream through EOF", async () => {
+  const { ledger, use, claimed, completed, state, retirement, scope } =
+    admitPlatformDelivery("GET");
+  const events: string[] = [];
+  const response = new Response(
+    new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          events.push("pull");
+
+          if (events.length === 1) controller.enqueue(Uint8Array.of(17, 23));
+          else controller.close();
+        },
+        cancel() {
+          events.push("cancel");
+        },
+      },
+      { highWaterMark: 0 },
+    ),
+    { status: 201, statusText: "Created", headers: { "x-delivery": "original" } },
+  );
+  const original = Promise.resolve(response);
+
+  let handedOff = false;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+
+  await withDeliveryCleanup(
+    async () => {
+      use.enrollResponseBody(response);
+      use.observeResponse(original);
+
+      const delivered = await original;
+      const projected = use.recordPlatformResponseHandoff(delivered);
+
+      handedOff = true;
+      reader = projected.body?.getReader();
+      if (!reader) throw new Error("Missing handed-off body");
+
+      expect(claimed).toBe(use);
+      expect(use.requestScopeRetired).toBe(scope.promise);
+      expect(delivered).toBe(response);
+      expect(projected).not.toBe(response);
+      expect(projected.status).toBe(201);
+      expect(projected.statusText).toBe("Created");
+      expect(projected.headers.get("x-delivery")).toBe("original");
+      expect(events).toHaveLength(0);
+      expect(ledger.hasPending).toBe(true);
+      expect(state.retired).toBe(false);
+      expect(completed).toHaveLength(0);
+      expect(() => use.recordPlatformResponseHandoff(response)).toThrow(TypeError);
+
+      expect(await boundedDelivery(reader.read())).toStrictEqual({
+        done: false,
+        value: Uint8Array.of(17, 23),
+      });
+      expect(events).toEqual(["pull"]);
+      expect(ledger.hasPending).toBe(true);
+      expect(state.retired).toBe(false);
+      expect(await boundedDelivery(reader.read())).toStrictEqual({ done: true, value: undefined });
+      expect(await boundedDelivery(retirement)).toEqual({ kind: "fulfilled" });
+      expect(events).toEqual(["pull", "pull"]);
+      expect(ledger.hasPending).toBe(false);
+      expect(ledger.retainedFailures).toHaveLength(0);
+      expect(completed).toHaveLength(1);
+      expect(completed[0]).toBe(use);
+    },
+    async (failure) => {
+      scope.resolve();
+
+      try {
+        if (reader) {
+          try {
+            await boundedDelivery(reader.cancel());
+          } finally {
+            reader.releaseLock();
+          }
+        } else if (handedOff) {
+          await boundedDelivery(use.cancelResponseBody(response));
+        } else {
+          use.failDispatch(failure?.error);
+        }
+      } finally {
+        await boundedDelivery(retirement);
+      }
+    },
+  );
+});
+
+test("HEAD handoff joins original body cancellation and retains its failure", async () => {
+  const { ledger, use, claimed, completed, state, retirement, scope } =
+    admitPlatformDelivery("HEAD");
+  const release = Promise.withResolvers<void>();
+  const failure = new Error("original HEAD body cleanup failed");
+  const cancellations: unknown[] = [];
+  const response = new Response(
+    new ReadableStream<Uint8Array>(
+      {
+        cancel(reason: unknown) {
+          cancellations.push(reason);
+          return release.promise.then(() => {
+            throw failure;
+          });
+        },
+      },
+      { highWaterMark: 0 },
+    ),
+    { status: 202, headers: { "x-delivery": "head" } },
+  );
+  const original = Promise.resolve(response);
+
+  let handedOff = false;
+
+  await withDeliveryCleanup(
+    async () => {
+      use.enrollResponseBody(response);
+      use.observeResponse(original);
+
+      const delivered = await original;
+      const projected = use.recordPlatformResponseHandoff(delivered);
+
+      handedOff = true;
+      expect(claimed).toBe(use);
+      expect(use.requestScopeRetired).toBe(scope.promise);
+      expect(delivered).toBe(response);
+      expect(projected.status).toBe(202);
+      expect(projected.headers.get("x-delivery")).toBe("head");
+      expect(projected.body).toBeNull();
+      expect(cancellations).toEqual([undefined]);
+      expect(ledger.hasPending).toBe(true);
+      expect(state.retired).toBe(false);
+      expect(completed).toHaveLength(0);
+
+      release.resolve();
+      const outcome = await boundedDelivery(retirement);
+
+      if (outcome.kind !== "rejected") throw new Error("Expected failed body retirement");
+      expect(outcome.reason).toBe(failure);
+      expect(ledger.retainedFailures).toHaveLength(1);
+      expect(ledger.retainedFailures[0]).toBe(failure);
+      expect(ledger.hasPending).toBe(false);
+      expect(completed).toHaveLength(1);
+      expect(completed[0]).toBe(use);
+      expect(await original).toBe(response);
+    },
+    async (primary) => {
+      release.resolve();
+      scope.resolve();
+
+      try {
+        if (!handedOff) use.failDispatch(primary?.error);
+      } finally {
+        await boundedDelivery(retirement);
+      }
+    },
+  );
+});

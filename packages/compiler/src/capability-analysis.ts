@@ -16,6 +16,7 @@ import {
 } from "./module-resolution.ts";
 import type { ProjectCompilation } from "./project-compilation.ts";
 import {
+  inspectBrowserCompilationResolution,
   readBrowserCompilationResolution,
   type BrowserCompilationResolutionSnapshot,
 } from "./typing-inputs.ts";
@@ -6099,18 +6100,39 @@ export function verifyGeneratedManagedImport(input: {
   const pending: PendingManagedImport[] = [];
   const modules = graph.modules.map(({ filename, source }) => ({ filename, source }));
   const entries = modules.filter((row) => key(row.filename) === key(startup.filename));
-  const before = readBrowserCompilationResolution(compilation, browserResolver);
-  const captured = new Map(before?.sources.map((row) => [key(row.filename), row.source] as const));
+  const before = inspectBrowserCompilationResolution(compilation, browserResolver);
+  const captured = new Map(
+    typeof before === "string"
+      ? []
+      : before.sources.map((row) => [key(row.filename), row.source] as const),
+  );
 
-  if (
-    entries.length !== 1 ||
-    entries[0]?.source !== startup.source ||
-    new Set(modules.map((row) => key(resolvePath(graph.root, row.filename)))).size !==
-      modules.length ||
-    modules.some((row) => key(resolvePath(graph.root, row.filename)) === key(runtime.filename)) ||
-    !before ||
-    modules.some((row) => captured.get(key(resolvePath(graph.root, row.filename))) !== row.source)
-  ) {
+  const ownerFailure = (): string | undefined => {
+    if (entries.length !== 1) return "startup population";
+    if (entries[0]?.source !== startup.source) return "startup source";
+
+    if (
+      new Set(modules.map((row) => key(resolvePath(graph.root, row.filename)))).size !==
+      modules.length
+    )
+      return "duplicate generated path";
+
+    if (modules.some((row) => key(resolvePath(graph.root, row.filename)) === key(runtime.filename)))
+      return "runtime in generated graph";
+
+    if (typeof before === "string") return before;
+
+    if (
+      modules.some((row) => captured.get(key(resolvePath(graph.root, row.filename))) !== row.source)
+    )
+      return "generated source mismatch";
+
+    return undefined;
+  };
+
+  const failure = ownerFailure();
+
+  if (failure) {
     const diagnostics = analyzeBrowserCapabilitiesInternal(modules, graph.root, graph.resolution, [
       startup.filename,
     ]);
@@ -6122,7 +6144,7 @@ export function verifyGeneratedManagedImport(input: {
         managedDiagnostic(
           startup.filename,
           "HES-CAPABILITY-RESOLVE",
-          "The managed startup lost its checked source owner.",
+          "The managed startup lost its checked source owner. Failed check: " + failure + ".",
         ),
       ],
     };

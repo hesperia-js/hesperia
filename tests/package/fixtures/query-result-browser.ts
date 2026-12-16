@@ -357,6 +357,39 @@ export async function verifyInstalledQueryResult(
         clearTimeout(timeout);
       }
 
+      const cold =
+        item.mode === "cold"
+          ? await server.evaluateHandle(({ node }) => {
+              const root = node.getRootNode();
+              const parent = node.parentNode;
+              const key = node.getAttribute("data-hesperia-key");
+              const inspect = parent?.querySelector("#q15-inspect");
+              const initial = {
+                inDocument: root === document,
+                connected: node.isConnected,
+                keyed: Boolean(key),
+              };
+
+              return () => {
+                const current = document.getElementById("q15-retained");
+
+                return {
+                  initial,
+                  connected: node.isConnected,
+                  originalRoot: node.getRootNode() === root,
+                  originalParent: node.parentNode === parent,
+                  liveDocument: node.ownerDocument === document,
+                  matches: document.querySelectorAll("#q15-retained").length,
+                  sameNode: current === node,
+                  sameKey: Boolean(key && current?.getAttribute("data-hesperia-key") === key),
+                  sameInspect: Boolean(
+                    inspect && document.getElementById("q15-inspect") === inspect,
+                  ),
+                };
+              };
+            })
+          : undefined;
+
       release();
       // Importing the document's existing module URL joins its evaluation and public resume claim.
       await page.evaluate(async (source) => {
@@ -412,6 +445,8 @@ export async function verifyInstalledQueryResult(
         );
       }
 
+      const beforeClick = cold ? await cold.evaluate((sample) => sample()) : undefined;
+
       await page.locator("#q15-inspect").click({ timeout: 15_000 });
       await page.waitForFunction(
         () => document.querySelector("#q15-observation")?.textContent?.startsWith("{") === true,
@@ -427,11 +462,37 @@ export async function verifyInstalledQueryResult(
         ? JSON.parse((await page.locator("#q15-watch-counters").textContent()) ?? "null")
         : undefined;
 
-      assert.equal(
-        await node.evaluate((element) => element === document.getElementById("q15-retained")),
-        true,
-        `${item.mode}: server node replaced`,
-      );
+      try {
+        assert.equal(
+          await node.evaluate((element) => element === document.getElementById("q15-retained")),
+          true,
+          `${item.mode}: server node replaced`,
+        );
+      } catch (failure) {
+        if (cold) {
+          try {
+            console.error(
+              "WS02_COLD_IDENTITY",
+              JSON.stringify({
+                beforeClick,
+                afterClick: await cold.evaluate((sample) => sample()),
+                providerIdle: observed?.before?.providerCalls === 0,
+                schemaIdle: observed?.before?.schemaCalls === 0,
+                sourceGraph: observed?.sourceGraph === true,
+                priorDom: observed?.before?.dom === item.projected,
+                priorReady: observed?.before?.ready === item.projected,
+                committed: observed?.after?.sourceValue === "q15-cross-handle-marker",
+                pageErrors: errors.length,
+              }),
+            );
+          } catch {
+            // A lost browser context must not replace the original identity failure.
+          }
+        }
+
+        throw failure;
+      }
+
       assert.equal(observed.mode, watchCase ? "cold" : item.mode);
       assert.equal(observed.sourceGraph, true);
       assert.equal(observed.before.sourceAvailable, true);

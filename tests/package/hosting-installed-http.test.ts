@@ -8921,8 +8921,31 @@ async function stageDistinctWindowsCarrierPackage(
 
   if (!files.has("package.json")) throw new Error("Windows carrier archive has no manifest");
 
-  await guardedOperation(setup, () => mkdir(destination, { recursive: true }));
-  await runTar("-xf", archiveArgument, "--strip-components", "1", "-C", destination);
+  const extraction = await guardedOperation(setup, async () => {
+    await mkdir(destination, { recursive: true });
+    const directory = await lstat(destination);
+    const cwd = realpathSync.native(destination);
+    const relativeArchive = relative(cwd, archive).replaceAll("\\", "/");
+
+    if (
+      !directory.isDirectory() ||
+      directory.isSymbolicLink() ||
+      cwd.toLowerCase() !== resolve(destination).toLowerCase() ||
+      !relativeArchive ||
+      isAbsolute(relativeArchive) ||
+      realpathSync.native(resolve(cwd, relativeArchive)) !== realpathSync.native(archive)
+    )
+      throw new Error("Windows carrier extraction escaped its verified directory or archive");
+
+    return { cwd, archive: "./" + relativeArchive };
+  });
+
+  await runCommand(
+    ["tar", "-xf", extraction.archive, "--strip-components", "1"],
+    extraction.cwd,
+    commandTimeoutMs,
+    setup,
+  );
   expect(await archiveDigest()).toBe(pin.sha256);
 
   let found = 0;
@@ -9709,6 +9732,63 @@ async function prepareInstalledWorkerdApplication(name: string) {
   });
 
   return { application, installedModules, cli, workerdExecutable, workerdSha256 };
+}
+
+if (
+  (process.platform === "linux" || process.platform === "win32") &&
+  process.arch === "x64" &&
+  !anyAdmissionRequested
+) {
+  const workerdReplayTestMs = 450_000;
+
+  test(
+    "packed standalone Workerd refuses missing and changed enrolled resolver proof",
+    async () => {
+      const setup = createSetupGuard(workerdReplayTestMs);
+      const { application, installedModules, cli } = await prepareInstalledWorkerdApplication(
+        "external Workerd enrolled replay refusal app",
+      );
+      const driverName = "workerd-enrolled-replay-refusals.mjs";
+      const driver = join(application, driverName);
+
+      await guardedOperation(setup, () =>
+        copyFile(join(import.meta.dir, "fixtures", driverName), driver),
+      );
+
+      let buildIdentity: string | undefined;
+
+      for (const mutation of [
+        "baseline",
+        "missing",
+        "request-order",
+        "checkpoint-path",
+        "offered-alias",
+        "missing-alias-origin",
+        "alias-export-condition",
+        "alias-export-target",
+      ]) {
+        const { stdout } = await runCommand(
+          [process.execPath, driver, cli, installedModules, mutation],
+          application,
+          90_000,
+          setup,
+        );
+        const observed = JSON.parse(stdout.trim()) as {
+          readonly mutation: string;
+          readonly buildIdentity: string;
+          readonly stageRetired: boolean;
+        };
+
+        buildIdentity ??= observed.buildIdentity;
+        expect(observed).toEqual({ mutation, buildIdentity, stageRetired: true });
+        expect(buildIdentity).toEqual(expect.any(String));
+      }
+
+      applicationDirectories.push(application);
+      retainedWorkerdApplications.delete(application);
+    },
+    workerdReplayTestMs,
+  );
 }
 
 if (process.platform === "win32" && process.arch === "x64" && !anyAdmissionRequested) {

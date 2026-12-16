@@ -804,7 +804,17 @@ export function ordinaryCoverageProgress(
   const selected = new Set(selectedPaths);
   const ansiSgr = new RegExp(String.raw`\x1b\[[0-9;]*m`, "gu");
   const creatorReceiptRefusal =
-    /^error: Creator CLI coverage failed after natural child exit -?\d{1,10}: Creator CLI child capture receipt is missing, malformed, or stale \(([A-Za-z0-9]+)\)$/u;
+    /^error: Creator CLI coverage failed after natural child exit -?\d{1,10}: Creator CLI child capture receipt is missing, malformed, or stale \(([A-Za-z0-9]+)\)(?: \[stage=([a-z-]{1,24})\])?$/u;
+  const creatorCaptureStages = new Set([
+    "profile",
+    "owner",
+    "counter-store",
+    "source-set",
+    "source-maps",
+    "source-hits",
+    "artifact-create",
+    "artifact-write",
+  ]);
   const creatorReceiptFields = new Set([
     "receiptRecord",
     "format",
@@ -827,6 +837,82 @@ export function ordinaryCoverageProgress(
     "hitArtifactPath",
     "hitArtifactSha256",
   ]);
+  const supportMarker = "HESPERIA_SUPPORT_RESUME_V1 ";
+  const routingMarker = "HESPERIA_ROUTING_PUBLIC_FLOWS_V1 ";
+  const routingTestPath = "tests/tooling/routing-public-flows.test.ts";
+  const routingPhases: readonly string[] = [
+    "setup-start",
+    "build-start",
+    "build-verified",
+    "build-written",
+    "preview-start",
+    "preview-ready",
+    "driver-spawned",
+    "driver-settled",
+    "driver-verified",
+    "coverage-written",
+    "cleanup-start",
+    "cleanup-done",
+  ];
+  const supportFields = [
+    "serverBase",
+    "stage",
+    "initial",
+    "readerSamples",
+    "readerTruncated",
+    "readerUnavailable",
+    "subscriptionSamples",
+    "subscriptionTruncated",
+    "receiverAvailable",
+    "receiverValue",
+    "dom",
+    "sameOutput",
+  ];
+  const sample = (value: unknown) =>
+    value === "empty" ||
+    value === "7" ||
+    value === "8" ||
+    value === "other" ||
+    value === "unavailable";
+  const samples = (value: unknown): value is string[] =>
+    Array.isArray(value) && value.length <= 4 && value.every(sample);
+
+  function supportObservation(raw: string): Record<string, unknown> | undefined {
+    try {
+      const value: unknown = JSON.parse(raw);
+
+      if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+      const row = value as Record<string, unknown>;
+      const keys = Object.keys(row);
+
+      if (
+        keys.length !== supportFields.length ||
+        !supportFields.every((key, index) => key === keys[index]) ||
+        (row.serverBase !== "committed" && row.serverBase !== "absent") ||
+        (row.stage !== "adopting" && row.stage !== "settling" && row.stage !== "checking") ||
+        !sample(row.initial) ||
+        !samples(row.readerSamples) ||
+        typeof row.readerTruncated !== "boolean" ||
+        typeof row.readerUnavailable !== "boolean" ||
+        (row.readerUnavailable && row.readerSamples.length !== 0) ||
+        !samples(row.subscriptionSamples) ||
+        typeof row.subscriptionTruncated !== "boolean" ||
+        (row.receiverAvailable !== "yes" &&
+          row.receiverAvailable !== "no" &&
+          row.receiverAvailable !== "unavailable") ||
+        !sample(row.receiverValue) ||
+        !sample(row.dom) ||
+        (row.sameOutput !== "yes" && row.sameOutput !== "no") ||
+        JSON.stringify(row) !== raw
+      )
+        return undefined;
+
+      return row;
+    } catch {
+      return undefined;
+    }
+  }
+
   let remaining = 512;
   let creatorRefusalReported = false;
 
@@ -838,10 +924,24 @@ export function ordinaryCoverageProgress(
     let groupEnd: string | undefined;
     let last: string | undefined;
     let observed = 0;
+    let frameGroup = false;
+    let routingPhaseIndex: number | undefined;
+    let support: Record<string, unknown> | undefined;
+    let supportSeen = false;
+    const frames: string[] = [];
+    let clipped = false;
+
+    function resetEvidence(): void {
+      support = undefined;
+      supportSeen = false;
+      frames.length = 0;
+      clipped = false;
+    }
 
     function report(
-      phase: "file" | "progress" | "failure" | "file-end" | "creator-refusal",
-      creatorReceiptField?: string,
+      phase: "file" | "progress" | "failure" | "file-end" | "creator-refusal" | "routing-phase",
+      detail?: string,
+      creatorCaptureStage?: string,
     ): void {
       if (remaining === 0 || file === undefined) return;
 
@@ -852,8 +952,17 @@ export function ordinaryCoverageProgress(
           ordinaryCoverageProgress: phase,
           file,
           observed,
-          last: creatorReceiptField === undefined ? last : undefined,
-          creatorReceiptField,
+          last: detail === undefined ? last : undefined,
+          creatorReceiptField: phase === "creator-refusal" ? detail : undefined,
+          creatorCaptureStage: phase === "creator-refusal" ? creatorCaptureStage : undefined,
+          routingPhase: phase === "routing-phase" ? detail : undefined,
+          ...(phase === "failure" && frameGroup && support ? { support } : {}),
+          ...(phase === "failure" &&
+          frameGroup &&
+          last?.includes("ordinary generated ") &&
+          (last.includes("Query") || last.includes("Feed"))
+            ? { frames, clipped }
+            : {}),
         })
           .replaceAll("##[", "\\u0023\\u0023[")
           .replaceAll("::", "\\u003a\\u003a") + "\n",
@@ -876,6 +985,9 @@ export function ordinaryCoverageProgress(
         groupEnd = group[1] === "::group::" ? "::endgroup::" : "##[endgroup]";
         last = undefined;
         observed = 0;
+        frameGroup = file === "tests/compiler/conditional-capture.test.ts";
+        routingPhaseIndex = file === routingTestPath ? -1 : undefined;
+        resetEvidence();
         report("file");
 
         return;
@@ -883,6 +995,9 @@ export function ordinaryCoverageProgress(
 
       if (line === groupEnd) {
         report("file-end");
+        frameGroup = false;
+        routingPhaseIndex = undefined;
+        resetEvidence();
         file = undefined;
         groupEnd = undefined;
 
@@ -891,27 +1006,80 @@ export function ordinaryCoverageProgress(
 
       if (file === undefined) return;
 
+      if (routingPhaseIndex !== undefined && observed === 0 && line.startsWith(routingMarker)) {
+        const next = routingPhases.indexOf(line.slice(routingMarker.length));
+
+        if (next > routingPhaseIndex && (next === 0 || routingPhaseIndex >= 0)) {
+          routingPhaseIndex = next;
+
+          report("routing-phase", routingPhases[next]!);
+        }
+
+        return;
+      }
+
       const displayed = line.replaceAll(ansiSgr, "");
 
-      if (file === "tests/tooling/create-hesperia.test.ts" && !creatorRefusalReported) {
-        const field = creatorReceiptRefusal.exec(displayed)?.[1];
+      if (frameGroup && displayed.startsWith(supportMarker)) {
+        support =
+          !supportSeen && size + 1 <= 512 && line === displayed
+            ? supportObservation(line.slice(supportMarker.length))
+            : undefined;
+        supportSeen = true;
+        return;
+      }
 
-        if (field !== undefined && creatorReceiptFields.has(field)) {
+      if (file === "tests/tooling/create-hesperia.test.ts" && !creatorRefusalReported) {
+        const receipt = creatorReceiptRefusal.exec(displayed);
+        const field = receipt?.[1];
+        const stage = receipt?.[2];
+
+        if (
+          field !== undefined &&
+          creatorReceiptFields.has(field) &&
+          (stage === undefined || (field === "captureErrors" && creatorCaptureStages.has(stage)))
+        ) {
           creatorRefusalReported = true;
-          report("creator-refusal", field);
+          report("creator-refusal", field, stage);
           return;
         }
       }
 
       const result = /^(\((?:pass|fail|skip|todo)\)|[✓✗»✎]) (.+)$/u.exec(displayed);
 
-      if (!result) return;
+      if (!result) {
+        if (frameGroup && /^\s*at /u.test(displayed)) {
+          const frame =
+            /(?:^|\/)((?:runtime\/(?:host|resume|async|components|structure|progressive-server)\.js|data\/(?:query|query-result|feed)\.js|server-render\.ts|conditional-capture\.test\.ts|app\.tsx\.mjs):\d{1,9}:\d{1,9})\)?\s*$/u.exec(
+              displayed.replaceAll("\\", "/"),
+            )?.[1];
+
+          if (frame && !frames.includes(frame)) {
+            if (frames.length < 6) frames.push(frame);
+            else clipped = true;
+          }
+        }
+
+        return;
+      }
+
+      if (support) {
+        const title = result[2]!.replace(/ \[\d+(?:\.\d+)?(?:ms|s)\]$/u, "");
+        const expected =
+          support.serverBase === "absent"
+            ? "a page adopts the existing Support Channel and leaves it live after unmount"
+            : "an already active empty Support call keeps its absence over a committed server value";
+
+        if (title !== expected) support = undefined;
+      }
 
       observed++;
       last = displayed.slice(0, 256);
 
       if (result[1] === "(fail)" || result[1] === "✗") report("failure");
       else if (observed % 16 === 0) report("progress");
+
+      resetEvidence();
     }
 
     return stream.pipeThrough(
@@ -932,7 +1100,25 @@ export function ordinaryCoverageProgress(
             if (!tooLong && size + end - from <= buffer.length) {
               bytes.copy(buffer, size, from, end);
               size += end - from;
-            } else tooLong = true;
+            } else if (!tooLong) {
+              tooLong = true;
+              routingPhaseIndex = undefined;
+
+              if (frameGroup) {
+                // A discarded line may end a test. Clear pending observations before continuing.
+                resetEvidence();
+                clipped = true;
+
+                // A discarded group header also invalidates the file until a fresh header.
+                const prefixLength = 9;
+
+                if (size < prefixLength) bytes.copy(buffer, size, from, from + prefixLength - size);
+
+                const prefix = buffer.toString("utf8", 0, prefixLength);
+
+                if (prefix === "::group::" || prefix === "##[group]") frameGroup = false;
+              }
+            }
 
             if (newline === -1) break;
             if (!tooLong) handleLine(buffer.toString("utf8", 0, size).replace(/\r$/u, ""));

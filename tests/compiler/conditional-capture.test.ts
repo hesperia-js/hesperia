@@ -3908,7 +3908,7 @@ export default function App() {
     <html>
       <head><title>Channel resume</title></head>
       <body>
-        <output id="support">{support.value()?.value ?? "empty"}</output>
+        <output id="support">{observeSupport(support.value()?.value ?? "empty")}</output>
         <button id="send" on:click={() => {
           const beforeSend = support.value()?.value;
           void support.send(supportMessage("A")).then(() => support.finish()).then(
@@ -3923,6 +3923,16 @@ export default function App() {
       </body>
     </html>
   );
+}
+
+export const supportTrace = { samples: [] as string[], truncated: false };
+
+function observeSupport(value: number | "empty"): number | "empty" {
+  if (supportTrace.samples.length < 4)
+    supportTrace.samples.push(value === "empty" || value === 7 || value === 8 ? String(value) : "other");
+  else supportTrace.truncated = true;
+
+  return value;
 }`;
   const apiFilename = "channel-api.ts";
   const filename = "app.tsx";
@@ -3943,7 +3953,17 @@ export default function App() {
   let stop: (() => void) | undefined;
   const firstValue = Promise.withResolvers<void>();
   const afterUnmount = Promise.withResolvers<void>();
+  let reportPreconnectFailure: (() => void) | undefined;
   let session: Awaited<ReturnType<typeof openCheckingProject>> | undefined;
+
+  const supportSample = (value: unknown) =>
+    value === undefined || value === "empty"
+      ? "empty"
+      : value === 7 || value === "7"
+        ? "7"
+        : value === 8 || value === "8"
+          ? "8"
+          : "other";
 
   async function directory() {
     const path = await mkdtemp(join(parent, "channel-page-"));
@@ -4211,6 +4231,9 @@ export default function App() {
       if (swapped) [support.storeSlot, sales.storeSlot] = [sales.storeSlot, support.storeSlot];
 
       const binding = dataBinding();
+      const supportNotifications: string[] = [];
+      let supportNotificationsTruncated = false;
+      let observingFirstResume = false;
 
       if (preconnect) {
         local = receiver.connectSupport(binding.application, lifetime.signal, supportInput);
@@ -4218,6 +4241,12 @@ export default function App() {
         expect<string>(local.key).toBe("room/7");
 
         stop = subscribe(local.value, (item) => {
+          if (observingFirstResume) {
+            if (supportNotifications.length < 4)
+              supportNotifications.push(supportSample(item?.value));
+            else supportNotificationsTruncated = true;
+          }
+
           if (item?.value === 7) firstValue.resolve();
           if (item?.value === 8) afterUnmount.resolve();
         });
@@ -4241,6 +4270,47 @@ export default function App() {
         ]);
       }
 
+      let resumeStage: "adopting" | "settling" | "checking" = "adopting";
+
+      if (preconnect && local) {
+        const originalView = local;
+        const trace = generated.supportTrace as
+          | { readonly samples: readonly string[]; readonly truncated: boolean }
+          | undefined;
+
+        observingFirstResume = true;
+        reportPreconnectFailure = () => {
+          const unavailable = "unavailable";
+          let receiverAvailable: "yes" | "no" | "unavailable" = unavailable;
+          let receiverValue: ReturnType<typeof supportSample> | "unavailable" = unavailable;
+
+          try {
+            receiverAvailable = originalView.available.peek() ? "yes" : "no";
+            receiverValue = supportSample(originalView.value.peek()?.value);
+          } catch {
+            // Keep the delivery marker available after its reader retires.
+          }
+
+          const payload = JSON.stringify({
+            serverBase: hasServerValue ? "committed" : "absent",
+            stage: resumeStage,
+            initial: supportSample(initial),
+            readerSamples: trace?.samples.slice(0, 4).map(supportSample) ?? [],
+            readerTruncated: trace?.truncated === true,
+            readerUnavailable: trace === undefined,
+            subscriptionSamples: supportNotifications,
+            subscriptionTruncated: supportNotificationsTruncated,
+            receiverAvailable,
+            receiverValue,
+            dom: supportSample(output.textContent),
+            sameOutput: document.querySelector("#support") === output ? "yes" : "no",
+          });
+          const marker = "HESPERIA_SUPPORT_RESUME_V1 " + payload + "\n";
+
+          if (marker.length <= 512) process.stderr.write(marker);
+        };
+      }
+
       const adoption = resumeServerTree(element as unknown as Element, snapshot, descriptors, {
         dataBinding: binding,
       });
@@ -4262,7 +4332,9 @@ export default function App() {
 
       const application = await attempt;
 
+      resumeStage = "settling";
       await within(application.settled(), "Settling the resumed application");
+      resumeStage = "checking";
       expect(document.querySelector("#support")).toBe(output);
       expect(document.querySelector("button")).toBe(button);
       expect(generated.runs).toBe(0);
@@ -4274,6 +4346,8 @@ export default function App() {
         if (local) expect(local.available.get()).toBe(false);
       } else if (preconnect) expect(output.textContent).toBe("7");
 
+      observingFirstResume = false;
+      reportPreconnectFailure = undefined;
       button.click();
 
       const [heldRequest, successfulRequest, beforeSend] = await Promise.all([
@@ -4354,6 +4428,12 @@ export default function App() {
     }
   } catch (cause) {
     errors.push(cause);
+
+    try {
+      reportPreconnectFailure?.();
+    } catch {
+      // Preserve the original adoption failure and cleanup.
+    }
   }
 
   async function cleanup(action: () => Promise<void> | void) {
