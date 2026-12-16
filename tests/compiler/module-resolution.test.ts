@@ -343,6 +343,30 @@ test("linked imports and the compiler entry share one captured module identity",
     expect(
       resolver.capturedManifests.filter((manifest) => manifest.packageName === "shared"),
     ).toHaveLength(1);
+
+    const lateRequest = "./node_modules/shared/late.js";
+    const missing = resolver.resolve(app, lateRequest);
+
+    expect(missing).toMatchObject({ kind: "failure", code: "MODULE_NOT_FOUND" });
+
+    const lateSource = "export const late = 1;";
+    const late = write(root, "packages/shared/late.js", lateSource);
+    const sibling = write(root, "packages/shared/sibling.js", "export {};");
+
+    expect(resolver.resolve(app, lateRequest)).toEqual(missing);
+    expect(resolver.resolve(app, "./node_modules/shared/sibling.js")).toMatchObject({
+      kind: "resolved",
+      filename: sibling,
+      source: "export {};",
+    });
+
+    const fresh = new ModuleResolver(root, new Map(), "development");
+
+    expect(fresh.resolve(app, lateRequest)).toMatchObject({
+      kind: "resolved",
+      filename: late,
+      source: lateSource,
+    });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
