@@ -648,7 +648,7 @@ function analyzeRouteModuleInternal(
     return resultWithDiagnostics(root, diagnostics);
   }
 
-  const occurrences = { load: 0, headers: 0 };
+  const occurrences = { load: 0, headers: 0, entries: 0, inputs: 0 };
   const declarations: RouteRequestMembers["declarations"][number][] = [];
 
   for (const property of configuration.properties) {
@@ -662,7 +662,7 @@ function analyzeRouteModuleInternal(
       field,
       filename: root.filename,
       span:
-        authoredRouteSpan(root, "request-member", field, occurrence) ??
+        authoredRouteSpan(root, "configuration-member", field, occurrence) ??
         authoredSpan(root, property.span),
     });
   }
@@ -675,7 +675,9 @@ function analyzeRouteModuleInternal(
         if (property.kind !== "property" || property.computed || property.key !== "entries")
           return [];
 
-        const span = authoredSpan(root, property.span);
+        const span =
+          authoredRouteSpan(root, "configuration-member", "entries", occurrences.entries++) ??
+          authoredSpan(root, property.span);
 
         return [Object.freeze({ filename: root.filename, span: Object.freeze(span) })];
       }),
@@ -688,7 +690,9 @@ function analyzeRouteModuleInternal(
         if (property.kind !== "property" || property.computed || property.key !== "inputs")
           return [];
 
-        const span = authoredSpan(root, property.span);
+        const span =
+          authoredRouteSpan(root, "configuration-member", "inputs", occurrences.inputs++) ??
+          authoredSpan(root, property.span);
 
         return [Object.freeze({ filename: root.filename, span: Object.freeze(span) })];
       }),
@@ -2709,7 +2713,7 @@ type RouteSpanPart =
   | "guard"
   | "render"
   | "render-field"
-  | "request-member";
+  | "configuration-member";
 
 type RawNode = { readonly type: string; readonly [key: string]: unknown };
 
@@ -2746,8 +2750,8 @@ function authoredRouteSpan(
     const render = routeProperties.find(
       (property) => property?.type === "Property" && rawPropertyName(property) === "render",
     );
-    const requestMember =
-      part === "request-member"
+    const configurationMember =
+      part === "configuration-member"
         ? routeProperties.filter(
             (property) =>
               property?.type === "Property" && rawPropertyName(property) === renderField,
@@ -2764,8 +2768,8 @@ function authoredRouteSpan(
             )
         : undefined;
     const selected =
-      part === "request-member"
-        ? requestMember
+      part === "configuration-member"
+        ? configurationMember
         : part === "route"
           ? declaration
           : part === "callee"

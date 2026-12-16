@@ -167,7 +167,17 @@ ${useLocalAlias ? "const Local = Screen; let Selected = Local; export { Selected
       { filename: "src/routes/direct/[id]/+page.tsx", source: page(false) },
       { filename: "src/routes/alias/[id]/+page.tsx", source: page(true) },
     ],
-    { root },
+    {
+      root,
+      routeSelections: [
+        {
+          filename: resolve(root, "src/routes/+route.ts"),
+          routeId: "/",
+          pattern: "/",
+          modes: ["request"],
+        },
+      ],
+    },
   );
 
   expect(result.diagnostics).toStrictEqual([]);
@@ -216,7 +226,17 @@ eval("Screen = Replacement");
 export { Screen as default };`,
       },
     ],
-    { root },
+    {
+      root,
+      routeSelections: [
+        {
+          filename: resolve(root, "src/routes/+route.ts"),
+          routeId: "/",
+          pattern: "/",
+          modes: ["request"],
+        },
+      ],
+    },
   );
 
   expect(result.diagnostics).toStrictEqual([]);

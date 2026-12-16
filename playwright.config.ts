@@ -32,6 +32,7 @@ const browserNoProxy = Array.from(
 
 export default defineConfig({
   testDir: "./tests/browser",
+  ...(coverageRunId ? { globalTeardown: "./scripts/ci/browser-css-coverage-teardown.ts" } : {}),
   testMatch: "**/*.spec.ts",
   fullyParallel: true,
   workers: process.env.CI && process.platform === "win32" ? 1 : 3,
