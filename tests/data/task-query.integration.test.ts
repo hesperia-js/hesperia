@@ -696,18 +696,22 @@ describe("owner-bound data primitives", () => {
     graph.dispose();
   });
 
-  test("prepared readiness retains native disposal between acquisition and its ready handoff", async () => {
+  test.each([
+    ["prepared readiness returns a committed seed without starting a fetch", true],
+    ["prepared readiness retains native disposal between acquisition and its ready handoff", false],
+  ] as const)("%s", async (_name, seeded) => {
     const current = owner();
     const preparation = Promise.withResolvers<string>();
     const acquired = Promise.withResolvers<void>();
+    const heldFetch = Promise.withResolvers<string>();
     let fetches = 0;
     const query = createQuery({
       name: "data.ready-lifetime",
       key: (input: string) => `data/ready-lifetime/${input}`,
-      fetch: async (_input: string) => {
+      fetch(_input: string) {
         fetches++;
 
-        return "finite";
+        return heldFetch.promise;
       },
     });
     const graph = createGraph({
@@ -720,7 +724,7 @@ describe("owner-bound data primitives", () => {
         graph,
         () => preparation.promise,
         (input) => {
-          const store = graph.api.query(input, { initial: "seed" });
+          const store = graph.api.query(input, seeded ? { initial: "seed" } : undefined);
 
           acquired.resolve();
 
@@ -738,12 +742,29 @@ describe("owner-bound data primitives", () => {
         (error: unknown) => ({ kind: "rejected" as const, error }),
       );
 
+      expect(fetches).toBe(0);
       preparation.resolve("value");
 
       await acquired.promise;
 
-      expect(view.status()).toBe("ready");
-      expect(fetches).toBe(0);
+      if (seeded) {
+        expect(view.status()).toBe("ready");
+        expect(fetches).toBe(0);
+        expect(await outcome).toStrictEqual({ kind: "resolved", value: "seed" });
+
+        return;
+      }
+
+      expect(view.status()).toBe("fetching");
+      expect(fetches).toBe(1);
+      const pending = Symbol("waiting for native readiness");
+
+      expect(
+        await Promise.race([
+          outcome,
+          new Promise<typeof pending>((resolve) => setImmediate(() => resolve(pending))),
+        ]),
+      ).toBe(pending);
 
       graph.dispose();
 
@@ -756,8 +777,10 @@ describe("owner-bound data primitives", () => {
 
       expect(Reflect.get(settled.error, "kind")).toBe("disposed");
       expect(Reflect.get(settled.error, "involved")).toStrictEqual(["data/ready-lifetime/value"]);
+      expect(fetches).toBe(1);
     } finally {
       preparation.resolve("value");
+      heldFetch.resolve("finite");
       graph.dispose();
     }
   });

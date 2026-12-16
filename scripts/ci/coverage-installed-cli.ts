@@ -1098,30 +1098,35 @@ function validateCreatorChildReceipt(
   childPid: number,
   status: number,
 ): asserts value is CreatorChildReceipt {
-  if (
-    !isRecord(value) ||
-    value.format !== "hesperia-creator-cli-capture" ||
-    value.version !== 1 ||
-    value.runId !== configuration.runId ||
-    value.ownerId !== configuration.ownerId ||
-    value.populationFingerprint !== configuration.populationFingerprint ||
-    value.contextId !== configuration.contextId ||
-    value.invocationId !== configuration.invocationId ||
-    value.parentPid !== configuration.parentPid ||
-    value.pid !== childPid ||
-    value.execPath !== configuration.expectedExecPath ||
-    canonicalPath(String(value.cwd)) !== canonicalPath(configuration.expectedCwd) ||
-    value.naturalExitCode !== status ||
-    !isStringArray(value.processArgv) ||
-    !isStringArray(value.bunArgv) ||
-    !isStringArray(value.capturedSources) ||
-    !Array.isArray(value.captureErrors) ||
-    value.captureErrors.length !== 0 ||
-    typeof value.hitArtifactPath !== "string" ||
-    typeof value.hitArtifactSha256 !== "string"
-  ) {
-    throw new Error("Creator CLI child capture receipt is missing, malformed, or stale");
+  function invalid(field: string): never {
+    throw new Error(
+      "Creator CLI child capture receipt is missing, malformed, or stale (" + field + ")",
+    );
   }
+
+  if (!isRecord(value)) invalid("receiptRecord");
+  if (value.format !== "hesperia-creator-cli-capture") invalid("format");
+  if (value.version !== 1) invalid("version");
+  if (value.runId !== configuration.runId) invalid("runId");
+  if (value.ownerId !== configuration.ownerId) invalid("ownerId");
+
+  if (value.populationFingerprint !== configuration.populationFingerprint)
+    invalid("populationFingerprint");
+
+  if (value.contextId !== configuration.contextId) invalid("contextId");
+  if (value.invocationId !== configuration.invocationId) invalid("invocationId");
+  if (value.parentPid !== configuration.parentPid) invalid("parentPid");
+  if (value.pid !== childPid) invalid("pid");
+  if (value.execPath !== configuration.expectedExecPath) invalid("execPath");
+  if (canonicalPath(String(value.cwd)) !== canonicalPath(configuration.expectedCwd)) invalid("cwd");
+  if (value.naturalExitCode !== status) invalid("naturalExitCode");
+  if (!isStringArray(value.processArgv)) invalid("processArgv");
+  if (!isStringArray(value.bunArgv)) invalid("bunArgv");
+  if (!isStringArray(value.capturedSources)) invalid("capturedSources");
+  if (!Array.isArray(value.captureErrors)) invalid("captureErrorsShape");
+  if (value.captureErrors.length !== 0) invalid("captureErrors");
+  if (typeof value.hitArtifactPath !== "string") invalid("hitArtifactPath");
+  if (typeof value.hitArtifactSha256 !== "string") invalid("hitArtifactSha256");
 
   const expectedArgv = [
     configuration.expectedExecPath,

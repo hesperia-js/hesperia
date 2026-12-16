@@ -3189,7 +3189,7 @@ export function recordServerStructuralRegion(
   slot: string,
   items: readonly ServerStructuralRegionItemInput[],
   envelope: ServerNode,
-): void {
+): (owner: Owner, instance: ComponentInstance, output: Rendered) => void {
   parent.assertActive();
   owner.assertActive();
 
@@ -3242,6 +3242,7 @@ export function recordServerStructuralRegion(
 
   const keyIds = new Set<string>();
   const ownerIds = new Set<string>();
+  const awaitingCapture = new Map<Owner, ComponentInstance>();
   const sources = items.map((item, index): ServerStructuralRegionSourceItem => {
     const native = readStructuralNativeItem(item.instance);
 
@@ -3278,7 +3279,10 @@ export function recordServerStructuralRegion(
     } else {
       const component = session.records.get(item.owner);
 
-      if (!component || component.owner !== item.owner.identity)
+      // An async factory may reach its generated capture only after its first await.
+      if (!component && item.instance.output instanceof Promise)
+        awaitingCapture.set(item.owner, item.instance);
+      else if (!component || component.owner !== item.owner.identity)
         throw new RenderFault(
           "resume-structure",
           "A component structural item has no actual captured component record",
@@ -3358,6 +3362,36 @@ export function recordServerStructuralRegion(
 
     if (source.projectedEnvelope) serverStructuralRegions.delete(source.projectedEnvelope);
   });
+
+  return (itemOwner, instance, output) => {
+    const pending = awaitingCapture.get(itemOwner);
+
+    if (!pending) return;
+
+    owner.assertActive();
+    itemOwner.assertActive();
+
+    const component = session.records.get(itemOwner);
+    const settled = readServerComponentResult(itemOwner);
+
+    if (
+      pending !== instance ||
+      instance.owner !== itemOwner ||
+      itemOwner.parent !== owner ||
+      serverSessions.get(itemOwner.context) !== session ||
+      serverStructuralRegions.get(envelope) !== source ||
+      !component ||
+      component.owner !== itemOwner.identity ||
+      !settled ||
+      !Object.is(settled.output, output)
+    )
+      throw new RenderFault(
+        "resume-structure",
+        "A component structural item has no actual captured component record",
+      );
+
+    awaitingCapture.delete(itemOwner);
+  };
 }
 
 function assertServerStructuralRenderedOutput(session: ServerSessionState, output: Rendered): void {
@@ -17338,14 +17372,18 @@ function createComponentRecordSnapshotter(
     }
 
     if (sourceRows.length || rows.length) {
-      const events: {
-        readonly row: SourceCallSnapshotRow | MetadataResumeSnapshotRow;
-        readonly attempt: (typeof checkedCalls)[number];
-      }[] = [];
+      type Attempt = (typeof checkedCalls)[number];
+      const events: (
+        | {
+            readonly row: SourceCallSnapshotRow | MetadataResumeSnapshotRow;
+            readonly attempt: Attempt;
+          }
+        | { readonly query: ActualResumeSource; readonly attempt: Attempt }
+      )[] = [];
       const addEvent = (
         row: SourceCallSnapshotRow | MetadataResumeSnapshotRow,
         source: ActualResumeSource,
-      ): void => {
+      ): Attempt => {
         const attempts = checkedCalls.filter(
           (call) =>
             call.source === source &&
@@ -17367,6 +17405,7 @@ function createComponentRecordSnapshotter(
           );
 
         events.push({ row, attempt: attempts[0]! });
+        return attempts[0]!;
       };
 
       for (const pending of pendingSources.values()) {
@@ -17408,6 +17447,8 @@ function createComponentRecordSnapshotter(
         }
       }
 
+      const representedQueries = new Set<ActualResumeSource>();
+
       for (const [value, row] of bySource) {
         const source = readActualResumeSource(actual.context, value);
         const metadata = readMetadataSourceCall(actual, value);
@@ -17415,7 +17456,69 @@ function createComponentRecordSnapshotter(
         if (!source || source.owner !== actual || metadata.registration.receipt !== source.reactive)
           throw new RenderFault("metadata-source", "A metadata event lost its actual registration");
 
-        addEvent(row, source);
+        const metadataAttempt = addEvent(row, source);
+
+        if (route || !inputs) continue;
+
+        // Awaited Queries are prepared from the ordinary transfer image. They participate in
+        // checked call order but must never issue a second constructor in the replay stream.
+        const observations = metadataSnapshotBindings.get(row);
+
+        for (const [index, binding] of row.bindings.entries()) {
+          const capture =
+            ordinary.find((entry) => entry.id === binding.captureId) ??
+            extra.find((entry) => entry.id === binding.captureId);
+          const issued = capture && capturedAwaitedQueryAliases.get(capture);
+
+          if (!capture || !issued || issued.source.owner !== actual) continue;
+
+          const observed = observations?.[index];
+          const { source: dependency, query, alias } = issued;
+          const facts = query.callFacts;
+          const calls = checkedCalls.filter(
+            (call) => call.source === dependency || call.use === dependency.use,
+          );
+          const attempt = calls[0];
+
+          if (
+            !observed ||
+            observed.bindingId !== binding.bindingId ||
+            observed.value !== issued.accessor ||
+            capture.bindingId !== binding.bindingId ||
+            capture.sourceAliasId !== alias.id ||
+            alias.owner !== actual ||
+            dependency.use.kind !== "query" ||
+            dependency.use.component !== record.componentId ||
+            dependency.use !== query.checkedUse ||
+            dependency.actual !== query.view ||
+            resumeSources.get(query.view) !== dependency ||
+            !facts ||
+            facts.owner !== actual ||
+            facts.sourceRole !== "raw" ||
+            facts.definition !== query.definition ||
+            facts.registration !== query.registration ||
+            dependency.query?.callFacts !== facts ||
+            !inputs.sourceRoots.some(
+              (root) => root.use === dependency.use && root.source === query.view,
+            ) ||
+            calls.length !== 1 ||
+            !attempt ||
+            attempt.source !== dependency ||
+            attempt.use !== dependency.use ||
+            attempt.parentEntered !== undefined ||
+            attempt.failure ||
+            attempt.completed === undefined ||
+            attempt.completed >= metadataAttempt.entered
+          )
+            throw new RenderFault(
+              "resume-source",
+              "An awaited metadata Query lost its original checked call or source root",
+            );
+
+          if (representedQueries.has(dependency)) continue;
+          representedQueries.add(dependency);
+          events.push({ query: dependency, attempt });
+        }
       }
 
       events.sort((left, right) => left.attempt.entered - right.attempt.entered);
@@ -17441,7 +17544,7 @@ function createComponentRecordSnapshotter(
       extra.push({
         id: "hesperia:source-events",
         kind: "value",
-        value: events.map((event) => event.row),
+        value: events.flatMap((event) => ("row" in event ? [event.row] : [])),
       });
     }
 

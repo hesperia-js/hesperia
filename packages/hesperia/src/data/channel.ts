@@ -1364,7 +1364,8 @@ function createView<Opening, Incoming, Message, Result>(
       assertReadable();
       operation.changed.get();
 
-      const store = operation.store ?? passiveTarget?.get();
+      const claimedStore = passiveTarget?.get();
+      const store = operation.store ?? claimedStore;
 
       return store ? read(store) : dormant;
     };

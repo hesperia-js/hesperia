@@ -2291,7 +2291,7 @@ test("checks request and static route modes in distinct native sessions without 
       throw new Error("The selected static checking session has no native project");
 
     expect(zeroDimensions.native.project).toBe(selectedStaticProject);
-    expect(zeroDimensions.native.pageSource.fileName).toBe(zeroPageFilename);
+    expect(resolve(zeroDimensions.native.pageSource.fileName)).toBe(resolve(zeroPageFilename));
     expect(zeroDimensions.native.pageProps.inputsType).toBeDefined();
     expect(zeroDimensions.routeId).toBe("/");
     expect(zeroDimensions.pattern).toBe("/");

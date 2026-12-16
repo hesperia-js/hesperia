@@ -581,7 +581,7 @@ export async function verifyNativeClosureOutputCapture(
     context.targets.server.delivered.resolverGraph,
     context.buildIdentity,
     context.targets.server.projectRoot.constructorPath,
-    { final: nativeSourceEmission.final, nativeFiles: context.nativeFiles },
+    { emission: nativeSourceEmission, nativeFiles: context.nativeFiles },
   );
 
   const { redirections, ownerRequest } = validateRuntimeRedirections(
@@ -2787,6 +2787,139 @@ function captureGraphBridgeFailure(
   };
 }
 
+function hasBunHonoEmittedGraphBridge(
+  graph: readonly OutputGraphRecord[],
+  emitted: NativeSourceEmissionSnapshotV1,
+  nativeFiles: ReadonlyMap<string, Uint8Array>,
+  delivered: NativeFinalServerClosureV2["delivered"]["resolverGraph"],
+  requests: readonly NativeFinalServerClosureV2["delivered"]["resolverGraph"]["edges"][number][],
+  bridge: NativeStagedFileV1,
+  specifier: string,
+  root: string,
+): boolean {
+  if (
+    delivered.policy.binding.descriptorIdentity !== "hesperia.target/bun-hono/1" ||
+    delivered.policy.binding.declaration.runtime !== "bun" ||
+    emitted.invocation.runtime !== "bun" ||
+    emitted.invocation.target !== "bun" ||
+    emitted.invocation.entrypoints !== undefined ||
+    emitted.selection !== undefined ||
+    emitted.staticProvider !== undefined
+  )
+    return false;
+
+  const bridgeLeaf = posix.basename(bridge.artifactPath);
+
+  if (
+    graph.some((output) =>
+      output.imports.some(
+        ({ path }) =>
+          typeof path === "string" &&
+          (path === specifier || posix.basename(path.replaceAll("\\", "/")) === bridgeLeaf),
+      ),
+    )
+  )
+    return false;
+
+  const entry = filenameKey(root, emitted.invocation.entrypoint);
+  const originals = new Map(
+    emitted.originals.map((original) => [filenameKey(root, original.filename), original]),
+  );
+  const ownerOf = nativeSourceEmissionRequestOwners(root, emitted.final, false, (filename) =>
+    originals.get(filenameKey(root, filename)),
+  );
+  const requesters = new Set<string>();
+  const bridgeImport = "./" + bridge.artifactPath;
+
+  for (const request of emitted.final.requests) {
+    if (
+      request.specifier !== specifier ||
+      request.kind !== "import-statement" ||
+      !request.importer ||
+      request.selection?.kind !== "resolved" ||
+      request.returned?.external !== true ||
+      request.returned.path !== bridgeImport ||
+      Object.hasOwn(request.returned, "namespace")
+    )
+      continue;
+
+    const importer = filenameKey(root, request.importer);
+
+    if (
+      importer === entry ||
+      !requests.some(
+        (edge) =>
+          filenameKey(root, edge.observed.from) === importer &&
+          JSON.stringify(edge.result) === JSON.stringify(request.selection),
+      )
+    )
+      continue;
+
+    const owner = ownerOf(request);
+
+    if (owner.origin === "compiler" && owner.namespace === "hesperia-native-compiled")
+      requesters.add(importer);
+  }
+
+  if (requesters.size === 0) return false;
+
+  const outputs = new Map(emitted.final.outputs.map((output) => [output.path, output]));
+  let remainingBytes = 8 * 1024 * 1024;
+
+  // The generated entry also imports the bridge. Its import cannot prove a compiler Graph edge.
+  for (const output of graph) {
+    if (!/\.[cm]?js$/u.test(output.path)) continue;
+
+    const sources = Object.entries(output.inputs).map(([metadata, value]) => ({
+      filename: filenameKey(
+        root,
+        sourceMetadataFilename(metadata, "native", "Bun Graph bridge output importer"),
+      ),
+      compiled: metadata.startsWith("hesperia-native-compiled:"),
+      bytes: asData(value, "Bun Graph bridge output contributor").bytesInOutput,
+    }));
+
+    if (
+      sources.some((source) => source.filename === entry) ||
+      !sources.some(
+        (source) =>
+          source.compiled &&
+          typeof source.bytes === "number" &&
+          source.bytes > 0 &&
+          requesters.has(source.filename),
+      )
+    )
+      continue;
+
+    const captured = outputs.get(output.path);
+    const actual = nativeFiles.get(output.path);
+
+    if (!captured || !actual || actual.byteLength > remainingBytes) continue;
+
+    remainingBytes -= actual.byteLength;
+
+    if (
+      digestBytes(actual) !== captured.sha256 ||
+      !sameBytes(actual, sourceEmissionDecodeBase64(captured.bytes, "Bun Graph bridge output"))
+    )
+      continue;
+
+    const source = decodeUtf8(actual, "Bun Graph bridge output");
+
+    if (
+      capturedSourceRequests(output.path, source).some(
+        (item) =>
+          item.kind === "import-statement" &&
+          item.specifier === bridgeImport &&
+          outputReference(item.specifier, output.path, "native") === bridge.artifactPath,
+      )
+    )
+      return true;
+  }
+
+  return false;
+}
+
 function validateNativeGraphBridgeOutput(
   graph: readonly OutputGraphRecord[],
   modules: readonly NativeCompilerModuleV1[],
@@ -2795,7 +2928,7 @@ function validateNativeGraphBridgeOutput(
   buildIdentity: string,
   root: string,
   diagnostic?: {
-    readonly final: NativeSourceEmissionPhaseV1;
+    readonly emission: NativeSourceEmissionSnapshotV1;
     readonly nativeFiles: ReadonlyMap<string, Uint8Array>;
   },
 ): void {
@@ -2844,6 +2977,26 @@ function validateNativeGraphBridgeOutput(
 
   if (externalized) return;
 
+  if (diagnostic) {
+    try {
+      if (
+        hasBunHonoEmittedGraphBridge(
+          graph,
+          diagnostic.emission,
+          diagnostic.nativeFiles,
+          deliveredGraph,
+          requests,
+          bridge,
+          specifier,
+          root,
+        )
+      )
+        return;
+    } catch {
+      // Keep the original refusal when the emitted evidence cannot be verified.
+    }
+  }
+
   const refusal = new TypeError(
     "A delivered native Graph bridge request is absent from the captured external output graph",
   );
@@ -2858,7 +3011,7 @@ function validateNativeGraphBridgeOutput(
           specifier,
           root,
           requests.length,
-          diagnostic.final,
+          diagnostic.emission.final,
           diagnostic.nativeFiles,
         ),
       );

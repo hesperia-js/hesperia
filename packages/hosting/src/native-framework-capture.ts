@@ -1,4 +1,13 @@
 import { createHash } from "node:crypto";
+import {
+  closeSync,
+  fstatSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  type BigIntStats,
+} from "node:fs";
 import { readFile, realpath } from "node:fs/promises";
 import {
   basename,
@@ -44,6 +53,7 @@ import type {
 const bootstrapPrefix = "__hesperia_native_bootstrap_v1/node_modules";
 const evidencePath = "closure-evidence.json";
 const nativeOwnerBridgePath = "__hesperia_native_owner_v1.mjs";
+const nativeRequestImportCarrier = "hesperia/internal/native-request-import-carrier";
 
 /** Installed framework paths whose bytes were read for parsing and staged comparison. */
 export interface VerifiedNativeFrameworkCaptureV1 {
@@ -1347,6 +1357,11 @@ async function verifyNativeFrameworkCaptureCore(
           packageCache,
           installedModules,
           nativeRequestGraph,
+          factoryRole === "ordinary" &&
+            policy.binding.declaration.runtime !== "workerd" &&
+            pathname === ownerPathname
+            ? runtimePackage
+            : undefined,
         );
       }
 
@@ -2081,6 +2096,150 @@ async function resolveRelativePath(
   return { pathname, requestedPath };
 }
 
+type CarrierPathPair = {
+  readonly captured: string;
+  readonly installed: string;
+  readonly bytes?: Uint8Array;
+};
+
+/**
+ * Bind alternate Windows names of the same selected package, while retaining
+ * the ordered graph and every exact comparison in the captured coordinates.
+ */
+function proveWindowsCarrierAlias(
+  graph: NativeModuleResolutionGraphV2,
+  pkg: PackageRecord,
+  installed: {
+    readonly issuerPath: string;
+    readonly issuerBytes: Uint8Array;
+    readonly targetPath: string;
+    readonly targetBytes: Uint8Array;
+    readonly manifestPath: string;
+  },
+) {
+  const rows = graph.edges.filter(
+    ({ observed }) => observed.specifier === nativeRequestImportCarrier,
+  );
+  const edge = rows[0];
+
+  if (rows.length !== 1 || !edge) return undefined;
+
+  const observed = edge.observed;
+
+  if (observed.outcome !== "resolved") return undefined;
+
+  const result = edge.result;
+
+  if (result.kind !== "resolved") return undefined;
+
+  const manifestPath = result.provenance.packageManifest;
+  const issuerPath = observed.from;
+  const targetPath = result.filename;
+  const localPath = /^[A-Za-z]:[\\/]/u;
+
+  if (
+    !manifestPath ||
+    ![manifestPath, issuerPath, observed.resolvedFilename, targetPath].every((path) =>
+      localPath.test(path),
+    ) ||
+    result.provenance.packageName !== pkg.name ||
+    result.provenance.packageSubpath !== "./internal/native-request-import-carrier" ||
+    result.provenance.packageImport !== undefined ||
+    pathIdentity(observed.resolvedFilename) !== pathIdentity(targetPath)
+  )
+    return undefined;
+
+  const capturedRoot = dirname(manifestPath);
+  const files: readonly CarrierPathPair[] = [
+    { captured: capturedRoot, installed: pkg.root },
+    { captured: manifestPath, installed: installed.manifestPath, bytes: pkg.manifestBytes },
+    { captured: issuerPath, installed: installed.issuerPath, bytes: installed.issuerBytes },
+    { captured: targetPath, installed: installed.targetPath, bytes: installed.targetBytes },
+  ];
+
+  if (
+    files.slice(1).some(({ captured, installed: path }) => {
+      const displacement = relative(pkg.root, path);
+
+      return (
+        !isContainedPath(displacement) ||
+        pathIdentity(captured) !== pathIdentity(join(capturedRoot, displacement))
+      );
+    })
+  )
+    return undefined;
+
+  try {
+    const first = files.map(carrierPhysicalIdentity);
+    const isCurrent = (): boolean => {
+      try {
+        return files.every((pair, index) => {
+          const current = carrierPhysicalIdentity(pair);
+          const prior = first[index]!;
+
+          return current.pathname === prior.pathname && current.identity === prior.identity;
+        });
+      } catch {
+        return false;
+      }
+    };
+
+    for (const [index, pair] of files.entries()) {
+      if (!pair.bytes) continue;
+
+      const { identity } = first[index]!;
+      const descriptor = openSync(pair.installed, "r");
+
+      try {
+        if (
+          carrierStatIdentity(fstatSync(descriptor, { bigint: true })) !== identity ||
+          !sameBytes(readFileSync(descriptor), pair.bytes) ||
+          carrierStatIdentity(fstatSync(descriptor, { bigint: true })) !== identity
+        )
+          return undefined;
+      } finally {
+        closeSync(descriptor);
+      }
+    }
+
+    if (isCurrent()) return { edge, issuerPath, targetPath, manifestPath, isCurrent };
+  } catch {
+    // Missing stable identity keeps the original issuer refusal.
+  }
+
+  return undefined;
+}
+
+function carrierPhysicalIdentity(pair: CarrierPathPair) {
+  const captured = realpathSync.native(pair.captured);
+  const installed = realpathSync.native(pair.installed);
+  const capturedInfo = statSync(pair.captured, { bigint: true });
+  const installedInfo = statSync(pair.installed, { bigint: true });
+
+  const pathname = pathIdentity(installed);
+  const identity = carrierStatIdentity(installedInfo);
+  const kindMatches = pair.bytes
+    ? capturedInfo.isFile() &&
+      installedInfo.isFile() &&
+      installedInfo.size === BigInt(pair.bytes.byteLength)
+    : capturedInfo.isDirectory() && installedInfo.isDirectory();
+
+  if (
+    pathIdentity(captured) !== pathname ||
+    !kindMatches ||
+    capturedInfo.ino <= 0n ||
+    installedInfo.ino <= 0n ||
+    carrierStatIdentity(capturedInfo) !== identity
+  )
+    throw new TypeError("The carrier paths do not name the same physical package entry");
+
+  return { pathname, identity };
+}
+
+function carrierStatIdentity(info: BigIntStats): string {
+  return [info.dev, info.ino, info.mode, info.size, info.mtimeNs, info.ctimeNs].join(":");
+}
+
 async function resolveInstalledSpecifier(
   importer: string,
   importerRequestedPath: string,
@@ -2089,6 +2248,7 @@ async function resolveInstalledSpecifier(
   cache: Map<string, PackageRecord>,
   installedModules: Map<string, InstalledModule>,
   graph: NativeModuleResolutionGraphV2 | { readonly version: 1 },
+  ordinaryNativeOwnerPackage?: PackageRecord,
 ): Promise<ResolvedInstalledPath & { readonly packageRecord: PackageRecord }> {
   const { packageName, subpath } = splitPackageSpecifier(specifier);
   const importerPackage = await nearestPackage(importer, cache);
@@ -2121,19 +2281,35 @@ async function resolveInstalledSpecifier(
         pathIdentity(edge.observed.from) === pathIdentity(importer) &&
         edge.observed.specifier === specifier,
     );
-    const edge = edges[0];
     const issuer = await readInstalledModule(importer, installedModules);
     const target = await readInstalledModule(expectedPath, installedModules);
     const issuerDigest = `sha256-${createHash("sha256").update(issuer.bytes).digest("hex")}`;
     const targetDigest = `sha256-${createHash("sha256").update(target.bytes).digest("hex")}`;
     const manifestDigest = `sha256-${createHash("sha256").update(packageRecord.manifestBytes).digest("hex")}`;
     const manifestPath = await realpath(packageRecord.manifestPath);
+    const carrierAlias =
+      edges.length === 0 &&
+      process.platform === "win32" &&
+      specifier === nativeRequestImportCarrier &&
+      packageRecord === ordinaryNativeOwnerPackage
+        ? proveWindowsCarrierAlias(graph, packageRecord, {
+            issuerPath: importer,
+            issuerBytes: issuer.bytes,
+            targetPath: expectedPath,
+            targetBytes: target.bytes,
+            manifestPath,
+          })
+        : undefined;
+    const edge = edges[0] ?? carrierAlias?.edge;
+    const capturedIssuerPath = carrierAlias?.issuerPath ?? importer;
+    const capturedTargetPath = carrierAlias?.targetPath ?? expectedPath;
+    const capturedManifestPath = carrierAlias?.manifestPath ?? manifestPath;
     const sources = (filename: string) =>
       graph.sources.filter((source) => pathIdentity(source.filename) === pathIdentity(filename));
-    const issuerSources = sources(importer);
-    const targetSources = sources(expectedPath);
+    const issuerSources = sources(capturedIssuerPath);
+    const targetSources = sources(capturedTargetPath);
     const manifests = graph.manifests.filter(
-      (manifest) => pathIdentity(manifest.filename) === pathIdentity(manifestPath),
+      (manifest) => pathIdentity(manifest.filename) === pathIdentity(capturedManifestPath),
     );
     const manifest = manifests[0];
     const effectiveConditions = [...new Set(conditions)].sort();
@@ -2153,7 +2329,7 @@ async function resolveInstalledSpecifier(
       provenance.packageName === packageName &&
       provenance.packageSubpath === subpath &&
       provenance.packageManifest !== undefined &&
-      pathIdentity(provenance.packageManifest) === pathIdentity(manifestPath) &&
+      pathIdentity(provenance.packageManifest) === pathIdentity(capturedManifestPath) &&
       JSON.stringify(provenance.conditionPath) === JSON.stringify(selection.conditionPath);
     const manifestMatches =
       manifest !== undefined &&
@@ -2167,10 +2343,10 @@ async function resolveInstalledSpecifier(
         `Native resolver evidence differs from the installed issuer selection: ${specifier} (${predicate})`,
       );
 
-    if (edges.length !== 1) {
+    if (edges.length !== 1 && !carrierAlias) {
       const failure = issuerMismatch("edge-count");
 
-      if (packageName === "hesperia" && subpath === "./internal/native-request-import-carrier") {
+      if (specifier === nativeRequestImportCarrier) {
         try {
           const carrierEdges = graph.edges.filter((item) => item.observed.specifier === specifier);
           const requestedIssuer = pathIdentity(importerRequestedPath);
@@ -2219,10 +2395,10 @@ async function resolveInstalledSpecifier(
 
     if (edge.result.kind !== "resolved") throw issuerMismatch("result-kind");
 
-    if (pathIdentity(edge.observed.resolvedFilename) !== pathIdentity(expectedPath))
+    if (pathIdentity(edge.observed.resolvedFilename) !== pathIdentity(capturedTargetPath))
       throw issuerMismatch("observed-target");
 
-    if (pathIdentity(edge.result.filename) !== pathIdentity(expectedPath))
+    if (pathIdentity(edge.result.filename) !== pathIdentity(capturedTargetPath))
       throw issuerMismatch("result-target");
 
     if (edge.observed.resolvedDigest !== targetDigest)
@@ -2257,6 +2433,8 @@ async function resolveInstalledSpecifier(
 
     if (capturedEntry && manifests.length > 0 && (manifests.length !== 1 || !manifestMatches))
       throw issuerMismatch("captured-entry-manifest");
+
+    if (carrierAlias && !carrierAlias.isCurrent()) throw issuerMismatch("carrier-alias-changed");
   }
 
   return { pathname: expectedPath, requestedPath, packageRecord };

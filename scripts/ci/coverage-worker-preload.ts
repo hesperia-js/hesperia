@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { threadId } from "node:worker_threads";
 import {
   coverageVariable,
+  createAndWriteWorkerCoverageSeed,
   createCoverageArtifact,
   writeCoverageFragment,
   type CoverageFile,
@@ -517,37 +518,26 @@ function writeWorkerSeed(
   timing?: ProjectWorkerTiming,
 ): string {
   const started = timing ? performance.now() : undefined;
-  let created: number | undefined;
   let returned = false;
 
   try {
-    const artifact = createCoverageArtifact({
-      repoPath: config.repoPath,
-      kind: "seed",
-      runId: config.runId,
-      ownerId,
-      populationFingerprint: config.template.sourcePopulation.fingerprint,
-      sourcePopulation: config.template.sourcePopulation,
-      coverage: config.template.seedCoverage,
-    });
-
-    if (timing) created = performance.now();
-
-    const seedPath = writeCoverageFragment({
+    const seedPath = createAndWriteWorkerCoverageSeed({
       directory: config.outputDirectory,
       contextId: `project-worker-seed-${invocationId}`,
       pid: process.pid,
       threadId,
       repoPath: config.repoPath,
-      artifact,
+      runId: config.runId,
+      ownerId,
       sourcePopulation: config.template.sourcePopulation,
+      coverage: config.template.seedCoverage,
     });
 
     returned = true;
 
     return seedPath;
   } finally {
-    if (timing && started !== undefined) timing.seed(started, created, returned);
+    if (timing && started !== undefined) timing.seed(started, returned);
   }
 }
 

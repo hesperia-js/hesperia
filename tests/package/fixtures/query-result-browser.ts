@@ -272,6 +272,7 @@ export async function verifyInstalledQueryResult(
 
       if (item.mode === "cold") {
         const local = await context.request.get(new URL("/local-only", origin).href, {
+          headers: { accept: "text/html" },
           timeout: 15_000,
           maxRedirects: 0,
         });

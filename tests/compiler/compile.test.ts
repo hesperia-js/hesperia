@@ -1366,7 +1366,7 @@ export const Expression = function Self(props = {}, count = state(1), self = Sel
 
     expect(result.code).toContain("__client.state(1)");
 
-    expect(result.code).toContain("__client.derived(() => value() * 2)");
+    expect(result.code).toContain("__client.derived(() => {\n\t\treturn value() * 2;\n\t})");
 
     expect(result.code).toContain("__client.effect(() =>");
 
@@ -2368,17 +2368,19 @@ export async function App(){ return <AsyncBoundary fallback={await <Loading/>}><
   });
 
   test("mounts consecutive child awaits in both AsyncBoundary views", async () => {
-    const compiled = await compile(
-      `import { AsyncBoundary } from "hesperia";
-import { effect } from "hesperia/client";
-import { createGraph, createQuery, defineContract } from "aeolia";
+    const directory = resolve(import.meta.dir, "../../.hesperia");
+    const name = `boundary-api-${randomUUID()}.ts`;
+    const apiFile = join(directory, name);
+
+    await mkdir(directory, { recursive: true });
+    await writeFile(
+      apiFile,
+      `import { createGraph, createQuery, defineContract } from "aeolia";
 import { withAeolia } from "hesperia/aeolia";
 
 const detailStarted = Promise.withResolvers<void>();
 const detail = Promise.withResolvers<string>();
 const pending = Promise.withResolvers<string>();
-const loading = Promise.withResolvers<void>();
-const complete = Promise.withResolvers<void>();
 const message = createQuery({
   name: "message",
   key: (key: string) => key,
@@ -2390,15 +2392,38 @@ const message = createQuery({
 });
 const contract = defineContract({ namespace: "boundary-waits", operations: { message } });
 const graph = createGraph({ contract });
-const api = withAeolia(graph, contract);
+export const api = withAeolia(graph, contract);
 
 export const waiting = detailStarted.promise;
-export let loadingEffects = 0;
 export function reveal(){ detail.resolve("detail"); }
-export const loadingReady = loading.promise;
-export const contentReady = complete.promise;
 export function release() { pending.resolve("done"); }
 export function retire() { return graph.retire(); }
+`,
+    );
+
+    let app: {
+      default: Component<Record<string, never>>;
+      waiting: Promise<void>;
+      loadingEffects: number;
+      reveal(): void;
+      loadingReady: Promise<void>;
+      contentReady: Promise<void>;
+      release(): void;
+      retire(): Promise<void>;
+    };
+
+    try {
+      const compiled = await compile(
+        `import { AsyncBoundary } from "hesperia";
+import { effect } from "hesperia/client";
+import { api } from "./${name}";
+export { waiting, reveal, release, retire } from "./${name}";
+
+const loading = Promise.withResolvers<void>();
+const complete = Promise.withResolvers<void>();
+export let loadingEffects = 0;
+export const loadingReady = loading.promise;
+export const contentReady = complete.promise;
 
 async function Loading(){
   effect(() => { loadingEffects++; });
@@ -2423,21 +2448,16 @@ export async function Inner(){
 export default function App(){
   return <AsyncBoundary fallback={<span>outer</span>}><Inner /></AsyncBoundary>;
 }`,
-      { filename: "boundary-waits.tsx" },
-    );
+        { filename: join(directory, "boundary-waits.tsx") },
+      );
 
-    expect(compiled.diagnostics).toEqual([]);
+      expect(compiled.diagnostics).toEqual([]);
+      expect(compiled.code.match(/bindImported\(owner, api\)/g)?.length).toBe(2);
+      app = await importGenerated<typeof app>(compiled.code);
+    } finally {
+      await unlink(apiFile);
+    }
 
-    const app = await importGenerated<{
-      default: Component<Record<string, never>>;
-      waiting: Promise<void>;
-      loadingEffects: number;
-      reveal(): void;
-      loadingReady: Promise<void>;
-      contentReady: Promise<void>;
-      release(): void;
-      retire(): Promise<void>;
-    }>(compiled.code);
     const failure = Promise.withResolvers<never>();
     const errors: unknown[] = [];
     const timeout = setTimeout(() => {

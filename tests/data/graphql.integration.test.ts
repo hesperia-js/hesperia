@@ -844,12 +844,12 @@ test("native cache policies are factory-wide and distinguish cache results from 
   const cacheOnlyFull = cacheOnlyClient.query({
     name: "graphql-cache-policy.cache-only",
     document: fullDocument,
-    key: ({ value }) => value,
+    key: ({ value }) => "cache-only/full/" + value,
   });
   const cacheOnlyPartial = cacheOnlyClient.query({
     name: "graphql-cache-policy.cache-only-partial",
     document: partialDocument,
-    key: () => "partial",
+    key: () => "cache-only/partial",
   });
   const networkOnlyFull = networkOnlyClient.query({
     name: "graphql-cache-policy.network-only",
@@ -5028,20 +5028,51 @@ test("normal native optimism joins real adapter and Apollo cache publications", 
   expect((await readFixtureState(fixture)).gates).toEqual([]);
 
   const misdirected = await adapterRegistered.prepare("redirect-at-effect");
+  const refused = misdirected.operation;
+  const originalResult = refused.result;
+  const refusalWatch = prepareQueryResumeSource(owner, stateView)?.snapshot().primaryWatch;
 
-  // The admission check sees the enrolled key. Only the SDK's own effect lookup disagrees.
+  if (!refusalWatch) throw new Error("Missing the enrolled Query transfer check");
+
+  const beforeRefusal = refusalWatch.prepareTransferCheck();
+  const pendingRefusal = "The observed Query has unresolved or changed mutation work";
+  let checkedExclusion = false;
+  let refusal: unknown;
+
+  // Admission sees the enrolled key. Inspect transfer at the SDK's second lookup.
+  onNextKey = () => {
+    onNextKey = () => {
+      expect(() => refusalWatch.prepareTransferCheck()).toThrow(pendingRefusal);
+      checkedExclusion = true;
+    };
+  };
   redirectAtLookup = 2;
-  const refused = misdirected.start();
-  const refusal = await captureFailure(refused.raw);
+
+  try {
+    misdirected.start();
+  } catch (cause) {
+    refusal = cause;
+  }
 
   expect(redirectAtLookup).toBe(0);
+  expect(checkedExclusion).toBe(true);
   expect(refusal).toBeInstanceOf(TypeError);
-  expect(await captureFailure(refused.result)).toBe(refusal);
+  expect(refusal).toHaveProperty("message", "Native optimism lost the enrolled Query Store");
+  expect(refused.result).toBe(originalResult);
+  expect(await captureFailure(originalResult)).toBe(refusal);
+  expect(refused.raw).toBeUndefined();
   expect(refused.actual).toBeUndefined();
+  expect(refused.protocolFailure).toBeUndefined();
   expect((await readFixtureState(fixture)).gates).toEqual([]);
   expect(readRawState()).toStrictEqual(initialState);
   expect(readBoundState()).toStrictEqual(initialState);
+
+  if (!refused.retirement) throw new Error("Missing selector refusal retirement");
+
   await refused.retirement;
+  expect(refused.retirementFailure).toBeUndefined();
+  expect(beforeRefusal).toThrow(pendingRefusal);
+  refusalWatch.prepareTransferCheck()();
 
   const adapterPrepared = await adapterRegistered.prepare(" adapter ");
 

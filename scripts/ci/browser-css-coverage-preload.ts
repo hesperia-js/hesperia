@@ -263,7 +263,7 @@ const buildSubstitutionPaths: Array<{ path: string; realPath: string }> = [];
 const runtimeSubstitutionPaths = new Map<string, { path: string; realPath: string }>();
 // These POST IDs gate timing only; final admission still requires every persisted page receipt.
 const validatedPageCaptureRequests = new Set<BrowserCssCoveragePageOwnerId>();
-let serverCaptureScheduled = false;
+let serverCaptureStarted = false;
 
 function mappedOutput(path: string): WorkerCoverageOutput | undefined {
   const exact = outputsByOriginalPath?.get(canonicalPath(path));
@@ -620,20 +620,32 @@ export async function captureBrowserCssPageRequest(request: Request): Promise<Re
 
     validatedPageCaptureRequests.add(value.ownerId);
 
-    if (
-      !serverCaptureScheduled &&
-      browserCssCoveragePageOwnerIds.every((ownerId) => validatedPageCaptureRequests.has(ownerId))
-    ) {
-      serverCaptureScheduled = true;
-
-      // Capture after the final real page request handler returns its response.
-      queueMicrotask(() => {
-        captureBrowserCssServerBuild();
-      });
-    }
-
     return response;
   } catch (error) {
     return new Response(error instanceof Error ? error.message : String(error), { status: 400 });
   }
+}
+
+export function completeBrowserCssCoverage(request: Request): Response {
+  if (!config) return new Response("Not found", { status: 404 });
+  if (request.method !== "POST") return new Response("Method not allowed", { status: 405 });
+
+  if (
+    request.headers.get("x-hesperia-coverage-run") !== config.runId ||
+    request.headers.get("x-hesperia-coverage-population") !==
+      config.template.sourcePopulation.fingerprint
+  ) {
+    return new Response("Server coverage request identity mismatch", { status: 400 });
+  }
+
+  if (serverCaptureStarted)
+    return new Response("Server coverage already requested", { status: 409 });
+
+  if (!browserCssCoveragePageOwnerIds.every((ownerId) => validatedPageCaptureRequests.has(ownerId)))
+    return new Response("Incomplete browser page coverage", { status: 409 });
+
+  serverCaptureStarted = true;
+  captureBrowserCssServerBuild();
+
+  return new Response(null, { status: 204 });
 }
