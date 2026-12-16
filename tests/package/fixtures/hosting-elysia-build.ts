@@ -10,7 +10,10 @@ if (delivery !== "complete" && delivery !== "progressive")
 
 if (Bun.version !== "1.4.4") throw new TypeError("Expected Bun 1.4.4, found " + Bun.version);
 
+process.stderr.write(`Elysia ${delivery}: prepareBuild started\n`);
 const prepared = await prepareBuild(applicationRoot);
+
+process.stderr.write(`Elysia ${delivery}: prepareBuild finished\n`);
 
 if (
   prepared.buildKind !== "production-server-v3" ||
@@ -41,7 +44,10 @@ const hasSelectedPage = prepared.hosting.serverPages.some(
 if (!hasSelectedPage)
   throw new TypeError("The Bun/Elysia build has no SSR hydration page for the requested delivery");
 
+process.stderr.write(`Elysia ${delivery}: writeBuild started\n`);
 const buildDirectory = await writeBuild(applicationRoot, prepared);
+
+process.stderr.write(`Elysia ${delivery}: writeBuild finished\n`);
 
 process.stdout.write(
   JSON.stringify({

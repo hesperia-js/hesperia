@@ -10,6 +10,7 @@ import { createTargetedHost, readTargetedBuild } from "@hesperia/hosting";
 import { createElysiaBunHost } from "@hesperia/hosting/elysia/bun";
 
 const backendPath = "/app/__hesperia_elysia_fixture/backend";
+const backendResponseHeader = "x-hesperia-elysia-backend";
 const supplierControlHeader = "x-hesperia-supplier-control";
 const supplierOriginalMethodHeader = "x-hesperia-original-method";
 const supplierOriginalUrlHeader = "x-hesperia-original-url";
@@ -26,6 +27,7 @@ const pageMarker = "EXPRESS_INSTALLED_HOST_MARKER";
 /** @typedef {import("elysia").AnyElysia} ElysiaApplication */
 /** @typedef {NonNullable<ElysiaApplication["server"]>} ElysiaServer */
 /** @typedef {{ readonly promise: Promise<void>; readonly resolve: () => void; readonly reject: (cause: unknown) => void }} Deferred */
+/** @typedef {{ readonly distinctResponse: boolean; readonly distinctBody: boolean; readonly status: number; readonly contentType: string | null; readonly routeHeader: string | null }} ProjectedBackendResponse */
 /**
  * @typedef {object} SupplierGate
  * @property {string} origin
@@ -44,13 +46,14 @@ const pageMarker = "EXPRESS_INSTALLED_HOST_MARKER";
  * @property {string} origin
  * @property {Deferred} stopped
  * @property {unknown[]} nativeErrors
- * @property {() => { readonly sameRequest: boolean; readonly sameResponse: boolean }} backendIdentity
+ * @property {() => { readonly sameRequest: boolean; readonly sameMappedResponse: boolean; readonly projected: ProjectedBackendResponse | undefined }} observeBackend
  * @property {Deferred} requestSignalAborted
  */
 /**
  * @typedef {object} HttpResponse
  * @property {number} status
  * @property {string} body
+ * @property {import("node:http").IncomingHttpHeaders} headers
  */
 /**
  * @typedef {object} StartedHttpRequest
@@ -269,8 +272,11 @@ async function createRunningApplication(capture, options = {}) {
   let backendRequest;
   /** @type {Response | undefined} */
   let backendResponse;
+  /** @type {Response | undefined} */
+  let mappedBackendResponse;
+  /** @type {ProjectedBackendResponse | undefined} */
+  let projectedBackendResponse;
   let sameRequest = false;
-  let sameResponse = false;
 
   // Observe public Elysia lifecycle callbacks before the adapter adds its Host-owned onStop join.
   application.onStart((startedApplication) => {
@@ -299,7 +305,7 @@ async function createRunningApplication(capture, options = {}) {
     backendRequest = request;
     const response = new Response(
       JSON.stringify({ source: "native-framework-body", count: body.count }),
-      { headers: { "content-type": "application/json" } },
+      { headers: { "content-type": "application/json", [backendResponseHeader]: "route" } },
     );
 
     backendResponse = response;
@@ -323,13 +329,49 @@ async function createRunningApplication(capture, options = {}) {
 
     if (url.pathname === backendPath) {
       sameRequest = request === backendRequest;
-      sameResponse = response === backendResponse;
+
+      if (mappedBackendResponse) {
+        const mappedBody = mappedBackendResponse.body;
+        const publishedBody = response.body;
+
+        projectedBackendResponse = {
+          distinctResponse: response !== mappedBackendResponse,
+          distinctBody:
+            mappedBody !== null && publishedBody !== null && publishedBody !== mappedBody,
+          status: response.status,
+          contentType: response.headers.get("content-type"),
+          routeHeader: response.headers.get(backendResponseHeader),
+        };
+      }
     }
 
     return response;
   });
 
   const host = createElysiaBunHost(resource, application);
+
+  // Elysia applies the later wrapper inside Hosting, before Runtime projects the final body.
+  application.wrap((fetch) => (request, ...args) => {
+    if (new URL(request.url).pathname !== backendPath) return fetch(request, ...args);
+
+    const response = fetch(request, ...args);
+
+    if (response instanceof Response) {
+      mappedBackendResponse = response;
+
+      return response;
+    }
+
+    // Register the observer before Hosting receives the original fetch promise.
+    void response.then(
+      (mapped) => {
+        mappedBackendResponse = mapped;
+      },
+      () => undefined,
+    );
+
+    return response;
+  });
 
   try {
     application.listen({ hostname: "127.0.0.1", port: 0 });
@@ -356,7 +398,12 @@ async function createRunningApplication(capture, options = {}) {
     origin: server.url.origin,
     stopped,
     nativeErrors,
-    backendIdentity: () => ({ sameRequest, sameResponse }),
+    observeBackend: () => ({
+      sameRequest,
+      sameMappedResponse:
+        backendResponse !== undefined && mappedBackendResponse === backendResponse,
+      projected: projectedBackendResponse,
+    }),
     requestSignalAborted,
   };
 }
@@ -459,6 +506,7 @@ function startHttpRequest(url, headers = {}, method = "GET", body) {
       resolveResponse({
         status: incoming.statusCode ?? 0,
         body: Buffer.concat(chunks).toString("utf8"),
+        headers: incoming.headers,
       });
     });
   });
@@ -869,7 +917,9 @@ async function run() {
       // Preserve the actual non-JSON response body in the result.
     }
 
-    const backendIdentity = main.backendIdentity();
+    const backendObservation = main.observeBackend();
+    const backendHeaders =
+      backendOutcome.status === "fulfilled" ? backendOutcome.value.headers : undefined;
     const applicationCloseSupplier = await startSupplierGate();
 
     suppliers.push(applicationCloseSupplier);
@@ -990,8 +1040,9 @@ async function run() {
         status: backendOutcome.status === "fulfilled" ? backendOutcome.value.status : null,
         outcomeStatus: backendOutcome.status,
         body: backendBody,
-        sameRequest: backendIdentity.sameRequest,
-        sameResponse: backendIdentity.sameResponse,
+        contentType: backendHeaders?.["content-type"] ?? null,
+        routeHeader: backendHeaders?.[backendResponseHeader] ?? null,
+        ...backendObservation,
       },
       applicationClose,
       hostingClose,
