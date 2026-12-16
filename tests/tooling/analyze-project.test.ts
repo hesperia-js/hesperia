@@ -1348,6 +1348,8 @@ test("project declaration resolvers reject thrown, malformed, and asynchronous r
 
   await linkFrameworkPackages(root);
 
+  await writeBrowserStaticPage(root);
+
   const id = "hesperia:plugin/declaration-resolver/error";
   const callbackFilename = join(root, "declaration-callback.txt");
   const analysisFilename = join(root, "analysis-hook.txt");
@@ -1413,7 +1415,7 @@ const plugin: Plugin = {
   projectDeclarations: [declaration],
   analyzeProject() { writeFileSync(analysisFilename, "called"); return {}; },
 };
-export default defineConfig({ plugins: [plugin] });
+export default defineConfig({ target: { version: 1, runtime: "browser", profile: "static" }, plugins: [plugin] });
 `,
     );
 
