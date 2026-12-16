@@ -144,13 +144,16 @@ async function waitForServer(
 ): Promise<string> {
   const reader = (process_.stdout as ReadableStream<Uint8Array>).getReader();
 
+  const decoder = new TextDecoder();
   let output = "";
+  let lineStart = 0;
 
   try {
     while (true) {
       const chunk = await reader.read();
 
       if (chunk.done) {
+        output += decoder.decode();
         const [status] = await Promise.all([process_.exited, stderr.done]);
 
         throw new Error(
@@ -158,11 +161,20 @@ async function waitForServer(
         );
       }
 
-      output += new TextDecoder().decode(chunk.value);
+      output += decoder.decode(chunk.value, { stream: true });
 
-      const url = output.match(/Hesperia (?:dev|preview): (http:\/\/\S+)/)?.[1];
+      for (
+        let lineEnd = output.indexOf("\n", lineStart);
+        lineEnd !== -1;
+        lineEnd = output.indexOf("\n", lineStart)
+      ) {
+        const line = output.slice(lineStart, lineEnd).trimEnd();
 
-      if (url) return url;
+        lineStart = lineEnd + 1;
+        const url = /^Hesperia (?:dev|preview): (http:\/\/\S+)$/u.exec(line)?.[1];
+
+        if (url) return new URL(url).href;
+      }
     }
   } finally {
     reader.releaseLock();
