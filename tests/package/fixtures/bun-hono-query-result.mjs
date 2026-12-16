@@ -76,8 +76,11 @@ try {
   resource = await createTargetedHost(capture);
 } catch (error) {
   if (
-    error?.message ===
-    "A delivered native Graph bridge request is absent from the captured external output graph"
+    error !== null &&
+    typeof error === "object" &&
+    "message" in error &&
+    error.message ===
+      "A delivered native Graph bridge request is absent from the captured external output graph"
   ) {
     try {
       await reportNativeBridge(capture.inventory.serverFiles);
@@ -145,6 +148,25 @@ if (failures.length > 1)
 
 if (failures.length === 1) throw failures[0];
 
+/**
+ * @typedef {import("@hesperia/hosting/internal").DevelopmentSsrCaptureV1["serverOutput"]["bundle"]["sourceEmission"]["final"]} NativeEmissionPhase
+ * @typedef {{readonly path: string, readonly external?: boolean, readonly kind: string}} BridgeImport
+ * @typedef {{readonly imports: readonly BridgeImport[]}} BridgeOutput
+ * @typedef {{
+ *   readonly buildIdentity: string,
+ *   readonly outputCapture: { readonly native: {
+ *     readonly bundle: { readonly sourceEmission: { readonly final:
+ *       Pick<NativeEmissionPhase, "requests" | "loads" | "outputs"> & {
+ *         readonly metafile: { readonly outputs: Readonly<Record<string, BridgeOutput>> },
+ *       }
+ *     } },
+ *     readonly stagedFiles: readonly { readonly kind: string, readonly artifactPath: string, readonly sha256: string }[],
+ *     readonly outputGraph: readonly (BridgeOutput & { readonly path: string })[],
+ *   } },
+ * }} BridgeClosureEvidence
+ */
+
+/** @param {ReadonlyMap<string, Blob>} files */
 async function reportNativeBridge(files) {
   const evidenceFile = files.get("closure-evidence.json");
 
@@ -156,19 +178,23 @@ async function reportNativeBridge(files) {
     return;
   }
 
+  /** @param {string | Uint8Array<ArrayBuffer>} data */
   const digest = (data) => new Bun.CryptoHasher("sha256").update(data).digest("hex");
   const bytes = new Uint8Array(await evidenceFile.arrayBuffer());
+  /** @type {BridgeClosureEvidence} */
   const evidence = JSON.parse(new TextDecoder().decode(bytes));
   const { bundle, outputGraph, stagedFiles } = evidence.outputCapture.native;
   const [bridge] = stagedFiles.filter(({ kind }) => kind === "native-owner-bridge");
   const alias = `hesperia:native-graph-bridge:${evidence.buildIdentity}`;
   const { final } = bundle.sourceEmission;
   const leaf = posix.basename(bridge.artifactPath);
+  /** @param {unknown} path */
   const relevant = (path) =>
     path === alias ||
     (typeof path === "string" &&
       posix.basename(path.replaceAll("\\", "/").split(/[?#]/u, 1)[0]) === leaf);
   // Keep literal spellings for safe paths and pin any redacted spelling by its full digest.
+  /** @param {unknown} path */
   const label = (path) => {
     if (typeof path !== "string") return null;
 
@@ -182,10 +208,12 @@ async function reportNativeBridge(files) {
 
     return { sha256: digest(path) };
   };
+  /** @param {string} path */
   const pathKey = (path) => resolve(root, path);
   const callbacks = final.requests.filter(
     ({ specifier, returned }) => specifier === alias || relevant(returned?.path),
   );
+  /** @param {Iterable<readonly [string, BridgeOutput]>} outputs */
   const bridgeRows = (outputs) => {
     let count = 0;
     const rows = [];
@@ -202,6 +230,8 @@ async function reportNativeBridge(files) {
     return [count, ...rows];
   };
   const scanner = new Bun.Transpiler({ loader: "js" });
+  /** @type {Array<[ReturnType<typeof label>, ReturnType<typeof label>, string, string, string]>} */
+  const emittedImports = [];
   const emitted = {
     scanned: 0,
     missing: 0,
@@ -209,7 +239,7 @@ async function reportNativeBridge(files) {
     invalid: 0,
     byteMismatches: 0,
     hits: 0,
-    imports: [],
+    imports: emittedImports,
   };
   const decoder = new TextDecoder("utf-8", { fatal: true });
   let scannedBytes = 0;
@@ -269,7 +299,9 @@ async function reportNativeBridge(files) {
           label(request.importer && relative(root, pathKey(request.importer))),
           request.namespace,
           request.kind,
-          label(request.selection?.filename && relative(root, pathKey(request.selection.filename))),
+          request.selection?.kind === "resolved"
+            ? label(relative(root, pathKey(request.selection.filename)))
+            : null,
           label(request.returned?.path),
           request.returned?.external ?? null,
           ...final.loads
@@ -284,7 +316,7 @@ async function reportNativeBridge(files) {
         ]),
       ],
       metadata: bridgeRows(Object.entries(final.metafile.outputs)),
-      outputGraph: bridgeRows(outputGraph.map((row) => [row.path, row])),
+      outputGraph: bridgeRows(outputGraph.map((row) => /** @type {const} */ ([row.path, row]))),
       emitted,
     }),
   );

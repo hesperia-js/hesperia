@@ -9,6 +9,10 @@ import {
   editorInProjectProcess,
   runProjectWorker,
 } from "../../packages/tooling/dist/project-worker-client.js";
+import {
+  productionProtocolEarlyExitConfig,
+  registerProductionProtocolControl,
+} from "../../scripts/ci/fixtures/coverage-worker-protocol-controls.ts";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
 
 const roots: string[] = [];
@@ -548,11 +552,43 @@ test("configured production build rejects an installed worker that exits before 
 
   roots.push(root);
 
-  await writeFile(join(root, "hesperia.config.ts"), "process.exit(23);\nexport default {};\n");
+  await writeFile(join(root, "hesperia.config.ts"), productionProtocolEarlyExitConfig);
 
-  await expect(prepareBuild(root)).rejects.toThrow(
-    "Project worker returned no production result (exit 23)",
+  const originalSpawn = Bun.spawn;
+  const workerPath = await realpath(
+    resolve(import.meta.dir, "../../packages/tooling/dist/project-worker.js"),
   );
+  const spawnSpy = spyOn(Bun, "spawn").mockImplementation(((...args: unknown[]) => {
+    const [command, options] = args;
+
+    if (
+      Array.isArray(command) &&
+      command[0] === process.execPath &&
+      command.at(-1) === workerPath &&
+      typeof options === "object" &&
+      options !== null &&
+      "cwd" in options &&
+      options.cwd === resolve(root) &&
+      "ipc" in options &&
+      typeof options.ipc === "function"
+    ) {
+      registerProductionProtocolControl(command, {
+        kind: "early-exit",
+        directory: root,
+        source: productionProtocolEarlyExitConfig,
+      });
+    }
+
+    return Reflect.apply(originalSpawn, Bun, args);
+  }) as typeof Bun.spawn);
+
+  try {
+    await expect(prepareBuild(root)).rejects.toThrow(
+      "Project worker returned no production result (exit 23)",
+    );
+  } finally {
+    spawnSpy.mockRestore();
+  }
 }, 60_000);
 
 test.each([
@@ -590,51 +626,50 @@ test.each([
     );
     const partial = mode === "abort" || mode === "truncate" || mode === "abort-corrupt";
 
-    await writeFile(
-      fixture,
-      [
-        'import { on } from "node:events";',
-        "import { writeDevelopmentWorkerIpcFrame } from " + JSON.stringify(transport.href) + ";",
-        "const { requestId, selectedWorkerUrl } = JSON.parse(await Bun.stdin.text());",
-        ...(partial
-          ? [
-              'const sha256 = new Bun.CryptoHasher("sha256").digest("hex");',
-              'process.send({kind:"development-worker-wire-begin-v1",requestId,frameId:0,bodyCount:1,metadataByteLength:0,metadataSha256:sha256});',
-              ...(mode === "abort-corrupt"
+    const fixtureSource = [
+      'import { on } from "node:events";',
+      "import { writeDevelopmentWorkerIpcFrame } from " + JSON.stringify(transport.href) + ";",
+      "const { requestId, selectedWorkerUrl } = JSON.parse(await Bun.stdin.text());",
+      ...(partial
+        ? [
+            'const sha256 = new Bun.CryptoHasher("sha256").digest("hex");',
+            'process.send({kind:"development-worker-wire-begin-v1",requestId,frameId:0,bodyCount:1,metadataByteLength:0,metadataSha256:sha256});',
+            ...(mode === "abort-corrupt"
+              ? [
+                  'process.send({kind:"development-worker-wire-body-begin-v1",requestId,frameId:0,bodyId:1,encoding:"bytes",byteLength:0,sha256});',
+                ]
+              : mode === "abort"
                 ? [
-                    'process.send({kind:"development-worker-wire-body-begin-v1",requestId,frameId:0,bodyId:1,encoding:"bytes",byteLength:0,sha256});',
-                  ]
-                : mode === "abort"
-                  ? [
-                      'process.send({kind:"development-worker-wire-body-begin-v1",requestId,frameId:0,bodyId:0,encoding:"bytes",byteLength:1,sha256});',
-                    ]
-                  : []),
-              "setInterval(() => {}, 3_600_000);",
-            ]
-          : [
-              'const acknowledgements = on(process, "message");',
-              'const error = { name: "ProjectError", message: "fixture ProjectError", watch: ' +
-                JSON.stringify(watch) +
-                ", diagnostics: " +
-                (mode === "binary-outside-assets" || mode === "raw-sender"
-                  ? "[new Uint8Array([41, 42])]"
-                  : JSON.stringify([
-                      mode === "invalid-diagnostic" ? { ...diagnostic, code: 17 } : diagnostic,
-                    ])) +
-                " };",
-              'await writeDevelopmentWorkerIpcFrame(requestId, 0, { ok: false, workerUrl: selectedWorkerUrl, error }, (frame) => process.send(frame), async () => (await acknowledgements.next()).value[0], undefined, "worker", undefined, ' +
-                (mode === "binary-outside-assets" ? "undefined" : "new Map()") +
-                ");",
-              ...(mode === "extra-frame"
-                ? [
-                    'const sha256 = new Bun.CryptoHasher("sha256").digest("hex");',
-                    'process.send({kind:"development-worker-wire-begin-v1",requestId,frameId:0,bodyCount:0,metadataByteLength:0,metadataSha256:sha256});',
+                    'process.send({kind:"development-worker-wire-body-begin-v1",requestId,frameId:0,bodyId:0,encoding:"bytes",byteLength:1,sha256});',
                   ]
                 : []),
-              mode === "extra-frame" ? "setInterval(() => {}, 3_600_000);" : "process.exit(1);",
-            ]),
-      ].join("\n"),
-    );
+            "setInterval(() => {}, 3_600_000);",
+          ]
+        : [
+            'const acknowledgements = on(process, "message");',
+            'const error = { name: "ProjectError", message: "fixture ProjectError", watch: ' +
+              JSON.stringify(watch) +
+              ", diagnostics: " +
+              (mode === "binary-outside-assets" || mode === "raw-sender"
+                ? "[new Uint8Array([41, 42])]"
+                : JSON.stringify([
+                    mode === "invalid-diagnostic" ? { ...diagnostic, code: 17 } : diagnostic,
+                  ])) +
+              " };",
+            'await writeDevelopmentWorkerIpcFrame(requestId, 0, { ok: false, workerUrl: selectedWorkerUrl, error }, (frame) => process.send(frame), async () => (await acknowledgements.next()).value[0], undefined, "worker", undefined, ' +
+              (mode === "binary-outside-assets" ? "undefined" : "new Map()") +
+              ");",
+            ...(mode === "extra-frame"
+              ? [
+                  'const sha256 = new Bun.CryptoHasher("sha256").digest("hex");',
+                  'process.send({kind:"development-worker-wire-begin-v1",requestId,frameId:0,bodyCount:0,metadataByteLength:0,metadataSha256:sha256});',
+                ]
+              : []),
+            mode === "extra-frame" ? "setInterval(() => {}, 3_600_000);" : "process.exit(1);",
+          ]),
+    ].join("\n");
+
+    await writeFile(fixture, fixtureSource);
 
     const controller = new AbortController();
     const abortReason = new Error("stop the original production worker transfer");
@@ -664,9 +699,16 @@ test.each([
         return Reflect.apply(originalSpawn, Bun, args);
 
       const receive = options.ipc;
+      const fixtureCommand = [...command.slice(0, -1), fixture];
+
+      registerProductionProtocolControl(fixtureCommand, {
+        kind: mode,
+        directory: root,
+        source: fixtureSource,
+      });
 
       const child = Reflect.apply(originalSpawn, Bun, [
-        [...command.slice(0, -1), fixture],
+        fixtureCommand,
         {
           ...options,
           ipc(message: unknown, sender: unknown) {

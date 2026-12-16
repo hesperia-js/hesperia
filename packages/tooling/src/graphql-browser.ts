@@ -1,5 +1,6 @@
-import { realpath } from "node:fs/promises";
-import { isAbsolute, resolve } from "node:path";
+import { realpathSync } from "node:fs";
+import { readFile, realpath } from "node:fs/promises";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { ModuleResolver } from "@hesperia/compiler/tooling";
 import type { ProjectConfiguration } from "./configuration.ts";
@@ -9,6 +10,7 @@ const specifier = "@hesperia/graphql/browser-build";
 
 interface DependencyInput {
   readonly filename: string;
+  readonly physicalFilename?: string;
   readonly original: string;
   readonly browser: string;
 }
@@ -34,6 +36,49 @@ async function checkAppEntry(
       `GraphQL browser adapter refused (spelling=${spelling} phase=${phase} coherence=${coherence})`,
     );
   }
+}
+
+// Mirror canonicalModuleFilename for existing Windows inputs only. Missing files must fail.
+function resolverSpelling(absolute: string): string {
+  if (/^[A-Za-z]:\\/u.test(absolute)) {
+    try {
+      if (realpathSync.native(absolute) === absolute) return absolute;
+    } catch {
+      // The resolver next checks the regular realpath.
+    }
+  }
+
+  return realpathSync(absolute);
+}
+
+/** Match the resolver's issuer spelling only for a verified alias of a pinned input. */
+async function resolverInput(
+  root: string,
+  physicalRoot: string,
+  file: DependencyInput,
+): Promise<DependencyInput> {
+  const suffix = relative(physicalRoot, file.filename);
+
+  if (!suffix.startsWith("node_modules" + sep)) return file;
+
+  const absolute = resolve(root, suffix);
+  const filename = resolverSpelling(absolute);
+
+  if (filename === file.filename) return file;
+
+  if (
+    (await realpath(absolute)) !== file.filename ||
+    resolverSpelling(filename) !== filename ||
+    (await realpath(filename)) !== file.filename ||
+    !(await readFile(filename)).equals(Buffer.from(file.original)) ||
+    (await realpath(filename)) !== file.filename ||
+    resolverSpelling(absolute) !== filename
+  )
+    throw new TypeError("GraphQL browser input alias changed (phase=align)");
+
+  if (sourceKey(filename) === sourceKey(file.filename)) return Object.freeze({ ...file, filename });
+
+  return Object.freeze({ ...file, filename, physicalFilename: file.filename });
 }
 
 /** Select the configured adapter from the application's own package graph. */
@@ -106,7 +151,26 @@ export async function selectGraphQLBrowserInputs(
 
   if (inputs.size !== 4) throw new TypeError("Incomplete GraphQL browser dependency selection");
 
-  return inputs;
+  if (!windows) return inputs;
+
+  const physicalRoot = await realpath(root);
+
+  const aligned = new Map<string, DependencyInput>();
+
+  for (const file of inputs.values()) {
+    const selectedInput = await resolverInput(root, physicalRoot, file);
+    const key = sourceKey(selectedInput.filename);
+
+    if (aligned.has(key) || (inputs.has(key) && inputs.get(key) !== file))
+      throw new TypeError("Duplicate GraphQL browser input alias (phase=align)");
+
+    aligned.set(key, selectedInput);
+  }
+
+  if ((await realpath(root)) !== physicalRoot)
+    throw new TypeError("GraphQL application root changed (phase=align)");
+
+  return aligned;
 }
 
 /** Replace only the original package files pinned by the selected adapter. */
@@ -114,7 +178,16 @@ export function seedGraphQLBrowserInputs(
   sources: Map<string, string>,
   inputs: ReadonlyMap<string, DependencyInput>,
 ): void {
+  const physical = new Set<string>();
+
+  for (const file of inputs.values()) {
+    if (file.physicalFilename) physical.add(sourceKey(file.physicalFilename));
+  }
+
   for (const [filename, source] of sources) {
+    if (physical.has(sourceKey(filename)))
+      throw new TypeError("A GraphQL dependency has conflicting project spellings (phase=seed)");
+
     const selected = inputs.get(sourceKey(filename));
 
     if (selected && (selected.filename !== filename || selected.original !== source))
@@ -150,6 +223,11 @@ export function checkGraphQLBrowserInputs(
   );
 
   for (const [key, input] of inputs) {
+    if (input.physicalFilename && selected.has(sourceKey(input.physicalFilename)))
+      throw new TypeError(
+        "Duplicate GraphQL dependency spelling (phase=capture role=" + role + ")",
+      );
+
     const file = selected.get(key);
 
     if (!file || file.filename !== input.filename || file.source !== input[role])

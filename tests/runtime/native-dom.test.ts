@@ -538,6 +538,71 @@ test("direct Runtime adoption preserves template bindings across suspension", as
   expect(errors).toHaveLength(1);
 });
 
+test("removing a template reports each lost binding without a second publication fault", async () => {
+  const target = container();
+  const errors: unknown[] = [];
+  const observed: (HTMLButtonElement | undefined)[] = [];
+  let template!: Element;
+  let button!: HTMLButtonElement;
+  let other!: HTMLButtonElement;
+  let read!: () => HTMLButtonElement;
+  let tick!: State<number>;
+  const App = defineComponent((owner) => {
+    const client = createClient(owner);
+    const required = client.bind<HTMLButtonElement>();
+    const optional = client.unsafeBind<HTMLButtonElement>();
+
+    read = required;
+    tick = client.state(0);
+    client.effect(() => {
+      tick();
+      observed.push(optional());
+    });
+
+    button = element(owner, "button", { bind: required });
+    other = element(owner, "button", { bind: optional });
+
+    template = element(owner, "template", {}, [button, other]);
+
+    return template;
+  });
+  const app = mount(target, App, {}, { onError: (error) => errors.push(error) });
+
+  try {
+    await app.settled();
+
+    expect(read()).toBe(button);
+    expect(observed[0]).toBe(other);
+    expect(errors).toStrictEqual([]);
+
+    template.remove();
+    await windows.at(-1)!.happyDOM.whenAsyncComplete();
+    await app.settled();
+
+    expect(read).toThrow("Required binding has no live target");
+    expect(observed).toHaveLength(2);
+    expect(observed[1]).toBeUndefined();
+
+    const removal = {
+      kind: "binding-removed",
+      message: "A bound element was removed from its rendered tree",
+    };
+
+    expect(errors).toMatchObject([removal, removal]);
+
+    tick.set(1);
+    await app.settled();
+
+    expect(observed).toHaveLength(3);
+    expect(observed[2]).toBeUndefined();
+    expect(errors).toHaveLength(2);
+  } finally {
+    await app.dispose();
+  }
+
+  expect(errors).toHaveLength(2);
+});
+
 test("unsafe bindings publish absence after external removal", async () => {
   const target = container();
   const errors: unknown[] = [];

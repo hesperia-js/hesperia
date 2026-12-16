@@ -43,4 +43,9 @@ const contract = defineContract({
 const graph = createGraph({ contract });
 
 export const nativeTemplateApi = withAeolia(graph, contract);
-export const retireNativeTemplateGraph = () => graph.retire();
+export async function retireNativeTemplateGraph(): Promise<void> {
+  // Component cleanup runs under the synchronous write fence.
+  await Promise.resolve();
+
+  return graph.retire();
+}

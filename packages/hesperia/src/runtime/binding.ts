@@ -33,6 +33,7 @@ interface BindingRecord {
   readonly value: WritableSignal<unknown>;
   attachment: Attachment | undefined;
   published: boolean;
+  removalReported: boolean;
 }
 
 interface ElementBindingObserver {
@@ -152,6 +153,7 @@ export function createBinding<T>(
     value: signal<unknown>(undefined),
     attachment: undefined,
     published: false,
+    removalReported: false,
   };
   const read = (() => {
     owner.assertReadable();
@@ -181,6 +183,9 @@ export function createBinding<T>(
 
   if (!optional) {
     owner.publicationChecks.add(() => {
+      // External removal already reported this loss. A new attachment must publish again.
+      if (record.removalReported) return;
+
       if (owner.isCommitted() && (!record.attachment || !record.published)) {
         throw new RenderFault(
           "binding-missing",
@@ -242,6 +247,7 @@ function attach(
   const attachment = { owner, target };
 
   record.attachment = attachment;
+  record.removalReported = false;
   record.published = false;
 
   owner.onRelease(() => {
@@ -486,6 +492,7 @@ export function attachElementBinding<T extends Element>(
 
       bindingObserver.disconnect();
 
+      record.removalReported = true;
       record.attachment = undefined;
       record.published = false;
 

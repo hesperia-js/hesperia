@@ -42,11 +42,41 @@ assert.ok(
 );
 
 /** @param {string} filename */
-function sourceKey(filename) {
+function pathKey(filename) {
   if (process.platform !== "win32") return resolve(filename);
 
   return resolve(filename.replace(/^\/(?=[A-Za-z]:\/)/u, "")).toLowerCase();
 }
+
+// Only equate names whose installed file identity was checked in this application.
+const spellings = new Map();
+
+/** @param {string} filename */
+async function installedKey(filename) {
+  const physical = pathKey(await realpath(resolve(filename)));
+
+  if (process.platform === "win32") {
+    const requested = pathKey(filename);
+
+    for (const key of new Set([requested, physical])) {
+      assert.ok(!spellings.has(key), "Overlapping installed GraphQL identities");
+      spellings.set(key, physical);
+    }
+  }
+
+  return physical;
+}
+
+/** @param {string} filename */
+function sourceKey(filename) {
+  const key = pathKey(filename);
+
+  return spellings.get(key) ?? key;
+}
+
+await installedKey(".");
+await installedKey("api.ts");
+await installedKey("node_modules/@apollo/client/core/index.js");
 
 const inputs = await graphqlBrowser().prepareBrowserInputs(resolve("hesperia.config.ts"));
 const expected = new Map();
@@ -57,7 +87,7 @@ for (const path of [
   "@apollo/client/core/ApolloClient.js",
   "graphql/diagnostics.mjs",
 ]) {
-  expected.set(sourceKey(await realpath(resolve("node_modules", path))), path);
+  expected.set(await installedKey(resolve("node_modules", path)), path);
 }
 
 assert.equal(expected.size, 4);
@@ -93,15 +123,35 @@ for (const input of inputs) {
 
     assert.equal(target.target, role);
     assert.equal(target.buildIdentity, buildIdentity);
+    let selectedFilename;
     let matches = 0;
 
     for (const row of target.delivered.resolverGraph.sources) {
       if (sourceKey(row.filename) !== key) continue;
       assert.ok(row.source === source, role + " source changed for " + path);
+      selectedFilename = row.filename;
       matches++;
     }
 
     assert.equal(matches, 1, role + " source count for " + path);
+
+    if (!native) {
+      let reached = false;
+
+      for (const { observed, result } of target.delivered.resolverGraph.edges) {
+        if (result.kind !== "resolved" || sourceKey(result.filename) !== key) continue;
+
+        assert.ok(result.filename === selectedFilename, "Different edge spelling for " + path);
+        assert.equal(observed.outcome, "resolved");
+        assert.ok(observed.resolvedFilename === result.filename);
+        assert.equal(observed.resolvedDigest, digest(source));
+        assert.equal(result.digest, observed.resolvedDigest);
+        assert.ok(result.source === source, "Unadapted browser edge for " + path);
+        reached = true;
+      }
+
+      assert.ok(reached, "No delivered browser edge for " + path);
+    }
 
     // Bun may omit an input or retain it with zero bytes after tree-shaking.
     let bytes;
@@ -190,6 +240,7 @@ function follow(issuer, requests, optional = false) {
 
   assert.equal(observed.outcome, "resolved");
   assert.equal(result.kind, "resolved");
+  assert.ok(observed.from === issuer, "Unexpected issuer spelling");
   assert.ok(observed.resolvedFilename === result.filename);
   assert.equal(observed.resolvedDigest, result.digest);
   assert.ok(isDeepStrictEqual(observed.provenance, result.provenance));

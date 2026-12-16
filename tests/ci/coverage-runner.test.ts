@@ -8,6 +8,7 @@ import {
   inventoryCoverageSources,
   type CoverageArtifact,
 } from "../../scripts/ci/coverage-collector.ts";
+import { productionProtocolModes } from "../../scripts/ci/fixtures/coverage-worker-protocol-controls.ts";
 
 interface CoverageRunSummary {
   readonly status: "completed" | "failed";
@@ -282,9 +283,16 @@ test("coverage runner captures each compiled project worker process under its ow
     readFileSync(join(summary.outputDirectory, "worker-invocations.json"), "utf8"),
   ) as {
     untrackedSpawnCount: number;
+    productionProtocolFixtures: {
+      mode: string;
+      parentPid: number;
+      childPid: number;
+      terminationObserved: boolean;
+    }[];
     invocations: {
       invocationId: string;
       ownerId: string;
+      parentPid: number;
       childPid: number;
       seedArtifact: string;
       exitCode: number;
@@ -292,21 +300,45 @@ test("coverage runner captures each compiled project worker process under its ow
       preTerminationKillCount: number;
       postTerminationKillCount: number;
       abortErrorObserved: boolean;
+      expectedProductionExit?: 23;
     }[];
   };
 
   expect(receipt.untrackedSpawnCount).toBe(0);
 
-  expect(receipt.invocations).toHaveLength(12);
+  expect(receipt.invocations).toHaveLength(17);
 
-  expect(receipt.invocations.filter((item) => item.exitCode === 0)).toHaveLength(8);
+  expect(receipt.invocations.filter((item) => item.exitCode === 0)).toHaveLength(10);
 
   expect(
     receipt.invocations.filter(
       (item) =>
         item.exitCode === 1 && !item.abortErrorObserved && item.preTerminationKillCount === 0,
     ),
-  ).toHaveLength(3);
+  ).toHaveLength(5);
+
+  const earlyExit = receipt.invocations.filter((item) => item.expectedProductionExit === 23);
+
+  expect(earlyExit).toHaveLength(1);
+  expect(earlyExit[0]).toMatchObject({
+    exitCode: 23,
+    terminationObserved: true,
+    preTerminationKillCount: 0,
+    postTerminationKillCount: 0,
+    abortErrorObserved: false,
+  });
+
+  expect(receipt.productionProtocolFixtures.map(({ mode }) => mode).sort()).toEqual(
+    [...productionProtocolModes].sort(),
+  );
+  expect(
+    receipt.productionProtocolFixtures.every(
+      (fixture) =>
+        fixture.terminationObserved &&
+        fixture.parentPid === earlyExit[0]!.parentPid &&
+        fixture.childPid > 0,
+    ),
+  ).toBe(true);
 
   const abortedInvocations = receipt.invocations.filter((item) => item.abortErrorObserved);
 
