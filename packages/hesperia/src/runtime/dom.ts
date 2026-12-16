@@ -1,5 +1,11 @@
 import { attachElementBinding, type Binding } from "./binding.ts";
-import { Owner, RenderFault, reportFault, type RuntimeContext } from "./owner.ts";
+import {
+  disposeOwnerSyncPreservingFailure,
+  Owner,
+  RenderFault,
+  reportFault,
+  type RuntimeContext,
+} from "./owner.ts";
 import { Scheduler } from "./scheduler.ts";
 import { installRootProjectPolicy } from "./project-policy.ts";
 import {
@@ -22,6 +28,7 @@ import { isNonArrayObject, isNonNullObject } from "../utils.ts";
 declare const __HESPERIA_DEV__: boolean;
 
 const HTML_NAMESPACE = "http://www.w3.org/1999/xhtml";
+const scalarTextContentWriters = new WeakMap<Element, () => void>();
 const EMBEDDED_DOCUMENT_TAGS = new Set(["iframe", "embed", "object"]);
 const EVENT_OPTION_NAMES = new Set(["capture", "once", "passive"]);
 
@@ -273,6 +280,7 @@ export function child(owner: Owner, read: () => unknown): DocumentFragment {
             previous && typeof previous.value !== "object"
               ? (previous.nodes[0] as Text)
               : document.createTextNode("");
+
           scalar.data = String(value);
           return { value, nodes: [scalar] };
         }
@@ -411,6 +419,7 @@ export function attribute(owner: Owner, node: Element, name: string, read: () =>
     }
 
     const previousURLs = ownedURLs;
+
     ownedURLs = nextURLs;
 
     for (const [blob, entry] of previousURLs) {
@@ -472,6 +481,7 @@ function createOwnedObjectURL(document: Document, blob: Blob): OwnedObjectURL {
     throw new RenderFault("blob-url", "This document cannot create and release Blob object URLs");
 
   const value = url.createObjectURL(blob);
+
   return { url: value, release: () => url.revokeObjectURL(value) };
 }
 
@@ -487,7 +497,32 @@ function needsOwnedSourceAttribute(node: Element, name: string, value: unknown):
 }
 
 function setAttribute(node: Element, name: string, value: unknown): void {
+  const html = node.namespaceURI === HTML_NAMESPACE;
+
   if (name === "className") name = "class";
+  else if (
+    html &&
+    name === "htmlFor" &&
+    (node.localName === "label" || node.localName === "output")
+  )
+    name = "for";
+
+  if (name === "textContent") {
+    node.textContent = value as string | null;
+
+    scalarTextContentWriters.get(node)?.();
+
+    return;
+  }
+
+  const attributeName = html ? name.toLowerCase() : name;
+
+  if (attributeName.startsWith("aria-")) {
+    if (value === null || value === undefined) node.removeAttribute(attributeName);
+    else node.setAttribute(attributeName, String(value));
+
+    return;
+  }
 
   if (name === "value" || name === "checked" || name === "selected" || name === "muted") {
     Reflect.set(node, name, value ?? (name === "value" ? "" : false));
@@ -510,7 +545,10 @@ export function element<K extends keyof HTMLElementTagNameMap>(
   children?: readonly Rendered[],
 ): HTMLElementTagNameMap[K];
 
-/** Create a namespace-qualified native element for compiler-validated foreign content. */
+/**
+ * Create a namespace-qualified native element for compiler-validated foreign content.
+ * An omitted namespace uses ordinary element creation; an empty string preserves no namespace.
+ */
 export function element(
   owner: Owner,
   tag: string,
@@ -534,9 +572,10 @@ export function element(
       "Use Hesperia's official Embed component from hesperia/embed instead of creating embedded-document elements directly",
     );
 
-  const node = namespace
-    ? owner.context.document.createElementNS(namespace, tag)
-    : owner.context.document.createElement(tag);
+  const node =
+    namespace !== undefined
+      ? owner.context.document.createElementNS(namespace, tag)
+      : owner.context.document.createElement(tag);
 
   owner.nodes.add(node);
 
@@ -559,6 +598,81 @@ export function element(
   }
 
   for (const child of children) append(node, child, owner.context.document);
+
+  return node;
+}
+
+/**
+ * Create a textarea whose generated scalar children update native default text.
+ * The browser retains authority over the live value, selection and form reset.
+ * @internal
+ * @param owner - Owner of the element, its text and reactive reads.
+ * @param tag - The HTML textarea context selected by the Compiler.
+ * @param props - Native properties and listeners in authored order.
+ * @param readParts - Generated text and reactive scalar parts.
+ * @returns The native textarea.
+ */
+export function scalarElement(
+  owner: Owner,
+  tag: "textarea",
+  props: Record<string, unknown>,
+  readParts: () => readonly unknown[],
+): HTMLTextAreaElement {
+  let textarea: HTMLTextAreaElement | undefined;
+  let anchor: Text | undefined;
+  let prefix: ChildNode | null = null;
+  let contents = "";
+  let replaced = false;
+
+  const write = (): void => {
+    if (!textarea || replaced) return;
+
+    if (anchor) {
+      anchor.data = contents;
+
+      return;
+    }
+
+    if (contents === "" || textarea.firstChild !== prefix) return;
+
+    anchor = textarea.ownerDocument.createTextNode(contents);
+
+    owner.nodes.add(anchor);
+    textarea.appendChild(anchor);
+  };
+
+  owner.context.scheduler.render(owner, () => {
+    let next = "";
+
+    for (const part of readParts()) {
+      const value = isDynamic(part) ? part.read() : part;
+
+      if (value === null || value === undefined || typeof value === "boolean") continue;
+
+      if (typeof value !== "string" && typeof value !== "number")
+        throw new RenderFault("render-value", "Textarea children must be scalar text values");
+
+      next += String(value);
+    }
+
+    contents = next;
+
+    write();
+  });
+
+  const node = element(owner, tag, props);
+
+  textarea = node;
+  prefix = node.firstChild;
+
+  write();
+
+  scalarTextContentWriters.set(node, () => {
+    replaced = true;
+  });
+  owner.onRelease(() => {
+    scalarTextContentWriters.delete(node);
+  });
 
   return node;
 }
@@ -596,8 +710,19 @@ export interface MountOptions {
 
 /** Mounted application lifetime and deterministic effect completion barrier. */
 export interface MountedApplication {
-  /** Remove the application and revoke its owned work. Idempotent. */
-  dispose(reason?: unknown): void;
+  /**
+   * Revoke immediately and join the same owned cleanup operation on every call.
+   * If this method starts disposal, its Promise rejects with the original cleanup failures
+   * in invocation order and does not also report them through `onError`.
+   */
+  dispose(reason?: unknown): Promise<void>;
+
+  /**
+   * Revoke immediately and report synchronous failures through `onError`.
+   * If this method starts disposal, later asynchronous failures are reported once through
+   * the same route. A later `dispose()` joins the retained outcome without rerunning cleanup.
+   */
+  disposeSync(reason?: unknown): void;
 
   /** Resolve when pending DOM and effect passes have settled. */
   settled(): Promise<void>;
@@ -654,6 +779,7 @@ export function createRuntimeRoot(
     nextGeneration: 0,
   } as RuntimeContext;
   const owner = new Owner(context, null, "root");
+
   context.scheduler = new Scheduler(owner);
   return { context, owner };
 }
@@ -675,7 +801,7 @@ export function prepareTree(owner: Owner, render: () => Rendered): PreparedTree 
   try {
     append(fragment, render(), owner.context.document, owner);
   } catch (error) {
-    owner.dispose(error);
+    disposeOwnerSyncPreservingFailure(owner, error);
 
     throw error;
   }
@@ -715,14 +841,14 @@ export function prepareTree(owner: Owner, render: () => Rendered): PreparedTree 
 
         owner.context.scheduler.requestEffects();
       } catch (error) {
-        owner.dispose(error);
+        disposeOwnerSyncPreservingFailure(owner, error);
 
         throw error;
       }
     },
 
     dispose(reason) {
-      owner.dispose(reason);
+      owner.disposeSync(reason);
     },
   };
 }
@@ -736,6 +862,7 @@ function mountedHandle(
 
   return {
     dispose: (reason) => owner.dispose(reason),
+    disposeSync: (reason) => owner.disposeSync(reason),
     settled: () => startup.then(() => context.scheduler.settled()),
   };
 }
@@ -803,6 +930,7 @@ function documentShell(fragment: DocumentFragment): DocumentShell {
     throw new RenderFault("document-shell", "A Document mount requires one native head and body");
 
   const body = bodies[0] as HTMLBodyElement;
+
   return { html: root, head: heads[0] as HTMLHeadElement, body, bodyBefore: body.nextSibling };
 }
 
@@ -960,6 +1088,7 @@ function startDirectStyles(
       previous?.release();
 
       const next = runtime.prepareDirectTarget(entryId, nextHead);
+
       current = next;
       const id = ++attemptId;
 
@@ -1029,6 +1158,7 @@ function startDocumentStyles(
   const begin = (head: HTMLHeadElement): void => {
     const id = ++attemptId;
     const nextController = new AbortController();
+
     controller = nextController;
     currentHead = head;
 
@@ -1091,6 +1221,7 @@ function startDocumentStyles(
 
     const previousController = controller;
     const previousLease = currentLease;
+
     controller = undefined;
     currentLease = undefined;
 
@@ -1149,6 +1280,7 @@ export function installStyledDocument(
     return startDocumentStyles(prepared.owner, runtime, selection.compositionId, restoreBody);
 
   const preparation = runtime.prepareDirectTarget(selection.entryId, shell.head);
+
   return startDirectStyles(
     prepared.owner,
     runtime,
@@ -1232,6 +1364,7 @@ export function mount<P>(
     }
 
     const reveal = installHiddenRange(container as Element, prepared.fragment, owner);
+
     return mountedHandle(
       owner,
       context,
@@ -1245,7 +1378,7 @@ export function mount<P>(
       ),
     );
   } catch (error) {
-    owner.dispose(error);
+    disposeOwnerSyncPreservingFailure(owner, error);
 
     reportFault(owner, error);
   }

@@ -1,39 +1,21 @@
 import { expect, test } from "bun:test";
 import { readPinnedAeoliaVersion } from "./package-manifest.ts";
-import { suppliedReleaseArchive } from "./release-candidate.ts";
+import {
+  expectFileDiagnostic,
+  packageRoot,
+  pack,
+  resolveInstalledCheckDependencies,
+  run,
+  runResult,
+  type CommandResult,
+} from "./installed-check-fixture.ts";
 import { createRequire } from "node:module";
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const packageRoot = resolve(
-  process.env.HESPERIA_PACKAGE_TEST_ROOT ?? resolve(import.meta.dir, "../.."),
-);
-
 const isolatedToolingFixture = join(import.meta.dir, "fixtures/applications/isolated-tooling");
-
-interface CommandResult {
-  readonly status: number;
-  readonly stdout: string;
-  readonly stderr: string;
-}
-
-async function runResult(cwd: string, ...args: string[]): Promise<CommandResult> {
-  const child = Bun.spawn([process.execPath, ...args], {
-    cwd,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-
-  const [status, stdout, stderr] = await Promise.all([
-    child.exited,
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-  ]);
-
-  return { status, stdout, stderr };
-}
 
 async function runInstalledCliResult(
   cwd: string,
@@ -55,35 +37,6 @@ async function runInstalledCliResult(
   return adapter.runInstalledCli({ cwd, execPath: process.execPath, args: [cli, ...args] });
 }
 
-async function run(cwd: string, ...args: string[]): Promise<string> {
-  const result = await runResult(cwd, ...args);
-
-  if (result.status !== 0)
-    throw new Error(
-      `${args.join(" ")} failed (${result.status})\n${result.stdout}\n${result.stderr}`,
-    );
-
-  return result.stdout;
-}
-
-async function pack(workspace: string, root: string): Promise<string> {
-  const supplied = await suppliedReleaseArchive(root);
-
-  if (supplied) return supplied;
-
-  const before = new Set(await readdir(workspace));
-
-  await run(root, "pm", "pack", "--destination", workspace, "--ignore-scripts", "--quiet");
-
-  const [name] = (await readdir(workspace)).filter(
-    (item) => item.endsWith(".tgz") && !before.has(item),
-  );
-
-  if (!name) throw new Error(`Packing ${root} produced no new tarball`);
-
-  return join(workspace, name).replaceAll("\\", "/");
-}
-
 function digest(source: string): string {
   return new Bun.CryptoHasher("sha256").update(source).digest("hex");
 }
@@ -94,34 +47,9 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
   const application = join(workspace, "external app");
 
   try {
-    const tarballs = {
-      hesperia: await pack(workspace, resolve(packageRoot, "packages/hesperia")),
-      compiler: await pack(workspace, resolve(packageRoot, "packages/compiler")),
-      hosting: await pack(workspace, resolve(packageRoot, "packages/hosting")),
-      languageServer: await pack(workspace, resolve(packageRoot, "packages/language-server")),
-      postcss: await pack(workspace, resolve(packageRoot, "packages/postcss")),
-      stylex: await pack(workspace, resolve(packageRoot, "packages/stylex")),
-      tailwind: await pack(workspace, resolve(packageRoot, "packages/tailwind")),
-      tooling: await pack(workspace, resolve(packageRoot, "packages/tooling")),
-      creator: await pack(workspace, resolve(packageRoot, "packages/create-hesperia")),
-    };
+    const dependencies = await resolveInstalledCheckDependencies(workspace);
 
     await mkdir(join(application, "src", "routes"), { recursive: true });
-
-    const dependencies = {
-      aeolia: await readPinnedAeoliaVersion(packageRoot),
-      hesperia: tarballs.hesperia,
-      "@hesperia/compiler": tarballs.compiler,
-      "@hesperia/hosting": tarballs.hosting,
-      "@hesperia/language-server": tarballs.languageServer,
-      "@hesperia/postcss": tarballs.postcss,
-      "@hesperia/stylex": tarballs.stylex,
-      "@hesperia/tailwind": tarballs.tailwind,
-      "@hesperia/tooling": tarballs.tooling,
-      "create-hesperia": tarballs.creator,
-      postcss: "8.5.28",
-      "@stylexjs/stylex": "0.19.1",
-    };
 
     await writeFile(
       join(application, "package.json"),
@@ -131,6 +59,7 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
           private: true,
           type: "module",
           dependencies,
+          devDependencies: { eslint: "10.16.0" },
           overrides: dependencies,
         },
         null,
@@ -151,6 +80,24 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
     expect(require.resolve("oxlint")).toContain(join("node_modules", "oxlint"));
 
     expect(require.resolve("oxfmt")).toContain(join("node_modules", "oxfmt"));
+
+    const toolingRequire = createRequire(require.resolve("@hesperia/tooling"));
+    const oxcVersion = async (name: "oxlint" | "oxfmt"): Promise<string> => {
+      const entry = toolingRequire.resolve(name);
+      const manifest = JSON.parse(
+        await readFile(join(dirname(dirname(entry)), "package.json"), "utf8"),
+      ) as {
+        name: string;
+        version: string;
+      };
+
+      expect(manifest.name).toBe(name);
+      expect(manifest.version).not.toBe("");
+
+      return manifest.version;
+    };
+    const oxlintVersion = await oxcVersion("oxlint");
+    const oxfmtVersion = await oxcVersion("oxfmt");
 
     await writeFile(
       join(application, "app.tsx"),
@@ -210,6 +157,13 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
       ),
     );
 
+    const eslintConfig = join(application, "eslint.config.mjs");
+
+    await writeFile(
+      eslintConfig,
+      'console.log("HESPERIA_D310_STDOUT_CONTROL");\nexport default [{ ignores: ["**/*.ts", "**/*.tsx"] }, { files: ["src/native-lint.js"], rules: { "object-shorthand": "error", curly: "error", "no-debugger": "warn" } }];\n',
+    );
+
     const check = await runInstalledCliResult(application, cli, "check");
 
     const checkText = `${check.stdout}\n${check.stderr}`;
@@ -217,6 +171,10 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
     expect(check.status).toBe(1);
 
     expect(checkText).toContain("eslint(prefer-const)");
+
+    expect(check.stdout).not.toContain("ESLint 10.16.0 (Node.js ");
+    expect(check.stdout).toContain(`Oxlint ${oxlintVersion}`);
+    expect(check.stdout).toContain(`Oxfmt ${oxfmtVersion}`);
 
     expect(checkText).toContain("OXFMT");
 
@@ -239,6 +197,8 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
     expect(fixedText).not.toContain("OXFMT");
 
     expect(fixedText).not.toContain("eslint(prefer-const)");
+    expect(fixedWithCompilerError.stdout.split(`Oxlint ${oxlintVersion}`).length).toBe(2);
+    expect(fixedWithCompilerError.stdout.split(`Oxfmt ${oxfmtVersion}`).length).toBe(2);
 
     const fixedApi = await readFile(join(application, "api.ts"), "utf8");
 
@@ -262,14 +222,104 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
       ),
     );
 
-    const passing = await runInstalledCliResult(application, cli, "check");
+    const lintSource = join(application, "src", "native-lint.js");
+    const api = join(application, "api.ts");
+    const checkedApi = await readFile(api, "utf8");
+    const unfixedNativeSource = [
+      "let label='native';",
+      "",
+      "export function describe() {",
+      "  return { label: label };",
+      "}",
+      "",
+      "debugger;",
+      "",
+      "export function hasLabel() {",
+      "  if (label) return true;",
+      "",
+      "  return false;",
+      "}",
+      "",
+    ].join("\n");
 
-    if (passing.status !== 0)
+    await writeFile(
+      join(application, "hesperia.config.ts"),
+      'export default { lint: { engine: "eslint" } };\n',
+    );
+
+    await writeFile(lintSource, unfixedNativeSource);
+
+    await writeFile(api, `${checkedApi}export const invalidNative: string = 1;\n`);
+
+    const nativeCheck = await runInstalledCliResult(application, cli, "check");
+
+    expect(nativeCheck.status).toBe(1);
+
+    expect(nativeCheck.stdout).toContain("ESLint 10.16.0 (Node.js ");
+    expect(nativeCheck.stdout).toContain(`Oxfmt ${oxfmtVersion}`);
+    expect(nativeCheck.stdout).not.toContain("Oxlint ");
+    expect(nativeCheck.stderr).not.toContain("eslint(prefer-const)");
+
+    await expectFileDiagnostic(
+      nativeCheck.stderr,
+      lintSource,
+      "object-shorthand: 4:12: Expected property shorthand.",
+    );
+
+    await expectFileDiagnostic(nativeCheck.stderr, lintSource, "OXFMT: File is not formatted.");
+
+    expect(nativeCheck.stderr).toContain("TS2322");
+
+    expect(await readFile(lintSource, "utf8")).toBe(unfixedNativeSource);
+
+    await writeFile(api, checkedApi);
+
+    const nativeFix = await runInstalledCliResult(application, cli, "check", "--fix");
+
+    if (nativeFix.status !== 0)
       throw new Error(
-        `Final installed check failed (${passing.status})\n${passing.stdout}\n${passing.stderr}`,
+        `Installed ESLint fix and recheck failed (${nativeFix.status})\n${nativeFix.stdout}\n${nativeFix.stderr}`,
       );
 
-    expect(passing.stdout).toContain("Hesperia checking passed");
+    expect(nativeFix.stdout).toContain("ESLint 10.16.0 (Node.js ");
+
+    expect(nativeFix.stdout).toContain("Hesperia checking passed");
+    expect(nativeFix.stdout.split(`Oxfmt ${oxfmtVersion}`).length).toBe(2);
+    expect(nativeFix.stdout).not.toContain("Oxlint ");
+
+    await expectFileDiagnostic(
+      nativeFix.stderr,
+      lintSource,
+      "no-debugger: 7:1: Unexpected 'debugger' statement.",
+    );
+
+    const fixedNativeSource = [
+      'let label = "native";',
+      "",
+      "export function describe() {",
+      "  return { label };",
+      "}",
+      "",
+      "debugger;",
+      "",
+      "export function hasLabel() {",
+      "  if (label) {",
+      "    return true;",
+      "  }",
+      "",
+      "  return false;",
+      "}",
+      "",
+    ].join("\n");
+
+    expect(await readFile(lintSource, "utf8")).toBe(fixedNativeSource);
+
+    expect(await readFile(api, "utf8")).toBe(checkedApi);
+
+    await writeFile(
+      eslintConfig,
+      'import "@hesperia-installed-check/missing-eslint-plugin";\nexport default [];\n',
+    );
 
     await writeFile(
       join(application, "api.ts"),
@@ -287,6 +337,14 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
     expect(toolFailureText).toContain("TS2322");
 
     expect(toolFailureText).toContain("OXFMT");
+
+    expect(toolFailureText).toContain("ESLINT: eslint failed:");
+
+    expect(toolFailureText).toContain("ERR_MODULE_NOT_FOUND");
+
+    expect(toolFailureText).toContain("@hesperia-installed-check/missing-eslint-plugin");
+
+    expect(await readFile(lintSource, "utf8")).toBe(fixedNativeSource);
   } finally {
     await rm(workspace, { recursive: true, force: true });
   }

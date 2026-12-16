@@ -1,6 +1,6 @@
 import type { HesperiaNavigation, RequiredNavigationResult } from "../navigation.ts";
 import { RenderFault, type Owner } from "../runtime/owner.ts";
-import type { HistoryTracker } from "./history.ts";
+import type { DocumentHistoryHandoff, HistoryEntry, HistoryTracker } from "./history.ts";
 import type { BrowserHistoryEntry } from "./browser-history.ts";
 import type { RouteRenderFailureReader } from "./navigation-outcome.ts";
 import { requiresDevelopmentReload } from "./development.ts";
@@ -25,6 +25,7 @@ export interface NavigationRouter {
     reloadAdmission?: {
       readonly applicationOwner?: Owner;
       readonly signal?: AbortSignal;
+      readonly documentDestination?: boolean;
       readonly onAdmitted?: () => void;
     },
   ): Promise<{ readonly status: "committed" | "denied" | "cancelled"; readonly url: string }>;
@@ -66,6 +67,10 @@ export interface NavigationReservation {
   readonly mountPath: string;
   readonly native: boolean;
   readonly facade: HesperiaNavigation;
+
+  isPublicFile(target: URL): boolean;
+
+  isDocumentHandoff(event: NavigateEvent): boolean;
 
   setHistoryTracker(tracker: HistoryTracker): void;
 
@@ -128,6 +133,7 @@ interface DeferredResult {
 interface PendingDocumentReload {
   readonly controller: AbortController;
   readonly result: DeferredResult;
+  readonly historyHandoff: DocumentHistoryHandoff | undefined;
 }
 
 const reservations = new WeakMap<Window, NavigationReservation>();
@@ -138,7 +144,11 @@ interface DevHardReloadRequest {
 }
 
 /** Reserve a routed Window before any authored module is evaluated. */
-export function reserveNavigation(window: Window, mountPath = "/"): NavigationReservation {
+export function reserveNavigation(
+  window: Window,
+  mountPath = "/",
+  publicFiles: readonly string[] = [],
+): NavigationReservation {
   if (reservations.has(window))
     throw new RenderFault(
       "navigation-reserved",
@@ -146,7 +156,7 @@ export function reserveNavigation(window: Window, mountPath = "/"): NavigationRe
     );
 
   const normalizedMount = normalizeMountPath(mountPath);
-  const reservation = new WindowNavigationReservation(window, normalizedMount);
+  const reservation = new WindowNavigationReservation(window, normalizedMount, publicFiles);
 
   reservations.set(window, reservation);
 
@@ -177,6 +187,7 @@ export function navigationReservationFor(window: Window): NavigationReservation 
 
 function domException(window: Window, message: string, name: string): DOMException {
   const Constructor = (window as Window & { DOMException?: typeof DOMException }).DOMException;
+
   return Constructor ? new Constructor(message, name) : new DOMException(message, name);
 }
 
@@ -213,6 +224,36 @@ class WindowNavigationReservation implements NavigationReservation {
   readonly mountPath: string;
   readonly native: boolean;
   readonly facade: HesperiaNavigation;
+  private readonly publicFiles: ReadonlySet<string>;
+  private documentHandoff:
+    | {
+        readonly target: string;
+        readonly source: NavigationHistoryEntry | undefined;
+        readonly type: "push" | "replace";
+        readonly info: unknown;
+      }
+    | undefined;
+
+  private documentStage:
+    | {
+        readonly target: string;
+        readonly source: NavigationHistoryEntry;
+        readonly type: "push" | "replace";
+        event?: NavigateEvent;
+        invalid: boolean;
+      }
+    | undefined;
+
+  private stagedReload:
+    | {
+        readonly source: NavigationHistoryEntry;
+        readonly target: string;
+        readonly info: unknown;
+        event?: NavigateEvent;
+      }
+    | undefined;
+
+  private readonly observedNavigation: Navigation | undefined;
   private readonly nativeNavigation: Navigation | undefined;
   private readonly fallbackTarget: EventTarget;
   private readonly fallbackRecords = new Map<string, FallbackEntryRecord>();
@@ -230,6 +271,7 @@ class WindowNavigationReservation implements NavigationReservation {
   private readonly initialGate = new Promise<void>((resolve) => {
     this.initialStarted = resolve;
   });
+
   private latestStartup: Promise<unknown> | undefined;
   private pendingFallback: PendingFallbackCall | undefined;
   private activeFallbackCall: PendingFallbackCall | undefined;
@@ -243,13 +285,19 @@ class WindowNavigationReservation implements NavigationReservation {
   private readonly pendingDevHardReloads = new Map<object, DevHardReloadRequest>();
   private pendingDocumentReload: PendingDocumentReload | undefined;
 
-  constructor(window: Window, mountPath: string) {
+  constructor(window: Window, mountPath: string, publicFiles: readonly string[]) {
+    this.publicFiles = new Set(publicFiles);
     this.window = window;
     this.mountPath = mountPath;
     this.native = supportsNativeNavigation(window);
     this.nativeNavigation = nativeNavigationFor(window);
+    const observed = (window as Window & { navigation?: Navigation }).navigation;
+
+    this.observedNavigation =
+      observed && typeof observed.addEventListener === "function" ? observed : undefined;
     const EventTargetConstructor = (window as Window & { EventTarget?: typeof EventTarget })
       .EventTarget;
+
     this.fallbackTarget = EventTargetConstructor ? new EventTargetConstructor() : new EventTarget();
 
     if (!this.native) {
@@ -265,6 +313,7 @@ class WindowNavigationReservation implements NavigationReservation {
       const timing = window.performance.getEntriesByType("navigation")[0] as
         | PerformanceNavigationTiming
         | undefined;
+
       this.fallbackActivation = {
         from: null,
         entry: initial.entry,
@@ -278,16 +327,50 @@ class WindowNavigationReservation implements NavigationReservation {
     }
 
     this.facade = this.createFacade();
-    this.nativeNavigateListener = this.nativeNavigation
-      ? (event) => this.handleNativeNavigate(event as NavigateEvent)
+    this.nativeNavigateListener = this.observedNavigation
+      ? (event) => {
+          if (this.nativeNavigation || this.documentStage)
+            this.handleNativeNavigate(event as NavigateEvent);
+        }
       : undefined;
     this.devHardReloadRequestListener = (event) => this.handleDevHardReloadRequest(event);
 
     this.window.addEventListener(devHardReloadEvent, this.devHardReloadRequestListener);
 
-    if (this.nativeNavigation) {
-      this.nativeNavigation.addEventListener("navigate", this.nativeNavigateListener!);
+    if (this.observedNavigation) {
+      this.observedNavigation.addEventListener("navigate", this.nativeNavigateListener!);
     }
+  }
+
+  isPublicFile(target: URL): boolean {
+    if (
+      target.origin !== this.window.location.origin ||
+      !isWithinMount(target.pathname, this.mountPath)
+    )
+      return false;
+
+    const pathname =
+      this.mountPath === "/"
+        ? target.pathname
+        : target.pathname.slice(this.mountPath.length) || "/";
+
+    return this.publicFiles.has(pathname);
+  }
+
+  isDocumentHandoff(event: NavigateEvent): boolean {
+    if (this.documentStage?.event === event || this.stagedReload?.event === event) return true;
+
+    const handoff = this.documentHandoff;
+
+    return (
+      !!handoff &&
+      event.isTrusted &&
+      !event.destination.sameDocument &&
+      event.destination.url === handoff.target &&
+      event.navigationType === handoff.type &&
+      event.info === handoff.info &&
+      this.nativeNavigation?.currentEntry === handoff.source
+    );
   }
 
   setHistoryTracker(tracker: HistoryTracker): void {
@@ -314,6 +397,7 @@ class WindowNavigationReservation implements NavigationReservation {
         },
         { current: true, preserve: current, apiState: tracked.navigationState },
       );
+
       initial.state = tracked.navigationState;
 
       if (this.fallbackActivation)
@@ -321,6 +405,13 @@ class WindowNavigationReservation implements NavigationReservation {
     }
 
     this.removeHistoryTrackerObserver = tracker.observeNativeWrites((entry, disposition) => {
+      if (this.documentStage) {
+        this.documentStage.invalid = true;
+        this.cancelPendingDocumentReload(
+          this.abortError("An authored history write superseded public-file staging"),
+        );
+      }
+
       if (this.native || this.disposed) return;
 
       this.recordFallbackEntry(
@@ -487,6 +578,7 @@ class WindowNavigationReservation implements NavigationReservation {
     this.initialStarted();
 
     const queued = this.pendingFallback;
+
     this.pendingFallback = undefined;
 
     if (queued) this.latestStartup = this.runFallback(queued);
@@ -517,7 +609,7 @@ class WindowNavigationReservation implements NavigationReservation {
 
     this.disposed = true;
 
-    this.nativeNavigation?.removeEventListener("navigate", this.nativeNavigateListener!);
+    this.observedNavigation?.removeEventListener("navigate", this.nativeNavigateListener!);
 
     if (this.devHardReloadRequestListener)
       this.window.removeEventListener(devHardReloadEvent, this.devHardReloadRequestListener);
@@ -595,6 +687,7 @@ class WindowNavigationReservation implements NavigationReservation {
 
         if (property === "back" || property === "forward" || property === "traverseTo") {
           const method = Reflect.get(current, property, current) as unknown;
+
           return typeof method === "function"
             ? (...args: unknown[]) => {
                 this.cancelPendingDocumentReload(
@@ -651,6 +744,7 @@ class WindowNavigationReservation implements NavigationReservation {
           ].includes(property as string)) ||
         Reflect.has(current, property),
     });
+
     return facade as HesperiaNavigation;
   }
 
@@ -720,6 +814,7 @@ class WindowNavigationReservation implements NavigationReservation {
 
       if (typeof value === "function") {
         const listener = value as EventListener;
+
         (this as unknown as Record<string, unknown>)[`handler:${type}`] = listener;
 
         this.fallbackTarget.addEventListener(type, listener);
@@ -732,7 +827,7 @@ class WindowNavigationReservation implements NavigationReservation {
   }
 
   private nativeResult(target: URL, options?: NavigationNavigateOptions): RequiredNavigationResult {
-    if (requiresDevelopmentReload(this.window, target))
+    if (this.isPublicFile(target) || requiresDevelopmentReload(this.window, target))
       return this.reloadDocument(options, {
         target,
         history: options?.history === "replace" ? "replace" : "push",
@@ -743,6 +838,7 @@ class WindowNavigationReservation implements NavigationReservation {
     if (!native) throw new RenderFault("navigation-inactive", "Native Navigation is unavailable");
 
     const result = native.navigate(target.href, options);
+
     return result as RequiredNavigationResult;
   }
 
@@ -781,7 +877,7 @@ class WindowNavigationReservation implements NavigationReservation {
     if (url.origin !== this.window.location.origin || !isWithinMount(url.pathname, this.mountPath))
       return this.navigateDocument(url, options);
 
-    if (requiresDevelopmentReload(this.window, url))
+    if (this.isPublicFile(url) || requiresDevelopmentReload(this.window, url))
       return this.reloadDocument(options, {
         target: url,
         history: options?.history === "replace" ? "replace" : "push",
@@ -834,13 +930,22 @@ class WindowNavigationReservation implements NavigationReservation {
 
     const result = deferredResult();
     const controller = new AbortController();
-    const pending = { controller, result };
+    const preceding = this.pendingDocumentReload;
+    let historyHandoff: DocumentHistoryHandoff | undefined;
     let state: unknown;
     let stateProvided = false;
     let info: unknown;
     let infoProvided = false;
 
     try {
+      if (
+        destination &&
+        !this.observedNavigation &&
+        this.isPublicFile(destination.target) &&
+        this.isSamePageFragment(destination.target)
+      )
+        historyHandoff = this.tracker?.captureDocumentHandoff();
+
       stateProvided = options != null && "state" in options;
 
       if (stateProvided) state = structuredClone(options!.state);
@@ -848,6 +953,9 @@ class WindowNavigationReservation implements NavigationReservation {
       infoProvided = options != null && "info" in options;
 
       if (infoProvided) info = options!.info;
+
+      if (historyHandoff && this.pendingDocumentReload !== preceding)
+        throw this.abortError("A newer navigation superseded reload admission");
     } catch (error) {
       this.rejectFallback(result, error);
 
@@ -863,6 +971,8 @@ class WindowNavigationReservation implements NavigationReservation {
         : undefined;
 
     this.cancelPendingDocumentReload(this.abortError("A newer reload superseded this request"));
+
+    const pending = { controller, result, historyHandoff };
 
     this.pendingDocumentReload = pending;
 
@@ -888,20 +998,177 @@ class WindowNavigationReservation implements NavigationReservation {
       if (!router) throw this.abortError("The routed application is not ready to reload");
 
       const admission = await router.navigateWithCommit(
-        this.window.location.href,
+        destination?.target ?? this.window.location.href,
         { history: "none", state: stateProvided ? state : undefined },
         () => undefined,
         {
           applicationOwner: this.applicationOwner,
           signal: pending.controller.signal,
+          ...(destination && this.isPublicFile(destination.target)
+            ? { documentDestination: true }
+            : {}),
           onAdmitted: () => {
             if (this.pendingDocumentReload !== pending)
               throw this.abortError("Document reload admission was superseded");
 
+            if (destination && this.isPublicFile(destination.target)) {
+              if (this.isSamePageFragment(destination.target)) {
+                const observed = this.observedNavigation;
+
+                if (!observed) {
+                  const staged = pending.historyHandoff?.stage(
+                    destination.target.href,
+                    destination.history,
+                    state,
+                    () =>
+                      this.pendingDocumentReload === pending && !pending.controller.signal.aborted,
+                  );
+
+                  if (!staged)
+                    throw this.abortError("The public-file history entry could not be staged");
+
+                  this.finishHistoryDocumentHandoff(
+                    pending,
+                    staged.entry,
+                    destination.history,
+                    staged.isCurrent,
+                  );
+                  return;
+                }
+
+                const native = this.nativeNavigation;
+                const tracker = this.tracker;
+                const source = observed.currentEntry;
+                const previous = tracker?.read();
+
+                if (!tracker || !source || !previous)
+                  throw new RenderFault(
+                    "navigation-public-fragment",
+                    "Public-file fragment handoff requires observed Navigation events and tracked history",
+                  );
+
+                const classicState =
+                  native && destination.history === "replace" ? previous.state : null;
+                const candidate = tracker.create(
+                  destination.target.href,
+                  classicState,
+                  destination.history,
+                );
+
+                if (!candidate) throw this.abortError("Public-file staging could not be prepared");
+
+                const stage = {
+                  target: destination.target.href,
+                  source,
+                  type: destination.history,
+                  event: undefined as NavigateEvent | undefined,
+                  invalid: false,
+                };
+
+                this.documentStage = stage;
+
+                try {
+                  tracker.apply(candidate, destination.history, native ? undefined : state);
+                } finally {
+                  if (this.documentStage === stage) this.documentStage = undefined;
+                }
+
+                const physical = observed.currentEntry;
+                const actual = tracker.read();
+
+                if (
+                  stage.invalid ||
+                  !stage.event ||
+                  stage.event.defaultPrevented ||
+                  pending.controller.signal.aborted ||
+                  this.pendingDocumentReload !== pending ||
+                  !physical ||
+                  physical === source ||
+                  physical.url !== destination.target.href ||
+                  (destination.history === "push"
+                    ? physical.key === source.key
+                    : physical.key !== source.key) ||
+                  !actual ||
+                  actual.url !== destination.target.href ||
+                  actual.trackerId !== candidate.trackerId ||
+                  actual.id !== candidate.id ||
+                  actual.position !== candidate.position
+                )
+                  throw this.abortError("Public-file history staging was cancelled or superseded");
+
+                if (!native) {
+                  this.finishHistoryDocumentHandoff(
+                    pending,
+                    actual,
+                    destination.history,
+                    () =>
+                      observed.currentEntry === physical &&
+                      this.window.location.href === destination.target.href,
+                  );
+                  return;
+                }
+
+                this.pendingDocumentReload = undefined;
+                const reload = {
+                  source: physical,
+                  target: destination.target.href,
+                  info: nativeOptions?.info,
+                  event: undefined as NavigateEvent | undefined,
+                };
+
+                this.stagedReload = reload;
+
+                try {
+                  const nativeResult = native.reload(nativeOptions) as RequiredNavigationResult;
+
+                  void nativeResult.committed.then(
+                    pending.result.resolveCommitted,
+                    pending.result.rejectCommitted,
+                  );
+                  void nativeResult.finished.then(
+                    pending.result.resolveFinished,
+                    pending.result.rejectFinished,
+                  );
+                } finally {
+                  if (this.stagedReload === reload) this.stagedReload = undefined;
+                }
+
+                return;
+              }
+            }
+
             this.pendingDocumentReload = undefined;
 
             if (destination) {
-              if (destination.history === "replace")
+              if (this.nativeNavigation && this.isPublicFile(destination.target)) {
+                const native = this.nativeNavigation;
+                const handoff = {
+                  target: destination.target.href,
+                  source: native.currentEntry ?? undefined,
+                  type: destination.history,
+                  info: nativeOptions?.info,
+                };
+
+                this.documentHandoff = handoff;
+
+                try {
+                  const nativeResult = native.navigate(destination.target.href, {
+                    ...nativeOptions,
+                    history: destination.history,
+                  }) as RequiredNavigationResult;
+
+                  void nativeResult.committed.then(
+                    pending.result.resolveCommitted,
+                    pending.result.rejectCommitted,
+                  );
+                  void nativeResult.finished.then(
+                    pending.result.resolveFinished,
+                    pending.result.rejectFinished,
+                  );
+                } finally {
+                  if (this.documentHandoff === handoff) this.documentHandoff = undefined;
+                }
+              } else if (destination.history === "replace")
                 this.window.location.replace(destination.target.href);
               else this.window.location.assign(destination.target.href);
 
@@ -947,6 +1214,41 @@ class WindowNavigationReservation implements NavigationReservation {
 
       this.rejectFallback(pending.result, error);
     }
+  }
+
+  private isSamePageFragment(target: URL): boolean {
+    const { pathname, search } = this.window.location;
+
+    return target.pathname === pathname && target.search === search && target.href.includes("#");
+  }
+
+  private finishHistoryDocumentHandoff(
+    pending: PendingDocumentReload,
+    entry: HistoryEntry,
+    history: "push" | "replace",
+    isCurrent: () => boolean,
+  ): void {
+    this.recordFallbackEntry(
+      {
+        key: `hesperia-${entry.trackerId}-${entry.id}`,
+        index: entry.position,
+        url: entry.url,
+        state: entry.state,
+      },
+      {
+        current: true,
+        prune: history === "push",
+        notify: true,
+        navigationType: history,
+        apiState: entry.navigationState,
+      },
+    );
+
+    if (pending.controller.signal.aborted || this.pendingDocumentReload !== pending || !isCurrent())
+      throw this.abortError("Public-file staging was superseded before reload");
+
+    this.pendingDocumentReload = undefined;
+    this.window.location.reload();
   }
 
   private async waitForDocumentReloadStartup(pending: PendingDocumentReload): Promise<void> {
@@ -1022,6 +1324,7 @@ class WindowNavigationReservation implements NavigationReservation {
     }
 
     const signalController = new AbortController();
+
     this.activeFallbackCall = call;
     this.activeFallbackController = signalController;
     const issued = this.createFallbackNavigateEvent(
@@ -1065,6 +1368,7 @@ class WindowNavigationReservation implements NavigationReservation {
       if (signalController.signal.aborted) throw signalController.signal.reason;
 
       const redirected = issued.resolved;
+
       call.target = redirected.target;
       call.navigationType = redirected.navigationType as "push" | "replace" | "reload";
       call.history =
@@ -1104,8 +1408,10 @@ class WindowNavigationReservation implements NavigationReservation {
               },
             )
           : this.fallbackRecordForUrl(call.target.href, call.state);
+
         record.state = tracked ? tracked.navigationState : call.state;
         const entry = record.entry;
+
         call.committedEntry = entry;
 
         call.result.resolveCommitted(entry);
@@ -1162,6 +1468,7 @@ class WindowNavigationReservation implements NavigationReservation {
             { current: true, prune: true, apiState: tracked.navigationState },
           )
         : this.fallbackRecordForUrl(result.url, call.state);
+
       record.state = tracked ? tracked.navigationState : call.state;
 
       if (call.navigationType === "reload") {
@@ -1417,6 +1724,7 @@ class WindowNavigationReservation implements NavigationReservation {
     const current = this.fallbackCurrentKey
       ? this.fallbackRecords.get(this.fallbackCurrentKey)
       : undefined;
+
     return this.recordFallbackEntry(
       {
         key: `hesperia-fallback-${url}`,
@@ -1503,6 +1811,7 @@ class WindowNavigationReservation implements NavigationReservation {
 
     const changed =
       options.notify && (replaced || previousCurrent !== record || navigationType === "reload");
+
     record.key = entry.key;
     record.index = entry.index;
     record.url = entry.url;
@@ -1571,6 +1880,7 @@ class WindowNavigationReservation implements NavigationReservation {
 
   private createEvent(type: string, init?: EventInit): Event {
     const EventConstructor = (this.window as Window & { Event?: typeof Event }).Event;
+
     return EventConstructor ? new EventConstructor(type, init) : new Event(type, init);
   }
 
@@ -1812,6 +2122,7 @@ class WindowNavigationReservation implements NavigationReservation {
           ? { target, history: detail.history === "replace" ? "replace" : "push" }
           : undefined,
       );
+
       detail.result = result;
 
       void result.committed.catch(() => undefined);
@@ -1864,6 +2175,46 @@ class WindowNavigationReservation implements NavigationReservation {
 
   private handleNativeNavigate(event: NavigateEvent): void {
     const destination = event.destination;
+    const reload = this.stagedReload;
+
+    if (
+      reload &&
+      !reload.event &&
+      event.isTrusted &&
+      !destination.sameDocument &&
+      event.navigationType === "reload" &&
+      destination.url === reload.target &&
+      event.info === reload.info &&
+      this.nativeNavigation?.currentEntry === reload.source
+    ) {
+      reload.event = event;
+      return;
+    }
+
+    const stage = this.documentStage;
+
+    if (stage) {
+      if (
+        !stage.event &&
+        event.isTrusted &&
+        destination.sameDocument &&
+        destination.url === stage.target &&
+        event.navigationType === stage.type &&
+        this.observedNavigation?.currentEntry === stage.source
+      ) {
+        stage.event = event;
+        return;
+      }
+
+      if (stage.event !== event) {
+        stage.invalid = true;
+        this.cancelPendingDocumentReload(
+          this.abortError("A newer navigation superseded public-file staging"),
+        );
+      }
+    }
+
+    if (this.isDocumentHandoff(event)) return;
 
     if (
       event.navigationType !== "reload" &&

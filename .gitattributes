@@ -1,1 +1,2 @@
 * text=auto eol=lf
+tests/compiler/fixtures/standards/test262-for-of/LICENSE.txt -text whitespace=-blank-at-eol,cr-at-eol

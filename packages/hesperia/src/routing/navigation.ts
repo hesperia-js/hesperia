@@ -287,6 +287,7 @@ export class Router {
 
     const matchesInvalidRoute = (url: URL): boolean => {
       const routeId = developmentRouteId(this, url);
+
       return (
         url.origin === options.window.location.origin &&
         routeId !== undefined &&
@@ -351,6 +352,7 @@ export class Router {
     if (this.active) return this.active.state;
 
     const entry = this.history.read();
+
     return entry ? entry.state : this.options.window.history.state;
   }
 
@@ -379,6 +381,7 @@ export class Router {
     reloadAdmission?: {
       readonly applicationOwner?: Owner;
       readonly signal?: AbortSignal;
+      readonly documentDestination?: boolean;
       readonly onAdmitted?: () => void;
     },
   ): Promise<NavigationResult> {
@@ -412,6 +415,7 @@ export class Router {
     reloadAdmission?: {
       readonly applicationOwner?: Owner;
       readonly signal?: AbortSignal;
+      readonly documentDestination?: boolean;
       readonly onAdmitted?: () => void;
     },
   ): Promise<NavigationResult> {
@@ -521,8 +525,12 @@ export class Router {
       if (reloadAdmission) {
         assertCurrent();
 
-        const currentUrl = new URL(this.options.window.location.href);
-        const contextParams = this.active?.params ?? snapshotParams({});
+        const currentUrl = reloadAdmission.documentDestination
+          ? url
+          : new URL(this.options.window.location.href);
+        const contextParams = reloadAdmission.documentDestination
+          ? snapshotParams({})
+          : (this.active?.params ?? snapshotParams({}));
         const queryParams = readonlyQueryParams(currentUrl.search);
 
         const context = () =>
@@ -681,6 +689,7 @@ export class Router {
             : destinationEntry;
         const appliedEntry =
           inPlace && options.history !== "none" ? this.applyHistory(history, nextEntry) : nextEntry;
+
         activeAlias.url = url.href;
         activeAlias.state = appliedEntry ? appliedEntry.state : history.state;
         activeAlias.entry = appliedEntry;
@@ -928,6 +937,7 @@ export class Router {
 
         params = snapshotParams(candidate.params);
         const query = readonlyQueryParams(new URL(selected).search);
+
         context = () =>
           Object.freeze({
             url: new URL(selected),
@@ -1020,6 +1030,7 @@ export class Router {
           ),
         );
         const outgoing = this.active;
+
         parkedOutgoing = outgoing;
         const shared = outgoing
           ? new Set(
@@ -1133,6 +1144,7 @@ export class Router {
           committed.dispose(reason);
         },
       };
+
       this.active = nextActive;
       this.pending = undefined;
       let cleanupError: unknown;
@@ -1271,6 +1283,7 @@ export class Router {
           readRenderFailure = readFailure;
         },
       );
+
       return { ...result, afterCommit, readRenderFailure };
     } catch (error) {
       if (signal.aborted) return { status: "cancelled", url: entry.url };
@@ -1343,7 +1356,10 @@ export class Router {
   }
 
   /** @internal Install Back/Forward handling after generated startup has committed its first route. */
-  installHistoryNavigation(mountPath = "/"): () => void {
+  installHistoryNavigation(
+    mountPath = "/",
+    isDocumentHandoff?: (event: NavigateEvent) => boolean,
+  ): () => void {
     if (this.disposed) throw new RenderFault("disposed", "The router was disposed");
 
     if (this.historyNavigation) return () => this.historyNavigation?.dispose();
@@ -1351,6 +1367,7 @@ export class Router {
     const normalizedMount = normalizeMountPath(mountPath);
     const adapter = installBrowserHistory({
       window: this.options.window,
+      ownsDocumentEvent: isDocumentHandoff,
       canNavigate: (entry, event) => {
         const target = new URL(entry.url, this.options.window.location.href);
 
@@ -1365,6 +1382,7 @@ export class Router {
       },
       readEntry: (url) => {
         const entry = this.history.read(url);
+
         return entry ? browserHistoryEntry(entry) : undefined;
       },
       onTraverse: (entry, signal) => this.navigateFromHistory(entry, signal),
@@ -1382,6 +1400,7 @@ export class Router {
       },
       onError: this.options.onError,
     });
+
     this.historyNavigation = adapter;
 
     const remove = () => {
@@ -1453,7 +1472,7 @@ export class Router {
    * Intercept ordinary same-origin primary-button links while preserving native modified, download, and other-target behavior.
    * @returns An idempotent listener removal function. Disposing the router also removes the listener.
    */
-  listenToLinks(mountPath = "/"): () => void {
+  listenToLinks(mountPath = "/", onPublicFile?: (url: URL) => boolean): () => void {
     if (this.disposed) throw new RenderFault("disposed", "The router was disposed");
 
     const normalizedMount = normalizeMountPath(mountPath);
@@ -1505,6 +1524,12 @@ export class Router {
         return;
 
       if (!isWithinMount(url.pathname, normalizedMount)) return;
+
+      if (onPublicFile?.(url)) {
+        event.preventDefault();
+
+        return;
+      }
 
       if (url.href === this.options.window.location.href && url.href.includes("#")) return;
 
@@ -1563,6 +1588,7 @@ export class Router {
     this.active?.controller.abort(reason);
 
     const active = this.active;
+
     this.active = undefined;
     const cleanupErrors: unknown[] = [];
 
