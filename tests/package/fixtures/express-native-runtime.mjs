@@ -2083,7 +2083,7 @@ function serializeError(cause) {
 }
 
 /**
- * @param {"backend-post" | "backend-error" | "hosting-route-error"} probe
+ * @param {"backend-post" | "backend-error" | "hosting-supplier-error"} probe
  * @param {Response} response
  */
 async function readFixtureJson(probe, response) {
@@ -3783,7 +3783,11 @@ async function run() {
       await heldResponseRelease.promise;
       response.status(200).type("text/plain").end("held backend response completed");
     });
-    app.use((cause, _request, response, next) => {
+    let faultHandlerObserved = false;
+
+    app.use((cause, request, response, next) => {
+      if (request.originalUrl === "/app/fault") faultHandlerObserved = true;
+
       if (response.headersSent) {
         next(cause);
         return;
@@ -3821,6 +3825,19 @@ async function run() {
 
     assert.equal(frontendResponse.status, 200);
     assert(frontendBody.includes("EXPRESS_INSTALLED_HOST_MARKER"));
+
+    const faultResponse = await fetch(urlFor(origin, "/app/fault"), {
+      headers: { accept: "text/html" },
+    });
+    const faultBytes = new Uint8Array(await faultResponse.arrayBuffer());
+
+    const faultDocument = {
+      status: faultResponse.status,
+      contentType: faultResponse.headers.get("content-type"),
+      bodySha256: createHash("sha256").update(faultBytes).digest("hex"),
+      nativeHandlerObserved: faultHandlerObserved,
+      redirected: faultResponse.redirected,
+    };
 
     const binaryGet = await fetch(urlFor(origin, "/app/native-response.bin"));
     const binaryGetBytes = Array.from(new Uint8Array(await binaryGet.arrayBuffer()));
@@ -4132,9 +4149,13 @@ async function run() {
       throw new TypeError("The second Node/fetch capture did not create a server resource");
 
     const hostErrorApp = express();
+    /** @type {unknown} */
+    let dispatchError;
 
     hostErrorHost = createExpressHostServer(hostErrorResource, hostErrorApp);
     hostErrorApp.use((cause, _request, response, next) => {
+      dispatchError = cause;
+
       if (response.headersSent) {
         next(cause);
         return;
@@ -4160,21 +4181,33 @@ async function run() {
     if (!hostErrorAddress || typeof hostErrorAddress === "string")
       throw new TypeError("The Host-error Express server did not bind an IPv4 TCP listener");
 
+    // A missing explicit port rejects the request supplier before it performs any fetch.
     const hostErrorResponse = await fetch(
-      urlFor(`http://127.0.0.1:${hostErrorAddress.port}`, "/app/fault"),
-      { headers: { accept: "text/html" } },
+      urlFor(`http://127.0.0.1:${hostErrorAddress.port}`, "/app/"),
+      { headers: { accept: "text/html", [supplierControlHeader]: "http://127.0.0.1" } },
     );
-    const hostErrorBody = await readFixtureJson("hosting-route-error", hostErrorResponse);
+    const hostErrorBody = await readFixtureJson("hosting-supplier-error", hostErrorResponse);
 
     assert.equal(hostErrorResponse.status, 500);
     assert.equal(hostErrorBody.handledBy, "express-error-middleware");
     assert(
       Array.isArray(hostErrorBody.messages) &&
-        hostErrorBody.messages.includes("EXPRESS_HOST_ROUTE_FAILURE_MARKER"),
-      "The authored Hosting route failure must reach Express error middleware",
+        hostErrorBody.messages.includes(
+          "The supplier control must use an exact loopback HTTP origin",
+        ),
+      "The Hosting supplier rejection must reach Express error middleware",
     );
 
+    assert(dispatchError instanceof Error);
     const hostErrorClosePromise = hostErrorHost.close();
+
+    assert.equal(hostErrorHost.close(), hostErrorClosePromise);
+    const sameDispatchError = await hostErrorClosePromise.then(
+      () => false,
+      (cause) => cause === dispatchError,
+    );
+
+    assert.equal(sameDispatchError, true);
     const hostErrorCloseOutcome = await settle(hostErrorClosePromise);
 
     if (hostErrorCloseOutcome.status !== "rejected")
@@ -4183,8 +4216,10 @@ async function run() {
     assert.equal(hostErrorHost.server.listening, false);
     await hostErrorServerClosedPromise;
     assert(
-      hostErrorCloseOutcome.error.messages.includes("EXPRESS_HOST_ROUTE_FAILURE_MARKER"),
-      "Resource close must retain the original Host route failure",
+      hostErrorCloseOutcome.error.messages.includes(
+        "The supplier control must use an exact loopback HTTP origin",
+      ),
+      "Resource close must retain the original Host supplier rejection",
     );
 
     hostErrorHost = undefined;
@@ -4201,6 +4236,7 @@ async function run() {
       expressVersion: expressPackage.manifest.version,
       target,
       frontend: { status: frontendResponse.status, includesMarker: true },
+      faultDocument,
       binary: {
         getStatus: binaryGet.status,
         getBytes: binaryGetBytes,
@@ -4254,6 +4290,7 @@ async function run() {
         message: backendErrorBody.message,
       },
       hostError: {
+        sameDispatchError,
         status: hostErrorResponse.status,
         handledBy: hostErrorBody.handledBy,
         message: hostErrorBody.message,

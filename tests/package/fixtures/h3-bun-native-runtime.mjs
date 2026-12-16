@@ -414,6 +414,7 @@ try {
   });
 
   const origin = host.server.url.origin;
+  const documentRequest = { headers: { accept: "text/html" } };
 
   /** @param {string} pathname @param {RequestInit} [init] */
   async function readResponse(pathname, init = {}) {
@@ -439,7 +440,7 @@ try {
   }
 
   const same = await readResponse("/app/child?project=same&view=rewritten", {
-    headers: { "x-h3-delete": "remove-me" },
+    headers: { ...documentRequest.headers, "x-h3-delete": "remove-me" },
   });
 
   assert.equal(same.status, 200);
@@ -451,10 +452,12 @@ try {
   assert.ok(same.cookies.includes("h3-terminal=awaited; Path=/; HttpOnly"));
 
   let onResponseReturned = false;
-  const onResponseGate = readResponse("/app/child?project=on-response-gate").then((result) => {
-    onResponseReturned = true;
-    return result;
-  });
+  const onResponseGate = readResponse("/app/child?project=on-response-gate", documentRequest).then(
+    (result) => {
+      onResponseReturned = true;
+      return result;
+    },
+  );
 
   await onResponseReady.promise;
   const onResponseState = await (await fetch(new URL("/state", controlOrigin))).json();
@@ -474,20 +477,21 @@ try {
   assert.equal(rewrittenFallback.headers.eventUrlPath, "/__h3_backend/rewritten");
   assert.equal(rewrittenFallback.headers.originalRequestPath, "/__h3/rewrite-backend");
 
-  const transformed = await readResponse("/app/child?project=transform");
+  const transformed = await readResponse("/app/child?project=transform", documentRequest);
 
   assert.equal(transformed.status, 200);
   assert.match(transformed.body, /H3-REQUEST-STATE/u);
 
-  const replaced = await readResponse("/app/child?project=replace");
+  const replaced = await readResponse("/app/child?project=replace", documentRequest);
 
   assert.equal(replaced.body, "H3_REPLACED_RESPONSE");
 
-  const consumed = await readResponse("/app/child?project=consume");
+  const consumed = await readResponse("/app/child?project=consume", documentRequest);
 
   assert.equal(consumed.body, "H3_CONSUMED_RESPONSE");
 
   const head = await fetch(new URL("/app/child?project=same&view=rewritten", origin), {
+    ...documentRequest,
     method: "HEAD",
   });
   const headBody = await head.arrayBuffer();
@@ -502,9 +506,10 @@ try {
 
   assert.equal(unreadPost.body, "fallthrough:unread-post-body");
 
-  const claimedNotFound = await readResponse("/app/missing");
+  const claimedNotFound = await readResponse("/app/missing", documentRequest);
 
   assert.equal(claimedNotFound.status, 404);
+  assert.match(claimedNotFound.body, /H3_NOT_FOUND/u);
   assert.equal(fallbackCalls, 0);
   assert.equal(claimedNotFound.headers.preparedError, "error-view");
   assert.ok(claimedNotFound.cookies.includes("h3-error-prepared=1; Path=/; HttpOnly"));
@@ -516,7 +521,7 @@ try {
   assert.ok(preClaimError.cookies.includes("h3-error-hook=1; Path=/; HttpOnly"));
   assert.ok(errors.includes("H3_PRE_CLAIM_FAILURE"));
 
-  const postClaimError = await readResponse("/app/child?project=post-error");
+  const postClaimError = await readResponse("/app/child?project=post-error", documentRequest);
 
   assert.equal(postClaimError.status, 500);
   assert.equal(postClaimError.headers.errorHook, "handled");
@@ -525,6 +530,7 @@ try {
 
   const afterSelectionAbort = new AbortController();
   const afterSelectionRequest = fetch(new URL("/app/child?project=after-selection", origin), {
+    ...documentRequest,
     signal: afterSelectionAbort.signal,
   }).then(
     () => "completed",
@@ -536,7 +542,7 @@ try {
   const beforeHostAbort = new AbortController();
   const beforeHostRequest = fetch(
     new URL("/app/child?phase=before-host&project=before-host-final", origin),
-    { signal: beforeHostAbort.signal },
+    { ...documentRequest, signal: beforeHostAbort.signal },
   ).then(
     () => "completed",
     (cause) => (cause instanceof Error ? cause.name : String(cause)),
@@ -546,6 +552,7 @@ try {
 
   const abortController = new AbortController();
   const lateRequest = fetch(new URL("/app/child?hold=loader&project=late-final", origin), {
+    ...documentRequest,
     signal: abortController.signal,
   }).then(
     () => "completed",

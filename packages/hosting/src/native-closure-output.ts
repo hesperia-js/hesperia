@@ -581,6 +581,7 @@ export async function verifyNativeClosureOutputCapture(
     context.targets.server.delivered.resolverGraph,
     context.buildIdentity,
     context.targets.server.projectRoot.constructorPath,
+    { final: nativeSourceEmission.final, nativeFiles: context.nativeFiles },
   );
 
   const { redirections, ownerRequest } = validateRuntimeRedirections(
@@ -2621,6 +2622,171 @@ function validateOutputGraphRelations(
   }
 }
 
+const nativeGraphBridgeFailures = new WeakMap<
+  TypeError,
+  ReturnType<typeof captureGraphBridgeFailure>
+>();
+
+/** Read bounded evidence retained against this verifier's original refusal. @internal */
+export function readNativeGraphBridgeFailure(error: unknown) {
+  return error instanceof TypeError ? nativeGraphBridgeFailures.get(error) : undefined;
+}
+
+function captureGraphBridgeFailure(
+  graph: readonly OutputGraphRecord[],
+  bridge: NativeStagedFileV1,
+  specifier: string,
+  root: string,
+  deliveredRequests: number,
+  final: NativeSourceEmissionPhaseV1,
+  nativeFiles: ReadonlyMap<string, Uint8Array>,
+) {
+  const leaf = posix.basename(bridge.artifactPath);
+  const relevant = (value: unknown): value is string =>
+    typeof value === "string" &&
+    (value === specifier ||
+      posix.basename(value.replaceAll("\\", "/").split(/[?#]/u, 1)[0]!) === leaf);
+  const label = (value: unknown) => {
+    if (typeof value !== "string") return null;
+
+    if (
+      value.length <= 144 &&
+      ((value === specifier &&
+        /^[\w-]+$/u.test(value.slice("hesperia:native-graph-bridge:".length))) ||
+        (/^[\w./-]+$/u.test(value) && !value.startsWith("/") && !value.startsWith("../")) ||
+        /^(?:\.\.\/)+__hesperia_native_owner_v1\.mjs$/u.test(value))
+    )
+      return value;
+
+    return { sha256: createHash("sha256").update(value).digest("hex") };
+  };
+  const sourceLabel = (value: string) =>
+    value ? label(posix.relative(filenameKey(root, root), filenameKey(root, value))) : null;
+  const callbacks = { count: 0, rows: [] as unknown[][] };
+  const metadata = { count: 0, rows: [] as unknown[][] };
+  const outputGraph = { count: 0, rows: [] as unknown[][] };
+  const add = (summary: typeof metadata, makeRow: () => unknown[]) => {
+    summary.count++;
+
+    if (summary.rows.length < 2) summary.rows.push(makeRow());
+  };
+
+  for (const request of final.requests) {
+    if (request.specifier !== specifier && !relevant(request.returned?.path)) continue;
+
+    add(callbacks, () => {
+      const importer = request.importer;
+      const load = importer
+        ? final.loads.find(
+            (item) =>
+              item.namespace === request.namespace &&
+              filenameKey(root, item.filename) === filenameKey(root, importer),
+          )
+        : undefined;
+
+      return [
+        label(request.specifier),
+        sourceLabel(importer),
+        label(request.namespace),
+        label(request.kind),
+        request.selection?.kind === "resolved" ? sourceLabel(request.selection.filename) : null,
+        label(request.returned?.path),
+        request.returned?.external ?? null,
+        load ? [sourceLabel(load.filename), label(load.loader), load.sha256] : null,
+      ];
+    });
+  }
+
+  const outputs = final.metafile.outputs;
+
+  if (outputs && typeof outputs === "object") {
+    for (const name in outputs) {
+      if (!Object.hasOwn(outputs, name)) continue;
+
+      const output = (outputs as Data)[name];
+
+      if (!output || typeof output !== "object") continue;
+
+      const imports = (output as Data).imports;
+
+      if (!Array.isArray(imports)) continue;
+
+      for (const value of imports) {
+        if (!value || typeof value !== "object") continue;
+
+        const { path, external, kind } = value as Data;
+
+        if (!relevant(path)) continue;
+
+        add(metadata, () => [
+          label(name),
+          label(path),
+          typeof external === "boolean" ? external : null,
+          label(kind),
+        ]);
+      }
+    }
+  }
+
+  for (const output of graph) {
+    for (const item of output.imports) {
+      const { path, external, kind } = item;
+
+      if (!relevant(path)) continue;
+
+      add(outputGraph, () => [
+        label(output.path),
+        label(path),
+        typeof external === "boolean" ? external : null,
+        label(kind),
+        label(outputReference(path, output.path, "native")),
+      ]);
+    }
+  }
+
+  const candidates: { path: string; sha256: string; size: number }[] = [];
+  let missing = 0;
+  let limited = 0;
+  let bytesSelected = 0;
+
+  for (const output of final.outputs) {
+    if (!/\.[cm]?js$/u.test(output.path)) continue;
+
+    const bytes = nativeFiles.get(output.path);
+
+    if (!bytes) {
+      missing++;
+      continue;
+    }
+
+    if (
+      output.path.length > 512 ||
+      candidates.length >= 24 ||
+      bytesSelected + bytes.byteLength > 8 * 1024 * 1024
+    ) {
+      limited++;
+      continue;
+    }
+
+    bytesSelected += bytes.byteLength;
+    candidates.push({ path: output.path, sha256: output.sha256, size: bytes.byteLength });
+  }
+
+  return {
+    trace: {
+      captureBytes: nativeFiles.get(evidencePath)?.byteLength ?? null,
+      bridge: [label(bridge.artifactPath), bridge.sha256],
+      deliveredRequests,
+      callbacks,
+      metadata,
+      outputGraph,
+    },
+    alias: specifier.length <= 144 ? specifier : null,
+    bridgeLeaf: leaf.length <= 144 ? leaf : null,
+    emitted: { candidates, missing, limited },
+  };
+}
+
 function validateNativeGraphBridgeOutput(
   graph: readonly OutputGraphRecord[],
   modules: readonly NativeCompilerModuleV1[],
@@ -2628,6 +2794,10 @@ function validateNativeGraphBridgeOutput(
   deliveredGraph: NativeFinalServerClosureV2["delivered"]["resolverGraph"],
   buildIdentity: string,
   root: string,
+  diagnostic?: {
+    readonly final: NativeSourceEmissionPhaseV1;
+    readonly nativeFiles: ReadonlyMap<string, Uint8Array>;
+  },
 ): void {
   const specifier = `hesperia:native-graph-bridge:${buildIdentity}`;
   const bridges = stagedFiles.filter((item) => item.kind === "native-owner-bridge");
@@ -2672,10 +2842,32 @@ function validateNativeGraphBridgeOutput(
     ),
   );
 
-  if (!externalized)
-    throw new TypeError(
-      "A delivered native Graph bridge request is absent from the captured external output graph",
-    );
+  if (externalized) return;
+
+  const refusal = new TypeError(
+    "A delivered native Graph bridge request is absent from the captured external output graph",
+  );
+
+  if (diagnostic) {
+    try {
+      nativeGraphBridgeFailures.set(
+        refusal,
+        captureGraphBridgeFailure(
+          graph,
+          bridge,
+          specifier,
+          root,
+          requests.length,
+          diagnostic.final,
+          diagnostic.nativeFiles,
+        ),
+      );
+    } catch {
+      // Preserve the original verifier refusal if diagnostic capture fails.
+    }
+  }
+
+  throw refusal;
 }
 
 function validateRuntimeRedirections(

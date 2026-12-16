@@ -2167,7 +2167,51 @@ async function resolveInstalledSpecifier(
         `Native resolver evidence differs from the installed issuer selection: ${specifier} (${predicate})`,
       );
 
-    if (edges.length !== 1) throw issuerMismatch("edge-count");
+    if (edges.length !== 1) {
+      const failure = issuerMismatch("edge-count");
+
+      if (packageName === "hesperia" && subpath === "./internal/native-request-import-carrier") {
+        try {
+          const carrierEdges = graph.edges.filter((item) => item.observed.specifier === specifier);
+          const requestedIssuer = pathIdentity(importerRequestedPath);
+          const issuerPath = pathIdentity(importer);
+          const packageTail = "/node_modules/hesperia/";
+          const tailStart = issuerPath.lastIndexOf(packageTail);
+          const issuerTail = tailStart < 0 ? undefined : issuerPath.slice(tailStart);
+          const capturedIssuers = new Set(
+            carrierEdges.map((item) => pathIdentity(item.observed.from)),
+          );
+
+          const evidence = {
+            exactIssuerEdges: edges.length,
+            totalCarrierEdges: carrierEdges.length,
+            requestedIssuerPresent: capturedIssuers.has(requestedIssuer),
+            samePackageIssuerTail: [...capturedIssuers].some(
+              (filename) => issuerTail !== undefined && filename.endsWith(issuerTail),
+            ),
+            installedIssuerDigestCaptured: graph.sources.some(
+              (source) =>
+                source.digest === issuerDigest &&
+                capturedIssuers.has(pathIdentity(source.filename)),
+            ),
+            installedTargetPathCaptured: carrierEdges.some(
+              (item) =>
+                item.result.kind === "resolved" &&
+                pathIdentity(item.result.filename) === pathIdentity(expectedPath),
+            ),
+            installedTargetDigestCaptured: carrierEdges.some(
+              (item) => item.result.kind === "resolved" && item.result.digest === targetDigest,
+            ),
+          };
+
+          failure.cause = new Error("Native carrier edge evidence " + JSON.stringify(evidence));
+        } catch {
+          throw failure;
+        }
+      }
+
+      throw failure;
+    }
 
     if (!edge) throw issuerMismatch("edge-missing");
 

@@ -7444,6 +7444,19 @@ interface ElysiaNativeCloseResult {
   readonly freshConnectionRefused: boolean;
 }
 
+interface ElysiaFailureReport {
+  readonly status: number;
+  readonly contentType: string | null;
+  readonly nativeErrorCount: number;
+  readonly cachedClosePromise: boolean;
+  readonly closeStatus: "fulfilled" | "rejected" | "pending";
+  readonly closeMessages: readonly string[];
+  readonly serverStopped: boolean;
+  readonly onStopObserved: boolean;
+  readonly applicationServerCleared: boolean;
+  readonly freshConnectionRefused: boolean;
+}
+
 interface ElysiaNativeResult {
   readonly framework: string;
   readonly bunVersion: string;
@@ -7474,14 +7487,18 @@ interface ElysiaNativeResult {
   };
   readonly applicationClose: ElysiaNativeCloseResult;
   readonly hostingClose: ElysiaNativeCloseResult;
-  readonly hostFailure: {
-    readonly status: number;
+  readonly authoredFailure: ElysiaFailureReport & {
+    readonly genericErrorBody: boolean;
+    readonly authoredCauseLeaked: boolean;
+  };
+  readonly hostFailure: ElysiaFailureReport & {
+    readonly nativeHandlerObserved: boolean;
+    readonly responseIncludesCause: boolean;
+  };
+  readonly cleanupFailure: ElysiaFailureReport & {
     readonly nativeHandlerObserved: boolean;
     readonly cleanupFailureRetained: boolean;
-    readonly closeStatus: string;
-    readonly serverStopped: boolean;
-    readonly onStopObserved: boolean;
-    readonly freshConnectionRefused: boolean;
+    readonly responseIncludesCause: boolean;
   };
   readonly progressive: {
     readonly status: number;
@@ -7595,14 +7612,44 @@ test(
     expect(result.applicationClose.stopStatus).toBe("fulfilled");
     expect(result.hostingClose.closeStatus).toBe("fulfilled");
     expect(result.hostingClose.cachedClosePromise).toBe(true);
-    expect(result.hostFailure).toMatchObject({
-      status: 500,
-      nativeHandlerObserved: true,
-      cleanupFailureRetained: true,
-      closeStatus: "rejected",
+
+    const failureServerStop = {
+      cachedClosePromise: true,
       serverStopped: true,
       onStopObserved: true,
+      applicationServerCleared: true,
       freshConnectionRefused: true,
+    };
+
+    expect(result.authoredFailure).toMatchObject({
+      ...failureServerStop,
+      status: 500,
+      contentType: "text/html",
+      genericErrorBody: true,
+      authoredCauseLeaked: false,
+      nativeErrorCount: 0,
+      closeStatus: "fulfilled",
+      closeMessages: [],
+    });
+    expect(result.hostFailure).toMatchObject({
+      ...failureServerStop,
+      status: 500,
+      contentType: "application/json",
+      nativeErrorCount: 1,
+      nativeHandlerObserved: true,
+      responseIncludesCause: true,
+      closeStatus: "fulfilled",
+      closeMessages: [],
+    });
+    expect(result.cleanupFailure).toMatchObject({
+      ...failureServerStop,
+      status: 500,
+      contentType: "application/json",
+      nativeErrorCount: 1,
+      nativeHandlerObserved: true,
+      cleanupFailureRetained: true,
+      responseIncludesCause: true,
+      closeStatus: "rejected",
     });
     expect(result.progressive).toMatchObject({
       status: 200,
@@ -7709,6 +7756,13 @@ async function prepareInstalledH3Build(
   );
   await guardedOperation(privateTestGuard, () =>
     writeFile(join(childRoute, "+page.tsx"), h3ChildPageSource),
+  );
+
+  await guardedOperation(privateTestGuard, () =>
+    writeFile(
+      join(application, "src", "routes", "+not-found.tsx"),
+      "export default function NotFound() {\n  return <main>H3_NOT_FOUND</main>;\n}\n",
+    ),
   );
 
   if (admission) {
@@ -7862,6 +7916,19 @@ async function prepareInstalledH3Build(
 }
 
 if (!h3AdmissionRequested) {
+  // A failed page is a completed Hosting document, even when the backend has an error handler.
+  const errorDocument =
+    "<!doctype html><html><head></head><body><h1>Internal Server Error</h1><pre>" +
+    "{\n  &quot;status&quot;: 500,\n  &quot;message&quot;: &quot;Internal Server Error&quot;\n}" +
+    "</pre></body></html>";
+  const expectedFaultDocument = {
+    status: 500,
+    contentType: "text/html; charset=utf-8",
+    bodySha256: sha256(new TextEncoder().encode(errorDocument)),
+    nativeHandlerObserved: false,
+    redirected: false,
+  };
+
   for (const executorCase of installedHostExecutorCases) {
     registerInstalledHostExecutorTest(executorCase, executorCase.normalTestName, async () => {
       const applicationName =
@@ -7909,6 +7976,7 @@ if (!h3AdmissionRequested) {
           readonly profile: string;
         };
         readonly frontend: { readonly status: number; readonly includesMarker: boolean };
+        readonly faultDocument: typeof expectedFaultDocument;
         readonly binary: {
           readonly getStatus: number;
           readonly getBytes: number[];
@@ -7967,6 +8035,7 @@ if (!h3AdmissionRequested) {
           readonly message: string;
         };
         readonly hostError: {
+          readonly sameDispatchError: boolean;
           readonly status: number;
           readonly handledBy: string;
           readonly message: string;
@@ -8030,6 +8099,7 @@ if (!h3AdmissionRequested) {
       expect(result.expressVersion).toBe("5.2.1");
       expect(result.target).toEqual({ version: 1, runtime: "node", profile: "fetch" });
       expect(result.frontend).toEqual({ status: 200, includesMarker: true });
+      expect(result.faultDocument).toEqual(expectedFaultDocument);
       expect(result.binary).toEqual({
         getStatus: 200,
         getBytes: [0, 127, 128, 255, 13, 10],
@@ -8093,10 +8163,15 @@ if (!h3AdmissionRequested) {
         message: "Express backend failure",
       });
       expect(result.hostError.status).toBe(500);
+      expect(result.hostError.sameDispatchError).toBe(true);
       expect(result.hostError.handledBy).toBe("express-error-middleware");
-      expect(result.hostError.messages).toContain("EXPRESS_HOST_ROUTE_FAILURE_MARKER");
+      expect(result.hostError.messages).toContain(
+        "The supplier control must use an exact loopback HTTP origin",
+      );
       expect(result.hostError.closeStatus).toBe("rejected");
-      expect(result.hostError.closeMessages).toContain("EXPRESS_HOST_ROUTE_FAILURE_MARKER");
+      expect(result.hostError.closeMessages).toContain(
+        "The supplier control must use an exact loopback HTTP origin",
+      );
       expect(result.hostError.nativeServerClosed).toBe(true);
       expect(result.close).toEqual({
         heldStatus: 200,
@@ -8196,6 +8271,7 @@ if (!h3AdmissionRequested) {
       readonly profile: string;
     };
     readonly frontend: { readonly status: number; readonly includesMarker: boolean };
+    readonly faultDocument: typeof expectedFaultDocument;
     readonly backend: {
       readonly status: number;
       readonly body: { readonly source: string; readonly count: number };
@@ -8264,6 +8340,7 @@ if (!h3AdmissionRequested) {
         expect(result.versions).toMatchObject(frameworkCase.versions);
         expect(result.target).toEqual({ version: 1, runtime: "node", profile: "fetch" });
         expect(result.frontend).toEqual({ status: 200, includesMarker: true });
+        expect(result.faultDocument).toEqual(expectedFaultDocument);
         expect(result.backend).toEqual({
           status: 200,
           body: { source: "native-framework-body", count: 7 },
