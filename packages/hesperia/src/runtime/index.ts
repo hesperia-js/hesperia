@@ -299,6 +299,7 @@ export {
   decodeResumeGraph,
   encodeResumeGraph,
   preflightOrdinaryServerResumeGraph,
+  rejoinCapturedRenderedArray,
   resumeServerTree,
   resumeServerTreeSync,
 } from "./resume.ts";

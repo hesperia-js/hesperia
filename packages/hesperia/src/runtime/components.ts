@@ -224,6 +224,8 @@ export interface CompatibleDefinitions {
 
 /** Compiler-produced contract used before incoming values are published. */
 export interface ComponentOptions {
+  /** @internal Direct rendered-array aliases owned by this generated declaration. */
+  readonly renderedArrayAliases?: readonly RenderedArrayAliasManifestEntry[];
   /** @internal Canonical structural sites owned by this exact generated declaration. */
   readonly structuralSites?: readonly StructuralSiteManifestEntry[];
   /** @internal Bind one late native site from this declaration without replaying its return. */
@@ -356,6 +358,131 @@ interface StagedCompatibleCode<Capabilities extends object> {
 }
 
 const definitions = new WeakMap<Function, Definition>();
+
+interface RenderedArrayAliasManifestEntry {
+  readonly continuationId: string;
+  readonly captureId: string;
+  readonly bindingId: string;
+  readonly fragmentOccurrence: string;
+  readonly elementOccurrences: readonly string[];
+}
+
+const renderedArrayManifests = new WeakMap<
+  Definition,
+  {
+    readonly componentId: string;
+    readonly resume: NonNullable<ComponentOptions["resume"]>;
+    readonly rows: readonly RenderedArrayAliasManifestEntry[];
+  }
+>();
+
+function readRenderedArrayManifest(
+  options: ComponentOptions,
+): readonly RenderedArrayAliasManifestEntry[] {
+  if (options.renderedArrayAliases === undefined) return Object.freeze([]);
+
+  if (
+    !Array.isArray(options.renderedArrayAliases) ||
+    !options.id ||
+    typeof options.resume !== "function"
+  )
+    throw new RenderFault("resume-component", "Invalid rendered array alias manifest");
+
+  const keys = new Set<string>();
+
+  return Object.freeze(
+    options.renderedArrayAliases.map((row) => {
+      if (!row || typeof row !== "object")
+        throw new RenderFault("resume-component", "Invalid rendered array alias row");
+
+      const continuationId = structuralData(row, "continuationId");
+      const captureId = structuralData(row, "captureId");
+      const bindingId = structuralData(row, "bindingId");
+      const fragmentOccurrence = structuralData(row, "fragmentOccurrence");
+      const elementOccurrences = structuralData(row, "elementOccurrences");
+
+      if (
+        typeof continuationId !== "string" ||
+        !continuationId ||
+        typeof captureId !== "string" ||
+        !captureId ||
+        typeof bindingId !== "string" ||
+        !bindingId ||
+        typeof fragmentOccurrence !== "string" ||
+        !fragmentOccurrence ||
+        !Array.isArray(elementOccurrences) ||
+        !elementOccurrences.length
+      )
+        throw new RenderFault("resume-component", "Invalid rendered array alias identity");
+
+      const elements: string[] = [];
+
+      for (let index = 0; index < elementOccurrences.length; index++) {
+        const descriptor = Object.getOwnPropertyDescriptor(elementOccurrences, String(index));
+
+        if (
+          !descriptor ||
+          !("value" in descriptor) ||
+          typeof descriptor.value !== "string" ||
+          !descriptor.value
+        )
+          throw new RenderFault("resume-component", "Invalid rendered array element identity");
+
+        elements.push(descriptor.value);
+      }
+
+      if (new Set(elements).size !== elements.length)
+        throw new RenderFault("resume-component", "Duplicate rendered array element identity");
+
+      const key = JSON.stringify([continuationId, captureId]);
+
+      if (keys.has(key))
+        throw new RenderFault("resume-component", "Duplicate rendered array alias");
+
+      keys.add(key);
+      return Object.freeze({
+        continuationId,
+        captureId,
+        bindingId,
+        fragmentOccurrence,
+        elementOccurrences: Object.freeze(elements),
+      });
+    }),
+  );
+}
+
+/** @internal Only the original registered declaration can authorize its exact alias row. */
+export function hasRegisteredRenderedArrayAlias(
+  definition: Function | undefined,
+  componentId: string,
+  resume: ComponentResumeDescriptor["resume"],
+  continuationId: string,
+  captureId: string,
+  occurrences: readonly string[],
+): boolean {
+  const entry = definition && definitions.get(definition);
+  const manifest = entry && renderedArrayManifests.get(entry);
+
+  if (
+    !entry ||
+    !manifest ||
+    entry.options.id !== manifest.componentId ||
+    entry.options.resume !== manifest.resume ||
+    manifest.componentId !== componentId ||
+    manifest.resume !== resume
+  )
+    return false;
+
+  const matches = manifest.rows.filter(
+    (row) => row.continuationId === continuationId && row.captureId === captureId,
+  );
+
+  return (
+    matches.length === 1 &&
+    matches[0]!.elementOccurrences.length === occurrences.length &&
+    matches[0]!.elementOccurrences.every((value, index) => value === occurrences[index])
+  );
+}
 
 export interface StructuralCaptureLayout {
   readonly bindingId: string;
@@ -3996,6 +4123,18 @@ export function defineComponent<P>(
   };
 
   definitions.set(definition, entry);
+  const renderedArrayRows = readRenderedArrayManifest(options);
+
+  if (renderedArrayRows.length && options.id && options.resume)
+    renderedArrayManifests.set(
+      entry,
+      Object.freeze({
+        componentId: options.id,
+        resume: options.resume,
+        rows: renderedArrayRows,
+      }),
+    );
+
   structuralManifests.set(entry, readStructuralManifest(options));
 
   const functionCreationManifest = readFunctionCreationManifest(options);

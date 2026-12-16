@@ -76,6 +76,12 @@ export interface RenderCapture {
   readonly sourceProjection?: "accessor" | "native";
   /** How the actual source value is aliased into this capture. */
   readonly sourceUseAlias?: "awaited" | "base-feed" | "projected-feed" | "channel";
+  /** Direct immutable alias to an owned native fragment reconstruction. */
+  readonly renderedArrayAlias?: {
+    readonly bindingId: string;
+    readonly fragmentOccurrence: string;
+    readonly elementOccurrences: readonly string[];
+  };
 }
 
 /** One generated return or effect continuation, selected by the server execution. */
@@ -156,6 +162,8 @@ interface Binding {
   readonly imported?: boolean;
   readonly module?: boolean;
   readonly mutable?: boolean;
+  readonly ownerFunction?: object;
+  readonly directConst?: boolean;
 }
 
 /** Compiler-local data needed to rebuild one performed metadata reader without its component body. */
@@ -1134,7 +1142,15 @@ export function analyzeRenderPlan(
             kind: effect ? "effect" : "render",
             source: node as unknown as CanonicalStatement | CanonicalExpression,
             value: expression,
-            captures: capture.captures,
+            captures: effect
+              ? capture.captures
+              : bindRenderedArrayAliases(
+                  capture.captures,
+                  capture.reconstructions,
+                  bindings,
+                  source,
+                  metadataBridgeScopes,
+                ),
             reconstructions: capture.reconstructions,
             sourceUses: capture.sourceUses,
             unresolvedOperations: capture.unresolvedOperations,
@@ -1170,6 +1186,13 @@ export function analyzeRenderPlan(
           source,
           value: source.body as CanonicalExpression | CanonicalChild,
           ...capture,
+          captures: bindRenderedArrayAliases(
+            capture.captures,
+            capture.reconstructions,
+            bindings,
+            source,
+            metadataBridgeScopes,
+          ),
           span: source.span,
         });
       }
@@ -2260,9 +2283,100 @@ export function componentResumeChildren(
   );
 }
 
-function indexBindings(value: unknown, result: Map<string, Binding>, module: boolean): void {
+function bindRenderedArrayAliases(
+  captures: readonly RenderCapture[],
+  reconstructions: readonly RenderReconstruction[],
+  bindings: ReadonlyMap<string, Binding>,
+  owner: ComponentSource,
+  metadataBridgeScopes: ReadonlyMap<object, readonly RenderCapture[]>,
+): readonly RenderCapture[] {
+  const candidates = new Map<string, { captureId: string; fragment: CanonicalChild }[]>();
+
+  for (const capture of captures) {
+    const alias = bindings.get(capture.id);
+    const initializer = alias?.initializer;
+
+    if (
+      capture.kind !== "value" ||
+      capture.mutable ||
+      capture.sourceUseId ||
+      [...metadataBridgeScopes.values()].some((items) =>
+        items.some((item) => item.id === capture.id),
+      ) ||
+      !alias?.directConst ||
+      alias.ownerFunction !== owner ||
+      !initializer ||
+      isCanonicalChild(initializer) ||
+      initializer.kind !== "identifier" ||
+      !initializer.referenceId ||
+      initializer.referenceId === capture.id
+    )
+      continue;
+
+    const target = bindings.get(initializer.referenceId);
+    const reconstruction = reconstructions.find(
+      (item) => item.binding.id === initializer.referenceId,
+    );
+    const fragment = target?.initializer;
+
+    if (
+      !target?.directConst ||
+      target.ownerFunction !== owner ||
+      !fragment ||
+      !isCanonicalChild(fragment) ||
+      fragment.kind !== "fragment" ||
+      !fragment.children.length ||
+      !reconstruction ||
+      reconstruction.expression !== fragment ||
+      reconstruction.sourceUseId ||
+      !fragment.children.every(
+        (child) =>
+          child.kind === "element" &&
+          child.namespace === "html" &&
+          child.attributes.every((attribute) => attribute.kind === "static") &&
+          child.children.every((item) => item.kind === "text"),
+      )
+    )
+      continue;
+
+    const current = candidates.get(target.id) ?? [];
+
+    current.push({ captureId: capture.id, fragment });
+    candidates.set(target.id, current);
+  }
+
+  return captures.map((capture) => {
+    for (const [bindingId, matches] of candidates) {
+      if (matches.length !== 1 || matches[0]!.captureId !== capture.id) continue;
+      const fragment = matches[0]!.fragment;
+
+      if (fragment.kind !== "fragment") continue;
+      const elementOccurrences = fragment.children.map((child) => child.occurrence);
+
+      if (new Set(elementOccurrences).size !== elementOccurrences.length) continue;
+
+      return {
+        ...capture,
+        renderedArrayAlias: {
+          bindingId,
+          fragmentOccurrence: fragment.occurrence,
+          elementOccurrences,
+        },
+      };
+    }
+
+    return capture;
+  });
+}
+
+function indexBindings(
+  value: unknown,
+  result: Map<string, Binding>,
+  module: boolean,
+  ownerFunction?: object,
+): void {
   if (Array.isArray(value)) {
-    for (const item of value) indexBindings(item, result, module);
+    for (const item of value) indexBindings(item, result, module, ownerFunction);
 
     return;
   }
@@ -2323,6 +2437,9 @@ function indexBindings(value: unknown, result: Map<string, Binding>, module: boo
         initializer: declaration.initializer,
         module,
         mutable: statement.declarationKind !== "const",
+        ...(ownerFunction === undefined ? {} : { ownerFunction }),
+        directConst:
+          statement.declarationKind === "const" && declaration.pattern.kind === "identifier",
       });
   }
 
@@ -2345,6 +2462,7 @@ function indexBindings(value: unknown, result: Map<string, Binding>, module: boo
       addPattern(parameter, { parameter: isComponent(value), mutable: true });
 
     module = false;
+    ownerFunction = value;
   }
 
   if (value.param && isRecord(value.body) && value.body.kind === "block")
@@ -2357,7 +2475,8 @@ function indexBindings(value: unknown, result: Map<string, Binding>, module: boo
     });
 
   for (const [key, child] of Object.entries(value))
-    if (key !== "span" && key !== "diagnostics") indexBindings(child, result, module);
+    if (key !== "span" && key !== "diagnostics")
+      indexBindings(child, result, module, ownerFunction);
 }
 
 function knownUnsupported(

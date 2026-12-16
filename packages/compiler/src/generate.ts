@@ -223,6 +223,7 @@ interface GeneratedOptions {
     readonly { readonly captureId: string; readonly aliasName: string }[]
   >;
   readonly resumePreparedCaptureBindings?: ReadonlyMap<string, RenderCapture>;
+  readonly renderedArrayDefinitions?: ReadonlyMap<object, string>;
   readonly resumeDefinitionAliases?: ReadonlyMap<object, string>;
   readonly bindingCells?: ReadonlyMap<string, string>;
   readonly clientCapabilityName?: string;
@@ -1039,6 +1040,27 @@ export function prepareGeneratedModule(
     options.renderTarget === "resume" && options.renderAnalysis
       ? moduleResumeDefinitions(module, options.renderAnalysis, usedResumeNames)
       : [];
+  const renderedArrayDefinitions = new Map<object, string>();
+  const arrayComponents = new Set(
+    [...(options.renderAnalysis?.components.values() ?? [])].filter((component) =>
+      component.continuations.some((item) => item.captures.some((c) => c.renderedArrayAlias)),
+    ),
+  );
+
+  if (options.renderAnalysis && arrayComponents.size) {
+    const definitions =
+      options.renderTarget === "resume"
+        ? resumeDefinitions
+        : moduleResumeDefinitions(module, options.renderAnalysis, new Set(usedResumeNames));
+
+    for (const { component } of definitions)
+      if (arrayComponents.has(component))
+        renderedArrayDefinitions.set(
+          component.source,
+          uniqueName("__hesperiaArrayDefinition", usedResumeNames),
+        );
+  }
+
   const definitionsExport =
     options.renderTarget === "resume" && options.renderAnalysis
       ? uniqueName("__hesperiaResumeDefinitions", usedResumeNames)
@@ -1168,6 +1190,7 @@ export function prepareGeneratedModule(
     ...(resumeFunctionCacheKeyName === undefined ? {} : { resumeFunctionCacheKeyName }),
     ...(resumeSourceBranchWeakMapName === undefined ? {} : { resumeSourceBranchWeakMapName }),
     resumeDefinitionAliases,
+    renderedArrayDefinitions,
     ...(nativeGraphBridgeName === undefined ? {} : { nativeGraphBridgeName }),
   };
   const compatibleNames = new Map<object, string>();
@@ -1474,7 +1497,10 @@ export function prepareGeneratedModule(
     }
   }
 
-  const defaultDefinitionAliases = resumeDefinitions.filter((definition) => definition.predeclared);
+  const defaultDefinitionAliases = [
+    ...resumeDefinitions.filter((definition) => definition.predeclared),
+    ...Array.from(renderedArrayDefinitions.values(), (name) => ({ name })),
+  ];
 
   if (defaultDefinitionAliases.length)
     body.push({
@@ -3262,7 +3288,7 @@ function generateFunction(
       : factoryBody,
     ...loc(statement.span, options.source),
   };
-  const definition = projectPolicyDefinition(
+  const registered = projectPolicyDefinition(
     call(
       runtime,
       "defineComponent",
@@ -3280,6 +3306,11 @@ function generateFunction(
     options,
     statement.span,
   );
+
+  const arrayDefinition = options.renderedArrayDefinitions?.get(statement);
+  const definition = arrayDefinition
+    ? assignResumeDefinition(arrayDefinition, registered, statement.span, options)
+    : registered;
 
   recordNativeUseCallable(
     bodyOptions,
@@ -13588,7 +13619,7 @@ function generateComponentExpression(
       : factoryBody,
     ...loc(value.span, options.source),
   };
-  const definition = projectPolicyDefinition(
+  const registered = projectPolicyDefinition(
     call(
       optionsRuntime(options),
       "defineComponent",
@@ -13606,6 +13637,11 @@ function generateComponentExpression(
     options,
     value.span,
   );
+
+  const arrayDefinition = options.renderedArrayDefinitions?.get(value);
+  const definition = arrayDefinition
+    ? assignResumeDefinition(arrayDefinition, registered, value.span, options)
+    : registered;
 
   recordNativeUseCallable(
     bodyOptions,
@@ -13895,6 +13931,69 @@ function componentOptions(
   }
 
   if (options.renderTarget && options.renderComponent) {
+    const aliases = options.renderComponent.continuations.flatMap((continuation) =>
+      continuation.captures.flatMap((capture) =>
+        capture.renderedArrayAlias
+          ? [{ continuation, capture, alias: capture.renderedArrayAlias }]
+          : [],
+      ),
+    );
+
+    if (aliases.length)
+      entries.push(
+        property(
+          "renderedArrayAliases",
+          array(
+            aliases.map(({ continuation, capture, alias }) =>
+              object(
+                [
+                  property(
+                    "continuationId",
+                    literal(continuation.id, span, options.source),
+                    span,
+                    options.source,
+                  ),
+                  property(
+                    "captureId",
+                    literal(capture.id, span, options.source),
+                    span,
+                    options.source,
+                  ),
+                  property(
+                    "bindingId",
+                    literal(alias.bindingId, span, options.source),
+                    span,
+                    options.source,
+                  ),
+                  property(
+                    "fragmentOccurrence",
+                    literal(alias.fragmentOccurrence, span, options.source),
+                    span,
+                    options.source,
+                  ),
+                  property(
+                    "elementOccurrences",
+                    array(
+                      alias.elementOccurrences.map((id) => literal(id, span, options.source)),
+                      span,
+                      options.source,
+                    ),
+                    span,
+                    options.source,
+                  ),
+                ],
+                span,
+                options.source,
+              ),
+            ),
+            span,
+            options.source,
+          ),
+          span,
+          options.source,
+        ),
+      );
+
     entries.push(
       property(
         "id",
@@ -19266,6 +19365,86 @@ function resumeContinuation(
           : { id: identifier(aliases.get(reconstruction.binding.id)!, span, options.source) }),
       });
     } else if (reconstruction.expression) {
+      const aliasCaptures = continuation.captures.filter(
+        (capture) => capture.renderedArrayAlias?.bindingId === reconstruction.binding.id,
+      );
+
+      if (aliasCaptures.length > 1)
+        throw new TypeError("A rendered array has ambiguous captured aliases");
+
+      const aliasCapture = aliasCaptures[0];
+      const aliasFact = aliasCapture?.renderedArrayAlias;
+
+      if (aliasCapture && aliasFact) {
+        const fragment = reconstruction.expression;
+        const capturedName = aliases.get(aliasCapture.id);
+        const definitionName = options.renderComponent
+          ? options.renderedArrayDefinitions?.get(options.renderComponent.source)
+          : undefined;
+
+        if (
+          aliasCapture.kind !== "value" ||
+          aliasCapture.mutable ||
+          aliasCapture.sourceUseId ||
+          reconstruction.sourceUseId ||
+          metadataBridgeBinding(options.renderComponent, aliasCapture.id) ||
+          !capturedName ||
+          !definitionName ||
+          !isCanonicalChild(fragment) ||
+          fragment.kind !== "fragment" ||
+          fragment.occurrence !== aliasFact.fragmentOccurrence ||
+          fragment.children.length !== aliasFact.elementOccurrences.length ||
+          fragment.children.some(
+            (child, index) =>
+              child.kind !== "element" ||
+              child.namespace !== "html" ||
+              child.occurrence !== aliasFact.elementOccurrences[index] ||
+              child.attributes.some((attribute) => attribute.kind !== "static") ||
+              child.children.some((item) => item.kind !== "text"),
+          )
+        )
+          throw new TypeError("A rendered array lost its compiler-owned alias relation");
+
+        const reconstructedName = uniqueName("__claimed_" + reconstruction.binding.name, names);
+
+        statements.push(
+          constant(
+            reconstructedName,
+            generateChild(fragment, continuationOptions, runtimeOwner(options, span)),
+            continuationOptions,
+          ),
+        );
+        statements.push(
+          constant(
+            aliases.get(reconstruction.binding.id)!,
+            call(
+              optionsRuntime(options),
+              "rejoinCapturedRenderedArray",
+              [
+                runtimeOwner(options, span),
+                record,
+                literal(continuation.id, span, options.source),
+                literal(aliasCapture.id, span, options.source),
+                identifier(definitionName, span, options.source),
+                identifier(capturedName, span, options.source),
+                identifier(reconstructedName, span, options.source),
+                array(
+                  aliasFact.elementOccurrences.map((occurrence) =>
+                    literal(occurrence, span, options.source),
+                  ),
+                  span,
+                  options.source,
+                ),
+              ],
+              span,
+              options.source,
+            ),
+            continuationOptions,
+          ),
+        );
+        continue;
+      }
+
       statements.push({
         type: "VariableDeclaration",
         kind: "const",
