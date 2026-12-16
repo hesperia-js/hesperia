@@ -3334,7 +3334,7 @@ async function managedProjectIssueContext(
           "The original route guard output is absent or ambiguous in its retained BuildResult",
         );
       const artifact = candidates[0]!;
-      const rawBytes = new Uint8Array(await artifact.arrayBuffer());
+      const rawBytes: Uint8Array = new Uint8Array(await artifact.arrayBuffer());
       if (
         rawBytes.length !== output.bytes.length ||
         rawBytes.some((byte, index) => byte !== output.bytes[index])
@@ -4207,12 +4207,15 @@ function snapshotDevelopmentSsrPluginWatches(
 
   for (let index = 0; index < value.length; index++) {
     const rowLabel = `${label}[${index}]`;
-    const entryDescriptor = Reflect.getOwnPropertyDescriptor(value, String(index));
+    const entryDescriptor: PropertyDescriptor | undefined = Reflect.getOwnPropertyDescriptor(
+      value,
+      String(index),
+    );
 
     if (!entryDescriptor || !entryDescriptor.enumerable || !("value" in entryDescriptor))
       throw new ProjectError(`${rowLabel} must be an own array data entry`);
 
-    const entry = entryDescriptor.value;
+    const entry: unknown = entryDescriptor.value;
     if (entry === null || typeof entry !== "object" || Array.isArray(entry))
       throw new ProjectError(`${rowLabel} must be a record`);
     const kindDescriptor = Reflect.getOwnPropertyDescriptor(entry, "kind");
@@ -4240,7 +4243,7 @@ function snapshotDevelopmentSsrPluginWatches(
       throw new ProjectError(`${rowLabel}.kind has an unsupported plugin watch kind`);
 
     const hasGlob = Object.hasOwn(entry, "glob");
-    const fields = developmentExactFields(
+    const fields: Map<string, unknown> = developmentExactFields(
       entry,
       hasGlob ? ["kind", "dir", "glob"] : ["kind", "dir"],
       rowLabel,
@@ -4781,6 +4784,12 @@ export async function prepareBuild(
 
 const retryStaleRouteCapture = Symbol("retry stale development route capture");
 
+function isStaleRouteRetry(
+  result: PreparedBuild | typeof retryStaleRouteCapture,
+): result is typeof retryStaleRouteCapture {
+  return result === retryStaleRouteCapture;
+}
+
 /** Project-root worker entry; plugin closures never cross this boundary. */
 export function prepareBuildLocal(
   root: string,
@@ -4836,7 +4845,7 @@ export async function prepareBuildLocal(
         canRetryStaleRoute,
       );
 
-      if (build !== retryStaleRouteCapture) return build;
+      if (!isStaleRouteRetry(build)) return build;
 
       signal?.throwIfAborted();
     } catch (error) {
@@ -4974,7 +4983,7 @@ export async function prepareDevelopmentProjectLocal(
         canRetryStaleRoute,
       );
 
-      if (build !== retryStaleRouteCapture) return build;
+      if (!isStaleRouteRetry(build)) return build;
 
       signal?.throwIfAborted();
       publicWatches = createPluginWatchAccumulator();
@@ -7645,13 +7654,13 @@ async function prepareServerBuildLocal(
 
     if (staticBuild) {
       for (const plan of primary.staticPlans) {
-        const programs =
+        const programs: readonly FilesystemRouteLoadProgram[] =
           primary.routeLoadPrograms?.filter(
             (candidate) =>
               filesystemServerViewKey(candidate.view, candidate.routeId) ===
               filesystemServerViewKey("page", plan.routeId),
           ) ?? [];
-        const [program] = programs;
+        const [program]: readonly FilesystemRouteLoadProgram[] = programs;
         const staticPrograms = primary.staticLoadPrograms.filter(
           (candidate) => candidate.routeId === plan.routeId,
         );
@@ -12441,10 +12450,10 @@ function captureNativeRequestGraph(
   const bridgeOwnerRequests = new Map<string, string>();
   for (const bridge of nativeOwnerBridges) {
     const source = captured.get(sourceKey(bridge.filename));
-    const relativeOwner = relative(dirname(bridge.filename), nativeOwner.filename).replaceAll(
-      "\\",
-      "/",
-    );
+    const relativeOwner: string = relative(
+      dirname(bridge.filename),
+      nativeOwner.filename,
+    ).replaceAll("\\", "/");
     const specifier =
       relativeOwner.startsWith("./") || relativeOwner.startsWith("../")
         ? relativeOwner
@@ -14731,13 +14740,13 @@ async function bundleServerBrowserAssets(input: {
   const generated = new Map<string, NativeBrowserGeneratedModule>();
 
   for (const item of sourcePopulation.generated) {
-    const target =
+    const target: ProjectCompilation =
       item.kind === "resume-routes" ||
       item.kind === "resume-entry" ||
       item.kind === "static-qualification"
         ? paired.resume
         : input.configured.compilation;
-    const compiled = target.modules.get(item.filename);
+    const compiled: CompileResult | undefined = target.modules.get(item.filename);
 
     if (!compiled || compiled.diagnostics.some((diagnostic) => diagnostic.severity === "error"))
       throw new ProjectError(
@@ -23862,7 +23871,7 @@ async function observePrivateRequestImportRoutes(
       if (compositions.length !== 1)
         throw new ProjectError("A selected Page composition has no unique contributing output");
       const [compositionPath, composition] = compositions[0]!;
-      const pageDefinitions = visit(
+      const pageDefinitions: string[] = visit(
         composition.body,
         (item) =>
           item.type === "Property" &&

@@ -705,7 +705,7 @@ export function readFinalManagedNativeUseReservations(
       let importIifeCall: AstRecord | undefined;
 
       while (current) {
-        const parent = parents.get(current);
+        const parent: AstRecord | undefined = parents.get(current);
 
         if (parent?.type === "CallExpression") {
           const callee = astUnparenthesized(parent.callee);
@@ -750,7 +750,7 @@ export function readFinalManagedNativeUseReservations(
       let guardSpecifier: AstRecord | undefined;
 
       while (branch) {
-        const parent = parents.get(branch);
+        const parent: AstRecord | undefined = parents.get(branch);
 
         if (!parent) break;
 
@@ -1320,7 +1320,7 @@ export function readFinalManagedQualifiedNativeUseCalls(
         return undefined;
 
       edgeIds.add(expected.edgeId);
-      const markers = stringLiterals.filter(
+      const markers: readonly FinalManagedJavaScriptReferenceLiteral[] = stringLiterals.filter(
         (literal) => literal.kind === "string-literal" && literal.decodedValue === expected.edgeId,
       );
 
@@ -1688,7 +1688,7 @@ export function readFinalManagedFunctionCreations(
       )
         return undefined;
 
-      const expectedIds = expectedCreations
+      const expectedIds: readonly string[] = expectedCreations
         .filter((creation) => creation.componentPreservation === manifest.componentPreservation)
         .map((creation) => creation.siteId);
 
@@ -5401,7 +5401,7 @@ function managedRouteGuardCohortCurrent(
 
   for (let index = 0; index < cohort.artifact.modules.length; index++) {
     const artifactModule = cohort.artifact.modules[index]!;
-    const emittedModule = cohort.emission.modules[index]!;
+    const emittedModule: RouteEmissionResult["modules"][number] = cohort.emission.modules[index]!;
     const identity = key(resolvePath(artifactModule.filename));
     const artifactSources = snapshot.sources.filter(
       (source) => key(resolvePath(source.filename)) === identity,

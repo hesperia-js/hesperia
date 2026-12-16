@@ -1721,7 +1721,8 @@ function checkLiteralTagLayers(
   const union = new Set<string>();
 
   for (let index = 0; index < expected.length; index += 1) {
-    const layer = layers[index];
+    const layer: FilesystemStaticLoadProgramInputV1["literalTagLayers"][number] | undefined =
+      layers[index];
     const node = expected[index]!;
 
     if (

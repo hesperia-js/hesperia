@@ -762,6 +762,7 @@ async function main(): Promise<void> {
       directory: buildDirectory,
       sources: expectedSources,
       packages: packageSelection,
+      stockProfileOwner: "browser",
       additionalSeededSources: [browserPreloadSource],
       exposePreparedSourcePaths: preparedToolingSourcePaths,
     });
