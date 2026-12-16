@@ -621,9 +621,26 @@ test("public native gRPC covers channels, unary calls, and server streams", asyn
       "unary-mutation",
       "server-success",
       "server-late-error",
+      "held-opening",
     ]);
+
+    const earlierCalls = observations.calls.slice(0, -1);
+    const heldOpening = observations.calls.at(-1);
+
+    expect(heldOpening).toMatchObject({
+      path: "/spec.ServiceAll/Bidi",
+      requestFrames: [],
+      requestBytesReceived: 0,
+      responseFrames: ["00000000020807"],
+      responseTrailers: [],
+      closeCode: expect.any(Number),
+    });
+    expect(heldOpening?.requestHeaders.filter(([name]) => name === "x-fixture-case")).toEqual([
+      ["x-fixture-case", "held-opening"],
+    ]);
+
     expect(
-      observations.calls
+      earlierCalls
         .filter((call) => !["default-capacity", "deadline-before-handoff"].includes(call.label))
         .map((call) => call.requestFrames),
     ).toEqual([
@@ -648,15 +665,11 @@ test("public native gRPC covers channels, unary calls, and server streams", asyn
       ["00000000070a056669727374"],
       ["00000000060a046e657874"],
     ]);
-    expect(observations.calls.map((call) => call.requestBytesReceived)).toEqual([
+    expect(earlierCalls.map((call) => call.requestBytesReceived)).toEqual([
       36, 11, 11, 10, 8, 700_050, 640, 0, 8, 25, 11, 11, 10, 11, 12, 11,
     ]);
-    const defaultCapacityCall = observations.calls.find(
-      (call) => call.label === "default-capacity",
-    );
-    const deadlineCall = observations.calls.find(
-      (call) => call.label === "deadline-before-handoff",
-    );
+    const defaultCapacityCall = earlierCalls.find((call) => call.label === "default-capacity");
+    const deadlineCall = earlierCalls.find((call) => call.label === "deadline-before-handoff");
 
     expect(defaultCapacityCall?.requestFrames).toEqual(
       Array.from({ length: 64 }, (_unused, index) => {
@@ -666,7 +679,7 @@ test("public native gRPC covers channels, unary calls, and server streams", asyn
       }),
     );
     expect(deadlineCall?.requestFrames).toEqual([]);
-    expect(observations.calls.map((call) => call.responseFrames)).toEqual([
+    expect(earlierCalls.map((call) => call.responseFrames)).toEqual([
       ["00000000020807", "00000000020808"],
       ["0000000000", "00000000020807"],
       ["00000000020807", "00000000020808"],
@@ -689,7 +702,7 @@ test("public native gRPC covers channels, unary calls, and server streams", asyn
     const unaryLabels = new Set(["unary-query", "unary-mutation"]);
     const serverStreamingLabels = new Set(["server-success", "server-late-error"]);
 
-    for (const call of observations.calls) {
+    for (const call of earlierCalls) {
       const clientStreaming = clientStreamingLabels.has(call.label);
       const unary = unaryLabels.has(call.label);
       const serverStreaming = serverStreamingLabels.has(call.label);

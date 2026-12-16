@@ -1860,7 +1860,7 @@ async function readWorkerRuntimeGraph(requireServerHost: boolean): Promise<{
 
   if (
     !runtimeEntry?.exports.includes(requiredHost) ||
-    !runtimeEntry.exports.includes("decodeWorkerCaptureDataV2")
+    !runtimeEntry?.exports.includes("decodeWorkerCaptureDataV2")
   )
     throw new TypeError("Selected worker-runtime export is missing a required host binding");
 

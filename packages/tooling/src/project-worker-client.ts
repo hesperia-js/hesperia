@@ -3638,17 +3638,22 @@ async function snapshotDevelopmentBuildSourceCapture(
         !isAbsolute(entry.filename) ||
         filenames.has(entry.filename) ||
         typeof entry.digest !== "string" ||
-        !/^sha256-[0-9a-f]{64}$/u.test(entry.digest) ||
-        !(typeof entry.bytesBase64 === "string" || entry.bytesBase64 instanceof Uint8Array) ||
-        (typeof entry.bytesBase64 === "string" &&
-          Buffer.from(entry.bytesBase64, "base64").toString("base64") !== entry.bytesBase64)
+        !/^sha256-[0-9a-f]{64}$/u.test(entry.digest)
       )
         throw new TypeError(`${label} has invalid or duplicate captured bytes`);
 
-      const bytes =
-        typeof entry.bytesBase64 === "string"
-          ? Buffer.from(entry.bytesBase64, "base64")
-          : entry.bytesBase64;
+      const encoded = entry.bytesBase64;
+      let bytes: Uint8Array;
+      if (typeof encoded === "string") {
+        const decoded = Buffer.from(encoded, "base64");
+        if (decoded.toString("base64") !== encoded)
+          throw new TypeError(`${label} has invalid or duplicate captured bytes`);
+        bytes = decoded;
+      } else if (encoded instanceof Uint8Array) {
+        bytes = encoded;
+      } else {
+        throw new TypeError(`${label} has invalid or duplicate captured bytes`);
+      }
       const digest = `sha256-${new Bun.CryptoHasher("sha256").update(bytes).digest("hex")}`;
 
       if (digest !== entry.digest)

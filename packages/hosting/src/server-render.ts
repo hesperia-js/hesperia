@@ -244,7 +244,8 @@ const nativeReadableStreamReaderCancel = ReadableStreamDefaultReader.prototype.c
 const nativeReadableStreamReaderReleaseLock = ReadableStreamDefaultReader.prototype.releaseLock;
 const nativeReadableStreamCancel = ReadableStream.prototype.cancel;
 
-const staticGenerationTerminalResponseBrand: unique symbol = Symbol();
+const staticGenerationTerminalResponseBrand: unique symbol =
+  Symbol() as typeof staticGenerationTerminalResponseBrand;
 const staticGenerationTerminalResponseSources = new WeakMap<
   object,
   { readonly response: Response; readonly producingRouteId: string }
@@ -416,7 +417,7 @@ async function readStaticGenerationTerminalResponseBody(
       for (;;) {
         signal.throwIfAborted();
         assertCurrent();
-        const readOriginal = nativeReflectApply(
+        const readOriginal: Promise<ReadableStreamReadResult<Uint8Array>> = nativeReflectApply(
           nativeReadableStreamReaderRead,
           reader,
           [],

@@ -317,7 +317,14 @@ async function main(): Promise<void> {
   const roster = readArchiveRoster(ordinary, stage, revision);
 
   execFileSync("git", ["-C", ordinary, "archive", "--format=tar", `--output=${archive}`, revision]);
-  execFileSync("tar", ["-xf", archive, "-C", stage]);
+
+  if (process.platform === "win32") {
+    const tar = resolve(required("SystemRoot"), "System32", "tar.exe");
+
+    execFileSync(tar, ["--options", "tar:hdrcharset=UTF-8", "-xf", archive, "-C", stage]);
+  } else {
+    execFileSync("tar", ["-xf", archive, "-C", stage]);
+  }
 
   const sourceFiles = verifyArchivedSources(stage, revision, roster);
   const receiptDirectory = join(stage, ".hesperia");

@@ -629,7 +629,7 @@ async function importedStateMember(
   let expression: Node | undefined = skipOuterExpressions(receiver);
 
   while (expression?.kind === SyntaxKind.Identifier) {
-    const symbol = await project.checker.getSymbolAtLocation(expression);
+    const symbol: Symbol | undefined = await project.checker.getSymbolAtLocation(expression);
 
     if (!symbol || visited.has(symbol.id)) return undefined;
 
@@ -640,9 +640,8 @@ async function importedStateMember(
 
     visited.add(symbol.id);
 
-    const declaration = (await symbol.declarations[0]!.resolve(project)) as
-      | StateReceiverDeclaration
-      | undefined;
+    const declaration: StateReceiverDeclaration | undefined =
+      await symbol.declarations[0]!.resolve(project);
 
     if (
       declaration?.kind !== SyntaxKind.VariableDeclaration ||
