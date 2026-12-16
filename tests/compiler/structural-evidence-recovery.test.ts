@@ -102,22 +102,21 @@ export function App() { return <View item={item} />; }`,
 }, 120_000);
 
 test("checked props retain generic semantics and reject nominal class evidence", async () => {
-  const result = await capture(
-    `import type { Component } from "hesperia";
+  const source = `import type { Component } from "hesperia";
 type Handler = <T extends string>(value: T) => Uppercase<T>;
 type Mode = "open" | "closed";
 class Account { private token = "secret"; name = "customer"; }
 const account = new Account();
 function handler<T extends string>(value: T): Uppercase<T> { return value.toUpperCase() as Uppercase<T>; }
 function View(props: Component.Props<{ account: Account; mode: Mode; handler: Handler }>) { return <span>{props.account().name}:{props.mode()}:{props.handler("open")}</span>; }
-export function App() { return <View account={account} mode="open" handler={handler} />; }`,
-    "generic-callback-props.tsx",
-  );
+export function App() { return <View account={account} mode="open" handler={handler} />; }`;
+  const result = await capture(source, "generic-callback-props.tsx");
 
   expect(result.diagnostics).toStrictEqual([]);
   expect(result.module.sourceJoin).toBe(true);
   expect(result.module.components).toHaveLength(1);
   expect(result.module.components[0]).toMatchObject({
+    parameterStart: source.indexOf("props: Component"),
     emittedComponentJoin: "matched",
     props: {
       kind: "props",
@@ -243,6 +242,7 @@ export function App() { return <View select={select} pair={["a", 1]} values={["x
   expect(result.module.sourceJoin).toBe(true);
   expect(result.module.components).toHaveLength(1);
   expect(result.module.components[0]).toMatchObject({
+    parameterStart: source.indexOf("props: Component"),
     emittedComponentJoin: "matched",
     props: {
       kind: "props",

@@ -22,6 +22,7 @@ export type {
   PluginProjectDeclaration,
   PluginProjectInput,
   PluginProjectResult,
+  PluginResolvedProjectDeclaration,
   ProjectTypeQueries,
   CapturedProjectSource,
   PluginCssInput,

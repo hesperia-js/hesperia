@@ -275,6 +275,24 @@ test.each([...nativeTargets])(
       });
 
       expect(snapshot.edges).toHaveLength(6);
+
+      const restricted = new NativeModuleResolver(root, new Map([[app, source]]), "production", {
+        ...policy,
+        externalModules: ["node:fs"],
+      });
+
+      expect(restricted.resolve(app, "node:fs")).toMatchObject({
+        kind: "external",
+        conditions: policy.conditions,
+      });
+      expect(restricted.resolve(app, "node:crypto")).toMatchObject({
+        kind: "failure",
+        code: "HOST_IMPORT",
+      });
+      expect(resolver.resolve(app, "node:crypto")).toMatchObject({
+        kind: "external",
+        specifier: "node:crypto",
+      });
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -545,16 +563,22 @@ test("native generated entries cannot disguise host imports or export conflictin
 
     expect(() =>
       generatedResolver.captureGeneratedSource(generated, "export const value = 2;"),
-    ).toThrow("changed after capture");
+    ).toThrow("Generated module identity changed after capture");
 
     expect(() => generatedResolver.snapshot()).toThrow("conflicting capture decisions");
 
     const other = new NativeModuleResolver(root, new Map([[app, source]]), "production", policy);
 
-    other.captureGeneratedSource(generated, "export const value = 1;");
+    const generatedSource = "export const value = 1;";
+
+    expect(other.captureGeneratedSource(generated, generatedSource)).toMatchObject({
+      filename: generated,
+      source: generatedSource,
+    });
     expect(other.resolveGeneratedEntry(app, "native:generated", generated)).toMatchObject({
       kind: "resolved",
       filename: generated,
+      source: generatedSource,
     });
     expect(
       other.resolveGeneratedEntry(app, "native:generated", join(root, "different.ts")),
@@ -727,6 +751,30 @@ test("linked imports and the compiler entry share one captured module identity",
     expect(
       resolver.capturedManifests.filter((manifest) => manifest.packageName === "shared"),
     ).toHaveLength(1);
+
+    const lateRequest = "./node_modules/shared/late.js";
+    const missing = resolver.resolve(app, lateRequest);
+
+    expect(missing).toMatchObject({ kind: "failure", code: "MODULE_NOT_FOUND" });
+
+    const lateSource = "export const late = 1;";
+    const late = write(root, "packages/shared/late.js", lateSource);
+    const sibling = write(root, "packages/shared/sibling.js", "export {};");
+
+    expect(resolver.resolve(app, lateRequest)).toEqual(missing);
+    expect(resolver.resolve(app, "./node_modules/shared/sibling.js")).toMatchObject({
+      kind: "resolved",
+      filename: sibling,
+      source: "export {};",
+    });
+
+    const fresh = new ModuleResolver(root, new Map(), "development");
+
+    expect(fresh.resolve(app, lateRequest)).toMatchObject({
+      kind: "resolved",
+      filename: late,
+      source: lateSource,
+    });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

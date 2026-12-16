@@ -62,6 +62,10 @@ export default defineConfig({
 [environment guide](https://github.com/hesperia-js/hesperia/blob/main/packages/hesperia/docs/env.md),
 and [application authoring guide](https://github.com/hesperia-js/hesperia/blob/main/docs/getting-started.md).
 
+Plugins can use static project declaration text or resolve it from the assigned
+`.d.ts` filename. See the
+[project declaration resolver guide](https://github.com/hesperia-js/hesperia/blob/main/packages/tooling/docs/project-configuration.md#resolve-project-declaration-text).
+
 For custom servers, load the completed build with
 [@hesperia/hosting](https://github.com/hesperia-js/hesperia/blob/main/packages/hosting/README.md).
 

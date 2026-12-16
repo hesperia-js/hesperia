@@ -5,7 +5,6 @@ import { mkdtemp, mkdir, realpath, readFile, rm, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
-  buildInProjectProcess,
   editorInProjectProcess,
   runProjectWorker,
 } from "../../packages/tooling/dist/project-worker-client.js";
@@ -441,7 +440,7 @@ export default defineConfig({
 
   expect((await checkProject(root)).some((item) => item.severity === "error")).toBe(false);
 
-  const build = await buildInProjectProcess(root, false);
+  const build = await prepareBuild(root);
 
   if (build.buildKind !== "production-browser-v1" && build.buildKind !== "production-browser-v2")
     throw new Error("The project worker fixture must produce a browser build");
@@ -462,7 +461,7 @@ export default defineConfig({
 
   expect(scripts.includes("second")).toBe(true);
 
-  expect((await prepareBuild(root)).files.size).toBeGreaterThan(0);
+  expect(build.files.size).toBeGreaterThan(0);
 
   await writeFile(
     join(root, "hesperia.config.ts"),

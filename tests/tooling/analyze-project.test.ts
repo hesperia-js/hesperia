@@ -17,11 +17,14 @@ import type {
   Plugin,
   PluginDiagnosticOrigin,
   PluginOrigin,
+  PluginProjectDeclaration,
+  PluginResolvedProjectDeclaration,
 } from "../../packages/tooling/src/plugins.ts";
 import {
   buildInProjectProcess,
   editorInProjectProcess,
 } from "../../packages/tooling/dist/project-worker-client.js";
+import { writeBrowserStaticPage } from "./browser-static-fixture.ts";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
 
 const roots: string[] = [];
@@ -45,6 +48,25 @@ type IsAssignable<From, To> = [From] extends [To] ? true : false;
 type Assert<T extends true> = T;
 
 type AssertFalse<T extends false> = T;
+
+interface ExtendedProjectDeclaration extends PluginProjectDeclaration {
+  readonly additionalMetadata: string;
+}
+
+type _ProjectDeclarationRemainsExtendable = Assert<
+  IsAssignable<ExtendedProjectDeclaration, NonNullable<Plugin["projectDeclarations"]>[number]>
+>;
+
+type _ResolvedDeclarationAcceptedByPlugin = Assert<
+  IsAssignable<PluginResolvedProjectDeclaration, NonNullable<Plugin["projectDeclarations"]>[number]>
+>;
+
+type _DeclarationRejectsBothCodeAndResolver = AssertFalse<
+  IsAssignable<
+    PluginProjectDeclaration & { readonly resolveCode: () => string },
+    NonNullable<Plugin["projectDeclarations"]>[number]
+  >
+>;
 
 type _PluginDiagnosticOriginAcceptsAnExactSpan = Assert<
   IsAssignable<PluginOrigin, PluginDiagnosticOrigin>
@@ -1062,9 +1084,13 @@ test("analyzeProject consumes a pinned server root and emits its declared browse
 
   const serverFilename = join(root, "src/server-only.ts");
 
+  const serverTypeFilename = join(root, "src/server-answer.ts");
+
   const counterFilename = join(root, "hook-count.txt");
 
   const leaseObservationFilename = join(root, "lease-observation.json");
+
+  const declarationResolutionFilename = join(root, "declaration-resolution-count.txt");
 
   const id = "hesperia:plugin/analysis/answer";
 
@@ -1090,25 +1116,63 @@ test("analyzeProject consumes a pinned server root and emits its declared browse
     'export const answer = 42 as const;\nexport const serverSecret = "server-only-marker";',
   );
 
+  await writeFile(serverTypeFilename, "export const answer = 42 as const;\n");
+
   const config = `
+import { appendFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative } from "node:path";
 import { defineConfig, type Plugin, type ProjectTypeQueries } from "@hesperia/tooling";
 const appFilename = ${JSON.stringify(appFilename)};
 const serverFilename = ${JSON.stringify(serverFilename)};
+const serverTypeFilename = ${JSON.stringify(serverTypeFilename)};
 const counterFilename = ${JSON.stringify(counterFilename)};
 const leaseObservationFilename = ${JSON.stringify(leaseObservationFilename)};
+const declarationResolutionFilename = ${JSON.stringify(declarationResolutionFilename)};
 const id = ${JSON.stringify(id)};
+const relativeId = "hesperia:plugin/analysis/server-answer";
 const origin = { filename: ${JSON.stringify(join(root, "hesperia.config.ts"))}, start: 0, end: 0 };
 let retainedTypes: ProjectTypeQueries | undefined;
+let declarationResolutionCalls = 0;
 const plugin: Plugin = {
   name: "analysis",
-  projectSources: ["src/server-only.ts"],
-  projectDeclarations: [{ id, code: \`declare module "\${id}" { export const answer: number; }\`, origin }],
+  projectSources: ["src/server-only.ts", "src/server-answer.ts"],
+  projectDeclarations: [
+    { id, code: \`declare module "\${id}" { export const answer: number; }\`, origin },
+    {
+      id: relativeId,
+      origin,
+      resolveCode(context) {
+        declarationResolutionCalls += 1;
+        appendFileSync(declarationResolutionFilename, "resolved\\n");
+        if (!Object.isFrozen(context) || Object.getPrototypeOf(context) !== Object.prototype ||
+            Object.keys(context).sort().join(",") !== "filename,root" ||
+            context.root !== ${JSON.stringify(root)} || !isAbsolute(context.filename))
+          throw new Error("declaration resolver received an invalid context");
+        if (dirname(context.filename) !== join(context.root, ".hesperia", "plugin-project"))
+          throw new Error("declaration resolver did not receive its assigned filename");
+        const answerImport = relative(dirname(context.filename), serverTypeFilename)
+          .replaceAll("\\\\", "/")
+          .replace(/\\.ts$/u, "");
+        if (!answerImport.startsWith("../"))
+          throw new Error("declaration resolver did not compute a root-relative import");
+        Object.defineProperty(plugin.projectDeclarations![1], "id", { value: relativeId + "/mutated" });
+        return \`declare module "\${relativeId}" { export type ServerAnswer = typeof import("\${answerImport}").answer; export const retainedAnswer: ServerAnswer; }\`;
+      },
+    },
+  ],
   transformSource(input) {
     if (input.filename === serverFilename) throw new Error("server root entered browser transforms");
     if (input.filename !== appFilename) return undefined;
     const transformed = input.current.replace("const answer = 0;", "const answer = pluginAnswer;");
-    const code = \`import { answer as pluginAnswer } from "\${id}";\\n\${transformed}\`;
+    const code = \`import { answer as pluginAnswer } from "\${id}";
+import type { ServerAnswer } from "\${relativeId}";
+import { retainedAnswer } from "\${relativeId}";
+if (retainedAnswer !== 42) throw new Error("the assigned declaration ID did not retain its browser body");
+type Equal<Left, Right> = [Left] extends [Right] ? [Right] extends [Left] ? true : false : false;
+type Assert<Condition extends true> = Condition;
+type _ServerAnswerResolvesFromAssignedDeclaration = Assert<Equal<ServerAnswer, 42>>;
+\${transformed}\`;
     return {
       code,
       map: { version: 3, sources: [input.filename], sourcesContent: [input.current], names: [], mappings: ";AAAA" },
@@ -1116,6 +1180,8 @@ const plugin: Plugin = {
   },
   async analyzeProject(input) {
     retainedTypes = input.types;
+    if (declarationResolutionCalls !== 1)
+      throw new Error("the project declaration was not materialized exactly once for this snapshot");
     const captured = input.capturedSources.get(serverFilename);
     const checking = input.checkingSources.get(serverFilename);
     const sourceFile = await input.types.sourceFile("src/server-only.ts");
@@ -1130,7 +1196,10 @@ const plugin: Plugin = {
     try { count = Number(await (await import("node:fs/promises")).readFile(counterFilename, "utf8")); } catch {}
     await writeFile(counterFilename, String(count + 1));
     await writeFile(serverFilename, 'export const answer = 99 as const;\\nexport const serverSecret = "changed-during-build";');
-    return { browserModules: [{ id, code: \`export const answer = \${answer};\`, origin }] };
+    return { browserModules: [
+      { id, code: \`export const answer = \${answer};\`, origin },
+      { id: relativeId, code: "export const retainedAnswer = 42;", origin },
+    ] };
   },
 };
 const leaseProbe: Plugin = {
@@ -1162,6 +1231,8 @@ export default defineConfig({ target: { version: 1, runtime: "browser", profile:
 
   const build = await buildInProjectProcess(root, false);
 
+  expect(await readFile(declarationResolutionFilename, "utf8")).toBe("resolved\n");
+
   expect(JSON.parse(await readFile(leaseObservationFilename, "utf8"))).toStrictEqual({
     expiredChecker: "rejected",
     expiredSourceFile: "rejected",
@@ -1183,14 +1254,25 @@ export default defineConfig({ target: { version: 1, runtime: "browser", profile:
 
   expect(build.sources).toContain(serverFilename);
 
+  expect(build.sources).toContain(serverTypeFilename);
+
   expect(await readFile(counterFilename, "utf8")).toBe("1");
 
+  await rm(declarationResolutionFilename, { force: true });
+
   const wire = await editorInProjectProcess(root, new Map([[appFilename, authored]]));
+
+  expect(await readFile(declarationResolutionFilename, "utf8")).toBe("resolved\n");
 
   expect(wire.checkingRoots).toContainEqual({
     filename: serverFilename,
     source:
       'export const answer = 99 as const;\nexport const serverSecret = "changed-during-build";',
+  });
+
+  expect(wire.checkingRoots).toContainEqual({
+    filename: serverTypeFilename,
+    source: "export const answer = 42 as const;\n",
   });
 
   const prepared = hydratePluginEditor(wire);
@@ -1218,8 +1300,128 @@ export default defineConfig({ target: { version: 1, runtime: "browser", profile:
       kind: "resolved",
       source: "export const answer = 99;",
     });
+
+    expect(
+      prepared.resolution.resolve(appFilename, "hesperia:plugin/analysis/server-answer"),
+    ).toMatchObject({
+      kind: "resolved",
+      source: "export const retainedAnswer = 42;",
+    });
+
+    expect(await readFile(declarationResolutionFilename, "utf8")).toBe("resolved\n");
   } finally {
     await session.dispose();
+  }
+});
+
+test("project declaration resolvers reject thrown, malformed, and asynchronous results before analysis", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-project-declaration-resolver-errors-"));
+
+  roots.push(root);
+
+  await linkFrameworkPackages(root);
+
+  await writeBrowserStaticPage(root);
+
+  const id = "hesperia:plugin/declaration-resolver/error";
+  const callbackFilename = join(root, "declaration-callback.txt");
+  const analysisFilename = join(root, "analysis-hook.txt");
+  const originFilename = join(root, "hesperia.config.ts");
+  const emptyDeclarationCode = JSON.stringify(`declare module "${id}" {}`);
+  const scenarios = [
+    {
+      name: "throws",
+      declaration: `{ id, origin, resolveCode() { writeFileSync(callbackFilename, "called"); throw new Error("resolver sentinel"); } }`,
+      expected: `Plugin declaration-resolver project declaration ${id} resolveCode failed: resolver sentinel`,
+      callbackExpected: true,
+    },
+    {
+      name: "returns non-string text",
+      declaration: `{ id, origin, resolveCode() { writeFileSync(callbackFilename, "called"); return 42; } }`,
+      expected: `Plugin declaration-resolver project declaration code must be a string`,
+      callbackExpected: true,
+    },
+    {
+      name: "returns a promise",
+      declaration: `{ id, origin, resolveCode() { writeFileSync(callbackFilename, "called"); return Promise.resolve(${emptyDeclarationCode}); } }`,
+      expected: `Plugin declaration-resolver project declaration code must be a string`,
+      callbackExpected: true,
+    },
+    {
+      name: "returns a rejected promise",
+      declaration: `{ id, origin, resolveCode() { writeFileSync(callbackFilename, "called"); return Promise.reject(new Error("asynchronous resolver rejection")); } }`,
+      expected: `Plugin declaration-resolver project declaration code must be a string`,
+      callbackExpected: true,
+    },
+    {
+      name: "sets both code and resolver",
+      declaration: `{ id, origin, code: ${emptyDeclarationCode}, resolveCode() { writeFileSync(callbackFilename, "called"); return ${emptyDeclarationCode}; } }`,
+      expected:
+        "Plugin declaration-resolver projectDeclarations must contain IDs and exactly one of code or resolveCode",
+      callbackExpected: false,
+    },
+    {
+      name: "sets neither code nor resolver",
+      declaration: `{ id, origin }`,
+      expected:
+        "Plugin declaration-resolver projectDeclarations must contain IDs and exactly one of code or resolveCode",
+      callbackExpected: false,
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    await writeFile(
+      join(root, "app.tsx"),
+      `import { value } from "${id}"; export default function App() { return <html><head></head><body>{value}</body></html>; }`,
+    );
+    await writeFile(
+      originFilename,
+      `import { writeFileSync } from "node:fs";
+import { defineConfig, type Plugin } from "@hesperia/tooling";
+const id = ${JSON.stringify(id)};
+const callbackFilename = ${JSON.stringify(callbackFilename)};
+const analysisFilename = ${JSON.stringify(analysisFilename)};
+const origin = { filename: ${JSON.stringify(originFilename)}, start: 0, end: 0 };
+const declaration = ${scenario.declaration};
+const plugin: Plugin = {
+  name: "declaration-resolver",
+  projectDeclarations: [declaration],
+  analyzeProject() { writeFileSync(analysisFilename, "called"); return {}; },
+};
+export default defineConfig({ target: { version: 1, runtime: "browser", profile: "static" }, plugins: [plugin] });
+`,
+    );
+
+    await rm(callbackFilename, { force: true });
+
+    await rm(analysisFilename, { force: true });
+
+    let failure: unknown;
+
+    try {
+      await buildInProjectProcess(root, false);
+    } catch (error) {
+      failure = error;
+    }
+
+    expect(failure, scenario.name).toBeInstanceOf(Error);
+
+    const error = failure as {
+      readonly message?: string;
+      readonly diagnostics?: readonly { readonly message: string }[];
+      readonly cause?: unknown;
+    };
+    const messages = [
+      error.message,
+      ...(error.diagnostics?.map((diagnostic) => diagnostic.message) ?? []),
+      error.cause instanceof Error ? error.cause.message : undefined,
+    ].filter((message): message is string => message !== undefined);
+
+    expect(messages.join("\n"), scenario.name).toContain(scenario.expected);
+
+    expect(existsSync(callbackFilename), scenario.name).toBe(scenario.callbackExpected);
+
+    expect(existsSync(analysisFilename), scenario.name).toBe(false);
   }
 });
 
