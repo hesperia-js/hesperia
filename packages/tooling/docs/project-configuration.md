@@ -217,6 +217,50 @@ The importer, import span, import type, and captured file Blob are supplied to e
 
 `projectSources` adds captured TypeScript roots for server-side project analysis. These roots are type-checked and available through `analyzeProject`, but are not transformed, discovered, or emitted as browser modules. `projectDeclarations` declares stable private IDs before source transforms; `analyzeProject` receives authored and transformed source views plus bounded TypeScript query methods, then may return browser bodies for those IDs. Every returned body is checked for valid JavaScript, declared ownership, imports, and browser capabilities before the build can emit it. Keep query handles inside the hook: they expire when it settles, while returned bodies and evidence cross only as serializable data.
 
+### Resolve project declaration text
+
+Use `PluginProjectDeclaration` for static `code`, or
+`PluginResolvedProjectDeclaration` for a `resolveCode` callback. Keep the
+declaration's `id`, authored `origin`, and optional source `map` in either
+form. Set exactly one of `code` and `resolveCode`.
+
+Use `resolveCode` when declaration text needs a relative import from its
+assigned declaration file. Hesperia assigns the absolute `.d.ts` filename
+before it calls the resolver:
+
+```ts
+import { dirname, isAbsolute, relative, resolve } from "node:path";
+
+resolveCode: ({ root, filename }) => {
+  const typesFile = resolve(root, "src/api-types.d.ts");
+  const path = relative(dirname(filename), typesFile).replaceAll("\\", "/");
+  const specifier = path.startsWith(".") || isAbsolute(path) ? path : `./${path}`;
+
+  return `declare module "hesperia:plugin/example" {
+    export type Api = import(${JSON.stringify(specifier)}).ApiTypes;
+  }`;
+};
+```
+
+Add this callback to your existing declaration and keep its authored `origin`
+and optional `map`. `root` is the absolute project root. `filename` is the
+actual absolute `.d.ts` path assigned under `.hesperia/plugin-project`. Derive
+relative specifiers from it instead of hardcoding that generated directory or
+its filename token. The callback receives a frozen plain object with only
+these two fields.
+
+Hesperia calls `resolveCode` synchronously once each time it collects project
+declarations. The callback must return a string. Hesperia validates the
+resolved code, origin, and optional source map using the same rules as static
+declarations. It stores those values as plain snapshot data and does not retain
+the callback. A thrown exception or non-string result becomes a named plugin
+declaration error before TypeScript checking begins.
+
+Within a collected project revision, Hesperia reuses the captured declaration
+for checking and editor preparation. The callback never runs in browser code.
+This does not establish editor support for an unrelated source file outside
+that configured project snapshot.
+
 `transformSource` receives the authored text and current stage text. It can return transformed code, a source map, diagnostics, watched files or directories, and data for its own `generateStyles` hook. Source transforms do not erase errors in the original TypeScript: checking includes the authored source. The compiler discovers component identities after transforms; `generateStyles` can attach application or component ownership to generated CSS. `transformCss` receives imported stylesheets without assigning one component owner; generated styles retain their declared owner. It can return another source map. Maps should relate generated positions to the immediate input stage so Hesperia can chain them back to authored files. These generic style artifacts are prepared by the build; runtime activation depends on the CSS ownership integration.
 
 If the final source map shows a diagnostic range crossing into another file
