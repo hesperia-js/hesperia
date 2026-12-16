@@ -165,13 +165,15 @@ It therefore does not establish the actual body-completion timestamp, even in a
 final sample. Native body-size fields can also remain zero after `requestfinished`.
 Interpret these fields with request completion and any independent body evidence;
 the actual route's measured byte counts have no independent expected-body-size assertion.
-The held-parser control completes the document response while an external script
-blocks DOMContentLoaded. It waits for the server to retain the script response;
-the browser's request event alone does not establish server receipt. Both controls
-sample the browser clock, then wait for that clock to advance before releasing
-the held response. This preserves strict timestamp ordering when the browser
-reports coarse native times. These controls also check History API correlation and
-ignore unrelated documents. Console delivery and synchronous journaling can
+The held-parser control reads the complete document response while the server
+holds a parser-blocking script in the head. Before releasing the script, it
+checks the original URL, the document's `loading` state and the absence of a body.
+The recorded DOMContentLoaded timestamp is diagnostic. Firefox can report
+a nonzero value even before parsing finishes. Both controls sample the browser
+clock and wait for it to advance before releasing the response. They require
+DOMContentLoaded to start after the sample, even with coarse timestamps.
+These controls also check History API correlation and ignore unrelated documents.
+Console delivery and synchronous journaling can
 perturb timing; native timestamps help distinguish browser progress from later
 protocol receipt but do not measure browser CPU or explain missing capture.
 Browser and Node time origins are separate clocks. Their raw origins and monotonic

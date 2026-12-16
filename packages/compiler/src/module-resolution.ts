@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { absolutePathKey as pathKey } from "./utils.ts";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -188,8 +188,15 @@ export function canonicalModuleFilename(absolute: string): string {
     try {
       // Avoid a component-by-component walk only for an already canonical local path.
       if (realpathSync.native(absolute) === absolute) return absolute;
-    } catch {
-      // Let the existing lookup distinguish links and inaccessible or unsaved files.
+    } catch (error) {
+      // A dangling link also fails realpath. Only skip the second walk for an absent entry.
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+        try {
+          if (lstatSync(absolute, { throwIfNoEntry: false }) === undefined) return absolute;
+        } catch {
+          // Keep the regular resolver's behavior for inaccessible paths.
+        }
+      }
     }
   }
 
