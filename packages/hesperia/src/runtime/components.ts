@@ -428,7 +428,7 @@ const actualInstancesByOwner = new WeakMap<
   ComponentInstance<unknown, RuntimeServices>
 >();
 
-type ServerComponentResult = { readonly output: Rendered };
+type ServerComponentResult = { readonly output: Rendered; readonly asynchronous: boolean };
 const serverComponentResults = new WeakMap<object, { result?: ServerComponentResult }>();
 
 /** @internal Read the settled output of the actual server document component instance. */
@@ -3929,6 +3929,18 @@ export function restoreMappedProps(owner: Owner, value: unknown): unknown {
     : mapped.slots.values().next().value?.bodyValue;
 }
 
+/** @internal Only the registered asynchronous declaration may project an item range. */
+export function hasAsyncSlotDeclaration(descriptor: ComponentResumeDescriptor): boolean {
+  const entry = descriptor.definition && definitions.get(descriptor.definition);
+
+  return (
+    !!entry &&
+    entry.options.id === descriptor.componentId &&
+    entry.options.resume === descriptor.resume &&
+    entry.options.async === true
+  );
+}
+
 /** @internal Resolve a generated continuation from an actual compiled declaration. */
 export function componentResumeDescriptor(definition: Function): ComponentResumeDescriptor {
   const entry = definitions.get(definition);
@@ -4748,7 +4760,7 @@ function instantiateSharedComponent<Output, Context extends RuntimeServices>(
 
           owner.executingBody = false;
           owner.commitDeferred = false;
-          if (serverResult) serverResult.result = { output: value as Rendered };
+          if (serverResult) serverResult.result = { output: value as Rendered, asynchronous: true };
           return value;
         },
         (error: unknown) => {
@@ -4758,7 +4770,7 @@ function instantiateSharedComponent<Output, Context extends RuntimeServices>(
       );
     } else {
       owner.executingBody = false;
-      if (serverResult) serverResult.result = { output: output as Rendered };
+      if (serverResult) serverResult.result = { output: output as Rendered, asynchronous: false };
     }
 
     const instance = { owner, definition: prepared.definition, output, props, slots };

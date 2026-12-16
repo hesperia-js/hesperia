@@ -2,6 +2,7 @@ import { Owner, RenderFault, createOwnerStagingFactory, type RuntimeContext } fr
 import {
   createRuntimeRoot,
   claimedRangeOutput,
+  registerNativeLayoutRange,
   type MountOptions,
   type MountedApplication,
   type Rendered,
@@ -10,6 +11,7 @@ import {
 import {
   admitResumeComponentSourceUses,
   componentResumeDescriptor,
+  hasAsyncSlotDeclaration,
   runStructuralResumeFrame,
   readStructuralSiteBinding,
   restoreStructuralComponentOccurrence,
@@ -2891,6 +2893,10 @@ function prepareResumeTreeCore(
     }
   };
 
+  // A decoded native reference also populates logicalRanges. Only the component's
+  // own layout roster proves that the Host selected this slot for the response.
+  const bufferedReceipts = route?.componentOutputs ? new Set<string>() : undefined;
+
   const registerComponents = (incoming: readonly ComponentResumeRecord[]): void => {
     createOwners(incoming);
 
@@ -2910,7 +2916,21 @@ function prepareResumeTreeCore(
     }
 
     registerStructuralRegions(incoming);
-    for (const source of incoming) registerNativeSourceLayouts(source, source.nativeRanges ?? []);
+
+    for (const source of incoming) {
+      const ranges = source.nativeRanges ?? [];
+
+      registerNativeSourceLayouts(source, ranges);
+
+      if (bufferedReceipts) {
+        for (const range of ranges) {
+          if (bufferedReceipts.has(range.key))
+            return claimFault("A buffered native range has competing component receipts");
+
+          bufferedReceipts.add(range.key);
+        }
+      }
+    }
   };
 
   const registerStructuralSources = (sources: readonly StructuralSourceAddendum[]): void => {
@@ -2968,6 +2988,78 @@ function prepareResumeTreeCore(
     return candidates[0]!;
   };
 
+  const bufferedAliases = new Map<Owner, DocumentFragment>();
+  const bufferedSlots = new Set<Owner>();
+  const bufferedReturns = new Map<object, DocumentFragment>();
+
+  const bufferedSlot = (parent: Owner, slot: string, item: Owner) => {
+    const region = item.parent;
+    const component = components.get(item.identity);
+    const descriptor = component && definitions.get(component.componentId);
+
+    if (
+      !region ||
+      region.parent !== parent ||
+      region.identity !== parent.identity + "/" + slot ||
+      item.context !== context ||
+      region.context !== context ||
+      owners.get(parent.identity) !== parent ||
+      owners.get(region.identity) !== region ||
+      owners.get(item.identity) !== item ||
+      parent.context !== context ||
+      !descriptor
+    )
+      return claimFault("A buffered slot has another recorded Owner");
+
+    parent.assertActive();
+    region.assertActive();
+    item.assertActive();
+
+    const key = resumeNodeKey(region, slot);
+    const outer = claim.logicalRanges.get("child:" + key);
+
+    if (
+      !bufferedReceipts?.has(key) ||
+      !outer ||
+      outer.segments?.length !== 1 ||
+      claim.ranges.get("child:" + key)?.start !== outer.start ||
+      claim.ranges.get("child:" + key)?.end !== outer.end
+    )
+      return claimFault("A buffered slot has no exact parsed envelope");
+
+    const innerKey = resumeNodeKey(item, "region-output");
+    const inner = claim.logicalRanges.get("child:" + innerKey);
+    const physical = claim.ranges.get("child:" + innerKey);
+
+    if (
+      hasAsyncSlotDeclaration(descriptor) !== !!inner ||
+      !!physical !== !!inner ||
+      (inner &&
+        (inner.segments?.length !== 1 ||
+          !physical ||
+          physical.start !== inner.start ||
+          physical.end !== inner.end ||
+          outer.start.nextSibling !== inner.start ||
+          inner.end.nextSibling !== outer.end ||
+          inner.start.parentNode !== outer.start.parentNode))
+    )
+      return claimFault("A buffered item has no matching asynchronous range");
+
+    return { region, key, outer, innerKey, inner };
+  };
+
+  const checkBufferedChild = (owner: Owner, inner: ClaimRange, output: Rendered): void => {
+    const child = inner.start.nextSibling;
+
+    if (
+      !child ||
+      child !== output ||
+      inner.end.previousSibling !== child ||
+      componentOutputOrigins?.get(child) !== owner.identity
+    )
+      return claimFault("A buffered alias does not contain its exact settled child");
+  };
+
   const applyProjections = (): void => {
     for (; projectionCursor < projections.length; projectionCursor++) {
       const projection = projections[projectionCursor]!;
@@ -2975,6 +3067,32 @@ function prepareResumeTreeCore(
 
       if (!owner) return claimFault("A rendered reference has no recorded originating owner");
       const component = slotComponent(owner, projection.slot);
+
+      if (route?.componentOutputs && projection.slot.startsWith("component:")) {
+        const { inner, innerKey } = bufferedSlot(owner, projection.slot, component);
+
+        if (inner) {
+          const address = JSON.stringify([
+            snapshot.identity,
+            component.identity,
+            "child",
+            innerKey,
+          ]);
+          const alias = claimedRangeOutput(inner.start, inner.end, inner.segments);
+
+          if (
+            bufferedAliases.has(component) ||
+            claim.nativeViews.get(address) !== alias ||
+            projection.output !== alias ||
+            componentOutputOrigins?.get(alias) !== component.identity
+          )
+            return claimFault("A buffered slot alias has another item range");
+
+          // The alias is the original item range, never the settled component result.
+          bufferedAliases.set(component, alias);
+          continue;
+        }
+      }
 
       if (
         projectedOutputs.has(component.identity) &&
@@ -3013,14 +3131,77 @@ function prepareResumeTreeCore(
         resuming.delete(identity);
       }
 
-      resumed.add(identity);
       owner.executingBody = false;
       const output = projectedOutputs.has(identity) ? projectedOutputs.get(identity) : actualOutput;
 
+      if (bufferedAliases.has(owner) && !Object.is(actualOutput, output))
+        return claimFault("A buffered item did not resume its settled child");
+
+      const returned =
+        actualOutput && typeof actualOutput === "object"
+          ? bufferedReturns.get(actualOutput)
+          : undefined;
+
+      if (returned && output !== returned)
+        return claimFault("A buffered component returned another slot envelope");
+
+      resumed.add(identity);
       outputs.set(identity, output);
       return output;
     };
-    claim.componentSlot = (owner, slot) => claim.resume(slotComponent(owner, slot).identity);
+
+    claim.componentSlot = (owner, slot) => {
+      const item = slotComponent(owner, slot);
+
+      if (!route?.componentOutputs || !slot.startsWith("component:"))
+        return claim.resume(item.identity);
+
+      const { region, key, outer, innerKey, inner } = bufferedSlot(owner, slot, item);
+
+      if (bufferedSlots.has(region))
+        return claimFault("A buffered slot was claimed more than once");
+
+      const range = claimRange(region, "child", key);
+
+      if (range !== outer) return claimFault("A buffered slot changed its range");
+
+      const view = claimedRangeOutput(range.start, range.end, range.segments);
+      const output = claim.resume(item.identity);
+      let part = output;
+
+      if (inner) {
+        const itemRange = claimRange(item, "child", innerKey);
+
+        if (itemRange !== inner) return claimFault("A buffered item changed its range");
+
+        const alias = claimedRangeOutput(inner.start, inner.end, inner.segments);
+        const captured = bufferedAliases.get(item);
+        const address = JSON.stringify([snapshot.identity, item.identity, "child", innerKey]);
+
+        if (claim.nativeViews.has(address) && captured !== alias)
+          return claimFault("A buffered item lost its captured range");
+
+        if (captured) checkBufferedChild(item, inner, output);
+
+        registerNativeLayoutRange(
+          item,
+          alias,
+          alias,
+          [output],
+          innerKey,
+          undefined,
+          inner.segments,
+        );
+        bufferedReturns.set(alias, view);
+        part = alias;
+      }
+
+      registerNativeLayoutRange(region, view, view, [part], key, undefined, range.segments);
+      bufferedSlots.add(region);
+      bufferedReturns.set(view, view);
+      return view;
+    };
+
     claim.nativeOwner = (parent, identity) => {
       if (
         owners.get(parent.identity) !== parent ||
@@ -3278,6 +3459,10 @@ function prepareResumeTreeCore(
         return owners.get(component.owner)!;
       });
 
+      for (const item of bufferedAliases.keys())
+        if (!item.parent || !bufferedSlots.has(item.parent))
+          return claimFault("A buffered alias has no claimed component slot");
+
       if (claim.progressive || claim.asyncBoundariesRequired) {
         if (hasUnconsumedAsyncBoundaries(claim))
           return claimFault("A route claim has unconsumed async-boundary hosts");
@@ -3467,6 +3652,9 @@ function prepareResumeTreeCore(
 
         const captured = route?.componentOutputs?.();
 
+        if (captured === undefined && bufferedAliases.size)
+          return claimFault("A buffered alias has no settled component output roster");
+
         if (captured !== undefined) {
           const rows = progressiveRawSequence(captured);
 
@@ -3486,6 +3674,15 @@ function prepareResumeTreeCore(
               return claimFault("A complete route output has another component identity");
 
             const output = renderedOutput(entry.output, new Set(), owner);
+
+            if (bufferedAliases.has(owner)) {
+              const key = resumeNodeKey(owner, "region-output");
+              const inner = claim.logicalRanges.get("child:" + key);
+
+              if (!inner) return claimFault("A buffered alias lost its item range");
+
+              checkBufferedChild(owner, inner, output);
+            }
 
             if (
               projectedOutputs.has(record.owner) &&
