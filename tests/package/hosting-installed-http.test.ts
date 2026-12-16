@@ -27,7 +27,7 @@ import {
   type N22DriftReceiptSelection,
   type SetupGuard,
 } from "./admitted-consumer.ts";
-import { createReadStream } from "node:fs";
+import { createReadStream, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import {
   copyFile,
@@ -94,6 +94,16 @@ const privateFileOperations = new Set<Promise<unknown>>();
 let installedWorkspace: string | undefined;
 
 const retainedWorkerdApplications = new Set<string>();
+const retainedWindowsCarrierApplications = new Set<string>();
+const windowsCarrierDriver = "windows-native-carrier-identity.mjs";
+
+type WindowsCarrierArchive = {
+  readonly packagePath: string;
+  readonly archive: string;
+  readonly sha256: string;
+};
+
+let windowsCarrierArchives: readonly WindowsCarrierArchive[] | undefined;
 
 let installedModuleRoot: string | undefined;
 
@@ -1278,6 +1288,12 @@ afterAll(
           throw new Error(
             "Retained installed Workerd applications: " +
               [...retainedWorkerdApplications].join(", "),
+          );
+
+        if (retainedWindowsCarrierApplications.size > 0)
+          throw new Error(
+            "Retained installed Windows carrier applications: " +
+              [...retainedWindowsCarrierApplications].join(", "),
           );
 
         if (installedWorkspace) await rm(installedWorkspace, { recursive: true, force: true });
@@ -6393,6 +6409,23 @@ async function createInstalledWorkspace(setup: {
       hosting: await pack(workspace, resolve(packageRoot, "packages/hosting"), setup),
       tooling: await pack(workspace, resolve(packageRoot, "packages/tooling"), setup),
     };
+    const carrierArchives =
+      process.platform === "win32"
+        ? await guardedOperation(setup, () =>
+            Promise.all(
+              (
+                [
+                  ["hesperia", tarballs.hesperia],
+                  ["@hesperia/hosting", tarballs.hosting],
+                ] as const
+              ).map(async ([packagePath, archive]) => ({
+                packagePath,
+                archive,
+                sha256: sha256(await readFile(archive)),
+              })),
+            ),
+          )
+        : undefined;
     const aeolia = await readAeoliaInstallSpec();
     const reviewed = await guardedOperation(setup, async () =>
       realpath(await previewArchive(packageRoot, aeolia.dependency)),
@@ -6533,8 +6566,10 @@ async function createInstalledWorkspace(setup: {
 
     assertSetupActive(setup.signal, setup.deadlineAt);
 
+    windowsCarrierArchives = carrierArchives;
     return workspace;
   } catch (cause) {
+    windowsCarrierArchives = undefined;
     installedWorkspace = undefined;
     installedModuleRoot = undefined;
     await rm(workspace, { recursive: true, force: true });
@@ -8810,6 +8845,236 @@ if (!anyAdmissionRequested) {
       120_000,
     );
   }
+}
+
+async function stageDistinctWindowsCarrierPackage(
+  workspace: string,
+  consumer: string,
+  pin: WindowsCarrierArchive,
+  setup: SetupGuard,
+): Promise<void> {
+  const original = join(workspace, "node_modules", pin.packagePath);
+  const destination = join(consumer, "node_modules", pin.packagePath);
+  const originalArchive = await guardedOperation(setup, () => readFile(pin.archive));
+
+  expect(sha256(originalArchive)).toBe(pin.sha256);
+  const archive = join(consumer, basename(pin.archive));
+
+  await guardedOperation(setup, () => mkdir(consumer, { recursive: true }));
+  await guardedOperation(setup, () => writeFile(archive, originalArchive, { flag: "wx" }));
+  const archiveArgument = "./" + basename(archive);
+  const runTar = (...args: string[]) =>
+    runCommand(["tar", ...args], dirname(archive), commandTimeoutMs, setup);
+  const archiveDigest = async () => sha256(await guardedOperation(setup, () => readFile(archive)));
+
+  expect(await archiveDigest()).toBe(pin.sha256);
+  const listing = await runTar("-tvf", archiveArgument);
+  const files = new Set<string>();
+  const entries = new Set<string>();
+
+  for (const line of listing.stdout.trimEnd().split(/\r?\n/u)) {
+    const member = /^([-d])\S+.* (package\/[\w./-]*)$/u.exec(line);
+
+    if (!member) throw new Error("Windows carrier archive contains a nonregular member");
+
+    const relativePath = member[2]!.slice("package/".length).replace(/\/$/u, "");
+
+    if (!relativePath && member[1] === "d") continue;
+
+    const segments = relativePath.split("/");
+    const key = relativePath.toLowerCase();
+
+    if (
+      entries.has(key) ||
+      segments.some(
+        (segment) =>
+          !segment ||
+          segment.endsWith(".") ||
+          /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu.test(segment),
+      )
+    )
+      throw new Error("Windows carrier archive contains an ambiguous package path");
+
+    entries.add(key);
+    if (member[1] === "-") files.add(relativePath);
+  }
+
+  if (!files.has("package.json")) throw new Error("Windows carrier archive has no manifest");
+
+  await guardedOperation(setup, () => mkdir(destination, { recursive: true }));
+  await runTar("-xf", archiveArgument, "--strip-components", "1", "-C", destination);
+  expect(await archiveDigest()).toBe(pin.sha256);
+
+  let found = 0;
+
+  async function compareDirectory(source: string, target: string): Promise<void> {
+    const sourceInfo = await guardedOperation(setup, () => lstat(source, { bigint: true }));
+    const targetInfo = await guardedOperation(setup, () => lstat(target, { bigint: true }));
+
+    if (
+      !sourceInfo.isDirectory() ||
+      !targetInfo.isDirectory() ||
+      sourceInfo.ino <= 0n ||
+      targetInfo.ino <= 0n ||
+      (sourceInfo.dev === targetInfo.dev && sourceInfo.ino === targetInfo.ino)
+    )
+      throw new Error("Windows carrier packages do not have distinct physical directories");
+
+    const names = await guardedOperation(setup, () => readdir(source));
+
+    expect((await guardedOperation(setup, () => readdir(target))).sort()).toEqual(names.sort());
+
+    for (const name of names) {
+      const sourcePath = join(source, name);
+      const targetPath = join(target, name);
+      const [sourceFile, targetFile] = await guardedOperation(setup, () =>
+        Promise.all([lstat(sourcePath, { bigint: true }), lstat(targetPath, { bigint: true })]),
+      );
+
+      if (sourceFile.isDirectory() && targetFile.isDirectory()) {
+        await compareDirectory(sourcePath, targetPath);
+        continue;
+      }
+
+      if (
+        !sourceFile.isFile() ||
+        !targetFile.isFile() ||
+        sourceFile.ino <= 0n ||
+        targetFile.ino <= 0n ||
+        (sourceFile.dev === targetFile.dev && sourceFile.ino === targetFile.ino) ||
+        !files.has(relative(original, sourcePath).replaceAll("\\", "/"))
+      )
+        throw new Error("Windows carrier archives do not match distinct physical installed files");
+
+      const [sourceBytes, targetBytes] = await guardedOperation(setup, () =>
+        Promise.all([readFile(sourcePath), readFile(targetPath)]),
+      );
+
+      expect(sourceBytes.equals(targetBytes)).toBe(true);
+      found++;
+    }
+  }
+
+  await compareDirectory(original, destination);
+  expect(found).toBe(files.size);
+}
+
+if (!anyAdmissionRequested) {
+  test.skipIf(process.platform !== "win32")(
+    "packed Windows carrier admits the same installation and refuses a distinct byte-identical installation",
+    async () => {
+      const setup = createSetupGuard(210_000);
+      const workspace = await getInstalledWorkspace();
+
+      if (!windowsCarrierArchives)
+        throw new Error("The packed Windows carrier control requires its original archive pins");
+
+      const scratch = await guardedOperation(setup, async () => {
+        const directory = await mkdtemp(join(workspace, "carrier-proof-"));
+
+        retainedWindowsCarrierApplications.add(directory);
+        return directory;
+      });
+      const canonicalScratch = realpathSync.native(scratch);
+      const secondConsumer = join(canonicalScratch, "distinct-consumer");
+      const canonicalDriver = join(canonicalScratch, windowsCarrierDriver);
+      const secondDriver = join(secondConsumer, windowsCarrierDriver);
+      const build = join(canonicalScratch, "application", ".hesperia", "build");
+      const invoke = async (
+        driver: string,
+        mode: string,
+        argument: string,
+        installedRoot = workspace,
+      ) => {
+        const result = await runCommand(
+          [process.execPath, driver, mode, argument, installedRoot],
+          dirname(driver),
+          90_000,
+          setup,
+        );
+        const lines = result.stdout.trimEnd().split(/\r?\n/u);
+        const receipt = lines.at(-1);
+
+        if (!receipt) throw new Error("The Windows carrier control returned no receipt");
+
+        return JSON.parse(receipt) as {
+          readonly windowsCarrier: string;
+          readonly samePhysicalPackage?: boolean;
+          readonly buildIdentity?: string;
+          readonly alternateScratch?: string;
+        };
+      };
+
+      await guardedOperation(setup, () =>
+        copyFile(join(import.meta.dir, "fixtures", windowsCarrierDriver), canonicalDriver),
+      );
+      const tsconfig = join(scratch, "tsconfig.carrier-control.json");
+
+      await guardedOperation(setup, () =>
+        writeFile(
+          tsconfig,
+          JSON.stringify({
+            extends: join(workspace, "h3-bun-native-consumer-tsconfig.json"),
+            files: [windowsCarrierDriver],
+          }),
+          { flag: "wx" },
+        ),
+      );
+      await runCommand(
+        [
+          process.execPath,
+          join(workspace, "node_modules", "typescript", "bin", "tsc"),
+          "--project",
+          tsconfig,
+        ],
+        scratch,
+        commandTimeoutMs,
+        setup,
+      );
+
+      const alias = await invoke(canonicalDriver, "locate-alias", canonicalScratch);
+
+      if (alias.windowsCarrier !== "explicit-short-path" || !alias.alternateScratch)
+        throw new Error("The Windows carrier control did not obtain a verified short path");
+
+      expect(
+        await invoke(
+          join(alias.alternateScratch, windowsCarrierDriver),
+          "prepare",
+          join(alias.alternateScratch, "application"),
+        ),
+      ).toEqual({ windowsCarrier: "prepared" });
+      const same = await invoke(canonicalDriver, "observe-same", build);
+
+      expect(same).toEqual({
+        windowsCarrier: "observed",
+        samePhysicalPackage: true,
+        buildIdentity: expect.any(String),
+      });
+      expect(await invoke(canonicalDriver, "serve", build)).toEqual({
+        windowsCarrier: "mounted-and-closed",
+        buildIdentity: same.buildIdentity,
+      });
+
+      for (const pin of windowsCarrierArchives)
+        await stageDistinctWindowsCarrierPackage(workspace, secondConsumer, pin, setup);
+
+      await guardedOperation(setup, () => copyFile(canonicalDriver, secondDriver));
+      expect(await invoke(secondDriver, "observe-distinct", build, secondConsumer)).toEqual({
+        windowsCarrier: "observed",
+        samePhysicalPackage: false,
+        buildIdentity: same.buildIdentity,
+      });
+      expect(await invoke(secondDriver, "refuse", build, secondConsumer)).toEqual({
+        windowsCarrier: "distinct-installation-refused",
+        buildIdentity: same.buildIdentity,
+      });
+
+      retainedWindowsCarrierApplications.delete(scratch);
+      applicationDirectories.push(scratch);
+    },
+    240_000,
+  );
 }
 
 async function runInstalledQueryResult(observed: boolean) {

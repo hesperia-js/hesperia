@@ -2865,7 +2865,7 @@ async function runOrdinaryGeneratedFeedMetadataOwner(): Promise<void> {
     "export let componentRuns = 0;",
     "export let metadataEvents: string[] = [];",
     "",
-    "export default async function App(props: Component.Props<{ channel: string }>) {",
+    "export default function App(props: Component.Props<{ channel: string }>) {",
     "  componentRuns++;",
     "  const feed = " + feedExpression + ";",
     "  const otherFeed = " + feedExpression + ";",

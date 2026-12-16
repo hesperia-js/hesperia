@@ -713,9 +713,10 @@ export default defineConfig({
 `,
       );
 
-      const refusal = await captureRejection(prepareBuild(root));
+      const projectApi = await import("@hesperia/tooling");
+      const refusal = await captureRejection(projectApi.prepareBuild(root));
 
-      expect(refusal, scenario.name).toBeInstanceOf(ProjectError);
+      expect(refusal, scenario.name).toBeInstanceOf(projectApi.ProjectError);
 
       const errors = (refusal as ProjectError).diagnostics.filter(
         (diagnostic) => diagnostic.severity === "error",

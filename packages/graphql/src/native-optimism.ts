@@ -1314,6 +1314,7 @@ interface CarrierOperation<Input, Result> {
   readonly reject: (reason?: unknown) => void;
   state: "prepared" | "starting" | "dispatching" | "dispatched" | "unacknowledged" | "settled";
   actualStarted: boolean;
+  targetRefusal: TypeError | undefined;
   protocolFailure: { readonly cause: unknown } | undefined;
   actual?: Promise<Result>;
   retirement: ReturnType<typeof createDeferred<void>> | undefined;
@@ -2067,7 +2068,9 @@ export function createGraphQLNativeOptimismWriter<
 
   let nextOperation = 0;
   let registered = false;
-  let validateTarget: ((key: string) => void) | undefined;
+  let validateTarget:
+    | ((key: string, operation?: CarrierOperation<Input, Result>) => void)
+    | undefined;
   let registeredGraphId: Graph["id"] | undefined;
   let registeredAssertCurrent: (() => void) | undefined;
   let registeredScope: NativeOptimisticQueryEnrollment | undefined;
@@ -2083,9 +2086,10 @@ export function createGraphQLNativeOptimismWriter<
 
   const selectCarrier = (carrier: GraphQLNativeOptimismCarrier): QueryInput<Query> => {
     const operation = operationFor(carrier);
+    const validate = validateTarget;
 
     if (
-      !validateTarget ||
+      !validate ||
       (operation.state !== "starting" && operation.state !== "settled") ||
       selectedTargets.has(query.key)
     )
@@ -2093,7 +2097,10 @@ export function createGraphQLNativeOptimismWriter<
 
     // The SDK calls the frozen effect selector immediately before the Query key
     // at both prediction and refresh. Consume the selection before authored code.
-    selectedTargets.set(query.key, { input: operation.queryInput, validate: validateTarget });
+    selectedTargets.set(query.key, {
+      input: operation.queryInput,
+      validate: (key) => validate(key, operation),
+    });
 
     return operation.queryInput as QueryInput<Query>;
   };
@@ -2529,15 +2536,21 @@ export function createGraphQLNativeOptimismWriter<
 
       // A resumed caller wraps the Store's value. The SDK checks the physical
       // Store without acquiring another caller or creating a missing key.
-      validateTarget = (key) => {
+      validateTarget = (key, operation) => {
         if (
           key !== enrolledKey ||
           store.key !== enrolledKey ||
           store.graph !== graph.id ||
           store.value !== enrolledValue ||
           !lifetime.isCurrent()
-        )
-          throw new TypeError("Native optimism lost the enrolled Query Store");
+        ) {
+          const cause = new TypeError("Native optimism lost the enrolled Query Store");
+
+          if (key !== enrolledKey && operation?.state === "starting")
+            operation.targetRefusal = cause;
+
+          throw cause;
+        }
       };
       validateTarget(store.key);
       registeredGraphId = graph.id;
@@ -2605,6 +2618,7 @@ export function createGraphQLNativeOptimismWriter<
           reject: deferred.reject,
           state: "prepared",
           actualStarted: false,
+          targetRefusal: undefined,
           actual: undefined,
           protocolFailure: undefined,
           retirement: undefined,
@@ -2710,9 +2724,17 @@ export function createGraphQLNativeOptimismWriter<
               observeNativeHandle(operation, raw);
               void raw.catch((cause: unknown) => rejectBeforeDispatch(operation, cause));
             } catch (cause) {
-              // A throwing issuer supplies no completion for work it may already have started.
-              operation.protocolFailure = Object.freeze({ cause });
-              operation.retirement?.reject(cause);
+              // Only our own effect-key refusal proves that this carrier never reached dispatch.
+              if (
+                !operation.targetRefusal ||
+                operation.targetRefusal !== cause ||
+                operation.state !== "starting" ||
+                operation.actualStarted
+              ) {
+                operation.protocolFailure = Object.freeze({ cause });
+                operation.retirement?.reject(cause);
+              }
+
               rejectBeforeDispatch(operation, cause);
               completeNativeIssuance(operation);
 

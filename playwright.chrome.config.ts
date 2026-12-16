@@ -1,6 +1,6 @@
 import { isAbsolute } from "node:path";
 import { defineConfig, devices } from "@playwright/test";
-import base from "./playwright.config";
+import base from "./playwright.config.ts";
 
 const executablePath = process.env.HESPERIA_CHROME_EXECUTABLE_PATH;
 

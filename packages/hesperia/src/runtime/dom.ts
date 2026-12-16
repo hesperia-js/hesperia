@@ -712,7 +712,14 @@ export function bindNativeMetadataOwnerOverride(
   };
 
   subtreeOwner.onRelease(release);
-  if (scopeOwner.isDispatchEligible()) refreshMetadataProjection(scopeOwner);
+
+  // Routed startup binds the outlet before installing the shell into an empty Document.
+  const awaitingShell =
+    scopeOwner.state === "building" &&
+    scopeOwner.context.container === scopeOwner.context.document &&
+    scopeOwner.context.document.documentElement === null;
+
+  if (!awaitingShell && scopeOwner.isDispatchEligible()) refreshMetadataProjection(scopeOwner);
 
   return release;
 }

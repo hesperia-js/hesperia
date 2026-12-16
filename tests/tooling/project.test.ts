@@ -2333,9 +2333,13 @@ describe("project commands", () => {
     await writeFile(asset, retained);
     await writeFile(join(root, filename), config);
 
-    const error = await captureRejection(prepareBuild(root));
+    const projectApi =
+      filename === "hesperia.config.ts"
+        ? await import("@hesperia/tooling")
+        : { prepareBuild, ProjectError };
+    const error = await captureRejection(projectApi.prepareBuild(root));
 
-    expect(error).toBeInstanceOf(ProjectError);
+    expect(error).toBeInstanceOf(projectApi.ProjectError);
     expect((error as ProjectError).message).toContain(
       "Production builds require an explicit target",
     );
