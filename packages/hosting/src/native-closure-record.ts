@@ -78,6 +78,7 @@ import {
   validateNativePairedModuleClosure,
   readNativeStaticInputFactoryValue,
   readNativeStaticPlanModuleValue,
+  type VerifiedBunRuntimeImport,
   type NativeStaticRouteHeaderCaptureV1,
   type NativeStaticLoadCaptureV1,
 } from "./native-module-closure.ts";
@@ -169,9 +170,12 @@ export async function verifyOrdinaryNativeClosureRecords(
   policy: NativeTargetPolicyV1,
   expectedBuildIdentity: string,
   browserCapture: NativeClosureBrowserCapture,
-  closureRead: OrdinaryNativeClosureRead,
-): Promise<ClosedClosureBindingsV1> {
-  const verified = await verifyNativeClosureRecordsCore(
+  closureRead: OrdinaryNativeClosureRead | undefined,
+): Promise<{
+  readonly closureBindings: ClosedClosureBindingsV1;
+  readonly bunRuntimeImport?: VerifiedBunRuntimeImport;
+}> {
+  return verifyNativeClosureRecordsCore(
     files,
     framework,
     policy,
@@ -180,8 +184,6 @@ export async function verifyOrdinaryNativeClosureRecords(
     false,
     closureRead,
   );
-
-  return verified.closureBindings;
 }
 
 /** Private adapter setup reconstructed from the verified build binding. @internal */
@@ -313,6 +315,7 @@ async function verifyNativeClosureRecordsCore(
 ): Promise<{
   readonly closureBindings: ClosedClosureBindingsV1;
   readonly paired?: VerifiedNativePairedClosureV1;
+  readonly bunRuntimeImport?: VerifiedBunRuntimeImport;
 }> {
   const bytes = files.get(evidencePath);
 
@@ -611,7 +614,10 @@ async function verifyNativeClosureRecordsCore(
     if (selection || staticProviderSelection)
       throw new TypeError("Paired Workerd closure requires the paired verifier");
 
-    return Object.freeze({ closureBindings: reconstructed });
+    return Object.freeze({
+      closureBindings: reconstructed,
+      ...(outputs.bunRuntimeImport ? { bunRuntimeImport: outputs.bunRuntimeImport } : {}),
+    });
   }
 
   const role = outputs.nativeSourceEmission.final.joint?.roles[1];

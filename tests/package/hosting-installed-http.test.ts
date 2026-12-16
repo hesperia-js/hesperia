@@ -701,6 +701,11 @@ const h3NodeResolutionWitnessSource = [
   'const hostingEntry = import.meta.resolve("@hesperia/hosting/h3/node");',
   'const h3Entry = import.meta.resolve("h3");',
   'const rootProvider = import.meta.resolve("srvx/node");',
+  "for (const issuer of [h3Entry, hostingEntry]) {",
+  '  const filename = new URL(issuer).pathname.split("/").at(-1);',
+  '  if (!filename || import.meta.resolve("./" + filename, issuer) !== issuer)',
+  '    throw new Error("H3 provider resolution did not use the selected issuer");',
+  "}",
   'const h3Provider = import.meta.resolve("srvx/node", h3Entry);',
   'const hostingProvider = import.meta.resolve("srvx/node", hostingEntry);',
   "const entries = await Promise.all([",
@@ -723,7 +728,7 @@ const h3NodeResolutionWitnessSource = [
   "  expectedRoot,",
   "  entries,",
   "  providerAssociation,",
-  '}) + "\n");',
+  '}) + "\\n");',
 ].join("\n");
 
 function createSetupGuard(
@@ -6843,6 +6848,30 @@ test(
 
     expect(serving.hosting.standaloneMountURL).toBe("/dashboard");
 
+    const recordPath = join(application, ".hesperia", "build", "hesperia-build.json");
+    const legacyRecord = await guardedOperation(privateTestGuard, () => readFile(recordPath));
+    const { assetDirectory } = JSON.parse(legacyRecord.toString("utf8")) as {
+      readonly assetDirectory: string;
+    };
+    const preloadBytes = await guardedOperation(privateTestGuard, () =>
+      readFile(
+        join(hostingFixtures, "v1-capture-http", assetDirectory, "browser-module-preloads.json"),
+      ),
+    );
+    const preload = serving.hosting.assets.find(
+      (asset) => asset.path === "/assets/browser-module-preloads.json",
+    );
+
+    expect(preload?.sha256).toBe(sha256(preloadBytes));
+
+    const manifest = JSON.parse(preloadBytes.toString("utf8")) as {
+      readonly version: number;
+      readonly imports: Readonly<Record<string, readonly string[]>>;
+    };
+
+    expect(manifest.version).toBe(2);
+    expect(manifest.imports).toBeDefined();
+
     const mounts = [
       { url: serving.rootURL, mount: "", path: "/early" },
       { url: serving.dashboardURL, mount: "/dashboard", path: "/dashboard/early" },
@@ -6872,7 +6901,7 @@ test(
       };
 
       expect(await wrapper.text()).toContain(
-        `await start(${JSON.stringify(fixture.mount || "/")}, ${JSON.stringify(generatedAssets)});`,
+        `await start(${JSON.stringify(fixture.mount || "/")}, ${JSON.stringify(generatedAssets)}, ${JSON.stringify(manifest.imports)});`,
       );
 
       for (const asset of serving.hosting.assets) {
@@ -6951,18 +6980,73 @@ test(
       }
     }
 
-    const previewCommand = [
-      process.execPath,
-      join(getInstalledModuleRoot(), "node_modules", "@hesperia", "tooling", "dist", "cli.js"),
-      "preview",
-      "--port",
-      "0",
-    ];
+    const cli = join(
+      getInstalledModuleRoot(),
+      "node_modules",
+      "@hesperia",
+      "tooling",
+      "dist",
+      "cli.js",
+    );
+    const previewCommand = [process.execPath, cli, "preview", "--port", "0"];
 
     if (admittedConsumer) await assertNoLocalNodeModules(workspace, application);
+    await expect(
+      run(application, [cli, "preview", "--port", "0"], admittedConsumer),
+    ).rejects.toThrow(
+      "failed (1)\n\nmissing-production-target: This legacy targetless build requires an explicit production target and a rebuild before preview.",
+    );
+    const afterRefusal = await guardedOperation(privateTestGuard, () => readFile(recordPath));
+
+    expect(afterRefusal).toEqual(legacyRecord);
+
+    await writeTestFile(
+      join(application, "src/routes/+route.ts"),
+      `import { route } from "hesperia/routing";
+const guard = () => true;
+export default route({ guard, render: {
+  clientRender: "required", ssr: "forbidden", stream: "forbidden",
+  ssg: "forbidden", hydration: "forbidden",
+} });`,
+    );
+    await expect(run(application, [cli, "build"], admittedConsumer)).rejects.toThrow(
+      "failed (1)\n\nThe legacy production record cannot be retained by this publication format; replacement was refused",
+    );
+
+    const retained = await guardedOperation(privateTestGuard, () => readFile(recordPath));
+
+    expect(retained).toEqual(legacyRecord);
+
+    const legacyAssets = join(application, ".hesperia", "build", assetDirectory);
+
+    for (const asset of serving.hosting.assets) {
+      const bytes = await guardedOperation(privateTestGuard, () =>
+        readFile(join(legacyAssets, asset.path.slice("/assets/".length))),
+      );
+
+      expect(sha256(bytes)).toBe(asset.sha256);
+    }
+
+    const targeted = join(workspace, "targeted hosted app");
+
+    applicationDirectories.push(targeted);
+    await createTestDirectory(targeted);
+
+    for (const path of ["app.tsx", "app.css", "hesperia.config.json"]) {
+      await copyTestFile(join(application, path), join(targeted, path));
+    }
+
+    await guardedOperation(privateTestGuard, () =>
+      cp(join(application, "src"), join(targeted, "src"), { recursive: true }),
+    );
+
+    if (admittedConsumer) await assertNoLocalNodeModules(workspace, targeted);
+    await run(targeted, [cli, "build"], admittedConsumer);
+
+    if (admittedConsumer) await assertNoLocalNodeModules(workspace, targeted);
     const preview = admittedConsumer
-      ? await spawnAdmittedResidentProcess(previewCommand, application, admittedConsumer)
-      : Bun.spawn(previewCommand, { cwd: application, stdout: "pipe", stderr: "pipe" });
+      ? await spawnAdmittedResidentProcess(previewCommand, targeted, admittedConsumer)
+      : Bun.spawn(previewCommand, { cwd: targeted, stdout: "pipe", stderr: "pipe" });
 
     previews.push(preview);
 
@@ -7344,11 +7428,32 @@ interface ElysiaNativeCloseResult {
   readonly returnedObserved: boolean;
   readonly heldStatus: number | null;
   readonly heldIncludesMarker: boolean;
+  readonly heldFailure?: {
+    readonly outcome: string;
+    readonly status: number | null;
+    readonly contentType: string | null;
+    readonly bodyPrefix: string | null;
+    readonly messages: readonly string[];
+    readonly nativeErrors: readonly string[];
+  };
   readonly stopStatus?: string;
   readonly closeStatus?: string;
   readonly cachedClosePromise?: boolean;
   readonly serverStopped: boolean;
   readonly onStopObserved: boolean;
+  readonly freshConnectionRefused: boolean;
+}
+
+interface ElysiaFailureReport {
+  readonly status: number;
+  readonly contentType: string | null;
+  readonly nativeErrorCount: number;
+  readonly cachedClosePromise: boolean;
+  readonly closeStatus: "fulfilled" | "rejected" | "pending";
+  readonly closeMessages: readonly string[];
+  readonly serverStopped: boolean;
+  readonly onStopObserved: boolean;
+  readonly applicationServerCleared: boolean;
   readonly freshConnectionRefused: boolean;
 }
 
@@ -7382,14 +7487,18 @@ interface ElysiaNativeResult {
   };
   readonly applicationClose: ElysiaNativeCloseResult;
   readonly hostingClose: ElysiaNativeCloseResult;
-  readonly hostFailure: {
-    readonly status: number;
+  readonly authoredFailure: ElysiaFailureReport & {
+    readonly genericErrorBody: boolean;
+    readonly authoredCauseLeaked: boolean;
+  };
+  readonly hostFailure: ElysiaFailureReport & {
+    readonly nativeHandlerObserved: boolean;
+    readonly responseIncludesCause: boolean;
+  };
+  readonly cleanupFailure: ElysiaFailureReport & {
     readonly nativeHandlerObserved: boolean;
     readonly cleanupFailureRetained: boolean;
-    readonly closeStatus: string;
-    readonly serverStopped: boolean;
-    readonly onStopObserved: boolean;
-    readonly freshConnectionRefused: boolean;
+    readonly responseIncludesCause: boolean;
   };
   readonly progressive: {
     readonly status: number;
@@ -7469,6 +7578,25 @@ test(
       },
     });
 
+    if (result.hostingClose.heldFailure) {
+      console.error(
+        "Installed Elysia held response during Hosting close",
+        JSON.stringify({
+          held: result.hostingClose.heldFailure,
+          progressive: {
+            status: result.progressive.status,
+            frame: result.progressive.frame,
+            closeStatus: result.progressive.closeStatus,
+          },
+          cancellation: {
+            returnedObserved: result.cancellation.returnedObserved,
+            requestSignalAborted: result.cancellation.requestSignalAborted,
+            closeStatus: result.cancellation.closeStatus,
+          },
+        }),
+      );
+    }
+
     for (const close of [result.applicationClose, result.hostingClose]) {
       expect(close).toMatchObject({
         pendingBeforeRelease: true,
@@ -7484,14 +7612,44 @@ test(
     expect(result.applicationClose.stopStatus).toBe("fulfilled");
     expect(result.hostingClose.closeStatus).toBe("fulfilled");
     expect(result.hostingClose.cachedClosePromise).toBe(true);
-    expect(result.hostFailure).toMatchObject({
-      status: 500,
-      nativeHandlerObserved: true,
-      cleanupFailureRetained: true,
-      closeStatus: "rejected",
+
+    const failureServerStop = {
+      cachedClosePromise: true,
       serverStopped: true,
       onStopObserved: true,
+      applicationServerCleared: true,
       freshConnectionRefused: true,
+    };
+
+    expect(result.authoredFailure).toMatchObject({
+      ...failureServerStop,
+      status: 500,
+      contentType: "text/html",
+      genericErrorBody: true,
+      authoredCauseLeaked: false,
+      nativeErrorCount: 0,
+      closeStatus: "fulfilled",
+      closeMessages: [],
+    });
+    expect(result.hostFailure).toMatchObject({
+      ...failureServerStop,
+      status: 500,
+      contentType: "application/json",
+      nativeErrorCount: 1,
+      nativeHandlerObserved: true,
+      responseIncludesCause: true,
+      closeStatus: "fulfilled",
+      closeMessages: [],
+    });
+    expect(result.cleanupFailure).toMatchObject({
+      ...failureServerStop,
+      status: 500,
+      contentType: "application/json",
+      nativeErrorCount: 1,
+      nativeHandlerObserved: true,
+      cleanupFailureRetained: true,
+      responseIncludesCause: true,
+      closeStatus: "rejected",
     });
     expect(result.progressive).toMatchObject({
       status: 200,
@@ -7598,6 +7756,13 @@ async function prepareInstalledH3Build(
   );
   await guardedOperation(privateTestGuard, () =>
     writeFile(join(childRoute, "+page.tsx"), h3ChildPageSource),
+  );
+
+  await guardedOperation(privateTestGuard, () =>
+    writeFile(
+      join(application, "src", "routes", "+not-found.tsx"),
+      "export default function NotFound() {\n  return <main>H3_NOT_FOUND</main>;\n}\n",
+    ),
   );
 
   if (admission) {
@@ -7718,7 +7883,7 @@ async function prepareInstalledH3Build(
       admission?.nodeModulesRoot ??
       (await realpath(join(getInstalledModuleRoot(), "node_modules")));
     const resolverOutput = await runExternalCommand(
-      [runtimePath, resolverPath, moduleRoot],
+      [runtimePath, "--experimental-import-meta-resolve", resolverPath, moduleRoot],
       application,
       commandTimeoutMs,
       admission,
@@ -7751,6 +7916,19 @@ async function prepareInstalledH3Build(
 }
 
 if (!h3AdmissionRequested) {
+  // A failed page is a completed Hosting document, even when the backend has an error handler.
+  const errorDocument =
+    "<!doctype html><html><head></head><body><h1>Internal Server Error</h1><pre>" +
+    "{\n  &quot;status&quot;: 500,\n  &quot;message&quot;: &quot;Internal Server Error&quot;\n}" +
+    "</pre></body></html>";
+  const expectedFaultDocument = {
+    status: 500,
+    contentType: "text/html; charset=utf-8",
+    bodySha256: sha256(new TextEncoder().encode(errorDocument)),
+    nativeHandlerObserved: false,
+    redirected: false,
+  };
+
   for (const executorCase of installedHostExecutorCases) {
     registerInstalledHostExecutorTest(executorCase, executorCase.normalTestName, async () => {
       const applicationName =
@@ -7798,6 +7976,7 @@ if (!h3AdmissionRequested) {
           readonly profile: string;
         };
         readonly frontend: { readonly status: number; readonly includesMarker: boolean };
+        readonly faultDocument: typeof expectedFaultDocument;
         readonly binary: {
           readonly getStatus: number;
           readonly getBytes: number[];
@@ -7856,6 +8035,7 @@ if (!h3AdmissionRequested) {
           readonly message: string;
         };
         readonly hostError: {
+          readonly sameDispatchError: boolean;
           readonly status: number;
           readonly handledBy: string;
           readonly message: string;
@@ -7919,6 +8099,7 @@ if (!h3AdmissionRequested) {
       expect(result.expressVersion).toBe("5.2.1");
       expect(result.target).toEqual({ version: 1, runtime: "node", profile: "fetch" });
       expect(result.frontend).toEqual({ status: 200, includesMarker: true });
+      expect(result.faultDocument).toEqual(expectedFaultDocument);
       expect(result.binary).toEqual({
         getStatus: 200,
         getBytes: [0, 127, 128, 255, 13, 10],
@@ -7982,10 +8163,15 @@ if (!h3AdmissionRequested) {
         message: "Express backend failure",
       });
       expect(result.hostError.status).toBe(500);
+      expect(result.hostError.sameDispatchError).toBe(true);
       expect(result.hostError.handledBy).toBe("express-error-middleware");
-      expect(result.hostError.messages).toContain("EXPRESS_HOST_ROUTE_FAILURE_MARKER");
+      expect(result.hostError.messages).toContain(
+        "The supplier control must use an exact loopback HTTP origin",
+      );
       expect(result.hostError.closeStatus).toBe("rejected");
-      expect(result.hostError.closeMessages).toContain("EXPRESS_HOST_ROUTE_FAILURE_MARKER");
+      expect(result.hostError.closeMessages).toContain(
+        "The supplier control must use an exact loopback HTTP origin",
+      );
       expect(result.hostError.nativeServerClosed).toBe(true);
       expect(result.close).toEqual({
         heldStatus: 200,
@@ -8085,6 +8271,7 @@ if (!h3AdmissionRequested) {
       readonly profile: string;
     };
     readonly frontend: { readonly status: number; readonly includesMarker: boolean };
+    readonly faultDocument: typeof expectedFaultDocument;
     readonly backend: {
       readonly status: number;
       readonly body: { readonly source: string; readonly count: number };
@@ -8153,6 +8340,7 @@ if (!h3AdmissionRequested) {
         expect(result.versions).toMatchObject(frameworkCase.versions);
         expect(result.target).toEqual({ version: 1, runtime: "node", profile: "fetch" });
         expect(result.frontend).toEqual({ status: 200, includesMarker: true });
+        expect(result.faultDocument).toEqual(expectedFaultDocument);
         expect(result.backend).toEqual({
           status: 200,
           body: { source: "native-framework-body", count: 7 },

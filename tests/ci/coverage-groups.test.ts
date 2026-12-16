@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve, win32 } from "node:path";
 import {
   createCoverageArtifact,
   mergeCoverageArtifacts,
@@ -24,6 +24,7 @@ import {
   readCoverageGroups,
   writeCoverageGroup,
 } from "../../scripts/ci/coverage-group-artifacts.ts";
+import { ordinaryCoverageProgress } from "../../scripts/ci/run-final-coverage.ts";
 
 const temporaryRoots: string[] = [];
 const execution = { revision: "a".repeat(40), runId: "12345", attempt: "1" };
@@ -345,4 +346,200 @@ test("group admission rejects missing, foreign, stale, duplicate, failed, and ch
   expect(() =>
     relocateCoverageArtifact(fixture.originals[0]!, fixture.producer, fixture.consumer),
   ).toThrow(/embedded|source content/u);
+});
+
+const ordinaryTestPath = "tests/tooling/hosting-production-http.test.ts";
+
+interface ObservedProgress {
+  readonly ordinaryCoverageProgress: "file" | "progress" | "failure" | "file-end";
+  readonly file: string;
+  readonly observed: number;
+  readonly last?: string;
+}
+
+function collectOrdinaryProgress() {
+  const written: string[] = [];
+  const observe = ordinaryCoverageProgress([ordinaryTestPath], (record) => {
+    written.push(Buffer.from(record).toString("utf8"));
+
+    return record.byteLength;
+  });
+
+  return {
+    observe,
+    written,
+    observations: (): ObservedProgress[] =>
+      written.map((value) => JSON.parse(value) as ObservedProgress),
+  };
+}
+
+async function readObservedBytes(
+  observe: ReturnType<typeof ordinaryCoverageProgress>,
+  bytes: Uint8Array<ArrayBuffer>,
+  chunkSize: number,
+): Promise<Uint8Array<ArrayBuffer>> {
+  let offset = 0;
+  const stream = new ReadableStream<Uint8Array<ArrayBuffer>>({
+    pull(controller) {
+      if (offset === bytes.length) {
+        controller.close();
+        return;
+      }
+
+      const end = Math.min(offset + chunkSize, bytes.length);
+
+      controller.enqueue(bytes.subarray(offset, end));
+      offset = end;
+    },
+  });
+
+  return new Uint8Array(await new Response(observe(stream)).arrayBuffer());
+}
+
+test("ordinary progress reports raw colored Bun rows before EOF and preserves every byte", async () => {
+  const { observe, written, observations } = collectOrdinaryProgress();
+  const encoder = new TextEncoder();
+  const terminal = String.fromCharCode(27);
+  const title = "original café ::warning:: ##[group]";
+  const nativePath = win32.normalize(ordinaryTestPath);
+  const body = encoder.encode(
+    `::group::${nativePath}:\r\n` +
+      "(pass) plain result [1.2ms]\r\n".repeat(15) +
+      `${terminal}[33m»${terminal}[0m skipped row\r\n` +
+      `${terminal}[0m${terminal}[31m✗${terminal}[0m ${title}\r\n`,
+  );
+  const footer = encoder.encode("::endgroup::\r\n(fail) repeated summary [1ms]\n");
+  const channel = new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>();
+  const writer = channel.writable.getWriter();
+  const received = new Response(observe(channel.readable)).arrayBuffer();
+
+  try {
+    for (let index = 0; index < body.length; index++) {
+      await writer.write(body.subarray(index, index + 1));
+    }
+
+    expect(observations()).toEqual([
+      { ordinaryCoverageProgress: "file", file: ordinaryTestPath, observed: 0 },
+      {
+        ordinaryCoverageProgress: "progress",
+        file: ordinaryTestPath,
+        observed: 16,
+        last: "» skipped row",
+      },
+      {
+        ordinaryCoverageProgress: "failure",
+        file: ordinaryTestPath,
+        observed: 17,
+        last: `✗ ${title}`,
+      },
+    ]);
+    expect(written[2]).not.toContain("::warning::");
+    expect(written[2]).not.toContain("##[group]");
+
+    await writer.write(footer);
+  } finally {
+    await writer.close();
+  }
+
+  expect(new Uint8Array(await received)).toEqual(new Uint8Array(Buffer.concat([body, footer])));
+  expect(observations().slice(3)).toEqual([
+    {
+      ordinaryCoverageProgress: "file-end",
+      file: ordinaryTestPath,
+      observed: 17,
+      last: `✗ ${title}`,
+    },
+  ]);
+});
+
+test("ordinary progress keeps rendered readback and filters unrelated or incomplete raw records", async () => {
+  const { observe, observations } = collectOrdinaryProgress();
+  const renderedFailure =
+    "(fail) captures only a value default import for the selected static entries route [2564.99ms]";
+  const input = new TextEncoder().encode(
+    `##[group]${ordinaryTestPath}:\n${renderedFailure}\n##[endgroup]\n` +
+      `::group::${ordinaryTestPath}:\n✓ pass\n✎ todo\n(pending) pending\n` +
+      "::error title=error::annotation\n" +
+      `(fail) ${"x".repeat(1100)}\n` +
+      "::endgroup::\n" +
+      "::group::tests/tooling/unselected.test.ts:\n(fail) wrong fixture\n::endgroup::\n" +
+      `::group::${ordinaryTestPath}:\n(fail) unterminated`,
+  );
+
+  expect(await readObservedBytes(observe, input, 103)).toEqual(input);
+  expect(observations()).toEqual([
+    { ordinaryCoverageProgress: "file", file: ordinaryTestPath, observed: 0 },
+    {
+      ordinaryCoverageProgress: "failure",
+      file: ordinaryTestPath,
+      observed: 1,
+      last: renderedFailure,
+    },
+    {
+      ordinaryCoverageProgress: "file-end",
+      file: ordinaryTestPath,
+      observed: 1,
+      last: renderedFailure,
+    },
+    { ordinaryCoverageProgress: "file", file: ordinaryTestPath, observed: 0 },
+    {
+      ordinaryCoverageProgress: "file-end",
+      file: ordinaryTestPath,
+      observed: 2,
+      last: "✎ todo",
+    },
+    { ordinaryCoverageProgress: "file", file: ordinaryTestPath, observed: 0 },
+  ]);
+});
+
+test("ordinary progress shares its bounded record budget across both stream readers", async () => {
+  const { observe, observations } = collectOrdinaryProgress();
+  const input = new TextEncoder().encode(
+    `::group::${ordinaryTestPath}:\n` + "(fail) measured row\n".repeat(300) + "::endgroup::\n",
+  );
+
+  expect(await readObservedBytes(observe, input, 257)).toEqual(input);
+  expect(observations()).toHaveLength(302);
+  expect(await readObservedBytes(observe, input, 71)).toEqual(input);
+  expect(observations()).toHaveLength(512);
+  expect(observations().at(-1)).toEqual({
+    ordinaryCoverageProgress: "failure",
+    file: ordinaryTestPath,
+    observed: 209,
+    last: "(fail) measured row",
+  });
+});
+
+test.each(["throw", "short write"] as const)(
+  "ordinary progress leaves raw streams intact when the log sink reports %s",
+  async (mode) => {
+    let writes = 0;
+    const observe = ordinaryCoverageProgress([ordinaryTestPath], (record) => {
+      writes++;
+
+      if (mode === "throw") throw new Error("diagnostic sink closed");
+
+      return record.byteLength - 1;
+    });
+    const input = new TextEncoder().encode(
+      `::group::${ordinaryTestPath}:\n(fail) original error row\n::endgroup::\n`,
+    );
+
+    expect(await readObservedBytes(observe, input, 7)).toEqual(input);
+    expect(await readObservedBytes(observe, input, 19)).toEqual(input);
+    expect(writes).toBe(1);
+  },
+);
+
+test("ordinary progress preserves the original stream error", async () => {
+  const { observe, observations } = collectOrdinaryProgress();
+  const failure = new Error("original pipe error");
+  const source = new ReadableStream<Uint8Array<ArrayBuffer>>({
+    start(controller) {
+      controller.error(failure);
+    },
+  });
+
+  await expect(new Response(observe(source)).arrayBuffer()).rejects.toBe(failure);
+  expect(observations()).toEqual([]);
 });

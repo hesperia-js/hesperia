@@ -1028,6 +1028,60 @@ export interface OwnerResourceLifecycle {
 
 const resourceLifecycles = new WeakMap<Owner<RuntimeServices>, Set<OwnerResourceLifecycle>>();
 
+interface NativeTableRemoval {
+  readonly context: RuntimeServices;
+  readonly parent: Node;
+  readonly child: Node;
+  readonly previous: NativeTableRemoval | undefined;
+  retirement?: Promise<void>;
+  finish?: () => void;
+}
+
+let activeTableRemoval: NativeTableRemoval | undefined;
+
+/** @internal A trusted iframe pagehide can dispose the row before removeChild returns. */
+export function removeNativeTableChild(context: RuntimeServices, parent: Node, child: Node): void {
+  const removal: NativeTableRemoval = { context, parent, child, previous: activeTableRemoval };
+
+  activeTableRemoval = removal;
+
+  try {
+    parent.removeChild(child);
+  } finally {
+    activeTableRemoval = removal.previous;
+    removal.finish?.();
+  }
+}
+
+function joinTableRemoval(
+  context: RuntimeServices,
+  parent: Node,
+  child: Node,
+): Promise<void> | undefined {
+  for (let current = activeTableRemoval; current; current = current.previous) {
+    if (current.child !== child || current.parent !== parent || current.context !== context)
+      continue;
+
+    const removal = current;
+
+    removal.retirement ??= new nativePromiseConstructor<void>((resolve, reject) => {
+      removal.finish = () => {
+        try {
+          // If the original call failed before detaching, cleanup still owns the remaining node.
+          child.parentNode?.removeChild(child);
+          resolve();
+        } catch (error) {
+          reject(error);
+        }
+      };
+    });
+
+    return removal.retirement;
+  }
+
+  return undefined;
+}
+
 /**
  * Explicit component lifetime. Compiler-generated continuations retain this
  * object rather than extending an ambient owner across an await.
@@ -1725,7 +1779,26 @@ export class Owner<Context extends RuntimeServices = RuntimeContext> {
 
     for (const node of this.nodes) {
       try {
-        node.parentNode?.removeChild(node);
+        const parent = node.parentNode;
+
+        if (!parent) continue;
+
+        const retirement = activeTableRemoval && joinTableRemoval(this.context, parent, node);
+
+        if (!retirement) {
+          parent.removeChild(node);
+          continue;
+        }
+
+        const slot: CleanupFailureSlot = {
+          asynchronous: true,
+          incomplete: false,
+          state: "pending",
+          physicalFailure: reservePhysicalOwnerCleanupFailure(this),
+        };
+
+        operation.failures.push(slot);
+        this.observeCleanupReturn(retirement, operation, slot);
       } catch (error) {
         this.recordCleanupFailure(operation, error);
       }

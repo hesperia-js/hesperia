@@ -24,7 +24,6 @@ import type {
   PluginImportResult,
   PluginModuleText,
   PluginOrigin,
-  PluginProjectDeclaration,
   PluginProjectInput,
   PluginProjectResult,
   PluginSourceMap,
@@ -152,7 +151,7 @@ export interface PreparedStyleImport {
 
 /** A declared virtual module and the plugin responsible for supplying its browser body. */
 export interface PreparedPluginProjectDeclaration {
-  readonly declaration: PluginProjectDeclaration;
+  readonly declaration: PluginModuleText & { readonly id: string };
   readonly filename: string;
   readonly pluginName: string;
   readonly owner: Plugin<any>;
@@ -498,27 +497,91 @@ export class PluginPipeline {
 
     for (const plugin of this.#plugins) {
       for (const declaration of plugin.projectDeclarations ?? []) {
-        validateProjectModuleId(declaration.id, plugin.name);
+        const declarationId = declaration.id;
 
-        const prior = ids.get(declaration.id);
+        validateProjectModuleId(declarationId, plugin.name);
+
+        const prior = ids.get(declarationId);
 
         if (prior)
           throw new TypeError(
-            `Plugins ${prior} and ${plugin.name} declared the same project module ID: ${declaration.id}`,
+            `Plugins ${prior} and ${plugin.name} declared the same project module ID: ${declarationId}`,
           );
 
-        validateProjectModuleText(declaration, plugin.name, "project declaration");
-
-        ids.set(declaration.id, plugin.name);
+        ids.set(declarationId, plugin.name);
 
         const token = new Bun.CryptoHasher("sha256")
-          .update(declaration.id)
+          .update(declarationId)
           .digest("hex")
           .slice(0, 24);
+        const filename = join(root, ".hesperia", "plugin-project", `${token}.d.ts`);
+        const literal = declaration.code;
+        const resolver = "resolveCode" in declaration ? declaration.resolveCode : undefined;
+
+        if (
+          !(
+            (typeof literal === "string" && resolver === undefined) ||
+            (literal === undefined && typeof resolver === "function")
+          )
+        )
+          throw new TypeError(
+            `Plugin ${plugin.name} project declaration ${declarationId} must select exactly one of code or resolveCode`,
+          );
+
+        let code: unknown = literal;
+
+        if (typeof resolver === "function") {
+          try {
+            code = resolver(Object.freeze({ root, filename }));
+          } catch (error) {
+            throw new TypeError(
+              `Plugin ${plugin.name} project declaration ${declarationId} resolveCode failed: ${error instanceof Error ? error.message : String(error)}`,
+              { cause: error },
+            );
+          }
+        }
+
+        if (typeof code !== "string" && code !== null && typeof code === "object") {
+          try {
+            void Reflect.apply(Promise.prototype.then, code, [undefined, () => {}]);
+          } catch {
+            // Non-Promise values are rejected by declaration validation below.
+          }
+        }
+
+        const resolved = {
+          id: declarationId,
+          code,
+          origin: declaration.origin,
+          ...(declaration.map === undefined ? {} : { map: declaration.map }),
+        };
+
+        validateProjectModuleText(resolved, plugin.name, "project declaration");
+
+        const map = resolved.map;
+        const snapshot = Object.freeze({
+          id: resolved.id,
+          code: resolved.code,
+          origin: Object.freeze({ ...resolved.origin }),
+          ...(map === undefined
+            ? {}
+            : {
+                map: Object.freeze({
+                  ...map,
+                  sources: Object.freeze([...map.sources]),
+                  names: Object.freeze([...map.names]),
+                  ...(map.sourcesContent === undefined
+                    ? {}
+                    : {
+                        sourcesContent: Object.freeze([...map.sourcesContent]),
+                      }),
+                }),
+              }),
+        });
 
         declarations.push({
-          declaration,
-          filename: join(root, ".hesperia", "plugin-project", `${token}.d.ts`),
+          declaration: snapshot,
+          filename,
           pluginName: plugin.name,
           owner: plugin,
         });
@@ -1420,11 +1483,9 @@ function validateProjectModuleId(id: unknown, pluginName: string): asserts id is
     );
 }
 
-function validateProjectModuleText(
-  value: PluginModuleText,
-  pluginName: string,
-  kind: string,
-): void {
+function validateProjectModuleText<
+  Value extends Omit<PluginModuleText, "code"> & { readonly code: unknown },
+>(value: Value, pluginName: string, kind: string): asserts value is Value & PluginModuleText {
   if (typeof value.code !== "string")
     throw new TypeError(`Plugin ${pluginName} ${kind} code must be a string`);
 

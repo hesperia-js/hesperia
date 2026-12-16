@@ -23,6 +23,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { brotliCompressSync, constants } from "node:zlib";
 import {
   checkSources,
   initProject,
@@ -43,6 +44,7 @@ import { readRetainedManagedBuild } from "../../packages/hosting/src/read-build.
 import { parseSync } from "oxc-parser";
 import { parse, type DefaultTreeAdapterMap } from "parse5";
 import {
+  assertNodeRuntimeEmission,
   resolveProductionTarget,
   snapshotTargetedControl,
 } from "../../packages/hosting/src/internal/index.ts";
@@ -647,6 +649,45 @@ function isTargetedServerReadback(
     value.inventory.hosting.version === 3 &&
     "serverFiles" in value.inventory
   );
+}
+
+// Disk storage may compress the logical artifact. Mutate the representation the reader selected.
+async function writeClosureEvidence(filename: string, logical: Uint8Array): Promise<void> {
+  const compressed = join(dirname(filename), "closure-evidence.v1.json.br");
+  const plain = existsSync(filename);
+  const encoded = existsSync(compressed);
+
+  if (plain === encoded) throw new Error("Expected a single stored closure evidence artifact");
+
+  if (plain) {
+    await writeFile(filename, logical);
+    return;
+  }
+
+  await writeFile(
+    compressed,
+    brotliCompressSync(logical, { params: { [constants.BROTLI_PARAM_QUALITY]: 4 } }),
+  );
+}
+
+async function expectNativeAdmissionRefusal(directory: string, expected: RegExp): Promise<void> {
+  const reopened = await readTargetedBuild(directory);
+
+  if (!isTargetedServerReadback(reopened)) throw new Error("Expected a reopened server capture");
+
+  let unexpected: Awaited<ReturnType<typeof createTargetedHost>> | undefined;
+  let rejection: unknown;
+
+  try {
+    unexpected = await createTargetedHost(reopened);
+  } catch (cause) {
+    rejection = cause;
+  } finally {
+    await unexpected?.close();
+  }
+
+  expect(rejection).toBeInstanceOf(TypeError);
+  expect(rejection).toHaveProperty("message", expect.stringMatching(expected));
 }
 
 type ObservedServerPlan = {
@@ -4471,7 +4512,7 @@ export default route({
 
           artifact.sha256 = createHash("sha256").update(evidenceBytes).digest("hex");
 
-          await writeFile(serverEvidencePath, evidenceBytes);
+          await writeClosureEvidence(serverEvidencePath, evidenceBytes);
           await writeFile(recordPath, JSON.stringify(record, null, 2) + "\n");
 
           const resealed = await readTargetedBuild(safeOutput);
@@ -4509,7 +4550,7 @@ export default route({
           }
 
           try {
-            await writeFile(serverEvidencePath, originalClosureText);
+            await writeClosureEvidence(serverEvidencePath, Buffer.from(originalClosureText));
           } catch (cause) {
             failures.push(cause);
           }
@@ -5113,6 +5154,236 @@ export default route({
     }
   }, 240_000);
 
+  test("reopens the Node Bun runtime import census and refuses a changed census use", async () => {
+    const root = await temporaryProject(false);
+    const fixture = resolve(import.meta.dir, "../package/fixtures/applications/hosting-node");
+
+    await linkFrameworkPackages(root, { hosting: true });
+
+    for (const name of [
+      "hesperia.config.json",
+      "app.tsx",
+      "server-data-binding.ts",
+      "src/routes/+page.tsx",
+      "src/routes/+route.ts",
+      "src/routes/fault/+page.tsx",
+    ]) {
+      const destination = join(root, name);
+
+      await mkdir(dirname(destination), { recursive: true });
+      await writeFile(destination, await readFile(join(fixture, name)));
+    }
+
+    const prepared = await prepareBuild(root);
+
+    if (prepared.buildKind !== "production-server-v3" || prepared.control.kind !== "server")
+      throw new Error("The Node fixture must produce a production server build");
+
+    expect(prepared.control.productionTarget.descriptorIdentity).toBe(
+      "hesperia.target/node-fetch/1",
+    );
+    expect(prepared.control.productionTarget.declaration).toMatchObject({
+      version: 1,
+      runtime: "node",
+      profile: "fetch",
+    });
+
+    const directory = await writeBuild(root, prepared);
+    const captured = await readTargetedBuild(directory);
+
+    if (
+      !("control" in captured) ||
+      captured.control.kind !== "server" ||
+      !("serverFiles" in captured.inventory)
+    )
+      throw new Error("The public reader must reopen the Node server inventory");
+
+    expect(captured.control.productionTarget.descriptorIdentity).toBe(
+      "hesperia.target/node-fetch/1",
+    );
+
+    const host = await createTargetedHost(captured);
+
+    try {
+      expect(host.kind).toBe("server");
+    } finally {
+      await host.close();
+    }
+
+    const evidence = captured.inventory.serverFiles.get("closure-evidence.json");
+
+    if (!evidence) throw new Error("The reopened inventory must contain closure evidence");
+
+    const closure = JSON.parse(await evidence.text());
+    const emission = closure.outputCapture.native.bundle.sourceEmission;
+
+    if (!emission) throw new Error("The real build must retain native source emission");
+
+    expect(emission.invocation).toMatchObject({ runtime: "node", target: "node", format: "esm" });
+
+    type Output = { path: string; bytes: string; sha256: string };
+    type Request = {
+      importer: string;
+      namespace: string;
+      kind: string;
+      specifier: string;
+      resolveDir?: ".";
+      selection: unknown;
+      returned: unknown;
+    };
+    const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+    const runtimeOutput = (phase: { requests: Request[]; outputs: Output[] }): Output => {
+      expect(phase.requests.filter((row) => row.specifier === "node:module")).toEqual([
+        {
+          importer: "runtime",
+          namespace: "file",
+          kind: "import-statement",
+          specifier: "node:module",
+          resolveDir: ".",
+          selection: null,
+          returned: null,
+        },
+      ]);
+
+      const outputs = phase.outputs.filter((output) => {
+        const source = Buffer.from(output.bytes, "base64").toString("utf8");
+
+        return source.startsWith('import { createRequire } from "node:module";');
+      });
+
+      expect(outputs).toHaveLength(1);
+      const output = outputs[0]!;
+      const bytes = Buffer.from(output.bytes, "base64");
+      const source = bytes.toString("utf8");
+      const parsed = parseSync(output.path, source, {
+        lang: "js",
+        sourceType: "module",
+        range: false,
+      });
+
+      expect(parsed.errors).toEqual([]);
+      expect(parsed.program.body[0]).toMatchObject({
+        type: "ImportDeclaration",
+        source: { value: "node:module" },
+        specifiers: [
+          {
+            type: "ImportSpecifier",
+            imported: { name: "createRequire" },
+            local: { name: "createRequire" },
+          },
+        ],
+      });
+      expect(digest(bytes)).toBe(output.sha256);
+      return output;
+    };
+
+    const censusOutput = runtimeOutput(emission.census);
+    const finalOutput = runtimeOutput(emission.final);
+    const finalBytes = Buffer.from(finalOutput.bytes, "base64");
+    const reopenedChunk = captured.inventory.serverFiles.get(finalOutput.path);
+
+    if (!reopenedChunk) throw new Error("Missing the exact final Node runtime chunk");
+
+    expect(Buffer.from(await reopenedChunk.arrayBuffer()).equals(finalBytes)).toBe(true);
+
+    const recordPath = join(directory, "hesperia-build.json");
+    const record = JSON.parse(await readFile(recordPath, "utf8"));
+    const evidencePath = join(directory, record.serverDirectory, "closure-evidence.json");
+    const artifact = record.control.hosting.serverArtifacts.find(
+      (row: { path: string }) => row.path === "closure-evidence.json",
+    );
+
+    if (!artifact) throw new Error("The hosting record must contain the evidence digest");
+
+    // Keep the original capture intact and change just the selected evidence row.
+    const refuse = async (change: object, expected: RegExp) => {
+      const native = closure.outputCapture.native;
+      const bundle = { ...native.bundle, sourceEmission: { ...emission, ...change } };
+      const outputCapture = { ...closure.outputCapture, native: { ...native, bundle } };
+      const bytes = Buffer.from(JSON.stringify({ ...closure, outputCapture }) + "\n");
+
+      artifact.sha256 = digest(bytes);
+      await writeClosureEvidence(evidencePath, bytes);
+      await writeFile(recordPath, JSON.stringify(record, null, 2) + "\n");
+      await expectNativeAdmissionRefusal(directory, expected);
+    };
+    const withoutRuntime = (requests: Request[]) =>
+      requests.filter((row) => row.specifier !== "node:module");
+    const { census, final } = emission;
+    const noFinal = { ...final, requests: withoutRuntime(final.requests) };
+
+    await refuse({ final: noFinal }, /Unpaired or source-owned Bun runtime import/u);
+    await refuse(
+      { final: noFinal, census: { ...census, requests: withoutRuntime(census.requests) } },
+      /Missing or repeated Bun runtime import evidence/u,
+    );
+
+    const callback = census.requests.find((row: Request) => row.specifier === "node:module");
+
+    await refuse(
+      { census: { ...census, requests: [...census.requests, callback] } },
+      /A source owner competes with Bun's Node runtime callback/u,
+    );
+
+    const wrongDirectory = census.requests.map((row: Request) =>
+      row === callback ? { ...row, resolveDir: "./sources" } : row,
+    );
+
+    await refuse(
+      { census: { ...census, requests: wrongDirectory } },
+      /unexpected runtime callback directory/u,
+    );
+
+    const changedMetadata = structuredClone(census.metafile);
+    const inputs = Object.values(changedMetadata.inputs) as {
+      imports: { path: string; original?: string }[];
+    }[];
+    const sourceEdge = inputs.flatMap((input) => input.imports).find((edge) => edge.path);
+
+    if (!sourceEdge) throw new Error("The real Node fixture has no captured input import");
+
+    sourceEdge.original = "node:module";
+
+    await refuse(
+      { census: { ...census, metafile: changedMetadata } },
+      /A Node metadata edge competes with Bun's runtime import/u,
+    );
+
+    const withStatement = (statement: string) => {
+      const bytes = Buffer.concat([
+        Buffer.from(censusOutput.bytes, "base64"),
+        Buffer.from("\n" + statement + "\n"),
+      ]);
+
+      return census.outputs.map((row: Output) =>
+        row === censusOutput
+          ? { ...row, bytes: bytes.toString("base64"), sha256: digest(bytes) }
+          : row,
+      );
+    };
+
+    // A property key and a local parameter do not refer to the imported binding.
+    const local = withStatement("void ((createRequire) => ({ createRequire }));");
+
+    expect(() =>
+      assertNodeRuntimeEmission({ ...emission, census: { ...census, outputs: local } }),
+    ).not.toThrow();
+
+    for (const statement of [
+      "void createRequire;",
+      'import(("node:module"));',
+      'require(("module"));',
+      "import(`node:module`);",
+    ]) {
+      const outputs = withStatement(statement);
+
+      await refuse(
+        { census: { ...census, outputs } },
+        /The Node output contains an unproven Bun runtime import or use/u,
+      );
+    }
+  }, 240_000);
+
   test("persists native source-emission callback evidence and rejects a changed return", async () => {
     const routeSource = await readFile(join(nativeSsrFixture, "src/routes/+route.ts"), "utf8");
     const project = await createNativeRouteLoadProject(
@@ -5613,7 +5884,7 @@ export default route({
       record.serverDirectory,
       "closure-evidence.json",
     );
-    const changedClosure = JSON.parse(await readFile(serverEvidencePath, "utf8"));
+    const changedClosure = JSON.parse(await evidenceBlob.text());
     const changedEmission = changedClosure.outputCapture.native.bundle.sourceEmission;
     const changedRequest = changedEmission.census.requests.find(
       (row: { importer: string; kind: string; namespace: string; specifier: string }) =>
@@ -5636,11 +5907,12 @@ export default route({
       throw new Error("The outer hosting record must retain the evidence artifact digest");
 
     artifact.sha256 = createHash("sha256").update(changedEvidenceBytes).digest("hex");
-    await writeFile(serverEvidencePath, changedEvidenceBytes);
+    await writeClosureEvidence(serverEvidencePath, changedEvidenceBytes);
     await writeFile(recordPath, JSON.stringify(record, null, 2) + "\n");
 
-    await expect(readTargetedBuild(buildDirectory)).rejects.toThrow(
-      /source[- ]?emission|native resolver|callback return/iu,
+    await expectNativeAdmissionRefusal(
+      buildDirectory,
+      /source[- ]?emission|native resolver|callback return|original\/final actual native request\/return/iu,
     );
   }, 240_000);
 

@@ -127,6 +127,7 @@ import {
   bindServerExecutionOwner,
   bindServerRequestDataIdentity,
   bindServerRequestExecutionOwner,
+  readServerSourceOwnerBinding,
 } from "./server-policy.ts";
 import {
   readClosedClosureBindingsV1,
@@ -1559,7 +1560,14 @@ export function prepareFilesystemResumeCapture(
   };
 
   const encoder = createRouteResumeGraphEncoderSession(root, session.owner.context, input.query);
-  const prepared = prepareRecordedResponseGraph(encoder, state, root, selectedComponentRecords);
+  const prepared = prepareRecordedResponseGraph(
+    encoder,
+    state,
+    root,
+    selectedComponentRecords,
+    [],
+    !("kind" in input.request),
+  );
   const native = prepared.native;
   const discardNative = native?.discard;
   const discardGraph = prepared.discard;
@@ -11851,7 +11859,7 @@ function prepareRecordedRequiredTransfer(
   records: readonly PendingComponentRecord[],
   encode: (value: unknown) => ResumeValue,
   registerSource: RequiredRouteSourceRegistration,
-  ordinaryMetadata = false,
+  mode: "ordinary" | "route" | "complete-request" = "route",
   onPlan?: (plan: ReturnType<typeof prepareRequiredTransferCapture>) => void,
   sourceRootsByRecord?: ReadonlyMap<
     PendingComponentRecord,
@@ -11875,6 +11883,7 @@ function prepareRecordedRequiredTransfer(
       readonly guard: () => boolean;
     }
   | undefined {
+  const ordinaryMetadata = mode === "ordinary";
   const context = sessionOwnerContext(session);
   const required: ActualResumeSource[] = [];
   const seen = new Set<object>();
@@ -13090,6 +13099,7 @@ function prepareRecordedRequiredTransfer(
   }
 
   let plan: ReturnType<typeof prepareRequiredTransferCapture>;
+  let responseGuard: (() => boolean) | undefined;
 
   try {
     for (const { query } of queries.values()) {
@@ -13124,15 +13134,35 @@ function prepareRecordedRequiredTransfer(
     }
 
     recheckRawWatchSnapshots();
-    plan = runCheckedSourcePlanPreparation(session.owner, () =>
-      prepareRequiredTransferCapture({
-        graphs,
-        roots,
-        codec,
-        positioned,
-        streamBindings: selectedBindings,
-      }),
-    );
+    const binding =
+      mode === "complete-request" &&
+      !required.length &&
+      !queries.size &&
+      !feedGroupsByStore.size &&
+      !selectedChannels.size &&
+      !graphs.length &&
+      !roots.length &&
+      !positioned.length &&
+      !selectedBindings.length
+        ? readServerSourceOwnerBinding(session.owner)
+        : undefined;
+    const response =
+      binding?.kind === "request"
+        ? prepareCheckedResumeSourceProof(session.owner, [], binding)
+        : undefined;
+
+    responseGuard = response?.recheck;
+    plan =
+      response?.plan ??
+      runCheckedSourcePlanPreparation(session.owner, () =>
+        prepareRequiredTransferCapture({
+          graphs,
+          roots,
+          codec,
+          positioned,
+          streamBindings: selectedBindings,
+        }),
+      );
   } finally {
     for (const { policy } of resultPolicies.values()) policy.discard();
     resultPolicies.clear();
@@ -14079,14 +14109,20 @@ function prepareRecordedRequiredTransfer(
         ...[...queries.values()].map((entry) => entry.source),
       ]),
     ];
-    const canonicalGuard = prepareCheckedResumeSourceGuard(
-      session.owner,
-      canonicalRoots.map((source) => ({
-        owner: source.owner,
-        use: source.use,
-        value: source.actual,
-      })),
-    );
+
+    if (responseGuard && (canonicalRoots.length || plan.sources.length))
+      throw new RenderFault("resume-source", "A source-free response acquired a Native source");
+
+    const canonicalGuard =
+      responseGuard ??
+      prepareCheckedResumeSourceGuard(
+        session.owner,
+        canonicalRoots.map((source) => ({
+          owner: source.owner,
+          use: source.use,
+          value: source.actual,
+        })),
+      );
     const queryChecks = [...queries.values()].flatMap(({ query }) => {
       const selection = selectedQueryResults.get(query.view);
 
@@ -14255,6 +14291,7 @@ function prepareRecordedResponseGraph(
   value: unknown,
   records: readonly PendingComponentRecord[],
   inputs: readonly RouteMappedInputsRecordV1[] = [],
+  completeRequest = false,
 ): ReturnType<RouteResumeGraphEncoderSession["prepare"]> & {
   readonly native?: ReturnType<typeof prepareRequiredTransferCapture>;
   readonly sourceGuard?: () => boolean;
@@ -14263,7 +14300,13 @@ function prepareRecordedResponseGraph(
 
   try {
     const prepared = encoder.prepare(value, inputs, (encode, registerSource) => {
-      required = prepareRecordedRequiredTransfer(session, records, encode, registerSource);
+      required = prepareRecordedRequiredTransfer(
+        session,
+        records,
+        encode,
+        registerSource,
+        completeRequest ? "complete-request" : "route",
+      );
 
       return required?.transfer;
     });
@@ -19065,7 +19108,7 @@ function buildOrdinaryResumeCapture(
       records,
       encode,
       registerSource,
-      true,
+      "ordinary",
       (plan) => {
         build.native = plan;
       },

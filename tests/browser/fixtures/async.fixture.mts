@@ -2,6 +2,7 @@ import { mount } from "hesperia/runtime";
 import { Router } from "hesperia/routing";
 import type { Component } from "hesperia";
 import { createRuntimeRoot } from "../../../packages/hesperia/dist/runtime/dom.js";
+import { installRootProjectPolicy } from "../../../packages/hesperia/dist/runtime/project-policy.js";
 import {
   createRouteHost,
   type RouteHostModule,
@@ -130,6 +131,10 @@ const recoveryRuntime = recoveryPageTarget
       onError: recordRecoveryError,
     })
   : undefined;
+
+// This route fixture creates its own root, so it must install the compiled page policy before preparation.
+if (recoveryRuntime) installRootProjectPolicy(recoveryRuntime.owner, createCachedRecoveryPage);
+
 const recoveryHost =
   recoveryRuntime && recoveryPageTarget
     ? createRouteHost(recoveryRuntime, recoveryPageTarget)

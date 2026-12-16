@@ -649,6 +649,7 @@ export function Page(props: Component.Props<{ title: string; serial: bigint }>) 
     expect(checking.diagnostics.filter((item) => item.severity === "error")).toEqual([]);
     expect(analysis?.componentProps?.diagnostics).toEqual([]);
     expect(Object.keys(analysis?.componentProps?.byParameterStart ?? {})).toHaveLength(1);
+    expect(evidence?.environment.sourceFiles).toBe(inventory);
     expect(origin?.analyses.get(filename)?.analysis).toBe(analysis);
     expect(analysis && checkedAnalysisOrigin(analysis)?.origin).toBe(origin);
     expect(origin?.project).toBe(session.project);
