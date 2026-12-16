@@ -1,5 +1,5 @@
 import { mkdtemp, open, readFile, realpath, rm } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -54,6 +54,7 @@ import {
 import { decodePublicValue } from "./public-values.ts";
 import type { ProjectLintEngine } from "./configuration.ts";
 import type { PluginCaptureUseV1 } from "./plugin-pipeline.ts";
+import { digestPluginCapture } from "./plugin-capture-digest.ts";
 import type { PluginWatch } from "./plugins.ts";
 import { createProjectWorkerLauncher } from "./cli-startup.ts";
 
@@ -3677,23 +3678,11 @@ async function snapshotDevelopmentBuildSourceCapture(
         `Plugin capture use is not joined to its original file bytes: ${use.filename}`,
       );
 
-  const relativeFilename = (filename: string): string => {
-    const value = relative(configuration.root, filename).replaceAll("\\", "/");
-    return value.startsWith("../") || value === ".." ? filename.replaceAll("\\", "/") : value;
-  };
-  const normalizedUses = pluginCaptureUses.map((item) =>
-    Object.freeze({
-      ...item,
-      filename: relativeFilename(item.filename),
-      ...(item.importer === undefined ? {} : { importer: relativeFilename(item.importer) }),
-    }),
+  const expectedCaptureDigest = digestPluginCapture(
+    configuration.root,
+    pluginFiles,
+    pluginCaptureUses,
   );
-  const normalizedFiles = pluginFiles
-    .map((item) => ({ filename: relativeFilename(item.filename), digest: item.digest }))
-    .sort((left, right) => left.filename.localeCompare(right.filename));
-  const expectedCaptureDigest = `sha256-${new Bun.CryptoHasher("sha256")
-    .update(JSON.stringify({ files: normalizedFiles, uses: normalizedUses }))
-    .digest("hex")}`;
 
   if (expectedCaptureDigest !== fields.pluginCaptureDigest)
     throw new TypeError(

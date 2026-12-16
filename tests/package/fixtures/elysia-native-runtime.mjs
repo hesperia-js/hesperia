@@ -737,6 +737,9 @@ async function runHostingClose(running, supplier) {
   const supplierRecord = supplier.snapshot();
   const stopped = await inspectServerStop(running);
   const closeSummary = summarizeOutcome(closeOutcome);
+  const heldResponse = heldOutcome.status === "fulfilled" ? heldOutcome.value : undefined;
+  const heldStatus = heldResponse?.status ?? null;
+  const heldIncludesMarker = heldResponse?.body.includes(pageMarker) ?? false;
 
   return {
     cachedClosePromise: repeatedClosePromise === closePromise,
@@ -745,9 +748,25 @@ async function runHostingClose(running, supplier) {
       returnedObserved.status === "fulfilled" &&
       supplierRecord.returned !== undefined &&
       supplierRecord.failures.length === 0,
-    heldStatus: heldOutcome.status === "fulfilled" ? heldOutcome.value.status : null,
-    heldIncludesMarker:
-      heldOutcome.status === "fulfilled" && heldOutcome.value.body.includes(pageMarker),
+    heldStatus,
+    heldIncludesMarker,
+    heldFailure:
+      heldStatus === 200 && heldIncludesMarker
+        ? undefined
+        : {
+            outcome: heldOutcome.status,
+            status: heldStatus,
+            contentType: heldResponse?.headers["content-type"] ?? null,
+            bodyPrefix: heldResponse?.body.slice(0, 2_048) ?? null,
+            messages: summarizeOutcome(heldOutcome)
+              .messages.slice(0, 8)
+              .map((message) => message.slice(0, 512)),
+            nativeErrors: running.nativeErrors
+              .slice(0, 8)
+              .flatMap((cause) => collectErrorMessages(cause))
+              .slice(0, 8)
+              .map((message) => message.slice(0, 512)),
+          },
     closeStatus: closeSummary.status,
     closeMessages: closeSummary.messages,
     serverStopped: stopped.serverStopped,

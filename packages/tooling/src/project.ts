@@ -261,6 +261,7 @@ import {
   type PreparedPluginProjectBody,
   type TransformedPluginSource,
 } from "./plugin-pipeline.ts";
+import { digestPluginCapture } from "./plugin-capture-digest.ts";
 import type {
   CapturedPluginFile,
   CapturedProjectSource,
@@ -29069,21 +29070,11 @@ async function configuredCompilation(
       }
     }
 
-    const pluginCaptureUses = Object.freeze(
-      pipeline.captureUses.map((item) =>
-        Object.freeze({
-          ...item,
-          filename: recordFilename(root, item.filename),
-          ...(item.importer === undefined ? {} : { importer: recordFilename(root, item.importer) }),
-        }),
-      ),
+    const pluginCaptureDigest = digestPluginCapture(
+      root,
+      pipeline.capturedFiles,
+      pipeline.captureUses,
     );
-    const pluginCaptureDigest = digestJson({
-      files: pipeline.capturedFiles
-        .map((item) => ({ filename: recordFilename(root, item.filename), digest: item.digest }))
-        .sort((left, right) => left.filename.localeCompare(right.filename)),
-      uses: pluginCaptureUses,
-    });
     const verifiedDiscoveryTopology =
       verifiedStyleTopology &&
       styleTopologyCompilation &&

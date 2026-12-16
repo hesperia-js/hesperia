@@ -7344,6 +7344,14 @@ interface ElysiaNativeCloseResult {
   readonly returnedObserved: boolean;
   readonly heldStatus: number | null;
   readonly heldIncludesMarker: boolean;
+  readonly heldFailure?: {
+    readonly outcome: string;
+    readonly status: number | null;
+    readonly contentType: string | null;
+    readonly bodyPrefix: string | null;
+    readonly messages: readonly string[];
+    readonly nativeErrors: readonly string[];
+  };
   readonly stopStatus?: string;
   readonly closeStatus?: string;
   readonly cachedClosePromise?: boolean;
@@ -7468,6 +7476,25 @@ test(
         routeHeader: "route",
       },
     });
+
+    if (result.hostingClose.heldFailure) {
+      console.error(
+        "Installed Elysia held response during Hosting close",
+        JSON.stringify({
+          held: result.hostingClose.heldFailure,
+          progressive: {
+            status: result.progressive.status,
+            frame: result.progressive.frame,
+            closeStatus: result.progressive.closeStatus,
+          },
+          cancellation: {
+            returnedObserved: result.cancellation.returnedObserved,
+            requestSignalAborted: result.cancellation.requestSignalAborted,
+            closeStatus: result.cancellation.closeStatus,
+          },
+        }),
+      );
+    }
 
     for (const close of [result.applicationClose, result.hostingClose]) {
       expect(close).toMatchObject({
