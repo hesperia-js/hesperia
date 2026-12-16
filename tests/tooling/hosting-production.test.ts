@@ -1907,7 +1907,7 @@ async function verifyCloudflareStaticAgeCapture(
     readonly main: string;
   };
 
-  expect(wrangler.main).toBe("__hesperia_internal__/main.mjs");
+  expect(wrangler.main).toBe("main.mjs");
   const mainBytes = await readFile(join(cloudflareDirectory, ...wrangler.main.split("/")));
   const mainSource = mainBytes.toString("utf8");
   const readGeneratedJson = (prefix: string): unknown => {
