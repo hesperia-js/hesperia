@@ -62,6 +62,7 @@ import {
 } from "./route-analysis.ts";
 import {
   analyzeComponentProps,
+  createTrustedPropsBrandReader,
   isPendingRenderedPropDiagnostic,
   unprovedRenderedPropDiagnostics,
 } from "./props-analysis.ts";
@@ -5772,6 +5773,7 @@ async function createCheckingSession(
     const captureProps = captureTypingEvidence
       ? createStructuralTypeCapture(project, () => !disposed)
       : undefined;
+    const readTrustedBrands = createTrustedPropsBrandReader(project);
     const pageLoaderViews = configuredPages ? verifiedPageLoaderViews : projectedPageLoaderViews;
     const analyzeOperationCalls = terminalCli
       ? undefined
@@ -5805,6 +5807,7 @@ async function createCheckingSession(
         hasCheckedPageLoaders || rejectedPageLoaderViews.has(view)
           ? () => !disposed && hasCheckedPageLoaders
           : undefined,
+        readTrustedBrands,
       );
       const renderedDiagnostics = unprovedRenderedPropDiagnostics(
         componentProps,
@@ -8874,10 +8877,13 @@ function browserBindingRootFacts(
   for (const checkingRoot of environment.projectInputs.checkingRoots)
     add(checkingRoot.filename, checkingRoot.source, checkingRoot.digest, "checking-root");
 
-  const pageDeclarations = generatePageDeclarations(
-    origin.population.map(({ filename, source }) => ({ filename, source })),
-    { root: environment.projectInputs.root },
-  );
+  const modules = origin.population.map(({ filename, source }) => ({ filename, source }));
+  const routeSession = checkedRouteSessions.get(origin.session);
+  // Browser checking uses authored Page parameter aliases, even when the alias map is empty.
+  const pageDeclarations =
+    routeSession && routeSession.routeMode !== "static"
+      ? generateCheckingPageDeclarations(modules, environment.projectInputs.root)
+      : generatePageDeclarations(modules, { root: environment.projectInputs.root });
   const pageKey = bindingPathKey(
     pageDeclarations.declaration.filename,
     environment.projectInputs.root,

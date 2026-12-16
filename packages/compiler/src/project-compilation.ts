@@ -830,6 +830,9 @@ export function emitCheckingSession(
     preparedModules,
     options.deferTypingEvidenceCapture === true,
     options.captureDeferredTypingEvidence === true,
+    options.captureDeferredTypingEvidence && options.browserTarget && options.assetAttemptId
+      ? options.resolution
+      : undefined,
   );
 
   if (
@@ -3471,6 +3474,7 @@ function finalizeProjectCompilation(
   modules: Iterable<PreparedNativeModule>,
   deferTypingEvidenceCapture: boolean,
   captureDeferredTypingEvidence = false,
+  managedResolution?: ModuleResolver,
 ): ProjectCompilation {
   const captureTypingEvidence =
     hasProjectTypingEvidenceCapture(session) &&
@@ -3529,7 +3533,13 @@ function finalizeProjectCompilation(
     if (!deferTypingEvidenceCapture)
       sealProjectTypingEvidence(session, checking, result, capturedModuleOptions);
     else if (captureDeferredTypingEvidence)
-      deferProjectTypingEvidenceCapture(session, checking, result, capturedModuleOptions);
+      deferProjectTypingEvidenceCapture(
+        session,
+        checking,
+        result,
+        capturedModuleOptions,
+        managedResolution,
+      );
 
     return result;
   }

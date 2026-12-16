@@ -803,7 +803,32 @@ export function ordinaryCoverageProgress(
 ): (stream: ReadableStream<Uint8Array<ArrayBuffer>>) => ReadableStream<Uint8Array<ArrayBuffer>> {
   const selected = new Set(selectedPaths);
   const ansiSgr = new RegExp(String.raw`\x1b\[[0-9;]*m`, "gu");
+  const creatorReceiptRefusal =
+    /^error: Creator CLI coverage failed after natural child exit -?\d{1,10}: Creator CLI child capture receipt is missing, malformed, or stale \(([A-Za-z0-9]+)\)$/u;
+  const creatorReceiptFields = new Set([
+    "receiptRecord",
+    "format",
+    "version",
+    "runId",
+    "ownerId",
+    "populationFingerprint",
+    "contextId",
+    "invocationId",
+    "parentPid",
+    "pid",
+    "execPath",
+    "cwd",
+    "naturalExitCode",
+    "processArgv",
+    "bunArgv",
+    "capturedSources",
+    "captureErrorsShape",
+    "captureErrors",
+    "hitArtifactPath",
+    "hitArtifactSha256",
+  ]);
   let remaining = 512;
+  let creatorRefusalReported = false;
 
   return (stream) => {
     const buffer = Buffer.alloc(1024);
@@ -814,13 +839,22 @@ export function ordinaryCoverageProgress(
     let last: string | undefined;
     let observed = 0;
 
-    function report(phase: "file" | "progress" | "failure" | "file-end"): void {
+    function report(
+      phase: "file" | "progress" | "failure" | "file-end" | "creator-refusal",
+      creatorReceiptField?: string,
+    ): void {
       if (remaining === 0 || file === undefined) return;
 
       remaining--;
 
       const record = Buffer.from(
-        JSON.stringify({ ordinaryCoverageProgress: phase, file, observed, last })
+        JSON.stringify({
+          ordinaryCoverageProgress: phase,
+          file,
+          observed,
+          last: creatorReceiptField === undefined ? last : undefined,
+          creatorReceiptField,
+        })
           .replaceAll("##[", "\\u0023\\u0023[")
           .replaceAll("::", "\\u003a\\u003a") + "\n",
       );
@@ -858,6 +892,17 @@ export function ordinaryCoverageProgress(
       if (file === undefined) return;
 
       const displayed = line.replaceAll(ansiSgr, "");
+
+      if (file === "tests/tooling/create-hesperia.test.ts" && !creatorRefusalReported) {
+        const field = creatorReceiptRefusal.exec(displayed)?.[1];
+
+        if (field !== undefined && creatorReceiptFields.has(field)) {
+          creatorRefusalReported = true;
+          report("creator-refusal", field);
+          return;
+        }
+      }
+
       const result = /^(\((?:pass|fail|skip|todo)\)|[✓✗»✎]) (.+)$/u.exec(displayed);
 
       if (!result) return;

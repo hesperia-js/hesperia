@@ -10,7 +10,7 @@ import { createBunHostServer } from "@hesperia/hosting/bun";
 const carrier = "hesperia/internal/native-request-import-carrier";
 const mountURL = "/carrier-proof";
 const resultMarker = "WINDOWS_CARRIER_ACTUAL_DOCUMENT";
-const [mode, input, workspace] = process.argv.slice(2);
+const [mode, input, workspace, expectedAeolia, selectionReceipt] = process.argv.slice(2);
 
 assert.equal(process.platform, "win32");
 assert.ok(input && isAbsolute(input), "The fixture requires the original absolute caller path");
@@ -43,7 +43,7 @@ if (mode === "locate-alias") {
   assert.ok("serverFiles" in capture.inventory);
   const buildIdentity = capture.control.hosting.buildIdentity;
 
-  assert.equal(typeof buildIdentity, "string");
+  assert.ok(typeof buildIdentity === "string");
 
   if (mode === "observe-same" || mode === "observe-distinct") {
     const evidence = capture.inventory.serverFiles.get("closure-evidence.json");
@@ -57,7 +57,71 @@ if (mode === "locate-alias") {
         buildIdentity,
       }),
     );
-  } else if (mode === "serve") {
+  } else if (
+    mode === "observe-same-aeolia" ||
+    mode === "observe-distinct-aeolia" ||
+    mode === "refuse-aeolia"
+  ) {
+    assert.ok(expectedAeolia && isAbsolute(expectedAeolia));
+    const sdk = await installedAeoliaSelection(workspace, expectedAeolia);
+    const evidenceDigest = closureEvidenceDigest(capture.control.hosting);
+
+    if (mode === "refuse-aeolia") {
+      assertSelectionReceipt(
+        selectionReceipt,
+        sdk,
+        buildIdentity,
+        evidenceDigest,
+        "distinct-installation-observed",
+      );
+      const admission = await createTargetedHost(capture).then(
+        (resource) => /** @type {const} */ ({ kind: "admitted", resource }),
+        (error) => /** @type {const} */ ({ kind: "refused", error }),
+      );
+
+      if (admission.kind === "admitted") {
+        await admission.resource.close();
+        assert.fail("Hosting admitted the physically distinct Aeolia dependency");
+      }
+
+      assert.ok(admission.error instanceof TypeError);
+      assert.equal(
+        admission.error.message,
+        "Native resolver evidence differs from the installed issuer selection: aeolia (edge-count)",
+      );
+      console.log(
+        JSON.stringify({ windowsAeolia: "distinct-installation-refused", buildIdentity }),
+      );
+    } else {
+      const evidence = capture.inventory.serverFiles.get("closure-evidence.json");
+
+      assert.ok(evidence);
+      const same = mode === "observe-same-aeolia";
+      const ordinal = await observeAeolia(evidence, sdk, same, evidenceDigest);
+
+      console.log(
+        JSON.stringify({
+          windowsAeolia: same ? "same-installation-observed" : "distinct-installation-observed",
+          buildIdentity,
+          evidenceDigest,
+          issuerIdentity: sdk.issuerIdentity,
+          sdkIdentity: sdk.sdkIdentity,
+          ordinal,
+        }),
+      );
+    }
+  } else if (mode === "serve" || mode === "serve-aeolia") {
+    if (mode === "serve-aeolia") {
+      assert.ok(expectedAeolia && isAbsolute(expectedAeolia));
+      assertSelectionReceipt(
+        selectionReceipt,
+        await installedAeoliaSelection(workspace, expectedAeolia),
+        buildIdentity,
+        closureEvidenceDigest(capture.control.hosting),
+        "same-installation-observed",
+      );
+    }
+
     const resource = await createTargetedHost(capture);
 
     assert.equal(resource.kind, "server");
@@ -278,7 +342,7 @@ async function hostingCarrierPaths(workspace) {
   const manifest = await realpath(join(root, "package.json"));
 
   assert.equal(JSON.parse(await readFile(manifest, "utf8")).name, "hesperia");
-  return { issuer, manifest, target };
+  return { issuer, manifest, target, ownerRequested, specifiers: ownerModule.specifiers };
 }
 
 /** @param {Blob} evidence @param {boolean} same @param {string} workspace */
@@ -369,4 +433,217 @@ async function observe(evidence, same, workspace) {
       [installedStat.dev, installedStat.ino],
     );
   }
+}
+
+/** @param {import("@hesperia/hosting").HostingRecordV3} hosting */
+function closureEvidenceDigest(hosting) {
+  const artifact = hosting.serverArtifacts.find(({ path }) => path === "closure-evidence.json");
+
+  assert.ok(artifact);
+  assert.match(artifact.sha256, /^[a-f0-9]{64}$/u);
+  return artifact.sha256;
+}
+
+/** @param {string | Uint8Array} bytes */
+function digest(bytes) {
+  return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+}
+
+/** @param {string} path @param {boolean} directory */
+async function physicalFile(path, directory = false) {
+  const canonical = pathKey(realpathSync.native(path));
+  const before = await stat(path, { bigint: true });
+
+  assert.ok(before.ino > 0n && (directory ? before.isDirectory() : before.isFile()));
+  const bytes = directory ? undefined : await readFile(path);
+  const after = await stat(path, { bigint: true });
+  const stable = (/** @type {typeof before} */ info) =>
+    [info.dev, info.ino, info.mode, info.size, info.mtimeNs, info.ctimeNs].join(":");
+
+  assert.equal(pathKey(realpathSync.native(path)), canonical);
+  assert.equal(stable(after), stable(before));
+  return {
+    canonical,
+    fileId: [before.dev, before.ino].join(":"),
+    digest: bytes && digest(bytes),
+  };
+}
+
+/** @param {string} workspace @param {string} expectedRoot */
+async function installedAeoliaSelection(workspace, expectedRoot) {
+  const owner = await hostingCarrierPaths(workspace);
+
+  assert.ok(owner.specifiers.includes("aeolia"));
+  const target = await realpath(import.meta.resolveSync("aeolia", owner.ownerRequested));
+  const root = await realpath(expectedRoot);
+  const manifest = await realpath(join(root, "package.json"));
+
+  requirePackageMember(realpathSync.native(target), realpathSync.native(root));
+  const description = JSON.parse(await readFile(manifest, "utf8"));
+  const exported = description.exports?.["."]?.import;
+
+  assert.equal(description.name, "aeolia");
+  assert.ok(typeof exported === "string" && exported.startsWith("./"));
+  assert.equal(pathKey(await realpath(resolve(root, exported))), pathKey(target));
+  const issuerRoot = dirname(owner.manifest);
+  const [issuerDirectory, issuerManifest, issuerFile, sdkDirectory, sdkManifest, sdkTarget] =
+    await Promise.all([
+      physicalFile(issuerRoot, true),
+      physicalFile(owner.manifest),
+      physicalFile(owner.issuer),
+      physicalFile(root, true),
+      physicalFile(manifest),
+      physicalFile(target),
+    ]);
+
+  return {
+    owner,
+    root,
+    manifest,
+    target,
+    issuerFiles: [issuerDirectory, issuerManifest, issuerFile],
+    sdkFiles: [sdkDirectory, sdkManifest, sdkTarget],
+    issuerIdentity: digest(JSON.stringify([issuerDirectory, issuerManifest, issuerFile])),
+    sdkIdentity: digest(JSON.stringify([sdkDirectory, sdkManifest, sdkTarget])),
+  };
+}
+
+/**
+ * @param {string | undefined} expected
+ * @param {Awaited<ReturnType<typeof installedAeoliaSelection>>} sdk
+ * @param {string} buildIdentity
+ * @param {string} evidenceDigest
+ * @param {string} state
+ */
+function assertSelectionReceipt(expected, sdk, buildIdentity, evidenceDigest, state) {
+  assert.ok(expected);
+  const receipt = JSON.parse(expected);
+
+  assert.equal(receipt.windowsAeolia, state);
+  assert.ok(Number.isSafeInteger(receipt.ordinal) && receipt.ordinal >= 0);
+  assert.equal(receipt.buildIdentity, buildIdentity);
+  assert.equal(receipt.evidenceDigest, evidenceDigest);
+  assert.equal(receipt.issuerIdentity, sdk.issuerIdentity);
+  assert.equal(receipt.sdkIdentity, sdk.sdkIdentity);
+}
+
+/**
+ * @typedef {CarrierEdge & {
+ *   readonly observed: { readonly resolvedDigest: string };
+ *   readonly result: { readonly digest: string; readonly source: string;
+ *     readonly provenance: { readonly conditionPath: readonly string[];
+ *       readonly packageImport?: string } };
+ * }} AeoliaEdge
+ */
+
+/**
+ * @param {Blob} evidence
+ * @param {Awaited<ReturnType<typeof installedAeoliaSelection>>} sdk
+ * @param {boolean} same
+ * @param {string} evidenceDigest
+ */
+async function observeAeolia(evidence, sdk, same, evidenceDigest) {
+  const { readCanonicalClosureEvidence } = await import(
+    new URL("./native-closure-projection.js", import.meta.resolve("@hesperia/hosting")).href
+  );
+  const bytes = new Uint8Array(await evidence.arrayBuffer());
+
+  assert.equal(digest(bytes), evidenceDigest);
+  /** @type {{ targets: { server: { checked: { nativeRequestGraph: { graph: {
+   *   version: number; edges: readonly AeoliaEdge[];
+   *   manifests: readonly { filename: string; digest: string; packageName?: string }[];
+   *   sources: readonly { filename: string; digest: string }[];
+   * } } } } } }} */
+  const data = readCanonicalClosureEvidence(bytes, "Installed Aeolia evidence must be canonical");
+  const graph = data.targets.server.checked.nativeRequestGraph.graph;
+  const carrierEdges = graph.edges.filter(({ observed }) => observed.specifier === carrier);
+  const [carrierEdge] = carrierEdges;
+
+  assert.equal(graph.version, 2);
+  assert.equal(carrierEdges.length, 1);
+  assert.ok(carrierEdge);
+  assert.equal(carrierEdge.observed.outcome, "resolved");
+  assert.equal(carrierEdge.result.kind, "resolved");
+
+  const issuers = graph.edges.filter(
+    ({ observed }) =>
+      observed.specifier === "aeolia" &&
+      pathKey(observed.from) === pathKey(carrierEdge.observed.from),
+  );
+  const [edge] = issuers;
+
+  assert.equal(issuers.length, 1);
+  assert.ok(edge);
+  assert.equal(edge.observed.outcome, "resolved");
+  assert.equal(edge.result.kind, "resolved");
+  assert.equal(edge.result.provenance.packageName, "aeolia");
+  assert.equal(edge.result.provenance.packageSubpath, ".");
+  assert.deepEqual(edge.result.provenance.conditionPath, [".", "import"]);
+  assert.equal(edge.result.provenance.packageImport, undefined);
+  assert.equal(pathKey(edge.observed.resolvedFilename), pathKey(edge.result.filename));
+  assert.notEqual(pathKey(edge.observed.from), pathKey(sdk.owner.issuer));
+  assert.notEqual(pathKey(edge.result.filename), pathKey(sdk.target));
+
+  const issuerManifest = carrierEdge.result.provenance.packageManifest;
+  const targetManifest = edge.result.provenance.packageManifest;
+  const [issuerRoot, issuerPackage, issuer, capturedRoot, capturedManifest, capturedTarget] =
+    await Promise.all([
+      physicalFile(dirname(issuerManifest), true),
+      physicalFile(issuerManifest),
+      physicalFile(edge.observed.from),
+      physicalFile(dirname(targetManifest), true),
+      physicalFile(targetManifest),
+      physicalFile(edge.result.filename),
+    ]);
+
+  assert.deepEqual([issuerRoot, issuerPackage, issuer], sdk.issuerFiles);
+  assert.equal(
+    relative(dirname(issuerManifest), edge.observed.from),
+    relative(dirname(sdk.owner.manifest), sdk.owner.issuer),
+  );
+  assert.equal(
+    relative(dirname(targetManifest), edge.result.filename),
+    relative(sdk.root, sdk.target),
+  );
+
+  for (const [i, original] of [capturedRoot, capturedManifest, capturedTarget].entries()) {
+    const selected = sdk.sdkFiles[i];
+
+    assert.ok(selected);
+    assert.equal(original.canonical === selected.canonical, same);
+    assert.equal(original.fileId === selected.fileId, same);
+    assert.equal(original.digest, selected.digest);
+  }
+
+  assert.equal(edge.observed.resolvedDigest, edge.result.digest);
+  assert.equal(edge.result.digest, "sha256-" + capturedTarget.digest);
+  assert.equal(digest(edge.result.source), capturedTarget.digest);
+
+  for (const [filename, content] of [
+    [edge.observed.from, issuer.digest],
+    [edge.result.filename, capturedTarget.digest],
+  ]) {
+    assert.ok(filename && content);
+    const sources = graph.sources.filter((row) => pathKey(row.filename) === pathKey(filename));
+
+    assert.equal(sources.length, 1);
+    assert.equal(sources[0]?.digest, "sha256-" + content);
+  }
+
+  for (const [filename, packageName, content] of [
+    [issuerManifest, "hesperia", issuerPackage.digest],
+    [targetManifest, "aeolia", capturedManifest.digest],
+  ]) {
+    assert.ok(filename && content);
+    const manifests = graph.manifests.filter((row) => pathKey(row.filename) === pathKey(filename));
+
+    assert.equal(manifests.length, 1);
+    assert.equal(manifests[0]?.packageName, packageName);
+    assert.equal(manifests[0]?.digest, "sha256-" + content);
+  }
+
+  const ordinal = graph.edges.indexOf(edge);
+
+  assert.ok(ordinal >= 0);
+  return ordinal;
 }

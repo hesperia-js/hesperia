@@ -66,7 +66,7 @@ import {
   type CapturedModuleSource,
   type CapturedPackageManifest,
   type ModuleResolutionEdge,
-  type ModuleResolver,
+  ModuleResolver,
 } from "./module-resolution.ts";
 import {
   isIdentifier,
@@ -3472,6 +3472,7 @@ function nativeMarkupModuleOptionsMatch(
 }
 
 interface DeferredProjectTypingEvidenceState {
+  readonly managedResolution?: ModuleResolver;
   readonly handle: DeferredProjectTypingEvidence;
   readonly session: CheckingSession;
   readonly sessionState: CheckingSessionTypingState;
@@ -3542,6 +3543,8 @@ type FailedTypingState = Omit<CheckingSessionTypingState, "origin"> & {
 const failedTypingState = new WeakMap<CheckingSession, FailedTypingState>();
 const sessionTypingState = new WeakMap<CheckingSession, CheckingSessionTypingState>();
 const compilationTypingBinding = new WeakMap<ProjectCompilation, CompilationBinding>();
+// Only the original deferred output can carry its exact generated-source resolver.
+const managedEmissionResolvers = new WeakMap<ProjectCompilation, ModuleResolver>();
 const deferredProjectTypingEvidenceByCompilation = new WeakMap<
   ProjectCompilation,
   DeferredProjectTypingEvidenceState
@@ -4383,6 +4386,7 @@ export function deferProjectTypingEvidenceCapture(
   checking: ProjectCheckingResult,
   compilation: ProjectCompilation,
   moduleOptions: readonly DeferredEmissionModuleOptions[],
+  managedResolution?: ModuleResolver,
 ): DeferredProjectTypingEvidence | undefined {
   try {
     const state = sessionTypingState.get(session);
@@ -4421,6 +4425,7 @@ export function deferProjectTypingEvidenceCapture(
       ),
     );
     const deferred: DeferredProjectTypingEvidenceState = {
+      ...(managedResolution ? { managedResolution } : {}),
       handle,
       session,
       sessionState: state,
@@ -4484,7 +4489,30 @@ export function finalizeDeferredProjectTypingEvidence(
 
     if (!issuedProjectTypingEvidence(deferred.compilation)) return false;
 
-    return registerMappedProjectCompilation(deferred.compilation, mapped);
+    if (!registerMappedProjectCompilation(deferred.compilation, mapped)) return false;
+
+    const { managedResolution, moduleOptions, sessionState } = deferred;
+    const original = sessionState.resolver;
+    const attempt = moduleOptions[0]?.options.assetAttemptId;
+
+    if (
+      original &&
+      managedResolution &&
+      managedResolution !== original &&
+      managedResolution.mode === "development" &&
+      original.mode === "development" &&
+      ModuleResolver.prototype.preservesGeneratedForkOf.call(managedResolution, original) &&
+      attempt &&
+      moduleOptions.every(
+        ({ options, resolver }) =>
+          options.browserTarget === true &&
+          options.assetAttemptId === attempt &&
+          resolver === original,
+      )
+    )
+      managedEmissionResolvers.set(deferred.compilation, managedResolution);
+
+    return true;
   } catch {
     return false;
   }
@@ -5000,6 +5028,7 @@ export function issuedProjectTypingEvidence(
 export function readBrowserCompilationResolution(
   compilation: ProjectCompilation,
   expectedResolver: ModuleResolver,
+  expectedAttempt?: string,
 ): BrowserCompilationResolutionSnapshot | undefined {
   try {
     const evidence = issuedProjectTypingEvidenceUnchecked(compilation);
@@ -5009,9 +5038,19 @@ export function readBrowserCompilationResolution(
       !evidence ||
       !binding ||
       !binding.resolver ||
-      binding.resolver !== expectedResolver ||
+      (binding.resolver !== expectedResolver &&
+        (managedEmissionResolvers.get(compilation) !== expectedResolver ||
+          !ModuleResolver.prototype.preservesGeneratedForkOf.call(
+            expectedResolver,
+            binding.resolver,
+          ))) ||
       !binding.resolutionConditions ||
       !binding.resolutionConditions.includes("browser") ||
+      (expectedAttempt !== undefined &&
+        (!binding.moduleOptions.length ||
+          binding.moduleOptions.some(
+            ({ options }) => options.assetAttemptId !== expectedAttempt,
+          ))) ||
       binding.moduleOptions.length !== compilation.modules.size ||
       !sameOwnKeys(
         [...compilation.modules.keys()],
@@ -5019,7 +5058,7 @@ export function readBrowserCompilationResolution(
       ) ||
       binding.moduleOptions.some(
         ({ options, resolver: moduleResolver }) =>
-          options.browserTarget !== true || moduleResolver !== expectedResolver,
+          options.browserTarget !== true || moduleResolver !== binding.resolver,
       )
     )
       return undefined;

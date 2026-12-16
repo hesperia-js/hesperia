@@ -1349,6 +1349,13 @@ async function verifyNativeFrameworkCaptureCore(
           policy.conditions,
         );
       } else {
+        const ordinaryRuntime =
+          factoryRole === "ordinary" &&
+          policy.binding.declaration.runtime !== "workerd" &&
+          packageRecord === runtimePackage
+            ? { packageRecord: runtimePackage, ownerPathname }
+            : undefined;
+
         dependency = await resolveInstalledSpecifier(
           pathname,
           current.requestedPath,
@@ -1357,11 +1364,7 @@ async function verifyNativeFrameworkCaptureCore(
           packageCache,
           installedModules,
           nativeRequestGraph,
-          factoryRole === "ordinary" &&
-            policy.binding.declaration.runtime !== "workerd" &&
-            pathname === ownerPathname
-            ? runtimePackage
-            : undefined,
+          ordinaryRuntime,
         );
       }
 
@@ -2096,11 +2099,19 @@ async function resolveRelativePath(
   return { pathname, requestedPath };
 }
 
-type CarrierPathPair = {
+type WindowsPackagePathPair = {
   readonly captured: string;
   readonly installed: string;
   readonly bytes?: Uint8Array;
 };
+
+interface InstalledPackageRequestFiles {
+  readonly issuerPath: string;
+  readonly issuerBytes: Uint8Array;
+  readonly targetPath: string;
+  readonly targetBytes: Uint8Array;
+  readonly manifestPath: string;
+}
 
 /**
  * Bind alternate Windows names of the same selected package, while retaining
@@ -2109,13 +2120,7 @@ type CarrierPathPair = {
 function proveWindowsCarrierAlias(
   graph: NativeModuleResolutionGraphV2,
   pkg: PackageRecord,
-  installed: {
-    readonly issuerPath: string;
-    readonly issuerBytes: Uint8Array;
-    readonly targetPath: string;
-    readonly targetBytes: Uint8Array;
-    readonly manifestPath: string;
-  },
+  installed: InstalledPackageRequestFiles,
 ) {
   const rows = graph.edges.filter(
     ({ observed }) => observed.specifier === nativeRequestImportCarrier,
@@ -2150,7 +2155,7 @@ function proveWindowsCarrierAlias(
     return undefined;
 
   const capturedRoot = dirname(manifestPath);
-  const files: readonly CarrierPathPair[] = [
+  const files: readonly WindowsPackagePathPair[] = [
     { captured: capturedRoot, installed: pkg.root },
     { captured: manifestPath, installed: installed.manifestPath, bytes: pkg.manifestBytes },
     { captured: issuerPath, installed: installed.issuerPath, bytes: installed.issuerBytes },
@@ -2169,12 +2174,117 @@ function proveWindowsCarrierAlias(
   )
     return undefined;
 
+  const isCurrent = proveWindowsPackageFiles(files);
+
+  if (isCurrent) return { edge, issuerPath, targetPath, manifestPath, isCurrent };
+  return undefined;
+}
+
+/**
+ * Join the selected ordinary Runtime issuer to its recorded Aeolia dependency.
+ * Each package has its own original manifest and physical root.
+ */
+function proveWindowsAeoliaAlias(
+  graph: NativeModuleResolutionGraphV2,
+  issuerPackage: PackageRecord,
+  selectedPackage: PackageRecord,
+  specifier: "aeolia" | "aeolia/contract",
+  subpath: string,
+  installed: InstalledPackageRequestFiles,
+) {
+  const localPath = /^[A-Za-z]:[\\/]/u;
+  const issuerDisplacement = relative(issuerPackage.root, installed.issuerPath);
+  const targetDisplacement = relative(selectedPackage.root, installed.targetPath);
+
+  if (!isContainedPath(issuerDisplacement) || !isContainedPath(targetDisplacement))
+    return undefined;
+
+  // Select by the original issuer/package-relative location, before considering the target.
+  const issuerManifests = graph.manifests.filter(
+    (item) =>
+      item.packageName === issuerPackage.name &&
+      item.exportsPresent &&
+      localPath.test(item.filename) &&
+      basename(item.filename) === "package.json",
+  );
+  const issuerByPath = new Map(
+    issuerManifests.map((item) => [
+      pathIdentity(join(dirname(item.filename), issuerDisplacement)),
+      item,
+    ]),
+  );
+  const rows = graph.edges.filter(
+    ({ observed }) =>
+      observed.specifier === specifier &&
+      localPath.test(observed.from) &&
+      issuerByPath.has(pathIdentity(observed.from)),
+  );
+  const edge = rows[0];
+
+  if (rows.length !== 1 || !edge) return undefined;
+
+  const observed = edge.observed;
+
+  if (observed.outcome !== "resolved") return undefined;
+
+  const result = edge.result;
+
+  if (result.kind !== "resolved") return undefined;
+
+  const issuerPath = observed.from;
+  const issuerManifest = issuerByPath.get(pathIdentity(issuerPath));
+  const targetPath = result.filename;
+  const manifestPath = result.provenance.packageManifest;
+
+  if (!issuerManifest) return undefined;
+  if (!manifestPath) return undefined;
+
+  const issuerRoot = dirname(issuerManifest.filename);
+  const selectedRoot = dirname(manifestPath);
+  const encoder = new TextEncoder();
+
+  if (
+    !localPath.test(manifestPath) ||
+    !localPath.test(targetPath) ||
+    !localPath.test(observed.resolvedFilename) ||
+    basename(manifestPath) !== "package.json" ||
+    result.provenance.packageName !== selectedPackage.name ||
+    result.provenance.packageSubpath !== subpath ||
+    result.provenance.packageImport !== undefined ||
+    pathIdentity(observed.resolvedFilename) !== pathIdentity(targetPath) ||
+    pathIdentity(targetPath) !== pathIdentity(join(selectedRoot, targetDisplacement)) ||
+    !sameBytes(issuerPackage.manifestBytes, encoder.encode(issuerManifest.source))
+  )
+    return undefined;
+
+  const isCurrent = proveWindowsPackageFiles([
+    { captured: issuerRoot, installed: issuerPackage.root },
+    {
+      captured: issuerManifest.filename,
+      installed: issuerPackage.manifestPath,
+      bytes: issuerPackage.manifestBytes,
+    },
+    { captured: issuerPath, installed: installed.issuerPath, bytes: installed.issuerBytes },
+    { captured: selectedRoot, installed: selectedPackage.root },
+    {
+      captured: manifestPath,
+      installed: installed.manifestPath,
+      bytes: selectedPackage.manifestBytes,
+    },
+    { captured: targetPath, installed: installed.targetPath, bytes: installed.targetBytes },
+  ]);
+
+  if (isCurrent) return { edge, issuerPath, targetPath, manifestPath, isCurrent };
+  return undefined;
+}
+
+function proveWindowsPackageFiles(files: readonly WindowsPackagePathPair[]) {
   try {
-    const first = files.map(carrierPhysicalIdentity);
+    const first = files.map(windowsPackagePhysicalIdentity);
     const isCurrent = (): boolean => {
       try {
         return files.every((pair, index) => {
-          const current = carrierPhysicalIdentity(pair);
+          const current = windowsPackagePhysicalIdentity(pair);
           const prior = first[index]!;
 
           return current.pathname === prior.pathname && current.identity === prior.identity;
@@ -2192,9 +2302,9 @@ function proveWindowsCarrierAlias(
 
       try {
         if (
-          carrierStatIdentity(fstatSync(descriptor, { bigint: true })) !== identity ||
+          windowsPackageStatIdentity(fstatSync(descriptor, { bigint: true })) !== identity ||
           !sameBytes(readFileSync(descriptor), pair.bytes) ||
-          carrierStatIdentity(fstatSync(descriptor, { bigint: true })) !== identity
+          windowsPackageStatIdentity(fstatSync(descriptor, { bigint: true })) !== identity
         )
           return undefined;
       } finally {
@@ -2202,7 +2312,7 @@ function proveWindowsCarrierAlias(
       }
     }
 
-    if (isCurrent()) return { edge, issuerPath, targetPath, manifestPath, isCurrent };
+    if (isCurrent()) return isCurrent;
   } catch {
     // Missing stable identity keeps the original issuer refusal.
   }
@@ -2210,14 +2320,14 @@ function proveWindowsCarrierAlias(
   return undefined;
 }
 
-function carrierPhysicalIdentity(pair: CarrierPathPair) {
+function windowsPackagePhysicalIdentity(pair: WindowsPackagePathPair) {
   const captured = realpathSync.native(pair.captured);
   const installed = realpathSync.native(pair.installed);
   const capturedInfo = statSync(pair.captured, { bigint: true });
   const installedInfo = statSync(pair.installed, { bigint: true });
 
   const pathname = pathIdentity(installed);
-  const identity = carrierStatIdentity(installedInfo);
+  const identity = windowsPackageStatIdentity(installedInfo);
   const kindMatches = pair.bytes
     ? capturedInfo.isFile() &&
       installedInfo.isFile() &&
@@ -2229,14 +2339,14 @@ function carrierPhysicalIdentity(pair: CarrierPathPair) {
     !kindMatches ||
     capturedInfo.ino <= 0n ||
     installedInfo.ino <= 0n ||
-    carrierStatIdentity(capturedInfo) !== identity
+    windowsPackageStatIdentity(capturedInfo) !== identity
   )
-    throw new TypeError("The carrier paths do not name the same physical package entry");
+    throw new TypeError("The Windows paths do not name the same physical package entry");
 
   return { pathname, identity };
 }
 
-function carrierStatIdentity(info: BigIntStats): string {
+function windowsPackageStatIdentity(info: BigIntStats): string {
   return [info.dev, info.ino, info.mode, info.size, info.mtimeNs, info.ctimeNs].join(":");
 }
 
@@ -2248,7 +2358,7 @@ async function resolveInstalledSpecifier(
   cache: Map<string, PackageRecord>,
   installedModules: Map<string, InstalledModule>,
   graph: NativeModuleResolutionGraphV2 | { readonly version: 1 },
-  ordinaryNativeOwnerPackage?: PackageRecord,
+  ordinaryRuntime?: Readonly<{ packageRecord: PackageRecord; ownerPathname: string }>,
 ): Promise<ResolvedInstalledPath & { readonly packageRecord: PackageRecord }> {
   const { packageName, subpath } = splitPackageSpecifier(specifier);
   const importerPackage = await nearestPackage(importer, cache);
@@ -2287,23 +2397,39 @@ async function resolveInstalledSpecifier(
     const targetDigest = `sha256-${createHash("sha256").update(target.bytes).digest("hex")}`;
     const manifestDigest = `sha256-${createHash("sha256").update(packageRecord.manifestBytes).digest("hex")}`;
     const manifestPath = await realpath(packageRecord.manifestPath);
+    const installed = {
+      issuerPath: importer,
+      issuerBytes: issuer.bytes,
+      targetPath: expectedPath,
+      targetBytes: target.bytes,
+      manifestPath,
+    };
+    const alternate = edges.length === 0 && process.platform === "win32";
     const carrierAlias =
-      edges.length === 0 &&
-      process.platform === "win32" &&
+      alternate &&
       specifier === nativeRequestImportCarrier &&
-      packageRecord === ordinaryNativeOwnerPackage
-        ? proveWindowsCarrierAlias(graph, packageRecord, {
-            issuerPath: importer,
-            issuerBytes: issuer.bytes,
-            targetPath: expectedPath,
-            targetBytes: target.bytes,
-            manifestPath,
-          })
+      ordinaryRuntime?.ownerPathname === importer &&
+      ordinaryRuntime?.packageRecord === packageRecord
+        ? proveWindowsCarrierAlias(graph, packageRecord, installed)
         : undefined;
-    const edge = edges[0] ?? carrierAlias?.edge;
-    const capturedIssuerPath = carrierAlias?.issuerPath ?? importer;
-    const capturedTargetPath = carrierAlias?.targetPath ?? expectedPath;
-    const capturedManifestPath = carrierAlias?.manifestPath ?? manifestPath;
+    const aeoliaAlias =
+      alternate &&
+      (specifier === "aeolia" || specifier === "aeolia/contract") &&
+      ordinaryRuntime?.packageRecord === importerPackage
+        ? proveWindowsAeoliaAlias(
+            graph,
+            importerPackage,
+            packageRecord,
+            specifier,
+            subpath,
+            installed,
+          )
+        : undefined;
+    const alias = carrierAlias ?? aeoliaAlias;
+    const edge = edges[0] ?? alias?.edge;
+    const capturedIssuerPath = alias?.issuerPath ?? importer;
+    const capturedTargetPath = alias?.targetPath ?? expectedPath;
+    const capturedManifestPath = alias?.manifestPath ?? manifestPath;
     const sources = (filename: string) =>
       graph.sources.filter((source) => pathIdentity(source.filename) === pathIdentity(filename));
     const issuerSources = sources(capturedIssuerPath);
@@ -2343,7 +2469,7 @@ async function resolveInstalledSpecifier(
         `Native resolver evidence differs from the installed issuer selection: ${specifier} (${predicate})`,
       );
 
-    if (edges.length !== 1 && !carrierAlias) {
+    if (edges.length !== 1 && !alias) {
       const failure = issuerMismatch("edge-count");
 
       if (specifier === nativeRequestImportCarrier) {
@@ -2435,6 +2561,7 @@ async function resolveInstalledSpecifier(
       throw issuerMismatch("captured-entry-manifest");
 
     if (carrierAlias && !carrierAlias.isCurrent()) throw issuerMismatch("carrier-alias-changed");
+    if (aeoliaAlias && !aeoliaAlias.isCurrent()) throw issuerMismatch("aeolia-alias-changed");
   }
 
   return { pathname: expectedPath, requestedPath, packageRecord };

@@ -177,6 +177,7 @@ function readServerQuery({ html, watched }: { html?: string; watched: boolean })
           : row.storeSlot !== store.slot) ||
         Object.hasOwn(row, "primaryWatch") !== (watched && row === first) ||
         Object.hasOwn(row, "resultSlot") !== (transferable && row === first) ||
+        (row !== first && Object.hasOwn(row, "phaseSlot")) ||
         ["callArguments", "argumentArity", "inputSupplied", "optionsSupplied"].some((field) =>
           Object.hasOwn(row, field),
         )

@@ -2157,7 +2157,6 @@ const managedRuntimeSelection: ManagedOutputSchema = {
   required: {
     issuerFilename: managedString,
     issuerDigest: managedString,
-    aliasSpecifier: managedString,
     requestSpecifier: { kind: "literal", value: "hesperia/runtime" },
     resolvedFilename: managedString,
     resolvedDigest: managedString,
@@ -2174,15 +2173,10 @@ const managedBootstrapSelection: ManagedOutputSchema = {
   required: {
     issuerFilename: managedString,
     issuerDigest: managedString,
-    requestSpecifier: { kind: "literal", value: "hesperia/internal/development-application" },
+    requestSpecifier: { kind: "enum", values: ["./application.js", "./application.ts"] },
     resolvedFilename: managedString,
     resolvedDigest: managedString,
-    packageName: { kind: "literal", value: "hesperia" },
-    packageSubpath: { kind: "literal", value: "./internal/development-application" },
-    packageManifest: managedString,
-    packageManifestDigest: managedString,
-    effectiveConditions: managedStringArray,
-    conditionPath: managedStringArray,
+    exportName: { kind: "literal", value: "bootstrapDevelopmentApplication" },
   },
 };
 const managedRuntimeClosure: ManagedOutputSchema = {

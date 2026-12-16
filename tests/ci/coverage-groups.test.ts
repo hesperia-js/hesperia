@@ -351,15 +351,21 @@ test("group admission rejects missing, foreign, stale, duplicate, failed, and ch
 const ordinaryTestPath = "tests/tooling/hosting-production-http.test.ts";
 
 interface ObservedProgress {
-  readonly ordinaryCoverageProgress: "file" | "progress" | "failure" | "file-end";
+  readonly ordinaryCoverageProgress:
+    | "file"
+    | "progress"
+    | "failure"
+    | "file-end"
+    | "creator-refusal";
+  readonly creatorReceiptField?: string;
   readonly file: string;
   readonly observed: number;
   readonly last?: string;
 }
 
-function collectOrdinaryProgress() {
+function collectOrdinaryProgress(paths: readonly string[] = [ordinaryTestPath]) {
   const written: string[] = [];
-  const observe = ordinaryCoverageProgress([ordinaryTestPath], (record) => {
+  const observe = ordinaryCoverageProgress(paths, (record) => {
     written.push(Buffer.from(record).toString("utf8"));
 
     return record.byteLength;
@@ -489,6 +495,42 @@ test("ordinary progress keeps rendered readback and filters unrelated or incompl
       last: "✎ todo",
     },
     { ordinaryCoverageProgress: "file", file: ordinaryTestPath, observed: 0 },
+  ]);
+});
+
+test("ordinary progress reports only the first recognized Creator receipt field across both streams", async () => {
+  const creator = "tests/tooling/create-hesperia.test.ts";
+  const { observe, observations } = collectOrdinaryProgress([ordinaryTestPath, creator]);
+  const encoder = new TextEncoder();
+  const error =
+    "error: Creator CLI coverage failed after natural child exit 1: Creator CLI child capture receipt is missing, malformed, or stale";
+  const first = encoder.encode(
+    `::group::${ordinaryTestPath}:\n${error} (execPath)\n::endgroup::\n` +
+      `::group::${win32.normalize(creator)}:\r\n` +
+      `${error} (unknownField)\r\n${error} (pid) extra\r\n` +
+      `${error} (cwd)\r\n(fail) original failure\r\n::endgroup::\r\n`,
+  );
+  const second = encoder.encode(`##[group]${creator}:\n${error} (version)\n##[endgroup]\n`);
+
+  expect(await readObservedBytes(observe, first, 1)).toEqual(first);
+  expect(await readObservedBytes(observe, second, 17)).toEqual(second);
+  expect(
+    observations().filter((row) => row.ordinaryCoverageProgress === "creator-refusal"),
+  ).toEqual([
+    {
+      ordinaryCoverageProgress: "creator-refusal",
+      file: creator,
+      observed: 0,
+      creatorReceiptField: "cwd",
+    },
+  ]);
+  expect(observations().filter((row) => row.ordinaryCoverageProgress === "failure")).toEqual([
+    {
+      ordinaryCoverageProgress: "failure",
+      file: creator,
+      observed: 1,
+      last: "(fail) original failure",
+    },
   ]);
 });
 

@@ -104,6 +104,7 @@ type WindowsCarrierArchive = {
 };
 
 let windowsCarrierArchives: readonly WindowsCarrierArchive[] | undefined;
+let windowsAeoliaArchive: WindowsCarrierArchive | undefined;
 
 let installedModuleRoot: string | undefined;
 
@@ -658,9 +659,17 @@ const h3ChildPageSource = [
   "export default function PageView(props: Page.Props) {",
   '  const root = props.routeData["/"]();',
   '  const child = props.routeData["/child"]();',
+  "  const state = [",
+  "    root.pathname,",
+  "    String(root.requestIsWeb),",
+  "    root.setHeader,",
+  "    root.appendedHeader,",
+  "    String(root.deletedHeader),",
+  "    String(child.sameRequest),",
+  '  ].join("|");',
   "  return (",
   "    <main>",
-  '      <output id="h3-request-state">{root.pathname}|{String(root.requestIsWeb)}|{root.setHeader}|{root.appendedHeader}|{String(root.deletedHeader)}|{String(child.sameRequest)}</output>',
+  '      <output id="h3-request-state">{state}</output>',
   "    </main>",
   "  );",
   "}",
@@ -6432,6 +6441,14 @@ async function createInstalledWorkspace(setup: {
     );
 
     expect(aeolia.override).toBe(pathToFileURL(reviewed).href);
+    const aeoliaArchive =
+      process.platform === "win32"
+        ? {
+            packagePath: "aeolia",
+            archive: reviewed,
+            sha256: await guardedOperation(setup, async () => sha256(await readFile(reviewed))),
+          }
+        : undefined;
 
     await writeFile(
       join(workspace, "package.json"),
@@ -6567,9 +6584,11 @@ async function createInstalledWorkspace(setup: {
     assertSetupActive(setup.signal, setup.deadlineAt);
 
     windowsCarrierArchives = carrierArchives;
+    windowsAeoliaArchive = aeoliaArchive;
     return workspace;
   } catch (cause) {
     windowsCarrierArchives = undefined;
+    windowsAeoliaArchive = undefined;
     installedWorkspace = undefined;
     installedModuleRoot = undefined;
     await rm(workspace, { recursive: true, force: true });
@@ -8852,15 +8871,16 @@ async function stageDistinctWindowsCarrierPackage(
   consumer: string,
   pin: WindowsCarrierArchive,
   setup: SetupGuard,
+  archiveDirectory = consumer,
 ): Promise<void> {
   const original = join(workspace, "node_modules", pin.packagePath);
   const destination = join(consumer, "node_modules", pin.packagePath);
   const originalArchive = await guardedOperation(setup, () => readFile(pin.archive));
 
   expect(sha256(originalArchive)).toBe(pin.sha256);
-  const archive = join(consumer, basename(pin.archive));
+  const archive = join(archiveDirectory, basename(pin.archive));
 
-  await guardedOperation(setup, () => mkdir(consumer, { recursive: true }));
+  await guardedOperation(setup, () => mkdir(archiveDirectory, { recursive: true }));
   await guardedOperation(setup, () => writeFile(archive, originalArchive, { flag: "wx" }));
   const archiveArgument = "./" + basename(archive);
   const runTar = (...args: string[]) =>
@@ -8920,7 +8940,13 @@ async function stageDistinctWindowsCarrierPackage(
     )
       throw new Error("Windows carrier packages do not have distinct physical directories");
 
-    const names = await guardedOperation(setup, () => readdir(source));
+    const names = (await guardedOperation(setup, () => readdir(source))).filter(
+      (name) =>
+        pin.packagePath !== "aeolia" ||
+        source !== original ||
+        name !== ".bun-tag" ||
+        entries.has(name),
+    );
 
     expect((await guardedOperation(setup, () => readdir(target))).sort()).toEqual(names.sort());
 
@@ -9067,6 +9093,166 @@ if (!anyAdmissionRequested) {
       });
       expect(await invoke(secondDriver, "refuse", build, secondConsumer)).toEqual({
         windowsCarrier: "distinct-installation-refused",
+        buildIdentity: same.buildIdentity,
+      });
+
+      retainedWindowsCarrierApplications.delete(scratch);
+      applicationDirectories.push(scratch);
+    },
+    240_000,
+  );
+}
+
+if (!anyAdmissionRequested) {
+  test.skipIf(process.platform !== "win32")(
+    "packed Windows Native Host admits the same Aeolia and refuses a distinct byte-identical copy",
+    async () => {
+      const setup = createSetupGuard(210_000);
+      const workspace = await getInstalledWorkspace();
+
+      if (!windowsCarrierArchives || !windowsAeoliaArchive)
+        throw new Error("The Windows Aeolia control requires the exact original archive pins");
+
+      const scratch = await guardedOperation(setup, async () => {
+        const directory = await mkdtemp(join(workspace, "aeolia-proof-"));
+
+        retainedWindowsCarrierApplications.add(directory);
+        return directory;
+      });
+      const consumer = realpathSync.native(scratch);
+      const driver = join(consumer, windowsCarrierDriver);
+      const build = join(consumer, "application", ".hesperia", "build");
+      const tsconfig = join(consumer, "tsconfig.aeolia-control.json");
+      const ancestorAeolia = join(await realpath(workspace), "node_modules", "aeolia");
+      const privateHesperia = join(consumer, "node_modules", "hesperia");
+      const distinctAeolia = join(privateHesperia, "node_modules", "aeolia");
+      const invoke = async (
+        filename: string,
+        mode: string,
+        argument: string,
+        installedRoot: string,
+        ...parameters: string[]
+      ) => {
+        const result = await runCommand(
+          [process.execPath, filename, mode, argument, installedRoot, ...parameters],
+          dirname(filename),
+          90_000,
+          setup,
+        );
+        const receipt = result.stdout.trimEnd().split(/\r?\n/u).at(-1);
+
+        if (!receipt) throw new Error("The Windows Aeolia control returned no receipt");
+        return JSON.parse(receipt) as {
+          readonly windowsCarrier?: string;
+          readonly alternateScratch?: string;
+          readonly windowsAeolia?: string;
+          readonly buildIdentity?: string;
+          readonly evidenceDigest?: string;
+          readonly issuerIdentity?: string;
+          readonly sdkIdentity?: string;
+          readonly ordinal?: number;
+        };
+      };
+
+      await guardedOperation(setup, () =>
+        copyFile(join(import.meta.dir, "fixtures", windowsCarrierDriver), driver),
+      );
+      const alias = await invoke(driver, "locate-alias", consumer, workspace);
+
+      if (alias.windowsCarrier !== "explicit-short-path" || !alias.alternateScratch)
+        throw new Error("The Windows Aeolia control did not obtain a verified short path");
+
+      for (const pin of windowsCarrierArchives)
+        await stageDistinctWindowsCarrierPackage(workspace, consumer, pin, setup);
+
+      await guardedOperation(setup, () =>
+        writeFile(
+          tsconfig,
+          JSON.stringify({
+            extends: join(workspace, "h3-bun-native-consumer-tsconfig.json"),
+            files: [windowsCarrierDriver],
+          }),
+          { flag: "wx" },
+        ),
+      );
+      await runCommand(
+        [
+          process.execPath,
+          join(workspace, "node_modules", "typescript", "bin", "tsc"),
+          "--project",
+          tsconfig,
+        ],
+        consumer,
+        commandTimeoutMs,
+        setup,
+      );
+      expect(
+        await invoke(
+          join(alias.alternateScratch, windowsCarrierDriver),
+          "prepare",
+          join(alias.alternateScratch, "application"),
+          consumer,
+        ),
+      ).toEqual({ windowsCarrier: "prepared" });
+
+      const same = await invoke(driver, "observe-same-aeolia", build, consumer, ancestorAeolia);
+
+      expect(same).toEqual({
+        windowsAeolia: "same-installation-observed",
+        buildIdentity: expect.any(String),
+        evidenceDigest: expect.any(String),
+        issuerIdentity: expect.any(String),
+        sdkIdentity: expect.any(String),
+        ordinal: expect.any(Number),
+      });
+      expect(
+        await invoke(driver, "serve-aeolia", build, consumer, ancestorAeolia, JSON.stringify(same)),
+      ).toEqual({ windowsCarrier: "mounted-and-closed", buildIdentity: same.buildIdentity });
+
+      await guardedOperation(setup, async () => {
+        const issuer = await lstat(privateHesperia);
+
+        if (
+          !issuer.isDirectory() ||
+          issuer.isSymbolicLink() ||
+          realpathSync.native(privateHesperia).toLowerCase() !== privateHesperia.toLowerCase()
+        )
+          throw new Error("The private Hesperia package no longer owns the nested Aeolia slot");
+
+        await mkdir(join(privateHesperia, "node_modules"));
+      });
+      await stageDistinctWindowsCarrierPackage(
+        workspace,
+        privateHesperia,
+        windowsAeoliaArchive,
+        setup,
+        join(consumer, "aeolia-archive"),
+      );
+      const distinct = await invoke(
+        driver,
+        "observe-distinct-aeolia",
+        build,
+        consumer,
+        distinctAeolia,
+      );
+
+      expect(distinct).toEqual({
+        ...same,
+        windowsAeolia: "distinct-installation-observed",
+        sdkIdentity: expect.any(String),
+      });
+      expect(distinct.sdkIdentity).not.toBe(same.sdkIdentity);
+      expect(
+        await invoke(
+          driver,
+          "refuse-aeolia",
+          build,
+          consumer,
+          distinctAeolia,
+          JSON.stringify(distinct),
+        ),
+      ).toEqual({
+        windowsAeolia: "distinct-installation-refused",
         buildIdentity: same.buildIdentity,
       });
 
