@@ -12,6 +12,27 @@ the native cache. Both default to `false`. For example, `GraphQLClient<true>`
 supports incremental progress and `GraphQLClient<false, true>` uses the native
 cache with ordinary query results.
 
+## Browser build
+
+Applications can opt into the GraphQL browser build in `hesperia.config.ts`.
+This example keeps the Bun/Hono target.
+
+```ts
+import { graphqlBrowser } from "@hesperia/graphql/browser-build";
+import { defineConfig } from "@hesperia/tooling";
+
+export default defineConfig({
+  target: { version: 1, runtime: "bun", profile: "hono" },
+  plugins: [graphqlBrowser()],
+});
+```
+
+This build supports Apollo Client 4.3.5 and GraphQL 17.0.2. The application and
+adapter must resolve the same installations. The build rejects unsupported or
+modified dependency sources. The browser build omits the legacy global fallback,
+Node tracing and Apollo DevTools. It reads the incremental cache writer options
+inside the method body. Ordinary and server imports keep the original sources.
+
 ## Native transport and context
 
 Pass the native Apollo link chain explicitly. A response-capture link runs ahead

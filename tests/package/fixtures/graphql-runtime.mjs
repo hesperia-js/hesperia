@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
-import { readFile, realpath, stat } from "node:fs/promises";
+import {
+  copyFile,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { createServer } from "node:http";
+import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -150,6 +160,10 @@ for (const packageName of Object.keys(expectedVersions))
   entrypoints[packageName] = await resolveInstalledPackage(packageName);
 
 Object.assign(entrypoints, {
+  "@hesperia/graphql/browser-build": await resolveInstalledPackage(
+    "@hesperia/graphql",
+    "@hesperia/graphql/browser-build",
+  ),
   "@hesperia/graphql/client": await resolveInstalledPackage(
     "@hesperia/graphql",
     "@hesperia/graphql/client",
@@ -267,6 +281,124 @@ assert.equal(
   ),
   expectedGraphQLEntries.client,
 );
+
+const buildEntry = installedEntry("@hesperia/graphql/browser-build");
+
+assert.equal(buildEntry.root, installedEntry("@hesperia/graphql").root);
+assert.equal(
+  relative(buildEntry.root, buildEntry.entry),
+  join(dirname(expectedGraphQLEntries.client), "browser-build.js"),
+);
+
+const { graphqlBrowser } = await import("@hesperia/graphql/browser-build");
+const selection = graphqlBrowser();
+
+assert.equal(selection, graphqlBrowser());
+assert.ok(Object.isFrozen(selection));
+assert.equal(selection.name, "@hesperia/graphql/browser-build");
+
+const anchor = join(appRoot, "hesperia.config.ts");
+const dependencyInputs = await selection.prepareBrowserInputs(anchor);
+const apolloRoot = installedEntry("@apollo/client").root;
+const languageRoot = installedEntry("graphql").root;
+const expectedInputs = new Set([
+  join(apolloRoot, "utilities/internal/globals/global.js"),
+  join(apolloRoot, "cache/inmemory/writeToStore.js"),
+  join(apolloRoot, "core/ApolloClient.js"),
+  join(languageRoot, "diagnostics.mjs"),
+]);
+
+for (const { filename, original, browser } of dependencyInputs) {
+  assert.ok(expectedInputs.delete(filename), "Unexpected or duplicate dependency " + filename);
+  assert.equal(original, await readFile(filename, "utf8"));
+  assert.notEqual(browser, original);
+  assert.doesNotMatch(browser, /^\/\/# sourceMappingURL=/m);
+}
+
+assert.equal(expectedInputs.size, 0);
+
+if (!developmentCondition) await checkBrowserDependencyRefusals();
+
+async function checkBrowserDependencyRefusals() {
+  const isolated = await mkdtemp(join(appRoot, "browser-inputs-"));
+  const modules = join(isolated, "node_modules");
+  const config = join(isolated, "hesperia.config.ts");
+  const resolve = createRequire(anchor).resolve;
+
+  /** @param {string} source @param {string} target */
+  async function duplicate(source, target) {
+    await mkdir(dirname(target), { recursive: true });
+    await copyFile(source, target);
+  }
+
+  try {
+    await copyFile(anchor, config);
+    const adapter = installedEntry("@hesperia/graphql").root;
+    const packages = [
+      { name: "@hesperia/graphql", root: adapter, entry: resolve("@hesperia/graphql/client") },
+      { name: "@apollo/client", root: apolloRoot, entry: resolve("@apollo/client") },
+      { name: "graphql", root: languageRoot, entry: resolve("graphql") },
+    ];
+
+    for (const { name, root, entry } of packages) {
+      await duplicate(join(root, "package.json"), join(modules, name, "package.json"));
+      await duplicate(entry, join(modules, name, relative(root, entry)));
+    }
+
+    const copies = [];
+
+    for (const input of dependencyInputs) {
+      const name = isInside(apolloRoot, input.filename) ? "@apollo/client" : "graphql";
+      const root = name === "graphql" ? languageRoot : apolloRoot;
+      const file = join(modules, name, relative(root, input.filename));
+
+      await duplicate(input.filename, file);
+      copies.push({ file, original: input.original });
+    }
+
+    const baseline = await selection.prepareBrowserInputs(config);
+
+    assert.equal(baseline.length, copies.length);
+    assert.ok(baseline.every(({ filename }) => isInside(modules, filename)));
+
+    for (const { file, original } of copies) {
+      await writeFile(file, original + " ");
+      await assert.rejects(
+        selection.prepareBrowserInputs(config),
+        /Unrecognized browser dependency source/,
+      );
+      await writeFile(file, original);
+    }
+
+    for (const { name, root, entry } of packages.slice(1)) {
+      const manifest = join(modules, name, "package.json");
+      const original = await readFile(manifest, "utf8");
+
+      await writeFile(manifest, JSON.stringify({ ...JSON.parse(original), version: "0.0.0" }));
+      await assert.rejects(
+        selection.prepareBrowserInputs(config),
+        /Unsupported browser dependency/,
+      );
+      await writeFile(manifest, original);
+
+      // A fresh anchor avoids reusing Node's resolution cache from the positive control.
+      const nested = await mkdtemp(join(isolated, "duplicate-"));
+      const second = join(nested, "node_modules", name);
+      const secondConfig = join(nested, "hesperia.config.ts");
+
+      await copyFile(anchor, secondConfig);
+      await duplicate(manifest, join(second, "package.json"));
+      await duplicate(entry, join(second, relative(root, entry)));
+      await assert.rejects(selection.prepareBrowserInputs(secondConfig), {
+        message: "The app and adapter must share one " + name + " installation",
+      });
+    }
+
+    assert.deepEqual(await selection.prepareBrowserInputs(config), baseline);
+  } finally {
+    await rm(isolated, { recursive: true });
+  }
+}
 
 const { createGraphQLClient } = graphqlClient;
 const { ApolloLink } = apolloLink;
