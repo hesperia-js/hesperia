@@ -2122,15 +2122,16 @@ function proveWindowsCarrierAlias(
   );
   const edge = rows[0];
 
-  if (
-    rows.length !== 1 ||
-    !edge ||
-    edge.observed.outcome !== "resolved" ||
-    edge.result.kind !== "resolved"
-  )
-    return undefined;
+  if (rows.length !== 1 || !edge) return undefined;
 
-  const { observed, result } = edge;
+  const observed = edge.observed;
+
+  if (observed.outcome !== "resolved") return undefined;
+
+  const result = edge.result;
+
+  if (result.kind !== "resolved") return undefined;
+
   const manifestPath = result.provenance.packageManifest;
   const issuerPath = observed.from;
   const targetPath = result.filename;
