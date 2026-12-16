@@ -741,10 +741,13 @@ function validatePlugins(value: unknown): asserts value is readonly Plugin<any>[
           typeof declaration !== "object" ||
           typeof declaration.id !== "string" ||
           !declaration.id ||
-          typeof declaration.code !== "string"
+          !(
+            (typeof declaration.code === "string" && declaration.resolveCode === undefined) ||
+            (declaration.code === undefined && typeof declaration.resolveCode === "function")
+          )
         )
           throw new TypeError(
-            `Plugin ${item.name} projectDeclarations must contain IDs and declaration code`,
+            `Plugin ${item.name} projectDeclarations must contain IDs and exactly one of code or resolveCode`,
           );
       }
     }

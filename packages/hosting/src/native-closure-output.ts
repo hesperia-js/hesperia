@@ -21,6 +21,7 @@ import {
   nativeModuleSpecifiers,
   readNativeStaticInputFactoryValue,
   readNativeStaticResumeEntryPlan,
+  type VerifiedBunRuntimeImport,
 } from "./native-module-closure.ts";
 import type {
   DevelopmentNativeClosureTargetsV2,
@@ -199,6 +200,7 @@ export interface VerifiedNativeClosureOutputCaptureV1 {
   readonly nativeCompilerModules: readonly NativeCompilerModuleV1[];
   /** Exact original/augmented native inputs and callback evidence, separate from compilerModules. */
   readonly nativeSourceEmission: NativeSourceEmissionSnapshotV1;
+  readonly bunRuntimeImport?: VerifiedBunRuntimeImport;
   /** STATIC factory/owner byte join issued only after its independent role closure validates. */
   readonly staticProviderRole?: VerifiedNativeStaticProviderRoleV1;
   /** Selected manifest and source identity derived from the actual native input factory. */
@@ -351,6 +353,7 @@ export interface VerifiedDevelopmentNativeClosureOutputCaptureV1 {
   readonly nativeCompilerModules: readonly NativeCompilerModuleV1[];
   /** Exact original/augmented native inputs and callback evidence, separate from compilerModules. */
   readonly nativeSourceEmission: NativeSourceEmissionSnapshotV1;
+  readonly bunRuntimeImport?: VerifiedBunRuntimeImport;
   /** Selected manifest and source identity derived from the actual native input factory. */
   readonly guardRoutePopulation: NativeGuardPopulation;
   readonly browserCompilerModules: readonly BrowserCompilerModuleV1[];
@@ -578,6 +581,7 @@ export async function verifyNativeClosureOutputCapture(
     context.targets.server.delivered.resolverGraph,
     context.buildIdentity,
     context.targets.server.projectRoot.constructorPath,
+    { emission: nativeSourceEmission, nativeFiles: context.nativeFiles },
   );
 
   const { redirections, ownerRequest } = validateRuntimeRedirections(
@@ -634,7 +638,7 @@ export async function verifyNativeClosureOutputCapture(
     context.hosting,
     context.targets.resume.projectRoot.constructorPath,
   );
-  const staticProviderRole = validateNativeSourceEmission(
+  const { staticProviderRole, bunRuntimeImport } = validateNativeSourceEmission(
     nativeSourceEmission,
     context.targets.server,
     context.nativeFiles,
@@ -704,6 +708,7 @@ export async function verifyNativeClosureOutputCapture(
     nativeCompilerModules,
     nativeSourceEmission,
     ...(staticProviderRole ? { staticProviderRole } : {}),
+    ...(bunRuntimeImport ? { bunRuntimeImport } : {}),
     guardRoutePopulation,
     browserCompilerModules,
     generatedNativeArtifactMap: generatedMap,
@@ -961,7 +966,7 @@ export async function verifyDevelopmentNativeClosureOutputCapture(
     { startupAsset: context.hosting.startupAsset, serverPages: context.serverPages },
     context.targets.resume.projectRoot.constructorPath,
   );
-  validateNativeSourceEmission(
+  const { bunRuntimeImport } = validateNativeSourceEmission(
     nativeSourceEmission,
     context.targets.server,
     context.nativeFiles,
@@ -1009,6 +1014,7 @@ export async function verifyDevelopmentNativeClosureOutputCapture(
     nativeStagedFiles,
     nativeCompilerModules,
     nativeSourceEmission,
+    ...(bunRuntimeImport ? { bunRuntimeImport } : {}),
     guardRoutePopulation,
     browserCompilerModules,
     generatedNativeArtifactMap: generatedMap,
@@ -2616,6 +2622,304 @@ function validateOutputGraphRelations(
   }
 }
 
+const nativeGraphBridgeFailures = new WeakMap<
+  TypeError,
+  ReturnType<typeof captureGraphBridgeFailure>
+>();
+
+/** Read bounded evidence retained against this verifier's original refusal. @internal */
+export function readNativeGraphBridgeFailure(error: unknown) {
+  return error instanceof TypeError ? nativeGraphBridgeFailures.get(error) : undefined;
+}
+
+function captureGraphBridgeFailure(
+  graph: readonly OutputGraphRecord[],
+  bridge: NativeStagedFileV1,
+  specifier: string,
+  root: string,
+  deliveredRequests: number,
+  final: NativeSourceEmissionPhaseV1,
+  nativeFiles: ReadonlyMap<string, Uint8Array>,
+) {
+  const leaf = posix.basename(bridge.artifactPath);
+  const relevant = (value: unknown): value is string =>
+    typeof value === "string" &&
+    (value === specifier ||
+      posix.basename(value.replaceAll("\\", "/").split(/[?#]/u, 1)[0]!) === leaf);
+  const label = (value: unknown) => {
+    if (typeof value !== "string") return null;
+
+    if (
+      value.length <= 144 &&
+      ((value === specifier &&
+        /^[\w-]+$/u.test(value.slice("hesperia:native-graph-bridge:".length))) ||
+        (/^[\w./-]+$/u.test(value) && !value.startsWith("/") && !value.startsWith("../")) ||
+        /^(?:\.\.\/)+__hesperia_native_owner_v1\.mjs$/u.test(value))
+    )
+      return value;
+
+    return { sha256: createHash("sha256").update(value).digest("hex") };
+  };
+  const sourceLabel = (value: string) =>
+    value ? label(posix.relative(filenameKey(root, root), filenameKey(root, value))) : null;
+  const callbacks = { count: 0, rows: [] as unknown[][] };
+  const metadata = { count: 0, rows: [] as unknown[][] };
+  const outputGraph = { count: 0, rows: [] as unknown[][] };
+  const add = (summary: typeof metadata, makeRow: () => unknown[]) => {
+    summary.count++;
+
+    if (summary.rows.length < 2) summary.rows.push(makeRow());
+  };
+
+  for (const request of final.requests) {
+    if (request.specifier !== specifier && !relevant(request.returned?.path)) continue;
+
+    add(callbacks, () => {
+      const importer = request.importer;
+      const load = importer
+        ? final.loads.find(
+            (item) =>
+              item.namespace === request.namespace &&
+              filenameKey(root, item.filename) === filenameKey(root, importer),
+          )
+        : undefined;
+
+      return [
+        label(request.specifier),
+        sourceLabel(importer),
+        label(request.namespace),
+        label(request.kind),
+        request.selection?.kind === "resolved" ? sourceLabel(request.selection.filename) : null,
+        label(request.returned?.path),
+        request.returned?.external ?? null,
+        load ? [sourceLabel(load.filename), label(load.loader), load.sha256] : null,
+      ];
+    });
+  }
+
+  const outputs = final.metafile.outputs;
+
+  if (outputs && typeof outputs === "object") {
+    for (const name in outputs) {
+      if (!Object.hasOwn(outputs, name)) continue;
+
+      const output = (outputs as Data)[name];
+
+      if (!output || typeof output !== "object") continue;
+
+      const imports = (output as Data).imports;
+
+      if (!Array.isArray(imports)) continue;
+
+      for (const value of imports) {
+        if (!value || typeof value !== "object") continue;
+
+        const { path, external, kind } = value as Data;
+
+        if (!relevant(path)) continue;
+
+        add(metadata, () => [
+          label(name),
+          label(path),
+          typeof external === "boolean" ? external : null,
+          label(kind),
+        ]);
+      }
+    }
+  }
+
+  for (const output of graph) {
+    for (const item of output.imports) {
+      const { path, external, kind } = item;
+
+      if (!relevant(path)) continue;
+
+      add(outputGraph, () => [
+        label(output.path),
+        label(path),
+        typeof external === "boolean" ? external : null,
+        label(kind),
+        label(outputReference(path, output.path, "native")),
+      ]);
+    }
+  }
+
+  const candidates: { path: string; sha256: string; size: number }[] = [];
+  let missing = 0;
+  let limited = 0;
+  let bytesSelected = 0;
+
+  for (const output of final.outputs) {
+    if (!/\.[cm]?js$/u.test(output.path)) continue;
+
+    const bytes = nativeFiles.get(output.path);
+
+    if (!bytes) {
+      missing++;
+      continue;
+    }
+
+    if (
+      output.path.length > 512 ||
+      candidates.length >= 24 ||
+      bytesSelected + bytes.byteLength > 8 * 1024 * 1024
+    ) {
+      limited++;
+      continue;
+    }
+
+    bytesSelected += bytes.byteLength;
+    candidates.push({ path: output.path, sha256: output.sha256, size: bytes.byteLength });
+  }
+
+  return {
+    trace: {
+      captureBytes: nativeFiles.get(evidencePath)?.byteLength ?? null,
+      bridge: [label(bridge.artifactPath), bridge.sha256],
+      deliveredRequests,
+      callbacks,
+      metadata,
+      outputGraph,
+    },
+    alias: specifier.length <= 144 ? specifier : null,
+    bridgeLeaf: leaf.length <= 144 ? leaf : null,
+    emitted: { candidates, missing, limited },
+  };
+}
+
+function hasBunHonoEmittedGraphBridge(
+  graph: readonly OutputGraphRecord[],
+  emitted: NativeSourceEmissionSnapshotV1,
+  nativeFiles: ReadonlyMap<string, Uint8Array>,
+  delivered: NativeFinalServerClosureV2["delivered"]["resolverGraph"],
+  requests: readonly NativeFinalServerClosureV2["delivered"]["resolverGraph"]["edges"][number][],
+  bridge: NativeStagedFileV1,
+  specifier: string,
+  root: string,
+): boolean {
+  if (
+    delivered.policy.binding.descriptorIdentity !== "hesperia.target/bun-hono/1" ||
+    delivered.policy.binding.declaration.runtime !== "bun" ||
+    emitted.invocation.runtime !== "bun" ||
+    emitted.invocation.target !== "bun" ||
+    emitted.invocation.entrypoints !== undefined ||
+    emitted.selection !== undefined ||
+    emitted.staticProvider !== undefined
+  )
+    return false;
+
+  const bridgeLeaf = posix.basename(bridge.artifactPath);
+
+  if (
+    graph.some((output) =>
+      output.imports.some(
+        ({ path }) =>
+          typeof path === "string" &&
+          (path === specifier || posix.basename(path.replaceAll("\\", "/")) === bridgeLeaf),
+      ),
+    )
+  )
+    return false;
+
+  const entry = filenameKey(root, emitted.invocation.entrypoint);
+  const originals = new Map(
+    emitted.originals.map((original) => [filenameKey(root, original.filename), original]),
+  );
+  const ownerOf = nativeSourceEmissionRequestOwners(root, emitted.final, false, (filename) =>
+    originals.get(filenameKey(root, filename)),
+  );
+  const requesters = new Set<string>();
+  const bridgeImport = "./" + bridge.artifactPath;
+
+  for (const request of emitted.final.requests) {
+    if (
+      request.specifier !== specifier ||
+      request.kind !== "import-statement" ||
+      !request.importer ||
+      request.selection?.kind !== "resolved" ||
+      request.returned?.external !== true ||
+      request.returned.path !== bridgeImport ||
+      Object.hasOwn(request.returned, "namespace")
+    )
+      continue;
+
+    const importer = filenameKey(root, request.importer);
+
+    if (
+      importer === entry ||
+      !requests.some(
+        (edge) =>
+          filenameKey(root, edge.observed.from) === importer &&
+          JSON.stringify(edge.result) === JSON.stringify(request.selection),
+      )
+    )
+      continue;
+
+    const owner = ownerOf(request);
+
+    if (owner.origin === "compiler" && owner.namespace === "hesperia-native-compiled")
+      requesters.add(importer);
+  }
+
+  if (requesters.size === 0) return false;
+
+  const outputs = new Map(emitted.final.outputs.map((output) => [output.path, output]));
+  let remainingBytes = 8 * 1024 * 1024;
+
+  // The generated entry also imports the bridge. Its import cannot prove a compiler Graph edge.
+  for (const output of graph) {
+    if (!/\.[cm]?js$/u.test(output.path)) continue;
+
+    const sources = Object.entries(output.inputs).map(([metadata, value]) => ({
+      filename: filenameKey(
+        root,
+        sourceMetadataFilename(metadata, "native", "Bun Graph bridge output importer"),
+      ),
+      compiled: metadata.startsWith("hesperia-native-compiled:"),
+      bytes: asData(value, "Bun Graph bridge output contributor").bytesInOutput,
+    }));
+
+    if (
+      sources.some((source) => source.filename === entry) ||
+      !sources.some(
+        (source) =>
+          source.compiled &&
+          typeof source.bytes === "number" &&
+          source.bytes > 0 &&
+          requesters.has(source.filename),
+      )
+    )
+      continue;
+
+    const captured = outputs.get(output.path);
+    const actual = nativeFiles.get(output.path);
+
+    if (!captured || !actual || actual.byteLength > remainingBytes) continue;
+
+    remainingBytes -= actual.byteLength;
+
+    if (
+      digestBytes(actual) !== captured.sha256 ||
+      !sameBytes(actual, sourceEmissionDecodeBase64(captured.bytes, "Bun Graph bridge output"))
+    )
+      continue;
+
+    const source = decodeUtf8(actual, "Bun Graph bridge output");
+
+    if (
+      capturedSourceRequests(output.path, source).some(
+        (item) =>
+          item.kind === "import-statement" &&
+          item.specifier === bridgeImport &&
+          outputReference(item.specifier, output.path, "native") === bridge.artifactPath,
+      )
+    )
+      return true;
+  }
+
+  return false;
+}
+
 function validateNativeGraphBridgeOutput(
   graph: readonly OutputGraphRecord[],
   modules: readonly NativeCompilerModuleV1[],
@@ -2623,6 +2927,10 @@ function validateNativeGraphBridgeOutput(
   deliveredGraph: NativeFinalServerClosureV2["delivered"]["resolverGraph"],
   buildIdentity: string,
   root: string,
+  diagnostic?: {
+    readonly emission: NativeSourceEmissionSnapshotV1;
+    readonly nativeFiles: ReadonlyMap<string, Uint8Array>;
+  },
 ): void {
   const specifier = `hesperia:native-graph-bridge:${buildIdentity}`;
   const bridges = stagedFiles.filter((item) => item.kind === "native-owner-bridge");
@@ -2667,10 +2975,52 @@ function validateNativeGraphBridgeOutput(
     ),
   );
 
-  if (!externalized)
-    throw new TypeError(
-      "A delivered native Graph bridge request is absent from the captured external output graph",
-    );
+  if (externalized) return;
+
+  if (diagnostic) {
+    try {
+      if (
+        hasBunHonoEmittedGraphBridge(
+          graph,
+          diagnostic.emission,
+          diagnostic.nativeFiles,
+          deliveredGraph,
+          requests,
+          bridge,
+          specifier,
+          root,
+        )
+      )
+        return;
+    } catch {
+      // Keep the original refusal when the emitted evidence cannot be verified.
+    }
+  }
+
+  const refusal = new TypeError(
+    "A delivered native Graph bridge request is absent from the captured external output graph",
+  );
+
+  if (diagnostic) {
+    try {
+      nativeGraphBridgeFailures.set(
+        refusal,
+        captureGraphBridgeFailure(
+          graph,
+          bridge,
+          specifier,
+          root,
+          requests.length,
+          diagnostic.emission.final,
+          diagnostic.nativeFiles,
+        ),
+      );
+    } catch {
+      // Preserve the original verifier refusal if diagnostic capture fails.
+    }
+  }
+
+  throw refusal;
 }
 
 function validateRuntimeRedirections(
@@ -8774,6 +9124,8 @@ interface NativeSourceEmissionRequestV1 {
   readonly kind: string;
   /** Original native request spelling. */
   readonly specifier: string;
+  /** Only the synthetic Node callback carries Bun's exact resolution directory. */
+  readonly resolveDir?: ".";
   /** Exact selected resolver result, or null when this callback branch made no resolver selection. */
   readonly selection: NativeSourceEmissionSelectionV1;
   /** Exact callback return fields, or null for an actual undefined resolver fallback. */
@@ -9266,20 +9618,401 @@ function snapshotSourceEmissionRoute(value: unknown, label: string): NativeSourc
   });
 }
 
+function isBunRuntimeImport(request: NativeSourceEmissionRequestV1): boolean {
+  return (
+    request.importer === "runtime" &&
+    request.namespace === "file" &&
+    request.kind === "import-statement" &&
+    request.specifier === "node:module" &&
+    request.resolveDir === "." &&
+    request.selection === null &&
+    request.returned === null
+  );
+}
+
+function nodeModuleSpecifier(value: unknown): boolean {
+  return value === "node:module" || value === "module";
+}
+
+function runtimeFunction(node: Data): boolean {
+  return (
+    node.type === "FunctionDeclaration" ||
+    node.type === "FunctionExpression" ||
+    node.type === "ArrowFunctionExpression"
+  );
+}
+
+function requestsNodeModule(value: unknown): boolean {
+  const node = guardExpression(value);
+
+  if (node.type !== "TemplateLiteral") return nodeModuleSpecifier(node.value);
+
+  const quasis = guardItems(node.quasis);
+
+  return (
+    guardItems(node.expressions).length === 0 &&
+    quasis.length === 1 &&
+    nodeModuleSpecifier(guardNode(guardNode(quasis[0]).value).cooked)
+  );
+}
+
+// A nested var shadows the import throughout its function, but never in the
+// enclosing function or in the parameter initializers of the same function.
+function runtimeVar(value: unknown, name: string): boolean {
+  if (!value || typeof value !== "object") return false;
+
+  if (Array.isArray(value)) return value.some((child) => runtimeVar(child, name));
+
+  const node = guardNode(value);
+
+  if (runtimeFunction(node) || node.type === "StaticBlock") return false;
+
+  if (node.type === "VariableDeclaration" && node.kind === "var")
+    return guardBindingNames([node]).includes(name);
+
+  return Object.values(node).some((child) => runtimeVar(child, name));
+}
+
+function usesBunRuntimeBinding(
+  program: readonly Data[],
+  name: "createRequire" | "require",
+): boolean {
+  const names = new Set([name]);
+  const binds = (pattern: unknown) => requestImportGuardBindingHas(pattern, names);
+  const visit = (value: unknown): boolean => {
+    if (!value || typeof value !== "object") return false;
+
+    if (Array.isArray(value)) return value.some(visit);
+
+    const node = guardNode(value);
+
+    if (node.type === "Identifier") return name === "createRequire" && node.name === name;
+
+    if (node.type === "CallExpression") {
+      const callee = guardExpression(node.callee);
+
+      if (callee.type === "Identifier") {
+        if (name === "createRequire" && !node.optional && callee.name === "eval") return true;
+
+        if (
+          name === "require" &&
+          callee.name === name &&
+          requestsNodeModule(guardItems(node.arguments)[0])
+        )
+          return true;
+      }
+    }
+
+    if (runtimeFunction(node)) {
+      if (guardName(node.id) === name || guardItems(node.params).some(binds)) return false;
+
+      return visit(node.params) || (!runtimeVar(node.body, name) && visit(node.body));
+    }
+
+    if (
+      (node.type === "BlockStatement" || node.type === "StaticBlock") &&
+      guardBindingNames(guardItems(node.body).map(guardNode)).includes(name)
+    )
+      return false;
+
+    if (
+      (node.type === "ClassExpression" || node.type === "ClassDeclaration") &&
+      guardName(node.id) === name
+    )
+      return visit(node.decorators);
+
+    if (node.type === "CatchClause" && binds(node.param)) return false;
+
+    if (
+      node.type === "ForStatement" ||
+      node.type === "ForInStatement" ||
+      node.type === "ForOfStatement"
+    ) {
+      const declaration = guardNode(node.init ?? node.left);
+
+      if (
+        declaration.type === "VariableDeclaration" &&
+        guardBindingNames([declaration]).includes(name)
+      )
+        return false;
+    }
+
+    return Object.entries(node).some(([field, child]) => {
+      if (
+        !node.computed &&
+        ((node.type === "MemberExpression" && field === "property") ||
+          (field === "key" &&
+            (node.type === "Property" ||
+              node.type === "PropertyDefinition" ||
+              node.type === "MethodDefinition")))
+      )
+        return false;
+
+      if (
+        (node.type === "ExportSpecifier" && field === "exported") ||
+        (node.type === "ImportSpecifier" && field === "imported") ||
+        field === "label"
+      )
+        return false;
+
+      return visit(child);
+    });
+  };
+
+  if (guardBindingNames(program).includes(name)) return name === "createRequire";
+
+  return visit(program);
+}
+
+interface VerifiedRuntimeChunk {
+  readonly contributors: readonly string[];
+  readonly artifact: VerifiedBunRuntimeImport;
+}
+
+function bunRuntimeChunk(
+  phase: NativeSourceEmissionPhaseV1,
+  root: string,
+  request: NativeSourceEmissionRequestV1 | undefined,
+): VerifiedRuntimeChunk | undefined {
+  let chunk: VerifiedRuntimeChunk | undefined;
+  const statement = 'import { createRequire } from "node:module";';
+  const metadata = asData(phase.metafile.outputs, "Node output inventory");
+
+  for (const output of phase.outputs) {
+    if (!/\.[cm]?js$/iu.test(output.path)) continue;
+
+    const source = decodeUtf8(sourceEmissionDecodeBase64(output.bytes, output.path), output.path);
+    const program = guardProgram(output.path, source);
+    const first = program[0];
+    const hasPrelude =
+      first?.type === "ImportDeclaration" &&
+      first.start === 0 &&
+      source.slice(0, Number(first.end)) === statement;
+
+    if (hasPrelude) {
+      if (!request || chunk) throw new TypeError("Missing or repeated Bun runtime import evidence");
+
+      const rows = Object.entries(metadata).filter(
+        ([path]) => sourceEmissionOutputPath(root, path) === output.path,
+      );
+      const row = asData(rows[0]?.[1], "Bun runtime chunk");
+
+      const owners = asData(row.inputs, "Bun runtime chunk inputs");
+      const contributors: string[] = [];
+
+      if (rows.length !== 1 || row.entryPoint !== undefined)
+        throw new TypeError("The Bun runtime import has no unique contributing chunk");
+
+      const inputs = asData(phase.metafile.inputs, "Node emission inputs");
+
+      for (const [input, detail] of Object.entries(owners)) {
+        const bytes = asData(detail, "Bun runtime contribution").bytesInOutput;
+
+        if (typeof bytes !== "number" || !Number.isSafeInteger(bytes) || bytes < 0)
+          throw new TypeError("Invalid Bun runtime contribution size");
+
+        if (bytes > 0) contributors.push(input);
+
+        const key = filenameKey(
+          root,
+          sourceMetadataFilename(input, "native", "Bun runtime chunk input"),
+        );
+
+        if (
+          !Object.hasOwn(inputs, input) ||
+          !phase.loads.some(
+            (load) =>
+              input.startsWith(load.namespace + ":") && filenameKey(root, load.filename) === key,
+          )
+        )
+          throw new TypeError("The Bun runtime chunk has an unowned contributor");
+      }
+
+      if (!contributors.length)
+        throw new TypeError("The Bun runtime chunk has no positive contribution");
+
+      chunk = {
+        contributors: contributors.sort(),
+        artifact: Object.freeze({ path: output.path, sha256: output.sha256 }),
+      };
+    }
+
+    // The metafile omits the prelude. Only its own module can reference that
+    // binding, but a second import in any output would compete with it.
+    const remaining = hasPrelude ? program.slice(1) : program;
+    const conflicts = guardNodes(
+      remaining,
+      (node) =>
+        (node.type === "ImportDeclaration" ||
+          node.type === "ExportAllDeclaration" ||
+          node.type === "ExportNamedDeclaration" ||
+          node.type === "ImportExpression") &&
+        requestsNodeModule(node.source),
+    );
+
+    if (
+      conflicts.length ||
+      usesBunRuntimeBinding(remaining, "require") ||
+      (hasPrelude && usesBunRuntimeBinding(remaining, "createRequire"))
+    )
+      throw new TypeError("The Node output contains an unproven Bun runtime import or use");
+  }
+
+  if (request && !chunk)
+    throw new TypeError("The Bun runtime callback has no matching unused import");
+
+  return chunk;
+}
+
+function checkedBunRuntimeImport(
+  phase: NativeSourceEmissionPhaseV1,
+  root: string,
+): NativeSourceEmissionRequestV1 | undefined {
+  const requests = phase.requests.filter(isBunRuntimeImport);
+  const request = requests[0];
+
+  if (!request) return undefined;
+
+  const runtimeKey = filenameKey(root, request.importer);
+
+  if (
+    requests.length !== 1 ||
+    phase.loads.some((load) => filenameKey(root, load.filename) === runtimeKey) ||
+    phase.requests.some(
+      (other) =>
+        other !== request &&
+        (nodeModuleSpecifier(other.specifier) ||
+          (other.importer && filenameKey(root, other.importer) === runtimeKey)),
+    )
+  )
+    throw new TypeError("A source owner competes with Bun's Node runtime callback");
+
+  for (const entries of [phase.metafile.inputs, phase.metafile.outputs]) {
+    for (const row of Object.values(asData(entries, "Node emission metadata"))) {
+      const imports = array(asData(row, "Node emission row").imports, "Node emission imports");
+
+      for (const item of imports) {
+        const edge = asData(item, "Node metadata import");
+
+        if (nodeModuleSpecifier(edge.path) || nodeModuleSpecifier(edge.original))
+          throw new TypeError("A Node metadata edge competes with Bun's runtime import");
+      }
+    }
+  }
+
+  return request;
+}
+
+interface VerifiedBunRuntimePair {
+  readonly censusImport?: NativeSourceEmissionRequestV1;
+  readonly finalImport?: NativeSourceEmissionRequestV1;
+  readonly bunRuntimeImport?: VerifiedBunRuntimeImport;
+}
+
+type BunRuntimePhases = Pick<
+  NativeSourceEmissionV1,
+  "invocation" | "originals" | "census" | "final"
+>;
+
+function verifyBunRuntimePair(
+  emission: BunRuntimePhases,
+  checkedSyntax?: ReadonlyMap<string, ReturnType<typeof sourceEmissionSyntax>>,
+): VerifiedBunRuntimePair {
+  const { root } = emission.invocation;
+  const censusImport = checkedBunRuntimeImport(emission.census, root);
+  const finalImport = checkedBunRuntimeImport(emission.final, root);
+
+  if (censusImport || finalImport) {
+    const runtime = filenameKey(root, "runtime");
+
+    if (!censusImport || !finalImport)
+      throw new TypeError("Unpaired or source-owned Bun runtime import");
+
+    for (const original of emission.originals) {
+      if (filenameKey(root, original.filename) === runtime)
+        throw new TypeError("Unpaired or source-owned Bun runtime import");
+
+      if (!["js", "jsx", "ts", "tsx"].includes(original.loader)) continue;
+
+      const source = checkedSyntax
+        ? checkedSyntax.get(filenameKey(root, original.filename))
+        : sourceEmissionSyntax(original, true);
+
+      if (
+        !source ||
+        [...source.statics, ...source.dynamics].some(nodeModuleSpecifier) ||
+        source.competesWithRuntimeImport
+      )
+        throw new TypeError("Unpaired or source-owned Bun runtime import");
+    }
+  }
+
+  // A missing pair cannot explain a prelude in either set of executable bytes.
+  const before = bunRuntimeChunk(emission.census, root, censusImport);
+  const after = bunRuntimeChunk(emission.final, root, finalImport);
+
+  if (!before && !after) return {};
+
+  if (!before || !after || !censusImport || !finalImport)
+    throw new TypeError("Unpaired or source-owned Bun runtime import");
+
+  assertSameData(
+    before.contributors,
+    after.contributors,
+    "Bun runtime chunk contribution identities",
+  );
+
+  return { censusImport, finalImport, bunRuntimeImport: after.artifact };
+}
+
+/** Check the producer's actual Node/fetch phase records before publication. @internal */
+export function assertNodeRuntimeEmission(emission: BunRuntimePhases): void {
+  if (emission.invocation.runtime !== "node" || emission.invocation.target !== "node")
+    throw new TypeError("Expected a Node source emission");
+
+  verifyBunRuntimePair(emission);
+}
+
 function snapshotSourceEmissionRequest(
   value: unknown,
   label: string,
   invocation: NativeSourceEmissionInvocationV1,
 ): NativeSourceEmissionRequestV1 {
+  const raw = asData(value, label);
+  const synthetic = Object.hasOwn(raw, "resolveDir");
   const row = fields(
-    value,
-    ["importer", "namespace", "kind", "specifier", "selection", "returned"],
+    raw,
+    [
+      "importer",
+      "namespace",
+      "kind",
+      "specifier",
+      ...(synthetic ? ["resolveDir"] : []),
+      "selection",
+      "returned",
+    ],
     label,
   );
   const importer = text(row.importer, label + ".importer");
   const specifier = text(row.specifier, label + ".specifier");
   const selection = snapshotSourceEmissionSelection(row.selection, label + ".selection");
   const returned = snapshotSourceEmissionReturned(row.returned, label + ".returned");
+
+  const request = Object.freeze({
+    importer,
+    namespace: text(row.namespace, label + ".namespace"),
+    kind: text(row.kind, label + ".kind"),
+    specifier,
+    ...(synthetic ? { resolveDir: "." as const } : {}),
+    selection,
+    returned,
+  });
+
+  if (
+    synthetic &&
+    (row.resolveDir !== "." || invocation.runtime !== "node" || !isBunRuntimeImport(request))
+  )
+    throw new TypeError(label + " has an unexpected runtime callback directory");
 
   if (importer.length === 0) {
     const entrypoints = (invocation.entrypoints ?? [invocation.entrypoint]).map((item) =>
@@ -9297,18 +10030,11 @@ function snapshotSourceEmissionRequest(
   } else {
     text(importer, label + ".importer");
 
-    if (returned === null)
+    if (returned === null && !(invocation.runtime === "node" && isBunRuntimeImport(request)))
       throw new TypeError(label + ".returned is null with a nonempty importer");
   }
 
-  return Object.freeze({
-    importer,
-    namespace: text(row.namespace, label + ".namespace"),
-    kind: text(row.kind, label + ".kind"),
-    specifier,
-    selection,
-    returned,
-  });
+  return request;
 }
 
 function snapshotSourceEmissionSelection(
@@ -9788,7 +10514,7 @@ function sourceEmissionOutputPath(root: string, path: string): string {
   throw new TypeError("Native source-emission output escaped its actual output directory");
 }
 
-function sourceEmissionSyntax(original: NativeSourceEmissionOriginalV1) {
+function sourceEmissionSyntax(original: NativeSourceEmissionOriginalV1, checkRuntime = false) {
   const parsed = parseSync(original.filename, original.code, {
     lang: original.loader === "tsx" ? "tsx" : original.loader === "ts" ? "ts" : "jsx",
     astType: original.loader === "tsx" || original.loader === "ts" ? "ts" : "js",
@@ -9803,6 +10529,9 @@ function sourceEmissionSyntax(original: NativeSourceEmissionOriginalV1) {
     dynamics = new Set<string>(),
     exports = new Set<string>();
   let nonliteralDynamic = false;
+  let competesWithRuntimeImport =
+    checkRuntime &&
+    usesBunRuntimeBinding(parsed.program.body as unknown as readonly Data[], "require");
   const names = (value: unknown): void => {
     if (!value || typeof value !== "object") return;
     const node = value as Record<string, unknown>;
@@ -9845,6 +10574,8 @@ function sourceEmissionSyntax(original: NativeSourceEmissionOriginalV1) {
     ) {
       if (typeof source?.value === "string") statics.add(source.value);
     } else if (node.type === "ImportExpression") {
+      if (checkRuntime && requestsNodeModule(node.source)) competesWithRuntimeImport = true;
+
       if (typeof source?.value === "string") dynamics.add(source.value);
       else nonliteralDynamic = true;
     }
@@ -9879,7 +10610,7 @@ function sourceEmissionSyntax(original: NativeSourceEmissionOriginalV1) {
     else if (declaration) names(declaration.id);
   }
 
-  return { statics, dynamics, nonliteralDynamic, exports };
+  return { statics, dynamics, nonliteralDynamic, exports, competesWithRuntimeImport };
 }
 
 function sourceEmissionSuffix(routes: readonly NativeSourceEmissionRouteV1[]): string {
@@ -11248,7 +11979,10 @@ export function validateNativeSourceEmission(
     runtimeSpecifiers: ReadonlySet<string>;
     hostingFilename: string;
   }>,
-): VerifiedNativeStaticProviderRoleV1 | undefined {
+): {
+  readonly staticProviderRole?: VerifiedNativeStaticProviderRoleV1;
+  readonly bunRuntimeImport?: VerifiedBunRuntimeImport;
+} {
   return validateNativeSourceEmissionCore(
     emission,
     target,
@@ -11289,7 +12023,10 @@ function validateNativeSourceEmissionCore(
     hostingFilename: string;
   }>,
   jointRequest = false,
-): VerifiedNativeStaticProviderRoleV1 | undefined {
+): {
+  readonly staticProviderRole?: VerifiedNativeStaticProviderRoleV1;
+  readonly bunRuntimeImport?: VerifiedBunRuntimeImport;
+} {
   const root = target.projectRoot.constructorPath;
 
   if (emission.staticProvider !== undefined) {
@@ -11369,7 +12106,7 @@ function validateNativeSourceEmissionCore(
       emission.staticProvider,
       emission.staticProviderRole,
     );
-    return staticProviderRole;
+    return { staticProviderRole };
   }
 
   const delivered = target.delivered.resolverGraph,
@@ -11499,13 +12236,19 @@ function validateNativeSourceEmissionCore(
     }
 
     if (["js", "jsx", "ts", "tsx"].includes(original.loader))
-      syntax.set(key, sourceEmissionSyntax(original));
+      syntax.set(key, sourceEmissionSyntax(original, invocation.runtime === "node"));
   }
 
   const requestOwners = (phase: NativeSourceEmissionPhaseV1, originalContents: boolean) =>
     nativeSourceEmissionRequestOwners(root, phase, originalContents, (moduleId) =>
       originals.get(filenameKey(root, moduleId)),
     );
+  const { censusImport, finalImport, bunRuntimeImport } =
+    invocation.runtime === "node" &&
+    delivered.policy.binding.descriptorIdentity === "hesperia.target/node-fetch/1"
+      ? verifyBunRuntimePair(emission, syntax)
+      : {};
+
   const censusOwner = requestOwners(emission.census, true);
   const requires = readPackageCalls(delivered);
   const occurrence = (from: string, specifier: string, to: string) =>
@@ -11595,6 +12338,8 @@ function validateNativeSourceEmissionCore(
     throw new TypeError("Native source-emission lost an actual entry callback");
 
   for (const request of emission.census.requests) {
+    if (request === censusImport) continue;
+
     if (request.returned === null)
       throw new TypeError("An original unowned native fallback is not a runtime-edge witness");
 
@@ -11870,6 +12615,7 @@ function validateNativeSourceEmissionCore(
   const finalOwner = requestOwners(emission.final, false);
 
   for (const request of emission.final.requests) {
+    if (request === finalImport) continue;
     if (request.importer) finalOwner(request);
 
     const key =
@@ -12027,4 +12773,7 @@ function validateNativeSourceEmissionCore(
       pairedBinding.hostingFilename,
     );
   }
+
+  // The final output loop above compared every captured byte to the files that will be staged.
+  return bunRuntimeImport ? { bunRuntimeImport } : {};
 }

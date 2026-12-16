@@ -202,3 +202,128 @@ test("a module Graph joins a scoped iterator return while a sibling request rema
 
   expect(graph.active).toBe(false);
 });
+
+test("a request admitted before shutdown joins its late Graph's original read and failed return", async () => {
+  const module = acquirePhysicalNativeModuleLifetime();
+  const request = module.acquireRequestLifetime();
+  const sibling = module.acquireRequestLifetime();
+  const abandoned = module.acquireRequestLifetime();
+  const originalRead = Promise.withResolvers<IteratorResult<number>>();
+  const originalReturn = Promise.withResolvers<IteratorResult<number>>();
+  const failure = new Error("original request Graph stream return");
+  const moduleOutcomes: unknown[] = [];
+  const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
+  let reads = 0;
+  let returns = 0;
+  const returnReceivers: unknown[] = [];
+  const iterator: AsyncIterator<number> = {
+    next() {
+      reads++;
+
+      return originalRead.promise;
+    },
+    return() {
+      returns++;
+      returnReceivers.push(this);
+
+      return originalReturn.promise;
+    },
+  };
+  const stream = createStream({
+    name: "late-request-graph-stream",
+    key: () => "late-stream",
+    open(_input: void): AsyncIterable<number> {
+      return { [Symbol.asyncIterator]: () => iterator };
+    },
+  });
+  const query = createQuery({
+    name: "late-request-graph-sibling",
+    key: () => "sibling",
+    fetch(_input: void) {
+      return Promise.resolve("sibling still live");
+    },
+  });
+  const contract = defineContract({
+    namespace: "late-request-graph",
+    operations: { stream, query },
+  });
+  const sharedGraph = createAdmittedAeoliaGraph(module.acquireGraphConstruction(), createGraph, {
+    contract,
+  });
+  let lateGraph: typeof sharedGraph | undefined;
+
+  void module.retired.then(
+    () => moduleOutcomes.push(undefined),
+    (reason: unknown) => moduleOutcomes.push(reason),
+  );
+  sibling.bind();
+
+  try {
+    module.beginClose();
+    expect(() => module.acquireRequestLifetime()).toThrow(
+      "The native resource lifetime is closing",
+    );
+    abandoned.releaseUnbound();
+    expect(() => abandoned.bind()).toThrow(
+      "A native request reservation binds one actual server lifetime",
+    );
+
+    request.bind();
+
+    const ticket = module.acquireGraphConstruction(request);
+    const use = Object.freeze({ id: "request-graph-after-close", kind: "graph" as const });
+
+    bindPhysicalGraphConstructionUse(ticket, use);
+    lateGraph = createAdmittedAeoliaGraph(ticket, createGraph, { contract }, use);
+
+    expect(lateGraph.active).toBe(true);
+    expect(lateGraph.api.stream(undefined).graph).toBe(lateGraph.id);
+    expect(reads).toBe(1);
+    expect(returns).toBe(0);
+
+    module.finishAdmission();
+    expect(() => module.acquireGraphConstruction(request)).toThrow(
+      "The native module's original construction horizon has ended",
+    );
+    expect(lateGraph.active).toBe(true);
+
+    request.beginClose();
+    request.finishAdmission();
+
+    expect(lateGraph.active).toBe(false);
+    expect(returns).toBe(1);
+    expect(returnReceivers[0]).toBe(iterator);
+    await expect(sharedGraph.api.query(undefined).ready).resolves.toBe("sibling still live");
+
+    sibling.beginClose();
+    sibling.finishAdmission();
+    originalReturn.reject(failure);
+    await nextTurn();
+
+    expect(sharedGraph.active).toBe(false);
+    expect(moduleOutcomes).toHaveLength(0);
+
+    originalRead.resolve({ done: true, value: undefined });
+    await nextTurn();
+
+    expect(moduleOutcomes).toHaveLength(1);
+    expect(moduleOutcomes[0]).toBe(failure);
+    expect(returns).toBe(1);
+  } finally {
+    originalRead.resolve({ done: true, value: undefined });
+    originalReturn.resolve({ done: true, value: undefined });
+    abandoned.releaseUnbound();
+    request.beginClose();
+    request.finishAdmission();
+    sibling.beginClose();
+    sibling.finishAdmission();
+    module.beginClose();
+    module.finishAdmission();
+
+    if (lateGraph?.active) lateGraph.dispose();
+
+    if (sharedGraph.active) sharedGraph.dispose();
+
+    await nextTurn();
+  }
+});

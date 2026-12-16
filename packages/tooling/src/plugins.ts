@@ -160,6 +160,25 @@ export interface PluginProjectDeclaration extends PluginModuleText {
   readonly id: string;
 }
 
+/** A project declaration whose text depends on its assigned filename. */
+export interface PluginResolvedProjectDeclaration extends Omit<PluginModuleText, "code"> {
+  /** Stable private import specifier used by transformed modules. */
+  readonly id: string;
+  /** Static code and resolved code cannot be supplied together. */
+  readonly code?: never;
+  /**
+   * Resolve declaration text synchronously once per collection, before checking.
+   * The frozen context identifies the actual project and declaration file.
+   * Only the returned text is retained in checking and editor snapshots.
+   */
+  readonly resolveCode: (context: {
+    /** Absolute project root. */
+    readonly root: string;
+    /** Assigned absolute declaration filename. */
+    readonly filename: string;
+  }) => string;
+}
+
 /** JavaScript module body returned for a declaration after the checking snapshot is available. */
 export interface PluginProjectBrowserModule extends PluginModuleText {
   /** ID of the declaration whose import this body supplies. */
@@ -272,7 +291,10 @@ export interface Plugin<Data = unknown> {
   /** Additional server-side TypeScript roots, never treated as browser entries or emit targets. */
   readonly projectSources?: readonly string[];
   /** Stable private import IDs and declarations exposed before source transforms run. */
-  readonly projectDeclarations?: readonly PluginProjectDeclaration[];
+  readonly projectDeclarations?: readonly (
+    | (PluginProjectDeclaration & { readonly resolveCode?: never })
+    | PluginResolvedProjectDeclaration
+  )[];
   /** Analyze transformed project types and return serializable browser module bodies. */
   readonly analyzeProject?: (
     input: PluginProjectInput,

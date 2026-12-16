@@ -42,16 +42,26 @@ import { EditorProject } from "../../packages/language-server/src/project.ts";
 test("binding reader retains same-Project exported-member and full declaration observations", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-exported-member-"));
   const importerFilename = "binding-reader.ts";
-  const importerSource = [
+  const missingConsumer = {
+    filename: "missing-consumer.ts",
+    source: 'import { nativePromiseBrand as absent } from "./absent.js"; export { absent };',
+  };
+  const missingImport = 'import { nativePromiseBrand as absent } from "./absent.js";';
+  const originalSource = [
     'import { nativePromiseBrand as valid } from "./valid.js";',
-    'import { nativePromiseBrand as absent } from "./absent.js";',
+    missingImport,
     'import { nativePromiseBrand as malformed } from "./malformed.js";',
     'import { nativePromiseBrand as aliased } from "./alias.js";',
     'import { nativePromiseBrand as overloaded } from "./overloaded.js";',
     "export const bindings = [valid, absent, malformed, aliased, overloaded];",
   ].join("\r\n");
+  const importerSource = originalSource.replace(
+    missingImport,
+    'import { absent } from "./missing-consumer.ts";',
+  );
   const runtimeSources = new Map<string, string>([
     [importerFilename, importerSource],
+    [missingConsumer.filename, missingConsumer.source],
     ["valid.js", "export const nativePromiseBrand = undefined;"],
     ["absent.js", "export const other = true;"],
     ["malformed.js", "export const nativePromiseBrand = undefined;"],
@@ -115,14 +125,28 @@ test("binding reader retains same-Project exported-member and full declaration o
 
     for (const specifier of [
       "./valid.js",
-      "./absent.js",
+      "./missing-consumer.ts",
       "./malformed.js",
       "./alias.js",
       "./overloaded.js",
     ])
       expect(browserResolver.resolve(importerFilename, specifier).kind).toBe("resolved");
 
+    expect(browserResolver.resolve(missingConsumer.filename, "./absent.js").kind).toBe("resolved");
     expect(browserResolver.resolve("alias.js", "./alias-target.js").kind).toBe("resolved");
+
+    // Keep the failed root diagnostic independent of the two readers' checked roots.
+    const missingResult = await checkProjectModules(
+      [{ filename: importerFilename, source: originalSource }],
+      {
+        root,
+        additionalFiles: browserAdditionalFiles,
+      },
+    );
+
+    expect(missingResult.diagnostics).toContainEqual(
+      expect.objectContaining({ code: "TS2305", severity: "error" }),
+    );
 
     const browserOptions = requestTypingEvidenceCapture({
       root,
@@ -154,9 +178,15 @@ test("binding reader retains same-Project exported-member and full declaration o
     );
     const nativeResolver = new ModuleResolver(root, runtimeSources, "production");
 
-    for (const specifier of ["./absent.js", "./malformed.js", "./alias.js", "./overloaded.js"])
+    for (const specifier of [
+      "./missing-consumer.ts",
+      "./malformed.js",
+      "./alias.js",
+      "./overloaded.js",
+    ])
       expect(nativeResolver.resolve(importerFilename, specifier).kind).toBe("resolved");
 
+    expect(nativeResolver.resolve(missingConsumer.filename, "./absent.js").kind).toBe("resolved");
     expect(nativeResolver.resolve("alias.js", "./alias-target.js").kind).toBe("resolved");
 
     const nativeOptions = requestTypingEvidenceCapture({
@@ -191,6 +221,12 @@ test("binding reader retains same-Project exported-member and full declaration o
     const browserOverloaded = browserRequest("./overloaded.js")?.exportedMembers[0];
     const nativeOverloaded = nativeRequest("./overloaded.js")?.exportedMembers[0];
 
+    expect(
+      browserSession.result.diagnostics.filter((item) => item.severity === "error"),
+    ).toStrictEqual([]);
+    expect(
+      nativeSession.result.diagnostics.filter((item) => item.severity === "error"),
+    ).toStrictEqual([]);
     expect(nativeRequest("./valid.js")).toBeDefined();
 
     expect(nativeRequest("./valid.js")?.edge).toBeUndefined();
@@ -269,6 +305,10 @@ test("binding reader retains same-Project exported-member and full declaration o
     ).toBe(true);
 
     expect(browserAbsent?.state).toBe("missing");
+    expect(nativeRequest("./absent.js")?.exportedMembers[0]?.state).toBe("missing");
+
+    for (const request of [browserRequest("./absent.js"), nativeRequest("./absent.js")])
+      expect(request?.importer.sourceDigest).toBe(digest(missingConsumer.source));
 
     expect(
       result.issues.some(
@@ -1896,15 +1936,14 @@ test("captures only a value default import for the selected static entries route
   ].join(lineBreak);
 
   Reflect.set(globalThis, counterKey, 0);
-  let session: Awaited<ReturnType<typeof openCheckingProject>> | undefined;
-
-  try {
-    session = await openCheckingProject(
+  // A failed check cannot issue the source authority needed by the value importer.
+  const open = (importer: string) =>
+    openCheckingProject(
       [
         { filename: routeFilename, source: routeSource },
         { filename: pageFilename, source: pageSource },
         { filename: valueImporterFilename, source: valueImporterSource },
-        { filename: typeOnlyImporterFilename, source: typeOnlyImporterSource },
+        { filename: typeOnlyImporterFilename, source: importer },
       ],
       {
         root,
@@ -1920,12 +1959,26 @@ test("captures only a value default import for the selected static entries route
       },
     );
 
+  let session: Awaited<ReturnType<typeof openCheckingProject>> | undefined;
+
+  try {
+    session = await open(
+      [
+        'import type route from "./+route.js";',
+        "export type Selected = typeof route;",
+        "export const entries = Object.entries;",
+      ].join(lineBreak),
+    );
     const staticSession = checkedRouteModeSession(session, "static");
 
     expect(staticSession).toBeDefined();
 
     if (!staticSession)
       throw new Error("The selected static checking child session was not retained");
+
+    expect(
+      staticSession.result.diagnostics.filter((item) => item.severity === "error"),
+    ).toStrictEqual([]);
 
     const binding = await captureCheckedStaticEntriesBinding(
       staticSession,
@@ -1940,18 +1993,6 @@ test("captures only a value default import for the selected static entries route
       routeFilename,
       importerFilename: valueImporterFilename,
     });
-
-    const typeOnlyImportDiagnostic = staticSession.result.modules
-      .find((module) => module.filename === typeOnlyImporterFilename)
-      ?.diagnostics.find(
-        (diagnostic) =>
-          diagnostic.code.startsWith("TS") && diagnostic.message.includes("import type"),
-      );
-
-    expect(typeOnlyImportDiagnostic).toBeDefined();
-
-    if (!typeOnlyImportDiagnostic)
-      throw new Error("The type-only value use must retain its own TypeScript diagnostic");
 
     let typeOnlyCaptureError: unknown;
 
@@ -1971,6 +2012,33 @@ test("captures only a value default import for the selected static entries route
     expect(typeOnlyCaptureError.message).toBe(
       "The entries value does not read the checked default import",
     );
+    await session.dispose();
+    session = undefined;
+
+    session = await open(typeOnlyImporterSource);
+    const invalidSession = checkedRouteModeSession(session, "static");
+
+    if (!invalidSession) throw new Error("The diagnostic static child is missing");
+
+    const typeOnlyImportDiagnostic = invalidSession.result.modules
+      .find((module) => module.filename === typeOnlyImporterFilename)
+      ?.diagnostics.find(
+        (diagnostic) =>
+          diagnostic.code.startsWith("TS") && diagnostic.message.includes("import type"),
+      );
+
+    expect(typeOnlyImportDiagnostic).toBeDefined();
+
+    if (!typeOnlyImportDiagnostic)
+      throw new Error("The type-only value use must retain its own TypeScript diagnostic");
+
+    expect(typeOnlyImportDiagnostic.code).toBe("TS1361");
+    await expect(
+      captureCheckedStaticEntriesBinding(invalidSession, routeFilename, typeOnlyImporterFilename),
+    ).rejects.toThrow("Static entries require their actual active static checking session");
+    await expect(
+      captureCheckedStaticEntriesBinding(invalidSession, routeFilename, valueImporterFilename),
+    ).rejects.toThrow("Static entries require their actual active static checking session");
     expect(Reflect.get(globalThis, counterKey)).toBe(0);
   } finally {
     if (session) await session.dispose();
@@ -2223,7 +2291,7 @@ test("checks request and static route modes in distinct native sessions without 
       throw new Error("The selected static checking session has no native project");
 
     expect(zeroDimensions.native.project).toBe(selectedStaticProject);
-    expect(zeroDimensions.native.pageSource.fileName).toBe(zeroPageFilename);
+    expect(resolve(zeroDimensions.native.pageSource.fileName)).toBe(resolve(zeroPageFilename));
     expect(zeroDimensions.native.pageProps.inputsType).toBeDefined();
     expect(zeroDimensions.routeId).toBe("/");
     expect(zeroDimensions.pattern).toBe("/");

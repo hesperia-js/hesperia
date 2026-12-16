@@ -65,6 +65,7 @@ export interface WorkerCoverageFixtureBuildOptions<T> {
   readonly packageNames: readonly string[];
   readonly outputs: readonly WorkerCoverageOutput[];
   readonly expectedEntrypoints: readonly (readonly string[])[];
+  readonly expectedRouteGuard?: { readonly root: string; readonly entrypoint: string };
   readonly requiredSourcePaths: readonly string[];
   readonly build: () => Promise<T>;
 }
@@ -1852,6 +1853,9 @@ export async function withCoverageWorkerFixtureBuild<T>(
   const scopedBuilds: WorkerCoverageBuildRecord[] = [];
   const attemptedEntrypoints: string[][] = [];
   const originalBuild = Bun.build;
+  const expectedRouteGuard = options.expectedRouteGuard;
+  let routeGuardAttempted = false;
+  let routeGuardCompleted = false;
 
   const sourceToOutput = (path: string) => {
     const realPath = realpathSync(path);
@@ -1890,6 +1894,43 @@ export async function withCoverageWorkerFixtureBuild<T>(
 
     if (!Array.isArray(entrypoints) || !entrypoints.every((entry) => typeof entry === "string")) {
       throw new Error("Fixture coverage build lacks explicit entrypoints");
+    }
+
+    if (
+      expectedRouteGuard &&
+      entrypoints.length === 1 &&
+      entrypoints[0] === expectedRouteGuard.entrypoint
+    ) {
+      const plugins = buildOptions.plugins;
+
+      if (
+        routeGuardAttempted ||
+        typeof buildOptions.root !== "string" ||
+        !isAbsolute(buildOptions.root) ||
+        canonicalPath(buildOptions.root) !== canonicalPath(expectedRouteGuard.root) ||
+        buildOptions.target !== "browser" ||
+        buildOptions.format !== "esm" ||
+        buildOptions.splitting !== false ||
+        buildOptions.sourcemap !== "external" ||
+        buildOptions.metafile !== true ||
+        plugins?.length !== 1 ||
+        plugins[0]?.name !== "hesperia-route-guard"
+      ) {
+        throw new Error("Fixture coverage encountered an unexpected route guard build");
+      }
+
+      routeGuardAttempted = true;
+
+      // The route guard retains its original resolver, loaded bytes and output.
+      // Substituting its captured modules here would change that producer's proof.
+      const result = Reflect.apply(originalBuild, Bun, [buildOptions]) as ReturnType<
+        typeof Bun.build
+      >;
+
+      return result.then((buildResult) => {
+        routeGuardCompleted = buildResult.success;
+        return buildResult;
+      });
     }
 
     const normalizedEntrypoints = entrypoints.map((entry) => canonicalPath(resolve(entry))).sort();
@@ -1983,6 +2024,10 @@ export async function withCoverageWorkerFixtureBuild<T>(
 
   try {
     result = await options.build();
+
+    if (expectedRouteGuard && !routeGuardCompleted)
+      throw new Error("Fixture coverage did not complete its exact route guard build");
+
     const actualBuilds = scopedBuilds.map((build) =>
       JSON.stringify(build.entrypoints.map((entry) => canonicalPath(resolve(entry))).sort()),
     );

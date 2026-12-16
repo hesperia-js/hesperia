@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { Code, ConnectError } from "@connectrpc/connect";
 import { Window } from "happy-dom";
 import { createDataApplication as createPublicDataApplication } from "hesperia";
 import { mount, type MountedApplication } from "hesperia/runtime";
@@ -768,10 +769,35 @@ test("the next Channel at the same key waits for the previous write to release c
     expect(started).toStrictEqual(["first", "next"]);
     expect(() => next.send("overflow")).toThrow("Channel send capacity is exhausted");
     expect(writes).toStrictEqual([["accepted"], []]);
-    const capacity = next.waitForCapacity();
+    const cancelledWaiter = new AbortController();
+    const waiterReason = new Error("The caller stopped waiting for the previous write");
+    const cancelledOutcomes: unknown[] = [];
+    const releaseObservations: boolean[] = [];
+    let previousWriteReleased = false;
+    const capacity = next.waitForCapacity().then(() => {
+      releaseObservations.push(previousWriteReleased);
+    });
+
+    void capacity.catch(() => undefined);
+    void next.waitForCapacity({ signal: cancelledWaiter.signal }).then(
+      () => cancelledOutcomes.push("fulfilled"),
+      (cause: unknown) => cancelledOutcomes.push(cause),
+    );
+    cancelledWaiter.abort(waiterReason);
+
+    await completeIndependentQueryProgress("channel-capacity-waiter-cancellation");
+
+    expect(cancelledOutcomes).toHaveLength(1);
+    expect(cancelledOutcomes[0]).toBe(waiterReason);
+    expect(releaseObservations).toStrictEqual([]);
+    expect(() => next.send("still occupied")).toThrow("Channel send capacity is exhausted");
+    expect(writes).toStrictEqual([["accepted"], []]);
 
     writeReleased.resolve();
+    previousWriteReleased = true;
     await capacity;
+
+    expect(releaseObservations).toStrictEqual([true]);
     await next.send("admitted");
     expect(writes).toStrictEqual([["accepted"], ["admitted"]]);
     callReleased.resolve();
@@ -1309,6 +1335,169 @@ export function Held() {
     if (window) await window.happyDOM.close();
 
     await rm(testDirectory, { recursive: true, force: true });
+  }
+}, 45_000);
+
+interface NativeCardinalityApi {
+  readonly graph: GeneratedChannelApi["graph"];
+  readonly nativeEntryUrl: string;
+  readonly written: PromiseWithResolvers<void>;
+  readonly terminal: PromiseWithResolvers<unknown>;
+}
+
+test("a mounted native gRPC channel rejects a successful response without a message", async () => {
+  await mkdir(generatedChannelFixtureRoot, { recursive: true });
+
+  const testDirectory = await mkdtemp(join(generatedChannelFixtureRoot, "channel-cardinality-"));
+  const apiFile = join(testDirectory, "api.ts");
+  const componentFile = join(testDirectory, "app.tsx");
+  const generatedFile = join(testDirectory, "app.generated.mjs");
+  const runtimeShimFile = join(testDirectory, "runtime-shim.ts");
+  const nativeEntry = "../../packages/grpc/src/native.ts";
+  const label = "zero-responses";
+  let peer: GrpcChannelPeer | undefined;
+  let apiModule: NativeCardinalityApi | undefined;
+  let mounted: MountedApplication | undefined;
+  let window: Window | undefined;
+
+  try {
+    const serverModule = (await import(pathToFileURL(grpcChannelPeerFixture).href)) as {
+      startGrpcChannelServerFixture(): Promise<GrpcChannelPeer>;
+    };
+
+    peer = await serverModule.startGrpcChannelServerFixture();
+
+    const apiSource = `import { create } from "@bufbuild/protobuf";
+import { createGrpcTransport, nativeGrpcChannel } from ${JSON.stringify(nativeEntry)};
+import { createGraph, defineContract } from "aeolia";
+import { withAeolia } from "hesperia/aeolia";
+import { ServiceAll } from "../../tests/data/fixtures/grpc/service-all_pb.ts";
+
+const transport = createGrpcTransport({ baseUrl: ${JSON.stringify(peer.baseUrl)} });
+const upload = nativeGrpcChannel(ServiceAll.method.clientStream, {
+  transport,
+  key: (opening: string) => opening,
+  nativeOptions: (opening: string) => ({ headers: { "x-fixture-case": opening } }),
+});
+const contract = defineContract({ namespace: "generated-native-channel-cardinality", operations: { upload } });
+
+export const nativeEntryUrl = import.meta.resolve(${JSON.stringify(nativeEntry)});
+export const graph = createGraph({ contract });
+export const api = withAeolia(graph, contract);
+export const written = Promise.withResolvers<void>();
+export const terminal = Promise.withResolvers<unknown>();
+void written.promise.catch(() => undefined);
+void terminal.promise.catch(() => undefined);
+
+export function message() {
+  return create(ServiceAll.method.clientStream.input, { value: "kept" });
+}
+`;
+    const componentSource = `import { client } from "hesperia";
+import { api, message, terminal, written } from "./api.ts";
+
+export function Cardinality() {
+  const channel = api.upload(${JSON.stringify(label)});
+
+  client.effect(() => {
+    try {
+      void Promise.all([channel.send(message()), channel.finish()]).then(
+        () => written.resolve(),
+        (cause: unknown) => written.reject(cause),
+      );
+      void channel.then(
+        (value: unknown) => terminal.resolve(value),
+        (cause: unknown) => terminal.reject(cause),
+      );
+    } catch (cause) {
+      written.reject(cause);
+      terminal.reject(cause);
+    }
+  });
+
+  return <output>cardinality</output>;
+}
+`;
+
+    await writeFile(apiFile, apiSource);
+    await writeFile(componentFile, componentSource);
+    await writeFile(
+      runtimeShimFile,
+      'export * from "hesperia/runtime";\nexport { registerDeparture } from "hesperia/routing";\n',
+    );
+
+    const compiled = await compile(componentSource, {
+      filename: componentFile,
+      runtimeModule: pathToFileURL(runtimeShimFile).href,
+    });
+
+    expect(compiled.diagnostics).toStrictEqual([]);
+
+    apiModule = (await import(pathToFileURL(apiFile).href)) as NativeCardinalityApi;
+
+    expect(apiModule.nativeEntryUrl).toBe(
+      pathToFileURL(resolve(import.meta.dir, nativeEntry)).href,
+    );
+
+    const generated = (await importGeneratedModule(generatedFile, compiled.code)) as {
+      Cardinality: (props: object) => unknown;
+    };
+
+    window = new Window();
+    mounted = mount(
+      window.document.body as unknown as Element,
+      generated.Cardinality as never,
+      {},
+      {
+        dataBinding: {
+          application: createPublicDataApplication(),
+          security: () => ({ kind: "none" }),
+        },
+      },
+    );
+
+    await mounted.settled();
+    expect(window.document.body.textContent).toBe("cardinality");
+    await apiModule.written.promise;
+
+    const ended = await peer.waitForEvent("request-ended", label, 8_000);
+
+    expect(ended.requestFrames).toStrictEqual(["00000000060a046b657074"]);
+    peer.releaseTerminal(label);
+
+    await expect(apiModule.terminal.promise).rejects.toBeInstanceOf(ConnectError);
+    await expect(apiModule.terminal.promise).rejects.toMatchObject({
+      code: Code.Unimplemented,
+      rawMessage: "protocol error: missing response message",
+    });
+
+    await mounted.dispose();
+    mounted = undefined;
+    await apiModule.graph.retire();
+
+    const closed = await peer.waitForEvent("request-closed", label, 8_000);
+
+    expect(closed.name).toBe("request-closed");
+    expect(closed.closeCode === 0 || closed.closeCode === 8).toBe(true);
+    expect(peer.observations.calls).toMatchObject([
+      {
+        label,
+        requestFrames: ["00000000060a046b657074"],
+        responseFrames: [],
+        responseTrailers: [["grpc-status", "0"]],
+      },
+    ]);
+    expect(peer.observations.serverErrors).toStrictEqual([]);
+    expect(apiModule.graph.active).toBe(false);
+  } finally {
+    await mounted?.dispose().catch(() => undefined);
+    apiModule?.graph.dispose();
+
+    try {
+      await Promise.all([peer?.close(), window?.happyDOM.close()]);
+    } finally {
+      await rm(testDirectory, { recursive: true, force: true });
+    }
   }
 }, 45_000);
 

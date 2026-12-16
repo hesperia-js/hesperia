@@ -6,12 +6,17 @@ import { fileURLToPath } from "node:url";
 import { threadId } from "node:worker_threads";
 import {
   coverageVariable,
+  createAndWriteWorkerCoverageSeed,
   createCoverageArtifact,
   writeCoverageFragment,
   type CoverageFile,
   type CoveragePopulation,
 } from "./coverage-collector.ts";
 import type { WorkerCoverageOutput, WorkerCoverageSourceOutput } from "./coverage-worker-build.ts";
+import {
+  bindProjectWorkerTiming,
+  type ProjectWorkerTiming,
+} from "../../tests/tooling/fixtures/project-worker-timing.ts";
 
 type SpawnArrayCommand = Parameters<typeof Bun.spawn>[0];
 
@@ -503,26 +508,30 @@ function writeWorkerSeed(
   config: WorkerCaptureConfig,
   ownerId: string,
   invocationId: string,
+  timing?: ProjectWorkerTiming,
 ): string {
-  const artifact = createCoverageArtifact({
-    repoPath: config.repoPath,
-    kind: "seed",
-    runId: config.runId,
-    ownerId,
-    populationFingerprint: config.template.sourcePopulation.fingerprint,
-    sourcePopulation: config.template.sourcePopulation,
-    coverage: config.template.seedCoverage,
-  });
+  const started = timing ? performance.now() : undefined;
+  let returned = false;
 
-  return writeCoverageFragment({
-    directory: config.outputDirectory,
-    contextId: `project-worker-seed-${invocationId}`,
-    pid: process.pid,
-    threadId,
-    repoPath: config.repoPath,
-    artifact,
-    sourcePopulation: config.template.sourcePopulation,
-  });
+  try {
+    const seedPath = createAndWriteWorkerCoverageSeed({
+      directory: config.outputDirectory,
+      contextId: `project-worker-seed-${invocationId}`,
+      pid: process.pid,
+      threadId,
+      repoPath: config.repoPath,
+      runId: config.runId,
+      ownerId,
+      sourcePopulation: config.template.sourcePopulation,
+      coverage: config.template.seedCoverage,
+    });
+
+    returned = true;
+
+    return seedPath;
+  } finally {
+    if (timing && started !== undefined) timing.seed(started, returned);
+  }
 }
 
 function argumentList(command: SpawnCommand): readonly string[] {
@@ -741,7 +750,8 @@ async function installParentCapture(config: WorkerCaptureConfig): Promise<void> 
 
     const invocationId = randomUUID();
     const ownerId = `tooling-project-worker:${invocationId}`;
-    const seedPath = writeWorkerSeed(config, ownerId, invocationId);
+    const timing = bindProjectWorkerTiming(options?.cwd, invocationId);
+    const seedPath = writeWorkerSeed(config, ownerId, invocationId, timing);
     const record: WorkerInvocationReceipt = {
       invocationId,
       ownerId,
@@ -766,6 +776,8 @@ async function installParentCapture(config: WorkerCaptureConfig): Promise<void> 
 
     record.spawnSucceeded = true;
     record.childPid = child.pid;
+    timing?.spawned(child.pid);
+
     const originalKill = child.kill.bind(child);
 
     Object.defineProperty(child, "kill", {
@@ -791,6 +803,8 @@ async function installParentCapture(config: WorkerCaptureConfig): Promise<void> 
       child.exited.then((exitCode) => {
         record.exitCode = exitCode;
         record.terminationObserved = true;
+        timing?.exited(exitCode);
+
         const capturePath = join(config.captureDirectory, `${record.invocationId}.json`);
 
         if (existsSync(capturePath)) {

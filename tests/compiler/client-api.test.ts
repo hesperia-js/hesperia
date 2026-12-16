@@ -60,7 +60,7 @@ test("navigation imports lower by symbol identity across direct, namespace, and 
 
   expect(result.code.match(/bindImported\(owner, navigation\)/g)?.length).toBe(1);
 
-  expect(result.code).toContain("mutableGuard(() => true);");
+  expect(result.code).toContain("mutableGuard(() => {\n\t\treturn true;\n\t});");
 
   expect(result.code).toContain("beforeLeave(() => {});");
 });

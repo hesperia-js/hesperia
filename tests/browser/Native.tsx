@@ -8,6 +8,7 @@ import {
   state,
   unsafeBind,
 } from "hesperia/client";
+import { retireNativeTemplateGraph, nativeTemplateApi } from "./fixtures/native-template-api.ts";
 
 const formEvents: string[] = [];
 const optionEvents: string[] = [];
@@ -77,18 +78,18 @@ async function NativeTemplateDelayed() {
       </template>
     );
 
-    await new Promise<void>((resolve) => {
-      window.addEventListener("hesperia-template-first-commit-release", () => resolve(), {
-        once: true,
-      });
-    });
+    const query = nativeTemplateApi.templateReady("first-commit");
+
+    await query;
 
     const ready = <output id="native-template-first-commit-ready">{boundId()}</output>;
 
     return [nested, ready];
   }
 
-  await Promise.resolve();
+  const query = nativeTemplateApi.templateReady("ordinary");
+
+  await query;
 
   return <span id="native-template-delayed">delayed</span>;
 }
@@ -353,6 +354,8 @@ function NativeStandards() {
 }
 
 export default function Native() {
+  cleanup(retireNativeTemplateGraph);
+
   const circle = element<SVGCircleElement>();
   const field = element<HTMLInputElement>();
   const math = element<MathMLElement>();

@@ -289,8 +289,8 @@ const SELECTED_NEUTRAL_SOURCE_PINS: readonly SelectedNeutralSourcePin[] = Object
   {
     packageName: "@hesperia/tooling",
     sourcePath: "project-worker-client.ts",
-    bytes: 248852,
-    sha256: "6A3A712949963BA56B364E90648F463CD40B2FC8C92021B8D2C414E9B9C7121E",
+    bytes: 248171,
+    sha256: "C257F2355CF39340E608291893D614FD5F11AD3D4EA1481C220575DB22EFFBB1",
   },
   {
     packageName: "@hesperia/tooling",
