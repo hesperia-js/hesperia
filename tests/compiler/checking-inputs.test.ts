@@ -764,6 +764,35 @@ export function Page(props: Component.Props<{ title: string; serial: bigint }>) 
     const analysis = session.analyses.get(filename);
     const compilation = emitCheckingSession(session);
     const evidence = issuedProjectTypingEvidence(compilation);
+    const inventory = evidence?.environment.sourceFiles;
+    const program = session.project?.program;
+
+    if (!program || !inventory) throw new Error("Expected the checked Program and its inventory");
+
+    const names = await program.getSourceFileNames();
+
+    expect(inventory.map((file) => file.filename)).toEqual([...names]);
+    expect(inventory.length).toBeGreaterThan(128);
+
+    for (const entry of inventory) {
+      const file = await program.getSourceFile(entry.filename);
+      const metadata = await program.getSourceFileMetadata(entry.filename);
+
+      if (!file || !metadata) throw new Error("Missing original Program source or metadata");
+
+      expect(entry).toStrictEqual({
+        filename: entry.filename,
+        source: file.text,
+        digest: `sha256-${createHash("sha256").update(file.text).digest("hex")}`,
+        isDefaultLibrary: metadata.isDefaultLibrary,
+        isFromExternalLibrary: metadata.isFromExternalLibrary,
+        packageJsonType: metadata.packageJsonType,
+        packageJsonDirectory: metadata.packageJsonDirectory,
+        impliedNodeFormat: metadata.impliedNodeFormat,
+      });
+      expect(Object.isFrozen(entry)).toBe(true);
+    }
+
     const sourceDigest = `sha256-${createHash("sha256").update(source).digest("hex")}`;
 
     expect(checking.diagnostics.filter((item) => item.severity === "error")).toEqual([]);
