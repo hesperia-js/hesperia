@@ -1,5 +1,5 @@
 import { realpathSync } from "node:fs";
-import { basename, isAbsolute, resolve } from "node:path";
+import { basename, isAbsolute, relative, resolve } from "node:path";
 import { compile } from "@hesperia/compiler";
 import { createHost } from "../../packages/hosting/src/index.ts";
 import { prepareBuild, ProjectError } from "../../packages/tooling/src/project.ts";
@@ -417,6 +417,16 @@ const startupJournal = createBrowserCssStartupJournal("fixture-server");
 startupJournal.mark("fixture-body-enter");
 
 const browserCoverageBuildPlugin = createBrowserCssCoverageBuildPlugin();
+const browserFixtureDirectory = resolve(import.meta.dir, "fixtures");
+const browserFixtureDevelopmentDist = realpathSync(
+  resolve(import.meta.dir, "../../packages/hesperia/dist/development"),
+);
+const routeHostFixtures = new Set([
+  "async.fixture.mts",
+  "blob-attributes.fixture.mts",
+  "event-options-cache.fixture.mts",
+  "route-host.fixture.mts",
+]);
 
 startupJournal.mark("initial-build-begin");
 
@@ -450,6 +460,32 @@ const built = await Bun.build({
       name: "hesperia-browser-fixtures",
 
       setup(builder) {
+        // The fixtures use the common declarations, but the browser build selects
+        // development through the public Runtime export. Join the private helpers
+        // to that same component registry without redirecting the public imports.
+        builder.onResolve(
+          {
+            filter:
+              /^\.\.\/\.\.\/\.\.\/packages\/hesperia\/dist\/(?:runtime\/(?:dom|error-boundary)|routing\/route-host)\.js$/u,
+            namespace: "file",
+          },
+          ({ importer, path }) => {
+            if (!importer) return;
+
+            const fixture = relative(browserFixtureDirectory, resolve(importer));
+            const helper = path.slice("../../../packages/hesperia/dist/".length);
+
+            if (
+              helper === "runtime/error-boundary.js"
+                ? fixture !== "error-boundary.fixture.mts"
+                : !routeHostFixtures.has(fixture)
+            )
+              return;
+
+            return { path: resolve(browserFixtureDevelopmentDist, helper), namespace: "file" };
+          },
+        );
+
         builder.onLoad({ filter: /\.tsx$/u }, async ({ path }) => {
           const result = await compile(await Bun.file(path).text(), {
             filename: path,

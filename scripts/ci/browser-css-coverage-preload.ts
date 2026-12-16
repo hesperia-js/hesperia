@@ -413,12 +413,25 @@ export async function withBrowserCssCoverageFixtureBuild<T>(
 ): Promise<T> {
   if (!config) return build();
 
+  const importedMarkupRoot = realpathSync(
+    resolve(repoPath, "tests/browser/fixtures/imported-markup"),
+  );
+
+  if (canonicalPath(realpathSync(fixtureRoot)) !== canonicalPath(importedMarkupRoot))
+    throw new Error("Browser CSS coverage fixture root does not match imported markup");
+
+  const routeIdentity = "src/routes/+route.ts";
+  const routeGuardToken = createHash("sha256").update(routeIdentity).digest("hex").slice(0, 16);
   const { result } = await withCoverageWorkerFixtureBuild({
     buildDirectory: config.buildDirectory,
     repoPath,
     packageNames,
     outputs: config.outputs,
     expectedEntrypoints: importedMarkupExpectedEntrypoints(fixtureRoot),
+    expectedRouteGuard: {
+      root: importedMarkupRoot,
+      entrypoint: `hesperia-route-entry:${routeGuardToken}`,
+    },
     requiredSourcePaths: [],
     build,
   });

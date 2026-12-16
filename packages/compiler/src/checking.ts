@@ -66,7 +66,11 @@ import {
   unprovedRenderedPropDiagnostics,
 } from "./props-analysis.ts";
 import { createOperationCallAnalyzer } from "./operation-call-analysis.ts";
-import { generatePageDeclarations, PAGE_DECLARATION_MARKER } from "./page-types.ts";
+import {
+  generatePageDeclarations,
+  pageDeclarationsForSnapshot,
+  PAGE_DECLARATION_MARKER,
+} from "./page-types.ts";
 import { analyzeBrowserCapabilities } from "./capability-analysis.ts";
 import {
   ModuleResolver,
@@ -3905,6 +3909,7 @@ function registerCheckedRouteSession(
 function generateCheckingPageDeclarations(
   modules: readonly VirtualModule[],
   root: string,
+  staticRoutesWithoutEntries?: ReadonlySet<string>,
 ): ReturnType<typeof generatePageDeclarations> {
   const routePrefix = normalize(resolve(root, "src/routes")) + "/";
   const authoredPagePropsAliases = new Map<string, string>();
@@ -3918,7 +3923,11 @@ function generateCheckingPageDeclarations(
     if (capture.complete) authoredPagePropsAliases.set(filename, capture.alias);
   }
 
-  return generatePageDeclarations(modules, { root, authoredPagePropsAliases });
+  return pageDeclarationsForSnapshot(
+    modules,
+    { root, authoredPagePropsAliases },
+    staticRoutesWithoutEntries,
+  );
 }
 
 interface BoundRouteCheckingSelection extends RouteCheckingSelectionV1 {
@@ -4886,8 +4895,6 @@ async function createCheckingSession(
   const checkingRootPaths = (options.checkingRoots ?? [])
     .map((module) => virtualPath(module.filename, root))
     .filter((filename) => !modulePathKeys.has(normalize(filename)));
-  const pageDeclarations = generateCheckingPageDeclarations(modules, root);
-  const pageDeclarationPath = normalize(virtualPath(pageDeclarations.declaration.filename, root));
   const absoluteModules = modules.map((module, index) => ({
     ...module,
     filename: modulePaths[index]!,
@@ -4905,7 +4912,18 @@ async function createCheckingSession(
     diagnostics: routeDiagnostics,
     analyses: routeAnalyses,
     requestScan,
+    routesWithoutEntries,
   } = planCheckingRoutes(absoluteModules, root, resolution, issueGuards, reusedBrowserGuards);
+  const selectedWithoutEntries =
+    routeSessionMode === "static"
+      ? new Set(
+          routesWithoutEntries.filter((filename) =>
+            routePopulation?.byFilename.get(filename)?.modes.includes("static"),
+          ),
+        )
+      : undefined;
+  const pageDeclarations = generateCheckingPageDeclarations(modules, root, selectedWithoutEntries);
+  const pageDeclarationPath = normalize(virtualPath(pageDeclarations.declaration.filename, root));
   const needsGuardProof = routePlans.some((plan) => plan.needsGlobalProof);
   const nativeExecutableSelection =
     typingHost || needsGuardProof ? captureNativeExecutableSelection() : undefined;
@@ -6560,7 +6578,9 @@ function planCheckingRoutes(
   readonly diagnostics: Map<string, CompilerDiagnostic[]>;
   readonly analyses: Map<string, RouteAnalysisResult>;
   readonly requestScan: CheckedRouteScan;
+  readonly routesWithoutEntries: readonly string[];
 } {
+  const routesWithoutEntries: string[] = [];
   const routeRoot = resolve(root, "src/routes");
   const prefix = `${normalize(routeRoot)}/`;
   const paths = modules
@@ -6590,6 +6610,7 @@ function planCheckingRoutes(
       plans: [],
       diagnostics,
       analyses,
+      routesWithoutEntries,
       requestScan: Object.freeze({ kind: "unproved", routes: Object.freeze([]) }),
     };
   }
@@ -6611,18 +6632,27 @@ function planCheckingRoutes(
     const source = sources.get(filename)!;
     const options = { filename, modules, resolution };
 
-    if (issueGuards) plans.push(planRouteModule(source, options));
-    else {
-      const analysis =
-        reusedBrowserGuards?.get(normalize(filename)) ?? analyzeRouteModule(source, options);
-      appendRouteDiagnostics(diagnostics, analysis);
-    }
+    const plan = issueGuards ? planRouteModule(source, options) : undefined;
+    const analysis =
+      plan?.analysis ??
+      reusedBrowserGuards?.get(normalize(filename)) ??
+      analyzeRouteModule(source, options);
+
+    if (plan) plans.push(plan);
+    else appendRouteDiagnostics(diagnostics, analysis);
+
+    if (
+      analysis.entries?.declarations.length === 0 &&
+      !analysis.diagnostics.some((item) => item.severity === "error")
+    )
+      routesWithoutEntries.push(normalize(filename));
   }
 
   return {
     plans,
     diagnostics,
     analyses,
+    routesWithoutEntries,
     requestScan: Object.freeze({ kind: "complete", routes: Object.freeze(routes) }),
   };
 }
