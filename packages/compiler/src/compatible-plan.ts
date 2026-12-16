@@ -62,6 +62,7 @@ import type {
 import type { ProjectCompilation } from "./project-compilation.ts";
 import type { CompileResult } from "./compilation.ts";
 import {
+  matchesStartupNormalization,
   readEmittedAnalysisReferenceSource,
   type EmittedAnalysisReferenceSource,
   type ModuleAnalysis,
@@ -69,7 +70,7 @@ import {
 import type { ModuleResolver } from "./module-resolution.ts";
 import { compatibleStateSiteCapture } from "./compatible-state-sites.ts";
 import { normalizeFilename } from "./utils.ts";
-import { checkedDataEncoding } from "./checked-emission.ts";
+import { checkedDataEncoding, checkedObjectIdentity } from "./checked-emission.ts";
 import {
   analyzeRouteModule,
   type RouteGuardArtifact,
@@ -87,6 +88,7 @@ import {
   readFinalManagedNativeUseReservations,
   readFinalManagedFunctionCreations,
   readFinalManagedQualifiedNativeUseCalls,
+  readAuthoredStartupUseSite,
   readFinalManagedNativeProducerUseSite,
   readFinalManagedJavaScriptReferenceLiterals,
   readFinalManagedImportExpressionSites,
@@ -356,6 +358,17 @@ export interface PrepareCompiledUpdateFactsInput {
   readonly assetAttemptId: string;
   readonly publicFilePaths: readonly string[];
   readonly generatedProgram: GeneratedManagedProgramSource;
+  /** The authored startup is emitted separately from ordinary project modules. */
+  readonly startupEmission?: {
+    readonly reference: ManagedWorkerGeneratedReferenceSource;
+    readonly actualAnalysis: ModuleAnalysis;
+    readonly actualCompileResult: CompileResult;
+    readonly emittedProgram: GeneratedManagedProgramSource;
+    readonly generatedGraph: NonNullable<
+      Parameters<typeof verifyGeneratedManagedImport>[0]["generatedGraph"]
+    >;
+    readonly output: ManagedWorkerDevelopmentResourceInput;
+  };
   readonly physicalRuntimeProgram: GeneratedManagedProgramSource;
   /** Actual worker producer sources and their exact resource-reference sites. */
   readonly generatedReferences: readonly ManagedWorkerGeneratedReferenceSource[];
@@ -951,6 +964,8 @@ interface PreparedCompiledUpdateFactsState {
   readonly resolverSnapshot: BrowserCompilationResolutionSnapshot;
   readonly site: ManagedImportSite;
   readonly generatedProgramFingerprint: string;
+  readonly verifiedProgram: GeneratedManagedProgramSource;
+  readonly startupEmission: PrepareCompiledUpdateFactsInput["startupEmission"];
   readonly physicalRuntimeProgramFingerprint: string;
   readonly compiledFacts: CompiledCompatibleFacts;
   readonly compositions: readonly CompiledRouteComposition[];
@@ -988,11 +1003,12 @@ interface ManagedWorkerPreparedReferenceSnapshot {
 
 interface ManagedWorkerIssuedObservationBinding {
   readonly observation: ManagedDevelopmentOutputObservation;
+  readonly request: IssueCompiledUpdateFactsInput;
   readonly result: IssueCompiledUpdateFactsResult;
   readonly prepared: PreparedCompiledUpdateFactsState;
   readonly developmentFingerprint: string;
   readonly actualResources: readonly object[];
-  readonly actualMapOrigins: readonly object[];
+  readonly actualResourceInputs: readonly object[];
   readonly actualReferenceProducers: readonly object[];
   readonly issuedFactsFingerprint: string;
   readonly developmentInput: IssueCompiledUpdateFactsInput["development"];
@@ -1000,7 +1016,8 @@ interface ManagedWorkerIssuedObservationBinding {
   readonly hostedAssetsInput: IssueCompiledUpdateFactsInput["hostedAssets"];
   readonly finalOutputsInput: IssueCompiledUpdateFactsInput["outputs"];
   readonly physicalOutputsInput: readonly FinalManagedByteRow[];
-  readonly physicalRuntimeAttempt?: PreparedCompiledUpdatePhysicalRuntimeAttempt;
+  readonly physicalRuntimeAttempt: PreparedCompiledUpdatePhysicalRuntimeAttempt;
+  readonly finalBytesAttempt: PreparedCompiledUpdateFinalBytesAttempt;
   readonly physicalRuntimeResult: PhysicalRuntimeClosureResult;
 }
 
@@ -1044,6 +1061,80 @@ const issuedManagedDevelopmentOutputObservations = new WeakMap<
   ManagedWorkerIssuedObservationBinding
 >();
 
+function checkedStartupProgram(
+  input: PrepareCompiledUpdateFactsInput,
+): GeneratedManagedProgramSource | undefined {
+  const startup = input.startupEmission;
+
+  if (startup === undefined) return input.generatedProgram;
+
+  const { reference, actualAnalysis, actualCompileResult, emittedProgram, output } = startup;
+  const captured = readEmittedAnalysisReferenceSource(actualAnalysis, actualCompileResult);
+
+  if (
+    !captured ||
+    !captured.emittedMapEncoding ||
+    !captured.emittedMap ||
+    reference.kind !== "startup" ||
+    input.generatedReferences.filter((row) => row.kind === "startup").length !== 1 ||
+    !input.generatedReferences.includes(reference) ||
+    [...input.compilation.modules.values()].includes(actualCompileResult) ||
+    reference.filename !== input.generatedProgram.filename ||
+    reference.source !== input.generatedProgram.source ||
+    captured.filename !== reference.filename ||
+    captured.authoredSource !== reference.source ||
+    emittedProgram.filename !== captured.filename ||
+    emittedProgram.source !== captured.emittedCode ||
+    !startup.generatedGraph ||
+    !readBrowserCompilationResolution(
+      input.compilation,
+      input.browserResolver,
+      input.assetAttemptId,
+    )
+  )
+    return undefined;
+
+  const attempts = reference.sites.filter((site) => site.role === "attempt-identity");
+  const attempt = attempts[0];
+
+  if (
+    !attempt ||
+    attempts.length !== 1 ||
+    attempt.declarationKey !== "startup:asset-attempt" ||
+    attempt.tokenEncoding !== "json-string" ||
+    attempt.decodedValue !== input.assetAttemptId ||
+    !sourceJsonStringMatches(reference.source, attempt.span, input.assetAttemptId) ||
+    output.producerKind !== "startup" ||
+    output.assetAttemptId !== input.assetAttemptId ||
+    attempt.target.actualResource !== output.actualResource ||
+    attempt.target.resourceOriginKey !== output.resourceOriginKey ||
+    !output.rawMap ||
+    !output.servedMap ||
+    output.rawMap === output.servedMap ||
+    output.rawMap.actualOutputResource !== output.actualResource ||
+    output.servedMap.actualOutputResource !== output.actualResource
+  )
+    return undefined;
+
+  for (const map of [output.rawMap, output.servedMap]) {
+    const raw = map === output.rawMap;
+    const matches = map.sourceBindings.filter((binding) => binding.producerKind === "startup");
+    const binding = matches[0];
+
+    if (
+      matches.length !== 1 ||
+      !binding ||
+      binding.filename !== captured.filename ||
+      binding.sourceKind !== (raw ? "emitted-code" : "producer-source") ||
+      binding.sourceText !== (raw ? captured.emittedCode : captured.authoredSource) ||
+      binding.actualSourceProducer !== (raw ? actualCompileResult : reference.actualProducer)
+    )
+      return undefined;
+  }
+
+  return emittedProgram;
+}
+
 /** Capture one semantic aggregate from the same sealed Project compilation and resolver. */
 export function prepareCompiledUpdateFacts(
   input: PrepareCompiledUpdateFactsInput,
@@ -1053,6 +1144,7 @@ export function prepareCompiledUpdateFacts(
     input.compilation,
     input.generatedReferences,
     input.assetAttemptId,
+    input.startupEmission,
   );
 
   if (!generatedReferenceSnapshot) reasons.add("final-host-binding");
@@ -1216,10 +1308,18 @@ export function prepareCompiledUpdateFacts(
 
   if (!styleTopologyHash || !styleFingerprint) reasons.add("style-topology-capture");
 
+  const verifiedProgram = checkedStartupProgram(input);
+
+  if (!verifiedProgram) {
+    reasons.add("managed-import-source");
+    return unprovedCompiledUpdateFacts([...reasons]);
+  }
+
   const generatedImport = verifyGeneratedManagedImport({
     compilation: input.compilation,
     browserResolver: input.browserResolver,
-    generatedProgram: input.generatedProgram,
+    generatedProgram: verifiedProgram,
+    ...(input.startupEmission ? { generatedGraph: input.startupEmission.generatedGraph } : {}),
     physicalRuntimeProgram: input.physicalRuntimeProgram,
   });
 
@@ -1284,6 +1384,8 @@ export function prepareCompiledUpdateFacts(
       typing,
       resolverSnapshot: resolution,
       site: generatedImport.site,
+      verifiedProgram,
+      startupEmission: input.startupEmission,
       generatedProgramFingerprint: generatedManagedProgramFingerprint(input.generatedProgram),
       physicalRuntimeProgramFingerprint: generatedManagedProgramFingerprint(
         input.physicalRuntimeProgram,
@@ -1322,7 +1424,7 @@ export function analyzePreparedCompiledUpdatePhysicalRuntime(
     const originalInput = {
       compilation: state.input.compilation,
       browserResolver: state.input.browserResolver,
-      generatedProgram: state.input.generatedProgram,
+      generatedProgram: state.verifiedProgram,
       physicalRuntimeProgram: state.input.physicalRuntimeProgram,
       site: state.site,
       entry: input.entry,
@@ -1359,7 +1461,7 @@ export function analyzePreparedCompiledUpdatePhysicalRuntime(
       result = analyzeManagedPhysicalRuntimeClosure({
         compilation: state.input.compilation,
         browserResolver: state.input.browserResolver,
-        generatedProgram: state.input.generatedProgram,
+        generatedProgram: state.verifiedProgram,
         physicalRuntimeProgram: state.input.physicalRuntimeProgram,
         site: state.site,
         entry: input.entry,
@@ -1551,6 +1653,7 @@ export async function issueCompiledUpdateFacts(
     state.input.compilation,
     state.input.generatedReferences,
     state.input.assetAttemptId,
+    state.input.startupEmission,
   );
   const resourceSnapshot = snapshotManagedWorkerDevelopmentResources(
     input.development,
@@ -1563,8 +1666,7 @@ export async function issueCompiledUpdateFacts(
   if (
     input.development?.assetAttemptId !== state.input.assetAttemptId ||
     !currentReferenceSnapshot ||
-    currentReferenceSnapshot.referenceFingerprint !==
-      state.generatedReferenceSnapshot.referenceFingerprint ||
+    !sameManagedWorkerReferences(currentReferenceSnapshot, state.generatedReferenceSnapshot) ||
     !sameObjectList(
       currentReferenceSnapshot.actualReferenceProducers,
       state.generatedReferenceSnapshot.actualReferenceProducers,
@@ -1604,33 +1706,9 @@ export async function issueCompiledUpdateFacts(
           preparedPhysicalRuntimeInput(state, physicalRuntimeAttempt),
         )
       : undefined;
-  const runtimeReference =
-    physicalRuntime === input.physicalRuntimeResult && physicalRuntimeAttempt && finalBytesAttempt
-      ? selectedRuntimeReference(finalBytesAttempt.runtimeReference, input.physicalRuntimeResult)
-      : undefined;
-  const finalBytesInput =
-    physicalRuntimeAttempt && runtimeReference
-      ? preparedFinalManagedBytesInput(state, input, physicalRuntimeAttempt, runtimeReference)
-      : undefined;
-  const finalBytesAttemptCurrent = Boolean(
-    finalBytesAttempt &&
-    physicalRuntimeAttempt &&
-    finalBytesAttempt.physicalRuntimeResult === input.physicalRuntimeResult &&
-    finalBytesInput &&
-    sameFinalManagedByteRows(finalBytesInput.outputs, finalBytesAttempt.outputs) &&
-    sameFinalManagedByteRows(finalBytesInput.physicalOutputs, finalBytesAttempt.physicalOutputs) &&
-    finalBytesInput.guardCohorts === finalBytesAttempt.guardCohorts &&
-    finalBytesAttempt.runtimeReferenceFingerprint ===
-      preparedRuntimeReferenceFingerprint(finalBytesAttempt.runtimeReference) &&
-    finalBytesAttempt.entryUrl === input.entryUrl &&
-    finalBytesAttempt.deploymentBase === input.deploymentBase &&
-    sameFinalManagedSourceMapRows(physicalRuntimeAttempt.sourceMaps, finalBytesAttempt.sourceMaps),
-  );
   const finalBytes =
-    finalBytesAttempt?.result === input.finalBytesResult &&
-    finalBytesAttemptCurrent &&
-    finalBytesInput
-      ? readCurrentManagedFinalBytesResult(input.finalBytesResult, finalBytesInput)
+    physicalRuntime === input.physicalRuntimeResult && physicalRuntimeAttempt && finalBytesAttempt
+      ? currentPreparedFinalBytes(state, input, physicalRuntimeAttempt, finalBytesAttempt)
       : undefined;
 
   if (
@@ -1643,8 +1721,17 @@ export async function issueCompiledUpdateFacts(
     finalBytes.modules.some((module) => module.evaluation !== "inert") ||
     !managedFinalByteRowsMatch(finalBytes, input.outputs, input.deploymentBase) ||
     finalBytes.entryUrl !== canonicalEntryUrl(input.entryUrl, input.deploymentBase) ||
-    finalBytes.managedSourceSite.filename !== state.input.generatedProgram.filename ||
-    finalBytes.managedSourceSite.sourceDigest !== hashText(state.input.generatedProgram.source)
+    physicalRuntime.closure.packageSelection.issuerFilename !==
+      state.input.generatedProgram.filename ||
+    physicalRuntime.closure.packageSelection.issuerDigest !==
+      hashText(state.verifiedProgram.source) ||
+    finalBytes.managedSourceSite.filename !==
+      physicalRuntime.closure.managedLoader.source.filename ||
+    finalBytes.managedSourceSite.sourceDigest !==
+      physicalRuntime.closure.managedLoader.source.sourceDigest ||
+    finalBytes.managedSourceSite.span.start !==
+      physicalRuntime.closure.managedLoader.source.span.start ||
+    finalBytes.managedSourceSite.span.end !== physicalRuntime.closure.managedLoader.source.span.end
   )
     reasons.add("final-byte-analysis");
 
@@ -1678,9 +1765,10 @@ export async function issueCompiledUpdateFacts(
       input.physicalRuntimeResult,
       preparedPhysicalRuntimeInput(state, physicalRuntimeAttempt),
     ) !== input.physicalRuntimeResult ||
-    !finalBytesInput ||
-    readCurrentManagedFinalBytesResult(input.finalBytesResult, finalBytesInput) !==
-      input.finalBytesResult ||
+    !finalBytesAttempt ||
+    !finalBytes ||
+    currentPreparedFinalBytes(state, input, physicalRuntimeAttempt, finalBytesAttempt) !==
+      finalBytes ||
     hostAssetRowsFingerprint(input.hostedAssets, input.deploymentBase, currentGeneratedAssets) !==
       hostRowsFingerprint
   )
@@ -1706,6 +1794,8 @@ export async function issueCompiledUpdateFacts(
     reasons.size > 0 ||
     !generatedAssets ||
     !checkedProjectPolicy ||
+    !physicalRuntimeAttempt ||
+    !finalBytesAttempt ||
     finalBytes?.kind !== "analyzed" ||
     physicalRuntime?.kind !== "complete" ||
     !resourceSnapshot
@@ -1742,7 +1832,7 @@ export async function issueCompiledUpdateFacts(
     input,
     finalBytes,
     physicalRuntime.closure,
-    physicalRuntimeAttempt?.outputs ?? [],
+    physicalRuntimeAttempt.outputs,
   );
   const issuedFactsFingerprint = checkedDataEncoding(issuedResult, true);
 
@@ -1753,19 +1843,21 @@ export async function issueCompiledUpdateFacts(
     issuedResult,
     Object.freeze({
       observation,
+      request: input,
       result: issuedResult,
       prepared: state,
       developmentFingerprint: resourceSnapshot.fingerprint,
       actualResources: resourceSnapshot.actualResources,
-      actualMapOrigins: resourceSnapshot.actualMapOrigins,
+      actualResourceInputs: resourceSnapshot.actualResourceInputs,
       actualReferenceProducers: state.generatedReferenceSnapshot.actualReferenceProducers,
       issuedFactsFingerprint,
       developmentInput: input.development,
       definitionsEntryAssociation: input.definitionsEntryAssociation,
       hostedAssetsInput: input.hostedAssets,
       finalOutputsInput: input.outputs,
-      physicalOutputsInput: physicalRuntimeAttempt?.outputs ?? [],
+      physicalOutputsInput: physicalRuntimeAttempt.outputs,
       physicalRuntimeAttempt,
+      finalBytesAttempt,
       physicalRuntimeResult: input.physicalRuntimeResult,
     }),
   );
@@ -1773,22 +1865,41 @@ export async function issueCompiledUpdateFacts(
   return issuedResult;
 }
 
+function sameManagedWorkerReferences(
+  current: ManagedWorkerPreparedReferenceSnapshot,
+  original: ManagedWorkerPreparedReferenceSnapshot,
+): boolean {
+  return (
+    current.referenceFingerprint === original.referenceFingerprint &&
+    current.emissions.length === original.emissions.length &&
+    current.emissions.every((row, index) =>
+      sameOptionalBytes(row.emittedMapBytes, original.emissions[index]!.emittedMapBytes),
+    )
+  );
+}
+
 function snapshotManagedWorkerGeneratedReferences(
   compilation: ProjectCompilation,
   references: readonly ManagedWorkerGeneratedReferenceSource[],
   assetAttemptId: string,
+  startup: PrepareCompiledUpdateFactsInput["startupEmission"],
 ): ManagedWorkerPreparedReferenceSnapshot | undefined {
   if (!validManagedAttemptId(assetAttemptId) || !Array.isArray(references)) return undefined;
 
   const rows: ManagedWorkerPreparedSourceRow[] = [];
   const emissions: ManagedDevelopmentOutputObservation["emissions"][number][] = [];
-  const actualReferenceProducers: object[] = [];
+  const actualReferenceProducers: object[] = [compilation, references];
+  const targets: Omit<ManagedWorkerReferenceTargetInput, "actualResource">[] = [];
   const referencedResourceOriginKeys: string[] = [];
   const seenSourceKeys = new Set<string>();
   const seenCompileResults = new Set<CompileResult>();
 
   for (const reference of references) {
     if (!reference || !reference.filename || !Array.isArray(reference.sites)) return undefined;
+
+    actualReferenceProducers.push(reference, reference.sites);
+
+    if (reference.metadata) actualReferenceProducers.push(reference.metadata);
 
     let source: string;
     let siteSource: string;
@@ -1831,6 +1942,39 @@ function snapshotManagedWorkerGeneratedReferences(
       metadata =
         reference.metadata === undefined ? undefined : snapshotJsonRecord(reference.metadata);
       actualReferenceProducers.push(reference.actualProducer);
+
+      if (startup && startup.reference === reference) {
+        const captured = readEmittedAnalysisReferenceSource(
+          startup.actualAnalysis,
+          startup.actualCompileResult,
+        );
+
+        if (
+          !captured ||
+          reference.kind !== "startup" ||
+          captured.authoredSource !== source ||
+          captured.filename !== reference.filename ||
+          seenCompileResults.has(startup.actualCompileResult)
+        )
+          return undefined;
+
+        seenCompileResults.add(startup.actualCompileResult);
+        emission = snapshotEmittedAnalysisReference(captured, assetAttemptId);
+
+        if (!emission?.emittedMapPresent || !emission.emittedMapFields) return undefined;
+
+        emissionIndex = emissions.length;
+        emissions.push(emission);
+        actualReferenceProducers.push(
+          startup,
+          startup.reference,
+          startup.actualAnalysis,
+          startup.actualCompileResult,
+          startup.emittedProgram,
+          startup.generatedGraph,
+          startup.output,
+        );
+      }
 
       if (
         reference.sourceCoordinateUnit !== "utf16" ||
@@ -1901,7 +2045,20 @@ function snapshotManagedWorkerGeneratedReferences(
       if (seenSiteKeys.has(siteKey)) return undefined;
       seenSiteKeys.add(siteKey);
       referencedResourceOriginKeys.push(site.resourceOriginKey);
-      actualReferenceProducers.push(site.target.actualResource);
+      actualReferenceProducers.push(site, site.span, site.target, site.target.actualResource);
+
+      if (site.nativeImportSpan) actualReferenceProducers.push(site.nativeImportSpan);
+      if (site.siteIdSpan) actualReferenceProducers.push(site.siteIdSpan);
+      if (site.callableSpan) actualReferenceProducers.push(site.callableSpan);
+
+      targets.push({
+        resourceOriginKey: site.target.resourceOriginKey,
+        artifactPath: site.target.artifactPath,
+        url: site.target.url,
+        mediaType: site.target.mediaType,
+        assetAttemptId: site.target.assetAttemptId,
+        producerKind: site.target.producerKind,
+      });
 
       if (
         site.role === "attempt-identity" &&
@@ -1916,15 +2073,12 @@ function snapshotManagedWorkerGeneratedReferences(
         return undefined;
 
       if (site.nativeSiteId) {
-        if (emission) {
-          const nativeSite = (
-            reference.kind === "compiler-emission"
-              ? readEmittedAnalysisReferenceSource(
-                  reference.actualAnalysis,
-                  reference.actualCompileResult,
-                )?.useShape?.nativeSites
-              : undefined
-          )?.find((item) => item.siteId === site.nativeSiteId);
+        // Standalone startup uses the authored import/ID pair, not an application factory.
+        if (emission && reference.kind === "compiler-emission") {
+          const nativeSite = readEmittedAnalysisReferenceSource(
+            reference.actualAnalysis,
+            reference.actualCompileResult,
+          )?.useShape?.nativeSites.find((item) => item.siteId === site.nativeSiteId);
 
           if (
             !nativeSite ||
@@ -2054,7 +2208,23 @@ function snapshotManagedWorkerGeneratedReferences(
 
   if (rows.length === 0) return undefined;
 
-  const referenceFingerprint = checkedDataEncoding({ rows, emissions }, true);
+  // The original objects are pinned above. These rows and emitted map copies are rebuilt on read.
+  const startupOutput = startup && snapshotManagedWorkerResourceInput(startup.output)?.fingerprint;
+
+  if (startup && !startupOutput) return undefined;
+
+  const referenceFingerprint = checkedDataEncoding(
+    {
+      rows,
+      targets,
+      startupOutput,
+      emissions: emissions.map((emission) => ({
+        ...emission,
+        emittedMapBytes: emission.emittedMapBytes && hashBytes(emission.emittedMapBytes),
+      })),
+    },
+    false,
+  );
 
   if (!referenceFingerprint) return undefined;
 
@@ -2070,7 +2240,7 @@ function snapshotManagedWorkerGeneratedReferences(
 interface ManagedWorkerResourceSnapshot {
   readonly rows: ManagedDevelopmentOutputObservation["resources"];
   readonly actualResources: readonly object[];
-  readonly actualMapOrigins: readonly object[];
+  readonly actualResourceInputs: readonly object[];
   readonly indexByOriginKey: ReadonlyMap<string, number>;
   readonly fingerprint: string;
 }
@@ -2244,6 +2414,7 @@ function workerResourceSitesBoundToProducerRows(
 
 function workerSourceMapBindingsCurrent(
   map: ManagedWorkerSourceMapInput,
+  startup: PrepareCompiledUpdateFactsInput["startupEmission"],
   references: readonly ManagedWorkerGeneratedReferenceSource[],
   resources: readonly ManagedWorkerDevelopmentResourceInput[],
 ): boolean {
@@ -2304,6 +2475,11 @@ function workerSourceMapBindingsCurrent(
           binding.actualSourceProducer !== reference.actualCompileResult
         )
           return false;
+      } else if (startup && reference === startup.reference && map === startup.output.rawMap) {
+        if (binding.sourceKind !== "emitted-code") return false;
+
+        actualSourceProducer = startup.actualCompileResult;
+        sourceText = startup.emittedProgram.source;
       } else {
         if (
           binding.sourceKind !== "producer-source" ||
@@ -2836,6 +3012,101 @@ function sourcePositionToUtf16Offset(
   return validUtf16Span(source, { start: offset, end: offset }) ? offset : undefined;
 }
 
+// Only the byte-bearing fields of a managed resource have a binary representation.
+// The generic data encoder must continue to refuse arbitrary typed arrays.
+function managedWorkerBytes(bytes: Uint8Array) {
+  return [checkedObjectIdentity(bytes), bytes.byteLength, hashBytes(bytes)] as const;
+}
+
+function managedWorkerMapInput(
+  map: ManagedWorkerSourceMapInput,
+  captured: ManagedWorkerSourceMapSnapshot,
+) {
+  return {
+    ...captured,
+    bytes: managedWorkerBytes(map.bytes),
+    original: checkedObjectIdentity(map),
+    fieldsOwner: checkedObjectIdentity(map.fields),
+    rawSites: map.rawReferenceSites && checkedObjectIdentity(map.rawReferenceSites),
+    servedSites: map.servedReferenceSites && checkedObjectIdentity(map.servedReferenceSites),
+    producer: checkedObjectIdentity(map.actualMapProducer),
+    artifact: checkedObjectIdentity(map.actualMapArtifact),
+    output: checkedObjectIdentity(map.actualOutputResource),
+    bindings: checkedObjectIdentity(map.sourceBindings),
+    sources: map.sourceBindings.map((binding) => [
+      checkedObjectIdentity(binding),
+      checkedObjectIdentity(binding.actualSourceProducer),
+    ]),
+    references: map.fieldReferences && checkedObjectIdentity(map.fieldReferences),
+    origins: map.fieldReferences?.map((field) => [
+      checkedObjectIdentity(field),
+      checkedObjectIdentity(field.origin),
+    ]),
+  };
+}
+
+/** @internal Compare only repeated reads of a single original worker resource. */
+export function snapshotManagedWorkerResourceInput(
+  resource: ManagedWorkerDevelopmentResourceInput,
+):
+  | {
+      readonly fingerprint: string;
+      readonly rawMap: ManagedWorkerSourceMapSnapshot | undefined;
+      readonly servedMap: ManagedWorkerSourceMapSnapshot | undefined;
+    }
+  | undefined {
+  if (
+    !resource ||
+    typeof resource.actualResource !== "object" ||
+    resource.actualResource === null ||
+    !(resource.rawBytes instanceof Uint8Array) ||
+    !(resource.servedBytes instanceof Uint8Array)
+  )
+    return undefined;
+
+  const rawMap = resource.rawMap && snapshotManagedWorkerSourceMap(resource.rawMap);
+  const servedMap = resource.servedMap && snapshotManagedWorkerSourceMap(resource.servedMap);
+
+  if ((resource.rawMap && !rawMap) || (resource.servedMap && !servedMap)) return undefined;
+
+  const rawFields = resource.rawMap && checkedDataEncoding(resource.rawMap.fields, true);
+  const servedFields = resource.servedMap && checkedDataEncoding(resource.servedMap.fields, true);
+
+  if ((rawMap && !rawFields) || (servedMap && !servedFields)) return undefined;
+
+  const fingerprint = checkedDataEncoding(
+    {
+      original: checkedObjectIdentity(resource),
+      producer: checkedObjectIdentity(resource.actualResource),
+      resourceOriginKey: resource.resourceOriginKey,
+      producerKind: resource.producerKind,
+      artifactPath: resource.artifactPath,
+      url: resource.url,
+      mediaType: resource.mediaType,
+      assetAttemptId: resource.assetAttemptId,
+      rawBytes: managedWorkerBytes(resource.rawBytes),
+      servedBytes: managedWorkerBytes(resource.servedBytes),
+      rawFields,
+      servedFields,
+      rawMap: resource.rawMap && rawMap && managedWorkerMapInput(resource.rawMap, rawMap),
+      servedMap:
+        resource.servedMap && servedMap && managedWorkerMapInput(resource.servedMap, servedMap),
+      metadata: resource.metadata,
+      metadataOwner: resource.metadata && checkedObjectIdentity(resource.metadata),
+      rawReferenceSites: resource.rawReferenceSites,
+      servedReferenceSites: resource.servedReferenceSites,
+      rawSites: resource.rawReferenceSites && checkedObjectIdentity(resource.rawReferenceSites),
+      servedSites:
+        resource.servedReferenceSites && checkedObjectIdentity(resource.servedReferenceSites),
+    },
+    false,
+  );
+
+  return fingerprint === undefined
+    ? undefined
+    : { fingerprint: hashText(fingerprint), rawMap, servedMap };
+}
+
 function snapshotManagedWorkerDevelopmentResources(
   development: IssueCompiledUpdateFactsInput["development"],
   state: PreparedCompiledUpdateFactsState,
@@ -2848,13 +3119,20 @@ function snapshotManagedWorkerDevelopmentResources(
     development.assetAttemptId !== state.input.assetAttemptId ||
     !validManagedAttemptId(development.assetAttemptId) ||
     !Array.isArray(development.resources) ||
+    (state.startupEmission && !development.resources.includes(state.startupEmission.output)) ||
     !Array.isArray(hostedAssets)
   )
     return undefined;
 
   const rows: ManagedDevelopmentOutputObservation["resources"][number][] = [];
   const actualResources: object[] = [];
-  const actualMapOrigins: object[] = [];
+  const actualResourceInputs: object[] = [
+    development,
+    development.resources,
+    outputs,
+    hostedAssets,
+  ];
+  const resourceFingerprints: string[] = [];
   const indexByOriginKey = new Map<string, number>();
   const siteBytes: {
     readonly originKey: string;
@@ -2882,10 +3160,11 @@ function snapshotManagedWorkerDevelopmentResources(
     )
       return undefined;
 
-    const rawMap = resource.rawMap ? snapshotManagedWorkerSourceMap(resource.rawMap) : undefined;
-    const servedMap = resource.servedMap
-      ? snapshotManagedWorkerSourceMap(resource.servedMap)
-      : undefined;
+    const capturedResource = snapshotManagedWorkerResourceInput(resource);
+
+    if (!capturedResource) return undefined;
+
+    const { rawMap, servedMap, fingerprint: resourceFingerprint } = capturedResource;
     const metadata =
       resource.metadata === undefined ? undefined : snapshotJsonRecord(resource.metadata);
     const rawReferenceSites = snapshotResourceReferenceSitesForBytes(
@@ -2914,6 +3193,7 @@ function snapshotManagedWorkerDevelopmentResources(
         map.actualOutputResource !== resource.actualResource ||
         !workerSourceMapBindingsCurrent(
           map,
+          state.startupEmission,
           state.input.generatedReferences,
           development.resources,
         ) ||
@@ -2925,9 +3205,21 @@ function snapshotManagedWorkerDevelopmentResources(
       )
         return undefined;
 
-      actualMapOrigins.push(map.actualOutputResource, map.actualMapProducer, map.actualMapArtifact);
-      for (const binding of map.sourceBindings) actualMapOrigins.push(binding.actualSourceProducer);
+      actualResourceInputs.push(
+        map,
+        map.bytes,
+        map.fields,
+        map.actualOutputResource,
+        map.actualMapProducer,
+        map.actualMapArtifact,
+      );
+
+      for (const binding of map.sourceBindings)
+        actualResourceInputs.push(binding.actualSourceProducer);
     }
+
+    resourceFingerprints.push(resourceFingerprint);
+    actualResourceInputs.push(resource, resource.rawBytes, resource.servedBytes);
 
     const row = Object.freeze({
       resourceOriginKey: resource.resourceOriginKey,
@@ -3046,6 +3338,8 @@ function snapshotManagedWorkerDevelopmentResources(
     );
 
     if (matches.length !== 1) return undefined;
+
+    actualResourceInputs.push(output, output.bytes);
   }
 
   for (const hosted of hostedAssets) {
@@ -3061,15 +3355,16 @@ function snapshotManagedWorkerDevelopmentResources(
       ).length !== 1
     )
       return undefined;
+
+    actualResourceInputs.push(hosted, hosted.bytes);
   }
 
-  const fingerprint = checkedDataEncoding({ rows }, true);
+  const fingerprint = hash(resourceFingerprints);
 
-  if (!fingerprint) return undefined;
   return Object.freeze({
     rows: Object.freeze(rows),
     actualResources: Object.freeze(actualResources),
-    actualMapOrigins: Object.freeze(actualMapOrigins),
+    actualResourceInputs: Object.freeze(actualResourceInputs),
     indexByOriginKey,
     fingerprint,
   });
@@ -3170,6 +3465,88 @@ function createManagedWorkerDevelopmentOutputObservation(
     runtimeClosure: runtimeSnapshot as RuntimeEntryClosure,
     preloadedRuntimeImports: importsSnapshot as readonly PreloadedRuntimeImport[],
   });
+}
+
+/** @internal Check the selected incoming edge only. This cannot issue a Runtime closure. */
+export function matchesMappedBootstrapEdge(
+  bootstrap: RuntimeEntryClosure["bootstrapPackageSelection"],
+  mapped: RuntimeEntryClosure["modules"][number]["sources"][number],
+): boolean {
+  const edges = mapped.incomingEdges.filter(
+    (edge) =>
+      edge.from === bootstrap.issuerFilename && edge.specifier === bootstrap.requestSpecifier,
+  );
+  const edge = edges[0];
+
+  return (
+    edges.length === 1 &&
+    edge?.outcome === "resolved" &&
+    edge.resolvedFilename === mapped.filename &&
+    edge.resolvedDigest === mapped.digest &&
+    bootstrap.resolvedFilename === mapped.filename &&
+    bootstrap.resolvedDigest === mapped.digest
+  );
+}
+
+// A standalone startup selects the public Runtime, whose relative bootstrap
+// must be an actual contributor to the physical loader's own mapped artifact.
+function physicalLoaderRow(
+  closure: RuntimeEntryClosure,
+  rows: readonly ManagedWorkerPreparedSourceRow[],
+  issuer: GeneratedManagedProgramSource,
+): ManagedWorkerPreparedSourceRow | undefined {
+  const { managedLoader, packageSelection, bootstrapPackageSelection: bootstrap } = closure;
+  const source = managedLoader.source;
+
+  if (
+    runtimeEntryClosureHash(closure) !== closure.closureHash ||
+    packageSelection.issuerFilename !== issuer.filename ||
+    packageSelection.issuerDigest !== hashText(issuer.source) ||
+    packageSelection.requestSpecifier !== "hesperia/runtime" ||
+    bootstrap.issuerFilename !== packageSelection.resolvedFilename ||
+    bootstrap.issuerDigest !== packageSelection.resolvedDigest ||
+    bootstrap.exportName !== "bootstrapDevelopmentApplication" ||
+    (bootstrap.requestSpecifier !== "./application.js" &&
+      bootstrap.requestSpecifier !== "./application.ts") ||
+    bootstrap.resolvedFilename !== source.filename ||
+    bootstrap.resolvedDigest !== source.sourceDigest
+  )
+    return undefined;
+
+  const importers = closure.modules.filter(
+    (entry) =>
+      entry.artifactPath === managedLoader.importerArtifactPath &&
+      entry.moduleUrl === managedLoader.importerUrl,
+  );
+  const sources = importers[0]?.sources.filter((item) => item.filename === source.filename);
+  const mapped = sources?.[0];
+
+  if (
+    importers.length !== 1 ||
+    !mapped ||
+    sources?.length !== 1 ||
+    mapped.digest !== source.sourceDigest
+  )
+    return undefined;
+
+  if (!matchesMappedBootstrapEdge(bootstrap, mapped)) return undefined;
+
+  const matches = rows.filter(
+    (row) => normalizeFilename(row.filename) === normalizeFilename(source.filename),
+  );
+  const row = matches[0];
+
+  if (
+    matches.length !== 1 ||
+    row?.producerKind !== "runtime-entry" ||
+    row.filename !== source.filename ||
+    row.emissionIndex !== undefined ||
+    row.source !== row.siteSource ||
+    hashText(row.source) !== source.sourceDigest
+  )
+    return undefined;
+
+  return row;
 }
 
 function selectManagedDefinitionsImportSiteId(
@@ -3326,12 +3703,21 @@ function selectManagedDefinitionsImportSiteId(
   )
     return undefined;
 
-  const sourceRows = state.generatedReferenceSnapshot.rows.filter(
-    (row) =>
-      row.producerKind === "compiler-emission" &&
-      row.filename === loader.source.filename &&
-      sha256Bytes(new TextEncoder().encode(row.source)) === loader.source.sourceDigest,
-  );
+  const rows = state.generatedReferenceSnapshot.rows;
+  const physical = state.startupEmission
+    ? physicalLoaderRow(runtimeClosure, rows, state.verifiedProgram)
+    : undefined;
+
+  if (state.startupEmission && !physical) return undefined;
+
+  const sourceRows = physical
+    ? [physical]
+    : rows.filter(
+        (row) =>
+          row.producerKind === "compiler-emission" &&
+          row.filename === loader.source.filename &&
+          sha256Bytes(new TextEncoder().encode(row.source)) === loader.source.sourceDigest,
+      );
 
   if (sourceRows.length !== 1) return undefined;
   const loaderSites = readFinalManagedImportExpressionSites(
@@ -3402,6 +3788,13 @@ export function readIssuedManagedDevelopmentOutputObservation(
   if (
     !binding ||
     binding.result !== actualIssuedResult ||
+    binding.request.prepared !== binding.prepared.handle ||
+    binding.request.development !== binding.developmentInput ||
+    binding.request.definitionsEntryAssociation !== binding.definitionsEntryAssociation ||
+    binding.request.hostedAssets !== binding.hostedAssetsInput ||
+    binding.request.outputs !== binding.finalOutputsInput ||
+    binding.request.physicalRuntimeResult !== binding.physicalRuntimeResult ||
+    binding.request.finalBytesResult !== binding.finalBytesAttempt.result ||
     actualIssuedResult.kind !== "issued" ||
     checkedDataEncoding(actualIssuedResult, true) !== binding.issuedFactsFingerprint
   )
@@ -3411,6 +3804,7 @@ export function readIssuedManagedDevelopmentOutputObservation(
     binding.prepared.input.compilation,
     binding.prepared.input.generatedReferences,
     binding.prepared.input.assetAttemptId,
+    binding.prepared.input.startupEmission,
   );
   const resources = snapshotManagedWorkerDevelopmentResources(
     binding.developmentInput,
@@ -3419,12 +3813,10 @@ export function readIssuedManagedDevelopmentOutputObservation(
     binding.physicalOutputsInput,
     binding.hostedAssetsInput,
   );
-  const currentPhysicalRuntime = binding.physicalRuntimeAttempt
-    ? readCurrentManagedPhysicalRuntimeClosureResult(
-        binding.physicalRuntimeResult,
-        preparedPhysicalRuntimeInput(binding.prepared, binding.physicalRuntimeAttempt),
-      )
-    : undefined;
+  const currentPhysicalRuntime = readCurrentManagedPhysicalRuntimeClosureResult(
+    binding.physicalRuntimeResult,
+    preparedPhysicalRuntimeInput(binding.prepared, binding.physicalRuntimeAttempt),
+  );
   const currentDefinitionsSiteId =
     currentPhysicalRuntime?.kind === "complete" && resources
       ? selectManagedDefinitionsImportSiteId(
@@ -3443,14 +3835,31 @@ export function readIssuedManagedDevelopmentOutputObservation(
 
   if (
     !preparedCompiledUpdateFactsCurrent(binding.prepared) ||
+    currentPhysicalRuntime !== binding.physicalRuntimeResult ||
+    currentPreparedFinalBytes(
+      binding.prepared,
+      binding.request,
+      binding.physicalRuntimeAttempt,
+      binding.finalBytesAttempt,
+    ) !== binding.finalBytesAttempt.result ||
     !references ||
-    references.referenceFingerprint !==
-      binding.prepared.generatedReferenceSnapshot.referenceFingerprint ||
+    !sameManagedWorkerReferences(references, binding.prepared.generatedReferenceSnapshot) ||
     !sameObjectList(references.actualReferenceProducers, binding.actualReferenceProducers) ||
     !resources ||
     resources.fingerprint !== binding.developmentFingerprint ||
+    resources.rows.length !== binding.observation.resources.length ||
+    resources.rows.some((row, index) => {
+      const prior = binding.observation.resources[index]!;
+
+      return (
+        !sameBytes(row.rawBytes, prior.rawBytes) ||
+        !sameBytes(row.servedBytes, prior.servedBytes) ||
+        !sameOptionalBytes(row.rawMap?.bytes, prior.rawMap?.bytes) ||
+        !sameOptionalBytes(row.servedMap?.bytes, prior.servedMap?.bytes)
+      );
+    }) ||
     !sameObjectList(resources.actualResources, binding.actualResources) ||
-    !sameObjectList(resources.actualMapOrigins, binding.actualMapOrigins) ||
+    !sameObjectList(resources.actualResourceInputs, binding.actualResourceInputs) ||
     currentDefinitionsSiteId !== binding.observation.definitionsImportSiteId
   )
     return undefined;
@@ -3731,6 +4140,120 @@ function validateDevelopmentComparisonInput(
   return undefined;
 }
 
+type StartupObservationRow = ManagedDevelopmentOutputObservation["sourceRows"][number];
+
+/** @internal Require both endpoints from the composed Compiler map, never a text search. */
+export function observedStartupToken(
+  fields: Readonly<Record<string, unknown>>,
+  authored: string,
+  span: { readonly start: number; readonly end: number },
+  emitted: string,
+  value: string,
+): { readonly start: number; readonly end: number } | undefined {
+  if (!sourceJsonStringMatches(authored, span, value)) return undefined;
+
+  const mapped = projectSourceMapSpan(fields, authored, span, emitted);
+
+  return mapped && sourceJsonStringMatches(emitted, mapped, value) ? mapped : undefined;
+}
+
+function authenticatedStartupCoordinates(
+  value: ManagedDevelopmentOutputObservation,
+  row: StartupObservationRow,
+): boolean {
+  if (
+    row.producerKind !== "startup" ||
+    row.filename !== value.generatedProgram.filename ||
+    row.source !== value.generatedProgram.source ||
+    row.source !== row.siteSource ||
+    row.emissionIndex === undefined ||
+    value.sourceRows.filter((item) => item.producerKind === "startup").length !== 1
+  )
+    return false;
+
+  const emission = value.emissions[row.emissionIndex];
+  const fields = emission?.emittedMapFields;
+  const attempts = row.sites.filter((site) => site.role === "attempt-identity");
+  const attempt = attempts[0];
+
+  if (
+    !emission ||
+    emission.filename !== row.filename ||
+    emission.authoredSource !== row.source ||
+    !matchesStartupNormalization(row.filename, row.source, emission.normalizedSource) ||
+    !emission.emittedMapPresent ||
+    !emission.emittedMapEncoding ||
+    !emission.emittedMapBytes ||
+    !fields ||
+    !attempt ||
+    attempts.length !== 1 ||
+    attempt.declarationKey !== "startup:asset-attempt" ||
+    attempt.decodedValue !== value.assetAttemptId ||
+    attempt.tokenEncoding !== "json-string" ||
+    value.runtimeClosure.packageSelection.issuerFilename !== row.filename ||
+    value.runtimeClosure.packageSelection.issuerDigest !== hashText(emission.emittedCode)
+  )
+    return false;
+
+  const map = snapshotCompilerMap(fields);
+
+  if (!map || !sameBytes(map.bytes, emission.emittedMapBytes)) return false;
+
+  const resource = value.resources[attempt.resourceIndex];
+
+  if (
+    resource?.producerKind !== "startup" ||
+    resource.assetAttemptId !== value.assetAttemptId ||
+    resource.resourceOriginKey !== attempt.resourceOriginKey ||
+    !resource.rawMap ||
+    !resource.servedMap
+  )
+    return false;
+
+  for (const map of [resource.rawMap, resource.servedMap]) {
+    const raw = map === resource.rawMap;
+    const bindings = map.sourceBindings.filter((binding) => binding.producerKind === "startup");
+
+    if (
+      bindings.length !== 1 ||
+      bindings[0]?.filename !== row.filename ||
+      bindings[0].sourceKind !== (raw ? "emitted-code" : "producer-source") ||
+      bindings[0].sourceText !== (raw ? emission.emittedCode : row.source)
+    )
+      return false;
+  }
+
+  const imports = row.sites.filter((site) => site.role === "startup-import");
+
+  if (!imports.length || row.sites.length !== 1 + 2 * imports.length) return false;
+
+  for (const site of row.sites) {
+    if (
+      !observedStartupToken(fields, row.source, site.span, emission.emittedCode, site.decodedValue)
+    )
+      return false;
+
+    if (site === attempt) continue;
+    if (!site.nativeSiteId) return false;
+    if (site.role === "startup-import") continue;
+    if (site.role !== "native-site-id" || site.nativeSiteId !== site.decodedValue) return false;
+
+    const peers = imports.filter(
+      (other) =>
+        other.declarationKey === site.declarationKey &&
+        other.resourceIndex === site.resourceIndex &&
+        other.resourceOriginKey === site.resourceOriginKey &&
+        other.nativeSiteId === site.nativeSiteId &&
+        other.siteIdSpan?.start === site.span.start &&
+        other.siteIdSpan.end === site.span.end,
+    );
+
+    if (peers.length !== 1) return false;
+  }
+
+  return true;
+}
+
 function validWorkerObservation(value: ManagedDevelopmentOutputObservation): boolean {
   if (
     !value ||
@@ -3811,6 +4334,10 @@ function validWorkerObservation(value: ManagedDevelopmentOutputObservation): boo
     )
       return false;
 
+    const authoredStartup = row.producerKind === "startup" && row.emissionIndex !== undefined;
+
+    if (authoredStartup && !authenticatedStartupCoordinates(value, row)) return false;
+
     sourceKeys.add(key);
     const siteKeys = new Set<string>();
 
@@ -3836,6 +4363,7 @@ function validWorkerObservation(value: ManagedDevelopmentOutputObservation): boo
 
       if (
         site.nativeSiteId &&
+        !(authoredStartup && site.role === "native-site-id") &&
         (managedNativeUseSiteIdForSourceSite(
           row.filename,
           site.nativeImportSpan ?? site.span,
@@ -3893,7 +4421,11 @@ function validWorkerObservation(value: ManagedDevelopmentOutputObservation): boo
           !site.callableSpan ||
           !site.nativeUsePortName ||
           (site.nativeUseSpanName === undefined) === (site.nativeUsePermitName === undefined) ||
-          !readFinalManagedNativeProducerUseSite(row.filename, row.siteSource, producerUseSite)
+          !(authoredStartup ? readAuthoredStartupUseSite : readFinalManagedNativeProducerUseSite)(
+            row.filename,
+            row.siteSource,
+            producerUseSite,
+          )
         )
           return false;
       }
@@ -3907,7 +4439,7 @@ function validWorkerObservation(value: ManagedDevelopmentOutputObservation): boo
         !emission ||
         emission.filename !== row.filename ||
         emission.authoredSource !== row.source ||
-        emission.normalizedSource !== row.siteSource
+        (!authoredStartup && emission.normalizedSource !== row.siteSource)
       )
         return false;
 
@@ -4022,6 +4554,13 @@ function validWorkerObservation(value: ManagedDevelopmentOutputObservation): boo
   return true;
 }
 
+// Parser-owned objects are fresh. Compare their complete data, never two failed encodings.
+function sameManagedSnapshotData(left: unknown, right: unknown): boolean {
+  const encoded = checkedDataEncoding(left, false);
+
+  return encoded !== undefined && encoded === checkedDataEncoding(right, false);
+}
+
 function validObservedSourceMap(map: ManagedWorkerSourceMapSnapshot): boolean {
   if (!(map.bytes instanceof Uint8Array) || !map.artifactPath || !map.url) return false;
 
@@ -4042,7 +4581,7 @@ function validObservedSourceMap(map: ManagedWorkerSourceMapSnapshot): boolean {
     return Boolean(
       parsed &&
       fields &&
-      checkedDataEncoding(parsed, true) === checkedDataEncoding(fields, true) &&
+      sameManagedSnapshotData(parsed, fields) &&
       Array.isArray(sources) &&
       bindings &&
       bindings.size === sources.length &&
@@ -4182,12 +4721,28 @@ function managedLoaderSiteIdFromWorkerObservation(
   )
     return undefined;
 
-  const sourceRows = observation.sourceRows.filter(
-    (row) =>
-      row.producerKind === "compiler-emission" &&
-      normalizeFilename(row.filename) === normalizeFilename(loader.source.filename) &&
-      sha256Bytes(new TextEncoder().encode(row.source)) === loader.source.sourceDigest,
+  const startup = observation.sourceRows.find(
+    (row) => row.producerKind === "startup" && row.emissionIndex !== undefined,
   );
+  const emission =
+    startup?.emissionIndex === undefined ? undefined : observation.emissions[startup.emissionIndex];
+  const physical = emission
+    ? physicalLoaderRow(observation.runtimeClosure, observation.sourceRows, {
+        filename: emission.filename,
+        source: emission.emittedCode,
+      })
+    : undefined;
+
+  if (startup && !physical) return undefined;
+
+  const sourceRows = physical
+    ? [physical]
+    : observation.sourceRows.filter(
+        (row) =>
+          row.producerKind === "compiler-emission" &&
+          normalizeFilename(row.filename) === normalizeFilename(loader.source.filename) &&
+          sha256Bytes(new TextEncoder().encode(row.source)) === loader.source.sourceDigest,
+      );
 
   if (sourceRows.length !== 1) return undefined;
   const sites = readFinalManagedImportExpressionSites(
@@ -4378,16 +4933,11 @@ function validNativeUseShape(
 
       return (
         parsed.edgeId === expected.edgeId &&
-        checkedDataEncoding(parsed.wrapperSpan, true) ===
-          checkedDataEncoding(expected.wrapperSpan, true) &&
-        checkedDataEncoding(parsed.markerSpan, true) ===
-          checkedDataEncoding(expected.markerSpan, true) &&
-        checkedDataEncoding(parsed.invocationSpan, true) ===
-          checkedDataEncoding(expected.invocationSpan, true) &&
-        checkedDataEncoding(parsed.callerFunctionSpan, true) ===
-          checkedDataEncoding(expected.callerFunctionSpan, true) &&
-        checkedDataEncoding(parsed.calleeFunctionSpan, true) ===
-          checkedDataEncoding(expected.calleeFunctionSpan, true)
+        sameManagedSnapshotData(parsed.wrapperSpan, expected.wrapperSpan) &&
+        sameManagedSnapshotData(parsed.markerSpan, expected.markerSpan) &&
+        sameManagedSnapshotData(parsed.invocationSpan, expected.invocationSpan) &&
+        sameManagedSnapshotData(parsed.callerFunctionSpan, expected.callerFunctionSpan) &&
+        sameManagedSnapshotData(parsed.calleeFunctionSpan, expected.calleeFunctionSpan)
       );
     });
 
@@ -4525,12 +5075,9 @@ function validNativeUseShape(
       return (
         parsed !== undefined &&
         parsed.componentPreservation === creation.componentPreservation &&
-        checkedDataEncoding(parsed.operationSpan, true) ===
-          checkedDataEncoding(creation.emittedOperationSpan, true) &&
-        checkedDataEncoding(parsed.siteIdTokenSpan, true) ===
-          checkedDataEncoding(creation.emittedSiteIdTokenSpan, true) &&
-        checkedDataEncoding(parsed.functionSpan, true) ===
-          checkedDataEncoding(creation.emittedFunctionSpan, true)
+        sameManagedSnapshotData(parsed.operationSpan, creation.emittedOperationSpan) &&
+        sameManagedSnapshotData(parsed.siteIdTokenSpan, creation.emittedSiteIdTokenSpan) &&
+        sameManagedSnapshotData(parsed.functionSpan, creation.emittedFunctionSpan)
       );
     }) &&
     shape.functionCreationManifests.every((manifest) => {
@@ -4539,15 +5086,11 @@ function validNativeUseShape(
       return (
         parsed !== undefined &&
         parsed.rebindName === manifest.rebindName &&
-        checkedDataEncoding(parsed.siteIds, true) === checkedDataEncoding(manifest.siteIds, true) &&
-        checkedDataEncoding(parsed.siteIdTokenSpans, true) ===
-          checkedDataEncoding(manifest.emittedSiteIdTokenSpans, true) &&
-        checkedDataEncoding(parsed.compatibleOptionsSpan, true) ===
-          checkedDataEncoding(manifest.compatibleOptionsSpan, true) &&
-        checkedDataEncoding(parsed.manifestPropertySpan, true) ===
-          checkedDataEncoding(manifest.manifestPropertySpan, true) &&
-        checkedDataEncoding(parsed.siteIdsSpan, true) ===
-          checkedDataEncoding(manifest.siteIdsSpan, true)
+        sameManagedSnapshotData(parsed.siteIds, manifest.siteIds) &&
+        sameManagedSnapshotData(parsed.siteIdTokenSpans, manifest.emittedSiteIdTokenSpans) &&
+        sameManagedSnapshotData(parsed.compatibleOptionsSpan, manifest.compatibleOptionsSpan) &&
+        sameManagedSnapshotData(parsed.manifestPropertySpan, manifest.manifestPropertySpan) &&
+        sameManagedSnapshotData(parsed.siteIdsSpan, manifest.siteIdsSpan)
       );
     })
   );
@@ -8283,11 +8826,7 @@ function snapshotManagedWorkerSourceMap(
   const parsedFields = snapshotJsonRecord(document.value);
   const suppliedFields = snapshotJsonRecord(input.fields);
 
-  if (
-    !parsedFields ||
-    !suppliedFields ||
-    checkedDataEncoding(parsedFields, true) !== checkedDataEncoding(suppliedFields, true)
-  )
+  if (!parsedFields || !suppliedFields || !sameManagedSnapshotData(parsedFields, suppliedFields))
     return undefined;
 
   const sources = parsedFields.sources;
@@ -9019,7 +9558,7 @@ function preparedPhysicalRuntimeInput(
   return {
     compilation: state.input.compilation,
     browserResolver: state.input.browserResolver,
-    generatedProgram: state.input.generatedProgram,
+    generatedProgram: state.verifiedProgram,
     physicalRuntimeProgram: state.input.physicalRuntimeProgram,
     site: state.site,
     entry: attempt.entry,
@@ -9027,6 +9566,60 @@ function preparedPhysicalRuntimeInput(
     outputs: attempt.outputs,
     sourceMaps: attempt.sourceMaps,
   };
+}
+
+/** @internal Match the original selection only. This does not certify any final bytes. */
+export function sameManagedFinalBytesSelection(
+  request: Pick<IssueCompiledUpdateFactsInput, "finalBytesResult" | "entryUrl" | "deploymentBase">,
+  expected: {
+    readonly result: FinalManagedBytesResult;
+    readonly entryUrl: string;
+    readonly deploymentBase: string;
+  },
+): boolean {
+  return (
+    request.finalBytesResult === expected.result &&
+    request.entryUrl === expected.entryUrl &&
+    request.deploymentBase === expected.deploymentBase
+  );
+}
+
+// Rebuild the verifier input from the live request and the two original, consumed attempts.
+function currentPreparedFinalBytes(
+  state: PreparedCompiledUpdateFactsState,
+  request: IssueCompiledUpdateFactsInput,
+  physical: PreparedCompiledUpdatePhysicalRuntimeAttempt,
+  attempt: PreparedCompiledUpdateFinalBytesAttempt,
+): FinalManagedBytesResult | undefined {
+  try {
+    if (
+      !sameManagedFinalBytesSelection(request, attempt) ||
+      attempt.result.kind !== "analyzed" ||
+      physical.result !== request.physicalRuntimeResult ||
+      attempt.physicalRuntimeResult !== physical.result ||
+      physical.deploymentBase !== request.deploymentBase ||
+      attempt.runtimeReferenceFingerprint !==
+        preparedRuntimeReferenceFingerprint(attempt.runtimeReference) ||
+      !sameFinalManagedSourceMapRows(physical.sourceMaps, attempt.sourceMaps)
+    )
+      return undefined;
+
+    const reference = selectedRuntimeReference(attempt.runtimeReference, physical.result);
+    const current =
+      reference && preparedFinalManagedBytesInput(state, request, physical, reference);
+
+    if (
+      !current ||
+      current.guardCohorts !== attempt.guardCohorts ||
+      !sameFinalManagedByteRows(current.outputs, attempt.outputs) ||
+      !sameFinalManagedByteRows(current.physicalOutputs, attempt.physicalOutputs)
+    )
+      return undefined;
+
+    return readCurrentManagedFinalBytesResult(attempt.result, current);
+  } catch {
+    return undefined;
+  }
 }
 
 function preparedFinalManagedBytesInput(
@@ -9049,7 +9642,7 @@ function preparedFinalManagedBytesInput(
   return {
     compilation: state.input.compilation,
     browserResolver: state.input.browserResolver,
-    generatedProgram: state.input.generatedProgram,
+    generatedProgram: state.verifiedProgram,
     physicalRuntimeProgram: state.input.physicalRuntimeProgram,
     site: state.site,
     entryUrl: input.entryUrl,
@@ -9234,6 +9827,8 @@ function preparedCompiledUpdateFactsCurrent(state: PreparedCompiledUpdateFactsSt
   const styleFingerprint = styleInputFingerprint(input.style);
 
   if (
+    input.startupEmission !== state.startupEmission ||
+    checkedStartupProgram(input) !== state.verifiedProgram ||
     typing !== state.typing ||
     !resolution ||
     !sameBrowserCompilationResolution(resolution, state.resolverSnapshot) ||

@@ -177,8 +177,7 @@ export interface RuntimeManagedLoaderBoundary {
 export interface RuntimePackageSelection {
   readonly issuerFilename: string;
   readonly issuerDigest: string;
-  readonly aliasSpecifier: string;
-  readonly requestSpecifier: string;
+  readonly requestSpecifier: "hesperia/runtime";
   readonly resolvedFilename: string;
   readonly resolvedDigest: string;
   readonly packageName: "hesperia";
@@ -193,7 +192,7 @@ export interface RuntimePackageSelection {
 export interface RuntimeBootstrapPackageSelection {
   readonly issuerFilename: string;
   readonly issuerDigest: string;
-  readonly requestSpecifier: "./application.ts";
+  readonly requestSpecifier: "./application.ts" | "./application.js";
   readonly resolvedFilename: string;
   readonly resolvedDigest: string;
   readonly exportName: "bootstrapDevelopmentApplication";
@@ -407,13 +406,21 @@ export function readFinalManagedJavaScriptReferenceLiterals(
   filename: string,
   source: string,
 ): readonly FinalManagedJavaScriptReferenceLiteral[] | undefined {
+  return managedReferenceLiterals(filename, source, false);
+}
+
+function managedReferenceLiterals(
+  filename: string,
+  source: string,
+  authoredStartup: boolean,
+): readonly FinalManagedJavaScriptReferenceLiteral[] | undefined {
   try {
     const bytes = new TextEncoder().encode(source);
     const decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
 
     if (decoded !== source) return undefined;
 
-    const parsed = parseManagedProgram(filename, source);
+    const parsed = parseManagedProgram(filename, source, authoredStartup);
 
     if (parsed.diagnostics.length > 0) return undefined;
 
@@ -2234,6 +2241,26 @@ export function readFinalManagedNativeProducerUseSite(
   source: string,
   expected: FinalManagedNativeProducerUseSite,
 ): boolean {
+  return managedProducerUseSite(filename, source, expected, false);
+}
+
+/** @internal Syntax only. The startup producer writes typed input under a .js output name. */
+export function readAuthoredStartupUseSite(
+  filename: string,
+  source: string,
+  expected: FinalManagedNativeProducerUseSite,
+): boolean {
+  if (expected.nativeUseSpanName !== undefined || !expected.nativeUsePermitName) return false;
+
+  return managedProducerUseSite(filename, source, expected, true);
+}
+
+function managedProducerUseSite(
+  filename: string,
+  source: string,
+  expected: FinalManagedNativeProducerUseSite,
+  authoredStartup: boolean,
+): boolean {
   try {
     const bytes = new TextEncoder().encode(source);
 
@@ -2256,10 +2283,10 @@ export function readFinalManagedNativeProducerUseSite(
     )
       return false;
 
-    const parsed = parseManagedProgram(filename, source);
+    const parsed = parseManagedProgram(filename, source, authoredStartup);
 
     if (parsed.diagnostics.length > 0) return false;
-    const stringLiterals = readFinalManagedJavaScriptReferenceLiterals(filename, source);
+    const stringLiterals = managedReferenceLiterals(filename, source, authoredStartup);
 
     if (
       !stringLiterals ||
@@ -2726,11 +2753,49 @@ function verifyManagedInitializationBootstrapBoundary(
     startup &&
     startup.declaration.kind === "const" &&
     expressionShape(startup.variable.init) ===
-      `prepareDevelopmentStartupRuntime(${windowName},modules,${developmentName})` &&
+      `prepareDevelopmentStartupRuntime(${windowName},${developmentName})` &&
     statements.indexOf(startup.declaration) > factsGuardIndex &&
     runtimeStatements[3] === facts.declaration &&
     runtimeStatements[4] === factsGuard &&
-    runtimeStatements[5] === startup.declaration,
+    runtimeStatements[11] === startup.declaration &&
+    exactStartupPrelude(runtimeStatements, windowName, developmentName),
+  );
+}
+
+function exactStartupPrelude(
+  rows: readonly AstRecord[],
+  windowName: string,
+  developmentName: string,
+): boolean {
+  const initial = (index: number, name: string) => {
+    const row = rows[index];
+
+    return row?.kind === "const" ? declarationInitializer(row, name) : undefined;
+  };
+  const event = astRecord(initial(6, "EventSourceConstructor"));
+  const options = astRecord(initial(10, "coreOptions"));
+  const fields = astArray(options?.properties);
+  const spread = astRecord(fields?.[0]);
+  const assets = astRecord(fields?.[1]);
+
+  return (
+    expressionShape(initial(5, "generatedAssets")) ===
+      "snapshotGeneratedAssets(options.generatedAssets)" &&
+    event?.type === "MemberExpression" &&
+    event.computed === false &&
+    astIdentifierName(unwrapManagedInitializationExpression(event.object)) === windowName &&
+    astIdentifierName(event.property) === "EventSource" &&
+    expressionShape(initial(7, "closeEventSource")) === "EventSourceConstructor.prototype.close" &&
+    expressionShape(initial(8, "createConnectionIdentity")) ===
+      `${windowName}.crypto.randomUUID.bind(${windowName}.crypto)` &&
+    expressionShape(initial(9, "initialEventsURL")) ===
+      `new URL(${developmentName}.eventsURL,${windowName}.location.href)` &&
+    options?.type === "ObjectExpression" &&
+    fields?.length === 2 &&
+    spread?.type === "SpreadElement" &&
+    astIdentifierName(spread.argument) === "options" &&
+    assets?.shorthand === true &&
+    astIdentifierName(assets.value) === "generatedAssets"
   );
 }
 
@@ -3269,6 +3334,7 @@ function managedInitializationExpressionShape(value: unknown): string | undefine
 
   if (
     node.type === "Identifier" ||
+    node.type === "Literal" ||
     node.type === "StringLiteral" ||
     node.type === "NumericLiteral" ||
     node.type === "BooleanLiteral" ||
@@ -5069,6 +5135,7 @@ function analyzeBrowserCapabilitiesInternal(
   resolution: Pick<ModuleResolver, "resolve">,
   entryFilenames?: readonly string[],
   managedSite?: ManagedImportSiteBinding,
+  pending?: PendingManagedImport[],
 ): readonly CapabilityDiagnostic[] {
   const table = new SourceTable(modules, root, resolution);
   const selected =
@@ -5099,11 +5166,18 @@ function analyzeBrowserCapabilitiesInternal(
     });
   }
 
-  const analysis = new ClosureAnalysis(table, diagnostics, managedSite);
+  const analysis = new ClosureAnalysis(table, diagnostics, managedSite, pending);
 
   for (const module of entries) analysis.addModule(module);
 
   return diagnostics;
+}
+
+interface PendingManagedImport {
+  readonly filename: string;
+  readonly digest: string;
+  readonly span: SourceSpan;
+  readonly refuse: () => void;
 }
 
 interface ManagedImportSiteBinding {
@@ -5116,6 +5190,7 @@ interface ManagedImportSiteBinding {
   readonly resolverSnapshot: BrowserCompilationResolutionSnapshot;
   readonly runtimePackageSelection: RuntimePackageSelection;
   readonly bootstrapPackageSelection: RuntimeBootstrapPackageSelection;
+  readonly bootstrapExportSpan: SourceSpan;
   readonly managedSourceFilename: string;
   readonly managedSourceDigest: string;
   readonly managedSourceSpan: SourceSpan;
@@ -6005,7 +6080,92 @@ export function verifyGeneratedManagedImport(input: {
   readonly browserResolver: ModuleResolver;
   readonly generatedProgram: GeneratedManagedProgramSource;
   readonly physicalRuntimeProgram: GeneratedManagedProgramSource;
+  readonly generatedGraph?: {
+    readonly modules: readonly CapabilitySourceModule[];
+    readonly root: string;
+    readonly resolution: Pick<ModuleResolver, "resolve">;
+  };
 }): ManagedImportVerification {
+  const graph = input?.generatedGraph;
+
+  if (!graph) return verifyCapturedManagedImport(input);
+
+  const { generatedProgram, physicalRuntimeProgram, compilation, browserResolver } = input;
+  const startup = { filename: generatedProgram.filename, source: generatedProgram.source };
+  const runtime = {
+    filename: physicalRuntimeProgram.filename,
+    source: physicalRuntimeProgram.source,
+  };
+  const pending: PendingManagedImport[] = [];
+  const modules = graph.modules.map(({ filename, source }) => ({ filename, source }));
+  const entries = modules.filter((row) => key(row.filename) === key(startup.filename));
+  const before = readBrowserCompilationResolution(compilation, browserResolver);
+  const captured = new Map(before?.sources.map((row) => [key(row.filename), row.source] as const));
+
+  if (
+    entries.length !== 1 ||
+    entries[0]?.source !== startup.source ||
+    new Set(modules.map((row) => key(resolvePath(graph.root, row.filename)))).size !==
+      modules.length ||
+    modules.some((row) => key(resolvePath(graph.root, row.filename)) === key(runtime.filename)) ||
+    !before ||
+    modules.some((row) => captured.get(key(resolvePath(graph.root, row.filename))) !== row.source)
+  ) {
+    const diagnostics = analyzeBrowserCapabilitiesInternal(modules, graph.root, graph.resolution, [
+      startup.filename,
+    ]);
+
+    return {
+      kind: "unproved",
+      diagnostics: [
+        ...diagnostics,
+        managedDiagnostic(
+          startup.filename,
+          "HES-CAPABILITY-RESOLVE",
+          "The managed startup lost its checked source owner.",
+        ),
+      ],
+    };
+  }
+
+  // Resolution of the actual generated graph captures the relative bootstrap and decoder edges.
+  const diagnostics = analyzeBrowserCapabilitiesInternal(
+    modules,
+    graph.root,
+    graph.resolution,
+    [startup.filename],
+    undefined,
+    pending,
+  );
+  const proof = verifyCapturedManagedImport(
+    { compilation, browserResolver, generatedProgram: startup, physicalRuntimeProgram: runtime },
+    pending,
+  );
+  const binding = proof.kind === "verified" && managedImportSiteBindings.get(proof.site);
+
+  for (const site of pending)
+    if (
+      !binding ||
+      key(site.filename) !== key(binding.managedSourceFilename) ||
+      site.digest !== binding.managedSourceDigest ||
+      site.span.start !== binding.managedSourceSpan.start ||
+      site.span.end !== binding.managedSourceSpan.end
+    )
+      site.refuse();
+
+  if (diagnostics.length)
+    return {
+      kind: "unproved",
+      diagnostics: [...diagnostics, ...(proof.kind === "unproved" ? proof.diagnostics : [])],
+    };
+
+  return proof;
+}
+
+function verifyCapturedManagedImport(
+  input: Parameters<typeof verifyGeneratedManagedImport>[0],
+  generatedWalk?: readonly PendingManagedImport[],
+): ManagedImportVerification {
   const filename = input?.generatedProgram?.filename ?? "<generated-startup>";
 
   try {
@@ -6114,6 +6274,22 @@ export function verifyGeneratedManagedImport(input: {
         bootstrap.span,
       );
 
+    const attemptGuard = directStatements(bootstrap.body)?.find(
+      (statement) =>
+        statement.type === "IfStatement" &&
+        expressionShape(astRecord(statement.test)?.left) === "initial.initialAssetAttemptId",
+    );
+    const attempt = astStringLiteral(astRecord(attemptGuard?.test)?.right);
+
+    if (
+      !attempt ||
+      !readBrowserCompilationResolution(input.compilation, input.browserResolver, attempt)
+    )
+      return managedImportUnproved(
+        startup.filename,
+        "Startup and emitted modules belong to different attempts.",
+      );
+
     const startupEntryEdges = snapshot.edges.filter(
       (edge) =>
         key(edge.from) === key(startup.filename) && edge.specifier === startupEntryImport.request,
@@ -6131,25 +6307,9 @@ export function verifyGeneratedManagedImport(input: {
         startupEntryImport.span,
       );
 
-    const runtimeOrigins = snapshot.generatedAliasOrigins.filter(
-      (origin) =>
-        key(origin.issuerFilename) === key(startup.filename) &&
-        origin.issuerSourceDigest === startup.digest &&
-        origin.requestSpecifier === startupEntryImport.request &&
-        origin.resolvedFilename !== undefined &&
-        key(origin.resolvedFilename) === key(physicalEntry.filename) &&
-        origin.resolvedDigest === physicalEntry.digest &&
-        origin.packageName === "hesperia" &&
-        origin.packageSubpath === "./runtime",
-    );
+    if (startupEntryImport.request !== "hesperia/runtime")
+      return managedImportUnproved(startup.filename, "The public Runtime must be a direct import.");
 
-    if (runtimeOrigins.length !== 1)
-      return managedImportUnproved(
-        startup.filename,
-        "The public Runtime namespace import requires one resolver-owned package alias to the selected physical entry.",
-      );
-
-    const runtimeOrigin = runtimeOrigins[0]!;
     const runtimeEdge = uniqueResolvedPackageEdge(
       snapshot,
       startup.filename,
@@ -6164,49 +6324,51 @@ export function verifyGeneratedManagedImport(input: {
         startupEntryImport.span,
       );
 
-    if (physicalShape.bootstrapRequest !== "./application.ts")
-      return managedImportUnproved(
-        physicalEntry.filename,
-        "The public Runtime entry must re-export the selected development bootstrap from its application module.",
-        physicalShape.bootstrapSpan,
-      );
+    const manifest = manifestForEdge(snapshot, runtimeEdge);
 
     if (
-      runtimeOrigin.aliasSpecifier !== startupEntryImport.request ||
-      runtimeOrigin.requestSpecifier !== startupEntryImport.request ||
-      runtimeOrigin.resolvedFilename !== runtimeEdge.resolvedFilename ||
-      runtimeOrigin.resolvedDigest !== runtimeEdge.resolvedDigest ||
-      runtimeOrigin.packageName !== "hesperia" ||
-      runtimeOrigin.packageSubpath !== "./runtime" ||
-      !sameStrings(runtimeOrigin.effectiveConditions, snapshot.conditions) ||
-      !sameStrings(runtimeOrigin.conditionPath, runtimeEdge.conditionPath) ||
-      runtimeOrigin.packageManifest !== runtimeEdge.provenance.packageManifest ||
-      runtimeOrigin.packageManifestDigest !== manifestForEdge(snapshot, runtimeEdge)?.digest
+      !manifest ||
+      runtimeEdge.conditionPath[0] === "override" ||
+      runtimeEdge.resolvedDigest !== physicalEntry.digest ||
+      key(runtimeEdge.resolvedFilename) !== key(physicalEntry.filename) ||
+      snapshot.generatedAliasOrigins.some(
+        (origin) => origin.aliasSpecifier === startupEntryImport.request,
+      )
     )
       return managedImportUnproved(
-        physicalEntry.filename,
-        "The generated physical Runtime alias does not match the actual package edge, manifest, source, and conditions.",
-        physicalShape.runtimeSpan,
-      );
-
-    if (!generatedAliasEdgeMatches(snapshot, startup.filename, runtimeOrigin))
-      return managedImportUnproved(
         startup.filename,
-        "The generated public Runtime alias does not resolve through its captured alias edge to the selected package entry.",
+        "The public Runtime import differs from the direct development package selection.",
         startupEntryImport.span,
       );
 
+    const request = physicalShape.bootstrapRequest;
+
+    if (
+      !physicalEntry.filename.endsWith(
+        request === "./application.js" ? "/index.js" : "/index.ts",
+      ) &&
+      !physicalEntry.filename.endsWith(request === "./application.js" ? "\\index.js" : "\\index.ts")
+    )
+      return managedImportUnproved(physicalEntry.filename, "Runtime re-export profile changed.");
+
     const bootstrapEdges = snapshot.edges.filter(
-      (edge) =>
-        key(edge.from) === key(physicalEntry.filename) &&
-        edge.specifier === physicalShape.bootstrapRequest &&
-        edge.outcome === "resolved" &&
-        key(edge.resolvedFilename) ===
-          key(resolvePath(physicalEntry.filename, "..", "application.ts")),
+      (edge) => key(edge.from) === key(physicalEntry.filename) && edge.specifier === request,
     );
     const bootstrapEdge = bootstrapEdges.length === 1 ? bootstrapEdges[0] : undefined;
 
-    if (!bootstrapEdge || bootstrapEdge.outcome !== "resolved")
+    if (
+      !bootstrapEdge ||
+      bootstrapEdge.outcome !== "resolved" ||
+      bootstrapEdge.conditionPath.length !== 0 ||
+      bootstrapEdge.provenance.conditionPath.length !== 0 ||
+      bootstrapEdge.provenance.packageName !== undefined ||
+      bootstrapEdge.provenance.packageManifest !== undefined ||
+      bootstrapEdge.provenance.packageSubpath !== undefined ||
+      !sameStrings(bootstrapEdge.provenance.conditions, snapshot.conditions) ||
+      key(bootstrapEdge.resolvedFilename) !==
+        key(resolvePath(dirname(physicalEntry.filename), request)) ||
+      !sourceForEdge(snapshot, bootstrapEdge)
+    )
       return managedImportUnproved(
         physicalEntry.filename,
         "The public Runtime bootstrap re-export has no unique captured application-module edge.",
@@ -6238,31 +6400,50 @@ export function verifyGeneratedManagedImport(input: {
       runtimePackageSelection: Object.freeze({
         issuerFilename: startup.filename,
         issuerDigest: startup.digest,
-        aliasSpecifier: runtimeOrigin.aliasSpecifier,
         requestSpecifier: startupEntryImport.request,
         resolvedFilename: runtimeEdge.resolvedFilename,
         resolvedDigest: runtimeEdge.resolvedDigest,
         packageName: "hesperia",
         packageSubpath: "./runtime",
         packageManifest: runtimeEdge.provenance.packageManifest!,
-        packageManifestDigest: runtimeOrigin.packageManifestDigest,
-        effectiveConditions: Object.freeze([...runtimeOrigin.effectiveConditions]),
-        conditionPath: Object.freeze([...runtimeOrigin.conditionPath]),
+        packageManifestDigest: manifest.digest,
+        effectiveConditions: Object.freeze([...runtimeEdge.provenance.conditions]),
+        conditionPath: Object.freeze([...runtimeEdge.conditionPath]),
       }),
       bootstrapPackageSelection: Object.freeze({
         issuerFilename: physicalEntry.filename,
         issuerDigest: physicalEntry.digest,
-        requestSpecifier: "./application.ts",
+        requestSpecifier: request,
         resolvedFilename: bootstrapEdge.resolvedFilename,
         resolvedDigest: bootstrapEdge.resolvedDigest,
         exportName: "bootstrapDevelopmentApplication",
       }),
+      bootstrapExportSpan: physicalShape.bootstrapSpan,
       managedSourceFilename: managedSite.filename,
       managedSourceDigest: managedSite.digest,
       managedSourceSpan: Object.freeze({ ...managedSite.span }),
       managedSourceExpressionSpan: Object.freeze({ ...managedSite.sourceExpressionSpan }),
       managedSourceText: managedSite.text,
     };
+    // Generated modules can resolve an external import through their authored importer.
+    // Replaying that walk with the physical resolver would invent a second issuer.
+    const roots = [physicalEntry.filename, bootstrapEdge.resolvedFilename];
+
+    if (!generatedWalk) roots.unshift(startup.filename);
+    else if (
+      !generatedWalk.some(
+        (site) =>
+          key(site.filename) === key(managedSite.filename) &&
+          site.digest === managedSite.digest &&
+          site.span.start === managedSite.span.start &&
+          site.span.end === managedSite.span.end,
+      )
+    )
+      return managedImportUnproved(
+        startup.filename,
+        "The generated walk did not reach the verified loader.",
+      );
+
     const sourceDiagnostics = analyzeBrowserCapabilitiesInternal(
       snapshot.sources.map(({ filename: sourceFilename, source }) => ({
         filename: sourceFilename,
@@ -6270,12 +6451,7 @@ export function verifyGeneratedManagedImport(input: {
       })),
       process.cwd(),
       input.browserResolver,
-      [
-        startup.filename,
-        physicalEntry.filename,
-        bootstrapEdge.resolvedFilename,
-        runtimeEdge.resolvedFilename,
-      ],
+      roots,
       siteBinding,
     );
 
@@ -6284,6 +6460,14 @@ export function verifyGeneratedManagedImport(input: {
         kind: "unproved" as const,
         diagnostics: Object.freeze([...sourceDiagnostics]),
       });
+
+    const current = readBrowserCompilationResolution(input.compilation, input.browserResolver);
+
+    if (!current || !sameBrowserResolutionSnapshot(snapshot, current))
+      return managedImportUnproved(
+        startup.filename,
+        "The checked Runtime graph changed during verification.",
+      );
 
     const site = Object.freeze({}) as ManagedImportSite;
 
@@ -8552,7 +8736,6 @@ export function runtimeEntryClosureHash(closure: Omit<RuntimeEntryClosure, "clos
     packageSelection: {
       issuerFilename: closure.packageSelection.issuerFilename,
       issuerDigest: closure.packageSelection.issuerDigest,
-      aliasSpecifier: closure.packageSelection.aliasSpecifier,
       requestSpecifier: closure.packageSelection.requestSpecifier,
       resolvedFilename: closure.packageSelection.resolvedFilename,
       resolvedDigest: closure.packageSelection.resolvedDigest,
@@ -8711,24 +8894,26 @@ function runtimeEntryClosureReferenceIsValid(
     bootstrapEdge.resolvedDigest === bootstrapSelection.resolvedDigest &&
     bootstrapSelection.exportName === "bootstrapDevelopmentApplication",
   );
-  const originMatches = snapshot.generatedAliasOrigins.filter(
-    (origin) =>
-      origin.aliasSpecifier === selection.aliasSpecifier &&
-      key(origin.issuerFilename) === key(selection.issuerFilename) &&
-      origin.issuerSourceDigest === selection.issuerDigest &&
-      origin.requestSpecifier === selection.requestSpecifier &&
-      origin.resolvedFilename === selection.resolvedFilename &&
-      origin.resolvedDigest === selection.resolvedDigest &&
-      origin.packageName === selection.packageName &&
-      origin.packageSubpath === selection.packageSubpath &&
-      origin.packageManifest === selection.packageManifest &&
-      origin.packageManifestDigest === selection.packageManifestDigest &&
-      sameStrings(origin.effectiveConditions, selection.effectiveConditions) &&
-      sameStrings(origin.conditionPath, selection.conditionPath),
+  const direct = uniqueResolvedPackageEdge(
+    snapshot,
+    selection.issuerFilename,
+    "hesperia/runtime",
+    "./runtime",
   );
 
   if (
-    originMatches.length !== 1 ||
+    !direct ||
+    direct.conditionPath[0] === "override" ||
+    selection.requestSpecifier !== "hesperia/runtime" ||
+    !snapshot.sources.some(
+      (source) =>
+        key(source.filename) === key(selection.issuerFilename) &&
+        source.digest === selection.issuerDigest,
+    ) ||
+    key(bootstrapSelection.issuerFilename) !== key(selection.resolvedFilename) ||
+    bootstrapSelection.issuerDigest !== selection.resolvedDigest ||
+    key(bootstrapSelection.resolvedFilename) !==
+      key(resolvePath(dirname(selection.resolvedFilename), bootstrapSelection.requestSpecifier)) ||
     packageSourceRows.length === 0 ||
     packageManifests.length !== 1 ||
     packageEdges.length !== 1 ||
@@ -8782,7 +8967,6 @@ function sameRuntimePackageSelection(
   return (
     left.issuerFilename === right.issuerFilename &&
     left.issuerDigest === right.issuerDigest &&
-    left.aliasSpecifier === right.aliasSpecifier &&
     left.requestSpecifier === right.requestSpecifier &&
     left.resolvedFilename === right.resolvedFilename &&
     left.resolvedDigest === right.resolvedDigest &&
@@ -9075,9 +9259,7 @@ interface RuntimeNamespaceRequest {
 }
 
 interface PhysicalRuntimeEntryShape {
-  readonly runtimeAliasSpecifier: string;
-  readonly runtimeSpan: SourceSpan;
-  readonly bootstrapRequest: string;
+  readonly bootstrapRequest: RuntimeBootstrapPackageSelection["requestSpecifier"];
   readonly bootstrapSpan: SourceSpan;
 }
 
@@ -9144,13 +9326,19 @@ function digestBytes(bytes: Uint8Array): string {
   return `sha256-${createHash("sha256").update(bytes).digest("hex")}`;
 }
 
-function parseManagedProgram(filename: string, source: string): ParsedManagedProgram {
+function parseManagedProgram(
+  filename: string,
+  source: string,
+  authoredStartup = false,
+): ParsedManagedProgram {
   const parsed = parseSync(filename, source, {
-    lang: /\.(?:tsx|jsx)$/u.test(filename)
-      ? "tsx"
-      : /\.(?:js|mjs|cjs)$/u.test(filename)
-        ? "js"
-        : "ts",
+    lang: authoredStartup
+      ? "ts"
+      : /\.(?:tsx|jsx)$/u.test(filename)
+        ? "tsx"
+        : /\.(?:js|mjs|cjs)$/u.test(filename)
+          ? "js"
+          : "ts",
     astType: "ts",
     range: true,
     sourceType: "module",
@@ -9783,7 +9971,14 @@ function findGeneratedBootstrapCall(
     });
   });
 
-  if (calls.length !== 1 || runtimeExports.length !== 1) return undefined;
+  if (
+    calls.length !== 1 ||
+    runtimeExports.length !== 1 ||
+    hasNestedBindingName(startDeclarations[0], expectedRuntimeLocal) ||
+    functionHasParameterName(startDeclarations[0], expectedRuntimeLocal)
+  )
+    return undefined;
+
   const call = calls[0]!;
   const span = astSpan(call);
 
@@ -10040,15 +10235,18 @@ function findPhysicalRuntimeEntryShape(program: AstRecord): PhysicalRuntimeEntry
     }
   }
 
-  if (bootstrapExports.length !== 1 || bootstrapExports[0]?.request !== "./application.ts")
+  const request = bootstrapExports[0]?.request;
+
+  if (
+    bootstrapExports.length !== 1 ||
+    (request !== "./application.ts" && request !== "./application.js")
+  )
     return undefined;
 
   const bootstrapExport = bootstrapExports[0]!;
 
   return Object.freeze({
-    runtimeAliasSpecifier: "hesperia/runtime",
-    runtimeSpan: bootstrapExport.span,
-    bootstrapRequest: bootstrapExport.request,
+    bootstrapRequest: request,
     bootstrapSpan: bootstrapExport.span,
   });
 }
@@ -10107,11 +10305,53 @@ function findGeneratedPhysicalRuntimeImport(
     });
   }
 
-  return candidates.length === 1 &&
-    runtimeImports.length === 1 &&
-    runtimeImports[0]?.request === candidates[0]?.request
-    ? candidates[0]
-    : undefined;
+  // The generated module has a distinct Compiler import as well as the public Runtime.
+  const internal = "hesperia/internal/compiler-runtime";
+  const origins = snapshot.generatedAliasOrigins.filter(
+    (row) => key(row.issuerFilename) === key(startupFilename) && row.requestSpecifier === internal,
+  );
+  const origin = origins.length === 1 ? origins[0] : undefined;
+  const internalEdge = uniqueResolvedPackageEdge(
+    snapshot,
+    startupFilename,
+    internal,
+    "./internal/compiler-runtime",
+  );
+  const entry = uniqueResolvedPackageEdge(
+    snapshot,
+    startupFilename,
+    "hesperia/runtime",
+    "./runtime",
+  );
+  const issuer = snapshot.sources.filter((row) => key(row.filename) === key(startupFilename));
+
+  if (
+    !origin ||
+    !internalEdge ||
+    !entry ||
+    issuer.length !== 1 ||
+    issuer[0]?.digest !== origin.issuerSourceDigest ||
+    origin.packageName !== "hesperia" ||
+    origin.packageSubpath !== "./internal/compiler-runtime" ||
+    origin.packageManifest !== entry.provenance.packageManifest ||
+    origin.packageManifest !== internalEdge.provenance.packageManifest ||
+    origin.packageManifestDigest !== manifestForEdge(snapshot, entry)?.digest ||
+    origin.resolvedFilename !== internalEdge.resolvedFilename ||
+    origin.resolvedDigest !== internalEdge.resolvedDigest ||
+    !sameStrings(origin.effectiveConditions, snapshot.conditions) ||
+    !sameStrings(origin.conditionPath, internalEdge.conditionPath) ||
+    internalEdge.conditionPath[0] === "override" ||
+    !/^hesperia:compiler-runtime:project:[0-9a-f]{16}$/u.test(origin.aliasSpecifier) ||
+    !generatedAliasEdgeMatches(snapshot, startupFilename, origin) ||
+    runtimeImports.length !== 2 ||
+    runtimeImports.filter((item) => item.request === origin.aliasSpecifier).length !== 1 ||
+    runtimeImports.filter((item) => item.request === "hesperia/runtime").length !== 1 ||
+    candidates.length !== 1 ||
+    candidates[0]?.request !== "hesperia/runtime"
+  )
+    return undefined;
+
+  return candidates[0];
 }
 
 function objectPropertyKeys(object: AstRecord): readonly string[] | undefined {
@@ -10223,13 +10463,20 @@ function findManagedSourceSite(
 }
 
 function expressionShape(value: unknown): string | undefined {
-  const node = astRecord(value);
+  const node = astUnparenthesized(value);
 
   if (!node) return undefined;
 
   switch (node.type) {
     case "Identifier":
       return astIdentifierName(node);
+    case "Literal":
+      return node.value === null ||
+        typeof node.value === "string" ||
+        typeof node.value === "boolean" ||
+        (typeof node.value === "number" && Number.isFinite(node.value))
+        ? JSON.stringify(node.value)
+        : undefined;
     case "StringLiteral":
       return typeof node.value === "string" ? JSON.stringify(node.value) : undefined;
     case "NumericLiteral":
@@ -10290,7 +10537,7 @@ function expressionShape(value: unknown): string | undefined {
       const argument = expressionShape(node.argument);
 
       return typeof node.operator === "string" && argument !== undefined
-        ? `${node.operator}${argument}`
+        ? `${node.operator}${node.operator === "typeof" ? " " : ""}${argument}`
         : undefined;
     }
     case "BinaryExpression":
@@ -10320,7 +10567,7 @@ function expressionShape(value: unknown): string | undefined {
 }
 
 function logicalTerms(value: unknown, operator: "&&" | "||"): readonly string[] | undefined {
-  const node = astRecord(value);
+  const node = astUnparenthesized(value);
 
   if (!node) return undefined;
 
@@ -10464,24 +10711,6 @@ function objectFunctionMember(object: AstRecord, name: string): AstRecord | unde
   return matches.length === 1 ? matches[0] : undefined;
 }
 
-function hasMemberAssignment(scope: unknown, leftShape: string, right: AstRecord): boolean {
-  let matches = 0;
-
-  walkAst(scope, (node) => {
-    const left = astRecord(node.left);
-
-    if (
-      node.type === "AssignmentExpression" &&
-      left &&
-      expressionShape(left) === leftShape &&
-      node.right === right
-    )
-      matches += 1;
-  });
-
-  return matches === 1;
-}
-
 function directStatements(value: unknown): readonly AstRecord[] | undefined {
   const node = astRecord(value);
 
@@ -10569,6 +10798,28 @@ function findCapturedImport(
 
     if (named.length !== 1) continue;
 
+    const routing =
+      importedName === "reserveNavigation"
+        ? "navigation-api"
+        : importedName === "installHistoryTracking"
+          ? "history"
+          : importedName === "createFilesystemRouter"
+            ? "filesystem"
+            : undefined;
+    const extension = importer.filename.endsWith(".js") ? "js" : "ts";
+    const runtime =
+      importedName === "readResolvedGeneratedAssets"
+        ? "generated-assets"
+        : importedName === "generatedAssetURL"
+          ? "generated-deployment"
+          : importedName === "createRuntimeRoot"
+            ? "dom"
+            : importedName === "readOwnerCleanupDisposition"
+              ? "owner"
+              : importedName.startsWith("decodeDevelopment")
+                ? "update-protocol"
+                : "development-retention";
+    const expected = routing ? `../routing/${routing}.${extension}` : `./${runtime}.${extension}`;
     const edges = snapshot.edges.filter(
       (edge) => key(edge.from) === key(importer.filename) && edge.specifier === request,
     );
@@ -10576,7 +10827,9 @@ function findCapturedImport(
     if (
       edges.length !== 1 ||
       edges[0]?.outcome !== "resolved" ||
-      !request.startsWith("./") ||
+      request !== expected ||
+      key(edges[0].resolvedFilename) !== key(resolvePath(dirname(importer.filename), request)) ||
+      edges[0].provenance.conditionPath.length !== 0 ||
       edges[0].provenance.packageName !== undefined ||
       edges[0].provenance.packageSubpath !== undefined ||
       edges[0].provenance.packageManifest !== undefined ||
@@ -10587,7 +10840,9 @@ function findCapturedImport(
 
     const selected = sourceForEdge(snapshot, edges[0]);
 
-    if (selected && filenameInsidePackage(selected.filename, packageRoot))
+    const scope = routing ? resolvePath(packageRoot, "../routing") : packageRoot;
+
+    if (selected && filenameInsidePackage(selected.filename, scope))
       candidates.push({ localName: named[0]!, source: selected });
   }
 
@@ -10644,33 +10899,6 @@ function callExpressionsNamed(value: unknown, name: string): readonly AstRecord[
   });
 
   return Object.freeze(matches);
-}
-
-function isCaughtByWarningHandler(
-  scope: unknown,
-  operation: AstRecord,
-  handlerName: string,
-): boolean {
-  let matches = 0;
-
-  walkAst(scope, (node) => {
-    if (node.type !== "CallExpression") return;
-
-    const callee = astRecord(node.callee);
-    const property = staticMemberProperty(callee);
-    const args = astArray(node.arguments) ?? [];
-
-    if (
-      callee?.type === "MemberExpression" &&
-      callee.object === operation &&
-      property === "catch" &&
-      args.length === 1 &&
-      astIdentifierName(args[0]) === handlerName
-    )
-      matches += 1;
-  });
-
-  return matches === 1;
 }
 
 function hasAwaitOutsideNestedFunctions(value: unknown, isRoot = true): boolean {
@@ -11989,6 +12217,51 @@ function hasNestedBindingName(scope: unknown, name: string): boolean {
   return found;
 }
 
+function verifiedLoaderArgument(
+  source: CapturedModuleSource,
+  program: AstRecord,
+  value: AstRecord | undefined,
+): boolean {
+  if (source.filename.endsWith(".ts")) return expressionShape(value) === "definitionsURL.href";
+
+  const helper = "__rewriteRelativeImportExtension";
+  const call = astRecord(value);
+  const args = astArray(call?.arguments);
+  const declaration = astRecord(astArray(program.body)?.[0]);
+  const declarations = astArray(declaration?.declarations);
+  const variable = astRecord(declarations?.[0]);
+  const bootstrap = astRecord(astUnparenthesized(astRecord(variable?.init)?.left)?.right);
+  const references: AstRecord[] = [];
+
+  walkAst(program, (node) => {
+    if (astIdentifierName(node) === helper) references.push(node);
+  });
+
+  // TypeScript 7.0.2's emitted helper is part of the selected ESM issuer.
+  return (
+    source.filename.endsWith(".js") &&
+    program.sourceType === "module" &&
+    declaration?.type === "VariableDeclaration" &&
+    declaration.kind === "var" &&
+    declarations?.length === 1 &&
+    declaration.start === 0 &&
+    digestText(source.source.slice(0, astSpan(declaration).end).replaceAll("\r\n", "\n")) ===
+      "sha256-c740072d5b1ffc359bab6a0ae2c40b1d80697cf600a232b5d969f4940eff0c35" &&
+    call?.type === "CallExpression" &&
+    call.optional !== true &&
+    astIdentifierName(call.callee) === helper &&
+    args?.length === 2 &&
+    expressionShape(args[0]) === "definitionsURL.href" &&
+    astRecord(args[0])?.computed === false &&
+    astRecord(args[0])?.optional !== true &&
+    astRecord(args[1])?.value === true &&
+    references.length === 3 &&
+    references.some((node) => node === variable?.id) &&
+    references.some((node) => node === bootstrap?.property) &&
+    references.some((node) => node === call.callee)
+  );
+}
+
 function verifyManagedOperationFlow(
   snapshot: BrowserCompilationResolutionSnapshot,
   sourceByPath: ReadonlyMap<string, CapturedModuleSource>,
@@ -12068,8 +12341,20 @@ function verifyManagedOperationFlow(
     packageRoot,
   );
 
+  const factsImport = findCapturedImport(
+    snapshot,
+    sourceByPath,
+    owner.source.filename,
+    "decodeDevelopmentFacts",
+    packageRoot,
+  );
+
   if (
     initializationDecoderImport?.localName !== "decodeDevelopmentRootInitializationV6" ||
+    factsImport?.localName !== "decodeDevelopmentFacts" ||
+    factsImport.source !== initializationDecoderImport.source ||
+    hasNestedBindingName(owner.fn, factsImport.localName) ||
+    hasNestedBindingName(owner.fn, initializationDecoderImport.localName) ||
     !verifyManagedInitializationBootstrapBoundary(
       bootstrapBody,
       bootstrapStatements,
@@ -12596,7 +12881,9 @@ function verifyManagedOperationFlow(
   const resultReturn = astRecord(loaderBody[15]);
   const resultInvocation = astRecord(resultReturn?.argument);
   const resultInvocationArguments = astArray(resultInvocation?.arguments) ?? [];
-  const resultInvocationValues = astArray(resultInvocationArguments[3]);
+  const values = astRecord(resultInvocationArguments[3]);
+  const resultInvocationValues =
+    values?.type === "ArrayExpression" ? astArray(values.elements) : undefined;
   const importCause = astIdentifierName(importCatch?.param);
 
   if (
@@ -12647,7 +12934,7 @@ function verifyManagedOperationFlow(
     expressionShape(importAssign.left) !== "original" ||
     nativeImport?.type !== "ImportExpression" ||
     (nativeImport.options !== undefined && nativeImport.options !== null) ||
-    expressionShape(nativeImportSource) !== "definitionsURL.href" ||
+    !verifiedLoaderArgument(owner.source, owner.program, nativeImportSource) ||
     astSpan(nativeImport).start !== site.span.start ||
     astSpan(nativeImport).end !== site.span.end ||
     !importCause ||
@@ -12711,7 +12998,7 @@ function verifyManagedOperationFlow(
     snapshot,
     sourceByPath,
     owner.source.filename,
-    "decodeDevelopmentEvent",
+    "decodeDevelopmentEventText",
     packageRoot,
   );
   const assetReaderImport = findCapturedImport(
@@ -12727,7 +13014,9 @@ function verifyManagedOperationFlow(
     !decodeImport ||
     !assetReaderImport ||
     generatedAssetImport.localName !== "generatedAssetURL" ||
-    decodeImport.localName !== "decodeDevelopmentEvent" ||
+    decodeImport.localName !== "decodeDevelopmentEventText" ||
+    decodeImport.source !== initializationDecoderImport.source ||
+    hasNestedBindingName(owner.fn, decodeImport.localName) ||
     assetReaderImport.localName !== "readResolvedGeneratedAssets" ||
     key(initializationAssetReaderImport.source.filename) !==
       key(assetReaderImport.source.filename) ||
@@ -12818,136 +13107,75 @@ function verifyManagedOperationFlow(
   )
     return false;
 
-  const eventHandlers: AstRecord[] = [];
-
-  walkAst(bootstrapBody, (node) => {
-    if (node.type !== "ArrowFunctionExpression") return;
-
-    if (
-      containsCallNamed(node.body, "decodeDevelopmentEvent") &&
-      containsCallNamed(node.body, "handleOffer")
-    )
-      eventHandlers.push(node);
-  });
-  if (eventHandlers.length !== 1) return false;
-
-  const eventHandler = eventHandlers[0]!;
-  const eventBody = astRecord(eventHandler.body);
-  const eventStatements = directStatements(eventHandler.body);
-  const decodedVariable = eventBody && namedVariableDeclarator(eventBody, "decoded");
-  const decodedName = astIdentifierName(decodedVariable?.variable.id);
-  const eventParameter = functionParameterName(eventHandler, 0);
-  const handleOfferCalls = callExpressionsNamed(eventBody, "handleOffer");
-  const decodedAssignments: AstRecord[] = [];
-
-  walkAst(eventBody, (node) => {
-    if (node.type === "AssignmentExpression" && expressionShape(node.left) === decodedName)
-      decodedAssignments.push(node);
-  });
-  const decodeTryStatements = (eventStatements ?? []).filter((statement) => {
-    if (statement.type !== "TryStatement") return false;
-    const tryBody = directStatements(statement.block);
-
-    if (tryBody?.length !== 1) return false;
-    const expression = astRecord(tryBody[0]?.expression);
-    const right = astRecord(expression?.right);
-    const jsonParse = astRecord(astArray(right?.arguments)?.[0]);
-
-    return (
-      expression?.type === "AssignmentExpression" &&
-      expression.operator === "=" &&
-      expressionShape(expression.left) === decodedName &&
-      right?.type === "CallExpression" &&
-      astIdentifierName(right.callee) === "decodeDevelopmentEvent" &&
-      jsonParse?.type === "CallExpression" &&
-      expressionShape(jsonParse.callee) === "JSON.parse" &&
-      expressionShape(astArray(jsonParse.arguments)?.[0]) === `${eventParameter}.data`
-    );
-  });
-  const connectBinding = namedVariableFunction(bootstrapBody, "connect");
-  const connectBody = astRecord(connectBinding?.function.body);
-  const eventSourceVariable = connectBody && namedVariableDeclarator(connectBody, "source");
-  const eventSourceConstructor = astRecord(eventSourceVariable?.variable.init);
-  const decodedTry = decodeTryStatements.length === 1 ? decodeTryStatements[0] : undefined;
-  const decodedTryBody = decodedTry && directStatements(decodedTry.block);
-  const decodedTryAssignment = astRecord(decodedTryBody?.[0]?.expression);
-  const catchClause = astRecord(decodedTry?.handler);
-  const catchParameter = astIdentifierName(catchClause?.param);
-  const catchStatements = directStatements(catchClause?.body);
-  const catchWarning = astRecord(catchStatements?.[0]?.expression);
-  const catchReturn = catchStatements?.[1];
-  const afterDecodeTry = decodedTry
-    ? eventStatements?.[eventStatements.indexOf(decodedTry) + 1]
-    : undefined;
-
-  if (
-    !eventBody ||
-    !eventStatements ||
-    functionHasParameterName(eventHandler, decodeImport.localName) ||
-    functionHasParameterName(eventHandler, "handleOffer") ||
-    namedVariableDeclarator(eventBody, decodeImport.localName) !== undefined ||
-    namedVariableDeclarator(eventBody, "handleOffer") !== undefined ||
-    hasNestedBindingName(eventBody, decodeImport.localName) ||
-    hasNestedBindingName(eventBody, "handleOffer") ||
-    decodedVariable?.declaration.kind !== "let" ||
-    (decodedVariable.variable.init !== undefined && decodedVariable.variable.init !== null) ||
-    decodedTry === undefined ||
-    decodedAssignments.length !== 1 ||
-    decodedAssignments[0] !== decodedTryAssignment ||
-    !catchParameter ||
-    catchStatements?.length !== 2 ||
-    expressionShape(catchWarning) !== `warn(${catchParameter})` ||
-    catchReturn?.type !== "ReturnStatement" ||
-    (catchReturn.argument !== undefined && catchReturn.argument !== null) ||
-    afterDecodeTry?.type !== "IfStatement" ||
-    expressionShape(afterDecodeTry.test) !== `(${decodedName}===undefined)` ||
-    !hasReturnOrThrow(afterDecodeTry) ||
-    !eventParameter ||
-    !decodedName ||
-    !connectBinding ||
-    !connectBody ||
-    eventSourceVariable?.declaration.kind !== "const" ||
-    eventSourceConstructor?.type !== "NewExpression" ||
-    astIdentifierName(eventSourceConstructor.callee) !== "EventSourceConstructor" ||
-    !hasMemberAssignment(connectBody, "source.onmessage", eventHandler) ||
-    handleOfferCalls.length !== 2
-  )
-    return false;
-
-  const handledCallShapes = handleOfferCalls.map((call) => {
-    const args = astArray(call.arguments) ?? [];
-
-    if (args.length === 2 && expressionShape(args[1]) === decodedName)
-      return `${expressionShape(args[0])},${decodedName}`;
-
-    if (
-      args.length === 3 &&
-      expressionShape(args[1]) === `${decodedName}.hotUpdate` &&
-      expressionShape(args[2]) === `${decodedName}.plan`
-    )
-      return `${expressionShape(args[0])},${decodedName}.hotUpdate,${decodedName}.plan`;
-
-    return undefined;
-  });
-
-  const definedHandledCallShapes = handledCallShapes.filter(
-    (shape): shape is string => shape !== undefined,
+  return verifyManagedEventDispatch(
+    owner.source,
+    bootstrapBody,
+    decodeProgram,
+    decodeImport.source,
   );
+}
+
+// The current V6 listener admits and queues data before dispatch. The V5 authority listener
+// lives in a separate bootstrap and cannot establish admission for this loader.
+function verifyManagedEventDispatch(
+  source: CapturedModuleSource,
+  body: AstRecord,
+  protocol: AstRecord,
+  decoder: CapturedModuleSource,
+): boolean {
+  const start = namedVariableFunction(body, "startOffer");
+  const processEvent = namedVariableFunction(body, "processDevelopmentEvent");
+  const flush = namedVariableFunction(body, "flushPendingMessages");
+  const attach = namedVariableFunction(body, "attachConnection");
+  const connect = namedVariableFunction(body, "connect");
+  const parser = namedFunctionDeclarations(protocol, "parseDuplicateSafeJson");
+  const text = namedFunctionDeclarations(protocol, "decodeDevelopmentEventText");
+  const js = source.filename.endsWith(".js");
 
   if (
-    definedHandledCallShapes.length !== handledCallShapes.length ||
-    !sameStrings(
-      [...definedHandledCallShapes].sort(),
-      [
-        `${expectedName},${decodedName}`,
-        `${expectedName},${decodedName}.hotUpdate,${decodedName}.plan`,
-      ].sort(),
-    ) ||
-    handleOfferCalls.some((call) => !isCaughtByWarningHandler(eventBody, call, "warn"))
+    !start ||
+    !processEvent ||
+    !flush ||
+    !attach ||
+    !connect ||
+    parser.length !== 1 ||
+    text.length !== 1 ||
+    decoder.filename.endsWith(".js") !== js ||
+    !containsCallNamed(text[0], "parseDuplicateSafeJson") ||
+    !containsCallNamed(text[0], "decodeDevelopmentEvent") ||
+    callExpressionsNamed(body, "handleOffer").length !== 1 ||
+    callExpressionsNamed(body, "startOffer").length !== 2 ||
+    callExpressionsNamed(body, "processDevelopmentEvent").length !== 2 ||
+    callExpressionsNamed(body, "attachConnection").length !== 2 ||
+    callExpressionsNamed(body, "decodeDevelopmentEventText").length !== 1 ||
+    !containsCallNamed(attach.function, "decodeDevelopmentEventText") ||
+    !containsCallNamed(attach.function, "processDevelopmentEvent") ||
+    !containsCallNamed(flush.function, "processDevelopmentEvent") ||
+    !containsCallNamed(processEvent.function, "startOffer") ||
+    !containsCallNamed(start.function, "handleOffer")
   )
     return false;
 
-  return true;
+  const excerpt = (input: CapturedModuleSource, first: AstRecord, last = first) =>
+    digestText(
+      input.source.slice(astSpan(first).start, astSpan(last).end).replaceAll("\r\n", "\n"),
+    );
+
+  // Retain exact duplicate-key refusal, admission, queued and live delivery, and rejection observation.
+  return (
+    excerpt(decoder, parser[0]!) ===
+      (js
+        ? "sha256-43a73875d5b2623f5b0fb88c1b41b004ff6a352f93f8ca5341fed1ea8986252c"
+        : "sha256-f5575c894f1104a41224bab5e4cab5615c61ddd1ec40c3f71486d9d31c30484e") &&
+    excerpt(decoder, text[0]!) ===
+      (js
+        ? "sha256-faa8ca19d03539f85871d2aab8785f624d93c0bf46b1cf167b1fbd2cad3d8f19"
+        : "sha256-53893b2a196656157e30ab1231fc56a24617431d9238bea646c5201f14a140b6") &&
+    excerpt(source, start.declaration, connect.declaration) ===
+      (js
+        ? "sha256-a789dcbf01170cf8211fc0d8f658467693db20eda26d8bdc575b31197977b7cf"
+        : "sha256-65ddd1b9fc012a2f2652f33c6ff05eb0f5dd84b33d6e2b5b70f31b285e2bab5e")
+  );
 }
 
 function verifyDevelopmentDefinitionsFactoryHelper(source: {
@@ -14208,8 +14436,8 @@ function verifyDevelopmentStartupUseWiring(
     startupCall?.type !== "CallExpression" ||
     astIdentifierName(startupCall.callee) !== "prepareDevelopmentStartupRuntime" ||
     expressionShape(startupArguments[0]) !== windowName ||
-    expressionShape(startupArguments[1]) !== "modules" ||
-    expressionShape(startupArguments[2]) !== developmentName ||
+    startupArguments.length !== 2 ||
+    expressionShape(startupArguments[1]) !== developmentName ||
     startupModules?.declaration.kind !== "let" ||
     startupModules.variable.init != null ||
     corePromise?.declaration.kind !== "const" ||
@@ -15153,10 +15381,43 @@ class SourceTable {
   }
 }
 
+// Oxc can map the closing parentheses to the preceding token. Require the actual
+// canonical import and operand, both mapped starts and both original token widths.
+function managedImportSpan(module: ModuleInfo, reference: Reference): SourceSpan | undefined {
+  const operand = reference.importSource;
+
+  if (!module.mapOffset || !operand) return undefined;
+
+  const matches = collectCanonicalImportExpressions(module.ir).filter(
+    (item) => item.span === reference.span && item.source === operand && item.options === null,
+  );
+
+  if (matches.length !== 1) return undefined;
+
+  const start = module.mapOffset(reference.span.start);
+  const end = start + reference.span.end - reference.span.start;
+  const argumentStart = module.mapOffset(operand.span.start);
+  const argumentEnd = argumentStart + operand.span.end - operand.span.start;
+  const text = module.source.slice(start, end);
+
+  if (
+    start < 0 ||
+    end > module.source.length ||
+    argumentStart !== start + "import(".length ||
+    argumentEnd !== end - 1 ||
+    (text !== "import(definitionsURL.href)" &&
+      text !== "import(__rewriteRelativeImportExtension(definitionsURL.href, true))")
+  )
+    return undefined;
+
+  return { start, end };
+}
+
 class ClosureAnalysis {
   readonly #sources: SourceTable;
   readonly #diagnostics: CapabilityDiagnostic[];
   readonly #managedSite?: ManagedImportSiteBinding;
+  readonly #pending?: PendingManagedImport[];
   readonly #queued = new Set<string>();
   readonly #checkedModules = new Set<string>();
   readonly #checkedNamespaces = new Set<string>();
@@ -15171,7 +15432,9 @@ class ClosureAnalysis {
     sources: SourceTable,
     diagnostics: CapabilityDiagnostic[],
     managedSite?: ManagedImportSiteBinding,
+    pending?: PendingManagedImport[],
   ) {
+    this.#pending = pending;
     this.#sources = sources;
     this.#diagnostics = diagnostics;
     this.#managedSite = managedSite;
@@ -15412,21 +15675,35 @@ class ClosureAnalysis {
       const specifiers = enumerateFiniteImportSpecifiers(reference.importSource, module.constants);
 
       if (!specifiers) {
+        const mapped =
+          this.#managedSite || this.#pending ? managedImportSpan(module, reference) : undefined;
+
         if (
+          mapped &&
           this.#managedSite &&
           key(module.filename) === key(this.#managedSite.managedSourceFilename) &&
           digestText(module.source) === this.#managedSite.managedSourceDigest &&
-          reference.span.start === this.#managedSite.managedSourceSpan.start &&
-          reference.span.end === this.#managedSite.managedSourceSpan.end
+          mapped.start === this.#managedSite.managedSourceSpan.start &&
+          mapped.end === this.#managedSite.managedSourceSpan.end
         )
           return;
 
-        this.error(
-          module,
-          "HES-CAPABILITY-DYNAMIC",
-          `Browser binding ${path.join(" -> ")} contains a dynamic import whose complete target set cannot be determined.`,
-          reference.span,
-        );
+        const refuse = () =>
+          this.error(
+            module,
+            "HES-CAPABILITY-DYNAMIC",
+            `Browser binding ${path.join(" -> ")} contains a dynamic import whose complete target set cannot be determined.`,
+            reference.span,
+          );
+
+        if (this.#pending && mapped)
+          this.#pending.push({
+            filename: module.filename,
+            digest: digestText(module.source),
+            span: mapped,
+            refuse,
+          });
+        else refuse();
 
         return;
       }

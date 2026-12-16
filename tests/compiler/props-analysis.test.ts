@@ -1,7 +1,13 @@
 import { expect, test } from "bun:test";
-import { resolve } from "node:path";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { API } from "typescript/unstable/async";
 import { openCheckingProject } from "../../packages/compiler/src/checking.ts";
-import { analyzeComponentProps } from "../../packages/compiler/src/props-analysis.ts";
+import {
+  analyzeComponentProps,
+  createTrustedPropsBrandReader,
+} from "../../packages/compiler/src/props-analysis.ts";
 
 async function analyze(source: string) {
   const filename = "props-analysis.tsx";
@@ -199,4 +205,137 @@ test("does not claim untyped functions as component prop contracts", async () =>
   expect(result.diagnostics).toStrictEqual([]);
 
   expect(result.byParameterStart).toStrictEqual({});
+});
+
+test("same-path checking Projects use only their own JSX prop brand issuer", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-prop-brand-owner-"));
+  const source = `
+    import type { FirstProps, SecondProps } from "hesperia/runtime";
+    export function First(props: FirstProps<{ first: string }>) { return props; }
+    export function Second(props: SecondProps<{ second: number }>) { return props; }
+  `;
+  const modules = ["first.ts", "second.ts"].map((name) => ({ filename: join(root, name), source }));
+  const open = (issuer: "first" | "second") =>
+    openCheckingProject(modules, {
+      root,
+      additionalFiles: [
+        {
+          filename: join(root, `runtime-${issuer}.d.ts`),
+          source: `
+            declare module "prop-brand-issuer" {
+              const first: unique symbol;
+              const second: unique symbol;
+              export type FirstProps<P> = { readonly [first]?: P };
+              export type SecondProps<P> = { readonly [second]?: P };
+              export type ComponentProps<P> = { readonly [${issuer}]?: P };
+              export type PagePropsBrand<P> = P;
+              export type StaticPagePropsBrand<P> = P;
+            }
+            declare module "hesperia/runtime" {
+              export type {
+                FirstProps, SecondProps, ComponentProps, PagePropsBrand, StaticPagePropsBrand,
+              } from "prop-brand-issuer";
+            }
+          `,
+        },
+      ],
+    });
+
+  let first: Awaited<ReturnType<typeof open>> | undefined;
+  let second: Awaited<ReturnType<typeof open>> | undefined;
+
+  try {
+    first = await open("first");
+    second = await open("second");
+
+    for (const [session, issuer, name] of [
+      [first, "first", "FirstProps"],
+      [second, "second", "SecondProps"],
+    ] as const) {
+      const parameterStart = source.indexOf(`props: ${name}`);
+
+      for (const module of modules) {
+        const result = session.analyses.get(module.filename)?.componentProps;
+
+        expect(result?.diagnostics).toStrictEqual([]);
+        expect(Object.keys(result?.byParameterStart ?? {})).toStrictEqual([String(parameterStart)]);
+        expect(result?.byParameterStart[parameterStart]?.props).toStrictEqual({
+          [issuer]: { kind: "value", optional: false },
+        });
+      }
+    }
+
+    const firstProject = first.project!;
+    const secondProject = second.project!;
+    const firstRead = createTrustedPropsBrandReader(firstProject);
+    const secondRead = createTrustedPropsBrandReader(secondProject);
+    const firstBrands = await firstRead();
+    const secondBrands = await secondRead();
+    const jsxPath = join(root, ".hesperia", "jsx.d.ts");
+
+    expect(firstBrands.component.size).toBe(1);
+    expect(secondBrands.component.size).toBe(1);
+    expect(firstBrands.helperSource).toBe(await firstProject.program.getSourceFile(jsxPath));
+    expect(secondBrands.helperSource).toBe(await secondProject.program.getSourceFile(jsxPath));
+    expect(secondBrands.helperSource).not.toBe(firstBrands.helperSource);
+    expect(await firstRead()).toBe(firstBrands);
+    expect(await secondRead()).toBe(secondBrands);
+  } finally {
+    try {
+      await Promise.all([first?.dispose(), second?.dispose()]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("a native Project without the JSX helper captures no JSX prop brands", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-no-jsx-brand-"));
+  const config = join(root, "tsconfig.json");
+  const filename = join(root, "component.ts");
+  const source = `
+    declare const marker: unique symbol;
+    export type ComponentProps<P> = { readonly [marker]?: P };
+    export function Candidate(props: ComponentProps<{ value: string }>) { return props; }
+  `;
+  const api = new API({ cwd: root });
+  let snapshot: Awaited<ReturnType<API["updateSnapshot"]>> | undefined;
+
+  try {
+    await writeFile(config, JSON.stringify({ files: ["component.ts"] }));
+    await writeFile(filename, source);
+
+    snapshot = await api.updateSnapshot({ openProjects: [config] });
+
+    const project = snapshot.getProject(config)!;
+
+    expect((await project.program.getSourceFile(filename))?.text).toBe(source);
+    const helper = await project.program.getSourceFile(join(root, ".hesperia", "jsx.d.ts"));
+
+    expect(helper ?? null).toBeNull();
+
+    const readTrustedBrands = createTrustedPropsBrandReader(project);
+    const brands = await readTrustedBrands();
+
+    expect(brands.helperSource).toBeUndefined();
+    expect(brands.component.size).toBe(0);
+    expect(brands.pageProps.size).toBe(0);
+    expect(brands.staticPageProps.size).toBe(0);
+    expect(brands.pageRouteDataSources.size).toBe(0);
+    expect(await readTrustedBrands()).toBe(brands);
+    expect(await analyzeComponentProps(project, filename)).toStrictEqual({
+      byParameterStart: {},
+      diagnostics: [],
+    });
+  } finally {
+    try {
+      await snapshot?.dispose();
+    } finally {
+      try {
+        await api.close();
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    }
+  }
 });

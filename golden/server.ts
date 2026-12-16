@@ -1,15 +1,10 @@
+import { spawn } from "node:child_process";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import {
-  createHost,
-  createTargetedHost,
-  readTargetedBuild,
-  type ApplicationHost,
-  type CapturedBuild,
-  type TargetedHostResource,
-} from "@hesperia/hosting";
+import { createTargetedHost, readTargetedBuild, type ApplicationHost } from "@hesperia/hosting";
 import {
   BROWSER_MODULE_PRELOADS_ASSET,
   BROWSER_STATIC_ROUTING_ASSET,
@@ -25,13 +20,21 @@ if (!Number.isInteger(port) || port < 1 || port > 65535) {
   throw new Error("HESPERIA_GOLDEN_PORT must be an integer between 1 and 65535");
 }
 
-const productionResources: TargetedHostResource[] = [];
+const fixtureResources: { close(): Promise<void> }[] = [];
 let server: ReturnType<typeof Bun.serve> | undefined;
 let closing: Promise<void> | undefined;
 let shuttingDown = false;
 let startupFailed = false;
+let stopDevelopment: (() => void) | undefined;
 let signalShutdown: Promise<void> | undefined;
 const ownerPipeEnabled = process.env.HESPERIA_GOLDEN_OWNER_PIPE === "1";
+const traceEnabled =
+  process.env.HESPERIA_GOLDEN_STARTUP_TRACE === "1" ||
+  (process.env.HESPERIA_GOLDEN_STARTUP_TRACE === undefined &&
+    process.env.GITHUB_ACTIONS === "true" &&
+    Boolean(process.env.GOLDEN_PROJECT));
+const startupTraceOrigin = ownerPipeEnabled && traceEnabled ? performance.now() : undefined;
+let startupTraceSequence = 0;
 const startupInterrupted = new Error("Golden server startup interrupted");
 let finishStartup!: () => void;
 const startupFinished = new Promise<void>((resolveStartup) => {
@@ -42,7 +45,110 @@ function assertStartupActive(): void {
   if (shuttingDown) throw startupInterrupted;
 }
 
-function closeProductionResources(): Promise<void> {
+function traceStartup(
+  phase: string,
+  event: "begin" | "complete" | "interrupted" | "failed",
+  fixture?: string,
+): void {
+  if (startupTraceOrigin === undefined || startupTraceSequence >= 32) return;
+
+  startupTraceSequence++;
+
+  try {
+    console.error(
+      `[hesperia-golden-startup] ${JSON.stringify({
+        pid: process.pid,
+        sequence: startupTraceSequence,
+        elapsedMs: Math.round(performance.now() - startupTraceOrigin),
+        phase,
+        event,
+        fixture,
+      })}`,
+    );
+  } catch {
+    // Diagnostic output should never change startup or cleanup.
+  }
+}
+
+function openDevelopmentListener(): Promise<URL> {
+  const child = spawn(
+    process.execPath,
+    ["--conditions=development", resolve(import.meta.dir, "optional-styling-development.ts")],
+    { stdio: ["pipe", "pipe", "inherit"] },
+  );
+  const ready = Promise.withResolvers<URL>();
+  const joined = Promise.withResolvers<void>();
+  let failure: Error | undefined;
+  let reported = false;
+  let stopping = false;
+  let exited = false;
+  let closed = false;
+
+  function stop() {
+    if (stopping) return;
+    stopping = true;
+    if (!reported) ready.reject(startupInterrupted);
+    if (!child.stdin.destroyed) child.stdin.end();
+  }
+
+  function fail() {
+    failure ??= new Error("Golden development listener failed");
+    ready.reject(failure);
+    stop();
+    if (reported && !shuttingDown && !startupFailed) requestShutdown(false);
+  }
+
+  stopDevelopment = stop;
+  fixtureResources.push({
+    async close() {
+      stop();
+      await joined.promise;
+      if (failure) throw failure;
+    },
+  });
+
+  child.on("error", fail);
+  child.stdin.on("error", fail);
+  child.stdout.on("error", fail);
+  const lines = createInterface({ input: child.stdout });
+
+  lines.on("error", fail);
+  lines.on("line", (line) => {
+    if (!child.pid) return fail();
+    if (line === `closed ${child.pid}` && stopping && !closed) {
+      closed = true;
+      return;
+    }
+
+    const match = /^listening (\d+) (\d{1,5})$/.exec(line);
+
+    if (!match || Number(match[1]) !== child.pid || reported || closed) return fail();
+    const selectedPort = Number(match[2]);
+
+    if (selectedPort < 1 || selectedPort > 65535) return fail();
+    reported = true;
+
+    if (stopping || exited || child.exitCode !== null || child.signalCode !== null) {
+      if (!stopping) fail();
+      return;
+    }
+
+    ready.resolve(new URL(`http://127.0.0.1:${selectedPort}/`));
+  });
+  child.once("exit", (code, signal) => {
+    exited = true;
+    if (!stopping || code !== 0 || signal !== null) fail();
+  });
+  child.once("close", (code, signal) => {
+    stopDevelopment = undefined;
+    if (!stopping || !exited || !closed || code !== 0 || signal !== null) fail();
+    joined.resolve();
+  });
+
+  return ready.promise;
+}
+
+function closeFixtureResources(): Promise<void> {
   if (closing) return closing;
 
   closing = (async () => {
@@ -55,15 +161,14 @@ function closeProductionResources(): Promise<void> {
     }
 
     const results = await Promise.allSettled(
-      productionResources.map((resource) => Promise.resolve().then(() => resource.close())),
+      fixtureResources.map((resource) => Promise.resolve().then(() => resource.close())),
     );
 
     for (const result of results) if (result.status === "rejected") failures.push(result.reason);
 
     if (failures.length === 1) throw failures[0];
 
-    if (failures.length > 1)
-      throw new AggregateError(failures, "Golden production host shutdown failed");
+    if (failures.length > 1) throw new AggregateError(failures, "Golden fixture shutdown failed");
   })();
 
   return closing;
@@ -77,16 +182,17 @@ function removeShutdownSignalHandlers(): void {
 function requestShutdown(fromOwnerPipe: boolean): void {
   shuttingDown = true;
   if (signalShutdown) return;
+  stopDevelopment?.();
 
   signalShutdown = startupFinished
-    .then(closeProductionResources)
+    .then(closeFixtureResources)
     .then(() => {
       if (fromOwnerPipe)
         console.log(`[hesperia-golden-owner] production hosts closed pid=${process.pid}`);
     })
     .catch((cause: unknown) => {
       if (!startupFailed) {
-        console.error("[hesperia-golden] Failed to close production hosts", cause);
+        console.error("[hesperia-golden] Failed to close fixture hosts", cause);
         process.exitCode = 1;
       }
     })
@@ -119,8 +225,16 @@ if (ownerPipeEnabled) {
 
 try {
   assertStartupActive();
+
+  traceStartup("workspace-packages", "begin");
+
   await verifyWorkspacePackages();
+
   assertStartupActive();
+
+  traceStartup("workspace-packages", "complete");
+
+  traceStartup("compiler-tooling", "begin");
 
   const compilerTools = await realpath(
     fileURLToPath(import.meta.resolve("@hesperia/compiler/tooling")),
@@ -138,6 +252,8 @@ try {
 
   assertStartupActive();
 
+  traceStartup("compiler-tooling", "complete");
+
   const fixtureHosts: {
     readonly basePath: string;
     readonly generatedBase: string;
@@ -152,6 +268,7 @@ try {
       resolve(import.meta.dir, "fixtures", name),
       "/",
       generatedBase,
+      name,
     );
 
     fixtureHosts.push({ basePath: `/${name}`, generatedBase, ...fixture });
@@ -159,15 +276,20 @@ try {
 
   assertStartupActive();
   const optionalStylingRoot = resolve(import.meta.dir, "fixtures/optional-styling");
-  const optionalStylingDevelopmentBuild = await prepareBuild(optionalStylingRoot, true);
-  const optionalStylingDevelopmentHost = await createHost(
-    captureHostingBuild(optionalStylingDevelopmentBuild),
-    { mountURL: "/optional-styling/development" },
-  );
+
+  traceStartup("optional-styling-development-listener", "begin");
+
+  const optionalStylingDevelopment = await openDevelopmentListener();
+
+  assertStartupActive();
+
+  traceStartup("optional-styling-development-listener", "complete");
+
   const { host: optionalStylingProductionHost } = await openProductionFixture(
     optionalStylingRoot,
     "/optional-styling/production",
     "/optional-styling/production/_hesperia/",
+    "optional-styling",
   );
   const componentCssFrame =
     '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Component CSS mount document</title></head><body><section id="first-target"></section><section id="second-target"></section><section id="control-target"></section></body></html>';
@@ -178,11 +300,24 @@ try {
     map: "application/json; charset=utf-8",
   };
 
-  async function openProductionFixture(root: string, mountURL: string, generatedBase: string) {
+  async function openProductionFixture(
+    root: string,
+    mountURL: string,
+    generatedBase: string,
+    fixtureName: string,
+  ) {
     assertStartupActive();
+
+    traceStartup("production-build", "begin", fixtureName);
+
     const prepared = await prepareBuild(root);
 
     assertStartupActive();
+
+    traceStartup("production-build", "complete", fixtureName);
+
+    traceStartup("production-publication", "begin", fixtureName);
+
     const publicationRoot = await mkdtemp(join(tmpdir(), "hesperia-golden-publication-"));
 
     let fixture: { host: ApplicationHost; files: ReadonlyMap<string, Blob> };
@@ -208,7 +343,7 @@ try {
       assertStartupActive();
       const resource = await createTargetedHost(captured);
 
-      productionResources.push(resource);
+      fixtureResources.push(resource);
 
       if (resource.kind !== "browser")
         throw new Error(`Golden production fixture returned a non-browser host: ${root}`);
@@ -229,33 +364,10 @@ try {
 
     await rm(publicationRoot, { recursive: true, force: true });
     assertStartupActive();
+
+    traceStartup("production-publication", "complete", fixtureName);
+
     return fixture;
-  }
-
-  function captureHostingBuild(
-    build: Awaited<ReturnType<typeof prepareBuild>> | typeof optionalStylingDevelopmentBuild,
-  ): CapturedBuild {
-    if ("serverFiles" in build)
-      throw new TypeError("Golden hosting fixtures require a browser build");
-
-    const files = new Map<string, Blob>();
-
-    for (const asset of build.hosting.assets) {
-      const file = build.files.get(asset.path);
-
-      if (!file) throw new Error(`Golden browser build omitted ${asset.path}`);
-
-      files.set(asset.path, file);
-    }
-
-    if ("publicFiles" in build)
-      return {
-        hosting: build.hosting,
-        files,
-        publicFiles: build.publicFiles,
-      };
-
-    return { hosting: build.hosting, files };
   }
 
   const browserAssets = new Map<string, Blob>();
@@ -363,6 +475,9 @@ try {
   }
 
   assertStartupActive();
+
+  traceStartup("fixture-bundle", "begin");
+
   const built = await Bun.build({
     entrypoints: [...entrypoints.values()],
     target: "browser",
@@ -413,6 +528,10 @@ try {
   }
 
   if (!built.metafile) throw new Error("Bun did not return golden build metadata");
+
+  traceStartup("fixture-bundle", "complete");
+
+  traceStartup("bundle-identity", "begin");
 
   const scripts = new Map<string, string>();
   const expectedEntryPoints = new Map(
@@ -467,6 +586,8 @@ try {
 
   console.log(`[hesperia-golden] Aeolia inputs share one emitted package root: ${aeoliaRoot}`);
 
+  traceStartup("bundle-identity", "complete");
+
   const embedChild =
     '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Controlled embed child</title></head><body><script>const caseId = new URLSearchParams(location.search).get("case") ?? "missing"; document.documentElement.dataset.embedScriptRan = "true"; let parentAccess = "denied"; try { parent.document.documentElement.dataset.embedChildAccess = caseId; parentAccess = "allowed"; } catch {} parent.postMessage({ type: "hesperia-embed-child", caseId, childOrigin: location.origin, parentAccess }, "*");</script></body></html>';
 
@@ -499,6 +620,9 @@ try {
   ]);
 
   assertStartupActive();
+
+  traceStartup("listener", "begin");
+
   server = Bun.serve({
     hostname: "127.0.0.1",
     port,
@@ -508,9 +632,18 @@ try {
 
       if (pathname === "/health") return new Response("hesperia-golden-ready");
 
-      const optionalStylingResponse =
-        optionalStylingDevelopmentHost.handle(request) ??
-        optionalStylingProductionHost.handle(request);
+      // The development listener owns the document metadata, assets and update stream together.
+      if (pathname === "/optional-styling/development") {
+        const destination = new URL(optionalStylingDevelopment);
+
+        destination.search = new URL(request.url).search;
+        return new Response(null, {
+          status: 307,
+          headers: { location: destination.href, "cache-control": "no-store" },
+        });
+      }
+
+      const optionalStylingResponse = optionalStylingProductionHost.handle(request);
 
       if (optionalStylingResponse) return optionalStylingResponse;
 
@@ -574,11 +707,15 @@ try {
   });
 
   console.log(`[hesperia-golden] Browse fixtures at ${server.url}`);
+
+  traceStartup("listener", "complete");
 } catch (cause) {
   startupFailed = true;
 
+  traceStartup("startup", cause === startupInterrupted ? "interrupted" : "failed");
+
   try {
-    await closeProductionResources();
+    await closeFixtureResources();
   } catch (cleanupError) {
     throw new AggregateError([cause, cleanupError], "Golden server startup and cleanup failed");
   }

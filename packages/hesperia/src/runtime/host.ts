@@ -1075,7 +1075,7 @@ export function projectServerMetadataHead(session: ServerRenderSession, output: 
   }
 
   const visibleOwners = (): Owner[] => {
-    const inventory = inspectServerOutput(
+    const inventory = discoverServerOutput(
       session.owner,
       output,
       state.progressiveController.registeredBoundaries(),
@@ -3500,6 +3500,39 @@ function inspectServerOutput(
     readonly descriptor: ServerProgressiveBoundaryDescriptor;
   }[] = serverProgressiveControllerFor(owner).registeredErrorBoundaries(),
 ): ServerOutputInventory {
+  return walkServerOutput("capture", owner, output, descriptors, errorBoundaries);
+}
+
+// Discovery reads the current child arrays, which can still grow as async items settle.
+// Only Hosting's delivery layout may issue physical segments or advance a region revision.
+function discoverServerOutput(
+  owner: Owner,
+  output: Rendered,
+  descriptors: readonly ServerProgressiveBoundaryDescriptor[],
+  errorBoundaries: readonly {
+    readonly descriptor: ServerProgressiveBoundaryDescriptor;
+  }[] = serverProgressiveControllerFor(owner).registeredErrorBoundaries(),
+): Pick<ServerOutputInventory, "boundaryKeys" | "errorBoundaryKeys" | "ownerIds"> {
+  const { boundaryKeys, errorBoundaryKeys, ownerIds } = walkServerOutput(
+    "discover",
+    owner,
+    output,
+    descriptors,
+    errorBoundaries,
+  );
+
+  return { boundaryKeys, errorBoundaryKeys, ownerIds };
+}
+
+function walkServerOutput(
+  phase: "discover" | "capture",
+  owner: Owner,
+  output: Rendered,
+  descriptors: readonly ServerProgressiveBoundaryDescriptor[],
+  errorBoundaries: readonly {
+    readonly descriptor: ServerProgressiveBoundaryDescriptor;
+  }[],
+): ServerOutputInventory {
   const session = serverSessions.get(owner.context);
 
   if (!session)
@@ -3588,7 +3621,11 @@ function inspectServerOutput(
     seen.add(value);
     const reference = serverRenderReference(value);
 
-    if (!reference || reference.response !== session.identity)
+    if (
+      !reference ||
+      reference.response !== session.identity ||
+      serverSessions.get(reference.owner.context) !== session
+    )
       throw new RenderFault(
         "server-progressive",
         "A server output contains a node without response provenance",
@@ -3601,6 +3638,13 @@ function inspectServerOutput(
     if (structural) {
       const binding = readStructuralSiteBinding(structural.site, structural.parent);
       const sourceRecord = session.records.get(structural.sourceOwner);
+      const original = structural.envelope === value;
+      const beforeLayout =
+        phase === "discover" &&
+        original &&
+        structural.revision === 0 &&
+        structural.segments === undefined &&
+        structural.projectedEnvelope === undefined;
 
       if (
         structural.sourceOwner.context !== owner.context ||
@@ -3609,13 +3653,40 @@ function inspectServerOutput(
         !sourceRecord ||
         sourceRecord.componentId !== binding.componentId ||
         !binding.continuationIds.includes(sourceRecord.continuationId) ||
-        !structural.segments?.length ||
-        structural.revision < 1
+        (!beforeLayout && (!structural.segments?.length || structural.revision < 1))
       )
         throw new RenderFault(
           "server-progressive",
           "A reachable structural region has no prepared actual source frame",
         );
+
+      if (phase === "discover") {
+        const envelope = structural.envelope;
+
+        structural.owner.assertActive();
+
+        if (
+          !original ||
+          envelope.type !== "child" ||
+          structural.owner.parent !== structural.parent ||
+          envelope.children.length !== structural.items.length ||
+          !structural.items.every(
+            (item, index) =>
+              item.owner.parent === structural.owner &&
+              Object.is(envelope.children[index], item.output),
+          ) ||
+          (reference.kind === "native"
+            ? reference.owner !== structural.owner
+            : reference.owner !== structural.parent ||
+              reference.slot !== structural.slot ||
+              reference.instances.length !== structural.items.length ||
+              !structural.items.every((item, index) => reference.instances[index] === item.owner))
+        )
+          throw new RenderFault(
+            "server-progressive",
+            "A structural discovery lost its original Host envelope or item",
+          );
+      }
 
       includeOwner(structural.sourceOwner);
       includeOwner(structural.parent);
@@ -3628,6 +3699,7 @@ function inspectServerOutput(
             "A structural item lost its actual component Owner",
           );
 
+        item.owner.assertActive();
         includeOwner(item.owner);
 
         if (item.logicalEnvelope) {
@@ -3649,10 +3721,11 @@ function inspectServerOutput(
         }
       }
 
-      for (const segment of structural.segments) {
-        nativeRangeKeys.add(segment.key);
-        nativeRangeKeys.add(segment.logicalKey);
-      }
+      if (structural.segments)
+        for (const segment of structural.segments) {
+          nativeRangeKeys.add(segment.key);
+          nativeRangeKeys.add(segment.logicalKey);
+        }
     }
 
     const logicalRange = serverLogicalRangeReferences.get(value);
@@ -3879,7 +3952,7 @@ export function reachableServerProgressiveBoundaries(
   output: Rendered,
 ): readonly ServerProgressiveBoundaryDescriptor[] {
   const descriptors = serverProgressiveControllerFor(owner).registeredBoundaries();
-  const inventory = inspectServerOutput(owner, output, descriptors);
+  const inventory = discoverServerOutput(owner, output, descriptors);
 
   return Object.freeze(
     descriptors.filter((descriptor) => inventory.boundaryKeys.has(descriptor.key)),
@@ -3893,7 +3966,7 @@ export function reachableServerProgressiveErrorBoundaries(
 ): readonly ServerProgressiveErrorBoundaryState[] {
   const controller = serverProgressiveControllerFor(owner);
   const registrations = controller.registeredErrorBoundaries();
-  const inventory = inspectServerOutput(
+  const inventory = discoverServerOutput(
     owner,
     output,
     controller.registeredBoundaries(),
@@ -3913,7 +3986,7 @@ export function reachableServerProgressiveBoundaryHosts(
   output: Rendered,
 ): readonly ServerProgressiveBoundaryHost[] {
   const controller = serverProgressiveControllerFor(owner);
-  const inventory = inspectServerOutput(owner, output, controller.registeredBoundaries());
+  const inventory = discoverServerOutput(owner, output, controller.registeredBoundaries());
   const visible = new Set(inventory.boundaryKeys);
 
   return Object.freeze(
@@ -3928,7 +4001,7 @@ export function reachableServerProgressiveAsyncBoundaries(
 ): readonly AsyncBoundaryHostRecordV1[] {
   const controller = serverProgressiveControllerFor(owner);
   const descriptors = controller.registeredBoundaries();
-  const inventory = inspectServerOutput(owner, output, descriptors);
+  const inventory = discoverServerOutput(owner, output, descriptors);
   const visible = new Set(inventory.boundaryKeys);
   const records = new Map(
     controller.asyncBoundaryHostRecords().map((record) => [record.boundary.ownerId, record]),
@@ -13717,7 +13790,6 @@ function prepareRecordedRequiredTransfer(
         componentId: source.use.component,
         graph: graphs.indexOf(query.graph),
         phase: query.phaseState === "failed" ? ("failed" as const) : ("acquired" as const),
-        ...(phase ? { phaseSlot: phase.slot } : {}),
         hasFailure: query.hasFailure,
         ...(query.hasFailure ? { failure: encode(projectServerError(query.failure)) } : {}),
       };
@@ -13753,13 +13825,14 @@ function prepareRecordedRequiredTransfer(
 
         const row: RequiredResumeCaptureImage["queries"][number] = {
           ...common,
-          ...(first
-            ? { phaseSlot: undefined }
-            : {
+          ...(!first
+            ? {
+                ...(phase ? { phaseSlot: phase.slot } : {}),
                 ...callFields,
                 ...(resultSlot !== undefined ? { resultSlot } : {}),
                 ...(primaryWatch ? { primaryWatch: true as const } : {}),
-              }),
+              }
+            : {}),
           ...(caller ? { callerSlot: witness.slot } : { storeSlot: witness.slot }),
           role: "raw",
         };
@@ -13781,7 +13854,12 @@ function prepareRecordedRequiredTransfer(
         if (primaryWatch)
           throw new RenderFault("resume-source", "A primary raw Watch has no Native caller row");
 
-        first = { ...common, ...callFields, role: "raw" };
+        first = {
+          ...common,
+          ...(phase ? { phaseSlot: phase.slot } : {}),
+          ...callFields,
+          role: "raw",
+        };
         queryRows.push(first);
       }
 

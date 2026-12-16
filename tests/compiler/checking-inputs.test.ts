@@ -5,17 +5,43 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileNameToDocumentURI } from "typescript/unstable/async";
+import {
+  analyzeBrowserCapabilities,
+  readAuthoredStartupUseSite,
+  readFinalManagedNativeProducerUseSite,
+} from "../../packages/compiler/src/capability-analysis.ts";
+import {
+  analyzeModule,
+  emitAnalysis,
+  matchesStartupNormalization,
+  readEmittedAnalysisReferenceSource,
+} from "../../packages/compiler/src/compilation.ts";
+import {
+  matchesMappedBootstrapEdge,
+  observedStartupToken,
+  sameManagedFinalBytesSelection,
+  snapshotManagedWorkerResourceInput,
+} from "../../packages/compiler/src/compatible-plan.ts";
+import {
+  developmentStartupSource,
+  readDevelopmentStartupReferenceSource,
+} from "../../packages/tooling/src/startup.ts";
+import { checkedDataEncoding } from "../../packages/compiler/src/checked-emission.ts";
 import { CheckingInputSnapshot } from "../../packages/compiler/src/checking-inputs.ts";
 import {
+  captureBrowserModuleBindings,
   checkProjectModules,
   isCheckingSessionActive,
   openCheckingProject,
+  readIssuedBrowserModuleBindings,
+  type BrowserModuleBindingsCapture,
 } from "../../packages/compiler/src/checking.ts";
 import {
   checkedAnalysisOrigin,
   checkedSourceOrigin,
 } from "../../packages/compiler/src/checking-origin.ts";
 import { ModuleResolver } from "../../packages/compiler/src/module-resolution.ts";
+import { generatePageDeclarations } from "../../packages/compiler/src/page-types.ts";
 import { emitCheckingSession } from "../../packages/compiler/src/project-compilation.ts";
 import {
   captureStructuralEvidence,
@@ -24,9 +50,11 @@ import {
   finalizeCheckingSessionTypingInputCapturePair,
   finalizeDeferredProjectTypingEvidence,
   issuedProjectTypingEvidence,
+  readBrowserCompilationResolution,
   readLiveTypingInputCapture,
   registerMappedProjectCompilation,
   requestTypingEvidenceCapture,
+  retainBrowserModuleBindings,
 } from "../../packages/compiler/src/typing-inputs.ts";
 import { normalizeFilename } from "../../packages/compiler/src/utils.ts";
 
@@ -698,6 +726,417 @@ export function Page(props: Component.Props<{ title: string; serial: bigint }>) 
   } finally {
     await session.dispose();
   }
+});
+
+test("managed loader selection requires a unique original Runtime bootstrap edge", () => {
+  const root = join(import.meta.dir, "../..");
+  const filename = join(root, ".hesperia/generated/startup.js");
+  const resolver = new ModuleResolver(
+    root,
+    new Map([[filename, 'import * as Runtime from "hesperia/runtime"; export { Runtime };']]),
+    "development",
+  );
+  const entry = resolver.resolve(filename, "hesperia/runtime");
+
+  if (entry.kind !== "resolved") throw new Error("Missing public Runtime entry");
+
+  const application = resolver.resolve(entry.filename, "./application.js");
+
+  if (application.kind !== "resolved") throw new Error("Missing Runtime application");
+
+  const bootstrap = {
+    issuerFilename: entry.filename,
+    issuerDigest: entry.digest,
+    requestSpecifier: "./application.js" as const,
+    resolvedFilename: application.filename,
+    resolvedDigest: application.digest,
+    exportName: "bootstrapDevelopmentApplication" as const,
+  };
+  const incomingEdges = resolver.capturedEdges.filter(
+    (edge) => edge.outcome === "resolved" && edge.resolvedFilename === application.filename,
+  );
+  const mapped = { filename: application.filename, digest: application.digest, incomingEdges };
+
+  expect(matchesMappedBootstrapEdge(bootstrap, mapped)).toBe(true);
+  expect(matchesMappedBootstrapEdge({ ...bootstrap, issuerFilename: filename }, mapped)).toBe(
+    false,
+  );
+  expect(matchesMappedBootstrapEdge(bootstrap, { ...mapped, digest: entry.digest })).toBe(false);
+  expect(matchesMappedBootstrapEdge(bootstrap, { ...mapped, incomingEdges: [] })).toBe(false);
+  expect(
+    matchesMappedBootstrapEdge(bootstrap, {
+      ...mapped,
+      incomingEdges: [...incomingEdges, ...incomingEdges],
+    }),
+  ).toBe(false);
+});
+
+test("managed final-byte selection retains its exact result and entry coordinates", () => {
+  // This exercises the selection predicate alone. An unproved result never passes the issuer.
+  const result = Object.freeze({ kind: "unproved" as const, diagnostics: Object.freeze([]) });
+  const selected = Object.freeze({
+    result,
+    entryUrl: "/app/start.js",
+    deploymentBase: "/app/",
+  });
+  const request: {
+    finalBytesResult: typeof result;
+    entryUrl: string;
+    deploymentBase: string;
+  } = {
+    finalBytesResult: result,
+    entryUrl: selected.entryUrl,
+    deploymentBase: selected.deploymentBase,
+  };
+
+  expect(sameManagedFinalBytesSelection(request, selected)).toBe(true);
+  request.finalBytesResult = Object.freeze({ ...result });
+  expect(sameManagedFinalBytesSelection(request, selected)).toBe(false);
+  request.finalBytesResult = result;
+  request.entryUrl = "/app/other.js";
+  expect(sameManagedFinalBytesSelection(request, selected)).toBe(false);
+  request.entryUrl = selected.entryUrl;
+  request.deploymentBase = "/other/";
+  expect(sameManagedFinalBytesSelection(request, selected)).toBe(false);
+  request.deploymentBase = selected.deploymentBase;
+  expect(sameManagedFinalBytesSelection(request, selected)).toBe(true);
+});
+
+test("managed worker keeps original byte and map inputs across fresh snapshots", () => {
+  const encode = (text: string) => new TextEncoder().encode(text);
+  const actualResource = {};
+  const filename = "startup.js";
+  const source = 'export const label = "é";';
+  const fields = {
+    version: 3,
+    names: [],
+    sources: [filename],
+    sourcesContent: [source],
+    mappings: "AAAA",
+  };
+  const binding = {
+    index: 0,
+    sourceOriginKey: "source",
+    sourceKind: "emitted-code" as const,
+    producerKind: "startup" as const,
+    filename,
+    sourcePath: filename,
+    sourceText: source,
+    actualSourceProducer: {},
+  };
+  const map = {
+    resourceOriginKey: "entry",
+    actualOutputResource: actualResource,
+    artifactPath: "startup.js.map",
+    url: "/startup.js.map",
+    bytes: encode(JSON.stringify(fields)),
+    fields,
+    actualMapProducer: {},
+    actualMapArtifact: {},
+    sourceBindings: [binding],
+  };
+  const resource = {
+    actualResource,
+    resourceOriginKey: "entry",
+    producerKind: "startup" as const,
+    artifactPath: filename,
+    url: "/startup.js",
+    mediaType: "text/javascript",
+    rawBytes: encode(source),
+    servedBytes: encode(source),
+    rawMap: map,
+    servedMap: {
+      ...map,
+      bytes: map.bytes.slice(),
+      sourceBindings: [{ ...binding, sourceKind: "producer-source" as const }],
+    },
+  };
+  const snapshot = () => snapshotManagedWorkerResourceInput(resource);
+  const first = snapshot();
+  const second = snapshot();
+
+  if (!first?.rawMap || !second?.rawMap || !first.servedMap || !second.servedMap)
+    throw new Error("Expected both exact map snapshots");
+
+  expect(checkedDataEncoding(resource.rawBytes, false)).toBeUndefined();
+  expect(first.rawMap).not.toBe(second.rawMap);
+  expect(first.rawMap.bytes).not.toBe(second.rawMap.bytes);
+  expect(first.servedMap.fields).not.toBe(second.servedMap.fields);
+  expect(first.fingerprint).toBe(second.fingerprint);
+  expect(snapshotManagedWorkerResourceInput({ ...resource })?.fingerprint).not.toBe(
+    first.fingerprint,
+  );
+
+  const changed = () => expect(snapshot()?.fingerprint).not.toBe(first.fingerprint);
+
+  for (const key of ["rawBytes", "servedBytes"] as const) {
+    const bytes = resource[key];
+
+    resource[key] = bytes.slice();
+    changed();
+    resource[key] = bytes;
+    const initial = bytes[0]!;
+
+    bytes[0] = initial ^ 1;
+    changed();
+    bytes[0] = initial;
+    expect(snapshot()?.fingerprint).toBe(first.fingerprint);
+  }
+
+  const originalMapBytes = map.bytes;
+
+  map.bytes = originalMapBytes.slice();
+  changed();
+  map.bytes = originalMapBytes;
+  resource.rawMap = { ...map };
+  changed();
+  resource.rawMap = map;
+  const originalFields = map.fields;
+
+  map.fields = { ...fields };
+  changed();
+  map.fields = originalFields;
+  const originalSources = fields.sources;
+
+  fields.sources = [...originalSources];
+  changed();
+  fields.sources = originalSources;
+  const originalProducer = binding.actualSourceProducer;
+
+  binding.actualSourceProducer = {};
+  changed();
+  binding.actualSourceProducer = originalProducer;
+  fields.mappings = "ACAA";
+  expect(snapshot()).toBeUndefined();
+  fields.mappings = "AAAA";
+  expect(snapshot()?.fingerprint).toBe(first.fingerprint);
+  const originalArtifact = map.actualMapArtifact;
+
+  map.actualMapArtifact = {};
+  changed();
+  map.actualMapArtifact = originalArtifact;
+  expect(snapshot()?.fingerprint).toBe(first.fingerprint);
+  map.bytes[0] = 0;
+  expect(snapshot()).toBeUndefined();
+});
+
+test("managed startup retains authored loader coordinates through the original emission", () => {
+  const filename = join(import.meta.dir, "../../.hesperia/generated/startup.js");
+  const input = {
+    filename,
+    assetAttemptId: "11111111-1111-4111-8111-111111111111",
+    publicRuntimeModule: "hesperia/runtime",
+  };
+  const source = developmentStartupSource(
+    true,
+    undefined,
+    { sendTimeoutMs: 10000, maxPendingSends: 64 },
+    "hesperia/internal/compiler-runtime",
+    input,
+  );
+  const reference = readDevelopmentStartupReferenceSource(input, source);
+
+  if (!reference) throw new Error("Missing issued startup sites");
+
+  expect(readDevelopmentStartupReferenceSource({ ...input }, source)).toBeUndefined();
+  expect(reference.sites).toHaveLength(3);
+
+  const options = {
+    filename,
+    browserTarget: true,
+    runtimeModule: "hesperia/internal/compiler-runtime",
+  };
+  const analysis = analyzeModule(source, options);
+  const result = emitAnalysis(analysis, options);
+  const captured = readEmittedAnalysisReferenceSource(analysis, result);
+
+  if (!captured) throw new Error("Missing actual startup emission");
+
+  expect(readEmittedAnalysisReferenceSource(analysis, { ...result })).toBeUndefined();
+  expect(readEmittedAnalysisReferenceSource({ ...analysis }, result)).toBeUndefined();
+  expect(captured.authoredSource).toBe(source);
+  expect(captured.normalizedSource).not.toBe(source);
+  expect(matchesStartupNormalization(filename, source, captured.normalizedSource)).toBe(true);
+  expect(matchesStartupNormalization(filename, source, source)).toBe(false);
+
+  const tokens = [
+    { role: "attempt", span: reference.assetAttemptSpan, value: input.assetAttemptId },
+  ];
+
+  for (const site of reference.sites) {
+    const expected = {
+      declarationKey: site.declarationKey,
+      siteId: site.siteId,
+      siteIdSpan: site.siteIdSpan,
+      specifier: site.decodedValue,
+      specifierSpan: site.span,
+      importSpan: site.importSpan,
+      callableIdentifier: site.callableIdentifier,
+      callableSpan: site.callableSpan,
+      nativeUsePortName: site.nativeUsePortName,
+      nativeUsePermitName: site.nativeUsePermitName,
+    };
+
+    expect(readFinalManagedNativeProducerUseSite(filename, source, expected)).toBe(false);
+    expect(readAuthoredStartupUseSite(filename, source, expected)).toBe(true);
+    expect(readAuthoredStartupUseSite(filename, captured.normalizedSource, expected)).toBe(false);
+    expect(
+      readAuthoredStartupUseSite(filename, source, { ...expected, siteId: "0".repeat(64) }),
+    ).toBe(false);
+    expect(
+      readAuthoredStartupUseSite(filename, source, {
+        ...expected,
+        importSpan: { ...site.importSpan, end: site.importSpan.end - 1 },
+      }),
+    ).toBe(false);
+    tokens.push(
+      { role: site.declarationKey, span: site.span, value: site.decodedValue },
+      { role: site.declarationKey + "-id", span: site.siteIdSpan, value: site.siteId },
+    );
+  }
+
+  const fields = JSON.parse(JSON.stringify(captured.emittedMap));
+  const missing: string[] = [];
+
+  for (const { role, span, value } of tokens) {
+    const projected = observedStartupToken(fields, source, span, captured.emittedCode, value);
+
+    if (!projected) missing.push(role);
+
+    expect(
+      observedStartupToken(fields, source, span, captured.emittedCode, value + "!"),
+    ).toBeUndefined();
+    expect(
+      observedStartupToken({ ...fields, mappings: "" }, source, span, captured.emittedCode, value),
+    ).toBeUndefined();
+  }
+
+  expect(missing).toStrictEqual([]);
+
+  const originalMap = result.map;
+
+  expect(Reflect.set(result, "map", structuredClone(originalMap))).toBe(true);
+  expect(readEmittedAnalysisReferenceSource(analysis, result)).toBeUndefined();
+  expect(Reflect.set(result, "map", originalMap)).toBe(true);
+  expect(readEmittedAnalysisReferenceSource(analysis, result)).toBe(captured);
+  expect(Reflect.set(result, "code", result.code + " ")).toBe(true);
+  expect(readEmittedAnalysisReferenceSource(analysis, result)).toBeUndefined();
+});
+
+test("browser bindings retain the checked Page alias instead of the public default", async () => {
+  const root = join(import.meta.dir, "../..");
+  const filename = join(root, "src/routes/+page.tsx");
+  const source = [
+    'import type { Page } from "hesperia";',
+    "function Screen(props: Page.Props) { return <main>{Object.keys(props.params).length}</main>; }",
+    "export { Screen as default };",
+  ].join("\n");
+  const modules = [{ filename, source }];
+  const resolution = new ModuleResolver(root, new Map([[filename, source]]), "development");
+  const session = await openCheckingProject(
+    modules,
+    requestTypingEvidenceCapture({ root, browserTarget: false, resolution }),
+  );
+  let capture: BrowserModuleBindingsCapture;
+
+  try {
+    expect(session.result.diagnostics).toStrictEqual([]);
+
+    const standalone = generatePageDeclarations(modules, { root }).declaration;
+    const checked = await session.project?.program.getSourceFile(standalone.filename);
+
+    if (!checked) throw new Error("The actual Program has no Page declaration");
+
+    expect(checked.text).toContain("__hesperia_authored_static_page_props_");
+    expect(checked.text).not.toBe(standalone.source);
+
+    const digest = "sha256-" + createHash("sha256").update(checked.text).digest("hex");
+    const result = await captureBrowserModuleBindings({ session });
+
+    if (result.kind !== "complete") throw new Error(JSON.stringify(result.issues));
+
+    const read = await readIssuedBrowserModuleBindings(session, result.capture);
+
+    if (read.kind !== "complete") throw new Error(JSON.stringify(read.issues));
+
+    expect(read.evidence.roots.filter((row) => row.sourceDigest === digest)).toEqual([
+      expect.objectContaining({ owner: "compiler-generated", programSourceDigest: digest }),
+    ]);
+    expect(await retainBrowserModuleBindings(session, { ...result.capture })).toBe(false);
+    expect(await retainBrowserModuleBindings(session, result.capture)).toBe(true);
+
+    capture = result.capture;
+  } finally {
+    await session.dispose();
+  }
+
+  expect((await readIssuedBrowserModuleBindings(session, capture)).kind).toBe("unproved");
+});
+
+test("the managed raw emission retains only its own generated browser fork", async () => {
+  const root = join(import.meta.dir, "../..");
+  const filename = join(root, "managed-fork.tsx");
+  const source = "export function Page() { return <main>Fork</main>; }";
+  const rows = new Map([[filename, source]]);
+  const resolution = new ModuleResolver(root, rows, "development");
+  const session = await openCheckingProject(
+    [{ filename, source }],
+    requestTypingEvidenceCapture({ root, browserTarget: false, resolution }),
+  );
+
+  try {
+    const fork = resolution.forkWithGeneratedSources(new Map(), new Map());
+    const sibling = resolution.forkWithGeneratedSources(new Map(), new Map());
+    const attempt = "11111111-1111-4111-8111-111111111111";
+    const compilation = emitCheckingSession(session, {
+      browserTarget: true,
+      resolution: fork,
+      assetAttemptId: attempt,
+      deferTypingEvidenceCapture: true,
+      captureDeferredTypingEvidence: true,
+    });
+    const mapped = { ...compilation, modules: new Map(compilation.modules) };
+    const deferred = deferredProjectTypingEvidence(compilation);
+
+    expect(compilation.checking.diagnostics).toStrictEqual([]);
+    if (!deferred) throw new Error("Expected a real deferred browser emission");
+
+    expect(readBrowserCompilationResolution(compilation, fork)).toBeUndefined();
+    expect(registerMappedProjectCompilation(compilation, mapped)).toBe(true);
+    expect(finalizeDeferredProjectTypingEvidence(deferred, mapped)).toBe(true);
+    expect(readBrowserCompilationResolution(compilation, sibling)).toBeUndefined();
+    expect(readBrowserCompilationResolution(mapped, fork)).toBeUndefined();
+    expect(readBrowserCompilationResolution({ ...compilation }, fork)).toBeUndefined();
+    expect(readBrowserCompilationResolution(compilation, fork, "other")).toBeUndefined();
+    expect(readBrowserCompilationResolution(compilation, resolution)?.mode).toBe("development");
+    expect(readBrowserCompilationResolution(compilation, fork, attempt)?.mode).toBe("development");
+    expect(
+      readBrowserCompilationResolution(
+        compilation,
+        fork.forkWithGeneratedSources(new Map(), new Map()),
+      ),
+    ).toBeUndefined();
+  } finally {
+    await session.dispose();
+  }
+});
+
+test("an authored copy of the managed loader still has two unproved imports", () => {
+  const filename = "startup.js";
+  const source = [
+    "export function start(definitionsURL, __rewriteRelativeImportExtension) {",
+    "  const first = import(definitionsURL.href);",
+    "  return [first, import(__rewriteRelativeImportExtension(definitionsURL.href, true))];",
+    "}",
+  ].join("\n");
+  const diagnostics = analyzeBrowserCapabilities([{ filename, source }], ".", undefined, [
+    filename,
+  ]);
+
+  expect(diagnostics.map((item) => item.code)).toStrictEqual([
+    "HES-CAPABILITY-DYNAMIC",
+    "HES-CAPABILITY-DYNAMIC",
+  ]);
 });
 
 test("a changed projection consumes the deferred typing handle without issuing evidence", async () => {

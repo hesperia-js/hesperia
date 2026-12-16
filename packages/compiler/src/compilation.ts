@@ -643,6 +643,30 @@ const emittedAnalysisReferenceSources = new WeakMap<
   EmittedAnalysisReferenceSourceBinding
 >();
 
+function normalizeCompilerInput(filename: string, source: string) {
+  return transformSync(filename, source, {
+    lang: filename.endsWith(".tsx") ? "tsx" : "ts",
+    jsx: "preserve",
+    target: "esnext",
+    sourcemap: true,
+  });
+}
+
+/** @internal Check the normalized bytes separately from the authored startup coordinates. */
+export function matchesStartupNormalization(
+  filename: string,
+  source: string,
+  normalizedSource: string,
+): boolean {
+  try {
+    const normalized = normalizeCompilerInput(filename, source);
+
+    return normalized.errors.length === 0 && normalized.code === normalizedSource;
+  } catch {
+    return false;
+  }
+}
+
 /** Share compiler validation and authored diagnostics with checking and editor snapshots. */
 export function analyzeModule(source: string, options: CompileOptions = {}): ModuleAnalysis {
   return analyzeSource(source, options, "compile");
@@ -680,12 +704,7 @@ function analyzeSource(
   if (diagnostics.length)
     return retainAnalysisTarget({ result: failedResult(filename, diagnostics) }, options);
 
-  const normalized = transformSync(filename, source, {
-    lang: filename.endsWith(".tsx") ? "tsx" : "ts",
-    jsx: "preserve",
-    target: "esnext",
-    sourcemap: true,
-  });
+  const normalized = normalizeCompilerInput(filename, source);
 
   diagnostics.push(...oxcDiagnostics(normalized.errors));
 

@@ -196,6 +196,13 @@ interface ImportSpecifierNode extends Node {
   readonly name?: Node;
 }
 
+/** @internal Reuse JSX prop brand identities within one native checking project. */
+export function createTrustedPropsBrandReader(project: Project) {
+  let trusted: Awaited<ReturnType<typeof findTrustedBrands>> | undefined;
+
+  return async () => (trusted ??= await findTrustedBrands(project));
+}
+
 /**
  * Recover runtime prop contracts from the native TypeScript checker.
  *
@@ -209,6 +216,7 @@ interface ImportSpecifierNode extends Node {
  * @param captureType Optional structural type reader owned by this checking session.
  * @param rendered Exact canonical input and checking view for named JSX prop admission.
  * @param ordinaryPageActive Live owner of a request Page view that scopes loaders to its default.
+ * @param readTrustedBrands Optional brand reader bound to the same checking project.
  * @returns A promise for serializable prop metadata and diagnostics. Native checker failures reject
  * the promise and must be followed by disposal of the owning checking session.
  */
@@ -225,6 +233,7 @@ export async function analyzeComponentProps(
     readonly configuredPageParameter?: Node;
   },
   ordinaryPageActive?: () => boolean,
+  readTrustedBrands = () => findTrustedBrands(project),
 ): Promise<ComponentPropsAnalysis> {
   const source = await project.program.getSourceFile(filename);
 
@@ -250,7 +259,7 @@ export async function analyzeComponentProps(
   const typeEvidenceByParameterStart: Record<string, ComponentPropTypeEvidence> =
     Object.create(null);
   const diagnostics: CompilerDiagnostic[] = [];
-  const trusted = await findTrustedBrands(project);
+  const trusted = await readTrustedBrands();
   let ordinaryDefault: ReturnType<typeof readNativeDefaultPageParameter> | undefined;
   const checkOrdinaryPageParameter: CheckOrdinaryPageParameter | undefined = ordinaryPageActive
     ? async (parameter) => {

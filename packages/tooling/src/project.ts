@@ -44,6 +44,7 @@ import {
 } from "@jridgewell/trace-mapping";
 import {
   analyzeBrowserCapabilities,
+  verifyGeneratedManagedImport,
   analyzeModule,
   planRouteModule,
   readCheckedRouteAnalyses,
@@ -59,6 +60,8 @@ import {
   checkProjectModules,
   checkedRenderPair,
   capturePreparedNativeResolution,
+  captureBrowserModuleBindings,
+  retainBrowserModuleBindings,
   capturePreparedStaticEntries,
   capturedStaticEntriesEmission,
   assertCapturedStaticEntriesNamespaces,
@@ -509,6 +512,9 @@ interface ManagedDevelopmentBrowserOriginals {
     readonly source: string;
     readonly reference: NonNullable<ReturnType<typeof readDevelopmentStartupReferenceSource>>;
     readonly emission: ReturnType<typeof emitGeneratedModule>;
+    readonly generatedGraph: NonNullable<
+      Parameters<typeof verifyGeneratedManagedImport>[0]["generatedGraph"]
+    >;
   };
   readonly routeTable: ReturnType<typeof createRouteTable>;
   readonly routeTableFilename: string;
@@ -1938,6 +1944,28 @@ async function managedProjectIssueContext(
       "The original managed browser preparation lost its exact startup or Runtime source authority",
     );
 
+  const startupEmission = readEmittedAnalysisReferenceSource(
+    originals.startup.emission.analysis,
+    originals.startup.emission.compileResult,
+  );
+  const emittedStartup = originals.generatedSources.get(sourceKey(generatedProgram.filename));
+  const capturedStartupRows = originals.resolution.capturedSources.filter(
+    (item) => item.filename === emittedStartup?.filename,
+  );
+
+  if (
+    !startupEmission ||
+    startupEmission.filename !== generatedProgram.filename ||
+    startupEmission.authoredSource !== generatedProgram.source ||
+    startupEmission.emittedCode !== originals.startup.emission.code ||
+    !startupEmission.emittedMapEncoding ||
+    emittedStartup?.semantic !== "startup" ||
+    emittedStartup.source !== startupEmission.emittedCode ||
+    capturedStartupRows.length !== 1 ||
+    capturedStartupRows[0]?.source !== startupEmission.emittedCode
+  )
+    return undefined;
+
   const outputRecords = originals.buildResult.outputs.flatMap((artifact) => {
     const record = managedProjectOutputRecord(originals, artifact);
     return record ? [record] : [];
@@ -2216,10 +2244,21 @@ async function managedProjectIssueContext(
   }
 
   const startupSites: ManagedWorkerGeneratedReferenceSite[] = [];
-  const startupArtifactRecord = managedProjectOutputRecord(originals, originals.startupArtifact);
-  if (!startupArtifactRecord)
+  const startupEntryRecords = outputRecords.filter(
+    ({ metadata }) =>
+      metadata.entryPoint !== undefined &&
+      managedProjectInputMatches(metadata.entryPoint, emittedStartup.filename, originals.root),
+  );
+  const startupArtifactRecord = startupEntryRecords[0];
+
+  if (
+    startupEntryRecords.length !== 1 ||
+    !startupArtifactRecord ||
+    startupArtifactRecord.artifact.kind !== "entry-point" ||
+    startupArtifactRecord.artifact !== originals.startupArtifact
+  )
     throw new ProjectError(
-      "The original startup asset is absent from its captured Bun BuildResult",
+      "The original startup asset is absent or ambiguous in its captured Bun BuildResult",
     );
   const definitionsArtifactRecord = managedProjectOutputRecord(
     originals,
@@ -2307,16 +2346,16 @@ async function managedProjectIssueContext(
       }),
     );
   }
-  referenceRows.push(
-    Object.freeze({
-      kind: "startup",
-      filename: generatedProgram.filename,
-      source: generatedProgram.source,
-      sourceCoordinateUnit: "utf16",
-      actualProducer: originals.startup.input,
-      sites: Object.freeze(startupSites),
-    }),
-  );
+  const startupReferenceRow = Object.freeze({
+    kind: "startup",
+    filename: generatedProgram.filename,
+    source: generatedProgram.source,
+    sourceCoordinateUnit: "utf16",
+    actualProducer: originals.startup.input,
+    sites: Object.freeze(startupSites),
+  } satisfies ManagedWorkerGeneratedReferenceSource);
+
+  referenceRows.push(startupReferenceRow);
 
   const routeSites: ManagedWorkerGeneratedReferenceSite[] = [];
   for (const site of originals.routeTableReference.sites) {
@@ -2754,6 +2793,10 @@ async function managedProjectIssueContext(
             }
           }
           sourceText = content;
+        } else if (reference === startupReferenceRow && mapLineage === "raw") {
+          if (content !== startupEmission.emittedCode) return undefined;
+          sourceKind = "emitted-code";
+          sourceText = content;
         } else {
           if (typeof content === "string" && content !== reference.source) return undefined;
           sourceKind = "producer-source";
@@ -2767,7 +2810,9 @@ async function managedProjectIssueContext(
       const actualSourceProducer =
         reference.kind === "compiler-emission"
           ? reference.actualCompileResult
-          : reference.actualProducer;
+          : reference === startupReferenceRow && sourceKind === "emitted-code"
+            ? startupEmission.actualCompileResult
+            : reference.actualProducer;
       result.push(
         Object.freeze({
           index,
@@ -3437,6 +3482,33 @@ async function managedProjectIssueContext(
     }
   }
 
+  const startupResource = resourcesByOrigin.get(startupAttemptTarget.resourceOriginKey);
+
+  if (
+    !startupResource?.rawMap ||
+    !startupResource.servedMap ||
+    startupResource.producerKind !== "startup" ||
+    startupResource.assetAttemptId !== state.preparation.assetAttemptId ||
+    startupResource.actualResource !== startupArtifactRecord.artifact ||
+    startupResource.rawMap.actualOutputResource !== startupResource.actualResource ||
+    startupResource.servedMap.actualOutputResource !== startupResource.actualResource ||
+    startupResource.rawMap.sourceBindings.filter(
+      (binding) =>
+        binding.producerKind === "startup" &&
+        binding.sourceKind === "emitted-code" &&
+        binding.actualSourceProducer === startupEmission.actualCompileResult &&
+        binding.sourceText === startupEmission.emittedCode,
+    ).length !== 1 ||
+    startupResource.servedMap.sourceBindings.filter(
+      (binding) =>
+        binding.producerKind === "startup" &&
+        binding.sourceKind === "producer-source" &&
+        binding.actualSourceProducer === startupReferenceRow.actualProducer &&
+        binding.sourceText === startupReferenceRow.source,
+    ).length !== 1
+  )
+    return undefined;
+
   const outputs: FinalManagedByteRow[] = [];
   const physicalOutputs: FinalManagedByteRow[] = [];
   for (const record of outputRecords) {
@@ -3580,6 +3652,17 @@ async function managedProjectIssueContext(
     generatedProgram: Object.freeze({
       filename: generatedProgram.filename,
       source: generatedProgram.source,
+    }),
+    startupEmission: Object.freeze({
+      reference: startupReferenceRow,
+      actualAnalysis: startupEmission.actualAnalysis,
+      actualCompileResult: startupEmission.actualCompileResult,
+      emittedProgram: Object.freeze({
+        filename: emittedStartup.filename,
+        source: emittedStartup.source,
+      }),
+      generatedGraph: originals.startup.generatedGraph,
+      output: startupResource,
     }),
     physicalRuntimeProgram: Object.freeze({
       filename: runtimeProgram.filename,
@@ -5570,6 +5653,13 @@ async function prepareBuildLocalAttempt(
   const startup = startupEmission.code;
   const compiledMaps = new Map<string, SourceMapInput>();
 
+  if (managedStartupInput && startupEmission.compileResult.map)
+    recordCompiledMap(
+      capturedStartup.filename,
+      startupEmission.compileResult.map as SourceMapInput,
+      compiledMaps,
+    );
+
   for (const projection of configured?.projections ?? []) {
     if (projection.result.browser.map)
       recordCompiledMap(
@@ -5944,20 +6034,54 @@ async function prepareBuildLocalAttempt(
       return resolution.resolve(from, specifier);
     },
   };
-  const generatedDiagnostics = analyzeBrowserCapabilities(
-    [...generatedSources.values()].map((item) => ({
-      filename: item.filename,
-      source: item.source,
-    })),
+  const generatedModulesForChecking = [...generatedSources.values()].map((item) => ({
+    filename: item.filename,
+    source: item.source,
+  }));
+
+  const generatedGraph = Object.freeze({
+    modules: generatedModulesForChecking,
     root,
-    generatedResolution,
-    [generatedStartupFilename],
-  );
+    resolution: generatedResolution,
+  });
 
-  diagnostics.push(...generatedDiagnostics.map((item) => ({ ...item, filename: item.filename })));
+  if (managedStartupInput) {
+    const managedCompilation = configured?.managedBrowserEmission?.compilation;
 
-  if (generatedDiagnostics.some((item) => item.severity === "error")) {
-    throw new ProjectError("Generated browser module checking failed", diagnostics);
+    if (!managedCompilation || publicRuntimeResolution?.kind !== "resolved")
+      throw new ProjectError(
+        "Generated browser module checking lost the managed startup compilation or public Runtime",
+        diagnostics,
+      );
+
+    const verification = verifyGeneratedManagedImport({
+      compilation: managedCompilation,
+      browserResolver: resolution,
+      generatedProgram: { filename: generatedStartupFilename, source: startupEmission.code },
+      physicalRuntimeProgram: {
+        filename: publicRuntimeResolution.filename,
+        source: publicRuntimeResolution.source,
+      },
+      generatedGraph,
+    });
+
+    if (verification.kind === "unproved") {
+      diagnostics.push(...verification.diagnostics);
+
+      throw new ProjectError("Generated browser module checking failed", diagnostics);
+    }
+  } else {
+    const generatedDiagnostics = analyzeBrowserCapabilities(
+      generatedModulesForChecking,
+      root,
+      generatedResolution,
+      [generatedStartupFilename],
+    );
+
+    diagnostics.push(...generatedDiagnostics.map((item) => ({ ...item, filename: item.filename })));
+
+    if (generatedDiagnostics.some((item) => item.severity === "error"))
+      throw new ProjectError("Generated browser module checking failed", diagnostics);
   }
 
   const compatibleDefinitionsDiagnostics = generatedCompatibleDefinitionsFilename
@@ -6961,6 +7085,7 @@ async function prepareBuildLocalAttempt(
             source: startupSource,
             reference: startupReference,
             emission: startupEmission,
+            generatedGraph,
           }),
           routeTable,
           routeTableFilename,
@@ -28518,6 +28643,22 @@ async function configuredCompilation(
           checkingStyleRuntimeFilename,
           "export const styles={bindStyles(){},bindEntry(){},preloadEntry(){return Promise.resolve({});}};",
         );
+      }
+    }
+
+    if (development && !filesystem && managedAssetAttemptId !== undefined) {
+      signal?.throwIfAborted();
+
+      const browserBindings = await captureBrowserModuleBindings({
+        session: browserCompilationSession,
+      });
+
+      signal?.throwIfAborted();
+
+      if (browserBindings.kind === "complete") {
+        await retainBrowserModuleBindings(browserCompilationSession, browserBindings.capture);
+
+        signal?.throwIfAborted();
       }
     }
 
