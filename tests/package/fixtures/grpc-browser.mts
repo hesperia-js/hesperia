@@ -214,6 +214,31 @@ export async function exercise() {
     if (!(overflow instanceof TypeError) || !overflow.message.includes("capacity is exhausted"))
       throw new Error("The occupied upload slot admitted a second send", { cause: overflow });
 
+    const cancelledWaiter = new AbortController();
+    const waiterReason = new Error("The caller stopped waiting for upload capacity");
+    let otherReleased = false;
+    const otherWaiter = upload.waitForCapacity().then(() => {
+      otherReleased = true;
+
+      if (!pending.signal.aborted)
+        throw new Error("The surviving waiter saw capacity before the held send expired");
+    });
+    const cancelledOutcome = upload.waitForCapacity({ signal: cancelledWaiter.signal }).then(
+      () => ({ kind: "fulfilled" as const }),
+      (cause: unknown) => ({ kind: "rejected" as const, cause }),
+    );
+
+    void otherWaiter.catch(() => undefined);
+    cancelledWaiter.abort(waiterReason);
+
+    const waiterOutcome = await wait(cancelledOutcome, "cancelled upload capacity waiter");
+
+    if (waiterOutcome.kind !== "rejected" || waiterOutcome.cause !== waiterReason)
+      throw new Error("The cancelled capacity waiter did not preserve the caller's reason");
+
+    if (otherReleased || pending.signal.aborted)
+      throw new Error("Cancelling one waiter disturbed the held send or the other capacity waiter");
+
     const cause = await wait(rejection, "configured upload send deadline");
 
     if (
@@ -226,6 +251,7 @@ export async function exercise() {
     )
       throw new Error("The original send did not expire before the built-in deadline", { cause });
 
+    await wait(otherWaiter, "surviving upload capacity waiter after expiry");
     await wait(upload.waitForCapacity(), "upload capacity after expiry");
     allowUpload();
 
