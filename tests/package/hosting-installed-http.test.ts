@@ -701,6 +701,11 @@ const h3NodeResolutionWitnessSource = [
   'const hostingEntry = import.meta.resolve("@hesperia/hosting/h3/node");',
   'const h3Entry = import.meta.resolve("h3");',
   'const rootProvider = import.meta.resolve("srvx/node");',
+  "for (const issuer of [h3Entry, hostingEntry]) {",
+  '  const filename = new URL(issuer).pathname.split("/").at(-1);',
+  '  if (!filename || import.meta.resolve("./" + filename, issuer) !== issuer)',
+  '    throw new Error("H3 provider resolution did not use the selected issuer");',
+  "}",
   'const h3Provider = import.meta.resolve("srvx/node", h3Entry);',
   'const hostingProvider = import.meta.resolve("srvx/node", hostingEntry);',
   "const entries = await Promise.all([",
@@ -723,7 +728,7 @@ const h3NodeResolutionWitnessSource = [
   "  expectedRoot,",
   "  entries,",
   "  providerAssociation,",
-  '}) + "\n");',
+  '}) + "\\n");',
 ].join("\n");
 
 function createSetupGuard(
@@ -7004,12 +7009,44 @@ export default route({ guard, render: {
   ssg: "forbidden", hydration: "forbidden",
 } });`,
     );
-    await run(application, [cli, "build"], admittedConsumer);
+    await expect(run(application, [cli, "build"], admittedConsumer)).rejects.toThrow(
+      "failed (1)\n\nThe legacy production record cannot be retained by this publication format; replacement was refused",
+    );
 
-    if (admittedConsumer) await assertNoLocalNodeModules(workspace, application);
+    const retained = await guardedOperation(privateTestGuard, () => readFile(recordPath));
+
+    expect(retained).toEqual(legacyRecord);
+
+    const legacyAssets = join(application, ".hesperia", "build", assetDirectory);
+
+    for (const asset of serving.hosting.assets) {
+      const bytes = await guardedOperation(privateTestGuard, () =>
+        readFile(join(legacyAssets, asset.path.slice("/assets/".length))),
+      );
+
+      expect(sha256(bytes)).toBe(asset.sha256);
+    }
+
+    const targeted = join(workspace, "targeted hosted app");
+
+    applicationDirectories.push(targeted);
+    await createTestDirectory(targeted);
+
+    for (const path of ["app.tsx", "app.css", "hesperia.config.json"]) {
+      await copyTestFile(join(application, path), join(targeted, path));
+    }
+
+    await guardedOperation(privateTestGuard, () =>
+      cp(join(application, "src"), join(targeted, "src"), { recursive: true }),
+    );
+
+    if (admittedConsumer) await assertNoLocalNodeModules(workspace, targeted);
+    await run(targeted, [cli, "build"], admittedConsumer);
+
+    if (admittedConsumer) await assertNoLocalNodeModules(workspace, targeted);
     const preview = admittedConsumer
-      ? await spawnAdmittedResidentProcess(previewCommand, application, admittedConsumer)
-      : Bun.spawn(previewCommand, { cwd: application, stdout: "pipe", stderr: "pipe" });
+      ? await spawnAdmittedResidentProcess(previewCommand, targeted, admittedConsumer)
+      : Bun.spawn(previewCommand, { cwd: targeted, stdout: "pipe", stderr: "pipe" });
 
     previews.push(preview);
 
@@ -7792,7 +7829,7 @@ async function prepareInstalledH3Build(
       admission?.nodeModulesRoot ??
       (await realpath(join(getInstalledModuleRoot(), "node_modules")));
     const resolverOutput = await runExternalCommand(
-      [runtimePath, resolverPath, moduleRoot],
+      [runtimePath, "--experimental-import-meta-resolve", resolverPath, moduleRoot],
       application,
       commandTimeoutMs,
       admission,

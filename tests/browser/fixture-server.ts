@@ -466,7 +466,7 @@ const built = await Bun.build({
         builder.onResolve(
           {
             filter:
-              /^\.\.\/\.\.\/\.\.\/packages\/hesperia\/dist\/(?:runtime\/(?:dom|error-boundary)|routing\/route-host)\.js$/u,
+              /^\.\.\/\.\.\/\.\.\/packages\/hesperia\/dist\/(?:runtime\/(?:dom|error-boundary|project-policy)|routing\/route-host)\.js$/u,
             namespace: "file",
           },
           ({ importer, path }) => {
@@ -474,6 +474,8 @@ const built = await Bun.build({
 
             const fixture = relative(browserFixtureDirectory, resolve(importer));
             const helper = path.slice("../../../packages/hesperia/dist/".length);
+
+            if (helper === "runtime/project-policy.js" && fixture !== "async.fixture.mts") return;
 
             if (
               helper === "runtime/error-boundary.js"
@@ -603,7 +605,7 @@ const observedFixtureOutputs = new Set(
   ].map((artifact) => basename(artifact.path)),
 );
 const runtimeGraphInput =
-  /(?:^|\/)(?:runtime\/(?:components|dom|index|compiler-runtime|error-boundary)|routing\/(?:route-host|index))\.[cm]?[jt]s$/u;
+  /(?:^|\/)(?:runtime\/(?:components|dom|index|compiler-runtime|error-boundary|project-policy)|routing\/(?:route-host|index))\.[cm]?[jt]s$/u;
 const registrationInput = /(?:^|\/)(?:Async|EventCache|RouteLayouts|ErrorViews|counter)\.tsx$/u;
 const runtimeSpecifier = /^hesperia(?:\/(?:runtime|routing|internal\/compiler-runtime))?$/u;
 

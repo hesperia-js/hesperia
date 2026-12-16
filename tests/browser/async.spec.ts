@@ -411,7 +411,47 @@ test("reset recovers consumed async sources and leaves unrelated rendered owners
 
   await expect(page.locator("html")).toHaveAttribute("data-ready", "true");
 
-  await expect(page.locator("#recovery-parent-value")).toHaveText("A-parent");
+  try {
+    await expect(page.locator("#recovery-parent-value")).toHaveText("A-parent");
+  } catch (failure) {
+    try {
+      const snapshot = await page.evaluate(() => {
+        const { recovery } = (globalThis as unknown as { asyncFixture: AsyncFixture }).asyncFixture;
+        const { lifecycle } = recovery;
+
+        return {
+          parentLoading: !!document.getElementById("recovery-parent-loading"),
+          parentPresent: !!document.getElementById("recovery-parent-value"),
+          childLoading: !!document.getElementById("recovery-child-loading"),
+          childPresent: !!document.getElementById("recovery-child-value"),
+          parentBodies: recovery.parentBodies,
+          childBodies: recovery.childBodies,
+          outsideBodies: recovery.outsideBodies,
+          probeReady: recovery.probeReady,
+          parentEffects: lifecycle.parentEffects,
+          childEffects: lifecycle.childEffects,
+          outsideEffects: lifecycle.outsideEffects,
+          parentDisposals: lifecycle.parentDisposals,
+          childDisposals: lifecycle.childDisposals,
+          tableRowDisposals: lifecycle.tableRowDisposals,
+          errorCount: recovery.errors.length,
+          errors: recovery.errorDetails.slice(0, 3).map((error) => ({
+            name: error.name.slice(0, 64),
+            message: error.message.slice(0, 256),
+            isDOMException: error.isDOMException,
+            aggregateCount: error.aggregateErrors.length,
+            hasCause: error.cause !== undefined,
+          })),
+        };
+      });
+
+      console.error("Initial async recovery publication", JSON.stringify(snapshot));
+    } catch {
+      // Reporting must preserve the original Playwright failure.
+    }
+
+    throw failure;
+  }
 
   await expect(page.locator("#recovery-child-value")).toHaveText("undefined");
 

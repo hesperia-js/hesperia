@@ -462,15 +462,41 @@ export default route({ guard, render: {
       }),
     );
 
-    await run(application, cli, "build");
+    await expect(run(application, cli, "build")).rejects.toThrow(
+      "failed (1)\n\nThe legacy production record cannot be retained by this publication format; replacement was refused",
+    );
+
+    expect(await readFile(recordPath)).toEqual(legacyRecord);
+
+    const { assetDirectory } = JSON.parse(legacyRecord.toString("utf8")) as {
+      readonly assetDirectory: string;
+    };
+    const legacyAssets = join(buildDirectory, assetDirectory);
+
+    for (const asset of serving.hosting.assets) {
+      const bytes = await readFile(join(legacyAssets, asset.path.slice("/assets/".length)));
+
+      expect(sha256(bytes)).toBe(asset.sha256);
+    }
+
+    const targeted = join(application, "targeted");
+
+    await mkdir(targeted);
+
+    for (const path of ["app.tsx", "app.css", "hesperia.config.json", "package.json"]) {
+      await copyFile(join(application, path), join(targeted, path));
+    }
+
+    await cp(join(application, "src"), join(targeted, "src"), { recursive: true });
+    await run(targeted, cli, "build");
 
     await copyFile(
       join(hostingFixtures, "read-targeted-build.ts"),
-      join(application, "read-targeted-build.ts"),
+      join(targeted, "read-targeted-build.ts"),
     );
-    await run(application, "read-targeted-build.ts");
+    await run(targeted, "read-targeted-build.ts");
 
-    preview = Bun.spawn(previewCommand, previewOptions);
+    preview = Bun.spawn(previewCommand, { ...previewOptions, cwd: targeted });
 
     const targetedURL = await readPreviewURL(preview);
     const previewDocument = await fetch(new URL("/dashboard/early", targetedURL), {

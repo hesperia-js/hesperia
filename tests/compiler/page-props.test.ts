@@ -8,7 +8,11 @@ import {
 } from "../../packages/compiler/src/checking-view.ts";
 import { normalizeFilename } from "../../packages/compiler/src/utils.ts";
 import { resolveRoutePlan } from "../../packages/tooling/src/route-plan.ts";
-import { checkProjectModules, openCheckingProject } from "../../packages/compiler/src/checking.ts";
+import {
+  checkProjectModules,
+  checkedRouteModeSession,
+  openCheckingProject,
+} from "../../packages/compiler/src/checking.ts";
 import { openTerminalCliProject } from "../../packages/compiler/src/terminal-cli.ts";
 import { analyzeCheckedRouteLoad } from "../../packages/compiler/src/tooling.ts";
 import { compileProjectModules } from "../../packages/compiler/src/project-compilation.ts";
@@ -423,7 +427,11 @@ test("StaticPage.Props checks route strings and selected entry inputs as plain v
   );
 
   try {
-    const wrongPatternModule = session.result.modules.find((module) =>
+    const staticSession = checkedRouteModeSession(session, "static");
+
+    if (!staticSession) throw new Error("The selected static checking session is unavailable");
+
+    const wrongPatternModule = staticSession.result.modules.find((module) =>
       module.filename.endsWith(mismatchPageFilename),
     );
 
@@ -436,7 +444,7 @@ test("StaticPage.Props checks route strings and selected entry inputs as plain v
       ),
     ).toBe(true);
 
-    const optionalInputModule = session.result.modules.find((module) =>
+    const optionalInputModule = staticSession.result.modules.find((module) =>
       module.filename.endsWith(implicitPageFilename),
     );
 
@@ -449,7 +457,7 @@ test("StaticPage.Props checks route strings and selected entry inputs as plain v
       ),
     ).toBe(true);
 
-    const otherErrors = session.result.modules
+    const otherErrors = staticSession.result.modules
       .filter(
         (module) =>
           !module.filename.endsWith(mismatchPageFilename) &&
@@ -460,7 +468,7 @@ test("StaticPage.Props checks route strings and selected entry inputs as plain v
 
     expect(otherErrors).toStrictEqual([]);
 
-    const pageProps = session.analyses.get(pageFilename)?.componentProps?.byParameterStart;
+    const pageProps = staticSession.analyses.get(pageFilename)?.componentProps?.byParameterStart;
     const metadata = Object.values(pageProps ?? {})[0];
 
     expect(metadata?.props).toMatchObject({
@@ -603,6 +611,7 @@ test("Page.Props rejects non-string query declarations", async () => {
       continue;
     }
 
+    expect(module.diagnostics.some((item) => item.code === "TS2344")).toBe(true);
     expect(module.diagnostics).toContainEqual(
       expect.objectContaining({
         code: "HES-PROPS",
@@ -610,6 +619,28 @@ test("Page.Props rejects non-string query declarations", async () => {
       }),
     );
   }
+});
+
+test("a foreign Page.Props resolving to never cannot issue Page query diagnostics", async () => {
+  const filename = "src/routes/foreign/+page.tsx";
+  const source = [
+    'import type { Page } from "./foreign";',
+    "export default function Foreign(props: Page.Props<{ queryParams: { page?: number } }>) {",
+    "  return <span>{props.queryParams}</span>;",
+    "}",
+  ].join("\n");
+  const result = await checkProjectModules([{ filename, source }], {
+    root,
+    additionalFiles: [
+      {
+        filename: "src/routes/foreign/foreign.d.ts",
+        source: "export declare namespace Page { type Props<T> = never; }",
+      },
+    ],
+  });
+
+  expect(result.diagnostics.some((item) => item.code === "TS2339")).toBe(true);
+  expect(result.diagnostics.some((item) => item.code === "HES-PROPS")).toBe(false);
 });
 
 test("generated optional parameters and catch-all arrays are checked through current root declarations", async () => {

@@ -358,6 +358,17 @@ Post("backend")(NestBackendController.prototype, "backend", backendDescriptor);
 Req()(NestBackendController.prototype, "backend", 0);
 Res()(NestBackendController.prototype, "backend", 1);
 
+/** @param {object} application */
+function readApplicationCloseBinding(application) {
+  for (let owner = application; owner !== null; owner = Object.getPrototypeOf(owner)) {
+    const descriptor = Object.getOwnPropertyDescriptor(owner, "close");
+
+    if (descriptor) return { owner, descriptor };
+  }
+
+  throw new TypeError("The Nest application has no close implementation");
+}
+
 /**
  * Create and listen through Nest using the exact supplied Fastify adapter.
  * @param {ServerResource} resource
@@ -373,12 +384,23 @@ async function startNestFastifyApplication(resource) {
   })(applicationModule);
 
   const application = await NestFactory.create(applicationModule, adapter, { logger: false });
-  const originalApplicationClose = application.close;
+  // Nest returns a fresh callable on each read through its application proxy.
+  const originalClose = readApplicationCloseBinding(application);
 
   host.attach(application);
 
-  if (application.close !== originalApplicationClose)
-    throw new TypeError("Nest Fastify Hosting replaced the application close method");
+  const attachedClose = readApplicationCloseBinding(application);
+
+  assert.equal(
+    attachedClose.owner,
+    originalClose.owner,
+    "Nest Fastify Hosting changed the close owner",
+  );
+  assert.deepEqual(
+    attachedClose.descriptor,
+    originalClose.descriptor,
+    "Nest Fastify Hosting replaced the application close method",
+  );
 
   const instance = adapter.getInstance();
 
