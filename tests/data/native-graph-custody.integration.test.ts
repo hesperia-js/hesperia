@@ -9,6 +9,7 @@ import {
 import {
   acquirePhysicalBindingContext,
   acquirePhysicalNativeModuleLifetime,
+  acquirePhysicalRequestGraphConstruction,
   bindPhysicalBindingContextRetirement,
   bindPhysicalGraphConstructionUse,
   completePhysicalBindingContext,
@@ -323,6 +324,182 @@ test("a request admitted before shutdown joins its late Graph's original read an
     if (lateGraph?.active) lateGraph.dispose();
 
     if (sharedGraph.active) sharedGraph.dispose();
+
+    await nextTurn();
+  }
+});
+
+test("independent request Graphs retain both original stream cleanup failures", async () => {
+  const module = acquirePhysicalNativeModuleLifetime();
+  const left = module.acquireRequestLifetime();
+  const right = module.acquireRequestLifetime();
+  const leftFailure = new Error("left request stream return");
+  const rightFailure = new Error("right request stream return");
+  const leftOutcomes: unknown[] = [];
+  const rightOutcomes: unknown[] = [];
+  const moduleOutcomes: unknown[] = [];
+  const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
+  const observe = (original: Promise<void>, outcomes: unknown[]) => {
+    void original.then(
+      () => outcomes.push(undefined),
+      (reason: unknown) => outcomes.push(reason),
+    );
+  };
+
+  const createWork = () => {
+    const read = Promise.withResolvers<IteratorResult<number>>();
+    const returned = Promise.withResolvers<IteratorResult<number>>();
+    const calls = { reads: 0, returns: 0 };
+    const iterator: AsyncIterator<number> = {
+      next() {
+        calls.reads++;
+
+        return read.promise;
+      },
+      return() {
+        calls.returns++;
+
+        return returned.promise;
+      },
+    };
+
+    return { read, returned, calls, iterator };
+  };
+
+  const work = { left: createWork(), right: createWork() };
+  const stream = createStream({
+    name: "independent-request-stream",
+    key: (side: "left" | "right") => side,
+    open(side: "left" | "right"): AsyncIterable<number> {
+      return { [Symbol.asyncIterator]: () => work[side].iterator };
+    },
+  });
+  const query = createQuery({
+    name: "independent-request-query",
+    key: () => "query",
+    fetch(_input: void) {
+      return Promise.resolve("right remains live");
+    },
+  });
+  const contract = defineContract({
+    namespace: "independent-request-graphs",
+    operations: { stream, query },
+  });
+  const sourceGraph = createAdmittedAeoliaGraph(module.acquireGraphConstruction(), createGraph, {
+    contract,
+  });
+  const createRequestGraph = (request: typeof left) =>
+    createAdmittedAeoliaGraph(
+      acquirePhysicalRequestGraphConstruction(request, sourceGraph),
+      createGraph,
+      {
+        contract,
+      },
+    );
+  let leftGraph: ReturnType<typeof createRequestGraph> | undefined;
+  let rightGraph: ReturnType<typeof createRequestGraph> | undefined;
+
+  observe(left.retired, leftOutcomes);
+  observe(right.retired, rightOutcomes);
+  observe(module.retired, moduleOutcomes);
+  left.bind();
+  right.bind();
+
+  try {
+    module.beginClose();
+
+    leftGraph = createRequestGraph(left);
+    rightGraph = createRequestGraph(right);
+
+    expect(leftGraph.api.stream("left").graph).toBe(leftGraph.id);
+    expect(rightGraph.api.stream("right").graph).toBe(rightGraph.id);
+    expect(work.left.calls).toEqual({ reads: 1, returns: 0 });
+    expect(work.right.calls).toEqual({ reads: 1, returns: 0 });
+
+    module.finishAdmission();
+    left.beginClose();
+    left.finishAdmission();
+
+    expect(work.left.calls.returns).toBe(1);
+    expect(work.right.calls.returns).toBe(0);
+    expect(rightGraph.active).toBe(true);
+
+    // Observe both query outcomes immediately while the other request is retiring.
+    const queryOutcomes: (
+      | { kind: "fulfilled"; value: unknown }
+      | { kind: "rejected"; reason: unknown }
+    )[] = [];
+
+    void rightGraph.api.query(undefined).ready.then(
+      (value: unknown) => queryOutcomes.push({ kind: "fulfilled", value }),
+      (reason: unknown) => queryOutcomes.push({ kind: "rejected", reason }),
+    );
+
+    // A rejected return cannot finish the left request while its read is held.
+    work.left.returned.reject(leftFailure);
+    await nextTurn();
+
+    expect(queryOutcomes).toEqual([{ kind: "fulfilled", value: "right remains live" }]);
+    expect(leftOutcomes).toHaveLength(0);
+    expect(rightOutcomes).toHaveLength(0);
+    expect(moduleOutcomes).toHaveLength(0);
+    expect(rightGraph.active).toBe(true);
+
+    work.left.read.resolve({ done: true, value: undefined });
+    await nextTurn();
+
+    expect(leftOutcomes).toHaveLength(1);
+    expect(leftOutcomes[0]).toBe(leftFailure);
+    expect(rightOutcomes).toHaveLength(0);
+    expect(moduleOutcomes).toHaveLength(0);
+    expect(rightGraph.active).toBe(true);
+
+    right.beginClose();
+    right.finishAdmission();
+
+    expect(work.right.calls.returns).toBe(1);
+
+    // The opposite order still waits for the original return.
+    work.right.read.resolve({ done: true, value: undefined });
+    await nextTurn();
+
+    expect(rightOutcomes).toHaveLength(0);
+    expect(moduleOutcomes).toHaveLength(0);
+
+    work.right.returned.reject(rightFailure);
+    await nextTurn();
+
+    expect(rightOutcomes).toHaveLength(1);
+    expect(rightOutcomes[0]).toBe(rightFailure);
+    expect(moduleOutcomes).toHaveLength(1);
+
+    const failure = moduleOutcomes[0];
+
+    expect(failure).toBeInstanceOf(AggregateError);
+
+    if (!(failure instanceof AggregateError)) throw new Error("Expected both request failures");
+
+    expect(failure.errors).toHaveLength(2);
+    expect(failure.errors[0]).toBe(leftFailure);
+    expect(failure.errors[1]).toBe(rightFailure);
+    expect(work.left.calls).toEqual({ reads: 1, returns: 1 });
+    expect(work.right.calls).toEqual({ reads: 1, returns: 1 });
+  } finally {
+    for (const item of Object.values(work)) {
+      item.read.resolve({ done: true, value: undefined });
+      item.returned.resolve({ done: true, value: undefined });
+    }
+
+    left.beginClose();
+    left.finishAdmission();
+    right.beginClose();
+    right.finishAdmission();
+    module.beginClose();
+    module.finishAdmission();
+
+    if (leftGraph?.active) leftGraph.dispose();
+    if (rightGraph?.active) rightGraph.dispose();
+    if (sourceGraph.active) sourceGraph.dispose();
 
     await nextTurn();
   }
