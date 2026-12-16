@@ -3900,7 +3900,8 @@ function validWorkerObservation(value: ManagedDevelopmentOutputObservation): boo
     }
 
     if (row.emissionIndex !== undefined) {
-      const emission = value.emissions[row.emissionIndex];
+      const emission: ManagedDevelopmentOutputObservation["emissions"][number] | undefined =
+        value.emissions[row.emissionIndex];
 
       if (
         !emission ||
@@ -6588,8 +6589,8 @@ function sameNativeUseShape(
     )
       return false;
 
-    const oldOrder = oldSiteOrder(oldManifest, oldKeysById);
-    const newOrder = oldSiteOrder(next, newKeysById);
+    const oldOrder: readonly (string | undefined)[] = oldSiteOrder(oldManifest, oldKeysById);
+    const newOrder: readonly (string | undefined)[] = oldSiteOrder(next, newKeysById);
 
     if (
       oldOrder.some((key) => key === undefined) ||

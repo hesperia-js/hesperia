@@ -47,6 +47,7 @@ import {
 } from "./coverage-group-artifacts.ts";
 import { browserCssCoverageReceiptNames } from "./browser-css-coverage-contract.ts";
 import { checkCoverage } from "./check-coverage.ts";
+import { editorLanguageServerCliLoadsFile } from "./coverage-editor-process.ts";
 import { captureSaxeIntegrationCoverage } from "./check-saxe-integration-coverage.ts";
 
 const repoPath = resolve(import.meta.dir, "../..");
@@ -471,6 +472,7 @@ function readArtifacts(
       "language-server-start.json",
       "language-server-exit.json",
       "language-server-coverage.json",
+      editorLanguageServerCliLoadsFile,
       "extension-host-deactivate-start.json",
       "extension-host-deactivate.json",
       "language-server-native-exit-ack.json",
@@ -683,6 +685,29 @@ function validateNativeEditorEvidence(
     summary.processGraph !== "extension-host -> Bun language-server"
   ) {
     throw new Error("The native editor coverage run is missing its original native-process proof");
+  }
+
+  const cliSummary = summary.languageServerCli;
+  const cliBytes = readFileSync(join(run.outputDirectory, editorLanguageServerCliLoadsFile));
+  const cliReceipt: unknown = JSON.parse(cliBytes.toString("utf8"));
+
+  if (
+    !isRecord(cliSummary) ||
+    (cliSummary.profile !== "default" && cliSummary.profile !== "development") ||
+    !Number.isSafeInteger(cliSummary.invocations) ||
+    Number(cliSummary.invocations) <= 0 ||
+    !isRecord(cliReceipt) ||
+    cliReceipt.format !== "hesperia-editor-language-server-cli-loads" ||
+    cliReceipt.version !== 1 ||
+    cliReceipt.runId !== run.summary.runId ||
+    cliReceipt.populationFingerprint !==
+      run.artifacts.seeds.find((artifact) => artifact.population !== undefined)?.population
+        ?.fingerprint ||
+    cliReceipt.pid !== summary.languageServerPid ||
+    cliReceipt.ppid !== summary.languageServerParentPid ||
+    cliSummary.loadsSha256 !== createHash("sha256").update(cliBytes).digest("hex")
+  ) {
+    throw new Error("The native editor coverage run is missing its admitted CLI load proof");
   }
 
   if (process.platform === "linux") {

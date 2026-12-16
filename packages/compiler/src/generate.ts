@@ -11883,11 +11883,13 @@ function generateExpression(
         }
       }
 
-      if (
-        (options.renderTarget === "server" || options.renderTarget === "resume") &&
-        options.renderAnalysis?.graphCalls.has(expression)
-      ) {
-        const sourceUse = options.renderAnalysis.sourceUseSites.get(expression);
+      const graphAnalysis =
+        options.renderTarget === "server" || options.renderTarget === "resume"
+          ? options.renderAnalysis
+          : undefined;
+
+      if (graphAnalysis && graphAnalysis.graphCalls.has(expression)) {
+        const sourceUse = graphAnalysis.sourceUseSites.get(expression);
 
         if (!sourceUse || "resolution" in sourceUse)
           throw new TypeError("A checked Graph call has no resolved source-use entry");
@@ -13892,7 +13894,7 @@ function componentOptions(
       );
   }
 
-  if (options.renderTarget && options.renderComponent)
+  if (options.renderTarget && options.renderComponent) {
     entries.push(
       property(
         "id",
@@ -13925,37 +13927,33 @@ function componentOptions(
         span,
         options.source,
       ),
-      ...(options.renderTarget === "resume" &&
-      options.resumePrepareNames?.has(options.renderComponent.source)
-        ? [
-            property(
-              "prepareResume",
-              identifier(
-                options.resumePrepareNames.get(options.renderComponent.source)!,
-                span,
-                options.source,
-              ),
-              span,
-              options.source,
-            ),
-          ]
-        : []),
-      ...(options.renderTarget === "resume" &&
-      options.resumeStructureNames?.has(options.renderComponent.source)
-        ? [
-            property(
-              "prepareResumeStructure",
-              identifier(
-                options.resumeStructureNames.get(options.renderComponent.source)!,
-                span,
-                options.source,
-              ),
-              span,
-              options.source,
-            ),
-          ]
-        : []),
     );
+
+    const prepareNames = options.renderTarget === "resume" ? options.resumePrepareNames : undefined;
+
+    if (prepareNames && prepareNames.has(options.renderComponent.source))
+      entries.push(
+        property(
+          "prepareResume",
+          identifier(prepareNames.get(options.renderComponent.source)!, span, options.source),
+          span,
+          options.source,
+        ),
+      );
+
+    const structureNames =
+      options.renderTarget === "resume" ? options.resumeStructureNames : undefined;
+
+    if (structureNames && structureNames.has(options.renderComponent.source))
+      entries.push(
+        property(
+          "prepareResumeStructure",
+          identifier(structureNames.get(options.renderComponent.source)!, span, options.source),
+          span,
+          options.source,
+        ),
+      );
+  }
 
   if (async)
     entries.push(property("async", literal(true, span, options.source), span, options.source));

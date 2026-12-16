@@ -1225,7 +1225,9 @@ const terminalRequiredProperties = {
   select: ["height", "options"],
 } satisfies Readonly<Record<TerminalIntrinsicTag, readonly string[]>>;
 
-const UNKNOWN_STATIC = Symbol("unknown-terminal-static-value");
+const UNKNOWN_STATIC: unique symbol = Symbol(
+  "unknown-terminal-static-value",
+) as typeof UNKNOWN_STATIC;
 
 type UnknownStaticValue = typeof UNKNOWN_STATIC;
 

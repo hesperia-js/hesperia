@@ -111,13 +111,15 @@ type NativeLoadHolderOutcome =
   | { readonly kind: "fulfilled" }
   | { readonly kind: "rejected"; readonly cause: unknown };
 
-const nativeLoadHolderIsClosing = Symbol();
-const nativeLoadHolderClaim = Symbol();
-const nativeLoadHolderBind = Symbol();
-const nativeLoadHolderBindClose = Symbol();
-const nativeLoadHolderMarkEntryImportAdmitted = Symbol();
-const nativeLoadHolderSettle = Symbol();
-const nativeLoadHolderSettleUnclaimed = Symbol();
+const nativeLoadHolderIsClosing: unique symbol = Symbol() as typeof nativeLoadHolderIsClosing;
+const nativeLoadHolderClaim: unique symbol = Symbol() as typeof nativeLoadHolderClaim;
+const nativeLoadHolderBind: unique symbol = Symbol() as typeof nativeLoadHolderBind;
+const nativeLoadHolderBindClose: unique symbol = Symbol() as typeof nativeLoadHolderBindClose;
+const nativeLoadHolderMarkEntryImportAdmitted: unique symbol =
+  Symbol() as typeof nativeLoadHolderMarkEntryImportAdmitted;
+const nativeLoadHolderSettle: unique symbol = Symbol() as typeof nativeLoadHolderSettle;
+const nativeLoadHolderSettleUnclaimed: unique symbol =
+  Symbol() as typeof nativeLoadHolderSettleUnclaimed;
 
 /** Create one lazy, private owner for an in-flight development native load. @internal */
 export function createNativeLoadHolder(): NativeLoadHolder {

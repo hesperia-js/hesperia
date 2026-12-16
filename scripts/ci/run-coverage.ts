@@ -2000,7 +2000,9 @@ async function main(): Promise<void> {
               ],
             }
           : {}),
-        ...(workerMode ? { nativeWorkerDefaultProfile: true } : {}),
+        ...(workerMode
+          ? { nativeWorkerDefaultProfile: true }
+          : { stockProfileOwner: "installed-cli" as const }),
         ...(elysiaMode ? { packages: elysiaWorkerCoveragePackages } : {}),
       });
       workerPopulation = workerGraph.sourcePopulation;
@@ -2119,6 +2121,7 @@ async function main(): Promise<void> {
         directory: browserPageBuildDirectory,
         sources: expectedSources,
         packages: ["tooling", "compiler", "hosting", "hesperia"] as const,
+        stockProfileOwner: "browser",
       });
       const browserPopulationSources = browserPageGraph.sourcePopulation.files
         .map((file) => file.source)

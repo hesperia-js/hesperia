@@ -211,7 +211,9 @@ function validateNativeModuleClosureRoots(
 
       if (
         packageImporter &&
-        (!framework?.packagePaths.has(dependency) || framework.anchorPaths.has(dependency))
+        (!framework ||
+          !framework.packagePaths.has(dependency) ||
+          framework.anchorPaths.has(dependency))
       )
         throw new TypeError(
           "Installed native package import is outside its authenticated graph: " +
