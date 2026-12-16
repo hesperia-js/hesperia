@@ -465,7 +465,6 @@ async function verifySelectedWorkerProfile(request: Request): Promise<string> {
     actualPath !== resolvedPath ||
     actualPath !== requestedPath ||
     profile !== request.workerProfile ||
-    (request.kind === "build" && profile !== (request.development ? "development" : "default")) ||
     (request.kind === "development" && profile !== "development")
   )
     throw new TypeError(
@@ -507,6 +506,9 @@ try {
       value: await readProjectLintEngineLocal(root),
     };
   } else if (request.kind === "build") {
+    if (!Object.hasOwn(request, "development") || typeof request.development !== "boolean")
+      throw new TypeError("A project worker build requires a boolean development flag");
+
     if (
       typeof request.requestId !== "string" ||
       !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(

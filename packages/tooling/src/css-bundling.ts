@@ -72,7 +72,11 @@ export type BundledCssBuildOrigin =
   | {
       readonly kind: "bun-css";
       readonly root: BundledCssRoot;
-      readonly buildResult: Bun.BuildOutput;
+      readonly buildResult: {
+        readonly success: boolean;
+        readonly outputs: readonly Blob[];
+        readonly metafile?: object;
+      };
       readonly inputs: readonly BundledCssInput[];
       readonly resources: readonly BundledCssResource[];
     };

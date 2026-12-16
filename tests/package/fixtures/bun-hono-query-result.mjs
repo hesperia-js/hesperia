@@ -4,7 +4,7 @@ import { createInterface } from "node:readline";
 import { createTargetedHost, readTargetedBuild } from "@hesperia/hosting";
 import { createBunHostServer } from "@hesperia/hosting/bun";
 import { createHonoBunNativeMiddleware } from "@hesperia/hosting/hono/bun";
-import { prepareBuild, writeBuild } from "@hesperia/tooling";
+import { prepareBuild, ProjectError, writeBuild } from "@hesperia/tooling";
 import { Hono } from "hono";
 
 const [root, ...extra] = process.argv.slice(2);
@@ -12,7 +12,30 @@ const [root, ...extra] = process.argv.slice(2);
 if (!root || !isAbsolute(root) || extra.length !== 0)
   throw new TypeError("Expected one absolute authored application root");
 
-const buildDirectory = await writeBuild(root, await prepareBuild(root));
+let buildDirectory;
+
+try {
+  buildDirectory = await writeBuild(root, await prepareBuild(root));
+} catch (error) {
+  try {
+    if (error instanceof ProjectError)
+      console.error(
+        "Installed Query project diagnostics",
+        JSON.stringify(
+          error.diagnostics.slice(0, 6).map(({ code, filename, message }) => ({
+            code,
+            filename: filename?.replaceAll(root, "<app>").slice(-140),
+            message: message.slice(0, 320),
+          })),
+        ),
+      );
+  } catch {
+    // Reporting must preserve the original build rejection.
+  }
+
+  throw error;
+}
+
 const capture = await readTargetedBuild(buildDirectory);
 
 assert.ok("deployment" in capture, "Expected a V4 deployment capture");

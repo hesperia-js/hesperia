@@ -78,7 +78,11 @@ export async function run(): Promise<void> {
     const uri = vscode.Uri.joinPath(folder.uri, "src", "App.tsx");
     const shellDocument = await vscode.workspace.openTextDocument(shellUri);
 
-    await until(() => shellDocument.languageId === "hesperia-tsx");
+    await until(
+      () => shellDocument.languageId === "hesperia-tsx",
+      "the root shell opens as Hesperia TSX",
+      () => observeLanguage(shellDocument),
+    );
 
     const shellSource = shellDocument.getText();
     const invalidShell = shellSource.replace(
@@ -95,10 +99,13 @@ export async function run(): Promise<void> {
 
     assert(await vscode.workspace.applyEdit(shellEdit));
 
-    await until(() =>
-      vscode.languages
-        .getDiagnostics(shellUri)
-        .some((item) => item.source === "hesperia" && item.code === "HES-DOCUMENT-SHELL"),
+    await until(
+      () =>
+        vscode.languages
+          .getDiagnostics(shellUri)
+          .some((item) => item.source === "hesperia" && item.code === "HES-DOCUMENT-SHELL"),
+      "the invalid root shell reports HES-DOCUMENT-SHELL",
+      () => observeDiagnostics(shellUri, "HES-DOCUMENT-SHELL"),
     );
 
     const restoreShell = new vscode.WorkspaceEdit();
@@ -111,11 +118,19 @@ export async function run(): Promise<void> {
 
     assert(await vscode.workspace.applyEdit(restoreShell));
 
-    await until(() => vscode.languages.getDiagnostics(shellUri).length === 0);
+    await until(
+      () => vscode.languages.getDiagnostics(shellUri).length === 0,
+      "restoring the root shell clears its diagnostics",
+      () => observeDiagnostics(shellUri),
+    );
 
     const apiDocument = await vscode.workspace.openTextDocument(apiUri);
 
-    await until(() => apiDocument.languageId === "typescript");
+    await until(
+      () => apiDocument.languageId === "typescript",
+      "the API document opens as TypeScript",
+      () => observeLanguage(apiDocument),
+    );
 
     await vscode.workspace.openTextDocument(uri);
 
@@ -124,12 +139,22 @@ export async function run(): Promise<void> {
         vscode.workspace.textDocuments.find(
           (document) => document.uri.toString() === uri.toString(),
         )?.languageId === "hesperia-tsx",
+      "the application opens as Hesperia TSX",
+      () =>
+        observeLanguage(
+          vscode.workspace.textDocuments.find(
+            (document) => document.uri.toString() === uri.toString(),
+          ),
+        ),
     );
 
-    await until(() =>
-      vscode.languages
-        .getDiagnostics(uri)
-        .some((item) => item.source === "hesperia" && item.code === "TS2339"),
+    await until(
+      () =>
+        vscode.languages
+          .getDiagnostics(uri)
+          .some((item) => item.source === "hesperia" && item.code === "TS2339"),
+      "the first application check reports TS2339",
+      () => observeDiagnostics(uri, "TS2339"),
     );
 
     const apiSource = apiDocument.getText();
@@ -143,7 +168,11 @@ export async function run(): Promise<void> {
 
     assert(await vscode.workspace.applyEdit(brokenApi));
 
-    await until(() => vscode.languages.getDiagnostics(uri).some((item) => item.code === "TS2305"));
+    await until(
+      () => vscode.languages.getDiagnostics(uri).some((item) => item.code === "TS2305"),
+      "the unsaved API edit reports TS2305 in the application",
+      () => observeDiagnostics(uri, "TS2305"),
+    );
 
     const restoreApi = new vscode.WorkspaceEdit();
 
@@ -158,7 +187,11 @@ export async function run(): Promise<void> {
 
     assert(await vscode.workspace.applyEdit(restoreApi));
 
-    await until(() => !vscode.languages.getDiagnostics(uri).some((item) => item.code === "TS2305"));
+    await until(
+      () => !vscode.languages.getDiagnostics(uri).some((item) => item.code === "TS2305"),
+      "restoring the unsaved API export clears TS2305",
+      () => observeDiagnostics(uri, "TS2305"),
+    );
 
     assert(
       !vscode.languages.getDiagnostics(uri).some((item) => item.source === "ts"),
@@ -219,7 +252,11 @@ export async function run(): Promise<void> {
 
     assert(await vscode.workspace.applyEdit(edit));
 
-    await until(() => vscode.languages.getDiagnostics(uri).length === 0);
+    await until(
+      () => vscode.languages.getDiagnostics(uri).length === 0,
+      "repairing the missing property clears application diagnostics",
+      () => observeDiagnostics(uri),
+    );
 
     const validSource = document.getText();
     const invalidTree =
@@ -255,7 +292,11 @@ export default function Page() {
 
     await replaceSource(counter);
 
-    await until(() => vscode.languages.getDiagnostics(uri).length === 0);
+    await until(
+      () => vscode.languages.getDiagnostics(uri).length === 0,
+      "the counter fixture clears diagnostics before identifier completion",
+      () => observeDiagnostics(uri),
+    );
 
     counter = document.getText();
     const identifiers = await vscode.commands.executeCommand<vscode.CompletionList>(
@@ -359,7 +400,11 @@ export default function Page() {
 
     await vscode.workspace.fs.writeFile(configurationUri, new TextEncoder().encode("{}"));
 
-    await until(() => vscode.languages.getDiagnostics(configurationUri).length === 0);
+    await until(
+      () => vscode.languages.getDiagnostics(configurationUri).length === 0,
+      "writing the valid empty configuration clears configuration diagnostics",
+      () => observeDiagnostics(configurationUri),
+    );
 
     for (const partial of ["", "dr"]) {
       await replaceSource(counter.replace("on:click", `on:${partial}`));
@@ -396,13 +441,21 @@ export default function Page() {
 
       assert(document.getText().includes("on:dragstart={update}"));
 
-      await until(() => vscode.languages.getDiagnostics(uri).length === 0);
+      await until(
+        () => vscode.languages.getDiagnostics(uri).length === 0,
+        partial
+          ? "accepting the partial event completion leaves no diagnostics"
+          : "accepting the event completion after on: leaves no diagnostics",
+        () => observeDiagnostics(uri),
+      );
     }
 
     await replaceSource(invalidTree);
 
-    await until(() =>
-      vscode.languages.getDiagnostics(uri).some((item) => item.code === "HES-HTML-CONTEXT"),
+    await until(
+      () => vscode.languages.getDiagnostics(uri).some((item) => item.code === "HES-HTML-CONTEXT"),
+      "the invalid HTML tree reports HES-HTML-CONTEXT",
+      () => observeDiagnostics(uri, "HES-HTML-CONTEXT"),
     );
 
     const compilerDiagnostic = vscode.languages
@@ -415,7 +468,11 @@ export default function Page() {
 
     await replaceSource(validSource);
 
-    await until(() => vscode.languages.getDiagnostics(uri).length === 0);
+    await until(
+      () => vscode.languages.getDiagnostics(uri).length === 0,
+      "restoring the valid HTML tree clears application diagnostics",
+      () => observeDiagnostics(uri),
+    );
 
     const browserUri = vscode.Uri.joinPath(folder.uri, "browser-api.ts");
     const browserSource = 'export const label = "browser";';
@@ -542,10 +599,13 @@ export default function Page() {
 
     const declaration = await vscode.workspace.openTextDocument(declarationUri);
 
-    await until(() =>
-      vscode.languages
-        .getDiagnostics(declarationUri)
-        .some((item) => item.code === "HES-ROUTE-GUARD"),
+    await until(
+      () =>
+        vscode.languages
+          .getDiagnostics(declarationUri)
+          .some((item) => item.code === "HES-ROUTE-GUARD"),
+      "the route declaration reports HES-ROUTE-GUARD",
+      () => observeDiagnostics(declarationUri, "HES-ROUTE-GUARD"),
     );
 
     const guardDiagnostic = vscode.languages
@@ -567,7 +627,11 @@ export default function Page() {
 
     assert(await vscode.workspace.applyEdit(guardEdit));
 
-    await until(() => vscode.languages.getDiagnostics(declarationUri).length === 0);
+    await until(
+      () => vscode.languages.getDiagnostics(declarationUri).length === 0,
+      "repairing the unsaved route guard clears declaration diagnostics",
+      () => observeDiagnostics(declarationUri),
+    );
 
     await writeFile(
       report,
@@ -608,6 +672,32 @@ export default function Page() {
 
     throw error;
   }
+}
+
+function observeLanguage(document: vscode.TextDocument | undefined) {
+  if (!document) return { languageId: "not-open" };
+
+  const { languageId } = document;
+
+  return {
+    languageId: languageId === "hesperia-tsx" || languageId === "typescript" ? languageId : "other",
+  };
+}
+
+function observeDiagnostics(uri: vscode.Uri, code?: string) {
+  const diagnostics = vscode.languages.getDiagnostics(uri);
+  const hesperia = diagnostics.filter((item) => item.source === "hesperia");
+
+  return {
+    total: diagnostics.length,
+    hesperia: hesperia.length,
+    ...(code === undefined
+      ? {}
+      : {
+          matchingCode: diagnostics.filter((item) => item.code === code).length,
+          matchingHesperiaCode: hesperia.filter((item) => item.code === code).length,
+        }),
+  };
 }
 
 function until(
