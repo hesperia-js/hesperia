@@ -6174,12 +6174,13 @@ function nativeGuardPopulation(
 
     for (const [index, specifier] of checkedImports.entries()) {
       const originalCallbacks = requests(specifier);
-      const pairedCallbacks = emission.census.requests.filter(
-        (item) =>
-          item.importer &&
-          filenameKey(root, item.importer) === filenameKey(root, perOwnerOriginal.filename) &&
-          item.specifier === specifier,
-      );
+      const pairedCallbacks: NativeSourceEmissionV1["census"]["requests"] =
+        emission.census.requests.filter(
+          (item) =>
+            item.importer &&
+            filenameKey(root, item.importer) === filenameKey(root, perOwnerOriginal.filename) &&
+            item.specifier === specifier,
+        );
 
       if (
         !originalCallbacks.length ||
@@ -6405,12 +6406,13 @@ function nativeGuardPopulation(
       const specifier = flow.routeSpecifiers[routeIndex++];
       const checkedRoute = checked.get(routeKey);
       const nativeRoute = native.get(routeKey);
-      const callbacks = emission.census.requests.filter(
-        (item) =>
-          item.importer &&
-          filenameKey(root, item.importer) === filenameKey(root, entry.filename) &&
-          item.specifier === specifier,
-      );
+      const callbacks: NativeSourceEmissionV1["census"]["requests"] =
+        emission.census.requests.filter(
+          (item) =>
+            item.importer &&
+            filenameKey(root, item.importer) === filenameKey(root, entry.filename) &&
+            item.specifier === specifier,
+        );
       const selectedRoute = callbacks[0]?.selection;
       const originals = emission.originals.filter(
         (item) =>
@@ -6449,7 +6451,9 @@ function nativeGuardPopulation(
           "A joint request route import differs from its checked source and callback",
         );
 
-      const routeEdges = target.checked.nativeRequestGraph.graph.edges.filter(
+      const routeEdges: ReadonlyArray<
+        NativeFinalServerClosureV2["checked"]["nativeRequestGraph"]["graph"]["edges"][number]
+      > = target.checked.nativeRequestGraph.graph.edges.filter(
         (edge) =>
           filenameKey(root, edge.observed.from) === filenameKey(root, entry.filename) &&
           edge.observed.specifier === specifier,

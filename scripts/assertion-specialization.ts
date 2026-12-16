@@ -5,11 +5,23 @@ import { decodedMappings, TraceMap } from "@jridgewell/trace-mapping";
 import { createHash } from "node:crypto";
 import { basename } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import type { CoverageFile } from "./ci/coverage-collector.ts";
 
 const DEVELOPMENT_IDENTIFIER = "__HESPERIA_DEV__";
 const WARNING_SELECTOR_OWNER_DIGEST =
   "21C187BA285BB13C98FF815B7D59294EE8BA1F02D8131F164924193B3A85ADA4";
 const WARNING_SELECTOR_OWNER_ROLE = "packages/hesperia/src/runtime/dom.ts";
+const coverageAssertionOwners = new Map([
+  [
+    "packages/hesperia/src/client.ts",
+    "C4EC3B8068227AFBA34A5263B08A42C8F7EBE7ADBE4BC23CC96A248201788CA7",
+  ],
+  [
+    "packages/hesperia/src/runtime/owner.ts",
+    "A7263762026F16FAEB81605A7391C99F850C2E3979D590EF30A0B0BAD4160DEC",
+  ],
+  [WARNING_SELECTOR_OWNER_ROLE, WARNING_SELECTOR_OWNER_DIGEST],
+]);
 
 interface AstNode extends Record<string, unknown> {
   readonly type: string;
@@ -36,6 +48,12 @@ interface OriginalTypeScriptSourceMap extends SourceMapV3 {
   readonly sourcesContent: string[];
 }
 
+interface AssertionCoverageEvidence {
+  readonly path: string;
+  readonly instrumentedCode: string;
+  readonly seed: Pick<CoverageFile, "path" | "s" | "f" | "b">;
+}
+
 export interface AssertionSpecializationInput {
   /** Path used in source-located admission errors. */
   readonly filename: string;
@@ -55,6 +73,8 @@ export interface AssertionSpecializationInput {
   readonly productionJavaScriptUrl: string;
   /** Absolute file URL for the production map output. */
   readonly productionMapUrl: string;
+  /** Genuine same-file Istanbul input from the editor coverage stage. */
+  readonly coverage?: AssertionCoverageEvidence;
 }
 
 export interface AssertionSpecializationOutput {
@@ -2711,6 +2731,302 @@ function createMaps(
   return { editMap: encodedEditMap, composedMap: composed };
 }
 
+interface ValidatedAssertionCounters {
+  readonly bootstrap: string;
+  readonly warningOwner: boolean;
+  readonly seed: AssertionCoverageEvidence["seed"];
+}
+
+interface CounterUpdate {
+  readonly text: string;
+  readonly family: "s" | "f" | "b";
+  readonly unit: string;
+  readonly slot: string | undefined;
+}
+
+function assertionCounter(node: AstNode, source: string, counters: ValidatedAssertionCounters) {
+  if (node.type !== "UpdateExpression" || node.operator !== "++" || node.prefix !== false)
+    return undefined;
+
+  const { start, end } = nodeRange(node, counters.seed.path, source);
+  const update = /^(cov_[a-z0-9]+)\(\)\.([sfb])\[(0|[1-9]\d*)\](?:\[(0|[1-9]\d*)\])?\+\+$/u.exec(
+    source.slice(start, end).replaceAll(/\s/gu, ""),
+  );
+  const family = update?.[2];
+  const unit = update?.[3];
+  const slot = update?.[4];
+
+  if (
+    !update ||
+    update[1] !== counters.bootstrap ||
+    unit === undefined ||
+    (family !== "s" && family !== "f" && family !== "b")
+  ) {
+    return undefined;
+  }
+
+  if (family === "b") {
+    const value = counters.seed.b[unit];
+
+    if (slot === undefined || value === undefined || !Object.hasOwn(value, slot)) return undefined;
+  } else if (slot !== undefined || !Object.hasOwn(counters.seed[family], unit)) {
+    return undefined;
+  }
+
+  return { text: update[0], family, unit, slot } satisfies CounterUpdate;
+}
+
+function counterInventory(
+  program: AstNode,
+  source: string,
+  counters: ValidatedAssertionCounters,
+): string[] {
+  const inventory: string[] = [];
+
+  visitAst(program, ({ node }) => {
+    const counter = assertionCounter(node, source, counters);
+
+    if (counter) inventory.push(counter.text);
+  });
+
+  return inventory;
+}
+
+function admitAssertionCounters(
+  coverage: AssertionCoverageEvidence,
+  program: AstNode,
+  originalMap: TraceMap,
+  filename: string,
+  source: string,
+): ValidatedAssertionCounters {
+  const identity = originalMap.resolvedSources[0];
+  const authored = originalMap.sourcesContent?.[0];
+  const expected = [...coverageAssertionOwners].find(([role]) => identity?.endsWith(`/${role}`));
+  const code = coverage.instrumentedCode;
+  const bootstrap = /^var (cov_[a-z0-9]+)=  \(\)=>\{/u.exec(code)?.[1];
+
+  if (
+    !expected ||
+    !identity ||
+    originalMap.resolvedSources.length !== 1 ||
+    identity !== pathToFileURL(coverage.path).href ||
+    pathToFileURL(coverage.seed.path).href !== identity ||
+    typeof authored !== "string" ||
+    sourceDigest(authored) !== expected[1] ||
+    !bootstrap
+  ) {
+    return reject(filename, source, 0, "coverage assertions require their pinned authored owner");
+  }
+
+  const counters = {
+    bootstrap,
+    warningOwner: expected[0] === WARNING_SELECTOR_OWNER_ROLE,
+    seed: coverage.seed,
+  };
+  const input = parseSync(coverage.path, code, { lang: "ts", sourceType: "module", range: true });
+  const cooked = asNode(input.program);
+  const binding = collectBindings(program, filename, source).get(bootstrap);
+  const output = counterInventory(program, source, counters);
+  const before = cooked && counterInventory(cooked, code, counters);
+  const authoredProgram = parseSync(coverage.path, authored, { lang: "ts", sourceType: "module" });
+  let authoredCounterName = false;
+
+  if (asNode(authoredProgram.program)) {
+    visitAst(asNode(authoredProgram.program)!, ({ node }) => {
+      if (identifier(node, bootstrap)) authoredCounterName = true;
+    });
+  }
+
+  if (
+    input.errors.length !== 0 ||
+    authoredProgram.errors.length !== 0 ||
+    authoredCounterName ||
+    !binding ||
+    !Array.isArray(program.body) ||
+    !program.body.some(
+      (entry) =>
+        asNode(entry)?.type === "VariableDeclaration" &&
+        Array.isArray(asNode(entry)?.declarations) &&
+        (asNode(entry)!.declarations as unknown[]).some(
+          (declaration) =>
+            asNode(declaration)?.id === binding &&
+            asNode(asNode(declaration)?.init)?.type === "ArrowFunctionExpression",
+        ),
+    ) ||
+    !before ||
+    before.length === 0 ||
+    before.length !== output.length ||
+    before.some((counter, index) => counter !== output[index])
+  ) {
+    return reject(filename, source, 0, "coverage assertions lost the same-file Istanbul counters");
+  }
+
+  return counters;
+}
+
+interface CoverageValidationView {
+  readonly program: AstNode;
+  readonly precedingStatement: ReadonlyMap<AstNode, AstNode>;
+  readonly conditionCounters: ReadonlyMap<AstNode, readonly CounterUpdate[]>;
+}
+
+function coverageValidationView(
+  program: AstNode,
+  source: string,
+  counters: ValidatedAssertionCounters,
+): CoverageValidationView {
+  const precedingStatement = new Map<AstNode, AstNode>();
+  const conditionCounters = new Map<AstNode, readonly CounterUpdate[]>();
+
+  const statementCounter = (value: unknown) => {
+    const node = asNode(value);
+    const expression = node?.type === "ExpressionStatement" && asNode(node.expression);
+
+    return expression ? assertionCounter(expression, source, counters) : undefined;
+  };
+
+  const ownsCounterAlternate = (consequent: AstNode | undefined, alternate: unknown) => {
+    const body = consequent?.type === "BlockStatement" && consequent.body;
+    const first = Array.isArray(body) ? statementCounter(body[0]) : undefined;
+    const second = statementCounter(alternate);
+
+    return (
+      first?.family === "b" &&
+      first.slot === "0" &&
+      second?.family === "b" &&
+      second.slot === "1" &&
+      first.unit === second.unit
+    );
+  };
+
+  const normalize = (node: AstNode, inWarningHelper = false): AstNode => {
+    const warningHelper =
+      inWarningHelper ||
+      (counters.warningOwner &&
+        node.type === "FunctionDeclaration" &&
+        Boolean(identifier(node.id, "warningsEnabled")));
+    const expression = node.type === "ParenthesizedExpression" ? asNode(node.expression) : node;
+
+    if (expression?.type === "SequenceExpression" && Array.isArray(expression.expressions)) {
+      const children = expression.expressions.map(asNode);
+      const last = children.at(-1);
+      const leading = children
+        .slice(0, -1)
+        .map((item) => item && assertionCounter(item, source, counters));
+
+      if (last && leading.length > 0 && leading.every((item) => item !== undefined)) {
+        const normalized = normalize(last, warningHelper);
+        const copies = [...leading, ...(conditionCounters.get(normalized) ?? [])];
+
+        conditionCounters.set(normalized, copies);
+
+        return normalized;
+      }
+    }
+
+    const result: AstNode = { ...node };
+
+    for (const [key, value] of Object.entries(node)) {
+      if (key === "parent" || key === "comments" || key === "tokens") continue;
+
+      if (Array.isArray(value)) {
+        const values: unknown[] = [];
+        let previous: AstNode | undefined;
+
+        for (const item of value) {
+          const child = asNode(item);
+          const statement = key === "body" && statementCounter(child);
+
+          if (statement && child) {
+            previous = statement.family === "s" ? child : undefined;
+
+            continue;
+          }
+
+          const normalized = child ? normalize(child, warningHelper) : item;
+
+          if (previous && asNode(normalized)?.type === "IfStatement")
+            precedingStatement.set(asNode(normalized)!, previous);
+
+          previous = undefined;
+          values.push(normalized);
+        }
+
+        result[key] = values;
+      } else {
+        const child = asNode(value);
+
+        if (child) result[key] = normalize(child, warningHelper);
+      }
+    }
+
+    if (result.type === "IfStatement") {
+      const originalAlternate = asNode(node.alternate);
+      const alternate = asNode(result.alternate);
+      const consequent = asNode(result.consequent);
+
+      if (
+        originalAlternate?.type === "BlockStatement" &&
+        Array.isArray(originalAlternate.body) &&
+        originalAlternate.body.length === 1 &&
+        ownsCounterAlternate(asNode(node.consequent), originalAlternate.body[0]) &&
+        Array.isArray(alternate?.body) &&
+        alternate.body.length === 0
+      ) {
+        result.alternate = null;
+      }
+
+      // The pinned warning helper's first return is the only unbraced override.
+      if (
+        warningHelper &&
+        Array.isArray(consequent?.body) &&
+        consequent.body.length === 1 &&
+        asNode(consequent.body[0])?.type === "ReturnStatement" &&
+        identifier(asNode(consequent.body[0])?.argument, "development")
+      ) {
+        result.consequent = consequent.body[0];
+      }
+    }
+
+    return result;
+  };
+
+  return { program: normalize(program), precedingStatement, conditionCounters };
+}
+
+function coverageDevelopmentCondition(
+  test: AstNode,
+  view: CoverageValidationView,
+  filename: string,
+  source: string,
+): string {
+  const left = asNode(test.left);
+  const right = asNode(test.right);
+  const leftCounters = left && view.conditionCounters.get(left);
+  const rightCounters = right && view.conditionCounters.get(right);
+  const first = leftCounters?.[0];
+  const second = rightCounters?.[0];
+
+  if (
+    leftCounters?.length !== 1 ||
+    rightCounters?.length !== 1 ||
+    first?.family !== "b" ||
+    first.slot !== "0" ||
+    second?.family !== "b" ||
+    second.slot !== "1" ||
+    first.unit !== second.unit
+  ) {
+    return reject(
+      filename,
+      source,
+      nodeRange(test, filename, source).start,
+      "coverage assertion guard lost its two logical operand counters",
+    );
+  }
+
+  return `(${first.text}, ${second.text}, true)`;
+}
+
 function specializeProfile(
   profile: "development" | "production",
   source: string,
@@ -2725,13 +3041,17 @@ function specializeProfile(
   erasedGuards: readonly GuardRecord[],
   warningSelectors: readonly WarningSelectorRecord[],
   filename: string,
+  coverageCounters: ValidatedAssertionCounters | undefined,
 ): AssertionSpecializationOutput {
   const code = applyEdits(source, edits);
   const outputModule = parseModule(filename, code);
+  const outputView = coverageCounters
+    ? coverageValidationView(outputModule.program, code, coverageCounters)
+    : undefined;
 
   validateOutput(
     sourceProgram,
-    outputModule,
+    outputView ? { ...outputModule, program: outputView.program } : outputModule,
     source,
     code,
     filename,
@@ -2803,7 +3123,19 @@ export function specializeAssertions(
   }
 
   const sourceModule = parseModule(input.filename, source);
-  const sourceProgram = sourceModule.program;
+  const coverageCounters = input.coverage
+    ? admitAssertionCounters(
+        input.coverage,
+        sourceModule.program,
+        originalMap,
+        input.filename,
+        source,
+      )
+    : undefined;
+  const coverageView = coverageCounters
+    ? coverageValidationView(sourceModule.program, source, coverageCounters)
+    : undefined;
+  const sourceProgram = coverageView?.program ?? sourceModule.program;
   const guards = collectGuards(sourceProgram, input.filename, source);
   const warningOwner = findWarningOwnerSource(sourceMap, originalMap, input.filename, source);
   const warningSelector = warningOwner
@@ -2823,18 +3155,35 @@ export function specializeAssertions(
           outer.range.end >= guard.range.end,
       ),
   );
+  const developmentCondition = (guard: GuardRecord | WarningSelectorRecord) =>
+    coverageView
+      ? coverageDevelopmentCondition(asNode(guard.node.test)!, coverageView, input.filename, source)
+      : "true";
+  const erasedStart = (guard: GuardRecord | WarningSelectorRecord) => {
+    const counter = coverageView?.precedingStatement.get(guard.node);
+
+    if (coverageView && !counter)
+      return reject(
+        input.filename,
+        source,
+        guard.range.start,
+        "coverage assertion guard lost its statement counter",
+      );
+
+    return counter ? nodeRange(counter, input.filename, source).start : guard.range.start;
+  };
   const developmentEdits: PlannedEdit[] = [
     ...sortedGuards.map((guard) => ({
       start: guard.testRange.start,
       end: guard.testRange.end,
-      replacement: "true",
+      replacement: developmentCondition(guard),
       ownerKey: guard.statementKey,
       kind: "condition" as const,
     })),
     ...warningSelectors.map((warning) => ({
       start: warning.testRange.start,
       end: warning.testRange.end,
-      replacement: "true",
+      replacement: developmentCondition(warning),
       ownerKey: warning.statementKey,
       kind: "warning-condition" as const,
     })),
@@ -2849,14 +3198,14 @@ export function specializeAssertions(
   ];
   const productionEdits: PlannedEdit[] = [
     ...erasedGuards.map((guard) => ({
-      start: guard.range.start,
+      start: erasedStart(guard),
       end: guard.range.end,
       replacement: ";",
       ownerKey: guard.statementKey,
       kind: "erased-guard" as const,
     })),
     ...warningSelectors.map((warning) => ({
-      start: warning.range.start,
+      start: erasedStart(warning),
       end: warning.range.end,
       replacement: ";",
       ownerKey: warning.statementKey,
@@ -2889,6 +3238,7 @@ export function specializeAssertions(
     erasedGuards,
     warningSelectors,
     input.filename,
+    coverageCounters,
   );
   const production = specializeProfile(
     "production",
@@ -2904,6 +3254,7 @@ export function specializeAssertions(
     erasedGuards,
     warningSelectors,
     input.filename,
+    coverageCounters,
   );
 
   return { development, production };

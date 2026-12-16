@@ -6982,7 +6982,9 @@ export class ConfiguredProviderJobReceiver {
         if (preparationClock.observedAt >= acceptedOperationClock.content.fixedDeadline.epochMs)
           continue;
 
-        const batchBuild = await staticAuthorityPolicy.buildInvalidationPurgePreparations({
+        const batchBuild: Awaited<
+          ReturnType<typeof staticAuthorityPolicy.buildInvalidationPurgePreparations>
+        > = await staticAuthorityPolicy.buildInvalidationPurgePreparations({
           operation: latestAttemptSource.operation,
           attempt: latestAttemptSource.attempt,
           canonicalIntentRef: latestAttemptSource.operation.canonicalIntent,

@@ -1774,7 +1774,7 @@ export async function verifyNativeStaticClosureRecords(
           "Finite static route composition differs from its checked and delivered source",
         );
 
-      const routeBootstraps = population.plans.filter(
+      const routeBootstraps: readonly FilesystemStaticBootstrapPlanV1[] = population.plans.filter(
         (plan) => plan.routePlan.routeId === route.routeId,
       );
 
