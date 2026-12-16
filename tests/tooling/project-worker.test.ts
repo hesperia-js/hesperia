@@ -5,9 +5,14 @@ import { mkdtemp, mkdir, realpath, readFile, rm, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
+  buildInProjectProcess,
   editorInProjectProcess,
   runProjectWorker,
 } from "../../packages/tooling/dist/project-worker-client.js";
+import {
+  productionProtocolEarlyExitConfig,
+  registerProductionProtocolControl,
+} from "../../scripts/ci/fixtures/coverage-worker-protocol-controls.ts";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
 import { observeProjectWorkerCall } from "./fixtures/project-worker-timing.ts";
 
@@ -455,6 +460,18 @@ export default defineConfig({
 
   expect(diagnostics.some((item) => item.severity === "error")).toBe(false);
 
+  const publicRoot = join(root, "public");
+  const publicPath = join(publicRoot, "multi-chunk.bin");
+  const emptyPath = join(publicRoot, "empty.bin");
+  const publicBytes = new Uint8Array(600_013);
+
+  for (let index = 0; index < publicBytes.length; index++)
+    publicBytes[index] = (index + Math.floor(index / 8191)) % 251;
+
+  await mkdir(publicRoot, { recursive: true });
+  await writeFile(publicPath, publicBytes);
+  await writeFile(emptyPath, new Uint8Array());
+
   const build = await observeProjectWorkerCall(root, "reload.second.production", () =>
     prepareBuild(root),
   );
@@ -479,6 +496,21 @@ export default defineConfig({
   expect(scripts.includes("second")).toBe(true);
 
   expect(build.files.size).toBeGreaterThan(0);
+
+  if (!("publicFiles" in build)) throw new Error("Expected the production public file inventory");
+
+  await rm(publicPath);
+  await rm(emptyPath);
+
+  const publicBlob = build.publicFiles.get("/multi-chunk.bin");
+  const emptyBlob = build.publicFiles.get("/empty.bin");
+
+  if (!publicBlob) throw new Error("Missing the returned multichunk public Blob");
+
+  expect(publicBlob.type).toBe("application/octet-stream");
+  expect(publicBlob.size).toBe(publicBytes.length);
+  expect(new Uint8Array(await publicBlob.arrayBuffer())).toEqual(publicBytes);
+  expect(emptyBlob?.size).toBe(0);
 
   await writeFile(
     join(root, "hesperia.config.ts"),
@@ -528,4 +560,303 @@ export default defineConfig({
   }
 
   await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+}, 60_000);
+
+test("configured production build rejects an installed worker that exits before its response", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-production-worker-exit-"));
+
+  roots.push(root);
+
+  await writeFile(join(root, "hesperia.config.ts"), productionProtocolEarlyExitConfig);
+
+  const originalSpawn = Bun.spawn;
+  const workerPath = await realpath(
+    resolve(import.meta.dir, "../../packages/tooling/dist/project-worker.js"),
+  );
+  const spawnSpy = spyOn(Bun, "spawn").mockImplementation(((...args: unknown[]) => {
+    const [command, options] = args;
+
+    if (
+      Array.isArray(command) &&
+      command[0] === process.execPath &&
+      command.at(-1) === workerPath &&
+      typeof options === "object" &&
+      options !== null &&
+      "cwd" in options &&
+      options.cwd === resolve(root) &&
+      "ipc" in options &&
+      typeof options.ipc === "function"
+    ) {
+      registerProductionProtocolControl(command, {
+        kind: "early-exit",
+        directory: root,
+        source: productionProtocolEarlyExitConfig,
+      });
+    }
+
+    return Reflect.apply(originalSpawn, Bun, args);
+  }) as typeof Bun.spawn);
+
+  try {
+    await expect(prepareBuild(root)).rejects.toThrow(
+      "Project worker returned no production result (exit 23)",
+    );
+  } finally {
+    spawnSpy.mockRestore();
+  }
+}, 60_000);
+
+test.each([
+  { name: "an aborted production response retires with its exact reason", mode: "abort" },
+  { name: "an unexpected partial production response is refused", mode: "truncate" },
+  { name: "an abort does not hide a corrupt production response", mode: "abort-corrupt" },
+  { name: "a production ProjectError retains diagnostics and watch", mode: "project-error" },
+  { name: "an invalid production diagnostic is refused", mode: "invalid-diagnostic" },
+  { name: "a valid extra production frame blocks retirement", mode: "extra-frame" },
+  {
+    name: "a sealed binary body outside production assets is refused",
+    mode: "binary-outside-assets",
+  },
+  { name: "the production sender rejects a non-Blob body", mode: "raw-sender" },
+] as const)(
+  "$name",
+  async ({ mode }) => {
+    const root = await mkdtemp(join(tmpdir(), "hesperia-production-worker-frame-"));
+
+    roots.push(root);
+
+    const fixture = join(root, "worker.mjs");
+    const watched = join(root, "watched.css");
+    const diagnostic = {
+      code: "HES-FIXTURE",
+      severity: "error",
+      message: "fixture diagnostic",
+      filename: watched,
+      span: { start: 2, end: 4 },
+    };
+    const watch = [{ kind: "file", file: watched }];
+    const transport = new URL(
+      "../../packages/tooling/dist/project-worker-client.js",
+      import.meta.url,
+    );
+    const partial = mode === "abort" || mode === "truncate" || mode === "abort-corrupt";
+
+    const fixtureSource = [
+      'import { on } from "node:events";',
+      "import { writeDevelopmentWorkerIpcFrame } from " + JSON.stringify(transport.href) + ";",
+      "const { requestId, selectedWorkerUrl } = JSON.parse(await Bun.stdin.text());",
+      ...(partial
+        ? [
+            'const sha256 = new Bun.CryptoHasher("sha256").digest("hex");',
+            'process.send({kind:"development-worker-wire-begin-v1",requestId,frameId:0,bodyCount:1,metadataByteLength:0,metadataSha256:sha256});',
+            ...(mode === "abort-corrupt"
+              ? [
+                  'process.send({kind:"development-worker-wire-body-begin-v1",requestId,frameId:0,bodyId:1,encoding:"bytes",byteLength:0,sha256});',
+                ]
+              : mode === "abort"
+                ? [
+                    'process.send({kind:"development-worker-wire-body-begin-v1",requestId,frameId:0,bodyId:0,encoding:"bytes",byteLength:1,sha256});',
+                  ]
+                : []),
+            "setInterval(() => {}, 3_600_000);",
+          ]
+        : [
+            'const acknowledgements = on(process, "message");',
+            'const error = { name: "ProjectError", message: "fixture ProjectError", watch: ' +
+              JSON.stringify(watch) +
+              ", diagnostics: " +
+              (mode === "binary-outside-assets" || mode === "raw-sender"
+                ? "[new Uint8Array([41, 42])]"
+                : JSON.stringify([
+                    mode === "invalid-diagnostic" ? { ...diagnostic, code: 17 } : diagnostic,
+                  ])) +
+              " };",
+            'await writeDevelopmentWorkerIpcFrame(requestId, 0, { ok: false, workerUrl: selectedWorkerUrl, error }, (frame) => process.send(frame), async () => (await acknowledgements.next()).value[0], undefined, "worker", undefined, ' +
+              (mode === "binary-outside-assets" ? "undefined" : "new Map()") +
+              ");",
+            ...(mode === "extra-frame"
+              ? [
+                  'const sha256 = new Bun.CryptoHasher("sha256").digest("hex");',
+                  'process.send({kind:"development-worker-wire-begin-v1",requestId,frameId:0,bodyCount:0,metadataByteLength:0,metadataSha256:sha256});',
+                ]
+              : []),
+            mode === "extra-frame" ? "setInterval(() => {}, 3_600_000);" : "process.exit(1);",
+          ]),
+    ].join("\n");
+
+    await writeFile(fixture, fixtureSource);
+
+    const controller = new AbortController();
+    const abortReason = new Error("stop the original production worker transfer");
+    const progress = Promise.withResolvers<void>();
+    const originalSpawn = Bun.spawn;
+    const workerPath = await realpath(
+      resolve(import.meta.dir, "../../packages/tooling/dist/project-worker.js"),
+    );
+    const worker: { child?: ReturnType<typeof Bun.spawn> } = {};
+    let admittedHeader = false;
+    let admittedBodyHeader = false;
+    let headerCount = 0;
+    const spawnSpy = spyOn(Bun, "spawn").mockImplementation(((...args: unknown[]) => {
+      const [command, options] = args;
+
+      if (
+        !Array.isArray(command) ||
+        command[0] !== process.execPath ||
+        command.at(-1) !== workerPath ||
+        typeof options !== "object" ||
+        options === null ||
+        !("cwd" in options) ||
+        options.cwd !== resolve(root) ||
+        !("ipc" in options) ||
+        typeof options.ipc !== "function"
+      )
+        return Reflect.apply(originalSpawn, Bun, args);
+
+      const receive = options.ipc;
+      const fixtureCommand = [...command.slice(0, -1), fixture];
+
+      registerProductionProtocolControl(fixtureCommand, {
+        kind: mode,
+        directory: root,
+        source: fixtureSource,
+      });
+
+      const child = Reflect.apply(originalSpawn, Bun, [
+        fixtureCommand,
+        {
+          ...options,
+          ipc(message: unknown, sender: unknown) {
+            Reflect.apply(receive, undefined, [message, sender]);
+            if (typeof message !== "object" || message === null || !("kind" in message)) return;
+
+            if (message.kind === "development-worker-wire-begin-v1") {
+              admittedHeader = true;
+              headerCount++;
+
+              if (mode === "truncate" || (mode === "extra-frame" && headerCount === 2))
+                progress.resolve();
+            }
+
+            if (message.kind === "development-worker-wire-body-begin-v1") {
+              admittedBodyHeader = true;
+
+              if (mode === "abort-corrupt") controller.abort(abortReason);
+              if (mode === "abort" || mode === "abort-corrupt") progress.resolve();
+            }
+          },
+        },
+      ]) as ReturnType<typeof Bun.spawn>;
+
+      worker.child = child;
+
+      return child;
+    }) as typeof Bun.spawn);
+    const pending = buildInProjectProcess(root, false, controller.signal);
+
+    void pending.catch(() => undefined);
+
+    try {
+      if (partial) {
+        await Promise.race([progress.promise, pending]);
+        expect(admittedHeader).toBe(true);
+
+        if (mode === "abort") {
+          expect(admittedBodyHeader).toBe(true);
+          controller.abort(abortReason);
+        }
+
+        if (mode === "truncate") worker.child?.kill();
+
+        if (mode === "abort") await expect(pending).rejects.toBe(abortReason);
+        else if (mode === "truncate")
+          await expect(pending).rejects.toThrow(
+            "Production project worker disconnected before its response was complete",
+          );
+        else {
+          expect(admittedBodyHeader).toBe(true);
+          const failure: unknown = await pending.catch((error: unknown) => error);
+
+          expect(failure).toBeInstanceOf(AggregateError);
+
+          if (!(failure instanceof AggregateError)) throw new Error("Expected both failures");
+
+          expect(failure.cause).toBe(abortReason);
+          expect(failure.errors).toEqual([
+            abortReason,
+            expect.objectContaining({
+              message: "Development IPC body header crossed its frame or declared invalid bytes",
+            }),
+          ]);
+        }
+      } else if (mode === "extra-frame") {
+        await Promise.race([progress.promise, pending]);
+        expect(headerCount).toBe(2);
+        worker.child?.kill();
+
+        const failure: unknown = await pending.catch((error: unknown) => error);
+
+        expect(failure).toBeInstanceOf(AggregateError);
+
+        if (!(failure instanceof AggregateError))
+          throw new Error("Expected the retirement failure");
+
+        expect(failure.cause).toMatchObject({
+          name: "ProjectError",
+          message: "fixture ProjectError",
+        });
+        expect(failure.errors).toContainEqual(
+          expect.objectContaining({
+            message: "Development worker retired with unread validated IPC messages",
+          }),
+        );
+      } else if (mode === "project-error") {
+        await expect(pending).rejects.toMatchObject({
+          name: "ProjectError",
+          message: "fixture ProjectError",
+          diagnostics: [diagnostic],
+          watch,
+        });
+      } else {
+        const message =
+          mode === "raw-sender"
+            ? "Production build binary bodies must be sealed Blobs"
+            : mode === "binary-outside-assets"
+              ? "Production build binary body is outside its asset inventory"
+              : "Project worker diagnostic[0] has invalid fields";
+
+        await expect(pending).rejects.toThrow(message);
+        expect(admittedHeader).toBe(mode !== "raw-sender");
+      }
+
+      const child = worker.child;
+
+      if (!child) throw new Error("Expected the retained Bun fixture child");
+
+      expect(child.exitCode !== null || child.signalCode !== null).toBe(true);
+    } finally {
+      spawnSpy.mockRestore();
+      const child = worker.child;
+
+      if (child && child.exitCode === null && child.signalCode === null) child.kill();
+
+      await pending.catch(() => undefined);
+      await child?.exited;
+    }
+  },
+  60_000,
+);
+
+test("the project worker selector rejects a nonboolean build flag", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-production-worker-flag-"));
+
+  roots.push(root);
+
+  await expect(
+    runProjectWorker(root, {
+      kind: "build",
+      development: 0 as unknown as boolean,
+      requestId: crypto.randomUUID(),
+    }),
+  ).rejects.toThrow("A project worker build requires a boolean development flag");
 }, 60_000);

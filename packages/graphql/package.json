@@ -33,6 +33,15 @@
       },
       "import": "./dist/client.js",
       "default": "./dist/client.js"
+    },
+    "./browser-build": {
+      "types": "./dist/browser-build.d.ts",
+      "development": {
+        "import": "./dist/development/browser-build.js",
+        "default": "./dist/development/browser-build.js"
+      },
+      "import": "./dist/browser-build.js",
+      "default": "./dist/browser-build.js"
     }
   },
   "scripts": {
