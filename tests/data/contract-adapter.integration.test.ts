@@ -12,6 +12,7 @@ import {
   defineContract,
   observeQueryProgress,
   subscribe,
+  type OperationDefinition,
   type QueryStore,
   type StoreOptions,
 } from "aeolia";
@@ -33,7 +34,10 @@ import {
 import { createRuntimeRoot } from "../../packages/hesperia/src/runtime/dom.ts";
 import type { ValidationQueryView } from "../../packages/hesperia/src/data/types.ts";
 import { Owner, type RuntimeContext } from "../../packages/hesperia/src/runtime/owner.ts";
-import { createNativeOperationPolicy } from "../../packages/hesperia/src/validation/native-operation.ts";
+import {
+  createNativeOperationPolicy,
+  type NativeOperationPolicy,
+} from "../../packages/hesperia/src/validation/native-operation.ts";
 import type { StandardSchemaV1 } from "@standard-schema/spec";
 
 const owners: Owner[] = [];
@@ -1712,6 +1716,322 @@ test("adapted queries preserve option-shaped input and inputless options positio
     expect(fetched).toBe(input);
   } finally {
     owner.dispose();
+    graph.dispose();
+  }
+});
+
+test("projected validation preserves authored query arguments and branded options", async () => {
+  const fetched: unknown[] = [];
+  const lookup = createQuery({
+    name: "adapter.projected-validation-input",
+    key: (input: { readonly initial: string }) => input.initial,
+    fetch: async (input) => {
+      fetched.push(input);
+
+      return input.initial;
+    },
+  });
+  const inputless = createQuery<void, string, string>({
+    name: "adapter.projected-validation-inputless",
+    key: () => "inputless",
+    fetch: async () => "provider",
+  });
+  const contract = defineContract({
+    namespace: "adapter-projected-validation",
+    operations: { lookup, inputless },
+  });
+  const graph = createGraph({ contract });
+  const owner = makeOwner();
+  const seen: Array<{ readonly input: unknown; readonly options: unknown }> = [];
+  const schema: StandardSchemaV1<unknown, unknown> = {
+    "~standard": {
+      version: 1,
+      vendor: "projected-validation",
+      validate: (input) => ({
+        value:
+          input === undefined
+            ? undefined
+            : { initial: (input as { initial: string }).initial.toUpperCase() },
+      }),
+    },
+  };
+  const policy = createNativeOperationPolicy((envelope) => ({
+    input: (envelope as { input: unknown }).input,
+    schemas: { input: schema },
+    replace: (value) => value,
+  }));
+  const projection = {
+    projectCall(input: unknown, options: unknown) {
+      seen.push({ input, options });
+
+      return { input: { input }, options };
+    },
+  };
+  const policies = new Map<
+    Extract<OperationDefinition, { readonly kind: "query" | "mutation" }>,
+    NativeOperationPolicy
+  >([
+    [lookup, policy],
+    [inputless, policy],
+  ]);
+  const marker = markImportedApi(
+    graph,
+    contract,
+    (bound, bindOperation) => ({
+      lookup: bindOperation("lookup", projection) as typeof bound.lookup,
+      inputless: bindOperation("inputless", projection) as typeof bound.inputless,
+    }),
+    policies,
+  );
+
+  try {
+    const api = bindImported(owner, marker) as typeof marker;
+    const input = { initial: "payload" };
+    const lookupView = api.lookup(input);
+    const seeded = api.inputless(queryOptions({ initial: "seed" }));
+
+    expect(seen[0]?.input).toBe(input);
+    expect(seen[1]?.input).toBeUndefined();
+    expect((seen[1]?.options as { initial?: unknown } | undefined)?.initial).toBe("seed");
+    expect(seeded.value()).toBe("seed");
+    owner.commit();
+    await expect(lookupView.ready).resolves.toBe("PAYLOAD");
+    expect(fetched).toStrictEqual([{ initial: "PAYLOAD" }]);
+  } finally {
+    await owner.dispose();
+    graph.dispose();
+  }
+});
+
+test("a projected validated query can recover after its graph resets", async () => {
+  const requests: Array<{ resolve(value: string): void; reject(reason: unknown): void }> = [];
+  const lookup = createQuery({
+    name: "adapter.projected-validation-recovery",
+    key: (input: string) => input,
+    fetch: () => new Promise<string>((resolve, reject) => requests.push({ resolve, reject })),
+  });
+  const contract = defineContract({
+    namespace: "adapter-projected-recovery",
+    operations: { lookup },
+  });
+  const graph = createGraph({ contract });
+  const owner = makeOwner();
+  const policy = createNativeOperationPolicy((input) => ({
+    input,
+    schemas: {},
+    replace: (value) => value,
+  }));
+  const marker = markImportedApi(
+    graph,
+    contract,
+    (bound, bindOperation) => ({
+      lookup: bindOperation("lookup", {
+        projectCall(input, options, assertCurrent) {
+          return {
+            input,
+            options: new Proxy(options as object, {
+              get(target, property, receiver) {
+                const value = Reflect.get(target, property, receiver);
+
+                assertCurrent();
+                return value;
+              },
+            }),
+          };
+        },
+      }) as typeof bound.lookup,
+    }),
+    new Map([[lookup, policy]]),
+  );
+
+  try {
+    const api = bindImported(owner, marker) as typeof marker;
+    const view = api.lookup("same-key", {});
+
+    owner.commit();
+    expect(requests).toHaveLength(1);
+    requests[0]!.resolve("initial");
+    await expect(view.ready).resolves.toBe("initial");
+    await graph.reset();
+
+    const retry = view.revalidate();
+
+    expect(requests).toHaveLength(2);
+    const failure = new Error("post-reset failure");
+
+    requests[1]!.reject(failure);
+    await retry;
+    expect(view.status()).toBe("failed");
+    expect(view.error()).toBe(failure);
+    await expect(Promise.resolve(view)).rejects.toStrictEqual({ status: "failed", error: failure });
+    expect(requests).toHaveLength(3);
+    requests[2]!.resolve("recovered");
+    await expect(view.ready).resolves.toBe("recovered");
+  } finally {
+    for (const request of requests) request.resolve("cleanup");
+    await owner.dispose();
+    graph.dispose();
+  }
+});
+
+test("projected query admission stops when its key disposes the owner", async () => {
+  const backend = testBackend();
+  const lookup = createQuery({
+    name: "adapter.projected-key-disposal",
+    key: (input: { readonly key: string }) => input.key,
+    fetch: backend.respond<{ readonly key: string }, string>("adapter.projected-key-disposal"),
+  });
+  const contract = defineContract({ namespace: "adapter-projected-key", operations: { lookup } });
+  const graph = createGraph({ contract });
+  const owner = makeOwner();
+  let disposal: Promise<void> | undefined;
+  const policy = createNativeOperationPolicy((input) => ({
+    input,
+    schemas: {},
+    replace: (value) => value,
+  }));
+  const marker = markImportedApi(
+    graph,
+    contract,
+    (bound, bindOperation) => ({
+      lookup: bindOperation("lookup", {
+        projectCall(input, options) {
+          return { input, options };
+        },
+      }) as typeof bound.lookup,
+    }),
+    new Map([[lookup, policy]]),
+  );
+
+  try {
+    const api = bindImported(owner, marker) as typeof marker;
+
+    api.lookup({
+      get key() {
+        disposal = owner.dispose();
+
+        return "not dispatched";
+      },
+    });
+
+    expect(backend.calls).toHaveLength(0);
+    expect(disposal).toBeDefined();
+    await disposal;
+  } finally {
+    await owner.dispose();
+    graph.dispose();
+  }
+});
+
+test("query projection stops reading its result when the owner is disposed", async () => {
+  const backend = testBackend();
+  const lookup = createQuery({
+    name: "adapter.projected-disposal",
+    key: (input: string) => input,
+    fetch: backend.respond<string, string>("adapter.projected-disposal"),
+  });
+  const contract = defineContract({
+    namespace: "adapter-projected-disposal",
+    operations: { lookup },
+  });
+  const graph = createGraph({ contract });
+  const owner = makeOwner();
+  let inputReads = 0;
+  let disposal: Promise<void> | undefined;
+  const policy = createNativeOperationPolicy((input) => ({
+    input,
+    schemas: {},
+    replace: (value) => value,
+  }));
+  const marker = markImportedApi(
+    graph,
+    contract,
+    (bound, bindOperation) => ({
+      lookup: bindOperation("lookup", {
+        projectCall(input) {
+          return {
+            get options() {
+              disposal = owner.dispose();
+
+              return undefined;
+            },
+            get input() {
+              inputReads++;
+
+              return input;
+            },
+          };
+        },
+      }) as typeof bound.lookup,
+    }),
+    new Map([[lookup, policy]]),
+  );
+
+  try {
+    const api = bindImported(owner, marker) as typeof marker;
+
+    expect(() => api.lookup("not dispatched")).toThrow();
+    expect(inputReads).toBe(0);
+    expect(backend.calls).toHaveLength(0);
+    expect(disposal).toBeDefined();
+    await disposal;
+  } finally {
+    await owner.dispose();
+    graph.dispose();
+  }
+});
+
+test("projected mutation does not dispatch when reading optimistic options aborts its caller", async () => {
+  const backend = testBackend();
+  const mutate = createMutation({
+    name: "adapter.projected-mutation-abort",
+    run: backend.perform<string, string>("adapter.projected-mutation-abort"),
+    affects: [],
+  });
+  const contract = defineContract({
+    namespace: "adapter-projected-mutation",
+    operations: { mutate },
+  });
+  const graph = createGraph({ contract });
+  const owner = makeOwner();
+  const controller = new AbortController();
+  const reason = new Error("caller aborted while reading optimistic options");
+  const policy = createNativeOperationPolicy((input) => ({
+    input,
+    schemas: {},
+    replace: (value) => value,
+  }));
+  const marker = markImportedApi(
+    graph,
+    contract,
+    (bound, bindOperation) => ({
+      mutate: bindOperation("mutate", {
+        projectCall(input, options) {
+          return { input, options };
+        },
+      }) as typeof bound.mutate,
+    }),
+    new Map([[mutate, policy]]),
+  );
+
+  try {
+    const api = bindImported(owner, marker) as typeof marker;
+    const task = api.mutate();
+
+    owner.commit();
+    const run = task.run("payload", {
+      abortSignal: controller.signal,
+      get optimistic() {
+        controller.abort(reason);
+
+        return undefined;
+      },
+    });
+
+    await expect(run).rejects.toBe(reason);
+    expect(backend.calls).toHaveLength(0);
+  } finally {
+    await owner.dispose();
     graph.dispose();
   }
 });

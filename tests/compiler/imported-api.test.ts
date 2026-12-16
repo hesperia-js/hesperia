@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -7,6 +7,10 @@ import { pathToFileURL } from "node:url";
 import { Window, type HTMLButtonElement as HappyDOMHTMLButtonElement } from "happy-dom";
 import type { Component, Rendered } from "hesperia";
 import type { RouteTable } from "hesperia/routing";
+import type {
+  NativeValidationGate,
+  NativeValidationHarness,
+} from "./fixtures/applications/imported-api/src/validation";
 import { compile } from "../../packages/compiler/src/index.ts";
 import { ProjectError } from "../../packages/tooling/src/project.ts";
 import { buildInProjectProcess } from "../../packages/tooling/src/project-worker-client.ts";
@@ -465,6 +469,7 @@ test("a compiled Elysia client adapts real Treaty HTTP routes through owner-boun
     __hesperiaR16FailureReady?: Promise<
       { readonly state: "resolved" } | { readonly state: "rejected"; readonly error: unknown }
     >[];
+    __hesperiaR16Validation?: NativeValidationHarness;
   };
 
   const previousWindow = Reflect.get(globalThis, "window");
@@ -507,6 +512,11 @@ test("a compiled Elysia client adapts real Treaty HTTP routes through owner-boun
 
   const previousFailureReady = globalBridge.__hesperiaR16FailureReady;
 
+  const previousValidation = Object.getOwnPropertyDescriptor(
+    globalBridge,
+    "__hesperiaR16Validation",
+  );
+
   let serverModule:
     | {
         readonly app: {
@@ -520,6 +530,11 @@ test("a compiled Elysia client adapts real Treaty HTTP routes through owner-boun
         readonly pendingStarted: Promise<void>;
 
         waitForRequest(name: string): Promise<{ readonly name: string; readonly data: unknown }>;
+
+        waitForRequestCount(
+          name: string,
+          count: number,
+        ): Promise<readonly { readonly name: string; readonly data: unknown }[]>;
 
         releasePending(): void;
       }
@@ -543,6 +558,21 @@ test("a compiled Elysia client adapts real Treaty HTTP routes through owner-boun
       }
     | undefined;
 
+  let secondValidationMounted:
+    | {
+        dispose(reason?: unknown): void;
+
+        settled(): Promise<void>;
+      }
+    | undefined;
+
+  let awaitedValidationMounted:
+    | {
+        dispose(reason?: unknown): void;
+        settled(): Promise<void>;
+      }
+    | undefined;
+
   let browserWindow: Window | undefined;
 
   let testFailed = false;
@@ -551,8 +581,50 @@ test("a compiled Elysia client adapts real Treaty HTTP routes through owner-boun
 
   const cleanupErrors: unknown[] = [];
 
+  const validationGates: { release(): void }[] = [];
+
+  let standardSchemaLinked = false;
+
+  const makeValidationGate = (): NativeValidationGate & { release(): void } => {
+    let signalStart!: () => void;
+    let signalRelease!: () => void;
+    let started = false;
+
+    const gate: NativeValidationGate & { release(): void } = {
+      started: new Promise<void>((resolve) => {
+        signalStart = resolve;
+      }),
+      promise: new Promise<void>((resolve) => {
+        signalRelease = resolve;
+      }),
+      start() {
+        if (started) return;
+
+        started = true;
+        signalStart();
+      },
+      release() {
+        signalRelease();
+      },
+    };
+
+    validationGates.push(gate);
+
+    return gate;
+  };
+
   try {
     await linkFrameworkPackages(root, { elysia: true, eden: true, elysiaAdapter: true });
+
+    await mkdir(join(root, "node_modules/@standard-schema"), { recursive: true });
+
+    await symlink(
+      resolve(import.meta.dir, "../../node_modules/@standard-schema/spec"),
+      join(root, "node_modules/@standard-schema/spec"),
+      "junction",
+    );
+
+    standardSchemaLinked = true;
 
     await mkdir(dirname(serverFilename), { recursive: true });
 
@@ -572,11 +644,34 @@ test("a compiled Elysia client adapts real Treaty HTTP routes through owner-boun
     );
 
     await writeFile(
+      join(root, "src/validation.ts"),
+      await readFile(join(importedApiFixtures, "src/validation.ts"), "utf8"),
+    );
+
+    await writeFile(
+      join(root, "src/validation-probe.tsx"),
+      await readFile(join(importedApiFixtures, "src/validation-probe.tsx"), "utf8"),
+    );
+
+    await writeFile(
       clientFilename,
       `import { treaty } from "@elysia/eden";
 import type { App } from "./client-app";
 import { defineEdenEffect } from "@hesperia/elysia/effects";
-import { withAeolia } from "@hesperia/elysia/client";
+import { pathParameters, withAeolia } from "@hesperia/elysia/client";
+import {
+  alternateSearchInput,
+  alternateSearchOutput,
+  failingSaveOutput,
+  fileOutput,
+  nullableInput,
+  saveInput,
+  saveOutput,
+  searchInput,
+  searchOutput,
+  userInput,
+  userOutput,
+} from "./validation";
 
 const runtime = globalThis as typeof globalThis & {
   __hesperiaR16ServerUrl?: string;
@@ -598,6 +693,25 @@ const client = treaty<App, { readonly "x-global-head": string }>(runtime.__hespe
   onResponse(response) { runtime.__hesperiaR16ObserveResponse?.(response); },
 });
 export const api = withAeolia(client);
+export const perCallApi = withAeolia(client, { validation: {} });
+export const validatedApi = withAeolia(client, {
+  validation: {
+    "query-array": { get: { input: searchInput, output: searchOutput } },
+    nullable: { get: { input: nullableInput } },
+    save: { post: { input: saveInput, output: saveOutput } },
+    users: { [pathParameters]: { get: { input: userInput, output: userOutput } } },
+  },
+});
+export const aliasFromStaticApi = withAeolia(client, {
+  validation: {
+    files: { preview: { [pathParameters]: { get: { output: fileOutput } } } },
+  },
+});
+export const aliasFromCaptureApi = withAeolia(client, {
+  validation: {
+    files: { [pathParameters]: { preview: { [pathParameters]: { get: { output: fileOutput } } } } },
+  },
+});
 
 type IsAssignable<From, To> = [From] extends [To] ? true : false;
 type Equal<Left, Right> = IsAssignable<Left, Right> extends true
@@ -700,6 +814,99 @@ type _EmptyMutationRunAllowsNoRequest = Assert<
 type _SaveMutationRunStillRequiresRequest = AssertFalse<
   IsAssignable<[], Parameters<SaveTask["run"]>>
 >;
+
+function assertValidationAdapterTypes(
+  optionalOutput?: { readonly output?: typeof alternateSearchOutput },
+): void {
+  const defaultQuery = validatedApi["query-array"].get({ terms: ["cedar"] });
+  const defaultJoined: string | undefined = defaultQuery.value()?.joined;
+  void defaultJoined;
+  // @ts-expect-error The default input schema accepts its raw terms object.
+  validatedApi["query-array"].get("cedar");
+
+  const replacementOutput = validatedApi["query-array"].get(
+    { terms: ["cedar"] },
+    { validation: { output: alternateSearchOutput } },
+  );
+  const replacementTokens: readonly string[] | undefined = replacementOutput.value()?.tokens;
+  void replacementTokens;
+  // @ts-expect-error Replacing output validation removes the default joined result shape.
+  replacementOutput.value()?.joined;
+
+  const optionalReplacement = validatedApi["query-array"].get(
+    { terms: ["cedar"] },
+    { validation: optionalOutput },
+  );
+  const possibleResult:
+    | { readonly joined: string; readonly delivery: number }
+    | { readonly tokens: readonly string[]; readonly delivery: number }
+    | undefined = optionalReplacement.value();
+  void possibleResult;
+  // @ts-expect-error An optional replacement retains the possible default output.
+  const onlyTokens: { readonly tokens: readonly string[] } | undefined = optionalReplacement.value();
+  void onlyTokens;
+
+  const replacementInput = validatedApi["query-array"].get("cedar, maple", {
+    validation: { input: alternateSearchInput },
+  });
+  const replacementJoined: string | undefined = replacementInput.value()?.joined;
+  void replacementJoined;
+  // @ts-expect-error The replacement schema changes the raw caller domain to string.
+  validatedApi["query-array"].get({ terms: ["cedar"] }, {
+    validation: { input: alternateSearchInput },
+  });
+
+  const item = validatedApi.users({ id: "42" });
+  const user = item.get({ query: { sort: "latest" }, headers: { "x-tenant": "acme" } });
+  const display: string | undefined = user.value()?.display;
+  void display;
+  // @ts-expect-error A path-parameter route keeps its native required capture.
+  validatedApi.users({});
+
+  const omittedAlias = aliasFromCaptureApi.files.preview({ fileId: "notes" }).get();
+  const capturedAlias = aliasFromStaticApi.files({ version: "v1" }).preview({ fileId: "notes" }).get();
+  const omittedLabel: string | undefined = omittedAlias.value()?.label;
+  const capturedLabel: string | undefined = capturedAlias.value()?.label;
+  void omittedLabel;
+  void capturedLabel;
+  // @ts-expect-error An operation default applies through its other optional alias.
+  omittedAlias.value()?.fileId;
+  // @ts-expect-error The schema replaces the native output through either alias.
+  capturedAlias.value()?.fileId;
+
+  const nullable = validatedApi.nullable.get(undefined);
+  const nullResult: null | undefined = nullable.value();
+  void nullResult;
+  // @ts-expect-error This schema's raw caller domain is undefined.
+  validatedApi.nullable.get({});
+
+  const save = validatedApi.save.post();
+  const run = save.run({
+    body: { name: "tea" },
+    query: { source: "button" },
+    headers: { "x-save": "save" },
+  });
+  const exactRun: PromiseLike<{ readonly receipt: string }> = run;
+  const latestValue: unknown = save.value();
+  void exactRun;
+  void latestValue;
+  // @ts-expect-error A configurable mutation controller cannot type latest output to one profile.
+  save.value()?.receipt;
+  // @ts-expect-error This mutable latest-value accessor must not promise a schema-specific shape.
+  const invalidLatestValue: { readonly receipt: string } | undefined = save.value();
+  void invalidLatestValue;
+  const overrideRun = save.run(
+    {
+      body: { name: "tea" },
+      query: { source: "button" },
+      headers: { "x-save": "save" },
+    },
+    { validation: { output: failingSaveOutput } },
+  );
+  const exactOverrideRun: PromiseLike<{ readonly receipt: string }> = overrideRun;
+  void exactOverrideRun;
+}
+void assertValidationAdapterTypes;
 
 function assertNativeEffectHelperTypes(): void {
   const defineEffect = defineEdenEffect<App>();
@@ -869,6 +1076,8 @@ void assertNativeEffectHelperTypes;
     const emittedShell = (await import(pathToFileURL(shellPath).href)) as {
       readonly default: Component<{ children: Rendered }>;
       readonly Probe: Component<Record<string, never>>;
+      readonly ValidationProbe: Component<Record<string, never>>;
+      readonly ValidationAwaitCase: Component<Record<string, never>>;
       readonly bootstrapApplication: typeof import("hesperia/runtime").bootstrapApplication;
       readonly mount: typeof mount;
     };
@@ -914,6 +1123,31 @@ void assertNativeEffectHelperTypes;
 
     globalBridge.__hesperiaR16FailureReady = [];
 
+    const validationHarness: NativeValidationHarness = {
+      counts: {
+        searchInput: 0,
+        heldSearchInput: 0,
+        alternateSearchInput: 0,
+        searchOutput: 0,
+        alternateSearchOutput: 0,
+        heldSearchOutput: 0,
+        userInput: 0,
+        userOutput: 0,
+        nullableInput: 0,
+        saveInput: 0,
+        saveOutput: 0,
+      },
+      inputs: { search: [], nullable: [], save: [] },
+      gates: {},
+      initialReady: [],
+      aliasReady: [],
+      failNextSearchOutput: false,
+      queryViews: [],
+      saveRunSettled: false,
+    };
+
+    globalBridge.__hesperiaR16Validation = validationHarness;
+
     mounted = await emittedShell.bootstrapApplication(
       browserWindow as unknown as Parameters<
         typeof import("hesperia/runtime").bootstrapApplication
@@ -933,6 +1167,16 @@ void assertNativeEffectHelperTypes;
 
     secondMounted = emittedShell.mount(secondTarget as unknown as Element, emittedShell.Probe, {});
 
+    const secondValidationTarget = browserWindow.document.createElement("section");
+
+    browserWindow.document.body.append(secondValidationTarget);
+
+    secondValidationMounted = emittedShell.mount(
+      secondValidationTarget as unknown as Element,
+      emittedShell.ValidationProbe,
+      {},
+    );
+
     await Promise.all(initialResponseWaits);
 
     await Promise.all(globalBridge.__hesperiaR16InitialReady ?? []);
@@ -941,7 +1185,11 @@ void assertNativeEffectHelperTypes;
 
     const failureReadiness = await Promise.all(failureReadyPromises);
 
-    await Promise.all([mounted.settled(), secondMounted.settled()]);
+    await Promise.all([
+      mounted.settled(),
+      secondMounted.settled(),
+      secondValidationMounted.settled(),
+    ]);
 
     expect(browserWindow.document.querySelector("#user")?.textContent).toBe(
       "42|latest|R16_HEADER_SECRET_ALPHA",
@@ -1171,7 +1419,11 @@ void assertNativeEffectHelperTypes;
 
     await arrayRevalidateRun;
 
-    await Promise.all([mounted.settled(), secondMounted.settled()]);
+    await Promise.all([
+      mounted.settled(),
+      secondMounted.settled(),
+      secondValidationMounted.settled(),
+    ]);
 
     const revalidatedArrayRequests = serverModule!.requests.filter(
       ({ name }) => name === "query-array",
@@ -1279,6 +1531,299 @@ void assertNativeEffectHelperTypes;
       expect(key).not.toContain("v1");
     }
 
+    const validationStartButtons = [
+      ...browserWindow.document.querySelectorAll<HappyDOMHTMLButtonElement>(
+        "[data-validation-start]",
+      ),
+    ];
+
+    expect(validationStartButtons).toHaveLength(2);
+
+    for (const button of validationStartButtons) button.click();
+
+    await Promise.all(validationHarness.initialReady.splice(0));
+
+    await Promise.all([
+      mounted.settled(),
+      secondMounted.settled(),
+      secondValidationMounted.settled(),
+    ]);
+
+    expect(browserWindow.document.querySelector("#validated-array")?.textContent).toMatch(
+      /^cedar\|maple\|\d+$/u,
+    );
+
+    expect(browserWindow.document.querySelector("#validated-same-pair")?.textContent).toBe(
+      browserWindow.document.querySelector("#validated-array")?.textContent,
+    );
+
+    expect(
+      browserWindow.document.querySelector("#validated-alternate-output")?.textContent,
+    ).toMatch(/^CEDAR\|MAPLE\|\d+$/u);
+
+    expect(browserWindow.document.querySelector("#validated-alternate-input")?.textContent).toMatch(
+      /^cedar\|maple\|\d+$/u,
+    );
+
+    expect(browserWindow.document.querySelector("#validated-user")?.textContent).toBe(
+      "42|latest|R16_VALIDATED_TENANT",
+    );
+
+    expect(browserWindow.document.querySelector("#validated-nullable")?.textContent).toBe("null");
+
+    expect(validationHarness.inputs.nullable).toContain(undefined);
+
+    expect(validationHarness.counts.alternateSearchInput).toBeGreaterThan(0);
+
+    expect(validationHarness.counts.alternateSearchOutput).toBeGreaterThan(0);
+
+    expect(validationHarness.counts.userInput).toBeGreaterThan(0);
+
+    expect(validationHarness.counts.userOutput).toBeGreaterThan(0);
+
+    expect(validationHarness.inputs.search).toContainEqual({
+      terms: [" cedar ", "maple"],
+    });
+
+    const validationViews = validationHarness.queryViews as {
+      readonly key: unknown;
+      value(): unknown;
+      error(): unknown;
+      revalidate(): PromiseLike<void>;
+    }[];
+
+    expect(validationViews).toHaveLength(12);
+
+    expect(validationViews[0]!.key).toBe(validationViews[1]!.key);
+
+    expect(validationViews[0]!.key).toBe(validationViews[6]!.key);
+
+    expect(validationViews[2]!.key).not.toBe(validationViews[0]!.key);
+
+    expect(validationViews[3]!.key).not.toBe(validationViews[0]!.key);
+
+    const validatedArrayRequests = serverModule!.requests.filter(
+      ({ name }) => name === "query-array",
+    );
+
+    expect(validatedArrayRequests).toHaveLength(6);
+
+    expect(validatedArrayRequests.slice(3).map(({ data }) => data)).toContainEqual(
+      expect.objectContaining({ values: ["cedar", "maple"] }),
+    );
+
+    expect(requests.filter(({ path }) => path === "/query-array")).toHaveLength(6);
+
+    const validatedUserRequests = serverModule!.requests.filter(({ name }) => name === "users");
+
+    expect(validatedUserRequests).toHaveLength(3);
+
+    expect(validatedUserRequests.map(({ data }) => data)).toContainEqual({
+      id: "42",
+      sort: "latest",
+      tenant: "R16_VALIDATED_TENANT",
+    });
+
+    expect(serverModule!.requests.filter(({ name }) => name === "nullable")).toHaveLength(2);
+
+    const awaitedInputGate = makeValidationGate();
+    const awaitedTarget = browserWindow.document.createElement("section");
+    const beforeAwaitedRequests = serverModule!.requests.filter(
+      ({ name }) => name === "query-array",
+    ).length;
+
+    validationHarness.gates.heldSearchInput = awaitedInputGate;
+    browserWindow.document.body.append(awaitedTarget);
+
+    awaitedValidationMounted = emittedShell.mount(
+      awaitedTarget as unknown as Element,
+      emittedShell.ValidationAwaitCase,
+      {},
+    );
+
+    await awaitedInputGate.started;
+
+    const awaitedView = validationHarness.awaitedView as {
+      readonly graph: unknown;
+      readonly key: unknown;
+      readonly source: unknown;
+      status(): string;
+      value(): unknown;
+      set(value: unknown): void;
+      update(next: (value: unknown) => unknown): void;
+      revalidate(): Promise<void>;
+    };
+
+    expect(awaitedView.graph).toBeDefined();
+    expect(awaitedView.key).toBeUndefined();
+    expect(awaitedView.source).toBeUndefined();
+    expect(awaitedView.status()).toBe("validating");
+    expect(awaitedView.value()).toBeUndefined();
+    expect(typeof awaitedView.set).toBe("function");
+    expect(typeof awaitedView.update).toBe("function");
+    expect(typeof awaitedView.revalidate).toBe("function");
+    expect(() => awaitedView.set({ joined: "local", delivery: 0 })).toThrow(TypeError);
+    expect(() => awaitedView.update(() => ({ joined: "local", delivery: 0 }))).toThrow(TypeError);
+    expect(() => awaitedView.revalidate()).toThrow(TypeError);
+    expect(serverModule!.requests.filter(({ name }) => name === "query-array")).toHaveLength(
+      beforeAwaitedRequests,
+    );
+
+    awaitedInputGate.release();
+
+    await awaitedValidationMounted.settled();
+
+    expect(awaitedTarget.querySelector("#validated-awaited")?.textContent).toBe("ash");
+    expect(awaitedView.key).toBeDefined();
+    expect(awaitedView.source).toBeDefined();
+    expect(serverModule!.requests.filter(({ name }) => name === "query-array")).toHaveLength(
+      beforeAwaitedRequests + 1,
+    );
+
+    const lateInputGate = makeValidationGate();
+    const lateInputController = new AbortController();
+    const lateInputReason = new Error("cancel validated query before acquisition");
+
+    validationHarness.gates.heldSearchInput = lateInputGate;
+    validationHarness.lateInputSignal = lateInputController.signal;
+
+    const beforeLateInputRequests = serverModule!.requests.filter(
+      ({ name }) => name === "query-array",
+    ).length;
+
+    browserWindow.document
+      .querySelector<HappyDOMHTMLButtonElement>("[data-validation-late-input]")!
+      .click();
+
+    await lateInputGate.started;
+
+    const lateInputOptions = validationHarness.lateInputOptions;
+
+    if (lateInputOptions === undefined)
+      throw new Error("The configured query did not retain its authored options.");
+
+    expect(Object.hasOwn(lateInputOptions, "abortSignal")).toBe(false);
+    expect(Object.hasOwn(lateInputOptions, "validation")).toBe(true);
+    expect(Object.isFrozen(lateInputOptions)).toBe(true);
+    expect(lateInputOptions.signalReads).toBeGreaterThan(0);
+    expect(lateInputOptions.abortSignal).toBe(lateInputController.signal);
+    expect(lateInputOptions.validation).toBeDefined();
+
+    expect(serverModule!.requests.filter(({ name }) => name === "query-array")).toHaveLength(
+      beforeLateInputRequests,
+    );
+
+    lateInputController.abort(lateInputReason);
+    lateInputGate.release();
+
+    const lateInputRun = validationHarness.lateInputResult;
+
+    if (lateInputRun === undefined)
+      throw new Error("The caller-cancelled validation query did not retain readiness.");
+
+    const lateInputOutcome = await lateInputRun;
+
+    expect(lateInputOutcome?.state).toBe("rejected");
+
+    if (lateInputOutcome.state !== "rejected")
+      throw new Error("The caller-cancelled input validation unexpectedly succeeded.");
+
+    expect(lateInputOutcome.error).toBe(lateInputReason);
+
+    expect(serverModule!.requests.filter(({ name }) => name === "query-array")).toHaveLength(
+      beforeLateInputRequests,
+    );
+
+    const proxyInputGate = makeValidationGate();
+    const proxyBacking = new AbortController();
+    const proxyExposed = new AbortController();
+    const proxyReason = new Error("proxy-exposed caller signal");
+
+    validationHarness.gates.heldSearchInput = proxyInputGate;
+    validationHarness.proxyBackingSignal = proxyBacking.signal;
+    validationHarness.proxyInputSignal = proxyExposed.signal;
+    browserWindow.document
+      .querySelector<HappyDOMHTMLButtonElement>("[data-validation-proxy-input]")!
+      .click();
+    await proxyInputGate.started;
+    proxyExposed.abort(proxyReason);
+    proxyInputGate.release();
+
+    const proxyInputResult = validationHarness.proxyInputResult;
+
+    if (!proxyInputResult) throw new Error("The proxy validation query did not retain readiness.");
+
+    const proxyInputOutcome = await proxyInputResult;
+
+    expect(proxyInputOutcome.state).toBe("rejected");
+
+    if (proxyInputOutcome.state !== "rejected")
+      throw new Error("The proxy-exposed caller signal did not cancel validation.");
+
+    expect(proxyInputOutcome.error).toBe(proxyReason);
+    expect(proxyBacking.signal.aborted).toBe(false);
+    expect(serverModule!.requests.filter(({ name }) => name === "query-array")).toHaveLength(
+      beforeLateInputRequests,
+    );
+
+    const heldOutputGate = makeValidationGate();
+
+    validationHarness.gates.heldSearchOutput = heldOutputGate;
+
+    const heldOutputRequests = beforeLateInputRequests + 1;
+
+    browserWindow.document
+      .querySelector<HappyDOMHTMLButtonElement>("[data-validation-held-output]")!
+      .click();
+
+    await serverModule!.waitForRequestCount("query-array", heldOutputRequests);
+
+    await heldOutputGate.started;
+
+    const heldOutputView = validationViews[validationViews.length - 1]!;
+
+    expect(heldOutputView.value()).toBeUndefined();
+
+    heldOutputGate.release();
+
+    const heldOutputRun = validationHarness.heldOutputRun;
+
+    if (heldOutputRun === undefined)
+      throw new Error("The held output validation query did not retain readiness.");
+
+    await heldOutputRun;
+
+    await Promise.all([mounted.settled(), secondValidationMounted.settled()]);
+
+    expect(browserWindow.document.querySelector("#validated-held-output")?.textContent).toMatch(
+      /^alder\|\d+$/u,
+    );
+
+    const committedBeforeFailedRefresh = validationViews[0]!.value();
+
+    validationHarness.failNextSearchOutput = true;
+
+    const failedRefreshRequestCount = heldOutputRequests + 1;
+
+    browserWindow.document
+      .querySelector<HappyDOMHTMLButtonElement>("[data-validation-revalidate]")!
+      .click();
+
+    await serverModule!.waitForRequestCount("query-array", failedRefreshRequestCount);
+
+    const searchRevalidateRun = validationHarness.searchRevalidateRun;
+
+    if (searchRevalidateRun === undefined)
+      throw new Error("The failed refresh did not retain its completion.");
+
+    await searchRevalidateRun;
+
+    await Promise.all([mounted.settled(), secondValidationMounted.settled()]);
+
+    expect(validationViews[0]!.value()).toStrictEqual(committedBeforeFailedRefresh);
+
+    expect(validationViews[0]!.error()).toBeInstanceOf(Error);
+
     expect(serverModule!.requests.filter(({ name }) => name === "preview-refresh")).toHaveLength(0);
 
     const previewRefreshResponse = waitForResponse("/preview-refresh");
@@ -1329,6 +1874,29 @@ void assertNativeEffectHelperTypes;
 
     expect(secondTarget.querySelector("#optional-present-title")?.textContent).toBe("before");
 
+    browserWindow.document
+      .querySelector<HappyDOMHTMLButtonElement>("[data-validation-aliases]")!
+      .click();
+
+    await Promise.all(validationHarness.aliasReady.splice(0));
+    await mounted.settled();
+
+    expect(browserWindow.document.querySelector("#validated-aliases")?.textContent).toBe(
+      [
+        "omitted|notes|after|/files/preview/notes",
+        "v1|notes|after|/files/v1/preview/notes",
+        "omitted|notes|after|/files/preview/notes",
+        "v1|notes|after|/files/v1/preview/notes",
+      ].join(";"),
+    );
+
+    expect(serverModule!.requests.filter(({ name }) => name === "optional")).toHaveLength(7);
+
+    expect(browserWindow.document.querySelector("#validated-prototype-route")?.textContent).toBe(
+      "constructor",
+    );
+    expect(serverModule!.requests.filter(({ name }) => name === "prototype-route")).toHaveLength(1);
+
     const saveResponse = waitForResponse("/save");
 
     const saveRequest = serverModule!.waitForRequest("save");
@@ -1356,6 +1924,139 @@ void assertNativeEffectHelperTypes;
     expect(browserWindow.document.querySelector("#saved")?.textContent).toBe("tea");
 
     expect(saveAbortController.signal.aborted).toBe(false);
+
+    const saveInputGate = makeValidationGate();
+    const saveOutputGate = makeValidationGate();
+    const validatedSaveController = new AbortController();
+
+    validationHarness.gates.saveInput = saveInputGate;
+    validationHarness.gates.saveOutput = saveOutputGate;
+    validationHarness.saveSignal = validatedSaveController.signal;
+
+    browserWindow.document
+      .querySelector<HappyDOMHTMLButtonElement>("[data-validation-save]")!
+      .click();
+
+    const exactSaveRun = validationHarness.saveRun;
+
+    expect(exactSaveRun).toBeDefined();
+
+    if (exactSaveRun === undefined)
+      throw new Error("The compiled mutation did not retain its actual TaskRun.");
+
+    await Promise.race([
+      saveInputGate.started,
+      Promise.resolve(exactSaveRun).then(() => {
+        throw new Error("The validated mutation settled before its input validation gate started.");
+      }),
+    ]);
+
+    const validatedSaveOptions = validationHarness.saveOptions;
+
+    if (validatedSaveOptions === undefined)
+      throw new Error("The configured mutation did not retain its authored options.");
+
+    expect(Object.hasOwn(validatedSaveOptions, "abortSignal")).toBe(false);
+    expect(Object.hasOwn(validatedSaveOptions, "validation")).toBe(true);
+    expect(Object.isFrozen(validatedSaveOptions)).toBe(true);
+    expect(validatedSaveOptions.signalReads).toBeGreaterThan(0);
+    expect(validatedSaveOptions.abortSignal).toBe(validatedSaveController.signal);
+    expect(validatedSaveOptions.validation).toBeDefined();
+
+    expect(serverModule!.requests.filter(({ name }) => name === "save")).toHaveLength(1);
+
+    expect(validationHarness.saveRunSettled).toBe(false);
+
+    saveInputGate.release();
+
+    await serverModule!.waitForRequestCount("save", 2);
+
+    await saveOutputGate.started;
+
+    expect(serverModule!.requests.filter(({ name }) => name === "save")[1]?.data).toStrictEqual({
+      body: { name: "validated tea" },
+      query: { source: "button" },
+      saveHeader: "save-validated",
+    });
+
+    expect(browserWindow.document.querySelector("#validated-receipt")?.textContent).toBe("pending");
+
+    expect(validationHarness.saveRunSettled).toBe(false);
+
+    saveOutputGate.release();
+
+    const exactSaveResult = await exactSaveRun;
+
+    const savePublication = validationHarness.saveRunPublished;
+
+    expect(savePublication).toBeDefined();
+
+    if (savePublication === undefined)
+      throw new Error("The configured TaskRun did not publish its authored state result.");
+
+    await savePublication;
+
+    await mounted.settled();
+
+    expect(exactSaveResult).toStrictEqual({
+      receipt: "validated tea|button|save-validated",
+    });
+
+    expect(browserWindow.document.querySelector("#validated-receipt")?.textContent).toBe(
+      "validated tea|button|save-validated",
+    );
+
+    expect(validationHarness.publishedReceipt).toBe("validated tea|button|save-validated");
+
+    expect(validationHarness.saveRunSettled).toBe(true);
+    expect(validatedSaveController.signal.aborted).toBe(false);
+
+    expect(validationHarness.inputs.save).toContainEqual({
+      body: { name: " validated tea " },
+      query: { source: "button" },
+      headers: { "x-save": "save-validated" },
+    });
+
+    const committedReceipt =
+      browserWindow.document.querySelector("#validated-receipt")?.textContent;
+
+    browserWindow.document
+      .querySelector<HappyDOMHTMLButtonElement>("[data-validation-save-failure]")!
+      .click();
+
+    await serverModule!.waitForRequestCount("save", 3);
+
+    const failedSaveRun = validationHarness.saveFailureRun;
+
+    if (failedSaveRun === undefined)
+      throw new Error("The failed mutation did not retain its TaskRun outcome.");
+
+    const failedSaveOutcome = await failedSaveRun;
+
+    await mounted.settled();
+
+    expect(failedSaveOutcome?.state).toBe("rejected");
+
+    if (failedSaveOutcome?.state !== "rejected")
+      throw new Error("A rejected native save result unexpectedly fulfilled its TaskRun.");
+
+    expect(failedSaveOutcome.error).toBeInstanceOf(Error);
+
+    expect(validationHarness.saveFailureStatus).toBe("failure");
+
+    expect(browserWindow.document.querySelector("#validated-failure-status")?.textContent).toBe(
+      "failure",
+    );
+
+    expect(browserWindow.document.querySelector("#validated-receipt")?.textContent).toBe(
+      committedReceipt,
+    );
+
+    expect(serverModule!.requests.filter(({ name }) => name === "save")[2]?.data).toStrictEqual({
+      body: { name: "rejected tea" },
+      query: { source: "failure" },
+      saveHeader: "save-failure",
+    });
 
     const searchResponse = waitForResponse("/custom");
 
@@ -1574,6 +2275,42 @@ void assertNativeEffectHelperTypes;
     expect(countGuardedFetches()).toBe(0);
     expect(countGuardedRequests()).toBe(0);
 
+    secondValidationTarget
+      .querySelector<HappyDOMHTMLButtonElement>("[data-validation-proxy-seed]")!
+      .click();
+    expect(validationHarness.proxySeedValue).toBe("exposed seed");
+    expect(validationHarness.proxySeedReady).toBeDefined();
+    await validationHarness.proxySeedReady;
+
+    const beforeRevokedSchemaRequests = serverModule!.requests.filter(
+      ({ name }) => name === "query-array",
+    ).length;
+
+    let schemaDisposalReturned = false;
+
+    validationHarness.revokeOnSchemaInput = () => {
+      secondValidationMounted!.dispose();
+      schemaDisposalReturned = true;
+    };
+    secondValidationTarget
+      .querySelector<HappyDOMHTMLButtonElement>("[data-validation-revoked-schema]")!
+      .click();
+    expect(schemaDisposalReturned).toBe(true);
+    expect(validationHarness.revokedSchemaError).toMatchObject({
+      name: "RenderFault",
+      kind: "disposed",
+    });
+    expect(validationHarness.revokedSchemaOutputReads ?? 0).toBe(0);
+    expect(serverModule!.requests.filter(({ name }) => name === "query-array")).toHaveLength(
+      beforeRevokedSchemaRequests,
+    );
+
+    awaitedValidationMounted.dispose();
+
+    secondValidationMounted = undefined;
+
+    awaitedValidationMounted = undefined;
+
     await serverModule!.app.stop(true);
 
     listenerStarted = false;
@@ -1597,15 +2334,28 @@ void assertNativeEffectHelperTypes;
     };
 
     try {
+      for (const gate of validationGates) await attemptCleanup(() => gate.release());
+
       await attemptCleanup(() => serverModule?.releasePending());
 
       await attemptCleanup(() => mounted?.dispose(new Error("Elysia adapter test cleanup")));
 
       await attemptCleanup(() => secondMounted?.dispose(new Error("Elysia adapter test cleanup")));
 
+      await attemptCleanup(() =>
+        secondValidationMounted?.dispose(new Error("Elysia adapter test cleanup")),
+      );
+
+      await attemptCleanup(() =>
+        awaitedValidationMounted?.dispose(new Error("Elysia adapter test cleanup")),
+      );
+
       if (serverModule && listenerStarted) await attemptCleanup(() => serverModule!.app.stop(true));
 
       await attemptCleanup(() => browserWindow?.close());
+
+      if (standardSchemaLinked)
+        await attemptCleanup(() => unlink(join(root, "node_modules/@standard-schema/spec")));
 
       await attemptCleanup(() => unlinkFrameworkPackages(root));
 
@@ -1724,6 +2474,11 @@ void assertNativeEffectHelperTypes;
         if (previousFailureReady === undefined) delete globalBridge.__hesperiaR16FailureReady;
         else globalBridge.__hesperiaR16FailureReady = previousFailureReady;
       });
+
+      restore(() => {
+        if (previousValidation === undefined) delete globalBridge.__hesperiaR16Validation;
+        else Object.defineProperty(globalBridge, "__hesperiaR16Validation", previousValidation);
+      });
     }
   }
 
@@ -1838,6 +2593,53 @@ export const otherApp = new Elysia().get("/association-proof", () => ({ value: "
 
   const serverTypeSource = `export type App = typeof import("./server").app;\n`;
 
+  const aliasServerSource = `import { Elysia } from "elysia";
+export const app = new Elysia()
+  .get("/files/:version?/preview/:fileId", () => ({ value: "native" as const }));
+export const otherApp = new Elysia()
+  .get("/files/:version/preview/:fileId", () => ({ value: "native" as const }))
+  .get("/files/preview/:fileId", () => ({ value: "native" as const }));
+`;
+
+  const aliasClientSource = `import { treaty } from "@elysia/eden";
+import { pathParameters, withAeolia } from "@hesperia/elysia/client";
+type App = typeof import("./server").app;
+type OtherApp = typeof import("./server").otherApp;
+type Schema<Output> = {
+  readonly "~standard": {
+    readonly version: 1;
+    readonly vendor: string;
+    readonly types?: { readonly input: unknown; readonly output: Output };
+    readonly validate: (value: unknown) => { readonly value: Output };
+  };
+};
+function outputSchema<Output>(value: Output): Schema<Output> {
+  return { "~standard": { version: 1, vendor: "alias-association", validate: () => ({ value }) } };
+}
+const staticOutput = outputSchema({ staticResult: "static" as const });
+const captureOutput = outputSchema({ captureResult: 7 as const });
+const nativeA = treaty<App>("http://127.0.0.1:1");
+const nativeB = treaty<OtherApp>("http://127.0.0.1:1");
+type Assert<Value extends true> = Value;
+type IsAssignable<From, To> = [From] extends [To] ? true : false;
+type _NativeAAlsoFitsB = Assert<IsAssignable<typeof nativeA, typeof nativeB>>;
+type _NativeBAlsoFitsA = Assert<IsAssignable<typeof nativeB, typeof nativeA>>;
+`;
+
+  const staticAliasShell = `import { api } from "./src/client";
+export default function App() {
+  const omitted = api.files.preview({ fileId: "notes" }).get();
+  const captured = api.files({ version: "v1" }).preview({ fileId: "notes" }).get();
+  const omittedResult: "static" | undefined = omitted.value()?.staticResult;
+  const capturedResult: "static" | undefined = captured.value()?.staticResult;
+  // @ts-expect-error The same operation default replaces native output through the omitted alias.
+  omitted.value()?.value;
+  // @ts-expect-error The same operation default replaces native output through the captured alias.
+  captured.value()?.value;
+  return <html><head></head><body><output>{omittedResult}:{capturedResult}</output></body></html>;
+}
+`;
+
   const consumedShell = `import { api } from "./src/client";
 export default function App() {
   const result = api["association-proof"].get();
@@ -1852,7 +2654,74 @@ export default function App() {
     readonly shell: string;
     readonly succeeds: boolean;
     readonly diagnostic?: string;
+    readonly serverSource?: string;
+    readonly appExport?: string;
   }[] = [
+    {
+      name: "one optional route applies an omitted-alias default through both native call forms",
+      serverSource: aliasServerSource,
+      client: `${aliasClientSource}
+export const api = withAeolia(nativeA, {
+  validation: { files: { preview: { [pathParameters]: { get: { output: staticOutput } } } } },
+});
+`,
+      extraFiles: {},
+      shell: staticAliasShell,
+      succeeds: true,
+    },
+    {
+      name: "one optional route applies a captured-alias default through both native call forms",
+      serverSource: aliasServerSource,
+      client: `${aliasClientSource}
+export const api = withAeolia(nativeA, {
+  validation: { files: { [pathParameters]: { preview: { [pathParameters]: { get: { output: staticOutput } } } } } },
+});
+`,
+      extraFiles: {},
+      shell: staticAliasShell,
+      succeeds: true,
+    },
+    {
+      name: "distinct required and static routes retain distinct defaults despite matching native client shapes",
+      serverSource: aliasServerSource,
+      appExport: "otherApp",
+      client: `${aliasClientSource}
+export const api = withAeolia(nativeB, {
+  validation: { files: {
+    preview: { [pathParameters]: { get: { output: staticOutput } } },
+    [pathParameters]: { preview: { [pathParameters]: { get: { output: captureOutput } } } },
+  } },
+});
+`,
+      extraFiles: {},
+      shell: `import { api } from "./src/client";
+export default function App() {
+  const omitted = api.files.preview({ fileId: "notes" }).get();
+  const captured = api.files({ version: "v1" }).preview({ fileId: "notes" }).get();
+  const staticResult: "static" | undefined = omitted.value()?.staticResult;
+  const captureResult: 7 | undefined = captured.value()?.captureResult;
+  // @ts-expect-error The static route retains its own operation default.
+  omitted.value()?.captureResult;
+  // @ts-expect-error The required route retains its separate operation default.
+  captured.value()?.staticResult;
+  return <html><head></head><body><output>{staticResult}:{captureResult}</output></body></html>;
+}
+`,
+      succeeds: true,
+    },
+    {
+      name: "matching native client shapes do not bypass the configured App symbol check for defaults",
+      serverSource: aliasServerSource,
+      client: `${aliasClientSource}
+export const api = withAeolia(nativeB, {
+  validation: { files: { preview: { [pathParameters]: { get: { output: staticOutput } } } } },
+});
+`,
+      extraFiles: {},
+      shell: staticAliasShell,
+      succeeds: false,
+      diagnostic: "App type does not resolve to the configured server export",
+    },
     {
       name: "direct, aliased, namespace, and multiple clients preserve the configured App identity",
       client: `import { treaty as makeTreaty } from "@elysia/eden";
@@ -2021,11 +2890,11 @@ export const api = withAeolia(client);
           join(root, "hesperia.config.ts"),
           `import { defineConfig } from "@hesperia/tooling";
 import { elysia } from "@hesperia/elysia";
-export default defineConfig({ target: { version: 1, runtime: "browser", profile: "static" }, plugins: [elysia({ serverModule: "./src/server.ts", appExport: "app" })] });
+export default defineConfig({ target: { version: 1, runtime: "browser", profile: "static" }, plugins: [elysia({ serverModule: "./src/server.ts", appExport: ${JSON.stringify(scenario.appExport ?? "app")} })] });
 `,
         );
 
-        await writeFile(join(sourceDirectory, "server.ts"), serverSource);
+        await writeFile(join(sourceDirectory, "server.ts"), scenario.serverSource ?? serverSource);
 
         const optionalFiles = ["server-app.ts", "app-type.ts", "factory.ts"];
 

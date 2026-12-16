@@ -1,5 +1,10 @@
 import { fileURLToPath } from "node:url";
-import type { Plugin, PluginProjectDeclaration } from "@hesperia/tooling/project-service";
+import { dirname, isAbsolute, relative, resolve } from "node:path";
+import type {
+  Plugin,
+  PluginProjectDeclaration,
+  PluginResolvedProjectDeclaration,
+} from "@hesperia/tooling/project-service";
 import {
   analyzeConfiguredApp,
   appRoutesModuleId,
@@ -50,6 +55,23 @@ export function configuredElysiaProjectPlugin(
     code: effectsDeclarationCode,
     origin: declaration.origin,
   };
+  const associationDeclaration: PluginResolvedProjectDeclaration = {
+    id: `${appRoutesModuleId}/association`,
+    origin: declaration.origin,
+    resolveCode({ root, filename }) {
+      const serverFilename = resolve(root, binding.serverModule);
+      const path = relative(dirname(filename), serverFilename).replaceAll("\\", "/");
+      const specifier = path.startsWith(".") || isAbsolute(path) ? path : `./${path}`;
+
+      return `import "@hesperia/elysia/client";
+declare module "@hesperia/elysia/client" {
+  interface ConfiguredElysiaAppAssociation {
+    readonly routes: (typeof import(${JSON.stringify(specifier)}))[${JSON.stringify(binding.serverExport)}]["~Routes"];
+  }
+}
+`;
+    },
+  };
 
   return {
     name: "@hesperia/elysia",
@@ -57,7 +79,7 @@ export function configuredElysiaProjectPlugin(
       binding.serverModule,
       ...(binding.clientEffectsModule !== undefined ? [binding.clientEffectsModule] : []),
     ],
-    projectDeclarations: [declaration, effectsDeclaration],
+    projectDeclarations: [declaration, effectsDeclaration, associationDeclaration],
 
     async analyzeProject(input) {
       const analysis = await analyzeConfiguredApp(input, binding);
