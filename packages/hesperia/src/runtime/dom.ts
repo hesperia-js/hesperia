@@ -6,6 +6,7 @@ import {
   installTemplateCreationDocument,
   isDocumentOwner,
   ownerCreationDocument,
+  removeNativeTableChild,
   RenderFault,
   runComponentBody,
   runRenderContext,
@@ -4009,7 +4010,7 @@ function materializeNativeTableLayout(state: NativeTableLayoutState): void {
 
     for (const wrapper of state.wrappers.values()) {
       while (wrapper.firstChild) {
-        wrapper.removeChild(wrapper.firstChild);
+        removeNativeTableChild(context, wrapper, wrapper.firstChild);
         if (!tableIsCurrent()) return;
       }
     }

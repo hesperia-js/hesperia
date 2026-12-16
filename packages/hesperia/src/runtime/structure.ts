@@ -1050,7 +1050,7 @@ export function runtimeRegion<Handle, Output, Context extends RuntimeServices>(
               throw error;
             }
 
-            if (revision !== reconciliationRevision) {
+            if (revision !== reconciliationRevision || (planned && !owner.isDispatchEligible())) {
               discardNewEntries();
               return;
             }

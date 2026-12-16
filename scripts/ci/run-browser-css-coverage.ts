@@ -513,7 +513,7 @@ function readBrowserRunArtifacts(options: {
       }
 
       const expectedStylePath = canonicalPath(
-        realpathSync(resolve(repoPath, "packages/hesperia/dist/runtime/style.js")),
+        realpathSync(resolve(repoPath, "packages/hesperia/dist/development/runtime/style.js")),
       );
 
       if (!buildPaths.some((record) => canonicalPath(record.realPath) === expectedStylePath)) {

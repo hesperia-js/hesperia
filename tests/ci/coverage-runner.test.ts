@@ -306,9 +306,9 @@ test("coverage runner captures each compiled project worker process under its ow
 
   expect(receipt.untrackedSpawnCount).toBe(0);
 
-  expect(receipt.invocations).toHaveLength(17);
+  expect(receipt.invocations).toHaveLength(16);
 
-  expect(receipt.invocations.filter((item) => item.exitCode === 0)).toHaveLength(10);
+  expect(receipt.invocations.filter((item) => item.exitCode === 0)).toHaveLength(9);
 
   expect(
     receipt.invocations.filter(

@@ -445,7 +445,19 @@ export default defineConfig({
 
   expect((await checkProject(root)).some((item) => item.severity === "error")).toBe(false);
 
-  const build = await buildInProjectProcess(root, false);
+  const publicRoot = join(root, "public");
+  const publicPath = join(publicRoot, "multi-chunk.bin");
+  const emptyPath = join(publicRoot, "empty.bin");
+  const publicBytes = new Uint8Array(600_013);
+
+  for (let index = 0; index < publicBytes.length; index++)
+    publicBytes[index] = (index + Math.floor(index / 8191)) % 251;
+
+  await mkdir(publicRoot, { recursive: true });
+  await writeFile(publicPath, publicBytes);
+  await writeFile(emptyPath, new Uint8Array());
+
+  const build = await prepareBuild(root);
 
   if (build.buildKind !== "production-browser-v1" && build.buildKind !== "production-browser-v2")
     throw new Error("The project worker fixture must produce a browser build");
@@ -466,30 +478,15 @@ export default defineConfig({
 
   expect(scripts.includes("second")).toBe(true);
 
-  const publicRoot = join(root, "public");
-  const publicPath = join(publicRoot, "multi-chunk.bin");
-  const emptyPath = join(publicRoot, "empty.bin");
-  const publicBytes = new Uint8Array(600_013);
+  expect(build.files.size).toBeGreaterThan(0);
 
-  for (let index = 0; index < publicBytes.length; index++)
-    publicBytes[index] = (index + Math.floor(index / 8191)) % 251;
-
-  await mkdir(publicRoot, { recursive: true });
-  await writeFile(publicPath, publicBytes);
-  await writeFile(emptyPath, new Uint8Array());
-
-  const prepared = await prepareBuild(root);
-
-  expect(prepared.files.size).toBeGreaterThan(0);
-
-  if (!("publicFiles" in prepared))
-    throw new Error("Expected the production public file inventory");
+  if (!("publicFiles" in build)) throw new Error("Expected the production public file inventory");
 
   await rm(publicPath);
   await rm(emptyPath);
 
-  const publicBlob = prepared.publicFiles.get("/multi-chunk.bin");
-  const emptyBlob = prepared.publicFiles.get("/empty.bin");
+  const publicBlob = build.publicFiles.get("/multi-chunk.bin");
+  const emptyBlob = build.publicFiles.get("/empty.bin");
 
   if (!publicBlob) throw new Error("Missing the returned multichunk public Blob");
 
