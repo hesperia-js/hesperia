@@ -471,7 +471,9 @@ interface ValidationPathPosition {
 }
 
 /** Apply defaults after one native builder captures a group of path parameters. */
-export const pathParameters: unique symbol = Symbol("hesperia.elysia.pathParameters");
+export const pathParameters: unique symbol = Symbol(
+  "hesperia.elysia.pathParameters",
+) as typeof pathParameters;
 
 interface PathCapture {
   readonly pathIndex: number;
