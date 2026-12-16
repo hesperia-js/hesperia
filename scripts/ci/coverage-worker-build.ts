@@ -12,7 +12,12 @@ import {
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import remapping, { type EncodedSourceMap } from "@jridgewell/remapping";
-import { decodedMappings, TraceMap } from "@jridgewell/trace-mapping";
+import {
+  decodedMappings,
+  encodedMappings,
+  TraceMap,
+  type SourceMapSegment,
+} from "@jridgewell/trace-mapping";
 import { parseSync } from "oxc-parser";
 import { specializeAssertions } from "../assertion-specialization.ts";
 import { projectProfileJavaScript } from "../build-profiles.ts";
@@ -176,6 +181,94 @@ function assertCoveragePrivateInputs(inputs: CoveragePrivateInputs): void {
   }
 }
 
+function uniqueExactSegment(line: readonly SourceMapSegment[], column: number) {
+  let start = 0;
+  let end = line.length;
+
+  while (start < end) {
+    const middle = (start + end) >>> 1;
+
+    if (line[middle]![0] < column) start = middle + 1;
+    else end = middle;
+  }
+
+  const exact = line[start];
+
+  return exact?.[0] === column && line[start + 1]?.[0] !== column ? exact : undefined;
+}
+
+function retainExactCoverageSegments(
+  composed: EncodedSourceMap,
+  emitted: EncodedSourceMap,
+  cooked: TraceMap,
+): EncodedSourceMap {
+  const composedLines = decodedMappings(new TraceMap(composed));
+  const cookedLines = decodedMappings(cooked);
+  const emittedLines = decodedMappings(new TraceMap(emitted));
+  let changed = false;
+  const mappings = composedLines.map((line, index) => {
+    const emittedLine = emittedLines[index];
+
+    if (!emittedLine || line.length === 0) return line;
+
+    const retained: SourceMapSegment[] = [];
+    let next = 0;
+
+    for (const [i, segment] of emittedLine.entries()) {
+      const [column] = segment;
+
+      while (next < line.length && line[next]![0] < column) retained.push(line[next++]!);
+
+      const previous = line[next - 1];
+
+      if (
+        line[next]?.[0] === column ||
+        emittedLine[i - 1]?.[0] === column ||
+        emittedLine[i + 1]?.[0] === column ||
+        segment.length === 1 ||
+        segment[1] !== 0 ||
+        !previous ||
+        previous.length === 1 ||
+        previous[1] !== 0
+      ) {
+        continue;
+      }
+
+      const target = uniqueExactSegment(cookedLines[segment[2]] ?? [], segment[3]);
+
+      if (!target || target.length === 1 || target[1] !== 0) continue;
+
+      const name =
+        target.length === 5
+          ? cooked.names[target[4]]
+          : segment.length === 5
+            ? emitted.names[segment[4]]
+            : undefined;
+
+      // Reinsert only a redundant row at an exact two-hop boundary. Keep the
+      // active composed row's source, coordinates and name, including no name.
+      if (
+        previous[2] === target[2] &&
+        previous[3] === target[3] &&
+        (previous.length === 5 ? composed.names[previous[4]] : undefined) === (name || undefined)
+      ) {
+        retained.push(
+          previous.length === 5
+            ? [column, previous[1], previous[2], previous[3], previous[4]]
+            : [column, previous[1], previous[2], previous[3]],
+        );
+        changed = true;
+      }
+    }
+
+    return [...retained, ...line.slice(next)];
+  });
+
+  return changed
+    ? { ...composed, mappings: encodedMappings(new TraceMap({ ...composed, mappings })) }
+    : composed;
+}
+
 function composeCoverageRuntimeMap(
   item: PreparedCoverageSource,
   emittedMap: EncodedSourceMap,
@@ -184,9 +277,11 @@ function composeCoverageRuntimeMap(
   authoredUrl: string,
   authored: string | null | undefined,
   javaScript: string,
+  preserveExactSegments = false,
 ): EncodedSourceMap {
   const inputMap = { ...emittedMap, sources: [cookedUrl], sourceRoot: undefined };
   let composed: EncodedSourceMap;
+  let authoredTrace: TraceMap | undefined;
 
   if (cooked) {
     const authoredMap = {
@@ -205,6 +300,7 @@ function composeCoverageRuntimeMap(
       );
 
     composed = { ...result, mappings: result.mappings };
+    if (preserveExactSegments) authoredTrace = new TraceMap(authoredMap, cookedUrl);
   } else {
     if (item.instrumentedCode !== authored) {
       throw new Error(`Native worker coverage lacks the cooked-to-authored map for ${item.path}`);
@@ -220,6 +316,14 @@ function composeCoverageRuntimeMap(
     composed.sourcesContent[0] !== authored
   ) {
     throw new Error(`Native worker coverage composed map lost its authored input: ${javaScript}`);
+  }
+
+  if (
+    authoredTrace?.resolvedSources.length === 1 &&
+    authoredTrace.resolvedSources[0] === authoredUrl &&
+    authoredTrace.sourcesContent?.[0] === authored
+  ) {
+    return retainExactCoverageSegments(composed, inputMap, authoredTrace);
   }
 
   return composed;
@@ -307,6 +411,11 @@ function stageStockCoverageProfiles(options: {
     }
 
     const authoredUrl = pathToFileURL(item.path).href;
+    const hasAssertionCoverage =
+      packageName === "hesperia" &&
+      (relativePath === "client.js" ||
+        relativePath === "runtime/owner.js" ||
+        relativePath === "runtime/dom.js");
     const sourceMap = composeCoverageRuntimeMap(
       item,
       emittedMap,
@@ -315,6 +424,7 @@ function stageStockCoverageProfiles(options: {
       authoredUrl,
       authored,
       javaScript,
+      hasAssertionCoverage,
     );
     const projection = projectProfileJavaScript({
       packageName: manifest.name,
@@ -334,12 +444,7 @@ function stageStockCoverageProfiles(options: {
       ...(packageName === "hesperia" && relativePath === "runtime/application.js"
         ? { coverage: { code: item.instrumentedCode, branches: item.seed.branchMap } }
         : {}),
-      ...(packageName === "hesperia" &&
-      (relativePath === "client.js" ||
-        relativePath === "runtime/owner.js" ||
-        relativePath === "runtime/dom.js")
-        ? { assertionCoverage: item }
-        : {}),
+      ...(hasAssertionCoverage ? { assertionCoverage: item } : {}),
     });
 
     for (const output of projection.development

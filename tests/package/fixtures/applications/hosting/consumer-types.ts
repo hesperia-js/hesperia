@@ -11,15 +11,16 @@ import { prepareBuild, type ProjectConfiguration } from "@hesperia/tooling";
 
 declare const build: Awaited<ReturnType<typeof prepareBuild>>;
 
+if (build.buildKind !== "production-browser-v1" && build.buildKind !== "production-browser-v2")
+  throw new Error("Expected an installed browser Hosting build");
+
 const files = new Map(
   build.hosting.assets.map((asset) => [asset.path, build.files.get(asset.path)!] as const),
 );
 
-const nativeCapture: CapturedBrowserBuild = { hosting: build.hosting, files };
-
 let captured: CapturedBuild;
 
-if ("publicFiles" in build) {
+if (build.buildKind === "production-browser-v2") {
   const publicCapture: CapturedPublicBuild = {
     hosting: build.hosting,
     files,
@@ -51,7 +52,6 @@ const targetedConfiguration: ProjectConfiguration = {
 const targeted = await readTargetedBuild(".hesperia/build");
 
 void [
-  createHost(nativeCapture, selection),
   createHost(captured, selection),
   createTargetedHost(targeted, selection),
   nativeConfiguration,

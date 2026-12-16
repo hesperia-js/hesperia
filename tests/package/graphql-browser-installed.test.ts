@@ -1,10 +1,59 @@
 import { packedFile } from "../../scripts/ci/release-candidate.ts";
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { copyFile, cp, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pack, packageRoot, run } from "./installed-check-fixture.ts";
 import { readAeoliaInstallSource, writePackageManifest } from "./package-manifest.ts";
+
+// Resolve from Apollo's installed core, not the test runner's dependency graph.
+async function tagEvidence(application: string): Promise<string> {
+  const apollo = await realpath(Bun.resolveSync("@apollo/client/package.json", application));
+  const issuer = await realpath(join(dirname(apollo), "core/index.js"));
+
+  if (!/\bfrom\s*["']graphql-tag["']/u.test(await readFile(issuer, "utf8")))
+    return "issuer=unverified";
+
+  const manifest = await realpath(Bun.resolveSync("graphql-tag/package.json", dirname(issuer)));
+  const pkg = JSON.parse(await readFile(manifest, "utf8")) as {
+    name?: unknown;
+    version?: unknown;
+    module?: unknown;
+  };
+
+  if (
+    pkg.name !== "graphql-tag" ||
+    typeof pkg.version !== "string" ||
+    !/^\d{1,5}\.\d{1,5}\.\d{1,5}$/u.test(pkg.version)
+  )
+    return "unavailable";
+
+  const version = "version=" + pkg.version;
+
+  // The browser resolver uses module for this package in the absence of exports.
+  if (
+    Object.hasOwn(pkg, "exports") ||
+    (pkg.module !== "lib/index.js" && pkg.module !== "./lib/index.js")
+  )
+    return version + " entry=unverified";
+
+  const lib = join(dirname(manifest), "lib");
+  const entry = await readFile(join(lib, "index.js"));
+  const digest = createHash("sha256").update(entry).digest("hex");
+  const prefix = version + " entry-sha256=" + digest;
+
+  if (!/\bfrom\s*["']\.\/normalize(?:\.js)?["']/u.test(entry.toString("utf8")))
+    return prefix + " normalize=not-observed";
+
+  try {
+    const normalize = await readFile(join(lib, "normalize.js"));
+
+    return prefix + " normalize-sha256=" + createHash("sha256").update(normalize).digest("hex");
+  } catch {
+    return prefix + " normalize=unavailable";
+  }
+}
 
 const applicationFixture = resolve(
   import.meta.dir,
@@ -61,14 +110,26 @@ test("packed GraphQL browser configuration builds both targets through the insta
       Buffer.from(await packedFile(tarballs["@hesperia/graphql"], "dist/browser-build.js")),
     );
 
-    expect(await run(application, "--no-env-file", "--no-install", cli, "build")).toContain(
-      "Built browser application",
-    );
+    try {
+      expect(await run(application, "--no-env-file", "--no-install", cli, "build")).toContain(
+        "Built browser application",
+      );
+    } catch (cause) {
+      try {
+        const evidence = await tagEvidence(application).catch(() => "unavailable");
+
+        console.error("Installed graphql-tag", evidence);
+      } catch {
+        // Reporting must never replace the original CLI failure.
+      }
+
+      throw cause;
+    }
 
     const readback = join(application, "graphql-browser-build-readback.mjs");
 
     await copyFile(join(import.meta.dir, "fixtures/graphql-browser-build-readback.mjs"), readback);
-    await run(application, "--no-env-file", "--no-install", readback);
+    console.log((await run(application, "--no-env-file", "--no-install", readback)).trim());
   } finally {
     await rm(workspace, { recursive: true, force: true });
   }

@@ -4833,6 +4833,7 @@ interface ResolvedExport {
 }
 
 interface Reference {
+  readonly namespaceMember?: string;
   readonly id?: string;
   readonly name: string;
   readonly span: SourceSpan;
@@ -15504,8 +15505,37 @@ class ClosureAnalysis {
       return;
     }
 
-    if (module.bindings.has(reference.id))
-      this.enqueue(module, reference.id, [...path, reference.name]);
+    const entry = module.bindings.get(reference.id);
+
+    if (!entry) return;
+
+    if (
+      reference.namespaceMember !== undefined &&
+      entry.specifier?.kind === "namespace" &&
+      entry.specifier.bindingId === reference.id &&
+      entry.statement.kind === "import"
+    ) {
+      const { source, span } = entry.statement;
+      const dependency = this.dependency(module, source, path, span);
+
+      if (!dependency) return;
+
+      const name = reference.namespaceMember;
+      const targets = this.resolveExport(dependency, name, [...path, source, name], new Set());
+
+      // A later escape still needs the entire namespace, even after a precise read.
+      if (targets?.length === 1 && targets[0]?.bindingId) {
+        this.enqueueResolved(targets[0]);
+
+        return;
+      }
+
+      this.enqueueNamespace(dependency, [...path, source]);
+
+      return;
+    }
+
+    this.enqueue(module, reference.id, [...path, reference.name]);
   }
 
   private checkDestructuringRead(
@@ -16379,10 +16409,34 @@ function collectEvaluationValue(
   collectEvaluationExpression(value, visit, module);
 }
 
+function directNamespaceRead(
+  expression: Extract<CanonicalExpression, { kind: "member" }>,
+  module: ModuleInfo | undefined,
+): Reference | undefined {
+  if (
+    expression.optional ||
+    expression.computed ||
+    expression.property.kind !== "identifier" ||
+    expression.property.name === "constructor" ||
+    expression.object.kind !== "identifier" ||
+    !expression.object.referenceId ||
+    module?.bindings.get(expression.object.referenceId)?.specifier?.kind !== "namespace"
+  )
+    return undefined;
+
+  return {
+    id: expression.object.referenceId,
+    name: expression.object.name,
+    span: expression.object.span,
+    namespaceMember: expression.property.name,
+  };
+}
+
 function collectEvaluationExpression(
   expression: CanonicalExpression,
   visit: (reference: Reference) => void,
   module?: ModuleInfo,
+  valueRead = false,
 ): void {
   if (expression.kind === "import-expression") {
     visit({ name: "import", span: expression.span, importSource: expression.source });
@@ -16510,6 +16564,10 @@ function collectEvaluationExpression(
       return;
     }
 
+    const selected = valueRead && directNamespaceRead(expression, module);
+
+    if (selected) return visit(selected);
+
     collectEvaluationExpression(expression.object, visit, module);
 
     if (expression.computed) collectEvaluationExpression(expression.property, visit, module);
@@ -16570,15 +16628,20 @@ function collectEvaluationExpression(
     )
       return;
 
-    return collectEvaluationExpression(expression.argument, visit, module);
+    return collectEvaluationExpression(
+      expression.argument,
+      visit,
+      module,
+      expression.operator === "typeof",
+    );
   }
 
   if (expression.kind === "conditional") {
     collectEvaluationExpression(expression.test, visit, module);
 
-    collectEvaluationExpression(expression.consequent, visit, module);
+    collectEvaluationExpression(expression.consequent, visit, module, true);
 
-    collectEvaluationExpression(expression.alternate, visit, module);
+    collectEvaluationExpression(expression.alternate, visit, module, true);
 
     return;
   }
@@ -16757,6 +16820,7 @@ function collectExpression(
   expression: CanonicalExpression,
   references: Reference[],
   module?: ModuleInfo,
+  valueRead = false,
 ): Reference[] {
   switch (expression.kind) {
     case "import-expression":
@@ -16882,6 +16946,16 @@ function collectExpression(
         }
       }
 
+      if (valueRead) {
+        const selected = directNamespaceRead(expression, module);
+
+        if (selected) {
+          references.push(selected);
+
+          break;
+        }
+      }
+
       collectExpression(expression.object, references, module);
 
       if (expression.computed) collectExpression(expression.property, references, module);
@@ -16945,15 +17019,15 @@ function collectExpression(
       )
         break;
 
-      collectExpression(expression.argument, references, module);
+      collectExpression(expression.argument, references, module, expression.operator === "typeof");
 
       break;
     case "conditional":
       collectExpression(expression.test, references, module);
 
-      collectExpression(expression.consequent, references, module);
+      collectExpression(expression.consequent, references, module, true);
 
-      collectExpression(expression.alternate, references, module);
+      collectExpression(expression.alternate, references, module, true);
 
       break;
     case "arrow":
