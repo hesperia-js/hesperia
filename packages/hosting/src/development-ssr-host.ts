@@ -28,6 +28,7 @@ import type {
 } from "./native-target-host.ts";
 import {
   assertNativeBridgeProgramMatches,
+  matchesBunRuntimeImport,
   nativeModuleSpecifiers,
 } from "./native-module-closure.ts";
 import { assertGeneratedAssetPublication } from "./generated-asset-publication.ts";
@@ -247,6 +248,7 @@ async function createDevelopmentSsrHostWithHolder(
         stagedFiles,
         policy.externalModules,
         frameworkSources,
+        verifiedCapture.bunRuntimeImport,
       );
 
       const bridgeBytes = stagedFiles.get(bridgePath);
@@ -710,6 +712,7 @@ function assertDevelopmentModuleClosure(
   files: ReadonlyMap<string, Uint8Array>,
   externalModules: readonly string[],
   frameworkSources: DevelopmentSsrSelectionSnapshotV1["frameworkSources"],
+  bunRuntimeImport: VerifiedDevelopmentSsrCaptureV1["bunRuntimeImport"],
 ): void {
   const frameworkUrls = new Set<string>();
 
@@ -742,6 +745,7 @@ function assertDevelopmentModuleClosure(
 
     for (const specifier of nativeModuleSpecifiers(filename, source)) {
       if (allowedExternal.has(specifier)) continue;
+      if (matchesBunRuntimeImport(bunRuntimeImport, filename, bytes, specifier)) continue;
       if (frameworkUrls.has(specifier)) continue;
 
       if (!specifier.startsWith("./") && !specifier.startsWith("../"))

@@ -22,6 +22,7 @@ import {
   type RuntimeComponent,
 } from "./components.ts";
 import {
+  append,
   registerNativeLayoutRange,
   replaceNativeLayoutRange,
   nativeLayoutHasTable,
@@ -328,7 +329,7 @@ function appendOutput(parent: Node, output: Rendered, owner: Owner): void {
 
     parent.appendChild(node);
   } else if (typeof output === "object" && "nodeType" in output) {
-    parent.appendChild(output as Node);
+    append(parent, output, ownerCreationDocument(owner), owner);
   } else {
     throw new RenderFault(
       "render-value",
@@ -406,9 +407,9 @@ function instantiateEntry<Handle, Output, Context extends RuntimeServices>(
   try {
     const instance = Signal.subtle.untrack(() => host.instantiate(itemOwner, candidate.prepared));
 
-    host.insert(fragment, end);
-
     if (instance.output instanceof Promise) {
+      host.insert(fragment, end);
+
       const ready = instance.output.then((output) => {
         itemOwner.assertActive();
 
@@ -426,7 +427,13 @@ function instantiateEntry<Handle, Output, Context extends RuntimeServices>(
       });
 
       itemOwner.asyncBoundary!.capture(itemOwner, ready);
+    } else if (host.layout) {
+      // A second fragment transfer would leave nested ranges pointing at the emptied fragment.
+      host.append(itemOwner, fragment, instance.output);
+      host.insert(fragment, end);
     } else {
+      host.insert(fragment, end);
+
       const content = host.fragment(itemOwner);
 
       host.append(itemOwner, content, instance.output);
@@ -1043,7 +1050,7 @@ export function runtimeRegion<Handle, Output, Context extends RuntimeServices>(
               throw error;
             }
 
-            if (revision !== reconciliationRevision) {
+            if (revision !== reconciliationRevision || (planned && !owner.isDispatchEligible())) {
               discardNewEntries();
               return;
             }

@@ -3217,19 +3217,14 @@ function safeSegment(value: string): string {
   return safe;
 }
 
-export function writeCoverageFragment(options: {
+interface CoverageFragmentLocation {
   readonly directory: string;
   readonly contextId: string;
   readonly pid: number;
   readonly threadId: number;
-  readonly repoPath: string;
-  readonly artifact: CoverageArtifact;
-  readonly sourcePopulation: CoveragePopulation;
-}): string {
-  const { closeSync, mkdirSync, openSync, renameSync, writeFileSync } =
-    require("node:fs") as typeof import("node:fs");
-  const { randomUUID } = require("node:crypto") as typeof import("node:crypto");
+}
 
+function validateFragmentIdentity(options: CoverageFragmentLocation): void {
   if (!Number.isSafeInteger(options.pid) || options.pid < 0) {
     throw new Error("Coverage fragment process identity is invalid");
   }
@@ -3237,6 +3232,50 @@ export function writeCoverageFragment(options: {
   if (!Number.isSafeInteger(options.threadId) || options.threadId < 0) {
     throw new Error("Coverage fragment thread identity is invalid");
   }
+}
+
+function publishCoverageFragment(
+  options: CoverageFragmentLocation,
+  artifact: CoverageArtifact,
+): string {
+  const { closeSync, mkdirSync, openSync, renameSync, writeFileSync } =
+    require("node:fs") as typeof import("node:fs");
+  const { randomUUID } = require("node:crypto") as typeof import("node:crypto");
+
+  const directory = resolve(options.directory);
+
+  mkdirSync(directory, { recursive: true });
+
+  const filename = `${safeSegment(artifact.runId)}-${safeSegment(artifact.ownerId)}-${safeSegment(options.contextId)}-${options.pid}-${options.threadId}-${randomUUID()}.json`;
+  const destination = resolve(directory, filename);
+  const temporary = `${destination}.${randomUUID()}.tmp`;
+  const descriptor = openSync(temporary, "wx");
+
+  try {
+    writeFileSync(descriptor, JSON.stringify(artifact));
+
+    closeSync(descriptor);
+
+    renameSync(temporary, destination);
+  } catch (error) {
+    try {
+      closeSync(descriptor);
+    } catch {}
+
+    throw error;
+  }
+
+  return destination;
+}
+
+export function writeCoverageFragment(
+  options: CoverageFragmentLocation & {
+    readonly repoPath: string;
+    readonly artifact: CoverageArtifact;
+    readonly sourcePopulation: CoveragePopulation;
+  },
+): string {
+  validateFragmentIdentity(options);
 
   validatePopulation(options.sourcePopulation);
 
@@ -3251,30 +3290,35 @@ export function writeCoverageFragment(options: {
 
   validateArtifactPopulation(options.artifact, records, options.sourcePopulation, expected);
 
-  const directory = resolve(options.directory);
+  return publishCoverageFragment(options, options.artifact);
+}
 
-  mkdirSync(directory, { recursive: true });
+export function createAndWriteWorkerCoverageSeed(
+  options: CoverageFragmentLocation & {
+    readonly repoPath: string;
+    readonly runId: string;
+    readonly ownerId: string;
+    readonly sourcePopulation: CoveragePopulation;
+    readonly coverage: Record<string, CoverageFile>;
+  },
+): string {
+  const { directory, contextId, pid, threadId } = options;
+  const { repoPath, runId, ownerId, sourcePopulation, coverage } = options;
+  const location = { directory, contextId, pid, threadId };
+  const artifact = createCoverageArtifact({
+    repoPath,
+    kind: "seed",
+    runId,
+    ownerId,
+    populationFingerprint: sourcePopulation.fingerprint,
+    sourcePopulation,
+    coverage,
+  });
 
-  const filename = `${safeSegment(options.artifact.runId)}-${safeSegment(options.artifact.ownerId)}-${safeSegment(options.contextId)}-${options.pid}-${options.threadId}-${randomUUID()}.json`;
-  const destination = resolve(directory, filename);
-  const temporary = `${destination}.${randomUUID()}.tmp`;
-  const descriptor = openSync(temporary, "wx");
+  // The just-created seed passed the live record and population checks in this call.
+  validateFragmentIdentity(location);
 
-  try {
-    writeFileSync(descriptor, JSON.stringify(options.artifact));
-
-    closeSync(descriptor);
-
-    renameSync(temporary, destination);
-  } catch (error) {
-    try {
-      closeSync(descriptor);
-    } catch {}
-
-    throw error;
-  }
-
-  return destination;
+  return publishCoverageFragment(location, artifact);
 }
 
 export function writeLcovReport(

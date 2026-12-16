@@ -17,6 +17,7 @@ import {
   type Node,
   type ParameterDeclaration,
   type SourceFile,
+  type TypeReferenceNode,
 } from "typescript/unstable/ast";
 import { skipOuterExpressions } from "typescript/unstable/ast/is";
 import type { PropSchema } from "hesperia/runtime";
@@ -154,6 +155,7 @@ interface ComputedNameNode extends Node {
 }
 
 interface ImportTypeNode extends Node {
+  readonly typeArguments?: readonly Node[];
   readonly argument?: Node;
   readonly qualifier?: Node;
 }
@@ -713,7 +715,22 @@ async function analyzeFunction(
   const pageBrand = await findBrandProperty(project, mapped, trusted.pageProps);
   const brand = await findBrandProperty(project, mapped, trusted.component);
 
-  if (!staticPageBrand && !pageBrand && !brand) return;
+  if (!staticPageBrand && !pageBrand && !brand) {
+    if (mapped.flags & TypeFlags.Never) {
+      const input = await rejectedPageInput(parameter, project, trusted.pageRouteDataSources);
+
+      if (input)
+        await checkPageQuery(
+          await project.checker.getPropertiesOfType(input),
+          parameter,
+          project,
+          diagnostics,
+          mapOffset,
+        );
+    }
+
+    return;
+  }
 
   if (staticPageBrand) {
     await analyzePageFunction(
@@ -829,6 +846,101 @@ async function analyzeFunction(
     typeEvidenceByParameterStart[String(parameterStart)] = { mapped: mappedEvidence };
 }
 
+// Invalid Page.Props inputs reduce to never before the generated route wrappers
+// can retain a brand. Recover the argument for diagnostics only.
+async function rejectedPageInput(
+  parameter: ParameterDeclaration,
+  project: Project,
+  sources: ReadonlySet<SourceFile>,
+): Promise<Type | undefined> {
+  let annotation: Node | undefined = parameter.type;
+
+  while (annotation?.kind === SyntaxKind.ImportType) {
+    const wrapper = annotation as ImportTypeNode;
+    const source = annotation.getSourceFile();
+    const name = wrapper.qualifier?.getText(source);
+
+    if (
+      wrapper.argument?.getText(source) !== '"hesperia/runtime"' ||
+      (name !== "AtPageRoute" && name !== "AtStaticPageRoute")
+    )
+      return undefined;
+
+    annotation = wrapper.typeArguments?.[0];
+  }
+
+  if (annotation?.kind !== SyntaxKind.TypeReference) return undefined;
+
+  const reference = annotation as TypeReferenceNode;
+  const input = reference.typeArguments?.[0];
+
+  if (!input || reference.typeArguments?.length !== 1) return undefined;
+
+  const symbol = await project.checker.getSymbolAtLocation(reference.typeName);
+
+  if (!symbol) return undefined;
+
+  const target =
+    symbol.flags & SymbolFlags.Alias ? await project.checker.getAliasedSymbol(symbol) : symbol;
+
+  if (target.declarations.length !== 1) return undefined;
+
+  const declaration = await target.declarations[0]!.resolve(project);
+
+  if (!declaration || declaration.kind !== SyntaxKind.TypeAliasDeclaration) return undefined;
+
+  const source = declaration.getSourceFile();
+  const namespace = declaration.parent.parent;
+
+  if (
+    !sources.has(source) ||
+    (declaration as NamedDeclarationNode).name?.getText(source) !== "Props" ||
+    declaration.parent.kind !== SyntaxKind.ModuleBlock ||
+    namespace.kind !== SyntaxKind.ModuleDeclaration ||
+    (namespace as NamedDeclarationNode).name?.getText(source) !== "Page"
+  )
+    return undefined;
+
+  return project.checker.getTypeAtLocation(input);
+}
+
+async function checkPageQuery(
+  authoredProperties: readonly Symbol[],
+  parameter: ParameterDeclaration,
+  project: Project,
+  diagnostics: CompilerDiagnostic[],
+  mapOffset: (offset: number) => number,
+): Promise<boolean> {
+  const authoredQuery = authoredProperties.find(
+    (property) => String(property.name) === "queryParams",
+  );
+
+  if (authoredQuery) {
+    const queryType = await project.checker.getTypeOfSymbol(authoredQuery);
+    const query = queryType ? await project.checker.getNonNullableType(queryType) : undefined;
+
+    if (!query) return false;
+
+    for (const property of await project.checker.getPropertiesOfType(query)) {
+      const type = await project.checker.getTypeOfSymbol(property);
+
+      if (!type || !(await isStringOrUndefined(type))) {
+        diagnostics.push(
+          unsupported(
+            parameter,
+            mapOffset,
+            `Page query parameter ${String(property.name)} must be string or optional string.`,
+          ),
+        );
+
+        break;
+      }
+    }
+  }
+
+  return true;
+}
+
 async function analyzePageFunction(
   parameter: ParameterDeclaration,
   mapped: Type,
@@ -858,32 +970,9 @@ async function analyzePageFunction(
   }
 
   const authoredProperties = await project.checker.getPropertiesOfType(authored);
-  const authoredQuery = authoredProperties.find(
-    (property) => String(property.name) === "queryParams",
-  );
 
-  if (authoredQuery) {
-    const queryType = await project.checker.getTypeOfSymbol(authoredQuery);
-    const query = queryType ? await project.checker.getNonNullableType(queryType) : undefined;
-
-    if (!query) return;
-
-    for (const property of await project.checker.getPropertiesOfType(query)) {
-      const type = await project.checker.getTypeOfSymbol(property);
-
-      if (!type || !(await isStringOrUndefined(type))) {
-        diagnostics.push(
-          unsupported(
-            parameter,
-            mapOffset,
-            `Page query parameter ${String(property.name)} must be string or optional string.`,
-          ),
-        );
-
-        break;
-      }
-    }
-  }
+  if (!(await checkPageQuery(authoredProperties, parameter, project, diagnostics, mapOffset)))
+    return;
 
   if ((await project.checker.getIndexInfosOfType(authored)).length) {
     diagnostics.push(

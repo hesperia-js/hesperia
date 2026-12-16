@@ -844,12 +844,12 @@ test("native cache policies are factory-wide and distinguish cache results from 
   const cacheOnlyFull = cacheOnlyClient.query({
     name: "graphql-cache-policy.cache-only",
     document: fullDocument,
-    key: ({ value }) => value,
+    key: ({ value }) => "cache-only/full/" + value,
   });
   const cacheOnlyPartial = cacheOnlyClient.query({
     name: "graphql-cache-policy.cache-only-partial",
     document: partialDocument,
-    key: () => "partial",
+    key: () => "cache-only/partial",
   });
   const networkOnlyFull = networkOnlyClient.query({
     name: "graphql-cache-policy.network-only",

@@ -388,6 +388,184 @@ describe("structural ownership and recovery", () => {
     app.dispose();
   });
 
+  for (const failRemoval of [false, true]) {
+    test(`table disposal joins an in-flight row removal (failure=${failRemoval})`, async () => {
+      const target = container();
+      const errors: unknown[] = [];
+      const cleaned: string[] = [];
+      const authoredFailure = new Error("authored cleanup failed");
+      const movementFailure = new Error("row movement failed before detach");
+      const cleanupFailure = new Error("row cleanup failed after detach");
+      let rows!: State<string[]>;
+      const Row = defineComponent<{ id: string }>(
+        (owner, props) => {
+          const id = props.id();
+
+          createClient(owner).cleanup(() => {
+            cleaned.push(id);
+            if (failRemoval && id === "a") throw authoredFailure;
+          });
+          return element(owner, "tr", { id }, [element(owner, "td", {}, [id])]);
+        },
+        { props: { id: { kind: "value", optional: false } } },
+      );
+      const App = defineComponent((owner) => {
+        rows = createClient(owner).state(["a", "b"]);
+        return element(owner, "table", {}, [
+          region(owner, "rows", () => rows().map((id) => componentItem(Row, { id }, "row", id))),
+        ]);
+      });
+      const app = mount(target, App, {}, { onError: (error) => errors.push(error) });
+      let retirement: Promise<void> | undefined;
+      let observation: Promise<unknown> | undefined;
+
+      try {
+        await app.settled();
+
+        const body = target.querySelector("table > tbody");
+        const row = body?.querySelector("tr#a");
+
+        if (!body || !row) throw new Error("Missing the mounted keyed row");
+
+        const original = body.removeChild.bind(body);
+        const descriptor = Object.getOwnPropertyDescriptor(body, "removeChild");
+        const order: string[] = [];
+
+        // Reenter at the same physical call as iframe pagehide, before the browser detaches the row.
+        Object.defineProperty(body, "removeChild", {
+          configurable: true,
+          value(child: Node) {
+            if (child !== row) return original(child);
+
+            if (order.length) {
+              order.push("residual");
+              original(child);
+              throw cleanupFailure;
+            }
+
+            order.push("enter");
+            retirement = app.dispose();
+            observation = retirement.catch((reason: unknown) => reason);
+            order.push("revoked");
+
+            if (failRemoval) throw movementFailure;
+
+            return original(child);
+          },
+        });
+
+        try {
+          rows.set(["b", "a"]);
+          await app.settled();
+        } finally {
+          if (descriptor) Object.defineProperty(body, "removeChild", descriptor);
+          else Reflect.deleteProperty(body, "removeChild");
+        }
+
+        expect(order).toStrictEqual(
+          failRemoval ? ["enter", "revoked", "residual"] : ["enter", "revoked"],
+        );
+        if (!retirement || !observation) throw new Error("Missing reentrant disposal");
+        expect(app.dispose()).toBe(retirement);
+        const outcome = await observation;
+
+        if (failRemoval) {
+          expect(errors).toHaveLength(1);
+          expect(errors[0]).toBe(movementFailure);
+          if (!(outcome instanceof AggregateError)) throw new Error("Missing cleanup failure");
+          expect(outcome.errors).toHaveLength(2);
+          expect(outcome.errors[0]).toBe(authoredFailure);
+          expect(outcome.errors[1]).toBe(cleanupFailure);
+        } else {
+          expect(outcome).toBeUndefined();
+          expect(errors).toStrictEqual([]);
+        }
+
+        expect(row.parentNode).toBeNull();
+        expect(target.querySelector("table")).toBeNull();
+        expect(cleaned.toSorted()).toStrictEqual(["a", "b"]);
+      } finally {
+        if (observation) await observation;
+        else await app.dispose();
+      }
+    });
+  }
+
+  test("new keyed table rows keep their nested ranges through removal and restoration", async () => {
+    const target = container();
+    let rows!: State<string[]>;
+    const errors: unknown[] = [];
+    const cleaned: string[] = [];
+    const Row = defineComponent<{ id: string }>(
+      (owner, props) => {
+        const id = props.id();
+
+        createClient(owner).cleanup(() => {
+          cleaned.push(id);
+        });
+        return element(owner, "tr", {}, [element(owner, "td", {}, [id])]);
+      },
+      { props: { id: { kind: "value", optional: false } } },
+    );
+    const Entry = defineComponent<{ id: string }>(
+      (owner, props) =>
+        region(owner, "nested", () => componentItem(Row, { id: props.id() }, "row")),
+      { props: { id: { kind: "value", optional: false } } },
+    );
+    const App = defineComponent((owner) => {
+      rows = createClient(owner).state(["a"]);
+      return element(owner, "table", {}, [
+        region(owner, "rows", () => rows().map((id) => componentItem(Entry, { id }, "entry", id))),
+      ]);
+    });
+    const app = mount(target, App, {}, { onError: (error) => errors.push(error) });
+    const rendered = () => [...target.querySelectorAll("table > tbody > tr")];
+
+    try {
+      await app.settled();
+
+      const [a] = rendered();
+
+      expect(a?.textContent).toBe("a");
+
+      rows.set(["b", "a"]);
+
+      await app.settled();
+
+      const [b, retained] = rendered();
+
+      expect(errors).toStrictEqual([]);
+      expect(b?.textContent).toBe("b");
+      expect(retained).toBe(a);
+      expect(cleaned).toStrictEqual([]);
+
+      rows.set(["a"]);
+
+      await app.settled();
+
+      expect(b?.isConnected).toBe(false);
+      expect(rendered()[0]).toBe(a);
+      expect(cleaned).toStrictEqual(["b"]);
+
+      rows.set(["a", "b"]);
+
+      await app.settled();
+
+      const restored = rendered();
+
+      expect(errors).toStrictEqual([]);
+      expect(restored.map((row) => row.textContent)).toStrictEqual(["a", "b"]);
+      expect(restored[0]).toBe(a);
+      expect(restored[1]).not.toBe(b);
+      expect(cleaned).toStrictEqual(["b"]);
+    } finally {
+      await app.dispose();
+    }
+
+    expect(cleaned.toSorted()).toStrictEqual(["a", "b", "b"]);
+    expect(errors).toStrictEqual([]);
+  });
+
   test("a rejected later list body cleans up earlier staged children without retrying either body", () => {
     const target = container();
     let rows!: State<number[]>;

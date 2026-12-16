@@ -6,6 +6,7 @@ import {
   installTemplateCreationDocument,
   isDocumentOwner,
   ownerCreationDocument,
+  removeNativeTableChild,
   RenderFault,
   runComponentBody,
   runRenderContext,
@@ -4009,7 +4010,7 @@ function materializeNativeTableLayout(state: NativeTableLayoutState): void {
 
     for (const wrapper of state.wrappers.values()) {
       while (wrapper.firstChild) {
-        wrapper.removeChild(wrapper.firstChild);
+        removeNativeTableChild(context, wrapper, wrapper.firstChild);
         if (!tableIsCurrent()) return;
       }
     }
@@ -5069,7 +5070,7 @@ export function prepareTree(owner: Owner, render: () => Rendered): PreparedTree 
 
           if (document.documentElement) document.replaceChild(html, document.documentElement);
           else document.appendChild(html);
-        } else target.appendChild(fragment);
+        } else append(target, fragment, fragment.ownerDocument, owner);
 
         installed = true;
 

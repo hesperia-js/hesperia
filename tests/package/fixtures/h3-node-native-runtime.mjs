@@ -362,6 +362,7 @@ try {
     throw new TypeError("The Node/H3 host did not bind an IPv4 TCP listener");
 
   const origin = "http://127.0.0.1:" + address.port;
+  const documentRequest = { headers: { accept: "text/html" } };
 
   /** @param {string} pathname @param {RequestInit} [init] */
   async function readResponse(pathname, init = {}) {
@@ -386,7 +387,7 @@ try {
   }
 
   const same = await readResponse("/__h3/rewrite?project=same", {
-    headers: { "x-h3-delete": "remove-me" },
+    headers: { ...documentRequest.headers, "x-h3-delete": "remove-me" },
   });
 
   assert.equal(same.status, 200);
@@ -395,6 +396,7 @@ try {
     afterNext: "ran",
     eventRequestKind: "node-wrapper",
     eventUrlPath: "/app/child",
+    nodeResponse: null,
     onResponse: "awaited",
     preparedSuccess: "success-view",
     preparedError: null,
@@ -405,7 +407,10 @@ try {
   assert.ok(same.cookies.includes("h3-terminal=awaited; Path=/; HttpOnly"));
 
   let onResponseReturned = false;
-  const onResponseGate = readResponse("/__h3/rewrite?project=on-response-gate").then((result) => {
+  const onResponseGate = readResponse(
+    "/__h3/rewrite?project=on-response-gate",
+    documentRequest,
+  ).then((result) => {
     onResponseReturned = true;
     return result;
   });
@@ -421,26 +426,29 @@ try {
   assert.equal(onResponseResult.headers.onResponse, "awaited");
   assert.equal(onResponseReturned, true);
 
-  const transformed = await readResponse("/__h3/rewrite?project=transform");
+  const transformed = await readResponse("/__h3/rewrite?project=transform", documentRequest);
 
   assert.equal(transformed.status, 200);
   assert.match(transformed.body, /H3-REQUEST-STATE/u);
 
-  const nodeResponse = await readResponse("/__h3/rewrite?project=node-response");
+  const nodeResponse = await readResponse("/__h3/rewrite?project=node-response", documentRequest);
 
   assert.equal(nodeResponse.status, 200);
   assert.ok(nodeResponse.body.includes("/app/child|true|set-value"));
   assert.equal(nodeResponse.headers.nodeResponse, "srvx-node-response");
 
-  const replaced = await readResponse("/__h3/rewrite?project=replace");
+  const replaced = await readResponse("/__h3/rewrite?project=replace", documentRequest);
 
   assert.equal(replaced.body, "H3_REPLACED_RESPONSE");
 
-  const consumed = await readResponse("/__h3/rewrite?project=consume");
+  const consumed = await readResponse("/__h3/rewrite?project=consume", documentRequest);
 
   assert.equal(consumed.body, "H3_CONSUMED_RESPONSE");
 
-  const head = await fetch(new URL("/__h3/rewrite?project=same", origin), { method: "HEAD" });
+  const head = await fetch(new URL("/__h3/rewrite?project=same", origin), {
+    ...documentRequest,
+    method: "HEAD",
+  });
   const headBody = await head.arrayBuffer();
 
   assert.equal(head.status, 200);
@@ -453,9 +461,10 @@ try {
 
   assert.equal(unreadPost.body, "fallthrough:unread-post-body");
 
-  const claimedNotFound = await readResponse("/app/missing");
+  const claimedNotFound = await readResponse("/app/missing", documentRequest);
 
   assert.equal(claimedNotFound.status, 404);
+  assert.match(claimedNotFound.body, /H3_NOT_FOUND/u);
   assert.equal(fallbackCalls, 0);
   assert.equal(claimedNotFound.headers.preparedError, "error-view");
   assert.ok(claimedNotFound.cookies.includes("h3-error-prepared=1; Path=/; HttpOnly"));
@@ -467,7 +476,7 @@ try {
   assert.ok(preClaimError.cookies.includes("h3-error-hook=1; Path=/; HttpOnly"));
   assert.ok(errors.includes("H3_PRE_CLAIM_FAILURE"));
 
-  const postClaimError = await readResponse("/__h3/rewrite?project=post-error");
+  const postClaimError = await readResponse("/__h3/rewrite?project=post-error", documentRequest);
 
   assert.equal(postClaimError.status, 500);
   assert.equal(postClaimError.headers.errorHook, "handled");
@@ -476,6 +485,7 @@ try {
 
   const afterSelectionAbort = new AbortController();
   const afterSelectionRequest = fetch(new URL("/__h3/rewrite?project=after-selection", origin), {
+    ...documentRequest,
     signal: afterSelectionAbort.signal,
   }).then(
     () => "completed",
@@ -486,6 +496,7 @@ try {
 
   const beforeHostAbort = new AbortController();
   const beforeHostRequest = fetch(new URL("/__h3/before-host?project=before-host-final", origin), {
+    ...documentRequest,
     signal: beforeHostAbort.signal,
   }).then(
     () => "completed",
@@ -496,6 +507,7 @@ try {
 
   const abortController = new AbortController();
   const lateRequest = fetch(new URL("/__h3/rewrite?hold=loader&project=late-final", origin), {
+    ...documentRequest,
     signal: abortController.signal,
   }).then(
     () => "completed",

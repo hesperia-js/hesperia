@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { readFile, realpath, stat } from "node:fs/promises";
 import http, { Server } from "node:http";
@@ -35,7 +36,7 @@ const supplierReleaseHeader = "x-hesperia-supplier-release";
 const supplierReleaseBody = "hesperia-supplier-release-confirmed";
 const supplierProgressBody = "hesperia-supplier-progress-confirmed";
 const backendPath = "/__hesperia_nest_fixture/backend";
-const faultMarker = "EXPRESS_HOST_ROUTE_FAILURE_MARKER";
+const faultMarker = "The supplier control must use an exact loopback HTTP origin";
 
 /** @type {import("node:http").IncomingMessage | undefined} */
 let observedBackendRequest;
@@ -44,6 +45,7 @@ let observedBackendResponse;
 let backendSameRequest = false;
 let backendSameResponse = false;
 let nativeHandlerObserved = false;
+let faultHandlerObserved = false;
 
 /** @returns {{ readonly promise: Promise<void>; readonly resolve: () => void }} */
 function deferred() {
@@ -365,6 +367,7 @@ class NestHostFailureFilter {
   catch(cause, host) {
     const messages = collectErrorMessages(cause);
 
+    faultHandlerObserved = true;
     nativeHandlerObserved = messages.includes(faultMarker);
     const response = host.switchToHttp().getResponse();
 
@@ -565,8 +568,8 @@ async function runHostFailure(captured) {
   try {
     nativeHandlerObserved = false;
     const failureResponse = await waitWithin(
-      fetch(urlFor(running.origin, "/app/fault"), {
-        headers: { accept: "text/html" },
+      fetch(urlFor(running.origin, "/app/"), {
+        headers: { accept: "text/html", [supplierControlHeader]: "http://127.0.0.1" },
       }),
       10_000,
       "The Nest Host-failure response",
@@ -705,6 +708,7 @@ async function run() {
 
   /** @type {{ readonly status: number; readonly includesMarker: boolean }} */
   let frontend;
+  let faultDocument;
   /** @type {{ readonly status: number; readonly body: { readonly source: string; readonly count: number }; readonly sameRequest: boolean; readonly sameResponse: boolean }} */
   let backend;
 
@@ -720,6 +724,19 @@ async function run() {
     };
     assert.equal(frontend.status, 200);
     assert.equal(frontend.includesMarker, true);
+
+    const faultResponse = await fetch(urlFor(application.origin, "/app/fault"), {
+      headers: { accept: "text/html" },
+    });
+    const faultBytes = new Uint8Array(await faultResponse.arrayBuffer());
+
+    faultDocument = {
+      status: faultResponse.status,
+      contentType: faultResponse.headers.get("content-type"),
+      bodySha256: createHash("sha256").update(faultBytes).digest("hex"),
+      nativeHandlerObserved: faultHandlerObserved,
+      redirected: faultResponse.redirected,
+    };
 
     const backendResponse = await fetch(urlFor(application.origin, backendPath), {
       method: "POST",
@@ -741,6 +758,7 @@ async function run() {
   } finally {
     await application.host.close();
     await waitWithin(application.serverClosed, 5_000, "The Nest request-probe server close event");
+    assert.equal(application.server.listening, false);
   }
 
   const applicationClose = await runHeldPageClose(captured, "application");
@@ -763,6 +781,7 @@ async function run() {
       profile: target.profile,
     },
     frontend,
+    faultDocument,
     backend,
     applicationClose,
     hostingClose,

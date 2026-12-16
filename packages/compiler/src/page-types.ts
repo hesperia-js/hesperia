@@ -58,6 +58,15 @@ export function generatePageDeclarations(
   modules: readonly VirtualModule[],
   options: PageDeclarationOptions = {},
 ): PageDeclarations {
+  return pageDeclarationsForSnapshot(modules, options);
+}
+
+/** @internal A static checking session can also prove absence on an exact route object. */
+export function pageDeclarationsForSnapshot(
+  modules: readonly VirtualModule[],
+  options: PageDeclarationOptions,
+  staticRoutesWithoutEntries?: ReadonlySet<string>,
+): PageDeclarations {
   const root = resolve(options.root ?? process.cwd());
   const routeRoot = resolve(root, "src/routes");
   const sourcePaths = modules
@@ -125,6 +134,13 @@ export function generatePageDeclarations(
           pageInputNames.get(node) ?? 'import("hesperia/routing").Route.StaticInputs',
       }),
     );
+    // The public route return type includes optional entries even for route({}).
+    const entrySource =
+      staticRoutesWithoutEntries?.has(normalize(node.files.route)) &&
+      node.segments.every((segment) => segment.kind === "static")
+        ? "Omit<" + sourceAlias + ', "entries">'
+        : sourceAlias;
+
     routeResultAliases.push(
       "  type " + sourceAlias + " = typeof import(" + JSON.stringify(specifier) + ").default;",
       "  type __hesperia_route_data_return_" +
@@ -136,14 +152,14 @@ export function generatePageDeclarations(
       "  type " +
         staticInputsAlias +
         " = __hesperia_static_inputs_from_configuration<" +
-        sourceAlias +
+        entrySource +
         ", " +
         (node.segments.some((segment) => segment.kind !== "static") ? "true" : "false") +
         ">;",
       "  type " +
         staticEntryStateAlias +
         " = __hesperia_static_entry_state_from_configuration<" +
-        sourceAlias +
+        entrySource +
         ", " +
         (node.segments.some((segment) => segment.kind !== "static") ? "true" : "false") +
         ">;",

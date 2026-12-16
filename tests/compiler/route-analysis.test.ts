@@ -401,6 +401,29 @@ test("projects own inputs declarations without interpreting their schema behavio
   expect(duplicate.artifact).toBeUndefined();
 });
 
+test("entries and inputs spans retain authored property names and TypeScript expressions", () => {
+  const entries = '"entries": buildEntries as typeof buildEntries';
+  const inputs = "inputs: resolveInputs()!";
+  const source = [
+    'import { route } from "hesperia/routing";',
+    "const buildEntries = async () => [];",
+    "export default route({ " + entries + ", " + inputs + " });",
+  ].join("\n");
+  const analysis = analyzeRouteModule(source, { filename: "src/routes/+route.ts" });
+
+  expect(analysis.diagnostics).toStrictEqual([]);
+
+  for (const [projection, declaration] of [
+    [analysis.entries, entries],
+    [analysis.inputs, inputs],
+  ] as const) {
+    expect(projection?.declarations).toHaveLength(1);
+    const span = projection!.declarations[0]!.span;
+
+    expect(source.slice(span.start, span.end)).toBe(declaration);
+  }
+});
+
 test("captures exact literal tags and refuses unproved route declarations", () => {
   const filename = "src/routes/+route.ts";
   const inspect = (member: string) =>
