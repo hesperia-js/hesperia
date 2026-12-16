@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
+import { existsSync, writeSync } from "node:fs";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -370,6 +370,32 @@ export const app = new Elysia()
 });
 
 test("configured Elysia effects preserve selector identity and publish only selected browser captures", async () => {
+  const testStarted = performance.now();
+  const startPhase = (phase: string): (() => void) => {
+    const started = performance.now();
+    const report = (event: "start" | "settled"): void => {
+      const now = performance.now();
+
+      try {
+        writeSync(
+          2,
+          `Configured Elysia effects progress ${JSON.stringify({
+            phase,
+            event,
+            elapsedMs: Math.round(now - testStarted),
+            phaseMs: Math.round(now - started),
+          })}\n`,
+        );
+      } catch {
+        // Progress output must preserve the test and worker outcomes.
+      }
+    };
+
+    report("start");
+
+    return () => report("settled");
+  };
+  const finishSetup = startPhase("setup");
   const root = await mkdtemp(join(tmpdir(), "hesperia-configured-elysia-effects-"));
 
   roots.push(root);
@@ -501,6 +527,18 @@ export default function AppShell() {
 
   const previousCapture = runtime[captureKey];
 
+  finishSetup();
+
+  const build = async (phase: string) => {
+    const finishBuild = startPhase(phase);
+
+    try {
+      return await buildInProjectProcess(root, false);
+    } finally {
+      finishBuild();
+    }
+  };
+
   const consume = async (
     build: Awaited<ReturnType<typeof buildInProjectProcess>>,
     label: string,
@@ -526,20 +564,24 @@ export default function AppShell() {
     return runtime[captureKey];
   };
 
-  const expectBuildError = async (message: string, filename?: string) => {
+  const expectBuildError = async (phase: string, message: string, filename?: string) => {
     let failure: unknown;
 
     try {
-      await buildInProjectProcess(root, false);
+      await build(phase);
     } catch (error) {
       failure = error;
     }
 
     expect(failure).toBeInstanceOf(Error);
 
+    const diagnostics = (failure as { readonly diagnostics?: readonly unknown[] }).diagnostics;
+
+    if (!Array.isArray(diagnostics)) throw failure;
+
     const messageExpectation = filename ? message : expect.stringContaining(message);
 
-    expect((failure as { readonly diagnostics?: readonly unknown[] }).diagnostics).toContainEqual(
+    expect(diagnostics).toContainEqual(
       expect.objectContaining({
         severity: "error",
         message: messageExpectation,
@@ -553,7 +595,8 @@ export default function AppShell() {
 
     await writeConfiguration();
 
-    const serverBuild = await buildInProjectProcess(root, false);
+    const serverBuild = await build("build-server-effects");
+    const finishServerConsumption = startPhase("consume-server-effects");
 
     expect(await consume(serverBuild, "server")).toStrictEqual({
       values: [
@@ -562,7 +605,9 @@ export default function AppShell() {
       ],
       sameSelector: true,
     });
+    finishServerConsumption();
 
+    const finishServerScan = startPhase("scan-server-artifacts-and-maps");
     const files = new Map<string, string>();
 
     for (const [filename, blob] of serverBuild.files)
@@ -611,10 +656,11 @@ export default function AppShell() {
     }
 
     expect(mappedSelectors).toContainEqual(expect.objectContaining({ line: 4 }));
+    finishServerScan();
 
     await writeServer([effect("select"), effect("sameText")]);
 
-    await expectBuildError("Conflicting server effect selectors");
+    await expectBuildError("refuse-conflicting-selectors", "Conflicting server effect selectors");
 
     await writeServer([effect("select")]);
 
@@ -632,7 +678,7 @@ export const effects = [${effect("select")}];
 
     await writeConfiguration(true);
 
-    const clientBuild = await buildInProjectProcess(root, false);
+    const clientBuild = await build("build-client-override");
 
     expect(clientBuild.diagnostics).toContainEqual(
       expect.objectContaining({
@@ -650,16 +696,20 @@ export const effects = [${effect("select")}];
     };
 
     try {
+      const finishClientConsumption = startPhase("consume-client-override");
+
       expect(await consume(clientBuild, "client")).toStrictEqual({
         values: [{ on: "revalidate", value: { params: { id: `${clientPrefix}42` } } }],
         sameSelector: false,
       });
+      finishClientConsumption();
     } finally {
       console.warn = originalWarn;
     }
 
     expect(warnings).toContainEqual([expect.stringContaining("client effect overrides")]);
 
+    const finishClientScan = startPhase("scan-client-artifacts");
     const clientPublished = (
       await Promise.all([...clientBuild.files.values()].map((blob) => blob.text()))
     ).join("\n");
@@ -667,6 +717,7 @@ export const effects = [${effect("select")}];
     expect(clientPublished).not.toContain(serverPrefix);
 
     expect(clientPublished).not.toContain(privateCapture);
+    finishClientScan();
 
     await writeFile(
       join(root, "hesperia.config.ts"),
@@ -681,6 +732,7 @@ export default defineConfig({ target: { version: 1, runtime: "browser", profile:
     );
 
     await expectBuildError(
+      "refuse-incomplete-client-pair",
       "clientEffectsModule and clientEffectsExport must be configured together.",
       serverFilename,
     );
@@ -698,13 +750,14 @@ export const effects = [${effect("select")}];
 `,
     );
 
-    await expectBuildError("host capability process");
+    await expectBuildError("refuse-host-capability", "host capability process");
 
     await writeServer([effect("select")]);
 
     await writeConfiguration(false, true);
 
     await expectBuildError(
+      "refuse-transformed-dependency",
       `Selected effect dependency ${selectorHelperFilename} was transformed before checking; publishing the captured source would not preserve the checked selector.`,
       selectorHelperFilename,
     );

@@ -1,6 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
@@ -113,6 +120,7 @@ function runCoverageOwner(
     "--",
     resolve(root, relative(repoPath, ownerPath)),
   ];
+  const focusedStarted = focused ? performance.now() : undefined;
   const child = spawnSync(process.execPath, argv, {
     cwd: root,
     env: { ...process.env, ...env },
@@ -120,13 +128,40 @@ function runCoverageOwner(
     maxBuffer: 8 * 1024 * 1024,
     timeout,
   });
+  const focusedMs =
+    focusedStarted === undefined ? undefined : Math.round(performance.now() - focusedStarted);
   const stdout = child.stdout ?? "";
   const stderr = child.stderr ?? "";
   const summary = parseSummary(stdout, stderr);
 
-  if (focused) {
+  if (focusedMs !== undefined) {
     writeFileSync(join(root, ".hesperia/native-worker-driver.stdout.log"), stdout, { flag: "wx" });
     writeFileSync(join(root, ".hesperia/native-worker-driver.stderr.log"), stderr, { flag: "wx" });
+
+    const errorCode = child.error && "code" in child.error ? child.error.code : undefined;
+
+    try {
+      writeSync(
+        2,
+        `Project worker focused driver timing ${JSON.stringify({
+          parentPid: process.pid,
+          wrapperPid: child.pid,
+          elapsedMs: focusedMs,
+          status: child.status,
+          signal: child.signal,
+          error:
+            errorCode === "ETIMEDOUT" || errorCode === "ENOBUFS"
+              ? errorCode
+              : child.error
+                ? "other"
+                : null,
+          stdoutBytes: Buffer.byteLength(stdout),
+          stderrBytes: Buffer.byteLength(stderr),
+        })}\n`,
+      );
+    } catch {
+      // Diagnostics must not replace the original focused driver outcome.
+    }
   }
 
   if (summary?.outputDirectory) {

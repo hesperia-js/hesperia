@@ -7,6 +7,8 @@ const originalUrlHeader = "x-hesperia-original-url";
 const releaseHeader = "x-hesperia-supplier-release";
 const releaseBody = "hesperia-supplier-release-confirmed";
 const progressBody = "hesperia-supplier-progress-confirmed";
+const cleanupControlHeader = "x-hesperia-fixture-request-cleanup";
+const cleanupFailureMarker = "INSTALLED_HOST_DATA_DETACH_FAILURE_MARKER";
 
 function controlOrigin(request: Request): URL | undefined {
   const value = request.headers.get(controlHeader);
@@ -71,5 +73,38 @@ export async function dataBindingForRequest(request: Request): Promise<DataBindi
       throw new Error("The supplier progress endpoint returned an unexpected confirmation body");
   }
 
-  return { application, security: () => ({ kind: "none" }) };
+  const binding: DataBindingBootstrap = { application, security: () => ({ kind: "none" }) };
+
+  if (request.headers.get(cleanupControlHeader) !== "fail-detach") return binding;
+
+  const cleanupFailure = new Error(cleanupFailureMarker);
+  let attached = false;
+
+  return {
+    ...binding,
+    attach({ signal }) {
+      if (attached || signal.aborted)
+        throw new Error("The cleanup fixture requires one live request Owner");
+
+      attached = true;
+      let detached = false;
+      let aborted = false;
+      const observeAbort = () => {
+        aborted = true;
+      };
+
+      signal.addEventListener("abort", observeAbort, { once: true });
+
+      return () => {
+        signal.removeEventListener("abort", observeAbort);
+
+        if (detached || aborted)
+          throw new Error("The cleanup fixture did not detach its original Owner once");
+
+        detached = true;
+
+        throw cleanupFailure;
+      };
+    },
+  };
 }

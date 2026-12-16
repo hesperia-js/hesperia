@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { readFile, realpath, stat } from "node:fs/promises";
 import http from "node:http";
@@ -16,7 +17,7 @@ const supplierOriginalUrlHeader = "x-hesperia-original-url";
 const supplierReleaseHeader = "x-hesperia-supplier-release";
 const supplierReleaseBody = "hesperia-supplier-release-confirmed";
 const supplierProgressBody = "hesperia-supplier-progress-confirmed";
-const routeFailureMarker = "EXPRESS_HOST_ROUTE_FAILURE_MARKER";
+const supplierFailureMarker = "The supplier control must use an exact loopback HTTP origin";
 
 /** @typedef {{ readonly name?: unknown; readonly version?: unknown }} PackageManifest */
 /** @typedef {import("node:http").Server} NodeServer */
@@ -295,10 +296,15 @@ async function runSupplierCloseProbe(captured, initiator, includePublicRequests 
   const app = fastify({ logger: false });
   /** @type {WeakMap<import("node:http").IncomingMessage, { readonly request: import("node:http").IncomingMessage; readonly response: import("node:http").ServerResponse }>} */
   const pairs = new WeakMap();
-  /** @type {{ readonly frontend: { readonly status: number; readonly includesMarker: boolean }; readonly backend: { readonly status: number; readonly body: { readonly source: string; readonly count: number }; readonly sameRequest: boolean; readonly sameResponse: boolean } } | undefined} */
+  /** @type {{ readonly faultDocument: { readonly status: number; readonly contentType: string | null; readonly bodySha256: string; readonly nativeHandlerObserved: boolean; readonly redirected: boolean }; readonly frontend: { readonly status: number; readonly includesMarker: boolean }; readonly backend: { readonly status: number; readonly body: { readonly source: string; readonly count: number }; readonly sameRequest: boolean; readonly sameResponse: boolean } } | undefined} */
   let publicRequests;
+  let faultHandlerObserved = false;
 
   if (includePublicRequests) {
+    app.addHook("onError", (request, _reply, _cause, done) => {
+      if (request.raw.url === "/app/fault") faultHandlerObserved = true;
+      done();
+    });
     app.addHook("onRequest", (request, reply, done) => {
       if (request.raw.url === backendPath)
         pairs.set(request.raw, { request: request.raw, response: reply.raw });
@@ -353,6 +359,19 @@ async function runSupplierCloseProbe(captured, initiator, includePublicRequests 
       assert.equal(frontendResponse.status, 200);
       assert(frontendText.includes("EXPRESS_INSTALLED_HOST_MARKER"));
 
+      const faultResponse = await fetch(new URL("/app/fault", origin), {
+        headers: { accept: "text/html" },
+      });
+      const faultBytes = new Uint8Array(await faultResponse.arrayBuffer());
+
+      const faultDocument = {
+        status: faultResponse.status,
+        contentType: faultResponse.headers.get("content-type"),
+        bodySha256: createHash("sha256").update(faultBytes).digest("hex"),
+        nativeHandlerObserved: faultHandlerObserved,
+        redirected: faultResponse.redirected,
+      };
+
       const backendResponse = await fetch(new URL(backendPath, origin), {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -368,6 +387,7 @@ async function runSupplierCloseProbe(captured, initiator, includePublicRequests 
         sameResponse: true,
       });
       publicRequests = {
+        faultDocument,
         frontend: { status: frontendResponse.status, includesMarker: true },
         backend: {
           status: backendResponse.status,
@@ -518,8 +538,8 @@ async function runHostFailureProbe(captured) {
 
     void serverClosed.catch(() => undefined);
     const origin = await app.listen({ port: 0, host: "127.0.0.1" });
-    const response = await fetch(new URL("/app/fault", origin), {
-      headers: { accept: "text/html" },
+    const response = await fetch(new URL("/app/", origin), {
+      headers: { accept: "text/html", [supplierControlHeader]: "http://127.0.0.1" },
     });
     /** @type {{ readonly handledBy?: unknown; readonly messages?: unknown }} */
     const body = await response.json();
@@ -527,7 +547,7 @@ async function runHostFailureProbe(captured) {
 
     assert.equal(response.status, 500);
     assert.equal(body.handledBy, "fastify-error-handler");
-    assert(responseMessages.includes(routeFailureMarker));
+    assert(responseMessages.includes(supplierFailureMarker));
 
     const applicationClose = app.close();
     const appCloseOutcomePromise = observe(applicationClose);
@@ -539,25 +559,29 @@ async function runHostFailureProbe(captured) {
     );
     const hostCloseOutcomePromise = observe(host.close());
     const [appCloseOutcome, hostCloseOutcome] = await Promise.all([
-      waitWithin(appCloseOutcomePromise, 20_000, "Fastify close after the Host route failure"),
-      waitWithin(hostCloseOutcomePromise, 20_000, "Hosting close after the Host route failure"),
+      waitWithin(appCloseOutcomePromise, 20_000, "Fastify close after the Host supplier rejection"),
+      waitWithin(
+        hostCloseOutcomePromise,
+        20_000,
+        "Hosting close after the Host supplier rejection",
+      ),
     ]);
 
-    await waitWithin(serverClosed, 5_000, "Fastify server close after the Host route failure");
+    await waitWithin(serverClosed, 5_000, "Fastify server close after the Host supplier rejection");
 
     assert(
       appCloseOutcome.status === "rejected" &&
-        collectErrorMessages(appCloseOutcome.cause).includes(routeFailureMarker),
-      "Fastify application close must observe the retained Host route failure",
+        collectErrorMessages(appCloseOutcome.cause).includes(supplierFailureMarker),
+      "Fastify application close must observe the retained Host supplier rejection",
     );
     const cleanupFailureRetained =
       hostCloseOutcome.status === "rejected" &&
-      collectErrorMessages(hostCloseOutcome.cause).includes(routeFailureMarker);
+      collectErrorMessages(hostCloseOutcome.cause).includes(supplierFailureMarker);
 
     return {
       status: response.status,
       nativeHandlerObserved: nativeFailures.some((cause) =>
-        collectErrorMessages(cause).includes(routeFailureMarker),
+        collectErrorMessages(cause).includes(supplierFailureMarker),
       ),
       cleanupFailureRetained,
       serverClosed: !app.server.listening,

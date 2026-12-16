@@ -796,10 +796,13 @@ function expectedRunDirectory(root: string, runId: string, outputDirectory: unkn
   return actual;
 }
 
-function ordinaryCoverageProgress(
+/** @internal Observe completed reporter lines without changing the child streams. */
+export function ordinaryCoverageProgress(
   selectedPaths: readonly string[],
+  writeRecord: (record: Uint8Array) => number = (record) => writeSync(2, record),
 ): (stream: ReadableStream<Uint8Array<ArrayBuffer>>) => ReadableStream<Uint8Array<ArrayBuffer>> {
   const selected = new Set(selectedPaths);
+  const ansiSgr = new RegExp(String.raw`\x1b\[[0-9;]*m`, "gu");
   let remaining = 512;
 
   return (stream) => {
@@ -807,6 +810,7 @@ function ordinaryCoverageProgress(
     let size = 0;
     let tooLong = false;
     let file: string | undefined;
+    let groupEnd: string | undefined;
     let last: string | undefined;
     let observed = 0;
 
@@ -822,7 +826,7 @@ function ordinaryCoverageProgress(
       );
 
       try {
-        if (writeSync(2, record) !== record.length) remaining = 0;
+        if (writeRecord(record) !== record.length) remaining = 0;
       } catch {
         // A closed log sink must not affect the original child or its result.
         remaining = 0;
@@ -830,30 +834,38 @@ function ordinaryCoverageProgress(
     }
 
     function handleLine(line: string): void {
-      const group = /^##\[group\](tests[\\/].+):$/u.exec(line)?.[1]?.replaceAll("\\", "/");
+      const group = /^(::group::|##\[group\])(.+):$/u.exec(line);
+      const path = group?.[2]?.replaceAll("\\", "/");
 
-      if (group !== undefined) {
-        file = selected.has(group) ? group : undefined;
+      if (group && path !== undefined) {
+        file = selected.has(path) ? path : undefined;
+        groupEnd = group[1] === "::group::" ? "::endgroup::" : "##[endgroup]";
         last = undefined;
         observed = 0;
         report("file");
+
         return;
       }
 
-      if (line === "##[endgroup]") {
+      if (line === groupEnd) {
         report("file-end");
         file = undefined;
+        groupEnd = undefined;
+
         return;
       }
 
-      const result = /^\((pass|fail|skip|todo)\) (.+)$/u.exec(line);
+      if (file === undefined) return;
 
-      if (file === undefined || !result) return;
+      const displayed = line.replaceAll(ansiSgr, "");
+      const result = /^(\((?:pass|fail|skip|todo)\)|[✓✗»✎]) (.+)$/u.exec(displayed);
+
+      if (!result) return;
 
       observed++;
-      last = result[0].slice(0, 256);
+      last = displayed.slice(0, 256);
 
-      if (result[1] === "fail") report("failure");
+      if (result[1] === "(fail)" || result[1] === "✗") report("failure");
       else if (observed % 16 === 0) report("progress");
     }
 

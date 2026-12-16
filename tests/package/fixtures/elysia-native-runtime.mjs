@@ -18,6 +18,9 @@ const supplierReleaseHeader = "x-hesperia-supplier-release";
 const supplierReleaseBody = "hesperia-supplier-release-confirmed";
 const supplierProgressBody = "hesperia-supplier-progress-confirmed";
 const routeFailureMarker = "EXPRESS_HOST_ROUTE_FAILURE_MARKER";
+const supplierFailureMessage = "The supplier control must use an exact loopback HTTP origin";
+const cleanupControlHeader = "x-hesperia-fixture-request-cleanup";
+const cleanupFailureMarker = "INSTALLED_HOST_DATA_DETACH_FAILURE_MARKER";
 const pageMarker = "EXPRESS_INSTALLED_HOST_MARKER";
 
 /** @typedef {{ readonly name?: unknown; readonly version?: unknown }} PackageManifest */
@@ -952,24 +955,57 @@ async function run() {
     applications.push(hostingCloseApp);
     const hostingClose = await runHostingClose(hostingCloseApp, hostingCloseSupplier);
 
-    const failureApp = await createRunningApplication(completeCapture);
+    /** @param {string} pathname @param {Record<string, string>} [headers] */
+    const probeFailure = async (pathname, headers = {}) => {
+      const running = await createRunningApplication(completeCapture);
 
-    applications.push(failureApp);
-    const failureResponse = await fetch(failureApp.origin + "/app/fault", {
-      headers: { accept: "text/html" },
+      applications.push(running);
+
+      const response = await fetch(running.origin + pathname, {
+        headers: { accept: "text/html", ...headers },
+      });
+      const body = await response.text();
+      const close = running.host.close();
+      const cachedClosePromise = running.host.close() === close;
+      const closeOutcome = await settleWithin(close, 20_000, "The Elysia Host failure close");
+      const closeSummary = summarizeOutcome(closeOutcome);
+      const stop = await inspectServerStop(running);
+
+      return {
+        body,
+        closeOutcome,
+        nativeErrors: running.nativeErrors,
+        report: {
+          status: response.status,
+          contentType: response.headers.get("content-type")?.split(";", 1)[0] ?? null,
+          nativeErrorCount: running.nativeErrors.length,
+          cachedClosePromise,
+          closeStatus: closeSummary.status,
+          closeMessages: closeSummary.messages,
+          ...stop,
+        },
+      };
+    };
+
+    const authoredFailure = await probeFailure("/app/fault");
+    const hostFailure = await probeFailure("/app/", {
+      [supplierControlHeader]: "https://127.0.0.1:1",
     });
-    const failureBody = await failureResponse.text();
-    const failureClose = await settleWithin(
-      failureApp.host.close(),
-      20_000,
-      "The Elysia Host failure close",
+    const cleanupFailure = await probeFailure("/app/", {
+      [cleanupControlHeader]: "fail-detach",
+    });
+    const cleanupNativeCauses = new Set();
+    const cleanupCloseCauses = new Set();
+
+    for (const cause of cleanupFailure.nativeErrors)
+      collectErrorMessages(cause, cleanupNativeCauses);
+
+    if (cleanupFailure.closeOutcome.status === "rejected")
+      collectErrorMessages(cleanupFailure.closeOutcome.cause, cleanupCloseCauses);
+
+    const originalCleanupCause = [...cleanupNativeCauses].find(
+      (cause) => cause instanceof Error && cause.message === cleanupFailureMarker,
     );
-    const failureMessages = [
-      ...collectErrorMessages(failureBody),
-      ...summarizeOutcome(failureClose).messages,
-      ...failureApp.nativeErrors.flatMap((error) => collectErrorMessages(error)),
-    ];
-    const failureStop = await inspectServerStop(failureApp);
 
     const progressiveApp = await createRunningApplication(progressiveCapture);
 
@@ -1065,26 +1101,24 @@ async function run() {
       },
       applicationClose,
       hostingClose,
+      authoredFailure: {
+        ...authoredFailure.report,
+        genericErrorBody: authoredFailure.body.includes("<h1>Internal Server Error</h1>"),
+        authoredCauseLeaked: authoredFailure.body.includes(routeFailureMarker),
+      },
       hostFailure: {
-        status: failureResponse.status,
-        nativeHandlerObserved: failureApp.nativeErrors.some((error) =>
-          collectErrorMessages(error).some((message) => message.includes(routeFailureMarker)),
+        ...hostFailure.report,
+        nativeHandlerObserved: hostFailure.nativeErrors.some((error) =>
+          collectErrorMessages(error).includes(supplierFailureMessage),
         ),
+        responseIncludesCause: hostFailure.body.includes(supplierFailureMessage),
+      },
+      cleanupFailure: {
+        ...cleanupFailure.report,
+        nativeHandlerObserved: originalCleanupCause !== undefined,
         cleanupFailureRetained:
-          failureClose.status === "rejected" &&
-          summarizeOutcome(failureClose).messages.some((message) =>
-            message.includes(routeFailureMarker),
-          ),
-        closeStatus: summarizeOutcome(failureClose).status,
-        closeMessages: summarizeOutcome(failureClose).messages,
-        responseIncludesMarker: failureMessages.some((message) =>
-          message.includes(routeFailureMarker),
-        ),
-        serverStopped: failureStop.serverStopped,
-        serverClosed: failureStop.serverStopped,
-        onStopObserved: failureStop.onStopObserved,
-        applicationServerCleared: failureStop.applicationServerCleared,
-        freshConnectionRefused: failureStop.freshConnectionRefused,
+          originalCleanupCause !== undefined && cleanupCloseCauses.has(originalCleanupCause),
+        responseIncludesCause: cleanupFailure.body.includes(cleanupFailureMarker),
       },
       progressive: {
         status: progressiveResponse.status,
