@@ -4,6 +4,8 @@ import { randomUUID } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
+import { treaty } from "@elysia/eden";
+import { Elysia } from "elysia";
 import { Window, type HTMLButtonElement as HappyDOMHTMLButtonElement } from "happy-dom";
 import type { Component, Rendered } from "hesperia";
 import type { RouteTable } from "hesperia/routing";
@@ -12,9 +14,10 @@ import type {
   NativeValidationHarness,
 } from "./fixtures/applications/imported-api/src/validation";
 import { compile } from "../../packages/compiler/src/index.ts";
+import { createElysiaHttpApi } from "../../packages/elysia/src/http-adapter.ts";
 import { ProjectError } from "../../packages/tooling/src/project.ts";
 import { buildInProjectProcess } from "../../packages/tooling/src/project-worker-client.ts";
-import { mount } from "hesperia/runtime";
+import { bindImported, mount, Owner, type RuntimeContext } from "hesperia/runtime";
 import { writeBrowserStaticPage } from "../tooling/browser-static-fixture.ts";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "../tooling/fixture-dependencies.ts";
 import { installHistoryCloneAdapter } from "../routing/history-platform.ts";
@@ -422,6 +425,94 @@ export function App() {
   }
 });
 
+test("an owner-bound Elysia adapter retains the constructor route across validation defaults", async () => {
+  let requests = 0;
+  const app = new Elysia({ systemRouter: false }).get("/constructor", () => {
+    requests += 1;
+
+    return { value: "constructor" };
+  });
+
+  try {
+    await app.listen(0);
+
+    const baseUrl = app.server?.url.href;
+
+    if (baseUrl === undefined) throw new Error("Elysia did not publish its listener URL.");
+
+    const nativeClient = treaty<typeof app>(baseUrl);
+    const constructorRoutes = [{ method: "GET", path: "/constructor" }] as const;
+    const constructorOutput = {
+      "~standard": {
+        version: 1 as const,
+        vendor: "constructor-route-test",
+        validate(value: unknown) {
+          if (typeof value !== "object" || value === null || !("value" in value))
+            return { issues: [{ message: "Missing constructor route value" }] };
+
+          return { value: { value: `default:${String(value.value)}` } };
+        },
+      },
+    };
+    const constructorOptions: readonly ({ readonly validation: unknown } | undefined)[] = [
+      undefined,
+      { validation: {} },
+      { validation: { constructor: { get: { output: constructorOutput } } } },
+    ];
+
+    expect(() =>
+      createElysiaHttpApi(nativeClient, constructorRoutes, [], {
+        validation: { constructor: { get: () => {} } },
+      }),
+    ).toThrow(TypeError);
+    expect(requests).toBe(0);
+
+    for (const [index, options] of constructorOptions.entries()) {
+      const marker = createElysiaHttpApi(nativeClient, constructorRoutes, [], options);
+      const context = {
+        document: {} as Document,
+        container: {} as Element,
+        onError: (error: unknown) => {
+          throw error;
+        },
+        warn: () => undefined,
+        nextGeneration: 0,
+        scheduler: undefined,
+      } as unknown as RuntimeContext;
+      const owner = new Owner(context, null, `prototype-route-${index}`);
+      let bound: typeof marker | undefined;
+
+      try {
+        bound = bindImported(owner, marker) as typeof marker;
+        const view = bound.constructor.get();
+
+        owner.commit();
+        await expect(view.ready).resolves.toStrictEqual({
+          value: index === 2 ? "default:constructor" : "constructor",
+        });
+      } finally {
+        await owner.dispose();
+      }
+
+      if (bound === undefined) throw new Error("The constructor route was not bound.");
+
+      expect(() => bindImported(owner, marker)).toThrow();
+      let staleError: unknown;
+
+      try {
+        bound.constructor.get();
+      } catch (error) {
+        staleError = error;
+      }
+
+      expect(staleError).toMatchObject({ name: "RenderFault", kind: "disposed" });
+      expect(requests).toBe(index + 1);
+    }
+  } finally {
+    if (app.server) await app.stop(true);
+  }
+});
+
 test("a compiled Elysia client adapts real Treaty HTTP routes through owner-bound queries and mutations", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-elysia-http-adapter-"));
 
@@ -818,6 +909,13 @@ type _SaveMutationRunStillRequiresRequest = AssertFalse<
 function assertValidationAdapterTypes(
   optionalOutput?: { readonly output?: typeof alternateSearchOutput },
 ): void {
+  const prototypeDefault = withAeolia(client, { validation: { constructor: { get: {} } } });
+  void prototypeDefault;
+  // @ts-expect-error An authored constructor route still requires a real operation.
+  withAeolia(client, { validation: { constructor: { missing: {} } } });
+  // @ts-expect-error An operation selection must be an object, not a callable.
+  withAeolia(client, { validation: { constructor: { get: () => {} } } });
+
   const defaultQuery = validatedApi["query-array"].get({ terms: ["cedar"] });
   const defaultJoined: string | undefined = defaultQuery.value()?.joined;
   void defaultJoined;
@@ -882,7 +980,7 @@ function assertValidationAdapterTypes(
 
   const save = validatedApi.save.post();
   const run = save.run({
-    body: { name: "tea" },
+    body: { name: "tea", optimistic: "type check" },
     query: { source: "button" },
     headers: { "x-save": "save" },
   });
@@ -897,7 +995,7 @@ function assertValidationAdapterTypes(
   void invalidLatestValue;
   const overrideRun = save.run(
     {
-      body: { name: "tea" },
+      body: { name: "tea", optimistic: "type check" },
       query: { source: "button" },
       headers: { "x-save": "save" },
     },
@@ -1134,6 +1232,7 @@ void assertNativeEffectHelperTypes;
         userInput: 0,
         userOutput: 0,
         nullableInput: 0,
+        prototypeOutput: 0,
         saveInput: 0,
         saveOutput: 0,
       },
@@ -1893,9 +1992,12 @@ void assertNativeEffectHelperTypes;
     expect(serverModule!.requests.filter(({ name }) => name === "optional")).toHaveLength(7);
 
     expect(browserWindow.document.querySelector("#validated-prototype-route")?.textContent).toBe(
-      "constructor",
+      "validated:hasOwnProperty",
     );
-    expect(serverModule!.requests.filter(({ name }) => name === "prototype-route")).toHaveLength(1);
+    expect(serverModule!.requests.filter(({ name }) => name === "prototype-has-own")).toHaveLength(
+      1,
+    );
+    expect(validationHarness.counts.prototypeOutput).toBe(1);
 
     const saveResponse = waitForResponse("/save");
 
@@ -1974,7 +2076,7 @@ void assertNativeEffectHelperTypes;
     await saveOutputGate.started;
 
     expect(serverModule!.requests.filter(({ name }) => name === "save")[1]?.data).toStrictEqual({
-      body: { name: "validated tea" },
+      body: { name: "validated tea", optimistic: "validated body" },
       query: { source: "button" },
       saveHeader: "save-validated",
     });
@@ -2012,7 +2114,7 @@ void assertNativeEffectHelperTypes;
     expect(validatedSaveController.signal.aborted).toBe(false);
 
     expect(validationHarness.inputs.save).toContainEqual({
-      body: { name: " validated tea " },
+      body: { name: " validated tea ", optimistic: "validated body" },
       query: { source: "button" },
       headers: { "x-save": "save-validated" },
     });
@@ -2053,7 +2155,7 @@ void assertNativeEffectHelperTypes;
     );
 
     expect(serverModule!.requests.filter(({ name }) => name === "save")[2]?.data).toStrictEqual({
-      body: { name: "rejected tea" },
+      body: { name: "rejected tea", optimistic: "failure body" },
       query: { source: "failure" },
       saveHeader: "save-failure",
     });

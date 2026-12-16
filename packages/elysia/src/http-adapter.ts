@@ -263,13 +263,15 @@ type ExactValidationTree<Shape, Value> = Shape extends RuntimeSchema | undefined
   ? Value extends Shape
     ? Value
     : never
-  : Value extends object
-    ? {
-        readonly [Key in keyof Value]: Key extends keyof Shape
-          ? ExactValidationTree<Shape[Key], Value[Key]>
-          : never;
-      }
-    : never;
+  : Value extends (...args: any[]) => unknown
+    ? never
+    : Value extends object
+      ? {
+          readonly [Key in keyof Value]: Key extends keyof Shape
+            ? ExactValidationTree<Shape[Key], Value[Key]>
+            : never;
+        }
+      : never;
 
 type ValidationRouteProperties<Value> = {
   readonly [Key in keyof RouteProperties<Value>]?: Key extends keyof Value
@@ -295,7 +297,7 @@ export type ElysiaValidationTree<Client> = Omit<
 >;
 
 /** Explicit schema opt-in; an empty tree enables per-call replacement alone. */
-export interface ElysiaValidationOptions<Client, Defaults extends ElysiaValidationTree<Client>> {
+export interface ElysiaValidationOptions<Client, Defaults extends object> {
   /** Known route defaults whose transformed inputs fit the native request type. */
   readonly validation: Defaults & ExactValidationTree<ElysiaValidationTree<Client>, Defaults>;
 }

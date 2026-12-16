@@ -136,6 +136,13 @@ path aliases share the defaults of their declared operation. Conflicting schema
 pairs for aliases of one operation throw. Separate route declarations retain
 separate defaults, even when their native request and response types match.
 
+Compiled components currently reject a `constructor` property access on an
+imported adapted API when the compiler cannot prove it is not a function
+constructor.
+For an App with a `constructor` route, pass defaults directly to `withAeolia`:
+TypeScript can reject a standalone `ElysiaValidationTree` annotation because
+ordinary objects inherit `constructor` from `Object.prototype`.
+
 The `input` schema receives the operation's declared request value before
 Hesperia applies its native normalization. GET and HEAD request values contain
 query fields and explicit headers. Other methods can also contain a declared

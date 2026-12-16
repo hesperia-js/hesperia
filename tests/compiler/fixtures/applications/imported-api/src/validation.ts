@@ -23,6 +23,7 @@ export interface NativeValidationHarness {
     userInput: number;
     userOutput: number;
     nullableInput: number;
+    prototypeOutput: number;
     saveInput: number;
     saveOutput: number;
   };
@@ -130,6 +131,7 @@ interface FileOutput {
 interface SaveRequest {
   readonly body: {
     readonly name: string;
+    readonly optimistic: string;
   };
   readonly query: {
     readonly source: string;
@@ -210,6 +212,20 @@ function searchRequest(input: unknown): ValidationResult<NativeSearchRequest> {
     },
   };
 }
+
+export const prototypeOutput = schema<{ readonly value: string }, { readonly value: string }>(
+  "hesperia-imported-api-prototype-output",
+  (input) => {
+    const current = record();
+
+    if (current) current.counts.prototypeOutput += 1;
+
+    if (!isRecord(input) || typeof input.value !== "string")
+      return invalid("Prototype route output must contain a string value");
+
+    return { value: { value: `validated:${input.value}` } };
+  },
+);
 
 export const searchInput = schema<SearchInput, NativeSearchRequest>(
   "hesperia-imported-api-search-input",
@@ -403,6 +419,7 @@ export const saveInput = schema<SaveRequest, SaveRequest>(
       !isRecord(input) ||
       !isRecord(input.body) ||
       typeof input.body.name !== "string" ||
+      typeof input.body.optimistic !== "string" ||
       !isRecord(input.query) ||
       typeof input.query.source !== "string" ||
       !isRecord(input.headers) ||
@@ -411,7 +428,7 @@ export const saveInput = schema<SaveRequest, SaveRequest>(
       return invalid("Save request did not match the native request");
 
     const value: SaveRequest = {
-      body: { name: input.body.name.trim() },
+      body: { name: input.body.name.trim(), optimistic: input.body.optimistic },
       query: { source: input.query.source },
       headers: { "x-save": input.headers["x-save"] },
     };

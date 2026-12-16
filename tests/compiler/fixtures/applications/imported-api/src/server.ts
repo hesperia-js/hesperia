@@ -105,6 +105,11 @@ export const app = new Elysia({ systemRouter: false })
 
     return { value: "constructor" };
   })
+  .get("/hasOwnProperty", () => {
+    capture("prototype-has-own", { value: "hasOwnProperty" });
+
+    return { value: "hasOwnProperty" };
+  })
   .get(
     "/users/:id",
     ({ params, query, headers }) => {

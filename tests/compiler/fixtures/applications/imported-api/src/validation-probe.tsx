@@ -1,5 +1,4 @@
 import { AsyncBoundary, client as authorClient } from "hesperia";
-import type { Component } from "hesperia";
 import { aliasFromCaptureApi, aliasFromStaticApi, perCallApi, validatedApi } from "./client";
 import {
   alternateSearchInput,
@@ -7,6 +6,7 @@ import {
   failingSaveOutput,
   heldSearchInput,
   heldSearchOutput,
+  prototypeOutput,
   saveOutput,
   searchInput,
   searchOutput,
@@ -65,7 +65,7 @@ export function ValidationAwaitCase() {
     </AsyncBoundary>;
 }
 
-export function ValidationProbe(_props: Component.Props<Record<string, never>>) {
+export function ValidationProbe() {
   const joined = authorClient.state("pending");
   const samePair = authorClient.state("pending");
   const alternateOutput = authorClient.state("pending");
@@ -100,7 +100,9 @@ export function ValidationProbe(_props: Component.Props<Record<string, never>>) 
 
     current.aliasReady.push(ready);
 
-    const prototypeView = perCallApi.constructor.get();
+    const prototypeView = perCallApi.hasOwnProperty.get(undefined, {
+      validation: { output: prototypeOutput },
+    });
 
     current.aliasReady.push(
       prototypeView.ready.then((value) => {
@@ -296,7 +298,7 @@ export function ValidationProbe(_props: Component.Props<Record<string, never>>) 
 
     const run = save.run(
       {
-        body: { name: " validated tea " },
+        body: { name: " validated tea ", optimistic: "validated body" },
         query: { source: "button" },
         headers: { "x-save": "save-validated" },
       },
@@ -305,7 +307,7 @@ export function ValidationProbe(_props: Component.Props<Record<string, never>>) 
 
     current.saveRun = run;
     current.saveRunSettled = false;
-    current.saveRunPublished = run.then(
+    current.saveRunPublished = Promise.resolve(run).then(
       (value) => {
         receipt.set(value.receipt);
         current.publishedReceipt = value.receipt;
@@ -324,7 +326,7 @@ export function ValidationProbe(_props: Component.Props<Record<string, never>>) 
 
     const run = failingSave.run(
       {
-        body: { name: " rejected tea " },
+        body: { name: " rejected tea ", optimistic: "failure body" },
         query: { source: "failure" },
         headers: { "x-save": "save-failure" },
       },

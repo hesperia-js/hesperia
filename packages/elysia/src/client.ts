@@ -5,7 +5,6 @@ import type {
   ElysiaHttpApi,
   ElysiaValidationApi,
   ElysiaValidationOptions,
-  ElysiaValidationTree,
 } from "./http-adapter.ts";
 
 /** @internal The configured project supplies the checked server route tree. */
@@ -43,10 +42,7 @@ type RequireRouteAssociation<Defaults> = keyof Defaults extends never
  *   defaults that do not match the checked route tree also throw.
  */
 export function withAeolia<Client extends object>(client: Client): ElysiaHttpApi<Client>;
-export function withAeolia<
-  Client extends object,
-  const Defaults extends ElysiaValidationTree<Client>,
->(
+export function withAeolia<Client extends object, const Defaults extends object>(
   client: Client,
   options: ElysiaValidationOptions<Client, Defaults> & RequireRouteAssociation<NoInfer<Defaults>>,
 ): ElysiaValidationApi<Client, Defaults, ConfiguredRoutes>;
