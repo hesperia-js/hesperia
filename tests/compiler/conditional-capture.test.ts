@@ -6,7 +6,11 @@ import { pathToFileURL } from "node:url";
 import { Window } from "happy-dom";
 import {
   acquireServerRenderSessionLifetime,
+  componentResumeDescriptor,
   decodeResumeGraph,
+  defineComponent,
+  readResumeCapture,
+  rejoinCapturedRenderedArray,
   renderServerComponent,
   resumeServerTree,
   resumeServerTreeSync,
@@ -716,6 +720,179 @@ test("generated server captures resume called sources without evaluating skipped
   }
 
   if (cleanupErrors.length > 0) throw new AggregateError(cleanupErrors, "Test cleanup failed");
+});
+
+test("a checked rendered array requires its declaration, ordered claims and active record", async () => {
+  const filename = "shared-array.tsx";
+  const source = await readFile(
+    join(
+      import.meta.dir,
+      "../tooling/fixtures/applications/buffered-shared-array/src/routes/shared-array/+page.tsx",
+    ),
+    "utf8",
+  );
+  const session = await openCheckingProject([{ filename, source }], {
+    root: resolve(import.meta.dir, "../.."),
+  });
+
+  try {
+    expect(session.result.diagnostics).toStrictEqual([]);
+
+    const renderIdentity = "buffered-rendered-array";
+    const server = emitCheckingSession(session, { renderTarget: "server", renderIdentity });
+    const resume = emitCheckingSession(session, { renderTarget: "resume", renderIdentity });
+    const pair = checkedRenderPair(server, resume);
+    const component = pair?.modules
+      .find((item) => item.filename === filename)
+      ?.renderPlan.components.find((item) => item.name === "Page");
+    const serverModule = server.modules.get(filename);
+    const resumeModule = resume.modules.get(filename);
+    const name = resumeModule?.resumeExports?.descriptors;
+
+    if (!component || !serverModule || !resumeModule || !name)
+      throw new Error("The checked Page has no paired emissions");
+
+    const generated = await importGenerated<{ default: Component<Record<string, never>> }>(
+      serverModule.code,
+    );
+    const receiver = await importGenerated<Record<string, ComponentResumeDescriptor[]>>(
+      resumeModule.code,
+    );
+    const descriptor = receiver[name]?.find((item) => item.componentId === component.id);
+
+    if (!descriptor?.definition) throw new Error("The generated Page lost its declaration");
+
+    const { definition, ...detached } = descriptor;
+
+    expect(componentResumeDescriptor(definition).resume).toBe(descriptor.resume);
+
+    const rendered = await renderBufferedServer({
+      identity: renderIdentity,
+      format: "fragment",
+      render: (lifetime) => renderServerComponent(lifetime, generated.default, {}),
+    });
+    const entry = import.meta.resolve("hesperia/runtime");
+    const { prepareResumeTree } = (await import(
+      new URL("resume.js", entry).href
+    )) as typeof import("../../packages/hesperia/dist/runtime/resume.js");
+
+    const rows = component.continuations.flatMap((item) =>
+      item.captures.flatMap((capture) =>
+        capture.renderedArrayAlias
+          ? [{ continuationId: item.id, captureId: capture.id, ...capture.renderedArrayAlias }]
+          : [],
+      ),
+    );
+
+    expect(rows).toHaveLength(1);
+    const copy = defineComponent(
+      () => {
+        throw new Error("The lookalike factory must not run");
+      },
+      {
+        id: descriptor.componentId,
+        resume: descriptor.resume,
+        ...(descriptor.sourceUses ? { sourceUses: descriptor.sourceUses } : {}),
+        renderedArrayAliases: rows,
+      },
+    );
+    const lookalike = componentResumeDescriptor(copy);
+
+    expect(lookalike.definition).not.toBe(definition);
+    expect(lookalike.componentId).toBe(descriptor.componentId);
+    expect(lookalike.resume).toBe(descriptor.resume);
+    expect(lookalike.sourceUses).toBe(descriptor.sourceUses);
+
+    for (const mode of ["detached", "lookalike", "reversed", "original"]) {
+      const window = new Window();
+
+      try {
+        const target = window.document.body as unknown as Element;
+
+        target.innerHTML = rendered.html;
+        const carrier = window.document.createElement("template");
+
+        carrier.innerHTML = rendered.resumeCarrier;
+        const data = carrier.content.querySelector("script[data-hesperia-resume]")?.textContent;
+        const first = target.querySelector("#shared-array-first");
+        const second = target.querySelector("#shared-array-second");
+
+        if (!data || !first || !second) throw new Error("Missing buffered array or elements");
+
+        const snapshot = JSON.parse(data) as Parameters<typeof resumeServerTree>[1];
+        const prepared = prepareResumeTree(target, snapshot, [
+          mode === "detached" ? detached : mode === "lookalike" ? lookalike : descriptor,
+        ]);
+
+        try {
+          const record = prepared.records.find((item) => item.componentId === component.id);
+          const owner = record && prepared.owners.get(record.owner);
+          const continuation = component.continuations.find(
+            (item) => item.id === record?.continuationId,
+          );
+          const capture = continuation?.captures.find((item) => item.name === "alias");
+
+          if (!record || !owner || !capture?.renderedArrayAlias)
+            throw new Error("The live Page does not own the checked alias");
+
+          const occurrences = capture.renderedArrayAlias.elementOccurrences;
+          const value = readResumeCapture(owner, record, capture.id);
+
+          if (!Array.isArray(value)) throw new Error("The captured alias is not an array");
+
+          expect(value).toHaveLength(2);
+          expect(value[0]).toBe(first);
+          expect(value[1]).toBe(second);
+
+          const assertOriginalNodes = () => {
+            expect(target.querySelector("#shared-array-first")).toBe(first);
+            expect(target.querySelector("#shared-array-second")).toBe(second);
+          };
+
+          if (mode === "detached") {
+            expect(() => prepared.activate()).toThrow(
+              "A rendered array has no exact active capture and continuation",
+            );
+          } else if (mode === "lookalike") {
+            expect(() => prepared.activate()).toThrow(
+              "A rendered array belongs to a different compiled declaration",
+            );
+          } else if (mode === "reversed") {
+            value.reverse();
+            expect(() => prepared.activate()).toThrow(
+              "A rendered array does not contain its exact claimed elements",
+            );
+          } else {
+            prepared.activate();
+            const replay = () =>
+              rejoinCapturedRenderedArray(
+                owner,
+                record,
+                record.continuationId,
+                capture.id,
+                definition,
+                value,
+                [first, second],
+                occurrences,
+              );
+
+            expect(replay).toThrow("A rendered array has no exact active capture and continuation");
+            assertOriginalNodes();
+            await prepared.root.owner.dispose();
+            expect(replay).toThrow("is no longer active");
+          }
+
+          if (mode !== "original") assertOriginalNodes();
+        } finally {
+          await prepared.root.owner.dispose();
+        }
+      } finally {
+        window.close();
+      }
+    }
+  } finally {
+    await session.dispose();
+  }
 });
 
 test("ordinary metadata resume updates repeated readers and preserves head nodes", async () => {
