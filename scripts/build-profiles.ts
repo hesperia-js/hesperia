@@ -7,7 +7,10 @@ import remapping, { type EncodedSourceMap } from "@jridgewell/remapping";
 import { decodedMappings, TraceMap } from "@jridgewell/trace-mapping";
 import { parseSync } from "oxc-parser";
 import { matchesNeutralMainImport } from "./neutral-main-import.ts";
-import { specializeAssertions } from "./assertion-specialization.ts";
+import {
+  specializeAssertions,
+  type AssertionSpecializationInput,
+} from "./assertion-specialization.ts";
 import type { PackageBuildTarget } from "./build-packages.ts";
 import type { PreparedStagedPrivateTypeConfig } from "./staged-private-types.ts";
 
@@ -286,14 +289,14 @@ const SELECTED_NEUTRAL_SOURCE_PINS: readonly SelectedNeutralSourcePin[] = Object
   {
     packageName: "@hesperia/tooling",
     sourcePath: "project-worker-client.ts",
-    bytes: 248652,
-    sha256: "D5A360BBC232F19382F6883EA09BC16F67EDB39E5CE56D00AF49096ECB022FFB",
+    bytes: 248852,
+    sha256: "6A3A712949963BA56B364E90648F463CD40B2FC8C92021B8D2C414E9B9C7121E",
   },
   {
     packageName: "@hesperia/tooling",
     sourcePath: "project-worker.ts",
-    bytes: 24993,
-    sha256: "0FB191601C8B6C433D6054B61C778FD2E2E7FBBB3098865498E5D58EEA5D0C0E",
+    bytes: 25076,
+    sha256: "8C485CA0236F79317772F5C04A8570AA15C423451D442188DC02295069F52425",
   },
   {
     packageName: "create-hesperia",
@@ -1682,7 +1685,87 @@ function exportedAsyncFunctionDeclaration(program: unknown, name: string): JsonR
   return matches.length === 1 ? matches[0] : undefined;
 }
 
-function productionDevelopmentBootstrapEdit(code: string, filename: string): SourceEdit {
+function bootstrapOptionsDefault(bootstrap: JsonRecord | undefined): JsonRecord | undefined {
+  const parameter = Array.isArray(bootstrap?.params) ? bootstrap.params[3] : undefined;
+
+  if (
+    !isRecord(parameter) ||
+    parameter.type !== "AssignmentPattern" ||
+    astIdentifier(parameter.left) !== "options" ||
+    !isRecord(parameter.right)
+  ) {
+    return undefined;
+  }
+
+  return parameter.right;
+}
+
+function isEmptyObjectLiteral(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    value.type === "ObjectExpression" &&
+    Array.isArray(value.properties) &&
+    value.properties.length === 0
+  );
+}
+
+function bootstrapDefaultCounter(value: JsonRecord, code: string, filename: string) {
+  const expression = value.type === "ParenthesizedExpression" ? value.expression : value;
+
+  if (
+    !isRecord(expression) ||
+    expression.type !== "SequenceExpression" ||
+    !Array.isArray(expression.expressions) ||
+    expression.expressions.length !== 2 ||
+    !isEmptyObjectLiteral(expression.expressions[1])
+  ) {
+    return undefined;
+  }
+
+  const counter = expression.expressions[0];
+  const range = sourceRange(counter, filename);
+
+  return /^(cov_[0-9a-z]+)\(\)\.b\[(0|[1-9]\d*)\]\[0\]\+\+$/u.exec(
+    code.slice(range.start, range.end).replaceAll(/\s/gu, ""),
+  );
+}
+
+function hasInstrumentedBootstrapDefault(
+  value: JsonRecord,
+  code: string,
+  filename: string,
+  coverage: InstrumentedProfileDefault,
+): boolean {
+  const parsed = parseSync("application.ts", coverage.code, {
+    lang: "ts",
+    sourceType: "module",
+    range: true,
+  });
+  const original = bootstrapOptionsDefault(
+    exportedAsyncFunctionDeclaration(parsed.program, "bootstrapDevelopmentApplication"),
+  );
+  const prepared = original && bootstrapDefaultCounter(original, coverage.code, filename);
+  const emitted = bootstrapDefaultCounter(value, code, filename);
+  const bootstrap = /^(?:#![^\r\n]*\r?\n)?var (cov_[0-9a-z]+)=  \(\)=>\{/u.exec(coverage.code);
+
+  return (
+    parsed.errors.length === 0 &&
+    prepared !== undefined &&
+    prepared !== null &&
+    emitted !== undefined &&
+    emitted !== null &&
+    prepared[1] === bootstrap?.[1] &&
+    emitted[1] === prepared[1] &&
+    emitted[2] === prepared[2] &&
+    coverage.branches[prepared[2]!]?.type === "default-arg"
+  );
+}
+
+function productionDevelopmentBootstrapEdit(
+  code: string,
+  filename: string,
+  coverage?: InstrumentedProfileDefault,
+): SourceEdit {
   const parsed = parseSync(filename, code, { lang: "js", sourceType: "module", range: true });
 
   if (parsed.errors.length > 0) fail(`${filename} is not valid emitted ESM`);
@@ -1694,6 +1777,7 @@ function productionDevelopmentBootstrapEdit(code: string, filename: string): Sou
   const ordinary = exportedAsyncFunctionDeclaration(parsed.program, "bootstrapApplication");
   const core = functionDeclaration(parsed.program, "bootstrapApplicationCore");
   const parameters = bootstrap?.params;
+  const optionsDefault = bootstrapOptionsDefault(bootstrap);
   const imports: JsonRecord[] = [];
   let bootstrapDeclarations = 0;
 
@@ -1719,13 +1803,10 @@ function productionDevelopmentBootstrapEdit(code: string, filename: string): Sou
     astIdentifier(parameters[0]) !== "window" ||
     astIdentifier(parameters[1]) !== "modules" ||
     astIdentifier(parameters[2]) !== "development" ||
-    !isRecord(parameters[3]) ||
-    parameters[3].type !== "AssignmentPattern" ||
-    astIdentifier(parameters[3].left) !== "options" ||
-    !isRecord(parameters[3].right) ||
-    parameters[3].right.type !== "ObjectExpression" ||
-    !Array.isArray(parameters[3].right.properties) ||
-    parameters[3].right.properties.length !== 0 ||
+    !optionsDefault ||
+    !(coverage
+      ? hasInstrumentedBootstrapDefault(optionsDefault, code, filename, coverage)
+      : isEmptyObjectLiteral(optionsDefault)) ||
     countCalls(bootstrap, "bootstrapApplicationCore") !== 1 ||
     countCalls(ordinary, "bootstrapApplicationCore") !== 1 ||
     imports.length !== 1 ||
@@ -1761,11 +1842,92 @@ function productionDevelopmentBootstrapEdit(code: string, filename: string): Sou
   };
 }
 
+interface InstrumentedWorkerLauncher {
+  readonly code: string;
+  readonly statements: Readonly<Record<string, unknown>>;
+}
+
+function isWorkerLauncherAwait(value: unknown): boolean {
+  return (
+    isAwaitedNamedCall(value, "createProjectWorkerLauncher") &&
+    isRecord(value) &&
+    isRecord(value.argument) &&
+    Array.isArray(value.argument.arguments) &&
+    value.argument.arguments.length === 1 &&
+    isImportMetaUrl(value.argument.arguments[0])
+  );
+}
+
+function workerLauncherCounter(value: unknown, code: string, filename: string) {
+  const sequence =
+    isRecord(value) && value.type === "ParenthesizedExpression" ? value.expression : value;
+
+  if (
+    !isRecord(sequence) ||
+    sequence.type !== "SequenceExpression" ||
+    !Array.isArray(sequence.expressions) ||
+    sequence.expressions.length !== 2 ||
+    !isWorkerLauncherAwait(sequence.expressions[1])
+  ) {
+    return undefined;
+  }
+
+  const counter = sequence.expressions[0];
+
+  if (!isRecord(counter) || counter.type !== "UpdateExpression" || counter.prefix !== false)
+    return undefined;
+
+  const range = sourceRange(counter, filename);
+
+  return /^(cov_[a-z0-9]+)\(\)\.s\[(0|[1-9]\d*)\]\+\+$/u.exec(
+    code.slice(range.start, range.end).replaceAll(/\s/gu, ""),
+  );
+}
+
+function preparedWorkerLauncherCounters(
+  callers: readonly string[],
+  input: InstrumentedWorkerLauncher,
+  filename: string,
+): string[] {
+  const parsed = parseSync("project-worker-client.ts", input.code, {
+    lang: "ts",
+    sourceType: "module",
+    range: true,
+  });
+  const bootstrap = /^var (cov_[a-z0-9]+)=  \(\)=>\{/u.exec(input.code)?.[1];
+
+  if (parsed.errors.length > 0 || !bootstrap)
+    fail(`${filename} has no prepared worker-launcher coverage input`);
+
+  const counters = callers.map((name) => {
+    const caller = exportedAsyncFunctionDeclaration(parsed.program, name);
+    const values = variableInitializers(caller, "launcher");
+    const counter = workerLauncherCounter(values[0], input.code, filename);
+
+    if (
+      values.length !== 1 ||
+      !counter ||
+      counter[1] !== bootstrap ||
+      !Object.hasOwn(input.statements, counter[2]!)
+    ) {
+      fail(`${filename} did not retain the prepared statement counter for ${name}`);
+    }
+
+    return counter[0];
+  });
+
+  if (new Set(counters).size !== counters.length)
+    fail(`${filename} reused a worker launcher statement counter`);
+
+  return counters;
+}
+
 function workerClientImportEdit(
   code: string,
   filename: string,
   sourceSpecifier: string,
   targetSpecifier: string,
+  coverage?: InstrumentedWorkerLauncher,
 ): SourceEdit {
   const parsed = parseSync(filename, code, { lang: "js", sourceType: "module", range: true });
 
@@ -1833,26 +1995,21 @@ function workerClientImportEdit(
     }
   });
 
-  const callers = [
-    exportedAsyncFunctionDeclaration(parsed.program, "runProjectWorker"),
-    exportedAsyncFunctionDeclaration(parsed.program, "runDevelopmentProjectWorker"),
-  ];
-  const callerCallsMatch = callers.every(
-    (caller) =>
+  const callers = ["runProjectWorker", "runDevelopmentProjectWorker"];
+  const counters = coverage && preparedWorkerLauncherCounters(callers, coverage, filename);
+  const callerCallsMatch = callers.every((name, index) => {
+    const caller = exportedAsyncFunctionDeclaration(parsed.program, name);
+
+    return (
       caller !== undefined &&
       countCalls(caller, "createProjectWorkerLauncher") === 1 &&
-      hasVariableInitializer(
-        caller,
-        "launcher",
-        (value) =>
-          isAwaitedNamedCall(value, "createProjectWorkerLauncher") &&
-          isRecord(value) &&
-          isRecord(value.argument) &&
-          Array.isArray(value.argument.arguments) &&
-          value.argument.arguments.length === 1 &&
-          isImportMetaUrl(value.argument.arguments[0]),
-      ),
-  );
+      hasVariableInitializer(caller, "launcher", (value) =>
+        counters
+          ? workerLauncherCounter(value, code, filename)?.[0] === counters[index]
+          : isWorkerLauncherAwait(value),
+      )
+    );
+  });
 
   if (
     launcherCallCount !== 2 ||
@@ -1992,9 +2149,10 @@ function toolingStartupImportEdit(
   filename: string,
   sourceSpecifier: string,
   targetSpecifier: string,
+  coverage?: InstrumentedWorkerLauncher,
 ): SourceEdit {
   return consumer === "client"
-    ? workerClientImportEdit(code, filename, sourceSpecifier, targetSpecifier)
+    ? workerClientImportEdit(code, filename, sourceSpecifier, targetSpecifier, coverage)
     : workerMessageImportEdit(code, filename, sourceSpecifier, targetSpecifier);
 }
 
@@ -2020,6 +2178,153 @@ function validateToolingStartupProfileImport(
 
   toolingStartupImportEdit(consumer, code, filename, expectedSpecifier, expectedSpecifier);
   return expectedSpecifier;
+}
+
+interface InstrumentedProfileDefault {
+  readonly code: string;
+  readonly branches: Readonly<Record<string, { readonly type: string }>>;
+}
+
+/** Project one normal TypeScript module and its genuine adjacent map into the stock profiles. */
+export function projectProfileJavaScript(options: {
+  readonly packageName: string;
+  readonly relativePath: string;
+  readonly originalPath: string;
+  readonly outputRoot: string;
+  readonly normalJavaScriptBytes: Uint8Array;
+  readonly sourceMap: unknown;
+  readonly coverage?: InstrumentedProfileDefault;
+  readonly assertionCoverage?: NonNullable<AssertionSpecializationInput["coverage"]>;
+  readonly workerLauncherCoverage?: InstrumentedWorkerLauncher;
+}) {
+  const { packageName, originalPath, outputRoot, normalJavaScriptBytes, sourceMap, coverage } =
+    options;
+  const relativePath = options.relativePath.replaceAll(sep, "/");
+
+  const originalMapPath = `${originalPath}.map`;
+  const productionPath = resolve(outputRoot, relativePath);
+  const developmentPath = resolve(outputRoot, "development", relativePath);
+
+  if (!isInside(outputRoot, productionPath) || !isInside(outputRoot, developmentPath)) {
+    fail(`${packageName} module ${relativePath} escapes the profile output roots`);
+  }
+
+  const productionMapPath = `${productionPath}.map`;
+  const developmentMapPath = `${developmentPath}.map`;
+  const result = specializeAssertions({
+    filename: `${packageName}/${relativePath.replaceAll(sep, "/")}`,
+    sourceBytes: normalJavaScriptBytes,
+    sourceMap: assertCompleteSourceMap(sourceMap, originalMapPath),
+    originalJavaScriptUrl: pathToFileURL(originalPath).href,
+    originalMapUrl: pathToFileURL(originalMapPath).href,
+    productionJavaScriptUrl: pathToFileURL(productionPath).href,
+    productionMapUrl: pathToFileURL(productionMapPath).href,
+    developmentJavaScriptUrl: pathToFileURL(developmentPath).href,
+    developmentMapUrl: pathToFileURL(developmentMapPath).href,
+    ...(options.assertionCoverage === undefined ? {} : { coverage: options.assertionCoverage }),
+  });
+
+  const neutral = neutralModuleContract(packageName, relativePath);
+  const startupConsumer = toolingStartupConsumer(packageName, relativePath);
+  let productionCode = result.production.code;
+  let productionMap = result.production.composedMap;
+  let developmentCode = result.development.code;
+  let developmentMap = result.development.composedMap;
+
+  if (neutral || startupConsumer) {
+    const expectedBytes = normalJavaScriptBytes;
+
+    if (
+      !sameBytes(new TextEncoder().encode(result.production.code), expectedBytes) ||
+      !sameBytes(new TextEncoder().encode(result.development.code), expectedBytes)
+    ) {
+      fail(
+        `${packageName}/${relativePath} neutral source changed beyond normal TypeScript output during assertion specialization`,
+      );
+    }
+  }
+
+  if (startupConsumer) {
+    const commonStartupPath = resolve(outputRoot, "cli-startup.js");
+    const productionSpecifier = relativeModuleSpecifier(dirname(productionPath), commonStartupPath);
+    const developmentSpecifier = relativeModuleSpecifier(
+      dirname(developmentPath),
+      commonStartupPath,
+    );
+
+    if (
+      !isInside(outputRoot, commonStartupPath) ||
+      resolve(dirname(productionPath), productionSpecifier) !== commonStartupPath ||
+      resolve(dirname(developmentPath), developmentSpecifier) !== commonStartupPath ||
+      productionSpecifier !== "./cli-startup.js"
+    ) {
+      fail(
+        `${packageName} worker startup imports do not resolve to the selected common startup module`,
+      );
+    }
+
+    toolingStartupImportEdit(
+      startupConsumer,
+      result.production.code,
+      productionPath,
+      "./cli-startup.js",
+      productionSpecifier,
+      options.workerLauncherCoverage,
+    );
+    const edit = toolingStartupImportEdit(
+      startupConsumer,
+      result.development.code,
+      developmentPath,
+      "./cli-startup.js",
+      developmentSpecifier,
+      options.workerLauncherCoverage,
+    );
+
+    if (result.development.code.slice(edit.start, edit.end) !== edit.replacement) {
+      developmentCode = applySourceEdit(result.development.code, edit);
+      developmentMap = composeSourceEditMap(
+        result.development.code,
+        developmentCode,
+        assertCompleteSourceMap(result.development.composedMap, developmentMapPath),
+        pathToFileURL(developmentPath).href,
+        pathToFileURL(developmentMapPath).href,
+        pathToFileURL(developmentPath).href,
+        pathToFileURL(developmentMapPath).href,
+        edit,
+        `${packageName}/${relativePath}`,
+      );
+    }
+  }
+
+  if (packageName === "hesperia" && relativePath === "runtime/application.js") {
+    const edit = productionDevelopmentBootstrapEdit(productionCode, productionPath, coverage);
+
+    productionDevelopmentBootstrapEdit(developmentCode, developmentPath, coverage);
+    productionCode = applySourceEdit(productionCode, edit);
+    productionMap = composeSourceEditMap(
+      result.production.code,
+      productionCode,
+      assertCompleteSourceMap(result.production.composedMap, productionMapPath),
+      pathToFileURL(productionPath).href,
+      pathToFileURL(productionMapPath).href,
+      pathToFileURL(productionPath).href,
+      pathToFileURL(productionMapPath).href,
+      edit,
+      `${packageName}/${relativePath}`,
+    );
+  }
+
+  if (neutral && result.production.code !== result.development.code) {
+    fail(`${packageName} neutral module ${relativePath} changes between runtime profiles`);
+  }
+
+  return {
+    production: { path: productionPath, code: productionCode, map: productionMap },
+    development:
+      !neutral || neutral.output === "common-and-development"
+        ? { path: developmentPath, code: developmentCode, map: developmentMap }
+        : undefined,
+  };
 }
 
 async function specializeOutputs(stage: PackageStage, files: readonly string[]): Promise<void> {
@@ -2059,100 +2364,16 @@ async function specializeOutputs(stage: PackageStage, files: readonly string[]):
       originalMapPath,
     );
     const normalJavaScriptBytes = await readFile(originalPath);
-    const productionPath = resolve(stage.distRoot, relativePath);
-    const developmentPath = resolve(stage.distRoot, "development", relativePath);
-
-    if (!isInside(stage.distRoot, productionPath) || !isInside(stage.distRoot, developmentPath)) {
-      fail(`${stage.target.name} module ${relativePath} escapes the profile output roots`);
-    }
-
-    const productionMapPath = `${productionPath}.map`;
-    const developmentMapPath = `${developmentPath}.map`;
-    const result = specializeAssertions({
-      filename: `${stage.target.name}/${relativePath.replaceAll(sep, "/")}`,
-      sourceBytes: normalJavaScriptBytes,
+    const result = projectProfileJavaScript({
+      packageName: stage.manifest.name,
+      relativePath,
+      originalPath,
+      outputRoot: stage.distRoot,
+      normalJavaScriptBytes,
       sourceMap: checkedMap,
-      originalJavaScriptUrl: pathToFileURL(originalPath).href,
-      originalMapUrl: pathToFileURL(originalMapPath).href,
-      productionJavaScriptUrl: pathToFileURL(productionPath).href,
-      productionMapUrl: pathToFileURL(productionMapPath).href,
-      developmentJavaScriptUrl: pathToFileURL(developmentPath).href,
-      developmentMapUrl: pathToFileURL(developmentMapPath).href,
     });
-
-    const neutral = neutralModuleContract(stage.manifest.name, relativePath);
     const normalizedRelativePath = relativePath.replaceAll(sep, "/");
-    const startupConsumer = toolingStartupConsumer(stage.manifest.name, normalizedRelativePath);
-    let productionCode = result.production.code;
-    let productionMap = result.production.composedMap;
-    let developmentCode = result.development.code;
-    let developmentMap = result.development.composedMap;
-
-    if (neutral || startupConsumer) {
-      const expectedBytes = normalJavaScriptBytes;
-
-      if (
-        !sameBytes(new TextEncoder().encode(result.production.code), expectedBytes) ||
-        !sameBytes(new TextEncoder().encode(result.development.code), expectedBytes)
-      ) {
-        fail(
-          `${stage.manifest.name}/${normalizedRelativePath} neutral source changed beyond normal TypeScript output during assertion specialization`,
-        );
-      }
-    }
-
-    if (startupConsumer) {
-      const commonStartupPath = resolve(stage.distRoot, "cli-startup.js");
-      const productionSpecifier = relativeModuleSpecifier(
-        dirname(productionPath),
-        commonStartupPath,
-      );
-      const developmentSpecifier = relativeModuleSpecifier(
-        dirname(developmentPath),
-        commonStartupPath,
-      );
-
-      if (
-        !isInside(stage.distRoot, commonStartupPath) ||
-        resolve(dirname(productionPath), productionSpecifier) !== commonStartupPath ||
-        resolve(dirname(developmentPath), developmentSpecifier) !== commonStartupPath ||
-        productionSpecifier !== "./cli-startup.js"
-      ) {
-        fail(
-          `${stage.manifest.name} worker startup imports do not resolve to the selected common startup module`,
-        );
-      }
-
-      toolingStartupImportEdit(
-        startupConsumer,
-        result.production.code,
-        productionPath,
-        "./cli-startup.js",
-        productionSpecifier,
-      );
-      const edit = toolingStartupImportEdit(
-        startupConsumer,
-        result.development.code,
-        developmentPath,
-        "./cli-startup.js",
-        developmentSpecifier,
-      );
-
-      if (result.development.code.slice(edit.start, edit.end) !== edit.replacement) {
-        developmentCode = applySourceEdit(result.development.code, edit);
-        developmentMap = composeSourceEditMap(
-          result.development.code,
-          developmentCode,
-          assertCompleteSourceMap(result.development.composedMap, developmentMapPath),
-          pathToFileURL(developmentPath).href,
-          pathToFileURL(developmentMapPath).href,
-          pathToFileURL(developmentPath).href,
-          pathToFileURL(developmentMapPath).href,
-          edit,
-          `${stage.manifest.name}/${normalizedRelativePath}`,
-        );
-      }
-    }
+    const { production, development } = result;
 
     if (stage.manifest.name === "hesperia" && normalizedRelativePath === "runtime/application.js") {
       if (projectedDevelopmentBootstrap)
@@ -2161,46 +2382,21 @@ async function specializeOutputs(stage: PackageStage, files: readonly string[]):
         );
 
       projectedDevelopmentBootstrap = true;
-      const edit = productionDevelopmentBootstrapEdit(productionCode, productionPath);
-
-      productionDevelopmentBootstrapEdit(developmentCode, developmentPath);
-
-      productionCode = applySourceEdit(productionCode, edit);
-      productionMap = composeSourceEditMap(
-        result.production.code,
-        productionCode,
-        assertCompleteSourceMap(result.production.composedMap, productionMapPath),
-        pathToFileURL(productionPath).href,
-        pathToFileURL(productionMapPath).href,
-        pathToFileURL(productionPath).href,
-        pathToFileURL(productionMapPath).href,
-        edit,
-        `${stage.manifest.name}/${normalizedRelativePath}`,
-      );
     }
 
-    if (neutral && result.production.code !== result.development.code) {
-      fail(
-        `${stage.manifest.name} neutral module ${relativePath} changes between runtime profiles`,
-      );
+    for (const output of development ? [production, development] : [production]) {
+      await mkdir(dirname(output.path), { recursive: true });
+      await writeFile(output.path, output.code, "utf8");
+      await writeFile(`${output.path}.map`, JSON.stringify(output.map), "utf8");
     }
 
-    await mkdir(dirname(productionPath), { recursive: true });
-    await writeFile(productionPath, productionCode, "utf8");
-    await writeFile(productionMapPath, JSON.stringify(productionMap), "utf8");
-
-    if (!neutral || neutral.output === "common-and-development") {
-      await mkdir(dirname(developmentPath), { recursive: true });
-      await writeFile(developmentPath, developmentCode, "utf8");
-      await writeFile(developmentMapPath, JSON.stringify(developmentMap), "utf8");
-    }
+    const neutral = neutralModuleContract(stage.manifest.name, relativePath);
+    const startupConsumer = toolingStartupConsumer(stage.manifest.name, normalizedRelativePath);
 
     if (neutral || startupConsumer) {
-      const finalPaths = [productionPath, productionMapPath];
+      const finalPaths = [production.path, `${production.path}.map`];
 
-      if (!neutral || neutral.output === "common-and-development") {
-        finalPaths.push(developmentPath, developmentMapPath);
-      }
+      if (development) finalPaths.push(development.path, `${development.path}.map`);
 
       const finalPins = await Promise.all(finalPaths.map((path) => captureFilePin(path)));
 

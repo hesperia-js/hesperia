@@ -1303,6 +1303,7 @@ function trackTransientProcess(
 type ProcessOutputCapture = {
   readonly text: Promise<string>;
   readonly partial: () => string;
+  readonly progress: { readonly bytes: number; readonly readerSettled: boolean };
   readonly waitForPattern: (
     pattern: RegExp,
   ) => Promise<{ readonly output: string; readonly matched: boolean }>;
@@ -1374,6 +1375,9 @@ function captureProcessOutput(
   return {
     text,
     partial: () => output,
+    get progress() {
+      return { bytes: outputBytes, readerSettled: settled };
+    },
     waitForPattern: (pattern) => {
       if (matches(pattern) || settled)
         return Promise.resolve({ output, matched: matches(pattern) });
@@ -1722,7 +1726,11 @@ async function runCommand(
   cwd: string,
   budget:
     | number
-    | { readonly executionMs: number; readonly gracefulStopMs: number } = commandTimeoutMs,
+    | {
+        readonly executionMs: number;
+        readonly gracefulStopMs: number;
+        readonly reportTimeoutProgress?: boolean;
+      } = commandTimeoutMs,
   setup?: { readonly signal: AbortSignal; readonly deadlineAt: number },
   admission?: AdmittedConsumer,
   caseId?: "N22-DRIFT",
@@ -1791,6 +1799,7 @@ async function runCommand(
   const exited = trackTransientProcess(process_, gracefulStopMs);
   const stdout = captureProcessOutput(process_.stdout);
   const stderr = captureProcessOutput(process_.stderr);
+  let timeoutProgress = "";
   let timeout: ReturnType<typeof setTimeout> | undefined;
   let outcome:
     | {
@@ -1812,6 +1821,21 @@ async function runCommand(
       new Promise<{ readonly kind: "timeout" }>((resolve) => {
         timeout = setTimeout(() => {
           resolve({ kind: "timeout" });
+
+          try {
+            if (typeof budget === "number" || !budget.reportTimeoutProgress) return;
+
+            timeoutProgress = `\nInstalled Workerd CLI at timeout ${JSON.stringify({
+              cwd,
+              pid: process_.pid,
+              exitCode: process_.exitCode,
+              signalCode: process_.signalCode,
+              stdout: stdout.progress,
+              stderr: stderr.progress,
+            })}`;
+          } catch {
+            timeoutProgress = "\nInstalled Workerd CLI timeout progress unavailable";
+          }
         }, effectiveTimeoutMs);
       }),
     ]);
@@ -1922,7 +1946,7 @@ async function runCommand(
     if (cleanupFailures.length > 0)
       throw new AggregateError(
         [timeoutFailure, ...cleanupFailures],
-        `${command.join(" ")} timed out and cleanup was incomplete`,
+        `${command.join(" ")} timed out and cleanup was incomplete${timeoutProgress}`,
       );
 
     const outputText =
@@ -1930,7 +1954,9 @@ async function runCommand(
         ? `${output.stdout}\n${output.stderr}`
         : `${stdout.partial()}\n${stderr.partial()}`;
 
-    throw new Error(`${timeoutFailure.message}\n${outputText}`, { cause: timeoutFailure });
+    throw new Error(`${timeoutFailure.message}\n${outputText}${timeoutProgress}`, {
+      cause: timeoutFailure,
+    });
   }
 
   if (admission) {
@@ -6773,6 +6799,12 @@ test(
       join(application, "src/routes/early/+page.tsx"),
     );
 
+    await guardedOperation(privateTestGuard, () =>
+      cp(join(hostingFixtures, "v1-capture-http"), join(application, ".hesperia", "build"), {
+        recursive: true,
+      }),
+    );
+
     await writeTestFile(
       join(application, "serve-build.ts"),
       await readFile(join(import.meta.dir, "fixtures", "hosting-consumer-server.ts"), "utf8"),
@@ -7336,8 +7368,17 @@ interface ElysiaNativeResult {
     readonly status: number | null;
     readonly outcomeStatus: string;
     readonly body: { readonly source: string; readonly count: number };
+    readonly contentType: string | null;
+    readonly routeHeader: string | null;
     readonly sameRequest: boolean;
-    readonly sameResponse: boolean;
+    readonly sameMappedResponse: boolean;
+    readonly projected?: {
+      readonly distinctResponse: boolean;
+      readonly distinctBody: boolean;
+      readonly status: number;
+      readonly contentType: string | null;
+      readonly routeHeader: string | null;
+    };
   };
   readonly applicationClose: ElysiaNativeCloseResult;
   readonly hostingClose: ElysiaNativeCloseResult;
@@ -7415,8 +7456,17 @@ test(
       status: 200,
       outcomeStatus: "fulfilled",
       body: { source: "native-framework-body", count: 7 },
+      contentType: "application/json",
+      routeHeader: "route",
       sameRequest: true,
-      sameResponse: true,
+      sameMappedResponse: true,
+      projected: {
+        distinctResponse: true,
+        distinctBody: true,
+        status: 200,
+        contentType: "application/json",
+        routeHeader: "route",
+      },
     });
 
     for (const close of [result.applicationClose, result.hostingClose]) {
@@ -8681,15 +8731,28 @@ async function runInstalledQueryResult(observed: boolean) {
   if (!(await waitForPromise(Promise.allSettled(closing), outputDrainTimeoutMs)))
     failures.push(new Error("Installed Query browser or listener shutdown remained unsettled"));
 
-  if (failures.length > 0)
-    throw new AggregateError(
-      failures,
-      "Installed Bun/Hono Query result verification failed\n" +
-        stdout.partial() +
-        "\n" +
-        stderr.partial(),
-      { cause: failures[0] },
-    );
+  if (failures.length > 0) {
+    let message = "Installed Bun/Hono Query result verification failed";
+
+    try {
+      const detail = stderr.partial();
+
+      message += "\n" + stdout.partial() + "\n" + detail;
+
+      // Bun can print just the nested failures and omit the aggregate message.
+      if (detail)
+        console.error(
+          "Installed Bun/Hono Query listener stderr",
+          JSON.stringify(
+            detail.length <= 8192 ? detail : detail.slice(0, 4096) + "…" + detail.slice(-4096),
+          ),
+        );
+    } catch {
+      // A reporting failure must not replace the listener or cleanup failures.
+    }
+
+    throw new AggregateError(failures, message, { cause: failures[0] });
+  }
 }
 
 if (!anyAdmissionRequested) {
@@ -8767,7 +8830,12 @@ async function prepareInstalledWorkerdApplication(name: string) {
   if (cli !== join(await realpath(installedModules), "@hesperia/tooling/dist/cli.js"))
     throw new Error("The Workerd build CLI escaped the packed installed graph");
 
-  await runExternalCommand([process.execPath, cli, "build"], application, 120_000);
+  await runCommand([process.execPath, cli, "build"], application, {
+    executionMs: 120_000,
+    gracefulStopMs: gracefulTerminationMs,
+    reportTimeoutProgress: true,
+  });
+
   return { application, installedModules, cli, workerdExecutable, workerdSha256 };
 }
 

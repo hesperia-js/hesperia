@@ -24,6 +24,7 @@ import {
 } from "../../scripts/build-packages.ts";
 import { matchesNeutralMainImport } from "../../scripts/neutral-main-import.ts";
 import { specializeAssertions } from "../../scripts/assertion-specialization.ts";
+import { prepareCoverageSource } from "../../scripts/ci/coverage-collector.ts";
 import { prepareStagedPrivateTypeConfig } from "../../scripts/staged-private-types.ts";
 
 function isInside(parent: string, child: string): boolean {
@@ -2527,6 +2528,23 @@ test("warning selector specialization binds real runtime profiles to the reviewe
     expect(() => specializeAssertions(inputFor(dom.javascript, changedContentMap))).toThrow(
       "warning selector requires one uniquely resolved owner source",
     );
+
+    const coverage = await prepareCoverageSource(
+      "packages/hesperia/src/runtime/dom.ts",
+      repositoryRoot,
+    );
+    const forgedGuard = dom.javascript.replace(
+      'if (typeof __HESPERIA_DEV__ === "undefined" || __HESPERIA_DEV__)',
+      'if ((++forgedGuardCount, typeof __HESPERIA_DEV__ === "undefined") || __HESPERIA_DEV__)',
+    );
+
+    expect(forgedGuard).not.toBe(dom.javascript);
+    expect(() => specializeAssertions({ ...inputFor(forgedGuard), coverage })).toThrow(
+      "coverage assertions lost the same-file Istanbul counters",
+    );
+    expect(() =>
+      specializeAssertions({ ...inputFor(dom.javascript, changedContentMap), coverage }),
+    ).toThrow("coverage assertions require their pinned authored owner");
 
     const wrongSources = [...sourceMap.sources];
 

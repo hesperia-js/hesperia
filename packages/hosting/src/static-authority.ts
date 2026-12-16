@@ -3639,16 +3639,17 @@ export class StaticDurableAuthorityPort implements StaticDurableAuthorityPortCon
           continue;
         }
 
-        const selectorSnapshot = await this.readRowsSnapshot(
-          context,
-          {
-            kind: "selector",
-            scopeKey: this.scopeKey,
-            selector,
-          },
-          intentSnapshot.fence,
-          retirements,
-        );
+        const selectorSnapshot: Awaited<ReturnType<typeof this.readRowsSnapshot>> =
+          await this.readRowsSnapshot(
+            context,
+            {
+              kind: "selector",
+              scopeKey: this.scopeKey,
+              selector,
+            },
+            intentSnapshot.fence,
+            retirements,
+          );
 
         if (!selectorSnapshot || selectorSnapshot.rows.some((row) => !isSelectorIndexRow(row)))
           return { kind: "unavailable" };

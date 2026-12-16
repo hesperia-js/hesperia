@@ -320,7 +320,7 @@ async function checkInstalledDocumentAssertions() {
   function declarationInput(operation, name, document, hasDocument = true) {
     return {
       name,
-      ...(operation === "mutation" ? {} : { key: () => name }),
+      ...(operation === "mutation" ? { affects: [] } : { key: () => name }),
       ...(hasDocument ? { document } : {}),
     };
   }

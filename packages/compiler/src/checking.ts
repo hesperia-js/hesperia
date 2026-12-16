@@ -2059,7 +2059,9 @@ export interface NativeOwnerBindingAssociationObservation {
   };
 }
 
-const browserModuleBindingsCaptureBrand: unique symbol = Symbol("browser module bindings capture");
+const browserModuleBindingsCaptureBrand: unique symbol = Symbol(
+  "browser module bindings capture",
+) as typeof browserModuleBindingsCaptureBrand;
 
 /** @internal Opaque handle issued only after the exact live browser binding population is complete. */
 export interface BrowserModuleBindingsCapture {
@@ -3533,10 +3535,12 @@ export async function captureCheckedStaticEntriesBinding(
 
   if (
     selected !== session ||
-    !state?.isActive() ||
+    !state ||
+    !state.isActive() ||
     !project ||
     state.project !== project ||
-    !origin?.isActive() ||
+    !origin ||
+    !origin.isActive() ||
     origin.session !== session ||
     origin.project !== project
   )
@@ -4168,6 +4172,15 @@ export function openCheckingProject(
   return openProjectCheckingSession(modules, options);
 }
 
+interface DiscoveredPageLoader {
+  routeId: string;
+  route: string;
+  digest: string;
+  artifact: string;
+  source: string;
+  specifier: string;
+}
+
 /** @internal Snapshot the scanner and native import identities while discovery owns its Project. */
 export async function captureOrdinaryPageDiscovery(
   session: CheckingSession,
@@ -4265,7 +4278,15 @@ export async function captureOrdinaryPageDiscovery(
     }
   }
 
-  const pages = [];
+  const pages: {
+    routeId: string;
+    composition: string;
+    compositionSpecifier: string;
+    page: string;
+    source: string;
+    pageSpecifier: string;
+    actions: DiscoveredPageLoader[];
+  }[] = [];
   for (const [routeId, literal] of arms) {
     const scanned = scannerPages.get(routeId);
     if (!scanned) throw new TypeError("Configured discovery selected a foreign Page: " + routeId);
@@ -4294,7 +4315,7 @@ export async function captureOrdinaryPageDiscovery(
     const program = actions.get(routeId);
     if (!program || !active())
       throw new TypeError("Configured discovery lost its Page action row: " + routeId);
-    const loaders = [];
+    const loaders: DiscoveredPageLoader[] = [];
     let previous = -1;
     for (const action of program) {
       const index = scanned.ancestors.findIndex((ancestor) => ancestor.routeId === action.routeId);
@@ -4558,7 +4579,8 @@ export function checkedRouteModeSession(
 ): CheckingSession | undefined {
   const ownerState = checkedRouteSessions.get(session);
 
-  if (!ownerState?.isActive() || ownerState.project !== session.project) return undefined;
+  if (!ownerState || !ownerState.isActive() || ownerState.project !== session.project)
+    return undefined;
 
   const modes = checkedRouteModeSessions.get(session);
   const selected = modes?.get(mode);
@@ -4566,7 +4588,7 @@ export function checkedRouteModeSession(
   if (selected) {
     const selectedState = checkedRouteSessions.get(selected);
 
-    return selectedState?.isActive() && selectedState.project === selected.project
+    return selectedState && selectedState.isActive() && selectedState.project === selected.project
       ? selected
       : undefined;
   }
@@ -4597,7 +4619,8 @@ export async function analyzeCheckedStaticPageDimensions(
   const state = checkedRouteSessions.get(staticSession);
 
   if (
-    !ownerState?.isActive() ||
+    !ownerState ||
+    !ownerState.isActive() ||
     ownerState.project !== session.project ||
     !state ||
     state.routeMode !== "static" ||
@@ -6356,7 +6379,7 @@ export function readCheckedRouteAnalyses(
 ): ReadonlyMap<string, RouteAnalysisResult> {
   const owner = checkedRouteSessions.get(session);
 
-  return owner?.isActive() && owner.project === session.project
+  return owner && owner.isActive() && owner.project === session.project
     ? new Map(owner.routeAnalyses)
     : new Map();
 }
@@ -8018,13 +8041,13 @@ async function readNativeOwnerModuleMember(
   let publicReExportSpecifier: string | undefined;
 
   for (const handle of publicHandles) {
-    const publicNodeQuery = await queryBindingProject(
+    const publicNodeQuery: BindingQueryResult<Node | undefined> = await queryBindingProject(
       context,
       contexts,
       issues,
       sourceFile.fileName,
       request.specifier,
-      () => handle.resolve(project),
+      (): Promise<Node | undefined> => handle.resolve(project),
     );
 
     if (!publicNodeQuery.ok || !publicNodeQuery.value)
@@ -8032,7 +8055,7 @@ async function readNativeOwnerModuleMember(
         `The actual ${memberName} public declaration handle did not resolve in its Project.`,
       );
 
-    const publicNode = publicNodeQuery.value;
+    const publicNode: Node = publicNodeQuery.value;
     const declarationSourceFile = publicNode.getSourceFile();
     const publicMetadata = nativeOwnerProgramSourceMetadata(context, declarationSourceFile);
     const publicDigest = authenticatedProgramSourceDigest(context, declarationSourceFile);
@@ -8110,19 +8133,19 @@ async function readNativeOwnerModuleMember(
   let targetSourceFile: SourceFile | undefined;
 
   for (const handle of targetHandles) {
-    const targetNodeQuery = await queryBindingProject(
+    const targetNodeQuery: BindingQueryResult<Node | undefined> = await queryBindingProject(
       context,
       contexts,
       issues,
       sourceFile.fileName,
       request.specifier,
-      () => handle.resolve(project),
+      (): Promise<Node | undefined> => handle.resolve(project),
     );
 
     if (!targetNodeQuery.ok || !targetNodeQuery.value)
       return fail(`A resolved ${memberName} declaration handle did not resolve in its Project.`);
 
-    const node = targetNodeQuery.value;
+    const node: Node = targetNodeQuery.value;
     const declarationSourceFile = node.getSourceFile();
     const metadata = nativeOwnerProgramSourceMetadata(context, declarationSourceFile);
     const digest = authenticatedProgramSourceDigest(context, declarationSourceFile);
@@ -10936,13 +10959,13 @@ async function readBindingDeclarations(
   const declarations: ModuleBindingObservation["declarations"][number][] = [];
 
   for (const handle of handles) {
-    const resolved = await queryBindingProject(
+    const resolved: BindingQueryResult<Node | undefined> = await queryBindingProject(
       context,
       contexts,
       issues,
       filename,
       request.specifier,
-      () => handle.resolve(project),
+      (): Promise<Node | undefined> => handle.resolve(project),
     );
 
     if (!resolved.ok)
@@ -10952,7 +10975,7 @@ async function readBindingDeclarations(
         skipTraversal: true,
       };
 
-    const node = resolved.value;
+    const node: Node | undefined = resolved.value;
 
     if (!node) {
       pushBindingIssue(issues, {
