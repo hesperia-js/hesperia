@@ -28420,6 +28420,32 @@ async function configuredCompilation(
     for (const module of markupResources?.modules ?? [])
       bodySources.set(module.filename, module.source);
 
+    if (!filesystem) {
+      const capturedFiles = new Set(pipeline.capturedFiles.map((file) => sourceKey(file.filename)));
+
+      for (const projection of prepared.projections) {
+        if (!projection.markup) continue;
+
+        const token = basename(projection.browserFilename, ".js");
+
+        for (const [index, resource] of projection.markup.resources.entries()) {
+          if (!capturedFiles.has(sourceKey(resource))) continue;
+
+          const specifier = `hesperia:markup-resource:${token}:${index}`;
+          const filename = join(root, ".hesperia", "markup-resources", `${token}-${index}.js`);
+
+          if (generatedImports.has(specifier) || bodySources.has(filename))
+            throw new ProjectError(
+              "A browser markup resource conflicts with a generated import: " + specifier,
+            );
+
+          generatedImports.set(specifier, filename);
+          // Only the checking graph uses this leaf. The browser file loader emits the captured bytes.
+          bodySources.set(filename, 'export default "";');
+        }
+      }
+    }
+
     if (prepared.markupStyles.length) {
       const styleRuntimeModule = `hesperia:style-plan:project:${new Bun.CryptoHasher("sha256")
         .update(root)

@@ -4,7 +4,71 @@ const [application] = process.argv.slice(2);
 
 if (!application) throw new TypeError("Expected the Node/fetch application directory");
 
-const prepared = await prepareBuild(application);
+interface NativeEmissionFailureEvidence {
+  readonly phase: string;
+  readonly callbackFailures: readonly {
+    readonly kind: string;
+    readonly path: string;
+    readonly importer?: string;
+    readonly namespace: string;
+    readonly nativeKind?: string;
+    readonly failure: { readonly value: unknown };
+  }[];
+}
+
+function summarizeBuildFailure(value: unknown) {
+  return value instanceof Error
+    ? { name: value.name, message: value.message.slice(0, 500) }
+    : { kind: typeof value };
+}
+
+const prepared = await prepareBuild(application).catch((error: unknown) => {
+  try {
+    const seen = new Set<Error>();
+
+    for (
+      let cause: unknown = error;
+      cause instanceof Error && !seen.has(cause);
+      cause = cause.cause
+    ) {
+      seen.add(cause);
+      const evidence = Object.getOwnPropertyDescriptor(cause, "nativeSourceEmissionEvidence")
+        ?.value as NativeEmissionFailureEvidence | undefined;
+
+      if (!evidence) continue;
+
+      const buildCause = cause.cause;
+
+      console.error(
+        "Installed Node native emission failure",
+        JSON.stringify({
+          phase: evidence.phase,
+          callbackFailureCount: evidence.callbackFailures.length,
+          callbacks: evidence.callbackFailures
+            .slice(0, 8)
+            .map(({ kind, path, importer, namespace, nativeKind, failure }) => ({
+              kind,
+              path,
+              importer,
+              namespace,
+              nativeKind,
+              failure: summarizeBuildFailure(failure.value),
+            })),
+          cause: summarizeBuildFailure(buildCause),
+          errors:
+            buildCause instanceof AggregateError
+              ? buildCause.errors.slice(0, 8).map(summarizeBuildFailure)
+              : [],
+        }),
+      );
+      break;
+    }
+  } catch {
+    // Reporting must preserve the original build rejection.
+  }
+
+  throw error;
+});
 
 if (
   prepared.buildKind !== "production-server-v3" ||

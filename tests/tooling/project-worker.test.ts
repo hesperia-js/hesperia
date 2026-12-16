@@ -235,6 +235,13 @@ export default defineConfig({
 
   expect(scripts).toContain("captured-after-change");
   expect(scripts).not.toContain("captured-before-change");
+  expect(current.hosting.mode).toBe("development");
+  expect(Object.hasOwn(current, "control")).toBe(false);
+
+  const production = await prepareBuild(root);
+
+  expect(production.hosting.mode).toBe("production");
+  expect(production.control.kind).toBe("browser");
 }, 60_000);
 
 test("the configured worker refuses a development build after its configuration changes", async () => {

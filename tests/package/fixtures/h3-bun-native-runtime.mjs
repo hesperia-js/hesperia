@@ -265,10 +265,33 @@ try {
     return next();
   });
 
+  const nativeDispatch = new WeakMap();
+
   app.use(async (event, next) => {
     const response = await next();
 
     if (!response) return response;
+
+    if (!(response instanceof Response)) {
+      try {
+        console.error(
+          "Installed Bun H3 non-Response middleware result",
+          JSON.stringify({
+            requestPath: new URL(event.req.url).pathname,
+            eventPath: event.url.pathname,
+            nativeDispatch: nativeDispatch.get(event.req) ?? "not-invoked",
+            resultType: typeof response,
+            symbol:
+              typeof response === "symbol"
+                ? (Symbol.keyFor(response) ?? response.description)
+                : undefined,
+          }),
+        );
+      } catch {
+        // Reporting must preserve the original response assertion.
+      }
+    }
+
     assert.ok(response instanceof Response, "Expected a response from the installed middleware");
 
     const project = event.url.searchParams.get("project");
@@ -351,7 +374,15 @@ try {
     return response;
   });
 
-  app.use(createH3BunNativeMiddleware(resource));
+  const nativeMiddleware = createH3BunNativeMiddleware(resource);
+
+  app.use((event, next) => {
+    nativeDispatch.set(event.req, "invoked");
+    return nativeMiddleware(event, () => {
+      nativeDispatch.set(event.req, "fell-through");
+      return next();
+    });
+  });
   /** @param {Request} request */
   function observeNativeFetch(request) {
     nativeCallbackRequests.add(request);
