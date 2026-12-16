@@ -319,6 +319,19 @@ test("an independently composed async child rejects a required binding before it
   await captureAsyncPageCoverage(page, browserCssCoverageOwnerIds.asyncRequiredBinding);
 });
 
+function expectedPagehideRow() {
+  // During removeChild, Firefox has detached the row while Chromium and WebKit still expose it.
+  const attached = test.info().project.name !== "firefox";
+
+  return {
+    callbackTableConnected: true,
+    callbackRowConnected: attached,
+    callbackRowParentMatchesOriginal: attached,
+    callbackRowInTable: attached,
+    callbackRowParentName: attached ? "tbody" : null,
+  };
+}
+
 test("reset recovers consumed async sources and leaves unrelated rendered owners live", async ({
   page,
 }) => {
@@ -585,10 +598,7 @@ test("reset recovers consumed async sources and leaves unrelated rendered owners
     callbackInSetterStack: true,
     callbackFrameMatches: true,
     callbackRowMatches: true,
-    callbackTableConnected: true,
-    callbackRowConnected: false,
-    callbackRowParentMatchesOriginal: false,
-    callbackRowInTable: false,
+    ...expectedPagehideRow(),
     callbackRowText: expect.stringContaining("frame:1"),
     moveReturned: true,
     callbackParentBodies: 1,
@@ -1307,10 +1317,7 @@ test("an in-flight native table disposal joins the actual recovery runtime", asy
       callbackInSetterStack: true,
       callbackFrameMatches: true,
       callbackRowMatches: true,
-      callbackTableConnected: true,
-      callbackRowConnected: false,
-      callbackRowParentMatchesOriginal: false,
-      callbackRowInTable: false,
+      ...expectedPagehideRow(),
       callbackRowText: expect.stringContaining("frame:1"),
       callbackParentBodies: 1,
       callbackParentDisposals: 0,
@@ -1505,7 +1512,7 @@ test("native Node calls bracket the real Embed pagehide during row movement", as
       callbackInSetterStack: true,
       callbackFrameMatches: true,
       callbackRowMatches: true,
-      callbackRowConnected: false,
+      ...expectedPagehideRow(),
     },
     schedulerObservation: {
       callbackInSetterStack: true,
@@ -1536,13 +1543,14 @@ test("native Node calls bracket the real Embed pagehide during row movement", as
     },
     pagehideEnter: {
       kind: "pagehide-enter",
+      receiver: expect.objectContaining({ role: "frame" }),
       eventOrdinal: expect.any(Number),
       activeCallIds: expect.arrayContaining([expect.any(Number)]),
     },
     nativeCallEnter: {
-      method: expect.stringMatching(/^(appendChild|insertBefore|removeChild)$/),
-      receiver: expect.objectContaining({ id: expect.any(Number) }),
-      args: expect.arrayContaining([expect.objectContaining({ id: expect.any(Number) })]),
+      method: "removeChild",
+      receiver: expect.objectContaining({ id: expect.any(Number), role: "row-parent" }),
+      args: [expect.objectContaining({ id: expect.any(Number), role: "row" })],
     },
     nativeCallExit: {
       callId: activeCallId,

@@ -388,6 +388,81 @@ describe("structural ownership and recovery", () => {
     app.dispose();
   });
 
+  test("new keyed table rows keep their nested ranges through removal and restoration", async () => {
+    const target = container();
+    let rows!: State<string[]>;
+    const errors: unknown[] = [];
+    const cleaned: string[] = [];
+    const Row = defineComponent<{ id: string }>(
+      (owner, props) => {
+        const id = props.id();
+
+        createClient(owner).cleanup(() => {
+          cleaned.push(id);
+        });
+        return element(owner, "tr", {}, [element(owner, "td", {}, [id])]);
+      },
+      { props: { id: { kind: "value", optional: false } } },
+    );
+    const Entry = defineComponent<{ id: string }>(
+      (owner, props) =>
+        region(owner, "nested", () => componentItem(Row, { id: props.id() }, "row")),
+      { props: { id: { kind: "value", optional: false } } },
+    );
+    const App = defineComponent((owner) => {
+      rows = createClient(owner).state(["a"]);
+      return element(owner, "table", {}, [
+        region(owner, "rows", () => rows().map((id) => componentItem(Entry, { id }, "entry", id))),
+      ]);
+    });
+    const app = mount(target, App, {}, { onError: (error) => errors.push(error) });
+    const rendered = () => [...target.querySelectorAll("table > tbody > tr")];
+
+    try {
+      await app.settled();
+
+      const [a] = rendered();
+
+      expect(a?.textContent).toBe("a");
+
+      rows.set(["b", "a"]);
+
+      await app.settled();
+
+      const [b, retained] = rendered();
+
+      expect(errors).toStrictEqual([]);
+      expect(b?.textContent).toBe("b");
+      expect(retained).toBe(a);
+      expect(cleaned).toStrictEqual([]);
+
+      rows.set(["a"]);
+
+      await app.settled();
+
+      expect(b?.isConnected).toBe(false);
+      expect(rendered()[0]).toBe(a);
+      expect(cleaned).toStrictEqual(["b"]);
+
+      rows.set(["a", "b"]);
+
+      await app.settled();
+
+      const restored = rendered();
+
+      expect(errors).toStrictEqual([]);
+      expect(restored.map((row) => row.textContent)).toStrictEqual(["a", "b"]);
+      expect(restored[0]).toBe(a);
+      expect(restored[1]).not.toBe(b);
+      expect(cleaned).toStrictEqual(["b"]);
+    } finally {
+      await app.dispose();
+    }
+
+    expect(cleaned.toSorted()).toStrictEqual(["a", "b", "b"]);
+    expect(errors).toStrictEqual([]);
+  });
+
   test("a rejected later list body cleans up earlier staged children without retrying either body", () => {
     const target = container();
     let rows!: State<number[]>;

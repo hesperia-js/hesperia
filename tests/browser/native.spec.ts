@@ -2,7 +2,21 @@ import { expect, test } from "@playwright/test";
 
 declare global {
   interface Window {
-    nativeFixture: { events(): string[]; optionEvents(): string[]; dispose(): Promise<void> };
+    nativeFixture: {
+      events(): string[];
+
+      optionEvents(): string[];
+
+      firstFault():
+        | {
+            readonly message: string;
+            readonly messageTruncated: boolean;
+            readonly frames: readonly string[];
+          }
+        | undefined;
+
+      dispose(): Promise<void>;
+    };
     nativeTemplateOracle: HTMLTemplateElement;
     nativeTemplatePhase: string;
     nativeTemplateProbeEvents: {
@@ -200,6 +214,10 @@ test("compiled typed native bindings, namespaces, scalar attributes and events a
     ];
 
     await page.waitForFunction((expected: string[]) => {
+      const fault = window.nativeFixture.firstFault();
+
+      if (fault) throw new Error("Mixed table render failed " + JSON.stringify(fault));
+
       const table = document.querySelector<HTMLTableElement>("#standards-table-layout");
 
       return (
