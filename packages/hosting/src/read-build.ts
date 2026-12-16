@@ -473,7 +473,7 @@ async function readLegacyCapture(
     files.set(item.path, new Blob([await readFile(current)], { type: item.contentType }));
   }
 
-  if (version === 1) {
+  if (hosting.version === 1) {
     const build: CapturedBrowserBuild = { hosting, files };
     const snapshot = captureInput(build);
 
@@ -487,7 +487,7 @@ async function readLegacyCapture(
     return { hosting, files: new Map([...assets].map(([path, item]) => [path, item.blob])) };
   }
 
-  const publicRecords = snapshotPublicFileMetadata((hosting as HostingRecordV2).publicFiles);
+  const publicRecords = snapshotPublicFileMetadata(hosting.publicFiles);
   const publicRoot = await resolveRealDirectory(output, publicDirectory!, "public file directory");
   const publicFiles = new Map<string, Blob>();
 

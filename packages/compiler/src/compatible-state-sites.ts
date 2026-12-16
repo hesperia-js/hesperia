@@ -289,7 +289,7 @@ export function prepareCompatibleStateSites(
       for (const [component, renderedComponent] of rendered.components) {
         const componentLinks = pending.filter((link) => link.component === component);
 
-        const inScope = queries.filter((query) =>
+        const inScope: readonly NativeStateValueQuery[] = queries.filter((query) =>
           functionScopeMatches(
             renderedComponent.source,
             canonicalModule,

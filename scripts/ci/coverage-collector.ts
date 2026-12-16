@@ -499,23 +499,32 @@ function typecheckCoverageBootstrap(
   source: string,
   relativePath: string,
   expectedPath: string,
+  expanded: boolean,
 ): { readonly source: string; readonly bootstrapHash: string } {
   const prefix = /^(?:#![^\r\n]*\r?\n)?/u.exec(source)?.[0] ?? "";
-  const declaration = /^function (cov_[\w$]+)\(\)\{/u.exec(source.slice(prefix.length));
+  const declaration = (
+    expanded ? /^function (cov_[\w$]+)\(\) \{/u : /^function (cov_[\w$]+)\(\)\{/u
+  ).exec(source.slice(prefix.length));
 
   if (!declaration) {
     throw new Error(`Istanbul emitted no recognizable coverage bootstrap for ${relativePath}`);
   }
 
   const coverageFunction = declaration[1]!;
-  const functionDeclaration = `function ${coverageFunction}(){`;
-  const actualCoverageBlock = "var actualCoverage=coverage[path];{";
+  const functionDeclaration = declaration[0];
+  const actualCoverageBlock = expanded
+    ? "  var actualCoverage = coverage[path];\n  {"
+    : "var actualCoverage=coverage[path];{";
   const blockIndex = source.indexOf(actualCoverageBlock, prefix.length);
   const blockStart = blockIndex + actualCoverageBlock.length;
   const suppressionStart = source.indexOf("// @ts-ignore", blockStart);
-  const assignment = `${coverageFunction}=function(){return actualCoverage;};`;
+  const assignment = expanded
+    ? `${coverageFunction} = function () {\n      return actualCoverage;\n    };`
+    : `${coverageFunction}=function(){return actualCoverage;};`;
   const assignmentStart = source.indexOf(assignment, suppressionStart + "// @ts-ignore".length);
-  const bootstrapTail = `return actualCoverage;}${coverageFunction}();`;
+  const bootstrapTail = expanded
+    ? `return actualCoverage;\n}\n${coverageFunction}();`
+    : `return actualCoverage;}${coverageFunction}();`;
   const tailStart = source.indexOf(bootstrapTail, assignmentStart + assignment.length);
   const bootstrapEnd = tailStart + bootstrapTail.length;
   const extraBlock = source.indexOf(actualCoverageBlock, blockIndex + actualCoverageBlock.length);
@@ -544,6 +553,23 @@ function typecheckCoverageBootstrap(
   }
 
   const bootstrapHeader = source.slice(prefix.length, blockIndex);
+
+  if (expanded) {
+    const global = "\n  var global = globalThis;\n";
+    const globalIndex = bootstrapHeader.indexOf(global);
+
+    if (
+      globalIndex < 0 ||
+      bootstrapHeader.lastIndexOf(global) !== globalIndex ||
+      beforeSuppression !== "\n    " ||
+      afterSuppression !== "\n    " ||
+      source.slice(assignmentStart + assignment.length, tailStart) !== "\n  }\n  " ||
+      source[bootstrapEnd] !== "\n"
+    ) {
+      throw new Error(`Istanbul emitted an unexpected expanded bootstrap for ${relativePath}`);
+    }
+  }
+
   const pathDeclarations = [
     ...bootstrapHeader.matchAll(/\bvar\s+path\s*=\s*("(?:\\.|[^"\\])*")\s*;/gu),
   ];
@@ -586,8 +612,11 @@ function typecheckCoverageBootstrap(
     throw new Error(`Istanbul coverage bootstrap changed unexpectedly for ${relativePath}`);
   }
 
-  const typedDeclaration = `var ${coverageFunction}=  ()=>{`;
-  const typedTail = `return actualCoverage};${coverageFunction}();`;
+  const typedDeclaration = expanded
+    ? `var ${coverageFunction}= () => {`
+    : `var ${coverageFunction}=  ()=>{`;
+  // In expanded output the newline before the standalone invocation terminates the initializer.
+  const typedTail = expanded ? bootstrapTail : `return actualCoverage};${coverageFunction}();`;
 
   if (
     typedDeclaration.length !== functionDeclaration.length ||
@@ -704,6 +733,24 @@ function mapCookedCoverageSource(
   return { ...map, mappings: encodedMappings(new TraceMap({ ...map, mappings })) };
 }
 
+const expandedCoverageMinimumBytes = 128 * 1024;
+const compactCoverageProfileSources = new Set([
+  "packages/hesperia/src/client.ts",
+  "packages/hesperia/src/runtime/application.ts",
+  "packages/hesperia/src/runtime/dom.ts",
+  "packages/hesperia/src/runtime/owner.ts",
+]);
+
+function usesExpandedCoverageLayout(sourceKey: string, authoredSource: string): boolean {
+  if (sourceKey === "packages/tooling/src/project.ts") return true;
+
+  return (
+    /^packages\/(?:compiler|hosting|hesperia)\/src\//u.test(sourceKey) &&
+    !compactCoverageProfileSources.has(sourceKey) &&
+    Buffer.byteLength(authoredSource, "utf8") >= expandedCoverageMinimumBytes
+  );
+}
+
 export async function prepareCoverageSource(
   source: string,
   repoPath: string,
@@ -723,7 +770,10 @@ export async function prepareCoverageSource(
     throw new Error(`Coverage source is outside the repository: ${sourcePath}`);
 
   const isTsx = sourcePath.toLowerCase().endsWith(".tsx");
+  // All loaders of this source share an Istanbul slot, so its form cannot depend on the graph.
+  const expanded = usesExpandedCoverageLayout(sourceKeyValue, authoredSource);
   const instrumenter = createInstrumenter({
+    ...(expanded ? { compact: false } : {}),
     coverageVariable,
     coverageGlobalScope: "globalThis",
     coverageGlobalScopeFunc: false,
@@ -758,11 +808,16 @@ export async function prepareCoverageSource(
     if (!rawSourceMap) throw new Error(`Istanbul emitted no source map for ${relativePath}`);
 
     sourceMap = normalizeInstrumentedSourceMap(rawSourceMap, sourcePath, root, authoredSource);
-    const bootstrap = typecheckCoverageBootstrap(instrumentedSource, relativePath, sourcePath);
+    const bootstrap = typecheckCoverageBootstrap(
+      instrumentedSource,
+      relativePath,
+      sourcePath,
+      expanded,
+    );
 
     instrumentedSource = bootstrap.source;
     bootstrapHash = bootstrap.bootstrapHash;
-    const globalInitializer = "var global=globalThis";
+    const globalInitializer = expanded ? "var global = globalThis" : "var global=globalThis";
     const globalAnnotation = " as any";
     const typedBootstrap = instrumentedSource.replace(
       `${globalInitializer};`,

@@ -80,7 +80,7 @@ interface DevelopmentTransportSpoolRow {
 
 interface DevelopmentWorkerSpool {
   createRow(key: string): Promise<DevelopmentTransportSpoolRow>;
-  read(key: string): Promise<Buffer>;
+  read(key: string): Promise<Uint8Array & { toString(encoding: "utf8"): string }>;
   readChunks(key: string): AsyncGenerator<Uint8Array>;
   cleanup(): Promise<void>;
 }
@@ -324,7 +324,7 @@ async function readDevelopmentTransportBodyLocation(
   location: DevelopmentTransportBodyLocation,
   table: DevelopmentWorkerIpcBodyTable,
   spool: DevelopmentWorkerSpool | undefined,
-): Promise<Buffer> {
+): Promise<Uint8Array> {
   if (location.kind === "spool") {
     if (!spool) throw new TypeError("Development IPC body table references a missing parent spool");
     const bytes = await spool.read(location.spoolKey);
@@ -671,7 +671,7 @@ interface DevelopmentReceivedBody {
 async function decodeDevelopmentTransportValue(
   value: unknown,
   bodies: ReadonlyMap<number, DevelopmentReceivedBody>,
-  readBody: (id: number) => Promise<Uint8Array | Buffer>,
+  readBody: (id: number) => Promise<Uint8Array>,
 ): Promise<unknown> {
   const referenced = new Set<number>();
   const visit = async (node: unknown): Promise<unknown> => {
@@ -1403,7 +1403,7 @@ export async function readDevelopmentWorkerIpcFrame(
     throw new TypeError("Development IPC transport metadata is invalid JSON", { cause });
   }
 
-  const resolvedBodies = new Map<number, Buffer>();
+  const resolvedBodies = new Map<number, Uint8Array>();
   const result = await decodeDevelopmentTransportValue(tree, bodies, async (id) => {
     const received = bodies.get(id);
     if (!received) throw new TypeError("Development IPC transport body is missing");
@@ -1764,10 +1764,9 @@ async function selectProjectWorker(request: {
   const filename = await realpath(fileURLToPath(resolved));
   const profile = projectWorkerProfile(filename);
 
-  if (request.kind === "build" && profile !== (request.development ? "development" : "default"))
-    throw new TypeError(
-      "The private project worker profile does not match the requested build mode",
-    );
+  // A one-shot build selects its output mode after the worker's startup profile is fixed.
+  if (request.kind === "build" && typeof request.development !== "boolean")
+    throw new TypeError("A project worker build requires a boolean development flag");
 
   if (request.kind === "development" && profile !== "development")
     throw new TypeError(
@@ -3638,17 +3637,22 @@ async function snapshotDevelopmentBuildSourceCapture(
         !isAbsolute(entry.filename) ||
         filenames.has(entry.filename) ||
         typeof entry.digest !== "string" ||
-        !/^sha256-[0-9a-f]{64}$/u.test(entry.digest) ||
-        !(typeof entry.bytesBase64 === "string" || entry.bytesBase64 instanceof Uint8Array) ||
-        (typeof entry.bytesBase64 === "string" &&
-          Buffer.from(entry.bytesBase64, "base64").toString("base64") !== entry.bytesBase64)
+        !/^sha256-[0-9a-f]{64}$/u.test(entry.digest)
       )
         throw new TypeError(`${label} has invalid or duplicate captured bytes`);
 
-      const bytes =
-        typeof entry.bytesBase64 === "string"
-          ? Buffer.from(entry.bytesBase64, "base64")
-          : entry.bytesBase64;
+      const encoded = entry.bytesBase64;
+      let bytes: Uint8Array;
+      if (typeof encoded === "string") {
+        const decoded = Buffer.from(encoded, "base64");
+        if (decoded.toString("base64") !== encoded)
+          throw new TypeError(`${label} has invalid or duplicate captured bytes`);
+        bytes = decoded;
+      } else if (encoded instanceof Uint8Array) {
+        bytes = encoded;
+      } else {
+        throw new TypeError(`${label} has invalid or duplicate captured bytes`);
+      }
       const digest = `sha256-${new Bun.CryptoHasher("sha256").update(bytes).digest("hex")}`;
 
       if (digest !== entry.digest)

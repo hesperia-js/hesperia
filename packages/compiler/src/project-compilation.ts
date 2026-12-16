@@ -2212,9 +2212,10 @@ export function completedNativeRequestImportModules(
 
   for (const [index, entry] of state.completedRequestImportModules.entries()) {
     const expected = expectedModules[index];
-    const result = Map.prototype.get.call(compilation.modules, entry.evidence.sourceFilename) as
-      | CompileResult
-      | undefined;
+    const result: CompileResult | undefined = Map.prototype.get.call(
+      compilation.modules,
+      entry.evidence.sourceFilename,
+    );
     const code = result ? ownDataProperty(result, "code") : { ok: false as const };
     const map = result ? ownDataProperty(result, "map") : { ok: false as const };
     const resumeDescriptorExport = result ? emittedResumeDescriptorExport(result) : undefined;

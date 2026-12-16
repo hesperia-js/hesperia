@@ -1,7 +1,7 @@
 import { isAbsolute, resolve } from "node:path";
 import { compile } from "@hesperia/compiler";
 import { createHost } from "../../packages/hosting/src/index.ts";
-import { prepareBuild } from "../../packages/tooling/src/project.ts";
+import { prepareBuild, ProjectError } from "../../packages/tooling/src/project.ts";
 import {
   browserCssCoverageEnabled,
   captureBrowserCssPageRequest,
@@ -559,7 +559,22 @@ const importedMarkupRoot = resolve(import.meta.dir, "fixtures/imported-markup");
 startupJournal.mark("markup-prepare-begin");
 
 const importedMarkupBuild = await withBrowserCssCoverageFixtureBuild(importedMarkupRoot, () =>
-  prepareBuild(importedMarkupRoot),
+  prepareBuild(importedMarkupRoot).catch((error: unknown) => {
+    try {
+      if (error instanceof ProjectError) {
+        for (const { code, severity, message, filename, span } of error.diagnostics) {
+          console.error(
+            "Imported-markup diagnostic",
+            JSON.stringify({ code, severity, message, filename, span }),
+          );
+        }
+      }
+    } catch {
+      // Reporting must preserve the original build rejection.
+    }
+
+    throw error;
+  }),
 );
 
 startupJournal.mark("markup-prepare-end");

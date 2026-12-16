@@ -750,10 +750,11 @@ export class PluginPipeline {
       .map((plugin) => ({ plugin, handler: plugin.importTypes?.[input.type] }))
       .find((item) => item.handler !== undefined);
 
-    if (!selected || selected.handler === undefined)
+    const handler = selected?.handler;
+    if (!selected || handler === undefined)
       throw new TypeError(`Unknown custom import type: ${input.type}`);
 
-    const { plugin: owner, handler } = selected;
+    const owner = selected.plugin;
 
     const file = await this.capture(input.filename);
     this.#observeCapture(file, {
