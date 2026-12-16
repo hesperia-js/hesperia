@@ -504,3 +504,131 @@ test("independent request Graphs retain both original stream cleanup failures", 
     await nextTurn();
   }
 });
+
+test("request retirement waits for the original Query after readiness rejects on close", async () => {
+  async function within<T>(work: Promise<T>, phase: string): Promise<T> {
+    const deadline = Promise.withResolvers<never>();
+    const timer = setTimeout(() => deadline.reject(new Error("Query stalled at " + phase)), 1_000);
+
+    try {
+      return await Promise.race([work, deadline.promise]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const provider = Promise.withResolvers<string>();
+  const started = Promise.withResolvers<"started">();
+  const signals: AbortSignal[] = [];
+  const query = createQuery({
+    name: "held-request-query",
+    key: () => "held",
+    fetch(_input: void, { abortSignal }) {
+      signals.push(abortSignal);
+      started.resolve("started");
+      return provider.promise;
+    },
+  });
+  const contract = defineContract({ namespace: "held-request-graph", operations: { query } });
+  const module = acquirePhysicalNativeModuleLifetime();
+  const request = module.acquireRequestLifetime();
+  const retired: string[] = [];
+  const failures: unknown[] = [];
+  const retain = (reason: unknown) => {
+    if (!failures.some((previous) => Object.is(previous, reason))) failures.push(reason);
+  };
+  const observe = (name: string, original: Promise<void>) =>
+    original.then(
+      () => retired.push(name),
+      (reason: unknown) => {
+        retired.push(name);
+        retain(reason);
+      },
+    );
+  const joined = Promise.all([
+    observe("request", request.retired),
+    observe("module", module.retired),
+  ]);
+
+  try {
+    const source = createAdmittedAeoliaGraph(module.acquireGraphConstruction(), createGraph, {
+      contract,
+    });
+
+    expect(() => acquirePhysicalRequestGraphConstruction(request, source)).toThrow(
+      "Native request resources require the actual live bound session",
+    );
+    request.bind();
+    const graph = createAdmittedAeoliaGraph(
+      acquirePhysicalRequestGraphConstruction(request, source),
+      createGraph,
+      { contract },
+    );
+
+    expect(() => acquirePhysicalRequestGraphConstruction(request, graph)).toThrow(
+      "A native request Graph requires its same-parent recorded source Graph",
+    );
+    const readiness = graph.api.query(undefined).ready.then(
+      (value) => ({ value }),
+      (reason: unknown) => ({ reason }),
+    );
+    const early = await within(Promise.race([started.promise, readiness]), "provider start");
+
+    if (early !== "started") {
+      if ("reason" in early) throw early.reason;
+      throw new Error("Query readiness fulfilled before the provider started");
+    }
+
+    expect(signals).toHaveLength(1);
+    expect(signals[0]!.aborted).toBe(false);
+    module.beginClose();
+    expect(graph.active).toBe(true);
+    expect(signals[0]!.aborted).toBe(false);
+    request.beginClose();
+    expect(() => module.acquireGraphConstruction(request)).toThrow(
+      "A module Graph continuation requires its original live request reservation",
+    );
+    request.finishAdmission();
+    module.finishAdmission();
+
+    expect(await within(readiness, "readiness")).toMatchObject({ reason: { kind: "disposed" } });
+    expect(signals[0]!.aborted).toBe(true);
+    expect(graph.active).toBe(false);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(retired).toEqual([]);
+    expect(source.active).toBe(true);
+
+    // The provider can finish after cancellation. Only cleanup failures reject retirement.
+    provider.reject(new Error("late request provider rejection"));
+    await within(joined, "retirement");
+    expect(retired).toEqual(["request", "module"]);
+    expect(source.active).toBe(false);
+    expect(signals).toHaveLength(1);
+  } catch (reason) {
+    const repeated = failures.findIndex((failure) => Object.is(failure, reason));
+
+    if (repeated !== -1) failures.splice(repeated, 1);
+    failures.unshift(reason);
+    provider.resolve("release");
+
+    for (const close of [
+      () => request.beginClose(),
+      () => request.finishAdmission(),
+      () => module.beginClose(),
+      () => module.finishAdmission(),
+    ]) {
+      try {
+        close();
+      } catch (cleanup) {
+        retain(cleanup);
+      }
+    }
+
+    await within(joined, "cleanup").catch(retain);
+  }
+
+  if (failures.length === 1) throw failures[0];
+
+  if (failures.length > 1)
+    throw new AggregateError(failures, "Request Query retirement failed", { cause: failures[0] });
+});
