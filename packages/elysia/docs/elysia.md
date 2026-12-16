@@ -73,7 +73,11 @@ The `onRequest` hook lets the server pass Hesperia-owned document and asset requ
 
 ## Create the browser client
 
-In a browser module, import `withAeolia` from the browser-safe `@hesperia/elysia/client` subpath. Pass it the one-argument native Eden client. Keep the `App` import type-only so the server module is not loaded at runtime.
+In a browser module, import `withAeolia` from the browser-safe
+`@hesperia/elysia/client` subpath. Pass the native Eden client alone to retain
+its ordinary behavior. Supply a second `{ validation: ... }` argument to opt in
+to route defaults or per-call schema replacements. Keep the `App` import
+type-only so the server module is not loaded at runtime.
 
 ```ts
 import { treaty } from "@elysia/eden";
@@ -86,6 +90,119 @@ export const api = withAeolia(treaty<App>(globalThis.location.origin));
 The configured server App and the `App` type used for `treaty<App>` must refer to the same checked export. Hesperia verifies that association during project analysis. The URL passed to `treaty` is a separate runtime value that determines where HTTP requests go. The type check cannot verify that the application deployed at that URL implements the selected App.
 
 Configure shared Eden headers, fetch defaults, and hooks in `treaty(url, config)` before passing the client to `withAeolia`. The adapter keeps that native client and supplies the current task's cancellation signal for each request. Adapted calls expose route-specific body, query, and header fields; Eden's per-call `fetch` and `throwHttpError` options are not part of their request object. Task options belong in the separate options argument shown below.
+
+## Validate route data
+
+`withAeolia(client)` keeps the native client contract. To add validation, pass a
+finite route-shaped tree of Standard Schema values as the second argument. Each
+operation can select an `input` schema, an `output` schema, or both. Define the
+schemas in browser-safe code and pass those instances directly to `withAeolia`.
+
+The example assumes that `listInput`, `listOutput`, `userInput`, and
+`userOutput` are Standard Schema values defined in the browser client module.
+The selected App also declares `GET /users` and `GET /users/:id` routes.
+
+```ts
+import { treaty } from "@elysia/eden";
+import { pathParameters, withAeolia } from "@hesperia/elysia/client";
+import type { App } from "./server.ts";
+
+const client = treaty<App>(globalThis.location.origin);
+
+export const api = withAeolia(client, {
+  validation: {
+    users: {
+      get: { input: listInput, output: listOutput },
+      [pathParameters]: {
+        get: { input: userInput, output: userOutput },
+      },
+    },
+  },
+});
+```
+
+Use literal route segments as tree keys. Use `[pathParameters]` for a contiguous
+group of dynamic path segments, such as `/users/:id`. The configured Elysia App
+provides the checked route facts for a nonempty defaults tree. Configure the
+Elysia project plugin to associate the `App` type with the selected server
+export. A standalone TypeScript check without that project association cannot
+check a nonempty tree. The one-argument adapter and an empty
+`{ validation: {} }` tree for per-call-only schemas do not need that additional
+association.
+
+At construction, Hesperia checks that every default matches a configured route.
+It rejects unknown or ambiguous tree paths before creating the graph. Optional
+path aliases share the defaults of their declared operation. Conflicting schema
+pairs for aliases of one operation throw. Separate route declarations retain
+separate defaults, even when their native request and response types match.
+
+Compiled components currently reject a `constructor` property access on an
+imported adapted API when the compiler cannot prove it is not a function
+constructor.
+For an App with a `constructor` route, pass defaults directly to `withAeolia`:
+TypeScript can reject a standalone `ElysiaValidationTree` annotation because
+ordinary objects inherit `constructor` from `Object.prototype`.
+
+The `input` schema receives the operation's declared request value before
+Hesperia applies its native normalization. GET and HEAD request values contain
+query fields and explicit headers. Other methods can also contain a declared
+body. Captured path parameters remain in the native Treaty context and are not
+part of the schema input. The successful transformed value must fit the
+operation's native request type. Eden then encodes that value as the request.
+The `output` schema transforms successful route data before Aeolia receives it.
+An `onRequest` hook can also return `Response` or `undefined` as successful
+Treaty data. An output schema sees those values too, so make it handle those
+branches or omit the output schema for that operation.
+For queries, the transformed request supplies both the normal query identity and
+the Eden request. Each fresh call validates its input before it can acquire or
+join query state. A refresh reuses the input already selected for that query.
+
+Use per-call schemas in the existing query or mutation options position. The
+request stays in the first argument:
+
+```ts
+const users = api.users.get(
+  { query: { active: true } },
+  { validation: { output: alternateUserList } },
+);
+
+const save = api.api.notes.post();
+const run = save.run(
+  { body: { text: "A new note" } },
+  { validation: { input: alternateNoteInput } },
+);
+```
+
+The per-call example assumes that `GET /users` accepts an `active` query field
+and that the selected App declares the `/api/notes` routes shown earlier. It
+also assumes that `alternateUserList` and `alternateNoteInput` are browser-safe
+Standard Schema values. A supplied schema replaces that side for the call. A
+missing side inherits its route default, if one exists. Passing `undefined` is
+the same as omitting the override; it never disables a configured default. Use
+`withAeolia(client, { validation: {} })` to enable per-call schemas without
+defaults. The adapter removes `validation` from the copied Aeolia options while
+preserving the other options.
+
+The input schema determines the raw caller type. Its successful output must fit
+the native request type. The output schema determines the query result type and
+the result type of each individual mutation run. A configured mutation
+controller's `value()` returns `unknown`, because different runs can select
+different output schemas. Use the result of the specific `run()` call when you
+need its validated output.
+
+Schema profiles use the exact input and output schema instances. Calls with the
+same pair can share query state within one adapted API instance when the normal
+route and transformed request identity also match. That identity retains the
+path parameters, query values, and explicit headers. Distinct schema instances
+create separate query state even when the schemas have the same shape.
+
+A validation-enabled query returns a stable `ValidationQueryView`. While input
+validation or acquisition is pending, `key` and `source` are `undefined`. The
+`ready` promise covers input validation, acquisition, and the acquired query's
+readiness. A failed input validation leaves the view without a key or source;
+awaiting that same view again does not rerun the schema. A new call validates
+its input again. Before acquisition, `set()`, `update()`, and `revalidate()`
+throw.
 
 ## Acquire and use operations in a component
 
@@ -215,6 +332,18 @@ Hesperia publishes the selected selectors and their used dependencies after chec
 The current static declaration format supports const arrays and resolved aliases, and rejects array spreads. Selected declarations and dependencies must match their unchanged captured source; transformed selector code is rejected when the checked interpretation cannot be preserved. Dynamic dependency access that would require unresolved or unselected exports is also rejected. The compiler emits maps back to authored selector sources without copying those sources' contents into the map.
 
 ## Current limits
+
+The project plugin supplies checked route facts, not server-side Standard
+Schema instances. Hesperia does not extract Elysia runtime validators or
+transfer schema objects from the server module through the plugin. Import a
+browser-safe schema into client code and pass it explicitly to `withAeolia`.
+The browser build includes that import as ordinary application code. Schema
+object identity is local to that runtime; it is not a portable profile key.
+
+Different schema pairs isolate query state. The adapter does not yet provide
+mutation-effect fanout or optimistic prediction compatibility across profiles.
+Do not assume that an effect for one schema profile updates another, or that a
+default-shaped prediction fits a per-call output profile.
 
 Use this adapter for ordinary HTTP query and mutation results. WebSocket and streaming operations require a later transport design. The compiler reports work-in-progress errors when a checked successful response branch contains a native `Generator`, `AsyncGenerator`, or `ReadableStream`, including type aliases and unions with ordinary response types. A generator that yields nothing and returns an ordinary completion value remains an ordinary data result. A stream returned only at an error status does not trigger the successful-response guard.
 

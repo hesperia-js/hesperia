@@ -413,6 +413,9 @@ async function checkPublicClientAssociations(
     if (factoryOrigin !== "verified")
       return "The withAeolia call uses a mutable or unresolved factory alias, so its package origin cannot be verified.";
 
+    if (call.arguments.length > 2)
+      return "withAeolia accepts a native Eden client and at most one options argument.";
+
     const client = call.arguments[0];
 
     if (!client)

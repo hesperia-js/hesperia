@@ -1,6 +1,9 @@
 import { queryOptions } from "aeolia";
 import { api } from "./src/client";
+import { ValidationAwaitCase, ValidationProbe } from "./src/validation-probe";
 import type { Component, Rendered } from "hesperia";
+
+export { ValidationAwaitCase, ValidationProbe };
 
 export { bootstrapApplication, mount } from "hesperia/runtime";
 
@@ -218,6 +221,7 @@ export default function AppShell(props: Component.Props<{ children: Rendered }>)
       <head></head>
       <body>
         <Probe />
+        <ValidationProbe />
         {props.children()}
       </body>
     </html>
