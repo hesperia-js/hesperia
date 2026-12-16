@@ -42,6 +42,7 @@ import {
   type BrowserRouteGuardCaptureV1,
   type BrowserRouteGuardLinksV1,
   type NativeSourceEmissionV1,
+  type VerifiedDevelopmentNativeClosureOutputCaptureV1,
 } from "./native-closure-output.ts";
 import { resolveDevelopmentNativeTargetPolicy } from "./native-target-policy.ts";
 import type {
@@ -164,6 +165,7 @@ export interface VerifiedDevelopmentSsrCaptureV1 {
   readonly files: ReadonlyMap<string, Blob>;
   readonly publicFiles: ReadonlyMap<string, Blob>;
   readonly serverFiles: ReadonlyMap<string, Blob>;
+  readonly bunRuntimeImport?: VerifiedDevelopmentNativeClosureOutputCaptureV1["bunRuntimeImport"];
   readonly nativeOwnerBridge: {
     readonly sourceFilename: string;
     readonly artifactPath: string;
@@ -1120,6 +1122,7 @@ export async function verifyDevelopmentSsrCapture(
     files: managedBlobs,
     publicFiles: publicBlobs,
     serverFiles: serverBlobs,
+    ...(outputs.bunRuntimeImport ? { bunRuntimeImport: outputs.bunRuntimeImport } : {}),
     nativeOwnerBridge: Object.freeze({
       sourceFilename: bridge.sourceFilename,
       artifactPath: bridge.artifactPath,

@@ -314,10 +314,14 @@ function RecoveryOutside() {
 const recoveryNativeFrameDocument = [
   "<!doctype html><script>",
   "document.documentElement.dataset.recoveryEmbedReady = 'true';",
+  // Firefox clears frameElement before pagehide. Keep the actual embedding node from this document.
+  "const originalFrame = window.frameElement;",
   "let pagehideEventOrdinal = 0;",
-  "window.addEventListener('pagehide', () => {",
+  "window.addEventListener('pagehide', (event) => {",
+  "  if (!event.isTrusted || !originalFrame) return;",
+  "  if (window.frameElement !== null && window.frameElement !== originalFrame) return;",
   "  pagehideEventOrdinal++;",
-  "  parent.asyncNativeReentryControl?.pagehide(window.frameElement, pagehideEventOrdinal);",
+  "  parent.asyncNativeReentryControl?.pagehide(originalFrame, pagehideEventOrdinal);",
   "});",
   "</script>",
 ].join("");

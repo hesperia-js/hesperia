@@ -169,6 +169,7 @@ import {
   snapshotHostSelection,
   snapshotTargetedControl,
   type ResolvedProductionTarget,
+  assertNodeRuntimeEmission,
   resolveNativeTargetPolicy,
   resolveCloudflareNativeTargetPolicy,
   resolveDevelopmentNativeTargetPolicy,
@@ -261,6 +262,7 @@ import {
   type PreparedPluginProjectBody,
   type TransformedPluginSource,
 } from "./plugin-pipeline.ts";
+import { digestPluginCapture } from "./plugin-capture-digest.ts";
 import type {
   CapturedPluginFile,
   CapturedProjectSource,
@@ -15943,6 +15945,7 @@ function nativeEmissionRequestOwners(
   originals: readonly NativeEmissionOriginal[],
   phase: NativeEmissionPhase,
   originalContents: boolean,
+  runtimeImport: NativeEmissionRequest | undefined,
   identityForId?: (moduleId: string) => NativeJointModuleIdentity,
 ): ReadonlyMap<NativeEmissionRequest, NativeEmissionOriginal> {
   const originalsByKey = new Map<string, NativeEmissionOriginal[]>();
@@ -15966,7 +15969,7 @@ function nativeEmissionRequestOwners(
   const owners = new Map<NativeEmissionRequest, NativeEmissionOriginal>();
   const validated = new Map<string, NativeEmissionOriginal>();
   for (const request of phase.requests) {
-    if (!request.importer) continue;
+    if (!request.importer || request === runtimeImport) continue;
     const key = nativeEmissionSourceKey(root, request.importer);
     let original = validated.get(key);
     if (!original) {
@@ -17325,6 +17328,7 @@ async function bundleNativeServerEntry(
   };
   const runNativePhase = async (phase: "census" | "final") => {
     const requests: NativeEmissionRequest[] = [];
+    let runtimeImport: NativeEmissionRequest | undefined;
     const loads: NativeEmissionPhase["loads"][number][] = [];
     const callbackFailures: unknown[] = [];
     let observedResult: unknown;
@@ -17462,6 +17466,33 @@ async function bundleNativeServerEntry(
                 const { path, importer, namespace, kind } = args;
                 let selection: NativeEmissionRequest["selection"] = null;
                 try {
+                  // Bun asks from its own runtime before a source importer exists. Preserve the
+                  // undecided callback for the paired output check, outside the source routes.
+                  if (
+                    input.runtime === "node" &&
+                    input.policy.binding.descriptorIdentity === "hesperia.target/node-fetch/1" &&
+                    path === "node:module" &&
+                    importer === "runtime" &&
+                    namespace === "file" &&
+                    kind === "import-statement" &&
+                    "resolveDir" in args &&
+                    args.resolveDir === "."
+                  ) {
+                    if (runtimeImport)
+                      throw new ProjectError("Bun repeated the Node runtime import");
+                    runtimeImport = Object.freeze({
+                      importer,
+                      namespace,
+                      kind,
+                      specifier: path,
+                      resolveDir: "." as const,
+                      selection: null,
+                      returned: null,
+                    });
+                    requests.push(runtimeImport);
+                    return undefined;
+                  }
+
                   const owner =
                     staticProviderRole && importer ? identityForId(importer) : undefined;
                   const role =
@@ -17847,7 +17878,7 @@ async function bundleNativeServerEntry(
         if (issued.size) throw new ProjectError("Bun required an uncaptured CommonJS input");
       }
       const joint = jointFactory ? captureJointWorkerdPhase(result, capture) : undefined;
-      return Object.freeze({ result, capture, ...(joint ? { joint } : {}) });
+      return Object.freeze({ result, capture, runtimeImport, ...(joint ? { joint } : {}) });
     } catch (reason) {
       if (reason === retainedFailure) throw reason;
       throw fail(
@@ -17870,6 +17901,20 @@ async function bundleNativeServerEntry(
               : 0,
     ),
   );
+  const invocation = Object.freeze({
+    root: input.root,
+    entrypoint: input.entry.filename,
+    ...(jointEntrypoints ? { entrypoints: jointEntrypoints } : {}),
+    runtime: input.runtime,
+    target: input.runtime === "workerd" ? ("browser" as const) : input.runtime,
+    format: "esm" as const,
+    splitting: true as const,
+    metafile: true as const,
+    conditions: Object.freeze(workerdMode ? [...workerdCohort.conditions] : []),
+    external: Object.freeze(workerdMode ? [...workerdCohort.nativeExternals] : []),
+    tsconfig: null,
+  });
+
   let final!: Awaited<ReturnType<typeof runNativePhase>>;
   try {
     const censusOwners = nativeEmissionRequestOwners(
@@ -17877,6 +17922,7 @@ async function bundleNativeServerEntry(
       originals,
       census.capture,
       true,
+      census.runtimeImport,
       staticProviderRole ? identityForId : undefined,
     );
     const entrypointKeys = new Set(entrypoints.map(sourceKey));
@@ -17951,6 +17997,7 @@ async function bundleNativeServerEntry(
       originals,
       final.capture,
       false,
+      final.runtimeImport,
       staticProviderRole ? identityForId : undefined,
     );
     assertNativeEmissionPhaseParity(
@@ -17961,6 +18008,17 @@ async function bundleNativeServerEntry(
       routes,
       staticProviderRole ? identityForId : undefined,
     );
+
+    if (
+      input.runtime === "node" &&
+      input.policy.binding.descriptorIdentity === "hesperia.target/node-fetch/1"
+    )
+      assertNodeRuntimeEmission({
+        invocation,
+        originals,
+        census: census.capture,
+        final: final.capture,
+      });
   } catch (reason) {
     const error =
       reason instanceof ProjectError
@@ -17976,19 +18034,6 @@ async function bundleNativeServerEntry(
     });
     throw error;
   }
-  const invocation = Object.freeze({
-    root: input.root,
-    entrypoint: input.entry.filename,
-    ...(jointEntrypoints ? { entrypoints: jointEntrypoints } : {}),
-    runtime: input.runtime,
-    target: input.runtime === "workerd" ? ("browser" as const) : input.runtime,
-    format: "esm" as const,
-    splitting: true as const,
-    metafile: true as const,
-    conditions: Object.freeze(workerdMode ? [...workerdCohort.conditions] : []),
-    external: Object.freeze(workerdMode ? [...workerdCohort.nativeExternals] : []),
-    tsconfig: null,
-  });
   const jointSourceEmission: WorkerdJointSourceEmission | undefined = (() => {
     if (!jointFactory || !jointEntrypoints) return undefined;
 
@@ -18072,6 +18117,7 @@ async function bundleNativeServerEntry(
       census: census.capture,
       final: final.capture,
     });
+
   const result = final.result;
 
   if (!result.success)
@@ -18098,8 +18144,10 @@ async function bundleNativeServerEntry(
   const serverFiles = new Map<string, Blob>();
   const outputDigests: { readonly path: string; readonly sha256: string }[] = [];
   const workerdModuleFacts = new Map<string, WorkerdModuleFacts>();
-  const jointOutputRows =
-    jointSourceEmission && new Map(jointSourceEmission.final.outputs.map((row) => [row.path, row]));
+  const verifiedOutputRows =
+    jointSourceEmission || input.runtime === "node"
+      ? new Map(sourceEmission.final.outputs.map((row) => [row.path, row]))
+      : undefined;
 
   for (const artifact of result.outputs) {
     const path = outputPath(artifact.path);
@@ -18113,15 +18161,20 @@ async function bundleNativeServerEntry(
 
     const bytes = new Uint8Array(await artifact.arrayBuffer());
     const sha256 = new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
-    const observed = jointOutputRows?.get(path);
+    const observed = verifiedOutputRows?.get(path);
 
     if (
-      jointOutputRows &&
+      verifiedOutputRows &&
       (!observed ||
         observed.sha256 !== sha256 ||
         observed.bytes !== Buffer.from(bytes).toString("base64"))
     )
-      throw new ProjectError("The staged Workerd output differs from the final Bun build: " + path);
+      throw new ProjectError(
+        "The staged " +
+          (jointSourceEmission ? "Workerd" : "Node") +
+          " output differs from the final Bun build: " +
+          path,
+      );
 
     const blob = new Blob([bytes], { type: artifact.type });
 
@@ -29069,21 +29122,11 @@ async function configuredCompilation(
       }
     }
 
-    const pluginCaptureUses = Object.freeze(
-      pipeline.captureUses.map((item) =>
-        Object.freeze({
-          ...item,
-          filename: recordFilename(root, item.filename),
-          ...(item.importer === undefined ? {} : { importer: recordFilename(root, item.importer) }),
-        }),
-      ),
+    const pluginCaptureDigest = digestPluginCapture(
+      root,
+      pipeline.capturedFiles,
+      pipeline.captureUses,
     );
-    const pluginCaptureDigest = digestJson({
-      files: pipeline.capturedFiles
-        .map((item) => ({ filename: recordFilename(root, item.filename), digest: item.digest }))
-        .sort((left, right) => left.filename.localeCompare(right.filename)),
-      uses: pluginCaptureUses,
-    });
     const verifiedDiscoveryTopology =
       verifiedStyleTopology &&
       styleTopologyCompilation &&

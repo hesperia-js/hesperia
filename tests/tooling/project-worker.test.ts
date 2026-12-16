@@ -5,11 +5,11 @@ import { mkdtemp, mkdir, realpath, readFile, rm, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
-  buildInProjectProcess,
   editorInProjectProcess,
   runProjectWorker,
 } from "../../packages/tooling/dist/project-worker-client.js";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
+import { observeProjectWorkerCall } from "./fixtures/project-worker-timing.ts";
 
 const roots: string[] = [];
 
@@ -218,13 +218,17 @@ export default defineConfig({
 `,
   );
 
-  await expect(prepareBuild(root, true)).rejects.toMatchObject({
+  await expect(
+    observeProjectWorkerCall(root, "plugin.changed.development", () => prepareBuild(root, true)),
+  ).rejects.toMatchObject({
     message: "A captured plugin input changed during browser development preparation: " + asset,
     watch: expect.arrayContaining([{ kind: "file", file: asset }]),
   });
   expect(await readFile(asset, "utf8")).toBe("captured-after-change");
 
-  const current = await prepareBuild(root, true);
+  const current = await observeProjectWorkerCall(root, "plugin.recovered.development", () =>
+    prepareBuild(root, true),
+  );
   const scripts = (
     await Promise.all(
       [...current.files]
@@ -238,7 +242,9 @@ export default defineConfig({
   expect(current.hosting.mode).toBe("development");
   expect(Object.hasOwn(current, "control")).toBe(false);
 
-  const production = await prepareBuild(root);
+  const production = await observeProjectWorkerCall(root, "plugin.recovered.production", () =>
+    prepareBuild(root),
+  );
 
   expect(production.hosting.mode).toBe("production");
   expect(production.control.kind).toBe("browser");
@@ -413,7 +419,9 @@ export default defineConfig({
 
   await writeFile(join(root, "hesperia.config.ts"), config("first"));
 
-  const first = await editorInProjectProcess(root, new Map([[join(root, "app.tsx"), source]]));
+  const first = await observeProjectWorkerCall(root, "reload.first.editor", () =>
+    editorInProjectProcess(root, new Map([[join(root, "app.tsx"), source]])),
+  );
 
   expect(first.configuration.public?.LABEL).toBe("first");
 
@@ -423,7 +431,9 @@ export default defineConfig({
 
   await writeFile(join(root, "hesperia.config.ts"), config("second"));
 
-  const second = await editorInProjectProcess(root, new Map([[join(root, "app.tsx"), source]]));
+  const second = await observeProjectWorkerCall(root, "reload.second.editor", () =>
+    editorInProjectProcess(root, new Map([[join(root, "app.tsx"), source]])),
+  );
 
   expect(second.configuration.public?.LABEL).toBe("second");
 
@@ -439,9 +449,15 @@ export default defineConfig({
 
   expect(Object.is(special.values[4], -0)).toBe(true);
 
-  expect((await checkProject(root)).some((item) => item.severity === "error")).toBe(false);
+  const diagnostics = await observeProjectWorkerCall(root, "reload.second.check", () =>
+    checkProject(root),
+  );
 
-  const build = await buildInProjectProcess(root, false);
+  expect(diagnostics.some((item) => item.severity === "error")).toBe(false);
+
+  const build = await observeProjectWorkerCall(root, "reload.second.production", () =>
+    prepareBuild(root),
+  );
 
   if (build.buildKind !== "production-browser-v1" && build.buildKind !== "production-browser-v2")
     throw new Error("The project worker fixture must produce a browser build");
@@ -462,17 +478,18 @@ export default defineConfig({
 
   expect(scripts.includes("second")).toBe(true);
 
-  expect((await prepareBuild(root)).files.size).toBeGreaterThan(0);
+  expect(build.files.size).toBeGreaterThan(0);
 
   await writeFile(
     join(root, "hesperia.config.ts"),
     `setInterval(() => {}, 3_600_000);\n${config("third")}`,
   );
 
-  expect(
-    (await editorInProjectProcess(root, new Map([[join(root, "app.tsx"), source]]))).configuration
-      .public?.LABEL,
-  ).toBe("third");
+  const third = await observeProjectWorkerCall(root, "reload.third.editor", () =>
+    editorInProjectProcess(root, new Map([[join(root, "app.tsx"), source]])),
+  );
+
+  expect(third.configuration.public?.LABEL).toBe("third");
 
   await writeFile(
     join(root, "hesperia.config.ts"),
@@ -480,7 +497,9 @@ export default defineConfig({
   );
 
   await expect(
-    editorInProjectProcess(root, new Map([[join(root, "app.tsx"), source]])),
+    observeProjectWorkerCall(root, "reload.invalid.editor", () =>
+      editorInProjectProcess(root, new Map([[join(root, "app.tsx"), source]])),
+    ),
   ).rejects.toThrow("Unknown Hesperia configuration option");
 
   const started = join(root, "editor-config-started.txt");
@@ -491,10 +510,8 @@ export default defineConfig({
   );
 
   const controller = new AbortController();
-  const pending = editorInProjectProcess(
-    root,
-    new Map([[join(root, "app.tsx"), source]]),
-    controller.signal,
+  const pending = observeProjectWorkerCall(root, "reload.blocked.editor", () =>
+    editorInProjectProcess(root, new Map([[join(root, "app.tsx"), source]]), controller.signal),
   );
 
   void pending.catch(() => undefined);

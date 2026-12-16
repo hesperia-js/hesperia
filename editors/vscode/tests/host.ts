@@ -260,7 +260,7 @@ export async function run(): Promise<void> {
 
     const validSource = document.getText();
     const invalidTree =
-      'const label: string = "🐈";\r\nexport function App() { return <table><tr><td>{label}</td></tr></table>; }';
+      'const label: string = "🐈";\r\nexport function App() { return <template><td>{label}</td></template>; }';
 
     const replaceSource = async (source: string) => {
       const replacement = new vscode.WorkspaceEdit();

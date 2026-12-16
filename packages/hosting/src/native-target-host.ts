@@ -1165,29 +1165,25 @@ async function loadNativeEntry(
           expectedBuildIdentity,
         ));
 
-      const { verifyNativeClosureRecords, verifyOrdinaryNativeClosureRecords } =
-        await import("./native-closure-record.ts");
-      const browserCapture = { files: browserFiles, hosting };
-      const closureBindings =
-        ordinary === undefined
-          ? await verifyNativeClosureRecords(
-              stagedFiles,
-              framework,
-              policy,
-              expectedBuildIdentity,
-              browserCapture,
-            )
-          : await verifyOrdinaryNativeClosureRecords(
-              stagedFiles,
-              framework,
-              policy,
-              expectedBuildIdentity,
-              browserCapture,
-              ordinary.closureRead,
-            );
+      const { verifyOrdinaryNativeClosureRecords } = await import("./native-closure-record.ts");
+      const { closureBindings, bunRuntimeImport } = await verifyOrdinaryNativeClosureRecords(
+        stagedFiles,
+        framework,
+        policy,
+        expectedBuildIdentity,
+        { files: browserFiles, hosting },
+        ordinary?.closureRead,
+      );
       const { validateNativeModuleClosure } = await import("./native-module-closure.ts");
 
-      validateNativeModuleClosure(input.entry.path, stagedFiles, directory, policy, framework);
+      validateNativeModuleClosure(
+        input.entry.path,
+        stagedFiles,
+        directory,
+        policy,
+        framework,
+        bunRuntimeImport,
+      );
 
       return {
         bridgeUrl: framework.bridgeUrl,

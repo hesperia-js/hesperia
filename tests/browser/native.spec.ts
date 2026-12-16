@@ -2,7 +2,21 @@ import { expect, test } from "@playwright/test";
 
 declare global {
   interface Window {
-    nativeFixture: { events(): string[]; optionEvents(): string[]; dispose(): Promise<void> };
+    nativeFixture: {
+      events(): string[];
+
+      optionEvents(): string[];
+
+      firstFault():
+        | {
+            readonly message: string;
+            readonly messageTruncated: boolean;
+            readonly frames: readonly string[];
+          }
+        | undefined;
+
+      dispose(): Promise<void>;
+    };
     nativeTemplateOracle: HTMLTemplateElement;
     nativeTemplatePhase: string;
     nativeTemplateProbeEvents: {
@@ -200,6 +214,10 @@ test("compiled typed native bindings, namespaces, scalar attributes and events a
     ];
 
     await page.waitForFunction((expected: string[]) => {
+      const fault = window.nativeFixture.firstFault();
+
+      if (fault) throw new Error("Mixed table render failed " + JSON.stringify(fault));
+
       const table = document.querySelector<HTMLTableElement>("#standards-table-layout");
 
       return (
@@ -345,7 +363,7 @@ test("compiled typed native bindings, namespaces, scalar attributes and events a
       ?.split("|")
       .filter(Boolean)
       .sort(),
-  ).toStrictEqual(["edge-a", "edge-b", "row-a", "row-b"]);
+  ).toStrictEqual(["a", "b", "edge-a", "edge-b"]);
 
   await page.locator("#standards-table-restore").click();
   await compareTableWithNativeOracle(true, [
@@ -362,7 +380,7 @@ test("compiled typed native bindings, namespaces, scalar attributes and events a
       ?.split("|")
       .filter(Boolean)
       .sort(),
-  ).toStrictEqual(["edge-a", "edge-b", "row-a", "row-b"]);
+  ).toStrictEqual(["a", "b", "edge-a", "edge-b"]);
 
   await page.locator("#standards-table-empty").click();
   await compareTableWithNativeOracle(false, []);
@@ -376,7 +394,7 @@ test("compiled typed native bindings, namespaces, scalar attributes and events a
       ?.split("|")
       .filter(Boolean)
       .sort(),
-  ).toStrictEqual(["edge-a", "edge-a", "edge-b", "edge-b", "row-a", "row-a", "row-b", "row-b"]);
+  ).toStrictEqual(["a", "a", "b", "b", "edge-a", "edge-a", "edge-b", "edge-b"]);
 
   await textarea.fill("native edit");
   await textarea.evaluate((node: HTMLTextAreaElement) => node.setSelectionRange(2, 7));
@@ -1287,7 +1305,7 @@ test("compiled event pairs retain native once, capture, passive, fault, and rele
 
   await expect(page.locator("html")).toHaveAttribute("data-fault", "native event pair failed");
 
-  expect(await page.evaluate(() => window.nativeFixture.optionEvents())).toStrictEqual([
+  const expectedEvents = [
     "once:native-option-once-a:true",
     "once:native-option-once-b:true",
     "once-recursive:1",
@@ -1298,7 +1316,11 @@ test("compiled event pairs retain native once, capture, passive, fault, and rele
     "passive:false",
     "ordinary:true",
     "fault",
-  ]);
+  ];
+
+  expect(await page.evaluate(() => window.nativeFixture.optionEvents())).toStrictEqual(
+    expectedEvents,
+  );
 
   const capture = await page.locator("#native-option-capture").elementHandle();
   const ordinary = await page.locator("#native-option-ordinary").elementHandle();
@@ -1350,7 +1372,17 @@ test("compiled event pairs retain native once, capture, passive, fault, and rele
 
   expect(removals).toContain("click:false");
 
-  expect(await page.evaluate(() => window.nativeFixture.optionEvents())).toHaveLength(7);
+  for (const handle of [capture, ordinary]) {
+    const dispatched = await handle.evaluate((node) =>
+      node.dispatchEvent(new Event("click", { cancelable: true })),
+    );
+
+    expect(dispatched).toBe(true);
+  }
+
+  expect(await page.evaluate(() => window.nativeFixture.optionEvents())).toStrictEqual(
+    expectedEvents,
+  );
 
   expect(errors).toStrictEqual([]);
 });
