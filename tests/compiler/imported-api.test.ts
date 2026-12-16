@@ -657,12 +657,7 @@ test("a compiled Elysia client adapts real Treaty HTTP routes through owner-boun
       }
     | undefined;
 
-  let awaitedValidationMounted:
-    | {
-        dispose(reason?: unknown): void;
-        settled(): Promise<void>;
-      }
-    | undefined;
+  let awaitedValidationMounted: ReturnType<typeof mount> | undefined;
 
   let browserWindow: Window | undefined;
 
@@ -1727,20 +1722,50 @@ void assertNativeEffectHelperTypes;
 
     const awaitedInputGate = makeValidationGate();
     const awaitedTarget = browserWindow.document.createElement("section");
+    let activateAwaited!: () => void;
+    let rejectAwaited!: (reason: unknown) => void;
+    let awaitedBarrierSettled = false;
+    const awaitedActivation = new Promise<void>((resolve, reject) => {
+      activateAwaited = () => {
+        awaitedBarrierSettled = true;
+        resolve();
+      };
+      rejectAwaited = reject;
+    });
+
+    void awaitedActivation.catch(() => undefined);
+
     const beforeAwaitedRequests = serverModule!.requests.filter(
       ({ name }) => name === "query-array",
     ).length;
 
     validationHarness.gates.heldSearchInput = awaitedInputGate;
+    validationHarness.awaitedActivated = activateAwaited;
     browserWindow.document.body.append(awaitedTarget);
 
     awaitedValidationMounted = emittedShell.mount(
       awaitedTarget as unknown as Element,
       emittedShell.ValidationAwaitCase,
       {},
+      {
+        onError(error) {
+          if (awaitedBarrierSettled) throw error;
+
+          awaitedBarrierSettled = true;
+          rejectAwaited(error);
+        },
+      },
     );
 
-    await awaitedInputGate.started;
+    const firstAwaitedEvent = await Promise.race([
+      awaitedInputGate.started.then(() => "input-started" as const),
+      awaitedActivation.then(() => "activated" as const),
+    ]);
+
+    expect(firstAwaitedEvent).toBe("input-started");
+
+    expect(awaitedTarget.querySelector("#validated-awaiting")?.textContent).toBe("validating");
+    expect(awaitedTarget.querySelector("#validated-awaited")).toBeNull();
 
     const awaitedView = validationHarness.awaitedView as {
       readonly graph: unknown;
@@ -1770,9 +1795,11 @@ void assertNativeEffectHelperTypes;
 
     awaitedInputGate.release();
 
+    await awaitedActivation;
     await awaitedValidationMounted.settled();
 
     expect(awaitedTarget.querySelector("#validated-awaited")?.textContent).toBe("ash");
+    expect(awaitedTarget.querySelector("#validated-awaiting")).toBeNull();
     expect(awaitedView.key).toBeDefined();
     expect(awaitedView.source).toBeDefined();
     expect(serverModule!.requests.filter(({ name }) => name === "query-array")).toHaveLength(
@@ -2407,11 +2434,13 @@ void assertNativeEffectHelperTypes;
       beforeRevokedSchemaRequests,
     );
 
-    awaitedValidationMounted.dispose();
+    try {
+      await awaitedValidationMounted.dispose();
+    } finally {
+      awaitedValidationMounted = undefined;
+    }
 
     secondValidationMounted = undefined;
-
-    awaitedValidationMounted = undefined;
 
     await serverModule!.app.stop(true);
 

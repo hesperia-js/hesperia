@@ -54,6 +54,10 @@ async function AwaitedValidationProbe() {
 
   const read = await view;
 
+  authorClient.effect(() => {
+    current.awaitedActivated?.();
+  });
+
   // prettier-ignore
   return <output id="validated-awaited">{read().joined}</output>;
 }

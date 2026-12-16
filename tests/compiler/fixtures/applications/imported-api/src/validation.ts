@@ -46,6 +46,7 @@ export interface NativeValidationHarness {
   revokedSchemaOutputReads?: number;
   revokedSchemaError?: unknown;
   awaitedView?: unknown;
+  awaitedActivated?: () => void;
   lateInputSignal?: AbortSignal;
   lateInputOptions?: NativeValidationOptionsObservation;
   lateInputResult?: Promise<
