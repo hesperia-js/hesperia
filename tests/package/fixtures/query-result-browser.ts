@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import type { EncodedRequiredTransfer, RequiredTransferNode } from "aeolia";
-import type { Browser, Page, Route } from "playwright";
+import type { Browser, ConsoleMessage, Page, Route } from "playwright";
 
 // Run before the response's async module is released. A fulfilled Page may
 // still be in a template. Resume moves those very nodes into the live range.
@@ -207,7 +207,47 @@ function readServerQuery({ html, watched }: { html?: string; watched: boolean })
       throw new Error("The transferred Query result lost its raw dependencies or root");
   }
 
-  return { node, host, derived, counters: local ? null : unique("#q15-origin").textContent };
+  let repeatSamples = 0;
+  let previousRepeatSample: string | undefined;
+  const watchRepeat = (): boolean => {
+    const retained = document.querySelector("#q15-retained");
+    const live = document.querySelector("#q15-derived");
+    const retainedText = retained?.textContent;
+    const derivedText = live?.textContent;
+
+    if (retainedText === "rechecked:server-A" && derivedText === "rechecked:server-A") return true;
+
+    if (repeatSamples < 8) {
+      try {
+        const sample = JSON.stringify({
+          retained: retainedText?.slice(0, 120) ?? null,
+          derived: derivedText?.slice(0, 120) ?? null,
+          sameRetained: retained === node,
+          sameDerived: live !== null && live === derived,
+          retainedConnected: node.isConnected,
+          derivedConnected: derived?.isConnected ?? false,
+        });
+
+        if (sample !== previousRepeatSample) {
+          previousRepeatSample = sample;
+          repeatSamples++;
+          console.debug("Q15_WATCH_REPEAT_DOM " + sample);
+        }
+      } catch {
+        // A diagnostic must never change the wait predicate.
+      }
+    }
+
+    return false;
+  };
+
+  return {
+    node,
+    host,
+    derived,
+    watchRepeat,
+    counters: local ? null : unique("#q15-origin").textContent,
+  };
 }
 
 export async function verifyInstalledQueryResult(
@@ -361,11 +401,13 @@ export async function verifyInstalledQueryResult(
         item.mode === "cold"
           ? await server.evaluateHandle(({ node }) => {
               const root = node.getRootNode();
+              const html = document.documentElement;
               const parent = node.parentNode;
               const key = node.getAttribute("data-hesperia-key");
               const inspect = parent?.querySelector("#q15-inspect");
               const initial = {
                 inDocument: root === document,
+                inShell: html.contains(node),
                 connected: node.isConnected,
                 keyed: Boolean(key),
               };
@@ -377,6 +419,9 @@ export async function verifyInstalledQueryResult(
                   initial,
                   connected: node.isConnected,
                   originalRoot: node.getRootNode() === root,
+                  sameShell: document.documentElement === html,
+                  shellConnected: html.isConnected,
+                  detachedWithShell: node.getRootNode() === html,
                   originalParent: node.parentNode === parent,
                   liveDocument: node.ownerDocument === document,
                   matches: document.querySelectorAll("#q15-retained").length,
@@ -398,14 +443,53 @@ export async function verifyInstalledQueryResult(
 
       if (watchCase) {
         // Observe both original nodes before a fresh ready read or different raw write.
-        await page.locator("#q15-watch-repeat").click({ timeout: 15_000 });
-        await page.waitForFunction(
-          () =>
-            document.querySelector("#q15-retained")?.textContent === "rechecked:server-A" &&
-            document.querySelector("#q15-derived")?.textContent === "rechecked:server-A",
-          null,
-          { timeout: 12_000 },
-        );
+        const handlerPrefix = "Q15_WATCH_REPEAT_HANDLER ";
+        const domPrefix = "Q15_WATCH_REPEAT_DOM ";
+        let handler: string | undefined;
+        const dom: string[] = [];
+        const consoleErrors: string[] = [];
+        const observeRepeat = (message: ConsoleMessage): void => {
+          const text = message.text();
+
+          if (text.startsWith(handlerPrefix) && handler === undefined)
+            handler = text.slice(handlerPrefix.length, 900);
+          else if (text.startsWith(domPrefix) && dom.length < 8)
+            dom.push(text.slice(domPrefix.length, 550));
+          else if (message.type() === "error" && consoleErrors.length < 4)
+            consoleErrors.push(text.slice(0, 250));
+        };
+        let stage = "click";
+
+        page.on("console", observeRepeat);
+
+        try {
+          await page.locator("#q15-watch-repeat").click({ timeout: 15_000 });
+          stage = "predicate";
+          await page.waitForFunction(({ watchRepeat }) => watchRepeat(), server, {
+            timeout: 12_000,
+          });
+        } catch (cause) {
+          try {
+            console.error(
+              "WS09_WATCH_REPEAT",
+              JSON.stringify({
+                mode: item.mode,
+                stage,
+                handler: handler ?? null,
+                dom,
+                consoleErrors,
+                pageErrors: errors.slice(0, 4).map((error) => error.message.slice(0, 250)),
+              }),
+            );
+          } catch {
+            // Preserve the original click or wait error.
+          }
+
+          throw cause;
+        } finally {
+          page.off("console", observeRepeat);
+        }
+
         assert.equal(
           await node.evaluate((element) => element === document.getElementById("q15-retained")),
           true,

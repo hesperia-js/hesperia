@@ -51,6 +51,7 @@ import {
   finalizeCheckingSessionTypingInputCapturePair,
   finalizeDeferredProjectTypingEvidence,
   inspectBrowserCompilationResolution,
+  issuedNativeMarkupContextEvidence,
   issuedProjectTypingEvidence,
   readBrowserCompilationResolution,
   readLiveTypingInputCapture,
@@ -1203,6 +1204,151 @@ test("an authored copy of the managed loader still has two unproved imports", ()
     "HES-CAPABILITY-DYNAMIC",
     "HES-CAPABILITY-DYNAMIC",
   ]);
+});
+
+test("deferred browser projection retains declarations without expecting declaration output", async () => {
+  const root = join(import.meta.dir, "../..");
+  const page = {
+    filename: join(root, "deferred-styles.tsx"),
+    source: [
+      'const label: DeferredStyleLabel = { text: "Styled" };',
+      "export function Page() { return <main>{label.text}</main>; }",
+    ].join("\n"),
+  };
+  const theme = {
+    filename: join(root, "deferred-theme.ts"),
+    source: 'export const theme: DeferredThemeName = "light";',
+  };
+  const declarations = [
+    {
+      filename: join(root, "deferred-styles.d.ts"),
+      source: 'interface DeferredStyleLabel { readonly text: "Styled"; }\n',
+    },
+    {
+      filename: join(root, "deferred-theme.d.mts"),
+      source: 'export {};\ndeclare global { type DeferredThemeName = "light"; }\n',
+    },
+  ];
+  const modules = [page, ...declarations, theme];
+  const resolution = new ModuleResolver(
+    root,
+    new Map(modules.map(({ filename, source }) => [filename, source])),
+    "development",
+  );
+  const session = await openCheckingProject(
+    modules,
+    requestTypingEvidenceCapture({
+      root,
+      browserTarget: false,
+      resolution,
+      checkingRoots: declarations,
+    }),
+  );
+
+  try {
+    const compilation = emitCheckingSession(session, {
+      browserTarget: true,
+      resolution,
+      deferTypingEvidenceCapture: true,
+      captureDeferredTypingEvidence: true,
+    });
+    const deferred = deferredProjectTypingEvidence(compilation);
+    const checkingInputs = compilation.checking.checkingInputs;
+
+    expect(compilation.checking.diagnostics).toStrictEqual([]);
+    expect([...compilation.modules.keys()]).toEqual([page.filename, theme.filename]);
+
+    if (!deferred) throw new Error("Expected an authentic deferred emission");
+
+    const retainedDeclarations = declarations.map((declaration) => {
+      const input = checkingInputs.find(
+        (file) => normalizeFilename(file.filename) === normalizeFilename(declaration.filename),
+      );
+
+      if (!input) throw new Error("Expected the original checked declaration");
+
+      expect(input.source).toBe(declaration.source);
+
+      return { declaration, input };
+    });
+    const checked = compilation.checking.modules.map((module) => ({
+      ...module,
+      diagnostics: [...module.diagnostics],
+    }));
+    const mapped = {
+      ...compilation,
+      checking: {
+        ...compilation.checking,
+        modules: checked,
+        diagnostics: checked.flatMap((module) => module.diagnostics),
+      },
+      modules: new Map(
+        [...compilation.modules].map(
+          ([name, output]) =>
+            [name, { ...output, diagnostics: [...output.diagnostics], map: output.map }] as const,
+        ),
+      ),
+    };
+    const themeOutput = mapped.modules.get(theme.filename);
+
+    if (!themeOutput) throw new Error("Expected the second executable output");
+
+    const missing = new Map(mapped.modules);
+    const replaced = new Map(mapped.modules).set(page.filename, themeOutput);
+    const reordered = new Map([...mapped.modules].reverse());
+
+    expect(missing.delete(page.filename)).toBe(true);
+
+    for (const outputs of [missing, replaced, reordered]) {
+      expect(registerMappedProjectCompilation(compilation, { ...mapped, modules: outputs })).toBe(
+        false,
+      );
+    }
+
+    for (const { input } of retainedDeclarations) {
+      const changedSource = input.source + "\n// changed declaration bytes\n";
+      const changedInput = {
+        ...input,
+        source: changedSource,
+        digest: "sha256-" + createHash("sha256").update(changedSource).digest("hex"),
+      };
+      const changedInputs = checkingInputs.map((file) => (file === input ? changedInput : file));
+      const changedProjection = {
+        ...mapped,
+        checking: { ...mapped.checking, checkingInputs: changedInputs },
+      };
+
+      try {
+        expect(Reflect.set(compilation.checking, "checkingInputs", changedInputs)).toBe(true);
+        expect(registerMappedProjectCompilation(compilation, changedProjection)).toBe(false);
+      } finally {
+        Reflect.set(compilation.checking, "checkingInputs", checkingInputs);
+      }
+    }
+
+    expect(issuedProjectTypingEvidence(compilation)).toBeUndefined();
+    expect(registerMappedProjectCompilation(compilation, mapped)).toBe(true);
+    expect(finalizeDeferredProjectTypingEvidence(deferred, mapped)).toBe(true);
+
+    const evidence = issuedProjectTypingEvidence(compilation);
+
+    expect(evidence).toMatchObject({ modulePopulationJoin: true });
+
+    for (const { declaration, input } of retainedDeclarations) {
+      expect(
+        evidence?.modules.find((module) => module.filename === declaration.filename),
+      ).toMatchObject({
+        sourceDigest: input.digest,
+        checkingAnalysisAvailable: false,
+        emittedModuleAvailable: false,
+      });
+    }
+
+    expect(issuedProjectTypingEvidence(mapped)).toBe(evidence);
+    expect(issuedNativeMarkupContextEvidence(compilation)).toBeUndefined();
+  } finally {
+    await session.dispose();
+  }
 });
 
 test("a changed projection consumes the deferred typing handle without issuing evidence", async () => {

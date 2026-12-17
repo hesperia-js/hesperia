@@ -4570,8 +4570,9 @@ function deferredProjectTypingEvidenceIntact(
     compilation.modules !== deferred.modules ||
     fingerprintCheckingResult(compilation.checking) !== deferred.checkingFingerprint ||
     compilation.modules.size !== deferred.moduleOutputs.length ||
+    // Declaration-only inputs remain checked but have no executable emission options.
     !nativeMarkupModuleOptionsMatch(
-      deferred.sessionState.modules,
+      deferred.sessionState.analysisEntries,
       compilation,
       deferred.moduleOptions,
     )

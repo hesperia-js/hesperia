@@ -1752,6 +1752,42 @@ function assertSetupActive(signal: AbortSignal, deadlineAt: number): void {
     throw new Error(`Installed package workspace setup exceeded its ${setupTimeoutMs} ms deadline`);
 }
 
+function readInstalledWorkerdBuildPhasePrefix(stderr: string, pid: number): string {
+  const phases = ["prepare-entered", "prepare-returned", "write-entered", "write-returned"];
+  const lines = stderr.slice(0, 4096).split("\n");
+
+  lines.pop();
+
+  const observed: { phase: string; monotonicMs: number }[] = [];
+  let previousTime = -1;
+
+  for (const line of lines) {
+    if (!line.startsWith("HESPERIA_WORKERD_BUILD_R40_V1 ")) continue;
+
+    const match = /^HESPERIA_WORKERD_BUILD_R40_V1 ([a-z-]+) ([0-9]{1,10}) ([0-9]{1,12})\r?$/.exec(
+      line,
+    );
+    const phase = phases[observed.length];
+
+    if (!match || phase === undefined || match[1] !== phase || match[2] !== String(pid)) break;
+
+    const monotonicMs = Number(match[3]);
+
+    if (monotonicMs < previousTime) break;
+
+    observed.push({ phase, monotonicMs });
+    previousTime = monotonicMs;
+
+    if (observed.length === phases.length) break;
+  }
+
+  return `\nInstalled Workerd CLI stderr phase prefix ${JSON.stringify({
+    pid,
+    state: observed.length === 0 ? "unobserved" : "observed-prefix",
+    observed,
+  })}`;
+}
+
 async function runCommand(
   command: readonly string[],
   cwd: string,
@@ -1802,11 +1838,15 @@ async function runCommand(
   let process_: Bun.ReadableSubprocess;
 
   try {
+    const inheritedEnv = admission ? admittedChildEnvironment() : undefined;
+    const env =
+      typeof budget !== "number" && budget.reportTimeoutProgress === true
+        ? { ...(inheritedEnv ?? process.env), HESPERIA_INSTALLED_WORKERD_BUILD_TRACE: "r40-v1" }
+        : inheritedEnv;
+
     process_ = Bun.spawn(
       [...command],
-      admission
-        ? { cwd, stdout: "pipe", stderr: "pipe", env: admittedChildEnvironment() }
-        : { cwd, stdout: "pipe", stderr: "pipe" },
+      env ? { cwd, stdout: "pipe", stderr: "pipe", env } : { cwd, stdout: "pipe", stderr: "pipe" },
     );
   } catch (cause) {
     if (admission) {
@@ -2022,7 +2062,24 @@ async function runCommand(
       workerdPublication = "\nInstalled Workerd build readback unavailable";
     }
 
-    const timeoutDetails = timeoutProgress + workerdPublication;
+    let workerdPhasePrefix = "";
+
+    if (
+      cleanupFailures.length > 0 &&
+      typeof budget !== "number" &&
+      budget.reportTimeoutProgress === true
+    ) {
+      try {
+        workerdPhasePrefix = readInstalledWorkerdBuildPhasePrefix(
+          output?.kind === "drained" ? output.stderr : stderr.partial(),
+          process_.pid,
+        );
+      } catch {
+        // The optional report must preserve the timeout and cleanup failures.
+      }
+    }
+
+    const timeoutDetails = timeoutProgress + workerdPublication + workerdPhasePrefix;
 
     timeoutFailure.message += timeoutDetails;
 
@@ -8963,13 +9020,17 @@ async function stageDistinctWindowsCarrierPackage(
     )
       throw new Error("Windows carrier packages do not have distinct physical directories");
 
-    const names = (await guardedOperation(setup, () => readdir(source))).filter(
-      (name) =>
-        pin.packagePath !== "aeolia" ||
-        source !== original ||
-        name !== ".bun-tag" ||
-        entries.has(name),
-    );
+    const names = await guardedOperation(setup, () => readdir(source));
+    const installTag = names.indexOf(".bun-tag");
+
+    if (source === original && installTag >= 0 && !entries.has(".bun-tag")) {
+      const tag = await guardedOperation(setup, () => lstat(join(source, ".bun-tag")));
+
+      if (!tag.isFile())
+        throw new Error("Windows carrier installation metadata is not a regular file");
+
+      names.splice(installTag, 1);
+    }
 
     expect((await guardedOperation(setup, () => readdir(target))).sort()).toEqual(names.sort());
 

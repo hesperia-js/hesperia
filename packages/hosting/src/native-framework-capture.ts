@@ -1369,6 +1369,11 @@ async function verifyNativeFrameworkCaptureCore(
           nativeRequestGraph,
           installedModules,
           policy.conditions,
+          ordinaryWindowsV2 &&
+            packageRecord === runtimePackage &&
+            specifier === "#server-error-projection"
+            ? module
+            : undefined,
         );
       } else {
         const ordinaryRuntime =
@@ -2698,6 +2703,7 @@ async function resolveCapturedPackageImport(
   graph: NativeModuleResolutionGraphV2,
   installedModules: Map<string, InstalledModule>,
   conditions: readonly string[],
+  windowsDiagnosticIssuer?: InstalledModule,
 ): Promise<ResolvedInstalledPath & { readonly packageRecord: PackageRecord }> {
   if (pathIdentity(await realpath(importerRequestedPath)) !== pathIdentity(importerPathname))
     throw new TypeError(`Installed private import has no authenticated issuer path: ${specifier}`);
@@ -2728,8 +2734,32 @@ async function resolveCapturedPackageImport(
     );
   });
 
-  if (matches.length !== 1)
-    throw new TypeError(`Native resolver has no unique issuer-owned ${specifier} request`);
+  if (matches.length !== 1) {
+    const failure = new TypeError(
+      `Native resolver has no unique issuer-owned ${specifier} request`,
+    );
+
+    if (windowsDiagnosticIssuer) {
+      try {
+        const evidence = observeWindowsPrivateImportIssuer(
+          graph,
+          specifier,
+          importerPathname,
+          importerRequestedPath,
+          windowsDiagnosticIssuer,
+          matches.length,
+        );
+
+        failure.cause = new Error(
+          "Native private import issuer evidence " + JSON.stringify(evidence),
+        );
+      } catch {
+        // A diagnostic failure cannot replace the original refusal.
+      }
+    }
+
+    throw failure;
+  }
 
   const edge = matches[0]!;
   const observed = edge.observed;
@@ -2829,6 +2859,75 @@ async function resolveCapturedPackageImport(
     );
 
   return { ...target, packageRecord };
+}
+
+function observeWindowsPrivateImportIssuer(
+  graph: NativeModuleResolutionGraphV2,
+  specifier: string,
+  issuerPath: string,
+  requestedPath: string,
+  issuer: InstalledModule,
+  exactIssuerEdges: number,
+) {
+  const canonicalIssuer = pathIdentity(issuerPath);
+  const requestedIssuer = pathIdentity(requestedPath);
+  let specifierEdges = 0;
+  let canonicalOnlyEdges = 0;
+  let requestedOnlyEdges = 0;
+  let edgesWithoutRequestedIssuer = 0;
+  let candidate: { readonly from: string; readonly requested: string | undefined } | undefined;
+
+  for (const { observed } of graph.edges) {
+    if (observed.specifier !== specifier || observed.outcome === "external") continue;
+
+    const requested = observed.packageImportScope?.issuer.requested;
+    const matchesCanonical = pathIdentity(observed.from) === canonicalIssuer;
+    const matchesRequested = requested !== undefined && pathIdentity(requested) === requestedIssuer;
+
+    specifierEdges++;
+    candidate ??= { from: observed.from, requested };
+
+    if (matchesCanonical && !matchesRequested) canonicalOnlyEdges++;
+
+    if (matchesRequested && !matchesCanonical) requestedOnlyEdges++;
+
+    if (requested === undefined) edgesWithoutRequestedIssuer++;
+  }
+
+  let issuerSourceMatches: boolean | null = null;
+  let canonicalSameFileProven: boolean | null = null;
+  let requestedSameFileProven: boolean | null = null;
+
+  if (specifierEdges === 1 && candidate) {
+    const candidateIssuer = pathIdentity(candidate.from);
+    const source = graph.sources.find(({ filename }) => pathIdentity(filename) === candidateIssuer);
+    const digest = `sha256-${createHash("sha256").update(issuer.bytes).digest("hex")}`;
+
+    issuerSourceMatches = source?.digest === digest && source?.source === issuer.source;
+
+    if (issuerSourceMatches && /^[A-Za-z]:[\\/]/u.test(candidate.from))
+      canonicalSameFileProven =
+        proveWindowsPackageFiles([
+          { captured: candidate.from, installed: issuerPath, bytes: issuer.bytes },
+        ]) !== undefined;
+
+    if (issuerSourceMatches && candidate.requested && /^[A-Za-z]:[\\/]/u.test(candidate.requested))
+      requestedSameFileProven =
+        proveWindowsPackageFiles([
+          { captured: candidate.requested, installed: requestedPath, bytes: issuer.bytes },
+        ]) !== undefined;
+  }
+
+  return {
+    specifierEdges,
+    exactIssuerEdges,
+    canonicalOnlyEdges,
+    requestedOnlyEdges,
+    edgesWithoutRequestedIssuer,
+    issuerSourceMatches,
+    canonicalSameFileProven,
+    requestedSameFileProven,
+  };
 }
 
 async function readActualPackageImportScope(

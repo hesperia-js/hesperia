@@ -293,27 +293,34 @@ try {
     return { development, production: production.host };
   }
 
+  const startupFailures: unknown[] = [];
+
+  function observeStartup<T>(operation: Promise<T>): Promise<T> {
+    return operation.catch((cause: unknown) => {
+      if (cause !== startupInterrupted) startupFailures.push(cause);
+      throw cause;
+    });
+  }
+
   // Separate project workers can overlap the serial in-process builds. Keep each root sequential.
   const startup = [
-    openStylingFixtures(),
-    openNamedFixture("public-values"),
-    openLocalFixtures(),
+    observeStartup(openStylingFixtures()),
+    observeStartup(openNamedFixture("public-values")),
+    observeStartup(openLocalFixtures()),
   ] as const;
   const stopFailedStartup = async (cause: unknown): Promise<never> => {
     startupFailed = true;
     stopDevelopment?.();
 
     // A late Host acquisition must register its resource before cleanup takes the snapshot.
-    const outcomes = await Promise.allSettled(startup);
-    const failures: unknown[] = [];
+    await Promise.allSettled(startup);
 
-    for (const outcome of outcomes) {
-      if (outcome.status === "rejected" && outcome.reason !== startupInterrupted)
-        failures.push(outcome.reason);
-    }
+    if (startupFailures.length > 1)
+      throw new AggregateError(startupFailures, "Golden fixture startup failed", {
+        cause: startupFailures[0],
+      });
 
-    if (failures.length > 1) throw new AggregateError(failures, "Golden fixture startup failed");
-    throw failures.length === 1 ? failures[0] : cause;
+    throw startupFailures.length === 1 ? startupFailures[0] : cause;
   };
   const [styling, publicValues, localFixtures] =
     await Promise.all(startup).catch(stopFailedStartup);

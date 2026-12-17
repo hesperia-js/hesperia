@@ -3108,19 +3108,20 @@ async function capturePairedDeclarationInputs(
         const moduleSymbol: NativeSymbol = bound.value;
         let table: readonly NativeSymbol[] | undefined = exportTables.get(moduleSymbol);
         if (!table) {
-          const exports = await queryBindingProject(
+          const exports: BindingQueryResult<readonly NativeSymbol[]> = await queryBindingProject(
             context,
             contexts,
             issues,
             filename,
             undefined,
-            () => project.checker.getExportsOfModule(moduleSymbol),
+            (): Promise<readonly NativeSymbol[]> =>
+              project.checker.getExportsOfModule(moduleSymbol),
           );
           if (!exports.ok) return undefined;
           table = exports.value;
           exportTables.set(moduleSymbol, table);
         }
-        const members = requiredNames
+        const members: readonly NativeSymbol[] = requiredNames
           ? table.filter((member: NativeSymbol) => requiredNames.has(member.name))
           : table;
         if (

@@ -208,7 +208,7 @@ try {
 
       response.headers.set("x-h3-on-response", "awaited");
       response.headers.append("set-cookie", "h3-terminal=awaited; Path=/; HttpOnly");
-      onResponseCompleted = true;
+      if (project === "on-response-gate") onResponseCompleted = true;
       if (project === "late-final") lateFinalObserved = true;
     },
 

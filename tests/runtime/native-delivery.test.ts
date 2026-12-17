@@ -378,3 +378,113 @@ test("HEAD handoff joins original body cancellation and retains its failure", as
     },
   );
 });
+
+test("platform handoff refuses a different response and joins cancellation of the original body", async () => {
+  const { ledger, use, claimed, completed, state, retirement, scope } =
+    admitPlatformDelivery("GET");
+  const releaseCancellation = Promise.withResolvers<void>();
+  const cancellations: unknown[] = [];
+  const originalBody = new ReadableStream<Uint8Array>(
+    {
+      cancel(reason: unknown) {
+        cancellations.push(reason);
+
+        return releaseCancellation.promise;
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  const response = new Response(originalBody);
+  let replacementCancelled = false;
+  const replacement = new Response(
+    new ReadableStream<Uint8Array>(
+      {
+        cancel() {
+          replacementCancelled = true;
+        },
+      },
+      { highWaterMark: 0 },
+    ),
+  );
+  const original = Promise.resolve(response);
+
+  await withDeliveryCleanup(
+    async () => {
+      expect(claimed).toBe(use);
+      expect(use.requestScopeRetired).toBe(scope.promise);
+      expect(use.enrollResponseBody(response)).toBe(originalBody);
+      use.observeResponse(original);
+      expect(await original).toBe(response);
+
+      let refusal: unknown;
+
+      try {
+        use.recordPlatformResponseHandoff(replacement);
+      } catch (error) {
+        refusal = error;
+      }
+
+      if (!(refusal instanceof TypeError))
+        throw new Error("Expected platform handoff to reject the replacement", { cause: refusal });
+
+      expect(refusal.message).toBe("Platform handoff requires the exact original Host response");
+      expect(cancellations).toHaveLength(1);
+      expect(cancellations[0]).toBe(refusal);
+      expect(replacementCancelled).toBe(false);
+      expect(replacement.bodyUsed).toBe(false);
+      expect(replacement.body?.locked).toBe(false);
+      expect(ledger.hasPending).toBe(true);
+      expect(state.retired).toBe(false);
+      expect(completed).toHaveLength(0);
+
+      releaseCancellation.resolve();
+
+      const outcome = await boundedDelivery(retirement);
+
+      if (outcome.kind !== "rejected") throw new Error("Expected failed handoff retirement");
+
+      expect(outcome.reason).toBe(refusal);
+      expect(ledger.retainedFailures).toHaveLength(1);
+      expect(ledger.retainedFailures[0]).toBe(refusal);
+      expect(ledger.hasPending).toBe(false);
+      expect(completed).toHaveLength(1);
+      expect(completed[0]).toBe(use);
+      expect(cancellations).toHaveLength(1);
+      expect(replacementCancelled).toBe(false);
+    },
+    async (primary) => {
+      releaseCancellation.resolve();
+      scope.resolve();
+
+      const failures: unknown[] = [];
+
+      try {
+        if (primary && ledger.hasPending) use.failDispatch(primary.error);
+      } catch (reason) {
+        failures.push(reason);
+      }
+
+      await boundedDelivery(retirement).catch((reason: unknown) => {
+        failures.push(reason);
+      });
+
+      const results = await Promise.allSettled([
+        boundedDelivery(scope.promise),
+        ...[response, replacement].map(async ({ body, bodyUsed }) => {
+          if (body && !body.locked && !bodyUsed) await boundedDelivery(body.cancel());
+        }),
+      ]);
+
+      for (const result of results) {
+        if (result.status === "rejected") failures.push(result.reason);
+      }
+
+      if (failures.length === 1) throw failures[0];
+
+      if (failures.length > 1)
+        throw new AggregateError(failures, "Platform handoff cleanup failed", {
+          cause: failures[0],
+        });
+    },
+  );
+});
