@@ -1,12 +1,7 @@
 import { signal, type WritableSignal } from "aeolia";
 import { attachNativeEventListener, attribute } from "./runtime/dom.ts";
 import { defineComponent, type Component } from "./runtime/components.ts";
-import {
-  disposeOwnerSyncPreservingFailure,
-  Owner,
-  RenderFault,
-  registerOwnerResourceLifecycle,
-} from "./runtime/owner.ts";
+import { Owner, RenderFault, registerOwnerResourceLifecycle } from "./runtime/owner.ts";
 import { allowUnsafeEmbedFor } from "./runtime/project-policy.ts";
 
 type EmbedEventHandler = { handle(this: HTMLIFrameElement, event: Event): unknown }["handle"];
@@ -308,7 +303,7 @@ export const Embed: Component<EmbedProps> = defineComponent<EmbedProps>(
           assignedSrcdoc: inputs.srcdoc,
         };
       } catch (error) {
-        disposeOwnerSyncPreservingFailure(frameOwner, error);
+        frameOwner.dispose(error);
 
         throw error;
       }
@@ -341,7 +336,7 @@ export const Embed: Component<EmbedProps> = defineComponent<EmbedProps>(
         const previous = resource;
 
         try {
-          previous?.owner.disposeSync();
+          previous?.owner.dispose();
 
           wrapper.appendChild(next.element);
 
@@ -349,7 +344,7 @@ export const Embed: Component<EmbedProps> = defineComponent<EmbedProps>(
 
           if (owner.state === "mounted") next.owner.commit();
         } catch (error) {
-          next.owner.disposeSync(error);
+          next.owner.dispose(error);
 
           resource = undefined;
 
@@ -386,7 +381,7 @@ export const Embed: Component<EmbedProps> = defineComponent<EmbedProps>(
 
         resource = undefined;
 
-        current?.owner.disposeSync();
+        current?.owner.dispose();
       },
 
       resumed() {

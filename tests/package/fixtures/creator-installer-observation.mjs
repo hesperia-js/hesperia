@@ -48,22 +48,9 @@ Bun.spawn = function (...args) {
     record("observation-failed");
   }
 
-  if (failure === "registration") {
-    const add = AbortSignal.prototype.addEventListener;
-
-    AbortSignal.prototype.addEventListener = function (type, ...rest) {
-      if (type !== "abort") return Reflect.apply(add, this, [type, ...rest]);
-
-      AbortSignal.prototype.addEventListener = add;
-      refuseObservation();
-
-      throw new Error("Installer observation registration failed");
-    };
-  }
-
   return new Proxy(child, {
     get(target, key) {
-      if (key === "exited" && failure !== "registration") {
+      if (key === "exited") {
         refuseObservation();
 
         const error = new Error("Installer exit " + failure + " failed");

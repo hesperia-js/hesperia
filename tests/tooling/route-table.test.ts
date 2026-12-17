@@ -161,6 +161,16 @@ export default route({
     "export default function Page() { return <main>Captured route table</main>; }",
   );
 
+  await writeFile(
+    join(root, "hesperia.config.json"),
+    JSON.stringify({ target: { version: 1, runtime: "browser", profile: "static" } }),
+  );
+
+  await writeFile(
+    join(root, "src/routes/+route.ts"),
+    'import { route } from "hesperia/routing"; export default route({ render: { clientRender: "required", ssr: "forbidden", stream: "forbidden", ssg: "forbidden", hydration: "forbidden" } });',
+  );
+
   const build = await prepareBuild(root);
 
   await writeBuild(root, build);
@@ -338,7 +348,7 @@ export default route({
         `import { start } from ${JSON.stringify(`./assets/${mainUrl.slice("/assets/".length)}`)}`,
       );
 
-      expect(wrapper).toContain('await start("/dashboard",');
+      expect(wrapper).toContain('await start("/dashboard")');
 
       diagnostics.mark("driver-spawn-start");
 

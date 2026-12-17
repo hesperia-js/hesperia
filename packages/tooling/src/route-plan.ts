@@ -1,4 +1,8 @@
 import type { ConcreteRoutePlan, RoutePlanCapabilitiesV1 } from "@hesperia/hosting";
+import {
+  snapshotProgressivePolicy,
+  type ResolvedProgressivePolicyV1,
+} from "@hesperia/hosting/internal";
 
 export type { ConcreteRoutePlan, RoutePlanCapabilitiesV1 } from "@hesperia/hosting";
 
@@ -62,12 +66,14 @@ export interface EffectiveRouteRenderPolicy {
   readonly hydration: EffectiveRouteRenderConstraint;
 }
 
-/** Snapshot of normalized constraints and the declared target capabilities used for resolution. */
+/** Snapshot of normalized constraints and target facts used for resolution. */
 export interface RoutePlanInputSnapshot {
   /** Intersected constraints with every supplied source fact retained. */
   readonly constraints: EffectiveRouteRenderPolicy;
   /** Cloned, validated capability descriptor and supported plan tuples. */
   readonly capabilities: RoutePlanCapabilitiesV1;
+  /** Cloned immutable policy supplied by the selected native target, when present. */
+  readonly progressivePolicy?: ResolvedProgressivePolicyV1;
 }
 
 /** A deterministic reason that valid input facts cannot produce a plan. */
@@ -90,15 +96,31 @@ export type RoutePlanDiagnostic =
       readonly streamSources: readonly string[];
       readonly ssrForbiddenSources: readonly string[];
     }
-  | { readonly code: "no-supported-plan"; readonly capabilityIdentity: string };
+  | { readonly code: "no-supported-plan"; readonly capabilityIdentity: string }
+  | { readonly code: "progressive-policy-required"; readonly capabilityIdentity: string };
 
 interface RoutePlanEvidence {
   readonly input: RoutePlanInputSnapshot;
 }
 
+type CompleteRoutePlan = ConcreteRoutePlan & { readonly delivery: "complete" };
+
+type ProgressiveRoutePlan = Extract<ConcreteRoutePlan, { readonly producer: "ssr" }> & {
+  readonly delivery: "progressive";
+};
+
 /** Resolution outcome for this five-field predicate; it does not establish full route acceptance. */
 export type RoutePlanResolution =
-  | (RoutePlanEvidence & { readonly kind: "admissible-plan"; readonly plan: ConcreteRoutePlan })
+  | (RoutePlanEvidence & {
+      readonly kind: "admissible-plan";
+      readonly plan: CompleteRoutePlan;
+      readonly progressivePolicy?: never;
+    })
+  | (RoutePlanEvidence & {
+      readonly kind: "admissible-plan";
+      readonly plan: ProgressiveRoutePlan;
+      readonly progressivePolicy: ResolvedProgressivePolicyV1;
+    })
   | (RoutePlanEvidence & {
       readonly kind: "ambiguous";
       readonly candidates: readonly ConcreteRoutePlan[];
@@ -130,19 +152,29 @@ const constraintValues: readonly RouteRenderConstraint[] = ["required", "optiona
  * it does not verify that a runtime or host actually provides the declared capabilities. The
  * caller remains responsible for target qualification.
  *
+ * @param inherited Route policy facts ordered from root to leaf.
+ * @param capabilities Explicit capability and supported-plan descriptor.
+ * @param progressivePolicy Optional policy required for a selected progressive SSR tuple.
+ * @returns The unique admissible plan with evidence, or a no-plan/conflict result.
  * @throws {TypeError} If normalized facts or the versioned capability descriptor are malformed,
- * including unsupported projection pairings or a target tuple that requires unavailable client
- * rendering. Valid but missing, conflicting, or unsupported constraints return `no-plan`.
+ * including unsupported projection pairings, a target tuple that requires unavailable client
+ * rendering, or a malformed supplied progressive policy. A selected progressive plan without a
+ * supplied policy returns `no-plan`; valid but missing, conflicting, or unsupported constraints
+ * also return `no-plan`.
  */
 export function resolveRoutePlan(
   inherited: readonly SourcedRouteRenderPolicy[],
   capabilities: RoutePlanCapabilitiesV1,
+  progressivePolicy?: ResolvedProgressivePolicyV1,
 ): RoutePlanResolution {
+  const policySnapshot =
+    progressivePolicy === undefined ? undefined : snapshotProgressivePolicy(progressivePolicy);
   const capabilitySnapshot = snapshotCapabilities(capabilities);
   const constraintSnapshot = resolveConstraints(inherited);
   const input = Object.freeze({
     constraints: constraintSnapshot,
     capabilities: capabilitySnapshot,
+    ...(policySnapshot === undefined ? {} : { progressivePolicy: policySnapshot }),
   });
   const diagnostics = constraintDiagnostics(constraintSnapshot);
 
@@ -162,8 +194,28 @@ export function resolveRoutePlan(
       { code: "no-supported-plan", capabilityIdentity: capabilitySnapshot.identity },
     ]);
 
-  if (preferred.length === 1)
-    return Object.freeze({ kind: "admissible-plan" as const, input, plan: preferred[0]! });
+  if (preferred.length === 1) {
+    const plan = preferred[0]!;
+
+    if (isProgressiveRoutePlan(plan)) {
+      if (policySnapshot === undefined)
+        return noPlan(input, [
+          { code: "progressive-policy-required", capabilityIdentity: capabilitySnapshot.identity },
+        ]);
+
+      return Object.freeze({
+        kind: "admissible-plan" as const,
+        input,
+        plan,
+        progressivePolicy: policySnapshot,
+      });
+    }
+
+    if (!isCompleteRoutePlan(plan))
+      throw new TypeError("selected route plan has an unsupported delivery mode");
+
+    return Object.freeze({ kind: "admissible-plan" as const, input, plan });
+  }
 
   return Object.freeze({ kind: "ambiguous" as const, input, candidates: Object.freeze(preferred) });
 }
@@ -426,6 +478,14 @@ function needsClientRender(plan: ConcreteRoutePlan): boolean {
   return plan.producer === "csr" || plan.activation === "hydrate";
 }
 
+function isProgressiveRoutePlan(plan: ConcreteRoutePlan): plan is ProgressiveRoutePlan {
+  return plan.producer === "ssr" && plan.delivery === "progressive";
+}
+
+function isCompleteRoutePlan(plan: ConcreteRoutePlan): plan is CompleteRoutePlan {
+  return plan.delivery === "complete";
+}
+
 function sourcesFor(
   constraint: EffectiveRouteRenderConstraint,
   value: RouteRenderConstraint,
@@ -484,4 +544,21 @@ function nonEmptyString(value: unknown, label: string): string {
     throw new TypeError(`${label} must be a non-empty string`);
 
   return value;
+}
+
+/** Complete SSG route-plan tuple selected by the existing route policy resolver. */
+export type CompleteStaticSsgRoutePlan = Extract<ConcreteRoutePlan, { readonly producer: "ssg" }>;
+
+/**
+ * Narrow an existing route resolution to its already selected complete SSG tuple.
+ *
+ * @param resolution Existing route-policy resolution; this helper chooses no candidate.
+ * @returns The selected complete SSG tuple, or undefined for every other resolution.
+ */
+export function resolvedStaticSsgPlan(
+  resolution: RoutePlanResolution,
+): CompleteStaticSsgRoutePlan | undefined {
+  if (resolution.kind !== "admissible-plan") return undefined;
+  if (resolution.plan.producer !== "ssg") return undefined;
+  return resolution.plan;
 }

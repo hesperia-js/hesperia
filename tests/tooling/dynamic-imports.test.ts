@@ -23,17 +23,7 @@ test("browser builds preserve finite imports and component-owned dynamic import 
 
     await writeFile(
       join(root, "src/routes/+route.ts"),
-      `import { route } from "hesperia/routing";
-
-export default route({
-  render: {
-    clientRender: "required",
-    ssr: "forbidden",
-    stream: "forbidden",
-    ssg: "forbidden",
-    hydration: "forbidden",
-  },
-});` + "\n",
+      'import { route } from "hesperia/routing"; export default route({ render: { clientRender: "required", ssr: "forbidden", stream: "forbidden", ssg: "forbidden", hydration: "forbidden" } });',
     );
 
     await writeFile(

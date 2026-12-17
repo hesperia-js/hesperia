@@ -1,0 +1,816 @@
+import assert from "node:assert/strict";
+import type { EncodedRequiredTransfer, RequiredTransferNode } from "aeolia";
+import type { Browser, ConsoleMessage, Page, Route } from "playwright";
+
+// Run before the response's async module is released. A fulfilled Page may
+// still be in a template. Resume moves those very nodes into the live range.
+function readServerQuery({ html, watched }: { html?: string; watched: boolean }) {
+  const parsed = html === undefined ? document : new DOMParser().parseFromString(html, "text/html");
+  const roots: ParentNode[] = [parsed];
+  const frames = parsed.querySelectorAll(
+    'script[type="application/json"][data-hesperia-progressive-frame]',
+  );
+  const transfers = [];
+  const response = frames[0]?.getAttribute("data-hesperia-progressive-response");
+
+  if (!response || frames.length < 2) throw new Error("Incomplete streamed Query response");
+
+  for (const [index, script] of Array.from(frames).entries()) {
+    const frame = JSON.parse(script.textContent ?? "");
+    let commit = script.nextElementSibling;
+    let output: ParentNode = parsed;
+
+    if (index === 0) {
+      if (frame.kind !== "shell" || frame.version !== 2) throw new Error("Expected a Query shell");
+    } else if (index === frames.length - 1) {
+      if (
+        frame.kind !== "complete" ||
+        Object.hasOwn(frame, "graphDelta") ||
+        frame.version !== 1 ||
+        frame.terminalCount !== index - 1 ||
+        frame.fulfilledCount !== frame.terminalCount
+      )
+        throw new Error("Query stream did not complete");
+    } else {
+      if (
+        frame.kind !== "boundary-terminal" ||
+        frame.version !== 1 ||
+        frame.outcome !== "fulfilled" ||
+        !(commit instanceof HTMLTemplateElement) ||
+        commit.getAttribute("data-hesperia-progressive-region") !== frame.boundary.key ||
+        commit.getAttribute("data-hesperia-progressive-response") !== response
+      )
+        throw new Error("The Query boundary did not deliver its server output");
+
+      output = commit.content;
+      roots.push(output);
+      commit = commit.nextElementSibling;
+    }
+
+    if (
+      frame.responseIdentity !== response ||
+      frame.sequence !== index ||
+      script.getAttribute("data-hesperia-progressive-frame") !== String(index) ||
+      script.getAttribute("data-hesperia-progressive-response") !== response ||
+      !(commit instanceof HTMLTemplateElement) ||
+      commit.getAttribute("data-hesperia-progressive-commit") !== String(index) ||
+      commit.getAttribute("data-hesperia-progressive-response") !== response
+    )
+      throw new Error("A Query frame lost its commit marker");
+
+    const transfer = frame.graphDelta?.requiredTransfer;
+
+    if (transfer?.queries.length) transfers.push({ transfer, output });
+  }
+
+  const unique = (selector: string) => {
+    const elements = roots.flatMap((root) => Array.from(root.querySelectorAll(selector)));
+
+    if (elements.length !== 1) throw new Error("Expected one server element for " + selector);
+    return elements[0]!;
+  };
+
+  const local = html !== undefined;
+  const node = unique(local ? "#local-query" : "#q15-retained");
+  const host = watched ? unique("#q15-watch-host") : null;
+  const derived = watched ? unique("#q15-derived") : null;
+
+  if (transfers.length !== 1) throw new Error("Expected one frame with a checked Query");
+  const { transfer, output } = transfers[0]!;
+  const { queries } = transfer;
+  const image: EncodedRequiredTransfer = transfer.image;
+
+  if (node.getRootNode() !== output || (derived && derived.getRootNode() !== output))
+    throw new Error("Query output and transfer belong to different frames");
+
+  if (local) {
+    const notice = unique("#public-query");
+
+    if (notice.getRootNode() !== output || notice.textContent !== "checked:published")
+      throw new Error("The transferable sibling did not render in the same Query frame");
+  }
+
+  const keys = local ? ["local-only", "transferable"] : ["q15"];
+
+  if (
+    image.stores.length !== keys.length ||
+    image.callers.length !== keys.length ||
+    queries.length !== keys.length * 2
+  )
+    throw new Error("Unexpected number of raw Query Stores, callers or checked rows");
+
+  const nodes = new Map<string, RequiredTransferNode>();
+  const uses = new Set<string>();
+
+  for (const entry of image.nodes) {
+    if (typeof entry.slot !== "string" || nodes.has(entry.slot))
+      throw new Error("The Query image has an invalid or repeated node slot");
+
+    nodes.set(entry.slot, entry);
+  }
+
+  for (const key of keys) {
+    const store = image.stores.find((entry) => entry.key === key);
+    const caller = image.callers.find((entry) => entry.store === store?.slot);
+    const transferable = key !== "local-only";
+
+    if (
+      !store ||
+      !caller ||
+      store.graph !== image.stores[0]?.graph ||
+      image.graphs[store.graph] !== (local ? "local-query" : "q15-precommit") ||
+      store.kind !== "query" ||
+      store.bound !== false ||
+      store.hasValue !== transferable ||
+      Object.hasOwn(store, "value") !== transferable ||
+      (key === "transferable" && store.value !== "published") ||
+      typeof store.slot !== "string" ||
+      typeof caller.slot !== "string"
+    )
+      throw new Error("The server transferred the wrong Query base or caller for " + key);
+
+    const rootedFacet = (facet: "value" | "query-status") =>
+      image.nodes.some(
+        (row) =>
+          row.kind === "native" &&
+          row.facet === facet &&
+          row.store === store.slot &&
+          (facet === "value" || row.caller === caller.slot) &&
+          image.roots.includes(row.slot),
+      );
+
+    if (!rootedFacet("value") || !rootedFacet("query-status"))
+      throw new Error("Missing raw Query value or caller status root for " + key);
+
+    const rows = queries.filter(
+      (row: { storeSlot?: string; callerSlot?: string }) =>
+        row.storeSlot === store.slot || row.callerSlot === caller.slot,
+    );
+    const [first] = rows;
+
+    if (
+      rows.length !== 2 ||
+      rows.filter((row: { callerSlot?: string }) => row.callerSlot === caller.slot).length !== 1 ||
+      typeof first.ownerId !== "string" ||
+      typeof first.useId !== "string" ||
+      uses.has(first.useId) ||
+      first.ownerId !== queries[0].ownerId ||
+      first.componentId !== queries[0].componentId ||
+      (watched && (first.primaryWatch !== true || first.callerSlot !== caller.slot))
+    )
+      throw new Error("The Query did not retain its own checked use for " + key);
+
+    uses.add(first.useId);
+
+    for (const row of rows) {
+      if (
+        row.graph !== store.graph ||
+        row.role !== "raw" ||
+        row.phase !== "acquired" ||
+        row.hasFailure !== false ||
+        row.ownerId !== first.ownerId ||
+        row.useId !== first.useId ||
+        row.componentId !== first.componentId ||
+        Object.hasOwn(row, "callerSlot") === Object.hasOwn(row, "storeSlot") ||
+        (row.callerSlot !== undefined
+          ? row.callerSlot !== caller.slot
+          : row.storeSlot !== store.slot) ||
+        Object.hasOwn(row, "primaryWatch") !== (watched && row === first) ||
+        Object.hasOwn(row, "resultSlot") !== (transferable && row === first) ||
+        (row !== first && Object.hasOwn(row, "phaseSlot")) ||
+        ["callArguments", "argumentArity", "inputSupplied", "optionsSupplied"].some((field) =>
+          Object.hasOwn(row, field),
+        )
+      )
+        throw new Error("A route Query lost its checked source or sent ordinary replay arguments");
+    }
+
+    if (!transferable) continue;
+
+    const result = nodes.get(first.resultSlot);
+
+    if (
+      result?.kind !== "computed" ||
+      result.hasValue !== true ||
+      !Object.hasOwn(result, "value") ||
+      result.hasError !== false ||
+      !image.roots.includes(result.slot) ||
+      result.sources.length !== 2 ||
+      !["available", "value"].every((facet) =>
+        result.sources.some((slot) => {
+          const source = nodes.get(slot);
+
+          return source?.kind === "native" && source.store === store.slot && source.facet === facet;
+        }),
+      )
+    )
+      throw new Error("The transferred Query result lost its raw dependencies or root");
+  }
+
+  let repeatSamples = 0;
+  let previousRepeatSample: string | undefined;
+  const watchRepeat = (): boolean => {
+    const retained = document.querySelector("#q15-retained");
+    const live = document.querySelector("#q15-derived");
+    const retainedText = retained?.textContent;
+    const derivedText = live?.textContent;
+
+    if (retainedText === "rechecked:server-A" && derivedText === "rechecked:server-A") return true;
+
+    if (repeatSamples < 8) {
+      try {
+        const sample = JSON.stringify({
+          retained: retainedText?.slice(0, 120) ?? null,
+          derived: derivedText?.slice(0, 120) ?? null,
+          sameRetained: retained === node,
+          sameDerived: live !== null && live === derived,
+          retainedConnected: node.isConnected,
+          derivedConnected: derived?.isConnected ?? false,
+        });
+
+        if (sample !== previousRepeatSample) {
+          previousRepeatSample = sample;
+          repeatSamples++;
+          console.debug("Q15_WATCH_REPEAT_DOM " + sample);
+        }
+      } catch {
+        // A diagnostic must never change the wait predicate.
+      }
+    }
+
+    return false;
+  };
+
+  return {
+    node,
+    host,
+    derived,
+    watchRepeat,
+    counters: local ? null : unique("#q15-origin").textContent,
+  };
+}
+
+export async function verifyInstalledQueryResult(
+  browser: Browser,
+  origin: string,
+  watchCase = false,
+): Promise<void> {
+  const appOrigin = new URL(origin).origin;
+  const watched = { query: "", value: "browser-watch", projected: "projected:browser-watch" };
+  const cases = watchCase
+    ? [
+        { ...watched, mode: "watch" },
+        { ...watched, mode: "validation" },
+      ]
+    : [
+        { mode: "cold", query: "", value: "server-A", projected: "projected:server-A" },
+        {
+          mode: "winner",
+          query: "?seed=winner",
+          value: "browser-B",
+          projected: "projected:browser-B",
+        },
+        { mode: "equal", query: "?seed=equal", value: "server-A", projected: "projected:server-A" },
+        {
+          mode: "undefined",
+          query: "?seed=undefined",
+          value: null,
+          projected: "projected:undefined",
+        },
+      ];
+
+  for (const item of cases) {
+    const context = await browser.newContext({ serviceWorkers: "block" });
+    const errors: Error[] = [];
+    const failures: unknown[] = [];
+    const { promise: released, resolve: release } = Promise.withResolvers<void>();
+    const held = new Set<string>();
+    let selectedEntry: string | undefined;
+    const validating = item.mode === "validation";
+    let workReleased = false;
+    let page: Page | undefined;
+    const { promise: entryRequested, resolve: signalEntryRequested } =
+      Promise.withResolvers<void>();
+    const gate = async (route: Route): Promise<void> => {
+      const request = route.request();
+
+      if (request.resourceType() !== "script" || new URL(request.url()).origin !== appOrigin) {
+        await route.continue();
+        return;
+      }
+
+      held.add(request.url());
+      if (request.url() === selectedEntry) signalEntryRequested();
+
+      await released;
+      await route.continue();
+    };
+
+    try {
+      page = await context.newPage();
+
+      page.on("pageerror", (error) => errors.push(error));
+
+      if (item.mode === "cold") {
+        const local = await context.request.get(new URL("/local-only", origin).href, {
+          headers: { accept: "text/html" },
+          timeout: 15_000,
+          maxRedirects: 0,
+        });
+
+        try {
+          assert.equal(local.status(), 200);
+          const html = await local.text();
+
+          assert.ok(!html.includes("server-only-raw") && !html.includes("server-only-result"));
+          const result = await page.evaluateHandle(readServerQuery, { html, watched: false });
+
+          assert.equal(await result.evaluate(({ node }) => node.textContent), "checked:hello");
+        } finally {
+          await local.dispose();
+        }
+      }
+
+      await page.route("**/*", gate);
+      const response = await page.goto(new URL("/" + item.query, origin).href, {
+        waitUntil: "commit",
+        timeout: 15_000,
+      });
+
+      assert.ok(response, `${item.mode}: missing document response`);
+      assert.equal(response.status(), 200);
+      await page.waitForFunction(() => document.readyState !== "loading", null, {
+        timeout: 15_000,
+      });
+      const server = await page.evaluateHandle(readServerQuery, { watched: watchCase });
+      const node = await server.getProperty("node");
+      const host = await server.getProperty("host");
+      const derived = await server.getProperty("derived");
+
+      if (watchCase) {
+        assert.equal(
+          await derived.evaluate((element) => element?.textContent),
+          "projected:server-A",
+        );
+      }
+
+      assert.equal(await node.evaluate((element) => element.textContent), "projected:server-A");
+      const initialReceipt = await server.evaluate(({ counters }) => counters);
+
+      assert.ok(initialReceipt, item.mode + ": server counters are missing");
+
+      const originCounters = JSON.parse(initialReceipt);
+
+      assert.ok(originCounters.providerCalls >= 1, `${item.mode}: server provider did not run`);
+      assert.ok(originCounters.schemaCalls >= 1, `${item.mode}: server schema did not run`);
+      const entry = await page.evaluate(() => {
+        const entries = document.querySelectorAll(
+          'script[type="module"][data-hesperia-resume-entry][src]',
+        );
+
+        if (entries.length !== 1) throw new Error("Expected one actual managed resume entry");
+        const entry = entries[0];
+
+        if (!(entry instanceof HTMLScriptElement)) throw new Error("Expected a real resume script");
+
+        return entry.src;
+      });
+      // Wait for the actual document-selected module before releasing the startup requests.
+
+      assert.equal(new URL(entry).origin, appOrigin);
+      selectedEntry = entry;
+      if (held.has(entry)) signalEntryRequested();
+
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+
+      try {
+        await Promise.race([
+          entryRequested,
+          new Promise((_, reject) => {
+            timeout = setTimeout(
+              () => reject(new Error(item.mode + ": actual resume entry was not requested")),
+              12_000,
+            );
+          }),
+        ]);
+      } finally {
+        clearTimeout(timeout);
+      }
+
+      const cold =
+        item.mode === "cold"
+          ? await server.evaluateHandle(({ node }) => {
+              const root = node.getRootNode();
+              const html = document.documentElement;
+              const parent = node.parentNode;
+              const key = node.getAttribute("data-hesperia-key");
+              const inspect = parent?.querySelector("#q15-inspect");
+              const initial = {
+                inDocument: root === document,
+                inShell: html.contains(node),
+                connected: node.isConnected,
+                keyed: Boolean(key),
+              };
+
+              return () => {
+                const current = document.getElementById("q15-retained");
+
+                return {
+                  initial,
+                  connected: node.isConnected,
+                  originalRoot: node.getRootNode() === root,
+                  sameShell: document.documentElement === html,
+                  shellConnected: html.isConnected,
+                  detachedWithShell: node.getRootNode() === html,
+                  originalParent: node.parentNode === parent,
+                  liveDocument: node.ownerDocument === document,
+                  matches: document.querySelectorAll("#q15-retained").length,
+                  sameNode: current === node,
+                  sameKey: Boolean(key && current?.getAttribute("data-hesperia-key") === key),
+                  sameInspect: Boolean(
+                    inspect && document.getElementById("q15-inspect") === inspect,
+                  ),
+                };
+              };
+            })
+          : undefined;
+
+      release();
+      // Importing the document's existing module URL joins its evaluation and public resume claim.
+      await page.evaluate(async (source) => {
+        await import(source);
+      }, entry);
+
+      if (watchCase) {
+        // Observe both original nodes before a fresh ready read or different raw write.
+        const handlerPrefix = "Q15_WATCH_REPEAT_HANDLER ";
+        const domPrefix = "Q15_WATCH_REPEAT_DOM ";
+        let handler: string | undefined;
+        const dom: string[] = [];
+        const consoleErrors: string[] = [];
+        const observeRepeat = (message: ConsoleMessage): void => {
+          const text = message.text();
+
+          if (text.startsWith(handlerPrefix) && handler === undefined)
+            handler = text.slice(handlerPrefix.length, 900);
+          else if (text.startsWith(domPrefix) && dom.length < 8)
+            dom.push(text.slice(domPrefix.length, 550));
+          else if (message.type() === "error" && consoleErrors.length < 4)
+            consoleErrors.push(text.slice(0, 250));
+        };
+        let stage = "click";
+
+        page.on("console", observeRepeat);
+
+        try {
+          await page.locator("#q15-watch-repeat").click({ timeout: 15_000 });
+          stage = "predicate";
+          await page.waitForFunction(({ watchRepeat }) => watchRepeat(), server, {
+            timeout: 12_000,
+          });
+        } catch (cause) {
+          try {
+            console.error(
+              "WS09_WATCH_REPEAT",
+              JSON.stringify({
+                mode: item.mode,
+                stage,
+                handler: handler ?? null,
+                dom,
+                consoleErrors,
+                pageErrors: errors.slice(0, 4).map((error) => error.message.slice(0, 250)),
+              }),
+            );
+          } catch {
+            // Preserve the original click or wait error.
+          }
+
+          throw cause;
+        } finally {
+          page.off("console", observeRepeat);
+        }
+
+        assert.equal(
+          await node.evaluate((element) => element === document.getElementById("q15-retained")),
+          true,
+        );
+        assert.equal(
+          await derived.evaluate(
+            (element) => element !== null && element === document.getElementById("q15-derived"),
+          ),
+          true,
+        );
+        await page.locator("#q15-watch-update").click({ timeout: 15_000 });
+        await page.waitForFunction(
+          () =>
+            document.querySelector("#q15-watch-counters")?.textContent?.startsWith("{") === true,
+          null,
+          { timeout: 12_000 },
+        );
+      }
+
+      await page.waitForFunction(
+        (expected) => document.querySelector("#q15-retained")?.textContent === expected,
+        item.projected,
+        { timeout: 15_000 },
+      );
+
+      if (watchCase) {
+        await page.waitForFunction(
+          (expected) => document.querySelector("#q15-derived")?.textContent === expected,
+          item.projected,
+          { timeout: 15_000 },
+        );
+        assert.equal(
+          await derived.evaluate(
+            (element) => element !== null && element === document.getElementById("q15-derived"),
+          ),
+          true,
+        );
+      }
+
+      const beforeClick = cold ? await cold.evaluate((sample) => sample()) : undefined;
+
+      await page.locator("#q15-inspect").click({ timeout: 15_000 });
+      await page.waitForFunction(
+        () => document.querySelector("#q15-observation")?.textContent?.startsWith("{") === true,
+        null,
+        { timeout: 12_000 },
+      );
+      const browserReceipt = await page.locator("#q15-observation").textContent();
+
+      assert.ok(browserReceipt, item.mode + ": browser receipt is missing");
+
+      const observed = JSON.parse(browserReceipt);
+      const watchReceipt = watchCase
+        ? JSON.parse((await page.locator("#q15-watch-counters").textContent()) ?? "null")
+        : undefined;
+
+      try {
+        assert.equal(
+          await node.evaluate((element) => element === document.getElementById("q15-retained")),
+          true,
+          `${item.mode}: server node replaced`,
+        );
+      } catch (failure) {
+        if (cold) {
+          try {
+            console.error(
+              "WS02_COLD_IDENTITY",
+              JSON.stringify({
+                beforeClick,
+                afterClick: await cold.evaluate((sample) => sample()),
+                providerIdle: observed?.before?.providerCalls === 0,
+                schemaIdle: observed?.before?.schemaCalls === 0,
+                sourceGraph: observed?.sourceGraph === true,
+                priorDom: observed?.before?.dom === item.projected,
+                priorReady: observed?.before?.ready === item.projected,
+                committed: observed?.after?.sourceValue === "q15-cross-handle-marker",
+                pageErrors: errors.length,
+              }),
+            );
+          } catch {
+            // A lost browser context must not replace the original identity failure.
+          }
+        }
+
+        throw failure;
+      }
+
+      assert.equal(observed.mode, watchCase ? "cold" : item.mode);
+      assert.equal(observed.sourceGraph, true);
+      assert.equal(observed.before.sourceAvailable, true);
+      assert.equal(observed.before.sourceValue, item.value);
+      assert.equal(observed.before.sourceUndefined, item.mode === "undefined");
+      assert.equal(observed.before.projected, item.projected);
+      assert.equal(observed.before.ready, item.projected);
+      assert.equal(observed.before.dom, item.projected);
+      assert.equal(
+        observed.before.providerCalls,
+        0,
+        `${item.mode}: browser fetched before checked read`,
+      );
+
+      if (watchCase) {
+        assert.ok(watchReceipt, "The actual Watch publication has no browser receipt");
+        assert.equal(watchReceipt.starts, 1, "The resumed Query must start one actual Watch");
+        assert.equal(watchReceipt.stops, 0, "The active Watch ended before publication");
+        assert.equal(watchReceipt.providerCalls, 0, "The Watch caused a browser fetch");
+        assert.equal(watchReceipt.ready, "rechecked:server-A");
+        assert.equal(watchReceipt.schemaCalls, 1, "Repeated raw value needs one Watch validation");
+        assert.equal(
+          observed.before.schemaCalls,
+          watchReceipt.schemaCalls + 1,
+          "The Watch envelope must be validated exactly once",
+        );
+        assert.equal(observed.before.precommitAvailable, null);
+      } else if (item.mode === "cold") {
+        assert.equal(observed.before.schemaCalls, 0, "cold adoption reran the schema");
+        assert.equal(observed.before.precommitAvailable, null);
+      } else {
+        assert.equal(observed.sameModule, true);
+        assert.equal(observed.sameGraph, true);
+        assert.equal(observed.sourceKey, observed.precommitKey);
+        assert.equal(observed.callsBeforeAcquisition, 0);
+        assert.equal(observed.callsAfterWrite, 0);
+        assert.equal(observed.schemaBeforeAcquisition, 0);
+        assert.equal(observed.schemaAfterWrite, 0);
+        assert.equal(
+          observed.before.schemaCalls,
+          1,
+          item.mode + ": browser base must be validated once",
+        );
+        assert.equal(observed.before.precommitAvailable, true);
+        assert.equal(observed.before.precommitValue, item.value);
+        assert.equal(observed.before.seedUndefined, item.mode === "undefined");
+      }
+
+      assert.equal(observed.after.sourceAvailable, true);
+      assert.equal(observed.after.sourceValue, "q15-cross-handle-marker");
+
+      if (item.mode !== "cold" && !watchCase) {
+        assert.equal(observed.after.precommitAvailable, true);
+        assert.equal(observed.after.precommitValue, "q15-cross-handle-marker");
+      }
+
+      await page.waitForFunction(
+        () =>
+          document.querySelector("#q15-retained")?.textContent ===
+          "projected:q15-cross-handle-marker",
+        null,
+        { timeout: 15_000 },
+      );
+      assert.equal(
+        await node.evaluate((element) => element === document.getElementById("q15-retained")),
+        true,
+      );
+
+      if (watchCase) {
+        await page
+          .locator(validating ? "#q20-validate" : "#q20-revalidate")
+          .click({ timeout: 15_000 });
+        await page.waitForFunction(
+          () => document.querySelector("#q20-refresh")?.textContent?.startsWith("{") === true,
+          null,
+          { timeout: 12_000 },
+        );
+        assert.deepEqual(
+          JSON.parse((await page.locator("#q20-refresh").textContent()) ?? "null"),
+          validating
+            ? { raw: "validation-held", settled: false, validations: 1, calls: 0 }
+            : { started: true, status: "revalidating", calls: 1 },
+        );
+        assert.equal(
+          await node.evaluate((element) => element === document.getElementById("q15-retained")),
+          true,
+        );
+        await page.locator("#q15-remove-query").click({ timeout: 15_000 });
+        await page.waitForFunction(
+          () => {
+            const receipt = document.querySelector("#q15-watch-stop")?.textContent;
+
+            return receipt ? JSON.parse(receipt).phase === "pending" : false;
+          },
+          null,
+          { timeout: 12_000 },
+        );
+        assert.equal(await page.locator("#q15-retained").count(), 0);
+        assert.equal(await page.locator("#q15-origin").count(), 0);
+        assert.equal(await node.evaluate((element) => element.isConnected), false);
+        assert.equal(
+          await host.evaluate(
+            (element) => element !== null && element === document.getElementById("q15-watch-host"),
+          ),
+          true,
+          "The parent Page changed while removing its Query",
+        );
+        assert.equal(await page.locator("#q15-remove-query").count(), 1);
+        assert.deepEqual(
+          JSON.parse((await page.locator("#q15-watch-stop").textContent()) ?? "null"),
+          {
+            phase: "pending",
+            starts: 1,
+            stops: 1,
+          },
+        );
+
+        await page.waitForFunction(
+          () => document.querySelector("#q20-closed")?.textContent?.startsWith("{") === true,
+          null,
+          { timeout: 12_000 },
+        );
+        assert.deepEqual(
+          JSON.parse((await page.locator("#q20-closed").textContent()) ?? "null"),
+          validating
+            ? {
+                before: false,
+                outcome: "AbortError",
+                raw: "validation-held",
+                released: false,
+                calls: 0,
+              }
+            : {
+                before: 0,
+                results: ["AbortError", "AbortError"],
+                siblingSettled: false,
+                providerAborted: false,
+                status: "revalidating",
+                value: "q15-cross-handle-marker",
+                calls: 1,
+              },
+        );
+        await page.locator("#q20-release").click({ timeout: 15_000 });
+        await page.waitForFunction(
+          () => document.querySelector("#q20-survivor")?.textContent?.startsWith("{") === true,
+          null,
+          { timeout: 12_000 },
+        );
+        assert.deepEqual(
+          JSON.parse((await page.locator("#q20-survivor").textContent()) ?? "null"),
+          validating
+            ? { value: "projected:validation-held", validations: 1, calls: 0 }
+            : { ready: "survivor", current: "survivor", calls: 1 },
+        );
+        workReleased = true;
+        assert.equal(await page.locator("#q15-retained").count(), 0);
+        assert.equal(
+          JSON.parse((await page.locator("#q15-watch-stop").textContent()) ?? "null").phase,
+          "pending",
+        );
+        await page.locator("#q15-release-watch-stop").click({ timeout: 15_000 });
+        await page.waitForFunction(
+          () => {
+            const receipt = document.querySelector("#q15-watch-stop")?.textContent;
+
+            return receipt ? JSON.parse(receipt).phase === "settled" : false;
+          },
+          null,
+          { timeout: 12_000 },
+        );
+        assert.deepEqual(
+          JSON.parse((await page.locator("#q15-watch-stop").textContent()) ?? "null"),
+          {
+            phase: "settled",
+            starts: 1,
+            stops: 1,
+          },
+        );
+        assert.equal(
+          await host.evaluate(
+            (element) => element !== null && element === document.getElementById("q15-watch-host"),
+          ),
+          true,
+          "The parent Page changed while settling Watch cleanup",
+        );
+
+        if (validating) {
+          assert.equal(await node.evaluate((element) => element.isConnected), false);
+          assert.equal(await page.locator("#q15-derived").count(), 0);
+          assert.equal(
+            await page.getByText("projected:validation-held", { exact: true }).count(),
+            0,
+          );
+        }
+
+        assert.equal(await page.locator("#q15-retained").count(), 0);
+      }
+
+      assert.deepEqual(errors, []);
+    } catch (cause) {
+      failures.push(cause);
+    }
+
+    if (watchCase && page && !page.isClosed()) {
+      const releases = workReleased
+        ? ["#q15-release-watch-stop"]
+        : ["#q20-release", "#q15-release-watch-stop"];
+
+      for (const selector of releases) {
+        try {
+          await page.locator(selector).click({ timeout: 2_000 });
+        } catch (cleanup) {
+          failures.push(cleanup);
+        }
+      }
+    }
+
+    release();
+
+    try {
+      await context.close();
+    } catch (cleanup) {
+      failures.push(cleanup);
+    }
+
+    if (failures.length > 1)
+      throw new AggregateError(
+        failures,
+        item.mode + ": Query verification and browser context cleanup failed",
+        {
+          cause: failures[0],
+        },
+      );
+
+    if (failures.length === 1) throw failures[0];
+  }
+}

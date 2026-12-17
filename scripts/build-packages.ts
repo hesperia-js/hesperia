@@ -116,7 +116,13 @@ function readOutputTargets(package_: DiscoveredPackage): {
       ? package_.manifest.exports["."]
       : undefined;
 
-    if (!isRecord(rootExport) || typeof rootExport.types !== "string") {
+    const rootTypes = isRecord(rootExport) ? rootExport.types : undefined;
+    const typeTargets = new Set<string>();
+
+    if (typeof rootTypes === "string" || isRecord(rootTypes))
+      collectExportTargets(rootTypes, `${package_.directory}/exports["."].types`, typeTargets);
+
+    if (typeTargets.size === 0) {
       throw new Error(
         `Publishable package ${package_.manifest.name} must declare exports["."].types`,
       );
@@ -384,27 +390,9 @@ export async function validatePackageBuildOutputs(target: PackageBuildTarget): P
 
 export async function buildWorkspacePackages(workspaceRoot: string): Promise<void> {
   const plan = await discoverPackageBuildPlan(workspaceRoot);
+  const { buildProfilePackages } = await import("./build-profiles.ts");
 
-  console.log(`Building ${plan.length} publishable workspace packages in dependency order`);
-
-  for (const target of plan) {
-    console.log(`Building ${target.name} (${target.directory})`);
-
-    const process_ = Bun.spawn([process.execPath, "run", "--cwd", target.directory, "build"], {
-      cwd: workspaceRoot,
-      stdout: "inherit",
-      stderr: "inherit",
-    });
-    const status = await process_.exited;
-
-    if (status !== 0) throw new Error(`Build for ${target.name} exited with status ${status}`);
-
-    await validatePackageBuildOutputs(target);
-
-    console.log(
-      `Validated ${target.exportTargets.length} dist export targets and ${target.binTargets.length} bin targets for ${target.name}`,
-    );
-  }
+  await buildProfilePackages(workspaceRoot, plan, validatePackageBuildOutputs);
 }
 
 if (import.meta.main) await buildWorkspacePackages(resolve(import.meta.dir, ".."));

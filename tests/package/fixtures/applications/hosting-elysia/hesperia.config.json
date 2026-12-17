@@ -1,0 +1,5 @@
+{
+  "mountURL": "/app",
+  "target": { "version": 1, "runtime": "bun", "profile": "elysia" },
+  "serverDataBinding": "./server-data-binding.ts"
+}

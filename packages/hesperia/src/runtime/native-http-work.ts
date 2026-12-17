@@ -13,6 +13,13 @@ import type { PhysicalNativeExecutionLifetime } from "./retirement.ts";
 /** @internal A request's original response and native body work under one module parent. */
 export interface NativeHttpRequestUseV1 {
   /**
+   * Reject with the first encoder failure after cancellation of the progressive response.
+   * This diagnostic never changes physical retirement. Requests without a late encoding
+   * failure fulfill this promise when their original response and body work retires.
+   */
+  readonly lateEncodingSettled: Promise<void>;
+
+  /**
    * The exact original retirement promise for this use's admitted native request scope.
    * This is separate from the response/body `retired` join. Reading before the parent binds the
    * reservation throws synchronously.
@@ -287,8 +294,10 @@ export interface ProgressiveResponseOptionsV1<Event> extends ProgressiveByteLimi
   /** Actual shell bytes and their pending graph capture; counts as one queued control event. */
   readonly initial: ProgressiveInitialFrameV1;
 
-  /** Synchronous Hosting encoder returning bounded bytes and their actual graph candidate. */
-  readonly encode: (event: Event) => ProgressiveEncodingResultV1;
+  /** Hosting encoder returning bounded bytes and their capture, directly or in a genuine Promise. */
+  readonly encode: (
+    event: Event,
+  ) => ProgressiveEncodingResultV1 | Promise<ProgressiveEncodingResultV1>;
 }
 
 type Observation<T> =
@@ -364,6 +373,8 @@ interface ResponseBodyRecord {
   progressiveSettled: Observation<void>;
   progressiveTerminal?: ProgressiveTerminal;
   progressiveFailure?: { readonly reason: unknown };
+  progressiveEncodingFailure?: { readonly original: Promise<unknown>; readonly reason: unknown };
+  progressiveReportedOriginals: WeakSet<Promise<unknown>>;
   progressivePulls: ProgressivePullRecord[];
   progressiveCancelOperation?: Observation<void>;
   progressiveCancelAdmission?: ProgressiveCancellationAdmission;
@@ -682,6 +693,9 @@ function observeOriginal<T>(
 }
 
 class NativeHttpRequestUseRecord {
+  private readonly lateEncodingSettled: Promise<void>;
+  private resolveLateEncoding!: () => void;
+  private rejectLateEncoding!: (reason: unknown) => void;
   readonly retired: Promise<void>;
   readonly failures: RetainedFailure[] = [];
   readonly bodies = new Set<ResponseBodyRecord>();
@@ -724,6 +738,12 @@ class NativeHttpRequestUseRecord {
     private readonly assertFinalResponseHandoffCurrent: (use: NativeHttpRequestUseV1) => void,
     private readonly completionMode: NativeHttpRequestCompletionMode = "native-delivery",
   ) {
+    this.lateEncodingSettled = new NativePromise<void>((resolve, reject) => {
+      this.resolveLateEncoding = resolve;
+      this.rejectLateEncoding = reject;
+    });
+    nativeReflectApply(nativePromiseThen, this.lateEncodingSettled, [undefined, () => undefined]);
+
     this.retired = new NativePromise<void>((resolve, reject) => {
       this.resolveRetired = resolve;
       this.rejectRetired = reject;
@@ -755,6 +775,7 @@ class NativeHttpRequestUseRecord {
         return readRequestScopeRetirement();
       },
       retired: this.retired,
+      lateEncodingSettled: this.lateEncodingSettled,
       observeResponse: (original: Promise<Response | undefined>) => this.observeResponse(original),
       beginRouteLoadProduction: () => this.beginRouteLoadProduction(),
       beginStaticServingProduction: () => this.beginStaticServingProduction(),
@@ -3803,7 +3824,10 @@ class NativeHttpRequestUseRecord {
       this.assertProgressivePreparation(record, "preparing");
       record.progressivePreparation = { kind: "claiming" };
 
-      const progressive = claimProgressiveSource(sourceUse, encode, limits, initial);
+      const progressive = claimProgressiveSource(sourceUse, encode, limits, initial, {
+        settled: this.lateEncodingSettled,
+        reject: this.rejectLateEncoding,
+      });
 
       record.progressive = progressive;
       this.assertProgressivePreparation(record, "claiming");
@@ -3899,14 +3923,16 @@ class NativeHttpRequestUseRecord {
         original,
         () => {
           body.progressiveSettled = { kind: "fulfilled", value: undefined, original };
+          this.retainProgressiveEncodingFailure(body, body.progressive?.failure);
           this.updateFrameworkPayloadCleanup();
           this.finishIfSettled();
         },
         (reason) => {
           body.progressiveSettled = { kind: "rejected", reason: { value: reason }, original };
+          this.retainProgressiveEncodingFailure(body, body.progressive?.failure);
           body.progressiveTerminal = "failed";
           body.progressiveFailure = { reason };
-          this.failUnacknowledged(reason, true);
+          this.reportProgressiveOriginalFailure(body, original, reason);
           this.updateFrameworkPayloadCleanup();
           this.finishIfSettled();
         },
@@ -3929,6 +3955,28 @@ class NativeHttpRequestUseRecord {
 
       throw reason;
     }
+  }
+
+  private retainProgressiveEncodingFailure(
+    body: ResponseBodyRecord,
+    failure: ClaimedProgressiveSourceV1["failure"],
+  ): void {
+    const encoding = failure?.lateEncoding;
+
+    if (!encoding || body.progressiveEncodingFailure?.original === encoding.original) return;
+
+    body.progressiveEncodingFailure = encoding;
+  }
+
+  private reportProgressiveOriginalFailure(
+    body: ResponseBodyRecord,
+    original: Promise<unknown>,
+    reason: unknown,
+  ): void {
+    if (body.progressiveReportedOriginals.has(original)) return;
+
+    body.progressiveReportedOriginals.add(original);
+    this.failUnacknowledged(reason, true);
   }
 
   private createProgressiveStream(body: ResponseBodyRecord): ReadableStream<Uint8Array> {
@@ -4076,7 +4124,10 @@ class NativeHttpRequestUseRecord {
         (reason) => {
           pull.callback = { kind: "rejected", reason: { value: reason }, original: pullOperation };
           body.progressiveFailure ??= { reason };
-          this.failUnacknowledged(reason, true);
+
+          if (!progressive.failureForPull(original)?.cancellation)
+            this.reportProgressiveOriginalFailure(body, pullOperation, reason);
+
           this.finishIfSettled();
         },
         (reason) => {
@@ -4125,12 +4176,20 @@ class NativeHttpRequestUseRecord {
       else use.cancel(reason);
     };
     const readFailure = progressive ? () => progressive.failure : undefined;
+    const readFailureForPull = progressive?.failureForPull;
     const existing = body.progressiveCancelOperation;
 
     if (existing?.kind === "pending") return existing.original;
 
     if (existing?.kind === "admitting" && body.progressiveCancelAdmission)
-      return this.startProgressiveCancellation(body, cancel, settled, reason, readFailure);
+      return this.startProgressiveCancellation(
+        body,
+        cancel,
+        settled,
+        reason,
+        readFailure,
+        readFailureForPull,
+      );
 
     if (
       existing?.kind === "fulfilled" ||
@@ -4141,7 +4200,14 @@ class NativeHttpRequestUseRecord {
 
     this.reserveProgressiveCancellation(body);
 
-    return this.startProgressiveCancellation(body, cancel, settled, reason, readFailure);
+    return this.startProgressiveCancellation(
+      body,
+      cancel,
+      settled,
+      reason,
+      readFailure,
+      readFailureForPull,
+    );
   }
 
   private reserveProgressiveCancellation(body: ResponseBodyRecord): void {
@@ -4164,7 +4230,8 @@ class NativeHttpRequestUseRecord {
     cancel: () => void,
     settledOriginal: Promise<void>,
     reason: unknown,
-    readProgressiveFailure?: () => { readonly reason: unknown } | undefined,
+    readProgressiveFailure?: () => ClaimedProgressiveSourceV1["failure"],
+    readFailureForPull?: ClaimedProgressiveSourceV1["failureForPull"],
   ): Promise<void> {
     if (body.progressiveCancelOperation?.kind === "pending")
       return body.progressiveCancelOperation.original;
@@ -4200,40 +4267,74 @@ class NativeHttpRequestUseRecord {
       cancellationFailure = { reason: failure };
     }
 
-    const originals = [
-      settledOriginal,
-      ...body.progressivePulls.flatMap((pull) =>
-        pull.callbackPromise ? [pull.callbackPromise] : [],
-      ),
-    ];
+    const pulls = body.progressivePulls.filter((pull) => pull.callbackPromise !== undefined);
+    const originals = [settledOriginal, ...pulls.map((pull) => pull.callbackPromise!)];
     const allSettled = nativeReflectApply(nativePromiseAllSettled, NativePromise, [
       originals,
     ]) as Promise<PromiseSettledResult<void>[]>;
+    let producedCancellationFailures:
+      | { readonly reason: unknown; readonly original?: Promise<unknown> }[]
+      | undefined;
     const cancellation = nativeReflectApply(nativePromiseThen, allSettled, [
       (results: PromiseSettledResult<void>[]) => {
-        const failures = results.flatMap((result) =>
-          result.status === "rejected" ? [result.reason] : [],
-        );
+        const failures: { readonly reason: unknown; readonly original?: Promise<unknown> }[] = [];
+        const settlement = results[0];
+
+        if (settlement?.status === "rejected")
+          failures.push({ reason: settlement.reason, original: settledOriginal });
+
+        const queueFailureForPull = (pull: ProgressivePullRecord) => {
+          if (pull.original.kind !== "rejected" || !pull.original.original) return undefined;
+
+          return readFailureForPull?.(pull.original.original);
+        };
+
+        for (let index = 0; index < pulls.length; index++) {
+          const pull = pulls[index]!;
+          const outcome = results[index + 1];
+
+          if (outcome?.status !== "rejected" || queueFailureForPull(pull)?.cancellation) continue;
+          if (failures.some((failure) => failure.original === pull.callbackPromise)) continue;
+
+          failures.push({ reason: outcome.reason, original: pull.callbackPromise });
+        }
 
         const byteFailure = readProgressiveFailure?.();
 
-        if (byteFailure && !failures.some((failure) => Object.is(failure, byteFailure.reason)))
-          failures.push(byteFailure.reason);
+        this.retainProgressiveEncodingFailure(body, byteFailure);
 
-        if (cancellationFailure) failures.unshift(cancellationFailure.reason);
+        if (byteFailure?.lateEncoding && byteFailure.independentFailure) {
+          const represented = pulls.some(
+            (pull, index) =>
+              results[index + 1]?.status === "rejected" &&
+              queueFailureForPull(pull) === byteFailure.independentFailure,
+          );
+
+          if (!represented) failures.push({ reason: byteFailure.independentFailure.reason });
+        } else if (
+          byteFailure &&
+          !byteFailure.lateEncoding &&
+          !byteFailure.cancellation &&
+          !failures.some((failure) => Object.is(failure.reason, byteFailure.reason))
+        ) {
+          failures.push({ reason: byteFailure.reason });
+        }
+
+        if (cancellationFailure) failures.unshift(cancellationFailure);
 
         if (failures.length) {
           body.progressiveTerminal = "failed";
           body.progressiveFailure = {
             reason:
               failures.length === 1
-                ? failures[0]
+                ? failures[0]!.reason
                 : new AggregateError(
-                    failures,
+                    failures.map((failure) => failure.reason),
                     "Progressive response cancellation did not settle cleanly",
                   ),
           };
 
+          producedCancellationFailures = failures;
           throw body.progressiveFailure.reason;
         }
 
@@ -4266,7 +4367,15 @@ class NativeHttpRequestUseRecord {
           body.progressiveCancelAdmission = undefined;
           admission.reject(failure);
           body.progressiveFailure ??= { reason: failure };
-          this.failUnacknowledged(failure, true);
+
+          if (producedCancellationFailures) {
+            for (const entry of producedCancellationFailures) {
+              if (entry.original)
+                this.reportProgressiveOriginalFailure(body, entry.original, entry.reason);
+              else this.failUnacknowledged(entry.reason, true);
+            }
+          } else this.reportProgressiveOriginalFailure(body, cancellation, failure);
+
           this.finishIfSettled();
         },
         (failure) => {
@@ -4318,6 +4427,7 @@ class NativeHttpRequestUseRecord {
       payloadReleased: false,
       cancellations: [],
       progressiveSettled: { kind: "missing" },
+      progressiveReportedOriginals: new WeakSet(),
       progressivePulls: [],
     };
 
@@ -5180,6 +5290,8 @@ class NativeHttpRequestUseRecord {
     } else if (this.delivery.kind === "missing" && !deliveryCanBeAbsent) return;
 
     this.completed = true;
+
+    this.resolveLateEncoding();
 
     // Record the missing transport owner only after every observed original operation settles.
     if (this.missingDeliveryReceipt) this.addFailure(this.missingDeliveryReceipt.reason);

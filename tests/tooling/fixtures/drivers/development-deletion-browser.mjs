@@ -29,8 +29,6 @@ if (driverMode === "reconnect-stream") {
   const frames = [];
   /** @type {Array<{url: string, timestamp: number}>} */
   const documents = [];
-  /** @type {Map<string, Record<string, string>>} */
-  const requestHeaders = new Map();
   /** @type {Map<string, string>} */
   const eventRequests = new Map();
   /** @type {string[]} */
@@ -74,9 +72,6 @@ if (driverMode === "reconnect-stream") {
     cdp.on("Network.eventSourceMessageReceived", (event) => {
       if (frames.length < 32) frames.push(event);
     });
-    cdp.on("Network.requestWillBeSentExtraInfo", (event) => {
-      requestHeaders.set(event.requestId, event.headers);
-    });
     cdp.on("Network.requestWillBeSent", (event) => {
       if (event.type === "EventSource") eventRequests.set(event.requestId, event.request.url);
 
@@ -90,24 +85,84 @@ if (driverMode === "reconnect-stream") {
     });
     const eventUrl = new URL("/_hesperia/events", applicationUrl);
 
-    await page.route(eventUrl.href, async (route) => {
-      const request = route.request();
+    await page.route(
+      (url) => url.origin === eventUrl.origin && url.pathname === eventUrl.pathname,
+      async (route) => {
+        const requestUrl = new URL(route.request().url());
 
-      assert.equal(request.url(), eventUrl.href);
-      routed.push(request.url());
+        routed.push(requestUrl.href);
 
-      if (routed.length === 1) {
-        const proxyUrl = new URL(eventUrl.pathname + eventUrl.search, reconnectProxyOrigin);
+        if (routed.length <= 2)
+          await route.continue({
+            url: new URL(requestUrl.pathname + requestUrl.search, reconnectProxyOrigin).href,
+          });
+        else await route.continue();
+      },
+    );
 
-        await route.continue({ url: proxyUrl.href });
-      } else {
-        await route.continue();
-      }
-    });
+    /** @param {string} id */
+    const connection = (id) => {
+      const requestUrl = new URL(eventRequests.get(id) ?? "");
+
+      assert.equal(requestUrl.pathname, eventUrl.pathname);
+      assert.equal(requestUrl.searchParams.get("protocol"), "5");
+      assert.equal(requestUrl.searchParams.has("root"), false);
+      const key = requestUrl.searchParams.get("connection");
+
+      assert.ok(key);
+      return key;
+    };
+
     await page.goto(applicationUrl, { timeout: 30_000 });
     await page.waitForSelector("#a", { timeout: 30_000 });
-    const initial = await waitFrame((frame) => JSON.parse(frame.data)?.type === "current");
+    const initial = await waitFrame((frame) => JSON.parse(frame.data)?.kind === "resynchronize");
+    const start = JSON.parse(initial.data);
 
+    assert.equal(start.protocolVersion, 5);
+    assert.equal(start.connection, connection(initial.requestId));
+    const documentPublication = () =>
+      page.evaluate(() =>
+        JSON.parse(
+          document
+            .querySelector('meta[name="hesperia-development-publication"]')
+            ?.getAttribute("content") ?? "null",
+        ),
+      );
+
+    assert.deepEqual(await documentPublication(), start.current);
+
+    const originalDocument = await page.evaluate(() => globalThis.documentIdentity);
+
+    assert.equal(
+      await page.locator("#a").evaluate((node) => getComputedStyle(node).color),
+      "rgb(20, 30, 40)",
+    );
+    phase = "ready";
+    await receipt({
+      type: "ready",
+      publication: start.current,
+      requestId: initial.requestId,
+      identity: originalDocument,
+    });
+
+    phase = "route-style";
+    const changed = await waitFrame(
+      (frame) =>
+        frame.requestId === initial.requestId && JSON.parse(frame.data)?.type === "style-revision",
+    );
+    const priorStyle = JSON.parse(changed.eventId);
+
+    assert.equal(priorStyle.connection, start.connection);
+    assert.deepEqual(priorStyle.base, start.current);
+    await page.waitForFunction(
+      () => {
+        const route = document.querySelector("#a");
+
+        return route !== null && getComputedStyle(route).color === "rgb(50, 60, 70)";
+      },
+      null,
+      { timeout: 30_000 },
+    );
     await page.locator("#to-other").click();
     await page.waitForSelector("#b", { timeout: 30_000 });
     await page.locator("#count").click();
@@ -121,15 +176,54 @@ if (driverMode === "reconnect-stream") {
     assert.equal(before.origin, new URL(applicationUrl).origin);
     assert.equal(before.pathname, "/b");
     assert.equal(before.count, "1");
+    assert.equal(before.identity, originalDocument);
+    assert.equal(
+      await page.locator("#b").evaluate((node) => getComputedStyle(node).color),
+      "rgb(1, 2, 3)",
+    );
     const previousDocuments = documents.length;
 
-    phase = "ready";
-    await receipt({
-      type: "ready",
-      initialId: initial.eventId,
-      requestId: initial.requestId,
-      ...before,
-    });
+    await receipt({ type: "route-style", publication: priorStyle.candidate });
+
+    phase = "style-settlement";
+    const styled = await waitFrame(
+      (frame) =>
+        frame.timestamp > changed.timestamp &&
+        frame.requestId === initial.requestId &&
+        JSON.parse(frame.data)?.type === "style-revision",
+    );
+    const revision = JSON.parse(styled.eventId);
+
+    assert.equal(revision.connection, start.connection);
+    assert.deepEqual(revision.base, priorStyle.candidate);
+    await page.waitForFunction(
+      () => {
+        const route = document.querySelector("#b");
+
+        return route !== null && getComputedStyle(route).color === "rgb(10, 20, 30)";
+      },
+      null,
+      { timeout: 30_000 },
+    );
+    assert.equal(await page.evaluate(() => globalThis.documentIdentity), before.identity);
+    assert.equal(await page.locator("#count").textContent(), "1");
+    await receipt({ type: "styled", publication: revision.candidate });
+
+    phase = "equal-reconnect";
+    const equal = await waitFrame(
+      (frame) =>
+        frame.requestId !== initial.requestId && JSON.parse(frame.data)?.kind === "resynchronize",
+    );
+    const resumed = JSON.parse(equal.data);
+
+    assert.equal(resumed.protocolVersion, 5);
+    assert.equal(resumed.connection, connection(equal.requestId));
+    assert.notEqual(resumed.connection, start.connection);
+    assert.deepEqual(resumed.current, revision.candidate);
+    assert.equal(documents.length, previousDocuments);
+    assert.equal(await page.evaluate(() => globalThis.documentIdentity), before.identity);
+    assert.equal(await page.locator("#count").textContent(), "1");
+    await receipt({ type: "same-publication", publication: resumed.current });
 
     const removed = await waitFrame((frame) => JSON.parse(frame.data)?.type === "source-removal");
 
@@ -142,7 +236,9 @@ if (driverMode === "reconnect-stream") {
     }));
 
     assert.deepEqual(afterRemoval, before);
-    assert.equal(removed.requestId, initial.requestId);
+    assert.equal(removed.requestId, equal.requestId);
+    assert.equal(removed.eventId, "");
+    assert.equal(documents.length, previousDocuments);
     const documentRequest = page.waitForRequest(
       (request) =>
         request.isNavigationRequest() &&
@@ -155,52 +251,35 @@ if (driverMode === "reconnect-stream") {
     phase = "removal";
     await receipt({
       type: "removal",
-      id: removed.eventId,
+      message: JSON.parse(removed.data),
       requestId: removed.requestId,
       ...afterRemoval,
     });
 
     const current = await waitFrame(
       (frame) =>
-        frame.requestId !== removed.requestId && JSON.parse(frame.data)?.type === "current",
+        frame.timestamp > removed.timestamp &&
+        frame.requestId !== removed.requestId &&
+        JSON.parse(frame.data)?.kind === "resynchronize",
     );
+    const recovery = JSON.parse(current.data);
 
-    phase = "current-observed";
-    await receipt({
-      type: "current",
-      id: current.eventId,
-      requestId: current.requestId,
-      timestamp: current.timestamp,
-    });
-
-    if (
-      current.eventId !== removed.eventId ||
-      routed.length < 2 ||
-      eventRequests.get(current.requestId) !== eventUrl.href
-    )
-      throw new Error(
-        "Harness evidence failure: reconnect current or request did not match the cut",
-      );
-
-    let headers = requestHeaders.get(current.requestId);
-
-    for (let attempt = 0; !headers && attempt < 100; attempt++) {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      headers = requestHeaders.get(current.requestId);
-    }
-
-    if (!headers) throw new Error("Harness evidence failure: CDP reconnect headers unavailable");
-    const lastEventId = Object.entries(headers).find(
-      ([name]) => name.toLowerCase() === "last-event-id",
-    )?.[1];
-
-    if (lastEventId !== removed.eventId)
-      throw new Error(
-        "Harness evidence failure: reconnect Last-Event-ID unavailable or mismatched",
-      );
-
+    assert.equal(recovery.protocolVersion, 5);
+    assert.equal(recovery.connection, connection(current.requestId));
+    assert.notEqual(recovery.connection, resumed.connection);
+    assert.notEqual(recovery.connection, start.connection);
+    assert.equal(new URL(eventRequests.get(current.requestId) ?? "").origin, eventUrl.origin);
+    assert.equal(recovery.current.epoch, resumed.current.epoch);
+    assert.equal(recovery.current.sequence, resumed.current.sequence + 1);
+    assert.equal(routed.length >= 3, true);
+    assert.equal(
+      frames.some(
+        (frame) => frame.requestId === removed.requestId && frame.timestamp > removed.timestamp,
+      ),
+      false,
+    );
     phase = "recovery";
-    await receipt({ type: "header-confirmed", requestId: current.requestId, lastEventId });
+    await receipt({ type: "current", publication: recovery.current, requestId: current.requestId });
 
     await documentRequest;
     let recoveredDocument = documents
@@ -232,8 +311,9 @@ if (driverMode === "reconnect-stream") {
     assert.equal(after.origin, before.origin);
     assert.notEqual(after.identity, before.identity);
     assert.equal(after.count, "0");
+    assert.deepEqual(await documentPublication(), recovery.current);
     assert.deepEqual(pageErrors, []);
-    await receipt({ type: "recovered", ...after });
+    await receipt({ type: "recovered", publication: recovery.current, ...after });
     await browser.close();
     writeSync(1, "Deletion SSE reconnect recovery verified\n");
     process.exit(0);

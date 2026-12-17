@@ -16,13 +16,16 @@ bun add @stylexjs/stylex@0.19.1
 bun add --dev @hesperia/stylex@alpha
 ```
 
-Register `stylex()` in `hesperia.config.ts`:
+Register `stylex()` in `hesperia.config.ts`. This example uses the browser
+starter. If you already have a production target, keep it and add the plugin
+to your existing list.
 
 ```ts
 import { stylex } from "@hesperia/stylex";
 import { defineConfig } from "@hesperia/tooling";
 
 export default defineConfig({
+  target: { version: 1, runtime: "browser", profile: "static" },
   plugins: [stylex()],
 });
 ```

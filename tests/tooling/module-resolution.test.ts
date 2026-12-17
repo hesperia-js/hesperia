@@ -8,36 +8,16 @@ import { prepareBuild, ProjectError, writeBuild } from "../../packages/tooling/s
 import { previewProject } from "../../packages/tooling/src/server.ts";
 import { buildRouteGuards } from "../../packages/tooling/src/route-build.ts";
 import { analyzeModule, emitAnalysis } from "../../packages/compiler/src/compilation.ts";
-import { browserStartupSource } from "../../packages/tooling/src/startup.ts";
+import {
+  browserStartupSource,
+  developmentStartupSource,
+} from "../../packages/tooling/src/startup.ts";
 import { captureRejection } from "./capture-rejection.ts";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
 
 const roots: { root: string; linked: boolean }[] = [];
 
 const browserStaticTarget = { version: 1, runtime: "browser", profile: "static" } as const;
-
-async function writeBrowserStaticRoute(
-  root: string,
-  page = "export default function Page() { return <main/>; }",
-): Promise<void> {
-  await writeFile(join(root, "src/routes/+page.tsx"), page);
-
-  await writeFile(
-    join(root, "src/routes/+route.ts"),
-    `import { route } from "hesperia/routing";
-
-export default route({
-  render: {
-    clientRender: "required",
-    ssr: "forbidden",
-    stream: "forbidden",
-    ssg: "forbidden",
-    hydration: "forbidden",
-  },
-});
-`,
-  );
-}
 
 async function temporaryProject(linked = true): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), "hesperia-resolution-tooling-"));
@@ -109,50 +89,70 @@ async function writeApp(root: string): Promise<void> {
   );
 }
 
+async function writeBrowserStaticRoute(root: string, pageSource?: string): Promise<void> {
+  await writeFile(
+    join(root, "src/routes/+route.ts"),
+    'import { route } from "hesperia/routing"; export default route({ render: { clientRender: "required", ssr: "forbidden", stream: "forbidden", ssg: "forbidden", hydration: "forbidden" } });',
+  );
+
+  await writeFile(
+    join(root, "src/routes/+page.tsx"),
+    pageSource ?? "export default function Page() { return <main>Resolution route</main>; }",
+  );
+}
+
 describe("browser module resolution integration", () => {
-  test("case-distinct Linux modules keep their own exports while native TypeScript retains TS1149", async () => {
-    if (process.platform === "win32") return;
+  test.each([
+    { mode: "development", development: true },
+    { mode: "production", development: false },
+  ])(
+    "keeps the native TypeScript case-distinct diagnostic in Linux $mode",
+    async ({ development }) => {
+      if (process.platform === "win32") return;
 
-    const root = await temporaryProject();
+      const root = await temporaryProject();
 
-    await writeBrowserStaticRoute(root);
+      await mkdir(join(root, "src"), { recursive: true });
 
-    await writeFile(
-      join(root, "hesperia.config.json"),
-      JSON.stringify({ target: browserStaticTarget }),
-    );
+      await writeFile(join(root, "src", "Theme.css"), ".upper{color:red}");
 
-    await mkdir(join(root, "src"), { recursive: true });
+      await writeFile(join(root, "src", "theme.css"), ".lower{color:blue}");
 
-    await writeFile(join(root, "src", "Theme.css"), ".upper{color:red}");
+      await writeFile(
+        join(root, "src", "Theme.tsx"),
+        'import "./Theme.css"; export function Upper() { return <div class="upper">Upper</div>; }',
+      );
 
-    await writeFile(join(root, "src", "theme.css"), ".lower{color:blue}");
+      await writeFile(
+        join(root, "src", "theme.tsx"),
+        'import "./theme.css"; export function Lower() { return <div class="lower">Lower</div>; }',
+      );
 
-    await writeFile(
-      join(root, "src", "Theme.tsx"),
-      'import "./Theme.css"; export function Upper() { return <div class="upper">Upper</div>; }',
-    );
+      await writeFile(
+        join(root, "app.tsx"),
+        'import { Upper } from "./src/Theme.tsx"; import { Lower } from "./src/theme.tsx"; export default function App() { return <html><head></head><body><Upper/><Lower/></body></html>; }',
+      );
 
-    await writeFile(
-      join(root, "src", "theme.tsx"),
-      'import "./theme.css"; export function Lower() { return <div class="lower">Lower</div>; }',
-    );
+      if (!development) {
+        await writeBrowserStaticRoute(root);
 
-    await writeFile(
-      join(root, "app.tsx"),
-      'import { Upper } from "./src/Theme.tsx"; import { Lower } from "./src/theme.tsx"; export default function App() { return <html><head></head><body><Upper/><Lower/></body></html>; }',
-    );
+        await writeFile(
+          join(root, "hesperia.config.json"),
+          JSON.stringify({ target: browserStaticTarget }),
+        );
+      }
 
-    const result = await prepareBuild(root).catch((error: unknown) => error);
+      const result = await prepareBuild(root, development).catch((error: unknown) => error);
 
-    expect(result).toBeInstanceOf(ProjectError);
+      expect(result).toBeInstanceOf(ProjectError);
 
-    const diagnostics = (result as ProjectError).diagnostics;
+      const diagnostics = (result as ProjectError).diagnostics;
 
-    expect(diagnostics.some((item) => item.code === "TS1149")).toBe(true);
+      expect(diagnostics.some((item) => item.code === "TS1149")).toBe(true);
 
-    expect(diagnostics.some((item) => item.code === "HES-CAPABILITY-RESOLVE")).toBe(false);
-  });
+      expect(diagnostics.some((item) => item.code === "HES-CAPABILITY-RESOLVE")).toBe(false);
+    },
+  );
 
   test("selects the mode branch and records the same captured package bytes", async () => {
     const root = await temporaryProject();
@@ -166,10 +166,6 @@ describe("browser module resolution integration", () => {
       await development.files.get("/hesperia-build.json")!.text(),
     );
 
-    expect(developmentRecord.resolution.mode).toBe("development");
-
-    expect(developmentRecord.resolution.activeConditions).toContain("development");
-
     const startupRecord = developmentRecord.resolution.generatedSources.find(
       (item: { semantic: string }) => item.semantic === "startup",
     );
@@ -181,10 +177,11 @@ describe("browser module resolution integration", () => {
 
     expect(runtimeEdge).toBeDefined();
 
-    const startupSource = browserStartupSource(
+    const startupSource = developmentStartupSource(
       false,
-      { sendTimeoutMs: 10_000, maxPendingSends: 64 },
-      runtimeEdge.specifier,
+      undefined,
+      developmentRecord.configuration.channelDefaults,
+      "hesperia/internal/compiler-runtime",
     );
     const startupOptions = {
       filename: join(root, startupRecord.filename),
@@ -255,12 +252,12 @@ describe("browser module resolution integration", () => {
       expect.arrayContaining([expect.stringContaining("development")]),
     );
 
-    await writeBrowserStaticRoute(root);
-
     await writeFile(
       join(root, "hesperia.config.json"),
       JSON.stringify({ target: browserStaticTarget }),
     );
+
+    await writeBrowserStaticRoute(root);
 
     const production = await prepareBuild(root, false);
     const productionRecord = JSON.parse(await production.files.get("/hesperia-build.json")!.text());
@@ -269,7 +266,113 @@ describe("browser module resolution integration", () => {
       "hesperia.target/browser-static/1",
     );
 
-    expect(productionRecord.resolution.mode).toBe("production");
+    const assertCompilerRuntimeSelection = async (
+      record: typeof developmentRecord,
+      mode: "development" | "production",
+    ) => {
+      expect(record.resolution.mode).toBe(mode);
+
+      if (mode === "development")
+        expect(record.resolution.activeConditions).toContain("development");
+      else expect(record.resolution.activeConditions).not.toContain("development");
+
+      const startup = record.resolution.generatedSources.find(
+        (item: { semantic: string }) => item.semantic === "startup",
+      );
+      const packageEdge = record.resolution.edges.find(
+        (edge: { from: string; specifier: string }) =>
+          edge.from === startup.filename && edge.specifier === "hesperia/internal/compiler-runtime",
+      );
+      const aliasEdge = record.resolution.edges.find(
+        (edge: { from: string; specifier: string }) =>
+          edge.from === startup.filename &&
+          edge.specifier.startsWith("hesperia:compiler-runtime:project:"),
+      );
+
+      expect(packageEdge).toMatchObject({ outcome: "resolved" });
+      expect(aliasEdge).toMatchObject({
+        outcome: "resolved",
+        resolvedFilename: packageEdge.resolvedFilename,
+      });
+
+      const suffix =
+        mode === "development"
+          ? "dist/development/runtime/compiler-runtime.js"
+          : "dist/runtime/compiler-runtime.js";
+      const runtimePath = packageEdge.resolvedFilename.replaceAll("\\", "/");
+
+      expect(runtimePath.endsWith("/" + suffix)).toBe(true);
+      expect(packageEdge.conditionPath).toContain(
+        mode === "development" ? "development" : "import",
+      );
+
+      const manifestPath = runtimePath.slice(0, -suffix.length) + "package.json";
+      const capturedSource = record.resolution.capturedSources.find(
+        (item: { filename: string }) => item.filename === packageEdge.resolvedFilename,
+      );
+      const capturedManifest = record.resolution.capturedManifests.find(
+        (item: { filename: string }) => item.filename === manifestPath,
+      );
+
+      expect(capturedSource).toBeDefined();
+      expect(capturedManifest).toMatchObject({ packageName: "hesperia" });
+
+      const digest = (source: string) =>
+        "sha256-" + new Bun.CryptoHasher("sha256").update(source).digest("hex");
+      const manifest = await Bun.file(resolve(root, manifestPath)).text();
+
+      expect(capturedManifest.digest).toBe(digest(manifest));
+      expect(capturedSource.digest).toBe(digest(await Bun.file(resolve(root, runtimePath)).text()));
+
+      const branches = JSON.parse(manifest).exports["./internal/compiler-runtime"];
+
+      expect(mode === "development" ? branches.development.import : branches.import).toBe(
+        "./" + suffix,
+      );
+
+      if (mode === "development") {
+        expect(packageEdge.provenance).toMatchObject({
+          packageName: "hesperia",
+          packageSubpath: "./internal/compiler-runtime",
+          packageManifest: manifestPath,
+          conditions: record.resolution.activeConditions,
+          conditionPath: packageEdge.conditionPath,
+        });
+        expect(aliasEdge.resolvedDigest).toBe(packageEdge.resolvedDigest);
+        expect(capturedSource.digest).toBe(packageEdge.resolvedDigest);
+      } else {
+        for (const edge of [packageEdge, aliasEdge]) {
+          expect(Object.hasOwn(edge, "resolvedDigest")).toBe(false);
+          expect(Object.hasOwn(edge, "provenance")).toBe(false);
+          expect(Object.hasOwn(edge, "packageImportScope")).toBe(false);
+        }
+      }
+
+      return { startup, aliasEdge };
+    };
+
+    const productionRuntime = await assertCompilerRuntimeSelection(productionRecord, "production");
+
+    await assertCompilerRuntimeSelection(developmentRecord, "development");
+
+    const productionStartupSource = browserStartupSource(
+      false,
+      productionRecord.configuration.channelDefaults,
+      "hesperia/internal/compiler-runtime",
+    );
+    const productionStartupOptions = {
+      filename: join(root, productionRuntime.startup.filename),
+      browserTarget: true,
+      runtimeModule: productionRuntime.aliasEdge.specifier,
+    };
+    const productionStartupEmission = emitAnalysis(
+      analyzeModule(productionStartupSource, productionStartupOptions),
+      productionStartupOptions,
+    );
+
+    expect(productionStartupEmission.diagnostics).toStrictEqual([]);
+
+    expect(productionRuntime.startup.semanticHash).toBe(productionStartupEmission.semanticHash);
 
     expect(productionRecord.resolution.runtimeKeyRegistry).toStrictEqual(
       developmentRecord.resolution.runtimeKeyRegistry,
@@ -375,76 +478,168 @@ describe("browser module resolution integration", () => {
     });
   });
 
-  test("builds the exact configured replacement and records its selected bytes", async () => {
-    const root = await temporaryProject();
-    const packageRoot = join(root, "node_modules/display-package");
-    const replacement = join(root, "src/browser-replacement.ts");
+  test.each([
+    {
+      name: "project-local module",
+      target: "./src/browser-replacement.ts",
+      selectedPath: "src/browser-replacement.ts",
+      selectedValue: "replacement",
+    },
+    {
+      name: "package export",
+      target: "browser-replacement-package",
+      selectedPath: "node_modules/browser-replacement-package/browser.js",
+      selectedValue: "package replacement",
+    },
+  ])(
+    "builds the exact configured replacement and records its selected bytes ($name)",
+    async ({ target, selectedPath, selectedValue }) => {
+      const root = await temporaryProject();
+      const packageRoot = join(root, "node_modules/display-package");
+      const replacementPackageRoot = join(root, "node_modules/browser-replacement-package");
+      const replacement = join(root, "src/browser-replacement.ts");
 
-    await writeBrowserStaticRoute(root);
+      await mkdir(packageRoot, { recursive: true });
 
-    await mkdir(packageRoot, { recursive: true });
+      await writeFile(
+        join(packageRoot, "package.json"),
+        JSON.stringify({ name: "display-package", exports: "./entry.js" }),
+      );
 
-    await writeFile(
-      join(packageRoot, "package.json"),
-      JSON.stringify({ name: "display-package", exports: "./entry.js" }),
-    );
+      await writeFile(join(packageRoot, "entry.js"), 'export const label = "package";');
 
-    await writeFile(join(packageRoot, "entry.js"), 'export const label = "package";');
+      await mkdir(replacementPackageRoot, { recursive: true });
 
-    await writeFile(replacement, 'export const label: string = "replacement";');
+      await writeFile(
+        join(replacementPackageRoot, "package.json"),
+        JSON.stringify({
+          name: "browser-replacement-package",
+          exports: { ".": { browser: "./browser.js", default: "./default.js" } },
+        }),
+      );
 
-    await writeFile(
-      join(root, "hesperia.config.json"),
-      JSON.stringify({
-        target: browserStaticTarget,
-        resolutionOverrides: { browser: { "display-package": "./src/browser-replacement.ts" } },
-      }),
-    );
+      await writeFile(
+        join(replacementPackageRoot, "browser.js"),
+        'export const label = "package replacement";',
+      );
 
-    await writeFile(
-      join(root, "app.tsx"),
-      [
-        'import { label } from "display-package";',
-        "document.body.dataset.label = label;",
-        "export default function App() { return <html><head></head><body></body></html>; }",
-      ].join("\n"),
-    );
+      await writeFile(
+        join(replacementPackageRoot, "default.js"),
+        'export const label = "default replacement";',
+      );
 
-    const build = await prepareBuild(root);
-    const record = JSON.parse(await build.files.get("/hesperia-build.json")!.text());
+      await writeFile(replacement, 'export const label: string = "replacement";');
 
-    expect(record.configuration.resolutionOverrides.browser).toStrictEqual({
-      "display-package": "./src/browser-replacement.ts",
-    });
+      await writeFile(
+        join(root, "hesperia.config.json"),
+        JSON.stringify({
+          target: browserStaticTarget,
+          resolutionOverrides: { browser: { "display-package": target } },
+        }),
+      );
 
-    expect(record.resolution.overrides.browser).toStrictEqual({
-      "display-package": "./src/browser-replacement.ts",
-    });
+      await writeFile(
+        join(root, "app.tsx"),
+        [
+          'import { label } from "display-package";',
+          "document.body.dataset.label = label;",
+          "export default function App() { return <html><head></head><body></body></html>; }",
+        ].join("\n"),
+      );
 
-    const edge = record.resolution.edges.find(
-      (item: { specifier: string }) => item.specifier === "display-package",
-    );
+      await writeBrowserStaticRoute(root);
 
-    expect(edge).toMatchObject({
-      outcome: "resolved",
-      resolvedFilename: "src/browser-replacement.ts",
-      conditionPath: ["override", "display-package", "./src/browser-replacement.ts"],
-    });
+      const build = await prepareBuild(root);
+      const record = JSON.parse(await build.files.get("/hesperia-build.json")!.text());
 
-    const scripts = await Promise.all(
-      [...build.files].filter(([path]) => path.endsWith(".js")).map(([, file]) => file.text()),
-    );
+      expect(record.configuration.resolutionOverrides.browser).toStrictEqual({
+        "display-package": target,
+      });
 
-    expect(scripts).toEqual(expect.arrayContaining([expect.stringContaining("replacement")]));
+      expect(record.resolution.overrides.browser).toStrictEqual({
+        "display-package": target,
+      });
 
-    expect(scripts).not.toEqual(expect.arrayContaining([expect.stringContaining('"package"')]));
-  });
+      const edge = record.resolution.edges.find(
+        (item: { specifier: string }) => item.specifier === "display-package",
+      );
+
+      expect(edge).toMatchObject({
+        outcome: "resolved",
+        conditionPath: expect.arrayContaining(["override", "display-package", target]),
+      });
+      expect(edge.resolvedFilename.replaceAll("\\", "/")).toContain(selectedPath);
+
+      const scripts = await Promise.all(
+        [...build.files].filter(([path]) => path.endsWith(".js")).map(([, file]) => file.text()),
+      );
+
+      expect(scripts).toEqual(expect.arrayContaining([expect.stringContaining(selectedValue)]));
+
+      expect(scripts).not.toEqual(expect.arrayContaining([expect.stringContaining('"package"')]));
+    },
+  );
+
+  test.each([
+    {
+      name: "project-local module",
+      target: "./src/compiler-runtime-override.ts",
+      selectedPath: "src/compiler-runtime-override.ts",
+      selectedSource: undefined,
+    },
+    {
+      name: "existing exported package",
+      target: "mode-package",
+      selectedPath: "mode-package",
+      selectedSource: "production.js",
+    },
+  ])(
+    "rejects a browser override of the compiler-owned Runtime request ($name)",
+    async ({ target, selectedPath, selectedSource }) => {
+      const root = await temporaryProject();
+
+      await writeModePackage(root);
+
+      await writeApp(root);
+
+      await writeBrowserStaticRoute(root);
+
+      await mkdir(join(root, "src"), { recursive: true });
+
+      await writeFile(
+        join(root, "src/compiler-runtime-override.ts"),
+        "export const bootstrapApplication = () => undefined;",
+      );
+
+      await writeFile(
+        join(root, "hesperia.config.json"),
+        JSON.stringify({
+          target: browserStaticTarget,
+          resolutionOverrides: {
+            browser: { "hesperia/internal/compiler-runtime": target },
+          },
+        }),
+      );
+
+      const failure = await captureRejection(prepareBuild(root));
+
+      expect(failure).toBeInstanceOf(ProjectError);
+
+      const message = (failure as ProjectError).message;
+
+      expect(message).toContain("compiler-owned browser Runtime request");
+      expect(message).toContain("hesperia/internal/compiler-runtime");
+      expect(message).toContain("browser override");
+      expect(message).toContain(selectedPath);
+      expect(message).toContain("Remove the matching resolutionOverrides.browser entry");
+
+      if (selectedSource) expect(message).toContain(selectedSource);
+    },
+  );
 
   test("still capability-checks a configured replacement before bundling", async () => {
     const root = await temporaryProject();
     const replacement = join(root, "src/browser-replacement.ts");
-
-    await writeBrowserStaticRoute(root);
 
     await writeFile(replacement, 'import "node:fs"; export const label = "unsafe";');
 
@@ -464,6 +659,8 @@ describe("browser module resolution integration", () => {
         "export default function App() { return <html><head></head><body></body></html>; }",
       ].join("\n"),
     );
+
+    await writeBrowserStaticRoute(root);
 
     expect(await captureRejection(prepareBuild(root))).toMatchObject({
       diagnostics: expect.arrayContaining([expect.objectContaining({ code: "HES-CAPABILITY" })]),
@@ -497,9 +694,9 @@ export default function App() { return <html><head></head><body><main>{value}</m
         `declare module "${specifier}" { export const value: string; }\n`,
       );
 
-      await writeBrowserStaticRoute(root);
-
       await writeFile(join(root, "app.tsx"), appSource);
+
+      await writeBrowserStaticRoute(root);
 
       const override = target
         ? `resolutionOverrides: { browser: { "${specifier}": "${target}" } },`
@@ -516,9 +713,10 @@ export default defineConfig({
 `,
       );
 
-      const refusal = await captureRejection(prepareBuild(root));
+      const projectApi = await import("@hesperia/tooling");
+      const refusal = await captureRejection(projectApi.prepareBuild(root));
 
-      expect(refusal, scenario.name).toBeInstanceOf(ProjectError);
+      expect(refusal, scenario.name).toBeInstanceOf(projectApi.ProjectError);
 
       const errors = (refusal as ProjectError).diagnostics.filter(
         (diagnostic) => diagnostic.severity === "error",

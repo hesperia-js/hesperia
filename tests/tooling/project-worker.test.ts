@@ -1,14 +1,15 @@
+import { checkProject, prepareBuild } from "@hesperia/tooling/project-service";
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdtemp, mkdir, realpath, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
-  buildInProjectProcess,
   editorInProjectProcess,
   runProjectWorker,
-} from "../../packages/tooling/src/project-worker-client.ts";
-import { checkProject, prepareBuild } from "../../packages/tooling/src/project.ts";
+} from "../../packages/tooling/dist/project-worker-client.js";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
+import { observeProjectWorkerCall } from "./fixtures/project-worker-timing.ts";
 
 const roots: string[] = [];
 
@@ -45,6 +46,9 @@ test.each([
     failure === "write" ? "Worker request write failed" : "Worker stdout setup failed",
   );
   const originalSpawn = Bun.spawn;
+  const workerPath = await realpath(
+    resolve(import.meta.dir, "../../packages/tooling/dist/project-worker.js"),
+  );
   const output = (closed: Promise<void>) =>
     new ReadableStream<Uint8Array>({
       async pull(controller) {
@@ -87,10 +91,17 @@ test.each([
     if (
       Array.isArray(command) &&
       command[0] === process.execPath &&
+      command.at(-1) === workerPath &&
       typeof options === "object" &&
       options !== null &&
       "cwd" in options &&
-      options.cwd === resolve(root)
+      options.cwd === resolve(root) &&
+      "stdin" in options &&
+      options.stdin === "pipe" &&
+      "stdout" in options &&
+      options.stdout === "pipe" &&
+      "stderr" in options &&
+      options.stderr === "pipe"
     )
       return worker;
 
@@ -104,8 +115,12 @@ test.each([
   void request.catch(() => undefined);
 
   try {
-    if (failure === "read") await Promise.all([flushStarted.promise, stdoutRequested.promise]);
-    else await stopped.promise;
+    const reachedWorker =
+      failure === "read"
+        ? Promise.all([flushStarted.promise, stdoutRequested.promise])
+        : stopped.promise;
+
+    await Promise.race([reachedWorker, request]);
 
     await Bun.sleep(0);
 
@@ -136,16 +151,41 @@ test.each([
   }
 });
 
+async function writeWorkerRoutes(root: string): Promise<void> {
+  await mkdir(join(root, "src/routes"), { recursive: true });
+
+  await writeFile(
+    join(root, "src/routes/+page.tsx"),
+    "export default function Page() { return <main>Project worker fixture</main>; }\n",
+  );
+
+  await writeFile(
+    join(root, "src/routes/+route.ts"),
+    `import { route } from "hesperia/routing";
+
+export default route({
+  render: {
+    clientRender: "required",
+    ssr: "forbidden",
+    stream: "forbidden",
+    ssg: "forbidden",
+    hydration: "forbidden",
+  },
+});
+`,
+  );
+}
+
 test("a configured development build refuses a changed plugin import and can rebuild", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-worker-plugin-input-"));
 
   roots.push(root);
 
   await linkFrameworkPackages(root);
-  await mkdir(join(root, "src"));
+  await writeWorkerRoutes(root);
   await writeFile(
     join(root, "app.tsx"),
-    'import palette from "./palette.dat" with { type: "palette" }; export default function App() { return <html><head></head><body>{palette}</body></html>; }',
+    'import palette from "./palette.dat" with { type: "palette" }; export default function App(props: { children: () => unknown }) { return <html><head></head><body>{palette}{props.children()}</body></html>; }',
   );
 
   const asset = join(root, "palette.dat");
@@ -158,6 +198,7 @@ import { writeFile } from "node:fs/promises";
 import { defineConfig } from "@hesperia/tooling";
 
 export default defineConfig({
+  target: { version: 1, runtime: "browser", profile: "static" },
   plugins: [{
     name: "palette",
     importTypes: {
@@ -177,13 +218,17 @@ export default defineConfig({
 `,
   );
 
-  await expect(prepareBuild(root, true)).rejects.toMatchObject({
+  await expect(
+    observeProjectWorkerCall(root, "plugin.changed.development", () => prepareBuild(root, true)),
+  ).rejects.toMatchObject({
     message: "A captured plugin input changed during browser development preparation: " + asset,
     watch: expect.arrayContaining([{ kind: "file", file: asset }]),
   });
   expect(await readFile(asset, "utf8")).toBe("captured-after-change");
 
-  const current = await prepareBuild(root, true);
+  const current = await observeProjectWorkerCall(root, "plugin.recovered.development", () =>
+    prepareBuild(root, true),
+  );
   const scripts = (
     await Promise.all(
       [...current.files]
@@ -194,171 +239,15 @@ export default defineConfig({
 
   expect(scripts).toContain("captured-after-change");
   expect(scripts).not.toContain("captured-before-change");
-}, 60_000);
+  expect(current.hosting.mode).toBe("development");
+  expect(Object.hasOwn(current, "control")).toBe(false);
 
-test("project-root worker reloads changed config and ignores plugin logging", async () => {
-  const root = await mkdtemp(join(tmpdir(), "hesperia-worker-"));
-
-  roots.push(root);
-
-  await linkFrameworkPackages(root);
-
-  await mkdir(join(root, "src/routes"), { recursive: true });
-
-  await writeFile(
-    join(root, "src/routes/+route.ts"),
-    [
-      'import { route } from "hesperia/routing";',
-      "export default route({ render: {",
-      '  clientRender: "required", ssr: "forbidden", stream: "forbidden",',
-      '  ssg: "forbidden", hydration: "forbidden",',
-      "} });",
-    ].join("\n"),
+  const production = await observeProjectWorkerCall(root, "plugin.recovered.production", () =>
+    prepareBuild(root),
   );
 
-  await writeFile(
-    join(root, "src/routes/+page.tsx"),
-    "export default function Page() { return null; }",
-  );
-
-  const source =
-    'import { LABEL } from "hesperia/config/public"; export default function App() { return <html><head></head><body>{LABEL}</body></html>; }';
-
-  await writeFile(join(root, "app.tsx"), source);
-
-  const config = (label: string) => `
-import { defineConfig } from "@hesperia/tooling";
-console.log("config log ${label}");
-export default defineConfig({
-  target: { version: 1, runtime: "browser", profile: "static" },
-  mountURL: "/worker",
-  public: { LABEL: "${label}", SPECIAL: { values: [undefined, Infinity, -Infinity, NaN, -0] } },
-  plugins: [{ name: "logging", transformSource(input) {
-    console.log("plugin log ${label}");
-    return { code: input.current };
-  } }],
-});`;
-
-  await writeFile(join(root, "hesperia.config.ts"), config("first"));
-
-  const first = await editorInProjectProcess(root, new Map([[join(root, "app.tsx"), source]]));
-
-  expect(first.configuration.public?.LABEL).toBe("first");
-
-  expect(first.configuration.mountURL).toBe("/worker");
-
-  expect(first.modules.some((item) => item.filename.endsWith("app.tsx"))).toBe(true);
-
-  await writeFile(join(root, "hesperia.config.ts"), config("second"));
-
-  const second = await editorInProjectProcess(root, new Map([[join(root, "app.tsx"), source]]));
-
-  expect(second.configuration.public?.LABEL).toBe("second");
-
-  const special = second.configuration.public?.SPECIAL as { values: number[] };
-
-  expect(special.values[0]).toBeUndefined();
-
-  expect(special.values[1]).toBe(Infinity);
-
-  expect(special.values[2]).toBe(-Infinity);
-
-  expect(Number.isNaN(special.values[3])).toBe(true);
-
-  expect(Object.is(special.values[4], -0)).toBe(true);
-
-  expect((await checkProject(root)).some((item) => item.severity === "error")).toBe(false);
-
-  const build = await buildInProjectProcess(root, false);
-
-  expect(build.hosting.version).toBe(1);
-
-  expect("publicFiles" in build).toBe(false);
-
-  expect(build.hosting.standaloneMountURL).toBe("/worker");
-
-  expect(build.hosting.assets.map((asset) => asset.path)).toStrictEqual(
-    [...build.files.keys()].filter((path) => path.startsWith("/assets/")).sort(),
-  );
-
-  const scripts = (
-    await Promise.all(
-      [...build.files]
-        .filter(([name]) => name.endsWith(".js"))
-        .map(async ([, blob]) => blob.text()),
-    )
-  ).join("\n");
-
-  expect(scripts.includes("second")).toBe(true);
-
-  const binary = new Uint8Array([0x00, 0x80, 0xff, 0xc3, 0x28]);
-
-  await mkdir(join(root, "public"));
-
-  await writeFile(join(root, "public", "worker.bin"), binary);
-
-  const captured = await prepareBuild(root);
-
-  expect(captured.files.size).toBeGreaterThan(0);
-
-  expect(captured.hosting.version).toBe(2);
-
-  expect("publicFiles" in captured).toBe(true);
-
-  if (!("publicFiles" in captured)) throw new Error("Expected a version 2 public capture");
-
-  expect(captured.hosting.publicFiles).toHaveLength(1);
-
-  expect(captured.hosting.publicFiles[0]).toMatchObject({
-    relativePath: "worker.bin",
-    urlPath: "/worker.bin",
-    contentType: "application/octet-stream",
-  });
-
-  expect(captured.files.has("/worker.bin")).toBe(false);
-
-  const publicBlob = captured.publicFiles.get("/worker.bin");
-
-  expect(publicBlob).toBeInstanceOf(Blob);
-
-  expect(publicBlob!.type).toBe("application/octet-stream");
-
-  expect([...new Uint8Array(await publicBlob!.arrayBuffer())]).toStrictEqual([...binary]);
-
-  await writeFile(
-    join(root, "hesperia.config.ts"),
-    `setInterval(() => {}, 3_600_000);\n${config("third")}`,
-  );
-
-  expect(
-    (await editorInProjectProcess(root, new Map([[join(root, "app.tsx"), source]]))).configuration
-      .public?.LABEL,
-  ).toBe("third");
-
-  await writeFile(
-    join(root, "hesperia.config.ts"),
-    "setInterval(() => {}, 3_600_000); export default { unsupported: true };",
-  );
-
-  await expect(
-    editorInProjectProcess(root, new Map([[join(root, "app.tsx"), source]])),
-  ).rejects.toThrow("Unknown Hesperia configuration option");
-
-  await writeFile(
-    join(root, "hesperia.config.ts"),
-    "setInterval(() => {}, 3_600_000); await new Promise(() => {});",
-  );
-
-  const controller = new AbortController();
-  const pending = editorInProjectProcess(
-    root,
-    new Map([[join(root, "app.tsx"), source]]),
-    controller.signal,
-  );
-
-  setTimeout(() => controller.abort(), 100);
-
-  await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+  expect(production.hosting.mode).toBe("production");
+  expect(production.control.kind).toBe("browser");
 }, 60_000);
 
 test("the configured worker refuses a development build after its configuration changes", async () => {
@@ -367,10 +256,10 @@ test("the configured worker refuses a development build after its configuration 
   roots.push(root);
 
   await linkFrameworkPackages(root);
-  await mkdir(join(root, "src"));
+  await writeWorkerRoutes(root);
   await writeFile(
     join(root, "app.tsx"),
-    "export default function App() { return <html><head></head><body>Hello</body></html>; }",
+    "export default function App(props: { children: () => unknown }) { return <html><head></head><body>Hello{props.children()}</body></html>; }",
   );
 
   const filename = join(root, "hesperia.config.ts");
@@ -378,6 +267,7 @@ test("the configured worker refuses a development build after its configuration 
 import { appendFile } from "node:fs/promises";
 import { defineConfig } from "@hesperia/tooling";
 export default defineConfig({
+  target: { version: 1, runtime: "browser", profile: "static" },
   plugins: [{
     name: "edit-config",
     async transformSource(input) {
@@ -401,4 +291,241 @@ export default defineConfig({
   );
 
   expect((await readFile(filename, "utf8")).endsWith("// edited during compilation\n")).toBe(true);
+}, 60_000);
+
+for (const changeConfig of [false, true]) {
+  test(
+    changeConfig
+      ? "a stale browser route cannot carry an edited configuration into its retry"
+      : "the project worker stops after one stale route retry and a fresh request accepts a named default",
+    async () => {
+      const root = await mkdtemp(join(tmpdir(), "hesperia-worker-route-retry-"));
+
+      roots.push(root);
+
+      await linkFrameworkPackages(root);
+      await writeWorkerRoutes(root);
+      await writeFile(
+        join(root, "app.tsx"),
+        await readFile(join(import.meta.dir, "fixtures/applications/development-browser/app.tsx")),
+      );
+      const page = join(root, "src/routes/+page.tsx");
+      const config = join(root, "hesperia.config.ts");
+      const incomplete = "// incomplete";
+      const valid =
+        "function Page() { return <main>Retry completed</main>; } export { Page as default };";
+
+      await writeFile(page, "");
+      await writeFile(
+        config,
+        [
+          'import { appendFile, writeFile } from "node:fs/promises";',
+          'import { defineConfig } from "@hesperia/tooling";',
+          'export default defineConfig({ target: { version: 1, runtime: "browser", profile: "static" }, plugins: [{',
+          '  name: "edit-route-after-capture",',
+          "  async transformSource(input) {",
+          "    if (input.filename !== " + JSON.stringify(page) + ") return;",
+          '    if (input.authored === "") {',
+          "      await writeFile(input.filename, " + JSON.stringify(incomplete) + ");",
+          changeConfig
+            ? '      await appendFile(new URL(import.meta.url), "\\n// configuration changed\\n");'
+            : "",
+          "    } else if (input.authored === " + JSON.stringify(incomplete) + ") {",
+          "      await writeFile(input.filename, " + JSON.stringify(valid) + ");",
+          "    }",
+          "  }",
+          "}] });",
+        ].join("\n"),
+      );
+
+      if (changeConfig) {
+        await expect(prepareBuild(root, true)).rejects.toThrow(
+          "The original project configuration changed during browser development preparation",
+        );
+        expect((await readFile(config, "utf8")).endsWith("// configuration changed\n")).toBe(true);
+        expect(await readFile(page, "utf8")).toBe(incomplete);
+      } else {
+        const message = "Route module src/routes/+page.tsx must default-export a component";
+
+        await expect(prepareBuild(root, true)).rejects.toMatchObject({
+          message,
+          diagnostics: [
+            { code: "HES-ROUTE-COMPONENT", severity: "error", filename: page, message },
+          ],
+        });
+        expect(await readFile(page, "utf8")).toBe(valid);
+        const next = await prepareBuild(root, true);
+        const scripts = await Promise.all(
+          [...next.files].filter(([path]) => path.endsWith(".js")).map(([, file]) => file.text()),
+        );
+
+        expect(scripts.join("\n")).toContain("Retry completed");
+      }
+    },
+    60_000,
+  );
+}
+
+test("project-root worker reloads changed config and ignores plugin logging", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-worker-"));
+
+  roots.push(root);
+
+  await linkFrameworkPackages(root);
+
+  await mkdir(join(root, "src/routes"), { recursive: true });
+
+  const source =
+    'import type { Component, Rendered } from "hesperia"; import { LABEL } from "hesperia/config/public"; export default function App(props: Component.Props<{ children: Rendered }>) { return <html><head></head><body>{LABEL}{props.children()}</body></html>; }';
+
+  await writeFile(join(root, "app.tsx"), source);
+
+  await writeFile(
+    join(root, "src/routes/+page.tsx"),
+    "export default function Page() { return <main>Project worker fixture</main>; }\n",
+  );
+
+  await writeFile(
+    join(root, "src/routes/+route.ts"),
+    `import { route } from "hesperia/routing";
+
+const guard = () => true;
+
+export default route({
+  guard,
+  render: {
+    clientRender: "required",
+    ssr: "forbidden",
+    stream: "forbidden",
+    ssg: "forbidden",
+    hydration: "forbidden",
+  },
+});
+`,
+  );
+
+  const config = (label: string) => `
+import { defineConfig } from "@hesperia/tooling";
+console.log("config log ${label}");
+export default defineConfig({
+  mountURL: "/worker",
+  target: { version: 1, runtime: "browser", profile: "static" },
+  public: { LABEL: "${label}", SPECIAL: { values: [undefined, Infinity, -Infinity, NaN, -0] } },
+  plugins: [{ name: "logging", transformSource(input) {
+    console.log("plugin log ${label}");
+    return { code: input.current };
+  } }],
+});`;
+
+  await writeFile(join(root, "hesperia.config.ts"), config("first"));
+
+  const first = await observeProjectWorkerCall(root, "reload.first.editor", () =>
+    editorInProjectProcess(root, new Map([[join(root, "app.tsx"), source]])),
+  );
+
+  expect(first.configuration.public?.LABEL).toBe("first");
+
+  expect(first.configuration.mountURL).toBe("/worker");
+
+  expect(first.modules.some((item) => item.filename.endsWith("app.tsx"))).toBe(true);
+
+  await writeFile(join(root, "hesperia.config.ts"), config("second"));
+
+  const second = await observeProjectWorkerCall(root, "reload.second.editor", () =>
+    editorInProjectProcess(root, new Map([[join(root, "app.tsx"), source]])),
+  );
+
+  expect(second.configuration.public?.LABEL).toBe("second");
+
+  const special = second.configuration.public?.SPECIAL as { values: number[] };
+
+  expect(special.values[0]).toBeUndefined();
+
+  expect(special.values[1]).toBe(Infinity);
+
+  expect(special.values[2]).toBe(-Infinity);
+
+  expect(Number.isNaN(special.values[3])).toBe(true);
+
+  expect(Object.is(special.values[4], -0)).toBe(true);
+
+  const diagnostics = await observeProjectWorkerCall(root, "reload.second.check", () =>
+    checkProject(root),
+  );
+
+  expect(diagnostics.some((item) => item.severity === "error")).toBe(false);
+
+  const build = await observeProjectWorkerCall(root, "reload.second.production", () =>
+    prepareBuild(root),
+  );
+
+  if (build.buildKind !== "production-browser-v1" && build.buildKind !== "production-browser-v2")
+    throw new Error("The project worker fixture must produce a browser build");
+
+  expect(build.hosting.standaloneMountURL).toBe("/worker");
+
+  expect(build.hosting.assets.map((asset) => asset.path)).toStrictEqual(
+    [...build.files.keys()].filter((path) => path.startsWith("/assets/")).sort(),
+  );
+
+  const scripts = (
+    await Promise.all(
+      [...build.files]
+        .filter(([name]) => name.endsWith(".js"))
+        .map(async ([, blob]) => blob.text()),
+    )
+  ).join("\n");
+
+  expect(scripts.includes("second")).toBe(true);
+
+  expect(build.files.size).toBeGreaterThan(0);
+
+  await writeFile(
+    join(root, "hesperia.config.ts"),
+    `setInterval(() => {}, 3_600_000);\n${config("third")}`,
+  );
+
+  const third = await observeProjectWorkerCall(root, "reload.third.editor", () =>
+    editorInProjectProcess(root, new Map([[join(root, "app.tsx"), source]])),
+  );
+
+  expect(third.configuration.public?.LABEL).toBe("third");
+
+  await writeFile(
+    join(root, "hesperia.config.ts"),
+    "setInterval(() => {}, 3_600_000); export default { unsupported: true };",
+  );
+
+  await expect(
+    observeProjectWorkerCall(root, "reload.invalid.editor", () =>
+      editorInProjectProcess(root, new Map([[join(root, "app.tsx"), source]])),
+    ),
+  ).rejects.toThrow("Unknown Hesperia configuration option");
+
+  const started = join(root, "editor-config-started.txt");
+
+  await writeFile(
+    join(root, "hesperia.config.ts"),
+    `import { writeFile } from "node:fs/promises"; await writeFile(${JSON.stringify(started)}, "yes"); setInterval(() => {}, 3_600_000); await new Promise(() => {});`,
+  );
+
+  const controller = new AbortController();
+  const pending = observeProjectWorkerCall(root, "reload.blocked.editor", () =>
+    editorInProjectProcess(root, new Map([[join(root, "app.tsx"), source]]), controller.signal),
+  );
+
+  void pending.catch(() => undefined);
+
+  try {
+    const deadline = Date.now() + 10_000;
+
+    while (!existsSync(started) && Date.now() < deadline) await Bun.sleep(20);
+
+    expect(existsSync(started)).toBe(true);
+  } finally {
+    controller.abort();
+    await pending.catch(() => undefined);
+  }
+
+  await expect(pending).rejects.toMatchObject({ name: "AbortError" });
 }, 60_000);

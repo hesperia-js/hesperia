@@ -1,0 +1,5 @@
+{
+  "mountURL": "/app",
+  "target": { "version": 1, "runtime": "node", "profile": "fetch" },
+  "serverDataBinding": "./server-data-binding.ts"
+}

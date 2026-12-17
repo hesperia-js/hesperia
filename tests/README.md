@@ -20,6 +20,7 @@ impact is uncertain. Release candidates run the complete suite.
 | `routing`  | Filesystem route matching, guards, departure checks, query changes, and native links         |
 | `editor`   | Shared checking snapshots and the built language server's source navigation protocol         |
 | `hosting`  | Captured browser builds, mount canonicalization, and standalone asset/document requests      |
+| `native`   | Public native gRPC channels and finite adapters through a real Node HTTP/2 peer              |
 | `browser`  | Compiled public applications in Chromium, Firefox, and WebKit                                |
 | `ci`       | Golden selection and coverage receipts, workflow result and branch gates, and release policy |
 
@@ -39,7 +40,9 @@ described in [the CI guide](../docs/ci.md).
 
 `bun run test` builds the packages and runs the compiler, runtime, data, tooling,
 routing, editor, hosting, and CI-selection suites. `bun run test:browser` runs
-Playwright through its local Node executable.
+the local Playwright CLI with Bun. The installed-app browser test requires
+`HESPERIA_SCHEDULING_NODE_22_23_2_EXE` to name an absolute Node 22.23.2 executable
+for its scheduling compatibility check.
 The browser fixture server compiles TSX and bundles the resulting application;
 the browser tests exercise the bundle, including retained native objects and
 synchronous DOM updates. The first counter fixture alone does not establish the
@@ -57,6 +60,43 @@ requires the executable path. The shell supports headless runs only. CI logs the
 download and executable SHA-256 hashes and checks the browser version. The hashes
 identify the downloaded bytes; they are not independently published Google
 checksums.
+
+### Workerd preview qualification
+
+The Workerd owner in [tooling/hosting-production.test.ts](tooling/hosting-production.test.ts) builds
+a Workerd V4 capture produced by the compiler and starts it through the previewProject path.
+It requires workerd@1.20261024.1 and the matching @cloudflare/workerd-windows-64 or
+@cloudflare/workerd-linux-64 optional package in the test workspace. The test links
+those already-installed packages into its temporary application. It fails if the profile
+is missing or mismatched and does not install or skip the runtime. The full bun run test
+suite includes this owner. A passing module Worker test does not prove a configured
+Durable Object binding or native transport drain.
+
+The `native` profile runs separately with `bun run test:native-channel`; ordinary `test` and `check` do not select it.
+The installed package jobs run this profile on Ubuntu and Windows against the
+fresh workspace build with Node 22.23.2. The separate packed consumer checks
+still exercise the actual release archives.
+Set `HESPERIA_GRPC_NODE` to the selected absolute Node 22.23.2 executable and
+`HESPERIA_GRPC_CHANNEL_OUTPUT_ROOT` to an absolute package consumer root with
+TypeScript 7.0.2 and `@types/node` 22.20.2 under `node_modules`. The root can use
+workspace-linked build outputs or packages installed from archives. Archive runs
+require a clean external consumer populated from the selected tarballs. The Bun
+test first runs a strict, no-emit NodeNext check of the `.mts` consumer against the
+selected packages' public declarations, then launches the public consumer under
+that Node process. Both children share one 35-second bound inside the
+45-second Bun test. The consumer covers BIDI capacity and lifetime behavior,
+client-streaming input typing and terminal cardinality, unary query and mutation
+results, and server-stream values with normal and late-error trailers. Every RPC
+uses the raw HTTP/2 peer. The wrapper checks that module resolutions match the
+emitted public entries and canonical dependency roots reached through the selected
+output-root paths. It does not prove that dependency symlink targets physically
+remain under that root. Temporary files and the Node compile cache stay under
+`<outputRoot>/.hesperia/channel-native-*`.
+The caller's qualification profile must bind the output root to the exact source,
+build, compiler, archive, and dependency identity. These path checks do not prove
+archive origin or source freshness. The test does not install archives. This owner
+covers native gRPC only and does not establish browser RPC or the full
+installed-package requirement.
 
 The VS Code extension has two real editor gates on Windows. Both use isolated
 workspace, user-data, and extension directories, and both are included in
@@ -92,9 +132,10 @@ python3 -B editors/vscode/tests/test_linux_observer.py -v
 ```
 
 The `package` suite runs through `bun run test:package` and the full `check` gate.
-It installs the Aeolia version pinned in the root manifest and the Hesperia
-package archives into a temporary application outside the repository. Local
-runs pack the built workspace packages. CI supplies
+It installs Hesperia package archives and Aeolia in a temporary application
+outside the repository. The [package manifest helper](package/package-manifest.ts)
+reads the exact Aeolia version from the workspace manifest. Local runs pack
+the built workspace packages. CI supplies
 `HESPERIA_RELEASE_CANDIDATE_DIR` so the installed fixtures use the same candidate
 archives on Windows and Linux. Tests that deliberately modify an archive or
 build a fixture retain their own preparation. Pinned registry dependencies may
@@ -250,7 +291,7 @@ the owning compiler tests check the emitted code and its results.
 Install the matching browser binaries when preparing a new development machine:
 
 ```sh
-node node_modules/@playwright/test/cli.js install chromium firefox webkit
+bun --no-env-file --no-install ./node_modules/@playwright/test/cli.js install chromium firefox webkit
 ```
 
 The browser suite uses at most three workers to bound simultaneous browser
@@ -420,17 +461,13 @@ The separate capture tools each gather evidence from a specific owner:
 - `bun run scripts/ci/run-editor-coverage.ts [Code.exe] [expected-version-prefix]`
   captures the real VS Code extension host and language server.
 
-Selecting `tests/tooling/create-hesperia.test.ts` also captures its eight existing
+Selecting `tests/tooling/create-hesperia.test.ts` also captures its eighteen existing
 creator-command invocations. Each child contributes the command source, both
-template modules and the capture helper.
-
-When the coverage runner selects `tests/package/check-installed.test.ts`, it
-captures five installed tooling commands. Each fragment must include coverage hits
-from `cli-main.ts`, `check.ts`, and the capture helper. On a successful test run,
-the runner validates both groups against the run's source maps and population
-before saving the test owner's counters.
-Existing failure cases retain their natural nonzero exits, and the installation
-test retains its supplied preload.
+template modules and the capture helper. This is separate from the four installed
+tooling-command invocations, whose fragments contain the tooling command and its
+helper. The runner checks both groups against the same run's source maps and
+population before saving its own counters. Existing failure cases retain their
+natural nonzero exits, and the installation test retains its supplied preload.
 
 Run both owners together through the measured launcher:
 

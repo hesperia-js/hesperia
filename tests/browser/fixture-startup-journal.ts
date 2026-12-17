@@ -32,7 +32,9 @@ export function createBrowserCssStartupJournal(role: StartupRole): {
   mark(phase: StartupPhase, detail?: Detail): void;
   finish(): void;
 } {
-  const runId = process.env.HESPERIA_BROWSER_COVERAGE_RUN_ID;
+  const runId =
+    process.env.HESPERIA_BROWSER_COVERAGE_RUN_ID ??
+    process.env.HESPERIA_BROWSER_STARTUP_JOURNAL_RUN_ID;
   const inactive = { mark() {}, finish() {} };
 
   if (!runId || !/^[a-f0-9-]{36}$/u.test(runId)) return inactive;

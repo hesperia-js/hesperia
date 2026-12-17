@@ -1,11 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, mkdir, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { generatedPositionFor, originalPositionFor, TraceMap } from "@jridgewell/trace-mapping";
 import {
   coverageVariable,
+  createAndWriteWorkerCoverageSeed,
   createCoverageArtifact,
   installCoverageInstrumentation,
   mergeCoverageArtifacts,
@@ -22,6 +23,103 @@ let roots: string[] = [];
 afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
+
+async function workerSeedFixture() {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-worker-seed-"));
+  const source = "packages/sample/src/worker.ts";
+  const filename = join(root, source);
+
+  roots.push(root);
+  await mkdir(dirname(filename), { recursive: true });
+  await writeFile(filename, "export const workerSeedValue = 17;\n");
+
+  const seeded = await seedCoverageSources([source], root);
+
+  return {
+    filename,
+    options: {
+      repoPath: root,
+      directory: join(root, "fragments"),
+      contextId: "project-worker-seed-call-1",
+      pid: 101,
+      threadId: 0,
+      runId: "run-1",
+      ownerId: "tooling-project-worker:call-1",
+      sourcePopulation: seeded.population,
+      coverage: seeded.coverage,
+    },
+  };
+}
+
+function writeWorkerSeedInSeparateSteps(
+  options: Parameters<typeof createAndWriteWorkerCoverageSeed>[0],
+): string {
+  const artifact = createCoverageArtifact({
+    repoPath: options.repoPath,
+    kind: "seed",
+    runId: options.runId,
+    ownerId: options.ownerId,
+    populationFingerprint: options.sourcePopulation.fingerprint,
+    sourcePopulation: options.sourcePopulation,
+    coverage: options.coverage,
+  });
+
+  return writeCoverageFragment({ ...options, artifact });
+}
+
+test("worker seed preserves fragment bytes and file identity", async () => {
+  const { options } = await workerSeedFixture();
+  const separate = writeWorkerSeedInSeparateSteps(options);
+  const combined = createAndWriteWorkerCoverageSeed(options);
+  const prefix = "run-1-tooling-project-worker_call-1-project-worker-seed-call-1-101-0-";
+
+  expect(combined).not.toBe(separate);
+  expect(basename(combined).startsWith(prefix)).toBe(true);
+  expect(basename(combined).endsWith(".json")).toBe(true);
+  expect(await readFile(combined)).toEqual(await readFile(separate));
+  expect((await readdir(options.directory)).sort()).toEqual(
+    [basename(separate), basename(combined)].sort(),
+  );
+});
+
+const workerSeedRefusals = {
+  "authored drift": "source contents do not match the authored source",
+  "authored drift with refreshed embedded source": "Coverage source changed after capture",
+  "invalid source mapping": "must map to exactly one TypeScript source",
+  "invalid population fingerprint": "Coverage population fingerprint does not match",
+  "executed hit in seed": "Coverage seed contains executed hits",
+} as const;
+
+for (const [input, expected] of Object.entries(workerSeedRefusals)) {
+  test(`worker seed refuses ${input} before writing`, async () => {
+    const { filename, options } = await workerSeedFixture();
+    const coverage = options.coverage[filename]!;
+    const changed = "export const workerSeedValue = 18;\n";
+
+    switch (input) {
+      case "authored drift":
+        await writeFile(filename, changed);
+        break;
+      case "authored drift with refreshed embedded source":
+        await writeFile(filename, changed);
+        coverage.inputSourceMap = { ...coverage.inputSourceMap!, sourcesContent: [changed] };
+        break;
+      case "invalid source mapping":
+        coverage.inputSourceMap = { ...coverage.inputSourceMap!, sources: [] };
+        break;
+      case "invalid population fingerprint":
+        options.sourcePopulation = { ...options.sourcePopulation, fingerprint: "0".repeat(64) };
+        break;
+      case "executed hit in seed":
+        coverage.s[Object.keys(coverage.s)[0]!] = 1;
+        break;
+    }
+
+    expect(() => writeWorkerSeedInSeparateSteps(options)).toThrow(expected);
+    expect(() => createAndWriteWorkerCoverageSeed(options)).toThrow(expected);
+    await expect(readdir(options.directory)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+}
 
 test("direct TS collection preserves behavior and merges canonical hits with offline zero-hit seeds", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-coverage-collector-"));

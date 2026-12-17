@@ -91,10 +91,12 @@ when selected; full verification selects every gate.
 | Golden suite                            | Windows Server 2025 and Ubuntu 24.04 | Every implemented golden spec on full runs, in Chromium, Firefox, and WebKit. Other pull requests may use affected-case selection.                                                                               |
 | Editor host                             | Windows Server 2025 and Ubuntu 24.04 | The built extension runs inside current stable VS Code satisfying its existing engine and API baseline, with isolated user-data and extension directories; Linux retains its native process observer under Xvfb. |
 
-The workflow pins Bun 1.4.2, Node.js 22.23.2, and action releases by full
+The workflow pins Bun 1.4.4, Node.js 22.23.2, and action releases by full
 commit SHA. Each job checks out Hesperia at the supplied revision and installs
-the workspace with `bun install --frozen-lockfile`. The registry must provide
-the exact Aeolia version in the root manifest. CI needs no sibling checkout.
+the workspace with `bun install --frozen-lockfile`. The root manifest pins
+Aeolia in `devDependencies.aeolia`. A registry install requires that exact
+version. A local archive override also requires the archive on the runner.
+CI needs no separate Aeolia checkout.
 
 Windows CI runs the browser and golden suites with one Playwright worker per job
 to reduce contention between browser processes. Linux CI and local runs use three
@@ -204,16 +206,6 @@ dependencies, and temporary modules are excluded. The check fails if any
 executable source has no coverage records or either floor is below 90%.
 Sources with no executable statements are reported separately.
 
-Full CI and selected tooling verification run the checked SVG import owner
-separately and require at least 70% line coverage across the five supported
-vendored Saxe modules. The report includes the sixth module in the complete
-closure and makes no line exclusions. The job retains the direct run's logs,
-capture inputs, raw coverage artifacts, and checker report. Changes to Saxe or
-its checked-import owner select tooling verification.
-After the frozen install and build, run the same capture and check locally with
-`bun run scripts/ci/check-saxe-integration-coverage.ts --capture`. This check does not
-replace the combined Windows and Linux coverage gate.
-
 For a bounded local in-process report, run `bun run test:coverage` followed by
 `bun run scripts/ci/check-coverage.ts`. Those commands do not include browser
 or editor subprocesses. To capture all owners locally, use
@@ -282,11 +274,9 @@ transform, source-map, population, and canonical-map checks still apply. It
 measures its own support code before creating the platform receipt. The
 aggregate also runs after a producer failure to report invalid or missing inputs;
 the verification result requires every producer and aggregate to succeed.
-Artifact names and execution binding include the attempt. Each platform
-downloads and checks for all four group manifests before installing workspace
-dependencies. After fixing any failed groups, choose **Re-run all jobs** to
-collect coverage from one attempt. A failed-jobs-only rerun leaves previously
-successful groups in the earlier attempt.
+Artifact names and execution binding include the attempt: rerun the complete workflow when new
+coverage evidence is needed. Rerunning only failed jobs cannot combine retained
+successful groups from an earlier attempt.
 
 After both platform aggregates succeed, CI downloads their separate artifacts
 and runs:

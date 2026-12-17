@@ -1,188 +1,6 @@
 import { browserLaunchOptions } from "../../../support/browser-launch.mjs";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { writeSync } from "node:fs";
-import { readFile, writeFile } from "node:fs/promises";
-
-const publicationTag =
-  /<script type="module" src="[^"]*\/client\.js\?publication=([0-9a-f-]{36})"><\/script>/u;
-const documentSampleLimit = 16384;
-const timeoutSampleMillis = 750;
-const sseArmMillis = 250;
-
-/** @param {string} url @param {AbortSignal} signal */
-async function sampleServedPublication(url, signal) {
-  try {
-    const response = await fetch(url, {
-      headers: { accept: "text/html" },
-      redirect: "manual",
-      signal,
-    });
-    const status = response.status;
-    const contentType = response.headers.get("content-type")?.slice(0, 80) ?? null;
-
-    if (status !== 200 || !contentType?.toLowerCase().startsWith("text/html") || !response.body) {
-      void response.body?.cancel().catch(() => {});
-      return { status, contentType, state: "document-unavailable" };
-    }
-
-    const reader = response.body.getReader();
-    const output = new Uint8Array(documentSampleLimit);
-    let length = 0;
-    let ended = false;
-
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-
-        if (done) {
-          ended = true;
-          break;
-        }
-
-        if (length + value.byteLength > output.byteLength)
-          return { status, contentType, state: "body-over-limit" };
-
-        output.set(value, length);
-        length += value.byteLength;
-      }
-
-      const publication = new TextDecoder()
-        .decode(output.subarray(0, length))
-        .match(publicationTag)?.[1];
-
-      return {
-        status,
-        contentType,
-        state: publication ? "publication-observed" : "publication-tag-absent",
-        publication,
-      };
-    } finally {
-      if (!ended) void reader.cancel().catch(() => {});
-
-      reader.releaseLock();
-    }
-  } catch (error) {
-    return { state: "unavailable", error: String(error).slice(0, 160) };
-  }
-}
-
-/** @param {Page} page @param {string | undefined} eventsUrl */
-async function observePublicationEvents(page, eventsUrl) {
-  /** @type {{kind: string, publication: string}[]} */
-  const events = [];
-  /** @type {Set<string>} */
-  const requests = new Set();
-  let dropped = 0;
-  let status = "attaching";
-  let reloadListener = "attaching";
-  /** @type {boolean[]} */
-  const hardReloadDefaultPrevented = [];
-  let hardReloadEventsDropped = 0;
-
-  page.on("console", (message) => {
-    const text = message.text();
-
-    if (
-      text !== "observer-hard-reload-default true" &&
-      text !== "observer-hard-reload-default false"
-    )
-      return;
-
-    if (hardReloadDefaultPrevented.length === 8) {
-      hardReloadEventsDropped++;
-      return;
-    }
-
-    hardReloadDefaultPrevented.push(text.endsWith(" true"));
-  });
-
-  const reloadAttachment = page
-    .addInitScript(() => {
-      window.addEventListener(
-        "hesperia:dev-hard-reload",
-        (event) =>
-          queueMicrotask(() =>
-            console.debug("observer-hard-reload-default", event.defaultPrevented),
-          ),
-        { capture: true, passive: true },
-      );
-    })
-    .then(
-      () => {
-        reloadListener = "armed";
-      },
-      () => {
-        reloadListener = "unavailable";
-      },
-    );
-
-  const attachment = page
-    .context()
-    .newCDPSession(page)
-    .then(async (session) => {
-      session.on("Network.requestWillBeSent", (event) => {
-        if (event.request.url !== eventsUrl) return;
-
-        if (requests.size === 8 && !requests.has(event.requestId)) {
-          dropped++;
-          return;
-        }
-
-        requests.add(event.requestId);
-      });
-      session.on("Network.eventSourceMessageReceived", (event) => {
-        if (!requests.has(event.requestId)) return;
-
-        if (events.length === 12) {
-          dropped++;
-          return;
-        }
-
-        let kind = "message";
-
-        try {
-          const message = JSON.parse(event.data);
-
-          if (message === "reload") kind = "reload";
-          else if (message?.type === "current") kind = "current";
-          else if (message?.type === "style-revision") kind = "style-revision";
-          else if (message?.type === "source-removal") kind = "source-removal";
-          else if (typeof message === "string") kind = "diagnostic";
-        } catch {}
-
-        events.push({ kind, publication: event.eventId.slice(0, 64) });
-      });
-
-      await session.send("Network.enable");
-      status = "armed";
-    })
-    .catch(() => {
-      status = "unavailable";
-    });
-
-  /** @type {ReturnType<typeof setTimeout> | undefined} */
-  let timer;
-  const armLimit = new Promise((resolve) => {
-    timer = setTimeout(() => resolve(undefined), sseArmMillis);
-  });
-
-  try {
-    await Promise.race([Promise.all([attachment, reloadAttachment]), armLimit]);
-  } finally {
-    clearTimeout(timer);
-  }
-
-  return () => ({
-    status,
-    streams: requests.size,
-    events: [...events],
-    dropped,
-    reloadListener,
-    hardReloadDefaultPrevented: [...hardReloadDefaultPrevented],
-    hardReloadEventsDropped,
-  });
-}
+import { writeFile } from "node:fs/promises";
 
 /** @typedef {import("playwright").Browser} Browser */
 /** @typedef {import("playwright").Page} Page */
@@ -196,12 +14,13 @@ async function observePublicationEvents(page, eventsUrl) {
  * @property {Page} [page]
  * @property {boolean} [hasNativeRouteInterception]
  * @property {number} [initialTimeOrigin]
- * @property {Promise<Request>} [documentReload]
- * @property {string} [developmentClientUrl]
  * @property {string} [eventStreamUrl]
+ * @property {string[]} streamRequests
+ * @property {Promise<Request>} [documentReload]
  */
 
-const [playwrightModuleUrl, applicationUrl, routePath, secondPageSource] = process.argv.slice(2);
+const [playwrightModuleUrl, applicationUrl, routePath, secondPageSource, mode] =
+  process.argv.slice(2);
 
 const { chromium, firefox, webkit } = /** @type {typeof import("playwright")} */ (
   await import(playwrightModuleUrl)
@@ -209,552 +28,682 @@ const { chromium, firefox, webkit } = /** @type {typeof import("playwright")} */
 
 /** @type {BrowserEntry[]} */
 const opened = [];
-/** @type {Array<() => void>} */
-const releaseEventStreams = [];
-let eventStreamsReleased = false;
 
-/** @param {string} name */
-function markMilestone(name) {
-  try {
-    writeSync(2, `${name}\n`);
-  } catch {
-    return;
-  }
+const held = mode === "held";
+const stream = new URL("/_hesperia/events", applicationUrl);
+/** @type {ReturnType<typeof requestGate>[]} */
+const gates = [];
+/** @type {Set<string>} */
+const connections = new Set();
+
+/** @param {string} href */
+function assertConnection(href) {
+  const url = new URL(href);
+
+  assert.equal(url.origin, stream.origin);
+  assert.equal(url.pathname, stream.pathname);
+  assert.deepEqual(url.searchParams.getAll("protocol"), ["5"]);
+  assert.equal(url.searchParams.has("root"), false);
+  const [id, ...extra] = url.searchParams.getAll("connection");
+
+  assert.match(id ?? "", /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
+  assert.deepEqual(extra, []);
+  assert.equal(connections.has(id), false);
+  connections.add(id);
 }
 
-try {
-  for (const engine of [chromium, firefox, webkit]) {
-    const browser = await engine.launch(browserLaunchOptions(engine.name()));
+/** @param {Page} page */
+function currentPublication(page) {
+  return page.evaluate(() => {
+    const meta = document.querySelectorAll('meta[name="hesperia-development-publication"]');
 
-    /** @type {BrowserEntry} */
-    const entry = { browser, name: engine.name(), errors: [] };
+    if (meta.length !== 1) throw new Error("Expected one document publication");
 
-    opened.push(entry);
-
-    const page = await browser.newPage();
-
-    entry.page = page;
-
-    let releaseEventStream = () => {};
-    const eventStreamGate = new Promise(
-      /** @param {(value?: void) => void} resolve */ (resolve) => {
-        releaseEventStream = resolve;
-      },
-    );
-
-    releaseEventStreams.push(releaseEventStream);
-
-    let observeEventStreamHold = () => {};
-    const eventStreamHeld = new Promise(
-      /** @param {(value?: void) => void} resolve */ (resolve) => {
-        observeEventStreamHold = resolve;
-      },
-    );
-    const clientScriptRequest = page.waitForRequest((request) =>
-      new URL(request.url()).pathname.endsWith("/client.js"),
-    );
-    const eventStreamRequest = page.waitForRequest((request) =>
-      new URL(request.url()).pathname.endsWith("/events"),
-    );
-
-    await page.route("**/events", async (route) => {
-      observeEventStreamHold();
-
-      await eventStreamGate;
-
-      await route.continue();
-    });
-
-    page.on("pageerror", (error) => entry.errors.push(error.message));
-
-    const warning = page.waitForEvent("console", {
-      predicate: (message) => message.type() === "warning" && message.text().includes("unsafeBind"),
-    });
-    const forwarded = page.waitForResponse(
-      (response) =>
-        new URL(response.url()).pathname === "/_hesperia/warnings" &&
-        response.request().method() === "POST" &&
-        Boolean(response.request().postData()?.includes("unsafeBind")),
-    );
-
-    await page.goto(applicationUrl);
-
-    const [clientRequest, heldEventRequest] = await Promise.all([
-      clientScriptRequest,
-      eventStreamRequest,
-    ]);
-
-    await eventStreamHeld;
-
-    const developmentClientUrl = clientRequest.url();
-    const eventStreamUrl = heldEventRequest.url();
-
-    entry.developmentClientUrl = developmentClientUrl;
-    entry.eventStreamUrl = eventStreamUrl;
-
-    assert.equal(
-      eventStreamUrl,
-      new URL("./events", developmentClientUrl).href,
-      "Development client used its mounted event URL",
-    );
-
-    await page.waitForFunction(() => document.querySelector("#version")?.textContent === "first");
-
-    assert.match((await warning).text(), /unsafeBind/);
-
-    const response = await forwarded;
-
-    assert.equal(response.status(), 204, "Development server accepted the browser warning");
-
-    assert.match(response.request().postData() ?? "", /unsafeBind/);
-
-    await page.locator("#count").click();
-
-    assert.equal(await page.locator("#count").textContent(), "1");
-
-    await page.evaluate(() => {
-      globalThis.beforeReloadMarker = true;
-    });
-
-    const hasNativeRouteInterception = await page.evaluate(
-      () =>
-        typeof window.navigation?.reload === "function" &&
-        typeof window.NavigateEvent?.prototype?.intercept === "function" &&
-        typeof window.NavigationPrecommitController === "function",
-    );
-
-    await page.evaluate(() => {
-      window.sessionStorage.removeItem("hesperia-dev-reload-ack");
-
-      window.addEventListener(
-        "hesperia:dev-hard-reload",
-        (event) => {
-          window.sessionStorage.setItem("hesperia-dev-reload-ack", String(event.defaultPrevented));
-        },
-        { once: true },
-      );
-    });
-
-    entry.hasNativeRouteInterception = hasNativeRouteInterception;
-    entry.initialTimeOrigin = await page.evaluate(() => performance.timeOrigin);
-  }
-
-  const publicationEntry = opened[0];
-
-  if (!publicationEntry) throw new Error("No browser is available for publication observation");
-
-  const publicationPage = await publicationEntry.browser.newPage();
-  const publicationEvents = await observePublicationEvents(
-    publicationPage,
-    publicationEntry.eventStreamUrl,
-  );
-
-  publicationPage.on("pageerror", (error) => publicationEntry.errors.push(error.message));
-
-  const publicationClientRequest = publicationPage.waitForRequest((request) =>
-    new URL(request.url()).pathname.endsWith("/client.js"),
-  );
-  const publicationEventRequest = publicationPage.waitForRequest((request) =>
-    new URL(request.url()).pathname.endsWith("/events"),
-  );
-  const publicationEventResponse = publicationPage.waitForResponse(
-    (response) => new URL(response.url()).pathname.endsWith("/events") && response.status() === 200,
-  );
-
-  await publicationPage.goto(applicationUrl);
-
-  await publicationPage.waitForFunction(
-    () => document.querySelector("#version")?.textContent === "first",
-  );
-
-  const [publicationClient, publicationRequest, publicationResponse] = await Promise.all([
-    publicationClientRequest,
-    publicationEventRequest,
-    publicationEventResponse,
-  ]);
-
-  assert.equal(
-    publicationRequest.url(),
-    new URL("./events", publicationClient.url()).href,
-    "Publication observer used its mounted event URL",
-  );
-  const heldEventStreamUrl = publicationEntry.eventStreamUrl;
-
-  if (!heldEventStreamUrl) throw new Error("Browser event stream URL was not captured");
-
-  assert.equal(publicationRequest.url(), heldEventStreamUrl);
-  assert.equal(publicationResponse.url(), publicationRequest.url());
-
-  const applicationOrigin = new URL(applicationUrl).origin;
-  const clientPath = new URL(publicationClient.url()).pathname;
-  const initialPublication = new URL(publicationClient.url()).searchParams
-    .get("publication")
-    ?.slice(0, 64);
-
-  assert.ok(initialPublication, "Publication observer received the initial revision");
-
-  const initialObserverTimeOrigin = await publicationPage.evaluate(() => performance.timeOrigin);
-  const routeDiagnostic =
-    "Route module src/routes/nested/+page.tsx must default-export a component";
-  const invalidRouteOutcome = Promise.race([
-    publicationPage
-      .waitForEvent("console", {
-        predicate: (message) =>
-          message.type() === "error" && message.text().endsWith(routeDiagnostic),
-        timeout: 30000,
-      })
-      .then(() => "rejected"),
-    publicationPage
-      .waitForEvent("pageerror", {
-        predicate: (error) => error.message === routeDiagnostic,
-        timeout: 30000,
-      })
-      .then(() => "published"),
-  ]);
-
-  void invalidRouteOutcome.catch(() => {});
-
-  await writeFile(routePath, "");
-
-  const invalidRouteDisposition = await invalidRouteOutcome;
-  const afterInvalidRoute = await publicationPage.evaluate(() => ({
-    timeOrigin: performance.timeOrigin,
-    version: document.querySelector("#version")?.textContent ?? null,
-  }));
-  const servedDocument = await fetch(applicationUrl, { headers: { accept: "text/html" } });
-
-  assert.equal(servedDocument.status, 200);
-  const servedPublication = (await servedDocument.text()).match(publicationTag)?.[1];
-
-  assert.equal(
-    invalidRouteDisposition,
-    "rejected",
-    "The route without a default reached the browser: " +
-      JSON.stringify({
-        initialPublication,
-        initialObserverTimeOrigin,
-        servedPublication,
-        afterInvalidRoute,
-        routeDiagnostic,
-      }),
-  );
-  assert.equal(
-    servedPublication,
-    initialPublication,
-    "A rejected route edit retains the served revision",
-  );
-  assert.equal(
-    afterInvalidRoute.timeOrigin,
-    initialObserverTimeOrigin,
-    "The browser kept its document",
-  );
-  assert.equal(afterInvalidRoute.version, "first", "The previous route stayed visible");
-
-  /**
-   * @typedef {{
-   *   id: number, kind: "document" | "client", path: string, redirectedFrom?: number,
-   *   publication?: string, status?: number, contentType?: string,
-   *   finished?: boolean, failure?: string
-   * }} ReloadRequest
-   */
-  /** @type {Map<import("playwright").Request, ReloadRequest>} */
-  const reloadRequests = new Map();
-  /** @type {WeakMap<import("playwright").Request, import("playwright").Response>} */
-  const reloadResponses = new WeakMap();
-  let reloadRequestsDropped = 0;
-  let reservedNavigationSeen = false;
-  /** @type {string[]} */
-  const pageErrors = [];
-  let pageErrorsDropped = 0;
-  /** @type {import("playwright").Request | undefined} */
-  let selectedNavigation;
-  let bodyState = "waiting-for-finish";
-  /** @type {string | undefined} */
-  let injectedPublication;
-
-  function readFinishedResponse() {
-    if (!selectedNavigation || bodyState !== "waiting-for-finish") return;
-    if (!reloadRequests.get(selectedNavigation)?.finished) return;
-
-    try {
-      const response = reloadResponses.get(selectedNavigation);
-      const headers = response?.headers();
-      const length = Number(headers?.["content-length"] ?? NaN);
-      const encoding = headers?.["content-encoding"]?.toLowerCase();
-
-      if (
-        !response ||
-        !Number.isSafeInteger(length) ||
-        length <= 0 ||
-        length > documentSampleLimit ||
-        (encoding && encoding !== "identity")
-      ) {
-        bodyState = "size-or-encoding-unavailable";
-        return;
-      }
-
-      bodyState = "reading";
-      void response
-        .body()
-        .then((body) => {
-          if (body.length > documentSampleLimit) {
-            bodyState = "body-over-limit";
-            return;
-          }
-
-          const tag = body.toString("utf8").match(publicationTag);
-
-          injectedPublication = tag?.[1];
-          bodyState = injectedPublication ? "publication-observed" : "publication-tag-absent";
-        })
-        .catch(() => {
-          bodyState = "read-unavailable";
-        });
-    } catch {
-      bodyState = "read-unavailable";
-    }
-  }
-
-  publicationPage.on("pageerror", (error) => {
-    if (pageErrors.length === 8) {
-      pageErrorsDropped++;
-      return;
-    }
-
-    pageErrors.push(error.message.slice(0, 160));
+    return JSON.parse(meta[0].getAttribute("content") ?? "");
   });
-  publicationPage.on("request", (request) => {
-    const url = new URL(request.url());
+}
 
-    if (url.origin !== applicationOrigin) return;
-    const kind =
-      request.isNavigationRequest() && request.resourceType() === "document"
-        ? "document"
-        : url.pathname === clientPath
-          ? "client"
-          : undefined;
-
-    if (!kind) return;
-
-    if (kind === "client") {
-      try {
-        if (request.frame() !== publicationPage.mainFrame()) return;
-      } catch {
-        return;
-      }
-    }
-
-    const reservesSlot =
-      kind === "document" && url.pathname === "/nested" && !reservedNavigationSeen;
-    const limit = reservedNavigationSeen || reservesSlot ? 16 : 15;
-
-    if (reloadRequests.size === limit) {
-      reloadRequestsDropped++;
-      return;
-    }
-
-    if (reservesSlot) reservedNavigationSeen = true;
-    const previous = request.redirectedFrom();
-
-    reloadRequests.set(request, {
-      id: reloadRequests.size + 1,
-      kind,
-      path: url.pathname.slice(0, 120),
-      redirectedFrom: previous ? reloadRequests.get(previous)?.id : undefined,
-      publication:
-        kind === "client" ? url.searchParams.get("publication")?.slice(0, 64) : undefined,
-    });
-  });
-  publicationPage.on("response", (response) => {
-    const request = response.request();
-    const row = reloadRequests.get(request);
-
-    if (!row) return;
-    row.status = response.status();
-    row.contentType = response.headers()["content-type"]?.slice(0, 80);
-    reloadResponses.set(request, response);
-  });
-  publicationPage.on("requestfinished", (request) => {
-    const row = reloadRequests.get(request);
-
-    if (row) row.finished = true;
-    if (request === selectedNavigation) readFinishedResponse();
-  });
-  publicationPage.on("requestfailed", (request) => {
-    const row = reloadRequests.get(request);
-
-    if (row) row.failure = request.failure()?.errorText.slice(0, 120);
-  });
-
-  const publicationDocumentReload = publicationPage.waitForRequest(
+/** @param {Page} page */
+function nextDocument(page) {
+  const reload = page.waitForRequest(
     (request) =>
       request.isNavigationRequest() &&
       request.resourceType() === "document" &&
-      new URL(request.url()).pathname === "/nested",
-    { timeout: 30000 },
+      request.url() === applicationUrl,
+    { timeout: 30_000 },
   );
 
-  await writeFile(routePath, secondPageSource);
+  void reload.catch(() => {});
+  return reload;
+}
 
-  const publishedDocumentRequest = await publicationDocumentReload.catch(async (error) => {
-    if (error instanceof Error && error.name === "TimeoutError") {
-      try {
-        const navigationAtTimeout = {
-          requests: [...reloadRequests.values()].map((row) => ({ ...row })),
-          dropped: reloadRequestsDropped,
-          pageErrors: [...pageErrors],
-          pageErrorsDropped,
-          sse: publicationEvents(),
-        };
-        const signal = AbortSignal.timeout(timeoutSampleMillis);
-        const [routeReadback, currentServed] = await Promise.all([
-          readFile(routePath, { signal })
-            .then((bytes) => ({
-              bytes: bytes.length,
-              sha256: createHash("sha256").update(bytes).digest("hex"),
-              matchesSecond: bytes.equals(Buffer.from(secondPageSource)),
-            }))
-            .catch((reason) => ({ state: "unavailable", error: String(reason).slice(0, 160) })),
-          sampleServedPublication(applicationUrl, signal),
-        ]);
+/** @param {Page} page @param {string} version */
+async function rendered(page, version) {
+  await page.waitForFunction(
+    (expected) => document.querySelector("#version")?.textContent === expected,
+    version,
+    { timeout: 30_000 },
+  );
+}
 
-        markMilestone(
-          "observer-reload-request-timeout " +
-            JSON.stringify({
-              initialPublication,
-              lastGoodPublication: servedPublication,
-              routeReadback,
-              navigationAtTimeout,
-              currentServedAfterTimeout: currentServed,
-            }),
-        );
-      } catch (failure) {
-        markMilestone("observer-reload-request-probe-unavailable " + String(failure).slice(0, 160));
-      }
-    }
+/** @param {Page} page */
+function firstResponse(page) {
+  const response = page.waitForResponse(
+    (reply) => {
+      const url = new URL(reply.url());
 
-    throw error;
+      return url.origin === stream.origin && url.pathname === stream.pathname;
+    },
+    { timeout: 30_000 },
+  );
+
+  void response.catch(() => {});
+  return response;
+}
+
+/** @param {Browser} browser @param {string[]} errors */
+async function publishWhileHeld(browser, errors) {
+  const observer = await browser.newPage();
+
+  observer.on("pageerror", (error) => errors.push(error.message));
+  const attached = firstResponse(observer);
+
+  await observer.goto(applicationUrl);
+  const connection = await attached;
+
+  assert.equal(connection.status(), 200);
+  assertConnection(connection.url());
+  await rendered(observer, "first");
+  const initial = await currentPublication(observer);
+  const origin = await observer.evaluate(() => performance.timeOrigin);
+  const diagnostic = "Route module src/routes/nested/+page.tsx must default-export a component";
+  const rejected = observer.waitForEvent("console", {
+    predicate: (message) => message.type() === "error" && message.text().endsWith(diagnostic),
+    timeout: 30_000,
   });
 
-  assert.equal(publishedDocumentRequest.isNavigationRequest(), true);
+  void rejected.catch(() => {});
+  await writeFile(routePath, "");
+  await rejected;
 
-  selectedNavigation = publishedDocumentRequest;
-  readFinishedResponse();
+  const served = await observer.evaluate(async () => {
+    const response = await fetch(location.href, {
+      headers: { accept: "text/html" },
+      cache: "no-store",
+      signal: AbortSignal.timeout(10_000),
+    });
+
+    if (response.status !== 200) throw new Error("Missing last good development document");
+    const dom = new DOMParser().parseFromString(await response.text(), "text/html");
+
+    return JSON.parse(
+      dom.querySelector('meta[name="hesperia-development-publication"]')?.getAttribute("content") ??
+        "",
+    );
+  });
+
+  assert.deepEqual(served, initial);
+  assert.equal(await observer.evaluate(() => performance.timeOrigin), origin);
+  assert.equal(await observer.locator("#version").textContent(), "first");
+  assert.deepEqual(errors, []);
+  const reload = nextDocument(observer);
+
+  await writeFile(routePath, secondPageSource);
+  await reload;
+  await rendered(observer, "second");
+  const published = await currentPublication(observer);
+
+  assert.notEqual(await observer.evaluate(() => performance.timeOrigin), origin);
+  assert.equal(published.epoch, initial.epoch);
+  assert.equal(published.sequence, initial.sequence + 1);
+  assert.notEqual(published.buildIdentity, initial.buildIdentity);
+  assert.deepEqual(errors, []);
+
+  return { initial, published };
+}
+
+if (mode === "route-css") await runRouteCssNavigation();
+else {
+  /** @type {unknown[]} */
+  const failures = [];
 
   try {
-    await publicationPage.waitForFunction(
-      () => document.querySelector("#version")?.textContent === "second",
-    );
-  } catch (error) {
-    try {
-      const selected = reloadRequests.get(publishedDocumentRequest);
+    for (const engine of [chromium, firefox, webkit]) {
+      const browser = await engine.launch(browserLaunchOptions(engine.name()));
 
-      markMilestone(
-        "observer-reload-response " +
-          JSON.stringify({
-            initialPublication,
-            selected: selected?.id ?? null,
-            dropped: reloadRequestsDropped,
-            requests: [...reloadRequests.values()],
-            pageErrors,
-            pageErrorsDropped,
-            bodyState,
-            injectedPublication,
-          }),
+      /** @type {BrowserEntry} */
+      const entry = { browser, name: engine.name(), errors: [], streamRequests: [] };
+
+      opened.push(entry);
+
+      const page = await browser.newPage();
+
+      entry.page = page;
+
+      page.on("pageerror", (error) => entry.errors.push(error.message));
+
+      const gate = held ? requestGate(engine.name() + " EventSource") : undefined;
+
+      if (gate) {
+        gates.push(gate);
+        await page.route(
+          (url) => url.origin === stream.origin && url.pathname === stream.pathname,
+          async (route) => {
+            try {
+              const href = route.request().url();
+
+              entry.streamRequests.push(href);
+              await gate.hold(href);
+              await route.continue();
+            } catch (error) {
+              entry.errors.push(String(error));
+            }
+          },
+        );
+      }
+
+      const warning = page.waitForEvent("console", {
+        predicate: (message) =>
+          message.type() === "warning" && message.text().includes("unsafeBind"),
+      });
+      const forwarded = page.waitForResponse(
+        (response) =>
+          new URL(response.url()).pathname === "/_hesperia/warnings" &&
+          response.request().method() === "POST" &&
+          Boolean(response.request().postData()?.includes("unsafeBind")),
       );
-      void publicationPage
-        .evaluate(() => ({
-          path: location.pathname.slice(0, 120),
-          readyState: document.readyState,
-          version: document.querySelector("#version")?.textContent?.slice(0, 64) ?? null,
-        }))
-        .then((value) => {
-          markMilestone("observer-reload-dom-after-rejection " + JSON.stringify(value));
-        })
-        .catch(() => {});
-    } catch {}
 
-    throw error;
+      void warning.catch(() => {});
+      void forwarded.catch(() => {});
+      const connected = gate ? undefined : firstResponse(page);
+
+      await page.goto(applicationUrl);
+
+      if (gate) {
+        entry.eventStreamUrl = await gate.waitForRequest();
+        assertConnection(entry.eventStreamUrl);
+      } else if (connected) {
+        const response = await connected;
+
+        assert.equal(
+          response.status(),
+          200,
+          "Legacy authority accepted its EventSource connection",
+        );
+        assertConnection(response.url());
+      }
+
+      await rendered(page, "first");
+
+      assert.match((await warning).text(), /unsafeBind/);
+
+      const response = await forwarded;
+
+      assert.equal(response.status(), 204, "Development server accepted the browser warning");
+
+      assert.match(response.request().postData() ?? "", /unsafeBind/);
+
+      await page.locator("#count").click();
+
+      assert.equal(await page.locator("#count").textContent(), "1");
+
+      await page.evaluate(() => {
+        globalThis.beforeReloadMarker = true;
+      });
+
+      const hasNativeRouteInterception = await page.evaluate(
+        () =>
+          typeof window.navigation?.reload === "function" &&
+          typeof window.NavigateEvent?.prototype?.intercept === "function" &&
+          typeof window.NavigationPrecommitController === "function",
+      );
+
+      await page.evaluate(() => {
+        window.sessionStorage.removeItem("hesperia-dev-reload-ack");
+
+        window.addEventListener(
+          "hesperia:dev-hard-reload",
+          (event) => {
+            window.sessionStorage.setItem(
+              "hesperia-dev-reload-ack",
+              String(event.defaultPrevented),
+            );
+          },
+          { once: true },
+        );
+      });
+
+      entry.hasNativeRouteInterception = hasNativeRouteInterception;
+      entry.initialTimeOrigin = await page.evaluate(() => performance.timeOrigin);
+    }
+
+    const entries = /** @type {Required<BrowserEntry>[]} */ (opened);
+    const change = held ? await publishWhileHeld(entries[0].browser, entries[0].errors) : undefined;
+    const subscriptions = [];
+
+    for (const entry of entries) {
+      if (change) {
+        assert.deepEqual(entry.streamRequests, [entry.eventStreamUrl]);
+        assert.equal(
+          await entry.page.evaluate(() => performance.timeOrigin),
+          entry.initialTimeOrigin,
+        );
+        assert.equal(await entry.page.locator("#version").textContent(), "first");
+        assert.equal(await entry.page.locator("#count").textContent(), "1");
+        assert.deepEqual(await currentPublication(entry.page), change.initial);
+        const response = entry.page.waitForResponse(
+          (reply) => reply.url() === entry.eventStreamUrl,
+          { timeout: 30_000 },
+        );
+
+        void response.catch(() => {});
+        subscriptions.push(response);
+      }
+
+      entry.documentReload = nextDocument(entry.page);
+    }
+
+    if (change) {
+      for (const gate of gates) gate.release();
+
+      for (const subscription of subscriptions) assert.equal((await subscription).status(), 200);
+    } else await writeFile(routePath, secondPageSource);
+
+    for (const entry of entries) {
+      const documentRequest = await entry.documentReload;
+
+      await rendered(entry.page, "second");
+
+      if (change) assert.deepEqual(await currentPublication(entry.page), change.published);
+
+      assert.equal(
+        documentRequest.isNavigationRequest(),
+        true,
+        "Reload issued a navigation request",
+      );
+
+      assert.equal(documentRequest.resourceType(), "document", "Reload requested a document");
+
+      assert.equal(
+        new URL(documentRequest.url()).pathname,
+        "/nested",
+        "Document request retained the deep URL",
+      );
+
+      assert.notEqual(
+        await entry.page.evaluate(() => performance.timeOrigin),
+        entry.initialTimeOrigin,
+        "Reload created a new document performance context",
+      );
+
+      assert.equal(
+        await entry.page.locator("#count").textContent(),
+        "0",
+        "Reload created fresh component state",
+      );
+
+      assert.equal(
+        await entry.page.evaluate(() => globalThis.beforeReloadMarker),
+        undefined,
+        "Reload created a new document environment",
+      );
+
+      assert.equal(new URL(entry.page.url()).pathname, "/nested", "Reload retained the deep URL");
+
+      assert.equal(
+        await entry.page.evaluate(() => sessionStorage.getItem("hesperia-dev-reload-ack")),
+        "false",
+        "No listener canceled the root-bound reload before its final native request",
+      );
+
+      if (entry.name === "chromium")
+        assert.equal(
+          entry.hasNativeRouteInterception,
+          true,
+          "Chromium exercises the runtime bridge",
+        );
+
+      assert.deepEqual(entry.errors, []);
+
+      console.log(
+        entry.name +
+          (held
+            ? " held development subscription recovered"
+            : " development warning and reload verified"),
+      );
+    }
+  } catch (error) {
+    failures.push(error);
+  } finally {
+    for (const gate of gates) gate.close();
+    const closed = await Promise.allSettled(opened.map((entry) => entry.browser.close()));
+
+    for (const result of closed) if (result.status === "rejected") failures.push(result.reason);
   }
 
-  markMilestone("observer-second");
+  if (failures.length)
+    throw new AggregateError(failures, "Development subscription failed: " + mode);
+}
 
-  for (const entry of /** @type {Required<BrowserEntry>[]} */ (opened)) {
-    entry.documentReload = entry.page.waitForRequest(
-      (request) =>
-        request.isNavigationRequest() &&
-        request.resourceType() === "document" &&
-        new URL(request.url()).pathname === "/nested",
-      { timeout: 30000 },
-    );
-    void entry.documentReload.catch(() => {});
+/** @typedef {typeof globalThis & { cssShell?: string[]; cssRouteEffects?: string[]; cssOutcomes?: { destination: string; values: { status: string; kind?: unknown; message?: string }[] }[]; cssRetainedShell?: Element | null; cssRetainedRoute?: Element | null; cssTimeOrigin?: number }} CssNavigationGlobals */
+
+/**
+ * @param {string} label
+ * @returns {{ waitForRequest(): Promise<string>; hold(url: string): Promise<void>; release(): void; close(): void }}
+ */
+function requestGate(label) {
+  /** @type {(url: string) => void} */
+  let notify = () => {};
+  /** @type {() => void} */
+  let release = () => {};
+  /** @type {Promise<void>} */
+  const released = new Promise((resolve) => {
+    release = resolve;
+  });
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let timeout;
+  /** @type {Promise<string>} */
+  const requested = new Promise((resolve) => {
+    notify = resolve;
+  });
+
+  return {
+    async waitForRequest() {
+      try {
+        /** @type {Promise<never>} */
+        const expired = new Promise((_, reject) => {
+          timeout = setTimeout(() => reject(new Error(`No ${label} request`)), 30_000);
+        });
+
+        return await Promise.race([requested, expired]);
+      } finally {
+        clearTimeout(timeout);
+      }
+    },
+    async hold(url) {
+      clearTimeout(timeout);
+
+      notify(url);
+
+      await released;
+    },
+    release,
+    close() {
+      clearTimeout(timeout);
+
+      release();
+    },
+  };
+}
+
+/** @param {Page} page @param {string} currentRoute */
+async function assertReadyShell(page, currentRoute) {
+  assert.equal(await page.locator("#layout-count").isVisible(), true);
+  assert.equal(await page.locator("#layout-count").textContent(), "3");
+  assert.equal(
+    await page.locator("#layout-count").evaluate((node) => getComputedStyle(node).borderTopWidth),
+    "5px",
+  );
+  assert.deepEqual(
+    await page.evaluate(() => {
+      const target = /** @type {CssNavigationGlobals} */ (globalThis);
+
+      return {
+        sameShell: document.querySelector("#layout-count") === target.cssRetainedShell,
+        timeOrigin: performance.timeOrigin === target.cssTimeOrigin,
+        effects: target.cssShell,
+      };
+    }),
+    { sameShell: true, timeOrigin: true, effects: ["initialize", "connect"] },
+  );
+  assert.equal(new URL(page.url()).pathname, currentRoute);
+}
+
+async function runRouteCssNavigation() {
+  for (const engine of [chromium, firefox, webkit]) {
+    const browser = await engine.launch(browserLaunchOptions(engine.name()));
+    const delayed = requestGate("delayed route CSS");
+    const broken = requestGate("broken route CSS");
+
+    try {
+      const page = await browser.newPage();
+      /** @type {string[]} */
+      const errors = [];
+      /** @type {Request[]} */
+      const failedRequests = [];
+      /** @type {Request | undefined} */
+      let abortedRequest;
+      /** @type {unknown[]} */
+      const interceptionErrors = [];
+
+      page.on("pageerror", (error) => errors.push(error.message));
+      page.on("requestfailed", (request) => failedRequests.push(request));
+
+      await page.route("**/*.css", async (route) => {
+        try {
+          const response = await route.fetch();
+          const css = await response.text();
+
+          assert.equal(response.status(), 200);
+
+          if (css.includes("#delayed-route")) await delayed.hold(route.request().url());
+
+          if (css.includes("#broken-route")) {
+            await broken.hold(route.request().url());
+
+            abortedRequest = route.request();
+
+            await route.abort("failed");
+
+            return;
+          }
+
+          await route.fulfill({ response });
+        } catch (error) {
+          interceptionErrors.push(error);
+
+          await route.abort();
+        }
+      });
+
+      await page.goto(applicationUrl);
+      await page.waitForFunction(
+        () =>
+          document.querySelector("#nested-route") !== null &&
+          /** @type {CssNavigationGlobals} */ (globalThis).cssRouteEffects?.join(",") ===
+            "nested:connect",
+      );
+
+      for (let click = 0; click < 3; click++) await page.locator("#layout-count").click();
+
+      await page.evaluate(() => {
+        const target = /** @type {CssNavigationGlobals} */ (globalThis);
+
+        target.cssRetainedShell = document.querySelector("#layout-count");
+        target.cssRetainedRoute = document.querySelector("#nested-route");
+        target.cssTimeOrigin = performance.timeOrigin;
+      });
+
+      await page.locator("#navigate-delayed").click();
+      const delayedUrl = await delayed.waitForRequest();
+
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)));
+      await assertReadyShell(page, "/nested");
+
+      assert.equal(await page.locator("#delayed-route").isVisible(), false);
+      assert.equal(
+        await page.evaluate(() =>
+          /** @type {CssNavigationGlobals} */ (globalThis).cssRouteEffects?.includes(
+            "delayed:connect",
+          ),
+        ),
+        false,
+      );
+      assert.equal(await page.locator("#navigation-outcome").textContent(), "pending");
+
+      delayed.release();
+
+      await page.waitForFunction(
+        () =>
+          document.querySelector("#delayed-route") !== null &&
+          document.querySelector("#navigation-outcome")?.textContent === "fulfilled:fulfilled",
+      );
+      await assertReadyShell(page, "/delayed");
+      assert.equal(
+        await page.evaluate(
+          () =>
+            /** @type {CssNavigationGlobals} */ (globalThis).cssRouteEffects?.filter(
+              (event) => event === "delayed:connect",
+            ).length,
+        ),
+        1,
+      );
+      assert.equal(
+        await page.locator("#delayed-route").evaluate((node) => getComputedStyle(node).color),
+        "rgb(20, 40, 210)",
+      );
+      assert.equal(
+        await page.evaluate(
+          (url) =>
+            Array.from(document.head.querySelectorAll("link")).some(
+              (link) =>
+                link.href === url &&
+                link.sheet !== null &&
+                !link.disabled &&
+                link.media !== "not all",
+            ),
+          delayedUrl,
+        ),
+        true,
+      );
+
+      await page.locator("#delayed-count").click();
+      await page.locator("#delayed-count").click();
+      await page.evaluate(() => {
+        /** @type {CssNavigationGlobals} */ (globalThis).cssRetainedRoute =
+          document.querySelector("#delayed-route");
+      });
+
+      const historyBefore = await page.evaluate(() => history.length);
+
+      await page.locator("#navigate-broken").click();
+      const brokenUrl = await broken.waitForRequest();
+
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)));
+      await assertReadyShell(page, "/delayed");
+      assert.equal(await page.locator("#broken-route").isVisible(), false);
+
+      assert.equal(
+        await page.evaluate(() =>
+          /** @type {CssNavigationGlobals} */ (globalThis).cssRouteEffects?.includes(
+            "broken:connect",
+          ),
+        ),
+        false,
+      );
+
+      const requestFailed = page.waitForEvent("requestfailed", {
+        predicate: (request) => request.url() === brokenUrl,
+      });
+
+      void requestFailed.catch(() => {});
+
+      broken.release();
+
+      assert.equal(await requestFailed, abortedRequest);
+
+      await page.waitForFunction(
+        () => document.querySelector("#navigation-outcome")?.textContent === "rejected:rejected",
+      );
+      await assertReadyShell(page, "/delayed");
+
+      assert.equal(await page.locator("#delayed-count").textContent(), "2");
+      assert.equal(
+        await page.locator("#delayed-route").evaluate((node) => getComputedStyle(node).color),
+        "rgb(20, 40, 210)",
+      );
+      assert.equal(await page.locator("#broken-route").count(), 0);
+      assert.equal(await page.evaluate(() => history.length), historyBefore);
+      assert.equal(
+        await page.evaluate(
+          () =>
+            document.querySelector("#delayed-route") ===
+            /** @type {CssNavigationGlobals} */ (globalThis).cssRetainedRoute,
+        ),
+        true,
+      );
+      assert.equal(
+        await page.evaluate(() =>
+          /** @type {CssNavigationGlobals} */ (globalThis).cssRouteEffects?.includes(
+            "broken:connect",
+          ),
+        ),
+        false,
+      );
+      const rejected = await page.evaluate(() =>
+        /** @type {CssNavigationGlobals} */ (globalThis).cssOutcomes?.at(-1),
+      );
+
+      assert.equal(rejected?.destination, "/broken");
+      assert.equal(rejected?.values.length, 2);
+
+      for (const value of rejected?.values ?? []) {
+        assert.equal(value.status, "rejected");
+        assert.equal(value.kind, "stylesheet-load");
+        assert.match(value.message ?? "", /Stylesheet.*failed to load/u);
+      }
+
+      assert.equal(
+        await page.evaluate(
+          (url) =>
+            Array.from(document.head.querySelectorAll("link")).filter((link) => link.href === url)
+              .length,
+          brokenUrl,
+        ),
+        0,
+      );
+      assert.ok(abortedRequest);
+
+      await page.locator("#navigate-recovered").click();
+      await page.waitForFunction(
+        () =>
+          document.querySelector("#recovered-route") !== null &&
+          document.querySelector("#navigation-outcome")?.textContent === "fulfilled:fulfilled",
+      );
+      await assertReadyShell(page, "/recovered");
+      assert.equal(
+        await page.evaluate(
+          () =>
+            /** @type {CssNavigationGlobals} */ (globalThis).cssRouteEffects?.filter(
+              (event) => event === "recovered:connect",
+            ).length,
+        ),
+        1,
+      );
+      assert.equal(
+        await page.evaluate(() =>
+          /** @type {CssNavigationGlobals} */ (globalThis).cssRouteEffects?.includes(
+            "broken:connect",
+          ),
+        ),
+        false,
+      );
+      assert.equal(
+        await page.locator("#recovered-route").evaluate((node) => getComputedStyle(node).color),
+        "rgb(20, 150, 40)",
+      );
+      await page.locator("#layout-count").click();
+      assert.equal(await page.locator("#layout-count").textContent(), "4");
+      assert.deepEqual(failedRequests, [abortedRequest]);
+      assert.deepEqual(errors, []);
+      assert.deepEqual(interceptionErrors, []);
+
+      console.log(engine.name() + " route CSS wait, failure and recovery verified");
+    } finally {
+      delayed.close();
+      broken.close();
+
+      await browser.close();
+    }
   }
-
-  markMilestone("waits-armed");
-
-  for (const releaseEventStream of releaseEventStreams) releaseEventStream();
-  eventStreamsReleased = true;
-
-  markMilestone("gate-release");
-
-  for (const entry of /** @type {Required<BrowserEntry>[]} */ (opened)) {
-    const documentRequest = await entry.documentReload;
-
-    await entry.page.waitForFunction(
-      () => document.querySelector("#version")?.textContent === "second",
-      null,
-      { timeout: 30000 },
-    );
-
-    assert.equal(documentRequest.isNavigationRequest(), true, "Reload issued a navigation request");
-
-    assert.equal(documentRequest.resourceType(), "document", "Reload requested a document");
-
-    assert.equal(
-      new URL(documentRequest.url()).pathname,
-      "/nested",
-      "Document request retained the deep URL",
-    );
-
-    assert.notEqual(
-      await entry.page.evaluate(() => performance.timeOrigin),
-      entry.initialTimeOrigin,
-      "Reload created a new document performance context",
-    );
-
-    assert.equal(
-      await entry.page.locator("#count").textContent(),
-      "0",
-      "Reload created fresh component state",
-    );
-
-    assert.equal(
-      await entry.page.evaluate(() => globalThis.beforeReloadMarker),
-      undefined,
-      "Reload created a new document environment",
-    );
-
-    assert.equal(new URL(entry.page.url()).pathname, "/nested", "Reload retained the deep URL");
-
-    assert.equal(
-      await entry.page.evaluate(() => sessionStorage.getItem("hesperia-dev-reload-ack")),
-      String(entry.hasNativeRouteInterception),
-      "The dev runtime acknowledged hard reload only when its native route bridge was available",
-    );
-
-    if (entry.name === "chromium")
-      assert.equal(entry.hasNativeRouteInterception, true, "Chromium exercises the runtime bridge");
-
-    assert.deepEqual(entry.errors, []);
-
-    console.log(entry.name + " development warning and reload verified");
-  }
-} finally {
-  if (!eventStreamsReleased) {
-    for (const releaseEventStream of releaseEventStreams) releaseEventStream();
-
-    markMilestone("cleanup-gate-release");
-  }
-
-  await Promise.all(opened.map((entry) => entry.browser.close()));
 }

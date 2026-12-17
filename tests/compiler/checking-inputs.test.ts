@@ -1,23 +1,204 @@
+import { decodedMappings, TraceMap } from "@jridgewell/trace-mapping";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { fileNameToDocumentURI } from "typescript/unstable/async";
+import {
+  analyzeBrowserCapabilities,
+  readAuthoredStartupUseSite,
+  readFinalManagedNativeProducerUseSite,
+} from "../../packages/compiler/src/capability-analysis.ts";
+import {
+  analyzeModule,
+  emitAnalysis,
+  matchesStartupNormalization,
+  readEmittedAnalysisReferenceSource,
+} from "../../packages/compiler/src/compilation.ts";
+import {
+  matchesMappedBootstrapEdge,
+  observedStartupToken,
+  sameManagedFinalBytesSelection,
+  snapshotManagedWorkerResourceInput,
+} from "../../packages/compiler/src/compatible-plan.ts";
+import {
+  developmentStartupSource,
+  readDevelopmentStartupReferenceSource,
+} from "../../packages/tooling/src/startup.ts";
+import { checkedDataEncoding } from "../../packages/compiler/src/checked-emission.ts";
 import { CheckingInputSnapshot } from "../../packages/compiler/src/checking-inputs.ts";
+import {
+  captureBrowserModuleBindings,
+  checkProjectModules,
+  isCheckingSessionActive,
+  openCheckingProject,
+  readIssuedBrowserModuleBindings,
+  type BrowserModuleBindingsCapture,
+} from "../../packages/compiler/src/checking.ts";
 import {
   checkedAnalysisOrigin,
   checkedSourceOrigin,
 } from "../../packages/compiler/src/checking-origin.ts";
-import { checkProjectModules, openCheckingProject } from "../../packages/compiler/src/checking.ts";
 import { ModuleResolver } from "../../packages/compiler/src/module-resolution.ts";
+import { generatePageDeclarations } from "../../packages/compiler/src/page-types.ts";
 import { emitCheckingSession } from "../../packages/compiler/src/project-compilation.ts";
 import {
+  captureStructuralEvidence,
+  createStructuralTypeCapture,
+  deferredProjectTypingEvidence,
+  finalizeCheckingSessionTypingInputCapturePair,
+  finalizeDeferredProjectTypingEvidence,
+  inspectBrowserCompilationResolution,
+  issuedNativeMarkupContextEvidence,
   issuedProjectTypingEvidence,
+  readBrowserCompilationResolution,
+  readLiveTypingInputCapture,
   registerMappedProjectCompilation,
   requestTypingEvidenceCapture,
+  retainBrowserModuleBindings,
 } from "../../packages/compiler/src/typing-inputs.ts";
 import { normalizeFilename } from "../../packages/compiler/src/utils.ts";
+
+async function openEvidenceSnapshot(root: string) {
+  const session = await openCheckingProject(
+    [{ filename: join(root, "entry.ts"), source: "export const value = 1;" }],
+    requestTypingEvidenceCapture({ root }),
+  );
+  const origin = checkedSourceOrigin(session, session.result);
+  const initialLive = readLiveTypingInputCapture(session);
+
+  if (!origin || !initialLive) {
+    await session.dispose();
+
+    throw new Error("Checking session did not retain an authentic live typing-input capture");
+  }
+
+  return { session, snapshot: origin.inputSnapshot, initialLive };
+}
+
+function currentLiveTypingInput(session: Awaited<ReturnType<typeof openCheckingProject>>) {
+  const live = readLiveTypingInputCapture(session);
+
+  if (!live) throw new Error("Checking session lost its live typing-input capture");
+
+  return live;
+}
+
+test("structural reads across files preserve signature positions, predicates and index types", async () => {
+  const root = join(import.meta.dir, "../..");
+  const filename = join(root, "markup-filter.ts");
+  const source = `export interface Filter {
+  (value: unknown, format: "short" | "long"): value is string;
+  <T extends number, U>(value: T, fallback: U): U;
+  readonly [key: string]: boolean;
+}
+export declare const filter: Filter;
+export declare const scalar: number;`;
+  const consumer = join(root, "markup-consumer.ts");
+  const nestedSource = `import type { Filter } from "./markup-filter";
+export interface Options { readonly check: Filter }
+export declare const options: Options;`;
+  const session = await openCheckingProject(
+    [
+      { filename, source },
+      { filename: consumer, source: nestedSource },
+    ],
+    { root },
+  );
+  let disposal: Promise<void> | undefined;
+
+  try {
+    expect(session.result.diagnostics).toEqual([]);
+    const project = session.project;
+
+    if (!project) throw new Error("Missing filter project");
+
+    const file = await project.program.getSourceFile(filename);
+
+    if (!file) throw new Error("Missing filter source");
+
+    const type = await project.checker.getTypeAtPosition(
+      { uri: fileNameToDocumentURI(filename) },
+      file.text.indexOf("filter:"),
+    );
+
+    if (!type) throw new Error("Missing filter type");
+
+    const direct = await captureStructuralEvidence(project, type);
+    const capture = createStructuralTypeCapture(project, () => isCheckingSessionActive(session));
+    const first = await capture(type);
+
+    expect(first).toStrictEqual(direct);
+    expect(await capture(type)).toStrictEqual(direct);
+
+    if (first.kind !== "structural" || first.shape.kind !== "reference")
+      throw new Error("Missing structural filter shape");
+
+    const { calls, indexes } = first.shape.surface;
+
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toMatchObject({
+      parameters: [{ type: { name: "unknown" } }, { type: { kind: "union" } }],
+      predicate: { parameterIndex: 0, type: { name: "string" } },
+    });
+    expect(calls[1]?.typeParameters[0]).toMatchObject({ constraint: { name: "number" } });
+    expect(calls[1]?.typeParameters[1]).not.toHaveProperty("constraint");
+    expect(calls[1]).not.toHaveProperty("predicate");
+    expect(indexes).toMatchObject([
+      { key: { name: "string" }, type: { name: "boolean" }, readonly: true },
+    ]);
+
+    const nested = await project.checker.getTypeAtPosition(
+      { uri: fileNameToDocumentURI(consumer) },
+      nestedSource.indexOf("options:"),
+    );
+
+    if (!nested) throw new Error("Missing consumer type");
+    const second = await capture(nested);
+
+    expect(second).toStrictEqual(await captureStructuralEvidence(project, nested));
+
+    if (second.kind !== "structural" || second.shape.kind !== "reference")
+      throw new Error("Missing structural consumer shape");
+
+    const [member] = second.shape.surface.properties;
+
+    expect(member?.name).toBe("check");
+    if (member?.type.kind !== "reference") throw new Error("Missing nested Filter identity");
+    expect(member.type.declarations).toStrictEqual(first.shape.declarations);
+    expect(member.type.surface.calls[0]?.predicate?.parameterIndex).toBe(0);
+    expect(await capture(type)).toStrictEqual(direct);
+
+    const scalar = await project.checker.getTypeAtPosition(
+      { uri: fileNameToDocumentURI(filename) },
+      file.text.indexOf("scalar:"),
+    );
+
+    if (!scalar) throw new Error("Missing scalar type");
+
+    expect(await capture(scalar)).toMatchObject({
+      kind: "structural",
+      shape: { kind: "primitive", name: "number" },
+    });
+
+    const pending = capture(scalar);
+
+    disposal = session.dispose();
+
+    await disposal;
+
+    const stale = { kind: "unproved", reason: "checker-error" } as const;
+
+    expect(await pending).toStrictEqual(stale);
+    expect(await capture(scalar)).toStrictEqual(stale);
+    expect(await capture(type)).toStrictEqual(stale);
+    expect(await capture(nested)).toStrictEqual(stale);
+  } finally {
+    await (disposal ?? session.dispose());
+  }
+});
 
 test("typing evidence stays tied to the actual emitted module population", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-typing-evidence-"));
@@ -47,17 +228,21 @@ test("typing evidence stays tied to the actual emitted module population", async
     expect(evidence).toMatchObject({
       state: "sealed",
       captureState: "incomplete-capture",
-      projectPolicy: { kind: "unproved" },
+      staticProjectPolicy: { kind: "unproved", reason: "missing-policy" },
       modulePopulationJoin: true,
     });
     expect(evidence?.modules.map((item) => item.filename)).toEqual([filename]);
-    expect(evidence?.unavailableTypeLocations).toContain("component-props");
+    expect(evidence?.modules[0]?.components).toStrictEqual([]);
 
     const modules = compilation.modules as Map<string, NonNullable<typeof emitted>>;
 
-    modules.delete(filename);
-    expect(issuedProjectTypingEvidence(compilation)).toBeUndefined();
-    modules.set(filename, emitted!);
+    try {
+      modules.delete(filename);
+      expect(issuedProjectTypingEvidence(compilation)).toBeUndefined();
+    } finally {
+      modules.set(filename, emitted!);
+    }
+
     expect(issuedProjectTypingEvidence(compilation)).toBe(evidence);
 
     const originalCode = emitted!.code;
@@ -71,6 +256,7 @@ test("typing evidence stays tied to the actual emitted module population", async
 
     expect(issuedProjectTypingEvidence(compilation)).toBe(evidence);
 
+    const mappedDiagnostics = [...emitted!.diagnostics];
     const mapped = {
       ...compilation,
       checking: {
@@ -80,14 +266,21 @@ test("typing evidence stays tied to the actual emitted module population", async
           diagnostics: [...module.diagnostics],
         })),
       },
-      modules: new Map(
-        [...compilation.modules].map(
-          ([name, result]) => [name, { ...result, diagnostics: [...result.diagnostics] }] as const,
-        ),
-      ),
+      modules: new Map([[filename, { ...emitted!, diagnostics: mappedDiagnostics }]]),
     };
 
     expect(registerMappedProjectCompilation(compilation, mapped)).toBe(true);
+    expect(issuedProjectTypingEvidence(mapped)).toBe(evidence);
+
+    try {
+      mappedDiagnostics.push({ code: "HES-TEST", severity: "error", message: "changed" });
+
+      expect(issuedProjectTypingEvidence(mapped)).toBeUndefined();
+      expect(issuedProjectTypingEvidence(compilation)).toBe(evidence);
+    } finally {
+      mappedDiagnostics.pop();
+    }
+
     expect(issuedProjectTypingEvidence(mapped)).toBe(evidence);
 
     const forgedCode = {
@@ -132,95 +325,6 @@ test("typing evidence stays tied to the actual emitted module population", async
   } finally {
     await session?.dispose();
     await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("typing evidence retains checked JSX props and marks unsupported types", async () => {
-  const filename = "checked-origin-component.tsx";
-  const source = `import { type Component } from "hesperia";
-export function formatTitle(value: string) {
-  return value.trim();
-}
-export function Page(props: Component.Props<{ title: string; serial: bigint }>) {
-  return <main>{props.title()}</main>;
-}`;
-  const session = await openCheckingProject(
-    [{ filename, source }],
-    requestTypingEvidenceCapture({ root: join(import.meta.dir, "../..") }),
-  );
-
-  try {
-    const checking = session.result;
-    const origin = checkedSourceOrigin(session, checking);
-    const analysis = session.analyses.get(filename);
-    const styleRuntimeModule = "hesperia:style-plan:typed-props";
-    const discovery = emitCheckingSession(session, { browserTarget: true }, "style-discovery");
-
-    expect(discovery.modules.get(filename)?.code).toBeTruthy();
-    expect(discovery.modules.get(filename)?.code).not.toContain(styleRuntimeModule);
-    expect(issuedProjectTypingEvidence(discovery)).toBeUndefined();
-
-    const compilation = emitCheckingSession(session, {
-      browserTarget: true,
-      styleRuntimeModule,
-      styledEntryIds: new Set([filename]),
-    });
-    const evidence = issuedProjectTypingEvidence(compilation);
-    const sourceDigest = `sha256-${createHash("sha256").update(source).digest("hex")}`;
-
-    expect(checking.diagnostics.filter((item) => item.severity === "error")).toEqual([]);
-    expect(analysis?.componentProps?.diagnostics).toEqual([]);
-    expect(Object.keys(analysis?.componentProps?.byParameterStart ?? {})).toHaveLength(1);
-    expect(origin?.analyses.get(filename)?.analysis).toBe(analysis);
-    expect(analysis && checkedAnalysisOrigin(analysis)?.origin).toBe(origin);
-    expect(origin?.project).toBe(session.project);
-    expect(origin?.population).toHaveLength(1);
-    expect(origin?.population[0]).toMatchObject({ filename, source, sourceDigest });
-    expect(compilation.modules.get(filename)?.code).toContain(styleRuntimeModule);
-    expect(evidence).toMatchObject({
-      state: "sealed",
-      captureState: "incomplete-capture",
-      checkingResultJoin: true,
-      analysisJoin: true,
-      modulePopulationJoin: true,
-    });
-    expect(evidence?.unavailableTypeLocations).toContain("component-props");
-    expect(evidence?.modules.map((item) => item.filename)).toEqual([filename]);
-    const moduleEvidence = evidence?.modules[0];
-
-    expect(moduleEvidence?.sourceDigest).toBe(sourceDigest);
-    expect(moduleEvidence?.sourceJoin).toBe(true);
-    expect(moduleEvidence?.components).toHaveLength(1);
-    const component = moduleEvidence?.components[0];
-
-    expect(component?.emittedComponentJoin).toBe("matched");
-    expect(component?.parameterStart).toBe(source.indexOf("props: Component"));
-    expect(component?.props).toMatchObject({
-      kind: "props",
-      entries: [
-        {
-          name: "serial",
-          category: "value",
-          optional: false,
-          mappedType: { kind: "unproved", reason: "unsupported-type" },
-        },
-        {
-          name: "title",
-          category: "value",
-          optional: false,
-          mappedType: {
-            kind: "structural",
-            schema: 1,
-            algorithm: "ts-shape-v1",
-            shape: { kind: "primitive", name: "string" },
-          },
-        },
-      ],
-    });
-
-    expect(issuedProjectTypingEvidence(emitCheckingSession(session))).toBeUndefined();
-  } finally {
-    await session.dispose();
   }
 });
 
@@ -419,265 +523,6 @@ export function Page(props: Component.Props<{
   }
 }, 120_000);
 
-async function captureAuthoredPropEvidence(filename: string, source: string) {
-  const session = await openCheckingProject(
-    [{ filename, source }],
-    requestTypingEvidenceCapture({ root: join(import.meta.dir, "../..") }),
-  );
-
-  try {
-    const compilation = emitCheckingSession(session);
-    const evidence = issuedProjectTypingEvidence(compilation);
-    const module = evidence?.modules.find((item) => item.filename === filename);
-
-    if (!evidence || !module) throw new Error("Expected issued evidence for the authored module");
-
-    return { diagnostics: compilation.checking.diagnostics, evidence, module };
-  } finally {
-    await session.dispose();
-  }
-}
-
-test("typing evidence preserves correlated indexed and conditional callback types", async () => {
-  const source = `import type { Component } from "hesperia";
-type Catalog = { title: string; count: number };
-type Select = <K extends keyof Catalog>(key: K, value: Catalog[K]) => K extends "title" ? \`title:\${string}\` : \`count:\${number}\`;
-export function Page(props: Component.Props<{ select: Select }>) {
-  return <main>{props.select("title", "ok")}</main>;
-}`;
-  const valid = await captureAuthoredPropEvidence("checked-indexed-callback.tsx", source);
-
-  expect(valid.diagnostics.filter((item) => item.severity === "error")).toEqual([]);
-  expect(valid.module.sourceJoin).toBe(true);
-  const component = valid.module.components.find(
-    (item) => item.parameterStart === source.indexOf("props: Component"),
-  );
-
-  expect(component?.emittedComponentJoin).toBe("matched");
-
-  if (component?.props.kind !== "props") throw new Error("Expected checked callback props");
-
-  const select = component.props.entries.find((item) => item.name === "select");
-
-  expect(select).toMatchObject({
-    name: "select",
-    category: "callback",
-    mappedType: { kind: "structural" },
-  });
-
-  if (select?.mappedType.kind !== "structural" || select.mappedType.shape.kind !== "reference")
-    throw new Error("Expected a checked callback reference");
-
-  const calls = select.mappedType.shape.surface.calls;
-
-  expect(calls).toHaveLength(1);
-  const signature = calls[0]!;
-  const typeParameter = signature.typeParameters[0];
-  const key = signature.parameters[0]?.type;
-  const value = signature.parameters[1]?.type;
-  const result = signature.returns;
-
-  expect(typeParameter).toMatchObject({
-    kind: "type-parameter",
-    constraint: {
-      kind: "union",
-      types: expect.arrayContaining([
-        { kind: "literal", base: "string", value: "title" },
-        { kind: "literal", base: "string", value: "count" },
-      ]),
-    },
-  });
-  expect(value).toMatchObject({ kind: "indexed-access", index: { kind: "type-parameter" } });
-  expect(result).toMatchObject({
-    kind: "conditional",
-    extends: { kind: "literal", base: "string", value: "title" },
-    whenTrue: {
-      kind: "template-literal",
-      texts: ["title:", ""],
-      types: [{ kind: "primitive", name: "string" }],
-    },
-    whenFalse: {
-      kind: "template-literal",
-      texts: ["count:", ""],
-      types: [{ kind: "primitive", name: "number" }],
-    },
-  });
-
-  if (
-    typeParameter?.kind !== "type-parameter" ||
-    key?.kind !== "type-parameter" ||
-    value?.kind !== "indexed-access" ||
-    value.index.kind !== "type-parameter" ||
-    result.kind !== "conditional" ||
-    result.check.kind !== "type-parameter"
-  )
-    throw new Error("Expected a correlated generic callback");
-
-  expect(key.identity).toBe(typeParameter.identity);
-  expect(value.index.identity).toBe(typeParameter.identity);
-  expect(result.check.identity).toBe(typeParameter.identity);
-
-  const invalid = await captureAuthoredPropEvidence(
-    "invalid-indexed-callback.tsx",
-    source.replace('props.select("title", "ok")', 'props.select("title", 1)'),
-  );
-
-  expect(
-    invalid.diagnostics.some((item) => item.code === "TS2345" && item.severity === "error"),
-  ).toBe(true);
-  expect(invalid.evidence.checkingHasErrors).toBe(true);
-  expect(invalid.module.sourceJoin).toBe(false);
-}, 120_000);
-
-test("typing evidence retains intrinsic string mapping and its generic parameter", async () => {
-  const source = `import type { Component } from "hesperia";
-type Upper = <T extends string>(value: T) => Uppercase<T>;
-export function Page(props: Component.Props<{ upper: Upper }>) {
-  return <main>{props.upper("ok")}</main>;
-}`;
-  const result = await captureAuthoredPropEvidence("checked-string-mapping.tsx", source);
-
-  expect(result.diagnostics.filter((item) => item.severity === "error")).toEqual([]);
-  expect(result.module.sourceJoin).toBe(true);
-  const component = result.module.components.find(
-    (item) => item.parameterStart === source.indexOf("props: Component"),
-  );
-
-  expect(component?.emittedComponentJoin).toBe("matched");
-
-  if (component?.props.kind !== "props") throw new Error("Expected checked string-mapping props");
-
-  const upper = component.props.entries.find((item) => item.name === "upper")?.mappedType;
-
-  if (upper?.kind !== "structural" || upper.shape.kind !== "reference")
-    throw new Error("Expected a checked intrinsic string-mapping callback");
-
-  expect(upper.shape.surface.calls).toHaveLength(1);
-  const upperCall = upper.shape.surface.calls[0]!;
-  const upperParameter = upperCall.typeParameters[0];
-  const upperReturn = upperCall.returns;
-
-  expect(upperParameter).toMatchObject({
-    kind: "type-parameter",
-    constraint: { kind: "primitive", name: "string" },
-  });
-  expect(upperReturn).toMatchObject({ kind: "string-mapping", operation: "Uppercase" });
-
-  if (
-    upperParameter?.kind !== "type-parameter" ||
-    upperReturn.kind !== "string-mapping" ||
-    upperReturn.target.kind !== "type-parameter"
-  )
-    throw new Error("Expected the intrinsic mapping to retain its type parameter");
-
-  expect(upperReturn.target.identity).toBe(upperParameter.identity);
-}, 120_000);
-
-test("typing evidence refuses unbound array and tuple surfaces", async () => {
-  const source = `import type { Component } from "hesperia";
-type Pair = readonly [label: string, count?: number];
-export function Page(props: Component.Props<{ pair: Pair; values: readonly string[] }>) {
-  return <main>{props.pair()[0]} {props.values()[0]}</main>;
-}`;
-  const result = await captureAuthoredPropEvidence("checked-collection-props.tsx", source);
-
-  expect(result.diagnostics.filter((item) => item.severity === "error")).toEqual([]);
-  expect(result.module.sourceJoin).toBe(true);
-  const component = result.module.components.find(
-    (item) => item.parameterStart === source.indexOf("props: Component"),
-  );
-
-  expect(component?.emittedComponentJoin).toBe("matched");
-
-  if (component?.props.kind !== "props") throw new Error("Expected checked collection props");
-
-  expect(component.props.entries.find((item) => item.name === "pair")?.mappedType).toEqual({
-    kind: "unproved",
-    reason: "free-instantiation",
-  });
-  expect(component.props.entries.find((item) => item.name === "values")?.mappedType).toEqual({
-    kind: "unproved",
-    reason: "free-instantiation",
-  });
-}, 120_000);
-
-test("typing evidence distinguishes the intrinsic iterator from a local symbol", async () => {
-  const genuine = await captureAuthoredPropEvidence(
-    "checked-intrinsic-iterator.tsx",
-    `import type { Component } from "hesperia";
-interface Sequence { [Symbol.iterator](): { next(): { value: string; done: boolean } } }
-export function Page(props: Component.Props<{ item: Sequence }>) { return <span>{props.item().toString()}</span>; }`,
-  );
-  const lookalike = await captureAuthoredPropEvidence(
-    "checked-local-iterator.tsx",
-    `import type { Component } from "hesperia";
-declare const token: unique symbol;
-const Symbol = { iterator: token } as const;
-interface Sequence { [Symbol.iterator](): string }
-export function Page(props: Component.Props<{ item: Sequence }>) { return <span>{props.item().toString()}</span>; }`,
-  );
-
-  for (const result of [genuine, lookalike]) {
-    expect(result.diagnostics.filter((item) => item.severity === "error")).toEqual([]);
-    expect(result.module.sourceJoin).toBe(true);
-    expect(result.module.components[0]?.emittedComponentJoin).toBe("matched");
-  }
-
-  const genuineProps = genuine.module.components[0]?.props;
-  const localProps = lookalike.module.components[0]?.props;
-
-  if (genuineProps?.kind !== "props" || localProps?.kind !== "props")
-    throw new Error("Expected checked iterator props");
-
-  const genuineType = genuineProps.entries.find((item) => item.name === "item")?.mappedType;
-
-  expect(genuineType).toMatchObject({ kind: "structural", shape: { kind: "reference" } });
-
-  if (genuineType?.kind !== "structural" || genuineType.shape.kind !== "reference")
-    throw new Error("Expected the intrinsic iterator reference");
-
-  expect(
-    genuineType.shape.surface.properties.some((item) => item.name === "[Symbol.iterator]"),
-  ).toBe(true);
-  expect(localProps.entries.find((item) => item.name === "item")?.mappedType).toEqual({
-    kind: "unproved",
-    reason: "symbol-origin",
-  });
-}, 120_000);
-
-test("typing evidence refuses to join a component whose JSX props fail checking", async () => {
-  const source = `import type { Component } from "hesperia";
-function View(props: Component.Props<{ label: string }>) { return <span>{props.label()}</span>; }
-export function App() { return <View label={12} />; }`;
-  const invalid = await captureAuthoredPropEvidence("invalid-component-props.tsx", source);
-
-  expect(
-    invalid.diagnostics.some((item) => item.code === "TS2769" && item.severity === "error"),
-  ).toBe(true);
-  expect(invalid.evidence.checkingHasErrors).toBe(true);
-  expect(invalid.module.sourceJoin).toBe(false);
-  expect(invalid.module.emittedModuleAvailable).toBe(false);
-  expect(invalid.module.components).toHaveLength(1);
-  expect(invalid.module.components[0]).toMatchObject({
-    emittedComponentJoin: "ambiguous",
-    props: { kind: "unproved", reason: "ambiguous-join" },
-  });
-
-  const valid = await captureAuthoredPropEvidence(
-    "valid-component-props.tsx",
-    source.replace("label={12}", 'label={"checked"}'),
-  );
-
-  expect(valid.diagnostics).toEqual([]);
-  expect(valid.module.sourceJoin).toBe(true);
-  expect(valid.module.emittedModuleAvailable).toBe(true);
-  expect(valid.module.components).toHaveLength(1);
-  expect(valid.module.components[0]).toMatchObject({
-    emittedComponentJoin: "matched",
-    props: { kind: "props" },
-  });
-}, 120_000);
-
 test("typing evidence rejects inconsistent mapped checking diagnostics", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-typing-diagnostics-"));
   const filename = join(root, "entry.ts");
@@ -693,6 +538,7 @@ test("typing evidence rejects inconsistent mapped checking diagnostics", async (
 
     expect(checkedSourceOrigin(session, checking)).toBeUndefined();
     expect(analysis && checkedAnalysisOrigin(analysis)).toBeUndefined();
+    expect(readLiveTypingInputCapture(session)).toBeUndefined();
     const compilation = emitCheckingSession(session);
     const evidence = issuedProjectTypingEvidence(compilation);
 
@@ -707,6 +553,11 @@ test("typing evidence rejects inconsistent mapped checking diagnostics", async (
       sourceJoin: false,
       emittedModuleAvailable: false,
     });
+
+    expect(evidence?.queryCapsules).toBeUndefined();
+    expect(evidence?.browserModuleBindings).toBeUndefined();
+    expect(evidence?.staticProjectPolicy.kind).toBe("unproved");
+    expect(issuedProjectTypingEvidence(emitCheckingSession(session))).toBeUndefined();
 
     const checked = compilation.checking.modules.map((module) => ({
       ...module,
@@ -724,6 +575,8 @@ test("typing evidence rejects inconsistent mapped checking diagnostics", async (
 
     expect(registerMappedProjectCompilation(compilation, mapped)).toBe(true);
     expect(issuedProjectTypingEvidence(mapped)).toBe(evidence);
+
+    expect(checkedSourceOrigin(session, mapped.checking)).toBeUndefined();
 
     const inconsistent = {
       ...mapped,
@@ -762,12 +615,10 @@ export function Page(props: Component.Props<{ title: string; serial: bigint }>) 
     const checking = session.result;
     const origin = checkedSourceOrigin(session, checking);
     const analysis = session.analyses.get(filename);
-    const compilation = emitCheckingSession(session);
-    const evidence = issuedProjectTypingEvidence(compilation);
-    const inventory = evidence?.environment.sourceFiles;
+    const inventory = currentLiveTypingInput(session).environment.sourceFiles;
     const program = session.project?.program;
 
-    if (!program || !inventory) throw new Error("Expected the checked Program and its inventory");
+    if (!program) throw new Error("Expected the original checked Program");
 
     const names = await program.getSourceFileNames();
 
@@ -793,17 +644,49 @@ export function Page(props: Component.Props<{ title: string; serial: bigint }>) 
       expect(Object.isFrozen(entry)).toBe(true);
     }
 
+    const styleRuntimeModule = "hesperia:style-plan:typed-props";
+    const discovery = emitCheckingSession(session, {
+      browserTarget: true,
+      deferTypingEvidenceCapture: true,
+    });
+
+    expect(discovery.modules.get(filename)?.code).toBeTruthy();
+    expect(discovery.modules.get(filename)?.code).not.toContain(styleRuntimeModule);
+    expect(issuedProjectTypingEvidence(discovery)).toBeUndefined();
+    expect(deferredProjectTypingEvidence(discovery)).toBeUndefined();
+
+    const compilation = emitCheckingSession(session, {
+      browserTarget: true,
+      styleRuntimeModule,
+      styledEntryIds: new Set([filename]),
+      deferTypingEvidenceCapture: true,
+      captureDeferredTypingEvidence: true,
+    });
+    const deferred = deferredProjectTypingEvidence(compilation);
+    const mapped = { ...compilation, modules: new Map(compilation.modules) };
+
+    expect(issuedProjectTypingEvidence(compilation)).toBeUndefined();
+    if (!deferred) throw new Error("The styled output did not retain its deferred capture");
+
+    expect(registerMappedProjectCompilation(compilation, mapped)).toBe(true);
+    expect(issuedProjectTypingEvidence(mapped)).toBeUndefined();
+    expect(finalizeDeferredProjectTypingEvidence(deferred, mapped)).toBe(true);
+    expect(finalizeDeferredProjectTypingEvidence(deferred, mapped)).toBe(false);
+    expect(issuedProjectTypingEvidence(mapped)).toBe(issuedProjectTypingEvidence(compilation));
+    expect(issuedProjectTypingEvidence(emitCheckingSession(session))).toBeUndefined();
+    const evidence = issuedProjectTypingEvidence(compilation);
     const sourceDigest = `sha256-${createHash("sha256").update(source).digest("hex")}`;
 
     expect(checking.diagnostics.filter((item) => item.severity === "error")).toEqual([]);
     expect(analysis?.componentProps?.diagnostics).toEqual([]);
     expect(Object.keys(analysis?.componentProps?.byParameterStart ?? {})).toHaveLength(1);
+    expect(evidence?.environment.sourceFiles).toBe(inventory);
     expect(origin?.analyses.get(filename)?.analysis).toBe(analysis);
     expect(analysis && checkedAnalysisOrigin(analysis)?.origin).toBe(origin);
     expect(origin?.project).toBe(session.project);
     expect(origin?.population).toHaveLength(1);
     expect(origin?.population[0]).toMatchObject({ filename, source, sourceDigest });
-    expect(compilation.modules.get(filename)?.code).toBeTruthy();
+    expect(compilation.modules.get(filename)?.code).toContain(styleRuntimeModule);
     expect(evidence).toMatchObject({
       state: "sealed",
       captureState: "incomplete-capture",
@@ -845,6 +728,702 @@ export function Page(props: Component.Props<{ title: string; serial: bigint }>) 
     });
   } finally {
     await session.dispose();
+  }
+});
+
+test("managed loader selection requires a unique original Runtime bootstrap edge", () => {
+  const root = join(import.meta.dir, "../..");
+  const filename = join(root, ".hesperia/generated/startup.js");
+  const resolver = new ModuleResolver(
+    root,
+    new Map([[filename, 'import * as Runtime from "hesperia/runtime"; export { Runtime };']]),
+    "development",
+  );
+  const entry = resolver.resolve(filename, "hesperia/runtime");
+
+  if (entry.kind !== "resolved") throw new Error("Missing public Runtime entry");
+
+  const application = resolver.resolve(entry.filename, "./application.js");
+
+  if (application.kind !== "resolved") throw new Error("Missing Runtime application");
+
+  const bootstrap = {
+    issuerFilename: entry.filename,
+    issuerDigest: entry.digest,
+    requestSpecifier: "./application.js" as const,
+    resolvedFilename: application.filename,
+    resolvedDigest: application.digest,
+    exportName: "bootstrapDevelopmentApplication" as const,
+  };
+  const incomingEdges = resolver.capturedEdges.filter(
+    (edge) => edge.outcome === "resolved" && edge.resolvedFilename === application.filename,
+  );
+  const mapped = { filename: application.filename, digest: application.digest, incomingEdges };
+
+  expect(matchesMappedBootstrapEdge(bootstrap, mapped)).toBe(true);
+  expect(matchesMappedBootstrapEdge({ ...bootstrap, issuerFilename: filename }, mapped)).toBe(
+    false,
+  );
+  expect(matchesMappedBootstrapEdge(bootstrap, { ...mapped, digest: entry.digest })).toBe(false);
+  expect(matchesMappedBootstrapEdge(bootstrap, { ...mapped, incomingEdges: [] })).toBe(false);
+  expect(
+    matchesMappedBootstrapEdge(bootstrap, {
+      ...mapped,
+      incomingEdges: [...incomingEdges, ...incomingEdges],
+    }),
+  ).toBe(false);
+});
+
+test("managed final-byte selection retains its exact result and entry coordinates", () => {
+  // This exercises the selection predicate alone. An unproved result never passes the issuer.
+  const result = Object.freeze({ kind: "unproved" as const, diagnostics: Object.freeze([]) });
+  const selected = Object.freeze({
+    result,
+    entryUrl: "/app/start.js",
+    deploymentBase: "/app/",
+  });
+  const request: {
+    finalBytesResult: typeof result;
+    entryUrl: string;
+    deploymentBase: string;
+  } = {
+    finalBytesResult: result,
+    entryUrl: selected.entryUrl,
+    deploymentBase: selected.deploymentBase,
+  };
+
+  expect(sameManagedFinalBytesSelection(request, selected)).toBe(true);
+  request.finalBytesResult = Object.freeze({ ...result });
+  expect(sameManagedFinalBytesSelection(request, selected)).toBe(false);
+  request.finalBytesResult = result;
+  request.entryUrl = "/app/other.js";
+  expect(sameManagedFinalBytesSelection(request, selected)).toBe(false);
+  request.entryUrl = selected.entryUrl;
+  request.deploymentBase = "/other/";
+  expect(sameManagedFinalBytesSelection(request, selected)).toBe(false);
+  request.deploymentBase = selected.deploymentBase;
+  expect(sameManagedFinalBytesSelection(request, selected)).toBe(true);
+});
+
+test("managed worker keeps original byte and map inputs across fresh snapshots", () => {
+  const encode = (text: string) => new TextEncoder().encode(text);
+  const actualResource = {};
+  const filename = "startup.js";
+  const source = 'export const label = "é";';
+  const fields = {
+    version: 3,
+    names: [],
+    sources: [filename],
+    sourcesContent: [source],
+    mappings: "AAAA",
+  };
+  const binding = {
+    index: 0,
+    sourceOriginKey: "source",
+    sourceKind: "emitted-code" as const,
+    producerKind: "startup" as const,
+    filename,
+    sourcePath: filename,
+    sourceText: source,
+    actualSourceProducer: {},
+  };
+  const map = {
+    resourceOriginKey: "entry",
+    actualOutputResource: actualResource,
+    artifactPath: "startup.js.map",
+    url: "/startup.js.map",
+    bytes: encode(JSON.stringify(fields)),
+    fields,
+    actualMapProducer: {},
+    actualMapArtifact: {},
+    sourceBindings: [binding],
+  };
+  const resource = {
+    actualResource,
+    resourceOriginKey: "entry",
+    producerKind: "startup" as const,
+    artifactPath: filename,
+    url: "/startup.js",
+    mediaType: "text/javascript",
+    rawBytes: encode(source),
+    servedBytes: encode(source),
+    rawMap: map,
+    servedMap: {
+      ...map,
+      bytes: map.bytes.slice(),
+      sourceBindings: [{ ...binding, sourceKind: "producer-source" as const }],
+    },
+  };
+  const snapshot = () => snapshotManagedWorkerResourceInput(resource);
+  const first = snapshot();
+  const second = snapshot();
+
+  if (!first?.rawMap || !second?.rawMap || !first.servedMap || !second.servedMap)
+    throw new Error("Expected both exact map snapshots");
+
+  expect(checkedDataEncoding(resource.rawBytes, false)).toBeUndefined();
+  expect(first.rawMap).not.toBe(second.rawMap);
+  expect(first.rawMap.bytes).not.toBe(second.rawMap.bytes);
+  expect(first.servedMap.fields).not.toBe(second.servedMap.fields);
+  expect(first.fingerprint).toBe(second.fingerprint);
+  expect(snapshotManagedWorkerResourceInput({ ...resource })?.fingerprint).not.toBe(
+    first.fingerprint,
+  );
+
+  const changed = () => expect(snapshot()?.fingerprint).not.toBe(first.fingerprint);
+
+  for (const key of ["rawBytes", "servedBytes"] as const) {
+    const bytes = resource[key];
+
+    resource[key] = bytes.slice();
+    changed();
+    resource[key] = bytes;
+    const initial = bytes[0]!;
+
+    bytes[0] = initial ^ 1;
+    changed();
+    bytes[0] = initial;
+    expect(snapshot()?.fingerprint).toBe(first.fingerprint);
+  }
+
+  const originalMapBytes = map.bytes;
+
+  map.bytes = originalMapBytes.slice();
+  changed();
+  map.bytes = originalMapBytes;
+  resource.rawMap = { ...map };
+  changed();
+  resource.rawMap = map;
+  const originalFields = map.fields;
+
+  map.fields = { ...fields };
+  changed();
+  map.fields = originalFields;
+  const originalSources = fields.sources;
+
+  fields.sources = [...originalSources];
+  changed();
+  fields.sources = originalSources;
+  const originalProducer = binding.actualSourceProducer;
+
+  binding.actualSourceProducer = {};
+  changed();
+  binding.actualSourceProducer = originalProducer;
+  fields.mappings = "ACAA";
+  expect(snapshot()).toBeUndefined();
+  fields.mappings = "AAAA";
+  expect(snapshot()?.fingerprint).toBe(first.fingerprint);
+  const originalArtifact = map.actualMapArtifact;
+
+  map.actualMapArtifact = {};
+  changed();
+  map.actualMapArtifact = originalArtifact;
+  expect(snapshot()?.fingerprint).toBe(first.fingerprint);
+  map.bytes[0] = 0;
+  expect(snapshot()).toBeUndefined();
+});
+
+test("managed startup retains authored loader coordinates through the original emission", () => {
+  const filename = join(import.meta.dir, "../../.hesperia/generated/startup.js");
+  const input = {
+    filename,
+    assetAttemptId: "11111111-1111-4111-8111-111111111111",
+    publicRuntimeModule: "hesperia/runtime",
+  };
+  const source = developmentStartupSource(
+    true,
+    undefined,
+    { sendTimeoutMs: 10000, maxPendingSends: 64 },
+    "hesperia/internal/compiler-runtime",
+    input,
+  );
+  const reference = readDevelopmentStartupReferenceSource(input, source);
+
+  if (!reference) throw new Error("Missing issued startup sites");
+
+  expect(readDevelopmentStartupReferenceSource({ ...input }, source)).toBeUndefined();
+  expect(reference.sites).toHaveLength(3);
+
+  const options = {
+    filename,
+    browserTarget: true,
+    runtimeModule: "hesperia/internal/compiler-runtime",
+  };
+  const analysis = analyzeModule(source, options);
+  const result = emitAnalysis(analysis, options);
+  const captured = readEmittedAnalysisReferenceSource(analysis, result);
+
+  if (!captured) throw new Error("Missing actual startup emission");
+
+  expect(readEmittedAnalysisReferenceSource(analysis, { ...result })).toBeUndefined();
+  expect(readEmittedAnalysisReferenceSource({ ...analysis }, result)).toBeUndefined();
+  expect(captured.authoredSource).toBe(source);
+  expect(captured.normalizedSource).not.toBe(source);
+  expect(matchesStartupNormalization(filename, source, captured.normalizedSource)).toBe(true);
+  expect(matchesStartupNormalization(filename, source, source)).toBe(false);
+
+  const tokens = [
+    { role: "attempt", span: reference.assetAttemptSpan, value: input.assetAttemptId },
+  ];
+
+  for (const site of reference.sites) {
+    const expected = {
+      declarationKey: site.declarationKey,
+      siteId: site.siteId,
+      siteIdSpan: site.siteIdSpan,
+      specifier: site.decodedValue,
+      specifierSpan: site.span,
+      importSpan: site.importSpan,
+      callableIdentifier: site.callableIdentifier,
+      callableSpan: site.callableSpan,
+      nativeUsePortName: site.nativeUsePortName,
+      nativeUsePermitName: site.nativeUsePermitName,
+    };
+
+    expect(readFinalManagedNativeProducerUseSite(filename, source, expected)).toBe(false);
+    expect(readAuthoredStartupUseSite(filename, source, expected)).toBe(true);
+    expect(readAuthoredStartupUseSite(filename, captured.normalizedSource, expected)).toBe(false);
+    expect(
+      readAuthoredStartupUseSite(filename, source, { ...expected, siteId: "0".repeat(64) }),
+    ).toBe(false);
+    expect(
+      readAuthoredStartupUseSite(filename, source, {
+        ...expected,
+        importSpan: { ...site.importSpan, end: site.importSpan.end - 1 },
+      }),
+    ).toBe(false);
+    tokens.push(
+      { role: site.declarationKey, span: site.span, value: site.decodedValue },
+      { role: site.declarationKey + "-id", span: site.siteIdSpan, value: site.siteId },
+    );
+  }
+
+  const fields = JSON.parse(JSON.stringify(captured.emittedMap));
+  const missing: string[] = [];
+
+  for (const { role, span, value } of tokens) {
+    const projected = observedStartupToken(fields, source, span, captured.emittedCode, value);
+
+    if (!projected) {
+      const trace = new TraceMap(fields);
+      const indices =
+        trace.sourcesContent?.flatMap((text, index) => (text === source ? [index] : [])) ?? [];
+      const counts = [span.start, span.end].map((offset) => {
+        const rows = source.slice(0, offset).split(/\r\n?|\n/u);
+        const column = rows.at(-1)?.length;
+
+        return decodedMappings(trace).reduce(
+          (count, line) =>
+            count +
+            line.filter(
+              (segment) =>
+                segment.length >= 4 &&
+                segment[1] === indices[0] &&
+                segment[2] === rows.length - 1 &&
+                segment[3] === column,
+            ).length,
+          0,
+        );
+      });
+
+      missing.push(role + " source/start/end counts " + [indices.length, ...counts].join("/"));
+    }
+
+    expect(
+      observedStartupToken(fields, source, span, captured.emittedCode, value + "!"),
+    ).toBeUndefined();
+    expect(
+      observedStartupToken({ ...fields, mappings: "" }, source, span, captured.emittedCode, value),
+    ).toBeUndefined();
+  }
+
+  expect(missing).toStrictEqual([]);
+
+  const originalMap = result.map;
+
+  expect(Reflect.set(result, "map", structuredClone(originalMap))).toBe(true);
+  expect(readEmittedAnalysisReferenceSource(analysis, result)).toBeUndefined();
+  expect(Reflect.set(result, "map", originalMap)).toBe(true);
+  expect(readEmittedAnalysisReferenceSource(analysis, result)).toBe(captured);
+  expect(Reflect.set(result, "code", result.code + " ")).toBe(true);
+  expect(readEmittedAnalysisReferenceSource(analysis, result)).toBeUndefined();
+});
+
+test("browser bindings retain the checked Page alias instead of the public default", async () => {
+  const root = join(import.meta.dir, "../..");
+  const filename = join(root, "src/routes/+page.tsx");
+  const source = [
+    'import type { Page } from "hesperia";',
+    "function Screen(props: Page.Props) { return <main>{Object.keys(props.params).length}</main>; }",
+    "export { Screen as default };",
+  ].join("\n");
+  const modules = [{ filename, source }];
+  const resolution = new ModuleResolver(root, new Map([[filename, source]]), "development");
+  const session = await openCheckingProject(
+    modules,
+    requestTypingEvidenceCapture({ root, browserTarget: false, resolution }),
+  );
+  let capture: BrowserModuleBindingsCapture;
+
+  try {
+    expect(session.result.diagnostics).toStrictEqual([]);
+
+    const standalone = generatePageDeclarations(modules, { root }).declaration;
+    const checked = await session.project?.program.getSourceFile(standalone.filename);
+
+    if (!checked) throw new Error("The actual Program has no Page declaration");
+
+    expect(checked.text).toContain("__hesperia_authored_static_page_props_");
+    expect(checked.text).not.toBe(standalone.source);
+
+    const digest = "sha256-" + createHash("sha256").update(checked.text).digest("hex");
+    const result = await captureBrowserModuleBindings({ session });
+
+    if (result.kind !== "complete") throw new Error(JSON.stringify(result.issues));
+
+    const read = await readIssuedBrowserModuleBindings(session, result.capture);
+
+    if (read.kind !== "complete") throw new Error(JSON.stringify(read.issues));
+
+    expect(read.evidence.roots.filter((row) => row.sourceDigest === digest)).toEqual([
+      expect.objectContaining({ owner: "compiler-generated", programSourceDigest: digest }),
+    ]);
+    expect(await retainBrowserModuleBindings(session, { ...result.capture })).toBe(false);
+    expect(await retainBrowserModuleBindings(session, result.capture)).toBe(true);
+
+    capture = result.capture;
+  } finally {
+    await session.dispose();
+  }
+
+  expect((await readIssuedBrowserModuleBindings(session, capture)).kind).toBe("unproved");
+});
+
+test("the managed raw emission retains only its own generated browser fork", async () => {
+  const root = join(import.meta.dir, "../..");
+  const filename = join(root, "managed-fork.tsx");
+  const source = "export function Page() { return <main>Fork</main>; }";
+  const rows = new Map([[filename, source]]);
+  const resolution = new ModuleResolver(root, rows, "development");
+  const session = await openCheckingProject(
+    [{ filename, source }],
+    requestTypingEvidenceCapture({ root, browserTarget: false, resolution }),
+  );
+
+  const fork = resolution.forkWithGeneratedSources(new Map(), new Map());
+  const sibling = resolution.forkWithGeneratedSources(new Map(), new Map());
+  const attempt = "11111111-1111-4111-8111-111111111111";
+  let compilation: ReturnType<typeof emitCheckingSession>;
+
+  try {
+    compilation = emitCheckingSession(session, {
+      browserTarget: true,
+      resolution: fork,
+      assetAttemptId: attempt,
+      deferTypingEvidenceCapture: true,
+      captureDeferredTypingEvidence: true,
+    });
+    const mapped = {
+      ...compilation,
+      modules: new Map(
+        [...compilation.modules].map(
+          ([name, output]) =>
+            [name, { ...output, diagnostics: [...output.diagnostics], map: output.map }] as const,
+        ),
+      ),
+    };
+    const deferred = deferredProjectTypingEvidence(compilation);
+
+    expect(compilation.checking.diagnostics).toStrictEqual([]);
+    if (!deferred) throw new Error("Expected a real deferred browser emission");
+
+    expect(readBrowserCompilationResolution(compilation, fork)).toBeUndefined();
+    expect(inspectBrowserCompilationResolution(compilation, fork)).toBe(
+      "missing mapped projection",
+    );
+    expect(registerMappedProjectCompilation(compilation, mapped)).toBe(true);
+    expect(inspectBrowserCompilationResolution(compilation, fork)).toBe("pending typing seal");
+    expect(finalizeDeferredProjectTypingEvidence(deferred, mapped)).toBe(true);
+    expect(readBrowserCompilationResolution(compilation, sibling)).toBeUndefined();
+    expect(readBrowserCompilationResolution(mapped, fork)).toBeUndefined();
+    expect(readBrowserCompilationResolution({ ...compilation }, fork)).toBeUndefined();
+    expect(readBrowserCompilationResolution(compilation, fork, "other")).toBeUndefined();
+    expect(readBrowserCompilationResolution(compilation, resolution)?.mode).toBe("development");
+    expect(readBrowserCompilationResolution(compilation, fork, attempt)?.mode).toBe("development");
+    expect(
+      readBrowserCompilationResolution(
+        compilation,
+        fork.forkWithGeneratedSources(new Map(), new Map()),
+      ),
+    ).toBeUndefined();
+  } finally {
+    await session.dispose();
+  }
+
+  const startup = fork.captureGeneratedSource(
+    join(root, ".hesperia/generated/startup.js"),
+    "export const ready = true;",
+  );
+  const snapshot = readBrowserCompilationResolution(compilation, fork, attempt);
+
+  expect(snapshot?.sources.find((row) => row.filename === startup.filename)).toStrictEqual(startup);
+  expect(inspectBrowserCompilationResolution(compilation, sibling)).toBe(
+    "unregistered generated resolver",
+  );
+  expect(inspectBrowserCompilationResolution({ ...compilation }, fork)).toBe(
+    "unregistered emission",
+  );
+  expect(inspectBrowserCompilationResolution(compilation, fork, "other")).toBe(
+    "different emission attempt",
+  );
+  expect(readBrowserCompilationResolution(compilation, sibling, attempt)).toBeUndefined();
+  expect(readBrowserCompilationResolution({ ...compilation }, fork, attempt)).toBeUndefined();
+
+  const output = compilation.modules.get(filename);
+
+  if (!output) throw new Error("Missing original module");
+
+  expect(Reflect.set(output, "code", output.code + " ")).toBe(true);
+  expect(readBrowserCompilationResolution(compilation, fork, attempt)).toBeUndefined();
+  expect(inspectBrowserCompilationResolution(compilation, fork)).toBe("stale typing evidence");
+});
+
+test("an authored copy of the managed loader still has two unproved imports", () => {
+  const filename = "startup.js";
+  const source = [
+    "export function start(definitionsURL, __rewriteRelativeImportExtension) {",
+    "  const first = import(definitionsURL.href);",
+    "  return [first, import(__rewriteRelativeImportExtension(definitionsURL.href, true))];",
+    "}",
+  ].join("\n");
+  const diagnostics = analyzeBrowserCapabilities([{ filename, source }], ".", undefined, [
+    filename,
+  ]);
+
+  expect(diagnostics.map((item) => item.code)).toStrictEqual([
+    "HES-CAPABILITY-DYNAMIC",
+    "HES-CAPABILITY-DYNAMIC",
+  ]);
+});
+
+test("deferred browser projection retains declarations without expecting declaration output", async () => {
+  const root = join(import.meta.dir, "../..");
+  const page = {
+    filename: join(root, "deferred-styles.tsx"),
+    source: [
+      'const label: DeferredStyleLabel = { text: "Styled" };',
+      "export function Page() { return <main>{label.text}</main>; }",
+    ].join("\n"),
+  };
+  const theme = {
+    filename: join(root, "deferred-theme.ts"),
+    source: 'export const theme: DeferredThemeName = "light";',
+  };
+  const declarations = [
+    {
+      filename: join(root, "deferred-styles.d.ts"),
+      source: 'interface DeferredStyleLabel { readonly text: "Styled"; }\n',
+    },
+    {
+      filename: join(root, "deferred-theme.d.mts"),
+      source: 'export {};\ndeclare global { type DeferredThemeName = "light"; }\n',
+    },
+  ];
+  const modules = [page, ...declarations, theme];
+  const resolution = new ModuleResolver(
+    root,
+    new Map(modules.map(({ filename, source }) => [filename, source])),
+    "development",
+  );
+  const session = await openCheckingProject(
+    modules,
+    requestTypingEvidenceCapture({
+      root,
+      browserTarget: false,
+      resolution,
+      checkingRoots: declarations,
+    }),
+  );
+
+  try {
+    const compilation = emitCheckingSession(session, {
+      browserTarget: true,
+      resolution,
+      deferTypingEvidenceCapture: true,
+      captureDeferredTypingEvidence: true,
+    });
+    const deferred = deferredProjectTypingEvidence(compilation);
+    const checkingInputs = compilation.checking.checkingInputs;
+
+    expect(compilation.checking.diagnostics).toStrictEqual([]);
+    expect([...compilation.modules.keys()]).toEqual([page.filename, theme.filename]);
+
+    if (!deferred) throw new Error("Expected an authentic deferred emission");
+
+    const retainedDeclarations = declarations.map((declaration) => {
+      const input = checkingInputs.find(
+        (file) => normalizeFilename(file.filename) === normalizeFilename(declaration.filename),
+      );
+
+      if (!input) throw new Error("Expected the original checked declaration");
+
+      expect(input.source).toBe(declaration.source);
+
+      return { declaration, input };
+    });
+    const checked = compilation.checking.modules.map((module) => ({
+      ...module,
+      diagnostics: [...module.diagnostics],
+    }));
+    const mapped = {
+      ...compilation,
+      checking: {
+        ...compilation.checking,
+        modules: checked,
+        diagnostics: checked.flatMap((module) => module.diagnostics),
+      },
+      modules: new Map(
+        [...compilation.modules].map(
+          ([name, output]) =>
+            [name, { ...output, diagnostics: [...output.diagnostics], map: output.map }] as const,
+        ),
+      ),
+    };
+    const themeOutput = mapped.modules.get(theme.filename);
+
+    if (!themeOutput) throw new Error("Expected the second executable output");
+
+    const missing = new Map(mapped.modules);
+    const replaced = new Map(mapped.modules).set(page.filename, themeOutput);
+    const reordered = new Map([...mapped.modules].reverse());
+
+    expect(missing.delete(page.filename)).toBe(true);
+
+    for (const outputs of [missing, replaced, reordered]) {
+      expect(registerMappedProjectCompilation(compilation, { ...mapped, modules: outputs })).toBe(
+        false,
+      );
+    }
+
+    for (const { input } of retainedDeclarations) {
+      const changedSource = input.source + "\n// changed declaration bytes\n";
+      const changedInput = {
+        ...input,
+        source: changedSource,
+        digest: "sha256-" + createHash("sha256").update(changedSource).digest("hex"),
+      };
+      const changedInputs = checkingInputs.map((file) => (file === input ? changedInput : file));
+      const changedProjection = {
+        ...mapped,
+        checking: { ...mapped.checking, checkingInputs: changedInputs },
+      };
+
+      try {
+        expect(Reflect.set(compilation.checking, "checkingInputs", changedInputs)).toBe(true);
+        expect(registerMappedProjectCompilation(compilation, changedProjection)).toBe(false);
+      } finally {
+        Reflect.set(compilation.checking, "checkingInputs", checkingInputs);
+      }
+    }
+
+    expect(issuedProjectTypingEvidence(compilation)).toBeUndefined();
+    expect(registerMappedProjectCompilation(compilation, mapped)).toBe(true);
+    expect(finalizeDeferredProjectTypingEvidence(deferred, mapped)).toBe(true);
+
+    const evidence = issuedProjectTypingEvidence(compilation);
+
+    expect(evidence).toMatchObject({ modulePopulationJoin: true });
+
+    for (const { declaration, input } of retainedDeclarations) {
+      expect(
+        evidence?.modules.find((module) => module.filename === declaration.filename),
+      ).toMatchObject({
+        sourceDigest: input.digest,
+        checkingAnalysisAvailable: false,
+        emittedModuleAvailable: false,
+      });
+    }
+
+    expect(issuedProjectTypingEvidence(mapped)).toBe(evidence);
+    expect(issuedNativeMarkupContextEvidence(compilation)).toBeUndefined();
+  } finally {
+    await session.dispose();
+  }
+});
+
+test("a changed projection consumes the deferred typing handle without issuing evidence", async () => {
+  const filename = "deferred-typing.tsx";
+  const source = "export function Page() { return <main>Deferred</main>; }";
+  const session = await openCheckingProject(
+    [{ filename, source }],
+    requestTypingEvidenceCapture({ root: join(import.meta.dir, "../..") }),
+  );
+
+  try {
+    const compilation = emitCheckingSession(session, {
+      browserTarget: true,
+      styleRuntimeModule: "hesperia:style-plan:deferred",
+      styledEntryIds: new Set([filename]),
+      deferTypingEvidenceCapture: true,
+      captureDeferredTypingEvidence: true,
+    });
+    const deferred = deferredProjectTypingEvidence(compilation);
+    const output = compilation.modules.get(filename);
+
+    if (!deferred || !output) throw new Error("Expected a deferred checked emission");
+
+    expect(compilation.checking.diagnostics).toStrictEqual([]);
+    expect(output.code).toContain("hesperia:style-plan:deferred");
+
+    const projected = { ...output };
+    const mapped = { ...compilation, modules: new Map([[filename, projected]]) };
+
+    expect(registerMappedProjectCompilation(compilation, mapped)).toBe(true);
+    projected.code += "\n// changed before sealing";
+    expect(finalizeDeferredProjectTypingEvidence(deferred, mapped)).toBe(false);
+    expect(issuedProjectTypingEvidence(compilation)).toBeUndefined();
+    expect(issuedProjectTypingEvidence(mapped)).toBeUndefined();
+
+    projected.code = output.code;
+    expect(deferredProjectTypingEvidence(compilation)).toBeUndefined();
+    expect(finalizeDeferredProjectTypingEvidence(deferred, mapped)).toBe(false);
+    expect(registerMappedProjectCompilation(compilation, mapped)).toBe(false);
+    expect(issuedProjectTypingEvidence(mapped)).toBeUndefined();
+  } finally {
+    await session.dispose();
+  }
+});
+
+test("paired checking abandons the Program inventory when the other session closes", async () => {
+  const root = join(import.meta.dir, "../..");
+  const files = [{ filename: "paired-inventory.ts", source: "export const value = 1;" }];
+  const browser = await openCheckingProject(
+    files,
+    requestTypingEvidenceCapture({ root, browserTarget: true }),
+  );
+  let native: Awaited<ReturnType<typeof openCheckingProject>> | undefined;
+
+  try {
+    native = await openCheckingProject(
+      files,
+      requestTypingEvidenceCapture({ root, browserTarget: false }),
+    );
+
+    expect(currentLiveTypingInput(browser).environment.sourceFiles.length).toBeGreaterThan(0);
+    expect(currentLiveTypingInput(native).environment.sourceFiles.length).toBeGreaterThan(0);
+
+    const capture = finalizeCheckingSessionTypingInputCapturePair(browser, native);
+
+    await Promise.all([capture, native.dispose()]);
+
+    const remaining = currentLiveTypingInput(browser).environment;
+
+    expect(remaining.state).toBe("incomplete-capture");
+    expect(remaining.gaps).toContain("final-program-owner-changed");
+    expect(remaining.gaps).toContain("final-program-inventory-abandoned");
+    expect(readLiveTypingInputCapture(native)).toBeUndefined();
+  } finally {
+    await Promise.all([browser.dispose(), native?.dispose()]);
   }
 });
 
@@ -1098,5 +1677,258 @@ test("each checking project keeps the dependency bytes captured for its own revi
     await Promise.all([original?.dispose(), refreshed?.dispose()]);
 
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("an ENOTDIR listing for a regular file does not poison file observations", async () => {
+  const parent = await mkdtemp(join(tmpdir(), "hesperia-checking-evidence-"));
+  const projectRoot = join(parent, "project");
+  const probeRoot = join(parent, "probe");
+  const aliasRoot = join(parent, "probe-alias");
+  const regularFile = join(probeRoot, "types.d.ts");
+  const aliasedFile = join(aliasRoot, "types.d.ts");
+  const directory = join(probeRoot, "directory");
+  const aliasedDirectory = join(aliasRoot, "directory");
+  let session: Awaited<ReturnType<typeof openCheckingProject>> | undefined;
+
+  try {
+    await mkdir(projectRoot);
+
+    await mkdir(probeRoot);
+
+    await mkdir(directory);
+
+    await symlink(probeRoot, aliasRoot, process.platform === "win32" ? "junction" : "dir");
+
+    await writeFile(regularFile, "export type Value = string;");
+
+    await writeFile(join(directory, "child.txt"), "child");
+
+    const opened = await openEvidenceSnapshot(projectRoot);
+
+    session = opened.session;
+
+    expect(opened.initialLive.environment.gaps).not.toContain("filesystem-observation-conflict");
+
+    expect(opened.snapshot.getAccessibleEntries(aliasedFile)).toBeUndefined();
+
+    expect(opened.snapshot.fileExists(regularFile)).toBe(true);
+
+    expect(opened.snapshot.readFile(aliasedFile)).toBe("export type Value = string;");
+
+    expect(opened.snapshot.directoryExists(directory)).toBe(true);
+
+    expect(opened.snapshot.getAccessibleEntries(aliasedDirectory)).toStrictEqual({
+      files: ["child.txt"],
+      directories: [],
+    });
+
+    const live = currentLiveTypingInput(session);
+
+    expect(live.environment.gaps).not.toContain("filesystem-observation-conflict");
+
+    expect(live.environment.gaps).not.toContain("filesystem-positive-file-read-unavailable");
+  } finally {
+    await session?.dispose();
+
+    await rm(parent, { recursive: true, force: true });
+  }
+});
+
+test("a path changing from directory to file after a negative check is reported", async () => {
+  const parent = await mkdtemp(join(tmpdir(), "hesperia-checking-evidence-"));
+  const projectRoot = join(parent, "project");
+  const probeRoot = join(parent, "probe");
+  const aliasRoot = join(parent, "probe-alias");
+  const candidate = join(probeRoot, "candidate.d.ts");
+  const aliasedCandidate = join(aliasRoot, "candidate.d.ts");
+  let session: Awaited<ReturnType<typeof openCheckingProject>> | undefined;
+
+  try {
+    await mkdir(projectRoot);
+
+    await mkdir(probeRoot);
+
+    await mkdir(candidate);
+
+    await symlink(probeRoot, aliasRoot, process.platform === "win32" ? "junction" : "dir");
+
+    const opened = await openEvidenceSnapshot(projectRoot);
+
+    session = opened.session;
+
+    expect(opened.initialLive.environment.gaps).not.toContain("filesystem-observation-conflict");
+
+    expect(opened.snapshot.fileExists(aliasedCandidate)).toBe(false);
+
+    expect(currentLiveTypingInput(session).environment.gaps).not.toContain(
+      "filesystem-observation-conflict",
+    );
+
+    await rm(candidate, { recursive: true });
+
+    await writeFile(candidate, "export type Candidate = string;");
+
+    expect(opened.snapshot.readFile(candidate)).toBe("export type Candidate = string;");
+
+    expect(opened.snapshot.readFile(aliasedCandidate)).toBe("export type Candidate = string;");
+
+    expect(currentLiveTypingInput(session).environment.gaps).toContain(
+      "filesystem-observation-conflict",
+    );
+
+    expect(opened.snapshot.fileExists(aliasedCandidate)).toBe(false);
+  } finally {
+    await session?.dispose();
+
+    await rm(parent, { recursive: true, force: true });
+  }
+});
+
+test("captured directory entries followed by a negative existence check conflict", async () => {
+  const parent = await mkdtemp(join(tmpdir(), "hesperia-checking-evidence-"));
+  const projectRoot = join(parent, "project");
+  const probeRoot = join(parent, "probe");
+  const aliasRoot = join(parent, "probe-alias");
+  const directory = join(probeRoot, "directory");
+  const aliasedDirectory = join(aliasRoot, "directory");
+  let session: Awaited<ReturnType<typeof openCheckingProject>> | undefined;
+
+  try {
+    await mkdir(projectRoot);
+
+    await mkdir(probeRoot);
+
+    await mkdir(directory);
+
+    await writeFile(join(directory, "child.txt"), "child");
+
+    await symlink(probeRoot, aliasRoot, process.platform === "win32" ? "junction" : "dir");
+
+    const opened = await openEvidenceSnapshot(projectRoot);
+
+    session = opened.session;
+
+    expect(opened.initialLive.environment.gaps).not.toContain("filesystem-observation-conflict");
+
+    expect(opened.snapshot.getAccessibleEntries(aliasedDirectory)).toStrictEqual({
+      files: ["child.txt"],
+      directories: [],
+    });
+
+    expect(currentLiveTypingInput(session).environment.gaps).not.toContain(
+      "filesystem-observation-conflict",
+    );
+
+    await rm(directory, { recursive: true });
+
+    expect(opened.snapshot.directoryExists(directory)).toBe(false);
+
+    expect(currentLiveTypingInput(session).environment.gaps).toContain(
+      "filesystem-observation-conflict",
+    );
+
+    expect(opened.snapshot.getAccessibleEntries(aliasedDirectory)).toStrictEqual({
+      files: ["child.txt"],
+      directories: [],
+    });
+  } finally {
+    await session?.dispose();
+
+    await rm(parent, { recursive: true, force: true });
+  }
+});
+
+test("a positive directory check followed by missing entries conflicts", async () => {
+  const parent = await mkdtemp(join(tmpdir(), "hesperia-checking-evidence-"));
+  const projectRoot = join(parent, "project");
+  const probeRoot = join(parent, "probe");
+  const aliasRoot = join(parent, "probe-alias");
+  const directory = join(probeRoot, "directory");
+  const aliasedDirectory = join(aliasRoot, "directory");
+  let session: Awaited<ReturnType<typeof openCheckingProject>> | undefined;
+
+  try {
+    await mkdir(projectRoot);
+
+    await mkdir(probeRoot);
+
+    await mkdir(directory);
+
+    await writeFile(join(directory, "child.txt"), "child");
+
+    await symlink(probeRoot, aliasRoot, process.platform === "win32" ? "junction" : "dir");
+
+    const opened = await openEvidenceSnapshot(projectRoot);
+
+    session = opened.session;
+
+    expect(opened.initialLive.environment.gaps).not.toContain("filesystem-observation-conflict");
+
+    expect(opened.snapshot.directoryExists(directory)).toBe(true);
+
+    expect(currentLiveTypingInput(session).environment.gaps).not.toContain(
+      "filesystem-observation-conflict",
+    );
+
+    await rm(directory, { recursive: true });
+
+    expect(opened.snapshot.getAccessibleEntries(aliasedDirectory)).toBeUndefined();
+
+    expect(currentLiveTypingInput(session).environment.gaps).toContain(
+      "filesystem-observation-conflict",
+    );
+
+    expect(opened.snapshot.directoryExists(directory)).toBe(true);
+  } finally {
+    await session?.dispose();
+
+    await rm(parent, { recursive: true, force: true });
+  }
+});
+
+test("an unavailable first read stays unavailable after a positive file check", async () => {
+  const parent = await mkdtemp(join(tmpdir(), "hesperia-checking-evidence-"));
+  const projectRoot = join(parent, "project");
+  const probeRoot = join(parent, "probe");
+  const candidate = join(probeRoot, "candidate.d.ts");
+  let session: Awaited<ReturnType<typeof openCheckingProject>> | undefined;
+
+  try {
+    await mkdir(projectRoot);
+
+    await mkdir(probeRoot);
+
+    await mkdir(candidate);
+
+    const opened = await openEvidenceSnapshot(projectRoot);
+
+    session = opened.session;
+
+    expect(opened.initialLive.environment.gaps).not.toContain(
+      "filesystem-positive-file-read-unavailable",
+    );
+
+    expect(opened.snapshot.readFile(candidate)).toBeUndefined();
+
+    expect(currentLiveTypingInput(session).environment.gaps).not.toContain(
+      "filesystem-positive-file-read-unavailable",
+    );
+
+    await rm(candidate, { recursive: true });
+
+    await writeFile(candidate, "export type Candidate = string;");
+
+    expect(opened.snapshot.fileExists(candidate)).toBe(true);
+
+    expect(opened.snapshot.readFile(candidate)).toBeUndefined();
+
+    expect(currentLiveTypingInput(session).environment.gaps).toContain(
+      "filesystem-positive-file-read-unavailable",
+    );
+  } finally {
+    await session?.dispose();
+
+    await rm(parent, { recursive: true, force: true });
   }
 });

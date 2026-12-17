@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { selectVerification } from "../../scripts/ci/select-verification.ts";
+import { readSourceImpact } from "../../scripts/ci/source-impact.ts";
 
 function git(repo: string, ...args: string[]): string {
   const result = Bun.spawnSync(["git", "-C", repo, ...args], { stdout: "pipe", stderr: "pipe" });
@@ -139,6 +140,145 @@ test.each(["packages/hesperia/src/scheduling.ts", "packages/hesperia/src/schedul
     });
   },
 );
+
+test.each([
+  { name: "matching profiles" },
+  { name: "a competing development source", competitor: "development/server.ts" },
+  { name: "a case-folded development source", competitor: "Development/Server.ts" },
+  {
+    name: "reordered development conditions",
+    development: { default: "./dist/development/server.js", browser: null },
+  },
+  {
+    name: "a mismatched denial",
+    development: {
+      browser: "./dist/development/server.js",
+      default: "./dist/development/server.js",
+    },
+  },
+  {
+    name: "a declared development export with only ordinary dist targets",
+    competitor: "alternate.ts",
+    conditions: {
+      types: "./dist/server.d.ts",
+      development: "./dist/alternate.js",
+      default: "./dist/server.js",
+    },
+  },
+  {
+    name: "a nested development condition with only ordinary dist targets",
+    competitor: "alternate.ts",
+    conditions: {
+      types: "./dist/server.d.ts",
+      node: { development: "./dist/alternate.js", default: "./dist/server.js" },
+      default: "./dist/server.js",
+    },
+  },
+  { name: "a changed projector dependency", alteredProjector: true },
+])("checks tracked profile ownership for $name", async (scenario) => {
+  await withRepo(async (repo) => {
+    const workspace = resolve(import.meta.dir, "../..");
+    const projector = "scripts/assertion-specialization.ts";
+
+    for (const path of [
+      "scripts/build-packages.ts",
+      "scripts/build-profiles.ts",
+      projector,
+      "scripts/neutral-main-import.ts",
+      "scripts/staged-private-types.ts",
+      "packages/create-hesperia/scripts/build-creator.ts",
+    ]) {
+      const authored = await readFile(join(workspace, path), "utf8");
+      const contents =
+        path === projector && scenario.alteredProjector
+          ? authored.replace('"__HESPERIA_DEV__"', '"__CHANGED_DEVELOPMENT_IDENTIFIER__"')
+          : authored;
+
+      if (path === projector && scenario.alteredProjector) expect(contents).not.toBe(authored);
+
+      await put(repo, path, contents);
+    }
+
+    await put(
+      repo,
+      "package.json",
+      JSON.stringify({ scripts: { build: "bun run scripts/build-packages.ts" } }),
+    );
+    await put(
+      repo,
+      "packages/hesperia/package.json",
+      JSON.stringify({
+        name: "hesperia",
+        type: "module",
+        scripts: { build: "bunx --bun --no-install tsc -p tsconfig.build.json" },
+        exports: {
+          "./server": scenario.conditions ?? {
+            types: "./dist/server.d.ts",
+            development: scenario.development ?? {
+              browser: null,
+              default: "./dist/development/server.js",
+            },
+            browser: null,
+            default: "./dist/server.js",
+          },
+        },
+      }),
+    );
+    await put(
+      repo,
+      "packages/hesperia/tsconfig.build.json",
+      JSON.stringify({
+        compilerOptions: {
+          noEmit: false,
+          declaration: true,
+          module: "ESNext",
+          rootDir: "./src",
+          outDir: "./dist",
+        },
+        include: ["src/**/*.ts"],
+        exclude: [],
+      }),
+    );
+
+    const source = "packages/hesperia/src/server.ts";
+    const consumer = "tests/tooling/server.test.ts";
+
+    await put(repo, source, "export const response = 1;");
+    await put(repo, consumer, 'export { response } from "hesperia/server";');
+
+    if (scenario.competitor) {
+      await put(repo, `packages/hesperia/src/${scenario.competitor}`, "export const response = 3;");
+    }
+
+    const base = commit(repo);
+
+    await put(repo, source, "export const response = 2;");
+
+    const head = commit(repo);
+
+    if (scenario.name === "matching profiles") {
+      const result = readSourceImpact({ repoPath: repo, base, head });
+
+      expect(
+        result.graph.dependenciesByConsumer.get(consumer)?.map((edge) => edge.dependency),
+      ).toEqual([source]);
+      expect(result.graph.incompleteDependencies.some((entry) => entry.path === consumer)).toBe(
+        false,
+      );
+    } else {
+      const result = selectVerification({ repoPath: repo, base, head });
+
+      expect(result.changedPaths.map((item) => item.path)).toEqual([source]);
+      expect(result.full).toBe(true);
+
+      for (const revision of ["base", "workspace head"]) {
+        expect(result.fallbackReasons).toContain(
+          `invalid source dependency graph at ${consumer}: ${revision}: local import "hesperia/server" from ${consumer} has no unique tracked source export`,
+        );
+      }
+    }
+  });
+});
 
 test.each(["missing target", "ambiguous target", "duplicate owner", "fallback array"] as const)(
   "unsafe workspace exports stay full: %s",
@@ -364,6 +504,9 @@ test.each([
   "docs/ci.md",
   "tests/README.md",
   "unknown/input.bin",
+  "tests/native/channel-native.mts",
+  "tests/native/channel.native.integration.test.ts",
+  "tests/native/neighbor.integration.test.ts",
   "packages/not-a-workspace-package/docs/guide.md",
 ])("shared support, policy and unknown changes stay full: %s", async (path) => {
   await withRepo(async (repo) => {
@@ -378,6 +521,64 @@ test.each([
     expect(result.fallbackReasons.length).toBeGreaterThan(0);
   });
 });
+
+test.each(["tests/native/channel-native.mts", "tests/native/channel.native.integration.test.ts"])(
+  "selects the package gate for the opaque native owner %s",
+  async (path) => {
+    await withRepo(async (repo) => {
+      const unrelated = "tests/tooling/selection-fixture.test.ts";
+      const before = "export const fixture = 1;";
+      const after = "export const fixture = 2;";
+      const loader = "export const load = (name: string) => import(name);";
+
+      await put(repo, unrelated, before);
+
+      const baseline = commit(repo);
+
+      await put(repo, unrelated, after);
+
+      const independent = selectVerification({
+        repoPath: repo,
+        base: baseline,
+        head: commit(repo),
+      });
+
+      expect(independent.full).toBe(false);
+      expect(independent.package).toBe(false);
+      expect(independent.roots).toEqual(["tooling"]);
+      expect(independent.changedPaths.map((item) => item.path)).toEqual([unrelated]);
+      expect(independent.reasons).toEqual([`dependent ${unrelated}`, `owner of ${unrelated}`]);
+
+      await put(repo, unrelated, before);
+      await put(repo, path, loader);
+
+      const ownedBase = commit(repo);
+
+      await put(repo, unrelated, after);
+
+      const ownedHead = commit(repo);
+      const owned = selectVerification({ repoPath: repo, base: ownedBase, head: ownedHead });
+
+      expect(owned.full).toBe(false);
+      expect(owned.package).toBe(true);
+      expect(owned.roots).toEqual(independent.roots);
+      expect(owned.changedPaths).toEqual(independent.changedPaths);
+      expect(owned.reasons).toEqual(
+        [...independent.reasons, `opaque consumer ${path} can read changed tracked inputs`].sort(),
+      );
+
+      await put(repo, path, `${loader}\nexport const changed = true;`);
+
+      const direct = selectVerification({ repoPath: repo, base: ownedHead, head: commit(repo) });
+
+      expect(direct.changedPaths.map((item) => item.path)).toEqual([path]);
+      expect(direct.full).toBe(true);
+      expect(direct.fallbackReasons).toContain(
+        `shared support, configuration, or unknown impact changed: ${path}`,
+      );
+    });
+  },
+);
 
 test("unowned opaque consumers fail closed rather than dropping possible dependencies", async () => {
   await withRepo(async (repo) => {
@@ -533,7 +734,7 @@ test.each([
   {
     path: "tests/tooling/fixtures/applications/type-only-css/app.tsx",
     root: "tooling",
-    package: false,
+    package: true,
   },
   { path: "packages/tooling/docs/project-configuration.md", root: undefined, package: true },
 ])("the complete repository selects a partial scope for $path", async (entry) => {
@@ -569,5 +770,14 @@ test.each([
     expect(result.roots.length, JSON.stringify(result.roots)).toBeLessThan(8);
     if (entry.root) expect(result.roots).toContain(entry.root);
     if (entry.package) expect(result.package).toBe(true);
+
+    if (entry.path === "tests/tooling/fixtures/applications/type-only-css/app.tsx") {
+      for (const path of [
+        "tests/native/channel-native.mts",
+        "tests/native/channel.native.integration.test.ts",
+      ]) {
+        expect(result.reasons).toContain(`opaque consumer ${path} can read changed tracked inputs`);
+      }
+    }
   }, false);
 });

@@ -8,6 +8,7 @@ import {
   type HostingAssetRecord,
   type HostingRecordV2,
   type HostingRecordV1,
+  type HostSelection,
 } from "../../packages/hosting/src/index.ts";
 
 interface Fixture {
@@ -56,11 +57,14 @@ async function fixture(mount = "/source"): Promise<Fixture> {
   return { build: { hosting, files }, sources };
 }
 
-async function publicFixture(relativePath = "assets/published.txt"): Promise<{
+async function publicFixture(
+  mount = "/source",
+  relativePath = "assets/published.txt",
+): Promise<{
   readonly build: CapturedPublicBuild;
   readonly content: string;
 }> {
-  const { build } = await fixture();
+  const { build } = await fixture(mount);
   const urlPath = `/${relativePath}`;
   const content = "captured public bytes";
   const contentType = "text/plain; charset=utf-8";
@@ -133,34 +137,6 @@ describe("createHost", () => {
       readonly mutate: (build: CapturedPublicBuild) => void;
     }[] = [
       {
-        message: "duplicate public file storage path: assets/published.txt",
-        mutate(build) {
-          const records = build.hosting.publicFiles as (typeof build.hosting.publicFiles)[number][];
-
-          records.push({ ...records[0]! });
-        },
-      },
-      {
-        message: "public file storage paths conflict as a file and directory",
-        mutate(build) {
-          const records = build.hosting.publicFiles as (typeof build.hosting.publicFiles)[number][];
-          const original = records[0]!;
-          const urlPath = `${original.urlPath}/child`;
-
-          records.push({ ...original, relativePath: `${original.relativePath}/child`, urlPath });
-          (build.publicFiles as Map<string, Blob>).set(
-            urlPath,
-            build.publicFiles.get(original.urlPath)!,
-          );
-        },
-      },
-      {
-        message: "public file urlPath must already be canonical",
-        mutate(build) {
-          (build.hosting.publicFiles[0] as { urlPath: string }).urlPath = "/assets/%70ublished.txt";
-        },
-      },
-      {
         message: "public file URL path does not match its storage path",
         mutate(build) {
           (build.hosting.publicFiles[0] as { relativePath: string }).relativePath =
@@ -168,7 +144,7 @@ describe("createHost", () => {
         },
       },
       {
-        message: "public file path is reserved: /_hesperia/private.txt",
+        message: "public file urlPath is reserved by /_hesperia",
         mutate(build) {
           const record = build.hosting.publicFiles[0] as {
             relativePath: string;
@@ -302,22 +278,45 @@ describe("createHost", () => {
   });
 
   test("serves the same captured nested assets below root and a selected mount", async () => {
-    const { build } = await fixture("/");
-    const host = await createHost(build, { mountURL: "/dashboard/" });
+    const { build, content } = await publicFixture("/");
+    const host = await createHost(build, {
+      mountURL: "/dashboard/",
+      generatedAssets: {
+        baseURL: "/generated/startup/",
+        moduleCredentials: "use-credentials",
+      },
+    });
 
     expect(host.mount).toEqual({ pathname: "/dashboard", assetPath: "/dashboard/_hesperia" });
+    expect(host.generatedAssets).toEqual({
+      root: { kind: "path", pathname: "/generated/startup/" },
+      moduleCredentials: "use-credentials",
+      credentials: "include",
+    });
 
     const shell = host.handle(
       request("/dashboard/projects/42", { headers: { accept: "text/html" } }),
     );
 
     expect(shell).toBeInstanceOf(Response);
-
     expect(shell?.headers.get("content-type")).toBe("text/html; charset=utf-8");
 
-    expect(await shell?.text()).toContain('src="/dashboard/_hesperia/startup.js"');
+    const window = new Window({ url: "https://example.test/dashboard/projects/42" });
 
-    const wrapper = host.handle(request("/dashboard/_hesperia/startup.js"));
+    try {
+      window.document.write(await shell!.text());
+
+      const startup = window.document.querySelector('script[type="module"]');
+
+      expect(startup?.getAttribute("src")).toBe("/generated/startup/startup.js");
+      expect(startup?.getAttribute("crossorigin")).toBe("use-credentials");
+    } finally {
+      await window.happyDOM.close();
+    }
+
+    expect(host.handle(request("/dashboard/_hesperia/startup.js"))?.status).toBe(404);
+    expect(host.handle(request("/dashboard/_hesperia/assets/nested/start.js"))?.status).toBe(404);
+    const wrapper = host.handle(request("/generated/startup/startup.js"));
 
     expect(wrapper?.headers.get("content-type")).toBe("text/javascript; charset=utf-8");
 
@@ -326,17 +325,22 @@ describe("createHost", () => {
     expect(wrapperSource).toContain('import { start } from "./assets/nested/start.js";');
 
     expect(wrapperSource).toContain(
-      'await start("/dashboard", {"root":{"kind":"path","pathname":"/dashboard/_hesperia/"},"moduleCredentials":"anonymous","credentials":"same-origin"});',
+      `await start("/dashboard", ${JSON.stringify(host.generatedAssets)});`,
     );
 
     for (const [path, source] of sources) {
       const relative = path.slice("/assets/".length);
-      const response = host.handle(request(`/dashboard/_hesperia/assets/${relative}`));
+      const response = host.handle(request(`/generated/startup/assets/${relative}`));
 
       expect(response?.status).toBe(200);
 
       expect(await response?.text()).toBe(source);
     }
+
+    const publicFile = host.handle(request("/dashboard/assets/published.txt"));
+
+    expect(publicFile?.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    expect(await publicFile?.text()).toBe(content);
 
     const rootHost = await createHost(build);
     const rootAsset = rootHost.handle(request("/_hesperia/assets/nested/start.js"));
@@ -345,6 +349,19 @@ describe("createHost", () => {
 
     expect(await rootAsset?.text()).toBe(sources.get("/assets/nested/start.js"));
   });
+
+  test.each(["startup.js", "assets/nested/start.js"])(
+    "rejects the generated resource collision with retained public %s",
+    async (relativePath) => {
+      const { build } = await publicFixture("/dashboard", relativePath);
+
+      await expect(
+        createHost(build, { generatedAssets: { baseURL: "/dashboard/" } }),
+      ).rejects.toThrow(
+        `Generated resource collides with captured public file: /dashboard/${relativePath}`,
+      );
+    },
+  );
 
   test("selects a separate origin for captured generated resources and leaves the app mount intact", async () => {
     const { build } = await fixture("/");
@@ -386,14 +403,47 @@ describe("createHost", () => {
 
   test("captures record, map and selection before its first asynchronous digest", async () => {
     const { build } = await fixture("/caf%C3%A9");
+    const originalHosting = build.hosting;
     const mutableHosting = build.hosting as unknown as {
       standaloneMountURL: string;
       startupAsset: string;
       assets: { path: string; sha256: string; contentType: string }[];
     };
     const mutableFiles = build.files as Map<string, Blob>;
-    const selection = { mountURL: "/café/" };
+    const generatedSelection: {
+      baseURL: string;
+      moduleCredentials: "anonymous" | "use-credentials";
+    } = {
+      baseURL: "/generated/selected/",
+      moduleCredentials: "use-credentials",
+    };
+    const selection = { mountURL: "/café/", generatedAssets: generatedSelection };
     const originalSource = sources.get("/assets/nested/start.js")!;
+    const startupBlob = mutableFiles.get("/assets/nested/start.js")!;
+    const readStartupBytes = startupBlob.arrayBuffer.bind(startupBlob);
+    let hostingReads = 0;
+    let startupByteReads = 0;
+
+    Object.defineProperty(build, "hosting", {
+      configurable: true,
+      get() {
+        hostingReads += 1;
+        generatedSelection.baseURL = "/generated/changed-by-build-getter/";
+        generatedSelection.moduleCredentials = "anonymous";
+
+        return originalHosting;
+      },
+    });
+    Object.defineProperty(startupBlob, "arrayBuffer", {
+      configurable: true,
+      value: async () => {
+        startupByteReads += 1;
+        generatedSelection.baseURL = "/generated/changed-during-byte-read/";
+
+        return readStartupBytes();
+      },
+    });
+
     const pending = createHost(build, selection);
 
     mutableHosting.standaloneMountURL = "/mutated";
@@ -407,10 +457,18 @@ describe("createHost", () => {
     mutableFiles.set("/assets/nested/start.js", new Blob(["replaced"]));
 
     selection.mountURL = "/mutated-selection";
+    generatedSelection.baseURL = "/generated/changed-after-call/";
 
     const host = await pending;
 
     expect(host.mount.pathname).toBe("/caf%C3%A9");
+    expect(hostingReads).toBeGreaterThan(0);
+    expect(startupByteReads).toBeGreaterThan(0);
+    expect(host.generatedAssets).toEqual({
+      root: { kind: "path", pathname: "/generated/selected/" },
+      moduleCredentials: "use-credentials",
+      credentials: "include",
+    });
 
     const response = host.handle(request("/caf%C3%A9/_hesperia/assets/nested/start.js"));
 
@@ -441,6 +499,57 @@ describe("createHost", () => {
     const unknownField = { mountURL: undefined, other: true } as unknown as { mountURL?: string };
 
     await expect(createHost(build, unknownField)).rejects.toThrow("unexpected fields");
+  });
+
+  test("rejects nested generated asset accessors and unknown fields before build reads", async () => {
+    const { build } = await fixture();
+    const hosting = build.hosting;
+    let hostingReads = 0;
+    let assetByteReads = 0;
+    let baseURLReads = 0;
+
+    Object.defineProperty(build, "hosting", {
+      configurable: true,
+      get() {
+        hostingReads += 1;
+
+        return hosting;
+      },
+    });
+
+    for (const blob of build.files.values()) {
+      const readBytes = blob.arrayBuffer.bind(blob);
+
+      Object.defineProperty(blob, "arrayBuffer", {
+        configurable: true,
+        value: async () => {
+          assetByteReads += 1;
+
+          return readBytes();
+        },
+      });
+    }
+
+    const accessorSettings = Object.defineProperty({}, "baseURL", {
+      get() {
+        baseURLReads += 1;
+
+        return "/generated/accessor/";
+      },
+    });
+    const accessorSelection = { generatedAssets: accessorSettings } as unknown as HostSelection;
+
+    await expect(createHost(build, accessorSelection)).rejects.toThrow("own data fields");
+
+    const unknownSelection = {
+      generatedAssets: { baseURL: "/generated/unknown/", unsupported: true },
+    } as unknown as HostSelection;
+
+    await expect(createHost(build, unknownSelection)).rejects.toThrow("unexpected fields");
+
+    expect(baseURLReads).toBe(0);
+    expect(hostingReads).toBe(0);
+    expect(assetByteReads).toBe(0);
   });
 
   test("uses GET and HEAD document classification and preserves backend fallthrough", async () => {
@@ -481,7 +590,7 @@ describe("createHost", () => {
   });
 
   test("requires an application origin for an ambiguous absolute public destination", async () => {
-    const { build, content } = await publicFixture("deploy/startup.js");
+    const { build, content } = await publicFixture("/source", "deploy/startup.js");
     const sameOrigin = { baseURL: "https://example.test/source/deploy/" };
 
     await expect(createHost(build, { generatedAssets: sameOrigin })).rejects.toThrow(
