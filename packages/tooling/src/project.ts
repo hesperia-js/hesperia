@@ -44,6 +44,7 @@ import {
 } from "@jridgewell/trace-mapping";
 import {
   analyzeBrowserCapabilities,
+  verifyGeneratedManagedImport,
   analyzeModule,
   planRouteModule,
   readCheckedRouteAnalyses,
@@ -59,6 +60,8 @@ import {
   checkProjectModules,
   checkedRenderPair,
   capturePreparedNativeResolution,
+  captureBrowserModuleBindings,
+  retainBrowserModuleBindings,
   capturePreparedStaticEntries,
   capturedStaticEntriesEmission,
   assertCapturedStaticEntriesNamespaces,
@@ -74,7 +77,17 @@ import {
   preparedNativeRequestImportSites,
   preparedNativeRequestImportDescriptorReexports,
   completedNativeRequestImportModules,
+  captureWorkerdBindingScope,
   readBrowserNativeModuleBindings,
+  readWorkerdBindingScope,
+  forkWorkerdEmissionResolver,
+  emitWorkerdScopedBrowser,
+  captureWorkerdEmissionAssociation,
+  readWorkerdEmissionAssociation,
+  readLiveWorkerdResolverInvocation,
+  readEmittedWorkerdResolverInvocation,
+  readLiveWorkerdPreForkCheckpoint,
+  readEmittedWorkerdPreForkCheckpoint,
   ModuleResolver,
   NativeModuleResolver,
   openCheckingProject,
@@ -141,6 +154,12 @@ import {
   type NativeResolutionPolicy,
   type PreparedNativeImportEdge,
   type NativeModuleBindingReadResult,
+  type NativeModuleBindingReadInput,
+  type CheckedWorkerdBindingScope,
+  type WorkerdEmissionAssociation,
+  type WorkerdEmissionSelection,
+  type WorkerdEnrolledResolverInvocation,
+  type WorkerdPreForkCheckpoint,
   type ResumeCheckingExpectation,
   type SvgAdvisoryFacts,
 } from "@hesperia/compiler/tooling";
@@ -509,6 +528,9 @@ interface ManagedDevelopmentBrowserOriginals {
     readonly source: string;
     readonly reference: NonNullable<ReturnType<typeof readDevelopmentStartupReferenceSource>>;
     readonly emission: ReturnType<typeof emitGeneratedModule>;
+    readonly generatedGraph: NonNullable<
+      Parameters<typeof verifyGeneratedManagedImport>[0]["generatedGraph"]
+    >;
   };
   readonly routeTable: ReturnType<typeof createRouteTable>;
   readonly routeTableFilename: string;
@@ -539,6 +561,7 @@ interface ManagedDevelopmentBrowserOriginals {
   readonly buildResult: Bun.BuildOutput;
   readonly startupArtifact: Bun.BuildArtifact;
   readonly routeTableArtifact: Bun.BuildArtifact;
+  readonly unsafeFactoryCohort?: CompatibleUpdateCapture["factoryCohort"];
   readonly compatibleDefinitionsArtifact?: Bun.BuildArtifact;
   readonly compatibleDefinitionsEntryAssociation?: CompatibleDefinitionsEntryAssociation;
   readonly compatibleDefinitionsMetadataOutput?: {
@@ -1915,12 +1938,26 @@ async function managedProjectIssueContext(
     !configured.bundledCss
   )
     return undefined;
+  const stylePlan = originals.stylePlanReference;
+  const currentStylePlan =
+    stylePlan &&
+    readStylePlanReferenceSource(configured.bundledCss, stylePlan.source) === stylePlan;
+
   if (
+    originals.unsafeFactoryCohort === factoryCohort &&
+    currentStylePlan &&
+    originals.compatibleDefinitionsArtifact === undefined &&
+    originals.compatibleDefinitionsEntryAssociation === undefined &&
+    originals.compatibleDefinitionsMetadataOutput === undefined
+  )
+    return undefined;
+
+  if (
+    originals.unsafeFactoryCohort ||
     !originals.compatibleDefinitionsArtifact ||
     !originals.compatibleDefinitionsEntryAssociation ||
     !originals.compatibleDefinitionsMetadataOutput ||
-    !originals.stylePlanReference ||
-    !readStylePlanReferenceSource(configured.bundledCss, originals.stylePlanReference.source)
+    !currentStylePlan
   )
     throw new ProjectError(
       "The original managed browser build lost its exact definitions or stylesheet producer capture",
@@ -1937,6 +1974,28 @@ async function managedProjectIssueContext(
     throw new ProjectError(
       "The original managed browser preparation lost its exact startup or Runtime source authority",
     );
+
+  const startupEmission = readEmittedAnalysisReferenceSource(
+    originals.startup.emission.analysis,
+    originals.startup.emission.compileResult,
+  );
+  const emittedStartup = originals.generatedSources.get(sourceKey(generatedProgram.filename));
+  const capturedStartupRows = originals.resolution.capturedSources.filter(
+    (item) => item.filename === emittedStartup?.filename,
+  );
+
+  if (
+    !startupEmission ||
+    startupEmission.filename !== generatedProgram.filename ||
+    startupEmission.authoredSource !== generatedProgram.source ||
+    startupEmission.emittedCode !== originals.startup.emission.code ||
+    !startupEmission.emittedMapEncoding ||
+    emittedStartup?.semantic !== "startup" ||
+    emittedStartup.source !== startupEmission.emittedCode ||
+    capturedStartupRows.length !== 1 ||
+    capturedStartupRows[0]?.source !== startupEmission.emittedCode
+  )
+    return undefined;
 
   const outputRecords = originals.buildResult.outputs.flatMap((artifact) => {
     const record = managedProjectOutputRecord(originals, artifact);
@@ -2216,10 +2275,21 @@ async function managedProjectIssueContext(
   }
 
   const startupSites: ManagedWorkerGeneratedReferenceSite[] = [];
-  const startupArtifactRecord = managedProjectOutputRecord(originals, originals.startupArtifact);
-  if (!startupArtifactRecord)
+  const startupEntryRecords = outputRecords.filter(
+    ({ metadata }) =>
+      metadata.entryPoint !== undefined &&
+      managedProjectInputMatches(metadata.entryPoint, emittedStartup.filename, originals.root),
+  );
+  const startupArtifactRecord = startupEntryRecords[0];
+
+  if (
+    startupEntryRecords.length !== 1 ||
+    !startupArtifactRecord ||
+    startupArtifactRecord.artifact.kind !== "entry-point" ||
+    startupArtifactRecord.artifact !== originals.startupArtifact
+  )
     throw new ProjectError(
-      "The original startup asset is absent from its captured Bun BuildResult",
+      "The original startup asset is absent or ambiguous in its captured Bun BuildResult",
     );
   const definitionsArtifactRecord = managedProjectOutputRecord(
     originals,
@@ -2307,16 +2377,16 @@ async function managedProjectIssueContext(
       }),
     );
   }
-  referenceRows.push(
-    Object.freeze({
-      kind: "startup",
-      filename: generatedProgram.filename,
-      source: generatedProgram.source,
-      sourceCoordinateUnit: "utf16",
-      actualProducer: originals.startup.input,
-      sites: Object.freeze(startupSites),
-    }),
-  );
+  const startupReferenceRow = Object.freeze({
+    kind: "startup",
+    filename: generatedProgram.filename,
+    source: generatedProgram.source,
+    sourceCoordinateUnit: "utf16",
+    actualProducer: originals.startup.input,
+    sites: Object.freeze(startupSites),
+  } satisfies ManagedWorkerGeneratedReferenceSource);
+
+  referenceRows.push(startupReferenceRow);
 
   const routeSites: ManagedWorkerGeneratedReferenceSite[] = [];
   for (const site of originals.routeTableReference.sites) {
@@ -2405,7 +2475,7 @@ async function managedProjectIssueContext(
   );
 
   const styleSites: ManagedWorkerGeneratedReferenceSite[] = [];
-  for (const site of originals.stylePlanReference.sites) {
+  for (const site of stylePlan.sites) {
     const target = await addStyleTarget(site);
     if (!target) return undefined;
     styleSites.push(
@@ -2421,8 +2491,7 @@ async function managedProjectIssueContext(
     );
   }
   const stylePlanSource = [...originals.generatedSources.values()].filter(
-    (item) =>
-      item.semantic === "style-plan" && item.source === originals.stylePlanReference!.source,
+    (item) => item.semantic === "style-plan" && item.source === stylePlan.source,
   );
   if (stylePlanSource.length !== 1) return undefined;
   referenceRows.push(
@@ -2754,6 +2823,10 @@ async function managedProjectIssueContext(
             }
           }
           sourceText = content;
+        } else if (reference === startupReferenceRow && mapLineage === "raw") {
+          if (content !== startupEmission.emittedCode) return undefined;
+          sourceKind = "emitted-code";
+          sourceText = content;
         } else {
           if (typeof content === "string" && content !== reference.source) return undefined;
           sourceKind = "producer-source";
@@ -2767,7 +2840,9 @@ async function managedProjectIssueContext(
       const actualSourceProducer =
         reference.kind === "compiler-emission"
           ? reference.actualCompileResult
-          : reference.actualProducer;
+          : reference === startupReferenceRow && sourceKind === "emitted-code"
+            ? startupEmission.actualCompileResult
+            : reference.actualProducer;
       result.push(
         Object.freeze({
           index,
@@ -3437,6 +3512,33 @@ async function managedProjectIssueContext(
     }
   }
 
+  const startupResource = resourcesByOrigin.get(startupAttemptTarget.resourceOriginKey);
+
+  if (
+    !startupResource?.rawMap ||
+    !startupResource.servedMap ||
+    startupResource.producerKind !== "startup" ||
+    startupResource.assetAttemptId !== state.preparation.assetAttemptId ||
+    startupResource.actualResource !== startupArtifactRecord.artifact ||
+    startupResource.rawMap.actualOutputResource !== startupResource.actualResource ||
+    startupResource.servedMap.actualOutputResource !== startupResource.actualResource ||
+    startupResource.rawMap.sourceBindings.filter(
+      (binding) =>
+        binding.producerKind === "startup" &&
+        binding.sourceKind === "emitted-code" &&
+        binding.actualSourceProducer === startupEmission.actualCompileResult &&
+        binding.sourceText === startupEmission.emittedCode,
+    ).length !== 1 ||
+    startupResource.servedMap.sourceBindings.filter(
+      (binding) =>
+        binding.producerKind === "startup" &&
+        binding.sourceKind === "producer-source" &&
+        binding.actualSourceProducer === startupReferenceRow.actualProducer &&
+        binding.sourceText === startupReferenceRow.source,
+    ).length !== 1
+  )
+    return undefined;
+
   const outputs: FinalManagedByteRow[] = [];
   const physicalOutputs: FinalManagedByteRow[] = [];
   for (const record of outputRecords) {
@@ -3580,6 +3682,17 @@ async function managedProjectIssueContext(
     generatedProgram: Object.freeze({
       filename: generatedProgram.filename,
       source: generatedProgram.source,
+    }),
+    startupEmission: Object.freeze({
+      reference: startupReferenceRow,
+      actualAnalysis: startupEmission.actualAnalysis,
+      actualCompileResult: startupEmission.actualCompileResult,
+      emittedProgram: Object.freeze({
+        filename: emittedStartup.filename,
+        source: emittedStartup.source,
+      }),
+      generatedGraph: originals.startup.generatedGraph,
+      output: startupResource,
     }),
     physicalRuntimeProgram: Object.freeze({
       filename: runtimeProgram.filename,
@@ -5169,6 +5282,10 @@ async function prepareBuildLocalAttempt(
   const compilation =
     configured?.compilation ??
     (await projectCompilation(sources, root, configuration, resolution, projectRuntimeModule));
+  const originalInputWitness =
+    development && configured
+      ? developmentOriginalInputWitness(root, authored, configured)
+      : undefined;
   const generatedRoot = join(root, ".hesperia", "generated");
   const configurationEntrypoint = join(root, "app.config.ts");
   const startupFilename = join(generatedRoot, "startup.js");
@@ -5490,23 +5607,28 @@ async function prepareBuildLocalAttempt(
           publicFilePaths: publicCapture.records.map((record) => record.urlPath).sort(),
         })
       : undefined;
-  const compatibleFactoryModules = (() => {
+  const factorySelection = (() => {
     const cohort = compatibleCapture?.factoryCohort;
 
     if (cohort?.kind !== "complete" || cohort.modules.length === 0) return undefined;
 
     const revision = cohort.modules[0]!.compatible.facts.revision;
     const preservations = new Set<string>();
+    let evaluationSafe = true;
+
+    if (!revision) return undefined;
 
     for (const module of cohort.modules) {
       const compatible = module.compatible;
 
       if (
-        !compatible.facts.evaluationSafe ||
+        typeof compatible.facts.evaluationSafe !== "boolean" ||
         compatible.facts.revision !== revision ||
         compatible.factoryCode.length === 0
       )
         return undefined;
+
+      if (!compatible.facts.evaluationSafe) evaluationSafe = false;
 
       for (const component of compatible.facts.components) {
         if (!component.preservation || preservations.has(component.preservation)) return undefined;
@@ -5515,8 +5637,11 @@ async function prepareBuildLocalAttempt(
       }
     }
 
-    return cohort.modules;
+    return { cohort, evaluationSafe };
   })();
+  const compatibleFactoryModules = factorySelection?.evaluationSafe
+    ? factorySelection.cohort.modules
+    : undefined;
   const compatibleFactoryRevision = compatibleFactoryModules?.[0]?.compatible.facts.revision;
 
   const routeGuardUrls = new Map(
@@ -5569,6 +5694,13 @@ async function prepareBuildLocalAttempt(
   );
   const startup = startupEmission.code;
   const compiledMaps = new Map<string, SourceMapInput>();
+
+  if (managedStartupInput && startupEmission.compileResult.map)
+    recordCompiledMap(
+      capturedStartup.filename,
+      startupEmission.compileResult.map as SourceMapInput,
+      compiledMaps,
+    );
 
   for (const projection of configured?.projections ?? []) {
     if (projection.result.browser.map)
@@ -5944,20 +6076,54 @@ async function prepareBuildLocalAttempt(
       return resolution.resolve(from, specifier);
     },
   };
-  const generatedDiagnostics = analyzeBrowserCapabilities(
-    [...generatedSources.values()].map((item) => ({
-      filename: item.filename,
-      source: item.source,
-    })),
+  const generatedModulesForChecking = [...generatedSources.values()].map((item) => ({
+    filename: item.filename,
+    source: item.source,
+  }));
+
+  const generatedGraph = Object.freeze({
+    modules: generatedModulesForChecking,
     root,
-    generatedResolution,
-    [generatedStartupFilename],
-  );
+    resolution: generatedResolution,
+  });
 
-  diagnostics.push(...generatedDiagnostics.map((item) => ({ ...item, filename: item.filename })));
+  if (managedStartupInput) {
+    const managedCompilation = configured?.managedBrowserEmission?.compilation;
 
-  if (generatedDiagnostics.some((item) => item.severity === "error")) {
-    throw new ProjectError("Generated browser module checking failed", diagnostics);
+    if (!managedCompilation || publicRuntimeResolution?.kind !== "resolved")
+      throw new ProjectError(
+        "Generated browser module checking lost the managed startup compilation or public Runtime",
+        diagnostics,
+      );
+
+    const verification = verifyGeneratedManagedImport({
+      compilation: managedCompilation,
+      browserResolver: resolution,
+      generatedProgram: { filename: generatedStartupFilename, source: startupEmission.code },
+      physicalRuntimeProgram: {
+        filename: publicRuntimeResolution.filename,
+        source: publicRuntimeResolution.source,
+      },
+      generatedGraph,
+    });
+
+    if (verification.kind === "unproved") {
+      diagnostics.push(...verification.diagnostics);
+
+      throw new ProjectError("Generated browser module checking failed", diagnostics);
+    }
+  } else {
+    const generatedDiagnostics = analyzeBrowserCapabilities(
+      generatedModulesForChecking,
+      root,
+      generatedResolution,
+      [generatedStartupFilename],
+    );
+
+    diagnostics.push(...generatedDiagnostics.map((item) => ({ ...item, filename: item.filename })));
+
+    if (generatedDiagnostics.some((item) => item.severity === "error"))
+      throw new ProjectError("Generated browser module checking failed", diagnostics);
   }
 
   const compatibleDefinitionsDiagnostics = generatedCompatibleDefinitionsFilename
@@ -6874,24 +7040,21 @@ async function prepareBuildLocalAttempt(
 
     const buildSnapshot = snapshotDevelopmentBuild(build);
 
-    if (buildSnapshot && configured) {
-      const originalInputWitness = developmentOriginalInputWitness(root, authored, configured);
-
-      if (originalInputWitness)
-        developmentBuildSourceCaptures.set(
-          build,
-          Object.freeze({
-            capture: Object.freeze({
-              version: 2,
-              configuration: projectConfigurationSourceEvidence(root, configuration),
-              pluginCaptureDigest: configured.pluginCaptureDigest,
-              pluginCaptureUses: configured.pluginCaptureUses,
-              pluginFiles: Object.freeze([...configured.pipeline.capturedFiles]),
-              originalInputWitness,
-            }),
-            buildSnapshot,
+    if (buildSnapshot && configured && originalInputWitness) {
+      developmentBuildSourceCaptures.set(
+        build,
+        Object.freeze({
+          capture: Object.freeze({
+            version: 2,
+            configuration: projectConfigurationSourceEvidence(root, configuration),
+            pluginCaptureDigest: configured.pluginCaptureDigest,
+            pluginCaptureUses: configured.pluginCaptureUses,
+            pluginFiles: Object.freeze([...configured.pipeline.capturedFiles]),
+            originalInputWitness,
           }),
-        );
+          buildSnapshot,
+        }),
+      );
     }
 
     if (compatibleCapture && buildSnapshot)
@@ -6961,6 +7124,7 @@ async function prepareBuildLocalAttempt(
             source: startupSource,
             reference: startupReference,
             emission: startupEmission,
+            generatedGraph,
           }),
           routeTable,
           routeTableFilename,
@@ -6980,6 +7144,9 @@ async function prepareBuildLocalAttempt(
           buildResult: result,
           startupArtifact: entry,
           routeTableArtifact: routeTableEntry,
+          ...(factorySelection?.evaluationSafe === false
+            ? { unsafeFactoryCohort: factorySelection.cohort }
+            : {}),
           ...(compatibleDefinitionsArtifact ? { compatibleDefinitionsArtifact } : {}),
           ...(compatibleDefinitionsEntryAssociation
             ? { compatibleDefinitionsEntryAssociation }
@@ -7467,6 +7634,24 @@ function cloudflareStaticProviderRouteTarget(
   });
 }
 
+function reportInstalledWorkerdPreparePhase(
+  phase:
+    | "discovery-entered"
+    | "discovery-returned"
+    | "guards-entered"
+    | "guards-returned"
+    | "final-configured-entered"
+    | "final-configured-returned",
+): void {
+  try {
+    console.error(
+      `HESPERIA_WORKERD_PREPARE_R40_V1 local-workerd-json ${phase} ${process.pid} ${Math.trunc(performance.now())}`,
+    );
+  } catch {
+    // Observation cannot change the original build result.
+  }
+}
+
 async function prepareServerBuildLocal(
   root: string,
   authored: ReadonlyMap<string, string>,
@@ -7515,6 +7700,28 @@ async function prepareServerBuildLocal(
       "The invalidation policy has no exact configuration capture for this root",
     );
 
+  const reportPreparePhase =
+    process.env.HESPERIA_INSTALLED_WORKERD_BUILD_TRACE === "r40-v1" &&
+    !development &&
+    adapter === undefined &&
+    nativePolicy.binding.declaration.runtime === "workerd" &&
+    nativePolicy.binding.declaration.profile === "module-worker" &&
+    configurationCapture.kind === "json" &&
+    configurationCapture.filename === join(root, "hesperia.config.json") &&
+    configurationCapture.candidates.some(
+      ({ filename, status, realpath }) =>
+        filename === configurationCapture.filename &&
+        status === "file" &&
+        realpath !== undefined &&
+        sourceKey(realpath) === sourceKey(filename),
+    ) &&
+    configurationCapture.candidates.some(
+      ({ filename, status }) =>
+        filename === join(root, "hesperia.config.ts") && status === "missing",
+    )
+      ? reportInstalledWorkerdPreparePhase
+      : undefined;
+
   const invalidationPolicyResolution = Object.freeze({
     ...configurationCapture.invalidationPolicy,
     root: configurationCapture.root,
@@ -7533,6 +7740,7 @@ async function prepareServerBuildLocal(
   const runtimeModule = development
     ? "hesperia:compiler-runtime:development"
     : `hesperia:compiler-runtime:render:${renderIdentity}`;
+  reportPreparePhase?.("discovery-entered");
   let configured = await configuredCompilation(
     authored,
     root,
@@ -7562,6 +7770,7 @@ async function prepareServerBuildLocal(
   const configuredNativeContinuation = configured.pairedEmission?.configuredNativeContinuation;
 
   try {
+    reportPreparePhase?.("discovery-returned");
     if (configured.diagnostics.some((item) => item.severity === "error"))
       throw new ProjectError("Hesperia checking failed", configured.diagnostics);
 
@@ -7917,6 +8126,7 @@ async function prepareServerBuildLocal(
       paired,
       development,
     );
+    reportPreparePhase?.("guards-entered");
     const nativeRouteGuards = await prepareNativeRouteGuards(
       root,
       configured,
@@ -7924,6 +8134,7 @@ async function prepareServerBuildLocal(
       development,
       browserStyleSelection,
     );
+    reportPreparePhase?.("guards-returned");
     let browserResolutionBeforeEmission = resolutionProvenance(root, configured.resolution);
     const staticRouteInputs = captureStaticRouteInputs(
       root,
@@ -9738,6 +9949,7 @@ async function prepareServerBuildLocal(
         expectedProjectionDigest: pluginProjectionDigest(staticRoleConfigured.projections),
       });
     }
+    reportPreparePhase?.("final-configured-entered");
     const finalConfigured = await configuredCompilation(
       authored,
       root,
@@ -9759,6 +9971,7 @@ async function prepareServerBuildLocal(
       },
     );
 
+    reportPreparePhase?.("final-configured-returned");
     if (finalConfigured.diagnostics.some((item) => item.severity === "error"))
       throw new ProjectError(
         "The final Hesperia checking session failed",
@@ -9799,6 +10012,7 @@ async function prepareServerBuildLocal(
     };
     assertRetainedNativeGuards();
 
+    const workerdRegistration = workerdBundleRegistrations.get(finalConfigured);
     const finalPaired = finalConfigured.pairedEmission;
     const finalServerResolution = finalConfigured.nativeCheckingResolution;
     const finalNativeEmission = finalConfigured.nativeEmission;
@@ -10166,8 +10380,19 @@ async function prepareServerBuildLocal(
         );
     }
 
+    if (
+      workerdRegistration &&
+      (finalConfigured.compilation !== workerdRegistration.output.mappedBrowser ||
+        finalPaired.preparedResumePair !== workerdRegistration.output.prepared ||
+        finalPaired.server !== workerdRegistration.output.server ||
+        finalPaired.resume !== workerdRegistration.output.resume ||
+        finalPaired.nativeImportEdges !== workerdRegistration.output.edges)
+    )
+      throw new ProjectError("The configured Workerd bundle lost its selected compiler outputs");
+
     const serverBundleInput = {
       root,
+      ...(workerdRegistration ? { workerdRegistration } : {}),
       runtime: nativePolicy.binding.declaration.runtime,
       policy: nativePolicy,
       runtimeModule,
@@ -10431,6 +10656,7 @@ async function prepareServerBuildLocal(
       : undefined;
     const browserBundle = await bundleServerBrowserAssets({
       ...browserBundleInput,
+      ...(workerdRegistration ? { workerdRegistration } : {}),
       resumePlans: browserResumePlanInputs,
       sourcePopulation: managedStaticSourcePopulation ?? privateSourcePopulation,
       ...(resumeExpectation ? { resumeExpectation } : {}),
@@ -10580,6 +10806,85 @@ async function prepareServerBuildLocal(
           );
     }
 
+    let enrolledWorkerdReplay:
+      | Readonly<{
+          index: number;
+          checkpoint: WorkerdPreForkCheckpoint;
+          invocation: WorkerdEnrolledResolverInvocation;
+        }>
+      | undefined;
+
+    if (workerdRegistration) {
+      if (
+        development ||
+        adapter ||
+        staticBuild ||
+        perOwnerFactory ||
+        staticProviderBundleRole ||
+        jointInputRole ||
+        serverBundleOutcome.kind !== "ordinary" ||
+        nativePolicy.moduleABI !== "workerd-module-worker-v1"
+      )
+        throw new ProjectError(
+          "The enrolled Workerd replay has no standalone request package owner",
+        );
+
+      const { association, capture, roots, output, invocation, browser, native } =
+        workerdRegistration;
+      if (
+        invocation.index !== finalConfigured.browserResolutionInvocations.length ||
+        readEmittedWorkerdResolverInvocation(
+          association,
+          capture,
+          roots,
+          output,
+          finalConfigured.resolution,
+        ) !== invocation.row
+      )
+        throw new ProjectError("The configured Workerd bundle lost its issued resolver invocation");
+
+      if (
+        readEmittedWorkerdPreForkCheckpoint(
+          association,
+          capture,
+          roots,
+          output,
+          finalConfigured.resolution,
+        ) !== invocation.checkpoint
+      )
+        throw new ProjectError("The configured Workerd bundle lost its issued pre-fork checkpoint");
+
+      if (
+        !browser ||
+        !native ||
+        browser.bundle !== browserBundle ||
+        native.bundle !== serverBundle ||
+        browser.files.size !== browserBundle.files.size ||
+        [...browser.files].some(
+          ([path, blob]) => browserBundle.files.get(path) !== blob || files.get(path) !== blob,
+        ) ||
+        native.files.size !== serverFiles.size ||
+        [...native.files].some(([path, blob]) => serverFiles.get(path) !== blob)
+      )
+        throw new ProjectError(
+          "The configured Workerd file set lost its selected bundle registration",
+        );
+
+      enrolledWorkerdReplay = Object.freeze({
+        index: invocation.index,
+        checkpoint: invocation.checkpoint,
+        invocation: invocation.row,
+      });
+    }
+
+    if (
+      !development &&
+      !adapter &&
+      nativePolicy.moduleABI === "workerd-module-worker-v1" &&
+      !enrolledWorkerdReplay
+    )
+      throw new ProjectError("The standalone Workerd server build has no issued enrolled replay");
+
     const closureEvidenceRef = "closure-evidence.json";
     let closureEvidenceBlob:
       | Awaited<ReturnType<typeof createTargetedClosureEvidenceBlob>>
@@ -10652,6 +10957,7 @@ async function prepareServerBuildLocal(
         resolverInvocations: finalConfigured.browserResolutionInvocations,
         resolverGraph: resumeCheckedResolverGraph,
         nativeRequestGraph: null,
+        ...(enrolledWorkerdReplay ? { enrolledWorkerdReplay } : {}),
       }),
       delivered: Object.freeze({
         invocation: browserBundle.resolverInvocation,
@@ -14657,6 +14963,7 @@ async function bundleServerBrowserAssets(input: {
   readonly resolverSourcePopulation?: NativeBrowserSourcePopulation;
   readonly sharedResolver?: ModuleResolver;
   readonly resumeExpectation?: ResumeCheckingExpectation;
+  readonly workerdRegistration?: WorkerdBundleRegistration;
 }): Promise<{
   readonly files: ReadonlyMap<string, Blob>;
   readonly privateQualification?: {
@@ -14696,6 +15003,17 @@ async function bundleServerBrowserAssets(input: {
   }
 
   const sourcePopulation = input.sourcePopulation;
+  const registration = input.workerdRegistration;
+
+  if (
+    registration &&
+    (workerdBundleRegistrations.get(input.configured) !== registration ||
+      input.configured.compilation !== registration.output.mappedBrowser ||
+      paired.resume !== registration.output.resume ||
+      sourcePopulation.browserRoots !== registration.roots)
+  )
+    throw new ProjectError("The Workerd browser bundle lost its original ordered compiler roots");
+
   const startupFilename = sourcePopulation.startupFilename;
   const staticQualification = sourcePopulation.staticQualification;
   const bundleOutputPath = (path: string): string => {
@@ -14729,6 +15047,7 @@ async function bundleServerBrowserAssets(input: {
   const resumeDescriptorModules = sourcePopulation.resumeDescriptorModules;
   const resumeSpecifierModules = sourcePopulation.resumeSpecifierModules;
   const generated = new Map<string, NativeBrowserGeneratedModule>();
+  const generatedCompilations = registration && new Map<string, CompileResult>();
 
   for (const item of sourcePopulation.generated) {
     const target: ProjectCompilation =
@@ -14744,6 +15063,7 @@ async function bundleServerBrowserAssets(input: {
         "A generated browser module has no clean final compiler output: " + item.filename,
       );
 
+    generatedCompilations?.set(sourceKey(item.filename), compiled);
     generated.set(
       sourceKey(item.filename),
       Object.freeze({
@@ -14922,9 +15242,38 @@ async function bundleServerBrowserAssets(input: {
 
     return { path: filename, namespace: "hesperia-server-captured" };
   };
+  const entrypoints = [startupFilename, ...resumeEntrySources.map((item) => item.filename)];
+  const actualCompilerLoads = registration && new Map<string, CompileResult>();
+  const observeCompilerLoad = (
+    namespace: string,
+    filename: string,
+    selected: CompileResult | undefined,
+    code: string,
+  ): void => {
+    if (!actualCompilerLoads) return;
+    const key = namespace + "\0" + nativeEmissionSourceKey(input.root, filename);
+    const previous = actualCompilerLoads.get(key);
+    if (!selected || selected.code !== code || (previous && previous !== selected))
+      throw new ProjectError(
+        "A Workerd browser load changed its selected compiler output: " + filename,
+      );
+    actualCompilerLoads.set(key, selected);
+  };
+
+  if (
+    registration &&
+    (entrypoints.length !== registration.roots.length ||
+      registration.roots.some(
+        (root, index) =>
+          root.filename !== entrypoints[index] ||
+          !sourcePopulation.generated.some((module) => module === root),
+      ))
+  )
+    throw new ProjectError("The Workerd browser invocation changed its original compiler roots");
+
   const diagnostics: ProjectDiagnostic[] = [];
   const result = await Bun.build({
-    entrypoints: [startupFilename, ...resumeEntrySources.map((item) => item.filename)],
+    entrypoints,
     root: input.root,
     target: "browser",
     format: "esm",
@@ -15105,6 +15454,12 @@ async function bundleServerBrowserAssets(input: {
                 }),
               );
 
+            observeCompilerLoad(
+              "hesperia-server-generated",
+              path,
+              generatedCompilations?.get(sourceKey(path)),
+              item.source,
+            );
             return { contents: item.source, loader: "js", resolveDir: input.root };
           });
 
@@ -15119,6 +15474,12 @@ async function bundleServerBrowserAssets(input: {
                   diagnostics,
                 );
 
+              observeCompilerLoad(
+                "hesperia-server-browser-compiled",
+                path,
+                registration?.output.mappedBrowser.modules.get(path) === item ? item : undefined,
+                item.code,
+              );
               return { contents: item.code, loader: "js", resolveDir: input.root };
             },
           );
@@ -15136,6 +15497,7 @@ async function bundleServerBrowserAssets(input: {
                   diagnostics,
                 );
 
+              observeCompilerLoad("hesperia-server-virtual-resume-compiled", path, item, item.code);
               return { contents: item.code, loader: "js", resolveDir: input.root };
             },
           );
@@ -15199,6 +15561,35 @@ async function bundleServerBrowserAssets(input: {
       "The captured browser bundle omitted its output dependency graph",
       diagnostics,
     );
+
+  if (actualCompilerLoads) {
+    const compilerNamespaces = [
+      "hesperia-server-generated",
+      "hesperia-server-browser-compiled",
+      "hesperia-server-virtual-resume-compiled",
+    ];
+    for (const { inputs } of Object.values(result.metafile.outputs))
+      for (const inputName of Object.keys(inputs)) {
+        const namespace = compilerNamespaces.find((item) => inputName.startsWith(item + ":"));
+        if (
+          namespace &&
+          !actualCompilerLoads.has(
+            namespace +
+              "\0" +
+              nativeEmissionSourceKey(input.root, inputName.slice(namespace.length + 1)),
+          )
+        )
+          throw new ProjectError(
+            "A Workerd browser output has no observed compiler load: " + inputName,
+          );
+      }
+
+    for (const filename of entrypoints)
+      if (!actualCompilerLoads.has("hesperia-server-generated\0" + sourceKey(filename)))
+        throw new ProjectError(
+          "A Workerd browser entry has no observed generated load: " + filename,
+        );
+  }
 
   const startupAsset = bundleOutputPath(entryArtifact(result, input.root, startupFilename).path);
   const files = new Map<string, Blob>();
@@ -15334,7 +15725,7 @@ async function bundleServerBrowserAssets(input: {
       "The emitted qualification root differs from its actual private entry path",
     );
 
-  return Object.freeze({
+  const bundle = Object.freeze({
     files,
     ...(staticQualification
       ? { privateQualification: Object.freeze({ entryPath: startupAsset, files: privateFiles }) }
@@ -15396,6 +15787,20 @@ async function bundleServerBrowserAssets(input: {
         : {}),
     }),
   });
+
+  if (registration) {
+    const paths = new Set(bundle.outputClosure.outputDigests.map((item) => item.path));
+    if (
+      registration.browser ||
+      paths.size !== bundle.outputClosure.outputDigests.length ||
+      paths.size !== files.size ||
+      [...files.keys()].some((path) => !paths.has(path))
+    )
+      throw new ProjectError("The Workerd browser output has no complete bundle byte registration");
+    registration.browser = { bundle, files: new Map(files) };
+  }
+
+  return bundle;
 }
 
 const browserStyleMediaImport = "#hesperia-style-link-media";
@@ -15690,6 +16095,7 @@ function nativeReExportSpecifier(
 }
 
 interface NativeServerBundleInput {
+  readonly workerdRegistration?: WorkerdBundleRegistration;
   readonly root: string;
   readonly runtime: "node" | "bun" | "workerd";
   readonly policy: NativeTargetPolicyV1;
@@ -16344,6 +16750,19 @@ async function bundleNativeServerEntry(
 ): Promise<NativeServerBundle | DevelopmentNativeServerBundle> {
   const planFields = "kind" in input ? undefined : input;
   const workerdMode = input.runtime === "workerd";
+  const registration = planFields?.workerdRegistration;
+  if (
+    registration &&
+    (!workerdMode ||
+      input.developmentFrameworkSources !== undefined ||
+      input.compiler !== registration.output.server ||
+      input.nativeImportEdges !== registration.output.edges)
+  )
+    throw new ProjectError(
+      "The Workerd native bundle lost the original server emission or prepared edges",
+    );
+
+  let selectedRequestEntryLoaded = false;
 
   const perOwnerFactory = input.perOwnerFactory;
   const staticProviderRole = input.staticProviderRole;
@@ -17370,6 +17789,19 @@ async function bundleNativeServerEntry(
       if (!roleResolver) throw new ProjectError("A native load has no actual role-local resolver");
       const source = roleFrozenSources.get(sourceKey(filename));
       const paired = rolePairedModules.get(sourceKey(filename));
+      if (registration && role === "worker-request" && origin === "compiler") {
+        const selected = registration.output.server.modules.get(filename);
+        if (
+          !selected ||
+          selected !== roleCompilerModules.get(sourceKey(filename)) ||
+          selected.code !== code
+        )
+          throw new ProjectError(
+            "A Workerd native load changed its selected server compiler output: " + filename,
+          );
+        if (phase === "final" && sourceKey(filename) === entryKey)
+          selectedRequestEntryLoaded = true;
+      }
       const sourceDigest = origin === "compiler" ? paired?.sourceDigest : source?.digest;
       if (
         !sourceDigest ||
@@ -18656,7 +19088,33 @@ async function bundleNativeServerEntry(
       outputClosure: Object.freeze({ ...outputClosure, sourceEmission: jointSourceEmission }),
     }) satisfies WorkerdJointNativeServerBundle;
 
-  return Object.freeze(bundle);
+  const completed = Object.freeze(bundle);
+
+  if (registration) {
+    if (registration.native || !selectedRequestEntryLoaded || !completed.workerdArtifacts)
+      throw new ProjectError(
+        "The Workerd native bundle has no selected entry load or parsed module inventory",
+      );
+    assertWorkerdRegistrationPaths(completed.workerdArtifacts, serverFiles);
+    registration.native = { bundle: completed, files: new Map(serverFiles) };
+  }
+
+  return completed;
+}
+
+function assertWorkerdRegistrationPaths(
+  artifacts: readonly WorkerdOutputArtifactV1[],
+  files: ReadonlyMap<string, Blob>,
+): void {
+  const paths = new Set(artifacts.map((artifact) => artifact.artifactPath));
+  if (
+    paths.size !== artifacts.length ||
+    artifacts.length !== files.size ||
+    [...files.keys()].some((path) => !paths.has(path))
+  )
+    throw new ProjectError(
+      "The Workerd module-registration inventory does not match the completed server files",
+    );
 }
 
 function workerdBundleArtifactKind(artifact: Bun.BuildArtifact): WorkerdOutputArtifactV1["kind"] {
@@ -24783,7 +25241,7 @@ function moduleResolverPopulationGrew(
 }
 
 function bindingReadDiagnostics(
-  result: NativeModuleBindingReadResult,
+  result: Pick<NativeModuleBindingReadResult, "kind" | "issues"> | { readonly kind: "complete" },
   issues: NativeModuleBindingReadResult["issues"],
 ): readonly ProjectDiagnostic[] {
   const diagnostics: ProjectDiagnostic[] = issues.map((issue) => ({
@@ -24794,7 +25252,7 @@ function bindingReadDiagnostics(
     message: issue.message,
   }));
 
-  if (result.issues.length === 0)
+  if (result.kind === "unproved" && result.issues.length === 0)
     diagnostics.push({
       code: "HES-NATIVE-BINDING-UNPROVED",
       severity: "error",
@@ -25186,6 +25644,22 @@ function assertMarkupResourceInputs(
       );
   }
 }
+
+interface WorkerdBundleRegistration {
+  readonly association: WorkerdEmissionAssociation;
+  readonly capture: CheckedWorkerdBindingScope;
+  readonly roots: NativeModuleBindingReadInput["browserRoots"];
+  readonly output: WorkerdEmissionSelection;
+  readonly invocation: {
+    readonly index: number;
+    readonly row: WorkerdEnrolledResolverInvocation;
+    readonly checkpoint: WorkerdPreForkCheckpoint;
+  };
+  browser?: { readonly bundle: object; readonly files: ReadonlyMap<string, Blob> };
+  native?: { readonly bundle: NativeServerBundle; readonly files: ReadonlyMap<string, Blob> };
+}
+
+const workerdBundleRegistrations = new WeakMap<ConfiguredCompilation, WorkerdBundleRegistration>();
 
 interface ConfiguredCompilation {
   readonly routeAnalyses: ReadonlyMap<string, RouteAnalysisResult>;
@@ -27748,6 +28222,14 @@ async function configuredCompilation(
   let deferredTypingEvidence: DeferredProjectTypingEvidence | undefined;
   let deferredTypingEvidenceCompilation: ProjectCompilation | undefined;
   let managedBrowserEmission: ConfiguredCompilation["managedBrowserEmission"];
+  let workerdScope:
+    | { readonly input: NativeModuleBindingReadInput; readonly capture: CheckedWorkerdBindingScope }
+    | undefined;
+  let workerdSelection:
+    | { readonly output: WorkerdEmissionSelection; readonly mappedResume: ProjectCompilation }
+    | undefined;
+  let workerdAssociation: WorkerdEmissionAssociation | undefined;
+  let workerdInvocation: WorkerdBundleRegistration["invocation"] | undefined;
   let configuredNativeGraph: ConfiguredNativeDiscovery | undefined;
   let configuredNativeContinuation: ConfiguredNativeContinuation | undefined;
 
@@ -28214,11 +28696,23 @@ async function configuredCompilation(
           "The final population has no paired live browser and native checking sessions",
         );
 
-      const bindingRead = await readBrowserNativeModuleBindings({
+      const bindingInput = {
         browserSession,
         nativeSession: session,
         browserRoots: workerdPopulation.browserRoots,
-      });
+      };
+      const ordinaryRequest =
+        !development &&
+        filesystem?.routeRole === undefined &&
+        filesystem?.nativePolicy.binding.declaration.profile === "module-worker" &&
+        resumeExpectation !== undefined &&
+        browserCompilationSession === browserSession &&
+        filesystemPrimary !== undefined &&
+        filesystemPrimary.staticPlans.length === 0 &&
+        filesystemPrimary.requestStaticSelections.length === 0;
+      const bindingRead = ordinaryRequest
+        ? await captureWorkerdBindingScope(bindingInput)
+        : await readBrowserNativeModuleBindings(bindingInput);
       const mapCheckingDiagnostics = (
         checkingSession: CheckingSession,
       ): readonly ProjectDiagnostic[] =>
@@ -28236,7 +28730,8 @@ async function configuredCompilation(
         ...mapCheckingDiagnostics(session),
       ]);
       const priorIssues = workerdPopulation.resolverRebuild?.priorIssues ?? [];
-      const allIssues = Object.freeze([...priorIssues, ...bindingRead.issues]);
+      const currentIssues = bindingRead.kind === "unproved" ? bindingRead.issues : [];
+      const allIssues = Object.freeze([...priorIssues, ...currentIssues]);
       const browserGrew = moduleResolverPopulationGrew(
         browserResolverPreflight,
         snapshotModuleResolverPopulation(resolution, "browser"),
@@ -28324,15 +28819,36 @@ async function configuredCompilation(
         throw new FinalResolverPopulationRebuild(rebuiltPopulation);
       }
 
-      throw new ProjectError(
-        "The final browser and native module binding read is unproved; this Workerd population is refused",
-        [
-          ...originalTypeDiagnostics,
-          ...pairCheckingDiagnostics,
-          ...bindingReadDiagnostics(bindingRead, allIssues),
-        ],
-        { cause: bindingRead },
-      );
+      const bindingDiagnostics = [
+        ...originalTypeDiagnostics,
+        ...pairCheckingDiagnostics,
+        ...bindingReadDiagnostics(bindingRead, allIssues),
+      ];
+
+      if (bindingRead.kind !== "complete")
+        throw new ProjectError(
+          "The final browser and native module binding read is unproved; this Workerd population is refused",
+          bindingDiagnostics,
+          { cause: bindingRead },
+        );
+
+      if (!readWorkerdBindingScope(bindingInput, bindingRead.capture))
+        throw new ProjectError("The configured Workerd checked scope is no longer current", [
+          ...bindingDiagnostics,
+          {
+            code: "HES-NATIVE-BINDING-HOST_OBSERVATION_CHANGED",
+            severity: "error",
+            message: "The configured Workerd checked scope is no longer current",
+          },
+        ]);
+
+      if (bindingDiagnostics.some((item) => item.severity === "error"))
+        throw new ProjectError(
+          "The configured Workerd checked scope has diagnostics",
+          bindingDiagnostics,
+        );
+
+      workerdScope = { input: bindingInput, capture: bindingRead.capture };
     }
 
     if (finalPopulation) {
@@ -28521,19 +29037,75 @@ async function configuredCompilation(
       }
     }
 
-    const finalResolution = resolution.forkWithGeneratedSources(bodySources, generatedImports);
+    if (development && !filesystem && managedAssetAttemptId !== undefined) {
+      signal?.throwIfAborted();
 
-    browserResolutionInvocations.push(
-      Object.freeze({
-        operation: "forkWithGeneratedSources",
-        sourcePaths: Object.freeze([...bodySources.keys()]),
-        generatedImports: Object.freeze(
-          [...generatedImports].map(([specifier, filename]) =>
-            Object.freeze([specifier, filename] as const),
+      const browserBindings = await captureBrowserModuleBindings({
+        session: browserCompilationSession,
+      });
+
+      signal?.throwIfAborted();
+
+      if (browserBindings.kind === "complete") {
+        await retainBrowserModuleBindings(browserCompilationSession, browserBindings.capture);
+
+        signal?.throwIfAborted();
+      }
+    }
+
+    const finalResolution = workerdScope
+      ? forkWorkerdEmissionResolver(
+          workerdScope.input,
+          workerdScope.capture,
+          resolution,
+          bodySources,
+          generatedImports,
+          projectBodies,
+        )
+      : resolution.forkWithGeneratedSources(bodySources, generatedImports);
+
+    if (!finalResolution)
+      throw new ProjectError(
+        "The configured Workerd emitter overlay is not owned by the final browser resolver",
+      );
+
+    if (workerdScope) {
+      const row = readLiveWorkerdResolverInvocation(
+        workerdScope.input,
+        workerdScope.capture,
+        finalResolution,
+      );
+      if (!row)
+        throw new ProjectError("The configured Workerd emitter fork has no issued live invocation");
+
+      const checkpoint = readLiveWorkerdPreForkCheckpoint(
+        workerdScope.input,
+        workerdScope.capture,
+        finalResolution,
+      );
+      if (!checkpoint)
+        throw new ProjectError(
+          "The configured Workerd emitter fork has no live pre-fork checkpoint",
+        );
+
+      workerdInvocation = Object.freeze({
+        index: browserResolutionInvocations.length,
+        row,
+        checkpoint,
+      });
+    } else
+      browserResolutionInvocations.push(
+        Object.freeze({
+          operation: "forkWithGeneratedSources",
+          sourcePaths: Object.freeze([...bodySources.keys()]),
+          generatedImports: Object.freeze(
+            [...generatedImports].map(([specifier, filename]) =>
+              Object.freeze([specifier, filename] as const),
+            ),
           ),
-        ),
-      }),
-    );
+        }),
+      );
+
     const missingProjectIds = new Set<string>();
 
     for (const id of referencedProjectIds(
@@ -28692,6 +29264,11 @@ async function configuredCompilation(
       runtimeModule,
       additionalFiles: retainedAdditionalFiles,
     };
+    const emitBrowser = (options: NonNullable<Parameters<typeof emitCheckingSession>[1]>) =>
+      workerdScope
+        ? emitWorkerdScopedBrowser(workerdScope.input, workerdScope.capture, options)
+        : emitCheckingSession(browserCompilationSession, options);
+
     let compilation = checkingSnapshot;
     let rawBrowserCompilation: ProjectCompilation | undefined;
     let rawBrowserReferences = new Map<
@@ -28774,11 +29351,9 @@ async function configuredCompilation(
           resolution,
           firstOptions,
         );
-      const emittedCompilation = emitCheckingSession(
-        browserCompilationSession,
-        firstOptions,
-        styleInput,
-      );
+      const emittedCompilation = styleInput
+        ? emitCheckingSession(browserCompilationSession, firstOptions, styleInput)
+        : emitBrowser(firstOptions);
 
       if (styleInput && discoveryStyle && orderedModules) {
         const generatedOwners = readBrowserStyleInputOwners(
@@ -29071,7 +29646,7 @@ async function configuredCompilation(
 
           if (compatibleByModule.size) compatibleByModuleForProject = compatibleByModule;
 
-          const emittedCompilation = emitCheckingSession(browserCompilationSession, {
+          const emittedCompilation = emitBrowser({
             ...emissionOptions,
             deferTypingEvidenceCapture: true,
             captureDeferredTypingEvidence: development && !filesystem,
@@ -29379,12 +29954,11 @@ async function configuredCompilation(
           ...styleEmissionOptions,
           browserTarget: true,
           renderTarget: "resume",
-          deferTypingEvidenceCapture: finalPopulation === undefined,
+          deferTypingEvidenceCapture: finalPopulation === undefined || workerdScope !== undefined,
+          ...(workerdScope ? { captureDeferredTypingEvidence: true } : {}),
         });
-        const pairedDiagnostics = [
-          ...serverDiagnostics,
-          ...collectDiagnostics(mapPluginCompilation(resume, transformed)),
-        ];
+        const mappedResume = mapPluginCompilation(resume, transformed);
+        const pairedDiagnostics = [...serverDiagnostics, ...collectDiagnostics(mappedResume)];
 
         for (const diagnostic of pairedDiagnostics)
           if (
@@ -29461,6 +30035,25 @@ async function configuredCompilation(
             );
           } else if (resumeExpectation)
             sealPreparedNativeRenderPair(session, preparedServer, server, resume);
+
+          if (workerdScope) {
+            if (!rawBrowserCompilation || session !== workerdScope.input.nativeSession)
+              throw new ProjectError(
+                "The configured Workerd emission lost a selected checking output",
+              );
+
+            workerdSelection = {
+              output: {
+                browser: rawBrowserCompilation,
+                mappedBrowser: compilation,
+                prepared: preparedServer,
+                edges: preparedEdges,
+                server,
+                resume,
+              },
+              mappedResume,
+            };
+          }
 
           pairedEmission = Object.freeze({
             server,
@@ -29700,7 +30293,7 @@ async function configuredCompilation(
       pipeline.capturedFiles,
     );
 
-    if (deferredTypingEvidence && deferredTypingEvidenceCompilation)
+    if (!workerdScope && deferredTypingEvidence && deferredTypingEvidenceCompilation)
       finalizeDeferredProjectTypingEvidence(
         deferredTypingEvidence,
         deferredTypingEvidenceCompilation,
@@ -29803,6 +30396,41 @@ async function configuredCompilation(
         resolution,
         finalResolution,
       );
+
+    if (workerdScope) {
+      if (!workerdSelection)
+        throw new ProjectError(
+          "The configured Workerd checker did not emit the selected browser and Native pair",
+          diagnostics,
+        );
+
+      const { output, mappedResume } = workerdSelection;
+      const browserTyping = deferredProjectTypingEvidence(output.browser);
+      const nativeTyping = deferredProjectTypingEvidence(output.resume);
+
+      if (!browserTyping || !nativeTyping)
+        throw new ProjectError("The configured Workerd emission has no deferred typing owners");
+
+      const association = captureWorkerdEmissionAssociation(
+        workerdScope.input,
+        workerdScope.capture,
+        output,
+      );
+      if (!association)
+        throw new ProjectError(
+          "The configured Workerd checked scope has no verified emitted output association",
+        );
+
+      if (
+        !finalizeDeferredProjectTypingEvidence(browserTyping, output.mappedBrowser) ||
+        !finalizeDeferredProjectTypingEvidence(nativeTyping, mappedResume)
+      )
+        throw new ProjectError(
+          "The configured Workerd emission lost its selected mapped typing results",
+        );
+
+      workerdAssociation = association;
+    }
 
     result = {
       routeAnalyses,
@@ -30069,6 +30697,31 @@ async function configuredCompilation(
 
   if (!result)
     throw new ProjectError("The checking operation completed without a result or explicit rebuild");
+
+  if (workerdScope) {
+    if (
+      !workerdSelection ||
+      !workerdAssociation ||
+      !workerdInvocation ||
+      !readWorkerdEmissionAssociation(
+        workerdAssociation,
+        workerdScope.capture,
+        workerdScope.input.browserRoots,
+        workerdSelection.output,
+      )
+    )
+      throw new ProjectError(
+        "The configured Workerd emitted association did not survive checking-session retirement",
+      );
+
+    workerdBundleRegistrations.set(result, {
+      association: workerdAssociation,
+      capture: workerdScope.capture,
+      roots: workerdScope.input.browserRoots,
+      output: workerdSelection.output,
+      invocation: workerdInvocation,
+    });
+  }
 
   return result;
 }

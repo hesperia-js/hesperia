@@ -412,7 +412,12 @@ test.each(["release", "fetch failure", "owner close"] as const)(
       expect(before.participations).toHaveLength(0);
       expect(readRawQueryWatchParticipations(owner, view, { ...use })).toBeUndefined();
 
-      await expect(enroll(Object.freeze({ ...rawStore }))).rejects.toBeInstanceOf(TypeError);
+      // Copy the descriptors without starting a readiness waiter on the real Store.
+      const copiedStore = Object.freeze(
+        Object.create(Object.getPrototypeOf(rawStore), Object.getOwnPropertyDescriptors(rawStore)),
+      ) as typeof rawStore;
+
+      await expect(enroll(copiedStore)).rejects.toBeInstanceOf(TypeError);
       await expect(enroll(rawStore, copiedMember)).rejects.toBeInstanceOf(TypeError);
 
       before.recheck();

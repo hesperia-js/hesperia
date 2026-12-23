@@ -115,6 +115,23 @@ export function App() { return <View account={account} mode="open" handler={hand
   expect(result.diagnostics).toStrictEqual([]);
   expect(result.module.sourceJoin).toBe(true);
   expect(result.module.components).toHaveLength(1);
+  const signature = callbackSignature(result.module.components[0], "handler");
+  const parameter = signature.typeParameters[0];
+  const input = signature.parameters[0]?.type;
+  const output = signature.returns;
+
+  if (
+    parameter?.kind !== "type-parameter" ||
+    input?.kind !== "type-parameter" ||
+    output.kind !== "string-mapping" ||
+    output.target.kind !== "type-parameter"
+  )
+    throw new Error("Expected one generic parameter for the intrinsic mapping");
+
+  expect(parameter.identity).toBeTruthy();
+  expect(input.identity).toBe(parameter.identity);
+  expect(output.target.identity).toBe(parameter.identity);
+
   expect(result.module.components[0]).toMatchObject({
     parameterStart: source.indexOf("props: Component"),
     emittedComponentJoin: "matched",
@@ -175,23 +192,6 @@ export function App() { return <View account={account} mode="open" handler={hand
       ],
     },
   });
-
-  const signature = callbackSignature(result.module.components[0], "handler");
-  const parameter = signature.typeParameters[0];
-  const input = signature.parameters[0]?.type;
-  const output = signature.returns;
-
-  if (
-    parameter?.kind !== "type-parameter" ||
-    input?.kind !== "type-parameter" ||
-    output.kind !== "string-mapping" ||
-    output.target.kind !== "type-parameter"
-  )
-    throw new Error("Expected one generic parameter for the intrinsic mapping");
-
-  expect(parameter.identity).toBeTruthy();
-  expect(input.identity).toBe(parameter.identity);
-  expect(output.target.identity).toBe(parameter.identity);
 }, 120_000);
 
 test("erroneous JSX cannot join its component to trusted checked props", async () => {

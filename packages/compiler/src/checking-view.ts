@@ -146,6 +146,8 @@ export interface CheckingViewRouteLoadProjection {
   /** Generated route call and configuration-expression locations. */
   readonly generatedCallSpan: SourceSpan;
   readonly generatedConfigurationSpan: SourceSpan;
+  /** Synthetic satisfies keyword for a single argument excluded from every request overload. */
+  readonly invalidArgumentConstraintSpan?: SourceSpan;
   /** Generated scanner or authored pattern type span in the configuration constraint. */
   readonly generatedConfigurationTypePatternSpan: SourceSpan;
   /** Generated request loader type span, when the request entries view needs it. */
@@ -1160,6 +1162,18 @@ export function checkingView(
       continue;
     }
 
+    // Numeric and boolean literals cannot be string patterns, tag tuples or loaders.
+    const literalValue =
+      candidate.pattern?.type === "TSLiteralType"
+        ? node(candidate.pattern.literal)?.value
+        : undefined;
+    const invalidArgument =
+      candidate.routeMode === "request" &&
+      candidate.explicitRouteTypeArgument &&
+      !candidate.authoredConfigurationTypeArgumentSpan &&
+      (typeof literalValue === "number" || typeof literalValue === "boolean");
+    const constraintStart = generatedConfigurationSpan.end + ") ".length;
+
     routeLoaderProjections.push(
       Object.freeze({
         identifier: candidate.identifier,
@@ -1214,6 +1228,14 @@ export function checkingView(
           : {}),
         generatedCallSpan: Object.freeze(generatedCallSpan),
         generatedConfigurationSpan: Object.freeze(generatedConfigurationSpan),
+        ...(invalidArgument
+          ? {
+              invalidArgumentConstraintSpan: Object.freeze({
+                start: constraintStart,
+                end: constraintStart + "satisfies".length,
+              }),
+            }
+          : {}),
         generatedConfigurationTypePatternSpan: Object.freeze(generatedConfigurationTypePatternSpan),
         ...(generatedConfigurationTypeLoaderSpan
           ? {

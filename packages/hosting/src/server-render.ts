@@ -1247,12 +1247,18 @@ export async function renderBufferedServer(
     signal?.throwIfAborted();
     session.owner.assertActive();
     sources.recheck();
-    projectServerMetadataHead(session, rendered);
+    projectServerMetadataHead(session, rendered, sources);
+    sources.recheck();
+    // Discovery leaves physical ranges unissued. Capture and delivery share this settled layout.
+    const layout = prepareServerStructuralOutput(rendered);
+
+    signal?.throwIfAborted();
+    session.owner.assertActive();
     sources.recheck();
     pendingCapture = await prepareOrdinaryResumeCapture(session, sources);
     signal?.throwIfAborted();
     session.owner.assertActive();
-    const output = serializeOutput(rendered, session.identity);
+    const output = serializeOutput(rendered, session.identity, undefined, layout);
 
     assertParsedOutput(output, format);
     const resumeCarrier = captureCarrier(session, pendingCapture.snapshot);

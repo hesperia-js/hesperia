@@ -643,6 +643,30 @@ const emittedAnalysisReferenceSources = new WeakMap<
   EmittedAnalysisReferenceSourceBinding
 >();
 
+function normalizeCompilerInput(filename: string, source: string) {
+  return transformSync(filename, source, {
+    lang: filename.endsWith(".tsx") ? "tsx" : "ts",
+    jsx: "preserve",
+    target: "esnext",
+    sourcemap: true,
+  });
+}
+
+/** @internal Check the normalized bytes separately from the authored startup coordinates. */
+export function matchesStartupNormalization(
+  filename: string,
+  source: string,
+  normalizedSource: string,
+): boolean {
+  try {
+    const normalized = normalizeCompilerInput(filename, source);
+
+    return normalized.errors.length === 0 && normalized.code === normalizedSource;
+  } catch {
+    return false;
+  }
+}
+
 /** Share compiler validation and authored diagnostics with checking and editor snapshots. */
 export function analyzeModule(source: string, options: CompileOptions = {}): ModuleAnalysis {
   return analyzeSource(source, options, "compile");
@@ -680,12 +704,7 @@ function analyzeSource(
   if (diagnostics.length)
     return retainAnalysisTarget({ result: failedResult(filename, diagnostics) }, options);
 
-  const normalized = transformSync(filename, source, {
-    lang: filename.endsWith(".tsx") ? "tsx" : "ts",
-    jsx: "preserve",
-    target: "esnext",
-    sourcemap: true,
-  });
+  const normalized = normalizeCompilerInput(filename, source);
 
   diagnostics.push(...oxcDiagnostics(normalized.errors));
 
@@ -737,7 +756,24 @@ function analyzeSource(
   const canonicalEncodingDigest =
     canonicalEncoding === undefined ? undefined : sha256(canonicalEncoding);
 
-  diagnostics.push(...ir.diagnostics.map((item) => mapDiagnostic(item, authoredOffset)));
+  const resolveRange = svgSourceRangeResolver(
+    filename,
+    source,
+    normalized.code,
+    normalized.map,
+    parsed.program,
+  );
+
+  diagnostics.push(
+    ...ir.diagnostics.map((item) => {
+      const exact =
+        item.span && item.code === "HES-HTML-CONTEXT"
+          ? resolveRange(item.span, { kind: "diagnostic", code: item.code })
+          : undefined;
+
+      return exact ? { ...item, span: exact } : mapDiagnostic(item, authoredOffset);
+    }),
+  );
 
   if (targetFor(options).kind === "terminal-cli")
     diagnostics.push(
@@ -795,17 +831,7 @@ function analyzeSource(
       mapOffset: authoredOffset,
       svgFacts:
         mayHaveSvgFacts || ir.diagnostics.length
-          ? collectCanonicalSvgFacts(
-              ir,
-              svgSourceRangeResolver(
-                filename,
-                source,
-                normalized.code,
-                normalized.map,
-                parsed.program,
-              ),
-              ir.diagnostics,
-            )
+          ? collectCanonicalSvgFacts(ir, resolveRange, ir.diagnostics)
           : { availability: "available" as const, roots: [], unknowns: [] },
       result: {
         code: "",
@@ -3139,7 +3165,11 @@ function attachCheckedMetadata(
       if (metadata) {
         checkedOperationCalls.set(copy, metadata);
 
-        if (metadata.argument !== undefined && source.arguments.length === 1) {
+        if (
+          metadata.argument !== undefined &&
+          source.arguments.length === 1 &&
+          !(metadata.kind === "query" && metadata.argument === "input")
+        ) {
           const empty = { kind: "undefined", span: { start: span.start, end: span.start } };
           const args = copy.arguments as readonly unknown[];
 

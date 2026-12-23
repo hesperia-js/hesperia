@@ -731,6 +731,7 @@ export function region(
 
   if (parent.context.target === "server") {
     const items: ServerStructuralRegionItemInput[] = [];
+    let verifySettlement: ReturnType<typeof recordServerStructuralRegion> | undefined;
     const children = prepareRegion(read()).map((candidate) => {
       const itemOwner = new Owner(owner.context, owner, `${owner.identity}/${candidate.id}`);
       const instance = instantiateComponent(itemOwner, candidate.prepared);
@@ -754,6 +755,7 @@ export function region(
         const itemOutput = serverChild(itemOwner, () => itemChildren, "region-output");
         const ready = instance.output.then((output) => {
           itemOwner.assertActive();
+          verifySettlement?.(itemOwner, instance, output);
           itemChildren.push(output);
         });
 
@@ -788,7 +790,7 @@ export function region(
       );
 
     if (site) {
-      recordServerStructuralRegion(parent, owner, site, slot, items, envelope);
+      verifySettlement = recordServerStructuralRegion(parent, owner, site, slot, items, envelope);
       structuralRegionViews.set(site, envelope as unknown as DocumentFragment);
     }
 

@@ -23,6 +23,7 @@ import {
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { moduleImportCoverage } from "../../packages/compiler/src/native-module-imports.ts";
 import { prepareBuild, writeBuild } from "../../packages/tooling/src/project.ts";
 import { previewProject, type ProjectServer } from "../../packages/tooling/src/server.ts";
 import { createHost, readBuild, readTargetedBuild } from "../../packages/hosting/src/index.ts";
@@ -31,6 +32,7 @@ import {
   WORKERD_OUTPUT_COHORT,
   encodeWorkerdOutputRecord,
   readCompletedBuildDirectory,
+  readManagedBuildRecord,
   snapshotTargetedControl,
 } from "../../packages/hosting/src/internal/index.ts";
 import type {
@@ -46,6 +48,7 @@ import {
 } from "../../packages/hosting/src/native-closure-output.ts";
 import {
   acquireWorkerdPackageForPreview,
+  prepareCloudflareWranglerGraph,
   prepareWorkerdPackage,
 } from "../../packages/tooling/src/workerd-package.ts";
 import {
@@ -1723,7 +1726,96 @@ test("the Cloudflare producer returns both checked Workerd roles with their actu
     expect(sha256(staged)).toBe(generated.sha256);
     expect(sha256(staged)).toBe(role.outputSha256);
   }
+
+  await verifyCloudflareEntry(await writeBuild(root, prepared), root, "request");
 }, 60_000);
+
+async function verifyCloudflareEntry(
+  output: string,
+  root: string,
+  expectedKind: "request" | "static-provider",
+) {
+  const completed = await readCompletedBuildDirectory(output);
+
+  if (
+    !("version" in completed) ||
+    completed.version !== 4 ||
+    !("control" in completed) ||
+    completed.control.kind !== "server" ||
+    completed.control.productionTarget.declaration.runtime !== "workerd" ||
+    !("serverFiles" in completed.inventory)
+  )
+    throw new Error("The Cloudflare writer must retain its verified V4 Workerd server capture");
+
+  const recordSource = await readFile(join(output, "hesperia-build.json"), "utf8");
+  const managedBuild = await readManagedBuildRecord(output, recordSource);
+  const captures = await readdir(join(output, ".captures"));
+
+  expect(captures).toStrictEqual([managedBuild.captureId]);
+  const directory = join(output, ".captures", managedBuild.captureId, "cloudflare");
+  const wrangler = JSON.parse(await readFile(join(directory, "wrangler.json"), "utf8")) as {
+    readonly main: string;
+  };
+
+  expect(wrangler.main).toBe("main.mjs");
+  const filename = join(directory, wrangler.main);
+  const mainBytes = await readFile(filename);
+  const parsed = moduleImportCoverage(filename, mainBytes.toString("utf8"), true);
+
+  expect(parsed.complete).toBe(true);
+  const stagingParent = await mkdtemp(join(tmpdir(), "hesperia-cloudflare-verification-"));
+
+  roots.push(stagingParent);
+  const graph = await prepareCloudflareWranglerGraph(completed, stagingParent, root);
+
+  expect(await readdir(stagingParent)).toStrictEqual([]);
+  const { bootstrap } = graph;
+
+  expect(bootstrap.kind).toBe(expectedKind);
+  const owner = bootstrap.kind === "request" ? bootstrap.ownerPath : bootstrap.staticOwnerPath;
+  const input =
+    bootstrap.kind === "request" ? bootstrap.perOwnerInputPath : bootstrap.staticProviderInputPath;
+  const capture = "__hesperia_internal__/capture-data.mjs";
+  const application = "./" + workerdApplicationPrefix;
+
+  expect(parsed.imports.map(({ kind, specifier }) => [kind, specifier])).toStrictEqual([
+    ["static", "./" + capture],
+    ["static", "./__hesperia_internal__/hosting/worker-runtime.js"],
+    ["static", "node:async_hooks"],
+    ["static", application + bootstrap.providerWorkerPath],
+    ["re-export", application + bootstrap.providerWorkerPath],
+    ["static", application + bootstrap.providerDurableObjectPath],
+    ["dynamic", application + bootstrap.bridgeArtifactPath],
+    ["dynamic", application + graph.entry.artifactPath],
+    ["dynamic", application + owner],
+    ["dynamic", application + input],
+  ]);
+
+  for (const { specifier } of parsed.imports) {
+    if (specifier === "node:async_hooks") continue;
+
+    expect(specifier.startsWith("./")).toBe(true);
+    expect(specifier.split("/")).not.toContain("..");
+    const path = specifier.slice(2);
+    const expected =
+      path === capture
+        ? Buffer.from("export default " + JSON.stringify(graph.carrier) + ";\n")
+        : graph.files.get(path)?.bytes;
+
+    if (!expected) throw new Error("Missing verified Cloudflare module " + path);
+
+    const staged = await readFile(resolve(dirname(filename), specifier));
+
+    expect(staged.byteLength).toBeGreaterThan(0);
+    expect(sha256(staged)).toBe(sha256(expected));
+  }
+
+  const localImports = new Set(
+    parsed.imports.map(({ specifier }) => specifier).filter((path) => path.startsWith("./")),
+  );
+
+  return { mainBytes, localImports, cloudflareDirectory: directory };
+}
 
 async function verifyCloudflareStaticAgeCapture(
   regeneration: { readonly revalidateAfterMs: number | false } | undefined,
@@ -1897,18 +1989,7 @@ async function verifyCloudflareStaticAgeCapture(
   ).toBe(true);
 
   const output = await writeBuild(root, prepared);
-  const captures = await readdir(join(output, ".captures"));
-
-  expect(captures).toHaveLength(1);
-  const cloudflareDirectory = join(output, ".captures", captures[0]!, "cloudflare");
-  const wrangler = JSON.parse(
-    await readFile(join(cloudflareDirectory, "wrangler.json"), "utf8"),
-  ) as {
-    readonly main: string;
-  };
-
-  expect(wrangler.main).toBe("main.mjs");
-  const mainBytes = await readFile(join(cloudflareDirectory, ...wrangler.main.split("/")));
+  const { mainBytes } = await verifyCloudflareEntry(output, root, "static-provider");
   const mainSource = mainBytes.toString("utf8");
   const readGeneratedJson = (prefix: string): unknown => {
     const matches = mainSource
@@ -1949,15 +2030,6 @@ async function verifyCloudflareStaticAgeCapture(
         observation: expectedObservation,
       }),
   );
-  const completed = await readCompletedBuildDirectory(output);
-  const stagingParent = await mkdtemp(join(tmpdir(), "hesperia-cloudflare-joint-package-"));
-
-  roots.push(stagingParent);
-  const pkg = await prepareWorkerdPackage(completed, stagingParent, root);
-  const lease = await acquireWorkerdPackageForPreview(pkg);
-
-  await lease.release();
-  expect(await readdir(stagingParent)).toStrictEqual([]);
 }
 
 test.each([
@@ -2066,6 +2138,19 @@ test("Workerd package stages exact module bytes from a compiler-produced capture
     lease = await acquireWorkerdPackageForPreview(pkg);
 
     const config = await readFile(lease.configPath, "utf8");
+    const nested = "__hesperia_internal__/main.mjs";
+    const main = stagedModulePath(config, nested, "esModule");
+
+    expect(config).not.toContain('name = "main.mjs", esModule = embed');
+    const bytes = await readFile(join(lease.directory, main), "utf8");
+    const imports = moduleImportCoverage(nested, bytes, true);
+
+    expect(imports.complete).toBe(true);
+    const paths = imports.imports.map(({ specifier }) => specifier);
+
+    expect(paths).toContain("./capture-data.mjs");
+    expect(paths).toContain("./hosting/worker-runtime.js");
+    expect(paths).toContain("../" + workerdApplicationPrefix + outputRecord.entry.artifactPath);
 
     for (const artifact of outputRecord.artifacts) {
       const original = fixture.captured.inventory.serverFiles.get(artifact.artifactPath);

@@ -547,7 +547,9 @@ export function App() { return <button on:click={once((event) => event.clientX)}
       [],
     );
 
-    expect(result.code).toContain("(event) => event.clientX");
+    expect(result.code).toContain(
+      "_$.bindImported(owner, once)((event) => {\n\t\treturn event.clientX;\n\t})",
+    );
 
     expect(result.code).not.toContain("HesperiaNativeEventHandler");
   } finally {

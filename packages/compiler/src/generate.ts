@@ -1474,15 +1474,28 @@ export function prepareGeneratedModule(
     }
   }
 
-  const defaultDefinitionAliases = resumeDefinitions.filter((definition) => definition.predeclared);
+  const defaultDefinitionAliases = resumeDefinitions
+    .filter((definition) => definition.predeclared)
+    .map((definition) => definition.name);
+
+  for (const statement of module.body) {
+    if (statement.kind !== "export" || statement.exportKind !== "default") continue;
+
+    const declaration = statement.declaration;
+
+    if (declaration.kind !== "function" || !isComponentDeclaration(declaration)) continue;
+
+    resumeDefinitionAliases.set(declaration, declaration.name);
+    defaultDefinitionAliases.push(declaration.name);
+  }
 
   if (defaultDefinitionAliases.length)
     body.push({
       type: "VariableDeclaration",
       kind: "let",
-      declarations: defaultDefinitionAliases.map((definition) => ({
+      declarations: defaultDefinitionAliases.map((name) => ({
         type: "VariableDeclarator",
-        id: identifier(definition.name, emptySpan(), sourcePositions),
+        id: identifier(name, emptySpan(), sourcePositions),
         init: null,
       })),
     });
@@ -1545,7 +1558,10 @@ export function prepareGeneratedModule(
   if (descriptorExport) {
     const descriptorArray = array(
       [...options.renderAnalysis!.components.values()].map((component) => {
-        const definition = resumeDefinitionAliases.get(component.source);
+        const definition =
+          options.renderTarget === "resume"
+            ? resumeDefinitionAliases.get(component.source)
+            : undefined;
 
         if (definition !== undefined)
           return call(
@@ -2395,7 +2411,7 @@ function moduleResumeDefinitions(
     }
 
     if (statement.declaration.kind === "function") {
-      add(statement.declaration, uniqueName("__hesperiaDefaultComponent", usedNames), true);
+      declaration(statement.declaration);
     } else if (statement.declaration.kind === "expression") {
       const source = componentFactoryExpression(statement.declaration.expression);
 
@@ -3041,6 +3057,17 @@ function recordNativeUseCallable(
   );
 }
 
+function isComponentDeclaration(
+  statement: Extract<CanonicalStatement, { kind: "function" }>,
+): boolean {
+  return (
+    !statement.generator &&
+    (statement.component === true ||
+      statement.props !== undefined ||
+      isComponentBody(statement.body))
+  );
+}
+
 function generateFunction(
   statement: Extract<CanonicalStatement, { kind: "function" }>,
   options: IndexedGeneratedOptions,
@@ -3048,10 +3075,7 @@ function generateFunction(
   exported: boolean | "named" | "default",
   generatedName?: string,
 ): GeneratedNode {
-  const component =
-    !statement.generator && (statement.component === true || statement.props !== undefined)
-      ? true
-      : !statement.generator && isComponentBody(statement.body);
+  const component = isComponentDeclaration(statement);
   const useCallableName = nativeUseCallableNameFor(
     statement,
     options,
@@ -3703,6 +3727,24 @@ function captureValues(
         span,
         options.source,
       );
+
+    if (capture.sourceUseAlias === "base-feed" || capture.sourceUseAlias === "projected-feed") {
+      sourceAliasProperties.push(
+        property("sourceKind", literal("feed", span, options.source), span, options.source),
+        property(
+          "sourceOwnerId",
+          member(runtimeOwner(options, span), "identity", span, options.source),
+          span,
+          options.source,
+        ),
+        property(
+          "sourceConsumerOwnerId",
+          member(runtimeOwner(options, span), "identity", span, options.source),
+          span,
+          options.source,
+        ),
+      );
+    }
 
     const value = identifier(
       options.bindingAliases?.get(capture.id) ?? capture.name,

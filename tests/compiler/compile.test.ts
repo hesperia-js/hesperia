@@ -9,12 +9,14 @@ import type { Component, MountedApplication } from "hesperia";
 import { parseFragment } from "parse5";
 import {
   checkProjectModules,
+  encodeCanonicalModule,
   checkVirtualModule,
   compile,
 } from "../../packages/compiler/src/index.ts";
 import { analyzeModule, emitAnalysis } from "../../packages/compiler/src/compilation.ts";
 import { openCheckingProject } from "../../packages/compiler/src/checking.ts";
 import { emitCheckingSession } from "../../packages/compiler/src/project-compilation.ts";
+import { compileResultFingerprint } from "../../packages/compiler/src/typing-inputs.ts";
 import { checkedRenderPair } from "../../packages/compiler/src/render-emission.ts";
 
 const runtimeFixtureRoot = join(import.meta.dir, "fixtures/applications/runtime-semantics");
@@ -862,6 +864,20 @@ export function Counter() {
     });
   });
 
+  test("keeps adjacent invalid table ranges separate across type erasure", async () => {
+    const source =
+      "export default function App(x: number){\r\n  return <main><table><div>x</div></table><table><div>y</div></table></main>; }";
+    const result = await compile(source, { filename: "ranges.tsx" });
+    const problems = result.diagnostics.filter((item) => item.code === "HES-HTML-CONTEXT");
+
+    expect(result.code).toBe("");
+    expect(problems).toHaveLength(2);
+    expect(problems.map(({ span }) => source.slice(span!.start, span!.end))).toStrictEqual([
+      "<table><div>x</div></table>",
+      "<table><div>y</div></table>",
+    ]);
+  });
+
   test("accepts scalar textarea content and rejects nested native elements", async () => {
     const scalar = await compile(
       "export function App() { return <textarea>{<>seed {3}{null}</>}</textarea>; }",
@@ -1366,7 +1382,7 @@ export const Expression = function Self(props = {}, count = state(1), self = Sel
 
     expect(result.code).toContain("__client.state(1)");
 
-    expect(result.code).toContain("__client.derived(() => value() * 2)");
+    expect(result.code).toContain("__client.derived(() => {\n\t\treturn value() * 2;\n\t})");
 
     expect(result.code).toContain("__client.effect(() =>");
 
@@ -1783,33 +1799,90 @@ export function App(){ const value = makeState(1); return <span>{value()}</span>
   });
 
   test("serializes hoisted list captures by binding and keeps alpha-renamed meaning stable", async () => {
-    const first = await compile(
-      `export default function App(){
+    const source = `export default function App(){
   const groups = [{ id: "g", items: [{ id: "i", label: "L" }] }];
   return <ul>{groups.map((group) => <li key={group.id}>{group.items.map((item) => <span key={item.id}>{group.label}:{item.label}</span>)}</li>)}</ul>;
-}`,
-      { filename: "list-captures.tsx" },
-    );
-
-    const renamed = await compile(
-      `export default function App(){
+}`;
+    const alias = `export default function App(){
   const collections = [{ id: "g", items: [{ id: "i", label: "L" }] }];
   return <ul>{collections.map((bucket) => <li key={bucket.id}>{bucket.items.map((entry) => <span key={entry.id}>{bucket.label}:{entry.label}</span>)}</li>)}</ul>;
-}`,
-      { filename: "list-captures.tsx" },
-    );
+}`;
+    const options = { filename: "list-captures.tsx" };
+    const first = await compile(source, options);
+    const renamed = await compile(alias, options);
 
     expect(first.diagnostics).toEqual([]);
-
     expect(renamed.diagnostics).toEqual([]);
-
     expect(first.semanticHash).toBe(renamed.semanticHash);
+    expect(encodeCanonicalModule(first.ir)).toBe(encodeCanonicalModule(renamed.ir));
 
-    const encoded = JSON.stringify(first.ir);
+    function lists(ir: typeof first.ir) {
+      const entry = ir.body[0];
 
-    expect(encoded).toContain('"captures":[{"bindingId":"m/f1/l1/b0","name":"group"}]');
+      if (entry?.kind !== "export" || entry.declaration.kind !== "function")
+        throw new Error("Expected the exported list component");
 
-    expect(encoded).toContain('"bindingId":"m/f1/l1/l1/b0","name":"item"');
+      const statement = entry.declaration.body.body[1];
+
+      if (statement?.kind !== "return" || statement.argument?.kind !== "element")
+        throw new Error("Expected the component to return a list host");
+
+      const outer = statement.argument.children[0];
+
+      if (outer?.kind !== "list" || outer.body.kind !== "element")
+        throw new Error("Expected the group list");
+
+      const inner = outer.body.children[0];
+
+      if (inner?.kind !== "list") throw new Error("Expected the nested item list");
+
+      return { outer, inner };
+    }
+
+    for (const [input, result, group, item] of [
+      [source, first, "group", "item"],
+      [alias, renamed, "bucket", "entry"],
+    ] as const) {
+      const normalized = analyzeModule(input, options).normalized!.code;
+      const { outer, inner } = lists(result.ir);
+
+      function capture(bindingId: string, name: string) {
+        const marker = normalized.indexOf(".map((" + name + ")");
+
+        expect(marker).toBeGreaterThanOrEqual(0);
+
+        const start = marker + ".map((".length;
+
+        return { bindingId, name, bindingSpan: { start, end: start + name.length } };
+      }
+
+      const parent = capture("m/f1/l1/b0", group);
+
+      expect(outer.captures).toStrictEqual([parent]);
+      expect(inner.captures).toStrictEqual([parent, capture("m/f1/l1/l1/b0", item)]);
+    }
+
+    const moved = structuredClone(first.ir);
+    const binding = lists(moved).outer.captures[0]!;
+
+    expect(Reflect.set(binding.bindingSpan, "start", binding.bindingSpan.start + 1)).toBe(true);
+    expect(encodeCanonicalModule(moved)).toBe(encodeCanonicalModule(first.ir));
+    expect(compileResultFingerprint({ ...first, ir: moved })).not.toBe(
+      compileResultFingerprint(first),
+    );
+
+    const baseline = analyzeModule(source, options);
+
+    for (const changed of [
+      source.replace("group.label", "item.label"),
+      source.replace("item.label", "item.name"),
+      source.replace("key={item.id}", "key={item.label}"),
+    ]) {
+      const analysis = analyzeModule(changed, options);
+
+      expect(analysis.result.diagnostics).toEqual([]);
+      expect(analysis.result.semanticHash).not.toBe(baseline.result.semanticHash);
+    }
 
     expect(first.code).toContain("groups.map((group)");
 
@@ -2368,17 +2441,19 @@ export async function App(){ return <AsyncBoundary fallback={await <Loading/>}><
   });
 
   test("mounts consecutive child awaits in both AsyncBoundary views", async () => {
-    const compiled = await compile(
-      `import { AsyncBoundary } from "hesperia";
-import { effect } from "hesperia/client";
-import { createGraph, createQuery, defineContract } from "aeolia";
+    const directory = resolve(import.meta.dir, "../../.hesperia");
+    const name = `boundary-api-${randomUUID()}.ts`;
+    const apiFile = join(directory, name);
+
+    await mkdir(directory, { recursive: true });
+    await writeFile(
+      apiFile,
+      `import { createGraph, createQuery, defineContract } from "aeolia";
 import { withAeolia } from "hesperia/aeolia";
 
 const detailStarted = Promise.withResolvers<void>();
 const detail = Promise.withResolvers<string>();
 const pending = Promise.withResolvers<string>();
-const loading = Promise.withResolvers<void>();
-const complete = Promise.withResolvers<void>();
 const message = createQuery({
   name: "message",
   key: (key: string) => key,
@@ -2390,15 +2465,38 @@ const message = createQuery({
 });
 const contract = defineContract({ namespace: "boundary-waits", operations: { message } });
 const graph = createGraph({ contract });
-const api = withAeolia(graph, contract);
+export const api = withAeolia(graph, contract);
 
 export const waiting = detailStarted.promise;
-export let loadingEffects = 0;
 export function reveal(){ detail.resolve("detail"); }
-export const loadingReady = loading.promise;
-export const contentReady = complete.promise;
 export function release() { pending.resolve("done"); }
 export function retire() { return graph.retire(); }
+`,
+    );
+
+    let app: {
+      default: Component<Record<string, never>>;
+      waiting: Promise<void>;
+      loadingEffects: number;
+      reveal(): void;
+      loadingReady: Promise<void>;
+      contentReady: Promise<void>;
+      release(): void;
+      retire(): Promise<void>;
+    };
+
+    try {
+      const compiled = await compile(
+        `import { AsyncBoundary } from "hesperia";
+import { effect } from "hesperia/client";
+import { api } from "./${name}";
+export { waiting, reveal, release, retire } from "./${name}";
+
+const loading = Promise.withResolvers<void>();
+const complete = Promise.withResolvers<void>();
+export let loadingEffects = 0;
+export const loadingReady = loading.promise;
+export const contentReady = complete.promise;
 
 async function Loading(){
   effect(() => { loadingEffects++; });
@@ -2423,21 +2521,16 @@ export async function Inner(){
 export default function App(){
   return <AsyncBoundary fallback={<span>outer</span>}><Inner /></AsyncBoundary>;
 }`,
-      { filename: "boundary-waits.tsx" },
-    );
+        { filename: join(directory, "boundary-waits.tsx") },
+      );
 
-    expect(compiled.diagnostics).toEqual([]);
+      expect(compiled.diagnostics).toEqual([]);
+      expect(compiled.code.match(/bindImported\(owner, api\)/g)?.length).toBe(2);
+      app = await importGenerated<typeof app>(compiled.code);
+    } finally {
+      await unlink(apiFile);
+    }
 
-    const app = await importGenerated<{
-      default: Component<Record<string, never>>;
-      waiting: Promise<void>;
-      loadingEffects: number;
-      reveal(): void;
-      loadingReady: Promise<void>;
-      contentReady: Promise<void>;
-      release(): void;
-      retire(): Promise<void>;
-    }>(compiled.code);
     const failure = Promise.withResolvers<never>();
     const errors: unknown[] = [];
     const timeout = setTimeout(() => {

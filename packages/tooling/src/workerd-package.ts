@@ -1087,12 +1087,16 @@ async function verifyWorkerdServerBootstrap(
           : verifiedPair.requestClosureBindings;
       anchorPaths = verifiedPair.anchorPaths;
     } else {
+      if (application.cohort !== WORKERD_OUTPUT_COHORT)
+        throw new TypeError("Standalone Workerd verification requires the ordinary output cohort");
+
       const framework = await verifyNativeFrameworkCapture(
         directory,
         application.entry.artifactPath,
         closureFiles,
         policy,
         buildIdentity,
+        "standalone-workerd",
       );
 
       if (framework.bridgePath !== application.bridgeArtifactPath)
@@ -1104,6 +1108,7 @@ async function verifyWorkerdServerBootstrap(
         policy,
         buildIdentity,
         browser,
+        "standalone-workerd",
       );
       anchorPaths = [...framework.anchorPaths];
     }

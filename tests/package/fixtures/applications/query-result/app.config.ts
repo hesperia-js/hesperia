@@ -29,9 +29,36 @@ export const precommit =
       })()
     : undefined;
 
+const roots = new WeakSet<AbortSignal>();
+let attachments = 0;
+
+function rootMark(name: string): void {
+  try {
+    window.performance.mark("q15-root-" + name);
+  } catch {
+    // The observation must not change root setup or release.
+  }
+}
+
 export default {
   dataBinding: {
     application: createDataApplication(),
     security: () => ({ kind: "none" }),
+    attach({ signal }) {
+      if (typeof window === "undefined" || attachments >= 2) return;
+
+      try {
+        const id = ++attachments;
+
+        rootMark(id + (roots.has(signal) ? "-reused" : "-attached"));
+        roots.add(signal);
+        // Root teardown calls detach before it aborts the original Owner signal.
+        signal.addEventListener("abort", () => rootMark(id + "-aborted"), { once: true });
+        return () => rootMark(id + "-detached");
+      } catch {
+        rootMark("unavailable");
+        return;
+      }
+    },
   },
 } satisfies AppConfiguration;

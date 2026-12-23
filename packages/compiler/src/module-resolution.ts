@@ -13,7 +13,7 @@ import {
 } from "./bun-package-entries.ts";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { absolutePathKey as pathKey } from "./utils.ts";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { checkedResumeCheckingDeclarations } from "./render-emission.ts";
@@ -312,6 +312,147 @@ export type ModuleResolutionEdgeV2 = {
     }
 );
 
+/** @internal Data for replay of one owner-verified Workerd emitter fork. */
+export interface WorkerdEnrolledResolverInvocation {
+  readonly version: 1;
+  readonly operation: "forkEnrolledWorkerdSources";
+  readonly checkedRoots: readonly { readonly filename: string; readonly digest: string }[];
+  readonly sourceTable: readonly CapturedModuleSource[];
+  readonly offered: {
+    readonly sources: readonly { readonly filename: string; readonly sourceIndex: number }[];
+    readonly generatedImports: readonly {
+      readonly specifier: string;
+      readonly filename: string;
+      readonly sourceIndex: number;
+    }[];
+    readonly projectBodies: readonly {
+      readonly id: string;
+      readonly filename: string;
+      readonly sourceIndex: number;
+    }[];
+  };
+  readonly applied: { readonly sources: readonly []; readonly generatedImports: readonly [] };
+  readonly parent: {
+    readonly root: string;
+    readonly mode: BrowserBuildMode;
+    readonly conditions: readonly string[];
+    readonly overrides: BrowserResolutionOverrides;
+    readonly sources: readonly { readonly filename: string; readonly digest: string }[];
+    readonly missingSources: readonly string[];
+    readonly manifests: readonly { readonly filename: string; readonly digest: string }[];
+    readonly generatedImports: readonly (readonly [string, string])[];
+    readonly pathIdentities: readonly (readonly [string, string])[];
+    readonly generatedAliasOrigins: readonly CapturedGeneratedAliasOrigin[];
+    readonly requests: readonly (
+      | {
+          readonly edgeIndex: number;
+          readonly kind: "resolved";
+          readonly filename: string;
+          readonly digest: string;
+          readonly provenance: ModuleResolutionProvenance;
+        }
+      | {
+          readonly edgeIndex: number;
+          readonly kind: "failure";
+          readonly from: string;
+          readonly specifier: string;
+          readonly code: ModuleResolutionFailureCode;
+          readonly message: string;
+        }
+    )[];
+    readonly edges: readonly ModuleResolutionEdge[];
+  };
+}
+
+type WorkerdRequestResult =
+  | Readonly<ModuleResolutionFailure>
+  | Readonly<Omit<ResolvedModule, "source">>;
+
+interface WorkerdConstructorInputs {
+  readonly rootArgument: string;
+  readonly root: string;
+  readonly pathFlavor: "win32" | "posix";
+  readonly mode: BrowserBuildMode;
+  readonly conditionsArgument: readonly string[] | null;
+  readonly conditions: readonly string[];
+  readonly overrides: BrowserResolutionOverrides;
+  readonly sources: readonly {
+    readonly spelling: string;
+    readonly filename: string;
+    readonly digest: string;
+  }[];
+  readonly generatedImports: readonly (readonly [string, string])[];
+}
+
+/** @internal Independent observations from the live browser resolver before its enrolled fork. */
+export interface WorkerdPreForkCheckpoint {
+  readonly version: 1;
+  readonly constructorInputs: WorkerdConstructorInputs;
+  readonly checkedRoots: WorkerdEnrolledResolverInvocation["checkedRoots"];
+  readonly sources: readonly CapturedModuleSource[];
+  readonly manifests: readonly CapturedPackageManifest[];
+  readonly missingSources: readonly string[];
+  readonly manifestLookups: readonly {
+    readonly key: string;
+    readonly kind: ManifestLookup["kind"];
+    readonly failure?: ModuleResolutionFailure;
+  }[];
+  readonly generatedImports: readonly (readonly [string, string])[];
+  readonly pathIdentities: readonly (readonly [string, string])[];
+  readonly generatedAliasOrigins: readonly CapturedGeneratedAliasOrigin[];
+  readonly frameworkSelections: readonly {
+    readonly alias: string;
+    readonly selected: WorkerdRequestResult;
+  }[];
+  readonly requests: readonly {
+    readonly importerKey: string;
+    readonly specifier: string;
+    readonly result: WorkerdRequestResult;
+  }[];
+  readonly edges: readonly ModuleResolutionEdge[];
+}
+
+function workerdStringPairs(
+  rows: ReadonlyMap<string, string>,
+): readonly (readonly [string, string])[] {
+  return Object.freeze([...rows].map(([key, value]) => Object.freeze([key, value] as const)));
+}
+
+function checkpointResult(result: ModuleResolution): WorkerdRequestResult {
+  if (result.kind === "failure") return Object.freeze({ ...result });
+  return Object.freeze({
+    kind: result.kind,
+    filename: result.filename,
+    digest: result.digest,
+    provenance: copyModuleResolutionProvenanceV2(result.provenance),
+  });
+}
+
+function matchesCheckpointResult(result: ModuleResolution, saved: WorkerdRequestResult): boolean {
+  if (result.kind === "failure")
+    return (
+      saved.kind === "failure" &&
+      result.code === saved.code &&
+      result.from === saved.from &&
+      result.specifier === saved.specifier &&
+      result.message === saved.message
+    );
+  return (
+    saved.kind === "resolved" &&
+    result.filename === saved.filename &&
+    result.digest === saved.digest &&
+    sameModuleResolutionProvenanceV2(result.provenance, saved.provenance)
+  );
+}
+
+const enrolledParentOwners = new WeakMap<
+  ModuleResolver,
+  {
+    readonly parent: ModuleResolver;
+    readonly invocation: Omit<WorkerdEnrolledResolverInvocation, "checkedRoots">;
+  }
+>();
+
 /** Edge shape emitted by the current resolver graph. */
 export type ModuleResolutionEdge = ModuleResolutionEdgeV2;
 
@@ -388,6 +529,34 @@ export interface SelectedStyleResolverFacts {
 
 // A framework origin has two real selections; only the override-aware request is cached by key.
 const styleFrameworkSelections = new WeakMap<
+  CapturedGeneratedAliasOrigin,
+  {
+    readonly normal: ModuleResolution;
+    readonly selected: ModuleResolution;
+  }
+>();
+
+function sameOrderedWorkerdMap<K, T>(
+  map: ReadonlyMap<K, T>,
+  rows: readonly (readonly [K, T])[],
+): boolean {
+  const entries = Map.prototype.entries.call(map) as IterableIterator<[K, T]>;
+  for (const [key, value] of rows) {
+    const next = entries.next();
+    if (next.done || next.value[0] !== key || next.value[1] !== value) return false;
+  }
+  return entries.next().done === true;
+}
+
+function retainedWorkerdMap<T>(
+  map: ReadonlyMap<string, T>,
+  select: (resolver: ModuleResolver) => ReadonlyMap<string, T>,
+): (resolver: ModuleResolver) => boolean {
+  const rows = [...map];
+  return (resolver) => sameOrderedWorkerdMap(select(resolver), rows);
+}
+
+const issuedWorkerdFrameworkSelections = new WeakMap<
   CapturedGeneratedAliasOrigin,
   {
     readonly normal: ModuleResolution;
@@ -521,6 +690,7 @@ export function canonicalModuleFilename(absolute: string): string {
 export class ModuleResolver {
   readonly #root: string;
   readonly #mode: BrowserBuildMode;
+  readonly #constructorInputs: WorkerdConstructorInputs;
   readonly #snapshotIdentity = {};
   #generatedForkParent: object | undefined;
   #resumeChecking: ResumeCheckingBinding | undefined;
@@ -558,7 +728,8 @@ export class ModuleResolver {
     this.#mode = mode;
     this.#overrides = Object.freeze({ ...overrides });
     this.#generatedImports = new Map(generatedImports);
-    this.#conditions = new Set(conditions ?? ["browser", "import", mode, "default"]);
+    const conditionsArgument = conditions === undefined ? null : Object.freeze([...conditions]);
+    this.#conditions = new Set(conditionsArgument ?? ["browser", "import", mode, "default"]);
 
     if (checked && this.#conditions.has("bun")) {
       if (
@@ -571,8 +742,28 @@ export class ModuleResolver {
       copyMap(checked.#bunPackages, this.#bunPackages);
     }
 
-    for (const [filename, source] of sources)
-      this.captureSource(resolve(this.#root, filename), source);
+    const seeds: { spelling: string; filename: string; digest: string }[] = [];
+    for (const [filename, source] of sources) {
+      const captured = this.captureSource(resolve(this.#root, filename), source);
+      seeds.push(
+        Object.freeze({
+          spelling: filename,
+          filename: captured.filename,
+          digest: source === captured.source ? captured.digest : digest(source),
+        }),
+      );
+    }
+    this.#constructorInputs = Object.freeze({
+      rootArgument: root,
+      root: this.#root,
+      pathFlavor: sep === "/" ? "posix" : "win32",
+      mode,
+      conditionsArgument,
+      conditions: Object.freeze([...this.#conditions].sort()),
+      overrides: this.#overrides,
+      sources: Object.freeze(seeds),
+      generatedImports: workerdStringPairs(this.#generatedImports),
+    });
   }
 
   /** Prepare the Bun server's bare-package selections before opening this checker. */
@@ -906,6 +1097,445 @@ export class ModuleResolver {
   /** @internal The same resolver or its immediate, compiler-created generated-source fork. */
   preservesGeneratedForkOf(origin: ModuleResolver): boolean {
     return this === origin || this.#generatedForkParent === origin.#snapshotIdentity;
+  }
+
+  /** @internal Called on the original resolver after the checked pair authenticates its owner. */
+  static captureWorkerdPreFork(
+    parent: ModuleResolver,
+    roots: WorkerdPreForkCheckpoint["checkedRoots"],
+  ) {
+    const sourceRows = [...parent.#sources];
+    const manifestRows = [...parent.#manifests];
+    const lookupRows = [...parent.#manifestLookups];
+    const originRows = [...parent.#generatedAliasOrigins];
+    const requestRows = [...parent.#requests];
+    const edgeRows = [...parent.#edges];
+    if (requestRows.length !== edgeRows.length) return undefined;
+
+    const validCapture = ([key, row]: [string, CapturedModuleSource]) =>
+      key === pathKey(row.filename) && row.digest === digest(row.source) && Object.isFrozen(row);
+    if (!sourceRows.every(validCapture) || !manifestRows.every(validCapture)) return undefined;
+    const manifestLookups = Object.freeze(
+      lookupRows.map(([key, row]) => {
+        const manifest = parent.#manifests.get(key);
+        if (
+          row.kind === "manifest" &&
+          (!manifest ||
+            row.value.source !== manifest.source ||
+            row.value.filename !== manifest.filename)
+        )
+          throw new Error("Unbound pre-fork manifest");
+        if (row.kind === "invalid" && !manifest)
+          throw new Error("Missing pre-fork invalid manifest");
+        return row.kind === "invalid"
+          ? Object.freeze({ key, kind: row.kind, failure: Object.freeze({ ...row.failure }) })
+          : Object.freeze({ key, kind: row.kind });
+      }),
+    );
+    const requests = Object.freeze(
+      requestRows.map(([key, result]) => {
+        const boundary = key.indexOf("\0");
+        const importerKey = key.slice(0, boundary);
+        const specifier = key.slice(boundary + 1);
+        const edge = parent.#edges.get(key);
+        if (
+          boundary < 0 ||
+          !edge ||
+          pathKey(edge.from) !== importerKey ||
+          edge.specifier !== specifier ||
+          !moduleResolutionMatchesEdge(result, edge)
+        )
+          throw new Error("Unbound pre-fork request");
+        if (result.kind === "resolved") {
+          const source = parent.#sources.get(pathKey(result.filename));
+          if (
+            !source ||
+            source.filename !== result.filename ||
+            source.source !== result.source ||
+            source.digest !== result.digest
+          )
+            throw new Error("Unbound pre-fork request source");
+        }
+        return Object.freeze({ importerKey, specifier, result: checkpointResult(result) });
+      }),
+    );
+    const edges = Object.freeze(edgeRows.map(([, edge]) => copyModuleResolutionEdgeV2(edge)));
+    const frameworkSelections: {
+      readonly alias: string;
+      readonly selected: WorkerdRequestResult;
+    }[] = [];
+    const origins = Object.freeze(
+      originRows.map(([alias, origin]) => {
+        if (alias !== origin.aliasSpecifier) throw new Error("Unbound pre-fork alias");
+        parent.assertGeneratedAliasOriginIntact(origin, true);
+        const paths = {
+          effectiveConditions: Object.freeze([...origin.effectiveConditions]),
+          conditionPath: Object.freeze([...origin.conditionPath]),
+        };
+        if (origin.selectionKind !== "framework-package")
+          return Object.freeze({ ...origin, ...paths });
+        const witness = issuedWorkerdFrameworkSelections.get(origin);
+        if (!witness) throw new Error("Unbound pre-fork framework selection");
+        frameworkSelections.push(
+          Object.freeze({ alias, selected: checkpointResult(witness.selected) }),
+        );
+        return Object.freeze({
+          ...origin,
+          ...paths,
+          normalRequestEdge: copyModuleResolutionEdgeV2(origin.normalRequestEdge),
+        });
+      }),
+    );
+    const checkpoint: WorkerdPreForkCheckpoint = Object.freeze({
+      version: 1,
+      constructorInputs: parent.#constructorInputs,
+      checkedRoots: roots,
+      sources: Object.freeze(sourceRows.map(([, row]) => row)),
+      manifests: Object.freeze(manifestRows.map(([, row]) => row)),
+      missingSources: Object.freeze([...parent.#missingSources]),
+      manifestLookups,
+      generatedImports: workerdStringPairs(parent.#generatedImports),
+      pathIdentities: workerdStringPairs(parent.#pathIdentities),
+      generatedAliasOrigins: origins,
+      frameworkSelections: Object.freeze(frameworkSelections),
+      requests,
+      edges,
+    });
+    const current = () =>
+      sameOrderedWorkerdMap(parent.#requests, requestRows) &&
+      sameOrderedWorkerdMap(parent.#edges, edgeRows) &&
+      sameOrderedWorkerdMap(parent.#sources, sourceRows) &&
+      sameOrderedWorkerdMap(parent.#manifests, manifestRows) &&
+      sameOrderedWorkerdMap(parent.#manifestLookups, lookupRows) &&
+      sameOrderedWorkerdMap(parent.#generatedAliasOrigins, originRows) &&
+      sameOrderedWorkerdMap(parent.#generatedImports, checkpoint.generatedImports) &&
+      sameOrderedWorkerdMap(parent.#pathIdentities, checkpoint.pathIdentities) &&
+      sameStringArray([...parent.#missingSources], checkpoint.missingSources) &&
+      requestRows.every(
+        ([, result], i) =>
+          matchesCheckpointResult(result, requests[i]!.result) &&
+          (result.kind === "failure" ||
+            parent.#sources.get(pathKey(result.filename))?.source === result.source),
+      ) &&
+      edgeRows.every(([, edge], i) => sameModuleResolutionEdgeV2(edge, edges[i]!)) &&
+      originRows.every(([, origin], i) => sameGeneratedAliasOrigin(origin, origins[i]!)) &&
+      frameworkSelections.every(({ alias, selected }) => {
+        const origin = parent.#generatedAliasOrigins.get(alias);
+        const witness = origin && issuedWorkerdFrameworkSelections.get(origin);
+        return !!witness && matchesCheckpointResult(witness.selected, selected);
+      }) &&
+      lookupRows.every(([, row], i) => {
+        const saved = manifestLookups[i]!;
+        return (
+          saved.kind === row.kind &&
+          (row.kind !== "invalid" ||
+            (saved.kind === "invalid" && matchesCheckpointResult(row.failure, saved.failure)))
+        );
+      });
+    const owns = (
+      child: ModuleResolver,
+      invocation: Omit<WorkerdEnrolledResolverInvocation, "checkedRoots">,
+    ) => {
+      const issued = enrolledParentOwners.get(child);
+      return issued?.parent === parent && issued.invocation === invocation;
+    };
+    const enroll = (...args: Parameters<ModuleResolver["forkEnrolledWorkerdSources"]>) =>
+      enrollOriginalWorkerdSources.call(parent, ...args);
+    return Object.freeze({ checkpoint, current, owns, enroll });
+  }
+
+  /** @internal Fork a verified emission overlay without resolving or enrolling any proposed row. */
+  forkEnrolledWorkerdSources(
+    sources: ReadonlyMap<string, string>,
+    aliases: ReadonlyMap<string, string>,
+    projectBodies: readonly {
+      readonly id: string;
+      readonly filename: string;
+      readonly source: string;
+    }[],
+    scopeCurrent: () => boolean,
+  ):
+    | {
+        readonly resolver: ModuleResolver;
+        readonly current: () => boolean;
+        readonly invocation: Omit<WorkerdEnrolledResolverInvocation, "checkedRoots">;
+      }
+    | undefined {
+    const bodyRows = Array.from(
+      Map.prototype.entries.call(sources) as IterableIterator<[string, string]>,
+    );
+    const aliasRows = Array.from(
+      Map.prototype.entries.call(aliases) as IterableIterator<[string, string]>,
+    );
+    const bodies = projectBodies.map((body) => ({
+      body,
+      id: body.id,
+      filename: body.filename,
+      source: body.source,
+    }));
+    const captured = (filename: string): CapturedModuleSource | undefined => {
+      const identity = this.capturedPathIdentity(filename);
+      const row = identity && this.#sources.get(pathKey(identity.canonicalPath));
+      return row &&
+        identity &&
+        pathKey(row.filename) === pathKey(identity.canonicalPath) &&
+        row.digest === digest(row.source)
+        ? row
+        : undefined;
+    };
+    const checkOverlay = (): boolean => {
+      if (!sameOrderedWorkerdMap(sources, bodyRows) || !sameOrderedWorkerdMap(aliases, aliasRows))
+        return false;
+      for (const [filename, source] of bodyRows) {
+        const row = captured(filename);
+        if (!row || row.source !== source) return false;
+      }
+      for (const [specifier, filename] of aliasRows) {
+        if (this.#generatedImports.get(specifier) !== filename || !captured(filename)) return false;
+      }
+      if (projectBodies.length !== bodies.length) return false;
+      for (const [index, row] of bodies.entries()) {
+        const body = projectBodies[index];
+        if (
+          !body ||
+          body !== row.body ||
+          body.id !== row.id ||
+          body.filename !== row.filename ||
+          body.source !== row.source
+        )
+          return false;
+        const filename = Map.prototype.get.call(aliases, body.id) as string | undefined;
+        const bodySource = captured(body.filename);
+        if (
+          !filename ||
+          !bodySource ||
+          captured(filename) !== bodySource ||
+          Map.prototype.get.call(sources, body.filename) !== body.source ||
+          bodySource.source !== body.source
+        )
+          return false;
+      }
+      return true;
+    };
+    if (!checkOverlay()) return undefined;
+    const requestRows = [...this.#requests];
+    const edgeRows = [...this.#edges];
+    const requestsIntact = (): boolean => {
+      if (requestRows.length !== edgeRows.length) return false;
+      for (const [key, edge] of edgeRows) {
+        const issued = this.#requests.get(key);
+        if (
+          !issued ||
+          key !== pathKey(edge.from) + "\0" + edge.specifier ||
+          !moduleResolutionMatchesEdge(issued, edge)
+        )
+          return false;
+        const target = Map.prototype.get.call(aliases, edge.specifier) as string | undefined;
+        if (target !== undefined) {
+          const row = captured(target);
+          if (
+            !row ||
+            !captured(edge.from) ||
+            issued.kind !== "resolved" ||
+            issued.filename !== row.filename ||
+            issued.source !== row.source ||
+            issued.digest !== row.digest ||
+            !sameStringArray(issued.provenance.conditions, this.activeConditions)
+          )
+            return false;
+        }
+      }
+      for (const origin of this.#generatedAliasOrigins.values())
+        this.assertGeneratedAliasOriginIntact(origin, true);
+      return true;
+    };
+    if (!requestsIntact()) return undefined;
+
+    const browserFiles = [...this.#browserModuleFiles];
+    const originalTables = [
+      retainedWorkerdMap(this.#sources, (r) => r.#sources),
+      retainedWorkerdMap(this.#manifests, (r) => r.#manifests),
+      retainedWorkerdMap(this.#manifestLookups, (r) => r.#manifestLookups),
+      retainedWorkerdMap(this.#generatedImports, (r) => r.#generatedImports),
+      retainedWorkerdMap(this.#generatedAliasOrigins, (r) => r.#generatedAliasOrigins),
+      retainedWorkerdMap(this.#pathIdentities, (r) => r.#pathIdentities),
+    ];
+    const missing = [...this.#missingSources];
+    const tablesIntact = (r: ModuleResolver) =>
+      originalTables.every((matches) => matches(r)) &&
+      sameOrderedWorkerdMap(r.#browserModuleFiles, browserFiles) &&
+      sameStringArray([...r.#missingSources], missing) &&
+      sameOrderedWorkerdMap(r.#requests, requestRows) &&
+      sameOrderedWorkerdMap(r.#edges, edgeRows);
+    if (!scopeCurrent() || !tablesIntact(this) || !checkOverlay() || !requestsIntact())
+      return undefined;
+
+    const fork = new ModuleResolver(
+      this.#root,
+      new Map(),
+      this.#mode,
+      this.#overrides,
+      this.#generatedImports,
+      this.activeConditions,
+    );
+    copyMap(this.#sources, fork.#sources);
+    copySet(this.#missingSources, fork.#missingSources);
+    copyMap(this.#manifests, fork.#manifests);
+    copyMap(this.#manifestLookups, fork.#manifestLookups);
+    copyMap(this.#requests, fork.#requests);
+    copyMap(this.#edges, fork.#edges);
+    copyMap(this.#pathIdentities, fork.#pathIdentities);
+    copyMap(this.#generatedAliasOrigins, fork.#generatedAliasOrigins);
+    copyMap(this.#browserModuleFiles, fork.#browserModuleFiles);
+    fork.#resumeChecking = this.#resumeChecking;
+    fork.#generatedForkParent = this.#snapshotIdentity;
+    const current = () =>
+      checkOverlay() && tablesIntact(this) && tablesIntact(fork) && requestsIntact();
+    if (!current()) return undefined;
+
+    // Keep path spellings in the offered order, but retain each captured canonical source only once.
+    const sourceTable: CapturedModuleSource[] = [];
+    const indices = new Map<CapturedModuleSource, number>();
+    const sourceIndex = (filename: string): number => {
+      const row = captured(filename);
+      if (!row) throw new Error("An enrolled Workerd input lost its captured source");
+      const prior = indices.get(row);
+      if (prior !== undefined) return prior;
+      const index = sourceTable.length;
+      sourceTable.push(
+        Object.freeze({ filename: row.filename, source: row.source, digest: row.digest }),
+      );
+      indices.set(row, index);
+      return index;
+    };
+    const offered = Object.freeze({
+      sources: Object.freeze(
+        bodyRows.map(([filename]) =>
+          Object.freeze({ filename, sourceIndex: sourceIndex(filename) }),
+        ),
+      ),
+      generatedImports: Object.freeze(
+        aliasRows.map(([specifier, filename]) =>
+          Object.freeze({ specifier, filename, sourceIndex: sourceIndex(filename) }),
+        ),
+      ),
+      projectBodies: Object.freeze(
+        bodies.map(({ id, filename }) =>
+          Object.freeze({ id, filename, sourceIndex: sourceIndex(filename) }),
+        ),
+      ),
+    });
+    const edges = Object.freeze(edgeRows.map(([, edge]) => copyModuleResolutionEdgeV2(edge)));
+    const edgeIndices = new Map(edgeRows.map(([key], i) => [key, i] as const));
+    const requests = Object.freeze(
+      requestRows.map(([key, result]) => {
+        const edgeIndex = edgeIndices.get(key);
+        if (edgeIndex === undefined)
+          throw new Error("An enrolled Workerd request lost its original edge");
+        return result.kind === "failure"
+          ? Object.freeze({
+              edgeIndex,
+              kind: result.kind,
+              from: result.from,
+              specifier: result.specifier,
+              code: result.code,
+              message: result.message,
+            })
+          : Object.freeze({
+              edgeIndex,
+              kind: result.kind,
+              filename: result.filename,
+              digest: result.digest,
+              provenance: copyModuleResolutionProvenanceV2(result.provenance),
+            });
+      }),
+    );
+    const origins = Object.freeze(
+      [...this.#generatedAliasOrigins.values()].map((origin) => {
+        const paths = {
+          effectiveConditions: Object.freeze([...origin.effectiveConditions]),
+          conditionPath: Object.freeze([...origin.conditionPath]),
+        };
+        return origin.selectionKind === "framework-package"
+          ? Object.freeze({
+              ...origin,
+              ...paths,
+              normalRequestEdge: copyModuleResolutionEdgeV2(origin.normalRequestEdge),
+            })
+          : Object.freeze({ ...origin, ...paths });
+      }),
+    );
+    const invocation: Omit<WorkerdEnrolledResolverInvocation, "checkedRoots"> = Object.freeze({
+      version: 1,
+      operation: "forkEnrolledWorkerdSources",
+      offered,
+      sourceTable: Object.freeze(sourceTable),
+      applied: Object.freeze({
+        sources: Object.freeze([] as const),
+        generatedImports: Object.freeze([] as const),
+      }),
+      parent: Object.freeze({
+        root: this.#root,
+        mode: this.#mode,
+        conditions: this.activeConditions,
+        sources: Object.freeze(
+          [...this.#sources.values()].map(({ filename, digest }) =>
+            Object.freeze({ filename, digest }),
+          ),
+        ),
+        missingSources: Object.freeze([...this.#missingSources]),
+        manifests: Object.freeze(
+          [...this.#manifests.values()].map(({ filename, digest }) =>
+            Object.freeze({ filename, digest }),
+          ),
+        ),
+        overrides: this.#overrides,
+        generatedImports: Object.freeze(
+          [...this.#generatedImports].map(([a, b]) => Object.freeze([a, b] as const)),
+        ),
+        pathIdentities: Object.freeze(
+          [...this.#pathIdentities].map(([a, b]) => Object.freeze([a, b] as const)),
+        ),
+        generatedAliasOrigins: origins,
+        requests,
+        edges,
+      }),
+    });
+    const invocationCurrent = () =>
+      current() &&
+      edgeRows.every(([, edge], i) => sameModuleResolutionEdgeV2(edge, edges[i]!)) &&
+      requestRows.every(([, result], i) => {
+        const recorded = requests[i]!;
+        return result.kind === "failure"
+          ? recorded.kind === "failure" && result.message === recorded.message
+          : recorded.kind === "resolved" &&
+              result.filename === recorded.filename &&
+              result.digest === recorded.digest &&
+              sameModuleResolutionProvenanceV2(result.provenance, recorded.provenance);
+      }) &&
+      [...this.#generatedAliasOrigins.values()].every((origin, i) =>
+        sameGeneratedAliasOrigin(origin, origins[i]!),
+      );
+    if (!invocationCurrent()) return undefined;
+    enrolledParentOwners.set(fork, { parent: this, invocation });
+    return Object.freeze({ resolver: fork, current: invocationCurrent, invocation });
+  }
+
+  /** @internal Exact alias and canonical-path tables of the selected Workerd emitter fork. */
+  retainWorkerdGeneratedTables(origin: ModuleResolver): (() => boolean) | undefined {
+    if (!this.preservesGeneratedForkOf(origin)) return undefined;
+    const aliases = [...origin.#generatedImports];
+    const paths = [...origin.#pathIdentities];
+    const matches = (
+      map: ReadonlyMap<string, string>,
+      rows: readonly (readonly [string, string])[],
+    ) => map.size === rows.length && rows.every(([key, value]) => map.get(key) === value);
+    const current = () =>
+      matches(this.#generatedImports, aliases) &&
+      matches(origin.#generatedImports, aliases) &&
+      matches(this.#pathIdentities, paths) &&
+      matches(origin.#pathIdentities, paths);
+    return current() ? current : undefined;
   }
 
   /** @internal Read the exact edge of a previously resolved request without resolving it again. */
@@ -1298,9 +1928,6 @@ export class ModuleResolver {
             pathKey(origin.normalRequestEdge.provenance.packageManifest) === pathKey(canonical)),
       );
       const existingManifest = fork.#manifests.get(pathKey(canonical));
-      const protectsPackageImport = [...this.#edges.values()].some((edge) =>
-        packageImportScopeOwnsPath(edge.packageImportScope, canonical),
-      );
 
       if (owned && existing && existing.source !== source)
         throw new Error(`Generated fork changes bytes owned by alias origin ${filename}.`);
@@ -1310,8 +1937,12 @@ export class ModuleResolver {
 
       const capturedPackageImportBytes = existing?.source ?? existingManifest?.source;
 
-      if (protectsPackageImport && capturedPackageImportBytes !== source)
-        throw new Error(`Generated fork changes a captured package-import path ${filename}.`);
+      if (capturedPackageImportBytes !== source) {
+        for (const edge of this.#edges.values()) {
+          if (packageImportScopeOwnsPath(edge.packageImportScope, canonical))
+            throw new Error(`Generated fork changes a captured package-import path ${filename}.`);
+        }
+      }
 
       fork.captureSource(canonical, source);
     }
@@ -3092,6 +3723,7 @@ export class ModuleResolver {
       ...packageSelection,
     });
     styleFrameworkSelections.set(origin, { normal: normalRequest, selected });
+    issuedWorkerdFrameworkSelections.set(origin, { normal: normalRequest, selected });
     return origin;
   }
 
@@ -3123,8 +3755,16 @@ export class ModuleResolver {
 
   private readCapturedFrameworkPackageSelection(
     origin: Extract<CapturedGeneratedAliasOrigin, { readonly selectionKind: "framework-package" }>,
+    capturedOnly: boolean,
   ): CapturedGeneratedAliasPackageSelection {
-    const normalRequest = this.resolve(origin.issuerFilename, origin.requestSpecifier);
+    const issued = capturedOnly ? issuedWorkerdFrameworkSelections.get(origin) : undefined;
+    const normalRequest = capturedOnly
+      ? this.#requests.get(pathKey(origin.issuerFilename) + "\0" + origin.requestSpecifier)
+      : this.resolve(origin.issuerFilename, origin.requestSpecifier);
+    if (!normalRequest || (capturedOnly && (!issued || normalRequest !== issued.normal)))
+      throw new Error(
+        "The original framework selections are unavailable for " + origin.aliasSpecifier,
+      );
     const currentEdge = this.capturedRequestEdge(origin.issuerFilename, origin.requestSpecifier);
 
     if (
@@ -3166,7 +3806,9 @@ export class ModuleResolver {
         );
     }
 
-    const selected = this.resolveUncached(origin.issuerFilename, origin.requestSpecifier, false);
+    const selected = capturedOnly
+      ? issued!.selected
+      : this.resolveUncached(origin.issuerFilename, origin.requestSpecifier, false);
 
     return this.readCapturedPackageSelection(
       origin.issuerFilename,
@@ -3272,7 +3914,10 @@ export class ModuleResolver {
     });
   }
 
-  private assertGeneratedAliasOriginIntact(origin: CapturedGeneratedAliasOrigin): void {
+  private assertGeneratedAliasOriginIntact(
+    origin: CapturedGeneratedAliasOrigin,
+    capturedOnly = false,
+  ): void {
     const aliasFilename = this.#generatedImports.get(origin.aliasSpecifier);
     const aliasIdentity =
       aliasFilename === undefined ? undefined : this.capturedPathIdentity(aliasFilename);
@@ -3282,7 +3927,7 @@ export class ModuleResolver {
 
     const capturedOrigin =
       origin.selectionKind === "framework-package"
-        ? this.readCapturedFrameworkPackageSelection(origin)
+        ? this.readCapturedFrameworkPackageSelection(origin, capturedOnly)
         : this.readCapturedPackageRequest(origin.issuerFilename, origin.requestSpecifier);
 
     if (!sameGeneratedAliasPackageSelection(origin, capturedOrigin))
@@ -3532,6 +4177,10 @@ function selectTarget(
 
   return { kind: "no-match" };
 }
+
+const enrollOriginalWorkerdSources = ModuleResolver.prototype.forkEnrolledWorkerdSources;
+/** @internal Capture through the original class implementation, bound before Tooling receives a resolver. */
+export const captureWorkerdPreFork = ModuleResolver.captureWorkerdPreFork;
 
 function selectPackageImportTarget(
   value: unknown,

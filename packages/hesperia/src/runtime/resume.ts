@@ -30,6 +30,7 @@ import {
   prepareOrdinaryResumeComponentSources,
   prepareOrdinaryResumeQueryArguments,
   prepareOrdinaryResumeFeedArguments,
+  hasPageChannelCalls,
   prepareResumeChannelArguments,
   prepareOrdinaryRequiredResumeAdoption,
   prepareOrdinaryRequiredResumeAdoptionAsync,
@@ -754,7 +755,15 @@ interface RegisteredStructuralRegion {
   consumed: boolean;
 }
 
+interface ClaimedScalarWrite {
+  select(): boolean;
+  verifyPublished(): void;
+  publish(): void;
+  undo(): void;
+}
+
 interface ResumeClaim {
+  scalarActivation?: { writes: ClaimedScalarWrite[]; committed: boolean };
   readonly progressive: boolean;
   readonly asyncBoundariesRequired: boolean;
   readonly errorBoundariesRequired: boolean;
@@ -1323,6 +1332,13 @@ function registerErrorBoundaryClaim(
     );
 
   claim.errorBoundaries.set(identity, entry);
+}
+
+/** @internal Only ordinary, published Native claims accept receiver text during activation. */
+export function pendingScalarActivation(owner: Owner): ResumeClaim["scalarActivation"] {
+  const activation = claims.get(owner.context)?.scalarActivation;
+
+  return activation && hasPageChannelCalls(owner) ? activation : undefined;
 }
 
 /** @internal Defer behavior attachment until every required address has been claimed. */
@@ -4119,7 +4135,14 @@ function prepareResumeTreeCore(
 
       if (rolledBack) return claimFault("A rejected response claim cannot activate");
 
+      const pending: ClaimedScalarWrite[] = [];
+      let selected: ClaimedScalarWrite[] = [];
+      let armed = 0;
+
       try {
+        if (!route && ordinaryPublished)
+          claim.scalarActivation = { writes: pending, committed: false };
+
         if (route) activated = true;
 
         route?.beforeCommit?.();
@@ -4128,14 +4151,54 @@ function prepareResumeTreeCore(
         this.assertNoUnclaimedAsyncBoundaries();
         this.assertNoUnclaimedErrorBoundaries();
         this.attach();
+        selected = pending.filter((write) => write.select());
 
+        for (const write of selected) {
+          armed++;
+          write.publish();
+        }
+
+        // A later setter may invalidate a previously published sibling.
+        for (const write of selected) write.verifyPublished();
         root.commit();
 
         context.scheduler.requestEffects();
 
-        activated = true;
         finishSourceCandidate();
+        activated = true;
+
+        if (claim.scalarActivation) {
+          claim.scalarActivation.committed = true;
+          delete claim.scalarActivation;
+          pending.length = 0;
+        }
       } catch (error) {
+        delete claim.scalarActivation;
+        pending.length = 0;
+
+        if (armed) {
+          const failures = [error];
+
+          while (armed) {
+            try {
+              selected[--armed]!.undo();
+            } catch (cleanup) {
+              failures.push(cleanup);
+            }
+          }
+
+          try {
+            this.rollback(error);
+          } catch (cleanup) {
+            failures.push(cleanup);
+          }
+
+          if (failures.length > 1)
+            throw new AggregateError(failures, "Claimed scalar rollback failed", { cause: error });
+
+          throw error;
+        }
+
         if (route && activated) disposeCandidate(error, false);
         else this.rollback(error);
 
