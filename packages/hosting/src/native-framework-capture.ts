@@ -964,6 +964,13 @@ interface ResolvedInstalledPath {
   readonly requestedPath: string;
 }
 
+interface InstalledDependency extends ResolvedInstalledPath {
+  readonly packageRecord: PackageRecord;
+  readonly hostingParser?:
+    | Readonly<{ packageRecord: PackageRecord; isCurrent: (() => boolean) | undefined }>
+    | undefined;
+}
+
 interface ActualPackageImportScope {
   readonly absent: readonly ResolutionPathV2[];
   readonly manifest: Record<string, unknown>;
@@ -1232,7 +1239,7 @@ async function verifyNativeFrameworkCaptureCore(
   const runtimeArtifactPath = packageArtifactPath(runtimePackage, runtimePathname);
   const ownerArtifactPath = packageArtifactPath(runtimePackage, ownerPathname);
   const anchorPaths = new Set([internalArtifactPath]);
-  const pending = [
+  const pending: InstalledDependency[] = [
     {
       pathname: factoryPathname,
       requestedPath: factoryResolved.requestedPath,
@@ -1350,11 +1357,11 @@ async function verifyNativeFrameworkCaptureCore(
         )
           ownerRetirementPathname = dependency.pathname;
 
-        pending.push({ ...dependency, packageRecord });
+        pending.push({ ...dependency, packageRecord, hostingParser: current.hostingParser });
         continue;
       }
 
-      let dependency: ResolvedInstalledPath & { readonly packageRecord: PackageRecord };
+      let dependency: InstalledDependency;
 
       if (specifier.startsWith("#")) {
         if (nativeRequestGraph.version !== 2)
@@ -1400,8 +1407,10 @@ async function verifyNativeFrameworkCaptureCore(
           installedModules,
           nativeRequestGraph,
           ordinaryRuntime,
-          ordinaryWindowsV2 && packageRecord === hostingPackage
-            ? { hostingPackage, runtimePackage }
+          ordinaryWindowsV2 &&
+            (packageRecord === hostingPackage ||
+              current.hostingParser?.packageRecord === packageRecord)
+            ? { hostingPackage, runtimePackage, hostingParser: current.hostingParser }
             : undefined,
         );
       }
@@ -1421,11 +1430,7 @@ async function verifyNativeFrameworkCaptureCore(
 
       packageImportPaths.set(key, dependencyPath);
       selectPackage(selectedPackages, dependency.packageRecord);
-      pending.push({
-        pathname: dependency.pathname,
-        requestedPath: dependency.requestedPath,
-        packageRecord: dependency.packageRecord,
-      });
+      pending.push(dependency);
     }
 
     const expected =
@@ -2478,8 +2483,9 @@ async function resolveInstalledSpecifier(
   ordinaryHosting?: Readonly<{
     hostingPackage: PackageRecord;
     runtimePackage: PackageRecord;
+    hostingParser: InstalledDependency["hostingParser"];
   }>,
-): Promise<ResolvedInstalledPath & { readonly packageRecord: PackageRecord }> {
+): Promise<InstalledDependency> {
   const { packageName, subpath } = splitPackageSpecifier(specifier);
   const importerPackage = await nearestPackage(importer, cache);
   const packageRecord =
@@ -2581,7 +2587,26 @@ async function resolveInstalledSpecifier(
             installed,
           )
         : undefined;
-    const alias = carrierAlias ?? intrinsicsAlias ?? aeoliaAlias ?? hostingAlias;
+    const parserAlias =
+      alternate &&
+      graph.mode === "production" &&
+      ordinaryHosting?.hostingParser?.packageRecord === importerPackage &&
+      ((specifier === "entities/decode" &&
+        pathIdentity(importer) ===
+          pathIdentity(join(importerPackage.root, "dist/tokenizer/index.js"))) ||
+        (specifier === "entities/escape" &&
+          pathIdentity(importer) ===
+            pathIdentity(join(importerPackage.root, "dist/serializer/index.js"))))
+        ? proveWindowsDependencyAlias(
+            graph,
+            importerPackage,
+            packageRecord,
+            specifier,
+            subpath,
+            installed,
+          )
+        : undefined;
+    const alias = carrierAlias ?? intrinsicsAlias ?? aeoliaAlias ?? hostingAlias ?? parserAlias;
     const edge = edges[0] ?? alias?.edge;
     const capturedIssuerPath = alias?.issuerPath ?? importer;
     const capturedTargetPath = alias?.targetPath ?? expectedPath;
@@ -2724,6 +2749,25 @@ async function resolveInstalledSpecifier(
     if (aeoliaAlias && !aeoliaAlias.isCurrent()) throw issuerMismatch("aeolia-alias-changed");
 
     if (hostingAlias && !hostingAlias.isCurrent()) throw issuerMismatch("hosting-alias-changed");
+
+    if (
+      parserAlias &&
+      (!parserAlias.isCurrent() || ordinaryHosting?.hostingParser?.isCurrent?.() === false)
+    )
+      throw issuerMismatch("parser-alias-changed");
+
+    if (
+      graph.mode === "production" &&
+      ordinaryHosting?.hostingPackage === importerPackage &&
+      specifier === "parse5" &&
+      pathIdentity(importer) === pathIdentity(join(importerPackage.root, "dist/server-render.js"))
+    )
+      return {
+        pathname: expectedPath,
+        requestedPath,
+        packageRecord,
+        hostingParser: { packageRecord, isCurrent: hostingAlias?.isCurrent },
+      };
   }
 
   return { pathname: expectedPath, requestedPath, packageRecord };

@@ -78,7 +78,9 @@ if (mode === "locate-alias") {
         windowsCarrier: "observed",
         samePhysicalPackage: same,
         buildIdentity,
-        ...(same ? { privateIssuerRefused: true, styleIssuerRefused: true } : {}),
+        ...(same
+          ? { privateIssuerRefused: true, styleIssuerRefused: true, parserImportsVerified: true }
+          : {}),
       }),
     );
   } else if (
@@ -398,6 +400,54 @@ async function hostingCarrierPaths(workspace) {
   return { issuer, manifest, target, ownerRequested, specifiers: ownerModule.specifiers };
 }
 
+/** @param {readonly CarrierEdge[]} edges */
+async function verifyParserImports(edges) {
+  const renderer = join(hostingRoot, "dist", "server-render.js");
+  const parserEntry = import.meta.resolveSync("parse5", renderer);
+  const parserDist = dirname(parserEntry);
+  const requests = [
+    { issuer: renderer, specifier: "parse5", name: "parse5", subpath: "." },
+    {
+      issuer: join(parserDist, "tokenizer", "index.js"),
+      specifier: "entities/decode",
+      name: "entities",
+      subpath: "./decode",
+    },
+    {
+      issuer: join(parserDist, "serializer", "index.js"),
+      specifier: "entities/escape",
+      name: "entities",
+      subpath: "./escape",
+    },
+  ];
+
+  for (const { issuer, specifier, name, subpath } of requests) {
+    const candidates = edges.filter(({ observed }) => observed.specifier === specifier);
+
+    assert.equal(candidates.length, 1);
+    const [edge] = candidates;
+
+    assert.ok(edge);
+    const { observed, result } = edge;
+    const target = import.meta.resolveSync(specifier, issuer);
+    const selected = await physicalFile(target);
+    const manifest = join(dirname(dirname(target)), "package.json");
+
+    assert.equal(observed.outcome, "resolved");
+    assert.equal(result.kind, "resolved");
+    assert.deepEqual(await physicalFile(observed.from), await physicalFile(issuer));
+    assert.deepEqual(await physicalFile(observed.resolvedFilename), selected);
+    assert.deepEqual(await physicalFile(result.filename), selected);
+    assert.equal(result.provenance.packageName, name);
+    assert.equal(result.provenance.packageSubpath, subpath);
+    assert.deepEqual(result.provenance.conditionPath, [subpath, "default"]);
+    assert.deepEqual(
+      await physicalFile(result.provenance.packageManifest),
+      await physicalFile(manifest),
+    );
+  }
+}
+
 /** @param {Blob} evidence @param {boolean} same @param {string} workspace */
 async function observe(evidence, same, workspace) {
   // Use the installed verifier's own canonical decoder in a separate evidence process.
@@ -422,6 +472,7 @@ async function observe(evidence, same, workspace) {
   assert.equal(edges.length, 1);
 
   if (same) {
+    await verifyParserImports(graph.edges);
     const routing = graph.edges.filter(({ observed }) => observed.specifier === "hesperia/routing");
     const target = await physicalFile(fileURLToPath(import.meta.resolve("hesperia/routing")));
     const issuers = ["server-request.js", "static-routing.js", "static-selection.js"];
