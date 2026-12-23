@@ -3158,7 +3158,11 @@ function attachCheckedMetadata(
       if (metadata) {
         checkedOperationCalls.set(copy, metadata);
 
-        if (metadata.argument !== undefined && source.arguments.length === 1) {
+        if (
+          metadata.argument !== undefined &&
+          source.arguments.length === 1 &&
+          !(metadata.kind === "query" && metadata.argument === "input")
+        ) {
           const empty = { kind: "undefined", span: { start: span.start, end: span.start } };
           const args = copy.arguments as readonly unknown[];
 

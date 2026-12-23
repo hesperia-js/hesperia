@@ -192,6 +192,44 @@ async function checkManagedRejections(
   }
 }
 
+async function checkDevelopmentWorker(mode: "cancel" | "exit" | "host" | "finalization") {
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      "--conditions=development",
+      join(import.meta.dir, "managed-worker-check.ts"),
+      mode,
+    ],
+    { stdin: "ignore", stdout: "pipe", stderr: "pipe" },
+  );
+  const [exit, output, errors] = await Promise.all([
+    child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]);
+
+  if (exit !== 0 || child.signalCode !== null)
+    throw new Error("Development worker check failed: " + mode + "\n" + errors + output);
+
+  expect(output.trim()).toBe("Verified managed development worker " + mode);
+}
+
+test("cancellation before the first development frame preserves the owner's reason", async () => {
+  await checkDevelopmentWorker("cancel");
+}, 90_000);
+
+test("a development worker that exits before its first frame still fails", async () => {
+  await checkDevelopmentWorker("exit");
+}, 90_000);
+
+test("managed worker keeps the Host failure when the cancelled child retires", async () => {
+  await checkDevelopmentWorker("host");
+}, 90_000);
+
+test("managed worker propagates the original rejection of incomplete finalization data", async () => {
+  await checkDevelopmentWorker("finalization");
+}, 90_000);
+
 test("managed development rejects changed initializer and preload ownership", async () => {
   await checkManagedRejections("application.js", (original) => {
     const routeLoad =

@@ -42,6 +42,42 @@ async function importGenerated<T extends object>(code: string): Promise<T> {
   }
 }
 
+test("a named default component retains its sibling binding and one exported definition", async () => {
+  const result = await compile(
+    `export default function Shell() {
+  return <main>retained</main>;
+}
+export function Sibling() {
+  return <Shell />;
+}
+export const reference = () => Shell;`,
+    { filename: "named-default.tsx" },
+  );
+
+  expect(result.diagnostics).toStrictEqual([]);
+  const generated = await importGenerated<{
+    default: Component;
+    Sibling: Component;
+    reference: () => Component;
+  }>(result.code);
+
+  expect(generated.reference()).toBe(generated.default);
+  const window = new Window();
+  const target = window.document.createElement("div");
+
+  window.document.body.append(target);
+
+  const app = mount(target as unknown as Element, generated.Sibling, {});
+
+  try {
+    await app.settled();
+    expect(target.querySelector("main")?.textContent).toBe("retained");
+  } finally {
+    app.dispose();
+    await window.happyDOM.close();
+  }
+});
+
 test("direct imported values are preserved while component references bind through the owner", async () => {
   const result = await compile(
     `import api, { helper as named } from "./api";
@@ -291,6 +327,9 @@ export function App() {
 
     expect(result.diagnostics).toStrictEqual([]);
     expect(result.code).toMatch(/\.list\(\s*undefined,/);
+    expect(result.code).toMatch(/\.optionLike\(\s*optionLikeInput\s*\)/);
+    expect(result.code).toMatch(/\.optionLike\(\s*optionLikeInput\s*,\s*\{/);
+    expect(result.code).toMatch(/\.optionalInput\(\s*undefined\s*\)/);
     expect(result.code).toMatch(/\.run\(\s*undefined,/);
 
     const module = await importGenerated<{ default: (props: object) => unknown }>(result.code);
