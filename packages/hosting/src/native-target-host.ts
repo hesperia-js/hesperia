@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -2006,7 +2006,9 @@ export async function loadNativeEntryCore<
   let directory: string;
 
   try {
-    directory = await mkdtemp(join(tmpdir(), "hesperia-native-host-"));
+    const parent = process.platform === "win32" ? await realpath(tmpdir()) : tmpdir();
+
+    directory = await mkdtemp(join(parent, "hesperia-native-host-"));
   } catch (cause) {
     holderState?.[nativeLoadHolderSettle]({ kind: "fulfilled" });
 
