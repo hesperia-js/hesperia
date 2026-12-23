@@ -1032,7 +1032,11 @@ function serverMetadataElement(
 }
 
 /** @internal Project metadata from the actual selected output before its head/capture is sealed. */
-export function projectServerMetadataHead(session: ServerRenderSession, output: Rendered): void {
+export function projectServerMetadataHead(
+  session: ServerRenderSession,
+  output: Rendered,
+  preparedSources?: PreparedOrdinaryResumeSources,
+): void {
   session.owner.assertActive();
 
   const state = serverSessions.get(session.owner.context);
@@ -1093,14 +1097,44 @@ export function projectServerMetadataHead(session: ServerRenderSession, output: 
 
     return visible;
   };
+  const readMetadata = (visible: Owner[]) => {
+    const resolve = () => resolveMetadataForOwners(session.owner, visible, "server");
+
+    if (preparedSources === undefined) return resolve();
+
+    const preparation = ordinaryResumeSourcePreparations.get(preparedSources);
+
+    if (!preparation || preparation.session !== session || preparation.used)
+      throw new RenderFault("resume-source", "Metadata requires its original source preparation");
+
+    if (!preparation.feedStages.size) return resolve();
+
+    preparation.recheck();
+    const stages = new Set<ActualPositionedFeedStage>();
+    const stops: (() => void)[] = [];
+
+    try {
+      for (const { stage } of preparation.feedStages.values()) {
+        if (stages.has(stage)) continue;
+
+        stages.add(stage);
+        stops.push(stage.beginMetadataRead());
+      }
+
+      return resolve();
+    } finally {
+      for (let i = stops.length - 1; i >= 0; i--) stops[i]!();
+    }
+  };
+
   let visible = visibleOwners();
-  let resolved = resolveMetadataForOwners(session.owner, visible, "server");
+  let resolved = readMetadata(visible);
   let current = visibleOwners();
 
   // An existing error handler can replace actual output while metadata is read.
   while (visible.length !== current.length || visible.some((owner) => !current.includes(owner))) {
     visible = current;
-    resolved = resolveMetadataForOwners(session.owner, visible, "server");
+    resolved = readMetadata(visible);
     current = visibleOwners();
   }
 
@@ -17471,13 +17505,6 @@ function createComponentRecordSnapshotter(
       }
     } else sourceBackedFeedRecords.delete(record);
 
-    if (sourceRows.length) {
-      if ([...ordinary, ...extra].some((capture) => capture.id === "hesperia:source-calls"))
-        throw new RenderFault("resume-source", "The source-call capture identity conflicts");
-
-      extra.push({ id: "hesperia:source-calls", kind: "value", value: sourceRows });
-    }
-
     if (sourceRows.length || rows.length) {
       type Attempt = (typeof checkedCalls)[number];
       const events: (
@@ -17644,6 +17671,39 @@ function createComponentRecordSnapshotter(
           "resume-source",
           "A source event stream cannot preserve checked call order",
         );
+
+      const remaining = new Map<object, SourceCallSnapshotRow>();
+      const metadataRows = new Set<object>(rows);
+      const ordered: SourceCallSnapshotRow[] = [];
+
+      for (const row of sourceRows) remaining.set(row, row);
+
+      if (remaining.size !== sourceRows.length || metadataRows.size !== rows.length)
+        throw new RenderFault("resume-source", "A checked call row is repeated");
+
+      for (const event of events) {
+        if (!("row" in event)) continue;
+
+        if (metadataRows.delete(event.row)) continue;
+
+        const call = remaining.get(event.row);
+
+        if (!call)
+          throw new RenderFault("resume-source", "A checked source event has no unique call row");
+
+        remaining.delete(call);
+        ordered.push(call);
+      }
+
+      if (remaining.size || metadataRows.size)
+        throw new RenderFault("resume-source", "A checked call row has no construction event");
+
+      if (ordered.length) {
+        if ([...ordinary, ...extra].some((capture) => capture.id === "hesperia:source-calls"))
+          throw new RenderFault("resume-source", "The source-call capture identity conflicts");
+
+        extra.push({ id: "hesperia:source-calls", kind: "value", value: ordered });
+      }
 
       if ([...ordinary, ...extra].some((capture) => capture.id === "hesperia:source-events"))
         throw new RenderFault("resume-source", "The source event capture identity conflicts");
@@ -18338,7 +18398,10 @@ function beginOrdinaryResumeSourcePreparation(session: ServerRenderSession): {
     use: source.use,
     value: source.actual,
   }));
-  const sourceGuard = prepareCheckedResumeSourceGuard(session.owner, guardRoots);
+  const sourceGuard = prepareCheckedResumeSourceGuard(session.owner, guardRoots, {
+    preparations: feedPreparations,
+    stages: feedStages,
+  });
   const recordSnapshot = records;
 
   const recheck = (): void => {

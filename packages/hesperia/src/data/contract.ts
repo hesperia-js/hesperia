@@ -526,6 +526,7 @@ export interface ActualPositionedFeedStage {
   isSuperseded(): boolean;
   isCheckpointCurrent(): boolean;
   recheck(): void;
+  beginMetadataRead(): () => void;
   waitForResumable(): Promise<ActualPositionedFeedStage>;
 }
 
@@ -956,6 +957,13 @@ export function readActualFeedPreparation(
           throw new RenderFault("feed-source-expired", "The positioned Feed stage receipt changed");
 
         assertStageCurrent(issuedStage);
+      },
+      beginMetadataRead: () => {
+        if (issuedStage === undefined)
+          throw new RenderFault("feed-source-expired", "The positioned Feed stage receipt changed");
+
+        assertStageCurrent(issuedStage);
+        return record.group.beginMetadataRead(baseGroup.stageIdentity, source);
       },
       waitForResumable: () => waitForResumableStage(),
     });
