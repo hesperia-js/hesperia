@@ -1479,15 +1479,11 @@ export function prepareGeneratedModule(
     .map((definition) => definition.name);
 
   for (const statement of module.body) {
-    if (
-      statement.kind !== "export" ||
-      statement.exportKind !== "default" ||
-      statement.declaration.kind !== "function" ||
-      !isComponentDeclaration(statement.declaration)
-    )
-      continue;
+    if (statement.kind !== "export" || statement.exportKind !== "default") continue;
 
-    const { declaration } = statement;
+    const declaration = statement.declaration;
+
+    if (declaration.kind !== "function" || !isComponentDeclaration(declaration)) continue;
 
     resumeDefinitionAliases.set(declaration, declaration.name);
     defaultDefinitionAliases.push(declaration.name);
@@ -1562,7 +1558,10 @@ export function prepareGeneratedModule(
   if (descriptorExport) {
     const descriptorArray = array(
       [...options.renderAnalysis!.components.values()].map((component) => {
-        const definition = resumeDefinitionAliases.get(component.source);
+        const definition =
+          options.renderTarget === "resume"
+            ? resumeDefinitionAliases.get(component.source)
+            : undefined;
 
         if (definition !== undefined)
           return call(
