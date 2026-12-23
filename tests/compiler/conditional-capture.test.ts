@@ -6,7 +6,11 @@ import { pathToFileURL } from "node:url";
 import { Window } from "happy-dom";
 import {
   acquireServerRenderSessionLifetime,
+  componentResumeDescriptor,
   decodeResumeGraph,
+  defineComponent,
+  readResumeCapture,
+  rejoinCapturedRenderedArray,
   renderServerComponent,
   resumeServerTree,
   resumeServerTreeSync,
@@ -716,6 +720,179 @@ test("generated server captures resume called sources without evaluating skipped
   }
 
   if (cleanupErrors.length > 0) throw new AggregateError(cleanupErrors, "Test cleanup failed");
+});
+
+test("a checked rendered array requires its declaration, ordered claims and active record", async () => {
+  const filename = "shared-array.tsx";
+  const source = await readFile(
+    join(
+      import.meta.dir,
+      "../tooling/fixtures/applications/buffered-shared-array/src/routes/shared-array/+page.tsx",
+    ),
+    "utf8",
+  );
+  const session = await openCheckingProject([{ filename, source }], {
+    root: resolve(import.meta.dir, "../.."),
+  });
+
+  try {
+    expect(session.result.diagnostics).toStrictEqual([]);
+
+    const renderIdentity = "buffered-rendered-array";
+    const server = emitCheckingSession(session, { renderTarget: "server", renderIdentity });
+    const resume = emitCheckingSession(session, { renderTarget: "resume", renderIdentity });
+    const pair = checkedRenderPair(server, resume);
+    const component = pair?.modules
+      .find((item) => item.filename === filename)
+      ?.renderPlan.components.find((item) => item.name === "Page");
+    const serverModule = server.modules.get(filename);
+    const resumeModule = resume.modules.get(filename);
+    const name = resumeModule?.resumeExports?.descriptors;
+
+    if (!component || !serverModule || !resumeModule || !name)
+      throw new Error("The checked Page has no paired emissions");
+
+    const generated = await importGenerated<{ default: Component<Record<string, never>> }>(
+      serverModule.code,
+    );
+    const receiver = await importGenerated<Record<string, ComponentResumeDescriptor[]>>(
+      resumeModule.code,
+    );
+    const descriptor = receiver[name]?.find((item) => item.componentId === component.id);
+
+    if (!descriptor?.definition) throw new Error("The generated Page lost its declaration");
+
+    const { definition, ...detached } = descriptor;
+
+    expect(componentResumeDescriptor(definition).resume).toBe(descriptor.resume);
+
+    const rendered = await renderBufferedServer({
+      identity: renderIdentity,
+      format: "fragment",
+      render: (lifetime) => renderServerComponent(lifetime, generated.default, {}),
+    });
+    const entry = import.meta.resolve("hesperia/runtime");
+    const { prepareResumeTree } = (await import(
+      new URL("resume.js", entry).href
+    )) as typeof import("../../packages/hesperia/dist/runtime/resume.js");
+
+    const rows = component.continuations.flatMap((item) =>
+      item.captures.flatMap((capture) =>
+        capture.renderedArrayAlias
+          ? [{ continuationId: item.id, captureId: capture.id, ...capture.renderedArrayAlias }]
+          : [],
+      ),
+    );
+
+    expect(rows).toHaveLength(1);
+    const copy = defineComponent(
+      () => {
+        throw new Error("The lookalike factory must not run");
+      },
+      {
+        id: descriptor.componentId,
+        resume: descriptor.resume,
+        ...(descriptor.sourceUses ? { sourceUses: descriptor.sourceUses } : {}),
+        renderedArrayAliases: rows,
+      },
+    );
+    const lookalike = componentResumeDescriptor(copy);
+
+    expect(lookalike.definition).not.toBe(definition);
+    expect(lookalike.componentId).toBe(descriptor.componentId);
+    expect(lookalike.resume).toBe(descriptor.resume);
+    expect(lookalike.sourceUses).toBe(descriptor.sourceUses);
+
+    for (const mode of ["detached", "lookalike", "reversed", "original"]) {
+      const window = new Window();
+
+      try {
+        const target = window.document.body as unknown as Element;
+
+        target.innerHTML = rendered.html;
+        const carrier = window.document.createElement("template");
+
+        carrier.innerHTML = rendered.resumeCarrier;
+        const data = carrier.content.querySelector("script[data-hesperia-resume]")?.textContent;
+        const first = target.querySelector("#shared-array-first");
+        const second = target.querySelector("#shared-array-second");
+
+        if (!data || !first || !second) throw new Error("Missing buffered array or elements");
+
+        const snapshot = JSON.parse(data) as Parameters<typeof resumeServerTree>[1];
+        const prepared = prepareResumeTree(target, snapshot, [
+          mode === "detached" ? detached : mode === "lookalike" ? lookalike : descriptor,
+        ]);
+
+        try {
+          const record = prepared.records.find((item) => item.componentId === component.id);
+          const owner = record && prepared.owners.get(record.owner);
+          const continuation = component.continuations.find(
+            (item) => item.id === record?.continuationId,
+          );
+          const capture = continuation?.captures.find((item) => item.name === "alias");
+
+          if (!record || !owner || !capture?.renderedArrayAlias)
+            throw new Error("The live Page does not own the checked alias");
+
+          const occurrences = capture.renderedArrayAlias.elementOccurrences;
+          const value = readResumeCapture(owner, record, capture.id);
+
+          if (!Array.isArray(value)) throw new Error("The captured alias is not an array");
+
+          expect(value).toHaveLength(2);
+          expect(value[0]).toBe(first);
+          expect(value[1]).toBe(second);
+
+          const assertOriginalNodes = () => {
+            expect(target.querySelector("#shared-array-first")).toBe(first);
+            expect(target.querySelector("#shared-array-second")).toBe(second);
+          };
+
+          if (mode === "detached") {
+            expect(() => prepared.activate()).toThrow(
+              "A rendered array has no exact active capture and continuation",
+            );
+          } else if (mode === "lookalike") {
+            expect(() => prepared.activate()).toThrow(
+              "A rendered array belongs to a different compiled declaration",
+            );
+          } else if (mode === "reversed") {
+            value.reverse();
+            expect(() => prepared.activate()).toThrow(
+              "A rendered array does not contain its exact claimed elements",
+            );
+          } else {
+            prepared.activate();
+            const replay = () =>
+              rejoinCapturedRenderedArray(
+                owner,
+                record,
+                record.continuationId,
+                capture.id,
+                definition,
+                value,
+                [first, second],
+                occurrences,
+              );
+
+            expect(replay).toThrow("A rendered array has no exact active capture and continuation");
+            assertOriginalNodes();
+            await prepared.root.owner.dispose();
+            expect(replay).toThrow("is no longer active");
+          }
+
+          if (mode !== "original") assertOriginalNodes();
+        } finally {
+          await prepared.root.owner.dispose();
+        }
+      } finally {
+        window.close();
+      }
+    }
+  } finally {
+    await session.dispose();
+  }
 });
 
 test("ordinary metadata resume updates repeated readers and preserves head nodes", async () => {
@@ -2865,7 +3042,7 @@ async function runOrdinaryGeneratedFeedMetadataOwner(): Promise<void> {
     "export let componentRuns = 0;",
     "export let metadataEvents: string[] = [];",
     "",
-    "export default async function App(props: Component.Props<{ channel: string }>) {",
+    "export default function App(props: Component.Props<{ channel: string }>) {",
     "  componentRuns++;",
     "  const feed = " + feedExpression + ";",
     "  const otherFeed = " + feedExpression + ";",
@@ -3779,10 +3956,16 @@ test("a dormant Page transfers the last Support value after the original call fi
   await checkBufferedChannels({ preconnect: false, serverState: "completed" });
 });
 
+test("a rejected Channel text publication restores the original node and releases its click handler", async () => {
+  await checkBufferedChannels({ preconnect: true, serverState: "empty", rejectPublication: true });
+});
+
 async function checkBufferedChannels({
   preconnect,
   serverState,
+  rejectPublication = false,
 }: {
+  rejectPublication?: boolean;
   preconnect: boolean;
   serverState: "empty" | "live" | "completed";
 }) {
@@ -3896,6 +4079,7 @@ export function connectSupport(
   });
 }`;
   const pageSource = `import { api, completed, opening, salesMessage, sent, supportMessage } from "./channel-api.ts";
+import { createObserver, Signal } from "aeolia";
 
 export let runs = 0;
 
@@ -3908,7 +4092,10 @@ export default function App() {
     <html>
       <head><title>Channel resume</title></head>
       <body>
-        <output id="support">{support.value()?.value ?? "empty"}</output>
+        <output id="support">{observeSupport(support.value()?.value ?? "empty")}</output>
+        <output id="ordinary-sibling">{ordinaryLabel()}</output>
+        <output id="untracked">{untrackedLabel(support)}</output>
+        <output id="nested">{nestedLabel(support)}</output>
         <button id="send" on:click={() => {
           const beforeSend = support.value()?.value;
           void support.send(supportMessage("A")).then(() => support.finish()).then(
@@ -3923,6 +4110,43 @@ export default function App() {
       </body>
     </html>
   );
+}
+
+export const supportTrace = { samples: [] as string[], truncated: false };
+export let siblingReads = 0;
+export const excludedReads = { untracked: [] as string[], nested: [] as string[] };
+
+type SupportReader = { value(): { value: number } | undefined };
+
+function untrackedLabel(view: SupportReader): string {
+  const label = Signal.subtle.untrack(() => String(view.value()?.value ?? "empty"));
+  excludedReads.untracked.push(label);
+  return label;
+}
+
+function nestedLabel(view: SupportReader): string {
+  const observer = createObserver({ notify() {} });
+
+  try {
+    const label = observer.track(() => String(view.value()?.value ?? "empty"));
+    excludedReads.nested.push(label);
+    return label;
+  } finally {
+    observer.dispose();
+  }
+}
+
+function ordinaryLabel(): string {
+  siblingReads++;
+  return "ordinary";
+}
+
+function observeSupport(value: number | "empty"): number | "empty" {
+  if (supportTrace.samples.length < 4)
+    supportTrace.samples.push(value === "empty" || value === 7 || value === 8 ? String(value) : "other");
+  else supportTrace.truncated = true;
+
+  return value;
 }`;
   const apiFilename = "channel-api.ts";
   const filename = "app.tsx";
@@ -3943,7 +4167,17 @@ export default function App() {
   let stop: (() => void) | undefined;
   const firstValue = Promise.withResolvers<void>();
   const afterUnmount = Promise.withResolvers<void>();
+  let reportPreconnectFailure: (() => void) | undefined;
   let session: Awaited<ReturnType<typeof openCheckingProject>> | undefined;
+
+  const supportSample = (value: unknown) =>
+    value === undefined || value === "empty"
+      ? "empty"
+      : value === 7 || value === "7"
+        ? "7"
+        : value === 8 || value === "8"
+          ? "8"
+          : "other";
 
   async function directory() {
     const path = await mkdtemp(join(parent, "channel-page-"));
@@ -4150,6 +4384,48 @@ export default function App() {
       const initial = serverState === "live" ? "7" : "empty";
 
       expect(output.textContent).toBe(initial);
+      const sibling = document.querySelector("#ordinary-sibling");
+
+      if (!sibling) throw new Error("Missing the ordinary sibling");
+      const supportNodes = Array.from(output.childNodes).filter((node) => node.nodeType === 3);
+      const siblingNodes = Array.from(sibling.childNodes).filter((node) => node.nodeType === 3);
+
+      expect(supportNodes).toHaveLength(1);
+      expect(siblingNodes).toHaveLength(1);
+      const text = supportNodes[0]!;
+      const other = siblingNodes[0]!;
+
+      expect(text.textContent).toBe(initial);
+      expect(other.textContent).toBe("ordinary");
+      other.textContent = "local edit";
+      const excluded = (["untracked", "nested"] as const).map((id) => {
+        const element = document.querySelector("#" + id);
+
+        if (!element) throw new Error("Missing " + id + " Support reader");
+        const nodes = Array.from(element.childNodes).filter((child) => child.nodeType === 3);
+
+        expect(nodes).toHaveLength(1);
+        const node = nodes[0]!;
+
+        expect(node.textContent).toBe(initial);
+        node.textContent = "local " + id;
+        return { id, element, node };
+      });
+      const assertExcluded = (expected: string) => {
+        for (const { id, element, node } of excluded) {
+          expect(generated.excludedReads[id]).toEqual([expected]);
+          expect(document.querySelector("#" + id)).toBe(element);
+          expect(node.parentNode).toBe(element);
+          expect(node.textContent).toBe("local " + id);
+          expect(element.textContent).toBe("local " + id);
+        }
+      };
+      const assertSibling = () => {
+        expect(document.querySelector("#ordinary-sibling")).toBe(sibling);
+        expect(other.parentNode).toBe(sibling);
+        expect(other.textContent).toBe("local edit");
+        expect(sibling.textContent).toBe("local edit");
+      };
       const carrier = document.createElement("template");
 
       carrier.innerHTML = rendered.resumeCarrier;
@@ -4211,6 +4487,9 @@ export default function App() {
       if (swapped) [support.storeSlot, sales.storeSlot] = [sales.storeSlot, support.storeSlot];
 
       const binding = dataBinding();
+      const supportNotifications: string[] = [];
+      let supportNotificationsTruncated = false;
+      let observingFirstResume = false;
 
       if (preconnect) {
         local = receiver.connectSupport(binding.application, lifetime.signal, supportInput);
@@ -4218,6 +4497,12 @@ export default function App() {
         expect<string>(local.key).toBe("room/7");
 
         stop = subscribe(local.value, (item) => {
+          if (observingFirstResume) {
+            if (supportNotifications.length < 4)
+              supportNotifications.push(supportSample(item?.value));
+            else supportNotificationsTruncated = true;
+          }
+
           if (item?.value === 7) firstValue.resolve();
           if (item?.value === 8) afterUnmount.resolve();
         });
@@ -4241,18 +4526,183 @@ export default function App() {
         ]);
       }
 
-      const adoption = resumeServerTree(element as unknown as Element, snapshot, descriptors, {
-        dataBinding: binding,
-      });
-      const attempt = within(adoption, "Adopting the Channel page", () => {
-        retain(adoption.then((app) => app.dispose()));
-      }).then((application) => {
-        applications.add(application);
-        return application;
-      });
+      let resumeStage: "adopting" | "settling" | "checking" = "adopting";
+
+      if (preconnect && local) {
+        const originalView = local;
+        const trace = generated.supportTrace as
+          | { readonly samples: readonly string[]; readonly truncated: boolean }
+          | undefined;
+
+        observingFirstResume = true;
+        reportPreconnectFailure = () => {
+          const unavailable = "unavailable";
+          let receiverAvailable: "yes" | "no" | "unavailable" = unavailable;
+          let receiverValue: ReturnType<typeof supportSample> | "unavailable" = unavailable;
+
+          try {
+            receiverAvailable = originalView.available.peek() ? "yes" : "no";
+            receiverValue = supportSample(originalView.value.peek()?.value);
+          } catch {
+            // Keep the delivery marker available after its reader retires.
+          }
+
+          const payload = JSON.stringify({
+            serverBase: hasServerValue ? "committed" : "absent",
+            stage: resumeStage,
+            initial: supportSample(initial),
+            readerSamples: trace?.samples.slice(0, 4).map(supportSample) ?? [],
+            readerTruncated: trace?.truncated === true,
+            readerUnavailable: trace === undefined,
+            subscriptionSamples: supportNotifications,
+            subscriptionTruncated: supportNotificationsTruncated,
+            receiverAvailable,
+            receiverValue,
+            dom: supportSample(output.textContent),
+            sameOutput: document.querySelector("#support") === output ? "yes" : "no",
+          });
+          const marker = "HESPERIA_SUPPORT_RESUME_V1 " + payload + "\n";
+
+          if (marker.length <= 512) process.stderr.write(marker);
+        };
+      }
+
+      const adopt = () => {
+        const adoption = resumeServerTree(element as unknown as Element, snapshot, descriptors, {
+          dataBinding: binding,
+        });
+
+        return within(adoption, "Adopting the Channel page", () => {
+          retain(adoption.then((app) => app.dispose()));
+        }).then((application) => {
+          applications.add(application);
+          return application;
+        });
+      };
+
+      if (rejectPublication) {
+        if (!local || swapped || serverState !== "empty") throw new Error("Missing live Support");
+        const failure = new Error("Interrupted Channel text publication");
+        const events: string[] = [];
+        const listeners: unknown[] = [];
+        const captures: boolean[] = [];
+        const left = text.previousSibling;
+        const right = text.nextSibling;
+        let prototype: object | null = Object.getPrototypeOf(text);
+
+        while (prototype && !Object.hasOwn(prototype, "data"))
+          prototype = Object.getPrototypeOf(prototype);
+
+        const descriptor = prototype
+          ? Object.getOwnPropertyDescriptor(prototype, "data")
+          : undefined;
+        const get = descriptor?.get;
+        const set = descriptor?.set;
+
+        if (!get || !set || Object.hasOwn(text, "data"))
+          throw new Error("Expected the original CharacterData accessor");
+
+        const methods = ["addEventListener", "removeEventListener"] as const;
+
+        for (const method of methods)
+          if (Object.hasOwn(button, method)) throw new Error("Expected inherited event methods");
+
+        try {
+          for (const method of methods) {
+            const delegate = button[method];
+
+            Object.defineProperty(button, method, {
+              configurable: true,
+              value(this: object, ...args: unknown[]) {
+                const result = Reflect.apply(delegate, this, args);
+
+                if (this === button && args[0] === "click") {
+                  const options = args[2];
+
+                  captures.push(
+                    typeof options === "object" && options !== null && "capture" in options
+                      ? Boolean(options.capture)
+                      : options === true,
+                  );
+                  listeners.push(args[1]);
+                  events.push(method);
+                }
+
+                return result;
+              },
+            });
+          }
+
+          let interrupted = false;
+
+          Object.defineProperty(text, "data", {
+            ...descriptor,
+            configurable: true,
+            set(this: object, value: string) {
+              Reflect.apply(set, this, [value]);
+              const actual = Reflect.apply(get, this, []);
+
+              events.push("text:" + actual);
+
+              if (!interrupted && this === text && actual === "7") {
+                interrupted = true;
+                throw failure;
+              }
+            },
+          });
+
+          await expect(adopt()).rejects.toBe(failure);
+        } finally {
+          Reflect.deleteProperty(text, "data");
+          for (const method of methods) Reflect.deleteProperty(button, method);
+        }
+
+        expect(events).toEqual(["addEventListener", "text:7", "text:empty", "removeEventListener"]);
+        expect(captures).toEqual([false, false]);
+        expect(typeof listeners[0]).toBe("function");
+        expect(listeners[1]).toBe(listeners[0]);
+        expect(supportNotifications).toEqual([]);
+        observingFirstResume = false;
+        const assertRestored = () => {
+          expect(document.querySelector("#support")).toBe(output);
+          expect(text.parentNode).toBe(output);
+          expect(text.previousSibling).toBe(left);
+          expect(text.nextSibling).toBe(right);
+          expect(text.textContent).toBe(initial);
+          expect(output.textContent).toBe(initial);
+          expect(document.querySelector("button")).toBe(button);
+          expect(generated.supportTrace.samples).toEqual(["7"]);
+          expect(generated.supportTrace.truncated).toBe(false);
+          expect(generated.siblingReads).toBe(1);
+          expect(generated.runs).toBe(0);
+          assertSibling();
+          assertExcluded("7");
+        };
+
+        assertRestored();
+        expect(local.value.get()?.value).toBe(7);
+        button.click();
+        peer.writeHeldResponse();
+        await within(afterUnmount.promise, "Receiving Support after rejected publication");
+        expect(local.value.get()?.value).toBe(8);
+        assertRestored();
+        expect(receiver.keys).toEqual(["support/" + supportInput]);
+        expect(receiver.openings).toEqual(["support/" + supportInput]);
+        expect(receiver.operands).toEqual([]);
+        expect(peer.observations.calls.map(({ label }) => label)).toEqual([supportInput]);
+        expect(peer.observations.serverErrors).toEqual([]);
+        reportPreconnectFailure = undefined;
+        continue;
+      }
+
+      const attempt = adopt();
 
       if (swapped) {
         await expect(attempt).rejects.toThrow("The original Channel Graph or member changed");
+        expect(document.querySelector("#support")).toBe(output);
+        expect(text.parentNode).toBe(output);
+        expect(text.textContent).toBe(initial);
+        assertSibling();
         expect(receiver.operands).toEqual([]);
         expect(receiver.keys).toEqual([]);
         expect(receiver.openings).toEqual([]);
@@ -4262,7 +4712,9 @@ export default function App() {
 
       const application = await attempt;
 
+      resumeStage = "settling";
       await within(application.settled(), "Settling the resumed application");
+      resumeStage = "checking";
       expect(document.querySelector("#support")).toBe(output);
       expect(document.querySelector("button")).toBe(button);
       expect(generated.runs).toBe(0);
@@ -4274,6 +4726,22 @@ export default function App() {
         if (local) expect(local.available.get()).toBe(false);
       } else if (preconnect) expect(output.textContent).toBe("7");
 
+      assertSibling();
+      expect(generated.siblingReads).toBe(1);
+
+      if (preconnect) {
+        const expected = hasServerValue ? "empty" : "7";
+
+        assertExcluded(expected);
+
+        expect(text.parentNode).toBe(output);
+        expect(text.textContent).toBe(expected);
+        expect(generated.supportTrace.samples).toEqual([expected]);
+        expect(generated.supportTrace.truncated).toBe(false);
+      }
+
+      observingFirstResume = false;
+      reportPreconnectFailure = undefined;
       button.click();
 
       const [heldRequest, successfulRequest, beforeSend] = await Promise.all([
@@ -4329,6 +4797,7 @@ export default function App() {
 
       expect(receiver.keys).toEqual(preconnect ? ["support/" + supportInput] : []);
       expect(receiver.operands).toEqual([]);
+      if (preconnect) assertExcluded(hasServerValue ? "empty" : "7");
       applications.delete(application);
       await retire(() => application.dispose(), "Disposing the resumed application");
 
@@ -4354,6 +4823,12 @@ export default function App() {
     }
   } catch (cause) {
     errors.push(cause);
+
+    try {
+      reportPreconnectFailure?.();
+    } catch {
+      // Preserve the original adoption failure and cleanup.
+    }
   }
 
   async function cleanup(action: () => Promise<void> | void) {

@@ -515,32 +515,11 @@ export function createPreparedQueryResult<T, P>(
                       stopValue = undefined;
                     }
 
-                    const displayed = (): boolean =>
-                      store.available.peek() && Object.is(store.value.peek(), snapshot.value);
                     const live = (): boolean =>
                       !done &&
                       selected === revision &&
                       readLifetime() === lease &&
                       lease.isCurrent();
-                    const settle = (value: State): boolean => {
-                      if (!live()) return true;
-
-                      if (value.kind === "value") {
-                        finish(() => resolve(value.value));
-
-                        return true;
-                      }
-
-                      if (value.kind === "failed") {
-                        fail(value.reason);
-
-                        return true;
-                      }
-
-                      return false;
-                    };
-
-                    if (displayed() && settle(read())) return;
 
                     if (!live()) return;
                     const pending = sample(
@@ -564,18 +543,16 @@ export function createPreparedQueryResult<T, P>(
                     const stop = subscribe(selectedState, (value) => {
                       if (!live() || (value.kind !== "value" && value.kind !== "failed")) return;
 
-                      if (!displayed()) {
-                        settle(value);
-
-                        return;
-                      }
-
-                      // The result Computed observes settlement after the notification finishes.
                       queueMicrotask(() => {
                         if (!live()) return;
 
                         try {
-                          settle(displayed() ? read() : value);
+                          const result = selectedState.peek();
+
+                          if (!live()) return;
+
+                          if (result.kind === "value") finish(() => resolve(result.value));
+                          else if (result.kind === "failed") fail(result.reason);
                         } catch (reason) {
                           if (live()) fail(reason);
                         }

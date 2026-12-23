@@ -26,10 +26,19 @@ test("buffered async slot keeps its alias distinct from its outer range and sett
   await exerciseSlot("async-slot");
 }, 240_000);
 
+test("a captured async slot keeps both original fragment elements in order", async () => {
+  await exerciseSlot("async-fragment");
+}, 240_000);
+
 const refusals = {
   missing: "A buffered slot has no exact parsed envelope",
   swapped: "A buffered alias does not contain its exact settled child",
   duplicate: "Invalid or duplicate native layout Owner record",
+  foreign: "A component output has another native Owner",
+  reordered: "A buffered fragment has another settled element",
+  substituted: "A buffered fragment has another settled element",
+  truncated: "A buffered fragment has another settled shape",
+  extended: "A buffered fragment has another settled shape",
 };
 
 type Damage = keyof typeof refusals;
@@ -41,6 +50,7 @@ function checkAsyncCarrier(
   elementKey: string,
   otherKey: string,
   damage?: Damage,
+  fragment = false,
 ) {
   const carrier = JSON.parse(raw) as RouteResumeCarrierV3;
   const { objects, root } = carrier.graph;
@@ -141,6 +151,69 @@ function checkAsyncCarrier(
   });
   const settled = outputFor(inner.owner);
 
+  if (fragment) {
+    if (settled.type !== "array") throw new Error("Expected the intact settled fragment array");
+
+    expect(inner.key).toBe(innerKey);
+    const segments = fields(field(receipts[0]!.value, "segments"));
+
+    expect(segments).toHaveLength(1);
+    expect(field(segments[0]!.value, "key")).toBe(outerKey);
+    expect(field(segments[0]!.value, "ordinal")).toBe(0);
+    expect(settled.length).toBe(2);
+    expect(settled.properties.map(({ key }) => key)).toEqual(["0", "1"]);
+    expect(elementKey).not.toBe(otherKey);
+
+    for (const [index, key] of [elementKey, otherKey].entries()) {
+      const address: unknown = JSON.parse(decodeURIComponent(key));
+
+      if (!Array.isArray(address) || address.length !== 3 || typeof address[2] !== "string")
+        throw new Error("Invalid fragment element address");
+
+      expect(address.slice(0, 2)).toEqual([response, inner.owner]);
+      expect(resolveValue(settled.properties[index]!.value)).toMatchObject({
+        type: "native-reference",
+        kind: "element",
+        owner: inner.owner,
+        key,
+        response,
+      });
+    }
+
+    if (!damage) return raw;
+
+    const first = settled.properties[0]!;
+    const second = settled.properties[1]!;
+
+    if (damage === "foreign") {
+      const outer = outputs.find(({ value }) => field(value, "ownerId") === alias.owner)!;
+      const foreign = field(outer.value, "output");
+
+      expect(resolveValue(foreign)).toBe(outputFor(alias.owner));
+      Object.assign(settled, { properties: [first, { ...second, value: foreign }] });
+    } else if (damage === "reordered") {
+      Object.assign(settled, {
+        properties: [
+          { ...first, value: second.value },
+          { ...second, value: first.value },
+        ],
+      });
+    } else if (damage === "substituted") {
+      Object.assign(settled, { properties: [first, { ...second, value: first.value }] });
+    } else if (damage === "truncated") {
+      Object.assign(settled, { length: 1, properties: [first] });
+    } else if (damage === "extended") {
+      Object.assign(settled, {
+        length: 3,
+        properties: [first, second, { ...first, key: "2" }],
+      });
+    } else {
+      throw new Error("Unknown fragment damage");
+    }
+
+    return JSON.stringify(carrier);
+  }
+
   expect(settled).toMatchObject({
     type: "native-reference",
     kind: "element",
@@ -174,7 +247,7 @@ function checkAsyncCarrier(
   return JSON.stringify(carrier);
 }
 
-async function exerciseSlot(name: "good" | "async-slot") {
+async function exerciseSlot(name: "good" | "async-slot" | "async-fragment") {
   const parent = resolve(import.meta.dir, "../../.hesperia");
 
   await mkdir(parent, { recursive: true });
@@ -214,7 +287,7 @@ async function exerciseSlot(name: "good" | "async-slot") {
 
     await writeFile(join(directory, "+page.tsx"), await readFile(join(fixture, "+page.tsx")));
 
-    if (name === "async-slot")
+    if (name !== "good")
       await writeFile(
         join(directory, "+loading.tsx"),
         await readFile(join(fixture, "+loading.tsx")),
@@ -279,46 +352,104 @@ async function exerciseSlot(name: "good" | "async-slot") {
         const response = await page.goto(address, { waitUntil: "commit", timeout: 20_000 });
 
         expect(response?.status()).toBe(200);
-        await page.locator("#slot-item").waitFor({ state: "attached", timeout: 20_000 });
+        const fragment = name === "async-fragment";
 
-        const saved = await page.evaluateHandle((asyncSlot) => {
-          const item = document.getElementById("slot-item");
-          const parent = item?.parentNode;
-          const first = item?.previousSibling;
-          const last = item?.nextSibling;
-          const start = asyncSlot ? first?.previousSibling : first;
-          const end = asyncSlot ? last?.nextSibling : last;
+        await page.locator(fragment ? "#slot-other" : "#slot-item").waitFor({
+          state: "attached",
+          timeout: 20_000,
+        });
 
-          if (!item || !parent || !first || !last || !start || !end)
-            throw new Error("Missing server slot nodes");
+        const saved = await page.evaluateHandle(
+          (mode) => {
+            const { asyncSlot, fragment: pair } = mode;
+            const item = document.getElementById("slot-item");
+            const parent = item?.parentNode;
+            const first = item?.previousSibling;
+            const other = pair ? document.getElementById("slot-other") : null;
 
-          const key = (a: Node, b: Node) => {
-            const prefix = "hesperia:child:";
+            if (pair && (!other || item?.nextSibling !== other))
+              throw new Error("Missing the second original fragment sibling");
 
-            if (
-              !(a instanceof Comment) ||
-              !(b instanceof Comment) ||
-              !a.data.startsWith(prefix) ||
-              b.data !== "/" + a.data
-            )
-              throw new Error("Expected a matched pair of child markers");
+            const last = other ? other.nextSibling : item?.nextSibling;
+            const start = asyncSlot ? first?.previousSibling : first;
+            const end = asyncSlot ? last?.nextSibling : last;
 
-            return a.data.slice(prefix.length);
-          };
+            if (!item || !parent || !first || !last || !start || !end)
+              throw new Error("Missing server slot nodes");
 
-          return {
-            item,
-            parent,
-            first,
-            last,
-            start,
-            end,
-            outer: key(start, end),
-            inner: key(first, last),
-            element: item.getAttribute("data-hesperia-key"),
-            initial: item.textContent,
-          };
-        }, name === "async-slot");
+            const key = (a: Node, b: Node) => {
+              const prefix = "hesperia:child:";
+
+              if (
+                !(a instanceof Comment) ||
+                !(b instanceof Comment) ||
+                !a.data.startsWith(prefix) ||
+                b.data !== "/" + a.data
+              )
+                throw new Error("Expected a matched pair of child markers");
+
+              return a.data.slice(prefix.length);
+            };
+
+            return {
+              item,
+              other,
+              parent,
+              first,
+              last,
+              start,
+              end,
+              outer: key(start, end),
+              inner: key(first, last),
+              element: item.getAttribute("data-hesperia-key"),
+              initial: item.textContent,
+            };
+          },
+          { asyncSlot: name !== "good", fragment },
+        );
+
+        const checkFragment = async () => {
+          expect(
+            await saved.evaluate(
+              ({ item, other, parent, first, last, start, end, outer, inner }) => {
+                if (
+                  !(start instanceof Comment) ||
+                  !(first instanceof Comment) ||
+                  !(last instanceof Comment) ||
+                  !(end instanceof Comment) ||
+                  start.data !== "hesperia:child:" + outer ||
+                  first.data !== "hesperia:child:" + inner ||
+                  last.data !== "/" + first.data ||
+                  end.data !== "/" + start.data
+                )
+                  return false;
+
+                if (!other || item !== document.getElementById("slot-item")) return false;
+                if (other !== document.getElementById("slot-other")) return false;
+                const nodes = [start, first, item, other, last, end];
+
+                return (
+                  item.tagName === "BUTTON" &&
+                  item.textContent === "First" &&
+                  other.tagName === "SPAN" &&
+                  other.textContent === "Second" &&
+                  nodes.every(
+                    (node, index) =>
+                      node.isConnected &&
+                      node.parentNode === parent &&
+                      (!index || nodes[index - 1]!.nextSibling === node),
+                  )
+                );
+              },
+            ),
+          ).toBe(true);
+        };
+
+        if (fragment) {
+          await checkFragment();
+          expect(await saved.evaluate(({ item }) => item.hasAttribute("data-alias"))).toBe(false);
+          expect(await saved.evaluate(({ item }) => item.hasAttribute("data-clicked"))).toBe(false);
+        }
 
         const markers = await saved.evaluate(({ outer, inner, element }) => ({
           outer,
@@ -328,7 +459,7 @@ async function exerciseSlot(name: "good" | "async-slot") {
 
         if (!markers.element) throw new Error("The server item has no keyed element");
 
-        if (name === "async-slot") {
+        if (name !== "good") {
           const raw = await page.locator("script[data-hesperia-resume]").textContent();
 
           if (!raw) throw new Error("The buffered response has no carrier");
@@ -338,6 +469,11 @@ async function exerciseSlot(name: "good" | "async-slot") {
 
           if (!other) throw new Error("No same-Owner element for the replacement control");
 
+          if (fragment)
+            expect(
+              await saved.evaluate(({ other }) => other?.getAttribute("data-hesperia-key")),
+            ).toBe(other);
+
           const altered = checkAsyncCarrier(
             raw,
             markers.outer,
@@ -345,6 +481,7 @@ async function exerciseSlot(name: "good" | "async-slot") {
             markers.element,
             other,
             damage,
+            fragment,
           );
 
           if (damage) {
@@ -421,26 +558,41 @@ async function exerciseSlot(name: "good" | "async-slot") {
           await import(url);
         }, entry);
 
-        if (name === "async-slot")
+        if (name !== "good")
           await page.locator('#slot-item[data-alias="item-range"]').waitFor({ state: "attached" });
+
+        if (fragment) {
+          await checkFragment();
+          expect(await saved.evaluate(({ item }) => item.getAttribute("data-alias"))).toBe(
+            "item-range",
+          );
+          expect(await saved.evaluate(({ item }) => item.hasAttribute("data-clicked"))).toBe(false);
+        }
 
         await page.locator("#slot-item").click();
 
         expect(await page.locator("#slot-item").getAttribute("data-clicked")).toBe("yes");
-        expect(
-          await saved.evaluate(
-            ({ item, parent, first, last, start, end, initial }) =>
-              item === document.getElementById("slot-item") &&
-              item.textContent === initial &&
-              item.previousSibling === first &&
-              item.nextSibling === last &&
-              (first === start || first.previousSibling === start) &&
-              (last === end || last.nextSibling === end) &&
-              [item, first, last, start, end].every(
-                (node) => node.isConnected && node.parentNode === parent,
-              ),
-          ),
-        ).toBe(true);
+
+        if (fragment) {
+          await checkFragment();
+          expect(await saved.evaluate(({ item }) => item.getAttribute("data-clicked"))).toBe("yes");
+        } else {
+          expect(
+            await saved.evaluate(
+              ({ item, parent, first, last, start, end, initial }) =>
+                item === document.getElementById("slot-item") &&
+                item.textContent === initial &&
+                item.previousSibling === first &&
+                item.nextSibling === last &&
+                (first === start || first.previousSibling === start) &&
+                (last === end || last.nextSibling === end) &&
+                [item, first, last, start, end].every(
+                  (node) => node.isConnected && node.parentNode === parent,
+                ),
+            ),
+          ).toBe(true);
+        }
+
         expect(documentRequests).toEqual([address]);
         expect(entryRequests).toEqual([entry]);
         expect(errors).toEqual([]);
@@ -457,6 +609,12 @@ async function exerciseSlot(name: "good" | "async-slot") {
       await visit("missing");
       await visit("swapped");
       await visit("duplicate");
+    } else if (name === "async-fragment") {
+      await visit("reordered");
+      await visit("substituted");
+      await visit("truncated");
+      await visit("extended");
+      await visit("foreign");
     }
   } finally {
     try {

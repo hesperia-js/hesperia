@@ -73,7 +73,7 @@ describe("document-shell compilation mode", () => {
   test("allows inert template content in the document-shell body", async () => {
     const source = [
       "export default function App(){",
-      "<html><head><title>Template</title></head>",
+      "  return <html><head><title>Template</title></head>",
       "<body><template><span>Ready</span>",
       "<script type='application/json'>{'  true  '}</script>",
       "</template></body></html>;",

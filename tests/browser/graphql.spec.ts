@@ -7,6 +7,7 @@ interface NativeState {
   readonly revision: number;
   readonly writes: readonly string[];
   readonly resolverCalls: { readonly state: number; readonly incrementalBoard: number };
+  readonly gates: readonly (GateState & { readonly id: string })[];
   readonly incrementalTransport: {
     readonly started: number;
     readonly terminalFrames: number;
@@ -565,16 +566,31 @@ test("compiled opted-in GraphQL queries render actual incremental progress and t
         async () => (await control<NativeState>(request, session, "state")).incrementalTransport,
       )
       .toEqual({ started: 1, terminalFrames: 1, finished: 1, closedEarly: 0 });
-    expect(
-      (await control<NativeState>(request, session, "state")).resolverCalls.incrementalBoard,
-    ).toBe(1);
+    const terminal = await control<NativeState>(request, session, "state");
+
+    expect(terminal.instanceId).toBe(state.instanceId);
+    expect(terminal.resolverCalls.incrementalBoard).toBe(1);
+    expect(terminal.gates.find((item) => item.id === gate.gate)).toEqual({
+      id: gate.gate,
+      started: 1,
+      aborted: 0,
+      completed: 1,
+      lateCompletions: 0,
+      pending: false,
+    });
     await expect.poll(() => finished.length + failed.length).toBe(1);
     expect(requests).toHaveLength(1);
     expect(failed[0] ?? finished[0]).toBe(requests[0]);
 
     if (failed.length > 0) {
-      expect(browserName).toBe("chromium");
-      expect(failed[0]!.failure()?.errorText).toBe("net::ERR_ABORTED");
+      // Check the completed result and server finish independently of the browser's request status.
+      const error = failed[0]!.failure()?.errorText;
+
+      if (browserName === "webkit") expect(error).toBe("Load request cancelled");
+      else {
+        expect(browserName).toBe("chromium");
+        expect(error).toBe("net::ERR_ABORTED");
+      }
     }
 
     await expect(page.locator("html")).not.toHaveAttribute("data-fault");

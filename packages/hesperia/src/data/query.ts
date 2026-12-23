@@ -1051,6 +1051,7 @@ export function createPreparedQueryView<Input, T, P = never>(
 
   const context = owner.context;
   const version = graph.resetVersion.get();
+  const liveRawProgress = actualData === undefined || actualData.liveRawProgress === true;
   const phase = signal<"validating" | "failed" | "acquired">("validating", {
     label: "query:input-validation",
   });
@@ -1491,7 +1492,7 @@ export function createPreparedQueryView<Input, T, P = never>(
       return prepared.entry;
     };
 
-    if (actualData?.liveRawProgress && !finished) pendingProgress.add(prepareProgress);
+    if (liveRawProgress && !finished) pendingProgress.add(prepareProgress);
 
     owner.onRelease(() => {
       released = true;
@@ -1676,7 +1677,7 @@ export function createPreparedQueryView<Input, T, P = never>(
       assertAuthority();
       acquired?.assertCurrent?.();
 
-      if (actualData?.liveRawProgress) phase.get();
+      if (liveRawProgress) phase.get();
       if (acquired !== undefined) return acquired.store;
       if (finished || cohortStore === undefined) return undefined;
       assertProgressStoreCurrent(cohortStore);

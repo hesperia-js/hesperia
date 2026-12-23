@@ -1,6 +1,9 @@
 import { capturedSourceRequests } from "./native-source-requests.ts";
 import { createHash } from "node:crypto";
 import { posix, win32 } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { snapshotJsonData } from "./hosting-record.ts";
+import { resolveNativeTargetPolicy } from "./native-target-policy.ts";
 import type {
   DevelopmentNativeTargetPolicyV1,
   NativeTargetPolicyV1,
@@ -483,6 +486,11 @@ export interface NativeFinalResumeClosureV2 extends NativeTargetClosureBaseV2<"r
     readonly resolverInvocations: readonly ModuleResolutionInvocation[];
     readonly resolverGraph: ModuleResolutionGraph;
     readonly nativeRequestGraph: null;
+    readonly enrolledWorkerdReplay?: Readonly<{
+      index: number;
+      checkpoint: unknown;
+      invocation: unknown;
+    }>;
   };
   readonly delivered: {
     readonly invocation: BrowserResolverInvocationV1;
@@ -645,12 +653,25 @@ export function readNativeClosureTargets(
   value: unknown,
   expectedBuildIdentity: string,
   policy: NativeTargetPolicyV1,
+  replayScope?: "standalone-workerd",
 ): NativeClosureTargetsV2 {
   if (typeof expectedBuildIdentity !== "string" || expectedBuildIdentity.length === 0)
     throw new TypeError("Native closure build identity must be a nonempty string");
 
   const targets = dataFields(value, ["server", "resume"], "closure targets");
-  const graphVersion = readResolverGraphCohort(targets);
+
+  if (
+    replayScope === "standalone-workerd" &&
+    (policy.moduleABI !== "workerd-module-worker-v1" ||
+      !sameOrderedResolverData(policy, resolveNativeTargetPolicy(policy.binding.declaration)))
+  )
+    throw new TypeError("Enrolled Workerd replay requires the ordinary module-worker policy");
+
+  const graphVersion = readResolverGraphCohort(targets, replayScope);
+
+  if (replayScope === "standalone-workerd" && graphVersion !== 2)
+    throw new TypeError("Enrolled Workerd replay requires V2 resolver graphs");
+
   const server =
     graphVersion === 1
       ? readTargetV1(targets.get("server"), "server", expectedBuildIdentity, policy)
@@ -658,7 +679,14 @@ export function readNativeClosureTargets(
   const resume =
     graphVersion === 1
       ? readTargetV1(targets.get("resume"), "resume", expectedBuildIdentity, policy)
-      : readTargetV2(targets.get("resume"), "resume", expectedBuildIdentity, policy);
+      : readTargetV2(
+          targets.get("resume"),
+          "resume",
+          expectedBuildIdentity,
+          policy,
+          "production",
+          replayScope,
+        );
 
   if (JSON.stringify(server.projectRoot) !== JSON.stringify(resume.projectRoot))
     throw new TypeError("Server and resume project roots differ");
@@ -812,7 +840,26 @@ export function readDevelopmentNativeResolverGraphV2(
   );
 }
 
-function readResolverGraphCohort(targets: Fields): 1 | 2 {
+function readResumeCheckedFields(value: unknown, replayScope?: "standalone-workerd"): Fields {
+  const required = replayScope === "standalone-workerd";
+
+  if (required && !isRecordWithOwnKey(value, "enrolledWorkerdReplay"))
+    throw new TypeError("Standalone Workerd server capture has no enrolled resolver replay");
+
+  return dataFields(
+    value,
+    [
+      "sources",
+      "resolverInvocations",
+      "resolverGraph",
+      "nativeRequestGraph",
+      ...(required ? ["enrolledWorkerdReplay"] : []),
+    ],
+    "resume.checked",
+  );
+}
+
+function readResolverGraphCohort(targets: Fields, replayScope?: "standalone-workerd"): 1 | 2 {
   const server = dataFields(
     targets.get("server"),
     [
@@ -857,11 +904,7 @@ function readResolverGraphCohort(targets: Fields): 1 | 2 {
     ],
     "resume target",
   );
-  const resumeChecked = dataFields(
-    resume.get("checked"),
-    ["sources", "resolverInvocations", "resolverGraph", "nativeRequestGraph"],
-    "resume.checked",
-  );
+  const resumeChecked = readResumeCheckedFields(resume.get("checked"), replayScope);
   const resumeDelivered = dataFields(
     resume.get("delivered"),
     ["invocation", "resolverGraph"],
@@ -1247,6 +1290,8 @@ function readTargetV2(
   target: "resume",
   expectedBuildIdentity: string,
   policy: NativeTargetPolicyV1,
+  expectedMode?: "production",
+  replayScope?: "standalone-workerd",
 ): NativeFinalResumeClosureV2;
 function readTargetV2(
   value: unknown,
@@ -1268,6 +1313,7 @@ function readTargetV2(
   expectedBuildIdentity: string,
   policy: NativeTargetPolicyV1,
   expectedMode: "development" | "production" = "production",
+  replayScope?: "standalone-workerd",
 ):
   | NativeFinalServerClosureV2
   | NativeFinalResumeClosureV2
@@ -1298,11 +1344,14 @@ function readTargetV2(
     throw new TypeError(`${target} target identity or version is invalid`);
 
   const projectRoot = readProjectRoot(fields.get("projectRoot"), `${target}.projectRoot`);
-  const checkedFields = dataFields(
-    fields.get("checked"),
-    ["sources", "resolverInvocations", "resolverGraph", "nativeRequestGraph"],
-    `${target}.checked`,
-  );
+  const checkedFields =
+    target === "resume"
+      ? readResumeCheckedFields(fields.get("checked"), replayScope)
+      : dataFields(
+          fields.get("checked"),
+          ["sources", "resolverInvocations", "resolverGraph", "nativeRequestGraph"],
+          "server.checked",
+        );
   const checkedSources = readCheckedSources(
     checkedFields.get("sources"),
     projectRoot,
@@ -1577,6 +1626,20 @@ function readTargetV2(
     return developmentResumeTarget;
   }
 
+  const enrolled = replayScope === "standalone-workerd";
+
+  if (enrolled && (checkedGraph.mode !== "production" || deliveredGraph.mode !== "production"))
+    throw new TypeError("Enrolled Workerd replay requires production browser resolver graphs");
+
+  const enrolledWorkerdReplay = enrolled
+    ? readEnrolledWorkerdReplay(
+        checkedFields.get("enrolledWorkerdReplay"),
+        resolverInvocations,
+        checkedGraph,
+        deliveredInvocation,
+        generatedAliasTargets,
+      )
+    : undefined;
   const resumeTarget: NativeFinalResumeClosureV2 = Object.freeze({
     version: 2,
     kind: "hesperia-final-target-closure",
@@ -1589,6 +1652,7 @@ function readTargetV2(
       resolverInvocations,
       resolverGraph: checkedGraph,
       nativeRequestGraph: null,
+      ...(enrolledWorkerdReplay ? { enrolledWorkerdReplay } : {}),
     }),
     delivered: Object.freeze({ invocation: deliveredInvocation, resolverGraph: deliveredGraph }),
   });
@@ -2641,6 +2705,662 @@ function readModuleInvocationsV2(
   }
 
   return invocations;
+}
+
+/** The recorded resume-checking forks carry the browser Runtime alias before enrollment. @internal */
+export function readEnrolledWorkerdRuntimeAlias(
+  history: readonly ModuleResolutionInvocation[],
+): string {
+  const aliases = new Set<string>();
+
+  for (const invocation of history) {
+    if (invocation.operation !== "forkWithGeneratedSources") continue;
+    if (invocation.sourcePaths.length !== 0 || invocation.generatedImports.length !== 1) continue;
+
+    const [entry] = invocation.generatedImports;
+
+    if (entry?.[0].startsWith("hesperia:compiler-runtime:render:")) aliases.add(entry[0]);
+  }
+
+  const [alias] = aliases;
+
+  if (aliases.size !== 1 || !alias)
+    throw new TypeError("Standalone Workerd enrolled replay has no unique checked Runtime alias");
+
+  return alias;
+}
+
+function readEnrolledWorkerdReplay(
+  value: unknown,
+  history: readonly ModuleResolutionInvocationV2[],
+  graph: ModuleResolutionGraphV2,
+  delivered: BrowserResolverInvocationV1,
+  historyAliases: ReadonlyMap<string, string>,
+): NonNullable<NativeFinalResumeClosureV2["checked"]["enrolledWorkerdReplay"]> {
+  const label = "standalone Workerd enrolled replay";
+  const row = dataFields(
+    snapshotJsonData(value, label),
+    ["index", "checkpoint", "invocation"],
+    label,
+  );
+  const checkpoint = row.get("checkpoint");
+  const invocation = row.get("invocation");
+  const checked = dataFields(
+    checkpoint,
+    [
+      "version",
+      "constructorInputs",
+      "checkedRoots",
+      "sources",
+      "manifests",
+      "missingSources",
+      "manifestLookups",
+      "generatedImports",
+      "pathIdentities",
+      "generatedAliasOrigins",
+      "frameworkSelections",
+      "requests",
+      "edges",
+    ],
+    label + ".checkpoint",
+  );
+  const fork = dataFields(
+    invocation,
+    ["version", "operation", "offered", "sourceTable", "applied", "parent", "checkedRoots"],
+    label + ".invocation",
+  );
+
+  if (
+    row.get("index") !== history.length ||
+    checked.get("version") !== 1 ||
+    fork.get("version") !== 1 ||
+    fork.get("operation") !== "forkEnrolledWorkerdSources"
+  )
+    throw new TypeError(label + " has a different invocation identity");
+
+  const parent = dataFields(
+    fork.get("parent"),
+    [
+      "root",
+      "mode",
+      "conditions",
+      "sources",
+      "missingSources",
+      "manifests",
+      "overrides",
+      "generatedImports",
+      "pathIdentities",
+      "generatedAliasOrigins",
+      "requests",
+      "edges",
+    ],
+    label + ".parent",
+  );
+  const constructor = dataFields(
+    checked.get("constructorInputs"),
+    [
+      "rootArgument",
+      "root",
+      "pathFlavor",
+      "mode",
+      "conditionsArgument",
+      "conditions",
+      "overrides",
+      "sources",
+      "generatedImports",
+    ],
+    label + ".constructorInputs",
+  );
+  const root = graph.rootMapping.constructorRoot;
+  const flavor = pathApiFor(root) === win32 ? "win32" : "posix";
+  const same = (left: unknown, right: unknown, field: string): void => {
+    if (!isDeepStrictEqual(left, right)) throw new TypeError(label + " differs at " + field);
+  };
+  const absoluteIdentity = (path: string): string =>
+    pathIdentity(assertAbsolutePath(path, label, root));
+
+  same(constructor.get("pathFlavor"), flavor, "constructor path flavor");
+
+  for (const path of [
+    stringField(constructor, "rootArgument", label),
+    stringField(constructor, "root", label),
+    stringField(parent, "root", label),
+  ])
+    same(absoluteIdentity(path), absoluteIdentity(root), "constructor root");
+
+  same(constructor.get("mode"), graph.mode, "constructor mode");
+  same(parent.get("mode"), graph.mode, "parent mode");
+  same(constructor.get("conditions"), graph.effectiveConditions, "constructor conditions");
+  same(parent.get("conditions"), graph.effectiveConditions, "parent conditions");
+  same(constructor.get("overrides"), graph.overrides, "constructor overrides");
+  same(parent.get("overrides"), graph.overrides, "parent overrides");
+
+  const previous = history.at(-1);
+
+  if (previous?.operation !== "forkWithGeneratedSources")
+    throw new TypeError(label + " has no preceding ordinary browser fork");
+
+  same(constructor.get("sources"), [], "immediate fork constructor source seeds");
+  same(
+    constructor.get("conditionsArgument"),
+    graph.effectiveConditions,
+    "immediate fork conditions",
+  );
+
+  same(checked.get("sources"), graph.sources, "checked source bytes and order");
+  same(checked.get("manifests"), graph.manifests, "checked manifest bytes and order");
+  const digests = (rows: readonly NativeClosureSourceV1[]) =>
+    rows.map(({ filename, digest }) => ({ filename, digest }));
+
+  same(parent.get("sources"), digests(graph.sources), "parent source order");
+  same(parent.get("manifests"), digests(graph.manifests), "parent manifest order");
+
+  for (const field of [
+    "missingSources",
+    "generatedImports",
+    "pathIdentities",
+    "generatedAliasOrigins",
+  ])
+    same(parent.get(field), checked.get(field), field);
+
+  const checkedEdges = graph.edges.map(({ observed }) => observed);
+
+  same(checked.get("edges"), checkedEdges, "checkpoint edge order");
+  same(parent.get("edges"), checkedEdges, "enrolled edge order");
+  const edgeOrdinals = new Map(
+    checkedEdges.map(({ from, specifier }, index) => [requestIdentity(from, specifier), index]),
+  );
+  const usedEdges = new Set<number>();
+  const expectedRequests = readArray(checked.get("requests"), label + ".requests", (value) => {
+    const request = dataFields(value, ["importerKey", "specifier", "result"], label + ".request");
+    const importer = stringField(request, "importerKey", label);
+    const specifier = stringField(request, "specifier", label);
+    const edgeIndex = edgeOrdinals.get(requestIdentity(importer, specifier));
+
+    if (edgeIndex === undefined || usedEdges.has(edgeIndex) || importer !== pathIdentity(importer))
+      throw new TypeError(label + " has no bijective request/edge join");
+
+    usedEdges.add(edgeIndex);
+    const result = graph.edges[edgeIndex]!.result;
+
+    if (result.kind === "resolved") {
+      const { source: _source, ...captured } = result;
+
+      same(request.get("result"), captured, "checkpoint resolved request");
+      return { edgeIndex, ...captured };
+    }
+
+    same(request.get("result"), result, "checkpoint refused request");
+    return { edgeIndex, ...result };
+  });
+
+  same(usedEdges.size, checkedEdges.length, "request/edge population");
+  same(parent.get("requests"), expectedRequests, "enrolled request order or result");
+
+  const sources = uniqueByPath(graph.sources, (source) => source.filename, label + ".sources");
+  const manifests = uniqueByPath(
+    graph.manifests,
+    (manifest) => manifest.filename,
+    label + ".manifests",
+  );
+  const readPairs = (input: unknown, field: string): ReadonlyMap<string, string> => {
+    const pairs = new Map<string, string>();
+
+    readArray(input, label + "." + field, (value) => {
+      const parts = readStringArray(value, label + "." + field);
+
+      if (parts.length !== 2 || !parts[0] || !parts[1] || pairs.has(parts[0]))
+        throw new TypeError(label + " has a missing or duplicated " + field + " key");
+
+      pairs.set(parts[0], parts[1]);
+    });
+    return pairs;
+  };
+  const paths = readPairs(checked.get("pathIdentities"), "path identities");
+
+  for (const [lexical, canonical] of paths) {
+    same(absoluteIdentity(lexical), lexical, "normalized lexical path");
+    absoluteIdentity(canonical);
+  }
+
+  const canonical = (spelling: string): string | undefined =>
+    paths.get(pathIdentity(resolveCaptured(root, spelling)));
+  const aliases = readPairs(checked.get("generatedImports"), "generated imports");
+  const seedAliases = readPairs(
+    constructor.get("generatedImports"),
+    "constructor generated imports",
+  );
+
+  for (const [specifier, spelling] of seedAliases)
+    same(aliases.get(specifier), spelling, "inherited constructor alias");
+
+  for (const [specifier, spelling] of historyAliases) {
+    const target = aliases.get(specifier);
+
+    if (
+      !target ||
+      pathIdentity(resolveCaptured(root, target)) !== pathIdentity(resolveCaptured(root, spelling))
+    )
+      throw new TypeError(label + " differs from the ordinary generated alias history");
+  }
+
+  const missingSources = new Set<string>();
+
+  readArray(checked.get("missingSources"), label + ".missingSources", (value) => {
+    if (typeof value !== "string" || absoluteIdentity(value) !== value || missingSources.has(value))
+      throw new TypeError(label + " has an invalid missing-source identity");
+
+    missingSources.add(value);
+  });
+  const seenLookups = new Set<string>();
+
+  readArray(checked.get("manifestLookups"), label + ".manifestLookups", (value) => {
+    const disposition = ownDataField(value, "kind", label);
+    const lookup = dataFields(
+      value,
+      disposition === "invalid" ? ["key", "kind", "failure"] : ["key", "kind"],
+      label + ".manifestLookup",
+    );
+    const key = stringField(lookup, "key", label);
+
+    if (absoluteIdentity(key) !== key || seenLookups.has(key))
+      throw new TypeError(label + " has an invalid manifest lookup key");
+
+    seenLookups.add(key);
+
+    if (disposition === "invalid" || disposition === "manifest") {
+      const manifest = manifests.get(key);
+
+      if (!manifest) throw new TypeError(label + " has no captured manifest for its lookup");
+
+      let parsed: unknown;
+      let invalidMessage: string | undefined;
+
+      try {
+        parsed = JSON.parse(manifest.source);
+
+        if (!isRecord(parsed))
+          invalidMessage = `Package manifest ${manifest.filename} must contain a JSON object.`;
+      } catch {
+        invalidMessage = `Package manifest ${manifest.filename} is not valid JSON.`;
+      }
+
+      same(disposition, invalidMessage ? "invalid" : "manifest", "manifest lookup disposition");
+
+      if (invalidMessage)
+        same(
+          lookup.get("failure"),
+          {
+            kind: "failure",
+            code: "INVALID_PACKAGE",
+            from: constructor.get("root"),
+            specifier: manifest.filename,
+            message: invalidMessage,
+          },
+          "manifest lookup failure",
+        );
+    } else if ((disposition !== "missing" && disposition !== "unavailable") || manifests.has(key))
+      throw new TypeError(label + " has an inconsistent manifest lookup disposition");
+  });
+
+  verifyEnrolledWorkerdAliasOrigins(
+    checked,
+    readEnrolledWorkerdRuntimeAlias(history),
+    aliases,
+    canonical,
+    graph,
+    sources,
+    manifests,
+    edgeOrdinals,
+  );
+
+  const offered = dataFields(
+    fork.get("offered"),
+    ["sources", "generatedImports", "projectBodies"],
+    label,
+  );
+  const applied = dataFields(fork.get("applied"), ["sources", "generatedImports"], label);
+
+  same(applied.get("sources"), [], "applied sources");
+  same(applied.get("generatedImports"), [], "applied aliases");
+  const sourceTable = readArray(fork.get("sourceTable"), label + ".sourceTable", (value) => {
+    const entry = readSource(value, label + ".offered source", root);
+
+    same(entry, sources.get(absoluteIdentity(entry.filename)), "offered canonical source bytes");
+    return entry;
+  });
+
+  uniqueByPath(sourceTable, (source) => source.filename, label + ".sourceTable");
+  const usedSources = new Set<number>();
+  const offeredSource = (entry: Fields, spelling: string): number => {
+    const index = entry.get("sourceIndex");
+
+    if (
+      typeof index !== "number" ||
+      !Number.isSafeInteger(index) ||
+      index < 0 ||
+      !sourceTable[index] ||
+      canonical(spelling) !== sourceTable[index].filename ||
+      (!usedSources.has(index) && index !== usedSources.size)
+    )
+      throw new TypeError(label + " offered spelling differs from the captured canonical source");
+
+    usedSources.add(index);
+    return index;
+  };
+  const offeredSources = new Map<string, number>();
+
+  readArray(offered.get("sources"), label + ".offered.sources", (value) => {
+    const item = dataFields(value, ["filename", "sourceIndex"], label);
+    const spelling = stringField(item, "filename", label);
+
+    if (offeredSources.has(spelling)) throw new TypeError(label + " repeats an offered source");
+    offeredSources.set(spelling, offeredSource(item, spelling));
+  });
+  const offeredAliases = new Map<string, number>();
+
+  readArray(offered.get("generatedImports"), label + ".offered.generatedImports", (value) => {
+    const item = dataFields(value, ["specifier", "filename", "sourceIndex"], label);
+    const specifier = stringField(item, "specifier", label);
+    const spelling = stringField(item, "filename", label);
+
+    if (offeredAliases.has(specifier) || aliases.get(specifier) !== spelling)
+      throw new TypeError(label + " offered alias was not inherited from the checkpoint");
+
+    offeredAliases.set(specifier, offeredSource(item, spelling));
+  });
+  const projectIds = new Set<string>();
+
+  readArray(offered.get("projectBodies"), label + ".offered.projectBodies", (value) => {
+    const item = dataFields(value, ["id", "filename", "sourceIndex"], label);
+    const id = stringField(item, "id", label);
+    const spelling = stringField(item, "filename", label);
+    const index = offeredSource(item, spelling);
+
+    if (
+      projectIds.has(id) ||
+      offeredAliases.get(id) !== index ||
+      offeredSources.get(spelling) !== index
+    )
+      throw new TypeError(label + " project body lost its offered source or alias");
+
+    projectIds.add(id);
+  });
+  same(usedSources.size, sourceTable.length, "offered source-table completeness");
+
+  same(checked.get("checkedRoots"), fork.get("checkedRoots"), "checked root order");
+  const roots = readArray(checked.get("checkedRoots"), label + ".checkedRoots", (value) => {
+    const entry = dataFields(value, ["filename", "digest"], label + ".checkedRoot");
+    const filename = stringField(entry, "filename", label);
+    const source = sources.get(absoluteIdentity(filename));
+
+    if (!source || source.digest !== entry.get("digest"))
+      throw new TypeError(label + " has no checked source for its browser root");
+
+    return absoluteIdentity(filename);
+  });
+
+  same(roots, delivered.entrypoints.map(absoluteIdentity), "selected browser entrypoint order");
+
+  return Object.freeze({ index: history.length, checkpoint, invocation });
+}
+
+function verifyEnrolledWorkerdAliasOrigins(
+  checked: Fields,
+  runtimeAlias: string,
+  aliases: ReadonlyMap<string, string>,
+  canonical: (spelling: string) => string | undefined,
+  graph: ModuleResolutionGraphV2,
+  sources: ReadonlyMap<string, NativeClosureSourceV1>,
+  manifests: ReadonlyMap<string, NativeClosureManifestV2>,
+  edgeOrdinals: ReadonlyMap<string, number>,
+): void {
+  const label = "standalone Workerd enrolled alias";
+  const root = graph.rootMapping.constructorRoot;
+  const selections = readArray(
+    checked.get("frameworkSelections"),
+    label + ".frameworkSelections",
+    (value) => dataFields(value, ["alias", "selected"], label),
+  );
+  const seen = new Set<string>();
+
+  readArray(checked.get("generatedAliasOrigins"), label + ".generatedAliasOrigins", (value) => {
+    const kind = isRecordWithOwnKey(value, "selectionKind")
+      ? ownDataField(value, "selectionKind", label)
+      : undefined;
+    const framework = kind === "framework-package";
+
+    if (kind !== undefined && kind !== "package-request" && !framework)
+      throw new TypeError(label + " has an unsupported selection kind");
+
+    // Origin field order is copied from two compiler constructors. Preserve it in the artifact.
+    const names = [
+      "issuerFilename",
+      "issuerSourceDigest",
+      "requestSpecifier",
+      "resolvedFilename",
+      "resolvedDigest",
+      "effectiveConditions",
+      "conditionPath",
+      "packageSubpath",
+      "packageManifest",
+      "packageManifestDigest",
+      "aliasSpecifier",
+      ...(isRecordWithOwnKey(value, "packageName") ? ["packageName"] : []),
+      ...(kind === undefined ? [] : ["selectionKind"]),
+      ...(framework ? ["normalRequestEdge"] : []),
+    ];
+
+    if (
+      !isRecord(value) ||
+      Object.keys(value).length !== names.length ||
+      names.some((name) => !Object.hasOwn(value, name))
+    )
+      throw new TypeError(label + " has unexpected or missing origin fields");
+
+    const issuer = ownDataField(value, "issuerFilename", label);
+    const request = ownDataField(value, "requestSpecifier", label);
+    const alias = ownDataField(value, "aliasSpecifier", label);
+    const target = ownDataField(value, "resolvedFilename", label);
+    const manifestName = ownDataField(value, "packageManifest", label);
+
+    if (
+      typeof issuer !== "string" ||
+      typeof request !== "string" ||
+      typeof alias !== "string" ||
+      typeof target !== "string" ||
+      typeof manifestName !== "string" ||
+      seen.has(alias)
+    )
+      throw new TypeError(label + " has an invalid origin identity");
+
+    if (
+      alias !== runtimeAlias ||
+      !framework ||
+      request !== "hesperia/runtime" ||
+      value.packageName !== "hesperia" ||
+      value.packageSubpath !== "./runtime"
+    )
+      throw new TypeError(label + " does not belong to the checked Runtime fork");
+
+    seen.add(alias);
+    const issuerSource = sources.get(pathIdentity(issuer));
+    const targetSource = sources.get(pathIdentity(target));
+    const manifest = manifests.get(pathIdentity(manifestName));
+    const targetSpelling = aliases.get(alias);
+    const edgeIndex = edgeOrdinals.get(requestIdentity(issuer, request));
+    const ordinary = edgeIndex === undefined ? undefined : graph.edges[edgeIndex];
+
+    if (
+      !issuerSource ||
+      issuerSource.filename !== issuer ||
+      issuerSource.digest !== value.issuerSourceDigest ||
+      !targetSource ||
+      targetSource.filename !== target ||
+      targetSource.digest !== value.resolvedDigest ||
+      !manifest ||
+      manifest.filename !== manifestName ||
+      manifest.digest !== value.packageManifestDigest ||
+      !targetSpelling ||
+      canonical(targetSpelling) !== target ||
+      !ordinary ||
+      !isDeepStrictEqual(graph.effectiveConditions, value.effectiveConditions)
+    )
+      throw new TypeError(label + " differs from its issuer, package manifest or selected source");
+
+    const witnessed = selections[0];
+
+    if (
+      !witnessed ||
+      witnessed.get("alias") !== alias ||
+      !isDeepStrictEqual(value.normalRequestEdge, ordinary.observed)
+    )
+      throw new TypeError(label + " lost its original framework package request");
+
+    const result = dataFields(
+      witnessed.get("selected"),
+      ["kind", "filename", "digest", "provenance"],
+      label,
+    );
+    const selection = readResolutionResultV2(
+      {
+        kind: result.get("kind"),
+        filename: result.get("filename"),
+        source: targetSource.source,
+        digest: result.get("digest"),
+        provenance: result.get("provenance"),
+      },
+      label,
+      sources,
+      manifests,
+      graph.effectiveConditions,
+      request,
+      ordinary.observed.packageImportScope,
+      {},
+      new Map(),
+      root,
+    );
+
+    if (
+      selection.kind !== "resolved" ||
+      selection.filename !== target ||
+      selection.digest !== targetSource.digest ||
+      selection.provenance.packageManifest !== manifestName ||
+      selection.provenance.packageSubpath !== value.packageSubpath ||
+      selection.provenance.packageName !== value.packageName ||
+      !isDeepStrictEqual(selection.provenance.conditionPath, value.conditionPath)
+    )
+      throw new TypeError(label + " lost its actual package selection");
+
+    const manifestData: unknown = JSON.parse(manifest.source);
+    const exports = isRecord(manifestData) ? manifestData.exports : undefined;
+    const subpath = selection.provenance.packageSubpath;
+
+    if (
+      subpath !== "./runtime" ||
+      !isRecord(exports) ||
+      !Object.hasOwn(exports, subpath) ||
+      Object.keys(exports).some((key) => !key.startsWith("."))
+    )
+      throw new TypeError(label + " has no exact retained Runtime export");
+
+    const selected = selectEnrolledWorkerdExport(
+      exports[subpath],
+      new Set(graph.effectiveConditions),
+      [subpath],
+    );
+
+    if (
+      selected.kind !== "target" ||
+      !sameStrings(selected.conditionPath, selection.provenance.conditionPath)
+    )
+      throw new TypeError(label + " differs from the retained Runtime export condition path");
+
+    const packageRoot = pathApiFor(manifest.filename).dirname(manifest.filename);
+    const { requested } = resolvePackageImportTargetPathV2(
+      packageRoot,
+      selected.target,
+      root,
+      label,
+    );
+
+    if (
+      containsAsciiControlOrSpace(selected.target) ||
+      !requested ||
+      canonical(requested) !== target
+    )
+      throw new TypeError(label + " differs from the retained Runtime export target");
+  });
+  if (!seen.has(runtimeAlias)) throw new TypeError(label + " omits the checked Runtime origin");
+
+  if (selections.length !== 1)
+    throw new TypeError(label + " has surplus framework package selections");
+}
+
+function containsAsciiControlOrSpace(value: string): boolean {
+  for (let index = 0; index < value.length; index++) {
+    if (value.charCodeAt(index) <= 0x20) return true;
+  }
+
+  return false;
+}
+
+function selectEnrolledWorkerdExport(
+  value: unknown,
+  conditions: ReadonlySet<string>,
+  conditionPath: readonly string[],
+):
+  | { readonly kind: "target"; readonly target: string; readonly conditionPath: readonly string[] }
+  | { readonly kind: "blocked" | "invalid-package" | "invalid" | "no-match" } {
+  if (value === null) return { kind: "blocked" };
+
+  if (typeof value === "string") {
+    if (!value.startsWith("./") || value.includes("\\") || /%2f|%5c/iu.test(value))
+      return { kind: "invalid" };
+
+    let decoded: string;
+
+    try {
+      decoded = decodeURIComponent(value);
+    } catch {
+      return { kind: "invalid" };
+    }
+
+    if (
+      decoded.includes("\\") ||
+      decoded
+        .slice(2)
+        .split("/")
+        .some((part) => part === "." || part === ".." || part === "node_modules")
+    )
+      return { kind: "invalid" };
+
+    return { kind: "target", target: value, conditionPath };
+  }
+
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const selected = selectEnrolledWorkerdExport(item, conditions, conditionPath);
+
+      if (selected.kind === "target" || selected.kind === "invalid-package") return selected;
+    }
+
+    return { kind: "no-match" };
+  }
+
+  if (!isRecord(value)) return { kind: "invalid" };
+
+  if (Object.keys(value).some(isArrayIndexKeyV2)) return { kind: "invalid-package" };
+
+  for (const [condition, target] of Object.entries(value)) {
+    if (!conditions.has(condition)) continue;
+
+    const selected = selectEnrolledWorkerdExport(target, conditions, [...conditionPath, condition]);
+
+    if (selected.kind !== "no-match") return selected;
+  }
+
+  return { kind: "no-match" };
 }
 
 function readInvocationGeneratedAliasTargets(

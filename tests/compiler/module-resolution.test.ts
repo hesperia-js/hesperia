@@ -2761,6 +2761,62 @@ test("private import refusal preserves first decisions against generated sources
   }
 });
 
+test("a generated fork refuses a missing private target captured between source entries", () => {
+  const root = temporaryProject();
+
+  try {
+    const importerSource = 'import "#missing";';
+    const importer = write(root, "app/main.js", importerSource);
+    const missing = join(root, "app/missing.js");
+
+    write(
+      root,
+      "app/package.json",
+      JSON.stringify({ name: "private-imports", imports: { "#missing": "./missing.js" } }),
+    );
+
+    const resolver = new ModuleResolver(root, new Map([[importer, importerSource]]), "production");
+    const sources = new Map([
+      [join(root, "app/generated.js"), "export {};"],
+      [missing, "export const value = true;"],
+    ]);
+    const entries = sources.entries();
+    const nextEntry = entries.next.bind(entries);
+
+    entries.next = () => {
+      const entry = nextEntry();
+
+      if (!entry.done && entry.value[0] === missing) {
+        expect(resolver.resolve(importer, "#missing")).toMatchObject({
+          kind: "failure",
+          code: "MODULE_NOT_FOUND",
+        });
+      }
+
+      return entry;
+    };
+    sources[Symbol.iterator] = () => entries;
+
+    expect(resolver.capturedEdges).toHaveLength(0);
+    expect(() => resolver.forkWithGeneratedSources(sources, new Map())).toThrow(
+      `Generated fork changes a captured package-import path ${missing}.`,
+    );
+    expect(resolver.capturedEdges).toMatchObject([
+      {
+        specifier: "#missing",
+        outcome: "failed",
+        failureCode: "MODULE_NOT_FOUND",
+        packageImportScope: {
+          kind: "walked",
+          selection: { kind: "target", targetPath: { requested: missing } },
+        },
+      },
+    ]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("native snapshots retain private-import edges and reject generated-entry impersonation", () => {
   const root = temporaryProject();
 

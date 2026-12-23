@@ -606,9 +606,108 @@ function finishOwnerRetirement(operation: OwnerRetirementOperation): void {
   }
 }
 
+/** @internal Contains no references to the render, its Owner or the adopted Store. */
+export interface ChannelSampleWindow {
+  attaching: boolean;
+  tracked: boolean;
+  accepted: boolean;
+  lost: boolean;
+}
+
+type RetainSample = (window: ChannelSampleWindow) => () => boolean;
+
+// This helper must not close over the render frame. Even an excluded nested
+// Observer can keep its own immutable dependency until it retracks or retires.
+function witnessChannelAccess(window: ChannelSampleWindow): void {
+  let first = true;
+  let accepted = false;
+  const marker = new Signal.State(false, {
+    label: "Channel scalar access",
+    [Signal.subtle.watched]() {
+      if (!first) return;
+      first = false;
+
+      if (window.attaching) {
+        accepted = true;
+        window.accepted = true;
+      }
+    },
+    [Signal.subtle.unwatched]() {
+      if (accepted) window.lost = true;
+    },
+  });
+
+  marker.get();
+}
+
 interface RenderExecution {
   readonly owner: Owner<RuntimeServices>;
   readonly scheduled: boolean;
+  readonly retainSample?: RetainSample;
+  channelRead?: (target: object, claimedStore: object) => void;
+}
+
+/** @internal Report only a successful passive Channel value read in the exact scheduled frame. */
+export function recordPageChannelValueRead(
+  owner: Owner,
+  target: object,
+  claimedStore: object,
+): void {
+  const frame = renderOwners.at(-1);
+
+  if (
+    frame?.owner === owner &&
+    frame.channelRead &&
+    !isExecutingCleanup() &&
+    Signal.subtle.currentComputed() === null
+  )
+    frame.channelRead(target, claimedStore);
+}
+
+/** @internal Track one synchronous child expression without changing its observer or rereading it. */
+export function readPageChannelChild(
+  owner: Owner,
+  read: () => unknown,
+  matches: (target: object, claimedStore: object) => boolean,
+  retain: (current: () => boolean | undefined) => void,
+): unknown {
+  const frame = renderOwners.at(-1);
+
+  if (frame?.owner !== owner || !frame.retainSample) return read();
+
+  if (frame.channelRead)
+    throw new RenderFault("resume-claim", "A Channel scalar reused its active render frame");
+
+  const window: ChannelSampleWindow = {
+    attaching: false,
+    tracked: false,
+    accepted: false,
+    lost: false,
+  };
+  const valid = frame.retainSample(window);
+  let observed = false;
+
+  frame.channelRead = (target, store) => {
+    if (!matches(target, store)) return;
+    witnessChannelAccess(window);
+    observed = true;
+  };
+
+  try {
+    const value = read();
+
+    if (observed && (typeof value === "string" || typeof value === "number")) {
+      retain(() => {
+        if (!window.tracked) return false;
+        if (!window.accepted) return undefined;
+        return !window.lost && valid();
+      });
+    }
+
+    return value;
+  } finally {
+    delete frame.channelRead;
+  }
 }
 
 const renderOwners: RenderExecution[] = [];
@@ -648,10 +747,14 @@ export function runRenderContext<T>(owner: Owner<RuntimeServices>, run: () => T)
 }
 
 /** Scope a scheduler render task even when it runs during another component setup. */
-export function runScheduledRenderContext<T>(owner: Owner<RuntimeServices>, run: () => T): T {
+export function runScheduledRenderContext<T>(
+  owner: Owner<RuntimeServices>,
+  run: () => T,
+  retainSample: RetainSample,
+): T {
   owner.assertActive();
 
-  renderOwners.push({ owner, scheduled: true });
+  renderOwners.push({ owner, scheduled: true, retainSample });
 
   try {
     return run();

@@ -11,7 +11,9 @@ import {
 import {
   admitResumeComponentSourceUses,
   componentResumeDescriptor,
+  asyncSlotFragmentElements,
   hasAsyncSlotDeclaration,
+  hasRegisteredRenderedArrayAlias,
   runStructuralResumeFrame,
   readStructuralSiteBinding,
   restoreStructuralComponentOccurrence,
@@ -32,6 +34,7 @@ import {
   prepareOrdinaryResumeComponentSources,
   prepareOrdinaryResumeQueryArguments,
   prepareOrdinaryResumeFeedArguments,
+  hasPageChannelCalls,
   prepareResumeChannelArguments,
   prepareOrdinaryRequiredResumeAdoption,
   prepareOrdinaryRequiredResumeAdoptionAsync,
@@ -39,6 +42,7 @@ import {
   prepareResumeSourcePopulationCheck,
   prepareCandidateLogicalCellPublication,
   assertPreparedSourceCapturesBound,
+  readResumeCapture,
   withResumeSourceCandidate,
   resumeNodeKey,
   setResumeIdentity,
@@ -756,7 +760,15 @@ interface RegisteredStructuralRegion {
   consumed: boolean;
 }
 
+interface ClaimedScalarWrite {
+  select(): boolean;
+  verifyPublished(): void;
+  publish(): void;
+  undo(): void;
+}
+
 interface ResumeClaim {
+  scalarActivation?: { writes: ClaimedScalarWrite[]; committed: boolean };
   readonly progressive: boolean;
   readonly asyncBoundariesRequired: boolean;
   readonly errorBoundariesRequired: boolean;
@@ -789,9 +801,110 @@ interface RegisteredAsyncBoundaryClaimV1 {
 
 const claims = new WeakMap<RuntimeContext, ResumeClaim>();
 const activeAsyncBoundaryClaims = new WeakMap<RuntimeContext, ResumeClaim>();
+const activeResumeRecords = new WeakMap<
+  Owner,
+  {
+    readonly claim: ResumeClaim;
+    readonly record: ComponentResumeRecord;
+    readonly descriptor: ComponentResumeDescriptor;
+    readonly registered: ComponentResumeDescriptor | undefined;
+  }
+>();
 
 function claimFault(message: string): never {
   throw new RenderFault("resume-claim", message);
+}
+
+/** @internal Rejoin a captured array only after its exact native elements have been claimed. */
+export function rejoinCapturedRenderedArray(
+  owner: Owner,
+  record: ComponentResumeRecord,
+  continuationId: string,
+  captureId: string,
+  definition: Function,
+  captured: unknown,
+  reconstructed: readonly Element[],
+  occurrences: readonly string[],
+): readonly Element[] {
+  owner.assertActive();
+  const active = activeResumeRecords.get(owner);
+  const claim = claims.get(owner.context);
+
+  if (!active || !claim || active.claim !== claim || active.record !== record)
+    return claimFault("A rendered array has no exact active capture and continuation");
+
+  // The trusted generated callback closes over its original declaration. Another
+  // registration can copy its ID, callback and manifest, but cannot change that binding.
+  if (!active.descriptor.definition || !active.registered?.definition)
+    return claimFault("A rendered array has no exact active capture and continuation");
+
+  if (
+    typeof definition !== "function" ||
+    active.descriptor.definition !== definition ||
+    active.registered.definition !== definition
+  )
+    return claimFault("A rendered array belongs to a different compiled declaration");
+
+  const matches = record.captures.filter((capture) => capture.id === captureId);
+
+  if (
+    record.owner !== owner.identity ||
+    active.descriptor.componentId !== record.componentId ||
+    active.registered.componentId !== record.componentId ||
+    active.registered.resume !== active.descriptor.resume ||
+    record.continuationId !== continuationId ||
+    !Array.isArray(occurrences) ||
+    !hasRegisteredRenderedArrayAlias(
+      active.descriptor.definition,
+      active.descriptor.componentId,
+      active.descriptor.resume,
+      continuationId,
+      captureId,
+      occurrences,
+    ) ||
+    matches.length !== 1 ||
+    matches[0]!.kind !== "value" ||
+    matches[0]!.binding !== undefined ||
+    matches[0]!.mappedProps !== undefined ||
+    matches[0]!.sourceSlot !== undefined ||
+    matches[0]!.sourceUseId !== undefined ||
+    matches[0]!.sourceUseAlias !== undefined ||
+    !Object.is(readResumeCapture(owner, record, captureId), captured) ||
+    !Array.isArray(captured) ||
+    !Array.isArray(reconstructed) ||
+    !occurrences.length ||
+    captured.length !== occurrences.length ||
+    reconstructed.length !== occurrences.length ||
+    new Set(occurrences).size !== occurrences.length
+  )
+    return claimFault("A rendered array has no exact active capture and continuation");
+
+  for (let index = 0; index < occurrences.length; index++) {
+    const occurrence = occurrences[index];
+    const descriptor = Object.getOwnPropertyDescriptor(captured, String(index));
+    const node =
+      typeof occurrence === "string"
+        ? claim.elements.get(resumeNodeKey(owner, occurrence))
+        : undefined;
+
+    if (
+      !occurrence ||
+      !descriptor ||
+      !("value" in descriptor) ||
+      !node ||
+      !claim.claimed.has(node) ||
+      reconstructed[index] !== node ||
+      descriptor.value !== node
+    )
+      return claimFault("A rendered array does not contain its exact claimed elements");
+  }
+
+  owner.assertActive();
+
+  if (activeResumeRecords.get(owner) !== active || claims.get(owner.context) !== claim)
+    return claimFault("A rendered array lost its active claim");
+
+  return captured;
 }
 
 function indexClaim(
@@ -1325,6 +1438,13 @@ function registerErrorBoundaryClaim(
     );
 
   claim.errorBoundaries.set(identity, entry);
+}
+
+/** @internal Only ordinary, published Native claims accept receiver text during activation. */
+export function pendingScalarActivation(owner: Owner): ResumeClaim["scalarActivation"] {
+  const activation = claims.get(owner.context)?.scalarActivation;
+
+  return activation && hasPageChannelCalls(owner) ? activation : undefined;
 }
 
 /** @internal Defer behavior attachment until every required address has been claimed. */
@@ -3048,7 +3168,63 @@ function prepareResumeTreeCore(
     return { region, key, outer, innerKey, inner };
   };
 
-  const checkBufferedChild = (owner: Owner, inner: ClaimRange, output: Rendered): void => {
+  const checkBufferedChild = (
+    owner: Owner,
+    inner: ClaimRange,
+    output: Rendered,
+    resumedOutput?: { readonly value: Rendered },
+  ): void => {
+    const component = components.get(owner.identity);
+    const descriptor = component && definitions.get(component.componentId);
+    const occurrences =
+      component && descriptor && asyncSlotFragmentElements(descriptor, component.continuationId);
+
+    if (occurrences) {
+      const actual = resumedOutput?.value;
+
+      if (
+        !Array.isArray(output) ||
+        output.length !== occurrences.length ||
+        (resumedOutput && (!Array.isArray(actual) || actual.length !== occurrences.length))
+      )
+        return claimFault("A buffered fragment has another settled shape");
+
+      let cursor: ChildNode | null = inner.start.nextSibling;
+
+      for (const [index, occurrence] of occurrences.entries()) {
+        const node = claim.elements.get(resumeNodeKey(owner, occurrence));
+        const field = Object.getOwnPropertyDescriptor(output, String(index));
+        const generated = Array.isArray(actual)
+          ? Object.getOwnPropertyDescriptor(actual, String(index))
+          : undefined;
+
+        if (
+          !node ||
+          !field ||
+          !("value" in field) ||
+          field.value !== node ||
+          cursor !== node ||
+          node.parentNode !== inner.start.parentNode ||
+          componentOutputOrigins?.get(node) !== owner.identity ||
+          (resumedOutput &&
+            (!generated ||
+              !("value" in generated) ||
+              generated.value !== node ||
+              !claim.claimed.has(node)))
+        )
+          return claimFault("A buffered fragment has another settled element");
+
+        cursor = node.nextSibling;
+      }
+
+      if (cursor !== inner.end) return claimFault("A buffered fragment has another settled shape");
+
+      return;
+    }
+
+    if (resumedOutput && !Object.is(resumedOutput.value, output))
+      return claimFault("A buffered item did not resume its settled child");
+
     const child = inner.start.nextSibling;
 
     if (
@@ -3120,7 +3296,29 @@ function prepareResumeTreeCore(
       const descriptor = supplied ?? definitions.get(component.componentId);
 
       if (!descriptor) return claimFault("A required component resume descriptor is missing");
+
+      if (bufferedAliases.has(owner)) {
+        const registered = definitions.get(component.componentId);
+
+        if (
+          !registered ||
+          !registered.definition ||
+          descriptor.definition !== registered.definition ||
+          descriptor.componentId !== registered.componentId ||
+          descriptor.resume !== registered.resume
+        )
+          return claimFault("A buffered item has another resume definition");
+      }
+
       resuming.add(identity);
+      const previousActiveRecord = activeResumeRecords.get(owner);
+
+      activeResumeRecords.set(owner, {
+        claim,
+        record: component,
+        descriptor,
+        registered: definitions.get(component.componentId),
+      });
       let actualOutput: Rendered;
 
       try {
@@ -3128,14 +3326,22 @@ function prepareResumeTreeCore(
           descriptor.resume(owner, component),
         );
       } finally {
+        if (previousActiveRecord) activeResumeRecords.set(owner, previousActiveRecord);
+        else activeResumeRecords.delete(owner);
+
         resuming.delete(identity);
       }
 
       owner.executingBody = false;
       const output = projectedOutputs.has(identity) ? projectedOutputs.get(identity) : actualOutput;
 
-      if (bufferedAliases.has(owner) && !Object.is(actualOutput, output))
-        return claimFault("A buffered item did not resume its settled child");
+      if (bufferedAliases.has(owner)) {
+        const inner = claim.logicalRanges.get("child:" + resumeNodeKey(owner, "region-output"));
+
+        if (!inner) return claimFault("A buffered alias lost its registered item");
+
+        checkBufferedChild(owner, inner, output, { value: actualOutput });
+      }
 
       const returned =
         actualOutput && typeof actualOutput === "object"
@@ -4316,7 +4522,14 @@ function prepareResumeTreeCore(
 
       if (rolledBack) return claimFault("A rejected response claim cannot activate");
 
+      const pending: ClaimedScalarWrite[] = [];
+      let selected: ClaimedScalarWrite[] = [];
+      let armed = 0;
+
       try {
+        if (!route && ordinaryPublished)
+          claim.scalarActivation = { writes: pending, committed: false };
+
         if (route) activated = true;
 
         route?.beforeCommit?.();
@@ -4325,14 +4538,54 @@ function prepareResumeTreeCore(
         this.assertNoUnclaimedAsyncBoundaries();
         this.assertNoUnclaimedErrorBoundaries();
         this.attach();
+        selected = pending.filter((write) => write.select());
 
+        for (const write of selected) {
+          armed++;
+          write.publish();
+        }
+
+        // A later setter may invalidate a previously published sibling.
+        for (const write of selected) write.verifyPublished();
         root.commit();
 
         context.scheduler.requestEffects();
 
-        activated = true;
         finishSourceCandidate();
+        activated = true;
+
+        if (claim.scalarActivation) {
+          claim.scalarActivation.committed = true;
+          delete claim.scalarActivation;
+          pending.length = 0;
+        }
       } catch (error) {
+        delete claim.scalarActivation;
+        pending.length = 0;
+
+        if (armed) {
+          const failures = [error];
+
+          while (armed) {
+            try {
+              selected[--armed]!.undo();
+            } catch (cleanup) {
+              failures.push(cleanup);
+            }
+          }
+
+          try {
+            this.rollback(error);
+          } catch (cleanup) {
+            failures.push(cleanup);
+          }
+
+          if (failures.length > 1)
+            throw new AggregateError(failures, "Claimed scalar rollback failed", { cause: error });
+
+          throw error;
+        }
+
         if (route && activated) disposeCandidate(error, false);
         else this.rollback(error);
 

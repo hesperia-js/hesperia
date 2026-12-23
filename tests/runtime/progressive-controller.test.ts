@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import { createRuntimeRoot, type Rendered } from "../../packages/hesperia/src/runtime/dom.ts";
-import { Owner } from "../../packages/hesperia/src/runtime/owner.ts";
+import { Owner, RenderFault } from "../../packages/hesperia/src/runtime/owner.ts";
 import {
   assertServerProgressiveShell,
   createServerProgressiveController,
@@ -217,6 +217,123 @@ test("source cancellation joins original work through late content rejection", a
     expect(joined).toBe(true);
   } finally {
     work.resolve();
+    await session.close();
+  }
+});
+
+test("a Promise proxy is refused without reading its then property", async () => {
+  const session = openBoundary();
+  const { controller, boundary, content, shell } = session;
+  let thenRead = false;
+  const authored = new Proxy(Promise.resolve(), {
+    get(target, key, receiver) {
+      if (key !== "then") return Reflect.get(target, key, receiver);
+
+      thenRead = true;
+      throw new Error("authored then must not be read");
+    },
+  });
+
+  try {
+    controller.retainOriginal(content, authored);
+
+    const results = await Promise.allSettled([boundary.ready, controller.settled]);
+    const [ready, settled] = results;
+
+    expect(thenRead).toBe(false);
+    expect(ready?.status).toBe("rejected");
+    expect(settled?.status).toBe("rejected");
+
+    if (ready?.status !== "rejected" || settled?.status !== "rejected")
+      throw new Error("Expected unacknowledged original work");
+
+    expect(ready.reason).toBe(settled.reason);
+    expect(settled.reason).toMatchObject({ name: "ServerOriginalWorkUnacknowledgedError" });
+    expect(settled.reason.cause).toBeInstanceOf(TypeError);
+    expect(shell.output).toStrictEqual(["loading"]);
+    expect(() => controller.settledAsyncBoundaryHosts()).toThrow("successful complete settlement");
+  } finally {
+    controller.cancel();
+    await session.close();
+  }
+});
+
+test("cancelled source joins every original owner work item without publishing late output", async () => {
+  const session = openBoundary();
+  const { controller, boundary, content, shell } = session;
+  const first = Promise.withResolvers<void>();
+  const second = Promise.withResolvers<void>();
+  const reason = new Error("cancelled response");
+
+  try {
+    const producer = controller.producer;
+
+    if (!producer) throw new Error("Missing progressive producer");
+
+    const source = issueProgressiveSource(producer);
+    const use = acquireProgressiveSource(source);
+
+    expect(() => controller.retainOriginal(session.owner, first.promise)).toThrow(
+      "no actual enclosing server boundary",
+    );
+
+    boundary.host.capture(content, first.promise);
+    controller.retainOriginal(content, second.promise);
+
+    let joined = false;
+    const observed = use.settled.then(
+      () => {
+        joined = true;
+        return { status: "fulfilled" } as const;
+      },
+      (failure: unknown) => {
+        joined = true;
+        return { status: "rejected", reason: failure } as const;
+      },
+    );
+    const range = content.parent;
+
+    if (!range) throw new Error("Missing progressive boundary Owner");
+
+    const readiness = Promise.allSettled([boundary.ready]);
+    const retirement = Promise.allSettled([range.dispose(reason)]);
+
+    use.cancel(reason);
+    expect(boundary.complete("Total 42", [])).toBe(false);
+    const [ready] = await readiness;
+
+    if (ready.status !== "rejected") throw new Error("Expected a cancelled boundary");
+
+    expect(ready.reason).toBeInstanceOf(RenderFault);
+    expect(ready.reason.kind).toBe("cancelled");
+    expect(shell.output).toStrictEqual(["loading"]);
+
+    first.resolve();
+    await first.promise.then(() => undefined);
+    await Promise.resolve();
+
+    expect(joined).toBe(false);
+    expect(shell.output).toStrictEqual(["loading"]);
+
+    second.reject(new Error("late original failure"));
+    expect(await observed).toStrictEqual({ status: "fulfilled" });
+    expect(await retirement).toStrictEqual([{ status: "fulfilled", value: undefined }]);
+
+    expect(joined).toBe(true);
+    expect(shell.output).toStrictEqual(["loading"]);
+    let thrown: unknown;
+
+    try {
+      controller.sealShell([], []);
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(thrown).toBe(reason);
+  } finally {
+    first.resolve();
+    second.resolve();
+    controller.cancel(reason);
     await session.close();
   }
 });

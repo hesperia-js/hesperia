@@ -1857,12 +1857,10 @@ export async function devProject(
     if (managedBrowserHostStages.has(input.build))
       throw new ProjectError("Managed browser build already has a main Host preparation");
 
-    const hostArtifactsBundle = await createHostForManagedBrowserDevelopment(
+    const hostArtifactsBundle = await createManagedDevelopmentHost(
       input.build,
-      (candidate) =>
-        candidate === input.build && input.readCurrentPreparation() === input.preparation
-          ? input.preparation
-          : undefined,
+      input.preparation,
+      (build) => (build === input.build ? input.readCurrentPreparation() : undefined),
     );
 
     input.assertCurrent();
@@ -7265,15 +7263,28 @@ function snapshotDevelopmentHosting(
   return Object.freeze({ ...hosting, assets });
 }
 
-function developmentHostInput(capture: DevelopmentCapture) {
+function developmentHostInput(capture: CapturedBuild, files = capture.files): CapturedBuild {
   if ("publicFiles" in capture)
-    return {
-      hosting: capture.hosting,
-      files: capture.files,
-      publicFiles: capture.publicFiles,
-    };
+    return { hosting: capture.hosting, files, publicFiles: capture.publicFiles };
 
-  return { hosting: capture.hosting, files: capture.files };
+  return { hosting: capture.hosting, files };
+}
+
+export async function createManagedDevelopmentHost(
+  build: DevelopmentBuild,
+  preparation: ProjectManagedBrowserPreparationV1,
+  readPreparation: (actual: DevelopmentBuild) => ProjectManagedBrowserPreparationV1 | undefined,
+): Promise<ManagedBrowserDevelopmentHostArtifacts> {
+  const files = new Map(build.files);
+
+  if (!files.delete("/hesperia-build.json"))
+    throw new ProjectError("Managed browser build omitted its control record");
+
+  const inventory = developmentHostInput(build, files);
+
+  return createHostForManagedBrowserDevelopment(inventory, (candidate) =>
+    candidate === inventory && readPreparation(build) === preparation ? preparation : undefined,
+  );
 }
 
 function snapshotDevelopmentCapture(

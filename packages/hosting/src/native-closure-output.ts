@@ -629,6 +629,47 @@ export async function verifyNativeClosureOutputCapture(
     nativeSourceEmission.selection ?? nativeSourceEmission.staticProvider,
     nativeSourceEmission.staticProviderRole,
   );
+  const resumeTarget = context.targets.resume;
+
+  if (resumeTarget.checked.enrolledWorkerdReplay) {
+    if (
+      context.framework.cloudflareProvider ||
+      context.staticProviderTargets ||
+      nativeSourceEmission.selection ||
+      nativeSourceEmission.staticProvider ||
+      nativeSourceEmission.staticProviderRole
+    )
+      throw new TypeError("Enrolled Workerd replay requires standalone request output");
+
+    const root = resumeTarget.projectRoot.constructorPath;
+    const roots = new Set(
+      resumeTarget.delivered.invocation.entrypoints.map((filename) => filenameKey(root, filename)),
+    );
+    const digests = new Set(browserOutputDigests.map(({ path }) => path));
+
+    for (const artifact of browserGraph) {
+      if (
+        !artifact.entryPoint ||
+        !digests.has(artifact.path) ||
+        !context.browserFiles.has(artifact.path)
+      )
+        continue;
+
+      const filename = sourceMetadataFilename(
+        artifact.entryPoint,
+        "browser",
+        "enrolled Workerd entry",
+      );
+
+      roots.delete(filenameKey(root, filename));
+    }
+
+    if (roots.size !== 0)
+      throw new TypeError(
+        "Enrolled Workerd browser roots differ from actual captured output entries",
+      );
+  }
+
   validateBrowserResumeBindings(
     browser,
     browserBundle,
