@@ -8,6 +8,8 @@ import {
   acquireServerRenderSessionLifetime,
   decodeResumeGraph,
   renderServerComponent,
+  preflightOrdinaryServerResumeGraph,
+  type ResumeValue,
   resumeServerTree,
   resumeServerTreeSync,
   type ComponentResumeDescriptor,
@@ -2723,11 +2725,71 @@ test("ordinary generated Query refuses branded options during capture", async ()
   );
 });
 
+function inspectCaptureRecords(snapshot: Parameters<typeof resumeServerTree>[1]): unknown {
+  const { graph, identity } = snapshot;
+
+  preflightOrdinaryServerResumeGraph(graph, identity);
+
+  if (
+    !graph.objects.some(
+      (entry) => entry.type === "native-reference" || entry.type === "render-reference",
+    )
+  )
+    return decodeResumeGraph(graph);
+
+  expect(() => decodeResumeGraph(graph)).toThrow(
+    "Rendered resume data requires an active response claim",
+  );
+
+  const records = new Map<number, object>();
+
+  function read(value: ResumeValue): unknown {
+    if (value === null || typeof value !== "object") return value;
+    if (value.type === "undefined") return undefined;
+
+    if (value.type !== "reference")
+      throw new Error("Expected an ordinary capture field or a record reference");
+
+    const index = value.value;
+    const existing = records.get(index);
+
+    if (existing) return existing;
+
+    const entry = graph.objects[index];
+
+    if (!entry || (entry.type !== "object" && entry.type !== "array"))
+      throw new Error("Capture inspection cannot resolve a rendered or non-record value");
+
+    const record: object = entry.type === "array" ? [] : Object.create(null);
+
+    if (entry.type === "array") Object.defineProperty(record, "length", { value: entry.length });
+
+    records.set(index, record);
+
+    for (const property of entry.properties)
+      Object.defineProperty(record, property.key, {
+        enumerable: property.enumerable,
+        get: () => read(property.value),
+      });
+
+    return record;
+  }
+
+  return read(graph.root);
+}
+
 test("ordinary generated metadata restores two Feed calls sharing one positioned Store", async () => {
-  await runOrdinaryGeneratedFeedMetadataOwner();
+  await runOrdinaryGeneratedFeedMetadataOwner("accepted");
 });
 
-async function runOrdinaryGeneratedFeedMetadataOwner(): Promise<void> {
+test("ordinary generated metadata reports a rejected Feed acknowledgement to both Owners when the first observer throws", async () => {
+  await runOrdinaryGeneratedFeedMetadataOwner("refused");
+});
+
+async function runOrdinaryGeneratedFeedMetadataOwner(
+  outcome: "accepted" | "refused",
+): Promise<void> {
+  const refused = outcome === "refused";
   const nonce = randomUUID();
   const apiFilename = "ordinary-feed-api-" + nonce + ".ts";
   const filename = "app.tsx";
@@ -2785,6 +2847,12 @@ async function runOrdinaryGeneratedFeedMetadataOwner(): Promise<void> {
     "let signalRepeat!: () => void;",
     "const repeat = new Promise<void>((resolve) => { signalRepeat = resolve; });",
     "export function releaseRepeat(): void { signalRepeat(); }",
+    'export const deliveryFailure = new Error("Third position refused by provider");',
+    "let releaseFourth!: () => void;",
+    "const fourth = new Promise<void>((resolve) => { releaseFourth = resolve; });",
+    "export function requestFourth(): void { releaseFourth(); }",
+    "let seenFourth!: (flag: boolean) => void;",
+    "export const fourthProgress = new Promise<boolean>((resolve) => { seenFourth = resolve; });",
     "let signalRepeatAck!: () => void;",
     "export const repeatAcknowledged = new Promise<void>((resolve) => { signalRepeatAck = resolve; });",
     "let signalSecondAck!: () => void;",
@@ -2817,6 +2885,15 @@ async function runOrdinaryGeneratedFeedMetadataOwner(): Promise<void> {
     "          yield frame;",
     "          await repeat;",
     "          if (!options.abortSignal.aborted) yield { position: 3, value: frame.value };",
+    ...(refused
+      ? [
+          "          if (!options.abortSignal.aborted) await Promise.race([fourth, new Promise<void>((resolve) => options.abortSignal.addEventListener('abort', () => resolve(), { once: true }))]);",
+          "          if (!options.abortSignal.aborted) {",
+          "            yield { position: 4, value: { value: 'late' } };",
+          "            seenFourth(true);",
+          "          } else seenFourth(false);",
+        ]
+      : []),
     "        } else {",
     '          throw new Error("Unexpected positioned Feed open boundary");',
     "        }",
@@ -2846,13 +2923,18 @@ async function runOrdinaryGeneratedFeedMetadataOwner(): Promise<void> {
     '      readerUses.push({ phase: "ack", reader });',
     "      readerAcks.push(receipt.position);",
     "      if (receipt.position === 2) signalSecondAck();",
-    "      if (receipt.position === 3) signalRepeatAck();",
+    refused
+      ? "      if (receipt.position === 3) { signalRepeatAck(); throw deliveryFailure; }"
+      : "      if (receipt.position === 3) signalRepeatAck();",
     "    },",
     '    releaseReader: (input, reader) => { readerUses.push({ phase: "release", reader }); reader.lifetime.abort(); readerReleases.push(input); signalReaderRelease(); return readerReleaseGate; },',
     "  },",
     "});",
     'const contract = defineContract({ namespace: "ordinary-metadata-feed", operations: { events } });',
-    "export const graph = createGraph({ contract });",
+    "export const reported: unknown[] = [];",
+    refused
+      ? "export const graph = createGraph({ contract, onUnobservedFault: error => { reported.push(error); } });"
+      : "export const graph = createGraph({ contract });",
     "export const api = withAeolia(graph, contract);",
   ].join("\n");
   const feedExpression = "api.events(recordFeedOperand(props.channel()))";
@@ -2887,13 +2969,31 @@ async function runOrdinaryGeneratedFeedMetadataOwner(): Promise<void> {
     "      </head>",
     "      <body>",
     '        <output id="feed-value">{feed.value()?.value ?? "empty"}</output>',
+    ...(refused
+      ? [
+          '        <output id="first-state">{feed.status()}</output>',
+          '        <output id="second-state">{otherFeed.status()}</output>',
+          '        <output id="first-projection-state">{firstProjection.status()}</output>',
+          '        <output id="second-projection-state">{secondProjection.status()}</output>',
+        ]
+      : []),
     '        <output id="first-projection">{firstProjection.value()}</output>',
     '        <output id="second-projection">{secondProjection.value()}</output>',
+    ...(refused ? ['        <Another channel="room" />'] : []),
 
     "      </body>",
     "    </html>",
     "  );",
     "}",
+    ...(refused
+      ? [
+          "function Another(props: Component.Props<{ channel: string }>) {",
+          "  componentRuns++;",
+          "  const thirdFeed = " + feedExpression + ";",
+          '  return <section><output id="child-value">{thirdFeed.value()?.value ?? "empty"}</output><output id="child-state">{thirdFeed.status()}</output></section>;',
+          "}",
+        ]
+      : []),
   ];
   const pageSource = pageLines.join("\n");
   const session = await openCheckingProject(
@@ -2922,6 +3022,10 @@ async function runOrdinaryGeneratedFeedMetadataOwner(): Promise<void> {
     readonly readerRequested: Promise<void>;
     readonly readerReleaseStarted: Promise<void>;
     readonly secondAcknowledged: Promise<void>;
+    readonly fourthProgress: Promise<boolean>;
+    requestFourth(): void;
+    readonly deliveryFailure: Error;
+    readonly reported: unknown[];
     readonly repeatAcknowledged: Promise<void>;
     readonly firstPullStarted: Promise<void>;
     releaseReaderGate(): void;
@@ -3150,9 +3254,11 @@ async function runOrdinaryGeneratedFeedMetadataOwner(): Promise<void> {
     if (renderOutcome.kind === "failed") throw renderOutcome.error;
     const rendered = renderOutcome.value;
 
-    expect(generatedServer.componentRuns).toBe(1);
-    expect(channelReads).toBe(2);
-    expect(serverApi.feedOperandInputs).toStrictEqual(["room", "room"]);
+    const expectedInputs = refused ? ["room", "room", "room"] : ["room", "room"];
+
+    expect(generatedServer.componentRuns).toBe(refused ? 2 : 1);
+    expect(channelReads).toBe(1);
+    expect(serverApi.feedOperandInputs).toStrictEqual(expectedInputs);
     expect(generatedServer.metadataEvents).toContain("metadata:landed");
     expect(generatedServer.metadataEvents).not.toContain("metadata:empty");
     expect(receiverApi.feedOperandInputs).toStrictEqual([]);
@@ -3217,7 +3323,7 @@ async function runOrdinaryGeneratedFeedMetadataOwner(): Promise<void> {
     )
       throw new Error("The generated Feed capture omitted its actual Native source rows");
 
-    const appRecordsValue = decodeResumeGraph(snapshot.graph);
+    const appRecordsValue = inspectCaptureRecords(snapshot);
 
     if (!Array.isArray(appRecordsValue))
       throw new Error("The Feed response graph did not decode to actual component records");
@@ -3286,6 +3392,43 @@ async function runOrdinaryGeneratedFeedMetadataOwner(): Promise<void> {
     expect(typeof secondProjectionRow.projection).toBe("number");
     expect(firstProjectionRow.projection).not.toBe(secondProjectionRow.projection);
     expect(baseGroupRows.filter((row) => row.primary === true)).toHaveLength(1);
+    expect(baseGroupRows).toHaveLength(refused ? 5 : 4);
+
+    if (refused) {
+      const childPlan = page?.renderPlan.components.find(
+        (component) => component.name === "Another",
+      );
+
+      if (!childPlan) throw new Error("The second Feed Owner has no component plan");
+
+      const childRecords = appRecordsValue.filter(
+        (item): item is DecodedFeedRecord =>
+          typeof item === "object" &&
+          item !== null &&
+          (item as DecodedFeedRecord).componentId === childPlan.id,
+      );
+
+      expect(childRecords).toHaveLength(1);
+      const childOwner = childRecords[0]?.owner;
+
+      if (typeof childOwner !== "string" || childOwner === appRecord.owner)
+        throw new Error("The child Feed lost its independent Owner");
+
+      const childRows = requiredTransfer.feeds.filter((row) => row.ownerId === childOwner);
+
+      expect(childRows).toHaveLength(1);
+      const childRow = childRows[0];
+
+      if (!childRow) throw new Error("The child Feed has no transfer row");
+
+      expect(childRow.componentId).toBe(childPlan.id);
+      expect(childRow.group).toBe(baseFeedRow.group);
+      expect(childRow.storeSlot).toBe(baseFeedRow.storeSlot);
+      expect(childRow.projection).toBeUndefined();
+      expect(childRow.callArguments).toStrictEqual(["room"]);
+      expect(new Set([childRow.useId, baseFeedRow.useId, otherBaseFeedRow.useId]).size).toBe(3);
+      expect(new Set(baseGroupRows.map((row) => row.ownerId)).size).toBe(2);
+    }
 
     if (
       typeof baseFeedRow.graph !== "number" ||
@@ -3426,10 +3569,27 @@ async function runOrdinaryGeneratedFeedMetadataOwner(): Promise<void> {
     const titleBeforeResume = document.title;
     const titleTextBeforeResume = title.textContent;
     const valueBeforeResume = value.textContent;
+    const beforeChild = document.getElementById("child-value");
+
+    if (refused) expect(beforeChild?.textContent).toBe("empty");
+    else expect(beforeChild).toBeNull();
+
     const firstBeforeResume = firstProjection.textContent;
     const secondBeforeResume = secondProjection.textContent;
 
+    const deliveryErrors: unknown[] = [];
+    const reportingError = new Error("Owner observer failed");
+
     resumeOutcomePromise = resumeServerTree(target as unknown as Element, snapshot, descriptors, {
+      ...(refused
+        ? {
+            onError: (error: unknown) => {
+              deliveryErrors.push(error);
+
+              if (deliveryErrors.length === 1) throw reportingError;
+            },
+          }
+        : {}),
       dataBinding: dataBinding(),
     }).then(
       async (application) => {
@@ -3486,11 +3646,19 @@ async function runOrdinaryGeneratedFeedMetadataOwner(): Promise<void> {
     expect(secondProjection.textContent).toBe(secondBeforeResume);
     expect(generatedResume.componentRuns).toBe(0);
     expect(generatedResume.metadataEvents).toStrictEqual([]);
-    expect(channelReads).toBe(2);
-    expect(serverApi.feedOperandInputs).toStrictEqual(["room", "room"]);
+    expect(channelReads).toBe(1);
+    expect(serverApi.feedOperandInputs).toStrictEqual(expectedInputs);
     expect(receiverApi.feedOperandInputs).toStrictEqual([]);
     expect(receiverApi.feedOpenInputs).toStrictEqual(["room"]);
     expect(receiverApi.feedOpenAfter).toStrictEqual([1]);
+
+    const childValue = document.getElementById("child-value");
+    const childState = document.getElementById("child-state");
+
+    if (refused) {
+      expect(childValue).toBe(beforeChild);
+      expect(childValue?.textContent).toBe(valueBeforeResume);
+    }
 
     receiverApi.releaseSecondEvent();
     await withFeedDeadline(receiverApi.secondAcknowledged, "Positioned Feed acknowledgement");
@@ -3501,15 +3669,57 @@ async function runOrdinaryGeneratedFeedMetadataOwner(): Promise<void> {
     expect(value.textContent).toBe("next");
 
     // The same object at the next position must advance both folds once.
+    if (refused) expect(childValue?.textContent).toBe("next");
+
     receiverApi.releaseRepeat();
     await withFeedDeadline(receiverApi.repeatAcknowledged, "Equal Feed event acknowledgement");
     await withFeedDeadline(application.settled(), "Equal Feed event settlement");
+
     expect(document.querySelector("#feed-value")).toBe(value);
     expect(value.textContent).toBe("next");
     expect(document.querySelector("#first-projection")).toBe(firstProjection);
     expect(document.querySelector("#second-projection")).toBe(secondProjection);
     expect(firstProjection.textContent).toBe("[landed][next][next]");
     expect(secondProjection.textContent).toBe("{landed}{next}{next}");
+
+    if (refused) {
+      if (!childState || !childValue)
+        throw new Error("The second Owner lost its mounted Feed nodes");
+
+      const states = () =>
+        [
+          "first-state",
+          "second-state",
+          "first-projection-state",
+          "second-projection-state",
+          "child-state",
+        ].map((id) => document.getElementById(id)?.textContent);
+      const failedStates = Array<string>(5).fill("failed");
+
+      expect(states()).toStrictEqual(failedStates);
+      receiverApi.requestFourth();
+      const progress = await withFeedDeadline(
+        Promise.race([
+          receiverApi.fourthProgress,
+          receiverApi.readerReleaseStarted.then(() => "release" as const),
+        ]),
+        "Fourth frame or provider retirement",
+      );
+
+      expect(progress).not.toBe(true);
+      await withFeedDeadline(application.settled(), "After rejected acknowledgement");
+      expect(states()).toStrictEqual(failedStates);
+      expect(document.getElementById("child-value")).toBe(childValue);
+      expect(document.getElementById("child-state")).toBe(childState);
+      expect(childValue.textContent).toBe("next");
+      expect(document.getElementById("feed-value")).toBe(value);
+      expect(document.getElementById("first-projection")).toBe(firstProjection);
+      expect(document.getElementById("second-projection")).toBe(secondProjection);
+      expect(value.textContent).toBe("next");
+      expect(firstProjection.textContent).toBe("[landed][next][next]");
+      expect(secondProjection.textContent).toBe("{landed}{next}{next}");
+    }
+
     expect(receiverApi.readerAcks).toStrictEqual([2, 3]);
     expect(receiverApi.readerRequests).toStrictEqual([{ input: "room", after: 1 }]);
     expect(receiverApi.feedOpenAfter).toStrictEqual([1]);
@@ -3552,6 +3762,19 @@ async function runOrdinaryGeneratedFeedMetadataOwner(): Promise<void> {
       ).toBe(true);
 
     expect(receiverApi.readerUses.every((use) => use.reader === issuedReader)).toBe(true);
+    expect(receiverApi.readerAcks).toStrictEqual([2, 3]);
+    expect(receiverApi.readerReleases).toStrictEqual(["room"]);
+    expect(receiverApi.readerUses.filter((entry) => entry.phase === "release")).toHaveLength(1);
+    expect(receiverApi.feedOpenAfter).toStrictEqual([1]);
+
+    if (refused) {
+      expect(deliveryErrors).toHaveLength(2);
+      expect(deliveryErrors[0]).toBe(receiverApi.deliveryFailure);
+      expect(deliveryErrors[1]).toBe(receiverApi.deliveryFailure);
+      expect(receiverApi.reported).toHaveLength(1);
+      expect(receiverApi.reported[0]).toBe(reportingError);
+    }
+
     applications.splice(applications.indexOf(application), 1);
   } catch (error) {
     primaryError = error;
@@ -3571,6 +3794,7 @@ async function runOrdinaryGeneratedFeedMetadataOwner(): Promise<void> {
         apiModule.releaseFirstEvent();
         apiModule.releaseSecondEvent();
         apiModule.releaseRepeat();
+        apiModule.requestFourth();
         apiModule.releaseReaderGate();
         apiModule.releaseReaderReleaseGate();
         apiModule.releaseFeedTail();

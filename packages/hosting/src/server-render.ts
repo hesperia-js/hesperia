@@ -1247,7 +1247,7 @@ export async function renderBufferedServer(
     signal?.throwIfAborted();
     session.owner.assertActive();
     sources.recheck();
-    projectServerMetadataHead(session, rendered);
+    projectServerMetadataHead(session, rendered, sources);
     sources.recheck();
     // Discovery leaves physical ranges unissued. Capture and delivery share this settled layout.
     const layout = prepareServerStructuralOutput(rendered);
