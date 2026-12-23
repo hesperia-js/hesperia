@@ -10,6 +10,7 @@ import {
 import {
   admitResumeComponentSourceUses,
   componentResumeDescriptor,
+  hasRegisteredRenderedArrayAlias,
   runStructuralResumeFrame,
   readStructuralSiteBinding,
   restoreStructuralComponentOccurrence,
@@ -38,6 +39,7 @@ import {
   prepareResumeSourcePopulationCheck,
   prepareCandidateLogicalCellPublication,
   assertPreparedSourceCapturesBound,
+  readResumeCapture,
   withResumeSourceCandidate,
   resumeNodeKey,
   setResumeIdentity,
@@ -796,9 +798,110 @@ interface RegisteredAsyncBoundaryClaimV1 {
 
 const claims = new WeakMap<RuntimeContext, ResumeClaim>();
 const activeAsyncBoundaryClaims = new WeakMap<RuntimeContext, ResumeClaim>();
+const activeResumeRecords = new WeakMap<
+  Owner,
+  {
+    readonly claim: ResumeClaim;
+    readonly record: ComponentResumeRecord;
+    readonly descriptor: ComponentResumeDescriptor;
+    readonly registered: ComponentResumeDescriptor | undefined;
+  }
+>();
 
 function claimFault(message: string): never {
   throw new RenderFault("resume-claim", message);
+}
+
+/** @internal Rejoin a captured array only after its exact native elements have been claimed. */
+export function rejoinCapturedRenderedArray(
+  owner: Owner,
+  record: ComponentResumeRecord,
+  continuationId: string,
+  captureId: string,
+  definition: Function,
+  captured: unknown,
+  reconstructed: readonly Element[],
+  occurrences: readonly string[],
+): readonly Element[] {
+  owner.assertActive();
+  const active = activeResumeRecords.get(owner);
+  const claim = claims.get(owner.context);
+
+  if (!active || !claim || active.claim !== claim || active.record !== record)
+    return claimFault("A rendered array has no exact active capture and continuation");
+
+  // The trusted generated callback closes over its original declaration. Another
+  // registration can copy its ID, callback and manifest, but cannot change that binding.
+  if (!active.descriptor.definition || !active.registered?.definition)
+    return claimFault("A rendered array has no exact active capture and continuation");
+
+  if (
+    typeof definition !== "function" ||
+    active.descriptor.definition !== definition ||
+    active.registered.definition !== definition
+  )
+    return claimFault("A rendered array belongs to a different compiled declaration");
+
+  const matches = record.captures.filter((capture) => capture.id === captureId);
+
+  if (
+    record.owner !== owner.identity ||
+    active.descriptor.componentId !== record.componentId ||
+    active.registered.componentId !== record.componentId ||
+    active.registered.resume !== active.descriptor.resume ||
+    record.continuationId !== continuationId ||
+    !Array.isArray(occurrences) ||
+    !hasRegisteredRenderedArrayAlias(
+      active.descriptor.definition,
+      active.descriptor.componentId,
+      active.descriptor.resume,
+      continuationId,
+      captureId,
+      occurrences,
+    ) ||
+    matches.length !== 1 ||
+    matches[0]!.kind !== "value" ||
+    matches[0]!.binding !== undefined ||
+    matches[0]!.mappedProps !== undefined ||
+    matches[0]!.sourceSlot !== undefined ||
+    matches[0]!.sourceUseId !== undefined ||
+    matches[0]!.sourceUseAlias !== undefined ||
+    !Object.is(readResumeCapture(owner, record, captureId), captured) ||
+    !Array.isArray(captured) ||
+    !Array.isArray(reconstructed) ||
+    !occurrences.length ||
+    captured.length !== occurrences.length ||
+    reconstructed.length !== occurrences.length ||
+    new Set(occurrences).size !== occurrences.length
+  )
+    return claimFault("A rendered array has no exact active capture and continuation");
+
+  for (let index = 0; index < occurrences.length; index++) {
+    const occurrence = occurrences[index];
+    const descriptor = Object.getOwnPropertyDescriptor(captured, String(index));
+    const node =
+      typeof occurrence === "string"
+        ? claim.elements.get(resumeNodeKey(owner, occurrence))
+        : undefined;
+
+    if (
+      !occurrence ||
+      !descriptor ||
+      !("value" in descriptor) ||
+      !node ||
+      !claim.claimed.has(node) ||
+      reconstructed[index] !== node ||
+      descriptor.value !== node
+    )
+      return claimFault("A rendered array does not contain its exact claimed elements");
+  }
+
+  owner.assertActive();
+
+  if (activeResumeRecords.get(owner) !== active || claims.get(owner.context) !== claim)
+    return claimFault("A rendered array lost its active claim");
+
+  return captured;
 }
 
 function indexClaim(
@@ -3019,6 +3122,14 @@ function prepareResumeTreeCore(
 
       if (!descriptor) return claimFault("A required component resume descriptor is missing");
       resuming.add(identity);
+      const previousActiveRecord = activeResumeRecords.get(owner);
+
+      activeResumeRecords.set(owner, {
+        claim,
+        record: component,
+        descriptor,
+        registered: definitions.get(component.componentId),
+      });
       let actualOutput: Rendered;
 
       try {
@@ -3026,6 +3137,9 @@ function prepareResumeTreeCore(
           descriptor.resume(owner, component),
         );
       } finally {
+        if (previousActiveRecord) activeResumeRecords.set(owner, previousActiveRecord);
+        else activeResumeRecords.delete(owner);
+
         resuming.delete(identity);
       }
 
