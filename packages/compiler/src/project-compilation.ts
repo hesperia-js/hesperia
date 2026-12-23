@@ -26,6 +26,9 @@ import {
   openVerifiedConfiguredNativeProject,
   snapshotConfiguredNativeDispatch,
   type ConfiguredNativePageDispatch,
+  readWorkerdBindingScope,
+  type NativeModuleBindingReadInput,
+  type CheckedWorkerdBindingScope,
   captureCheckedStaticEntriesBinding,
   checkedStaticEntriesBindingProjection,
   checkedStaticEntriesBindingOrigin,
@@ -61,6 +64,10 @@ import {
 import {
   captureProjectTypingEvidenceModuleOption,
   deferProjectTypingEvidenceCapture,
+  deferredProjectTypingEvidence,
+  retainWorkerdDeferredOwner,
+  retainWorkerdEmissionFork,
+  observeWorkerdFirstProjection,
   hasProjectTypingEvidenceCapture,
   sealProjectTypingEvidence,
 } from "./typing-inputs.ts";
@@ -81,10 +88,13 @@ import {
   type SelectedStyleResolverFacts,
   copyModuleResolutionEdgeV2,
   sameModuleResolutionEdgeV2,
+  type WorkerdPreForkCheckpoint,
+  type WorkerdEnrolledResolverInvocation,
   type CapturedGeneratedAliasOrigin,
   type CapturedModuleSource,
   type CapturedPackageManifest,
   type ModuleResolutionEdge,
+  captureWorkerdPreFork,
   type ModuleResolver,
 } from "./module-resolution.ts";
 import { normalizeFilename } from "./utils.ts";
@@ -126,6 +136,420 @@ export type ProjectCompilationOptions = ProjectCheckingOptions & {
   /** @internal Retain an opaque finalizer for this exact deferred emission. */
   readonly captureDeferredTypingEvidence?: boolean;
 };
+
+declare const workerdEmissionAssociationBrand: unique symbol;
+
+/** @internal Compiler output identities only. Bundle membership is checked by Tooling and Hosting. */
+export interface WorkerdEmissionAssociation {
+  readonly [workerdEmissionAssociationBrand]: true;
+}
+
+export interface WorkerdEmissionSelection {
+  readonly browser: ProjectCompilation;
+  readonly mappedBrowser: ProjectCompilation;
+  readonly prepared: PreparedNativeEmission;
+  readonly edges: readonly PreparedNativeImportEdge[];
+  readonly server: ProjectCompilation;
+  readonly resume: ProjectCompilation;
+}
+
+export type {
+  WorkerdEnrolledResolverInvocation,
+  WorkerdPreForkCheckpoint,
+} from "./module-resolution.ts";
+const emissionResolverOwners = new WeakMap<WorkerdEmissionAssociation, ModuleResolver>();
+
+interface SelectedWorkerdBrowserOutput {
+  readonly resolver: ModuleResolver;
+  readonly raw: ProjectCompilation;
+  readonly rawSnapshot: EmittedCompilationSnapshot;
+  readonly forkCurrent: () => boolean;
+  mapped?: { compilation: ProjectCompilation; snapshot: EmittedCompilationSnapshot };
+}
+const enrolledWorkerdForks = new WeakMap<
+  ModuleResolver,
+  {
+    readonly checkpoint: WorkerdPreForkCheckpoint;
+    readonly invocation: WorkerdEnrolledResolverInvocation;
+    readonly input: NativeModuleBindingReadInput;
+    readonly scope: CheckedWorkerdBindingScope;
+    readonly roots: NativeModuleBindingReadInput["browserRoots"];
+    readonly current: () => boolean;
+  }
+>();
+
+/** @internal Enroll the actual final Tooling body and alias overlay on the original browser resolver. */
+export function forkWorkerdEmissionResolver(
+  input: NativeModuleBindingReadInput,
+  scope: CheckedWorkerdBindingScope,
+  resolver: ModuleResolver,
+  sources: ReadonlyMap<string, string>,
+  aliases: ReadonlyMap<string, string>,
+  projectBodies: readonly {
+    readonly id: string;
+    readonly filename: string;
+    readonly source: string;
+  }[],
+): ModuleResolver | undefined {
+  try {
+    if (checkedSessionModuleResolver(input.browserSession) !== resolver) return undefined;
+    const roots = input.browserRoots;
+    const pair = readWorkerdBindingScope(input, scope);
+
+    if (
+      !pair ||
+      input.browserRoots !== roots ||
+      checkedSessionModuleResolver(input.browserSession) !== resolver
+    )
+      return undefined;
+
+    const checkedRoots = Object.freeze(
+      pair.roots.map(({ filename, sourceDigest }) =>
+        Object.freeze({ filename, digest: sourceDigest }),
+      ),
+    );
+    const before = captureWorkerdPreFork(resolver, checkedRoots);
+
+    if (!before) return undefined;
+    const observed: { roots?: WorkerdEnrolledResolverInvocation["checkedRoots"] } = {};
+    const fork = before.enroll(sources, aliases, projectBodies, () => {
+      const evidence = input.browserRoots === roots && readWorkerdBindingScope(input, scope);
+
+      if (
+        !evidence ||
+        checkedSessionModuleResolver(input.browserSession) !== resolver ||
+        !before.current() ||
+        evidence.roots.length !== checkedRoots.length ||
+        !evidence.roots.every(
+          ({ filename, sourceDigest }, i) =>
+            filename === checkedRoots[i]!.filename && sourceDigest === checkedRoots[i]!.digest,
+        )
+      )
+        return false;
+
+      observed.roots = Object.freeze(
+        evidence.roots.map(({ filename, sourceDigest }) =>
+          Object.freeze({ filename, digest: sourceDigest }),
+        ),
+      );
+      return true;
+    });
+
+    if (!fork || !before.owns(fork.resolver, fork.invocation) || input.browserRoots !== roots)
+      return undefined;
+
+    const current = () => fork.current() && before.current();
+
+    if (!current()) return undefined;
+    if (!observed.roots) return undefined;
+    const invocation = Object.freeze({ ...fork.invocation, checkedRoots: observed.roots });
+
+    enrolledWorkerdForks.set(fork.resolver, {
+      input,
+      scope,
+      roots,
+      current,
+      invocation,
+      checkpoint: before.checkpoint,
+    });
+    return fork.resolver;
+  } catch {
+    return undefined;
+  }
+}
+
+const workerdBrowserOutputs = new WeakMap<
+  CheckedWorkerdBindingScope,
+  SelectedWorkerdBrowserOutput
+>();
+const workerdEmissionReads = new WeakMap<
+  WorkerdEmissionAssociation,
+  (
+    scope: CheckedWorkerdBindingScope,
+    roots: NativeModuleBindingReadInput["browserRoots"],
+    selected: WorkerdEmissionSelection,
+  ) => boolean
+>();
+
+/** @internal Use for both ordinary and styled emission when a live paired scope was issued. */
+export function emitWorkerdScopedBrowser(
+  input: NativeModuleBindingReadInput,
+  scope: CheckedWorkerdBindingScope,
+  options: ProjectCompilationOptions,
+): ProjectCompilation {
+  workerdBrowserOutputs.delete(scope);
+
+  if (
+    !readWorkerdBindingScope(input, scope) ||
+    options.browserTarget !== true ||
+    options.renderTarget !== undefined
+  )
+    throw new TypeError("The original Workerd browser checking scope is unavailable");
+
+  const resolver = options.resolution;
+
+  if (!resolver) throw new TypeError("Missing scoped Workerd emitter resolver");
+  const enrollment = enrolledWorkerdForks.get(resolver);
+  const retained = retainWorkerdEmissionFork(input.browserSession, resolver);
+  const forkCurrent = () =>
+    !!retained &&
+    enrollment?.scope === scope &&
+    enrollment.input === input &&
+    enrollment.roots === input.browserRoots &&
+    enrollment.current() &&
+    retained();
+
+  if (!forkCurrent())
+    throw new TypeError("The final browser emitter has an unproved resolver population");
+
+  const raw = emitCheckingSession(input.browserSession, {
+    ...options,
+    resolution: resolver,
+    deferTypingEvidenceCapture: true,
+    captureDeferredTypingEvidence: true,
+  });
+
+  if (!deferredProjectTypingEvidence(raw) || !readWorkerdBindingScope(input, scope))
+    throw new TypeError("The Workerd browser emission lost its original checking scope");
+
+  const rawSnapshot = captureWorkerdOutput(raw);
+
+  if (!rawSnapshot || !forkCurrent()) throw new TypeError("Unretained Workerd browser output");
+  const selected: SelectedWorkerdBrowserOutput = { raw, rawSnapshot, forkCurrent, resolver };
+
+  observeWorkerdFirstProjection(raw, (mapped) => {
+    const snapshot = captureWorkerdOutput(mapped);
+
+    if (snapshot) selected.mapped = { compilation: mapped, snapshot };
+  });
+  workerdBrowserOutputs.set(scope, selected);
+  return raw;
+}
+
+/** @internal Seal once the selected browser projection and both native emissions exist, before typing finalization. */
+export function captureWorkerdEmissionAssociation(
+  input: NativeModuleBindingReadInput,
+  scope: CheckedWorkerdBindingScope,
+  selected: WorkerdEmissionSelection,
+): WorkerdEmissionAssociation | undefined {
+  try {
+    const { browser, mappedBrowser, prepared, edges, server, resume } = selected;
+    const rawSelection = workerdBrowserOutputs.get(scope);
+    const native = preparedNativeEmissions.get(prepared);
+    const evidence = readWorkerdBindingScope(input, scope);
+    const pair = checkedRenderPair(server, resume);
+
+    if (
+      !evidence ||
+      !native ||
+      native.session !== input.nativeSession ||
+      native.edges !== edges ||
+      native.completedCompilation !== server ||
+      native.completedResumeCompilation !== resume ||
+      !native.resumeExpectation ||
+      !native.capturedResolution ||
+      capturedNativeEmissionResolution(server) !== native.capturedResolution ||
+      rawSelection?.raw !== browser ||
+      rawSelection.mapped?.compilation !== mappedBrowser ||
+      !rawSelection.forkCurrent() ||
+      !pair
+    )
+      return undefined;
+
+    assertPreparedNativeRenderPair(prepared, server, resume, native.resumeExpectation);
+    const browserCurrent = retainWorkerdDeferredOwner(input.browserSession, browser, mappedBrowser);
+    const nativeCurrent = retainWorkerdDeferredOwner(input.nativeSession, resume);
+
+    if (!browserCurrent || !nativeCurrent) return undefined;
+
+    for (const root of evidence.roots) {
+      const analysis = input.browserSession.analyses.get(root.filename);
+      const emitted = browser.modules.get(root.filename);
+      const ref = analysis && emitted && readEmittedAnalysisReferenceSource(analysis, emitted);
+      const pairedRoot = pair.modules.find((item) => item.filename === root.filename);
+
+      if (
+        !pairedRoot ||
+        pairedRoot.sourceDigest !== root.sourceDigest ||
+        !ref ||
+        ref.filename !== root.filename ||
+        ref.authoredSource !== root.source ||
+        ref.emittedCode !== emitted?.code
+      )
+        return undefined;
+    }
+
+    const outputs = [browser, mappedBrowser, server, resume];
+    const snapshots = [
+      rawSelection.rawSnapshot,
+      rawSelection.mapped.snapshot,
+      captureWorkerdOutput(server),
+      captureWorkerdOutput(resume),
+    ];
+    const edgesEncoding = checkedDataEncoding(edges, true);
+    const roots = input.browserRoots;
+    const rootEncoding = checkedDataEncoding(roots, true);
+
+    if (
+      snapshots.some(
+        (state, index) =>
+          !state || !capturedNativeEmissionCompilationIntact(outputs[index]!, state),
+      ) ||
+      edgesEncoding === undefined ||
+      rootEncoding === undefined ||
+      readWorkerdBindingScope(input, scope) !== evidence
+    )
+      return undefined;
+
+    const association = Object.freeze({}) as WorkerdEmissionAssociation;
+    const resolution = native.capturedResolution;
+
+    workerdEmissionReads.set(association, (presentedScope, presentedRoots, presented) => {
+      if (
+        presentedScope !== scope ||
+        presentedRoots !== roots ||
+        checkedDataEncoding(roots, true) !== rootEncoding ||
+        presented.browser !== browser ||
+        presented.mappedBrowser !== mappedBrowser ||
+        presented.prepared !== prepared ||
+        presented.edges !== edges ||
+        presented.server !== server ||
+        presented.resume !== resume ||
+        workerdBrowserOutputs.get(scope) !== rawSelection ||
+        !checkedRenderPair(server, resume) ||
+        capturedNativeEmissionResolution(server) !== resolution ||
+        checkedDataEncoding(edges, true) !== edgesEncoding
+      )
+        return false;
+
+      if (
+        !outputs.every((output, index) => {
+          const snapshot = snapshots[index];
+
+          return !!snapshot && capturedNativeEmissionCompilationIntact(output, snapshot);
+        })
+      )
+        return false;
+
+      return browserCurrent() && nativeCurrent() && rawSelection.forkCurrent();
+    });
+    emissionResolverOwners.set(association, rawSelection.resolver);
+    return association;
+  } catch {
+    return undefined;
+  }
+}
+
+/** @internal Read this operation at its original position in the live Tooling invocation history. */
+export function readLiveWorkerdResolverInvocation(
+  input: NativeModuleBindingReadInput,
+  scope: CheckedWorkerdBindingScope,
+  resolver: ModuleResolver,
+): WorkerdEnrolledResolverInvocation | undefined {
+  try {
+    const owner = enrolledWorkerdForks.get(resolver);
+
+    if (
+      !owner ||
+      owner.input !== input ||
+      owner.scope !== scope ||
+      owner.roots !== input.browserRoots ||
+      !readWorkerdBindingScope(input, scope) ||
+      !owner.current()
+    )
+      return undefined;
+
+    return owner.invocation;
+  } catch {
+    return undefined;
+  }
+}
+
+/** @internal Read the same issued row for the actual selected outputs after both sessions retire. */
+export function readEmittedWorkerdResolverInvocation(
+  association: WorkerdEmissionAssociation,
+  scope: CheckedWorkerdBindingScope,
+  roots: NativeModuleBindingReadInput["browserRoots"],
+  output: WorkerdEmissionSelection,
+  resolver: ModuleResolver,
+): WorkerdEnrolledResolverInvocation | undefined {
+  if (
+    emissionResolverOwners.get(association) !== resolver ||
+    !readWorkerdEmissionAssociation(association, scope, roots, output)
+  )
+    return undefined;
+
+  const owner = enrolledWorkerdForks.get(resolver);
+
+  return owner?.scope === scope && owner.roots === roots ? owner.invocation : undefined;
+}
+
+/** @internal Independent pre-enrollment witness for the same live checked selection. */
+export function readLiveWorkerdPreForkCheckpoint(
+  input: NativeModuleBindingReadInput,
+  scope: CheckedWorkerdBindingScope,
+  resolver: ModuleResolver,
+): WorkerdPreForkCheckpoint | undefined {
+  if (!readLiveWorkerdResolverInvocation(input, scope, resolver)) return undefined;
+  return enrolledWorkerdForks.get(resolver)?.checkpoint;
+}
+
+/** @internal Recover the same immutable witness for the selected retired emission. */
+export function readEmittedWorkerdPreForkCheckpoint(
+  association: WorkerdEmissionAssociation,
+  scope: CheckedWorkerdBindingScope,
+  roots: NativeModuleBindingReadInput["browserRoots"],
+  output: WorkerdEmissionSelection,
+  resolver: ModuleResolver,
+): WorkerdPreForkCheckpoint | undefined {
+  if (!readEmittedWorkerdResolverInvocation(association, scope, roots, output, resolver))
+    return undefined;
+
+  return enrolledWorkerdForks.get(resolver)?.checkpoint;
+}
+
+function captureWorkerdOutput(
+  compilation: ProjectCompilation,
+): EmittedCompilationSnapshot | undefined {
+  if (
+    !isPlainOutputModuleMap(compilation.modules) ||
+    hasErrorDiagnostics(compilation.checking.diagnostics) !== false
+  )
+    return undefined;
+
+  const checkingEncoding = checkedDataEncoding(compilation.checking, true);
+
+  if (checkingEncoding === undefined) return undefined;
+  const moduleEntries: EmittedCompilationSnapshot["moduleEntries"][number][] = [];
+
+  for (const [filename, result] of compilation.modules) {
+    const entry = capturedNativeEmissionModuleEntry(filename, result);
+
+    if (!entry) return undefined;
+    moduleEntries.push(entry);
+  }
+
+  return {
+    checking: compilation.checking,
+    checkingEncoding,
+    modules: compilation.modules,
+    moduleEntries,
+  };
+}
+
+/** @internal Recheck the private association after both typing seals and checking-session retirement. */
+export function readWorkerdEmissionAssociation(
+  association: WorkerdEmissionAssociation,
+  scope: CheckedWorkerdBindingScope,
+  roots: NativeModuleBindingReadInput["browserRoots"],
+  selected: WorkerdEmissionSelection,
+): boolean {
+  try {
+    return workerdEmissionReads.get(association)?.(scope, roots, selected) === true;
+  } catch {
+    return false;
+  }
+}
 
 declare const preparedNativeEmissionBrand: unique symbol;
 
@@ -259,8 +683,11 @@ interface PreparedNativeEmissionState {
   staticEntries?: Set<PreparedStaticEntriesCapture>;
 }
 
-interface CapturedNativeEmissionCompilationState {
+interface CapturedNativeEmissionCompilationState extends EmittedCompilationSnapshot {
   readonly resolution: CapturedNativeEmissionResolution;
+}
+
+interface EmittedCompilationSnapshot {
   readonly checking: ProjectCheckingResult;
   readonly modules: ReadonlyMap<string, CompileResult>;
   readonly checkingEncoding: string;
@@ -830,6 +1257,9 @@ export function emitCheckingSession(
     preparedModules,
     options.deferTypingEvidenceCapture === true,
     options.captureDeferredTypingEvidence === true,
+    options.captureDeferredTypingEvidence && options.browserTarget && options.assetAttemptId
+      ? options.resolution
+      : undefined,
   );
 
   if (
@@ -3471,6 +3901,7 @@ function finalizeProjectCompilation(
   modules: Iterable<PreparedNativeModule>,
   deferTypingEvidenceCapture: boolean,
   captureDeferredTypingEvidence = false,
+  managedResolution?: ModuleResolver,
 ): ProjectCompilation {
   const captureTypingEvidence =
     hasProjectTypingEvidenceCapture(session) &&
@@ -3529,7 +3960,13 @@ function finalizeProjectCompilation(
     if (!deferTypingEvidenceCapture)
       sealProjectTypingEvidence(session, checking, result, capturedModuleOptions);
     else if (captureDeferredTypingEvidence)
-      deferProjectTypingEvidenceCapture(session, checking, result, capturedModuleOptions);
+      deferProjectTypingEvidenceCapture(
+        session,
+        checking,
+        result,
+        capturedModuleOptions,
+        managedResolution,
+      );
 
     return result;
   }
@@ -3844,7 +4281,7 @@ function capturedNativeEmissionModuleEntry(
 
 function capturedNativeEmissionCompilationIntact(
   compilation: ProjectCompilation,
-  state: CapturedNativeEmissionCompilationState,
+  state: EmittedCompilationSnapshot,
 ): boolean {
   try {
     const checking = ownDataProperty(compilation, "checking");

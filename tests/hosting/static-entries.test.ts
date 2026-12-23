@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { fileURLToPath } from "node:url";
 import { expect, test } from "bun:test";
 import type {
   ClosedClosureBindingV2,
@@ -64,7 +65,7 @@ function isStaticEntriesProjectPolicyModule(
 
 async function loadStaticEntriesRuntimeModules() {
   const hostingModule = new URL("../../packages/hosting/src/static-entries.ts", import.meta.url);
-  const runtimeSpecifier = import.meta.resolve("hesperia/runtime", hostingModule.href);
+  const runtimeSpecifier = import.meta.resolve("hesperia/runtime", fileURLToPath(hostingModule));
   const runtimeEntry = new URL(runtimeSpecifier);
 
   if (runtimeEntry.protocol !== "file:" || !runtimeEntry.pathname.endsWith("/runtime/index.js"))

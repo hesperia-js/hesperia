@@ -148,6 +148,10 @@ const Conditional: Component = () => {
   return <text>conditional:{count()}</text>;
 };
 
+function positioned(ids: readonly string[]) {
+  return ids.map((id, position) => ({ id, position }));
+}
+
 export function App() {
   fixture.factoryCalls++;
   const order = client.state(["a", "empty", "b"]);
@@ -157,7 +161,7 @@ export function App() {
 
   return <box flexDirection="column">
     <text>START</text>
-    {order().map((id, position) => <Row key={id} id={id} position={position} />)}
+    {positioned(order()).map((row) => <Row key={row.id} id={row.id} position={row.position} />)}
     {visible() ? <Conditional /> : null}
     <text>END</text>
   </box>;

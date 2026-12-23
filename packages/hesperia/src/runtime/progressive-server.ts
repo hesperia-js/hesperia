@@ -1934,7 +1934,7 @@ export function createServerProgressiveController(
         },
         assertQueryReadable(consumer, graph) {
           consumer.assertReadable();
-          const version = graph.resetVersion.get();
+          const version = graph.resetVersion.peek();
           const observed = record.queryVersions.get(graph);
 
           if (observed !== undefined && observed !== version) {
@@ -1961,7 +1961,7 @@ export function createServerProgressiveController(
         kind: QueryReadKind,
       ): void => {
         consumer.assertReadable();
-        const version = graph.resetVersion.get();
+        const version = graph.resetVersion.peek();
         const observed = record.queryVersions.get(graph);
 
         if (observed !== undefined && observed !== version) {

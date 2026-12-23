@@ -1032,7 +1032,11 @@ function serverMetadataElement(
 }
 
 /** @internal Project metadata from the actual selected output before its head/capture is sealed. */
-export function projectServerMetadataHead(session: ServerRenderSession, output: Rendered): void {
+export function projectServerMetadataHead(
+  session: ServerRenderSession,
+  output: Rendered,
+  preparedSources?: PreparedOrdinaryResumeSources,
+): void {
   session.owner.assertActive();
 
   const state = serverSessions.get(session.owner.context);
@@ -1075,7 +1079,7 @@ export function projectServerMetadataHead(session: ServerRenderSession, output: 
   }
 
   const visibleOwners = (): Owner[] => {
-    const inventory = inspectServerOutput(
+    const inventory = discoverServerOutput(
       session.owner,
       output,
       state.progressiveController.registeredBoundaries(),
@@ -1093,14 +1097,44 @@ export function projectServerMetadataHead(session: ServerRenderSession, output: 
 
     return visible;
   };
+  const readMetadata = (visible: Owner[]) => {
+    const resolve = () => resolveMetadataForOwners(session.owner, visible, "server");
+
+    if (preparedSources === undefined) return resolve();
+
+    const preparation = ordinaryResumeSourcePreparations.get(preparedSources);
+
+    if (!preparation || preparation.session !== session || preparation.used)
+      throw new RenderFault("resume-source", "Metadata requires its original source preparation");
+
+    if (!preparation.feedStages.size) return resolve();
+
+    preparation.recheck();
+    const stages = new Set<ActualPositionedFeedStage>();
+    const stops: (() => void)[] = [];
+
+    try {
+      for (const { stage } of preparation.feedStages.values()) {
+        if (stages.has(stage)) continue;
+
+        stages.add(stage);
+        stops.push(stage.beginMetadataRead());
+      }
+
+      return resolve();
+    } finally {
+      for (let i = stops.length - 1; i >= 0; i--) stops[i]!();
+    }
+  };
+
   let visible = visibleOwners();
-  let resolved = resolveMetadataForOwners(session.owner, visible, "server");
+  let resolved = readMetadata(visible);
   let current = visibleOwners();
 
   // An existing error handler can replace actual output while metadata is read.
   while (visible.length !== current.length || visible.some((owner) => !current.includes(owner))) {
     visible = current;
-    resolved = resolveMetadataForOwners(session.owner, visible, "server");
+    resolved = readMetadata(visible);
     current = visibleOwners();
   }
 
@@ -3189,7 +3223,7 @@ export function recordServerStructuralRegion(
   slot: string,
   items: readonly ServerStructuralRegionItemInput[],
   envelope: ServerNode,
-): void {
+): (owner: Owner, instance: ComponentInstance, output: Rendered) => void {
   parent.assertActive();
   owner.assertActive();
 
@@ -3242,6 +3276,7 @@ export function recordServerStructuralRegion(
 
   const keyIds = new Set<string>();
   const ownerIds = new Set<string>();
+  const awaitingCapture = new Map<Owner, ComponentInstance>();
   const sources = items.map((item, index): ServerStructuralRegionSourceItem => {
     const native = readStructuralNativeItem(item.instance);
 
@@ -3278,7 +3313,10 @@ export function recordServerStructuralRegion(
     } else {
       const component = session.records.get(item.owner);
 
-      if (!component || component.owner !== item.owner.identity)
+      // An async factory may reach its generated capture only after its first await.
+      if (!component && item.instance.output instanceof Promise)
+        awaitingCapture.set(item.owner, item.instance);
+      else if (!component || component.owner !== item.owner.identity)
         throw new RenderFault(
           "resume-structure",
           "A component structural item has no actual captured component record",
@@ -3358,6 +3396,36 @@ export function recordServerStructuralRegion(
 
     if (source.projectedEnvelope) serverStructuralRegions.delete(source.projectedEnvelope);
   });
+
+  return (itemOwner, instance, output) => {
+    const pending = awaitingCapture.get(itemOwner);
+
+    if (!pending) return;
+
+    owner.assertActive();
+    itemOwner.assertActive();
+
+    const component = session.records.get(itemOwner);
+    const settled = readServerComponentResult(itemOwner);
+
+    if (
+      pending !== instance ||
+      instance.owner !== itemOwner ||
+      itemOwner.parent !== owner ||
+      serverSessions.get(itemOwner.context) !== session ||
+      serverStructuralRegions.get(envelope) !== source ||
+      !component ||
+      component.owner !== itemOwner.identity ||
+      !settled ||
+      !Object.is(settled.output, output)
+    )
+      throw new RenderFault(
+        "resume-structure",
+        "A component structural item has no actual captured component record",
+      );
+
+    awaitingCapture.delete(itemOwner);
+  };
 }
 
 function assertServerStructuralRenderedOutput(session: ServerSessionState, output: Rendered): void {
@@ -3466,6 +3534,39 @@ function inspectServerOutput(
     readonly descriptor: ServerProgressiveBoundaryDescriptor;
   }[] = serverProgressiveControllerFor(owner).registeredErrorBoundaries(),
 ): ServerOutputInventory {
+  return walkServerOutput("capture", owner, output, descriptors, errorBoundaries);
+}
+
+// Discovery reads the current child arrays, which can still grow as async items settle.
+// Only Hosting's delivery layout may issue physical segments or advance a region revision.
+function discoverServerOutput(
+  owner: Owner,
+  output: Rendered,
+  descriptors: readonly ServerProgressiveBoundaryDescriptor[],
+  errorBoundaries: readonly {
+    readonly descriptor: ServerProgressiveBoundaryDescriptor;
+  }[] = serverProgressiveControllerFor(owner).registeredErrorBoundaries(),
+): Pick<ServerOutputInventory, "boundaryKeys" | "errorBoundaryKeys" | "ownerIds"> {
+  const { boundaryKeys, errorBoundaryKeys, ownerIds } = walkServerOutput(
+    "discover",
+    owner,
+    output,
+    descriptors,
+    errorBoundaries,
+  );
+
+  return { boundaryKeys, errorBoundaryKeys, ownerIds };
+}
+
+function walkServerOutput(
+  phase: "discover" | "capture",
+  owner: Owner,
+  output: Rendered,
+  descriptors: readonly ServerProgressiveBoundaryDescriptor[],
+  errorBoundaries: readonly {
+    readonly descriptor: ServerProgressiveBoundaryDescriptor;
+  }[],
+): ServerOutputInventory {
   const session = serverSessions.get(owner.context);
 
   if (!session)
@@ -3554,7 +3655,11 @@ function inspectServerOutput(
     seen.add(value);
     const reference = serverRenderReference(value);
 
-    if (!reference || reference.response !== session.identity)
+    if (
+      !reference ||
+      reference.response !== session.identity ||
+      serverSessions.get(reference.owner.context) !== session
+    )
       throw new RenderFault(
         "server-progressive",
         "A server output contains a node without response provenance",
@@ -3567,6 +3672,13 @@ function inspectServerOutput(
     if (structural) {
       const binding = readStructuralSiteBinding(structural.site, structural.parent);
       const sourceRecord = session.records.get(structural.sourceOwner);
+      const original = structural.envelope === value;
+      const beforeLayout =
+        phase === "discover" &&
+        original &&
+        structural.revision === 0 &&
+        structural.segments === undefined &&
+        structural.projectedEnvelope === undefined;
 
       if (
         structural.sourceOwner.context !== owner.context ||
@@ -3575,13 +3687,40 @@ function inspectServerOutput(
         !sourceRecord ||
         sourceRecord.componentId !== binding.componentId ||
         !binding.continuationIds.includes(sourceRecord.continuationId) ||
-        !structural.segments?.length ||
-        structural.revision < 1
+        (!beforeLayout && (!structural.segments?.length || structural.revision < 1))
       )
         throw new RenderFault(
           "server-progressive",
           "A reachable structural region has no prepared actual source frame",
         );
+
+      if (phase === "discover") {
+        const envelope = structural.envelope;
+
+        structural.owner.assertActive();
+
+        if (
+          !original ||
+          envelope.type !== "child" ||
+          structural.owner.parent !== structural.parent ||
+          envelope.children.length !== structural.items.length ||
+          !structural.items.every(
+            (item, index) =>
+              item.owner.parent === structural.owner &&
+              Object.is(envelope.children[index], item.output),
+          ) ||
+          (reference.kind === "native"
+            ? reference.owner !== structural.owner
+            : reference.owner !== structural.parent ||
+              reference.slot !== structural.slot ||
+              reference.instances.length !== structural.items.length ||
+              !structural.items.every((item, index) => reference.instances[index] === item.owner))
+        )
+          throw new RenderFault(
+            "server-progressive",
+            "A structural discovery lost its original Host envelope or item",
+          );
+      }
 
       includeOwner(structural.sourceOwner);
       includeOwner(structural.parent);
@@ -3594,6 +3733,7 @@ function inspectServerOutput(
             "A structural item lost its actual component Owner",
           );
 
+        item.owner.assertActive();
         includeOwner(item.owner);
 
         if (item.logicalEnvelope) {
@@ -3615,10 +3755,11 @@ function inspectServerOutput(
         }
       }
 
-      for (const segment of structural.segments) {
-        nativeRangeKeys.add(segment.key);
-        nativeRangeKeys.add(segment.logicalKey);
-      }
+      if (structural.segments)
+        for (const segment of structural.segments) {
+          nativeRangeKeys.add(segment.key);
+          nativeRangeKeys.add(segment.logicalKey);
+        }
     }
 
     const logicalRange = serverLogicalRangeReferences.get(value);
@@ -3845,7 +3986,7 @@ export function reachableServerProgressiveBoundaries(
   output: Rendered,
 ): readonly ServerProgressiveBoundaryDescriptor[] {
   const descriptors = serverProgressiveControllerFor(owner).registeredBoundaries();
-  const inventory = inspectServerOutput(owner, output, descriptors);
+  const inventory = discoverServerOutput(owner, output, descriptors);
 
   return Object.freeze(
     descriptors.filter((descriptor) => inventory.boundaryKeys.has(descriptor.key)),
@@ -3859,7 +4000,7 @@ export function reachableServerProgressiveErrorBoundaries(
 ): readonly ServerProgressiveErrorBoundaryState[] {
   const controller = serverProgressiveControllerFor(owner);
   const registrations = controller.registeredErrorBoundaries();
-  const inventory = inspectServerOutput(
+  const inventory = discoverServerOutput(
     owner,
     output,
     controller.registeredBoundaries(),
@@ -3879,7 +4020,7 @@ export function reachableServerProgressiveBoundaryHosts(
   output: Rendered,
 ): readonly ServerProgressiveBoundaryHost[] {
   const controller = serverProgressiveControllerFor(owner);
-  const inventory = inspectServerOutput(owner, output, controller.registeredBoundaries());
+  const inventory = discoverServerOutput(owner, output, controller.registeredBoundaries());
   const visible = new Set(inventory.boundaryKeys);
 
   return Object.freeze(
@@ -3894,7 +4035,7 @@ export function reachableServerProgressiveAsyncBoundaries(
 ): readonly AsyncBoundaryHostRecordV1[] {
   const controller = serverProgressiveControllerFor(owner);
   const descriptors = controller.registeredBoundaries();
-  const inventory = inspectServerOutput(owner, output, descriptors);
+  const inventory = discoverServerOutput(owner, output, descriptors);
   const visible = new Set(inventory.boundaryKeys);
   const records = new Map(
     controller.asyncBoundaryHostRecords().map((record) => [record.boundary.ownerId, record]),
@@ -5513,7 +5654,11 @@ export function captureResumeBinding(
     ...(provenance?.sourceUseAlias === "channel" ? { sourceKind: "channel" as const } : {}),
     ...(provenance?.sourceUseAlias === "base-feed" ||
     provenance?.sourceUseAlias === "projected-feed"
-      ? { sourceKind: "feed" as const }
+      ? {
+          sourceKind: "feed" as const,
+          sourceOwnerId: issued.owner.identity,
+          sourceConsumerOwnerId: owner.identity,
+        }
       : {}),
   };
 }
@@ -7847,6 +7992,28 @@ interface PageChannelCall {
 }
 
 const pageChannels = new WeakMap<Owner, Map<string, PageChannelCall>>();
+const pageChannelReads = new WeakMap<object, { entry: PageChannelCall; store: object }>();
+
+/** @internal Limit the temporary read scope to Owners with prepared page Channels. */
+export function hasPageChannelCalls(owner: Owner): boolean {
+  return pageChannels.has(owner);
+}
+
+/** @internal Match the exact signal and Store submitted in this ordinary candidate's native cut. */
+export function matchesPageChannelRead(owner: Owner, target: object, store: object): boolean {
+  const read = pageChannelReads.get(target);
+
+  if (!read || read.store !== store) return false;
+  const { entry } = read;
+
+  return (
+    entry.owner === owner &&
+    entry.candidate === sourceCandidatesByOwner.get(owner) &&
+    entry.candidate.kind === "ordinary" &&
+    entry.candidate.owners.get(owner.identity) === owner &&
+    pageChannels.get(owner)?.get(entry.row.useId) === entry
+  );
+}
 const channelRowsByCandidate = new WeakMap<
   object,
   WeakMap<object, ReadonlyMap<string, PageChannelCall>>
@@ -11573,10 +11740,13 @@ async function prepareRequiredTransferResumeAdoptionCore(
 
       rechecks.push(recheck, prepared.recheck);
       channelRoots.push({ owner: creator, use: source.use, value: source.actual });
+      const store = prepared.claim.store;
+
+      if (ordinaryCandidate) pageChannelReads.set(prepared.target, { entry, store });
       channelWrites.push({
         target: prepared.target,
         construction: prepared.construction,
-        value: prepared.claim.store,
+        value: store,
       });
     }
 
@@ -13683,7 +13853,6 @@ function prepareRecordedRequiredTransfer(
         componentId: source.use.component,
         graph: graphs.indexOf(query.graph),
         phase: query.phaseState === "failed" ? ("failed" as const) : ("acquired" as const),
-        ...(phase ? { phaseSlot: phase.slot } : {}),
         hasFailure: query.hasFailure,
         ...(query.hasFailure ? { failure: encode(projectServerError(query.failure)) } : {}),
       };
@@ -13719,13 +13888,14 @@ function prepareRecordedRequiredTransfer(
 
         const row: RequiredResumeCaptureImage["queries"][number] = {
           ...common,
-          ...(first
-            ? { phaseSlot: undefined }
-            : {
+          ...(!first
+            ? {
+                ...(phase ? { phaseSlot: phase.slot } : {}),
                 ...callFields,
                 ...(resultSlot !== undefined ? { resultSlot } : {}),
                 ...(primaryWatch ? { primaryWatch: true as const } : {}),
-              }),
+              }
+            : {}),
           ...(caller ? { callerSlot: witness.slot } : { storeSlot: witness.slot }),
           role: "raw",
         };
@@ -13747,7 +13917,12 @@ function prepareRecordedRequiredTransfer(
         if (primaryWatch)
           throw new RenderFault("resume-source", "A primary raw Watch has no Native caller row");
 
-        first = { ...common, ...callFields, role: "raw" };
+        first = {
+          ...common,
+          ...(phase ? { phaseSlot: phase.slot } : {}),
+          ...callFields,
+          role: "raw",
+        };
         queryRows.push(first);
       }
 
@@ -17330,22 +17505,19 @@ function createComponentRecordSnapshotter(
       }
     } else sourceBackedFeedRecords.delete(record);
 
-    if (sourceRows.length) {
-      if ([...ordinary, ...extra].some((capture) => capture.id === "hesperia:source-calls"))
-        throw new RenderFault("resume-source", "The source-call capture identity conflicts");
-
-      extra.push({ id: "hesperia:source-calls", kind: "value", value: sourceRows });
-    }
-
     if (sourceRows.length || rows.length) {
-      const events: {
-        readonly row: SourceCallSnapshotRow | MetadataResumeSnapshotRow;
-        readonly attempt: (typeof checkedCalls)[number];
-      }[] = [];
+      type Attempt = (typeof checkedCalls)[number];
+      const events: (
+        | {
+            readonly row: SourceCallSnapshotRow | MetadataResumeSnapshotRow;
+            readonly attempt: Attempt;
+          }
+        | { readonly query: ActualResumeSource; readonly attempt: Attempt }
+      )[] = [];
       const addEvent = (
         row: SourceCallSnapshotRow | MetadataResumeSnapshotRow,
         source: ActualResumeSource,
-      ): void => {
+      ): Attempt => {
         const attempts = checkedCalls.filter(
           (call) =>
             call.source === source &&
@@ -17367,6 +17539,7 @@ function createComponentRecordSnapshotter(
           );
 
         events.push({ row, attempt: attempts[0]! });
+        return attempts[0]!;
       };
 
       for (const pending of pendingSources.values()) {
@@ -17408,6 +17581,8 @@ function createComponentRecordSnapshotter(
         }
       }
 
+      const representedQueries = new Set<ActualResumeSource>();
+
       for (const [value, row] of bySource) {
         const source = readActualResumeSource(actual.context, value);
         const metadata = readMetadataSourceCall(actual, value);
@@ -17415,7 +17590,69 @@ function createComponentRecordSnapshotter(
         if (!source || source.owner !== actual || metadata.registration.receipt !== source.reactive)
           throw new RenderFault("metadata-source", "A metadata event lost its actual registration");
 
-        addEvent(row, source);
+        const metadataAttempt = addEvent(row, source);
+
+        if (route || !inputs) continue;
+
+        // Awaited Queries are prepared from the ordinary transfer image. They participate in
+        // checked call order but must never issue a second constructor in the replay stream.
+        const observations = metadataSnapshotBindings.get(row);
+
+        for (const [index, binding] of row.bindings.entries()) {
+          const capture =
+            ordinary.find((entry) => entry.id === binding.captureId) ??
+            extra.find((entry) => entry.id === binding.captureId);
+          const issued = capture && capturedAwaitedQueryAliases.get(capture);
+
+          if (!capture || !issued || issued.source.owner !== actual) continue;
+
+          const observed = observations?.[index];
+          const { source: dependency, query, alias } = issued;
+          const facts = query.callFacts;
+          const calls = checkedCalls.filter(
+            (call) => call.source === dependency || call.use === dependency.use,
+          );
+          const attempt = calls[0];
+
+          if (
+            !observed ||
+            observed.bindingId !== binding.bindingId ||
+            observed.value !== issued.accessor ||
+            capture.bindingId !== binding.bindingId ||
+            capture.sourceAliasId !== alias.id ||
+            alias.owner !== actual ||
+            dependency.use.kind !== "query" ||
+            dependency.use.component !== record.componentId ||
+            dependency.use !== query.checkedUse ||
+            dependency.actual !== query.view ||
+            resumeSources.get(query.view) !== dependency ||
+            !facts ||
+            facts.owner !== actual ||
+            facts.sourceRole !== "raw" ||
+            facts.definition !== query.definition ||
+            facts.registration !== query.registration ||
+            dependency.query?.callFacts !== facts ||
+            !inputs.sourceRoots.some(
+              (root) => root.use === dependency.use && root.source === query.view,
+            ) ||
+            calls.length !== 1 ||
+            !attempt ||
+            attempt.source !== dependency ||
+            attempt.use !== dependency.use ||
+            attempt.parentEntered !== undefined ||
+            attempt.failure ||
+            attempt.completed === undefined ||
+            attempt.completed >= metadataAttempt.entered
+          )
+            throw new RenderFault(
+              "resume-source",
+              "An awaited metadata Query lost its original checked call or source root",
+            );
+
+          if (representedQueries.has(dependency)) continue;
+          representedQueries.add(dependency);
+          events.push({ query: dependency, attempt });
+        }
       }
 
       events.sort((left, right) => left.attempt.entered - right.attempt.entered);
@@ -17435,13 +17672,46 @@ function createComponentRecordSnapshotter(
           "A source event stream cannot preserve checked call order",
         );
 
+      const remaining = new Map<object, SourceCallSnapshotRow>();
+      const metadataRows = new Set<object>(rows);
+      const ordered: SourceCallSnapshotRow[] = [];
+
+      for (const row of sourceRows) remaining.set(row, row);
+
+      if (remaining.size !== sourceRows.length || metadataRows.size !== rows.length)
+        throw new RenderFault("resume-source", "A checked call row is repeated");
+
+      for (const event of events) {
+        if (!("row" in event)) continue;
+
+        if (metadataRows.delete(event.row)) continue;
+
+        const call = remaining.get(event.row);
+
+        if (!call)
+          throw new RenderFault("resume-source", "A checked source event has no unique call row");
+
+        remaining.delete(call);
+        ordered.push(call);
+      }
+
+      if (remaining.size || metadataRows.size)
+        throw new RenderFault("resume-source", "A checked call row has no construction event");
+
+      if (ordered.length) {
+        if ([...ordinary, ...extra].some((capture) => capture.id === "hesperia:source-calls"))
+          throw new RenderFault("resume-source", "The source-call capture identity conflicts");
+
+        extra.push({ id: "hesperia:source-calls", kind: "value", value: ordered });
+      }
+
       if ([...ordinary, ...extra].some((capture) => capture.id === "hesperia:source-events"))
         throw new RenderFault("resume-source", "The source event capture identity conflicts");
 
       extra.push({
         id: "hesperia:source-events",
         kind: "value",
-        value: events.map((event) => event.row),
+        value: events.flatMap((event) => ("row" in event ? [event.row] : [])),
       });
     }
 
@@ -18128,7 +18398,10 @@ function beginOrdinaryResumeSourcePreparation(session: ServerRenderSession): {
     use: source.use,
     value: source.actual,
   }));
-  const sourceGuard = prepareCheckedResumeSourceGuard(session.owner, guardRoots);
+  const sourceGuard = prepareCheckedResumeSourceGuard(session.owner, guardRoots, {
+    preparations: feedPreparations,
+    stages: feedStages,
+  });
   const recordSnapshot = records;
 
   const recheck = (): void => {

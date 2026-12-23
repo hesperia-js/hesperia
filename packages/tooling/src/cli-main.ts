@@ -4,6 +4,18 @@ import { validateCommandArguments } from "./cli-arguments.ts";
 import { prepareBuild, ProjectError, writeBuild } from "./project.ts";
 import { devProject, previewProject, type ProjectServer } from "./server.ts";
 
+function reportInstalledWorkerdBuildPhase(
+  phase: "prepare-entered" | "prepare-returned" | "write-entered" | "write-returned",
+): void {
+  try {
+    console.error(
+      `HESPERIA_WORKERD_BUILD_R40_V1 ${phase} ${process.pid} ${Math.trunc(performance.now())}`,
+    );
+  } catch {
+    // A failed observation must preserve the build outcome.
+  }
+}
+
 function reportDiagnostics(items: readonly { filename?: string; code: string; message: string }[]) {
   for (const item of items) {
     const prefix = item.filename === undefined ? "" : `${item.filename}: `;
@@ -144,11 +156,22 @@ const commands = defineCommand({
       meta: { description: "Build the current browser application" },
       run: async () => {
         const root = process.cwd();
+        const reportPhase =
+          process.env.HESPERIA_INSTALLED_WORKERD_BUILD_TRACE === "r40-v1"
+            ? reportInstalledWorkerdBuildPhase
+            : undefined;
+
+        reportPhase?.("prepare-entered");
         const prepared = await prepareBuild(root);
 
+        reportPhase?.("prepare-returned");
         reportDiagnostics(prepared.diagnostics);
 
-        console.log(`Built browser application in ${await writeBuild(root, prepared)}`);
+        reportPhase?.("write-entered");
+        const output = await writeBuild(root, prepared);
+
+        reportPhase?.("write-returned");
+        console.log(`Built browser application in ${output}`);
       },
     }),
     dev: defineCommand({

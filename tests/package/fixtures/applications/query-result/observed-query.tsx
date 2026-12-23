@@ -33,13 +33,52 @@ export default async function ObservedQuery() {
       <button
         id="q15-watch-repeat"
         on:click={() => {
-          const source = view.source;
+          const before = {
+            providerCalls: providerCalls.count,
+            schemaCalls: schemaCalls.count,
+            starts: watchState.starts,
+            stops: watchState.stops,
+            receiver: watchState.receiver !== undefined,
+          };
+          let stage = "entered";
+          let original: Parameters<typeof repeatWatch>[0];
+          let sameRaw: boolean | undefined;
+          let failure: unknown;
 
-          if (!source) throw new Error("Missing adopted Query source");
-          const original = source.value.peek();
+          try {
+            const source = view.source;
 
-          repeatWatch(original);
-          if (source.value.peek() !== original) throw new Error("The raw value changed");
+            if (!source) throw new Error("Missing adopted Query source");
+            original = source.value.peek();
+
+            stage = "notifying";
+            repeatWatch(original);
+            stage = "notify-returned";
+            sameRaw = source.value.peek() === original;
+            if (!sameRaw) throw new Error("The raw value changed");
+          } catch (cause) {
+            failure = cause;
+            throw cause;
+          } finally {
+            try {
+              const raw = original && Object.getOwnPropertyDescriptor(original, "value")?.value;
+
+              console.debug(
+                "Q15_WATCH_REPEAT_HANDLER " +
+                  JSON.stringify({
+                    stage,
+                    raw: typeof raw === "string" ? raw.slice(0, 80) : null,
+                    sameRaw,
+                    before,
+                    schemaCalls: schemaCalls.count,
+                    providerCalls: providerCalls.count,
+                    failure: failure instanceof Error ? failure.message.slice(0, 200) : undefined,
+                  }),
+              );
+            } catch {
+              // A diagnostic must never change the handler's outcome.
+            }
+          }
         }}
       >
         Repeat the original Watch value

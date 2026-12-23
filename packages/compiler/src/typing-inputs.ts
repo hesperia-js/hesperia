@@ -48,7 +48,7 @@ import {
   type ChannelProjectDefaults,
   type CompiledProjectPolicy,
 } from "hesperia/runtime";
-import { encodeCanonicalModule, type CanonicalModule } from "./ir.ts";
+import { encodeCanonicalCheckingInput, type CanonicalModule } from "./ir.ts";
 import { checkingViewNativeMarkupCapture } from "./checking-view.ts";
 import { normalizeFilename as normalizePath } from "./utils.ts";
 import { compatibleStateSiteCapture } from "./compatible-state-sites.ts";
@@ -66,7 +66,7 @@ import {
   type CapturedModuleSource,
   type CapturedPackageManifest,
   type ModuleResolutionEdge,
-  type ModuleResolver,
+  ModuleResolver,
 } from "./module-resolution.ts";
 import {
   isIdentifier,
@@ -1954,6 +1954,16 @@ export class TypingHostObservationRecorder {
     this.#closed = true;
   }
 
+  ownsClosedObservations(observations: readonly TypingHostObservation[]): boolean {
+    return (
+      this.#closed &&
+      !this.#delegated &&
+      !this.#lateObservation &&
+      observations.length === this.#observations.length &&
+      observations.every((row, index) => row === this.#observations[index])
+    );
+  }
+
   snapshot(): {
     readonly observations: readonly TypingHostObservation[];
     readonly delegated: boolean;
@@ -3472,6 +3482,7 @@ function nativeMarkupModuleOptionsMatch(
 }
 
 interface DeferredProjectTypingEvidenceState {
+  readonly managedResolution?: ModuleResolver;
   readonly handle: DeferredProjectTypingEvidence;
   readonly session: CheckingSession;
   readonly sessionState: CheckingSessionTypingState;
@@ -3542,6 +3553,8 @@ type FailedTypingState = Omit<CheckingSessionTypingState, "origin"> & {
 const failedTypingState = new WeakMap<CheckingSession, FailedTypingState>();
 const sessionTypingState = new WeakMap<CheckingSession, CheckingSessionTypingState>();
 const compilationTypingBinding = new WeakMap<ProjectCompilation, CompilationBinding>();
+// Only the original deferred output can carry its exact generated-source resolver.
+const managedEmissionResolvers = new WeakMap<ProjectCompilation, ModuleResolver>();
 const deferredProjectTypingEvidenceByCompilation = new WeakMap<
   ProjectCompilation,
   DeferredProjectTypingEvidenceState
@@ -3951,6 +3964,25 @@ function refreshFinalEnvironment(
     nativeExecutableIdentity: executableIdentity,
     gaps: Object.freeze([...gaps].sort()),
   });
+}
+
+/** @internal Final input and recorder check after both role-specific resolver rechecks. */
+export function ownsFinalBindingInputs(
+  session: CheckingSession,
+  project: Project,
+  environment: TypingInputEnvironment,
+  rows: ProjectCheckingResult["checkingInputs"],
+): boolean {
+  const state = sessionTypingState.get(session);
+
+  return (
+    state !== undefined &&
+    !state.isDisposed() &&
+    state.project === project &&
+    state.environment === environment &&
+    state.checkingInputs.ownsCaptured(rows) &&
+    state.host.ownsClosedObservations(environment.host.observations)
+  );
 }
 
 function refreshClosedHostEnvironment(
@@ -4383,6 +4415,7 @@ export function deferProjectTypingEvidenceCapture(
   checking: ProjectCheckingResult,
   compilation: ProjectCompilation,
   moduleOptions: readonly DeferredEmissionModuleOptions[],
+  managedResolution?: ModuleResolver,
 ): DeferredProjectTypingEvidence | undefined {
   try {
     const state = sessionTypingState.get(session);
@@ -4421,6 +4454,7 @@ export function deferProjectTypingEvidenceCapture(
       ),
     );
     const deferred: DeferredProjectTypingEvidenceState = {
+      ...(managedResolution ? { managedResolution } : {}),
       handle,
       session,
       sessionState: state,
@@ -4484,7 +4518,30 @@ export function finalizeDeferredProjectTypingEvidence(
 
     if (!issuedProjectTypingEvidence(deferred.compilation)) return false;
 
-    return registerMappedProjectCompilation(deferred.compilation, mapped);
+    if (!registerMappedProjectCompilation(deferred.compilation, mapped)) return false;
+
+    const { managedResolution, moduleOptions, sessionState } = deferred;
+    const original = sessionState.resolver;
+    const attempt = moduleOptions[0]?.options.assetAttemptId;
+
+    if (
+      original &&
+      managedResolution &&
+      managedResolution !== original &&
+      managedResolution.mode === "development" &&
+      original.mode === "development" &&
+      ModuleResolver.prototype.preservesGeneratedForkOf.call(managedResolution, original) &&
+      attempt &&
+      moduleOptions.every(
+        ({ options, resolver }) =>
+          options.browserTarget === true &&
+          options.assetAttemptId === attempt &&
+          resolver === original,
+      )
+    )
+      managedEmissionResolvers.set(deferred.compilation, managedResolution);
+
+    return true;
   } catch {
     return false;
   }
@@ -4513,8 +4570,9 @@ function deferredProjectTypingEvidenceIntact(
     compilation.modules !== deferred.modules ||
     fingerprintCheckingResult(compilation.checking) !== deferred.checkingFingerprint ||
     compilation.modules.size !== deferred.moduleOutputs.length ||
+    // Declaration-only inputs remain checked but have no executable emission options.
     !nativeMarkupModuleOptionsMatch(
-      deferred.sessionState.modules,
+      deferred.sessionState.analysisEntries,
       compilation,
       deferred.moduleOptions,
     )
@@ -5000,18 +5058,59 @@ export function issuedProjectTypingEvidence(
 export function readBrowserCompilationResolution(
   compilation: ProjectCompilation,
   expectedResolver: ModuleResolver,
+  expectedAttempt?: string,
 ): BrowserCompilationResolutionSnapshot | undefined {
+  const result = inspectBrowserCompilationResolution(
+    compilation,
+    expectedResolver,
+    expectedAttempt,
+  );
+
+  return typeof result === "string" ? undefined : result;
+}
+
+/** @internal Explain a refusal from the same read without rerunning resolver observations. */
+export function inspectBrowserCompilationResolution(
+  compilation: ProjectCompilation,
+  expectedResolver: ModuleResolver,
+  expectedAttempt?: string,
+): BrowserCompilationResolutionSnapshot | string {
   try {
     const evidence = issuedProjectTypingEvidenceUnchecked(compilation);
     const binding = compilationTypingBinding.get(compilation);
 
+    if (!binding) {
+      const deferred = deferredProjectTypingEvidenceByCompilation.get(compilation);
+
+      if (!deferred) return "unregistered emission";
+      if (!deferred.mapped) return "missing mapped projection";
+
+      return deferred.consumed ? "typing seal refused" : "pending typing seal";
+    }
+
+    if (!evidence) return "stale typing evidence";
+    if (!binding.resolver) return "missing checking resolver";
+
+    if (binding.resolver !== expectedResolver) {
+      if (managedEmissionResolvers.get(compilation) !== expectedResolver)
+        return "unregistered generated resolver";
+
+      if (
+        !ModuleResolver.prototype.preservesGeneratedForkOf.call(expectedResolver, binding.resolver)
+      )
+        return "generated resolver ancestry";
+    }
+
+    if (!binding.resolutionConditions?.includes("browser")) return "missing browser conditions";
+
     if (
-      !evidence ||
-      !binding ||
-      !binding.resolver ||
-      binding.resolver !== expectedResolver ||
-      !binding.resolutionConditions ||
-      !binding.resolutionConditions.includes("browser") ||
+      expectedAttempt !== undefined &&
+      (!binding.moduleOptions.length ||
+        binding.moduleOptions.some(({ options }) => options.assetAttemptId !== expectedAttempt))
+    )
+      return "different emission attempt";
+
+    if (
       binding.moduleOptions.length !== compilation.modules.size ||
       !sameOwnKeys(
         [...compilation.modules.keys()],
@@ -5019,10 +5118,10 @@ export function readBrowserCompilationResolution(
       ) ||
       binding.moduleOptions.some(
         ({ options, resolver: moduleResolver }) =>
-          options.browserTarget !== true || moduleResolver !== expectedResolver,
+          options.browserTarget !== true || moduleResolver !== binding.resolver,
       )
     )
-      return undefined;
+      return "browser module population";
 
     const first = snapshotBrowserCompilationResolution(expectedResolver);
 
@@ -5030,7 +5129,7 @@ export function readBrowserCompilationResolution(
       !sameBrowserStrings(first.conditions, binding.resolutionConditions) ||
       !sameBrowserStrings(first.conditions, expectedResolver.activeConditions)
     )
-      return undefined;
+      return "browser condition drift";
 
     const current = snapshotBrowserCompilationResolution(expectedResolver);
 
@@ -5038,11 +5137,11 @@ export function readBrowserCompilationResolution(
       !sameBrowserCompilationResolution(first, current) ||
       issuedProjectTypingEvidenceUnchecked(compilation) !== evidence
     )
-      return undefined;
+      return "unstable resolution or evidence";
 
     return current;
   } catch {
-    return undefined;
+    return "resolution read failed";
   }
 }
 
@@ -5519,6 +5618,98 @@ function issuedProjectTypingEvidenceUnchecked(
   return binding.evidence;
 }
 
+const firstWorkerdProjection = new WeakMap<
+  ProjectCompilation,
+  (mapped: ProjectCompilation) => void
+>();
+
+/** @internal Observe the first accepted projection of the scoped Compiler emit. */
+export function observeWorkerdFirstProjection(
+  raw: ProjectCompilation,
+  accept: (mapped: ProjectCompilation) => void,
+): void {
+  const deferred = deferredProjectTypingEvidenceByCompilation.get(raw);
+
+  if (!deferred || deferred.consumed || deferred.mapped || firstWorkerdProjection.has(raw))
+    throw new TypeError("Expected a new deferred Workerd emission");
+
+  firstWorkerdProjection.set(raw, accept);
+}
+
+/** @internal Retain only the closed recorder and emission checks required after both sessions retire. */
+export function retainWorkerdDeferredOwner(
+  session: CheckingSession,
+  raw: ProjectCompilation,
+  mapped?: ProjectCompilation,
+): (() => boolean) | undefined {
+  const deferred = deferredProjectTypingEvidenceByCompilation.get(raw);
+
+  if (
+    !deferred ||
+    deferred.consumed ||
+    deferred.session !== session ||
+    !deferredProjectTypingEvidenceIntact(deferred) ||
+    (mapped && (deferred.mapped !== mapped || !isAllowedToolingProjection(raw, mapped)))
+  )
+    return undefined;
+
+  const state = deferred.sessionState;
+  const resolver = state.resolver;
+  const environment = state.environment;
+
+  if (!resolver || !state.host.ownsClosedObservations(environment.host.observations))
+    return undefined;
+
+  const resolution = snapshotBrowserCompilationResolution(resolver);
+  const tables = resolver.retainWorkerdGeneratedTables(resolver);
+
+  if (!tables) return undefined;
+  const { host, isDisposed, checkingInputs } = state;
+  const originalRows = deferred.checking.checkingInputs;
+
+  return () => {
+    if (
+      !deferred.consumed ||
+      !isDisposed() ||
+      !tables() ||
+      checkingInputs.hasConflicts ||
+      checkingInputs.hasIncompleteObservations ||
+      !checkingInputs.ownsCaptured(originalRows) ||
+      !host.ownsClosedObservations(environment.host.observations) ||
+      !sameBrowserCompilationResolution(resolution, snapshotBrowserCompilationResolution(resolver))
+    )
+      return false;
+
+    const evidence = issuedProjectTypingEvidence(raw);
+
+    return (
+      !!evidence &&
+      (!mapped || issuedProjectTypingEvidence(mapped) === evidence) &&
+      host.ownsClosedObservations(environment.host.observations)
+    );
+  };
+}
+
+/** @internal An immediate fork is useful only when its selected population still agrees. */
+export function retainWorkerdEmissionFork(
+  session: CheckingSession,
+  fork: ModuleResolver | undefined,
+): (() => boolean) | undefined {
+  const origin = sessionTypingState.get(session)?.resolver;
+
+  if (!origin || !fork || !fork.preservesGeneratedForkOf(origin)) return undefined;
+  const baseline = snapshotBrowserCompilationResolution(origin);
+  const tables = fork.retainWorkerdGeneratedTables(origin);
+
+  if (!tables) return undefined;
+  const current = () =>
+    tables() &&
+    sameBrowserCompilationResolution(baseline, snapshotBrowserCompilationResolution(origin)) &&
+    sameBrowserCompilationResolution(baseline, snapshotBrowserCompilationResolution(fork));
+
+  return current() ? current : undefined;
+}
+
 /** Carry an issued cohort only across Tooling's validated diagnostic/source-map projection. */
 export function registerMappedProjectCompilation(
   source: ProjectCompilation,
@@ -5549,7 +5740,14 @@ function registerMappedProjectCompilationUnchecked(
     )
       return false;
 
+    const accept = firstWorkerdProjection.get(source);
+
     deferred.mapped = mapped;
+
+    if (accept) {
+      firstWorkerdProjection.delete(source);
+      accept(mapped);
+    }
 
     return true;
   }
@@ -6232,7 +6430,7 @@ function sameOwnKeys(left: readonly PropertyKey[], right: readonly PropertyKey[]
 }
 
 function digestCanonicalModule(module: CanonicalModule): string {
-  return sourceDigest(encodeCanonicalModule(module));
+  return sourceDigest(encodeCanonicalCheckingInput(module));
 }
 
 function moduleAnalysisFingerprint(analysis: ModuleAnalysis): string {

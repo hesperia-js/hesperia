@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { editorInProjectProcess } from "@hesperia/tooling/project-service";
+import { afterEach, expect, test } from "bun:test";
 import { PassThrough } from "node:stream";
 import { existsSync, watch } from "node:fs";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
@@ -6,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
+  CancellationToken,
   createConnection,
   createProtocolConnection,
   HoverRequest,
@@ -19,46 +21,219 @@ import {
 import { startLanguageServer } from "../../packages/language-server/src/server.ts";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "../tooling/fixture-dependencies.ts";
 
-test("language server reloads TypeScript configuration without restart", async () => {
-  const root = await mkdtemp(join(tmpdir(), "hesperia-editor-config-"));
+const refreshCleanups = new Set<() => Promise<void>>();
+
+afterEach(async () => {
+  const results = await Promise.allSettled([...refreshCleanups].map((cleanup) => cleanup()));
+  const failures = results.flatMap((item) => (item.status === "rejected" ? [item.reason] : []));
+
+  throwRefreshFailures(failures, "Config refresh cleanup failed");
+});
+
+function throwRefreshFailures(failures: unknown[], message: string): void {
+  if (failures.length === 1) throw failures[0];
+
+  if (failures.length > 1) throw new AggregateError(failures, message, { cause: failures[0] });
+}
+
+function createRefreshFixture(root: string) {
   const clientToServer = new PassThrough();
   const serverToClient = new PassThrough();
   const client = createProtocolConnection(serverToClient, clientToServer);
-  const events: string[] = [];
-  const configErrors: string[] = [];
-  const logs: string[] = [];
-
-  client.onNotification("window/logMessage", (event: { message: string }) => {
-    logs.push(event.message);
-  });
-
-  const waiters = new Set<() => void>();
-
-  client.onNotification(PublishDiagnosticsNotification.type, (event) => {
-    events.push(event.uri);
-
-    if (event.uri.endsWith("hesperia.config.ts"))
-      configErrors.push(...event.diagnostics.map((diagnostic) => String(diagnostic.message)));
-
-    for (const notify of waiters) notify();
-  });
-
   const server = createConnection(
     new StreamMessageReader(clientToServer),
     new StreamMessageWriter(serverToClient),
   );
-  const filename = join(root, "app.tsx");
-  const configFilename = join(root, "hesperia.config.ts");
-  const inputFilename = join(root, "extra.txt");
-  const inputDirectory = join(root, "assets");
-  const paletteFilename = join(root, "palette.dat");
-  const source =
-    'import { LABEL } from "hesperia/config/public"; import palette from "./palette.dat" with { type: "palette" }; export default function App() { return <html><head></head><body>{LABEL}{palette}</body></html>; }';
+  const lifetime = new AbortController();
+  const registerShutdown = server.onShutdown.bind(server);
+  let shutdownHandler: Parameters<typeof server.onShutdown>[0] | undefined;
+  let initialized = false;
+  let shutdownTask: Promise<void> | undefined;
+  let closeTask: Promise<void> | undefined;
 
-  const config = (label: string) =>
-    `import { defineConfig } from "@hesperia/tooling"; export default defineConfig({ public: { LABEL: "${label}", SPECIAL: [undefined, Infinity] }, plugins: [{ name: "watch-inputs", importTypes: { palette: async (input) => ({ declaration: { code: "declare const value: string; export default value;", origin: input.importSpan }, browser: { code: "export default " + JSON.stringify(await input.file.blob.text()) + ";", origin: input.importSpan } }) }, transformSource(input) { return { code: input.current, watch: [{ kind: "file", file: ${JSON.stringify(inputFilename)} }, { kind: "directory", dir: ${JSON.stringify(inputDirectory)} }] }; } }] });`;
+  server.onShutdown = (handler) => {
+    shutdownHandler = handler;
+
+    return registerShutdown(handler);
+  };
+
+  async function initialize(): Promise<void> {
+    client.listen();
+
+    await client.sendRequest(InitializeRequest.type, {
+      processId: process.pid,
+      rootUri: pathToFileURL(root).href,
+      capabilities: {},
+    });
+
+    lifetime.signal.throwIfAborted();
+    initialized = true;
+
+    await client.sendNotification("initialized", {});
+  }
+
+  function shutdown(): Promise<void> {
+    shutdownTask ??= (async () => {
+      expect(await client.sendRequest("shutdown")).toBeNull();
+
+      await client.sendNotification("exit");
+    })();
+
+    return shutdownTask;
+  }
+
+  function close(): Promise<void> {
+    closeTask ??= (async () => {
+      const failures: unknown[] = [];
+      let retired = false;
+
+      lifetime.abort();
+
+      try {
+        if (initialized) await shutdown();
+        else await shutdownHandler?.(CancellationToken.None);
+
+        retired = true;
+      } catch (error) {
+        failures.push(error);
+
+        if (initialized && shutdownHandler) {
+          try {
+            await shutdownHandler(CancellationToken.None);
+            retired = true;
+          } catch (cleanup) {
+            if (cleanup !== error) failures.push(cleanup);
+          }
+        }
+      }
+
+      for (const release of [
+        () => client.dispose(),
+        () => server.dispose(),
+        () => clientToServer.destroy(),
+        () => serverToClient.destroy(),
+      ]) {
+        try {
+          release();
+        } catch (error) {
+          failures.push(error);
+        }
+      }
+
+      if (retired) {
+        try {
+          await unlinkFrameworkPackages(root);
+
+          await rm(root, { recursive: true, force: true });
+        } catch (error) {
+          failures.push(error);
+        }
+      }
+
+      throwRefreshFailures(failures, "Config refresh shutdown and cleanup failed");
+    })().finally(() => {
+      refreshCleanups.delete(close);
+    });
+
+    return closeTask;
+  }
+
+  refreshCleanups.add(close);
+
+  return {
+    root,
+    client,
+    server,
+    signal: lifetime.signal,
+    transportOpen: () => !clientToServer.destroyed && !serverToClient.destroyed,
+    initialize,
+    shutdown,
+    close,
+  };
+}
+
+async function withRefreshFixture(
+  run: (fixture: ReturnType<typeof createRefreshFixture>) => Promise<void>,
+): Promise<void> {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-editor-config-"));
+  const fixture = createRefreshFixture(root);
+  const failures: unknown[] = [];
 
   try {
+    await run(fixture);
+  } catch (error) {
+    failures.push(error);
+  }
+
+  try {
+    await fixture.close();
+  } catch (error) {
+    failures.push(error);
+  }
+
+  throwRefreshFailures(failures, "Config refresh case and cleanup failed");
+}
+
+async function waitForWorkerStart(
+  root: string,
+  marker: string,
+  signal: AbortSignal,
+  start: () => Promise<void>,
+): Promise<void> {
+  signal.throwIfAborted();
+
+  const started = Promise.withResolvers<void>();
+  const watcher = watch(root, () => {
+    if (existsSync(marker)) started.resolve(undefined);
+  });
+  const timeout = setTimeout(() => {
+    started.reject(new Error("Editor worker did not start"));
+  }, 10_000);
+  const abort = () => started.reject(signal.reason);
+
+  signal.addEventListener("abort", abort, { once: true });
+
+  try {
+    await Promise.all([started.promise, start()]);
+  } finally {
+    clearTimeout(timeout);
+    signal.removeEventListener("abort", abort);
+    watcher.close();
+  }
+}
+
+test("language server reloads TypeScript configuration without restart", async () => {
+  await withRefreshFixture(async ({ root, client, server, signal, initialize, shutdown }) => {
+    const events: PublishDiagnosticsParams[] = [];
+    const configErrors: string[] = [];
+    const logs: string[] = [];
+
+    client.onNotification("window/logMessage", (event: { message: string }) => {
+      logs.push(event.message);
+    });
+
+    const waiters = new Set<() => void>();
+
+    client.onNotification(PublishDiagnosticsNotification.type, (event) => {
+      events.push(event);
+
+      if (event.uri.endsWith("hesperia.config.ts"))
+        configErrors.push(...event.diagnostics.map((diagnostic) => String(diagnostic.message)));
+
+      for (const notify of waiters) notify();
+    });
+
+    const filename = join(root, "app.tsx");
+    const configFilename = join(root, "hesperia.config.ts");
+    const inputFilename = join(root, "extra.txt");
+    const inputDirectory = join(root, "assets");
+    const paletteFilename = join(root, "palette.dat");
+    const source =
+      'import { LABEL } from "hesperia/config/public"; import palette from "./palette.dat" with { type: "palette" }; export default function App() { return <html><head></head><body>{LABEL}{palette}</body></html>; }';
+
+    const config = (label: string) =>
+      `import { defineConfig } from "@hesperia/tooling"; export default defineConfig({ public: { LABEL: "${label}", SPECIAL: [undefined, Infinity] }, plugins: [{ name: "watch-inputs", importTypes: { palette: async (input) => ({ declaration: { code: "declare const value: string; export default value;", origin: input.importSpan }, browser: { code: "export default " + JSON.stringify(await input.file.blob.text()) + ";", origin: input.importSpan } }) }, transformSource(input) { return { code: input.current, watch: [{ kind: "file", file: ${JSON.stringify(inputFilename)} }, { kind: "directory", dir: ${JSON.stringify(inputDirectory)} }] }; } }] });`;
+
     await linkFrameworkPackages(root);
 
     await mkdir(join(root, "src"));
@@ -75,38 +250,43 @@ test("language server reloads TypeScript configuration without restart", async (
 
     startLanguageServer(server);
 
-    client.listen();
-
-    await client.sendRequest(InitializeRequest.type, {
-      processId: process.pid,
-      rootUri: pathToFileURL(root).href,
-      capabilities: {},
-    });
-
-    await client.sendNotification("initialized", {});
+    await initialize();
 
     const uri = pathToFileURL(filename).href;
+    const configUri = pathToFileURL(configFilename).href;
 
-    function published(count: number): Promise<void> {
+    function published(count: number, ready: () => boolean = () => true): Promise<void> {
       return new Promise((accept, reject) => {
-        const timeout = setTimeout(() => {
+        function retire(): void {
+          clearTimeout(timeout);
+          signal.removeEventListener("abort", closed);
           waiters.delete(check);
+        }
 
-          reject(new Error(`No editor revision ${count}: ${logs.join(" | ")}`));
-        }, 10_000);
+        function closed(): void {
+          retire();
+          reject(signal.reason);
+        }
 
         function check(): void {
-          if (events.filter((item) => item === uri).length < count) return;
+          if (events.filter((event) => event.uri === uri).length < count || !ready()) return;
 
-          clearTimeout(timeout);
-
-          waiters.delete(check);
-
+          retire();
           accept();
         }
 
-        waiters.add(check);
+        const timeout = setTimeout(() => {
+          retire();
+          reject(new Error(`No editor revision ${count}: ${logs.join(" | ")}`));
+        }, 10_000);
 
+        if (signal.aborted) {
+          closed();
+          return;
+        }
+
+        signal.addEventListener("abort", closed, { once: true });
+        waiters.add(check);
         check();
       });
     }
@@ -154,17 +334,35 @@ test("language server reloads TypeScript configuration without restart", async (
 
     await published(4);
 
+    const beforeInvalid = events.length;
+
     await writeFile(configFilename, "export default { public:");
 
     await client.sendNotification("workspace/didChangeWatchedFiles", {
       changes: [{ uri: pathToFileURL(configFilename).href, type: 2 }],
     });
 
-    await published(5);
+    await published(5, () => {
+      const invalid = events.slice(beforeInvalid);
+      const fallback = invalid.findLastIndex(
+        (event) =>
+          event.uri === configUri &&
+          event.diagnostics.some(
+            (item) =>
+              item.code === "HES-CONFIG" &&
+              typeof item.message === "string" &&
+              item.message.includes("last valid project snapshot"),
+          ),
+      );
+
+      return fallback !== -1 && invalid.slice(fallback + 1).some((event) => event.uri === uri);
+    });
 
     expect(configErrors.some((message) => message.includes("last valid project snapshot"))).toBe(
       true,
     );
+
+    const beforeRepair = events.length;
 
     await writeFile(configFilename, config("third"));
 
@@ -172,38 +370,28 @@ test("language server reloads TypeScript configuration without restart", async (
       changes: [{ uri: pathToFileURL(configFilename).href, type: 2 }],
     });
 
-    await published(6);
+    await published(6, () => {
+      const repaired = events.slice(beforeRepair);
+
+      return (
+        repaired.some((event) => event.uri === uri) &&
+        repaired.filter((event) => event.uri === configUri).at(-1)?.diagnostics.length === 0
+      );
+    });
 
     expect(JSON.stringify(await client.sendRequest(HoverRequest.type, request))).toContain("third");
 
     async function startPending(marker: string): Promise<void> {
-      const started = new Promise<void>((accept, reject) => {
-        const watcher = watch(root, () => {
-          if (!existsSync(marker)) return;
+      await waitForWorkerStart(root, marker, signal, async () => {
+        await writeFile(
+          configFilename,
+          `import { defineConfig } from "@hesperia/tooling"; setInterval(() => {}, 3_600_000); export default defineConfig({ plugins: [{ name: "pending", importTypes: { palette: (input) => ({ declaration: { code: "declare const value: string; export default value;", origin: input.importSpan }, browser: { code: "export default 'red';", origin: input.importSpan } }) }, async transformSource() { await Bun.write(${JSON.stringify(marker)}, "started"); await new Promise(() => {}); } }] });`,
+        );
 
-          clearTimeout(timeout);
-
-          watcher.close();
-
-          accept();
+        await client.sendNotification("workspace/didChangeWatchedFiles", {
+          changes: [{ uri: pathToFileURL(configFilename).href, type: 2 }],
         });
-        const timeout = setTimeout(() => {
-          watcher.close();
-
-          reject(new Error("Editor worker did not start"));
-        }, 10_000);
       });
-
-      await writeFile(
-        configFilename,
-        `import { defineConfig } from "@hesperia/tooling"; setInterval(() => {}, 3_600_000); export default defineConfig({ plugins: [{ name: "pending", importTypes: { palette: (input) => ({ declaration: { code: "declare const value: string; export default value;", origin: input.importSpan }, browser: { code: "export default 'red';", origin: input.importSpan } }) }, async transformSource() { await Bun.write(${JSON.stringify(marker)}, "started"); await new Promise(() => {}); } }] });`,
-      );
-
-      await client.sendNotification("workspace/didChangeWatchedFiles", {
-        changes: [{ uri: pathToFileURL(configFilename).href, type: 2 }],
-      });
-
-      await started;
     }
 
     await startPending(join(root, "superseded-worker-started"));
@@ -222,18 +410,71 @@ test("language server reloads TypeScript configuration without restart", async (
 
     await startPending(join(root, "shutdown-worker-started"));
 
-    expect(await client.sendRequest("shutdown")).toBeNull();
+    await shutdown();
+  });
+}, 20_000);
 
-    await client.sendNotification("exit");
-  } finally {
-    client.dispose();
+test("failed config refresh retires the real worker before closing the transport", async () => {
+  const failure = new Error("configuration refresh assertion failed");
+  let fixtureRoot: string | undefined;
+  let retirement:
+    | {
+        errorName: string | undefined;
+        originalAbort: boolean;
+        transportOpen: boolean;
+        rootPresent: boolean;
+      }
+    | undefined;
 
-    server.dispose();
+  await expect(
+    withRefreshFixture(async (fixture) => {
+      const { root, server, signal, initialize } = fixture;
+      const marker = join(root, "failed-test-worker-started");
 
-    await unlinkFrameworkPackages(root);
+      fixtureRoot = root;
 
-    await rm(root, { recursive: true, force: true });
-  }
+      await linkFrameworkPackages(root);
+
+      await writeFile(
+        join(root, "hesperia.config.ts"),
+        [
+          'import { writeFile } from "node:fs/promises";',
+          `await writeFile(${JSON.stringify(marker)}, "started");`,
+          "setInterval(() => {}, 3_600_000);",
+          "await new Promise(() => {});",
+          "export default {};",
+        ].join("\n"),
+      );
+
+      startLanguageServer(server, undefined, undefined, async (...args) => {
+        try {
+          return await editorInProjectProcess(...args);
+        } catch (error) {
+          retirement = {
+            errorName: error instanceof Error ? error.name : undefined,
+            originalAbort: args[2]?.aborted === true && error === args[2].reason,
+            transportOpen: fixture.transportOpen(),
+            rootPresent: existsSync(root),
+          };
+
+          throw error;
+        }
+      });
+
+      await waitForWorkerStart(root, marker, signal, initialize);
+
+      throw failure;
+    }),
+  ).rejects.toBe(failure);
+
+  expect(retirement).toMatchObject({
+    errorName: "AbortError",
+    originalAbort: true,
+    transportOpen: true,
+    rootPresent: true,
+  });
+  expect(fixtureRoot).toBeDefined();
+  expect(existsSync(fixtureRoot!)).toBe(false);
 }, 20_000);
 
 test("an open configuration keeps semantic errors alongside fallback editor service until repaired", async () => {

@@ -14,6 +14,7 @@ import {
 import {
   analyzeCheckedRouteEntries,
   captureCheckedStaticEntriesBinding,
+  captureWorkerdBindingScope,
   analyzeCheckedRouteLoad as analyzeCheckedRouteLoadForMode,
   analyzeCheckedStaticPageDimensions,
   checkProjectModules,
@@ -29,7 +30,10 @@ import {
   compileProjectModules,
   emitCheckingSession,
 } from "../../packages/compiler/src/project-compilation.ts";
-import { ModuleResolver } from "../../packages/compiler/src/module-resolution.ts";
+import {
+  captureWorkerdPreFork,
+  ModuleResolver,
+} from "../../packages/compiler/src/module-resolution.ts";
 import { normalizeFilename } from "../../packages/compiler/src/utils.ts";
 import {
   analyzeCheckedRouteInputs,
@@ -38,6 +42,218 @@ import {
 import { createRouteInputsArtifacts } from "../../packages/tooling/src/route-load-artifact.ts";
 import { requestTypingEvidenceCapture } from "../../packages/compiler/src/typing-inputs.ts";
 import { EditorProject } from "../../packages/language-server/src/project.ts";
+
+test("Workerd enrollment retains original resolver order and refuses changed overlays", () => {
+  const root = process.cwd();
+  const source = "export const first = 1;";
+  const sources = new Map([
+    ["entry.ts", source],
+    ["next.ts", "export const next = 2;"],
+  ]);
+  const resolver = new ModuleResolver(root, sources, "production");
+  const roots = [...sources].map(([filename, text]) => ({
+    filename,
+    digest: "sha256-" + createHash("sha256").update(text).digest("hex"),
+  }));
+  const before = captureWorkerdPreFork(resolver, roots);
+
+  if (!before) throw new Error("Expected a pre-fork resolver checkpoint");
+
+  expect(before.checkpoint.checkedRoots).toStrictEqual(roots);
+  expect(
+    before.enroll(new Map([["entry.ts", "changed"]]), new Map(), [], before.current),
+  ).toBeUndefined();
+
+  const fork = before.enroll(sources, new Map(), [], before.current);
+
+  if (!fork) throw new Error("The original source overlay should be enrolled");
+
+  expect(before.owns(fork.resolver, fork.invocation)).toBe(true);
+  expect(before.owns(resolver, fork.invocation)).toBe(false);
+  expect(fork.current()).toBe(true);
+  sources.delete("entry.ts");
+  sources.set("entry.ts", source);
+  expect(fork.current()).toBe(false);
+});
+
+test("Workerd reuses inherited shell, style and resource aliases without adding emitter inputs", () => {
+  const root = process.cwd();
+  const shell = join(root, "app.tsx");
+  const startup = join(root, ".hesperia", "generated", "startup.ts");
+  const style = join(root, ".hesperia", "generated", "style-plan.ts");
+  const resource = join(root, ".hesperia", "markup-resources", "page-0.ts");
+  const resourceAlias = "hesperia:markup-resource:page:0";
+  const styleAlias =
+    "hesperia:style-plan:project:" + createHash("sha256").update(root).digest("hex").slice(0, 16);
+  const shellAlias = "hesperia-app-resume-shell";
+  const resourceCode = 'export default "/assets/page.png";';
+  const startupCode = 'import "' + shellAlias + '"; import "' + styleAlias + '";';
+  const styleCode = 'import "' + resourceAlias + '";';
+  const resolver = new ModuleResolver(
+    root,
+    new Map([
+      [shell, "export default function App() {}"],
+      [resource, resourceCode],
+    ]),
+    "production",
+    {},
+    new Map([[resourceAlias, resource]]),
+  );
+  const generated = resolver.forkWithGeneratedSources(
+    new Map([
+      [startup, startupCode],
+      [style, styleCode],
+      [resource, resourceCode],
+    ]),
+    new Map([
+      [shellAlias, shell],
+      [styleAlias, style],
+    ]),
+  );
+
+  expect(generated.resolve(startup, shellAlias).kind).toBe("resolved");
+  expect(generated.resolve(startup, styleAlias).kind).toBe("resolved");
+  expect(generated.resolve(style, resourceAlias).kind).toBe("resolved");
+
+  const parent = generated.forkWithGeneratedSources(new Map(), new Map());
+  const checkpoint = captureWorkerdPreFork(parent, [
+    {
+      filename: startup,
+      digest: "sha256-" + createHash("sha256").update(startupCode).digest("hex"),
+    },
+  ]);
+
+  if (!checkpoint) throw new Error("Missing Workerd pre-fork checkpoint");
+
+  const aliases = new Map([
+    [resourceAlias, resource],
+    [shellAlias, shell],
+    [styleAlias, style],
+  ]);
+  const empty = checkpoint.enroll(new Map(), aliases, [], checkpoint.current);
+
+  if (!empty) throw new Error("A CSS-only build must retain the original generated imports");
+
+  expect(empty.invocation.offered.sources).toStrictEqual([]);
+  expect(empty.invocation.parent.requests.map((row) => row.edgeIndex)).toStrictEqual([0, 1, 2]);
+  expect(empty.invocation.parent.edges.map((row) => row.specifier)).toStrictEqual([
+    shellAlias,
+    styleAlias,
+    resourceAlias,
+  ]);
+
+  const sources = new Map([[resource, resourceCode]]);
+  const enrolled = checkpoint.enroll(sources, aliases, [], checkpoint.current);
+
+  if (!enrolled) throw new Error("The captured resource and its alias should share one record");
+
+  expect(enrolled.invocation.offered.sources).toStrictEqual([
+    { filename: resource, sourceIndex: 0 },
+  ]);
+  expect(enrolled.invocation.offered.generatedImports).toStrictEqual([
+    { specifier: resourceAlias, filename: resource, sourceIndex: 0 },
+    { specifier: shellAlias, filename: shell, sourceIndex: 1 },
+    { specifier: styleAlias, filename: style, sourceIndex: 2 },
+  ]);
+  expect(enrolled.invocation.applied).toStrictEqual({ sources: [], generatedImports: [] });
+
+  const conflicting = new Map(aliases);
+
+  conflicting.set(styleAlias, shell);
+  expect(checkpoint.enroll(sources, conflicting, [], checkpoint.current)).toBeUndefined();
+  expect(
+    checkpoint.enroll(new Map([[resource, "changed"]]), aliases, [], checkpoint.current),
+  ).toBeUndefined();
+  expect(enrolled.current()).toBe(true);
+  aliases.set("hesperia:unexpected", style);
+  expect(enrolled.current()).toBe(false);
+  expect(checkpoint.enroll(sources, aliases, [], checkpoint.current)).toBeUndefined();
+
+  const id = "plugin:page";
+  const filename = join(root, ".hesperia", "plugin-project", "page.js");
+  const checked = filename.replace(/\.js$/u, ".tsx");
+  const source = "export const page = 1;";
+  const pluginAliases = new Map([[id, checked]]);
+  const plugin = parent.forkWithGeneratedSources(new Map([[checked, source]]), pluginAliases);
+  const before = captureWorkerdPreFork(plugin, checkpoint.checkpoint.checkedRoots);
+
+  if (!before) throw new Error("Missing checked plugin checkpoint");
+
+  expect(
+    before.enroll(
+      new Map([[filename, source]]),
+      pluginAliases,
+      [{ id, filename, source }],
+      before.current,
+    ),
+  ).toBeUndefined();
+});
+
+test("Workerd binding rejects distinct selected runtime bytes behind a shared declaration", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-workerd-bindings-"));
+  const entry = { filename: "entry.ts", source: 'export { value } from "./leaf.js";' };
+  const roots = Object.freeze([entry]);
+  const declaration = { filename: "leaf.d.ts", source: "export declare const value: number;" };
+  const open = (browserTarget: boolean) => {
+    const resolution = new ModuleResolver(
+      root,
+      new Map([
+        [entry.filename, entry.source],
+        ["leaf.js", browserTarget ? "export const value = 1;" : "export const value = 2;"],
+      ]),
+      "production",
+      {},
+      new Map(),
+      browserTarget ? undefined : ["workerd", "worker", "browser", "import", "default"],
+    );
+
+    expect(resolution.resolve(entry.filename, "./leaf.js").kind).toBe("resolved");
+
+    return openCheckingProject(
+      roots,
+      requestTypingEvidenceCapture({
+        root,
+        browserTarget,
+        resolution,
+        additionalFiles: [declaration],
+      }),
+    );
+  };
+  let browserSession;
+  let nativeSession;
+
+  try {
+    await writeFile(join(root, declaration.filename), declaration.source, "utf8");
+    browserSession = await open(true);
+    nativeSession = await open(false);
+
+    const result = await captureWorkerdBindingScope({
+      browserSession,
+      nativeSession,
+      browserRoots: roots,
+    });
+
+    if (result.kind !== "unproved")
+      throw new Error("Different Workerd runtime bytes were accepted");
+
+    expect(result.issues).toContainEqual(
+      expect.objectContaining({
+        target: "both",
+        code: "PROGRAM_SOURCE_MISMATCH",
+        specifier: "./leaf.js",
+        message:
+          "Browser and native resolution selected different outcomes, canonical source paths, or source bytes.",
+      }),
+    );
+    expect(result.issues.map((issue) => issue.code)).toContain(
+      "NATIVE_OWNER_ASSOCIATION_UNAVAILABLE",
+    );
+  } finally {
+    await browserSession?.dispose();
+    await nativeSession?.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("binding reader retains same-Project exported-member and full declaration observations", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-exported-member-"));
@@ -2291,7 +2507,7 @@ test("checks request and static route modes in distinct native sessions without 
       throw new Error("The selected static checking session has no native project");
 
     expect(zeroDimensions.native.project).toBe(selectedStaticProject);
-    expect(zeroDimensions.native.pageSource.fileName).toBe(zeroPageFilename);
+    expect(resolve(zeroDimensions.native.pageSource.fileName)).toBe(resolve(zeroPageFilename));
     expect(zeroDimensions.native.pageProps.inputsType).toBeDefined();
     expect(zeroDimensions.routeId).toBe("/");
     expect(zeroDimensions.pattern).toBe("/");

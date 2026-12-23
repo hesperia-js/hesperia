@@ -1,4 +1,15 @@
-import { Fault, project, signal, subscribe, type Projection, type Readable } from "aeolia";
+import {
+  Fault,
+  acknowledgePositionedFold,
+  capturePositionedStore,
+  positionedFoldReceipt,
+  project,
+  signal,
+  subscribe,
+  type Projection,
+  type Readable,
+} from "aeolia";
+import { observePositionedStoreCaptureState } from "aeolia/contract";
 import type {
   AccumulatePolicy,
   PositionedStoreRestoreSeed,
@@ -228,6 +239,8 @@ export interface FeedControllerGroupInternal extends FeedControllerGroup {
   readonly stageOpening: boolean;
   beginStage(): void;
   finishStageOpening(): void;
+  beginMetadataRead(token: object, candidate: StreamStore<any>): () => void;
+  isMetadataRead(token: object | undefined, candidate: StreamStore<any>): boolean;
   readonly activeSource: StreamStore<any> | undefined;
   currentUse(): object | undefined;
   register(
@@ -246,12 +259,105 @@ interface FeedNativeRestorationGroup {
   readonly checkpoint: PositionedStoreRestoreSeed<any, any, readonly unknown[]>;
   readonly groups: Set<FeedControllerGroupInternal>;
   activeSource?: StreamStore<any>;
+  stopReceipts?: () => void;
   activationFailure?: { readonly error: unknown };
   discarded: boolean;
 }
 
 // Shared by exact Native restoration identity, never by stream key or copied metadata.
 const feedNativeRestorationGroups = new WeakMap<object, FeedNativeRestorationGroup>();
+
+function collectFeedFailure(failures: unknown[], operation: () => void): void {
+  try {
+    operation();
+  } catch (error) {
+    failures.push(error);
+  }
+}
+
+function throwFeedFailures(failures: unknown[]): void {
+  if (failures.length === 1) throw failures[0];
+
+  if (failures.length > 1)
+    throw new AggregateError(failures, "Positioned Feed notification or cleanup failed");
+}
+
+function discardSharedFeed(shared: FeedNativeRestorationGroup, failures: unknown[]): void {
+  if (shared.discarded) return;
+
+  shared.discarded = true;
+  const stop = shared.stopReceipts;
+
+  delete shared.stopReceipts;
+
+  if (stop) collectFeedFailure(failures, stop);
+
+  collectFeedFailure(failures, () => shared.restoration.discard());
+}
+
+function failSharedFeed(shared: FeedNativeRestorationGroup, error: unknown): void {
+  shared.activationFailure = { error };
+  const participants = [...shared.groups];
+  const failures: unknown[] = [];
+
+  for (const group of participants) collectFeedFailure(failures, () => group.failActivation(error));
+
+  discardSharedFeed(shared, failures);
+  const notified = new Set<Owner>();
+
+  for (const group of participants) {
+    if (notified.has(group.owner)) continue;
+
+    notified.add(group.owner);
+    collectFeedFailure(failures, () => group.reportActivationFailure());
+  }
+
+  throwFeedFailures(failures);
+}
+
+function finishFeedRelease(
+  failures: unknown[],
+  retirement: Promise<void> | void,
+): Promise<void> | void {
+  if (!failures.length) return retirement;
+
+  if (retirement === undefined) return throwFeedFailures(failures);
+
+  return retirement
+    .catch((error) => {
+      failures.push(error);
+    })
+    .then(() => throwFeedFailures(failures));
+}
+
+function observeSharedFeed(shared: FeedNativeRestorationGroup, source: StreamStore<any>): void {
+  const projections = shared.restoration.projections;
+  const representative = projections[0];
+
+  if (representative === undefined) return;
+
+  const changes = observePositionedStoreCaptureState(capturePositionedStore(source, projections));
+  const stop = subscribe(changes, (notice) => {
+    if (
+      shared.discarded ||
+      shared.activeSource !== source ||
+      shared.activationFailure !== undefined ||
+      notice.kind !== "changed"
+    )
+      return;
+
+    try {
+      const receipt = positionedFoldReceipt(representative);
+
+      if (receipt !== undefined) acknowledgePositionedFold(representative, receipt);
+    } catch (error) {
+      failSharedFeed(shared, error);
+    }
+  });
+
+  if (shared.discarded || shared.activationFailure !== undefined) stop();
+  else shared.stopReceipts = stop;
+}
 
 interface FeedControllerGroupProjectionEntry extends FeedControllerGroupProjection {
   readonly internal: FeedControllerInternal<unknown>;
@@ -449,6 +555,7 @@ function createInternalFeedControllerGroup(
   const identity = Object.freeze(Object.create(null)) as object;
   const stageIdentity = Object.freeze(Object.create(null)) as object;
   let stageState: FeedControllerGroupSnapshot["stageState"] = "pending";
+  let metadataRead: object | undefined;
   let stageOpening = false;
   let stagedSource: StreamStore<any> | undefined;
   let stageCurrentness: (() => boolean) | undefined;
@@ -1076,13 +1183,13 @@ function createInternalFeedControllerGroup(
         throw new TypeError("Native Feed activation changed its actual source Store");
 
       shared.activeSource = source;
+      observeSharedFeed(shared, source);
 
       return source;
     } catch (error) {
-      shared.activationFailure = { error };
+      if (shared.activationFailure !== undefined) throw error;
 
-      for (const group of shared.groups) group.failActivation(error);
-
+      failSharedFeed(shared, error);
       return undefined;
     }
   };
@@ -1098,32 +1205,40 @@ function createInternalFeedControllerGroup(
   };
 
   const failActivation = (error: unknown): void => {
-    for (const controller of controllers()) controller.failActivation(error);
+    const failures: unknown[] = [];
+
+    for (const controller of controllers())
+      collectFeedFailure(failures, () => controller.failActivation(error));
+
+    throwFeedFailures(failures);
   };
 
   const controllerClosed = (controller: FeedControllerInternal<any>): Promise<void> | void => {
     if (!controllers().includes(controller)) return;
 
-    projections.find((entry) => entry.internal === controller)?.projectCall?.release();
+    const failures: unknown[] = [];
+
+    collectFeedFailure(failures, () => {
+      projections.find((entry) => entry.internal === controller)?.projectCall?.release();
+    });
+
     closedControllers.add(controller);
 
-    if (closedControllers.size === controllers().length) baseProjectMember = undefined;
+    if (closedControllers.size !== controllers().length) return throwFeedFailures(failures);
 
-    if (closedControllers.size !== controllers().length || sharedRestorationGroup === undefined)
-      return;
-
+    baseProjectMember = undefined;
     const shared = sharedRestorationGroup;
 
-    if (groupReference === undefined || !shared.groups.delete(groupReference)) return;
-    if (shared.groups.size !== 0) return;
+    if (
+      shared === undefined ||
+      groupReference === undefined ||
+      !shared.groups.delete(groupReference) ||
+      shared.groups.size !== 0
+    )
+      return throwFeedFailures(failures);
 
-    if (!shared.discarded) {
-      shared.discarded = true;
-
-      shared.restoration.discard();
-    }
-
-    return shared.restoration.retired;
+    discardSharedFeed(shared, failures);
+    return finishFeedRelease(failures, shared.restoration.retired);
   };
 
   const group: FeedControllerGroupInternal = {
@@ -1134,6 +1249,34 @@ function createInternalFeedControllerGroup(
     },
     beginStage,
     finishStageOpening,
+    beginMetadataRead(token, candidate) {
+      if (
+        stageOpening ||
+        stageState !== "staged" ||
+        token !== stageIdentity ||
+        candidate !== stagedSource ||
+        candidate === undefined ||
+        metadataRead !== undefined
+      )
+        throw new RenderFault("feed-source-expired", "Invalid Feed stage for metadata");
+
+      const active = {};
+
+      metadataRead = active;
+
+      return () => {
+        if (metadataRead === active) metadataRead = undefined;
+      };
+    },
+    isMetadataRead(token, candidate) {
+      return (
+        metadataRead !== undefined &&
+        !stageOpening &&
+        stageState === "staged" &&
+        token === stageIdentity &&
+        candidate === stagedSource
+      );
+    },
     get activeSource() {
       return sharedRestorationGroup?.activeSource;
     },
@@ -1732,17 +1875,24 @@ export function createFeedController<T, V = T>(
   let controllerReference: FeedControllerInternal<any> | undefined;
   let controllerClosed = false;
 
-  const close = (): void => {
-    lifecycle.release();
+  const close = (): Promise<void> | void => {
+    const failures: unknown[] = [];
 
+    collectFeedFailure(failures, () => lifecycle.release());
     ownerLifecycles.delete(lifecycle);
 
-    if (controllerClosed || controllerReference === undefined) return;
+    if (controllerClosed || controllerReference === undefined) return throwFeedFailures(failures);
 
     controllerClosed = true;
+    let retirement: Promise<void> | void = undefined;
 
-    // Owner observes the runtime return and joins the actual Native restoration retirement.
-    return group?.controllerClosed(controllerReference) as void;
+    try {
+      retirement = group?.controllerClosed(controllerReference);
+    } catch (error) {
+      failures.push(error);
+    }
+
+    return finishFeedRelease(failures, retirement);
   };
 
   if (policy !== undefined && resetVersion !== undefined) {
@@ -1791,14 +1941,40 @@ export function createFeedController<T, V = T>(
     return run();
   };
 
+  const visible = () =>
+    !stageCommitted &&
+    stagedSource !== undefined &&
+    group?.isMetadataRead(controllerStageToken, stagedSource) === true;
+
   const latestValue: Accessor<T | undefined> = () =>
     read(() => {
-      const currentSource = sourceCell.get();
+      if (attachedSource !== undefined && source === undefined) {
+        attachedSource.value.get();
+
+        return undefined;
+      }
+
+      const currentSource = visible() ? stagedSource : sourceCell.get();
 
       return currentSource === undefined ? undefined : currentSource.value.get();
     });
 
-  const projectedRead: Accessor<V> = () => read(() => projectedValue!.get());
+  const projectedRead: Accessor<V> = () =>
+    read(() => {
+      if (visible() && hasStagedValue) {
+        if (!projection)
+          throw new RenderFault("feed-source-expired", "The staged projection is missing");
+
+        const actual = projection.value.get();
+
+        if (!Object.is(stagedValue, actual))
+          throw new RenderFault("feed-source-expired", "The staged projection value changed");
+
+        return actual;
+      }
+
+      return projectedValue!.get();
+    });
 
   const pending: Accessor<boolean> = () => read(() => sourceCell.get()?.pending.get() ?? false);
 

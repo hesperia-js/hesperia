@@ -27,7 +27,7 @@ import {
   type N22DriftReceiptSelection,
   type SetupGuard,
 } from "./admitted-consumer.ts";
-import { createReadStream } from "node:fs";
+import { createReadStream, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import {
   copyFile,
@@ -35,10 +35,12 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  open,
   readFile,
   readdir,
   realpath,
   rm,
+  rmdir,
   stat,
   symlink,
   writeFile,
@@ -93,6 +95,17 @@ const privateFileOperations = new Set<Promise<unknown>>();
 let installedWorkspace: string | undefined;
 
 const retainedWorkerdApplications = new Set<string>();
+const retainedWindowsCarrierApplications = new Set<string>();
+const windowsCarrierDriver = "windows-native-carrier-identity.mjs";
+
+type WindowsCarrierArchive = {
+  readonly packagePath: string;
+  readonly archive: string;
+  readonly sha256: string;
+};
+
+let windowsCarrierArchives: readonly WindowsCarrierArchive[] | undefined;
+let windowsAeoliaArchive: WindowsCarrierArchive | undefined;
 
 let installedModuleRoot: string | undefined;
 
@@ -647,9 +660,17 @@ const h3ChildPageSource = [
   "export default function PageView(props: Page.Props) {",
   '  const root = props.routeData["/"]();',
   '  const child = props.routeData["/child"]();',
+  "  const state = [",
+  "    root.pathname,",
+  "    String(root.requestIsWeb),",
+  "    root.setHeader,",
+  "    root.appendedHeader,",
+  "    String(root.deletedHeader),",
+  "    String(child.sameRequest),",
+  '  ].join("|");',
   "  return (",
   "    <main>",
-  '      <output id="h3-request-state">{root.pathname}|{String(root.requestIsWeb)}|{root.setHeader}|{root.appendedHeader}|{String(root.deletedHeader)}|{String(child.sameRequest)}</output>',
+  '      <output id="h3-request-state">{state}</output>',
   "    </main>",
   "  );",
   "}",
@@ -1279,6 +1300,12 @@ afterAll(
               [...retainedWorkerdApplications].join(", "),
           );
 
+        if (retainedWindowsCarrierApplications.size > 0)
+          throw new Error(
+            "Retained installed Windows carrier applications: " +
+              [...retainedWindowsCarrierApplications].join(", "),
+          );
+
         if (installedWorkspace) await rm(installedWorkspace, { recursive: true, force: true });
       } catch (cause) {
         retainCleanupFailure(cause, "Installed HTTP workspace cleanup failed");
@@ -1726,6 +1753,97 @@ function assertSetupActive(signal: AbortSignal, deadlineAt: number): void {
     throw new Error(`Installed package workspace setup exceeded its ${setupTimeoutMs} ms deadline`);
 }
 
+function readInstalledWorkerdBuildPhasePrefix(stderr: string, pid: number): string {
+  const phases = ["prepare-entered", "prepare-returned", "write-entered", "write-returned"];
+  const lines = stderr.slice(0, 4096).split("\n");
+
+  lines.pop();
+
+  const observed: { phase: string; monotonicMs: number }[] = [];
+  let previousTime = -1;
+
+  for (const line of lines) {
+    if (!line.startsWith("HESPERIA_WORKERD_BUILD_R40_V1 ")) continue;
+
+    const match = /^HESPERIA_WORKERD_BUILD_R40_V1 ([a-z-]+) ([0-9]{1,10}) ([0-9]{1,12})\r?$/.exec(
+      line,
+    );
+    const phase = phases[observed.length];
+
+    if (!match || phase === undefined || match[1] !== phase || match[2] !== String(pid)) break;
+
+    const monotonicMs = Number(match[3]);
+
+    if (monotonicMs < previousTime) break;
+
+    observed.push({ phase, monotonicMs });
+    previousTime = monotonicMs;
+
+    if (observed.length === phases.length) break;
+  }
+
+  return `\nInstalled Workerd CLI stderr phase prefix ${JSON.stringify({
+    pid,
+    state: observed.length === 0 ? "unobserved" : "observed-prefix",
+    observed,
+  })}`;
+}
+
+function readInstalledWorkerdPreparePhasePrefix(
+  stderr: string,
+  pid: number,
+): readonly { phase: string; monotonicMs: number }[] | undefined {
+  if (stderr.length > 4096) return undefined;
+
+  const outerPhases = ["prepare-entered", "prepare-returned", "write-entered", "write-returned"];
+  const preparePhases = [
+    "discovery-entered",
+    "discovery-returned",
+    "guards-entered",
+    "guards-returned",
+    "final-configured-entered",
+    "final-configured-returned",
+  ];
+  const namespace = "HESPERIA_WORKERD_";
+  const record =
+    /^HESPERIA_WORKERD_(BUILD|PREPARE)_R40_V1 (local-workerd-json )?([a-z-]+) ([1-9][0-9]{0,9}) (0|[1-9][0-9]{0,11})\r?$/u;
+  const lines = stderr.split("\n");
+
+  if (lines.pop()?.startsWith(namespace)) return undefined;
+
+  const observed: { phase: string; monotonicMs: number }[] = [];
+  let outerCount = 0;
+  let previousTime = -1;
+
+  for (const line of lines) {
+    if (!line.startsWith(namespace)) continue;
+
+    const match = record.exec(line);
+
+    if (!match || match[4] !== String(pid)) return undefined;
+
+    const monotonicMs = Number(match[5]);
+
+    if (monotonicMs < previousTime) return undefined;
+    previousTime = monotonicMs;
+
+    if (match[1] === "BUILD") {
+      if (match[2] !== undefined || match[3] !== outerPhases[outerCount]) return undefined;
+
+      outerCount += 1;
+    } else {
+      const phase = preparePhases[observed.length];
+
+      if (outerCount !== 1 || match[2] === undefined || phase === undefined || match[3] !== phase)
+        return undefined;
+
+      observed.push({ phase, monotonicMs });
+    }
+  }
+
+  return observed.length === 0 ? undefined : observed;
+}
+
 async function runCommand(
   command: readonly string[],
   cwd: string,
@@ -1776,11 +1894,15 @@ async function runCommand(
   let process_: Bun.ReadableSubprocess;
 
   try {
+    const inheritedEnv = admission ? admittedChildEnvironment() : undefined;
+    const env =
+      typeof budget !== "number" && budget.reportTimeoutProgress === true
+        ? { ...(inheritedEnv ?? process.env), HESPERIA_INSTALLED_WORKERD_BUILD_TRACE: "r40-v1" }
+        : inheritedEnv;
+
     process_ = Bun.spawn(
       [...command],
-      admission
-        ? { cwd, stdout: "pipe", stderr: "pipe", env: admittedChildEnvironment() }
-        : { cwd, stdout: "pipe", stderr: "pipe" },
+      env ? { cwd, stdout: "pipe", stderr: "pipe", env } : { cwd, stdout: "pipe", stderr: "pipe" },
     );
   } catch (cause) {
     if (admission) {
@@ -1805,6 +1927,7 @@ async function runCommand(
   const stdout = captureProcessOutput(process_.stdout);
   const stderr = captureProcessOutput(process_.stderr);
   let timeoutProgress = "";
+  let workerdLivePublication: ReturnType<typeof scheduleWorkerdPublicationSample>;
   let timeout: ReturnType<typeof setTimeout> | undefined;
   let outcome:
     | {
@@ -1824,6 +1947,15 @@ async function runCommand(
         stderr: stderrText,
       })),
       new Promise<{ readonly kind: "timeout" }>((resolve) => {
+        let workerdSampleClock: number | undefined;
+
+        try {
+          if (typeof budget !== "number" && budget.reportTimeoutProgress)
+            workerdSampleClock = performance.now();
+        } catch {
+          // The optional sample cannot change the command outcome.
+        }
+
         timeout = setTimeout(() => {
           resolve({ kind: "timeout" });
 
@@ -1842,10 +1974,23 @@ async function runCommand(
             timeoutProgress = "\nInstalled Workerd CLI timeout progress unavailable";
           }
         }, effectiveTimeoutMs);
+
+        try {
+          if (workerdSampleClock !== undefined)
+            workerdLivePublication = scheduleWorkerdPublicationSample(
+              process_,
+              cwd,
+              workerdSampleClock,
+              effectiveTimeoutMs,
+            );
+        } catch {
+          // The optional sample cannot change the command outcome.
+        }
       }),
     ]);
   } catch (cause) {
     if (timeout !== undefined) clearTimeout(timeout);
+    workerdLivePublication?.cancel();
 
     const cleanupFailures: unknown[] = [];
     let childStopped = false;
@@ -1891,6 +2036,7 @@ async function runCommand(
     throw cause;
   } finally {
     if (timeout !== undefined) clearTimeout(timeout);
+    workerdLivePublication?.cancel();
   }
 
   if (outcome.kind === "timeout") {
@@ -1948,10 +2094,77 @@ async function runCommand(
       }
     }
 
+    let workerdPublication = "";
+
+    try {
+      if (typeof budget !== "number" && budget.reportTimeoutProgress) {
+        const retiredExitCode = childStopped ? await exited.catch(() => null) : null;
+        const afterRetirement = Number.isInteger(retiredExitCode)
+          ? await readWorkerdPublication(
+              cwd,
+              output?.kind === "drained" ? output.stdout : stdout.partial(),
+            ).catch(() => ({ state: "readback-unavailable" }))
+          : { state: "child-retirement-unobserved" };
+
+        workerdPublication = `\nInstalled Workerd build readback ${JSON.stringify({
+          cwd,
+          pid: process_.pid,
+          beforeDeadline: workerdLivePublication?.observed() ?? { state: "unobserved" },
+          retiredExitCode,
+          afterRetirement,
+        })}`;
+      }
+    } catch {
+      workerdPublication = "\nInstalled Workerd build readback unavailable";
+    }
+
+    let workerdPhasePrefix = "";
+
+    if (
+      cleanupFailures.length > 0 &&
+      typeof budget !== "number" &&
+      budget.reportTimeoutProgress === true
+    ) {
+      try {
+        workerdPhasePrefix = readInstalledWorkerdBuildPhasePrefix(
+          output?.kind === "drained" ? output.stderr : stderr.partial(),
+          process_.pid,
+        );
+      } catch {
+        // The optional report must preserve the timeout and cleanup failures.
+      }
+    }
+
+    let workerdPreparePhasePrefix = "";
+
+    if (typeof budget !== "number" && budget.reportTimeoutProgress === true) {
+      try {
+        const observed = readInstalledWorkerdPreparePhasePrefix(
+          output?.kind === "drained" ? output.stderr : stderr.partial(),
+          process_.pid,
+        );
+
+        workerdPreparePhasePrefix = `\nInstalled Workerd local JSON prepare phase prefix ${JSON.stringify(
+          {
+            pid: process_.pid,
+            state: observed === undefined ? "unobserved" : "observed-prefix",
+            observed: observed ?? [],
+          },
+        )}`;
+      } catch {
+        // The optional report must preserve the timeout and cleanup failures.
+      }
+    }
+
+    const timeoutDetails =
+      timeoutProgress + workerdPublication + workerdPhasePrefix + workerdPreparePhasePrefix;
+
+    timeoutFailure.message += timeoutDetails;
+
     if (cleanupFailures.length > 0)
       throw new AggregateError(
         [timeoutFailure, ...cleanupFailures],
-        `${command.join(" ")} timed out and cleanup was incomplete${timeoutProgress}`,
+        `${command.join(" ")} timed out and cleanup was incomplete${timeoutDetails}`,
       );
 
     const outputText =
@@ -1959,7 +2172,7 @@ async function runCommand(
         ? `${output.stdout}\n${output.stderr}`
         : `${stdout.partial()}\n${stderr.partial()}`;
 
-    throw new Error(`${timeoutFailure.message}\n${outputText}${timeoutProgress}`, {
+    throw new Error(`${timeoutFailure.message}\n${outputText}`, {
       cause: timeoutFailure,
     });
   }
@@ -6340,12 +6553,37 @@ async function createInstalledWorkspace(setup: {
       hosting: await pack(workspace, resolve(packageRoot, "packages/hosting"), setup),
       tooling: await pack(workspace, resolve(packageRoot, "packages/tooling"), setup),
     };
+    const carrierArchives =
+      process.platform === "win32"
+        ? await guardedOperation(setup, () =>
+            Promise.all(
+              (
+                [
+                  ["hesperia", tarballs.hesperia],
+                  ["@hesperia/hosting", tarballs.hosting],
+                ] as const
+              ).map(async ([packagePath, archive]) => ({
+                packagePath,
+                archive,
+                sha256: sha256(await readFile(archive)),
+              })),
+            ),
+          )
+        : undefined;
     const aeolia = await readAeoliaInstallSpec();
     const reviewed = await guardedOperation(setup, async () =>
       realpath(await previewArchive(packageRoot, aeolia.dependency)),
     );
 
     expect(aeolia.override).toBe(pathToFileURL(reviewed).href);
+    const aeoliaArchive =
+      process.platform === "win32"
+        ? {
+            packagePath: "aeolia",
+            archive: reviewed,
+            sha256: await guardedOperation(setup, async () => sha256(await readFile(reviewed))),
+          }
+        : undefined;
 
     await writeFile(
       join(workspace, "package.json"),
@@ -6480,8 +6718,12 @@ async function createInstalledWorkspace(setup: {
 
     assertSetupActive(setup.signal, setup.deadlineAt);
 
+    windowsCarrierArchives = carrierArchives;
+    windowsAeoliaArchive = aeoliaArchive;
     return workspace;
   } catch (cause) {
+    windowsCarrierArchives = undefined;
+    windowsAeoliaArchive = undefined;
     installedWorkspace = undefined;
     installedModuleRoot = undefined;
     await rm(workspace, { recursive: true, force: true });
@@ -8184,7 +8426,7 @@ if (!h3AdmissionRequested) {
         method: "POST",
         path: "/app/",
         contentLength: "4096",
-        clientBytesSubmitted: expect.any(Number),
+        clientBytesSubmitted: Buffer.byteLength("partial-upload-before-disconnect"),
         completeAtAdmission: false,
         clientDestroyedAfterAdmission: true,
         aborted: true,
@@ -8759,6 +9001,460 @@ if (!anyAdmissionRequested) {
   }
 }
 
+async function stageDistinctWindowsCarrierPackage(
+  workspace: string,
+  consumer: string,
+  pin: WindowsCarrierArchive,
+  setup: SetupGuard,
+  archiveDirectory = consumer,
+): Promise<void> {
+  const original = join(workspace, "node_modules", pin.packagePath);
+  const destination = join(consumer, "node_modules", pin.packagePath);
+  const originalArchive = await guardedOperation(setup, () => readFile(pin.archive));
+
+  expect(sha256(originalArchive)).toBe(pin.sha256);
+  const archive = join(archiveDirectory, basename(pin.archive));
+
+  await guardedOperation(setup, () => mkdir(archiveDirectory, { recursive: true }));
+  await guardedOperation(setup, () => writeFile(archive, originalArchive, { flag: "wx" }));
+  const archiveArgument = "./" + basename(archive);
+  const runTar = (...args: string[]) =>
+    runCommand(["tar", ...args], dirname(archive), commandTimeoutMs, setup);
+  const archiveDigest = async () => sha256(await guardedOperation(setup, () => readFile(archive)));
+
+  expect(await archiveDigest()).toBe(pin.sha256);
+  const listing = await runTar("-tvf", archiveArgument);
+  const files = new Set<string>();
+  const entries = new Set<string>();
+
+  for (const line of listing.stdout.trimEnd().split(/\r?\n/u)) {
+    const member = /^([-d])\S+.* (package\/[\w./-]*)$/u.exec(line);
+
+    if (!member) throw new Error("Windows carrier archive contains a nonregular member");
+
+    const relativePath = member[2]!.slice("package/".length).replace(/\/$/u, "");
+
+    if (!relativePath && member[1] === "d") continue;
+
+    const segments = relativePath.split("/");
+    const key = relativePath.toLowerCase();
+
+    if (
+      entries.has(key) ||
+      segments.some(
+        (segment) =>
+          !segment ||
+          segment.endsWith(".") ||
+          /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu.test(segment),
+      )
+    )
+      throw new Error("Windows carrier archive contains an ambiguous package path");
+
+    entries.add(key);
+    if (member[1] === "-") files.add(relativePath);
+  }
+
+  if (!files.has("package.json")) throw new Error("Windows carrier archive has no manifest");
+
+  const extraction = await guardedOperation(setup, async () => {
+    await mkdir(destination, { recursive: true });
+    const directory = await lstat(destination);
+    const cwd = realpathSync.native(destination);
+    const relativeArchive = relative(cwd, archive).replaceAll("\\", "/");
+
+    if (
+      !directory.isDirectory() ||
+      directory.isSymbolicLink() ||
+      cwd.toLowerCase() !== resolve(destination).toLowerCase() ||
+      !relativeArchive ||
+      isAbsolute(relativeArchive) ||
+      realpathSync.native(resolve(cwd, relativeArchive)) !== realpathSync.native(archive)
+    )
+      throw new Error("Windows carrier extraction escaped its verified directory or archive");
+
+    return { cwd, archive: "./" + relativeArchive };
+  });
+
+  await runCommand(
+    ["tar", "-xf", extraction.archive, "--strip-components", "1"],
+    extraction.cwd,
+    commandTimeoutMs,
+    setup,
+  );
+  expect(await archiveDigest()).toBe(pin.sha256);
+
+  let found = 0;
+
+  async function compareDirectory(source: string, target: string): Promise<void> {
+    const sourceInfo = await guardedOperation(setup, () => lstat(source, { bigint: true }));
+    const targetInfo = await guardedOperation(setup, () => lstat(target, { bigint: true }));
+
+    if (
+      !sourceInfo.isDirectory() ||
+      !targetInfo.isDirectory() ||
+      sourceInfo.ino <= 0n ||
+      targetInfo.ino <= 0n ||
+      (sourceInfo.dev === targetInfo.dev && sourceInfo.ino === targetInfo.ino)
+    )
+      throw new Error("Windows carrier packages do not have distinct physical directories");
+
+    const names = await guardedOperation(setup, () => readdir(source));
+    const installTag = names.indexOf(".bun-tag");
+
+    if (source === original && installTag >= 0 && !entries.has(".bun-tag")) {
+      const tag = await guardedOperation(setup, () => lstat(join(source, ".bun-tag")));
+
+      if (!tag.isFile())
+        throw new Error("Windows carrier installation metadata is not a regular file");
+
+      names.splice(installTag, 1);
+    }
+
+    expect((await guardedOperation(setup, () => readdir(target))).sort()).toEqual(names.sort());
+
+    for (const name of names) {
+      const sourcePath = join(source, name);
+      const targetPath = join(target, name);
+      const [sourceFile, targetFile] = await guardedOperation(setup, () =>
+        Promise.all([lstat(sourcePath, { bigint: true }), lstat(targetPath, { bigint: true })]),
+      );
+
+      if (sourceFile.isDirectory() && targetFile.isDirectory()) {
+        await compareDirectory(sourcePath, targetPath);
+        continue;
+      }
+
+      if (
+        !sourceFile.isFile() ||
+        !targetFile.isFile() ||
+        sourceFile.ino <= 0n ||
+        targetFile.ino <= 0n ||
+        (sourceFile.dev === targetFile.dev && sourceFile.ino === targetFile.ino) ||
+        !files.has(relative(original, sourcePath).replaceAll("\\", "/"))
+      )
+        throw new Error("Windows carrier archives do not match distinct physical installed files");
+
+      const [sourceBytes, targetBytes] = await guardedOperation(setup, () =>
+        Promise.all([readFile(sourcePath), readFile(targetPath)]),
+      );
+
+      expect(sourceBytes.equals(targetBytes)).toBe(true);
+      found++;
+    }
+  }
+
+  await compareDirectory(original, destination);
+  expect(found).toBe(files.size);
+}
+
+if (!anyAdmissionRequested) {
+  test.skipIf(process.platform !== "win32")(
+    "packed Windows carrier admits the same installation and refuses a distinct byte-identical installation",
+    async () => {
+      const setup = createSetupGuard(210_000);
+      const workspace = await getInstalledWorkspace();
+
+      if (!windowsCarrierArchives)
+        throw new Error("The packed Windows carrier control requires its original archive pins");
+
+      const scratch = await guardedOperation(setup, async () => {
+        const directory = await mkdtemp(join(workspace, "carrier-proof-"));
+
+        retainedWindowsCarrierApplications.add(directory);
+        return directory;
+      });
+      const canonicalScratch = realpathSync.native(scratch);
+      const secondConsumer = join(canonicalScratch, "distinct-consumer");
+      const canonicalDriver = join(canonicalScratch, windowsCarrierDriver);
+      const secondDriver = join(secondConsumer, windowsCarrierDriver);
+      const build = join(canonicalScratch, "application", ".hesperia", "build");
+      const invoke = async (
+        driver: string,
+        mode: string,
+        argument: string,
+        installedRoot = workspace,
+        stagingParent?: string,
+      ) => {
+        const command = [process.execPath, driver, mode, argument, installedRoot];
+
+        if (stagingParent) command.push(stagingParent);
+
+        const result = await runCommand(command, dirname(driver), 90_000, setup);
+        const lines = result.stdout.trimEnd().split(/\r?\n/u);
+        const receipt = lines.at(-1);
+
+        if (!receipt) throw new Error("The Windows carrier control returned no receipt");
+
+        return JSON.parse(receipt) as {
+          readonly windowsCarrier: string;
+          readonly samePhysicalPackage?: boolean;
+          readonly privateIssuerRefused?: boolean;
+          readonly styleIssuerRefused?: boolean;
+          readonly parserImportsVerified?: boolean;
+          readonly buildIdentity?: string;
+          readonly alternateScratch?: string;
+        };
+      };
+
+      await guardedOperation(setup, () =>
+        copyFile(join(import.meta.dir, "fixtures", windowsCarrierDriver), canonicalDriver),
+      );
+      const tsconfig = join(scratch, "tsconfig.carrier-control.json");
+
+      await guardedOperation(setup, () =>
+        writeFile(
+          tsconfig,
+          JSON.stringify({
+            extends: join(workspace, "h3-bun-native-consumer-tsconfig.json"),
+            files: [windowsCarrierDriver],
+          }),
+          { flag: "wx" },
+        ),
+      );
+      await runCommand(
+        [
+          process.execPath,
+          join(workspace, "node_modules", "typescript", "bin", "tsc"),
+          "--project",
+          tsconfig,
+        ],
+        scratch,
+        commandTimeoutMs,
+        setup,
+      );
+
+      const alias = await invoke(canonicalDriver, "locate-alias", canonicalScratch);
+
+      if (alias.windowsCarrier !== "explicit-short-path" || !alias.alternateScratch)
+        throw new Error("The Windows carrier control did not obtain a verified short path");
+
+      expect(
+        await invoke(
+          join(alias.alternateScratch, windowsCarrierDriver),
+          "prepare",
+          join(alias.alternateScratch, "application"),
+        ),
+      ).toEqual({ windowsCarrier: "prepared" });
+      const stagingParent = await guardedOperation(setup, async () => {
+        const directory = await mkdtemp(join(tmpdir(), "hesperia-carrier-staging-"));
+
+        retainedWindowsCarrierApplications.add(directory);
+        return directory;
+      });
+      const mounted = await invoke(canonicalDriver, "serve", build, workspace, stagingParent);
+
+      await guardedOperation(setup, () => rmdir(stagingParent));
+      retainedWindowsCarrierApplications.delete(stagingParent);
+
+      expect(mounted).toEqual({
+        windowsCarrier: "mounted-and-closed",
+        buildIdentity: expect.any(String),
+      });
+      const same = await invoke(canonicalDriver, "observe-same", build);
+
+      expect(same).toEqual({
+        windowsCarrier: "observed",
+        samePhysicalPackage: true,
+        buildIdentity: mounted.buildIdentity,
+        privateIssuerRefused: true,
+        styleIssuerRefused: true,
+        parserImportsVerified: true,
+      });
+
+      const hosting = windowsCarrierArchives.find((pin) => pin.packagePath === "@hesperia/hosting");
+
+      if (!hosting) throw new Error("The Windows carrier control requires its Hosting archive");
+
+      await stageDistinctWindowsCarrierPackage(workspace, secondConsumer, hosting, setup);
+      await guardedOperation(setup, () => copyFile(canonicalDriver, secondDriver));
+      expect(await invoke(secondDriver, "refuse-hosting", build)).toEqual({
+        windowsCarrier: "distinct-hosting-refused",
+        buildIdentity: mounted.buildIdentity,
+      });
+
+      for (const pin of windowsCarrierArchives) {
+        if (pin === hosting) continue;
+
+        await stageDistinctWindowsCarrierPackage(workspace, secondConsumer, pin, setup);
+      }
+
+      expect(await invoke(secondDriver, "observe-distinct", build, secondConsumer)).toEqual({
+        windowsCarrier: "observed",
+        samePhysicalPackage: false,
+        buildIdentity: same.buildIdentity,
+      });
+      expect(await invoke(secondDriver, "refuse", build, secondConsumer)).toEqual({
+        windowsCarrier: "distinct-installation-refused",
+        buildIdentity: same.buildIdentity,
+      });
+
+      retainedWindowsCarrierApplications.delete(scratch);
+      applicationDirectories.push(scratch);
+    },
+    240_000,
+  );
+}
+
+if (!anyAdmissionRequested) {
+  test.skipIf(process.platform !== "win32")(
+    "packed Windows Native Host admits the same Aeolia and refuses a distinct byte-identical copy",
+    async () => {
+      const setup = createSetupGuard(210_000);
+      const workspace = await getInstalledWorkspace();
+
+      if (!windowsCarrierArchives || !windowsAeoliaArchive)
+        throw new Error("The Windows Aeolia control requires the exact original archive pins");
+
+      const scratch = await guardedOperation(setup, async () => {
+        const directory = await mkdtemp(join(workspace, "aeolia-proof-"));
+
+        retainedWindowsCarrierApplications.add(directory);
+        return directory;
+      });
+      const consumer = realpathSync.native(scratch);
+      const driver = join(consumer, windowsCarrierDriver);
+      const build = join(consumer, "application", ".hesperia", "build");
+      const tsconfig = join(consumer, "tsconfig.aeolia-control.json");
+      const ancestorAeolia = join(await realpath(workspace), "node_modules", "aeolia");
+      const privateHesperia = join(consumer, "node_modules", "hesperia");
+      const distinctAeolia = join(privateHesperia, "node_modules", "aeolia");
+      const invoke = async (
+        filename: string,
+        mode: string,
+        argument: string,
+        installedRoot: string,
+        ...parameters: string[]
+      ) => {
+        const result = await runCommand(
+          [process.execPath, filename, mode, argument, installedRoot, ...parameters],
+          dirname(filename),
+          90_000,
+          setup,
+        );
+        const receipt = result.stdout.trimEnd().split(/\r?\n/u).at(-1);
+
+        if (!receipt) throw new Error("The Windows Aeolia control returned no receipt");
+        return JSON.parse(receipt) as {
+          readonly windowsCarrier?: string;
+          readonly alternateScratch?: string;
+          readonly windowsAeolia?: string;
+          readonly buildIdentity?: string;
+          readonly evidenceDigest?: string;
+          readonly issuerIdentity?: string;
+          readonly sdkIdentity?: string;
+          readonly ordinal?: number;
+        };
+      };
+
+      await guardedOperation(setup, () =>
+        copyFile(join(import.meta.dir, "fixtures", windowsCarrierDriver), driver),
+      );
+      const alias = await invoke(driver, "locate-alias", consumer, workspace);
+
+      if (alias.windowsCarrier !== "explicit-short-path" || !alias.alternateScratch)
+        throw new Error("The Windows Aeolia control did not obtain a verified short path");
+
+      for (const pin of windowsCarrierArchives)
+        await stageDistinctWindowsCarrierPackage(workspace, consumer, pin, setup);
+
+      await guardedOperation(setup, () =>
+        writeFile(
+          tsconfig,
+          JSON.stringify({
+            extends: join(workspace, "h3-bun-native-consumer-tsconfig.json"),
+            files: [windowsCarrierDriver],
+          }),
+          { flag: "wx" },
+        ),
+      );
+      await runCommand(
+        [
+          process.execPath,
+          join(workspace, "node_modules", "typescript", "bin", "tsc"),
+          "--project",
+          tsconfig,
+        ],
+        consumer,
+        commandTimeoutMs,
+        setup,
+      );
+      expect(
+        await invoke(
+          join(alias.alternateScratch, windowsCarrierDriver),
+          "prepare",
+          join(alias.alternateScratch, "application"),
+          consumer,
+        ),
+      ).toEqual({ windowsCarrier: "prepared" });
+
+      const same = await invoke(driver, "observe-same-aeolia", build, consumer, ancestorAeolia);
+
+      expect(same).toEqual({
+        windowsAeolia: "same-installation-observed",
+        buildIdentity: expect.any(String),
+        evidenceDigest: expect.any(String),
+        issuerIdentity: expect.any(String),
+        sdkIdentity: expect.any(String),
+        ordinal: expect.any(Number),
+      });
+      expect(
+        await invoke(driver, "serve-aeolia", build, consumer, ancestorAeolia, JSON.stringify(same)),
+      ).toEqual({ windowsCarrier: "mounted-and-closed", buildIdentity: same.buildIdentity });
+
+      await guardedOperation(setup, async () => {
+        const issuer = await lstat(privateHesperia);
+
+        if (
+          !issuer.isDirectory() ||
+          issuer.isSymbolicLink() ||
+          realpathSync.native(privateHesperia).toLowerCase() !== privateHesperia.toLowerCase()
+        )
+          throw new Error("The private Hesperia package no longer owns the nested Aeolia slot");
+
+        await mkdir(join(privateHesperia, "node_modules"));
+      });
+      await stageDistinctWindowsCarrierPackage(
+        workspace,
+        privateHesperia,
+        windowsAeoliaArchive,
+        setup,
+        join(consumer, "aeolia-archive"),
+      );
+      const distinct = await invoke(
+        driver,
+        "observe-distinct-aeolia",
+        build,
+        consumer,
+        distinctAeolia,
+      );
+
+      expect(distinct).toEqual({
+        ...same,
+        windowsAeolia: "distinct-installation-observed",
+        sdkIdentity: expect.any(String),
+      });
+      expect(distinct.sdkIdentity).not.toBe(same.sdkIdentity);
+      expect(
+        await invoke(
+          driver,
+          "refuse-aeolia",
+          build,
+          consumer,
+          distinctAeolia,
+          JSON.stringify(distinct),
+        ),
+      ).toEqual({
+        windowsAeolia: "distinct-installation-refused",
+        buildIdentity: same.buildIdentity,
+      });
+
+      retainedWindowsCarrierApplications.delete(scratch);
+      applicationDirectories.push(scratch);
+    },
+    240_000,
+  );
+}
+
 async function runInstalledQueryResult(observed: boolean) {
   const deadlineAt = Date.now() + 200_000;
   const workspace = await getInstalledWorkspace();
@@ -8956,6 +9652,186 @@ if (!anyAdmissionRequested) {
   );
 }
 
+function scheduleWorkerdPublicationSample(
+  child: Bun.ReadableSubprocess,
+  application: string,
+  startedAt: number,
+  timeoutMs: number,
+) {
+  const delay = timeoutMs - 1_000 - (performance.now() - startedAt);
+
+  if (delay <= 0) return;
+
+  const controller = new AbortController();
+  let observed:
+    | {
+        readonly startedMs: number;
+        readonly completedMs: number;
+        readonly publication: Awaited<ReturnType<typeof readWorkerdPublication>>;
+      }
+    | undefined;
+
+  function exitUnreported(): boolean {
+    return child.exitCode === null && child.signalCode === null;
+  }
+
+  async function sample(): Promise<void> {
+    const startedMs = performance.now() - startedAt;
+
+    if (startedMs >= timeoutMs || controller.signal.aborted || !exitUnreported()) return;
+
+    const publication = await readWorkerdPublication(application, undefined, controller.signal);
+    const completedMs = performance.now() - startedAt;
+
+    if (completedMs < timeoutMs && !controller.signal.aborted && exitUnreported())
+      observed = { startedMs, completedMs, publication };
+  }
+
+  const timer = setTimeout(() => {
+    void sample().catch(() => undefined);
+  }, delay);
+
+  return {
+    cancel() {
+      clearTimeout(timer);
+      controller.abort();
+    },
+    observed: () => observed,
+  };
+}
+
+async function readWorkerdPublication(
+  application: string,
+  stdout: string | undefined,
+  cancellation?: AbortSignal,
+) {
+  const metadata = join(application, ".hesperia");
+  const build = join(metadata, "build");
+  const writerReturnReported =
+    stdout?.slice(-4096).split(/\r?\n/u).includes(`Built browser application in ${build}`) === true;
+  const readback = AbortSignal.timeout(500);
+
+  async function statPath(path: string) {
+    cancellation?.throwIfAborted();
+    readback.throwIfAborted();
+
+    try {
+      return await lstat(path);
+    } catch (cause) {
+      if (!isMissingPath(cause)) throw cause;
+    }
+  }
+
+  const observation = (async () => {
+    for (const directory of [application, metadata, build]) {
+      const entry = await statPath(directory);
+
+      if (!entry) return { state: "build-path-absent", writerReturnReported };
+
+      if (!entry.isDirectory() || entry.isSymbolicLink())
+        return { state: "build-path-unproved", writerReturnReported };
+    }
+
+    const lock = await statPath(join(build, ".publication.lock"));
+    const captures = await statPath(join(build, ".captures"));
+    const publicationStagingObserved = lock?.isFile() === true || captures?.isDirectory() === true;
+
+    if (stdout === undefined) return { state: "staging-sampled", publicationStagingObserved };
+
+    const recordPath = join(build, "hesperia-build.json");
+    const file = await statPath(recordPath);
+
+    if (!file) return { state: "record-absent", writerReturnReported, publicationStagingObserved };
+
+    const unproved = { state: "record-unproved", writerReturnReported, publicationStagingObserved };
+    const limit = 512 * 1024;
+
+    if (!file.isFile() || file.isSymbolicLink() || file.size === 0 || file.size > limit)
+      return unproved;
+
+    readback.throwIfAborted();
+    const handle = await open(recordPath, "r");
+
+    try {
+      const held = await handle.stat();
+
+      if (
+        !held.isFile() ||
+        held.dev !== file.dev ||
+        held.ino !== file.ino ||
+        held.size !== file.size
+      )
+        return unproved;
+
+      readback.throwIfAborted();
+      const bytes = Buffer.alloc(file.size + 1);
+      const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
+      const current = await statPath(recordPath);
+
+      if (
+        bytesRead !== file.size ||
+        current?.dev !== file.dev ||
+        current.ino !== file.ino ||
+        current.size !== file.size ||
+        current.mtimeMs !== file.mtimeMs ||
+        current.ctimeMs !== file.ctimeMs
+      )
+        return unproved;
+
+      let captureId: string | undefined;
+
+      try {
+        const record = JSON.parse(
+          new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, bytesRead)),
+        ) as Record<string, unknown>;
+        const { snapshotTargetedControl } =
+          await import("../../packages/hosting/src/captured-build.ts");
+
+        captureId =
+          typeof record?.assetDirectory === "string"
+            ? /^\.captures\/([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\/assets$/u.exec(
+                record.assetDirectory,
+              )?.[1]
+            : undefined;
+        const control = snapshotTargetedControl(record?.control);
+
+        if (
+          record?.version !== 4 ||
+          control.kind !== "server" ||
+          control.productionTarget.descriptorIdentity !==
+            "hesperia.target/workerd-module-worker/1" ||
+          !captureId ||
+          record.publicDirectory !== `.captures/${captureId}/public` ||
+          record.serverDirectory !== `.captures/${captureId}/server`
+        )
+          return unproved;
+      } catch {
+        return unproved;
+      }
+
+      readback.throwIfAborted();
+      const sha256 = new Bun.CryptoHasher("sha256")
+        .update(bytes.subarray(0, bytesRead))
+        .digest("hex");
+
+      return {
+        state: "workerd-v4-pointer-observed",
+        writerReturnReported,
+        captureId,
+        bytesRead,
+        sha256,
+      };
+    } finally {
+      await handle.close();
+    }
+  })();
+
+  if (!(await waitForPromise(observation, 500)))
+    return { state: "readback-deadline", writerReturnReported };
+
+  return observation;
+}
+
 async function prepareInstalledWorkerdApplication(name: string) {
   const workspace = await getInstalledWorkspace();
   const application = join(workspace, name);
@@ -9025,6 +9901,63 @@ async function prepareInstalledWorkerdApplication(name: string) {
   });
 
   return { application, installedModules, cli, workerdExecutable, workerdSha256 };
+}
+
+if (
+  (process.platform === "linux" || process.platform === "win32") &&
+  process.arch === "x64" &&
+  !anyAdmissionRequested
+) {
+  const workerdReplayTestMs = 450_000;
+
+  test(
+    "packed standalone Workerd refuses missing and changed enrolled resolver proof",
+    async () => {
+      const setup = createSetupGuard(workerdReplayTestMs);
+      const { application, installedModules, cli } = await prepareInstalledWorkerdApplication(
+        "external Workerd enrolled replay refusal app",
+      );
+      const driverName = "workerd-enrolled-replay-refusals.mjs";
+      const driver = join(application, driverName);
+
+      await guardedOperation(setup, () =>
+        copyFile(join(import.meta.dir, "fixtures", driverName), driver),
+      );
+
+      let buildIdentity: string | undefined;
+
+      for (const mutation of [
+        "baseline",
+        "missing",
+        "request-order",
+        "checkpoint-path",
+        "offered-alias",
+        "missing-alias-origin",
+        "alias-export-condition",
+        "alias-export-target",
+      ]) {
+        const { stdout } = await runCommand(
+          [process.execPath, driver, cli, installedModules, mutation],
+          application,
+          90_000,
+          setup,
+        );
+        const observed = JSON.parse(stdout.trim()) as {
+          readonly mutation: string;
+          readonly buildIdentity: string;
+          readonly stageRetired: boolean;
+        };
+
+        buildIdentity ??= observed.buildIdentity;
+        expect(observed).toEqual({ mutation, buildIdentity, stageRetired: true });
+        expect(buildIdentity).toEqual(expect.any(String));
+      }
+
+      applicationDirectories.push(application);
+      retainedWorkerdApplications.delete(application);
+    },
+    workerdReplayTestMs,
+  );
 }
 
 if (process.platform === "win32" && process.arch === "x64" && !anyAdmissionRequested) {

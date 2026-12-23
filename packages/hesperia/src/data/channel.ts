@@ -17,7 +17,13 @@ import type {
   StreamDefinition,
   StreamStore,
 } from "aeolia";
-import { currentRenderOwner, isExecutingBody, RenderFault, type Owner } from "../runtime/owner.ts";
+import {
+  currentRenderOwner,
+  isExecutingBody,
+  recordPageChannelValueRead,
+  RenderFault,
+  type Owner,
+} from "../runtime/owner.ts";
 import {
   normalizeStandaloneChannelContext,
   reserveDataBindingContextJoin,
@@ -1359,17 +1365,36 @@ function createView<Opening, Incoming, Message, Result>(
   else source();
 
   const facet =
-    <T>(read: (store: StreamStore<Incoming>) => T, dormant: T): (() => T) =>
+    <T>(
+      read: (store: StreamStore<Incoming>) => T,
+      dormant: T,
+      reportPageValue = false,
+    ): (() => T) =>
     () => {
       assertReadable();
       operation.changed.get();
 
-      const store = operation.store ?? passiveTarget?.get();
+      const claimedStore = passiveTarget?.get();
+      const store = operation.store ?? claimedStore;
 
-      return store ? read(store) : dormant;
+      if (!store) return dormant;
+
+      const value = read(store);
+
+      if (
+        reportPageValue &&
+        owner &&
+        passiveTarget &&
+        claimedStore &&
+        operation.slot.operation === operation &&
+        currentRenderOwner() === owner
+      )
+        recordPageChannelValueRead(owner, passiveTarget, claimedStore);
+
+      return value;
     };
   const reads = {
-    value: facet((store) => store.value.get(), undefined),
+    value: facet((store) => store.value.get(), undefined, true),
     available: facet((store) => store.available.get(), false),
     pending: facet((store) => store.pending.get(), false),
     error: facet((store) => store.error.get(), undefined),

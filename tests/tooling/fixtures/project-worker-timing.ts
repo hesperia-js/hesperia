@@ -23,8 +23,9 @@ interface Observation {
 }
 
 type SeedFields = {
-  readonly seedCreateMs: number | null;
-  readonly seedWriteMs: number | null;
+  readonly seedMode: "combined";
+  readonly seedCreateMs: null;
+  readonly seedWriteMs: null;
   readonly seedTotalMs: number;
   readonly seedReturned: boolean;
 };
@@ -36,7 +37,7 @@ type TimingDetail =
   | { readonly stage: "call.settled"; readonly outcome: "fulfilled" | "rejected" | "threw" };
 
 export interface ProjectWorkerTiming {
-  seed(started: number, created: number | undefined, returned: boolean): void;
+  seed(started: number, returned: boolean): void;
   spawned(pid: number): void;
   exited(exitCode: number): void;
 }
@@ -128,13 +129,14 @@ export function bindProjectWorkerTiming(
   report(observation, { stage: "seed.begin" });
 
   return {
-    seed(started, created, returned) {
+    seed(started, returned) {
       const done = performance.now();
 
       report(observation, {
         stage: "seed.settled",
-        seedCreateMs: created === undefined ? null : Math.round(created - started),
-        seedWriteMs: created === undefined ? null : Math.round(done - created),
+        seedMode: "combined",
+        seedCreateMs: null,
+        seedWriteMs: null,
         seedTotalMs: Math.round(done - started),
         seedReturned: returned,
       });

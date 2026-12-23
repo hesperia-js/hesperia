@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
+import { writeSync } from "node:fs";
 import { readFile, realpath, stat } from "node:fs/promises";
 import http, { Server } from "node:http";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
@@ -46,6 +47,21 @@ let backendSameRequest = false;
 let backendSameResponse = false;
 let nativeHandlerObserved = false;
 let faultHandlerObserved = false;
+
+let phaseCount = 0;
+
+/** @param {"request" | "application" | "hosting" | "host-failure"} scope @param {string} phase */
+function reportPhase(scope, phase) {
+  if (phaseCount >= 96) return;
+
+  phaseCount++;
+
+  try {
+    writeSync(2, "[hesperia-nest-fastify-phase] " + scope + " " + phase + "\n");
+  } catch {
+    // Loss of diagnostic output must preserve the fixture outcome.
+  }
+}
 
 /** @returns {{ readonly promise: Promise<void>; readonly resolve: () => void }} */
 function deferred() {
@@ -460,12 +476,16 @@ async function startNestFastifyApplication(resource) {
  * @returns {Promise<{ readonly pendingBeforeRelease: boolean; readonly returnedObserved: boolean; readonly serverClosed: boolean; readonly cachedClosePromise?: boolean }>}
  */
 async function runHeldPageClose(captured, closeOwner) {
+  reportPhase(closeOwner, "resource.begin");
   const resource = await createTargetedHost(captured);
 
   if (resource.kind !== "server")
     throw new TypeError("The captured Nest close probe did not create a server resource");
 
+  reportPhase(closeOwner, "listener.begin");
   const running = await startNestFastifyApplication(resource);
+
+  reportPhase(closeOwner, "supplier-listener.begin");
   const gate = await startSupplierGate();
   let released = false;
   /** @type {Promise<unknown> | undefined} */
@@ -476,6 +496,7 @@ async function runHeldPageClose(captured, closeOwner) {
   let closeOutcomePromise;
 
   try {
+    reportPhase(closeOwner, "page-fetch.begin");
     pagePromise = fetch(urlFor(running.origin, "/app/"), {
       headers: {
         accept: "text/html",
@@ -483,10 +504,14 @@ async function runHeldPageClose(captured, closeOwner) {
       },
     }).then(async (response) => ({ status: response.status, body: await response.text() }));
     void pagePromise.catch(() => undefined);
+    reportPhase(closeOwner, "hold.wait");
     await waitWithin(gate.holdEntered, 10_000, "The real generated supplier hold");
     gate.assertHold();
+    reportPhase(closeOwner, "hold.verified");
 
     let cachedClosePromise;
+
+    reportPhase(closeOwner, "close-call.begin");
 
     if (closeOwner === "application") {
       closePromise = running.application.close();
@@ -496,11 +521,15 @@ async function runHeldPageClose(captured, closeOwner) {
     }
 
     closeOutcomePromise = settle(closePromise);
+    reportPhase(closeOwner, "close-pending.wait");
     const pendingBeforeRelease = await isPendingWithin(closePromise, 100);
 
+    reportPhase(closeOwner, "release.begin");
     gate.release();
     released = true;
+    reportPhase(closeOwner, "release.returned");
 
+    reportPhase(closeOwner, "page-result.wait");
     const page = await waitWithin(pagePromise, 10_000, "The held generated page response");
 
     if (
@@ -514,9 +543,12 @@ async function runHeldPageClose(captured, closeOwner) {
     )
       throw new TypeError("The held generated page did not complete through the Nest Fastify Host");
 
+    reportPhase(closeOwner, "progress.wait");
     await waitWithin(gate.progressReturned, 5_000, "The supplier post-body progress request");
     gate.assertCompleted();
+    reportPhase(closeOwner, "progress.verified");
 
+    reportPhase(closeOwner, "close-result.wait");
     const closeOutcome = await waitWithin(
       closeOutcomePromise,
       10_000,
@@ -525,7 +557,9 @@ async function runHeldPageClose(captured, closeOwner) {
 
     if (closeOutcome.status !== "fulfilled") throw closeOutcome.cause;
 
+    reportPhase(closeOwner, "server-close.wait");
     await waitWithin(running.serverClosed, 5_000, "The Nest Fastify server close event");
+    reportPhase(closeOwner, "server-close.observed");
 
     if (running.server.listening)
       throw new TypeError("Nest Fastify remained listening after its close operation");
@@ -537,26 +571,37 @@ async function runHeldPageClose(captured, closeOwner) {
       ...(cachedClosePromise === undefined ? {} : { cachedClosePromise }),
     };
   } finally {
+    reportPhase(closeOwner, "cleanup.begin");
+
     if (!released) {
       try {
+        reportPhase(closeOwner, "cleanup-release.begin");
         gate.release();
       } catch {
         // The supplier may already have been released or closed by a failed request.
       }
     }
 
+    reportPhase(closeOwner, "cleanup-page.check");
+
     if (pagePromise) await pagePromise.catch(() => undefined);
+    reportPhase(closeOwner, "cleanup-close.check");
+
     if (closePromise) await closePromise.catch(() => undefined);
 
     if (running.server.listening) {
       try {
+        reportPhase(closeOwner, "cleanup-app-close.wait");
         await running.application.close();
       } catch {
+        reportPhase(closeOwner, "cleanup-server-close.wait");
         await closeServer(running.server).catch(() => undefined);
       }
     }
 
+    reportPhase(closeOwner, "cleanup-supplier-close.wait");
     await gate.close().catch(() => undefined);
+    reportPhase(closeOwner, "cleanup.complete");
   }
 }
 
@@ -565,23 +610,32 @@ async function runHeldPageClose(captured, closeOwner) {
  * @returns {Promise<{ readonly status: number; readonly nativeHandlerObserved: boolean; readonly cleanupFailureRetained: boolean; readonly serverClosed: boolean }>}
  */
 async function runHostFailure(captured) {
+  reportPhase("host-failure", "resource.begin");
   const resource = await createTargetedHost(captured);
 
   if (resource.kind !== "server")
     throw new TypeError("The Nest Host-failure probe did not create a server resource");
 
+  reportPhase("host-failure", "listener.begin");
   const running = await startNestFastifyApplication(resource);
 
   nativeHandlerObserved = false;
+  reportPhase("host-failure", "page-fetch.begin");
   const failureResponse = await fetch(urlFor(running.origin, "/app/"), {
     headers: { accept: "text/html", [supplierControlHeader]: "http://127.0.0.1" },
   });
 
+  reportPhase("host-failure", "page-body.wait");
   await failureResponse.arrayBuffer();
+  reportPhase("host-failure", "page-body.read");
   const status = failureResponse.status;
+
+  reportPhase("host-failure", "host-close.wait");
   const closeOutcome = await settle(running.host.close());
 
+  reportPhase("host-failure", "server-close.wait");
   await waitWithin(running.serverClosed, 5_000, "The Nest Fastify Host-failure server close event");
+  reportPhase("host-failure", "server-close.observed");
   const cleanupFailureRetained =
     closeOutcome.status === "rejected" &&
     collectErrorMessages(closeOutcome.cause).includes(faultMarker);
@@ -674,11 +728,13 @@ async function run() {
   backendSameResponse = false;
   observedBackendRequest = undefined;
   observedBackendResponse = undefined;
+  reportPhase("request", "resource.begin");
   const applicationResource = await createTargetedHost(captured);
 
   if (applicationResource.kind !== "server")
     throw new TypeError("The Nest request probe did not create a server resource");
 
+  reportPhase("request", "listener.begin");
   const application = await startNestFastifyApplication(applicationResource);
 
   let frontend;
@@ -686,20 +742,30 @@ async function run() {
   let backend;
 
   try {
+    reportPhase("request", "frontend-fetch.begin");
     const frontendResponse = await fetch(urlFor(application.origin, "/app/"), {
       headers: { accept: "text/html" },
     });
+
+    reportPhase("request", "frontend-body.wait");
     const frontendBody = await frontendResponse.text();
+
+    reportPhase("request", "frontend-body.read");
 
     frontend = {
       status: frontendResponse.status,
       includesMarker: frontendBody.includes("EXPRESS_INSTALLED_HOST_MARKER"),
     };
 
+    reportPhase("request", "fault-fetch.begin");
     const faultResponse = await fetch(urlFor(application.origin, "/app/fault"), {
       headers: { accept: "text/html" },
     });
+
+    reportPhase("request", "fault-body.wait");
     const faultBytes = new Uint8Array(await faultResponse.arrayBuffer());
+
+    reportPhase("request", "fault-body.read");
 
     faultDocument = {
       status: faultResponse.status,
@@ -709,12 +775,17 @@ async function run() {
       redirected: faultResponse.redirected,
     };
 
+    reportPhase("request", "backend-fetch.begin");
     const backendResponse = await fetch(urlFor(application.origin, backendPath), {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ count: 7 }),
     });
+
+    reportPhase("request", "backend-body.wait");
     const backendBody = await backendResponse.json();
+
+    reportPhase("request", "backend-body.read");
 
     backend = {
       status: backendResponse.status,
@@ -723,9 +794,12 @@ async function run() {
       sameResponse: backendSameResponse,
     };
   } finally {
+    reportPhase("request", "host-close.wait");
     await application.host.close();
+    reportPhase("request", "server-close.wait");
     await waitWithin(application.serverClosed, 5_000, "The Nest request-probe server close event");
     assert.equal(application.server.listening, false);
+    reportPhase("request", "server-close.verified");
   }
 
   const applicationClose = await runHeldPageClose(captured, "application");

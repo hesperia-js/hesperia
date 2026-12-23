@@ -6,6 +6,7 @@ import { prepareBuild, ProjectError } from "../../packages/tooling/src/project.t
 import {
   browserCssCoverageEnabled,
   captureBrowserCssPageRequest,
+  completeBrowserCssCoverage,
   createBrowserCssCoverageBuildPlugin,
   withBrowserCssCoverageFixtureBuild,
 } from "../../scripts/ci/browser-css-coverage-preload.ts";
@@ -865,6 +866,9 @@ const browserServerOptions = {
 
       return proxyNativeGraphQL(request, url, fixture);
     }
+
+    if (browserCssCoverageEnabled && path === "/__coverage/browser-css-complete")
+      return completeBrowserCssCoverage(request);
 
     if (path === "/__coverage/browser-css-page") {
       if (!browserCssCoverageEnabled) return new Response("Not found", { status: 404 });

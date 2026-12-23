@@ -456,6 +456,10 @@ const gateResolver = async (_root, { id }, context) => {
   if (gate.release) throw new Error(`fixture gate ${id} already has a pending resolver`);
 
   context.fixtureOwnedGates?.add(id);
+
+  const pending = Promise.withResolvers();
+
+  gate.release = pending.resolve;
   gate.started += 1;
   notifyGate(gate);
 
@@ -470,9 +474,7 @@ const gateResolver = async (_root, { id }, context) => {
 
   // Keep the resolver held after client cancellation so a test can observe a late completion.
   try {
-    const value = await new Promise((resolve) => {
-      gate.release = resolve;
-    });
+    const value = await pending.promise;
 
     gate.completed += 1;
 

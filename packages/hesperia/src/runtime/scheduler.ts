@@ -11,6 +11,7 @@ import {
   reportFault,
   resumeOwnerResources,
   runScheduledRenderContext,
+  type ChannelSampleWindow,
   runCleanup,
   suspendOwnerResources,
   developmentOwnerRetentionFor,
@@ -31,6 +32,7 @@ import {
 } from "./development-retention.ts";
 
 interface Work {
+  claimSample?: object;
   readonly owner: Owner<RuntimeServices>;
   observer: Observer | undefined;
   run: () => unknown;
@@ -732,6 +734,7 @@ export class Scheduler {
       ...(source ? { developmentOriginAssetAttemptId: source.assetAttemptId } : {}),
       compatibleReads: new Set(),
       refresh: () => {
+        delete work.claimSample;
         if (!work.active || !owner.isDispatchEligible()) return;
 
         work.initial = true;
@@ -790,22 +793,45 @@ export class Scheduler {
     const previous = this.currentWork;
 
     this.currentWork = task;
+    delete task.claimSample;
+    const observer = task.observer;
+    const sample: { window?: ChannelSampleWindow } = {};
 
     try {
-      return task.observer?.track(() =>
-        runScheduledRenderContext(task.owner, () =>
-          task.developmentOriginAssetAttemptId
-            ? invokeDevelopmentOwnerCallback(
-                task.owner,
-                task.developmentOriginAssetAttemptId,
-                run,
-                undefined,
-                [],
-              )
-            : run(),
-        ),
-      );
+      const result = observer?.track(() => {
+        const value = runScheduledRenderContext(
+          task.owner,
+          () =>
+            task.developmentOriginAssetAttemptId
+              ? invokeDevelopmentOwnerCallback(
+                  task.owner,
+                  task.developmentOriginAssetAttemptId,
+                  run,
+                  undefined,
+                  [],
+                )
+              : run(),
+          (window) => {
+            sample.window = window;
+            task.claimSample = window;
+            return () =>
+              task.active &&
+              task.observer === observer &&
+              task.claimSample === window &&
+              !this.renders.has(task);
+          },
+        );
+
+        // Nested observers have already attached. Aeolia can attach even on
+        // error, so only a normal callback return opens this interval.
+        if (sample.window) sample.window.attaching = true;
+        return value;
+      });
+
+      if (sample.window) sample.window.tracked = true;
+      return result;
     } finally {
+      if (sample.window) sample.window.attaching = false;
       this.currentWork = previous;
     }
   }
@@ -1086,6 +1112,8 @@ export class Scheduler {
   private makeObserver(task: Work): Observer {
     return createObserver({
       notify: () => {
+        delete task.claimSample;
+
         if (task.active && task.owner.isDispatchEligible()) {
           if (task.owner.state === "suspended") return;
 

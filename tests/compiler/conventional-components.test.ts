@@ -24,6 +24,52 @@ async function importGenerated<T extends object>(code: string): Promise<T> {
   }
 }
 
+test("named default route components keep the server descriptor separate from the receiver", async () => {
+  const source = `export default function Page() { return <main>Ready</main>; }
+    export function pageBinding() { return Page; }`;
+  const options = { filename: "src/routes/+page.tsx", renderIdentity: "default-page-descriptors" };
+  const server = await compile(source, { ...options, renderTarget: "server" });
+  const receiver = await compile(source, { ...options, renderTarget: "resume" });
+
+  expect(server.diagnostics).toStrictEqual([]);
+  expect(receiver.diagnostics).toStrictEqual([]);
+
+  const component = server.renderPlan?.components.find((item) => item.name === "Page");
+
+  if (!component) throw new Error("Expected a render plan for Page");
+
+  const load = async (result: typeof server) => {
+    if (!result.resumeExports) throw new Error("Expected a descriptor export");
+
+    const generated = await importGenerated<{
+      readonly default: Component;
+      readonly pageBinding: () => Component;
+      readonly [name: string]: unknown;
+    }>(result.code);
+
+    expect(typeof generated.default).toBe("function");
+    expect(generated.pageBinding()).toBe(generated.default);
+
+    const descriptors = generated[result.resumeExports.descriptors];
+
+    if (!Array.isArray(descriptors)) throw new Error("Expected the descriptor array");
+
+    expect(descriptors).toHaveLength(1);
+    expect(descriptors[0].componentId).toBe(component.id);
+    expect(typeof descriptors[0].resume).toBe("function");
+
+    return { definition: generated.default, descriptor: descriptors[0] };
+  };
+
+  const emitted = await load(server);
+  const resumed = await load(receiver);
+
+  expect(resumed.descriptor.definition).toBe(resumed.definition);
+  expect(emitted.descriptor).not.toHaveProperty("definition");
+  expect(emitted.descriptor).not.toHaveProperty("prepare");
+  expect(emitted.descriptor).not.toHaveProperty("prepareStructure");
+});
+
 test("conventional default route functions are components even when they throw", async () => {
   const tryDiagnostics = <T>(run: () => T): T | undefined => {
     try {

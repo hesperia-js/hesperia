@@ -152,6 +152,7 @@ const requiredMeta = (name: string): HTMLMetaElement => {
 
 export async function start(mountPath: string, generatedAssets: ResolvedGeneratedAssets) {
   const publication = JSON.parse(requiredMeta("hesperia-development-publication").content) as DevelopmentRootInitialization["publication"];
+  const eventsURL = new URL(requiredMeta("hesperia-development-events").content, location.href);
   const styles = ${styleRuntimeModule ? "initialStyles" : "undefined"};
   const development: Pick<Extract<
     DevelopmentRootInitialization,
@@ -167,7 +168,7 @@ export async function start(mountPath: string, generatedAssets: ResolvedGenerate
     channelDefaults: ${JSON.stringify(channelDefaults)},
     generatedAssets,
   });
-  boot.updates.connect(new URL(requiredMeta("hesperia-development-events").content, location.href));
+  boot.updates.connect(eventsURL);
   return { ...boot, ...(styles === undefined ? {} : { styles }) };
 }
 `;

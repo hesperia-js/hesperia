@@ -922,6 +922,7 @@ export interface DevelopmentProjectWorkerIpcV1 {
   retireAfterChildExit(): void;
   /** Resolve when Bun reports the exact child IPC channel disconnected. */
   readonly disconnected: Promise<void>;
+  readonly firstFrameState: "pending" | "received" | "closed" | "failed";
 }
 
 /** @internal Original subprocess identity and its sole inbound/outbound IPC owner. */
@@ -1169,6 +1170,12 @@ export async function createProjectWorkerLauncher(
         },
         receiveFrame: () => queue.receiveFrame(),
         receiveAcknowledgement: () => queue.receiveAcknowledgement(),
+        get firstFrameState(): DevelopmentProjectWorkerIpcV1["firstFrameState"] {
+          if (failureStarted) return "failed";
+          if (channelRequestId !== undefined) return "received";
+
+          return channelClosed ? "closed" : "pending";
+        },
         retireAfterChildExit() {
           if ((child!.exitCode === null && child!.signalCode === null) || !channelClosed)
             throw new Error(

@@ -3358,6 +3358,14 @@ test("development preserves public HTML bytes while instrumenting the applicatio
       expect([...new Uint8Array(await response.arrayBuffer())]).toStrictEqual([...payload]);
       expect(response.headers.get("content-type")).toBe(head.headers.get("content-type"));
       expect(response.headers.get("content-length")).toBe(head.headers.get("content-length"));
+
+      const control = await fetch(new URL("/shop/hesperia-build.json", server.url), {
+        headers: { accept: "application/json" },
+        signal: AbortSignal.timeout(10_000),
+      });
+
+      expect(control.status).toBe(404);
+      await control.arrayBuffer();
     } finally {
       await server.close();
     }
@@ -4372,7 +4380,28 @@ export default function Page() {
 
             preparationSpy = spyOn(client, "runDevelopmentProjectWorker").mockImplementation(
               (...args: Parameters<typeof prepare>) =>
-                observeAttempt(args[0], args[3], () => prepare(...args)),
+                observeAttempt(args[0], args[3], async () => {
+                  const result = await prepare(...args);
+                  const finalization = client.developmentBrowserWorkerFinalization(result);
+
+                  if (result.kind !== "browser-worker-finalized" || !finalization)
+                    throw new Error("Expected a finalized browser build from the project worker");
+
+                  const prepared = finalization.preparedFrame.result;
+                  const input = client.readDevelopmentWorkerBrowserPreparation(result.build);
+
+                  expect(input?.requestId).toBe(args[1]);
+                  expect(client.developmentWorkerSourceCapture(result.build)).toBeDefined();
+                  expect(client.developmentWorkerUpdateCapture(result.build)?.capture).toEqual(
+                    prepared.developmentUpdate,
+                  );
+                  await expect(
+                    client.encodePreparedBuild(result.build, true, args[1], true, { ...prepared }),
+                  ).rejects.toThrow(
+                    "Browser build comparison lost its original worker preparation",
+                  );
+                  return result;
+                }),
             );
           } else {
             const project = await import("../../packages/tooling/src/project.ts");
