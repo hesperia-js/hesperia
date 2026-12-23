@@ -5692,6 +5692,7 @@ export async function runDevelopmentProjectWorker(
   const retirementFailures: unknown[] = [];
   let inputEnded = false;
   let cancelSent = false;
+  let cancelledBeforeFirstFrame = false;
   let cancelTask: Promise<void> | undefined;
   let managedBrowserFinalizationPending = false;
   let lastWatchId = 0;
@@ -5834,7 +5835,16 @@ export async function runDevelopmentProjectWorker(
     const error = signal?.reason ?? new Error("Development project worker operation was cancelled");
     transportAbortController.abort(error);
     try {
+      const pending =
+        signal?.aborted === true &&
+        !childExited &&
+        !child.killed &&
+        child.exitCode === null &&
+        child.signalCode === null &&
+        ipc.firstFrameState === "pending";
+
       child.kill();
+      cancelledBeforeFirstFrame = pending;
     } catch (killError) {
       retirementFailures.push(killError);
     }
@@ -6233,8 +6243,15 @@ export async function runDevelopmentProjectWorker(
 
     let frame = await readWorkerFrame();
 
-    if (frame === undefined)
+    if (frame === undefined) {
+      if (cancelledBeforeFirstFrame && signal?.aborted && ipc.firstFrameState === "closed") {
+        await exit;
+
+        if (child.killed && child.signalCode === "SIGTERM") throw signal.reason;
+      }
+
       throw new Error("Development project worker returned no framed result");
+    }
 
     const first = workerFrameFields(
       frame,
