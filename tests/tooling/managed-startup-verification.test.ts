@@ -192,94 +192,42 @@ async function checkManagedRejections(
   }
 }
 
-async function checkManagedWorkerFailure(stage: "host" | "finalization") {
-  const root = await mkdtemp(join(tmpdir(), "hesperia-managed-worker-host-"));
-  const fixture = join(import.meta.dir, "fixtures/applications/development-browser");
-  const failure = new Error("Host refused the prepared browser build");
-  const requestId = randomUUID();
-  const client = await import("../../packages/tooling/src/project-worker-client.ts");
-  let prepared: DevelopmentBuild | undefined;
+async function checkDevelopmentWorker(mode: "cancel" | "exit" | "host" | "finalization") {
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      "--conditions=development",
+      join(import.meta.dir, "managed-worker-check.ts"),
+      mode,
+    ],
+    { stdin: "ignore", stdout: "pipe", stderr: "pipe" },
+  );
+  const [exit, output, errors] = await Promise.all([
+    child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]);
 
-  try {
-    await linkFrameworkPackages(root, { hosting: true });
-    await mkdir(join(root, "src/routes"), { recursive: true });
-    await copyFile(join(fixture, "app.tsx"), join(root, "app.tsx"));
-    await writeFile(
-      join(root, "hesperia.config.ts"),
-      'export default { target: { version: 1, runtime: "browser", profile: "static" } };',
-    );
-    await writeFile(
-      join(root, "src/routes/+page.tsx"),
-      'export default function Page() { return <main id="managed">Managed</main>; }',
-    );
+  if (exit !== 0 || child.signalCode !== null)
+    throw new Error("Development worker check failed: " + mode + "\n" + errors + output);
 
-    const rejected = await client
-      .runDevelopmentProjectWorker(
-        root,
-        requestId,
-        async () => {
-          throw new Error("Unexpected SSR preparation");
-        },
-        undefined,
-        undefined,
-        async (input) => {
-          prepared = input.build;
-          expect(input.requestId).toBe(requestId);
-          expect(client.readDevelopmentWorkerBrowserPreparation(input.build)).toBe(input);
-          const hostArtifactsBundle = await createManagedDevelopmentHost(
-            input.build,
-            input.preparation,
-            (build) => client.readDevelopmentWorkerBrowserPreparation(build)?.preparation,
-          );
-          const { host, artifacts } = hostArtifactsBundle;
-          const response = host.handle(
-            new Request(new URL(artifacts.managedStartupURL, "http://localhost")),
-          );
-
-          expect(response?.status).toBe(200);
-          expect(await response?.text()).toContain("import { start, Runtime }");
-          if (stage === "host") throw failure;
-
-          return { hostArtifactsBundle, finalizationData: {} };
-        },
-      )
-      .then(
-        () => undefined,
-        (error: unknown) => error,
-      );
-
-    if (!prepared)
-      throw new Error("The worker did not reach Host preparation", { cause: rejected });
-
-    expect(client.readDevelopmentWorkerBrowserPreparation(prepared)).toBeUndefined();
-
-    const cause = rejected instanceof AggregateError ? rejected.cause : rejected;
-
-    if (rejected instanceof AggregateError) {
-      expect(rejected.errors[0]).toBe(cause);
-      expect(rejected.errors.length).toBeGreaterThan(1);
-    }
-
-    if (stage === "host") {
-      expect(cause).toBe(failure);
-    } else {
-      expect(cause).toBeInstanceOf(ProjectError);
-      expect((cause as ProjectError).message).toBe(
-        "managed browser finalization data has unknown or missing fields",
-      );
-    }
-  } finally {
-    await unlinkFrameworkPackages(root);
-    await rm(root, { recursive: true, force: true });
-  }
+  expect(output.trim()).toBe("Verified managed development worker " + mode);
 }
 
+test("cancellation before the first development frame preserves the owner's reason", async () => {
+  await checkDevelopmentWorker("cancel");
+}, 90_000);
+
+test("a development worker that exits before its first frame still fails", async () => {
+  await checkDevelopmentWorker("exit");
+}, 90_000);
+
 test("managed worker keeps the Host failure when the cancelled child retires", async () => {
-  await checkManagedWorkerFailure("host");
+  await checkDevelopmentWorker("host");
 }, 90_000);
 
 test("managed worker propagates the original rejection of incomplete finalization data", async () => {
-  await checkManagedWorkerFailure("finalization");
+  await checkDevelopmentWorker("finalization");
 }, 90_000);
 
 test("managed development rejects changed initializer and preload ownership", async () => {
