@@ -567,6 +567,7 @@ interface ManagedDevelopmentBrowserOriginals {
   readonly buildResult: Bun.BuildOutput;
   readonly startupArtifact: Bun.BuildArtifact;
   readonly routeTableArtifact: Bun.BuildArtifact;
+  readonly unsafeFactoryCohort?: CompatibleUpdateCapture["factoryCohort"];
   readonly compatibleDefinitionsArtifact?: Bun.BuildArtifact;
   readonly compatibleDefinitionsEntryAssociation?: CompatibleDefinitionsEntryAssociation;
   readonly compatibleDefinitionsMetadataOutput?: {
@@ -1943,12 +1944,26 @@ async function managedProjectIssueContext(
     !configured.bundledCss
   )
     return undefined;
+  const stylePlan = originals.stylePlanReference;
+  const currentStylePlan =
+    stylePlan &&
+    readStylePlanReferenceSource(configured.bundledCss, stylePlan.source) === stylePlan;
+
   if (
+    originals.unsafeFactoryCohort === factoryCohort &&
+    currentStylePlan &&
+    originals.compatibleDefinitionsArtifact === undefined &&
+    originals.compatibleDefinitionsEntryAssociation === undefined &&
+    originals.compatibleDefinitionsMetadataOutput === undefined
+  )
+    return undefined;
+
+  if (
+    originals.unsafeFactoryCohort ||
     !originals.compatibleDefinitionsArtifact ||
     !originals.compatibleDefinitionsEntryAssociation ||
     !originals.compatibleDefinitionsMetadataOutput ||
-    !originals.stylePlanReference ||
-    !readStylePlanReferenceSource(configured.bundledCss, originals.stylePlanReference.source)
+    !currentStylePlan
   )
     throw new ProjectError(
       "The original managed browser build lost its exact definitions or stylesheet producer capture",
@@ -2466,7 +2481,7 @@ async function managedProjectIssueContext(
   );
 
   const styleSites: ManagedWorkerGeneratedReferenceSite[] = [];
-  for (const site of originals.stylePlanReference.sites) {
+  for (const site of stylePlan.sites) {
     const target = await addStyleTarget(site);
     if (!target) return undefined;
     styleSites.push(
@@ -2482,8 +2497,7 @@ async function managedProjectIssueContext(
     );
   }
   const stylePlanSource = [...originals.generatedSources.values()].filter(
-    (item) =>
-      item.semantic === "style-plan" && item.source === originals.stylePlanReference!.source,
+    (item) => item.semantic === "style-plan" && item.source === stylePlan.source,
   );
   if (stylePlanSource.length !== 1) return undefined;
   referenceRows.push(
@@ -5274,6 +5288,10 @@ async function prepareBuildLocalAttempt(
   const compilation =
     configured?.compilation ??
     (await projectCompilation(sources, root, configuration, resolution, projectRuntimeModule));
+  const originalInputWitness =
+    development && configured
+      ? developmentOriginalInputWitness(root, authored, configured)
+      : undefined;
   const generatedRoot = join(root, ".hesperia", "generated");
   const configurationEntrypoint = join(root, "app.config.ts");
   const startupFilename = join(generatedRoot, "startup.js");
@@ -5595,23 +5613,28 @@ async function prepareBuildLocalAttempt(
           publicFilePaths: publicCapture.records.map((record) => record.urlPath).sort(),
         })
       : undefined;
-  const compatibleFactoryModules = (() => {
+  const factorySelection = (() => {
     const cohort = compatibleCapture?.factoryCohort;
 
     if (cohort?.kind !== "complete" || cohort.modules.length === 0) return undefined;
 
     const revision = cohort.modules[0]!.compatible.facts.revision;
     const preservations = new Set<string>();
+    let evaluationSafe = true;
+
+    if (!revision) return undefined;
 
     for (const module of cohort.modules) {
       const compatible = module.compatible;
 
       if (
-        !compatible.facts.evaluationSafe ||
+        typeof compatible.facts.evaluationSafe !== "boolean" ||
         compatible.facts.revision !== revision ||
         compatible.factoryCode.length === 0
       )
         return undefined;
+
+      if (!compatible.facts.evaluationSafe) evaluationSafe = false;
 
       for (const component of compatible.facts.components) {
         if (!component.preservation || preservations.has(component.preservation)) return undefined;
@@ -5620,8 +5643,11 @@ async function prepareBuildLocalAttempt(
       }
     }
 
-    return cohort.modules;
+    return { cohort, evaluationSafe };
   })();
+  const compatibleFactoryModules = factorySelection?.evaluationSafe
+    ? factorySelection.cohort.modules
+    : undefined;
   const compatibleFactoryRevision = compatibleFactoryModules?.[0]?.compatible.facts.revision;
 
   const routeGuardUrls = new Map(
@@ -7020,24 +7046,21 @@ async function prepareBuildLocalAttempt(
 
     const buildSnapshot = snapshotDevelopmentBuild(build);
 
-    if (buildSnapshot && configured) {
-      const originalInputWitness = developmentOriginalInputWitness(root, authored, configured);
-
-      if (originalInputWitness)
-        developmentBuildSourceCaptures.set(
-          build,
-          Object.freeze({
-            capture: Object.freeze({
-              version: 2,
-              configuration: projectConfigurationSourceEvidence(root, configuration),
-              pluginCaptureDigest: configured.pluginCaptureDigest,
-              pluginCaptureUses: configured.pluginCaptureUses,
-              pluginFiles: Object.freeze([...configured.pipeline.capturedFiles]),
-              originalInputWitness,
-            }),
-            buildSnapshot,
+    if (buildSnapshot && configured && originalInputWitness) {
+      developmentBuildSourceCaptures.set(
+        build,
+        Object.freeze({
+          capture: Object.freeze({
+            version: 2,
+            configuration: projectConfigurationSourceEvidence(root, configuration),
+            pluginCaptureDigest: configured.pluginCaptureDigest,
+            pluginCaptureUses: configured.pluginCaptureUses,
+            pluginFiles: Object.freeze([...configured.pipeline.capturedFiles]),
+            originalInputWitness,
           }),
-        );
+          buildSnapshot,
+        }),
+      );
     }
 
     if (compatibleCapture && buildSnapshot)
@@ -7127,6 +7150,9 @@ async function prepareBuildLocalAttempt(
           buildResult: result,
           startupArtifact: entry,
           routeTableArtifact: routeTableEntry,
+          ...(factorySelection?.evaluationSafe === false
+            ? { unsafeFactoryCohort: factorySelection.cohort }
+            : {}),
           ...(compatibleDefinitionsArtifact ? { compatibleDefinitionsArtifact } : {}),
           ...(compatibleDefinitionsEntryAssociation
             ? { compatibleDefinitionsEntryAssociation }
