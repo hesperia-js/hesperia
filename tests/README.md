@@ -461,13 +461,15 @@ The separate capture tools each gather evidence from a specific owner:
 - `bun run scripts/ci/run-editor-coverage.ts [Code.exe] [expected-version-prefix]`
   captures the real VS Code extension host and language server.
 
-Selecting `tests/tooling/create-hesperia.test.ts` also captures its eighteen existing
-creator-command invocations. Each child contributes the command source, both
-template modules and the capture helper. This is separate from the four installed
-tooling-command invocations, whose fragments contain the tooling command and its
-helper. The runner checks both groups against the same run's source maps and
-population before saving its own counters. Existing failure cases retain their
-natural nonzero exits, and the installation test retains its supplied preload.
+Selecting `tests/tooling/create-hesperia.test.ts` captures 18 piped Creator commands
+on Windows and 19 on Ubuntu. On each platform the 12 help, version, and invalid
+argument commands exit in preflight and contribute the CLI entry and capture
+helper. The six admitted Windows commands and seven admitted Ubuntu commands must
+also contribute Creator and both template modules. The Windows cancellation case
+uses the separate ConPTY transport. The runner retains the full authored source
+population and verifies each child against its original source maps, runtime hits,
+and natural exit. The installation fixture still supplies its original preload.
+The four installed Tooling commands retain their separate capture.
 
 Run both owners together through the measured launcher:
 

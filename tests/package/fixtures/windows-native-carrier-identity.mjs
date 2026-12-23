@@ -6,6 +6,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createTargetedHost, readTargetedBuild } from "@hesperia/hosting";
 import { createBunHostServer } from "@hesperia/hosting/bun";
+import { snapshotTargetedControl } from "@hesperia/hosting/internal";
 
 const carrier = "hesperia/internal/native-request-import-carrier";
 const mountURL = "/carrier-proof";
@@ -49,12 +50,17 @@ if (mode === "locate-alias") {
     const evidence = capture.inventory.serverFiles.get("closure-evidence.json");
 
     assert.ok(evidence);
-    await observe(evidence, mode === "observe-same", workspace);
+    const same = mode === "observe-same";
+    const decoded = await observe(evidence, same, workspace);
+
+    if (same) await refuseDistinctPrivateIssuer(capture, evidence, decoded, workspace);
+
     console.log(
       JSON.stringify({
         windowsCarrier: "observed",
-        samePhysicalPackage: mode === "observe-same",
+        samePhysicalPackage: same,
         buildIdentity,
+        ...(same ? { privateIssuerRefused: true } : {}),
       }),
     );
   } else if (
@@ -433,6 +439,174 @@ async function observe(evidence, same, workspace) {
       [installedStat.dev, installedStat.ino],
     );
   }
+
+  return data;
+}
+
+/**
+ * @typedef {{
+ *   readonly observed: {
+ *     readonly from: string;
+ *     readonly specifier: string;
+ *     readonly outcome: string;
+ *     readonly packageImportScope?: {
+ *       readonly kind: string;
+ *       readonly issuer: { requested: string, readonly canonical: string };
+ *       readonly terminal: { readonly kind: string, readonly path: { readonly canonical: string } };
+ *     };
+ *   };
+ *   readonly result: {
+ *     readonly kind: string;
+ *     readonly provenance: { readonly packageName?: string };
+ *   };
+ * }} PrivateIssuerEdge
+ */
+
+/**
+ * @typedef {{
+ *   targets: { server: {
+ *     checked: { nativeRequestGraph: { graph: { edges: readonly PrivateIssuerEdge[] } } };
+ *     delivered: { resolverGraph: { edges: readonly PrivateIssuerEdge[] } };
+ *   } };
+ *   rawNativeArtifactMap: { edges: readonly PrivateIssuerEdge[] };
+ * }} PrivateIssuerEvidence
+ */
+
+/**
+ * @param {Awaited<ReturnType<typeof readTargetedBuild>>} capture
+ * @param {Blob} original
+ * @param {unknown} decoded
+ * @param {string} workspace
+ */
+async function refuseDistinctPrivateIssuer(capture, original, decoded, workspace) {
+  assert.ok("deployment" in capture && capture.version === 4);
+  assert.equal(capture.control.kind, "server");
+  assert.ok("serverFiles" in capture.inventory);
+  const evidencePath = "closure-evidence.json";
+  const originalDigest = closureEvidenceDigest(capture.control.hosting);
+
+  assert.equal(capture.inventory.serverFiles.get(evidencePath), original);
+  const key = "#server-error-projection";
+  const data = /** @type {PrivateIssuerEvidence} */ (decoded);
+  const server = data.targets.server;
+  const rows = server.checked.nativeRequestGraph.graph.edges.filter(
+    ({ observed }) => observed.specifier === key,
+  );
+  const [edge] = rows;
+
+  assert.ok(edge && rows.length === 1);
+  const observed = edge.observed;
+  const scope = observed.packageImportScope;
+
+  assert.equal(observed.outcome, "resolved");
+  assert.equal(edge.result.kind, "resolved");
+  assert.equal(edge.result.provenance.packageName, "hesperia");
+  assert.ok(scope?.kind === "walked" && scope.terminal.kind === "manifest");
+  const originalIssuer = await physicalFile(observed.from);
+
+  assert.deepEqual(await physicalFile(scope.issuer.canonical), originalIssuer);
+  assert.deepEqual(await physicalFile(scope.issuer.requested), originalIssuer);
+  const capturedRoot = dirname(scope.terminal.path.canonical);
+  const installedRoot = realpathSync.native(join(workspace, "node_modules", "hesperia"));
+
+  requirePackageMember(observed.from, capturedRoot);
+  requirePackageMember(originalIssuer.canonical, installedRoot);
+  const issuerDisplacement = relative(capturedRoot, observed.from);
+  const installedIssuer = join(installedRoot, issuerDisplacement);
+
+  assert.deepEqual(await physicalFile(installedIssuer), originalIssuer);
+  assert.notEqual(pathKey(observed.from), pathKey(installedIssuer));
+
+  const distinctRoot = join(import.meta.dir, "distinct-private-issuer-files");
+  const distinctIssuer = join(distinctRoot, issuerDisplacement);
+
+  requirePackageMember(distinctIssuer, distinctRoot);
+  await mkdir(distinctRoot);
+  await mkdir(dirname(distinctIssuer), { recursive: true });
+  await writeFile(distinctIssuer, await readFile(installedIssuer), { flag: "wx" });
+  const [distinct, installedDirectory, distinctDirectory] = await Promise.all([
+    physicalFile(distinctIssuer),
+    physicalFile(installedRoot, true),
+    physicalFile(distinctRoot, true),
+  ]);
+
+  assert.equal(relative(distinctRoot, distinctIssuer), issuerDisplacement);
+  assert.notEqual(distinctDirectory.canonical, installedDirectory.canonical);
+  assert.notEqual(distinctDirectory.fileId, installedDirectory.fileId);
+  assert.equal(distinct.digest, originalIssuer.digest);
+  assert.notEqual(distinct.canonical, originalIssuer.canonical);
+  assert.notEqual(distinct.fileId, originalIssuer.fileId);
+
+  const mirrors = [server.delivered.resolverGraph.edges, data.rawNativeArtifactMap.edges].map(
+    (edges) => {
+      const entries = edges.filter(
+        (item) => item.observed.specifier === key && item.observed.from === observed.from,
+      );
+      const [entry] = entries;
+
+      assert.ok(entry && entries.length === 1);
+      assert.deepEqual(entry, edge);
+      assert.ok(entry.observed.packageImportScope);
+      return entry.observed.packageImportScope.issuer;
+    },
+  );
+
+  for (const issuer of [scope.issuer, ...mirrors]) issuer.requested = distinctIssuer;
+
+  const text = JSON.stringify(data) + "\n";
+  const changedDigest = digest(text);
+  const serverFiles = new Map(capture.inventory.serverFiles);
+
+  assert.notEqual(changedDigest, originalDigest);
+  serverFiles.set(evidencePath, new Blob([text], { type: "application/json" }));
+  const control = snapshotTargetedControl({
+    ...capture.control,
+    hosting: {
+      ...capture.control.hosting,
+      serverArtifacts: capture.control.hosting.serverArtifacts.map((artifact) =>
+        artifact.path === evidencePath ? { ...artifact, sha256: changedDigest } : artifact,
+      ),
+    },
+  });
+
+  assert.equal(control.kind, "server");
+  assert.deepEqual(control.productionTarget, capture.control.productionTarget);
+  const admission = await createTargetedHost({
+    version: 4,
+    control: { ...capture.control, hosting: control.hosting },
+    inventory: { ...capture.inventory, hosting: control.hosting, serverFiles },
+    deployment: capture.deployment,
+  }).then(
+    (resource) => /** @type {const} */ ({ kind: "admitted", resource }),
+    (error) => /** @type {const} */ ({ kind: "refused", error }),
+  );
+
+  if (admission.kind === "admitted") {
+    await admission.resource.close();
+    assert.fail("Hosting admitted a physically distinct private import issuer");
+  }
+
+  assert.ok(admission.error instanceof TypeError);
+  assert.equal(
+    admission.error.message,
+    "Native resolver has no unique issuer-owned #server-error-projection request",
+  );
+  assert.ok(admission.error.cause instanceof Error);
+  const prefix = "Native private import issuer evidence ";
+
+  assert.ok(admission.error.cause.message.startsWith(prefix));
+  assert.deepEqual(JSON.parse(admission.error.cause.message.slice(prefix.length)), {
+    specifierEdges: 1,
+    exactIssuerEdges: 0,
+    canonicalOnlyEdges: 0,
+    requestedOnlyEdges: 0,
+    edgesWithoutRequestedIssuer: 0,
+    issuerSourceMatches: true,
+    canonicalSameFileProven: true,
+    requestedSameFileProven: false,
+  });
+  assert.equal(capture.inventory.serverFiles.get(evidencePath), original);
+  assert.equal(closureEvidenceDigest(capture.control.hosting), originalDigest);
 }
 
 /** @param {import("@hesperia/hosting").HostingRecordV3} hosting */

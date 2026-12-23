@@ -70,6 +70,11 @@ export type {
 } from "./checking.ts";
 /** @internal Reads actual bindings from two active checker Projects before prepared emission. */
 export { readBrowserNativeModuleBindings } from "./checking.ts";
+export {
+  captureWorkerdBindingScope,
+  readWorkerdBindingScope,
+  type CheckedWorkerdBindingScope,
+} from "./checking.ts";
 /** @internal Partial observations; the reader does not issue a positive result. */
 export type {
   BindingAnalysisObservation,
@@ -183,6 +188,21 @@ export { completedNativeRequestImportModules } from "./project-compilation.ts";
  * @throws TypeError synchronously if the handle is invalid, inactive, changed, or already consumed.
  */
 export { emitPreparedNativeEmission } from "./project-compilation.ts";
+/** @internal Keep the Workerd resolver and emitted outputs bound to the original pair. */
+export {
+  forkWorkerdEmissionResolver,
+  readLiveWorkerdPreForkCheckpoint,
+  readEmittedWorkerdPreForkCheckpoint,
+  type WorkerdPreForkCheckpoint,
+  readLiveWorkerdResolverInvocation,
+  readEmittedWorkerdResolverInvocation,
+  type WorkerdEnrolledResolverInvocation,
+  emitWorkerdScopedBrowser,
+  captureWorkerdEmissionAssociation,
+  readWorkerdEmissionAssociation,
+  type WorkerdEmissionAssociation,
+  type WorkerdEmissionSelection,
+} from "./project-compilation.ts";
 /** @internal Seal and verify the exact server/resume pair owned by a prepared handle. */
 export {
   sealPreparedNativeRenderPair,

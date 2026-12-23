@@ -658,6 +658,18 @@ test("explicit full, empty comparisons, dirty workspaces and invalid revisions s
   });
 });
 
+// Each ordinary root has a tracked reader whose file or process inputs can escape static imports.
+const opaqueReaders = {
+  compiler: "capability-analysis.test.ts",
+  runtime: "client-api.test.ts",
+  data: "channel-types.test.ts",
+  tooling: "analyze-project.test.ts",
+  routing: "scanner.test.ts",
+  editor: "config-refresh.test.ts",
+  hosting: "read-build.test.ts",
+  ci: "browser-css-startup.test.ts",
+} as const;
+
 test("the CLI publishes the same selected scope consumed by the workflow", async () => {
   await withRepo(async (repo) => {
     const path = "packages/tooling/docs/project-configuration.md";
@@ -695,17 +707,7 @@ test("the CLI publishes the same selected scope consumed by the workflow", async
       expect(outputs.package).toBe("true");
       expect(outputs.scope_complete).toBe("true");
 
-      for (const root of [
-        "compiler",
-        "runtime",
-        "data",
-        "tooling",
-        "routing",
-        "editor",
-        "hosting",
-        "ci",
-      ])
-        expect(outputs[root]).toBe("false");
+      for (const root of Object.keys(opaqueReaders)) expect(outputs[root]).toBe("false");
 
       const workflow = Bun.YAML.parse(
         await readFile(resolve(import.meta.dir, "../../.github/workflows/verify.yml"), "utf8"),
@@ -767,7 +769,19 @@ test.each([
     );
 
     expect(result.full, JSON.stringify(result.fallbackReasons, null, 2)).toBe(false);
-    expect(result.roots.length, JSON.stringify(result.roots)).toBeLessThan(8);
+    expect(result.fallbackReasons).toStrictEqual([]);
+    expect(result.changedPaths.map((change) => change.path)).toStrictEqual([entry.path]);
+    expect(result.reasons).toContain(`owner of ${entry.path}`);
+
+    // A partial plan can legitimately include every root when each has an opaque reader.
+    expect<readonly string[]>(result.roots).toStrictEqual(Object.keys(opaqueReaders));
+
+    for (const [root, reader] of Object.entries(opaqueReaders)) {
+      expect(result.reasons).toContain(
+        `opaque consumer tests/${root}/${reader} can read changed tracked inputs`,
+      );
+    }
+
     if (entry.root) expect(result.roots).toContain(entry.root);
     if (entry.package) expect(result.package).toBe(true);
 

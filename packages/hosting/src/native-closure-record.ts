@@ -40,6 +40,7 @@ import {
   type NativeTargetPolicyV1,
 } from "./native-target-policy.ts";
 import {
+  readEnrolledWorkerdRuntimeAlias,
   readNativeClosureTargets,
   readNativeStaticClosureReferencePair,
   type NativeClosureTargetsV2,
@@ -150,6 +151,7 @@ export async function verifyNativeClosureRecords(
   policy: NativeTargetPolicyV1,
   expectedBuildIdentity: string,
   browserCapture: NativeClosureBrowserCapture,
+  replayScope?: "standalone-workerd",
 ): Promise<ClosedClosureBindingsV1> {
   const verified = await verifyNativeClosureRecordsCore(
     files,
@@ -158,6 +160,8 @@ export async function verifyNativeClosureRecords(
     expectedBuildIdentity,
     browserCapture,
     false,
+    undefined,
+    replayScope,
   );
 
   return verified.closureBindings;
@@ -312,6 +316,7 @@ async function verifyNativeClosureRecordsCore(
   browserCapture: NativeClosureBrowserCapture,
   paired: boolean,
   closureRead?: OrdinaryNativeClosureRead,
+  replayScope?: "standalone-workerd",
 ): Promise<{
   readonly closureBindings: ClosedClosureBindingsV1;
   readonly paired?: VerifiedNativePairedClosureV1;
@@ -376,7 +381,12 @@ async function verifyNativeClosureRecordsCore(
   if (!submittedBindings || submittedBindings.buildIdentity !== expectedBuildIdentity)
     throw new TypeError("Final closure evidence has no exact binding pair for this build");
 
-  const targets = readNativeClosureTargets(evidence.targets, expectedBuildIdentity, policy);
+  const targets = readNativeClosureTargets(
+    evidence.targets,
+    expectedBuildIdentity,
+    policy,
+    replayScope,
+  );
   const staticProviderTargets = Object.hasOwn(evidence, "staticProviderTargets")
     ? readNativeClosureTargets(evidence.staticProviderTargets, expectedBuildIdentity, policy)
     : undefined;
@@ -552,6 +562,13 @@ async function verifyNativeClosureRecordsCore(
     runtimeSpecifier,
     root,
   );
+
+  if (
+    targets.resume.checked.enrolledWorkerdReplay &&
+    readEnrolledWorkerdRuntimeAlias(targets.resume.checked.resolverInvocations) !== runtimeSpecifier
+  )
+    throw new TypeError("The enrolled Workerd Runtime alias differs from paired emission");
+
   bindNativeSourceEmissionPair(
     evidence.pairedEmission,
     outputs.nativeSourceEmission,

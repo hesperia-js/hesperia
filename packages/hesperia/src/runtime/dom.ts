@@ -6,6 +6,7 @@ import {
   installTemplateCreationDocument,
   isDocumentOwner,
   ownerCreationDocument,
+  readPageChannelChild,
   removeNativeTableChild,
   RenderFault,
   runComponentBody,
@@ -44,6 +45,7 @@ import {
 } from "./style.ts";
 import { isNonArrayObject, isNonNullObject } from "../utils.ts";
 import {
+  matchesPageChannelRead,
   readResumeCapture,
   resumeNodeKey,
   serverChild,
@@ -53,7 +55,14 @@ import {
   type ComponentResumeRecord,
   type ServerNode,
 } from "./host.ts";
-import { afterClaim, claimElement, claimNativeOwner, claimRange, isClaiming } from "./resume.ts";
+import {
+  afterClaim,
+  claimElement,
+  claimNativeOwner,
+  claimRange,
+  isClaiming,
+  pendingScalarActivation,
+} from "./resume.ts";
 import type { NativeFactory, NativeScope } from "./structure.ts";
 import {
   planTableLayout,
@@ -2593,6 +2602,7 @@ export function runtimeChild<Handle extends object>(
 
     installed = next;
   };
+  const activation = adopt && isDocumentOwner(owner) ? pendingScalarActivation(owner) : undefined;
   let committed = !adopt;
 
   if (adopt) {
@@ -2611,7 +2621,7 @@ export function runtimeChild<Handle extends object>(
   } else owner.context.scheduler.render(owner, reconcile, true);
 
   owner.onRelease(() => {
-    if (!committed) return;
+    if (!committed || (activation && !activation.committed)) return;
 
     for (const node of installed.flatMap(nodesOf)) host.detach(node);
   });
@@ -4823,10 +4833,25 @@ export function adoptClaimedChild(
   if (nativeRange.owner !== owner)
     throw new RenderFault("resume-claim", "An adopted range belongs to another actual Owner");
 
+  let pending =
+    initialParts.length === 1 && initialParts[0]?.nodeType === 3 && segments.length === 1
+      ? pendingScalarActivation(owner)?.writes
+      : undefined;
+  let sampled: (() => boolean | undefined) | undefined;
+
   runtimeChild(
     owner,
     () => {
-      const value = read();
+      const value = pending
+        ? readPageChannelChild(
+            owner,
+            read,
+            (target, store) => matchesPageChannelRead(owner, target, store),
+            (current) => {
+              sampled = current;
+            },
+          )
+        : read();
 
       return value === output ? nativeRange.parts : value;
     },
@@ -4883,6 +4908,82 @@ export function adoptClaimedChild(
         nativeRange.revision + 1,
         nativeRange.segments,
       );
+
+      const writes = pending;
+      const current = sampled;
+
+      pending = undefined;
+      sampled = undefined;
+      const scalar = values[0];
+      const node = installed[0];
+
+      if (
+        writes &&
+        current &&
+        values.length === 1 &&
+        (typeof scalar === "number" || typeof scalar === "string") &&
+        installed.length === 1 &&
+        node?.nodeType === 3 &&
+        nativeRange.segments.length === 1
+      ) {
+        const text = node as Text;
+        const original = text.data;
+        const next = String(scalar);
+
+        // Adoption copies the array before track returns. Preserve the original
+        // node description until this exact Work has accepted the dependency.
+        const part: { value: Node | string | number; nodes: Node[] } = {
+          value: text,
+          nodes: [text],
+        };
+
+        seeded[0] = part;
+        const checkpoint = captureNativeRangeCheckpoint(nativeRange);
+        const segment = checkpoint.segments[0]!;
+        const ownsText = () =>
+          nativeRangeCheckpointIsCurrent(checkpoint) &&
+          segment.start === range.start &&
+          segment.end === range.end &&
+          owner.nodes.has(segment.start) &&
+          owner.nodes.has(segment.end) &&
+          owner.nodes.has(text) &&
+          text.parentNode === segment.parent &&
+          text.previousSibling === segment.start &&
+          text.nextSibling === segment.end;
+        const verify = (expected: string) => {
+          if (
+            owner.state !== "building" ||
+            !owner.isDispatchEligible() ||
+            !ownsText() ||
+            text.data !== expected ||
+            !current()
+          )
+            throw new RenderFault("resume-claim", "The selected Channel text became stale");
+        };
+        let attempted = false;
+
+        writes.push({
+          select() {
+            if (current() === undefined) return false;
+            verify(original);
+            part.value = scalar;
+            return true;
+          },
+          publish() {
+            verify(original);
+            if (original === next) return;
+            attempted = true;
+            text.data = next;
+            verify(next);
+          },
+          verifyPublished() {
+            verify(next);
+          },
+          undo() {
+            if (attempted && ownsText() && text.data === next) text.data = original;
+          },
+        });
+      }
 
       return seeded;
     },

@@ -16,6 +16,7 @@ import {
 } from "./module-resolution.ts";
 import type { ProjectCompilation } from "./project-compilation.ts";
 import {
+  inspectBrowserCompilationResolution,
   readBrowserCompilationResolution,
   type BrowserCompilationResolutionSnapshot,
 } from "./typing-inputs.ts";
@@ -6100,18 +6101,39 @@ export function verifyGeneratedManagedImport(input: {
   const pending: PendingManagedImport[] = [];
   const modules = graph.modules.map(({ filename, source }) => ({ filename, source }));
   const entries = modules.filter((row) => key(row.filename) === key(startup.filename));
-  const before = readBrowserCompilationResolution(compilation, browserResolver);
-  const captured = new Map(before?.sources.map((row) => [key(row.filename), row.source] as const));
+  const before = inspectBrowserCompilationResolution(compilation, browserResolver);
+  const captured = new Map(
+    typeof before === "string"
+      ? []
+      : before.sources.map((row) => [key(row.filename), row.source] as const),
+  );
 
-  if (
-    entries.length !== 1 ||
-    entries[0]?.source !== startup.source ||
-    new Set(modules.map((row) => key(resolvePath(graph.root, row.filename)))).size !==
-      modules.length ||
-    modules.some((row) => key(resolvePath(graph.root, row.filename)) === key(runtime.filename)) ||
-    !before ||
-    modules.some((row) => captured.get(key(resolvePath(graph.root, row.filename))) !== row.source)
-  ) {
+  const ownerFailure = (): string | undefined => {
+    if (entries.length !== 1) return "startup population";
+    if (entries[0]?.source !== startup.source) return "startup source";
+
+    if (
+      new Set(modules.map((row) => key(resolvePath(graph.root, row.filename)))).size !==
+      modules.length
+    )
+      return "duplicate generated path";
+
+    if (modules.some((row) => key(resolvePath(graph.root, row.filename)) === key(runtime.filename)))
+      return "runtime in generated graph";
+
+    if (typeof before === "string") return before;
+
+    if (
+      modules.some((row) => captured.get(key(resolvePath(graph.root, row.filename))) !== row.source)
+    )
+      return "generated source mismatch";
+
+    return undefined;
+  };
+
+  const failure = ownerFailure();
+
+  if (failure) {
     const diagnostics = analyzeBrowserCapabilitiesInternal(modules, graph.root, graph.resolution, [
       startup.filename,
     ]);
@@ -6123,7 +6145,7 @@ export function verifyGeneratedManagedImport(input: {
         managedDiagnostic(
           startup.filename,
           "HES-CAPABILITY-RESOLVE",
-          "The managed startup lost its checked source owner.",
+          "The managed startup lost its checked source owner. Failed check: " + failure + ".",
         ),
       ],
     };
@@ -12708,6 +12730,7 @@ function verifyManagedOperationFlow(
     "observeDevelopmentRootLifecycle",
     "recordDevelopmentRootDisposalStartFailure",
     "invokeDevelopmentDefinitionsFactory",
+    "registerDevelopmentReceiver",
   ] as const;
   const lifecycleIssuerImports = lifecycleIssuerNames.map((name) =>
     findCapturedImport(snapshot, sourceByPath, owner.source.filename, name, packageRoot),
@@ -13348,7 +13371,7 @@ function verifyDevelopmentDefinitionsFactoryHelper(source: {
     invalidSomeCallback.async === true ||
     !invalidSomeParameter ||
     expressionShape(unwrap(functionBodyExpression(invalidSomeCallback))) !==
-      `${invalidSomeParameter}===actualPort` ||
+      `(${invalidSomeParameter}===actualPort)` ||
     !sameStrings(
       invalidTerms
         .filter((term) => term !== invalidSomeTerms[0])
@@ -13988,16 +14011,13 @@ function verifyDevelopmentPreCoreFailureBoundary(bootstrapBody: AstRecord): bool
   const endingReleaseSpread = astRecord(endingReleaseArguments[0]);
   const endingPagehide = astRecord(endingBody?.[2]);
   const endingPagehideCall = astRecord(ifConsequentNodes(endingPagehide!)?.[0]?.expression);
-  const settledDeclaration = astRecord(endingBody?.[3]);
-  const settledDeclarators = astArray(settledDeclaration?.declarations) ?? [];
-  const settledDeclarator = astRecord(settledDeclarators[0]);
-  const settledAwait = astRecord(unwrapStartup(settledDeclarator?.init));
-  const settledAwaitCall = astRecord(
-    unwrapStartup(settledAwait?.type === "AwaitExpression" ? settledAwait.argument : undefined),
-  );
-  const settledArguments = astArray(settledAwaitCall?.arguments) ?? [];
+  const settledPromise = endingBody?.[3] && declarationInitializer(endingBody[3], "settledPromise");
+  const settledCall = astRecord(unwrapStartup(settledPromise));
+  const settledArguments = astArray(settledCall?.arguments) ?? [];
+  const settled = endingBody?.[4] && declarationInitializer(endingBody[4], "settled");
+  const settledAwait = astRecord(unwrapStartup(settled));
   const settledOperations = astRecord(settledArguments[2]);
-  const settledResultsLoop = astRecord(endingBody?.[4]);
+  const settledResultsLoop = astRecord(endingBody?.[5]);
   const settledResultsLoopBody = directStatements(settledResultsLoop?.body);
   const settledResultBinding = astRecord(settledResultsLoop?.left);
   const settledResultDeclarators = astArray(settledResultBinding?.declarations) ?? [];
@@ -14065,7 +14085,7 @@ function verifyDevelopmentPreCoreFailureBoundary(bootstrapBody: AstRecord): bool
     ]) &&
     endingTry?.type === "TryStatement" &&
     endingTry.finalizer == null &&
-    endingBody?.length === 5 &&
+    endingBody?.length === 6 &&
     callExpressionHasArguments(endingCall, "endDevelopmentControlSession", [
       "startup.control",
       causeName,
@@ -14078,14 +14098,10 @@ function verifyDevelopmentPreCoreFailureBoundary(bootstrapBody: AstRecord): bool
     endingPagehide?.type === "IfStatement" &&
     expressionShape(endingPagehide.test) === '(ending.pagehideOutcome.state==="threw")' &&
     exactFailuresPush(endingPagehideCall, ["ending.pagehideOutcome.cause"]) &&
-    settledDeclaration?.type === "VariableDeclaration" &&
-    settledDeclaration.kind === "const" &&
-    settledDeclarators.length === 1 &&
-    astIdentifierName(settledDeclarator?.id) === "settled" &&
     settledAwait?.type === "AwaitExpression" &&
-    settledAwaitCall?.type === "CallExpression" &&
-    settledAwaitCall?.type === "CallExpression" &&
-    expressionShape(settledAwaitCall.callee) === "nativeReflectApply" &&
+    astIdentifierName(unwrapStartup(settledAwait.argument)) === "settledPromise" &&
+    settledCall?.type === "CallExpression" &&
+    expressionShape(settledCall.callee) === "nativeReflectApply" &&
     settledArguments.length === 3 &&
     expressionShape(settledArguments[0]) === "nativePromiseAllSettled" &&
     expressionShape(settledArguments[1]) === "nativePromiseConstructor" &&
@@ -14341,6 +14357,13 @@ function verifyDevelopmentStartupUseWiring(
   const startupLifecycleArguments = astArray(startupLifecycleCall?.arguments) ?? [];
   const coreArguments = astArray(coreCall?.arguments) ?? [];
   const startupUse = readObject(coreArguments[5]);
+  const initialize = astRecord(coreArguments[3]);
+  const initializeParameters = astArray(initialize?.params) ?? [];
+  const initializeBody = directStatements(initialize?.body);
+  const retainedRuntime = namedVariableDeclarator(bootstrapBody, "runtime");
+  const registration = astRecord(initializeBody?.[1]?.expression);
+  const registrationArgs = astArray(registration?.arguments) ?? [];
+  const initialOwner = astRecord(registrationArgs[3]);
   const bootstrapStatements = directStatements(bootstrapBody) ?? [];
   const startupCoreOperation = namedVariableDeclarator(bootstrapBody, "startupCoreOperation");
   const startupLifecycleOperation = astRecord(startupCoreOperation?.variable.init);
@@ -14447,6 +14470,34 @@ function verifyDevelopmentStartupUseWiring(
     coreArguments.length !== 6 ||
     expressionShape(coreArguments[0]) !== windowName ||
     expressionShape(coreArguments[1]) !== "startupModules" ||
+    astIdentifierName(coreArguments[2]) !== "coreOptions" ||
+    initialize?.type !== "ArrowFunctionExpression" ||
+    !isSynchronousFunction(initialize) ||
+    initializeParameters.length !== 1 ||
+    astIdentifierName(initializeParameters[0]) !== "root" ||
+    retainedRuntime?.declaration.kind !== "let" ||
+    retainedRuntime.variable.init != null ||
+    initializeBody?.[0]?.type !== "ExpressionStatement" ||
+    assignmentShape(initializeBody[0].expression) !== "runtime=root" ||
+    initializeBody?.[1]?.type !== "ExpressionStatement" ||
+    registration?.type !== "CallExpression" ||
+    registration.optional === true ||
+    astIdentifierName(registration.callee) !== "registerDevelopmentReceiver" ||
+    hasNestedBindingName(bootstrapBody, "bootstrapApplicationCore") ||
+    hasNestedBindingName(bootstrapBody, "registerDevelopmentReceiver") ||
+    hasNestedBindingName(initialize, "startup") ||
+    hasNestedBindingName(initialize, "runtime") ||
+    registrationArgs.length !== 4 ||
+    expressionShape(registrationArgs[0]) !== "startup.retention" ||
+    expressionShape(registrationArgs[1]) !== "root.owner" ||
+    astStringLiteral(registrationArgs[2]) !== "owner" ||
+    !initialOwner ||
+    objectPropertyKeys(initialOwner)?.length !== 3 ||
+    astStringLiteral(uniqueObjectProperty(initialOwner, "kind")) !== "initial" ||
+    expressionShape(uniqueObjectProperty(initialOwner, "installedPublication")) !==
+      `${developmentName}.publication` ||
+    expressionShape(uniqueObjectProperty(initialOwner, "assetAttemptId")) !==
+      `${developmentName}.initialAssetAttemptId` ||
     !sameKeys(startupUse, [
       "moduleUsePort",
       "startupPermit",
@@ -14744,7 +14795,9 @@ function verifyDevelopmentStartupUseWiring(
   const invokeBody = functionBodyExpression(invoke);
   const invokeCall = astRecord(unwrap(invokeBody));
   const invokeArgs = astArray(invokeCall?.arguments) ?? [];
-  const invokeList = astArray(invokeArgs[2]);
+  const invokeArray = astRecord(invokeArgs[2]);
+  const invokeList =
+    invokeArray?.type === "ArrayExpression" ? astArray(invokeArray.elements) : undefined;
   const bindReturn = bindBody?.find((statement) => statement.type === "ReturnStatement");
   const wrappers = readObject(astRecord(bindReturn?.argument));
   const wrapperMethods = ["configuration", "shell", "routes"];
@@ -14757,6 +14810,7 @@ function verifyDevelopmentStartupUseWiring(
     !invokeParameter ||
     invokeCall?.type !== "CallExpression" ||
     expressionShape(invokeCall.callee) !== "Reflect.apply" ||
+    invokeArgs.length !== 3 ||
     expressionShape(invokeArgs[0]) !== invokeParameter ||
     expressionShape(invokeArgs[1]) !== "modules" ||
     invokeList?.length !== 2 ||
@@ -14895,10 +14949,25 @@ function verifyDevelopmentStartupUseWiring(
   const startupConfigurationCalls: AstRecord[] = [];
   const startupShellCalls: AstRecord[] = [];
   const startupRouteCalls: AstRecord[] = [];
+  let initializerWritten = false;
+  let initializerCalls = 0;
+  let preloadCalls = 0;
 
   walkAst(core.body, (node) => {
+    if (
+      ((node.type === "AssignmentExpression" ||
+        node.type === "ForInStatement" ||
+        node.type === "ForOfStatement") &&
+        bindingPatternContains(node.left, "initializeRoot")) ||
+      (node.type === "UpdateExpression" && astIdentifierName(node.argument) === "initializeRoot")
+    )
+      initializerWritten = true;
+
     if (node.type !== "CallExpression") return;
     const shape = expressionShape(node.callee);
+
+    if (shape === "initializeRoot") initializerCalls++;
+    if (shape === "prepareModule") preloadCalls++;
 
     if (shape === `${coreModules}.configuration`) startupConfigurationCalls.push(node);
     if (shape === `${coreModules}.shell`) startupShellCalls.push(node);
@@ -14937,6 +15006,15 @@ function verifyDevelopmentStartupUseWiring(
       routerCalls.push(node);
   });
   const routerArguments = astArray(routerCalls[0]?.arguments) ?? [];
+  const routerPreloads = astRecord(routerArguments[7]);
+  const bindRoutes = namedVariableDeclarator(coreScope, "bindRoutes");
+  const bindIndex = (coreTryBody ?? []).findIndex((row) => row === bindRoutes?.declaration);
+  const optionalCall = (value: unknown) => {
+    const node = astRecord(value);
+    const call = node?.type === "ChainExpression" ? astRecord(node.expression) : node;
+
+    return call?.type === "CallExpression" && call.optional === true ? call : undefined;
+  };
   const configurationIndex = (coreTryBody ?? []).findIndex((statement) =>
     (astArray(statement.declarations) ?? []).some(
       (item) => astIdentifierName(astRecord(item)?.id) === "configuration",
@@ -14958,6 +15036,17 @@ function verifyDevelopmentStartupUseWiring(
   const historyFactory = functionLike(historyFactoryArguments[1]);
   const historyFactoryBody = functionBodyExpression(historyFactory);
   const historyTrackerCall = astRecord(coreTryBody?.[4]?.expression);
+  const preloadRow = coreTryBody?.[5];
+  const preload = preloadRow && declarationInitializer(preloadRow, "prepareModule");
+  const preparesModule = (index: number, name: string): boolean => {
+    const statement = coreTryBody?.[index];
+    const call = optionalCall(statement?.expression);
+
+    return (
+      statement?.type === "ExpressionStatement" &&
+      callExpressionHasArguments(call, "prepareModule", [JSON.stringify(name)])
+    );
+  };
   const routerStatement =
     routerCalls.length === 1
       ? (coreTryBody ?? []).find((statement) => {
@@ -15126,13 +15215,14 @@ function verifyDevelopmentStartupUseWiring(
     expressionShape(navigationFactoryCall.callee) !== "createStartupResource" ||
     navigationFactoryArguments.length !== 2 ||
     astStringLiteral(navigationFactoryArguments[0]) !== "navigation" ||
-    !navigationFactory ||
+    navigationFactory?.type !== "ArrowFunctionExpression" ||
     navigationFactory.async === true ||
     navigationFactory.generator === true ||
     (astArray(navigationFactory.params) ?? []).length !== 0 ||
     !callExpressionHasArguments(navigationFactoryBody, "reserveNavigation", [
       "window",
       "options.mountPath",
+      "options.publicFiles",
     ]) ||
     navigationReservationAssignment?.type !== "AssignmentExpression" ||
     navigationReservationAssignment.operator !== "=" ||
@@ -15155,7 +15245,31 @@ function verifyDevelopmentStartupUseWiring(
       "activeNavigationReservation.setHistoryTracker",
       ["history"],
     ) ||
-    configurationIndex !== 5 ||
+    astIdentifierName(astArray(core.params)?.[3]) !== "initializeRoot" ||
+    initializerWritten ||
+    hasNestedBindingName(core, "initializeRoot") ||
+    bindRoutes?.declaration.kind !== "const" ||
+    bindIndex <= runtimeCreationIndex ||
+    bindIndex >= routeUseIndex ||
+    !callExpressionHasArguments(optionalCall(bindRoutes.variable.init), "initializeRoot", [
+      "runtime",
+    ]) ||
+    initializerCalls !== 1 ||
+    preloadCalls !== 3 ||
+    preload?.type !== "ConditionalExpression" ||
+    expressionShape(preload.test) !==
+      "((generatedAssets&&options.modulePreloads)&&!initializeRoot)" ||
+    !callExpressionHasArguments(preload.consequent, "browserModulePreparer", [
+      "window",
+      "generatedAssets",
+      "options.modulePreloads",
+    ]) ||
+    expressionShape(preload.alternate) !== "undefined" ||
+    !preparesModule(6, "configuration") ||
+    configurationIndex !== 7 ||
+    !preparesModule(8, "shell") ||
+    !preparesModule(9, "routes") ||
+    shellTableIndex !== 10 ||
     shellTableInit.length !== 1 ||
     allAwait?.type !== "AwaitExpression" ||
     allCall?.type !== "CallExpression" ||
@@ -15237,6 +15351,9 @@ function verifyDevelopmentStartupUseWiring(
     expressionShape(routeUseRetention?.get("assetAttemptId")) !== "assetAttemptId" ||
     routerCalls.length !== 1 ||
     routerArguments.length !== 9 ||
+    !routerPreloads ||
+    objectPropertyKeys(routerPreloads)?.length !== 1 ||
+    astIdentifierName(uniqueObjectProperty(routerPreloads, "prepareModule")) !== "prepareModule" ||
     expressionShape(routerArguments[8]) !== "routeUse" ||
     routerAssignment?.type !== "AssignmentExpression" ||
     routerAssignment.operator !== "=" ||
@@ -15245,7 +15362,7 @@ function verifyDevelopmentStartupUseWiring(
     expressionShape(routerResourceCall.callee) !== "createStartupResource" ||
     routerResourceArguments.length !== 2 ||
     astStringLiteral(routerResourceArguments[0]) !== "router" ||
-    !routerFactory ||
+    routerFactory?.type !== "ArrowFunctionExpression" ||
     routerFactory.async === true ||
     routerFactory.generator === true ||
     (astArray(routerFactory.params) ?? []).length !== 0 ||

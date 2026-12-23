@@ -1,0 +1,176 @@
+import { expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import {
+  copyFile,
+  cp,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, relative, resolve } from "node:path";
+import {
+  prepareDevelopmentProjectLocal,
+  ProjectError,
+} from "../../packages/tooling/src/project.ts";
+import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
+
+function replaceOnce(source: string, before: string, after: string): string {
+  const start = source.indexOf(before);
+
+  if (start < 0 || source.indexOf(before, start + before.length) >= 0)
+    throw new Error("Expected one stock development Runtime edit site");
+
+  return source.replace(before, after);
+}
+
+function removeInitializer(source: string): string {
+  const call = "bootstrapApplicationCore(window, startupModules, coreOptions, ";
+  const start = source.indexOf(call) + call.length;
+  const last = source.indexOf('}, development.kind === "compatible" && initialFacts', start);
+
+  if (start < call.length || !source.startsWith("(root) => {", start) || last < start)
+    throw new Error("Expected the stock managed call and its original initializer");
+
+  return replaceOnce(source, source.slice(start, last + 1), "undefined");
+}
+
+function shadowRouterPreload(source: string): string {
+  const prefix = 'createStartupResource("router", ';
+  const arrow = prefix + "() => createFilesystemRouter(";
+  const anchor = source.indexOf(arrow);
+  const suffix = "{ prepareModule }, routeUse)";
+  const last = source.indexOf(suffix + ");", anchor);
+
+  if (anchor < 0 || last < anchor)
+    throw new Error("Expected the stock anonymous router factory and its preload argument");
+
+  const start = anchor + prefix.length;
+  const end = last + suffix.length;
+  const call = source.slice(start + "() => ".length, end);
+
+  return replaceOnce(
+    source,
+    source.slice(start, end),
+    "function prepareModule() { return " + call + "; }",
+  );
+}
+
+test("managed development rejects changed initializer and preload ownership", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-managed-startup-refusals-"));
+  const workspace = resolve(import.meta.dir, "../..");
+  const installedRuntime = join(root, "node_modules", "hesperia");
+  const ownedRuntime = join(root, "fixture-runtime");
+  const standardSchemaLink = join(root, "node_modules", "@standard-schema");
+  const routeDirectory = join(root, "src", "routes");
+
+  try {
+    await linkFrameworkPackages(root, { hosting: true });
+    await unlink(installedRuntime);
+    await mkdir(ownedRuntime);
+    await copyFile(
+      join(workspace, "packages/hesperia/package.json"),
+      join(ownedRuntime, "package.json"),
+    );
+    await cp(join(workspace, "packages/hesperia/dist"), join(ownedRuntime, "dist"), {
+      recursive: true,
+    });
+    await mkdir(standardSchemaLink);
+    await cp(
+      await realpath(join(workspace, "node_modules/@standard-schema/spec")),
+      join(standardSchemaLink, "spec"),
+      { recursive: true },
+    );
+    await symlink(ownedRuntime, installedRuntime, "junction");
+
+    await mkdir(routeDirectory, { recursive: true });
+    await writeFile(
+      join(root, "hesperia.config.json"),
+      JSON.stringify({ target: { version: 1, runtime: "browser", profile: "static" } }),
+    );
+    await writeFile(
+      join(root, "app.tsx"),
+      'import type { Component, Rendered } from "hesperia"; export default function App(props: Component.Props<{ children: Rendered }>) { return <html><head></head><body>{props.children()}</body></html>; }',
+    );
+    await writeFile(
+      join(routeDirectory, "+page.tsx"),
+      'import "../marker.css"; export default function Page() { return <main id="marker">Managed</main>; }',
+    );
+    await writeFile(join(root, "src", "marker.css"), "#marker { color: red; }");
+
+    const runtimeFilename = await realpath(
+      join(ownedRuntime, "dist", "development", "runtime", "application.js"),
+    );
+    const original = await readFile(runtimeFilename, "utf8");
+    const load = () =>
+      prepareDevelopmentProjectLocal(root, {
+        requestId: randomUUID(),
+        async continueWithSelection() {
+          throw new Error("The browser fixture unexpectedly entered native SSR");
+        },
+      });
+    const baseline = await load();
+
+    if (!("hosting" in baseline) || baseline.hosting.mode !== "development")
+      throw new Error("Expected the stock managed browser build");
+
+    const routeLoad =
+      "const [shell, table] = await Promise.all([modules.shell(), modules.routes()]);";
+    const mutants = [
+      ["undefined initializer", removeInitializer(original)],
+      [
+        "replacement router preload",
+        replaceOnce(
+          original,
+          "{ prepareModule }, routeUse)",
+          "{ prepareModule: undefined }, routeUse)",
+        ),
+      ],
+      [
+        "fourth preload",
+        replaceOnce(original, routeLoad, routeLoad + '\n        prepareModule?.("routes");'),
+      ],
+      ["named router factory shadows preload", shadowRouterPreload(original)],
+    ] as const;
+
+    try {
+      for (const [name, source] of mutants) {
+        await writeFile(runtimeFilename, source);
+        const failure = await load().then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+
+        if (!(failure instanceof ProjectError))
+          throw new Error(name + " missed the verifier", { cause: failure });
+
+        expect(failure.message).toBe("Generated browser module checking failed");
+        const diagnostics = failure.diagnostics.filter(
+          ({ filename }) => filename !== undefined && relative(runtimeFilename, filename) === "",
+        );
+
+        expect(diagnostics).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              code: "HES-CAPABILITY-RESOLVE",
+              message: expect.stringContaining(
+                "The selected development bootstrap and physical Runtime closures",
+              ),
+            }),
+            expect.objectContaining({ code: "HES-CAPABILITY-DYNAMIC" }),
+          ]),
+        );
+      }
+    } finally {
+      await writeFile(runtimeFilename, original);
+    }
+  } finally {
+    await unlinkFrameworkPackages(root);
+    await rm(root, { recursive: true, force: true });
+  }
+}, 90_000);

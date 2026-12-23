@@ -2217,7 +2217,7 @@ test("warning selector specialization binds real runtime profiles to the reviewe
       .digest("hex")
       .toUpperCase();
 
-    expect(sourceDigest).toBe("FB1FBD5051B35A30F8BB72A0605663A44405B849BD9CCBE6836E40FDC991F2F1");
+    expect(sourceDigest).toBe("69A1A5EACDB29C468C2688AA4AF4DF97FE911F76EB6CDF8D6043EEDD6F0E7FBF");
 
     if (typeof dom.sourceMap === "string")
       throw new Error("Expected the normal TypeScript source map object");

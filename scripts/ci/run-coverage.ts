@@ -26,7 +26,11 @@ import {
   snapshotCoverageOwnerHits,
 } from "./coverage-owner-launcher.ts";
 import type { WorkerCoverageOutput, WorkerCoverageSourceOutput } from "./coverage-worker-build.ts";
-import { installedCliSiblingModules, installedCliSiblingSource } from "./coverage-installed-cli.ts";
+import {
+  creatorCliCaptureCounts,
+  installedCliSiblingModules,
+  installedCliSiblingSource,
+} from "./coverage-installed-cli.ts";
 import {
   inventoryCoverageSources,
   mergeCoverageArtifacts,
@@ -691,23 +695,32 @@ function assertCreatorCliCapture(
       Object.keys(artifact.coverage).some((path) => canonicalPath(path) === creatorEntryPath),
   );
 
-  if (creatorHits.length !== 15) {
+  const expectedChildCount = creatorCliCaptureCounts.preflight + creatorCliCaptureCounts.admitted;
+
+  if (creatorHits.length !== expectedChildCount) {
     throw new Error(
-      `Creator CLI coverage expected fifteen genuine child fragments; found ${creatorHits.length}`,
+      `Creator CLI coverage expected ${expectedChildCount} genuine child fragments; found ${creatorHits.length}`,
     );
   }
 
+  const preflightPaths = [
+    creatorEntryPath,
+    canonicalPath(resolve(repoPath, installedCliChildSource)),
+  ];
+  let preflightCount = 0;
+  let admittedCount = 0;
+
   for (const artifact of creatorHits) {
     const entries = Object.entries(artifact.coverage);
-    const entryPaths = entries.map(([path]) => canonicalPath(path));
+    const entryPaths = new Set(entries.map(([path]) => canonicalPath(path)));
+    const hasExactly = (paths: readonly string[]): boolean =>
+      entries.length === paths.length &&
+      entryPaths.size === paths.length &&
+      paths.every((path) => entryPaths.has(path));
 
-    if (
-      entries.length !== authoredPaths.length ||
-      new Set(entryPaths).size !== authoredPaths.length ||
-      !authoredPaths.every((path) => entryPaths.includes(path))
-    ) {
-      throw new Error("Creator CLI child fragment has an unexpected authored-source set");
-    }
+    if (hasExactly(preflightPaths)) preflightCount++;
+    else if (hasExactly(authoredPaths)) admittedCount++;
+    else throw new Error("Creator CLI child fragment has an unexpected authored-source set");
 
     for (const [path, coverage] of entries) {
       const key = canonicalPath(path);
@@ -730,6 +743,15 @@ function assertCreatorCliCapture(
         throw new Error("Creator CLI child maps or source identity differ from its ordinary seed");
       }
     }
+  }
+
+  if (
+    preflightCount !== creatorCliCaptureCounts.preflight ||
+    admittedCount !== creatorCliCaptureCounts.admitted
+  ) {
+    throw new Error(
+      `Creator CLI child coverage cohort differs: ${preflightCount} preflight, ${admittedCount} admitted`,
+    );
   }
 }
 

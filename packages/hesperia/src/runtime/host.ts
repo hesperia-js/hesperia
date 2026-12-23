@@ -5620,7 +5620,11 @@ export function captureResumeBinding(
     ...(provenance?.sourceUseAlias === "channel" ? { sourceKind: "channel" as const } : {}),
     ...(provenance?.sourceUseAlias === "base-feed" ||
     provenance?.sourceUseAlias === "projected-feed"
-      ? { sourceKind: "feed" as const }
+      ? {
+          sourceKind: "feed" as const,
+          sourceOwnerId: issued.owner.identity,
+          sourceConsumerOwnerId: owner.identity,
+        }
       : {}),
   };
 }
@@ -7954,6 +7958,28 @@ interface PageChannelCall {
 }
 
 const pageChannels = new WeakMap<Owner, Map<string, PageChannelCall>>();
+const pageChannelReads = new WeakMap<object, { entry: PageChannelCall; store: object }>();
+
+/** @internal Limit the temporary read scope to Owners with prepared page Channels. */
+export function hasPageChannelCalls(owner: Owner): boolean {
+  return pageChannels.has(owner);
+}
+
+/** @internal Match the exact signal and Store submitted in this ordinary candidate's native cut. */
+export function matchesPageChannelRead(owner: Owner, target: object, store: object): boolean {
+  const read = pageChannelReads.get(target);
+
+  if (!read || read.store !== store) return false;
+  const { entry } = read;
+
+  return (
+    entry.owner === owner &&
+    entry.candidate === sourceCandidatesByOwner.get(owner) &&
+    entry.candidate.kind === "ordinary" &&
+    entry.candidate.owners.get(owner.identity) === owner &&
+    pageChannels.get(owner)?.get(entry.row.useId) === entry
+  );
+}
 const channelRowsByCandidate = new WeakMap<
   object,
   WeakMap<object, ReadonlyMap<string, PageChannelCall>>
@@ -11680,10 +11706,13 @@ async function prepareRequiredTransferResumeAdoptionCore(
 
       rechecks.push(recheck, prepared.recheck);
       channelRoots.push({ owner: creator, use: source.use, value: source.actual });
+      const store = prepared.claim.store;
+
+      if (ordinaryCandidate) pageChannelReads.set(prepared.target, { entry, store });
       channelWrites.push({
         target: prepared.target,
         construction: prepared.construction,
-        value: prepared.claim.store,
+        value: store,
       });
     }
 

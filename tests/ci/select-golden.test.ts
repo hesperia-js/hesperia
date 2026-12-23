@@ -87,7 +87,7 @@ async function removeRepoFile(repo: string, path: string): Promise<void> {
   await rm(join(repo, path), { force: true });
 }
 
-test("selects a real fixture change or falls back for stale or unreviewed reader contracts", async () => {
+test("keeps native fixture impact when Golden requires the full suite", async () => {
   const repo = await mkdtemp(join(tmpdir(), "hesperia-ci-real-selector-"));
   const workspace = resolve(import.meta.dir, "../..");
 
@@ -115,38 +115,60 @@ test("selects a real fixture change or falls back for stale or unreviewed reader
       graphPath: "golden/dependency-graph.json",
       releaseCandidate: false,
     });
+    const nativeCases = ["native-identity-witness", "native-update-retains-elements"];
 
-    if (result.fallbackReasons.length > 0) {
-      for (const reason of result.fallbackReasons) {
-        expect(reason).toMatch(
-          /^golden input reader (?:contract is stale in (?:base|head):|has no reviewed input contract:) /u,
-        );
-      }
+    expect(result.affectedBehaviors).toStrictEqual(nativeCases);
 
-      const catalog = JSON.parse(await readFile(join(repo, "golden/catalog.json"), "utf8")) as {
-        cases: { id: string }[];
-      };
+    // The catalog uses Runtime and Tooling directly. Project also reaches the native Host
+    // and CLI startup through its Hosting and worker dependencies.
+    const unresolved = new Set(
+      [
+        "packages/hesperia/src/runtime/application.ts",
+        "packages/hosting/src/native-target-host.ts",
+        "packages/tooling/src/cli-startup.ts",
+        "packages/tooling/src/configuration.ts",
+        "packages/tooling/src/graphql-browser.ts",
+        "packages/tooling/src/project.ts",
+      ].flatMap((source) =>
+        ["base", "workspace head"].map(
+          (revision) =>
+            `source dependency graph is incomplete at ${source}: ${revision}: Could not resolve non-literal import() dependencies from ${source}`,
+        ),
+      ),
+    );
 
-      expect(result.fullSuite).toBe(true);
-      expect(result.selectedCaseIds).toStrictEqual(
-        catalog.cases.map(({ id }) => id).sort((left, right) => left.localeCompare(right)),
+    for (const reason of result.fallbackReasons) {
+      if (unresolved.delete(reason)) continue;
+
+      expect(reason).toMatch(
+        /^golden input reader (?:contract is stale in (?:base|head):|has no reviewed input contract:) /u,
       );
-
-      for (const selected of result.selectedCases) {
-        for (const reason of result.fallbackReasons) {
-          expect(selected.reasons).toContain(`full suite required because ${reason}`);
-        }
-      }
-
-      return;
     }
 
-    expect(result.fullSuite).toBe(false);
+    expect([...unresolved]).toStrictEqual([]);
 
-    expect(result.selectedCaseIds).toStrictEqual([
-      "native-identity-witness",
-      "native-update-retains-elements",
-    ]);
+    const catalog = JSON.parse(await readFile(join(repo, "golden/catalog.json"), "utf8")) as {
+      cases: { id: string }[];
+    };
+
+    expect(result.fullSuite).toBe(true);
+    expect(result.selectedCaseIds).toStrictEqual(
+      catalog.cases.map(({ id }) => id).sort((left, right) => left.localeCompare(right)),
+    );
+
+    for (const selected of result.selectedCases) {
+      for (const reason of result.fallbackReasons) {
+        expect(selected.reasons).toContain(`full suite required because ${reason}`);
+      }
+    }
+
+    const directCases = result.selectedCases
+      .filter((item) =>
+        item.reasons.some((reason) => !reason.startsWith("full suite required because ")),
+      )
+      .map((item) => item.id);
+
+    expect(directCases).toStrictEqual(nativeCases);
   } finally {
     await rm(repo, { recursive: true, force: true });
   }

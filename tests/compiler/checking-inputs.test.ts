@@ -1,3 +1,4 @@
+import { decodedMappings, TraceMap } from "@jridgewell/trace-mapping";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
@@ -49,6 +50,8 @@ import {
   deferredProjectTypingEvidence,
   finalizeCheckingSessionTypingInputCapturePair,
   finalizeDeferredProjectTypingEvidence,
+  inspectBrowserCompilationResolution,
+  issuedNativeMarkupContextEvidence,
   issuedProjectTypingEvidence,
   readBrowserCompilationResolution,
   readLiveTypingInputCapture,
@@ -1001,7 +1004,30 @@ test("managed startup retains authored loader coordinates through the original e
   for (const { role, span, value } of tokens) {
     const projected = observedStartupToken(fields, source, span, captured.emittedCode, value);
 
-    if (!projected) missing.push(role);
+    if (!projected) {
+      const trace = new TraceMap(fields);
+      const indices =
+        trace.sourcesContent?.flatMap((text, index) => (text === source ? [index] : [])) ?? [];
+      const counts = [span.start, span.end].map((offset) => {
+        const rows = source.slice(0, offset).split(/\r\n?|\n/u);
+        const column = rows.at(-1)?.length;
+
+        return decodedMappings(trace).reduce(
+          (count, line) =>
+            count +
+            line.filter(
+              (segment) =>
+                segment.length >= 4 &&
+                segment[1] === indices[0] &&
+                segment[2] === rows.length - 1 &&
+                segment[3] === column,
+            ).length,
+          0,
+        );
+      });
+
+      missing.push(role + " source/start/end counts " + [indices.length, ...counts].join("/"));
+    }
 
     expect(
       observedStartupToken(fields, source, span, captured.emittedCode, value + "!"),
@@ -1084,25 +1110,39 @@ test("the managed raw emission retains only its own generated browser fork", asy
     requestTypingEvidenceCapture({ root, browserTarget: false, resolution }),
   );
 
+  const fork = resolution.forkWithGeneratedSources(new Map(), new Map());
+  const sibling = resolution.forkWithGeneratedSources(new Map(), new Map());
+  const attempt = "11111111-1111-4111-8111-111111111111";
+  let compilation: ReturnType<typeof emitCheckingSession>;
+
   try {
-    const fork = resolution.forkWithGeneratedSources(new Map(), new Map());
-    const sibling = resolution.forkWithGeneratedSources(new Map(), new Map());
-    const attempt = "11111111-1111-4111-8111-111111111111";
-    const compilation = emitCheckingSession(session, {
+    compilation = emitCheckingSession(session, {
       browserTarget: true,
       resolution: fork,
       assetAttemptId: attempt,
       deferTypingEvidenceCapture: true,
       captureDeferredTypingEvidence: true,
     });
-    const mapped = { ...compilation, modules: new Map(compilation.modules) };
+    const mapped = {
+      ...compilation,
+      modules: new Map(
+        [...compilation.modules].map(
+          ([name, output]) =>
+            [name, { ...output, diagnostics: [...output.diagnostics], map: output.map }] as const,
+        ),
+      ),
+    };
     const deferred = deferredProjectTypingEvidence(compilation);
 
     expect(compilation.checking.diagnostics).toStrictEqual([]);
     if (!deferred) throw new Error("Expected a real deferred browser emission");
 
     expect(readBrowserCompilationResolution(compilation, fork)).toBeUndefined();
+    expect(inspectBrowserCompilationResolution(compilation, fork)).toBe(
+      "missing mapped projection",
+    );
     expect(registerMappedProjectCompilation(compilation, mapped)).toBe(true);
+    expect(inspectBrowserCompilationResolution(compilation, fork)).toBe("pending typing seal");
     expect(finalizeDeferredProjectTypingEvidence(deferred, mapped)).toBe(true);
     expect(readBrowserCompilationResolution(compilation, sibling)).toBeUndefined();
     expect(readBrowserCompilationResolution(mapped, fork)).toBeUndefined();
@@ -1119,6 +1159,33 @@ test("the managed raw emission retains only its own generated browser fork", asy
   } finally {
     await session.dispose();
   }
+
+  const startup = fork.captureGeneratedSource(
+    join(root, ".hesperia/generated/startup.js"),
+    "export const ready = true;",
+  );
+  const snapshot = readBrowserCompilationResolution(compilation, fork, attempt);
+
+  expect(snapshot?.sources.find((row) => row.filename === startup.filename)).toStrictEqual(startup);
+  expect(inspectBrowserCompilationResolution(compilation, sibling)).toBe(
+    "unregistered generated resolver",
+  );
+  expect(inspectBrowserCompilationResolution({ ...compilation }, fork)).toBe(
+    "unregistered emission",
+  );
+  expect(inspectBrowserCompilationResolution(compilation, fork, "other")).toBe(
+    "different emission attempt",
+  );
+  expect(readBrowserCompilationResolution(compilation, sibling, attempt)).toBeUndefined();
+  expect(readBrowserCompilationResolution({ ...compilation }, fork, attempt)).toBeUndefined();
+
+  const output = compilation.modules.get(filename);
+
+  if (!output) throw new Error("Missing original module");
+
+  expect(Reflect.set(output, "code", output.code + " ")).toBe(true);
+  expect(readBrowserCompilationResolution(compilation, fork, attempt)).toBeUndefined();
+  expect(inspectBrowserCompilationResolution(compilation, fork)).toBe("stale typing evidence");
 });
 
 test("an authored copy of the managed loader still has two unproved imports", () => {
@@ -1137,6 +1204,151 @@ test("an authored copy of the managed loader still has two unproved imports", ()
     "HES-CAPABILITY-DYNAMIC",
     "HES-CAPABILITY-DYNAMIC",
   ]);
+});
+
+test("deferred browser projection retains declarations without expecting declaration output", async () => {
+  const root = join(import.meta.dir, "../..");
+  const page = {
+    filename: join(root, "deferred-styles.tsx"),
+    source: [
+      'const label: DeferredStyleLabel = { text: "Styled" };',
+      "export function Page() { return <main>{label.text}</main>; }",
+    ].join("\n"),
+  };
+  const theme = {
+    filename: join(root, "deferred-theme.ts"),
+    source: 'export const theme: DeferredThemeName = "light";',
+  };
+  const declarations = [
+    {
+      filename: join(root, "deferred-styles.d.ts"),
+      source: 'interface DeferredStyleLabel { readonly text: "Styled"; }\n',
+    },
+    {
+      filename: join(root, "deferred-theme.d.mts"),
+      source: 'export {};\ndeclare global { type DeferredThemeName = "light"; }\n',
+    },
+  ];
+  const modules = [page, ...declarations, theme];
+  const resolution = new ModuleResolver(
+    root,
+    new Map(modules.map(({ filename, source }) => [filename, source])),
+    "development",
+  );
+  const session = await openCheckingProject(
+    modules,
+    requestTypingEvidenceCapture({
+      root,
+      browserTarget: false,
+      resolution,
+      checkingRoots: declarations,
+    }),
+  );
+
+  try {
+    const compilation = emitCheckingSession(session, {
+      browserTarget: true,
+      resolution,
+      deferTypingEvidenceCapture: true,
+      captureDeferredTypingEvidence: true,
+    });
+    const deferred = deferredProjectTypingEvidence(compilation);
+    const checkingInputs = compilation.checking.checkingInputs;
+
+    expect(compilation.checking.diagnostics).toStrictEqual([]);
+    expect([...compilation.modules.keys()]).toEqual([page.filename, theme.filename]);
+
+    if (!deferred) throw new Error("Expected an authentic deferred emission");
+
+    const retainedDeclarations = declarations.map((declaration) => {
+      const input = checkingInputs.find(
+        (file) => normalizeFilename(file.filename) === normalizeFilename(declaration.filename),
+      );
+
+      if (!input) throw new Error("Expected the original checked declaration");
+
+      expect(input.source).toBe(declaration.source);
+
+      return { declaration, input };
+    });
+    const checked = compilation.checking.modules.map((module) => ({
+      ...module,
+      diagnostics: [...module.diagnostics],
+    }));
+    const mapped = {
+      ...compilation,
+      checking: {
+        ...compilation.checking,
+        modules: checked,
+        diagnostics: checked.flatMap((module) => module.diagnostics),
+      },
+      modules: new Map(
+        [...compilation.modules].map(
+          ([name, output]) =>
+            [name, { ...output, diagnostics: [...output.diagnostics], map: output.map }] as const,
+        ),
+      ),
+    };
+    const themeOutput = mapped.modules.get(theme.filename);
+
+    if (!themeOutput) throw new Error("Expected the second executable output");
+
+    const missing = new Map(mapped.modules);
+    const replaced = new Map(mapped.modules).set(page.filename, themeOutput);
+    const reordered = new Map([...mapped.modules].reverse());
+
+    expect(missing.delete(page.filename)).toBe(true);
+
+    for (const outputs of [missing, replaced, reordered]) {
+      expect(registerMappedProjectCompilation(compilation, { ...mapped, modules: outputs })).toBe(
+        false,
+      );
+    }
+
+    for (const { input } of retainedDeclarations) {
+      const changedSource = input.source + "\n// changed declaration bytes\n";
+      const changedInput = {
+        ...input,
+        source: changedSource,
+        digest: "sha256-" + createHash("sha256").update(changedSource).digest("hex"),
+      };
+      const changedInputs = checkingInputs.map((file) => (file === input ? changedInput : file));
+      const changedProjection = {
+        ...mapped,
+        checking: { ...mapped.checking, checkingInputs: changedInputs },
+      };
+
+      try {
+        expect(Reflect.set(compilation.checking, "checkingInputs", changedInputs)).toBe(true);
+        expect(registerMappedProjectCompilation(compilation, changedProjection)).toBe(false);
+      } finally {
+        Reflect.set(compilation.checking, "checkingInputs", checkingInputs);
+      }
+    }
+
+    expect(issuedProjectTypingEvidence(compilation)).toBeUndefined();
+    expect(registerMappedProjectCompilation(compilation, mapped)).toBe(true);
+    expect(finalizeDeferredProjectTypingEvidence(deferred, mapped)).toBe(true);
+
+    const evidence = issuedProjectTypingEvidence(compilation);
+
+    expect(evidence).toMatchObject({ modulePopulationJoin: true });
+
+    for (const { declaration, input } of retainedDeclarations) {
+      expect(
+        evidence?.modules.find((module) => module.filename === declaration.filename),
+      ).toMatchObject({
+        sourceDigest: input.digest,
+        checkingAnalysisAvailable: false,
+        emittedModuleAvailable: false,
+      });
+    }
+
+    expect(issuedProjectTypingEvidence(mapped)).toBe(evidence);
+    expect(issuedNativeMarkupContextEvidence(compilation)).toBeUndefined();
+  } finally {
+    await session.dispose();
+  }
 });
 
 test("a changed projection consumes the deferred typing handle without issuing evidence", async () => {

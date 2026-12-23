@@ -1752,6 +1752,97 @@ function assertSetupActive(signal: AbortSignal, deadlineAt: number): void {
     throw new Error(`Installed package workspace setup exceeded its ${setupTimeoutMs} ms deadline`);
 }
 
+function readInstalledWorkerdBuildPhasePrefix(stderr: string, pid: number): string {
+  const phases = ["prepare-entered", "prepare-returned", "write-entered", "write-returned"];
+  const lines = stderr.slice(0, 4096).split("\n");
+
+  lines.pop();
+
+  const observed: { phase: string; monotonicMs: number }[] = [];
+  let previousTime = -1;
+
+  for (const line of lines) {
+    if (!line.startsWith("HESPERIA_WORKERD_BUILD_R40_V1 ")) continue;
+
+    const match = /^HESPERIA_WORKERD_BUILD_R40_V1 ([a-z-]+) ([0-9]{1,10}) ([0-9]{1,12})\r?$/.exec(
+      line,
+    );
+    const phase = phases[observed.length];
+
+    if (!match || phase === undefined || match[1] !== phase || match[2] !== String(pid)) break;
+
+    const monotonicMs = Number(match[3]);
+
+    if (monotonicMs < previousTime) break;
+
+    observed.push({ phase, monotonicMs });
+    previousTime = monotonicMs;
+
+    if (observed.length === phases.length) break;
+  }
+
+  return `\nInstalled Workerd CLI stderr phase prefix ${JSON.stringify({
+    pid,
+    state: observed.length === 0 ? "unobserved" : "observed-prefix",
+    observed,
+  })}`;
+}
+
+function readInstalledWorkerdPreparePhasePrefix(
+  stderr: string,
+  pid: number,
+): readonly { phase: string; monotonicMs: number }[] | undefined {
+  if (stderr.length > 4096) return undefined;
+
+  const outerPhases = ["prepare-entered", "prepare-returned", "write-entered", "write-returned"];
+  const preparePhases = [
+    "discovery-entered",
+    "discovery-returned",
+    "guards-entered",
+    "guards-returned",
+    "final-configured-entered",
+    "final-configured-returned",
+  ];
+  const namespace = "HESPERIA_WORKERD_";
+  const record =
+    /^HESPERIA_WORKERD_(BUILD|PREPARE)_R40_V1 (local-workerd-json )?([a-z-]+) ([1-9][0-9]{0,9}) (0|[1-9][0-9]{0,11})\r?$/u;
+  const lines = stderr.split("\n");
+
+  if (lines.pop()?.startsWith(namespace)) return undefined;
+
+  const observed: { phase: string; monotonicMs: number }[] = [];
+  let outerCount = 0;
+  let previousTime = -1;
+
+  for (const line of lines) {
+    if (!line.startsWith(namespace)) continue;
+
+    const match = record.exec(line);
+
+    if (!match || match[4] !== String(pid)) return undefined;
+
+    const monotonicMs = Number(match[5]);
+
+    if (monotonicMs < previousTime) return undefined;
+    previousTime = monotonicMs;
+
+    if (match[1] === "BUILD") {
+      if (match[2] !== undefined || match[3] !== outerPhases[outerCount]) return undefined;
+
+      outerCount += 1;
+    } else {
+      const phase = preparePhases[observed.length];
+
+      if (outerCount !== 1 || match[2] === undefined || phase === undefined || match[3] !== phase)
+        return undefined;
+
+      observed.push({ phase, monotonicMs });
+    }
+  }
+
+  return observed.length === 0 ? undefined : observed;
+}
+
 async function runCommand(
   command: readonly string[],
   cwd: string,
@@ -1802,11 +1893,15 @@ async function runCommand(
   let process_: Bun.ReadableSubprocess;
 
   try {
+    const inheritedEnv = admission ? admittedChildEnvironment() : undefined;
+    const env =
+      typeof budget !== "number" && budget.reportTimeoutProgress === true
+        ? { ...(inheritedEnv ?? process.env), HESPERIA_INSTALLED_WORKERD_BUILD_TRACE: "r40-v1" }
+        : inheritedEnv;
+
     process_ = Bun.spawn(
       [...command],
-      admission
-        ? { cwd, stdout: "pipe", stderr: "pipe", env: admittedChildEnvironment() }
-        : { cwd, stdout: "pipe", stderr: "pipe" },
+      env ? { cwd, stdout: "pipe", stderr: "pipe", env } : { cwd, stdout: "pipe", stderr: "pipe" },
     );
   } catch (cause) {
     if (admission) {
@@ -2022,7 +2117,46 @@ async function runCommand(
       workerdPublication = "\nInstalled Workerd build readback unavailable";
     }
 
-    const timeoutDetails = timeoutProgress + workerdPublication;
+    let workerdPhasePrefix = "";
+
+    if (
+      cleanupFailures.length > 0 &&
+      typeof budget !== "number" &&
+      budget.reportTimeoutProgress === true
+    ) {
+      try {
+        workerdPhasePrefix = readInstalledWorkerdBuildPhasePrefix(
+          output?.kind === "drained" ? output.stderr : stderr.partial(),
+          process_.pid,
+        );
+      } catch {
+        // The optional report must preserve the timeout and cleanup failures.
+      }
+    }
+
+    let workerdPreparePhasePrefix = "";
+
+    if (typeof budget !== "number" && budget.reportTimeoutProgress === true) {
+      try {
+        const observed = readInstalledWorkerdPreparePhasePrefix(
+          output?.kind === "drained" ? output.stderr : stderr.partial(),
+          process_.pid,
+        );
+
+        workerdPreparePhasePrefix = `\nInstalled Workerd local JSON prepare phase prefix ${JSON.stringify(
+          {
+            pid: process_.pid,
+            state: observed === undefined ? "unobserved" : "observed-prefix",
+            observed: observed ?? [],
+          },
+        )}`;
+      } catch {
+        // The optional report must preserve the timeout and cleanup failures.
+      }
+    }
+
+    const timeoutDetails =
+      timeoutProgress + workerdPublication + workerdPhasePrefix + workerdPreparePhasePrefix;
 
     timeoutFailure.message += timeoutDetails;
 
@@ -8921,8 +9055,31 @@ async function stageDistinctWindowsCarrierPackage(
 
   if (!files.has("package.json")) throw new Error("Windows carrier archive has no manifest");
 
-  await guardedOperation(setup, () => mkdir(destination, { recursive: true }));
-  await runTar("-xf", archiveArgument, "--strip-components", "1", "-C", destination);
+  const extraction = await guardedOperation(setup, async () => {
+    await mkdir(destination, { recursive: true });
+    const directory = await lstat(destination);
+    const cwd = realpathSync.native(destination);
+    const relativeArchive = relative(cwd, archive).replaceAll("\\", "/");
+
+    if (
+      !directory.isDirectory() ||
+      directory.isSymbolicLink() ||
+      cwd.toLowerCase() !== resolve(destination).toLowerCase() ||
+      !relativeArchive ||
+      isAbsolute(relativeArchive) ||
+      realpathSync.native(resolve(cwd, relativeArchive)) !== realpathSync.native(archive)
+    )
+      throw new Error("Windows carrier extraction escaped its verified directory or archive");
+
+    return { cwd, archive: "./" + relativeArchive };
+  });
+
+  await runCommand(
+    ["tar", "-xf", extraction.archive, "--strip-components", "1"],
+    extraction.cwd,
+    commandTimeoutMs,
+    setup,
+  );
   expect(await archiveDigest()).toBe(pin.sha256);
 
   let found = 0;
@@ -8940,13 +9097,17 @@ async function stageDistinctWindowsCarrierPackage(
     )
       throw new Error("Windows carrier packages do not have distinct physical directories");
 
-    const names = (await guardedOperation(setup, () => readdir(source))).filter(
-      (name) =>
-        pin.packagePath !== "aeolia" ||
-        source !== original ||
-        name !== ".bun-tag" ||
-        entries.has(name),
-    );
+    const names = await guardedOperation(setup, () => readdir(source));
+    const installTag = names.indexOf(".bun-tag");
+
+    if (source === original && installTag >= 0 && !entries.has(".bun-tag")) {
+      const tag = await guardedOperation(setup, () => lstat(join(source, ".bun-tag")));
+
+      if (!tag.isFile())
+        throw new Error("Windows carrier installation metadata is not a regular file");
+
+      names.splice(installTag, 1);
+    }
 
     expect((await guardedOperation(setup, () => readdir(target))).sort()).toEqual(names.sort());
 
@@ -9026,6 +9187,7 @@ if (!anyAdmissionRequested) {
         return JSON.parse(receipt) as {
           readonly windowsCarrier: string;
           readonly samePhysicalPackage?: boolean;
+          readonly privateIssuerRefused?: boolean;
           readonly buildIdentity?: string;
           readonly alternateScratch?: string;
         };
@@ -9076,6 +9238,7 @@ if (!anyAdmissionRequested) {
         windowsCarrier: "observed",
         samePhysicalPackage: true,
         buildIdentity: expect.any(String),
+        privateIssuerRefused: true,
       });
       expect(await invoke(canonicalDriver, "serve", build)).toEqual({
         windowsCarrier: "mounted-and-closed",
@@ -9709,6 +9872,63 @@ async function prepareInstalledWorkerdApplication(name: string) {
   });
 
   return { application, installedModules, cli, workerdExecutable, workerdSha256 };
+}
+
+if (
+  (process.platform === "linux" || process.platform === "win32") &&
+  process.arch === "x64" &&
+  !anyAdmissionRequested
+) {
+  const workerdReplayTestMs = 450_000;
+
+  test(
+    "packed standalone Workerd refuses missing and changed enrolled resolver proof",
+    async () => {
+      const setup = createSetupGuard(workerdReplayTestMs);
+      const { application, installedModules, cli } = await prepareInstalledWorkerdApplication(
+        "external Workerd enrolled replay refusal app",
+      );
+      const driverName = "workerd-enrolled-replay-refusals.mjs";
+      const driver = join(application, driverName);
+
+      await guardedOperation(setup, () =>
+        copyFile(join(import.meta.dir, "fixtures", driverName), driver),
+      );
+
+      let buildIdentity: string | undefined;
+
+      for (const mutation of [
+        "baseline",
+        "missing",
+        "request-order",
+        "checkpoint-path",
+        "offered-alias",
+        "missing-alias-origin",
+        "alias-export-condition",
+        "alias-export-target",
+      ]) {
+        const { stdout } = await runCommand(
+          [process.execPath, driver, cli, installedModules, mutation],
+          application,
+          90_000,
+          setup,
+        );
+        const observed = JSON.parse(stdout.trim()) as {
+          readonly mutation: string;
+          readonly buildIdentity: string;
+          readonly stageRetired: boolean;
+        };
+
+        buildIdentity ??= observed.buildIdentity;
+        expect(observed).toEqual({ mutation, buildIdentity, stageRetired: true });
+        expect(buildIdentity).toEqual(expect.any(String));
+      }
+
+      applicationDirectories.push(application);
+      retainedWorkerdApplications.delete(application);
+    },
+    workerdReplayTestMs,
+  );
 }
 
 if (process.platform === "win32" && process.arch === "x64" && !anyAdmissionRequested) {

@@ -1943,10 +1943,14 @@ test("a completed deferred error preserves Apollo streaming progress", async () 
 
   expect(Object.is(outputRejectedSource.value, outputRejectedKeyed.value)).toBe(true);
   expect(outputRejectedSource.available.get()).toBe(true);
-  expect(await outputRejectedSource.ready).toMatchObject({
-    errors: expect.arrayContaining([expect.objectContaining({ message: "fixture root failure" })]),
-    extensions: outputExtensions,
-  });
+  const outputRejectedResult: GraphQLResult<Partial<DeferredRootFailureData>> =
+    await outputRejectedSource.ready;
+
+  expect(outputRejectedResult.data).toStrictEqual({ __typename: "Query" });
+  expect(outputRejectedResult.errors?.map(({ message }) => message)).toContain(
+    "fixture root failure",
+  );
+  expect(outputRejectedResult.extensions).toStrictEqual(outputExtensions);
   expect(outputRejectedView.value()).toBeUndefined();
 
   const noneQuery = client.query({

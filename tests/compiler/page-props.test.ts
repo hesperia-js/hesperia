@@ -1985,6 +1985,62 @@ test("projected route loader errors preserve authored TypeScript directive seman
       ].join("\n"),
     },
     {
+      filename: "src/routes/directive-boolean/+route.ts",
+      source: [
+        "import { route } from 'hesperia/routing';",
+        "export default route<",
+        "  // @ts-expect-error A boolean cannot select a route overload.",
+        "  false",
+        ">({",
+        "  load: () => 1,",
+        "});",
+      ].join("\n"),
+    },
+    {
+      filename: "src/routes/directive-missing-load/+route.ts",
+      source: [
+        "import { route } from 'hesperia/routing';",
+        "export default route<",
+        "  // @ts-expect-error The loader type is valid. The configuration is missing load.",
+        "  () => string",
+        ">({});",
+      ].join("\n"),
+    },
+    {
+      filename: "src/routes/directive-missing-tags/+route.ts",
+      source: [
+        "import { route } from 'hesperia/routing';",
+        "export default route<",
+        "  // @ts-expect-error The tuple type is valid. The configuration is missing tags.",
+        "  readonly ['news']",
+        ">({});",
+      ].join("\n"),
+    },
+    {
+      filename: "src/routes/directive-outer-only/+route.ts",
+      source: [
+        "import { route } from 'hesperia/routing';",
+        "// @ts-expect-error Only the route type argument is covered.",
+        "export default route<42>({",
+        "  load: () => {",
+        "    const value: string = 1;",
+        "    return { value: value satisfies number };",
+        "  },",
+        "});",
+      ].join("\n"),
+    },
+    {
+      filename: "src/routes/directive-intervening/+route.ts",
+      source: [
+        "import { route } from 'hesperia/routing';",
+        "// @ts-expect-error This valid statement must leave the directive unused.",
+        "const marker = 1;",
+        "export default route<42>({",
+        "  load: () => ({ marker }),",
+        "});",
+      ].join("\n"),
+    },
+    {
       filename: "src/routes/directive-ignore/+route.ts",
       source: [
         "import { route } from 'hesperia/routing';",
@@ -2096,6 +2152,7 @@ test("projected route loader errors preserve authored TypeScript directive seman
     "src/routes/directive-pattern/+route.ts",
     "src/routes/directive-trailing-comment/+route.ts",
     "src/routes/directive-both/+route.ts",
+    "src/routes/directive-boolean/+route.ts",
     "src/routes/directive-ignore/+route.ts",
     "src/routes/directive-order/+route.ts",
     "src/routes/directive-order-nocheck/+route.ts",
@@ -2122,6 +2179,36 @@ test("projected route loader errors preserve authored TypeScript directive seman
 
     expect(errors).toStrictEqual([]);
   }
+
+  const errorCodes = (filename: string) =>
+    diagnosticsFor(filename)
+      .filter((item) => item.severity === "error")
+      .map((item) => item.code);
+
+  const outerOnly = "src/routes/directive-outer-only/+route.ts";
+  const bodyConstraint = modules
+    .find((item) => item.filename === outerOnly)!
+    .source.indexOf("satisfies number");
+
+  expect(errorCodes(outerOnly).toSorted()).toStrictEqual(["TS1360", "TS2322"]);
+  expect(diagnosticsFor(outerOnly).find((item) => item.code === "TS1360")?.span?.start).toBe(
+    bodyConstraint,
+  );
+
+  for (const filename of [
+    "src/routes/directive-missing-load/+route.ts",
+    "src/routes/directive-missing-tags/+route.ts",
+  ]) {
+    const codes = errorCodes(filename);
+
+    expect(codes).toContain("TS1360");
+    expect(codes).toContain("TS2578");
+  }
+
+  const intervening = errorCodes("src/routes/directive-intervening/+route.ts");
+
+  expect(intervening).toContain("TS2578");
+  expect(intervening).toContain("TS1360");
 
   expect(
     diagnosticsFor("src/routes/directive-nbsp/+route.ts").some(
