@@ -3358,6 +3358,14 @@ test("development preserves public HTML bytes while instrumenting the applicatio
       expect([...new Uint8Array(await response.arrayBuffer())]).toStrictEqual([...payload]);
       expect(response.headers.get("content-type")).toBe(head.headers.get("content-type"));
       expect(response.headers.get("content-length")).toBe(head.headers.get("content-length"));
+
+      const control = await fetch(new URL("/shop/hesperia-build.json", server.url), {
+        headers: { accept: "application/json" },
+        signal: AbortSignal.timeout(10_000),
+      });
+
+      expect(control.status).toBe(404);
+      await control.arrayBuffer();
     } finally {
       await server.close();
     }

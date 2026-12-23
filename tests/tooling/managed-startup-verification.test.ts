@@ -16,8 +16,11 @@ import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import {
   prepareDevelopmentProjectLocal,
+  readDevelopmentBrowserPreparation,
+  type DevelopmentBuild,
   ProjectError,
 } from "../../packages/tooling/src/project.ts";
+import { createManagedDevelopmentHost } from "../../packages/tooling/src/server.ts";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
 
 function replaceOnce(source: string, before: string, after: string): string {
@@ -111,17 +114,46 @@ async function checkManagedRejections(
     );
     const editedFile = join(ownedRuntime, "dist", "development", "runtime", file);
     const original = await readFile(editedFile, "utf8");
-    const load = () =>
+    const load = (requestId = randomUUID()) =>
       prepareDevelopmentProjectLocal(root, {
-        requestId: randomUUID(),
+        requestId,
         async continueWithSelection() {
           throw new Error("The browser fixture unexpectedly entered native SSR");
         },
       });
-    const baseline = await load();
+    const requestId = randomUUID();
+    const baseline = await load(requestId);
 
-    if (!("hosting" in baseline) || baseline.hosting.mode !== "development")
+    if (
+      !("hosting" in baseline) ||
+      "buildKind" in baseline ||
+      baseline.hosting.mode !== "development"
+    )
       throw new Error("Expected the stock managed browser build");
+
+    const read = (build: DevelopmentBuild) => readDevelopmentBrowserPreparation(build, requestId);
+    const preparation = read(baseline);
+    const control = baseline.files.get("/hesperia-build.json");
+
+    if (!preparation || !control) throw new Error("Expected the original project preparation");
+
+    const { host, artifacts } = await createManagedDevelopmentHost(baseline, preparation, read);
+    const serve = (path: string) => host.handle(new Request(new URL(path, "http://localhost")));
+    const wrapper = serve(artifacts.managedStartupURL);
+
+    expect(wrapper?.status).toBe(200);
+    expect(await wrapper?.text()).toContain("import { start, Runtime }");
+    const asset = serve(artifacts.assetPath + preparation.startupAsset);
+
+    expect(asset?.status).toBe(200);
+    expect(await asset?.arrayBuffer()).toStrictEqual(
+      await baseline.files.get(preparation.startupAsset)!.arrayBuffer(),
+    );
+    expect(baseline.files.get("/hesperia-build.json")).toBe(control);
+    expect(read(baseline)).toBe(preparation);
+    await expect(createManagedDevelopmentHost({ ...baseline }, preparation, read)).rejects.toThrow(
+      "managed browser preparation is unavailable for this build",
+    );
 
     try {
       for (const [name, source] of mutations(original)) {
