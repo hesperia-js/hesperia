@@ -53,14 +53,23 @@ if (mode === "locate-alias") {
     const same = mode === "observe-same";
     const decoded = await observe(evidence, same, workspace);
 
-    if (same) await refuseDistinctPrivateIssuer(capture, evidence, decoded, workspace);
+    if (same) {
+      for (const key of ["#server-error-projection", "#hesperia-style-link-media"])
+        await refuseDistinctPrivateIssuer(
+          capture,
+          evidence,
+          structuredClone(decoded),
+          workspace,
+          key,
+        );
+    }
 
     console.log(
       JSON.stringify({
         windowsCarrier: "observed",
         samePhysicalPackage: same,
         buildIdentity,
-        ...(same ? { privateIssuerRefused: true } : {}),
+        ...(same ? { privateIssuerRefused: true, styleIssuerRefused: true } : {}),
       }),
     );
   } else if (
@@ -477,8 +486,9 @@ async function observe(evidence, same, workspace) {
  * @param {Blob} original
  * @param {unknown} decoded
  * @param {string} workspace
+ * @param {string} key
  */
-async function refuseDistinctPrivateIssuer(capture, original, decoded, workspace) {
+async function refuseDistinctPrivateIssuer(capture, original, decoded, workspace, key) {
   assert.ok("deployment" in capture && capture.version === 4);
   assert.equal(capture.control.kind, "server");
   assert.ok("serverFiles" in capture.inventory);
@@ -486,7 +496,6 @@ async function refuseDistinctPrivateIssuer(capture, original, decoded, workspace
   const originalDigest = closureEvidenceDigest(capture.control.hosting);
 
   assert.equal(capture.inventory.serverFiles.get(evidencePath), original);
-  const key = "#server-error-projection";
   const data = /** @type {PrivateIssuerEvidence} */ (decoded);
   const server = data.targets.server;
   const rows = server.checked.nativeRequestGraph.graph.edges.filter(
@@ -512,16 +521,20 @@ async function refuseDistinctPrivateIssuer(capture, original, decoded, workspace
   requirePackageMember(observed.from, capturedRoot);
   requirePackageMember(originalIssuer.canonical, installedRoot);
   const issuerDisplacement = relative(capturedRoot, observed.from);
+  const issuerName = key === "#server-error-projection" ? "server-error.js" : "style.js";
+
+  assert.equal(issuerDisplacement, join("dist", "runtime", issuerName));
+
   const installedIssuer = join(installedRoot, issuerDisplacement);
 
   assert.deepEqual(await physicalFile(installedIssuer), originalIssuer);
   assert.notEqual(pathKey(observed.from), pathKey(installedIssuer));
 
-  const distinctRoot = join(import.meta.dir, "distinct-private-issuer-files");
+  const distinctRoot = join(import.meta.dir, "distinct-private-issuer-files", key.slice(1));
   const distinctIssuer = join(distinctRoot, issuerDisplacement);
 
   requirePackageMember(distinctIssuer, distinctRoot);
-  await mkdir(distinctRoot);
+  await mkdir(distinctRoot, { recursive: true });
   await mkdir(dirname(distinctIssuer), { recursive: true });
   await writeFile(distinctIssuer, await readFile(installedIssuer), { flag: "wx" });
   const [distinct, installedDirectory, distinctDirectory] = await Promise.all([
@@ -589,7 +602,7 @@ async function refuseDistinctPrivateIssuer(capture, original, decoded, workspace
   assert.ok(admission.error instanceof TypeError);
   assert.equal(
     admission.error.message,
-    "Native resolver has no unique issuer-owned #server-error-projection request",
+    `Native resolver has no unique issuer-owned ${key} request`,
   );
   assert.ok(admission.error.cause instanceof Error);
   const prefix = "Native private import issuer evidence ";

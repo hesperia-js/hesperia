@@ -3108,6 +3108,50 @@ function exactManagedFrozenObjectReturn(
   );
 }
 
+function exactManagedAssignment(
+  statement: unknown,
+  name: string,
+  operator: "=" | "+=",
+  right: string,
+): boolean {
+  const node = astRecord(statement);
+  const assignment = astRecord(node?.expression);
+
+  return (
+    node?.type === "ExpressionStatement" &&
+    assignment?.type === "AssignmentExpression" &&
+    assignment.operator === operator &&
+    astIdentifierName(assignment.left) === name &&
+    expressionShape(assignment.right) === right
+  );
+}
+
+function exactManagedAuthoredTypeSpread(value: unknown): boolean {
+  const spread = astRecord(value);
+  const conditional = astUnparenthesized(spread?.argument);
+  const present = astRecord(conditional?.consequent);
+  const absent = astRecord(conditional?.alternate);
+  const fields = astArray(present?.properties);
+  const field = astRecord(fields?.[0]);
+
+  return (
+    spread?.type === "SpreadElement" &&
+    conditional?.type === "ConditionalExpression" &&
+    astIdentifierName(conditional.test) === "authoredType" &&
+    present?.type === "ObjectExpression" &&
+    fields?.length === 1 &&
+    field?.type === "Property" &&
+    field.kind === "init" &&
+    !field.computed &&
+    !field.method &&
+    field.shorthand === true &&
+    astIdentifierName(field.key) === "authoredType" &&
+    astIdentifierName(field.value) === "authoredType" &&
+    absent?.type === "ObjectExpression" &&
+    astArray(absent.properties)?.length === 0
+  );
+}
+
 function exactManagedWireRecordCall(
   value: unknown,
   firstArgument: string,
@@ -3131,7 +3175,7 @@ function exactManagedConditionalCall(
   value: unknown,
   test: string,
   callee: string,
-  args: readonly string[],
+  args: readonly (string | readonly string[])[],
 ): boolean {
   const conditional = astRecord(value);
 
@@ -3289,7 +3333,7 @@ function exactManagedWireStringArrayDecoder(program: AstRecord): boolean {
   const body = directStatements(fn?.body);
   const items = declarationInitializer(body?.[0] ?? (Object.create(null) as AstRecord), "items");
   const guard = astRecord(body?.[1]);
-  const terms = guard?.type === "IfStatement" ? logicalTerms(guard.test, "||") : undefined;
+  const terms = guard?.type === "IfStatement" ? logicalNodes(guard.test, "||") : undefined;
   const someCall = astRecord(terms?.[1]);
   const someArgs = astArray(someCall?.arguments) ?? [];
   const callback = astRecord(someArgs[0]);
@@ -3306,12 +3350,15 @@ function exactManagedWireStringArrayDecoder(program: AstRecord): boolean {
     body?.length === 3 &&
     callExpressionHasArguments(items, "wireArray", ["value"]) &&
     guard?.type === "IfStatement" &&
+    guard.alternate == null &&
     terms?.length === 2 &&
     managedInitializationExpressionShape(terms[0]) === "!items" &&
     someCall?.type === "CallExpression" &&
     expressionShape(someCall.callee) === "items.some" &&
     someArgs.length === 1 &&
     callback?.type === "ArrowFunctionExpression" &&
+    isSynchronousFunction(callback) &&
+    astArray(callback.params)?.length === 1 &&
     astIdentifierName(astArray(callback.params)?.[0]) === "item" &&
     managedInitializationExpressionShape(callback.body) === "!wireString(item)" &&
     ifConsequentNodes(guard)?.length === 1 &&
@@ -3379,7 +3426,7 @@ function managedInitializationExpressionShape(value: unknown): string | undefine
     const argument = managedInitializationExpressionShape(node.argument);
 
     return typeof node.operator === "string" && argument !== undefined
-      ? `${node.operator}${argument}`
+      ? `${node.operator === "typeof" ? "typeof " : node.operator}${argument}`
       : undefined;
   }
 
@@ -3763,7 +3810,7 @@ function exactManagedFactsDecoder(program: AstRecord): boolean {
     componentLoopBody?.length === 5 &&
     callExpressionHasArguments(component, "decodeCompatibleComponent", [
       "rawComponent",
-      "MAX_COMPILED_NATIVE_MARKUP_SITES-nativeMarkupSiteCount",
+      "(MAX_COMPILED_NATIVE_MARKUP_SITES-nativeMarkupSiteCount)",
     ]) &&
     managedGuardedReturnUndefinedTerms(componentLoopBody[1]!, "||", [
       "!component",
@@ -3775,8 +3822,12 @@ function exactManagedFactsDecoder(program: AstRecord): boolean {
     expressionShape(astRecord(componentLoopBody[3])?.test) ===
       '(component.nativeMarkup.kind==="sites")' &&
     componentNativeMarkupBody?.length === 2 &&
-    expressionShape(astRecord(componentNativeMarkupBody[0])?.expression) ===
-      "nativeMarkupSiteCount+=component.nativeMarkup.entries.length" &&
+    exactManagedAssignment(
+      componentNativeMarkupBody[0],
+      "nativeMarkupSiteCount",
+      "+=",
+      "component.nativeMarkup.entries.length",
+    ) &&
     managedGuardedReturnUndefinedTerms(componentNativeMarkupBody[1]!, "||", [
       "(nativeMarkupSiteCount>MAX_COMPILED_NATIVE_MARKUP_SITES)",
     ]) &&
@@ -4007,7 +4058,7 @@ function exactManagedTypeEvidenceDecoder(program: AstRecord): boolean {
     callExpressionHasArguments(header, "wireVariantHeader", [
       "value",
       '"kind"',
-      '["kind","schema","algorithm","digest","queryDigest","inputsDigest","reason"]',
+      ["kind", "schema", "algorithm", "digest", "queryDigest", "inputsDigest", "reason"],
     ]) &&
     guardedReturnUndefined(body[1]!, "!header") &&
     structuralBranch?.type === "IfStatement" &&
@@ -4063,7 +4114,7 @@ function exactManagedTypeEvidenceDecoder(program: AstRecord): boolean {
     unprovedBody?.length === 3 &&
     exactManagedWireRecordCall(unprovedRecord, "value", ["kind", "reason"]) &&
     managedInitializationExpressionShape(astRecord(unprovedBody[1]?.test)) ===
-      "(!record||(!typeEvidenceFailures.includes(record.reason)))" &&
+      "(!record||!typeEvidenceFailures.includes(record.reason))" &&
     ifConsequentNodes(unprovedBody[1]!)?.length === 1 &&
     astRecord(ifConsequentNodes(unprovedBody[1]!)?.[0])?.type === "ReturnStatement" &&
     astIdentifierName(astRecord(ifConsequentNodes(unprovedBody[1]!)?.[0])?.argument) ===
@@ -4129,6 +4180,7 @@ function exactManagedPropsEvidenceDecoder(program: AstRecord): boolean {
   const pushedFreezeArgs = astArray(pushedFreeze?.arguments) ?? [];
   const pushedObject = astRecord(pushedFreezeArgs[0]);
   const pushedProperties = astArray(pushedObject?.properties) ?? [];
+  const pushedFields = { type: "ObjectExpression", properties: pushedProperties.slice(0, 4) };
   const returned = astRecord(body?.[11]);
   const frozen = astRecord(unwrapManagedInitializationExpression(returned?.argument));
   const frozenArgs = astArray(frozen?.arguments) ?? [];
@@ -4141,7 +4193,7 @@ function exactManagedPropsEvidenceDecoder(program: AstRecord): boolean {
     callExpressionHasArguments(header, "wireVariantHeader", [
       "value",
       '"kind"',
-      '["kind","entries","reason"]',
+      ["kind", "entries", "reason"],
     ]) &&
     guardedReturnUndefined(body[1]!, "!header") &&
     noneBranch?.type === "IfStatement" &&
@@ -4157,7 +4209,7 @@ function exactManagedPropsEvidenceDecoder(program: AstRecord): boolean {
     unprovedBody?.length === 3 &&
     exactManagedWireRecordCall(unprovedRecord, "value", ["kind", "reason"]) &&
     managedInitializationExpressionShape(astRecord(unprovedBody[1]?.test)) ===
-      "(!record||(!typeEvidenceFailures.includes(record.reason)))" &&
+      "(!record||!typeEvidenceFailures.includes(record.reason))" &&
     ifConsequentNodes(unprovedBody[1]!)?.length === 1 &&
     astRecord(ifConsequentNodes(unprovedBody[1]!)?.[0])?.type === "ReturnStatement" &&
     astIdentifierName(astRecord(ifConsequentNodes(unprovedBody[1]!)?.[0])?.argument) ===
@@ -4201,7 +4253,7 @@ function exactManagedPropsEvidenceDecoder(program: AstRecord): boolean {
     ) &&
     managedGuardedReturnUndefinedTerms(valuesGuard!, "||", [
       "!mappedType",
-      '((Object.prototype.hasOwnProperty.call(entry,"authoredType"))&&(!authoredType))',
+      '(Object.prototype.hasOwnProperty.call(entry,"authoredType")&&!authoredType)',
     ]) &&
     push?.type === "CallExpression" &&
     expressionShape(push.callee) === "entries.push" &&
@@ -4212,17 +4264,14 @@ function exactManagedPropsEvidenceDecoder(program: AstRecord): boolean {
     pushedObject?.type === "ObjectExpression" &&
     pushedProperties.length === 5 &&
     pushedProperties.filter((item) => astRecord(item)?.type === "SpreadElement").length === 1 &&
-    expressionShape(uniqueObjectProperty(pushedObject, "name")) === "entry.name" &&
+    expressionShape(uniqueObjectProperty(pushedFields, "name")) === "entry.name" &&
     expressionShape(
-      unwrapManagedInitializationExpression(uniqueObjectProperty(pushedObject, "category")),
+      unwrapManagedInitializationExpression(uniqueObjectProperty(pushedFields, "category")),
     ) === "entry.category" &&
-    expressionShape(uniqueObjectProperty(pushedObject, "optional")) === "entry.optional" &&
-    expressionShape(uniqueObjectProperty(pushedObject, "mappedType")) === "mappedType" &&
-    expressionShape(
-      astRecord(pushedProperties.find((item) => astRecord(item)?.type === "SpreadElement"))
-        ?.argument,
-    ) === "(authoredType?{authoredType}:{})" &&
-    expressionShape(loopBody[6]?.expression) === "previousName=entry.name" &&
+    expressionShape(uniqueObjectProperty(pushedFields, "optional")) === "entry.optional" &&
+    expressionShape(uniqueObjectProperty(pushedFields, "mappedType")) === "mappedType" &&
+    exactManagedAuthoredTypeSpread(pushedProperties[4]) &&
+    exactManagedAssignment(loopBody[6], "previousName", "=", "entry.name") &&
     returned?.type === "ReturnStatement" &&
     frozen?.type === "CallExpression" &&
     expressionShape(frozen.callee) === "Object.freeze" &&
@@ -4296,7 +4345,7 @@ function exactManagedNativeMarkupEvidenceDecoder(program: AstRecord): boolean {
     callExpressionHasArguments(header, "wireVariantHeader", [
       "value",
       '"kind"',
-      '["kind","reason","entries"]',
+      ["kind", "reason", "entries"],
     ]) &&
     guardedReturnUndefined(body[1]!, "!header") &&
     noneBranch?.type === "IfStatement" &&
@@ -4312,7 +4361,7 @@ function exactManagedNativeMarkupEvidenceDecoder(program: AstRecord): boolean {
     unprovedBody?.length === 3 &&
     exactManagedWireRecordCall(unprovedRecord, "value", ["kind", "reason"]) &&
     managedInitializationExpressionShape(astRecord(unprovedBody[1]?.test)) ===
-      "(!record||(!typeEvidenceFailures.includes(record.reason)))" &&
+      "(!record||!typeEvidenceFailures.includes(record.reason))" &&
     ifConsequentNodes(unprovedBody[1]!)?.length === 1 &&
     astRecord(ifConsequentNodes(unprovedBody[1]!)?.[0])?.type === "ReturnStatement" &&
     astIdentifierName(astRecord(ifConsequentNodes(unprovedBody[1]!)?.[0])?.argument) ===
@@ -4369,7 +4418,7 @@ function exactManagedNativeMarkupEvidenceDecoder(program: AstRecord): boolean {
       operation: "entry.operation",
       valueType: "valueType",
     }) &&
-    expressionShape(loopBody[4]?.expression) === "previousOperation=entry.operation" &&
+    exactManagedAssignment(loopBody[4], "previousOperation", "=", "entry.operation") &&
     returned?.type === "ReturnStatement" &&
     frozen?.type === "CallExpression" &&
     expressionShape(frozen.callee) === "Object.freeze" &&
@@ -4546,7 +4595,7 @@ function exactManagedRootPolicyDecoder(program: AstRecord): boolean {
     callExpressionHasArguments(header, "wireVariantHeader", [
       "value",
       '"kind"',
-      '["kind","reason","policy","generatedAssets"]',
+      ["kind", "reason", "policy", "generatedAssets"],
     ]) &&
     guardedReturnUndefined(body[1]!, "!header") &&
     unprovedBranch?.type === "IfStatement" &&
@@ -4565,11 +4614,11 @@ function exactManagedRootPolicyDecoder(program: AstRecord): boolean {
     exactManagedWireRecordCall(resolvedRecord, "value", ["kind", "policy", "generatedAssets"]) &&
     exactManagedConditionalCall(policy, "record", "exactWireRecord", [
       "record.policy",
-      '["allowUnsafeEmbed","channelDefaults"]',
+      ["allowUnsafeEmbed", "channelDefaults"],
     ]) &&
     exactManagedConditionalCall(defaults, "policy", "exactWireRecord", [
       "policy.channelDefaults",
-      '["sendTimeoutMs","maxPendingSends"]',
+      ["sendTimeoutMs", "maxPendingSends"],
     ]) &&
     exactManagedConditionalCall(generatedAssets, "record", "readResolvedGeneratedAssets", [
       "record.generatedAssets",
@@ -11155,7 +11204,7 @@ function newExpressionHasArguments(
 function callExpressionHasArguments(
   value: unknown,
   callee: string,
-  expectedArguments: readonly string[],
+  expectedArguments: readonly (string | readonly string[])[],
 ): boolean {
   const expression = astRecord(value);
 
@@ -11166,7 +11215,13 @@ function callExpressionHasArguments(
 
   return (
     args.length === expectedArguments.length &&
-    args.every((argument, index) => expressionShape(argument) === expectedArguments[index])
+    args.every((argument, index) => {
+      const expected = expectedArguments[index]!;
+
+      return typeof expected === "string"
+        ? expressionShape(argument) === expected
+        : exactStringArray(argument, expected);
+    })
   );
 }
 
@@ -12100,9 +12155,12 @@ function exactCanonicalAssetPathBody(program: AstRecord): boolean {
     functionParameterName(mapCallback, 0) !== "segment" ||
     !callbackBody ||
     callbackBody.length !== 4 ||
-    !callExpressionHasArguments(astRecord(decodedDeclaration)?.init, "decodeURIComponent", [
-      "segment",
-    ]) ||
+    !decodedDeclaration ||
+    !callExpressionHasArguments(
+      declarationInitializer(decodedDeclaration, "decoded"),
+      "decodeURIComponent",
+      ["segment"],
+    ) ||
     !exactTypeErrorThrowGuard(unsafeSegment, [
       "!decoded",
       '(decoded===".")',
@@ -12115,7 +12173,7 @@ function exactCanonicalAssetPathBody(program: AstRecord): boolean {
     !callExpressionHasArguments(encodeStatement.expression, "encodeURIComponent", ["decoded"]) ||
     astRecord(callbackBody[3])?.type !== "ReturnStatement" ||
     expressionShape(astRecord(callbackBody[3])?.argument) !== 'decoded.replaceAll("%","%25")' ||
-    !callExpressionHasArguments(declarationInitializer(attemptBody[1]!, "url"), "URL", [
+    !newExpressionHasArguments(declarationInitializer(attemptBody[1]!, "url"), "URL", [
       '"https://hesperia.invalid"',
     ]) ||
     pathAssignment?.type !== "AssignmentExpression" ||
@@ -13601,7 +13659,6 @@ function verifyDevelopmentStartupConnection(program: AstRecord): boolean {
   );
   const cleanupFailureGuardArguments = astArray(cleanupFailureGuardThrow?.arguments) ?? [];
   const transportRethrow = astRecord(transportCatchBody?.[4]);
-  const cleanupFailureCause = astIdentifierName(cleanupCatch?.param);
   const cleanupFailureArray = astRecord(cleanupFailureGuardArguments[0]);
   const cleanupFailureValues = astArray(cleanupFailureArray?.elements) ?? [];
   const cleanupFailureAggregateCause = readObjectFromConnection(cleanupFailureGuardArguments[2]);
@@ -13817,7 +13874,7 @@ function verifyDevelopmentStartupConnection(program: AstRecord): boolean {
       "connectionId",
     ]) &&
     transportCatch?.type === "CatchClause" &&
-    cleanupFailureCause === "cause" &&
+    astIdentifierName(transportCatch.param) === "cause" &&
     transportCatchBody?.length === 5 &&
     cleanupFailureDeclaration?.type === "VariableDeclaration" &&
     cleanupFailureDeclaration.kind === "let" &&
@@ -14405,8 +14462,7 @@ function verifyDevelopmentStartupUseWiring(
   const startupUseSetupBody = startupUseSetup?.body;
   const startupUseSetupCatch = astRecord(startupUseSetup?.candidate.handler);
   const startupUseSetupCatchBody = directStatements(startupUseSetupCatch?.body);
-  const startupUseSetupCatchCall = astRecord(startupUseSetupCatchBody?.[0]?.expression);
-  const startupUseSetupAwait = astRecord(startupUseSetupCatchCall?.argument);
+  const startupUseSetupAwait = astRecord(startupUseSetupCatchBody?.[0]?.expression);
   const initialConnectionTryRows = bootstrapStatements.flatMap((statement, index) => {
     const candidate = astRecord(statement);
     const body = directStatements(candidate?.block);
@@ -14427,8 +14483,7 @@ function verifyDevelopmentStartupUseWiring(
   const initialConnectionActive = functionLike(initialConnectionOptions?.get("active"));
   const initialConnectionTryCatch = astRecord(initialConnectionTry?.candidate.handler);
   const initialConnectionTryCatchBody = directStatements(initialConnectionTryCatch?.body);
-  const initialConnectionTryCatchCall = astRecord(initialConnectionTryCatchBody?.[0]?.expression);
-  const initialConnectionTryCatchAwait = astRecord(initialConnectionTryCatchCall?.argument);
+  const initialConnectionTryCatchAwait = astRecord(initialConnectionTryCatchBody?.[0]?.expression);
   const coreEnteredTryRows = bootstrapStatements.flatMap((statement, index) => {
     const candidate = astRecord(statement);
     const body = directStatements(candidate?.block);
@@ -14445,8 +14500,7 @@ function verifyDevelopmentStartupUseWiring(
   const coreEnteredArguments = astArray(coreEnteredTry?.call.arguments) ?? [];
   const coreEnteredCatch = astRecord(coreEnteredTry?.candidate.handler);
   const coreEnteredCatchBody = directStatements(coreEnteredCatch?.body);
-  const coreEnteredCatchCall = astRecord(coreEnteredCatchBody?.[0]?.expression);
-  const coreEnteredCatchAwait = astRecord(coreEnteredCatchCall?.argument);
+  const coreEnteredCatchAwait = astRecord(coreEnteredCatchBody?.[0]?.expression);
   const isAwaitedFailure = (
     awaitExpression: AstRecord | undefined,
     cause: string | undefined,
@@ -14976,7 +15030,7 @@ function verifyDevelopmentStartupUseWiring(
   const routeUseVariable = namedVariableDeclarator(coreScope, "routeUse");
   const routeUseGuard = astRecord(routeUseVariable?.variable.init);
   const routeUseInvoke = astRecord(routeUseGuard?.consequent);
-  const routeUseFunction = functionLike(routeUseInvoke?.callee);
+  const routeUseFunction = astUnparenthesized(routeUseInvoke?.callee);
   const routeUseBody = directStatements(routeUseFunction?.body);
   const routeUseReturn = routeUseBody?.find((statement) => statement.type === "ReturnStatement");
   const routeUseObject = readObject(astRecord(routeUseReturn?.argument));
@@ -15320,7 +15374,10 @@ function verifyDevelopmentStartupUseWiring(
     expressionShape(routeUseGuard.test) !== startupUseName ||
     expressionShape(routeUseAlternates) !== "undefined" ||
     routeUseInvoke?.type !== "CallExpression" ||
-    !routeUseFunction ||
+    routeUseInvoke.optional === true ||
+    astArray(routeUseInvoke.arguments)?.length !== 0 ||
+    routeUseFunction?.type !== "ArrowFunctionExpression" ||
+    astArray(routeUseFunction.params)?.length !== 0 ||
     routeUseFunction.async === true ||
     routeUseFunction.generator === true ||
     routeUseBody?.length !== 5 ||

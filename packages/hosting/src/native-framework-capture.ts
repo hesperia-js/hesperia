@@ -1372,7 +1372,7 @@ async function verifyNativeFrameworkCaptureCore(
           policy.conditions,
           ordinaryWindowsV2 &&
             packageRecord === runtimePackage &&
-            specifier === "#server-error-projection"
+            (specifier === "#server-error-projection" || specifier === "#hesperia-style-link-media")
             ? module
             : undefined,
         );

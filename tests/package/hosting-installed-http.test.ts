@@ -9188,6 +9188,7 @@ if (!anyAdmissionRequested) {
           readonly windowsCarrier: string;
           readonly samePhysicalPackage?: boolean;
           readonly privateIssuerRefused?: boolean;
+          readonly styleIssuerRefused?: boolean;
           readonly buildIdentity?: string;
           readonly alternateScratch?: string;
         };
@@ -9232,17 +9233,20 @@ if (!anyAdmissionRequested) {
           join(alias.alternateScratch, "application"),
         ),
       ).toEqual({ windowsCarrier: "prepared" });
+      const mounted = await invoke(canonicalDriver, "serve", build);
+
+      expect(mounted).toEqual({
+        windowsCarrier: "mounted-and-closed",
+        buildIdentity: expect.any(String),
+      });
       const same = await invoke(canonicalDriver, "observe-same", build);
 
       expect(same).toEqual({
         windowsCarrier: "observed",
         samePhysicalPackage: true,
-        buildIdentity: expect.any(String),
+        buildIdentity: mounted.buildIdentity,
         privateIssuerRefused: true,
-      });
-      expect(await invoke(canonicalDriver, "serve", build)).toEqual({
-        windowsCarrier: "mounted-and-closed",
-        buildIdentity: same.buildIdentity,
+        styleIssuerRefused: true,
       });
 
       for (const pin of windowsCarrierArchives)
