@@ -756,7 +756,24 @@ function analyzeSource(
   const canonicalEncodingDigest =
     canonicalEncoding === undefined ? undefined : sha256(canonicalEncoding);
 
-  diagnostics.push(...ir.diagnostics.map((item) => mapDiagnostic(item, authoredOffset)));
+  const resolveRange = svgSourceRangeResolver(
+    filename,
+    source,
+    normalized.code,
+    normalized.map,
+    parsed.program,
+  );
+
+  diagnostics.push(
+    ...ir.diagnostics.map((item) => {
+      const exact =
+        item.span && item.code === "HES-HTML-CONTEXT"
+          ? resolveRange(item.span, { kind: "diagnostic", code: item.code })
+          : undefined;
+
+      return exact ? { ...item, span: exact } : mapDiagnostic(item, authoredOffset);
+    }),
+  );
 
   if (targetFor(options).kind === "terminal-cli")
     diagnostics.push(
@@ -814,17 +831,7 @@ function analyzeSource(
       mapOffset: authoredOffset,
       svgFacts:
         mayHaveSvgFacts || ir.diagnostics.length
-          ? collectCanonicalSvgFacts(
-              ir,
-              svgSourceRangeResolver(
-                filename,
-                source,
-                normalized.code,
-                normalized.map,
-                parsed.program,
-              ),
-              ir.diagnostics,
-            )
+          ? collectCanonicalSvgFacts(ir, resolveRange, ir.diagnostics)
           : { availability: "available" as const, roots: [], unknowns: [] },
       result: {
         code: "",
