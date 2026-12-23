@@ -880,7 +880,11 @@ export function encodeCanonicalModule(module: CanonicalModule): string {
   // Spans belong to the debug sidecar. Removing them here means comments,
   // indentation, CRLF choice, and source relocation cannot change semantic
   // identity or the reproducibility hash.
-  return JSON.stringify(stripDebugFields({ version: module.version, body: module.body }));
+  return JSON.stringify(stripDebugFields({ version: module.version, body: module.body }, false));
+}
+
+export function encodeCanonicalCheckingInput(module: CanonicalModule): string {
+  return JSON.stringify(stripDebugFields({ version: module.version, body: module.body }, true));
 }
 
 /**
@@ -946,8 +950,8 @@ function isSourceSpan(value: unknown): value is SourceSpan {
   );
 }
 
-function stripDebugFields(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map((item) => stripDebugFields(item));
+function stripDebugFields(value: unknown, retainBindingSpans: boolean): unknown {
+  if (Array.isArray(value)) return value.map((item) => stripDebugFields(item, retainBindingSpans));
 
   if (typeof value !== "object" || value === null) return value;
 
@@ -956,6 +960,14 @@ function stripDebugFields(value: unknown): unknown {
 
   for (const [key, nested] of Object.entries(value)) {
     if (key === "span" || key === "diagnostics") continue;
+
+    if (
+      key === "bindingSpan" &&
+      !retainBindingSpans &&
+      typeof record.bindingId === "string" &&
+      typeof record.name === "string"
+    )
+      continue;
 
     if (key === "name" || key === "local" || key === "label") {
       if (
@@ -979,7 +991,7 @@ function stripDebugFields(value: unknown): unknown {
                 left < right ? -1 : left > right ? 1 : 0,
               ),
             )
-          : stripDebugFields(nested),
+          : stripDebugFields(nested, retainBindingSpans),
       writable: true,
     });
   }
