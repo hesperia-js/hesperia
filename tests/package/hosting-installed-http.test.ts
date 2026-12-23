@@ -9189,6 +9189,7 @@ if (!anyAdmissionRequested) {
           readonly samePhysicalPackage?: boolean;
           readonly privateIssuerRefused?: boolean;
           readonly styleIssuerRefused?: boolean;
+          readonly parserImportsVerified?: boolean;
           readonly buildIdentity?: string;
           readonly alternateScratch?: string;
         };
@@ -9247,6 +9248,7 @@ if (!anyAdmissionRequested) {
         buildIdentity: mounted.buildIdentity,
         privateIssuerRefused: true,
         styleIssuerRefused: true,
+        parserImportsVerified: true,
       });
 
       const hosting = windowsCarrierArchives.find((pin) => pin.packagePath === "@hesperia/hosting");
