@@ -287,11 +287,16 @@ async function exerciseSlot(name: "good" | "async-slot" | "async-fragment") {
 
     await writeFile(join(directory, "+page.tsx"), await readFile(join(fixture, "+page.tsx")));
 
-    if (name !== "good")
+    if (name !== "good") {
       await writeFile(
         join(directory, "+loading.tsx"),
         await readFile(join(fixture, "+loading.tsx")),
       );
+      await writeFile(
+        join(root, "src/slot-ready.ts"),
+        await readFile(resolve(fixture, "../../slot-ready.ts")),
+      );
+    }
 
     const build = await prepareBuild(root);
     const capture = await readTargetedBuild(await writeBuild(root, build));
@@ -516,7 +521,10 @@ async function exerciseSlot(name: "good" | "async-slot" | "async-fragment") {
           session.on("Debugger.paused", (event) => {
             const description = event.data?.description;
 
-            if (event.reason === "exception" && typeof description === "string") {
+            if (
+              (event.reason === "exception" || event.reason === "promiseRejection") &&
+              typeof description === "string"
+            ) {
               const line = description.split("\n")[0]!;
 
               if (line.startsWith("RenderFault: ")) faults.push(line);

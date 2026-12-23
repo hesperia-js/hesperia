@@ -3,7 +3,9 @@ import { effect } from "hesperia/client";
 async function Item() {
   if (typeof window !== "undefined") throw new Error("Async item factory replayed");
 
-  await Promise.resolve();
+  const module = await import("../../slot-ready.ts");
+
+  if (!module.ready) throw new Error("The slot module did not finish loading");
 
   return (
     <button

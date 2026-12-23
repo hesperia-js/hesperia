@@ -1884,6 +1884,28 @@ export function App() {
     expect(result.code).toContain('"Count: "');
   });
 
+  test("ignores JSX boundary indentation while keeping spaces beside inline children", async () => {
+    const result = await compile(
+      [
+        "export default function App() {",
+        "  const count = 1;",
+        "  return <main>",
+        "    <button>  ",
+        "      First",
+        "    </button>",
+        "    <span>Count: {count} items</span>",
+        "  </main>;",
+        "}",
+      ].join("\r\n"),
+      { filename: "fragment-spacing.tsx" },
+    );
+
+    expect(result.diagnostics).toEqual([]);
+    expect(result.code).toContain('"First"');
+    expect(result.code).toContain('"Count: "');
+    expect(result.code).toContain('" items"');
+  });
+
   test("lowers component conditionals through a stable structural region slot", async () => {
     const result = await compile(
       'import * as client from "hesperia/client"; function A(){ return <i />; } function B(){ return <b />; } export default function App(){ const show = client.state(true); return <main>{show() ? <A /> : <B />}</main>; }',
