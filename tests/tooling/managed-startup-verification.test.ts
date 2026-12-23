@@ -61,7 +61,10 @@ function shadowRouterPreload(source: string): string {
   );
 }
 
-test("managed development rejects changed initializer and preload ownership", async () => {
+async function checkManagedRejections(
+  file: "application.js" | "update-protocol.js",
+  mutations: (original: string) => readonly (readonly [string, string])[],
+): Promise<void> {
   const root = await mkdtemp(join(tmpdir(), "hesperia-managed-startup-refusals-"));
   const workspace = resolve(import.meta.dir, "../..");
   const installedRuntime = join(root, "node_modules", "hesperia");
@@ -106,7 +109,8 @@ test("managed development rejects changed initializer and preload ownership", as
     const runtimeFilename = await realpath(
       join(ownedRuntime, "dist", "development", "runtime", "application.js"),
     );
-    const original = await readFile(runtimeFilename, "utf8");
+    const editedFile = join(ownedRuntime, "dist", "development", "runtime", file);
+    const original = await readFile(editedFile, "utf8");
     const load = () =>
       prepareDevelopmentProjectLocal(root, {
         requestId: randomUUID(),
@@ -119,28 +123,9 @@ test("managed development rejects changed initializer and preload ownership", as
     if (!("hosting" in baseline) || baseline.hosting.mode !== "development")
       throw new Error("Expected the stock managed browser build");
 
-    const routeLoad =
-      "const [shell, table] = await Promise.all([modules.shell(), modules.routes()]);";
-    const mutants = [
-      ["undefined initializer", removeInitializer(original)],
-      [
-        "replacement router preload",
-        replaceOnce(
-          original,
-          "{ prepareModule }, routeUse)",
-          "{ prepareModule: undefined }, routeUse)",
-        ),
-      ],
-      [
-        "fourth preload",
-        replaceOnce(original, routeLoad, routeLoad + '\n        prepareModule?.("routes");'),
-      ],
-      ["named router factory shadows preload", shadowRouterPreload(original)],
-    ] as const;
-
     try {
-      for (const [name, source] of mutants) {
-        await writeFile(runtimeFilename, source);
+      for (const [name, source] of mutations(original)) {
+        await writeFile(editedFile, source);
         const failure = await load().then(
           () => undefined,
           (error: unknown) => error,
@@ -167,10 +152,53 @@ test("managed development rejects changed initializer and preload ownership", as
         );
       }
     } finally {
-      await writeFile(runtimeFilename, original);
+      await writeFile(editedFile, original);
     }
   } finally {
     await unlinkFrameworkPackages(root);
     await rm(root, { recursive: true, force: true });
   }
+}
+
+test("managed development rejects changed initializer and preload ownership", async () => {
+  await checkManagedRejections("application.js", (original) => {
+    const routeLoad =
+      "const [shell, table] = await Promise.all([modules.shell(), modules.routes()]);";
+
+    return [
+      ["undefined initializer", removeInitializer(original)],
+      [
+        "replacement router preload",
+        replaceOnce(
+          original,
+          "{ prepareModule }, routeUse)",
+          "{ prepareModule: undefined }, routeUse)",
+        ),
+      ],
+      [
+        "fourth preload",
+        replaceOnce(original, routeLoad, routeLoad + '\n        prepareModule?.("routes");'),
+      ],
+      ["named router factory shadows preload", shadowRouterPreload(original)],
+    ] as const;
+  });
+}, 90_000);
+
+test("managed development rejects altered wire array validation", async () => {
+  await checkManagedRejections("update-protocol.js", (original) => {
+    const callback = "items.some((item) => !wireString(item))";
+    const guard = callback + ")\n        return undefined;";
+
+    return [
+      [
+        "asynchronous predicate",
+        replaceOnce(original, callback, "items.some(async (item) => !wireString(item))"),
+      ],
+      [
+        "extra predicate parameter",
+        replaceOnce(original, callback, "items.some((item, index) => !wireString(item))"),
+      ],
+      ["alternate return", replaceOnce(original, guard, guard + "\n    else return [];")],
+    ];
+  });
 }, 90_000);
