@@ -3758,6 +3758,24 @@ function captureValues(
         options.source,
       );
 
+    if (capture.sourceUseAlias === "base-feed" || capture.sourceUseAlias === "projected-feed") {
+      sourceAliasProperties.push(
+        property("sourceKind", literal("feed", span, options.source), span, options.source),
+        property(
+          "sourceOwnerId",
+          member(runtimeOwner(options, span), "identity", span, options.source),
+          span,
+          options.source,
+        ),
+        property(
+          "sourceConsumerOwnerId",
+          member(runtimeOwner(options, span), "identity", span, options.source),
+          span,
+          options.source,
+        ),
+      );
+    }
+
     const value = identifier(
       options.bindingAliases?.get(capture.id) ?? capture.name,
       span,

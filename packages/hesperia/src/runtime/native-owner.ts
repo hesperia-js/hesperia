@@ -57,6 +57,7 @@ import {
   type ExpectedPassiveChannelCall,
   recordActualChannelCall,
   type ActualChannelPreparation,
+  type ActualPositionedFeedStage,
   recordActualQueryCall,
   prepareResumeQuery as prepareActualResumeQuery,
 } from "../data/contract.ts";
@@ -7510,6 +7511,19 @@ type CheckedGraphSourceReceipt = NonNullable<ReturnType<typeof readActualGraphCo
 
 type CheckedFeedSourceSnapshot = NonNullable<ReturnType<typeof readActualFeedPreparation>>;
 
+interface OrdinaryFeedGuard {
+  readonly preparations: ReadonlyMap<object, { readonly feed: CheckedFeedSourceSnapshot }>;
+  readonly stages: ReadonlyMap<
+    object,
+    {
+      readonly source: { readonly owner: Owner; readonly use: object; readonly actual: object };
+      readonly feed: CheckedFeedSourceSnapshot;
+      readonly stage: ActualPositionedFeedStage;
+      readonly stageFeed: CheckedFeedSourceSnapshot;
+    }
+  >;
+}
+
 type CheckedSourceReceipt =
   | { readonly kind: "reactive"; readonly receipt: ActualReactiveConstruction }
   | { readonly kind: "query"; readonly view: object }
@@ -7870,7 +7884,7 @@ function sameCheckedFeedSourceIdentity(
 
 function assertCheckedFeedReadiness(
   snapshot: CheckedFeedSourceSnapshot,
-  mode: "record" | "passive",
+  mode: "record" | "passive" | "preparing",
   allowDormantPassive = false,
 ): void {
   const group = snapshot.baseGroup;
@@ -7884,6 +7898,18 @@ function assertCheckedFeedReadiness(
 
   if (snapshot.view !== group.baseView && requiredProjection === undefined)
     throw new TypeError("A required Feed source has no actual checked projection");
+
+  if (mode === "preparing") {
+    if (
+      group.stageState !== "pending" ||
+      snapshot.attachment !== undefined ||
+      group.backingSource !== undefined ||
+      group.projections.some((projection) => projection.backingProjection !== undefined)
+    )
+      throw new TypeError("An unprepared Feed source must be dormant before staging");
+
+    return;
+  }
 
   if (mode === "record") {
     if (group.backingSource === undefined)
@@ -7956,7 +7982,7 @@ function checkedFeedSourceSnapshot(
   owner: Owner<RuntimeServices>,
   value: unknown,
   use: CheckedResumeSourceUse,
-  mode: "record" | "passive",
+  mode: "record" | "passive" | "preparing",
   allowDormantPassive = false,
 ): CheckedFeedSourceSnapshot {
   const snapshot = readActualFeedPreparation(owner as Owner, value, use);
@@ -8588,12 +8614,13 @@ export function prepareCheckedResumeSourceGuard(
     readonly use: CheckedResumeSourceUse;
     readonly value: unknown;
   }[],
+  ordinaryFeeds?: OrdinaryFeedGuard,
 ): () => boolean {
   const preProvider = preparePreProviderFeedSourceGuard(scopeOwner, roots);
 
   if (preProvider !== undefined) return preProvider;
 
-  return prepareReadyCheckedResumeSourceGuard(scopeOwner, roots);
+  return prepareReadyCheckedResumeSourceGuard(scopeOwner, roots, undefined, ordinaryFeeds);
 }
 
 declare const retainedCheckedResumeSourceProofBrand: unique symbol;
@@ -8892,7 +8919,70 @@ function prepareReadyCheckedResumeSourceGuard(
     readonly value: unknown;
   }[],
   checkScope: (owner: Owner<RuntimeServices>) => void = checkedSourceExecutionForOwner,
+  ordinaryFeeds?: OrdinaryFeedGuard,
 ): () => boolean {
+  const modeFor = (mode: "record" | "passive", view: object) =>
+    mode === "record" && ordinaryFeeds?.preparations.has(view) && !ordinaryFeeds.stages.has(view)
+      ? "preparing"
+      : mode;
+  const sameFeed = (
+    before: CheckedFeedSourceIdentity,
+    snapshot: CheckedFeedSourceSnapshot,
+    mode: "record" | "passive",
+  ): boolean => {
+    const after = captureCheckedFeedSourceIdentity(snapshot);
+    const staged = mode === "record" ? ordinaryFeeds?.stages.get(snapshot.view) : undefined;
+
+    if (!staged) return sameCheckedFeedSourceIdentity(before, after);
+
+    const { source, stage, feed, stageFeed } = staged;
+
+    if (
+      ordinaryFeeds?.preparations.get(snapshot.view)?.feed !== feed ||
+      source.owner !== before.facts.owner ||
+      source.use !== before.checkedUse ||
+      source.actual !== before.view ||
+      feed.checkedUse !== source.use ||
+      feed.view !== source.actual ||
+      feed.receipt !== before.receipt ||
+      feed.facts.owner !== source.owner ||
+      stage.owner !== source.owner ||
+      stageFeed.facts.owner !== source.owner ||
+      stage.checkedUse !== stageFeed.checkedUse ||
+      stage.receipt !== stageFeed.receipt ||
+      stage.snapshot.stageIdentity !== snapshot.baseGroup.stageIdentity ||
+      stage.snapshot.identity !== stageFeed.baseGroup.identity ||
+      stage.snapshot.identity !== feed.baseGroup.identity ||
+      stage.snapshot.identity !== before.baseGroup.identity ||
+      snapshot.baseGroup.stageState !== "staged" ||
+      before.attachment !== undefined ||
+      after.attachment !== undefined ||
+      before.baseGroup.backingSource !== undefined ||
+      before.baseGroup.projections.some((p) => p.backingProjection !== undefined) ||
+      stage.source !== stage.snapshot.backingSource ||
+      stage.source !== after.baseGroup.backingSource ||
+      stage.projections.length !== after.baseGroup.projections.length ||
+      after.baseGroup.projections.some((p, i) => p.backingProjection !== stage.projections[i])
+    )
+      return false;
+
+    stage.recheck();
+    return sameCheckedFeedSourceIdentity(
+      {
+        ...before,
+        baseGroup: {
+          ...before.baseGroup,
+          backingSource: stage.source,
+          projections: before.baseGroup.projections.map((projection, i) => ({
+            ...projection,
+            backingProjection: stage.projections[i],
+          })),
+        },
+      },
+      after,
+    );
+  };
+
   checkScope(scopeOwner);
   const population = checkedSourcePopulation(scopeOwner);
   const expected = roots.map((root) => {
@@ -8944,7 +9034,12 @@ function prepareReadyCheckedResumeSourceGuard(
 
       snapshot.recheck();
       snapshot.baseGroup.recheck();
-      feedSnapshot = checkedFeedSourceSnapshot(root.owner, root.value, root.use, record.mode);
+      feedSnapshot = checkedFeedSourceSnapshot(
+        root.owner,
+        root.value,
+        root.use,
+        modeFor(record.mode, snapshot.view),
+      );
 
       if (feedSnapshot.receipt !== receipt.receipt || feedSnapshot.view !== receipt.view)
         throw new TypeError(
@@ -8996,7 +9091,7 @@ function prepareReadyCheckedResumeSourceGuard(
           entry.owner,
           entry.value,
           entry.use,
-          entry.record.mode,
+          modeFor(entry.record.mode, entry.receipt.view),
         );
 
         if (snapshot.receipt !== entry.receipt.receipt || snapshot.view !== entry.value)
@@ -9092,14 +9187,14 @@ function prepareReadyCheckedResumeSourceGuard(
             entry.owner,
             entry.value,
             entry.use,
-            entry.record.mode,
+            modeFor(entry.record.mode, entry.receipt.view),
           );
 
           if (
             !entry.feed ||
             snapshot.receipt !== entry.receipt.receipt ||
             snapshot.view !== entry.value ||
-            !sameCheckedFeedSourceIdentity(entry.feed, captureCheckedFeedSourceIdentity(snapshot))
+            !sameFeed(entry.feed, snapshot, entry.record.mode)
           )
             return false;
         } else {
