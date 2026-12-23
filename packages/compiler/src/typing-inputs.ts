@@ -48,7 +48,7 @@ import {
   type ChannelProjectDefaults,
   type CompiledProjectPolicy,
 } from "hesperia/runtime";
-import { encodeCanonicalModule, type CanonicalModule } from "./ir.ts";
+import { encodeCanonicalCheckingInput, type CanonicalModule } from "./ir.ts";
 import { checkingViewNativeMarkupCapture } from "./checking-view.ts";
 import { normalizeFilename as normalizePath } from "./utils.ts";
 import { compatibleStateSiteCapture } from "./compatible-state-sites.ts";
@@ -6430,7 +6430,7 @@ function sameOwnKeys(left: readonly PropertyKey[], right: readonly PropertyKey[]
 }
 
 function digestCanonicalModule(module: CanonicalModule): string {
-  return sourceDigest(encodeCanonicalModule(module));
+  return sourceDigest(encodeCanonicalCheckingInput(module));
 }
 
 function moduleAnalysisFingerprint(analysis: ModuleAnalysis): string {
