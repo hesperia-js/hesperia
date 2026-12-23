@@ -1371,8 +1371,10 @@ async function verifyNativeFrameworkCaptureCore(
           installedModules,
           policy.conditions,
           ordinaryWindowsV2 &&
-            packageRecord === runtimePackage &&
-            (specifier === "#server-error-projection" || specifier === "#hesperia-style-link-media")
+            ((packageRecord === runtimePackage &&
+              (specifier === "#server-error-projection" ||
+                specifier === "#hesperia-style-link-media")) ||
+              (packageRecord === hostingPackage && specifier === "#hesperia-render-comparison"))
             ? module
             : undefined,
         );
@@ -1398,6 +1400,9 @@ async function verifyNativeFrameworkCaptureCore(
           installedModules,
           nativeRequestGraph,
           ordinaryRuntime,
+          ordinaryWindowsV2 && packageRecord === hostingPackage
+            ? { hostingPackage, runtimePackage }
+            : undefined,
         );
       }
 
@@ -2284,14 +2289,14 @@ function verifyWindowsRetirementIssuer(
 }
 
 /**
- * Join the selected ordinary Runtime issuer to its recorded Aeolia dependency.
+ * Join the selected ordinary issuer to its recorded package dependency.
  * Each package has its own original manifest and physical root.
  */
-function proveWindowsAeoliaAlias(
+function proveWindowsDependencyAlias(
   graph: NativeModuleResolutionGraphV2,
   issuerPackage: PackageRecord,
   selectedPackage: PackageRecord,
-  specifier: "aeolia" | "aeolia/contract",
+  specifier: string,
   subpath: string,
   installed: InstalledPackageRequestFiles,
 ) {
@@ -2316,6 +2321,9 @@ function proveWindowsAeoliaAlias(
       item,
     ]),
   );
+
+  if (issuerByPath.size !== issuerManifests.length) return undefined;
+
   const rows = graph.edges.filter(
     ({ observed }) =>
       observed.specifier === specifier &&
@@ -2467,6 +2475,10 @@ async function resolveInstalledSpecifier(
     ownerBytes: Uint8Array;
     ownerRetirementPathname?: string;
   }>,
+  ordinaryHosting?: Readonly<{
+    hostingPackage: PackageRecord;
+    runtimePackage: PackageRecord;
+  }>,
 ): Promise<ResolvedInstalledPath & { readonly packageRecord: PackageRecord }> {
   const { packageName, subpath } = splitPackageSpecifier(specifier);
   const importerPackage = await nearestPackage(importer, cache);
@@ -2541,7 +2553,7 @@ async function resolveInstalledSpecifier(
       alternate &&
       (specifier === "aeolia" || specifier === "aeolia/contract") &&
       ordinaryRuntime?.packageRecord === importerPackage
-        ? proveWindowsAeoliaAlias(
+        ? proveWindowsDependencyAlias(
             graph,
             importerPackage,
             packageRecord,
@@ -2550,7 +2562,26 @@ async function resolveInstalledSpecifier(
             installed,
           )
         : undefined;
-    const alias = carrierAlias ?? intrinsicsAlias ?? aeoliaAlias;
+    const hostingAlias =
+      alternate &&
+      graph.mode === "production" &&
+      ordinaryHosting?.hostingPackage === importerPackage &&
+      ((ordinaryHosting.runtimePackage === packageRecord &&
+        (specifier === "hesperia/routing" ||
+          specifier === "hesperia/runtime" ||
+          specifier === "hesperia/runtime/generated-assets" ||
+          specifier === "hesperia/server")) ||
+        specifier === "parse5")
+        ? proveWindowsDependencyAlias(
+            graph,
+            importerPackage,
+            packageRecord,
+            specifier,
+            subpath,
+            installed,
+          )
+        : undefined;
+    const alias = carrierAlias ?? intrinsicsAlias ?? aeoliaAlias ?? hostingAlias;
     const edge = edges[0] ?? alias?.edge;
     const capturedIssuerPath = alias?.issuerPath ?? importer;
     const capturedTargetPath = alias?.targetPath ?? expectedPath;
@@ -2691,6 +2722,8 @@ async function resolveInstalledSpecifier(
       throw issuerMismatch("server-intrinsics-alias-changed");
 
     if (aeoliaAlias && !aeoliaAlias.isCurrent()) throw issuerMismatch("aeolia-alias-changed");
+
+    if (hostingAlias && !hostingAlias.isCurrent()) throw issuerMismatch("hosting-alias-changed");
   }
 
   return { pathname: expectedPath, requestedPath, packageRecord };
