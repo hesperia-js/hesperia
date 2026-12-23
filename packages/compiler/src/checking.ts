@@ -7571,6 +7571,7 @@ function reconcileProjectedRouteLoadDiagnostics<
     readonly code: number;
     readonly category: number;
     readonly pos: number;
+    readonly end: number;
   },
 >(
   diagnostics: readonly Diagnostic[],
@@ -7642,6 +7643,23 @@ function reconcileProjectedRouteLoadDiagnostics<
     return undefined;
   };
 
+  // A valid tag tuple or loader can fail at the same token because its configuration
+  // lacks a required member. Only use the argument origin when the guard must be never.
+  const constraint = projection.invalidArgumentConstraintSpan;
+  const directiveOffset = (item: Diagnostic): number => {
+    const pattern = projection.authoredPatternSpan;
+
+    if (
+      item.code === 1360 &&
+      constraint &&
+      item.pos === constraint.start &&
+      item.end === constraint.end &&
+      pattern
+    )
+      return pattern.start;
+
+    return view.mapOffset(item.pos);
+  };
   const suppressedByProjection = new Set<number>();
 
   for (const item of diagnostics) {
@@ -7651,8 +7669,7 @@ function reconcileProjectedRouteLoadDiagnostics<
     )
       continue;
 
-    const authoredOffset = view.mapOffset(item.pos);
-    const directive = precedingDirective(authoredOffset);
+    const directive = precedingDirective(directiveOffset(item));
 
     if (directive) suppressedByProjection.add(directive.commentSpan.start);
   }
@@ -7661,7 +7678,7 @@ function reconcileProjectedRouteLoadDiagnostics<
     if (
       item.category === 1 &&
       projectedSpans.some((span) => item.pos >= span.start && item.pos < span.end) &&
-      precedingDirective(view.mapOffset(item.pos))
+      precedingDirective(directiveOffset(item))
     )
       return false;
 

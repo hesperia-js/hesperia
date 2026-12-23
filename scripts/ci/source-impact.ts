@@ -1201,7 +1201,7 @@ const reviewedProfileBuildSources = [
   ["scripts/build-profiles.ts", "55236032e023deef68dbed9a75de50b6aa5d8a7a2bec471f1571f8a359bfe2c4"],
   [
     "scripts/assertion-specialization.ts",
-    "e286597a5bfccd599176a79643ad836e87462c27477d1eed30d64d561cc5efdc",
+    "8f331c93f58a17104890324e3241d4bb129da5f4f9a02ad6801887070e94db12",
   ],
   [
     "scripts/neutral-main-import.ts",

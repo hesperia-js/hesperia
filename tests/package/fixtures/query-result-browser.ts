@@ -282,6 +282,8 @@ export async function verifyInstalledQueryResult(
   for (const item of cases) {
     const context = await browser.newContext({ serviceWorkers: "block" });
     const errors: Error[] = [];
+    let entryState = "held";
+    let rootEvents: string[] = [];
     const failures: unknown[] = [];
     const { promise: released, resolve: release } = Promise.withResolvers<void>();
     const held = new Set<string>();
@@ -437,9 +439,23 @@ export async function verifyInstalledQueryResult(
 
       release();
       // Importing the document's existing module URL joins its evaluation and public resume claim.
-      await page.evaluate(async (source) => {
+      entryState = "joining";
+      rootEvents = await page.evaluate(async (source) => {
         await import(source);
+
+        try {
+          return performance
+            .getEntriesByType("mark")
+            .map((entry) => entry.name)
+            .filter((name) =>
+              /^q15-root-(?:[12]-(?:attached|reused|aborted|detached)|unavailable)$/u.test(name),
+            )
+            .slice(0, 8);
+        } catch {
+          return ["q15-root-unavailable"];
+        }
       }, entry);
+      entryState = "resolved";
 
       if (watchCase) {
         // Observe both original nodes before a fresh ready read or different raw write.
@@ -778,6 +794,15 @@ export async function verifyInstalledQueryResult(
       assert.deepEqual(errors, []);
     } catch (cause) {
       failures.push(cause);
+
+      try {
+        console.error(
+          "WS03_QUERY_ROOTS",
+          JSON.stringify({ mode: item.mode, entryState, rootEvents }),
+        );
+      } catch {
+        // Keep the original test failure and browser cleanup.
+      }
     }
 
     if (watchCase && page && !page.isClosed()) {

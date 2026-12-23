@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import {
   closeSync,
   fstatSync,
+  lstatSync,
   openSync,
   readFileSync,
   realpathSync,
@@ -2734,7 +2735,18 @@ async function resolveCapturedPackageImport(
     );
   });
 
-  if (matches.length !== 1) {
+  const alias =
+    matches.length === 0 && windowsDiagnosticIssuer && graph.mode === "production"
+      ? proveWindowsPrivateImportAlias(graph, specifier, packageRecord, scope, target, {
+          issuerPath: importerPathname,
+          issuerRequestedPath: importerRequestedPath,
+          issuer: windowsDiagnosticIssuer,
+          target: module,
+        })
+      : undefined;
+  const edge = matches.length === 1 ? matches[0] : alias?.edge;
+
+  if (!edge) {
     const failure = new TypeError(
       `Native resolver has no unique issuer-owned ${specifier} request`,
     );
@@ -2761,7 +2773,6 @@ async function resolveCapturedPackageImport(
     throw failure;
   }
 
-  const edge = matches[0]!;
   const observed = edge.observed;
   const result = edge.result;
 
@@ -2788,8 +2799,9 @@ async function resolveCapturedPackageImport(
       `Native resolver did not capture a genuine private-map selection for ${specifier}`,
     );
 
+  const manifestFilename = alias?.terminalPath.canonical ?? scope.terminal.path.canonical;
   const manifest = graph.manifests.find(
-    (item) => pathIdentity(item.filename) === pathIdentity(scope.terminal.path.canonical),
+    (item) => pathIdentity(item.filename) === pathIdentity(manifestFilename),
   );
 
   if (
@@ -2805,14 +2817,20 @@ async function resolveCapturedPackageImport(
 
   const actualScope: PackageImportScopeV2 = Object.freeze({
     kind: "walked",
-    issuer: Object.freeze({ requested: importerRequestedPath, canonical: importerPathname }),
-    absent: scope.absent,
-    terminal: scope.terminal,
+    issuer:
+      alias?.issuerPath ??
+      Object.freeze({ requested: importerRequestedPath, canonical: importerPathname }),
+    absent: alias?.absent ?? scope.absent,
+    terminal: alias
+      ? Object.freeze({ ...scope.terminal, path: alias.terminalPath })
+      : scope.terminal,
     selection: Object.freeze({
       kind: "target",
       key: specifier,
       conditionPath: selected.conditionPath,
-      targetPath: Object.freeze({ requested: target.requestedPath, canonical: target.pathname }),
+      targetPath:
+        alias?.targetPath ??
+        Object.freeze({ requested: target.requestedPath, canonical: target.pathname }),
     }),
   });
   const actualProvenance = Object.freeze({
@@ -2820,13 +2838,13 @@ async function resolveCapturedPackageImport(
     conditionPath: selected.conditionPath,
     ...(manifest.packageName === undefined ? {} : { packageName: manifest.packageName }),
     packageImport: specifier,
-    packageManifest: scope.terminal.path.canonical,
+    packageManifest: alias?.provenanceManifest ?? scope.terminal.path.canonical,
   });
   const actualObserved = {
-    from: importerPathname,
+    from: alias?.observedFrom ?? importerPathname,
     specifier,
     outcome: "resolved",
-    resolvedFilename: target.pathname,
+    resolvedFilename: alias?.observedTarget ?? target.pathname,
     resolvedDigest: selectedDigest,
     conditionPath: selected.conditionPath,
     provenance: actualProvenance,
@@ -2834,7 +2852,7 @@ async function resolveCapturedPackageImport(
   };
   const actualResult = {
     kind: "resolved",
-    filename: target.pathname,
+    filename: alias?.resultTarget ?? target.pathname,
     source: module.source,
     digest: selectedDigest,
     provenance: actualProvenance,
@@ -2850,15 +2868,201 @@ async function resolveCapturedPackageImport(
       `Native resolver private-map evidence differs from the installed issuer selection: ${specifier}`,
     );
 
+  const capturedPackage = alias ? { ...packageRecord, root: alias.packageRoot } : packageRecord;
+
   if (
     packageArtifactPath(packageRecord, target.pathname) !==
-    packageArtifactPath(packageRecord, result.filename)
+    packageArtifactPath(capturedPackage, result.filename)
   )
     throw new TypeError(
       `Native resolver private-map target differs from its captured package path: ${specifier}`,
     );
 
+  if (alias && !alias.isCurrent())
+    throw new TypeError(`Native resolver has no unique issuer-owned ${specifier} request`);
+
   return { ...target, packageRecord };
+}
+
+function proveWindowsPrivateImportAlias(
+  graph: NativeModuleResolutionGraphV2,
+  specifier: string,
+  packageRecord: PackageRecord,
+  actualScope: ActualPackageImportScope,
+  actualTarget: ResolvedInstalledPath,
+  installed: Readonly<{
+    issuerPath: string;
+    issuerRequestedPath: string;
+    issuer: InstalledModule;
+    target: InstalledModule;
+  }>,
+) {
+  const rows = graph.edges.filter(({ observed }) => observed.specifier === specifier);
+  const [edge] = rows;
+
+  if (rows.length !== 1 || !edge) return undefined;
+
+  const { observed, result } = edge;
+
+  if (observed.outcome !== "resolved" || result.kind !== "resolved") return undefined;
+
+  const scope = observed.packageImportScope;
+  const provenanceManifest = result.provenance.packageManifest;
+
+  if (
+    !scope ||
+    scope.kind !== "walked" ||
+    scope.terminal.kind !== "manifest" ||
+    scope.selection.kind !== "target" ||
+    scope.selection.key !== specifier ||
+    !scope.selection.targetPath ||
+    !provenanceManifest ||
+    observed.provenance.packageManifest !== provenanceManifest ||
+    scope.absent.length !== actualScope.absent.length
+  )
+    return undefined;
+
+  const issuerSource = graph.sources.find(
+    ({ filename }) => pathIdentity(filename) === pathIdentity(observed.from),
+  );
+  const issuerDigest = `sha256-${createHash("sha256").update(installed.issuer.bytes).digest("hex")}`;
+
+  if (issuerSource?.digest !== issuerDigest || issuerSource?.source !== installed.issuer.source)
+    return undefined;
+
+  const terminalPath = scope.terminal.path;
+  const targetPath = scope.selection.targetPath;
+  const packageRoot = dirname(terminalPath.canonical);
+  const manifestRequestedRoot = dirname(terminalPath.requested);
+  const issuerDisplacement = relative(packageRecord.root, installed.issuerPath);
+  const targetDisplacement = relative(packageRecord.root, actualTarget.pathname);
+  const targetRequestedDisplacement = relative(
+    dirname(actualScope.terminal.path.requested),
+    actualTarget.requestedPath,
+  );
+
+  if (
+    !isContainedPath(issuerDisplacement) ||
+    !isContainedPath(targetDisplacement) ||
+    !isContainedPath(targetRequestedDisplacement)
+  )
+    return undefined;
+
+  const issuerCoordinate = pathIdentity(join(packageRoot, issuerDisplacement));
+  const targetCoordinate = pathIdentity(join(packageRoot, targetDisplacement));
+
+  if (
+    pathIdentity(observed.from) !== issuerCoordinate ||
+    pathIdentity(scope.issuer.canonical) !== issuerCoordinate ||
+    pathIdentity(targetPath.canonical) !== targetCoordinate ||
+    pathIdentity(observed.resolvedFilename) !== targetCoordinate ||
+    pathIdentity(result.filename) !== targetCoordinate ||
+    pathIdentity(targetPath.requested) !==
+      pathIdentity(join(manifestRequestedRoot, targetRequestedDisplacement)) ||
+    pathIdentity(provenanceManifest) !== pathIdentity(terminalPath.canonical) ||
+    basename(terminalPath.requested) !== "package.json" ||
+    basename(terminalPath.canonical) !== "package.json"
+  )
+    return undefined;
+
+  const requestedIssuerRoot = windowsPrivateIssuerRoot(scope.issuer.requested, issuerDisplacement);
+  const installedRequestedIssuerRoot = windowsPrivateIssuerRoot(
+    installed.issuerRequestedPath,
+    issuerDisplacement,
+  );
+
+  if (!requestedIssuerRoot || !installedRequestedIssuerRoot) return undefined;
+
+  const files: WindowsPackagePathPair[] = [
+    { captured: packageRoot, installed: packageRecord.root },
+    { captured: manifestRequestedRoot, installed: actualScope.packageRoot },
+    { captured: requestedIssuerRoot, installed: packageRecord.root },
+    { captured: installedRequestedIssuerRoot, installed: packageRecord.root },
+  ];
+  const pair = (captured: string, actual: string, bytes: Uint8Array) =>
+    files.push({ captured, installed: actual, bytes });
+
+  pair(observed.from, installed.issuerPath, installed.issuer.bytes);
+  pair(scope.issuer.canonical, installed.issuerPath, installed.issuer.bytes);
+  pair(scope.issuer.requested, installed.issuerRequestedPath, installed.issuer.bytes);
+  pair(terminalPath.requested, actualScope.terminal.path.requested, packageRecord.manifestBytes);
+  pair(terminalPath.canonical, actualScope.terminal.path.canonical, packageRecord.manifestBytes);
+  pair(provenanceManifest, actualScope.terminal.path.canonical, packageRecord.manifestBytes);
+  pair(targetPath.requested, actualTarget.requestedPath, installed.target.bytes);
+  pair(targetPath.canonical, actualTarget.pathname, installed.target.bytes);
+  pair(observed.resolvedFilename, actualTarget.pathname, installed.target.bytes);
+  pair(result.filename, actualTarget.pathname, installed.target.bytes);
+
+  const absent = new Set<string>();
+  const isLocalPath = (path: string): boolean =>
+    /^[A-Za-z]:[\\/]/u.test(path) && !path.includes(":", 2) && !path.includes("\0");
+
+  for (const [index, captured] of scope.absent.entries()) {
+    const actual = actualScope.absent[index];
+
+    if (!actual) return undefined;
+
+    for (const role of ["requested", "canonical"] as const) {
+      const capturedPath = captured[role];
+      const actualPath = actual[role];
+
+      if (
+        !isLocalPath(capturedPath) ||
+        !isLocalPath(actualPath) ||
+        basename(capturedPath) !== "package.json" ||
+        basename(actualPath) !== "package.json"
+      )
+        return undefined;
+
+      files.push({ captured: dirname(capturedPath), installed: dirname(actualPath) });
+      absent.add(capturedPath);
+      absent.add(actualPath);
+    }
+  }
+
+  if (files.some((pair) => !isLocalPath(pair.captured) || !isLocalPath(pair.installed)))
+    return undefined;
+
+  const filesCurrent = proveWindowsPackageFiles(files);
+
+  if (!filesCurrent) return undefined;
+
+  const isCurrent = () =>
+    filesCurrent() && [...absent].every(isAbsentWindowsManifest) && filesCurrent();
+
+  if (!isCurrent()) return undefined;
+
+  return {
+    edge,
+    packageRoot,
+    issuerPath: scope.issuer,
+    absent: scope.absent,
+    terminalPath,
+    targetPath,
+    provenanceManifest,
+    observedFrom: observed.from,
+    observedTarget: observed.resolvedFilename,
+    resultTarget: result.filename,
+    isCurrent,
+  };
+}
+
+function windowsPrivateIssuerRoot(filename: string, displacement: string): string | undefined {
+  let root = filename;
+
+  for (let depth = displacement.split(sep).length; depth > 0; depth--) root = dirname(root);
+
+  if (pathIdentity(join(root, displacement)) === pathIdentity(filename)) return root;
+  return undefined;
+}
+
+function isAbsentWindowsManifest(path: string): boolean {
+  try {
+    lstatSync(path);
+    return false;
+  } catch (cause) {
+    return isMissingFile(cause);
+  }
 }
 
 function observeWindowsPrivateImportIssuer(

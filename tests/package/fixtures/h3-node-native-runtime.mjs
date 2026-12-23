@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
 import { once } from "node:events";
 import { readFile, realpath } from "node:fs/promises";
 import http from "node:http";
@@ -309,18 +310,20 @@ try {
       return new NodeResponse(response.body, { status: response.status, headers });
     }
 
-    if (project === "replace")
-      return new Response("H3_REPLACED_RESPONSE", { status: 200, headers });
+    if (project === "replace" || project === "consume") {
+      if (project === "consume") await response.arrayBuffer();
 
-    if (project === "consume") {
-      await response.arrayBuffer();
-      return new Response("H3_CONSUMED_RESPONSE", { status: 200, headers });
+      const body = project === "replace" ? "H3_REPLACED_RESPONSE" : "H3_CONSUMED_RESPONSE";
+
+      headers.set("content-length", String(Buffer.byteLength(body)));
+      return new Response(body, { status: 200, headers });
     }
 
     if (project === "transform") {
-      const body = await response.text();
+      const body = (await response.text()).toUpperCase();
 
-      return new Response(body.toUpperCase(), { status: response.status, headers });
+      headers.set("content-length", String(Buffer.byteLength(body)));
+      return new Response(body, { status: response.status, headers });
     }
 
     if (project === "same")

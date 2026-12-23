@@ -1788,6 +1788,61 @@ function readInstalledWorkerdBuildPhasePrefix(stderr: string, pid: number): stri
   })}`;
 }
 
+function readInstalledWorkerdPreparePhasePrefix(
+  stderr: string,
+  pid: number,
+): readonly { phase: string; monotonicMs: number }[] | undefined {
+  if (stderr.length > 4096) return undefined;
+
+  const outerPhases = ["prepare-entered", "prepare-returned", "write-entered", "write-returned"];
+  const preparePhases = [
+    "discovery-entered",
+    "discovery-returned",
+    "guards-entered",
+    "guards-returned",
+    "final-configured-entered",
+    "final-configured-returned",
+  ];
+  const namespace = "HESPERIA_WORKERD_";
+  const record =
+    /^HESPERIA_WORKERD_(BUILD|PREPARE)_R40_V1 (local-workerd-json )?([a-z-]+) ([1-9][0-9]{0,9}) (0|[1-9][0-9]{0,11})\r?$/u;
+  const lines = stderr.split("\n");
+
+  if (lines.pop()?.startsWith(namespace)) return undefined;
+
+  const observed: { phase: string; monotonicMs: number }[] = [];
+  let outerCount = 0;
+  let previousTime = -1;
+
+  for (const line of lines) {
+    if (!line.startsWith(namespace)) continue;
+
+    const match = record.exec(line);
+
+    if (!match || match[4] !== String(pid)) return undefined;
+
+    const monotonicMs = Number(match[5]);
+
+    if (monotonicMs < previousTime) return undefined;
+    previousTime = monotonicMs;
+
+    if (match[1] === "BUILD") {
+      if (match[2] !== undefined || match[3] !== outerPhases[outerCount]) return undefined;
+
+      outerCount += 1;
+    } else {
+      const phase = preparePhases[observed.length];
+
+      if (outerCount !== 1 || match[2] === undefined || phase === undefined || match[3] !== phase)
+        return undefined;
+
+      observed.push({ phase, monotonicMs });
+    }
+  }
+
+  return observed.length === 0 ? undefined : observed;
+}
+
 async function runCommand(
   command: readonly string[],
   cwd: string,
@@ -2079,7 +2134,29 @@ async function runCommand(
       }
     }
 
-    const timeoutDetails = timeoutProgress + workerdPublication + workerdPhasePrefix;
+    let workerdPreparePhasePrefix = "";
+
+    if (typeof budget !== "number" && budget.reportTimeoutProgress === true) {
+      try {
+        const observed = readInstalledWorkerdPreparePhasePrefix(
+          output?.kind === "drained" ? output.stderr : stderr.partial(),
+          process_.pid,
+        );
+
+        workerdPreparePhasePrefix = `\nInstalled Workerd local JSON prepare phase prefix ${JSON.stringify(
+          {
+            pid: process_.pid,
+            state: observed === undefined ? "unobserved" : "observed-prefix",
+            observed: observed ?? [],
+          },
+        )}`;
+      } catch {
+        // The optional report must preserve the timeout and cleanup failures.
+      }
+    }
+
+    const timeoutDetails =
+      timeoutProgress + workerdPublication + workerdPhasePrefix + workerdPreparePhasePrefix;
 
     timeoutFailure.message += timeoutDetails;
 
@@ -9110,6 +9187,7 @@ if (!anyAdmissionRequested) {
         return JSON.parse(receipt) as {
           readonly windowsCarrier: string;
           readonly samePhysicalPackage?: boolean;
+          readonly privateIssuerRefused?: boolean;
           readonly buildIdentity?: string;
           readonly alternateScratch?: string;
         };
@@ -9160,6 +9238,7 @@ if (!anyAdmissionRequested) {
         windowsCarrier: "observed",
         samePhysicalPackage: true,
         buildIdentity: expect.any(String),
+        privateIssuerRefused: true,
       });
       expect(await invoke(canonicalDriver, "serve", build)).toEqual({
         windowsCarrier: "mounted-and-closed",

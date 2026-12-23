@@ -7608,6 +7608,24 @@ function cloudflareStaticProviderRouteTarget(
   });
 }
 
+function reportInstalledWorkerdPreparePhase(
+  phase:
+    | "discovery-entered"
+    | "discovery-returned"
+    | "guards-entered"
+    | "guards-returned"
+    | "final-configured-entered"
+    | "final-configured-returned",
+): void {
+  try {
+    console.error(
+      `HESPERIA_WORKERD_PREPARE_R40_V1 local-workerd-json ${phase} ${process.pid} ${Math.trunc(performance.now())}`,
+    );
+  } catch {
+    // Observation cannot change the original build result.
+  }
+}
+
 async function prepareServerBuildLocal(
   root: string,
   authored: ReadonlyMap<string, string>,
@@ -7656,6 +7674,28 @@ async function prepareServerBuildLocal(
       "The invalidation policy has no exact configuration capture for this root",
     );
 
+  const reportPreparePhase =
+    process.env.HESPERIA_INSTALLED_WORKERD_BUILD_TRACE === "r40-v1" &&
+    !development &&
+    adapter === undefined &&
+    nativePolicy.binding.declaration.runtime === "workerd" &&
+    nativePolicy.binding.declaration.profile === "module-worker" &&
+    configurationCapture.kind === "json" &&
+    configurationCapture.filename === join(root, "hesperia.config.json") &&
+    configurationCapture.candidates.some(
+      ({ filename, status, realpath }) =>
+        filename === configurationCapture.filename &&
+        status === "file" &&
+        realpath !== undefined &&
+        sourceKey(realpath) === sourceKey(filename),
+    ) &&
+    configurationCapture.candidates.some(
+      ({ filename, status }) =>
+        filename === join(root, "hesperia.config.ts") && status === "missing",
+    )
+      ? reportInstalledWorkerdPreparePhase
+      : undefined;
+
   const invalidationPolicyResolution = Object.freeze({
     ...configurationCapture.invalidationPolicy,
     root: configurationCapture.root,
@@ -7674,6 +7714,7 @@ async function prepareServerBuildLocal(
   const runtimeModule = development
     ? "hesperia:compiler-runtime:development"
     : `hesperia:compiler-runtime:render:${renderIdentity}`;
+  reportPreparePhase?.("discovery-entered");
   let configured = await configuredCompilation(
     authored,
     root,
@@ -7703,6 +7744,7 @@ async function prepareServerBuildLocal(
   const configuredNativeContinuation = configured.pairedEmission?.configuredNativeContinuation;
 
   try {
+    reportPreparePhase?.("discovery-returned");
     if (configured.diagnostics.some((item) => item.severity === "error"))
       throw new ProjectError("Hesperia checking failed", configured.diagnostics);
 
@@ -8058,6 +8100,7 @@ async function prepareServerBuildLocal(
       paired,
       development,
     );
+    reportPreparePhase?.("guards-entered");
     const nativeRouteGuards = await prepareNativeRouteGuards(
       root,
       configured,
@@ -8065,6 +8108,7 @@ async function prepareServerBuildLocal(
       development,
       browserStyleSelection,
     );
+    reportPreparePhase?.("guards-returned");
     let browserResolutionBeforeEmission = resolutionProvenance(root, configured.resolution);
     const staticRouteInputs = captureStaticRouteInputs(
       root,
@@ -9879,6 +9923,7 @@ async function prepareServerBuildLocal(
         expectedProjectionDigest: pluginProjectionDigest(staticRoleConfigured.projections),
       });
     }
+    reportPreparePhase?.("final-configured-entered");
     const finalConfigured = await configuredCompilation(
       authored,
       root,
@@ -9900,6 +9945,7 @@ async function prepareServerBuildLocal(
       },
     );
 
+    reportPreparePhase?.("final-configured-returned");
     if (finalConfigured.diagnostics.some((item) => item.severity === "error"))
       throw new ProjectError(
         "The final Hesperia checking session failed",

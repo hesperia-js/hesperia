@@ -14010,16 +14010,13 @@ function verifyDevelopmentPreCoreFailureBoundary(bootstrapBody: AstRecord): bool
   const endingReleaseSpread = astRecord(endingReleaseArguments[0]);
   const endingPagehide = astRecord(endingBody?.[2]);
   const endingPagehideCall = astRecord(ifConsequentNodes(endingPagehide!)?.[0]?.expression);
-  const settledDeclaration = astRecord(endingBody?.[3]);
-  const settledDeclarators = astArray(settledDeclaration?.declarations) ?? [];
-  const settledDeclarator = astRecord(settledDeclarators[0]);
-  const settledAwait = astRecord(unwrapStartup(settledDeclarator?.init));
-  const settledAwaitCall = astRecord(
-    unwrapStartup(settledAwait?.type === "AwaitExpression" ? settledAwait.argument : undefined),
-  );
-  const settledArguments = astArray(settledAwaitCall?.arguments) ?? [];
+  const settledPromise = endingBody?.[3] && declarationInitializer(endingBody[3], "settledPromise");
+  const settledCall = astRecord(unwrapStartup(settledPromise));
+  const settledArguments = astArray(settledCall?.arguments) ?? [];
+  const settled = endingBody?.[4] && declarationInitializer(endingBody[4], "settled");
+  const settledAwait = astRecord(unwrapStartup(settled));
   const settledOperations = astRecord(settledArguments[2]);
-  const settledResultsLoop = astRecord(endingBody?.[4]);
+  const settledResultsLoop = astRecord(endingBody?.[5]);
   const settledResultsLoopBody = directStatements(settledResultsLoop?.body);
   const settledResultBinding = astRecord(settledResultsLoop?.left);
   const settledResultDeclarators = astArray(settledResultBinding?.declarations) ?? [];
@@ -14087,7 +14084,7 @@ function verifyDevelopmentPreCoreFailureBoundary(bootstrapBody: AstRecord): bool
     ]) &&
     endingTry?.type === "TryStatement" &&
     endingTry.finalizer == null &&
-    endingBody?.length === 5 &&
+    endingBody?.length === 6 &&
     callExpressionHasArguments(endingCall, "endDevelopmentControlSession", [
       "startup.control",
       causeName,
@@ -14100,14 +14097,10 @@ function verifyDevelopmentPreCoreFailureBoundary(bootstrapBody: AstRecord): bool
     endingPagehide?.type === "IfStatement" &&
     expressionShape(endingPagehide.test) === '(ending.pagehideOutcome.state==="threw")' &&
     exactFailuresPush(endingPagehideCall, ["ending.pagehideOutcome.cause"]) &&
-    settledDeclaration?.type === "VariableDeclaration" &&
-    settledDeclaration.kind === "const" &&
-    settledDeclarators.length === 1 &&
-    astIdentifierName(settledDeclarator?.id) === "settled" &&
     settledAwait?.type === "AwaitExpression" &&
-    settledAwaitCall?.type === "CallExpression" &&
-    settledAwaitCall?.type === "CallExpression" &&
-    expressionShape(settledAwaitCall.callee) === "nativeReflectApply" &&
+    astIdentifierName(unwrapStartup(settledAwait.argument)) === "settledPromise" &&
+    settledCall?.type === "CallExpression" &&
+    expressionShape(settledCall.callee) === "nativeReflectApply" &&
     settledArguments.length === 3 &&
     expressionShape(settledArguments[0]) === "nativePromiseAllSettled" &&
     expressionShape(settledArguments[1]) === "nativePromiseConstructor" &&
@@ -14801,7 +14794,9 @@ function verifyDevelopmentStartupUseWiring(
   const invokeBody = functionBodyExpression(invoke);
   const invokeCall = astRecord(unwrap(invokeBody));
   const invokeArgs = astArray(invokeCall?.arguments) ?? [];
-  const invokeList = astArray(invokeArgs[2]);
+  const invokeArray = astRecord(invokeArgs[2]);
+  const invokeList =
+    invokeArray?.type === "ArrayExpression" ? astArray(invokeArray.elements) : undefined;
   const bindReturn = bindBody?.find((statement) => statement.type === "ReturnStatement");
   const wrappers = readObject(astRecord(bindReturn?.argument));
   const wrapperMethods = ["configuration", "shell", "routes"];
@@ -14814,6 +14809,7 @@ function verifyDevelopmentStartupUseWiring(
     !invokeParameter ||
     invokeCall?.type !== "CallExpression" ||
     expressionShape(invokeCall.callee) !== "Reflect.apply" ||
+    invokeArgs.length !== 3 ||
     expressionShape(invokeArgs[0]) !== invokeParameter ||
     expressionShape(invokeArgs[1]) !== "modules" ||
     invokeList?.length !== 2 ||
