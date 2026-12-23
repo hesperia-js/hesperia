@@ -4800,7 +4800,22 @@ export async function encodePreparedBuild(
   let developmentSourceCapture: EncodedDevelopmentBuildSourceCaptureV2 | undefined;
 
   if (development) {
-    const sourceCapture = developmentBuildSourceCapture(build as DevelopmentBuild);
+    const preparation =
+      expectedEncodedBuild && isDevelopmentBuild(build)
+        ? currentBrowserPreparation(build)
+        : undefined;
+
+    if (
+      expectedEncodedBuild &&
+      (!preparation ||
+        preparation.input.requestId !== requestId ||
+        preparation.preparedFrame.result !== expectedEncodedBuild)
+    )
+      throw new TypeError("Browser build comparison lost its original worker preparation");
+
+    const sourceCapture = preparation
+      ? preparation.sourceCapture
+      : developmentBuildSourceCapture(build as DevelopmentBuild);
 
     if (!sourceCapture)
       throw new TypeError("Development worker build has no exact source-capture association");
@@ -4875,12 +4890,14 @@ export async function encodePreparedBuild(
         expectedSourceCapture?.configuration,
       ),
       pluginCaptureDigest: sourceCapture.pluginCaptureDigest,
-      pluginCaptureUses: sourceCapture.pluginCaptureUses,
+      pluginCaptureUses: snapshotPluginCaptureUses(sourceCapture.pluginCaptureUses),
       pluginFiles: Object.freeze(pluginFiles),
       originalInputWitness,
     });
 
-    const update = developmentUpdateCapture(build as DevelopmentBuild);
+    const update = preparation
+      ? preparation.update?.capture
+      : developmentUpdateCapture(build as DevelopmentBuild);
 
     if (update?.kind === "reload-only") {
       let staticProjectPolicy: CheckedStaticProjectPolicy | undefined;
@@ -4901,7 +4918,11 @@ export async function encodePreparedBuild(
       if (definitionsAssociation)
         await verifyWorkerDefinitionsBytes(definitionsAssociation, snapshot as DevelopmentBuild);
 
-      if (definitionsAssociation && developmentUpdateCapture(build as DevelopmentBuild) !== update)
+      if (
+        definitionsAssociation &&
+        !preparation &&
+        developmentUpdateCapture(build as DevelopmentBuild) !== update
+      )
         throw new TypeError(
           "Development definitions association lost its exact source-build capture",
         );
@@ -4913,6 +4934,9 @@ export async function encodePreparedBuild(
         ...(definitionsAssociation ? { definitionsAssociation } : {}),
       };
     }
+
+    if (preparation && currentBrowserPreparation(preparation.input.build) !== preparation)
+      throw new TypeError("Browser build lost its exact worker preparation during encoding");
   }
 
   return {
@@ -5187,10 +5211,9 @@ export function developmentBrowserWorkerFinalization(
     : undefined;
 }
 
-/** @internal Read the exact main-issued preparation input for its hydrated worker build. */
-export function readDevelopmentWorkerBrowserPreparation(
+function currentBrowserPreparation(
   build: DevelopmentBuild,
-): DevelopmentBrowserPreparedInputV1 | undefined {
+): DevelopmentBrowserWorkerPreparationState | undefined {
   const state = developmentBrowserWorkerPreparations.get(build);
   if (!state || state.revoked || state.input.build !== build) return undefined;
 
@@ -5211,6 +5234,17 @@ export function readDevelopmentWorkerBrowserPreparation(
     state.revoked = true;
     return undefined;
   }
+
+  return state;
+}
+
+/** @internal Read the exact main-issued preparation input for its hydrated worker build. */
+export function readDevelopmentWorkerBrowserPreparation(
+  build: DevelopmentBuild,
+): DevelopmentBrowserPreparedInputV1 | undefined {
+  const state = currentBrowserPreparation(build);
+
+  if (!state) return undefined;
 
   if (
     !state.sealed &&
@@ -5745,6 +5779,8 @@ export async function runDevelopmentProjectWorker(
               "Development project worker ended before its browser finalization reply",
             );
 
+          throwIfBrowserWorkerFailed(finalized, requestId);
+
           const validatedFinalized = validateDevelopmentBrowserFinalizedFrame(
             finalized,
             requestId,
@@ -5780,6 +5816,8 @@ export async function runDevelopmentProjectWorker(
             throw new Error(
               "Development project worker ended before acknowledging its browser finalization",
             );
+
+          throwIfBrowserWorkerFailed(confirmation, requestId);
 
           assertDevelopmentBrowserFinalizationConfirmation(
             confirmation,
@@ -6087,12 +6125,15 @@ export async function runDevelopmentProjectWorker(
       }
     }
 
-    if (!handoffPending && cancelTask) {
-      await cancelTask;
-      if (managedBrowserFinalizationPending) await finishQueuedCancel();
-    }
+    if (!handoffPending && cancelTask && managedBrowserFinalizationPending) {
+      try {
+        await finishQueuedCancel();
+      } catch (error) {
+        retirementFailures.push(error);
+      }
+    } else if (!handoffPending) {
+      if (cancelTask) await cancelTask;
 
-    if (!handoffPending) {
       try {
         await drainStdout();
       } catch (error) {
@@ -6831,6 +6872,20 @@ function assertDevelopmentPreparedFrame(
     !isRecord(value.identityInput)
   )
     throw new TypeError("Development SSR prepared frame has invalid fields");
+}
+
+function throwIfBrowserWorkerFailed(value: unknown, requestId: string): void {
+  if (!isRecord(value)) return;
+  const fields = ownDataFields(value, "Browser worker reply");
+
+  if (fields.kind !== "failed") return;
+  const keys = ["kind", "requestId", "result"];
+  assertOnlyKeys(fields, keys, keys, "Browser worker failure");
+
+  if (fields.requestId !== requestId)
+    throw new TypeError("Browser worker failure crossed its original request");
+
+  throw developmentWorkerError(fields.result);
 }
 
 function developmentWorkerError(value: unknown): Error {
