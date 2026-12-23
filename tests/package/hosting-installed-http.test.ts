@@ -9249,10 +9249,23 @@ if (!anyAdmissionRequested) {
         styleIssuerRefused: true,
       });
 
-      for (const pin of windowsCarrierArchives)
-        await stageDistinctWindowsCarrierPackage(workspace, secondConsumer, pin, setup);
+      const hosting = windowsCarrierArchives.find((pin) => pin.packagePath === "@hesperia/hosting");
 
+      if (!hosting) throw new Error("The Windows carrier control requires its Hosting archive");
+
+      await stageDistinctWindowsCarrierPackage(workspace, secondConsumer, hosting, setup);
       await guardedOperation(setup, () => copyFile(canonicalDriver, secondDriver));
+      expect(await invoke(secondDriver, "refuse-hosting", build)).toEqual({
+        windowsCarrier: "distinct-hosting-refused",
+        buildIdentity: mounted.buildIdentity,
+      });
+
+      for (const pin of windowsCarrierArchives) {
+        if (pin === hosting) continue;
+
+        await stageDistinctWindowsCarrierPackage(workspace, secondConsumer, pin, setup);
+      }
+
       expect(await invoke(secondDriver, "observe-distinct", build, secondConsumer)).toEqual({
         windowsCarrier: "observed",
         samePhysicalPackage: false,

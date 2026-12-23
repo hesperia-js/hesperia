@@ -20,9 +20,18 @@ assert.ok(
   "The fixture requires its selected installed workspace",
 );
 
+const hostingRoot = realpathSync.native(
+  join(
+    mode === "refuse-hosting" ? import.meta.dir : workspace,
+    "node_modules",
+    "@hesperia",
+    "hosting",
+  ),
+);
+
 requirePackageMember(
   realpathSync.native(fileURLToPath(import.meta.resolve("@hesperia/hosting"))),
-  realpathSync.native(join(workspace, "node_modules", "@hesperia", "hosting")),
+  hostingRoot,
 );
 requirePackageMember(
   realpathSync.native(fileURLToPath(import.meta.resolve("hesperia/runtime"))),
@@ -168,6 +177,35 @@ if (mode === "locate-alias") {
     if (failure) throw failure.error;
 
     console.log(JSON.stringify({ windowsCarrier: "mounted-and-closed", buildIdentity }));
+  } else if (mode === "refuse-hosting") {
+    const originalRoot = join(workspace, "node_modules", "@hesperia", "hosting");
+    const issuer = join(hostingRoot, "dist", "server-request.js");
+    const original = await physicalFile(join(originalRoot, "dist", "server-request.js"));
+    const selected = await physicalFile(issuer);
+
+    assert.notEqual(selected.canonical, original.canonical);
+    assert.notEqual(selected.fileId, original.fileId);
+    assert.equal(selected.digest, original.digest);
+    assert.deepEqual(
+      await physicalFile(import.meta.resolveSync("hesperia/routing", issuer)),
+      await physicalFile(fileURLToPath(import.meta.resolve("hesperia/routing"))),
+    );
+    const admission = await createTargetedHost(capture).then(
+      (resource) => /** @type {const} */ ({ kind: "admitted", resource }),
+      (error) => /** @type {const} */ ({ kind: "refused", error }),
+    );
+
+    if (admission.kind === "admitted") {
+      await admission.resource.close();
+      assert.fail("Hosting admitted a physically distinct routing issuer");
+    }
+
+    assert.ok(admission.error instanceof TypeError);
+    assert.equal(
+      admission.error.message,
+      "Native resolver evidence differs from the installed issuer selection: hesperia/routing (edge-count)",
+    );
+    console.log(JSON.stringify({ windowsCarrier: "distinct-hosting-refused", buildIdentity }));
   } else {
     assert.equal(mode, "refuse");
     const admission = await createTargetedHost(capture).then(
@@ -300,7 +338,7 @@ function pathKey(pathname) {
  *     readonly outcome: string; readonly resolvedFilename: string };
  *   readonly result: { readonly kind: string; readonly filename: string;
  *     readonly provenance: { readonly packageName: string; readonly packageSubpath: string;
- *       readonly packageManifest: string } };
+ *       readonly packageManifest: string; readonly conditionPath: readonly string[] } };
  * }} CarrierEdge
  */
 
@@ -382,6 +420,33 @@ async function observe(evidence, same, workspace) {
 
   assert.equal(graph.version, 2);
   assert.equal(edges.length, 1);
+
+  if (same) {
+    const routing = graph.edges.filter(({ observed }) => observed.specifier === "hesperia/routing");
+    const target = await physicalFile(fileURLToPath(import.meta.resolve("hesperia/routing")));
+    const issuers = ["server-request.js", "static-routing.js", "static-selection.js"];
+
+    assert.equal(routing.length, issuers.length);
+
+    for (const name of issuers) {
+      const installed = join(hostingRoot, "dist", name);
+      const candidates = routing.filter(({ observed }) => basename(observed.from) === name);
+
+      assert.equal(candidates.length, 1);
+      const [item] = candidates;
+
+      assert.ok(item);
+      assert.equal(item.observed.outcome, "resolved");
+      assert.equal(item.result.kind, "resolved");
+      assert.notEqual(pathKey(item.observed.from), pathKey(installed));
+      assert.deepEqual(await physicalFile(item.observed.from), await physicalFile(installed));
+      assert.deepEqual(await physicalFile(item.observed.resolvedFilename), target);
+      assert.deepEqual(await physicalFile(item.result.filename), target);
+      assert.equal(item.result.provenance.packageName, "hesperia");
+      assert.equal(item.result.provenance.packageSubpath, "./routing");
+      assert.deepEqual(item.result.provenance.conditionPath, ["./routing", "import"]);
+    }
+  }
 
   const [edge] = edges;
 
