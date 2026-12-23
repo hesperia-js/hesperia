@@ -40,6 +40,7 @@ import {
   readdir,
   realpath,
   rm,
+  rmdir,
   stat,
   symlink,
   writeFile,
@@ -9172,13 +9173,13 @@ if (!anyAdmissionRequested) {
         mode: string,
         argument: string,
         installedRoot = workspace,
+        stagingParent?: string,
       ) => {
-        const result = await runCommand(
-          [process.execPath, driver, mode, argument, installedRoot],
-          dirname(driver),
-          90_000,
-          setup,
-        );
+        const command = [process.execPath, driver, mode, argument, installedRoot];
+
+        if (stagingParent) command.push(stagingParent);
+
+        const result = await runCommand(command, dirname(driver), 90_000, setup);
         const lines = result.stdout.trimEnd().split(/\r?\n/u);
         const receipt = lines.at(-1);
 
@@ -9234,7 +9235,16 @@ if (!anyAdmissionRequested) {
           join(alias.alternateScratch, "application"),
         ),
       ).toEqual({ windowsCarrier: "prepared" });
-      const mounted = await invoke(canonicalDriver, "serve", build);
+      const stagingParent = await guardedOperation(setup, async () => {
+        const directory = await mkdtemp(join(tmpdir(), "hesperia-carrier-staging-"));
+
+        retainedWindowsCarrierApplications.add(directory);
+        return directory;
+      });
+      const mounted = await invoke(canonicalDriver, "serve", build, workspace, stagingParent);
+
+      await guardedOperation(setup, () => rmdir(stagingParent));
+      retainedWindowsCarrierApplications.delete(stagingParent);
 
       expect(mounted).toEqual({
         windowsCarrier: "mounted-and-closed",

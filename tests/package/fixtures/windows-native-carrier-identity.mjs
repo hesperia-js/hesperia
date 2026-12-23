@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { dlopen, FFIType, ptr } from "bun:ffi";
 import { realpathSync } from "node:fs";
-import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, realpath, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createTargetedHost, readTargetedBuild } from "@hesperia/hosting";
@@ -11,7 +12,8 @@ import { snapshotTargetedControl } from "@hesperia/hosting/internal";
 const carrier = "hesperia/internal/native-request-import-carrier";
 const mountURL = "/carrier-proof";
 const resultMarker = "WINDOWS_CARRIER_ACTUAL_DOCUMENT";
-const [mode, input, workspace, expectedAeolia, selectionReceipt] = process.argv.slice(2);
+const [mode, input, workspace, selectedDirectory, selectionReceipt] = process.argv.slice(2);
+const expectedAeolia = mode === "serve" ? undefined : selectedDirectory;
 
 assert.equal(process.platform, "win32");
 assert.ok(input && isAbsolute(input), "The fixture requires the original absolute caller path");
@@ -148,6 +150,20 @@ if (mode === "locate-alias") {
       );
     }
 
+    if (mode === "serve") {
+      assert.ok(selectedDirectory && isAbsolute(selectedDirectory));
+      const original = realpathSync.native(selectedDirectory);
+      const alternate = windowsShortPath(original);
+
+      assert.notEqual(pathKey(alternate), pathKey(original));
+      assert.equal(pathKey(realpathSync.native(alternate)), pathKey(original));
+      assert.deepEqual(await readdir(original), []);
+      process.env.TMPDIR = alternate;
+      process.env.TEMP = alternate;
+      process.env.TMP = alternate;
+      assert.equal(pathKey(tmpdir()), pathKey(alternate));
+    }
+
     const resource = await createTargetedHost(capture);
 
     assert.equal(resource.kind, "server");
@@ -156,6 +172,18 @@ if (mode === "locate-alias") {
     let failure;
 
     try {
+      if (mode === "serve") {
+        assert.ok(selectedDirectory);
+        const staged = await readdir(selectedDirectory, { withFileTypes: true });
+
+        assert.equal(
+          staged.filter(
+            (item) => item.isDirectory() && item.name.startsWith("hesperia-native-host-"),
+          ).length,
+          1,
+        );
+      }
+
       const response = await fetch(new URL(mountURL + "/", server.server.url), {
         headers: { accept: "text/html" },
         signal: AbortSignal.timeout(10_000),
