@@ -5692,7 +5692,8 @@ export async function runDevelopmentProjectWorker(
   const retirementFailures: unknown[] = [];
   let inputEnded = false;
   let cancelSent = false;
-  let cancelledBeforeFirstFrame = false;
+  let cancelledAfterWatches: number | undefined;
+  let acknowledgedWatches = 0;
   let cancelTask: Promise<void> | undefined;
   let managedBrowserFinalizationPending = false;
   let lastWatchId = 0;
@@ -5841,10 +5842,11 @@ export async function runDevelopmentProjectWorker(
         !child.killed &&
         child.exitCode === null &&
         child.signalCode === null &&
-        ipc.firstFrameState === "pending";
+        ipc.frameStateAfter(acknowledgedWatches) === "pending";
 
       child.kill();
-      cancelledBeforeFirstFrame = pending;
+
+      if (pending) cancelledAfterWatches = acknowledgedWatches;
     } catch (killError) {
       retirementFailures.push(killError);
     }
@@ -5915,31 +5917,25 @@ export async function runDevelopmentProjectWorker(
         if (!watch)
           throw new TypeError("Development project worker watch frame has no valid watch record");
 
-        let enrollmentError: unknown;
-
         try {
           if (!onPluginWatch)
             throw new Error("The development project worker sent a watch without an owner");
           await onPluginWatch(watch);
         } catch (error) {
-          enrollmentError = error;
+          const reason = error instanceof Error ? error.message : error;
+
+          await writeFrame({
+            kind: "watch-ack",
+            requestId,
+            watchId,
+            ok: false,
+            message: reason === undefined ? "The parent rejected a plugin watch" : String(reason),
+          });
+          continue;
         }
 
-        await writeFrame({
-          kind: "watch-ack",
-          requestId,
-          watchId,
-          ok: enrollmentError === undefined,
-          ...(enrollmentError === undefined
-            ? {}
-            : {
-                message:
-                  enrollmentError instanceof Error
-                    ? enrollmentError.message
-                    : String(enrollmentError),
-              }),
-        });
-
+        await writeFrame({ kind: "watch-ack", requestId, watchId, ok: true });
+        acknowledgedWatches++;
         continue;
       }
 
@@ -6244,7 +6240,11 @@ export async function runDevelopmentProjectWorker(
     let frame = await readWorkerFrame();
 
     if (frame === undefined) {
-      if (cancelledBeforeFirstFrame && signal?.aborted && ipc.firstFrameState === "closed") {
+      if (
+        cancelledAfterWatches !== undefined &&
+        signal?.aborted &&
+        ipc.frameStateAfter(cancelledAfterWatches) === "closed"
+      ) {
         await exit;
 
         if (child.killed && child.signalCode === "SIGTERM") throw signal.reason;
