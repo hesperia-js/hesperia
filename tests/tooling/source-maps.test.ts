@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, rmdir, unlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { originalPositionFor, TraceMap, type SourceMapInput } from "@jridgewell/trace-mapping";
+import { prepareBuild as preparePluginBuild } from "@hesperia/tooling";
 import { prepareBuild } from "../../packages/tooling/src/project.ts";
 import { identityMappings, pluginSourceMap } from "./plugin-source-map-fixture.ts";
 
@@ -214,7 +215,7 @@ test("final browser maps preserve plugin source identities, source roots, and ca
       `const result=${JSON.stringify(pluginResult)}; const transforms=${JSON.stringify(transforms)}; export default {plugins:[{name:"final-map-identities", importTypes:{mapped(input){return {declaration:{...result.declaration,origin:input.importSpan},browser:{...result.browser,origin:input.importSpan}};}}, transformSource(input){const map=transforms[input.filename]; return map ? {code:input.current,map} : undefined;}}]};`,
     );
 
-    const built = await prepareBuild(root, true);
+    const built = await preparePluginBuild(root, true);
 
     expect(built.diagnostics).toStrictEqual([]);
 

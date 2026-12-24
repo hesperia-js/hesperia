@@ -2078,6 +2078,113 @@ export default function Page(receiver: typeof framework) {
   }
 }, 180_000);
 
+test("ordinary callbacks retain creation evidence while native import callers require an identity", async () => {
+  const root = resolve(import.meta.dir, "../tooling/fixtures/applications/development-browser");
+  const part = "export const part = 1;";
+  const load = 'async function loadPart() { return await import("./part.ts"); }';
+  const pages = {
+    counter: `import * as client from "hesperia/client";
+export default function Page() {
+  const count = client.state(0);
+  return <button on:click={() => count.update(value => value + 1)}>{count()}</button>;
+}`,
+    sibling: `${load}
+export default function Page() { return <button on:click={() => 1}>Click</button>; }`,
+    direct:
+      'export default function Page() { return <button on:click={() => import("./part.ts")}>Click</button>; }',
+    indirect: `${load}
+export default function Page() { return <button on:click={() => loadPart()}>Click</button>; }`,
+  };
+  const modules = Object.entries(pages).map(([name, source]) => ({
+    name,
+    filename: join(root, `callback-${name}.tsx`),
+    source,
+  }));
+  const session = await openCheckingProject(
+    [
+      ...modules.map(({ filename, source }) => ({ filename, source })),
+      { filename: join(root, "part.ts"), source: part },
+    ],
+    requestTypingEvidenceCapture({ root, browserTarget: true }),
+  );
+
+  try {
+    expect(session.result.diagnostics).toStrictEqual([]);
+
+    const dependencies = { "./part.ts": new Bun.CryptoHasher("sha256").update(part).digest("hex") };
+
+    for (const { filename, name } of modules) {
+      const analysis = session.analyses.get(filename);
+
+      if (!analysis) throw new Error(`Missing checked callback fixture ${name}`);
+
+      const assetAttemptId = crypto.randomUUID();
+      const result = emitAnalysis(analysis, {
+        filename,
+        browserTarget: true,
+        assetAttemptId,
+        compatible: { identity: name, revision: "callback", dependencies },
+      });
+      const reference = readEmittedAnalysisReferenceSource(analysis, result);
+      const shape = reference?.useShape;
+      const evidence = readEmittedManagedFunctionCreationReferences(
+        analysis,
+        result,
+        assetAttemptId,
+      );
+
+      expect(result.diagnostics).toStrictEqual([]);
+      expect(result.compatible?.facts.evaluationSafe).toBe(true);
+
+      if (name === "direct" || name === "indirect") {
+        expect(shape?.complete).toBe(false);
+        expect(shape?.unprovedReasons).toContain(
+          "A native-use callable has no immutable generated function identity.",
+        );
+        expect(evidence?.kind).toBe("unproved");
+        continue;
+      }
+
+      expect(shape?.complete).toBe(true);
+      expect(shape?.nativeSites).toHaveLength(name === "sibling" ? 1 : 0);
+      expect(evidence?.kind).toBe("complete");
+
+      if (evidence?.kind !== "complete")
+        throw new Error(`Missing emitted callback evidence for ${name}`);
+
+      const final = readFinalManagedFunctionCreations(
+        filename,
+        evidence.factoryCode,
+        evidence.factoryName,
+        evidence.factoryPortName,
+        evidence.functionCreations,
+        evidence.functionCreationManifests,
+      );
+      const ids = evidence.functionCreations.map((site) => site.siteId);
+
+      if (name === "counter") {
+        const callbacks = evidence.functionCreations.filter(
+          (site) => site.role === "component-inline",
+        );
+        const sources = callbacks.map(({ sourceSpan }) =>
+          reference?.normalizedSource.slice(sourceSpan.start, sourceSpan.end),
+        );
+
+        expect(sources).toContain("() => count.update((value) => value + 1)");
+        expect(sources).toContain("(value) => value + 1");
+        expect(new Set(callbacks.map((site) => site.siteId)).size).toBe(callbacks.length);
+        expect(new Set(callbacks.map((site) => site.componentPreservation)).size).toBe(1);
+      }
+
+      expect(ids.length).toBeGreaterThan(0);
+      expect(final?.creations.map((site) => site.siteId)).toStrictEqual(ids);
+      expect(final?.manifests.flatMap((manifest) => manifest.siteIds)).toStrictEqual(ids);
+    }
+  } finally {
+    await session.dispose();
+  }
+}, 180_000);
+
 test("compatible emission binds an async native import child edge to the production use readers", async () => {
   const filename = resolve("managed-native-use-page.tsx");
   const source = `async function loadPart() {
