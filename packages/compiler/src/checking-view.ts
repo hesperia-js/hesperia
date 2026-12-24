@@ -1050,7 +1050,18 @@ export function checkingView(
     const generatedConfigurationTypeEnd = generatedConfigurationTypePatternSpan
       ? generatedConfigurationTypePatternSpan.end + expectedStaticInputsSuffix.length
       : undefined;
-    const generatedTypeArgumentsText = routeLoaderTypeArgumentsText(candidate);
+    const generatedTypeArgumentsText =
+      candidate.typeArguments &&
+      candidate.pattern &&
+      candidate.patternSource === "authored" &&
+      candidate.declarationTypeName !== "StaticDeclaration" &&
+      !candidate.authoredRouteTypeArgumentsText
+        ? source.slice(candidate.typeArguments.start, candidate.pattern.start) +
+          candidate.patternText +
+          ", typeof " +
+          candidate.identifier +
+          source.slice(candidate.pattern.end, candidate.typeArguments.end)
+        : routeLoaderTypeArgumentsText(candidate);
     const generatedTypeArgumentsStart = generatedCallSpan
       ? result.text.indexOf(generatedTypeArgumentsText, generatedCallSpan.start)
       : -1;
