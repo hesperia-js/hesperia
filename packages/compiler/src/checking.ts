@@ -6850,6 +6850,12 @@ async function createCheckingSession(
       selectedWithoutEntries,
     );
     checkingSessionRouteScans.set(session, requestScan);
+
+    const declarationResolver =
+      captureTypingEvidence && !terminalCli && resolution?.activeConditions.includes("browser")
+        ? resolution
+        : undefined;
+
     associateResult = issueNativeCheckingOrigin(
       project,
       session,
@@ -6862,9 +6868,9 @@ async function createCheckingSession(
       () => !disposed,
       () => resolution?.resumeCheckingIntact() ?? true,
       captureTypingEvidence,
-      captureTypingEvidence && !terminalCli && resolution?.activeConditions.includes("browser")
+      declarationResolver
         ? {
-            resolver: resolution,
+            resolver: declarationResolver,
             root,
             page: generatedPage ? pageDeclarations.declaration.source : undefined,
             jsx: jsxDeclarationSource,
