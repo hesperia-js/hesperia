@@ -2939,11 +2939,23 @@ function decodeSourceMapMappings(
   return Object.freeze(segments);
 }
 
+function validSourceMapOffset(source: string, offset: number): boolean {
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset > source.length) return false;
+  if (offset === 0 || offset === source.length) return true;
+  const previous = source.charCodeAt(offset - 1);
+  const current = source.charCodeAt(offset);
+
+  return (
+    !(isHighSurrogate(previous) && isLowSurrogate(current)) &&
+    !(previous === 0x0d && current === 0x0a)
+  );
+}
+
 function utf16OffsetToSourcePosition(
   source: string,
   offset: number,
 ): { readonly line: number; readonly column: number } | undefined {
-  if (!validUtf16Span(source, { start: offset, end: offset })) return undefined;
+  if (!validSourceMapOffset(source, offset)) return undefined;
   let line = 0;
   let lineStart = 0;
 
@@ -2986,6 +2998,11 @@ function sourcePositionToUtf16Offset(
 
   let currentLine = 0;
   let lineStart = 0;
+  const atColumn = (end: number) => {
+    const offset = lineStart + column;
+
+    return offset <= end && validSourceMapOffset(source, offset) ? offset : undefined;
+  };
 
   for (let index = 0; index < source.length; index += 1) {
     const code = source.charCodeAt(index);
@@ -2993,23 +3010,19 @@ function sourcePositionToUtf16Offset(
     if (code === 0x0d) {
       const lineEnd = index;
 
-      if (currentLine === line)
-        return column <= lineEnd - lineStart ? lineStart + column : undefined;
+      if (currentLine === line) return atColumn(lineEnd);
 
       if (source.charCodeAt(index + 1) === 0x0a) index += 1;
       currentLine += 1;
       lineStart = index + 1;
     } else if (code === 0x0a || code === 0x2028 || code === 0x2029) {
-      if (currentLine === line) return column <= index - lineStart ? lineStart + column : undefined;
+      if (currentLine === line) return atColumn(index);
       currentLine += 1;
       lineStart = index + 1;
     }
   }
 
-  if (currentLine !== line || column > source.length - lineStart) return undefined;
-  const offset = lineStart + column;
-
-  return validUtf16Span(source, { start: offset, end: offset }) ? offset : undefined;
+  return currentLine === line ? atColumn(source.length) : undefined;
 }
 
 // Only the byte-bearing fields of a managed resource have a binary representation.

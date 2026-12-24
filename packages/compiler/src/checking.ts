@@ -76,6 +76,7 @@ import {
 import { analyzeBrowserCapabilities } from "./capability-analysis.ts";
 import {
   ModuleResolver,
+  captureGeneratedDeclarationPaths,
   copyModuleResolutionEdgeV2,
   sameModuleResolutionEdgeV2,
   type CapturedGeneratedAliasOrigin,
@@ -512,6 +513,7 @@ interface CheckedRouteSessionState {
   readonly sources: readonly CheckedRouteSessionSource[];
   readonly routeMode?: RouteCheckingModeV1;
   readonly routePopulation?: RouteCheckingSelectionPopulation;
+  readonly staticRoutesWithoutEntries?: ReadonlySet<string>;
   readonly routeAnalyses?: ReadonlyMap<string, RouteAnalysisResult>;
   readonly configuredLoadBindings?: ReadonlyMap<string, ConfiguredLoadBinding>;
   readonly isActive: () => boolean;
@@ -4731,6 +4733,7 @@ function registerCheckedRouteSession(
   routePopulation?: RouteCheckingSelectionPopulation,
   routeAnalyses?: ReadonlyMap<string, RouteAnalysisResult>,
   configuredLoadBindings?: ReadonlyMap<string, ConfiguredLoadBinding>,
+  staticRoutesWithoutEntries?: ReadonlySet<string>,
 ): void {
   const sources = modules.flatMap((module, index) => {
     const nativeFilename = modulePaths[index];
@@ -4749,6 +4752,7 @@ function registerCheckedRouteSession(
       sources: Object.freeze(sources),
       ...(routeMode ? { routeMode } : {}),
       ...(routePopulation ? { routePopulation } : {}),
+      ...(staticRoutesWithoutEntries ? { staticRoutesWithoutEntries } : {}),
       ...(routeAnalyses ? { routeAnalyses } : {}),
       ...(configuredLoadBindings ? { configuredLoadBindings } : {}),
       isActive,
@@ -5764,14 +5768,13 @@ async function createCheckingSession(
     requestScan,
     routesWithoutEntries,
   } = planCheckingRoutes(absoluteModules, root, resolution, issueGuards, reusedBrowserGuards);
-  const selectedWithoutEntries =
-    routeSessionMode === "static"
-      ? new Set(
-          routesWithoutEntries.filter((filename) =>
-            routePopulation?.byFilename.get(filename)?.modes.includes("static"),
-          ),
-        )
-      : undefined;
+  const selectedWithoutEntries = routePopulation?.hasStatic
+    ? new Set(
+        routesWithoutEntries.filter((filename) =>
+          routePopulation.byFilename.get(filename)?.modes.includes("static"),
+        ),
+      )
+    : undefined;
   const pageDeclarations = generateCheckingPageDeclarations(modules, root, selectedWithoutEntries);
   const pageDeclarationPath = normalize(virtualPath(pageDeclarations.declaration.filename, root));
   const needsGuardProof = routePlans.some((plan) => plan.needsGlobalProof);
@@ -5981,8 +5984,10 @@ async function createCheckingSession(
 
   const suppliedDeclaration = files.get(pageDeclarationPath);
 
-  if (!suppliedDeclaration || suppliedDeclaration.includes(PAGE_DECLARATION_MARKER))
-    files.set(pageDeclarationPath, pageDeclarations.declaration.source);
+  const generatedPage =
+    !suppliedDeclaration || suppliedDeclaration.includes(PAGE_DECLARATION_MARKER);
+
+  if (generatedPage) files.set(pageDeclarationPath, pageDeclarations.declaration.source);
 
   const jsxPath = join(root, ".hesperia", "jsx.d.ts");
   const jsxDeclarationSource = terminalCli ? terminalJsxDeclarations() : jsxDeclarations();
@@ -6842,6 +6847,7 @@ async function createCheckingSession(
       routePopulation,
       issueGuards ? routeAnalyses : undefined,
       configuredLoadBindings,
+      selectedWithoutEntries,
     );
     checkingSessionRouteScans.set(session, requestScan);
     associateResult = issueNativeCheckingOrigin(
@@ -6856,7 +6862,16 @@ async function createCheckingSession(
       () => !disposed,
       () => resolution?.resumeCheckingIntact() ?? true,
       captureTypingEvidence,
+      captureTypingEvidence && !terminalCli && resolution?.activeConditions.includes("browser")
+        ? {
+            resolver: resolution,
+            root,
+            page: generatedPage ? pageDeclarations.declaration.source : undefined,
+            jsx: jsxDeclarationSource,
+          }
+        : undefined,
     );
+    captureGeneratedDeclarationPaths(session);
 
     if (captureProps && !terminalCli) {
       for (let index = 0; index < modules.length; index++) {
@@ -9757,7 +9772,11 @@ function browserBindingRootFacts(
   // Browser checking uses authored Page parameter aliases, even when the alias map is empty.
   const pageDeclarations =
     routeSession && routeSession.routeMode !== "static"
-      ? generateCheckingPageDeclarations(modules, environment.projectInputs.root)
+      ? generateCheckingPageDeclarations(
+          modules,
+          environment.projectInputs.root,
+          routeSession.staticRoutesWithoutEntries,
+        )
       : generatePageDeclarations(modules, { root: environment.projectInputs.root });
   const pageKey = bindingPathKey(
     pageDeclarations.declaration.filename,
@@ -9769,7 +9788,7 @@ function browserBindingRootFacts(
   );
   const generatedPageWins =
     pageSource?.sourceDigest === bindingDigest(pageDeclarations.declaration.source) &&
-    (!additionalPage || additionalPage.source.includes(PAGE_DECLARATION_MARKER));
+    (!additionalPage?.source || additionalPage.source.includes(PAGE_DECLARATION_MARKER));
   const jsxFilename = join(environment.projectInputs.root, ".hesperia", "jsx.d.ts");
   const jsxSource = jsxDeclarations();
   const jsxKey = bindingPathKey(jsxFilename, environment.projectInputs.root);

@@ -1,4 +1,9 @@
-import { decodedMappings, TraceMap } from "@jridgewell/trace-mapping";
+import {
+  decodedMappings,
+  encodedMappings,
+  TraceMap,
+  type SourceMapSegment,
+} from "@jridgewell/trace-mapping";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
@@ -41,7 +46,11 @@ import {
   checkedAnalysisOrigin,
   checkedSourceOrigin,
 } from "../../packages/compiler/src/checking-origin.ts";
-import { ModuleResolver } from "../../packages/compiler/src/module-resolution.ts";
+import {
+  ModuleResolver,
+  captureGeneratedDeclarationPaths,
+  captureWorkerdPreFork,
+} from "../../packages/compiler/src/module-resolution.ts";
 import { generatePageDeclarations } from "../../packages/compiler/src/page-types.ts";
 import { emitCheckingSession } from "../../packages/compiler/src/project-compilation.ts";
 import {
@@ -1049,6 +1058,91 @@ test("managed startup retains authored loader coordinates through the original e
   expect(readEmittedAnalysisReferenceSource(analysis, result)).toBeUndefined();
 });
 
+test("erased type imports and repeated browser imports keep distinct source positions", () => {
+  const value = "./shared.ts";
+  const specifier = JSON.stringify(value);
+  const source = [
+    "type Shape = typeof import(" + specifier + ");",
+    'export const label = "🪐"; export const first = () => import(' + specifier + ");",
+    "export const second = () => import(" + specifier + ");",
+  ].join("\r\n");
+  const options = { filename: "loaders.ts", browserTarget: true };
+  const analysis = analyzeModule(source, options);
+  const result = emitAnalysis(analysis, options);
+  const captured = readEmittedAnalysisReferenceSource(analysis, result);
+
+  if (!captured) throw new Error("Missing loader emission");
+
+  const fields = JSON.parse(JSON.stringify(captured.emittedMap));
+  const offsets = Array.from(source.matchAll(/"\.\/shared\.ts"/gu), (match) => match.index);
+
+  expect(offsets).toHaveLength(3);
+
+  const [erased, first, second] = offsets.map((start) =>
+    observedStartupToken(
+      fields,
+      source,
+      { start, end: start + specifier.length },
+      captured.emittedCode,
+      value,
+    ),
+  );
+
+  expect(erased).toBeUndefined();
+
+  if (!first || !second) throw new Error("Missing separate runtime imports");
+
+  expect(first.end).toBeLessThan(second.start);
+  expect(captured.emittedCode.slice(first.start, first.end)).toBe(specifier);
+  expect(captured.emittedCode.slice(second.start, second.end)).toBe(specifier);
+});
+
+test("startup token maps need a unique pair of coordinates across UTF-16 and CRLF", () => {
+  const prefix = "🪐 ";
+  const value = "a🪐b";
+  const quoted = JSON.stringify(value);
+  const authored = "first\r\n" + prefix + quoted;
+  const start = authored.length - quoted.length;
+  const span = { start, end: authored.length };
+  const emitted = prefix + quoted + "\r\n" + quoted;
+  const column = prefix.length;
+  const end = column + quoted.length;
+
+  function project(mappings: SourceMapSegment[][]) {
+    const trace = new TraceMap({
+      version: 3,
+      names: [],
+      sources: ["source.ts"],
+      sourcesContent: [authored],
+      mappings,
+    });
+
+    return observedStartupToken(
+      {
+        version: 3,
+        sources: trace.sources,
+        sourcesContent: trace.sourcesContent,
+        mappings: encodedMappings(trace),
+      },
+      authored,
+      span,
+      emitted,
+      value,
+    );
+  }
+
+  const left: SourceMapSegment = [column, 0, 1, column];
+  const right: SourceMapSegment = [end, 0, 1, end];
+
+  expect(project([[left, right]])).toEqual({ start: column, end });
+  expect(project([[left]])).toBeUndefined();
+  expect(project([[right]])).toBeUndefined();
+  expect(project([[left, right], [[0, 0, 1, column]]])).toBeUndefined();
+  expect(project([[left, right], [[quoted.length, 0, 1, end]]])).toBeUndefined();
+  expect(project([[[1, 0, 1, column], right]])).toBeUndefined();
+  expect(project([[left, [end + 1, 0, 1, end]]])).toBeUndefined();
+});
+
 test("browser bindings retain the checked Page alias instead of the public default", async () => {
   const root = join(import.meta.dir, "../..");
   const filename = join(root, "src/routes/+page.tsx");
@@ -1098,6 +1192,141 @@ test("browser bindings retain the checked Page alias instead of the public defau
 
   expect((await readIssuedBrowserModuleBindings(session, capture)).kind).toBe("unproved");
 });
+
+test("checking owns the generated JSX path without claiming supplied declaration paths", async () => {
+  const root = join(import.meta.dir, "../..");
+  const filename = join(root, "checked-declarations.ts");
+  const source = "export const value = 1;";
+  const page = join(root, "hesperia.d.ts");
+  const jsx = join(root, ".hesperia", "jsx.d.ts");
+  const other = join(root, "extra-checking-input.d.ts");
+  const supplied = "export type ProjectDeclaration = 1;";
+  const resolution = new ModuleResolver(root, new Map([[filename, source]]), "development");
+  const before = resolution.forkWithGeneratedSources(new Map(), new Map());
+  const session = await openCheckingProject(
+    [{ filename, source }],
+    requestTypingEvidenceCapture({
+      root,
+      browserTarget: false,
+      resolution,
+      additionalFiles: [
+        { filename: page, source: supplied },
+        { filename: other, source: "export type Extra = 2;" },
+      ],
+    }),
+  );
+
+  try {
+    expect(session.result.diagnostics).toStrictEqual([]);
+    expect((await session.project?.program.getSourceFile(page))?.text).toBe(supplied);
+    expect((await session.project?.program.getSourceFile(other))?.text).toBe(
+      "export type Extra = 2;",
+    );
+    expect(resolution.capturedPathIdentity(jsx)).toBeDefined();
+    expect(resolution.capturedPathIdentity(page)).toBeUndefined();
+    expect(resolution.capturedPathIdentity(other)).toBeUndefined();
+    expect(before.capturedPathIdentity(jsx)).toBeUndefined();
+    captureGeneratedDeclarationPaths(session);
+    captureGeneratedDeclarationPaths({ ...session });
+    expect(resolution.capturedPathIdentity(page)).toBeUndefined();
+
+    const fork = resolution.forkWithGeneratedSources(new Map(), new Map());
+
+    expect(fork.capturedPathIdentity(jsx)).toEqual(resolution.capturedPathIdentity(jsx));
+    expect(fork.capturedPathIdentity(page)).toBeUndefined();
+    expect(fork.capturedPathIdentity(other)).toBeUndefined();
+    expect(resolution.capturedSources.some((item) => item.filename === jsx)).toBe(false);
+  } finally {
+    await session.dispose();
+  }
+});
+
+async function declarationAliasFixture(prior: boolean) {
+  const parent = await mkdtemp(join(tmpdir(), "hesperia-declaration-alias-"));
+  const root = join(parent, "app");
+  const physical = join(root, ".hesperia");
+  const entry = join(root, "index.ts");
+  const source = "export const value = 1;";
+  const page = join(root, "hesperia.d.ts");
+  const jsx = join(physical, "jsx.d.ts");
+  const link = join(parent, "outside");
+  const other = join(link, "jsx.d.ts");
+  const declaration = "export type Clash = 1;";
+
+  try {
+    await mkdir(physical, { recursive: true });
+    await writeFile(jsx, declaration);
+    await symlink(physical, link, process.platform === "win32" ? "junction" : "dir");
+
+    const resolution = new ModuleResolver(root, new Map([[entry, source]]), "development");
+    const open = () =>
+      openCheckingProject(
+        [{ filename: entry, source }],
+        requestTypingEvidenceCapture({ root, browserTarget: false, resolution }),
+      );
+
+    if (prior) {
+      resolution.resolve(other, "../index.ts");
+      expect(resolution.capturedPathIdentity(other)?.canonicalPath).toBe(realpathSync(jsx));
+
+      const failure = await open().then(
+        (unexpected) => unexpected.dispose(),
+        (error: unknown) => error,
+      );
+
+      expect(failure).toBeInstanceOf(TypeError);
+      expect(failure).toMatchObject({
+        message: "A generated declaration aliases another captured path",
+      });
+      expect(resolution.capturedPathIdentity(jsx)).toBeUndefined();
+      expect(resolution.capturedPathIdentity(page)).toBeUndefined();
+
+      return;
+    }
+
+    resolution.resolve(page, "./index.ts");
+    resolution.resolve(jsx, "../index.ts");
+
+    const checkpoint = captureWorkerdPreFork(resolution, []);
+    const retained = resolution.retainWorkerdGeneratedTables(resolution);
+    const early = resolution.forkWithGeneratedSources(new Map(), new Map());
+
+    expect(checkpoint?.current()).toBe(true);
+    expect(retained?.()).toBe(true);
+
+    const session = await open();
+
+    try {
+      expect(session.result.diagnostics).toStrictEqual([]);
+      expect(resolution.capturedPathIdentity(page)).toBeDefined();
+      expect(resolution.capturedPathIdentity(jsx)?.canonicalPath).toBe(realpathSync(jsx));
+      expect(checkpoint?.current()).toBe(false);
+      expect(retained?.()).toBe(false);
+      expect(early.retainWorkerdGeneratedTables(resolution)).toBeUndefined();
+
+      const fork = resolution.forkWithGeneratedSources(new Map(), new Map());
+
+      expect(fork.retainWorkerdGeneratedTables(resolution)?.()).toBe(true);
+
+      for (const owner of [resolution, fork]) {
+        expect(() => owner.resolve(other, "../index.ts")).toThrow(
+          "A captured path aliases a generated declaration",
+        );
+        expect(owner.capturedPathIdentity(other)).toBeUndefined();
+      }
+    } finally {
+      await session.dispose();
+    }
+  } finally {
+    await rm(parent, { recursive: true, force: true });
+  }
+}
+
+test("the original resolver and its fork reject a later alias of the generated JSX declaration", () =>
+  declarationAliasFixture(false));
+
+test("an earlier alias refuses both generated declarations before either is registered", () =>
+  declarationAliasFixture(true));
 
 test("the managed raw emission retains only its own generated browser fork", async () => {
   const root = join(import.meta.dir, "../..");

@@ -12243,7 +12243,6 @@ function generateExpression(
           : {
               type: "BlockStatement",
               body: [returnStatement(generated, expression.span, options.source)],
-              ...loc(expression.span, options.source),
             };
       const instrumented = instrumentNativeUseBody(
         blockWithEntryBridges(body, metadataBridgeDeclarations(expression, callableOptions)),
@@ -12503,6 +12502,15 @@ function generateImportExpression(
   const constants = options.finiteImportConstants;
 
   if (!options.browserTarget || !constants) return generateNativeImport(expression, options);
+
+  if (
+    !options.nativeUseContext &&
+    !options.nativeImportCapture &&
+    expression.source.kind === "literal" &&
+    typeof expression.source.value === "string" &&
+    expression.options === null
+  )
+    return generateNativeImport(expression, options);
 
   const specifiers = enumerateFiniteImportSpecifiers(expression.source, constants);
 
