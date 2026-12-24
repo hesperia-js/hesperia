@@ -11129,6 +11129,57 @@ function defaultRolePreservation(
     : undefined;
 }
 
+export function checkedStyleSourceKeys(
+  typing: SealedProjectTypingEvidence,
+  sources: CompatibleUpdateStyleInput["sources"],
+): ReadonlySet<string> | undefined {
+  const root = typing.environment.projectInputs.root;
+  const identity = (filename: string) => normalizeFilename(resolve(root, filename));
+  const programSources = new Map(
+    typing.environment.sourceFiles.map((source) => [identity(source.filename), source]),
+  );
+
+  if (programSources.size !== typing.environment.sourceFiles.length) return undefined;
+
+  const modules = new Map<string, SealedProjectTypingEvidence["modules"][number]>();
+
+  for (const module of typing.modules) {
+    const key = identity(module.filename);
+
+    if (modules.has(key) || !module.nativeFilename || identity(module.nativeFilename) !== key)
+      return undefined;
+
+    modules.set(key, module);
+  }
+
+  const sourceKeys = new Set<string>();
+
+  for (const [key, source] of sources) {
+    const normalized = identity(source.filename);
+    const programSource = programSources.get(normalized);
+
+    if (identity(key) !== normalized || sourceKeys.has(normalized) || !programSource)
+      return undefined;
+
+    const module = modules.get(normalized);
+
+    if (module) {
+      if (
+        !module.sourceJoin ||
+        !module.checkingAnalysisAvailable ||
+        !module.emittedModuleAvailable ||
+        module.sourceDigest !== hashText(source.current) ||
+        module.checkingViewDigest !== hashText(programSource.source)
+      )
+        return undefined;
+    } else if (programSource.source !== source.current) return undefined;
+
+    sourceKeys.add(normalized);
+  }
+
+  return sourceKeys;
+}
+
 function captureStyleTopologyHash(
   style: CompatibleUpdateStyleInput,
   compilation: ProjectCompilation,
@@ -11148,25 +11199,9 @@ function captureStyleTopologyHash(
   )
     return undefined;
 
-  const programSources = new Map(
-    typing.environment.sourceFiles.map((source) => [normalizeFilename(source.filename), source]),
-  );
-  const sourceKeys = new Set<string>();
+  const sourceKeys = checkedStyleSourceKeys(typing, style.sources);
 
-  for (const [key, source] of style.sources) {
-    const normalized = normalizeFilename(resolve(source.filename));
-    const programSource = programSources.get(normalized);
-
-    if (
-      normalizeFilename(resolve(key)) !== normalized ||
-      sourceKeys.has(normalized) ||
-      !programSource ||
-      programSource.source !== source.current
-    )
-      return undefined;
-
-    sourceKeys.add(normalized);
-  }
+  if (!sourceKeys) return undefined;
 
   const moduleOwners: string[] = [];
 

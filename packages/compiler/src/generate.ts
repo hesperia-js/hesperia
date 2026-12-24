@@ -2871,9 +2871,11 @@ function nativeUseCallableNameFor(
   if (suggested && binding && !binding.mutable) return suggested;
   if (binding && !binding.mutable) return binding.name;
 
-  options.nativeUseContext.unprovedReasons.add(
-    "A native-use callable has no immutable generated function identity.",
-  );
+  if (options.nativeUseContext.requiredCallables.has(source) || callableHasNativeImport(source))
+    options.nativeUseContext.unprovedReasons.add(
+      "A native-use callable has no immutable generated function identity.",
+    );
+
   return undefined;
 }
 

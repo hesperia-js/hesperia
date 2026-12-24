@@ -514,6 +514,19 @@ interface ManagedDevelopmentBrowserBuildState {
   };
 }
 
+interface ManagedBrowserBundleMap {
+  readonly artifact: Bun.BuildArtifact;
+  readonly rawBytes: Uint8Array;
+  readonly rawMap: SourceMapInput;
+  readonly composedText: string;
+  readonly servedBytes: Uint8Array;
+  readonly compiledInput?: {
+    readonly source: string;
+    readonly generated: GeneratedBrowserSource;
+    readonly map: SourceMapInput;
+  };
+}
+
 interface ManagedDevelopmentBrowserOriginals {
   readonly root: string;
   readonly manifest: RouteManifest;
@@ -546,16 +559,7 @@ interface ManagedDevelopmentBrowserOriginals {
   readonly generatedSourceOrigins: ReadonlyMap<string, string>;
   readonly generatedSpecifiers: ReadonlyMap<string, string>;
   readonly compiledMaps: ReadonlyMap<string, SourceMapInput>;
-  readonly composedMaps: ReadonlyMap<
-    string,
-    {
-      readonly artifact: Bun.BuildArtifact;
-      readonly rawBytes: Uint8Array;
-      readonly rawMap: SourceMapInput;
-      readonly composed: ReturnType<typeof remapping>;
-      readonly servedBytes: Uint8Array;
-    }
-  >;
+  readonly composedMaps: ReadonlyMap<string, ManagedBrowserBundleMap>;
   readonly publicFilePaths: readonly string[];
   readonly stylePlanReference?: NonNullable<ReturnType<typeof readStylePlanReferenceSource>>;
   readonly buildResult: Bun.BuildOutput;
@@ -2754,6 +2758,7 @@ async function managedProjectIssueContext(
     mapArtifact: object,
     mapProducer: object,
     bytes: Uint8Array,
+    raw?: ManagedWorkerSourceMapInput,
   ): readonly ManagedWorkerSourceMapInput["sourceBindings"][number][] | undefined => {
     const sources = fields.sources;
     const contents = fields.sourcesContent;
@@ -2775,28 +2780,31 @@ async function managedProjectIssueContext(
     const resolvedSources = trace.resolvedSources;
     if (resolvedSources.length !== sources.length) return undefined;
     let mapLineage: "raw" | "composed" | undefined;
+    let composedOwner: ManagedBrowserBundleMap | undefined;
     if (mapProducer === originals.buildResult) {
       const mapOwners = [...originals.composedMaps.values()].filter(
         (item) => item.artifact === mapArtifact,
       );
-      if (mapOwners.length === 1) {
-        const owner = mapOwners[0]!;
-        const rawMatch = isDeepStrictEqual(owner.rawMap, fields);
-        const composedMatch = isDeepStrictEqual(owner.composed, fields);
-        if (rawMatch && composedMatch) {
-          const rawBytesMatch = isDeepStrictEqual(owner.rawBytes, bytes);
-          const servedBytesMatch = isDeepStrictEqual(owner.servedBytes, bytes);
-          if (rawBytesMatch && servedBytesMatch) mapLineage = "composed";
-          else if (rawBytesMatch) mapLineage = "raw";
-          else if (servedBytesMatch) mapLineage = "composed";
-          else return undefined;
-        } else if (rawMatch) {
-          mapLineage = "raw";
-        } else if (composedMatch) {
-          mapLineage = "composed";
-        } else {
+      if (mapOwners.length !== 1) return undefined;
+      const owner = mapOwners[0]!;
+
+      if (raw) {
+        if (
+          raw.actualMapArtifact !== mapArtifact ||
+          raw.actualMapProducer !== mapProducer ||
+          !isDeepStrictEqual(raw.bytes, owner.rawBytes) ||
+          owner.composedText !== mapText ||
+          !isDeepStrictEqual(owner.servedBytes, bytes)
+        )
           return undefined;
-        }
+
+        mapLineage = "composed";
+        composedOwner = owner;
+      } else {
+        if (!isDeepStrictEqual(owner.rawBytes, bytes) || !isDeepStrictEqual(owner.rawMap, fields))
+          return undefined;
+
+        mapLineage = "raw";
       }
     }
     const result: ManagedWorkerSourceMapInput["sourceBindings"][number][] = [];
@@ -2870,8 +2878,56 @@ async function managedProjectIssueContext(
         sourceText = content;
       } else {
         const pathMatches = referenceRows.filter((row) => matchesPath(row.filename));
-        if (pathMatches.length !== 1) return undefined;
-        reference = pathMatches[0]!;
+        if (pathMatches.length === 1) {
+          reference = pathMatches[0]!;
+        } else {
+          const selected = composedOwner?.compiledInput;
+          const binding = raw?.sourceBindings[0];
+          const compiler = pathMatches.find((row) => row.kind === "compiler-emission");
+          const guard = pathMatches.find((row) => row.kind === "route-guard");
+
+          if (
+            pathMatches.length !== 2 ||
+            !compiler ||
+            guard?.kind !== "route-guard" ||
+            guard.filename !== compiler.filename ||
+            !originals.routeBuildInput.modules.some((module) => module === guard.actualProducer) ||
+            !composedOwner ||
+            !selected ||
+            !raw ||
+            sources.length !== 1 ||
+            raw.sourceBindings.length !== 1 ||
+            !binding ||
+            binding.sourcePath !== selected.source ||
+            binding.producerKind !== "compiler-emission" ||
+            binding.sourceKind !== "emitted-code" ||
+            binding.actualSourceProducer !== compiler.actualCompileResult ||
+            binding.sourceText !== selected.generated.source ||
+            binding.filename !== compiler.filename ||
+            selected.generated.source !== compiler.actualCompileResult.code ||
+            originals.generatedSources.get(sourceKey(selected.generated.filename)) !==
+              selected.generated ||
+            !managedProjectInputMatches(
+              selected.source,
+              selected.generated.filename,
+              originals.root,
+            ) ||
+            selected.generated.authoredFilename !== compiler.filename ||
+            selected.map !== originals.compiledMaps.get(compiler.filename) ||
+            !compiler.actualCompileResult.map ||
+            selected.generated.sourceMapDigest !== digestJson(compiler.actualCompileResult.map) ||
+            !isDeepStrictEqual(
+              selected.map,
+              normalizeSourceMap(
+                compiler.actualCompileResult.map as PluginSourceMap,
+                compiler.filename,
+              ),
+            )
+          )
+            return undefined;
+
+          reference = compiler;
+        }
         if (reference.kind === "compiler-emission") {
           const emitted = readEmittedAnalysisReferenceSource(
             reference.actualAnalysis,
@@ -2995,6 +3051,7 @@ async function managedProjectIssueContext(
     artifactPath: string,
     url: string,
     bytes: Uint8Array,
+    raw?: ManagedWorkerSourceMapInput,
   ): ManagedWorkerSourceMapInput | undefined => {
     const parsed = parsedMapBytes(bytes);
     if (!parsed) return undefined;
@@ -3004,6 +3061,7 @@ async function managedProjectIssueContext(
       mapArtifact,
       mapProducer,
       bytes,
+      raw,
     );
     if (!sourceBindings) return undefined;
     const fieldReferences: ManagedWorkerSourceMapFieldReferenceInput[] = [];
@@ -3495,6 +3553,7 @@ async function managedProjectIssueContext(
         mapUrl,
         map.rawBytes,
       );
+      if (!rawMap) return false;
       const servedMap = sourceMapInput(
         originKey,
         resource.actualResource,
@@ -3503,8 +3562,9 @@ async function managedProjectIssueContext(
         mapPath,
         mapUrl,
         map.servedBytes,
+        rawMap,
       );
-      if (!rawMap || !servedMap) return false;
+      if (!servedMap) return false;
       resourcesByOrigin.set(originKey, Object.freeze({ ...resource, rawMap, servedMap }));
     }
     return true;
@@ -6713,16 +6773,7 @@ async function prepareBuildLocalAttempt(
       "The compatible definitions entry output was not retained in the build assets",
     );
 
-  const composedMaps = new Map<
-    string,
-    {
-      readonly artifact: Bun.BuildArtifact;
-      readonly rawBytes: Uint8Array;
-      readonly rawMap: SourceMapInput;
-      readonly composed: ReturnType<typeof remapping>;
-      readonly servedBytes: Uint8Array;
-    }
-  >();
+  const composedMaps = new Map<string, ManagedBrowserBundleMap>();
 
   for (const artifact of result.outputs) {
     if (artifact.kind !== "sourcemap") continue;
@@ -6730,6 +6781,8 @@ async function prepareBuildLocalAttempt(
     const rawBytes = new Uint8Array(await artifact.arrayBuffer());
     const rawText = new TextDecoder("utf-8", { fatal: true }).decode(rawBytes);
     const map = JSON.parse(rawText) as SourceMapInput;
+    let compiledInput: ManagedBrowserBundleMap["compiledInput"];
+    let mapInputCount = 0;
     const composed = remapping(
       map,
       (source, context) => {
@@ -6746,6 +6799,17 @@ async function prepareBuildLocalAttempt(
         const compiled =
           compiledMaps.get(candidate) ?? compiledMaps.get(candidate.replaceAll("/", "\\"));
 
+        if (managedBrowserAttempt) {
+          mapInputCount++;
+
+          if (mapInputCount === 1 && origin && compiled) {
+            const generated = generatedSources.get(sourceKey(filename));
+
+            if (generated?.semantic === "compiled-module" && generated.authoredFilename === origin)
+              compiledInput = Object.freeze({ source, generated, map: compiled });
+          }
+        }
+
         // Compiled sources already have their owning map's base; Bun's loader namespace is not that base.
         if (compiled) context.source = "";
 
@@ -6755,7 +6819,8 @@ async function prepareBuildLocalAttempt(
     );
 
     const artifactPath = outputPath(artifact.path);
-    const servedBytes = new TextEncoder().encode(JSON.stringify(composed));
+    const composedText = JSON.stringify(composed);
+    const servedBytes = new TextEncoder().encode(composedText);
 
     files.set(artifactPath, new Blob([servedBytes], { type: "application/json" }));
     composedMaps.set(
@@ -6764,8 +6829,9 @@ async function prepareBuildLocalAttempt(
         artifact,
         rawBytes,
         rawMap: map,
-        composed,
+        composedText,
         servedBytes,
+        ...(mapInputCount === 1 && compiledInput ? { compiledInput } : {}),
       }),
     );
   }

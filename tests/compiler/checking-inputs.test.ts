@@ -23,6 +23,7 @@ import {
   readEmittedAnalysisReferenceSource,
 } from "../../packages/compiler/src/compilation.ts";
 import {
+  checkedStyleSourceKeys,
   matchesMappedBootstrapEdge,
   observedStartupToken,
   sameManagedFinalBytesSelection,
@@ -708,6 +709,31 @@ export function Page(props: Component.Props<{ title: string; serial: bigint }>) 
 
     expect(moduleEvidence?.sourceDigest).toBe(sourceDigest);
     expect(moduleEvidence?.sourceJoin).toBe(true);
+
+    if (!evidence || !moduleEvidence) throw new Error("Expected sealed component typing");
+
+    const styleInput = { filename, authored: source, current: source };
+    const styles = new Map([[filename, styleInput]]);
+    const view = inventory.find((item) => item.digest === moduleEvidence.checkingViewDigest);
+
+    expect(checkedStyleSourceKeys(evidence, styles)?.size).toBe(1);
+
+    if (!view) throw new Error("Expected the component checking view");
+
+    expect(view.source).not.toBe(source);
+
+    for (const current of [source + " ", view.source]) {
+      expect(
+        checkedStyleSourceKeys(evidence, new Map([[filename, { ...styleInput, current }]])),
+      ).toBeUndefined();
+    }
+
+    const duplicate = new Map(styles);
+
+    duplicate.set(join(import.meta.dir, "../..", filename), styleInput);
+    expect(checkedStyleSourceKeys(evidence, duplicate)).toBeUndefined();
+    expect(checkedStyleSourceKeys(evidence, new Map([["other.tsx", styleInput]]))).toBeUndefined();
+
     expect(moduleEvidence?.components).toHaveLength(1);
     const component = moduleEvidence?.components[0];
 
