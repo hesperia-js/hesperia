@@ -1547,8 +1547,8 @@ function managedProjectJsonStringTokens(
 
 function managedProjectInputMatches(inputPath: string, filename: string, root: string): boolean {
   for (const namespace of ["hesperia-generated:", "hesperia-resolved:"]) {
-    if (inputPath.startsWith(namespace) && inputPath.slice(namespace.length) === filename)
-      return true;
+    if (inputPath.startsWith(namespace))
+      return inputPath.slice(namespace.length) === filename.replaceAll(sep, "/");
   }
   return outputPathFromRoot(inputPath, root) === outputPathFromRoot(filename, root);
 }
@@ -1636,6 +1636,127 @@ function managedProjectOutputRecord(
         artifactPath: outputPath(artifact.path),
       })
     : undefined;
+}
+
+function managedProjectSourceMapLink(source: string): string | undefined {
+  const linked =
+    /(?:\/\/[#@]\s*sourceMappingURL=([^\s]+)|\/\*[#@]\s*sourceMappingURL=([^\s*]+)\s*\*\/)\s*$/u.exec(
+      source.trimEnd(),
+    );
+
+  return linked?.[1] ?? linked?.[2];
+}
+
+function managedProjectLinkedMap(
+  originals: ManagedDevelopmentBrowserOriginals,
+  owner: ManagedProjectBunOutputRecord,
+) {
+  const map = originals.composedMaps.get(owner.artifactPath + ".map");
+
+  if (
+    map?.artifact.kind !== "sourcemap" ||
+    map.artifact.path !== owner.artifact.path + ".map" ||
+    !originals.buildResult.outputs.includes(map.artifact)
+  )
+    return undefined;
+
+  return map;
+}
+
+async function managedProjectOutputs(
+  originals: ManagedDevelopmentBrowserOriginals,
+): Promise<readonly ManagedProjectBunOutputRecord[]> {
+  const records: ManagedProjectBunOutputRecord[] = [];
+  const linked = new Set<Bun.BuildArtifact>();
+
+  for (const artifact of originals.buildResult.outputs) {
+    if (artifact.kind === "sourcemap") continue;
+
+    const record = managedProjectOutputRecord(originals, artifact);
+
+    if (!record)
+      throw new ProjectError(
+        "The original Bun BuildResult contains an output without its captured output relation",
+      );
+
+    records.push(record);
+
+    if (artifact.kind !== "entry-point" && artifact.kind !== "chunk") continue;
+
+    const map = managedProjectLinkedMap(originals, record);
+    const source = new TextDecoder("utf-8", { fatal: true }).decode(await artifact.arrayBuffer());
+    const link = managedProjectSourceMapLink(source);
+
+    if (!map && !link) continue;
+
+    if (
+      !map ||
+      linked.has(map.artifact) ||
+      (link !== basename(map.artifact.path) && link !== "./" + basename(map.artifact.path))
+    )
+      throw new ProjectError("A browser output lost its unique linked source map");
+
+    linked.add(map.artifact);
+  }
+
+  if (
+    linked.size !== originals.composedMaps.size ||
+    records.length + linked.size !== originals.buildResult.outputs.length
+  )
+    throw new ProjectError("A browser source map lost its original output");
+
+  return Object.freeze(records);
+}
+
+function managedProjectRouteOutputs(
+  originals: ManagedDevelopmentBrowserOriginals,
+  startup: ManagedProjectBunOutputRecord,
+  records: readonly ManagedProjectBunOutputRecord[],
+) {
+  const filename = originals.routeTableFilename;
+  const entries = records.filter(
+    ({ metadata }) => metadata.entryPoint === "hesperia-generated:" + filename.replaceAll(sep, "/"),
+  );
+  const owners = records.filter(({ metadata }) =>
+    Object.keys(metadata.inputs).some((path) =>
+      managedProjectInputMatches(path, filename, originals.root),
+    ),
+  );
+
+  if (entries.length !== 1 || owners.length !== 1) return undefined;
+
+  const entry = entries[0]!;
+  const owner = owners[0]!;
+
+  if (
+    entry.artifact !== originals.routeTableArtifact ||
+    entry.artifact.kind !== "entry-point" ||
+    !managedProjectHasUniqueImport(startup, entry, "dynamic-import")
+  )
+    return undefined;
+
+  if (
+    entry !== owner &&
+    (owner.artifact.kind !== "chunk" ||
+      !managedProjectHasUniqueImport(entry, owner, "import-statement"))
+  )
+    return undefined;
+
+  return { entry, owner };
+}
+
+function managedProjectHasUniqueImport(
+  importer: ManagedProjectBunOutputRecord,
+  target: ManagedProjectBunOutputRecord,
+  kind: "dynamic-import" | "import-statement",
+): boolean {
+  const edges = importer.metadata.imports.filter((edge) => edge.path === target.metadataKey);
+
+  if (edges.length !== 1) return false;
+
+  const edge = edges[0]!;
+
+  return edge.kind === kind && (!("external" in edge) || edge.external === false);
 }
 
 function managedProjectCapturedOutputForSource(
@@ -1866,10 +1987,10 @@ async function managedProjectFinalImportForCompilerSite(
 ): Promise<
   NonNullable<ReturnType<typeof readFinalManagedImportExpressionSites>>[number] | undefined
 > {
-  const mapOwners = [...originals.composedMaps.values()].filter(
-    (map) => map.artifact === owner.artifact,
-  );
-  if (mapOwners.length !== 1) return undefined;
+  const map = managedProjectLinkedMap(originals, owner);
+
+  if (!map) return undefined;
+
   const outputBytes = new Uint8Array(await owner.artifact.arrayBuffer());
   const outputSource = new TextDecoder("utf-8", { fatal: true }).decode(outputBytes);
   if (!isDeepStrictEqual(new TextEncoder().encode(outputSource), outputBytes)) return undefined;
@@ -1885,7 +2006,7 @@ async function managedProjectFinalImportForCompilerSite(
   );
   if (!emittedSpan) return undefined;
   const finalSpan = managedProjectMapGeneratedSpan(
-    mapOwners[0]!.rawMap,
+    map.rawMap,
     emitted.filename,
     emitted.emittedCode,
     emittedSpan,
@@ -1997,14 +2118,8 @@ async function managedProjectIssueContext(
   )
     return undefined;
 
-  const outputRecords = originals.buildResult.outputs.flatMap((artifact) => {
-    const record = managedProjectOutputRecord(originals, artifact);
-    return record ? [record] : [];
-  });
-  if (outputRecords.length !== originals.buildResult.outputs.length)
-    throw new ProjectError(
-      "The original Bun BuildResult contains an output without its captured output relation",
-    );
+  const outputRecords = await managedProjectOutputs(originals);
+
   const generatedSourceProducerKind = (filename: string): ManagedWorkerProducerKind | undefined => {
     const matches = [...originals.generatedSources.values()].filter(
       (item) => item.filename === filename,
@@ -2331,15 +2446,22 @@ async function managedProjectIssueContext(
       target: startupAttemptTarget,
     }),
   );
+  const routeOutputs = managedProjectRouteOutputs(originals, startupArtifactRecord, outputRecords);
+
+  if (!routeOutputs) return undefined;
+
   for (const site of generatedProgram.sites) {
     const targetFilename = originals.generatedSpecifiers.get(site.decodedValue);
     if (!targetFilename) return undefined;
-    const targetRecord = managedProjectCapturedOutputForSource(
-      originals,
-      originals.startupArtifact,
-      targetFilename,
-      outputRecords,
-    );
+    const targetRecord =
+      targetFilename === originals.routeTableFilename
+        ? routeOutputs.entry
+        : managedProjectCapturedOutputForSource(
+            originals,
+            originals.startupArtifact,
+            targetFilename,
+            outputRecords,
+          );
     if (!targetRecord) return undefined;
     const producerKind = generatedSourceProducerKind(targetFilename);
     if (!producerKind) return undefined;
@@ -2411,11 +2533,17 @@ async function managedProjectIssueContext(
       if (!targetFilename) return undefined;
       const targetRecord = managedProjectCapturedOutputForSource(
         originals,
-        originals.routeTableArtifact,
+        routeOutputs.owner.artifact,
         targetFilename,
         outputRecords,
       );
-      if (!targetRecord) return undefined;
+
+      if (
+        !targetRecord ||
+        !managedProjectHasUniqueImport(routeOutputs.owner, targetRecord, "dynamic-import")
+      )
+        return undefined;
+
       const selectedProducerKind = generatedSourceProducerKind(targetFilename);
       if (!selectedProducerKind) return undefined;
       producerKind = selectedProducerKind;
@@ -3251,16 +3379,16 @@ async function managedProjectIssueContext(
       }[] = [];
 
       for (const owner of owners) {
-        const mapOwners = [...originals.composedMaps.values()].filter(
-          (map) => map.artifact === owner.artifact,
-        );
-        if (mapOwners.length !== 1) continue;
+        const map = managedProjectLinkedMap(originals, owner);
+
+        if (!map) continue;
+
         const outputBytes = new Uint8Array(await owner.artifact.arrayBuffer());
         const outputSource = new TextDecoder("utf-8", { fatal: true }).decode(outputBytes);
         if (!isDeepStrictEqual(new TextEncoder().encode(outputSource), outputBytes))
           return undefined;
         const finalSpan = managedProjectMapGeneratedSpan(
-          mapOwners[0]!.rawMap,
+          map.rawMap,
           generatedFilename,
           factoryCode,
           sourceSpan,
@@ -3321,12 +3449,9 @@ async function managedProjectIssueContext(
       const sourceBytes = new Uint8Array(await record.artifact.arrayBuffer());
       const sourceText = new TextDecoder("utf-8", { fatal: true }).decode(sourceBytes);
       if (!isDeepStrictEqual(new TextEncoder().encode(sourceText), sourceBytes)) return false;
-      const trailing = sourceText.trimEnd();
-      const linked =
-        /(?:\/\/[#@]\s*sourceMappingURL=([^\s]+)|\/\*[#@]\s*sourceMappingURL=([^\s*]+)\s*\*\/)\s*$/u.exec(
-          trailing,
-        );
-      if (!linked) {
+      const link = managedProjectSourceMapLink(sourceText);
+
+      if (!link) {
         if (
           (resource.rawReferenceSites?.length ?? 0) > 0 ||
           (resource.servedReferenceSites?.length ?? 0) > 0 ||
@@ -3337,8 +3462,6 @@ async function managedProjectIssueContext(
           return false;
         continue;
       }
-      const link = linked[1] ?? linked[2];
-      if (!link) return false;
       let linkedUrl: string;
       try {
         linkedUrl = new URL(link, resource.url).href;
@@ -5904,7 +6027,6 @@ async function prepareBuildLocalAttempt(
 
   for (const filename of compilation.modules.keys()) captureCompiledGenerated(filename);
 
-  const compatibleDefinitionsEntrypoint = join(root, ".hesperia", "compatible-definitions.ts");
   let generatedCompatibleDefinitionsFilename: string | undefined;
   let compatibleDefinitionsEntryAssociation: CompatibleDefinitionsEntryAssociation | undefined;
   let compatibleDefinitionsEntryAssociationConflict = false;
@@ -6137,11 +6259,17 @@ async function prepareBuildLocalAttempt(
         [generatedCompatibleDefinitionsFilename],
       )
     : [];
-  const compatibleDefinitionsUsable =
-    generatedCompatibleDefinitionsFilename !== undefined &&
-    !compatibleDefinitionsDiagnostics.some((item) => item.severity === "error");
+  const compatibleDefinitionsModuleId = generatedCompatibleDefinitionsFilename?.replaceAll(
+    sep,
+    "/",
+  );
+  const compatibleDefinitionsEntrypoint =
+    compatibleDefinitionsModuleId !== undefined &&
+    !compatibleDefinitionsDiagnostics.some((item) => item.severity === "error")
+      ? `hesperia-generated:${compatibleDefinitionsModuleId}`
+      : undefined;
 
-  if (compatibleDefinitionsUsable)
+  if (compatibleDefinitionsEntrypoint)
     diagnostics.push(
       ...compatibleDefinitionsDiagnostics
         .filter((item) => item.severity !== "error")
@@ -6164,7 +6292,7 @@ async function prepareBuildLocalAttempt(
     entrypoints: [
       mainEntrypoint,
       routeTableEntrypoint,
-      ...(compatibleDefinitionsUsable ? [compatibleDefinitionsEntrypoint] : []),
+      ...(compatibleDefinitionsEntrypoint ? [compatibleDefinitionsEntrypoint] : []),
     ],
     root,
     target: "browser",
@@ -6277,35 +6405,38 @@ async function prepareBuildLocalAttempt(
             return { path: generatedRouteTableFilename, namespace: "hesperia-generated" };
           });
 
-          builder.onResolve({ filter: /compatible-definitions\.ts$/u }, ({ path, importer }) => {
-            if (
-              importer ||
-              !compatibleDefinitionsUsable ||
-              sourceKey(path) !== sourceKey(compatibleDefinitionsEntrypoint)
-            )
-              return undefined;
-
-            const observed = Object.freeze({
-              requestedEntryPoint: path,
-              resolvedModuleId: generatedCompatibleDefinitionsFilename!,
-              namespace: "hesperia-generated" as const,
-            });
-
-            if (compatibleDefinitionsEntryAssociation) {
+          builder.onResolve(
+            { filter: /^hesperia-generated:.*compatible-definitions\.js$/u },
+            ({ path, importer }) => {
               if (
-                compatibleDefinitionsEntryAssociation.requestedEntryPoint !==
-                  observed.requestedEntryPoint ||
-                compatibleDefinitionsEntryAssociation.resolvedModuleId !==
-                  observed.resolvedModuleId ||
-                compatibleDefinitionsEntryAssociation.namespace !== observed.namespace
+                importer ||
+                !compatibleDefinitionsModuleId ||
+                path !== compatibleDefinitionsEntrypoint
               )
-                compatibleDefinitionsEntryAssociationConflict = true;
-            } else {
-              compatibleDefinitionsEntryAssociation = observed;
-            }
+                return undefined;
 
-            return { path: observed.resolvedModuleId, namespace: observed.namespace };
-          });
+              const observed = Object.freeze({
+                requestedEntryPoint: path,
+                resolvedModuleId: compatibleDefinitionsModuleId,
+                namespace: "hesperia-generated" as const,
+              });
+
+              if (compatibleDefinitionsEntryAssociation) {
+                if (
+                  compatibleDefinitionsEntryAssociation.requestedEntryPoint !==
+                    observed.requestedEntryPoint ||
+                  compatibleDefinitionsEntryAssociation.resolvedModuleId !==
+                    observed.resolvedModuleId ||
+                  compatibleDefinitionsEntryAssociation.namespace !== observed.namespace
+                )
+                  compatibleDefinitionsEntryAssociationConflict = true;
+              } else {
+                compatibleDefinitionsEntryAssociation = observed;
+              }
+
+              return { path: observed.resolvedModuleId, namespace: observed.namespace };
+            },
+          );
 
           builder.onResolve({ filter: /^hesperia-compatible-/u }, ({ path, importer }) => {
             const generatedImporter = importer
@@ -6481,12 +6612,11 @@ async function prepareBuildLocalAttempt(
   const entry = entryArtifact(result, root, generatedStartupFilename);
   const routeTableEntry = entryArtifact(result, root, generatedRouteTableFilename);
   const compatibleDefinitionsEntry =
-    compatibleDefinitionsUsable &&
-    generatedCompatibleDefinitionsFilename &&
+    compatibleDefinitionsEntrypoint &&
     compatibleDefinitionsEntryAssociation &&
     !compatibleDefinitionsEntryAssociationConflict &&
-    sourceKey(compatibleDefinitionsEntryAssociation.requestedEntryPoint) ===
-      sourceKey(compatibleDefinitionsEntrypoint)
+    compatibleDefinitionsEntryAssociation.requestedEntryPoint === compatibleDefinitionsEntrypoint &&
+    compatibleDefinitionsEntryAssociation.resolvedModuleId === compatibleDefinitionsModuleId
       ? uniqueEntryArtifact(result, root, compatibleDefinitionsEntryAssociation)
       : undefined;
   const compatibleDefinitionsArtifact = compatibleDefinitionsEntry?.artifact;

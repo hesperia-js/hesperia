@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { analyzeBrowserCapabilities, compile } from "../../packages/compiler/src/index.ts";
+import { readFinalManagedFunctionCreations } from "../../packages/compiler/src/capability-analysis.ts";
 import { compatibleStateSiteCapture } from "../../packages/compiler/src/compatible-state-sites.ts";
 import { ModuleResolver } from "../../packages/compiler/src/module-resolution.ts";
 import {
@@ -1774,6 +1775,99 @@ export default function Page() {
     }
 
     expect(compatibleStateSiteCapture(result)).toBe(capture);
+  } finally {
+    await session.dispose();
+  }
+}, 180_000);
+
+test("managed app factories retain the exact ordered callable sites in their emitted manifest", async () => {
+  const root = resolve(import.meta.dir, "../tooling/fixtures/applications/development-browser");
+  const filename = join(root, "app.tsx");
+  const source = await Bun.file(filename).text();
+  const session = await openCheckingProject(
+    [{ filename, source }],
+    requestTypingEvidenceCapture({ root, browserTarget: true, documentShell: true }),
+  );
+
+  try {
+    expect(session.result.diagnostics).toStrictEqual([]);
+
+    const analysis = session.analyses.get(filename);
+
+    if (!analysis) throw new Error("The managed app has no original checked analysis");
+
+    const assetAttemptId = "11111111-1111-4111-8111-111111111111";
+    const result = emitAnalysis(analysis, {
+      filename,
+      documentShell: true,
+      browserTarget: true,
+      assetAttemptId,
+      compatible: { identity: "managed-app", revision: "candidate-1" },
+    });
+
+    expect(result.diagnostics).toStrictEqual([]);
+
+    const evidence = readEmittedManagedFunctionCreationReferences(analysis, result, assetAttemptId);
+
+    expect(evidence?.kind).toBe("complete");
+
+    if (evidence?.kind !== "complete") throw new Error("Missing managed app creation evidence");
+
+    const { factoryCode, functionCreations, functionCreationManifests } = evidence;
+
+    if (!result.compatible) throw new Error("Missing compatible factory output");
+
+    expect(factoryCode).toBe(result.compatible.factoryCode);
+    expect(functionCreationManifests).toHaveLength(1);
+    expect(functionCreations).toHaveLength(2);
+
+    const manifest = functionCreationManifests[0]!;
+    const ids = functionCreations.map((site) => site.siteId);
+    const bytes = Buffer.from(factoryCode);
+    const read = (span: { start: number; end: number }) =>
+      JSON.parse(bytes.subarray(span.start, span.end).toString("utf8"));
+    const parse = (text: string) =>
+      readFinalManagedFunctionCreations(
+        filename,
+        text,
+        evidence.factoryName,
+        evidence.factoryPortName,
+        functionCreations,
+        functionCreationManifests,
+      );
+
+    expect(new Set(ids).size).toBe(2);
+    expect(manifest.siteIds).toStrictEqual(ids);
+    expect(manifest.emittedSiteIdTokenSpans.map(read)).toStrictEqual(ids);
+    expect(functionCreations.map((site) => read(site.emittedSiteIdTokenSpan))).toStrictEqual(ids);
+    expect(parse(factoryCode)?.creations.map((site) => site.siteId)).toStrictEqual(ids);
+
+    const { start, end } = manifest.siteIdsSpan;
+    const replaceManifest = (replacement: string) =>
+      bytes.subarray(0, start).toString("utf8") +
+      replacement +
+      bytes.subarray(end).toString("utf8");
+
+    for (const invalid of [
+      JSON.stringify(ids.slice(1)),
+      JSON.stringify([...ids].reverse()),
+      JSON.stringify([ids[0], ids[0]]),
+      JSON.stringify([0, ids[1]]),
+      "[..." + JSON.stringify(ids) + "]",
+      "[" + JSON.stringify(ids[0]) + ' + "",' + JSON.stringify(ids[1]) + "]",
+    ]) {
+      const altered = replaceManifest(invalid);
+
+      expect(altered).not.toBe(factoryCode);
+      expect(parse(altered)).toBeUndefined();
+    }
+
+    const property = functionCreations[0]!.functionName;
+    const member = "[" + JSON.stringify(property) + "]";
+    const changedMember = factoryCode.replace(member, '["another"]');
+
+    expect(changedMember).not.toBe(factoryCode);
+    expect(parse(changedMember)).toBeUndefined();
   } finally {
     await session.dispose();
   }

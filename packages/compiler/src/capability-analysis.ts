@@ -1795,7 +1795,11 @@ export function readFinalManagedFunctionCreations(
         siteIdElements.some((item) => {
           const token = unwrap(item);
 
-          return token?.type !== "StringLiteral" || !validByteSpanInSource(bytes, astSpan(token));
+          return (
+            token?.type !== "Literal" ||
+            typeof token.value !== "string" ||
+            !validByteSpanInSource(bytes, astSpan(token))
+          );
         }) ||
         !Array.isArray(expectedManifestByPreservation.get(preservation)?.siteIds) ||
         siteIds.length !== expectedManifestByPreservation.get(preservation)!.siteIds.length ||
@@ -2020,7 +2024,9 @@ export function readFinalManagedFunctionCreations(
           return undefined;
 
         const member = callableArgument;
-        const holder = astRecord(member.object);
+        const object = astRecord(member.object);
+        const holder =
+          object?.type === "ParenthesizedExpression" ? astRecord(object.expression) : object;
         const properties = astArray(holder?.properties) ?? [];
         const property = astRecord(properties[0]);
         const propertyKey = staticPropertyName(property?.key);
