@@ -1198,7 +1198,7 @@ interface BuildConfig {
 
 const reviewedProfileBuildSources = [
   ["scripts/build-packages.ts", "bd4ad4dae3cc0eb1ef68d84e284211b4f8f3b254874c022596935c6019f04261"],
-  ["scripts/build-profiles.ts", "90553d37308d8cf6ac969ed41715e568583458e030e0456f16bc5d35680c3b42"],
+  ["scripts/build-profiles.ts", "9f3db46801e9d87c7b00f601f454eff95a002fc73a817eca89049a9daa821c42"],
   [
     "scripts/assertion-specialization.ts",
     "8f331c93f58a17104890324e3241d4bb129da5f4f9a02ad6801887070e94db12",
