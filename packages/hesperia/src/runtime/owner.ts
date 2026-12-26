@@ -235,15 +235,25 @@ export class Owner {
 
     if (this.parentOwner === parent) return;
 
-    if (this.parentOwner) {
-      const index = this.parentOwner.children.indexOf(this);
-
-      if (index >= 0) this.parentOwner.children.splice(index, 1);
-    }
+    this.unlinkFromParent();
 
     this.parentOwner = parent;
 
     parent.children.push(this);
+  }
+
+  private unlinkFromParent(): void {
+    const siblings = this.parentOwner?.children;
+
+    if (!siblings) return;
+
+    if (siblings[0] === this) siblings.shift();
+    else if (siblings[siblings.length - 1] === this) siblings.pop();
+    else {
+      const index = siblings.indexOf(this);
+
+      if (index >= 0) siblings.splice(index, 1);
+    }
   }
 
   /** Signal aborted immediately when teardown starts, with its cancellation reason. */
@@ -446,11 +456,7 @@ export class Owner {
 
     this.state = "destroyed";
 
-    if (this.parentOwner) {
-      const index = this.parentOwner.children.indexOf(this);
-
-      if (index >= 0) this.parentOwner.children.splice(index, 1);
-    }
+    this.unlinkFromParent();
   }
 }
 
