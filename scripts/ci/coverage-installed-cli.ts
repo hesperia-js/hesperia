@@ -43,6 +43,7 @@ interface CreatorCliAdapterInput {
   readonly args: readonly string[];
   readonly preload?: string;
   readonly env: Record<string, string | undefined>;
+  readonly stdin?: "inherit";
 }
 
 interface CreatorCaptureProfileSource {
@@ -1218,6 +1219,14 @@ function validateCreatorChildReceipt(
   }
 }
 
+export function creatorCliStdio(input: Pick<CreatorCliAdapterInput, "stdin">) {
+  return {
+    ...(input.stdin === "inherit" ? { stdin: input.stdin } : {}),
+    stdout: "pipe",
+    stderr: "pipe",
+  } as const;
+}
+
 export async function runCreatorCli(input: CreatorCliAdapterInput): Promise<{
   readonly exitCode: number;
   readonly stdout: string;
@@ -1309,8 +1318,7 @@ export async function runCreatorCli(input: CreatorCliAdapterInput): Promise<{
     const child = Bun.spawn(spawnArgs, {
       cwd: expectedCwd,
       env: childEnvironment,
-      stdout: "pipe",
-      stderr: "pipe",
+      ...creatorCliStdio(input),
     });
     const streamsPromise = Promise.allSettled([
       new Response(child.stdout).text(),

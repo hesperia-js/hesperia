@@ -15,6 +15,7 @@ import {
   inventoryCoverageSources,
   type CoverageArtifact,
 } from "../../scripts/ci/coverage-collector.ts";
+import { creatorCliStdio } from "../../scripts/ci/coverage-installed-cli.ts";
 
 interface CoverageRunSummary {
   readonly status: "completed" | "failed";
@@ -206,6 +207,16 @@ function lcovCount(record: string, name: "LH" | "FNH"): number {
 
   return match ? Number(match[1]) : 0;
 }
+
+test("Creator coverage inherits the wrapper input only when requested", () => {
+  const inherited = creatorCliStdio({ stdin: "inherit" });
+  const ordinary = creatorCliStdio({});
+
+  expect(Object.hasOwn(inherited, "stdin")).toBe(true);
+  expect(inherited).toStrictEqual({ stdin: "inherit", stdout: "pipe", stderr: "pipe" });
+  expect(Object.hasOwn(ordinary, "stdin")).toBe(false);
+  expect(ordinary).toStrictEqual({ stdout: "pipe", stderr: "pipe" });
+});
 
 test("coverage runner captures Creator engine hits separately in CLI children and the ordinary parent", () => {
   const result = runCoverageOwner(creatorOwnerPath);
