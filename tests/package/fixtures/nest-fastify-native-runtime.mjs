@@ -502,7 +502,11 @@ async function runHeldPageClose(captured, closeOwner) {
         accept: "text/html",
         [supplierControlHeader]: gate.origin,
       },
-    }).then(async (response) => ({ status: response.status, body: await response.text() }));
+    }).then(async (response) => ({
+      status: response.status,
+      body: await response.text(),
+      headers: response.headers,
+    }));
     void pagePromise.catch(() => undefined);
     reportPhase(closeOwner, "hold.wait");
     await waitWithin(gate.holdEntered, 10_000, "The real generated supplier hold");
@@ -563,6 +567,10 @@ async function runHeldPageClose(captured, closeOwner) {
 
     if (running.server.listening)
       throw new TypeError("Nest Fastify remained listening after its close operation");
+
+    assert.ok("headers" in page && page.headers instanceof Headers);
+    assert.equal(page.headers.get("x-route-control"), "retained");
+    assert.equal(page.headers.get("connection"), "close");
 
     return {
       pendingBeforeRelease,
@@ -751,6 +759,8 @@ async function run() {
     const frontendBody = await frontendResponse.text();
 
     reportPhase("request", "frontend-body.read");
+    assert.equal(frontendResponse.headers.get("x-route-control"), "retained");
+    assert.equal(frontendResponse.headers.get("connection"), "keep-alive");
 
     frontend = {
       status: frontendResponse.status,

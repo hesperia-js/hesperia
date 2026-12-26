@@ -58,6 +58,7 @@ export {
 } from "./checking.ts";
 /** @internal Capture actual browser module bindings from one active checking session. */
 export { captureBrowserModuleBindings } from "./checking.ts";
+export { createManagedRouteTableSource } from "./compatible-plan.ts";
 export type {
   BrowserModuleBindingsCapture,
   BrowserModuleBindingsCaptureResult,

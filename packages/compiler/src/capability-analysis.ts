@@ -1795,7 +1795,11 @@ export function readFinalManagedFunctionCreations(
         siteIdElements.some((item) => {
           const token = unwrap(item);
 
-          return token?.type !== "StringLiteral" || !validByteSpanInSource(bytes, astSpan(token));
+          return (
+            token?.type !== "Literal" ||
+            typeof token.value !== "string" ||
+            !validByteSpanInSource(bytes, astSpan(token))
+          );
         }) ||
         !Array.isArray(expectedManifestByPreservation.get(preservation)?.siteIds) ||
         siteIds.length !== expectedManifestByPreservation.get(preservation)!.siteIds.length ||
@@ -1977,6 +1981,8 @@ export function readFinalManagedFunctionCreations(
     };
     const creationEvidence: FinalManagedFunctionCreationEvidence[] = [];
     const callById = new Map<string, AstRecord>();
+    const helperContexts = new Map<AstRecord, ActualManifestContext>();
+    const ownerPreludes = new Map<AstRecord, ActualManifestContext>();
 
     for (const call of helperCalls) {
       const args = argumentExpressions(call);
@@ -2020,7 +2026,9 @@ export function readFinalManagedFunctionCreations(
           return undefined;
 
         const member = callableArgument;
-        const holder = astRecord(member.object);
+        const object = astRecord(member.object);
+        const holder =
+          object?.type === "ParenthesizedExpression" ? astRecord(object.expression) : object;
         const properties = astArray(holder?.properties) ?? [];
         const property = astRecord(properties[0]);
         const propertyKey = staticPropertyName(property?.key);
@@ -2108,7 +2116,32 @@ export function readFinalManagedFunctionCreations(
 
           if (declarations.length !== 1) return undefined;
           const declarationIndex = statements.indexOf(declarations[0]!);
-          const prologueEnd = directiveCount(statements);
+          let prologueEnd = directiveCount(statements);
+
+          if (expected.ownerKind === "owner-local" && expected.ownerName && block) {
+            const scope = ownerLocalScope(call, context, expected.ownerName);
+
+            if (scope && scope.body === block) {
+              const first = statements[0];
+              const bindings = astArray(first?.declarations);
+              const binding = astRecord(bindings?.[0]);
+
+              if (
+                first?.type !== "VariableDeclaration" ||
+                first.kind !== "const" ||
+                bindings?.length !== 1 ||
+                binding?.type !== "VariableDeclarator" ||
+                astIdentifierName(binding.id) !== expected.ownerName ||
+                !isOwnerRead(binding.init, context.environmentName, context.preservation) ||
+                bindingHasName(scope.id, context.environmentName) ||
+                bindingHasName(scope.params, context.environmentName)
+              )
+                return undefined;
+
+              ownerPreludes.set(scope, context);
+              prologueEnd = 1;
+            }
+          }
 
           if (
             statementIndex < prologueEnd ||
@@ -2216,6 +2249,13 @@ export function readFinalManagedFunctionCreations(
       )
         return undefined;
 
+      if (
+        expected.role === "compatible-helper" &&
+        expected.ownerKind === "environment-read" &&
+        expected.callableKind === "binding"
+      )
+        helperContexts.set(functionNode, context);
+
       creationEvidence.push(
         Object.freeze({
           siteId: expected.siteId,
@@ -2225,6 +2265,10 @@ export function readFinalManagedFunctionCreations(
           functionSpan,
         }),
       );
+    }
+
+    for (const [scope, context] of ownerPreludes) {
+      if (helperContexts.get(scope) !== context) return undefined;
     }
 
     return Object.freeze({
@@ -4925,6 +4969,7 @@ interface BindingEntry {
 }
 
 interface ModuleInfo extends ModuleSnapshot {
+  readonly absoluteKey: string | undefined;
   readonly sourceError: CompilerDiagnostic | undefined;
   readonly bindingKeys: readonly CapabilityBindingKey[];
   readonly constants: ReadonlyMap<string, CanonicalExpression>;
@@ -4932,6 +4977,10 @@ interface ModuleInfo extends ModuleSnapshot {
   readonly exports: ReadonlyMap<string, string>;
   readonly reexports: Map<string, ExportReference>;
   readonly starExports: ExportReference[];
+}
+
+function modulePathKey(module: ModuleInfo): string {
+  return module.absoluteKey ?? key(module.filename);
 }
 
 interface ExportReference {
@@ -10462,40 +10511,48 @@ function uniqueObjectProperty(object: AstRecord, wanted: string): unknown | unde
   return values.length === 1 ? values[0] : undefined;
 }
 
+interface ManagedBootstrapOwner {
+  readonly source: CapturedModuleSource;
+  readonly fn: AstRecord;
+  readonly program: AstRecord;
+}
+
 function findManagedSourceSite(
   snapshot: BrowserCompilationResolutionSnapshot,
   bootstrapEdge: Extract<ModuleResolutionEdge, { readonly outcome: "resolved" }>,
   runtimeEdge: Extract<ModuleResolutionEdge, { readonly outcome: "resolved" }>,
 ): ManagedSourceSite | undefined {
   const sourceByPath = new Map(snapshot.sources.map((source) => [key(source.filename), source]));
+  const dependencies = new Map<string, string[]>();
+
+  for (const edge of snapshot.edges) {
+    if (edge.outcome !== "resolved") continue;
+
+    const target = key(edge.resolvedFilename);
+
+    if (!sourceByPath.has(target)) continue;
+
+    const origin = key(edge.from);
+    const targets = dependencies.get(origin);
+
+    if (targets) targets.push(target);
+    else dependencies.set(origin, [target]);
+  }
+
   const closure = (entry: string): Set<string> => {
-    const queue = [entry];
-    const seen = new Set<string>();
+    const seen = new Set([key(entry)]);
 
-    while (queue.length > 0) {
-      const filename = queue.shift()!;
-      const identity = key(filename);
-
-      if (seen.has(identity)) continue;
-      seen.add(identity);
-
-      for (const edge of snapshot.edges)
-        if (
-          key(edge.from) === identity &&
-          edge.outcome === "resolved" &&
-          sourceByPath.has(key(edge.resolvedFilename))
-        )
-          queue.push(edge.resolvedFilename);
-    }
+    for (const identity of seen)
+      for (const target of dependencies.get(identity) ?? []) seen.add(target);
 
     return seen;
   };
   const bootstrapClosure = closure(bootstrapEdge.resolvedFilename);
   const runtimeClosure = closure(runtimeEdge.resolvedFilename);
-  const sharedClosure = new Set([...bootstrapClosure].filter((item) => runtimeClosure.has(item)));
+  const bootstrapOwners: ManagedBootstrapOwner[] = [];
   const sites: ManagedSourceSite[] = [];
 
-  for (const identity of sharedClosure) {
+  const readBootstrapModule = (identity: string) => {
     const source = sourceByPath.get(identity);
 
     if (!source) return undefined;
@@ -10503,7 +10560,21 @@ function findManagedSourceSite(
 
     if (parsed.diagnostics.length > 0) return undefined;
 
-    walkAst(parsed.program, (node) => {
+    for (const fn of namedFunctionDeclarations(parsed.program, "bootstrapDevelopmentApplication"))
+      bootstrapOwners.push({ source, fn, program: parsed.program });
+
+    return { source, program: parsed.program };
+  };
+
+  for (const identity of bootstrapClosure) {
+    if (!runtimeClosure.has(identity)) continue;
+
+    const entry = readBootstrapModule(identity);
+
+    if (!entry) return undefined;
+    const { source, program } = entry;
+
+    walkAst(program, (node) => {
       if (node.type !== "ImportExpression") return;
       if (astString(astRecord(node.source)?.value) !== undefined) return;
       const span = astSpan(node);
@@ -10526,9 +10597,15 @@ function findManagedSourceSite(
 
   if (sites.length !== 1) return undefined;
 
-  const site = sites[0]!;
+  for (const identity of bootstrapClosure)
+    if (!runtimeClosure.has(identity) && !readBootstrapModule(identity)) return undefined;
 
-  return verifyManagedOperationFlow(snapshot, sourceByPath, bootstrapClosure, bootstrapEdge, site)
+  if (bootstrapOwners.length !== 1) return undefined;
+
+  const site = sites[0]!;
+  const owner = bootstrapOwners[0]!;
+
+  return verifyManagedOperationFlow(snapshot, sourceByPath, owner, bootstrapEdge, site)
     ? Object.freeze(site)
     : undefined;
 }
@@ -12345,37 +12422,18 @@ function verifiedLoaderArgument(
 function verifyManagedOperationFlow(
   snapshot: BrowserCompilationResolutionSnapshot,
   sourceByPath: ReadonlyMap<string, CapturedModuleSource>,
-  bootstrapClosure: ReadonlySet<string>,
+  owner: ManagedBootstrapOwner,
   bootstrapEdge: Extract<ModuleResolutionEdge, { readonly outcome: "resolved" }>,
   site: ManagedSourceSite,
 ): boolean {
   const packageRoot = dirname(bootstrapEdge.resolvedFilename);
-  const bootstrapOwners: {
-    readonly source: CapturedModuleSource;
-    readonly fn: AstRecord;
-    readonly program: AstRecord;
-  }[] = [];
-
-  for (const identity of bootstrapClosure) {
-    const source = sourceByPath.get(identity);
-
-    if (!source) return false;
-    const parsed = parseManagedProgram(source.filename, source.source);
-
-    if (parsed.diagnostics.length > 0) return false;
-
-    for (const fn of namedFunctionDeclarations(parsed.program, "bootstrapDevelopmentApplication"))
-      bootstrapOwners.push({ source, fn, program: parsed.program });
-  }
 
   if (
-    bootstrapOwners.length !== 1 ||
-    key(bootstrapOwners[0]!.source.filename) !== key(site.filename) ||
-    !filenameInsidePackage(bootstrapOwners[0]!.source.filename, packageRoot)
+    key(owner.source.filename) !== key(site.filename) ||
+    !filenameInsidePackage(owner.source.filename, packageRoot)
   )
     return false;
 
-  const owner = bootstrapOwners[0]!;
   const bootstrapBody = astRecord(owner.fn.body);
   const bootstrapStatements = directStatements(owner.fn.body);
   const windowName = functionParameterName(owner.fn, 0);
@@ -15486,7 +15544,8 @@ class SourceTable {
 
     if (!source) return undefined;
 
-    const sourceKey = key(resolvePath(this.#root, source.filename));
+    const resolvedFilename = resolvePath(this.#root, source.filename);
+    const sourceKey = key(resolvedFilename);
     const existing = this.#snapshots.get(sourceKey);
 
     if (existing) return existing;
@@ -15511,6 +15570,7 @@ class SourceTable {
     const exports = new Map<string, string>();
     const info: ModuleInfo = {
       ...snapshot,
+      absoluteKey: snapshot.filename === resolvedFilename ? sourceKey : undefined,
       sourceError: analysis.result.diagnostics.find((item) => item.severity === "error"),
       bindingKeys: [...bindingKeys.values()],
       bindings,
@@ -15660,7 +15720,7 @@ class ClosureAnalysis {
       } else collectStatementReferences(entry.statement, references, entry.module);
 
       for (const value of this.#assignedValues.get(
-        `${key(entry.module.filename)}#${pending.bindingId}`,
+        `${modulePathKey(entry.module)}#${pending.bindingId}`,
       ) ?? [])
         collectExpression(value, references, entry.module);
 
@@ -15670,7 +15730,7 @@ class ClosureAnalysis {
   }
 
   private enqueue(module: ModuleInfo, bindingId: string, path: readonly string[]): void {
-    const item = `${key(module.filename)}#${bindingId}`;
+    const item = `${modulePathKey(module)}#${bindingId}`;
 
     if (this.#queued.has(item)) return;
 
@@ -15680,7 +15740,7 @@ class ClosureAnalysis {
   }
 
   private checkModuleEvaluation(module: ModuleInfo, path: readonly string[]): void {
-    const moduleKey = key(module.filename);
+    const moduleKey = modulePathKey(module);
 
     if (this.#checkedModules.has(moduleKey)) return;
 
@@ -15808,7 +15868,7 @@ class ClosureAnalysis {
   }
 
   private checkAuthoredEnvImports(module: ModuleInfo, path: readonly string[]): void {
-    const identity = key(module.filename);
+    const identity = modulePathKey(module);
 
     if (this.#checkedAuthoredImports.has(identity)) return;
 
@@ -15855,7 +15915,7 @@ class ClosureAnalysis {
         if (
           mapped &&
           this.#managedSite &&
-          key(module.filename) === key(this.#managedSite.managedSourceFilename) &&
+          modulePathKey(module) === key(this.#managedSite.managedSourceFilename) &&
           digestText(module.source) === this.#managedSite.managedSourceDigest &&
           mapped.start === this.#managedSite.managedSourceSpan.start &&
           mapped.end === this.#managedSite.managedSourceSpan.end
@@ -15896,7 +15956,7 @@ class ClosureAnalysis {
       : reference.assignedValue;
 
     if (assignedValue && reference.id && module.bindings.has(reference.id)) {
-      const bindingKey = `${key(module.filename)}#${reference.id}`;
+      const bindingKey = `${modulePathKey(module)}#${reference.id}`;
       const values = this.#assignedValues.get(bindingKey) ?? [];
 
       values.push(assignedValue);
@@ -16105,7 +16165,7 @@ class ClosureAnalysis {
   }
 
   private enqueueNamespace(module: ModuleInfo, path: readonly string[]): void {
-    const moduleKey = key(module.filename);
+    const moduleKey = modulePathKey(module);
 
     if (this.#checkedNamespaces.has(moduleKey)) return;
 
@@ -16167,7 +16227,7 @@ class ClosureAnalysis {
     path: readonly string[],
     seen: ReadonlySet<string>,
   ): ResolvedExport[] | undefined {
-    const token = `${key(module.filename)}#${name}`;
+    const token = `${modulePathKey(module)}#${name}`;
 
     if (seen.has(token)) return [];
 
@@ -16232,7 +16292,7 @@ class ClosureAnalysis {
       if (!targets) return undefined;
 
       for (const target of targets)
-        found.set(`${key(target.module.filename)}#${target.bindingId ?? "*"}`, target);
+        found.set(`${modulePathKey(target.module)}#${target.bindingId ?? "*"}`, target);
     }
 
     return [...found.values()];
@@ -16243,7 +16303,7 @@ class ClosureAnalysis {
     path: readonly string[],
     seen = new Set<string>(),
   ): Set<string> {
-    const moduleKey = key(module.filename);
+    const moduleKey = modulePathKey(module);
 
     if (seen.has(moduleKey)) return new Set();
 

@@ -122,7 +122,7 @@ export interface NodeHttpAttachment {
     incoming: IncomingMessage,
     outgoing: ServerResponse,
     next: (cause?: unknown) => void,
-    onClaim?: () => void,
+    onClaim?: () => "close" | void,
   ): void;
   /** Run the actual framework invocation under this server's recorded raw pair. */
   runFetch(
@@ -151,7 +151,7 @@ type NodeHttpRequestHandler = (
   incoming: IncomingMessage,
   outgoing: ServerResponse,
   next: (cause?: unknown) => void,
-  onClaim?: () => void,
+  onClaim?: () => "close" | void,
 ) => void;
 
 interface AttachedNodeHttpHost {
@@ -497,11 +497,12 @@ function createNodeHostServerInternal(
         }
 
         const body = use.enrollResponseBody(response);
+        let closeAfterResponse = false;
 
         if (onClaim) {
           try {
             state.forwarded = true;
-            onClaim();
+            closeAfterResponse = onClaim() === "close";
           } catch (cause) {
             if (body !== null)
               try {
@@ -527,6 +528,7 @@ function createNodeHostServerInternal(
           state.incomingRequestBody,
           () => cleanupNodeFrameworkIncoming(state),
           state.outgoingClosed,
+          closeAfterResponse,
         );
       });
 
@@ -1508,6 +1510,7 @@ async function writeResponse(
   incomingRequestBody: Request["body"] | undefined,
   cleanupIncoming: () => Promise<void>,
   outgoingClosed: Promise<void>,
+  closeAfterResponse = false,
 ): Promise<void> {
   const status = nativeApply(nativeResponseStatusGetter, response, []) as number;
   const statusText = nativeApply(nativeResponseStatusTextGetter, response, []) as string;
@@ -1543,7 +1546,7 @@ async function writeResponse(
       if (statusText) outgoing.statusMessage = statusText;
       writeResponseHeaders(outgoing, headers);
 
-      if (mustCloseIncoming(incoming, incomingRequestBody))
+      if (closeAfterResponse || mustCloseIncoming(incoming, incomingRequestBody))
         outgoing.setHeader("connection", "close");
 
       outgoing.writeHead(status);

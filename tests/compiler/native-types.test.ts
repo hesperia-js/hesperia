@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
 import { resolve } from "node:path";
+import { compareNativeMarkupEvidence } from "hesperia/runtime";
+import { checkedNativeMarkupJoinForEmission } from "../../packages/compiler/src/compatible-plan.ts";
 import { checkProjectModules, openCheckingProject } from "../../packages/compiler/src/checking.ts";
 import {
   compile,
@@ -11,8 +13,10 @@ import {
   issuedNativeMarkupContextEvidence,
   issuedProjectTypingEvidence,
   readBrowserCompilationResolution,
+  registerMappedProjectCompilation,
   requestTypingEvidenceCapture,
 } from "../../packages/compiler/src/typing-inputs.ts";
+import { normalizeFilename } from "../../packages/compiler/src/utils.ts";
 import { ModuleResolver } from "../../packages/compiler/src/module-resolution.ts";
 
 const nativeContextRoot = resolve(import.meta.dir, "../..");
@@ -130,6 +134,233 @@ test("joins static table lowering to its authored checked native sites", async (
       .sort((left, right) => left - right),
   ).toStrictEqual([pageSource.indexOf("<td>first"), pageSource.indexOf("<td>second")]);
   expect(cells[0]!.propsType).toStrictEqual(cells[1]!.propsType);
+  expect(capture.context.rows.map((row) => row.contextualQuery?.projectionIndex)).toStrictEqual([
+    0, 1, 2, 3,
+  ]);
+
+  const firstUnknown = capture.context.rows.find((row) => row.propsType.kind === "unproved");
+  const typing = issuedProjectTypingEvidence(compilation);
+
+  if (!typing) throw new Error("Missing table typing evidence");
+
+  const query = cells[0]!.contextualQuery;
+  const otherQuery = cells[1]!.contextualQuery;
+
+  if (!query || !otherQuery) throw new Error("Missing checked table cell queries");
+
+  expect(query.projectionIndex).not.toBe(otherQuery.projectionIndex);
+  expect(query.helper).toBe(otherQuery.helper);
+
+  const { helper } = query;
+  const helperFilename = normalizeFilename(resolve(nativeContextRoot, ".hesperia", "jsx.d.ts"));
+  const declarations = typing.environment.sourceFiles.filter(
+    (file) => normalizeFilename(file.filename) === helperFilename,
+  );
+
+  expect(declarations).toHaveLength(1);
+  expect(helper.filename).toBe(helperFilename);
+  expect(helper.sourceDigest).toBe(declarations[0]!.digest);
+
+  const { source } = declarations[0]!;
+  const { declarationSpan, propsParameterSpan } = helper;
+
+  expect(source.slice(declarationSpan.start, declarationSpan.end)).toStartWith(
+    "function __hesperia_element<",
+  );
+  expect(source.slice(propsParameterSpan.start, propsParameterSpan.end)).toStartWith(
+    "props: HesperiaNativeAttributes<",
+  );
+
+  for (const cell of cells) {
+    const projection =
+      capture.context.viewCapture.projections[cell.contextualQuery!.projectionIndex];
+
+    expect(projection).toBe(cell.projection);
+    expect(
+      capture.context.view.source.slice(
+        cell.projection.generatedCallSpan.start,
+        cell.projection.generatedCallSpan.end,
+      ),
+    ).toStartWith('__hesperia_element<"td"');
+  }
+
+  expect(Reflect.set(query, "projectionIndex", otherQuery.projectionIndex)).toBe(false);
+  expect(issuedNativeMarkupContextEvidence(compilation)?.includes(capture)).toBe(true);
+  expect(typing.unavailableTypeLocations.includes("native-markup-context")).toBe(
+    firstUnknown !== undefined,
+  );
+  expect(compareNativeMarkupEvidence(nativeMarkup, nativeMarkup).kind).toBe(
+    firstUnknown ? "unproved" : "same",
+  );
+
+  const mapped = {
+    ...compilation,
+    checking: {
+      ...compilation.checking,
+      modules: compilation.checking.modules.map((module) => ({
+        ...module,
+        diagnostics: [...module.diagnostics],
+      })),
+    },
+    modules: new Map(
+      [...compilation.modules].map(
+        ([filename, result]) =>
+          [filename, { ...result, diagnostics: [...result.diagnostics] }] as const,
+      ),
+    ),
+  };
+
+  expect(registerMappedProjectCompilation(compilation, mapped)).toBe(true);
+
+  const mappedPage = issuedNativeMarkupContextEvidence(mapped)?.find(
+    (item) => item.filename === nativeContextPageFilename,
+  );
+
+  expect(mappedPage?.context).toBe(capture.context);
+  expect(mappedPage?.result === mapped.modules.get(nativeContextPageFilename)).toBe(true);
+
+  const [original, other] = nativeMarkup.entries;
+
+  if (!original || !other) throw new Error("Missing distinct table operations");
+
+  expect(Reflect.set(original, "operation", other.operation)).toBe(true);
+  expect(issuedNativeMarkupContextEvidence(compilation)).toBeUndefined();
+  expect(issuedNativeMarkupContextEvidence(mapped)).toBeUndefined();
+});
+
+test("refuses native markup evidence when an ambient overload augments the checked helper", async () => {
+  const pageSource = nativeContextPageSource.replace("return null;", "return <main />;");
+  const session = await openCheckingProject(
+    [
+      { filename: nativeContextPageFilename, source: pageSource },
+      { filename: nativeContextSupportFilename, source: "export const supportValue = 1;" },
+    ],
+    requestTypingEvidenceCapture({
+      root: nativeContextRoot,
+      additionalFiles: [
+        {
+          filename: resolve(nativeContextRoot, "ambient-helper.d.ts"),
+          source: "export {};\ndeclare global { function __hesperia_element(): never; }\n",
+        },
+      ],
+    }),
+  );
+
+  try {
+    const compilation = emitCheckingSession(session, {
+      compatibleByModule: nativeContextCompatibleByModule,
+    });
+
+    expectNativeContextOutputs(compilation);
+
+    const markup =
+      compilation.modules.get(nativeContextPageFilename)?.compatible?.facts.components[0]
+        ?.nativeMarkup;
+
+    if (markup?.kind !== "sites") throw new Error("Missing rendered markup site");
+
+    expect(markup.entries.map((site) => site.valueType)).toStrictEqual([
+      { kind: "unproved", reason: "unsupported-anchor" },
+    ]);
+    expect(issuedProjectTypingEvidence(compilation)?.unavailableTypeLocations).toContain(
+      "native-markup-context",
+    );
+    expect(issuedNativeMarkupContextEvidence(compilation)).toBeUndefined();
+  } finally {
+    await session.dispose();
+  }
+});
+
+test("joins authored JSX ranges across erased types, repeated tags and events", async () => {
+  const pageSource = [
+    'import { type Component } from "hesperia";',
+    'import * as client from "hesperia/client";',
+    "export function Page(_props: Component.Props<{ label: string }>) {",
+    "  const count = client.state(0);",
+    "  const input = client.unsafeBind<HTMLInputElement>();",
+    '  return <main><span id="first">one</span><span id="second">two</span><input bind={input} /><button id="count" on:click={() => count.update(value => value + 1)}>{count()}</button></main>;',
+    "}",
+  ].join("\r\n");
+  const session = await openCheckingProject(
+    [
+      { filename: nativeContextPageFilename, source: pageSource },
+      { filename: nativeContextSupportFilename, source: "export const supportValue = 1;" },
+    ],
+    requestTypingEvidenceCapture({ root: nativeContextRoot }),
+  );
+
+  try {
+    const compilation = emitCheckingSession(session, {
+      compatibleByModule: nativeContextCompatibleByModule,
+    });
+
+    expectNativeContextOutputs(compilation);
+
+    const nativeMarkup =
+      compilation.modules.get(nativeContextPageFilename)?.compatible?.facts.components[0]
+        ?.nativeMarkup;
+
+    expect(nativeMarkup?.kind).toBe("sites");
+
+    if (nativeMarkup?.kind !== "sites") throw new Error("Missing checked markup sites");
+
+    expect(nativeMarkup.entries).toHaveLength(5);
+    expect(new Set(nativeMarkup.entries.map(({ operation }) => operation)).size).toBe(5);
+
+    const result = compilation.modules.get(nativeContextPageFilename);
+
+    if (!result?.renderPlan) throw new Error("Missing markup render plan");
+
+    const join = checkedNativeMarkupJoinForEmission(result.ir, result.renderPlan);
+
+    if (!join) throw new Error("Missing checked markup join");
+
+    expect(join.rows.filter((row) => row.joined)).toHaveLength(5);
+    expect(checkedNativeMarkupJoinForEmission(result.ir, { ...result.renderPlan })).toBeUndefined();
+    expect(checkedNativeMarkupJoinForEmission({ ...result.ir }, result.renderPlan)).toBeUndefined();
+
+    const source = ({ start, end }: { start: number; end: number }) => pageSource.slice(start, end);
+    const rows = join.context.rows.map(({ projection }) => projection);
+
+    expect(rows.map((row) => source(row.authoredElementSpan))).toStrictEqual([
+      '<span id="first">one</span>',
+      '<span id="second">two</span>',
+      "<input bind={input} />",
+      '<button id="count" on:click={() => count.update(value => value + 1)}>{count()}</button>',
+      pageSource.slice(pageSource.indexOf("<main>"), pageSource.indexOf("</main>") + 7),
+    ]);
+    expect(
+      rows.flatMap((row) => row.properties.map((property) => source(property.authoredSpan))),
+    ).toStrictEqual([
+      'id="first"',
+      'id="second"',
+      "bind={input}",
+      'id="count"',
+      "on:click={() => count.update(value => value + 1)}",
+    ]);
+
+    const capture = issuedNativeMarkupContextEvidence(compilation)?.find(
+      (item) => item.filename === nativeContextPageFilename,
+    );
+
+    if (capture?.kind !== "compatible") throw new Error("Missing checked markup context");
+
+    expect(capture.context).toBe(join.context);
+
+    for (const row of join.rows) {
+      const site = nativeMarkup.entries.find(
+        (entry) => entry.operation === row.element?.occurrence,
+      );
+
+      expect(site?.valueType).toMatchObject(
+        row.row.propsType.kind === "unproved"
+          ? { kind: "unproved", reason: row.row.propsType.reason }
+          : { kind: "structural", digest: row.row.propsType.digest },
+      );
+    }
+  } finally {
+    await session.dispose();
+  }
 });
 
 test("does not issue native context without the requested checking capture", async () => {

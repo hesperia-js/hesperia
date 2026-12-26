@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { analyzeBrowserCapabilities, compile } from "../../packages/compiler/src/index.ts";
+import { readFinalManagedFunctionCreations } from "../../packages/compiler/src/capability-analysis.ts";
 import { compatibleStateSiteCapture } from "../../packages/compiler/src/compatible-state-sites.ts";
 import { ModuleResolver } from "../../packages/compiler/src/module-resolution.ts";
 import {
@@ -1779,6 +1780,99 @@ export default function Page() {
   }
 }, 180_000);
 
+test("managed app factories retain the exact ordered callable sites in their emitted manifest", async () => {
+  const root = resolve(import.meta.dir, "../tooling/fixtures/applications/development-browser");
+  const filename = join(root, "app.tsx");
+  const source = await Bun.file(filename).text();
+  const session = await openCheckingProject(
+    [{ filename, source }],
+    requestTypingEvidenceCapture({ root, browserTarget: true, documentShell: true }),
+  );
+
+  try {
+    expect(session.result.diagnostics).toStrictEqual([]);
+
+    const analysis = session.analyses.get(filename);
+
+    if (!analysis) throw new Error("The managed app has no original checked analysis");
+
+    const assetAttemptId = "11111111-1111-4111-8111-111111111111";
+    const result = emitAnalysis(analysis, {
+      filename,
+      documentShell: true,
+      browserTarget: true,
+      assetAttemptId,
+      compatible: { identity: "managed-app", revision: "candidate-1" },
+    });
+
+    expect(result.diagnostics).toStrictEqual([]);
+
+    const evidence = readEmittedManagedFunctionCreationReferences(analysis, result, assetAttemptId);
+
+    expect(evidence?.kind).toBe("complete");
+
+    if (evidence?.kind !== "complete") throw new Error("Missing managed app creation evidence");
+
+    const { factoryCode, functionCreations, functionCreationManifests } = evidence;
+
+    if (!result.compatible) throw new Error("Missing compatible factory output");
+
+    expect(factoryCode).toBe(result.compatible.factoryCode);
+    expect(functionCreationManifests).toHaveLength(1);
+    expect(functionCreations).toHaveLength(2);
+
+    const manifest = functionCreationManifests[0]!;
+    const ids = functionCreations.map((site) => site.siteId);
+    const bytes = Buffer.from(factoryCode);
+    const read = (span: { start: number; end: number }) =>
+      JSON.parse(bytes.subarray(span.start, span.end).toString("utf8"));
+    const parse = (text: string) =>
+      readFinalManagedFunctionCreations(
+        filename,
+        text,
+        evidence.factoryName,
+        evidence.factoryPortName,
+        functionCreations,
+        functionCreationManifests,
+      );
+
+    expect(new Set(ids).size).toBe(2);
+    expect(manifest.siteIds).toStrictEqual(ids);
+    expect(manifest.emittedSiteIdTokenSpans.map(read)).toStrictEqual(ids);
+    expect(functionCreations.map((site) => read(site.emittedSiteIdTokenSpan))).toStrictEqual(ids);
+    expect(parse(factoryCode)?.creations.map((site) => site.siteId)).toStrictEqual(ids);
+
+    const { start, end } = manifest.siteIdsSpan;
+    const replaceManifest = (replacement: string) =>
+      bytes.subarray(0, start).toString("utf8") +
+      replacement +
+      bytes.subarray(end).toString("utf8");
+
+    for (const invalid of [
+      JSON.stringify(ids.slice(1)),
+      JSON.stringify([...ids].reverse()),
+      JSON.stringify([ids[0], ids[0]]),
+      JSON.stringify([0, ids[1]]),
+      "[..." + JSON.stringify(ids) + "]",
+      "[" + JSON.stringify(ids[0]) + ' + "",' + JSON.stringify(ids[1]) + "]",
+    ]) {
+      const altered = replaceManifest(invalid);
+
+      expect(altered).not.toBe(factoryCode);
+      expect(parse(altered)).toBeUndefined();
+    }
+
+    const property = functionCreations[0]!.functionName;
+    const member = "[" + JSON.stringify(property) + "]";
+    const changedMember = factoryCode.replace(member, '["another"]');
+
+    expect(changedMember).not.toBe(factoryCode);
+    expect(parse(changedMember)).toBeUndefined();
+  } finally {
+    await session.dispose();
+  }
+}, 180_000);
+
 test("managed emission with unproved state facts exposes no factory use shape", async () => {
   const filename = resolve("managed-unproved-state.tsx");
   const source = `import { state } from "hesperia/client";
@@ -1878,6 +1972,230 @@ export default function Page(receiver: typeof framework) {
       kind: "structural",
       shape: { kind: "primitive", name: "string" },
     });
+  } finally {
+    await session.dispose();
+  }
+}, 180_000);
+
+test("ordinary callbacks retain creation evidence while native import callers require an identity", async () => {
+  const root = resolve(import.meta.dir, "../tooling/fixtures/applications/development-browser");
+  const part = "export const part = 1;";
+  const load = 'async function loadPart() { return await import("./part.ts"); }';
+  const pages = {
+    counter: `import * as client from "hesperia/client";
+export default function Page() {
+  const count = client.state(0);
+  return <button on:click={() => count.update(value => value + 1)}>{count()}</button>;
+}`,
+    effect: `import * as client from "hesperia/client";
+export default function Page() {
+  const log = client.state("");
+  client.effect(() => {
+    log.update(value => value + "setup");
+    return () => log.update(value => value + "cleanup");
+  });
+  return <output>{log()}</output>;
+}`,
+    namedEffect: `import * as client from "hesperia/client";
+export default function Page() {
+  client.effect(function listen() {});
+  return <main />;
+}`,
+    retained: `import * as client from "hesperia/client";
+export default function Page() {
+  const count = client.state(0);
+  function retainedIncrement() {
+    [0].join();
+    function localSentinel() {}
+    count.update(value => value + 5);
+  }
+  const retainedHandler = retainedIncrement;
+  return <button on:click={retainedHandler}>{count()}</button>;
+}`,
+    sibling: `${load}
+export default function Page() { return <button on:click={() => 1}>Click</button>; }`,
+    direct:
+      'export default function Page() { return <button on:click={() => import("./part.ts")}>Click</button>; }',
+    indirect: `${load}
+export default function Page() { return <button on:click={() => loadPart()}>Click</button>; }`,
+  };
+  const modules = Object.entries(pages).map(([name, source]) => ({
+    name,
+    filename: join(root, `callback-${name}.tsx`),
+    source,
+  }));
+  const session = await openCheckingProject(
+    [
+      ...modules.map(({ filename, source }) => ({ filename, source })),
+      { filename: join(root, "part.ts"), source: part },
+    ],
+    requestTypingEvidenceCapture({ root, browserTarget: true }),
+  );
+
+  try {
+    expect(session.result.diagnostics).toStrictEqual([]);
+
+    const dependencies = { "./part.ts": new Bun.CryptoHasher("sha256").update(part).digest("hex") };
+
+    for (const { filename, name } of modules) {
+      const analysis = session.analyses.get(filename);
+
+      if (!analysis) throw new Error(`Missing checked callback fixture ${name}`);
+
+      const assetAttemptId = crypto.randomUUID();
+      const result = emitAnalysis(analysis, {
+        filename,
+        browserTarget: true,
+        assetAttemptId,
+        compatible: { identity: name, revision: "callback", dependencies },
+      });
+      const reference = readEmittedAnalysisReferenceSource(analysis, result);
+      const shape = reference?.useShape;
+      const evidence = readEmittedManagedFunctionCreationReferences(
+        analysis,
+        result,
+        assetAttemptId,
+      );
+
+      expect(result.diagnostics).toStrictEqual([]);
+      expect(result.compatible?.facts.evaluationSafe).toBe(true);
+
+      if (name === "direct" || name === "indirect") {
+        expect(shape?.complete).toBe(false);
+        expect(shape?.unprovedReasons).toContain(
+          "A native-use callable has no immutable generated function identity.",
+        );
+        expect(evidence?.kind).toBe("unproved");
+        continue;
+      }
+
+      expect(shape?.complete).toBe(true);
+      expect(shape?.nativeSites).toHaveLength(name === "sibling" ? 1 : 0);
+      expect(evidence?.kind).toBe("complete");
+
+      if (evidence?.kind !== "complete")
+        throw new Error(`Missing emitted callback evidence for ${name}`);
+
+      const final = readFinalManagedFunctionCreations(
+        filename,
+        evidence.factoryCode,
+        evidence.factoryName,
+        evidence.factoryPortName,
+        evidence.functionCreations,
+        evidence.functionCreationManifests,
+      );
+      const ids = evidence.functionCreations.map((site) => site.siteId);
+
+      if (name === "counter") {
+        const callbacks = evidence.functionCreations.filter(
+          (site) => site.role === "component-inline",
+        );
+        const sources = callbacks.map(({ sourceSpan }) =>
+          reference?.normalizedSource.slice(sourceSpan.start, sourceSpan.end),
+        );
+
+        expect(sources).toContain("() => count.update((value) => value + 1)");
+        expect(sources).toContain("(value) => value + 1");
+        expect(new Set(callbacks.map((site) => site.siteId)).size).toBe(callbacks.length);
+        expect(new Set(callbacks.map((site) => site.componentPreservation)).size).toBe(1);
+      }
+
+      if (name === "effect" || name === "namedEffect") {
+        const callback = name === "effect" ? "() => {" : "function listen()";
+        const roles = evidence.functionCreations
+          .filter(({ sourceSpan }) =>
+            reference?.normalizedSource
+              .slice(sourceSpan.start, sourceSpan.end)
+              .startsWith(callback),
+          )
+          .map((site) => site.role);
+
+        expect(roles.toSorted()).toStrictEqual(["component-inline", "rebind-result"]);
+        expect(new Set(ids).size).toBe(ids.length);
+
+        if (name === "effect") {
+          for (const prefix of [
+            "() => log.update",
+            '(value) => value + "setup"',
+            '(value) => value + "cleanup"',
+          ]) {
+            const nested = evidence.functionCreations.filter(({ sourceSpan }) =>
+              reference?.normalizedSource
+                .slice(sourceSpan.start, sourceSpan.end)
+                .startsWith(prefix),
+            );
+
+            expect(nested.map((site) => site.role).toSorted()).toStrictEqual([
+              "component-inline",
+              "rebind-result",
+            ]);
+          }
+        }
+      }
+
+      if (name === "retained") {
+        const helper = evidence.functionCreations.find((site) => site.role === "compatible-helper");
+        const nested = evidence.functionCreations.find(
+          (site) => site.placement === "post-declaration" && site.ownerKind === "owner-local",
+        );
+
+        if (!helper || !nested) throw new Error("Missing regenerated helper or local declaration");
+
+        const bytes = Buffer.from(evidence.factoryCode);
+        const start = helper.emittedFunctionSpan.start;
+        const end = nested.emittedOperationSpan.start;
+        const prefix = bytes.subarray(start, end).toString();
+        const owner = prefix
+          .slice(prefix.indexOf("{") + 1)
+          .trim()
+          .replace(/;$/u, "");
+        const parse = (text: string) =>
+          readFinalManagedFunctionCreations(
+            filename,
+            text,
+            evidence.factoryName,
+            evidence.factoryPortName,
+            evidence.functionCreations,
+            evidence.functionCreationManifests,
+          );
+
+        expect(owner).toContain("const " + nested.ownerName);
+        expect(owner).toContain("/owner");
+        expect(parse(evidence.factoryCode)?.creations.map((site) => site.siteId)).toStrictEqual(
+          ids,
+        );
+
+        const capture = bytes.subarray(end, nested.emittedOperationSpan.end).toString();
+
+        for (const replacement of [
+          owner.replace("/owner", "/other"),
+          owner.replace("read()", "read(1)"),
+          owner.replace("const ", "let "),
+          owner + ", extra = 0",
+          owner + "; sideEffect()",
+        ]) {
+          const changed = evidence.factoryCode.replace(owner, replacement);
+
+          expect(changed).not.toBe(evidence.factoryCode);
+          expect(parse(changed)).toBeUndefined();
+        }
+
+        const moved =
+          bytes.subarray(0, start).toString() +
+          prefix.slice(0, prefix.indexOf("{") + 1) +
+          capture +
+          ";" +
+          owner +
+          ";" +
+          bytes.subarray(nested.emittedOperationSpan.end).toString();
+
+        expect(parse(moved)).toBeUndefined();
+      }
+
+      expect(ids.length).toBeGreaterThan(0);
+      expect(final?.creations.map((site) => site.siteId)).toStrictEqual(ids);
+      expect(final?.manifests.flatMap((manifest) => manifest.siteIds)).toStrictEqual(ids);
+    }
   } finally {
     await session.dispose();
   }

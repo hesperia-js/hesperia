@@ -2,6 +2,9 @@ import { parseSync } from "oxc-parser";
 import { transformSync } from "oxc-transform";
 import remapping from "@jridgewell/remapping";
 import {
+  decodedMappings,
+  encodedMappings,
+  type SourceMapSegment,
   originalPositionFor,
   traceSegment,
   TraceMap,
@@ -104,6 +107,7 @@ interface SourceMap {
 }
 
 interface AuthoredModuleCapture {
+  readonly hasDynamicImports: boolean;
   readonly source: string;
   readonly sourceDigest: string;
   readonly normalized: NonNullable<ModuleAnalysis["normalized"]>;
@@ -437,6 +441,51 @@ function attachOptionalChainFacts(
 
 const authoredSourceByModule = new WeakMap<object, AuthoredModuleCapture>();
 
+function parseNormalizedSyntax(filename: string, code: string) {
+  return parseSync(filename, code, {
+    lang: "jsx",
+    astType: "js",
+    range: true,
+    sourceType: "module",
+  });
+}
+
+export function authoredMarkupRangeResolver(
+  analysis: ModuleAnalysis,
+): SvgSourceRangeResolver | undefined {
+  const captured = authoredSourceByModule.get(analysis.result.ir);
+  const normalized = analysis.normalized;
+
+  if (
+    !captured ||
+    !normalized ||
+    captured.normalized !== normalized ||
+    captured.normalizedCode !== normalized.code ||
+    captured.normalizedMap !== normalized.map ||
+    captured.mapOffset !== analysis.mapOffset ||
+    captured.sourceDigest !== analysis.authoredSourceDigest ||
+    captured.normalizedMapDigest === undefined
+  )
+    return undefined;
+
+  const encoding = checkedDataEncoding(normalized.map, true);
+
+  if (encoding === undefined || sha256(encoding) !== captured.normalizedMapDigest) return undefined;
+
+  const filename = analysis.result.ir.filename;
+  const parsed = parseNormalizedSyntax(filename, normalized.code);
+
+  if (parsed.errors.some((error) => error.severity !== "Warning")) return undefined;
+
+  return createSvgSourceRangeResolver(
+    filename,
+    captured.source,
+    normalized.code,
+    normalized.map,
+    parsed.program,
+  );
+}
+
 declare const preparedAnalysisBrand: unique symbol;
 
 /** @internal Opaque one-use emission state backed by a private WeakMap. */
@@ -723,12 +772,7 @@ function analyzeSource(
   const normalizedMapEncoding = compiling ? checkedDataEncoding(normalized.map, true) : undefined;
   const normalizedMapDigest =
     normalizedMapEncoding === undefined ? undefined : sha256(normalizedMapEncoding);
-  const parsed = parseSync(filename, normalized.code, {
-    lang: "jsx",
-    astType: "js",
-    range: true,
-    sourceType: "module",
-  });
+  const parsed = parseNormalizedSyntax(filename, normalized.code);
 
   diagnostics.push(
     ...oxcDiagnostics(parsed.errors).map((item) => mapDiagnostic(item, authoredOffset)),
@@ -813,6 +857,7 @@ function analyzeSource(
       source,
       sourceDigest: sha256(source),
       normalized,
+      hasDynamicImports: parsed.module.dynamicImports.length > 0,
       normalizedCode: normalized.code,
       normalizedMap: normalized.map,
       normalizedMapDigest,
@@ -1289,6 +1334,33 @@ export function prepareAnalysisEmission(
         Boolean,
       ) as SourceMap[];
       const map = stages.length ? remapping(stages, () => null) : undefined;
+      const input = authoredSourceByModule.get(result.ir);
+
+      if (
+        map &&
+        capturedOptions.browserTarget &&
+        stages.length === 3 &&
+        input?.hasDynamicImports &&
+        input.normalized === normalized &&
+        input.normalizedCode === normalized.code &&
+        input.normalizedMap === normalized.map &&
+        !diagnostics.some((item) => item.severity === "error")
+      ) {
+        try {
+          retainMappedLiteralEnds(
+            map,
+            stages,
+            filename,
+            input.source,
+            normalized.code,
+            generatedOutput.code,
+            lowered.code,
+          );
+        } catch {
+          // Unavailable syntax leaves the original map intact for strict consumers.
+        }
+      }
+
       const compatibleComponents =
         compatibleAnalysis && planAnalysis
           ? Object.freeze(
@@ -2617,6 +2689,170 @@ function svgSourceRangeResolver(
     resolver ??= createSvgSourceRangeResolver(filename, source, generated, map, normalizedProgram);
     return resolver(span, role);
   };
+}
+
+function literalMapPoints(source: string, filename: string) {
+  const parsed = parseAuthoredSyntax(source, filename);
+
+  if (parsed.errors.some((error) => error.severity !== "Warning")) return undefined;
+
+  const starts = [0];
+  const literals = new Map<number, AuthoredSyntaxRole>();
+
+  for (const match of source.matchAll(/\r\n?|[\n\u2028\u2029]/gu)) {
+    starts.push(match.index + match[0].length);
+  }
+
+  for (const role of indexAuthoredSyntaxRoles(parsed.program)) {
+    const { node, parent, parentField } = role;
+
+    if (
+      node.type === "Literal" &&
+      typeof node.value === "string" &&
+      ((parent?.type === "ImportExpression" && parentField === "source") ||
+        (parent?.type === "BinaryExpression" &&
+          (parent.operator === "===" || parent.operator === "!==")))
+    )
+      literals.set(node.start, role);
+  }
+
+  return { starts, literals };
+}
+
+function retainMappedLiteralEnds(
+  map: ReturnType<typeof remapping>,
+  stages: readonly SourceMap[],
+  filename: string,
+  original: string,
+  normalized: string,
+  printed: string,
+  output: string,
+) {
+  if (
+    typeof map.mappings !== "string" ||
+    map.sources.length !== 1 ||
+    map.sources[0] !== filename ||
+    map.sourcesContent?.length !== 1 ||
+    map.sourcesContent[0] !== original
+  )
+    return;
+
+  const inputs = [printed, normalized, original];
+  const links: {
+    source: string;
+    points: NonNullable<ReturnType<typeof literalMapPoints>>;
+    trace: TraceMap;
+  }[] = [];
+
+  for (const [index, stage] of stages.entries()) {
+    const source = inputs[index]!;
+
+    if (
+      stage.sources.length !== 1 ||
+      stage.sourcesContent?.length !== 1 ||
+      stage.sourcesContent[0] !== source
+    )
+      return;
+
+    const points = literalMapPoints(source, index === 2 ? filename : "generated.js");
+
+    if (!points) return;
+
+    links.push({ source, points, trace: new TraceMap(stage) });
+  }
+
+  const generated = literalMapPoints(output, "generated.js");
+
+  if (!generated || !generated.literals.size) return;
+
+  const rows = decodedMappings(new TraceMap({ ...map, mappings: map.mappings }));
+  const references = new Map<number, number>();
+  const starts = links[2]!.points.starts;
+
+  for (const row of rows) {
+    for (const segment of row) {
+      if (segment.length === 1 || segment[1] !== 0) continue;
+
+      const offset = starts[segment[2]]! + segment[3];
+
+      references.set(offset, (references.get(offset) ?? 0) + 1);
+    }
+  }
+
+  const followsLiteral = (
+    role: AuthoredSyntaxRole,
+    raw: string,
+    line: number,
+    column: number,
+    segment: SourceMapSegment,
+  ) => {
+    for (const { source, points, trace } of links) {
+      const link = traceSegment(trace, line, column);
+
+      if (!link || link.length === 1 || link[0] !== column || link[1] !== 0) return false;
+
+      line = link[2];
+      column = link[3];
+      const prior = points.literals.get(points.starts[line]! + column);
+
+      if (
+        !prior ||
+        prior.parent?.type !== role.parent?.type ||
+        prior.parent?.operator !== role.parent?.operator ||
+        prior.parentField !== role.parentField ||
+        prior.node.value !== role.node.value ||
+        source.slice(prior.node.start, prior.node.end) !== raw
+      )
+        return false;
+    }
+
+    return line === segment[2] && column === segment[3];
+  };
+
+  let changed = false;
+
+  const mappings = rows.map((row, line) => {
+    const updated: SourceMapSegment[] = [];
+
+    for (const [index, segment] of row.entries()) {
+      updated.push(segment);
+
+      if (segment.length === 1 || segment[1] !== 0 || row[index - 1]?.[0] === segment[0]) continue;
+
+      const offset = starts[segment[2]]! + segment[3];
+      const role = generated.literals.get(generated.starts[line]! + segment[0]);
+
+      if (!role || references.get(offset) !== 1) continue;
+
+      const raw = output.slice(role.node.start, role.node.end);
+      const end = segment[0] + raw.length;
+
+      if (
+        /[\r\n\u2028\u2029]/u.test(raw) ||
+        (row[index + 1]?.[0] ?? Infinity) <= end ||
+        !followsLiteral(role, raw, line, segment[0], segment)
+      )
+        continue;
+
+      let occupied = false;
+
+      for (let at = offset + 1; at <= offset + raw.length; at++) {
+        if (references.has(at)) {
+          occupied = true;
+          break;
+        }
+      }
+
+      if (occupied) continue;
+
+      updated.push([end, 0, segment[2], segment[3] + raw.length]);
+      changed = true;
+    }
+
+    return updated;
+  });
+
+  if (changed) map.mappings = encodedMappings(new TraceMap({ ...map, mappings }));
 }
 
 function createSvgSourceRangeResolver(

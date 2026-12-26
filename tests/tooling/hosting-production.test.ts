@@ -1757,7 +1757,15 @@ async function verifyCloudflareEntry(
     readonly main: string;
   };
 
-  expect(wrangler.main).toBe("main.mjs");
+  expect(wrangler).toMatchObject({
+    main: "main.mjs",
+    base_dir: ".",
+    no_bundle: true,
+    find_additional_modules: true,
+    preserve_file_names: true,
+    rules: [{ type: "ESModule", globs: ["**/*.js", "**/*.mjs"] }],
+  });
+  expect(await readdir(join(directory, "__hesperia_internal__"))).not.toContain("main.mjs");
   const filename = join(directory, wrangler.main);
   const mainBytes = await readFile(filename);
   const parsed = moduleImportCoverage(filename, mainBytes.toString("utf8"), true);

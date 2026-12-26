@@ -19,7 +19,7 @@ interface ModuleImportCoverage {
 export function moduleImportCoverage(
   filename: string,
   source: string,
-  nativeESM = false,
+  nativeESM: boolean | "browser" = false,
   allowNonliteralDynamic = false,
 ): ModuleImportCoverage {
   if (/\.d\.\w+$/iu.test(filename)) return { imports: [], dynamicImports: [], complete: true };
@@ -30,7 +30,14 @@ export function moduleImportCoverage(
     const isTypeScript = /\.(?:ts|tsx|mts|cts)$/iu.test(filename);
 
     parsed = parseSync(filename, source, {
-      lang: filename.endsWith(".tsx") ? "tsx" : isTypeScript ? "ts" : "jsx",
+      lang:
+        nativeESM === "browser"
+          ? "js"
+          : filename.endsWith(".tsx")
+            ? "tsx"
+            : isTypeScript
+              ? "ts"
+              : "jsx",
       astType: isTypeScript ? "ts" : "js",
       range: true,
       sourceType: "module",
@@ -85,7 +92,10 @@ export function moduleImportCoverage(
     if (
       nativeESM &&
       node.type === "Identifier" &&
-      (node.name === "require" || node.name === "eval" || node.name === "Function")
+      (node.name === "require" ||
+        node.name === "eval" ||
+        node.name === "Function" ||
+        (nativeESM === "browser" && node.name === "exports"))
     )
       complete = false;
 
@@ -105,6 +115,22 @@ export function moduleImportCoverage(
 
       const objectName = object?.name;
       const propertyName = property?.name ?? property?.value;
+
+      if (
+        nativeESM === "browser" &&
+        object?.type === "Identifier" &&
+        (objectName === "global" ||
+          objectName === "globalThis" ||
+          objectName === "self" ||
+          objectName === "window" ||
+          objectName === "module") &&
+        ((node.computed && property?.type !== "Literal") ||
+          propertyName === "require" ||
+          propertyName === "exports" ||
+          propertyName === "eval" ||
+          propertyName === "Function")
+      )
+        complete = false;
 
       if (
         (objectName === "global" || objectName === "globalThis") &&
