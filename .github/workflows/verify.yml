@@ -556,7 +556,7 @@ jobs:
         run: |
           HESPERIA_SCHEDULING_NODE_22_23_2_EXE=$(node -p 'process.execPath')
           export HESPERIA_SCHEDULING_NODE_22_23_2_EXE
-          bun test --timeout=60000 tests/package
+          bun test --timeout=60000 tests/package --parallel=2 --timings=.github/test-timings.json
         env:
           HESPERIA_RELEASE_CANDIDATE_DIR: ${{ format('{0}/.hesperia/release-candidate', github.workspace) }}
           HESPERIA_GRAPHQL_SEED_CACHE_DIR: ${{ runner.temp }}/hesperia-graphql-package-cache
