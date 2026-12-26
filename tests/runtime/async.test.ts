@@ -91,6 +91,83 @@ test("an installed boundary can wait again while preserving its synchronous nati
   app.dispose();
 });
 
+test("a boundary keeps an earlier query live when the newest query and another graph leave", async () => {
+  const target = container();
+  const refreshed = deferred<string>();
+  const requests: number[] = [];
+  let refreshing = false;
+  const query = createQuery({
+    name: "async.members",
+    key: (id: number) => `member/${id}`,
+    fetch: (id: number) => {
+      requests.push(id);
+
+      return refreshing ? refreshed.promise : Promise.resolve(String(id));
+    },
+  });
+  const contract = defineContract({ namespace: "async-members", operations: { query } });
+  const first = createGraph({ contract });
+  const second = createGraph({ contract });
+  const graphFor = (id: number) => (id === 2 ? second : first);
+  const ids = [0, 1, 2];
+
+  await Promise.all(ids.map((id) => graphFor(id).api.query(id).revalidate()));
+
+  let visible!: State<number[]>;
+  const Row = defineComponent<{ id: number }>((owner, props) =>
+    createContractApi(owner, graphFor(props.id()), contract).query(props.id()).value(),
+  );
+  const App = defineComponent((owner) => {
+    visible = createClient(owner).state(ids);
+    return asyncBoundary(
+      owner,
+      "rows",
+      () => "loading",
+      (content) =>
+        region(content, "list", () => visible().map((id) => componentItem(Row, { id }, "row", id))),
+    );
+  });
+  const app = mount(target, App, {});
+
+  try {
+    await app.settled();
+
+    expect(target.textContent).toBe("012");
+
+    visible.set([0]);
+
+    await app.settled();
+
+    expect(target.textContent).toBe("0");
+
+    requests.length = 0;
+
+    await second.reset();
+    await app.settled();
+
+    expect(target.textContent).toBe("0");
+    expect(requests).toStrictEqual([]);
+
+    refreshing = true;
+    const reset = first.reset();
+
+    expect(target.textContent).toBe("loading");
+
+    refreshed.resolve("updated");
+
+    await reset;
+    await app.settled();
+
+    expect(target.textContent).toBe("updated");
+    expect(requests).toStrictEqual([0]);
+  } finally {
+    app.dispose();
+
+    first.dispose();
+    second.dispose();
+  }
+});
+
 test("reset fetch success still reports a fresh content construction failure and cleans up its lifetime", async () => {
   const target = container();
   const fresh = deferred<string>();
