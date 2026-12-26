@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, expect, test } from "bun:test";
 import { fileURLToPath } from "node:url";
+import { selectedBehaviorBatches } from "../../scripts/ci/select-verification.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const workflow = Bun.YAML.parse(
@@ -175,6 +176,76 @@ test("full coverage retains Saxe evidence after running the original group", () 
   expect(steps[evidenceIndex]?.with?.path).toContain(".hesperia/coverage/runs/");
 });
 
+test("selected behavior schedules every shard and one job for supporting checks per OS", () => {
+  const job = workflow.jobs["source-quality"] as unknown as {
+    strategy: { "fail-fast": boolean; matrix: { platform: string[]; batch: string } };
+    steps: { if?: string; run?: string }[];
+  };
+
+  expect(job.strategy["fail-fast"]).toBe(false);
+  expect(job.strategy.matrix.platform).toEqual(["ubuntu-24.04", "windows-2025"]);
+  expect(job.strategy.matrix.batch).toBe("${{ fromJSON(needs.checks.outputs.batches) }}");
+
+  const roots = [
+    "compiler",
+    "runtime",
+    "data",
+    "tooling",
+    "routing",
+    "editor",
+    "hosting",
+    "ci",
+  ] as const;
+
+  for (let mask = 0; mask < 1 << roots.length; mask++) {
+    const selected = roots.filter((_, index) => mask & (1 << index));
+    const batches = selectedBehaviorBatches(selected);
+
+    for (const suite of ["compiler", "tooling", "ci"] as const) {
+      const count = suite === "tooling" ? 5 : 2;
+
+      expect(batches.filter((batch) => batch.suite === suite)).toEqual(
+        Array.from({ length: selected.includes(suite) ? count : 0 }, (_, i) => ({
+          suite,
+          index: i + 1,
+          count,
+        })),
+      );
+    }
+
+    const other = batches.filter((batch) => batch.suite === "other");
+
+    expect(other).toHaveLength(
+      Number(selected.some((suite) => !["compiler", "ci"].includes(suite))),
+    );
+  }
+
+  for (const suite of ["compiler", "tooling", "ci"]) {
+    const command = job.steps.find((step) =>
+      step.run?.startsWith(`bun test --timeout=45000 tests/${suite} `),
+    );
+
+    expect(command?.if).toBe(`matrix.batch.suite == '${suite}'`);
+    expect(command?.run).toContain(
+      "--shard=${{ matrix.batch.index }}/${{ matrix.batch.count }} --timings=.github/test-timings.json",
+    );
+  }
+
+  for (const suite of ["runtime", "data", "routing", "editor", "hosting"]) {
+    const command = job.steps.find(
+      (step) => step.run === `bun test --timeout=45000 tests/${suite}`,
+    );
+
+    expect(command?.if).toBe(
+      `matrix.batch.suite == 'other' && needs.checks.outputs.${suite} == 'true'`,
+    );
+  }
+
+  expect(job.steps.find((step) => step.run?.includes("q10-public-source-swap"))?.if).toBe(
+    "matrix.batch.suite == 'other' && needs.checks.outputs.tooling == 'true'",
+  );
+});
+
 test("selected tooling verification runs the Saxe gate and retains its evidence", () => {
   const steps = workflow.jobs["source-quality"]!.steps as {
     name?: string;
@@ -189,7 +260,7 @@ test("selected tooling verification runs the Saxe gate and retains its evidence"
 
   expect(gateIndex).toBeGreaterThanOrEqual(0);
   expect(steps[gateIndex]?.if).toBe(
-    "needs.checks.outputs.full == 'false' && needs.checks.outputs.tooling == 'true'",
+    "matrix.batch.suite == 'other' && needs.checks.outputs.tooling == 'true'",
   );
   expect(steps[gateIndex]?.run).toBe(
     "bun run scripts/ci/check-saxe-integration-coverage.ts --capture",
@@ -197,7 +268,7 @@ test("selected tooling verification runs the Saxe gate and retains its evidence"
   expect(steps[gateIndex]?.["continue-on-error"]).not.toBe(true);
   expect(evidenceIndex).toBeGreaterThan(gateIndex);
   expect(steps[evidenceIndex]?.if).toBe(
-    "always() && needs.checks.outputs.full == 'false' && needs.checks.outputs.tooling == 'true'",
+    "always() && matrix.batch.suite == 'other' && needs.checks.outputs.tooling == 'true'",
   );
   expect(steps[evidenceIndex]?.uses).toBe(
     "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",

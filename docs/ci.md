@@ -78,6 +78,18 @@ to reduce contention between browser processes. Linux CI and local runs use thre
 workers. Separate matrix jobs still run in parallel, with the same test selection,
 assertions, timeouts, and retry policy.
 
+On partial runs, Bun splits the selected tooling tests into five jobs per OS,
+compiler tests into two, and CI tests into two. One more job runs any remaining
+selected roots and, when tooling is selected, the public source swaps and Saxe
+capture. Each job keeps its own browser failure diagnostics.
+
+[File timings](../.github/test-timings.json) are rounded milliseconds from the
+passing tests in [Windows job 153175441642](https://github.com/hesperia-js/hesperia/actions/runs/49724305751/job/153175441642).
+Bun discovers the files in each selected root and uses these weights to balance
+them. New files run even without a timing entry. To refresh the weights, run
+`bun test --timeout=45000 tests/compiler tests/tooling tests/ci --timings=.github/test-timings.json --update-timings`
+on a provisioned runner without `--shard`.
+
 The [verification selector](../scripts/ci/select-verification.ts) reads the compared
 source revisions and selects ordinary test roots from their owners and consumers.
 It retains dependencies from both revisions, so deleted files and removed imports

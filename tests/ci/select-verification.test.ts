@@ -492,6 +492,7 @@ test("the CLI publishes the same selected scope consumed by the workflow", async
       expect(outputs.full).toBe("false");
       expect(outputs.all_count).toBe("1");
       expect(outputs.package).toBe("true");
+      expect(outputs.batches).toBe("[]");
       expect(outputs.scope_complete).toBe("true");
 
       for (const root of [
