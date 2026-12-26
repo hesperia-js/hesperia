@@ -93,7 +93,14 @@ test("selects a known narrow fixture change using the complete real repository g
   try {
     git(repo, ["clone", "--quiet", "--shared", "--no-checkout", workspace, "."]);
 
-    git(repo, ["checkout", "--quiet", "--detach", git(workspace, ["rev-parse", "HEAD"])]);
+    git(repo, [
+      "-c",
+      "checkout.workers=4",
+      "checkout",
+      "--quiet",
+      "--detach",
+      git(workspace, ["rev-parse", "HEAD"]),
+    ]);
 
     git(repo, ["config", "user.name", "Hesperia CI fixture"]);
 
