@@ -21,6 +21,8 @@ export function behaviorShard(path: string): BehaviorShard {
     case "tests/tooling/development-watch-deletion.test.ts":
       return "development";
     case "tests/tooling/builtin-assets.test.ts":
+    case "tests/tooling/hosting-production.test.ts":
+    case "tests/tooling/routing-public-flows.test.ts":
     case "tests/tooling/stylex-integration.test.ts":
     case "tests/tooling/module-resolution.test.ts":
     case "tests/tooling/route-style-build.test.ts":

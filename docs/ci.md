@@ -216,8 +216,11 @@ and is not evidence that the branch passed.
 
 Full CI runs eleven independent coverage jobs per OS. Eight `bun-tests-*` jobs
 partition the ordinary suite by [test path](../scripts/ci/behavior-shards.ts).
-Each file runs in one shard. Each shard installs all three browser engines and
-records its selected paths. The aggregate checks these against the same checkout.
+Each file runs in one shard, which records its selected paths. The aggregate
+checks these against the same checkout. The compiler, checking and CI shards
+need no browser installation. The other five shards install all three engines.
+The build shard groups the hosting production and public routing browser
+tests so they can share the instrumented browser build.
 `bun-tests-ordinary` includes the installed CLI test and runs the separate Saxe
 and public source swap checks. The `project-worker-owner`, `browser-css`, and
 `native-editor` jobs keep their isolated test selections. Browser CSS installs
