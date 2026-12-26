@@ -13,7 +13,7 @@ import {
 } from "../../packages/hesperia/src/runtime/dom.ts";
 import {
   registerOwnerResourceLifecycle,
-  type Owner,
+  Owner,
 } from "../../packages/hesperia/src/runtime/owner.ts";
 
 const windows: Window[] = [];
@@ -423,6 +423,110 @@ describe("browser component lifetimes", () => {
     app.dispose();
 
     expect(() => saved()).toThrow("destroyed");
+  });
+
+  test("a scheduler never runs a lone effect on a different root sharing its context", async () => {
+    const events: unknown[] = [];
+    let root!: Owner;
+    const App = defineComponent((owner) => {
+      root = owner;
+      return null;
+    });
+    const app = mount(container(), App, {}, { onError: (error) => events.push(error) });
+    const other = new Owner(root.context, null, "other");
+
+    try {
+      other.commit();
+
+      createClient(other).effect(() => {
+        events.push("other");
+      });
+
+      await app.settled();
+
+      expect(events).toMatchObject([{ kind: "render-cycle" }]);
+    } finally {
+      other.dispose();
+
+      app.dispose();
+    }
+  });
+
+  test("a lone effect finishes publication checks before a newly invalidated child runs", async () => {
+    const events: string[] = [];
+    let trigger!: State<number>;
+    let downstream!: State<number>;
+    let root!: Owner;
+    const Child = defineComponent((owner) => {
+      createClient(owner).effect(() => {
+        events.push(`child:${downstream()}`);
+      });
+
+      return null;
+    });
+    const App = defineComponent((owner) => {
+      root = owner;
+      const client = createClient(owner);
+      trigger = client.state(0);
+      downstream = client.state(0);
+
+      client.effect(() => {
+        const value = trigger();
+
+        events.push(`parent:${value}`);
+
+        if (value) downstream.set(value);
+      });
+
+      return component(owner, Child, {});
+    });
+    const app = mount(container(), App, {});
+
+    try {
+      await app.settled();
+
+      expect(events).toStrictEqual(["child:0", "parent:0"]);
+
+      events.length = 0;
+
+      root.publicationChecks.add(() => events.push("check"));
+
+      trigger.set(1);
+
+      await app.settled();
+
+      expect(events).toStrictEqual(["parent:1", "check", "child:1", "check"]);
+    } finally {
+      app.dispose();
+    }
+  });
+
+  test("publication checks added to later siblings and ancestors run in the same pass", async () => {
+    const events: string[] = [];
+    const App = defineComponent((root) => {
+      const first = new Owner(root.context, root, "first");
+      const second = new Owner(root.context, root, "second");
+      const retained = second.publicationChecks;
+
+      first.publicationChecks.add(() => {
+        events.push("first");
+
+        retained.add(() => events.push("second"));
+
+        root.publicationChecks.add(() => events.push("root"));
+      });
+
+      return null;
+    });
+    const app = mount(container(), App, {});
+
+    try {
+      await app.settled();
+
+      expect(events).toStrictEqual(["first", "second", "root"]);
+    } finally {
+      app.dispose();
+    }
   });
 
   test("an unread required binding faults after first effects and body reads fault immediately", async () => {
