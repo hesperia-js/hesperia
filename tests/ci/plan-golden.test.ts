@@ -516,6 +516,12 @@ test("CLI handles inventory fallback, output publication failure, and release-ca
       readonly diagnosticIncludes?: string[];
     };
 
+    const unwrap = <T>(outcome: PromiseSettledResult<T>): T => {
+      if (outcome.status === "rejected") throw outcome.reason;
+
+      return outcome.value;
+    };
+
     const runCli = async (
       releaseCandidate: boolean,
       runOptions: {
@@ -549,7 +555,7 @@ test("CLI handles inventory fallback, output publication failure, and release-ca
 
       expect(git(root, ["status", "--porcelain"])).toBe("");
 
-      const result = Bun.spawnSync(args, {
+      const result = Bun.spawn(args, {
         cwd: root,
         env: {
           ...childEnvironment,
@@ -559,12 +565,25 @@ test("CLI handles inventory fallback, output publication failure, and release-ca
         stdout: "pipe",
         stderr: "pipe",
       });
+
+      const [code, output, errors] = await Promise.allSettled([
+        result.exited,
+        new Response(result.stdout).text(),
+        new Response(result.stderr).text(),
+      ]);
+
       return {
-        exitCode: result.exitCode,
-        stdout: new TextDecoder().decode(result.stdout),
-        stderr: new TextDecoder().decode(result.stderr),
+        exitCode: unwrap(code),
+        stdout: unwrap(output),
+        stderr: unwrap(errors),
         githubOutputPath,
       };
+    };
+
+    const runPair = async (first: Promise<CliResult>, second: Promise<CliResult>) => {
+      const [left, right] = await Promise.allSettled([first, second]);
+
+      return [unwrap(left), unwrap(right)] as const;
     };
 
     const verifyPlan = (stdout: string, expected: PlanExpectation): void => {
@@ -615,7 +634,7 @@ test("CLI handles inventory fallback, output publication failure, and release-ca
       selectionFallbackReasons: [],
       diagnostics: [],
     };
-    const partial = await runCli(false);
+    const [partial, release] = await runPair(runCli(false), runCli(true));
 
     expect(partial.exitCode).toBe(0);
 
@@ -636,7 +655,6 @@ test("CLI handles inventory fallback, output publication failure, and release-ca
       selectionFallbackReasons: ["release candidates require the complete golden suite"],
       diagnostics: [],
     };
-    const release = await runCli(true);
 
     expect(release.exitCode).toBe(0);
 
@@ -649,10 +667,21 @@ test("CLI handles inventory fallback, output publication failure, and release-ca
     const inventoryFallbackReason =
       "Playwright inventory could not be verified against the catalog";
     const inventoryDiagnostic = "Playwright inventory could not be read:";
-    const listingFailure = await runCli(false, {
-      failPlaywrightListing: true,
-      githubOutputPath: join(outputDirectory, "inventory-failure-output.txt"),
-    });
+    const directoryOutputPath = join(outputDirectory, "github-output-directory");
+    const independentSentinelPath = join(directoryOutputPath, "independent-sentinel.txt");
+
+    await mkdir(directoryOutputPath);
+
+    await writeFile(independentSentinelPath, "sentinel=preserve\n");
+
+    const directoryEntriesBefore = await readdir(directoryOutputPath);
+    const [listingFailure, directoryOutputFailure] = await runPair(
+      runCli(false, {
+        failPlaywrightListing: true,
+        githubOutputPath: join(outputDirectory, "inventory-failure-output.txt"),
+      }),
+      runCli(false, { githubOutputPath: directoryOutputPath, initializeOutput: false }),
+    );
 
     expect(listingFailure.exitCode).toBe(0);
 
@@ -676,19 +705,6 @@ test("CLI handles inventory fallback, output publication failure, and release-ca
       await readFile(listingFailure.githubOutputPath, "utf8"),
       inventoryFailureExpected,
     );
-
-    const directoryOutputPath = join(outputDirectory, "github-output-directory");
-    const independentSentinelPath = join(directoryOutputPath, "independent-sentinel.txt");
-
-    await mkdir(directoryOutputPath);
-
-    await writeFile(independentSentinelPath, "sentinel=preserve\n");
-
-    const directoryEntriesBefore = await readdir(directoryOutputPath);
-    const directoryOutputFailure = await runCli(false, {
-      githubOutputPath: directoryOutputPath,
-      initializeOutput: false,
-    });
 
     expect(directoryOutputFailure.exitCode).toBe(2);
 
