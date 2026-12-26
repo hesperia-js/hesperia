@@ -2251,6 +2251,17 @@ test("native loader checks resolve inferred results and reject nested transfer h
       expected: "callable",
     },
     {
+      id: "native-tuple-hidden-symbol",
+      source: [
+        "import { route } from 'hesperia/routing';",
+        "export default route({ load: () => ({",
+        "tuple: [] as const,",
+        "hidden: Symbol('hidden') as unknown as string,",
+        "}) });",
+      ].join("\n"),
+      expected: "unproved",
+    },
+    {
       id: "native-terminal",
       source:
         "import { route } from 'hesperia/routing'; export default route({ load: () => new Response() });",
@@ -2437,7 +2448,10 @@ test("native loader checks resolve inferred results and reject nested transfer h
       if (result.kind === "unproved")
         expect(result.diagnostics[0]?.code).toBe("HES-ROUTE-LOAD-UNPROVED");
 
-      if (item.id === "native-direct-cast-symbol" && result.kind === "unproved") {
+      if (
+        (item.id === "native-direct-cast-symbol" || item.id === "native-tuple-hidden-symbol") &&
+        result.kind === "unproved"
+      ) {
         const cast = "Symbol('hidden') as unknown as string";
         const start = item.source.indexOf(cast);
         const span = result.diagnostics[0]?.span;
@@ -2445,6 +2459,9 @@ test("native loader checks resolve inferred results and reject nested transfer h
         expect(start).toBeGreaterThanOrEqual(0);
         expect(span?.start).toBeLessThanOrEqual(start);
         expect(span?.end).toBeGreaterThanOrEqual(start + cast.length);
+
+        if (item.id === "native-tuple-hidden-symbol")
+          expect(span).toMatchObject({ start, end: start + cast.length });
       }
     }
   } finally {
