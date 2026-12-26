@@ -345,6 +345,79 @@ describe("browser component lifetimes", () => {
     expect(() => count.set(3)).toThrow("no longer active");
   });
 
+  test("mixed native writes and effects retain their phases across suspension and disposal", async () => {
+    const target = container();
+    const count = new Signal.State(0);
+    const events: string[] = [];
+    let parent!: Owner;
+    const App = defineComponent((owner) => {
+      parent = owner;
+      const client = createClient(owner);
+      const observe = (name: string) => {
+        client.effect(() => {
+          const value = count.get();
+
+          events.push(`${name} ${value} DOM ${target.textContent}`);
+
+          return () => {
+            events.push(`release ${name} ${value}`);
+          };
+        });
+      };
+
+      observe("first");
+
+      const output = text(owner, () => count.get());
+
+      observe("last");
+
+      return output;
+    });
+    const app = mount(target, App, {});
+
+    await app.settled();
+
+    expect(events).toStrictEqual(["first 0 DOM 0", "last 0 DOM 0"]);
+
+    events.length = 0;
+
+    count.set(1);
+
+    expect(target.textContent).toBe("1");
+
+    parent.suspend();
+
+    count.set(2);
+
+    expect(target.textContent).toBe("1");
+
+    parent.resume();
+
+    expect(target.textContent).toBe("2");
+
+    expect(events).toStrictEqual(["release first 0", "release last 0"]);
+
+    await app.settled();
+
+    expect(events.slice(2)).toStrictEqual(["first 2 DOM 2", "last 2 DOM 2"]);
+
+    events.length = 0;
+
+    count.set(3);
+
+    app.dispose();
+
+    app.dispose();
+
+    count.set(4);
+
+    await app.settled();
+
+    expect(events).toStrictEqual(["release last 2", "release first 2"]);
+
+    expect(target.childNodes.length).toBe(0);
+  });
+
   test("descendant effects finish each branch before parents and preserve own registration order", async () => {
     const events: string[] = [];
     const Leaf = defineComponent<{ name: string }>((owner, props) => {

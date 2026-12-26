@@ -20,7 +20,7 @@ interface Work {
   initial: boolean;
   active: boolean;
   cleanup: (() => void) | undefined;
-  readonly structural: boolean;
+  readonly kind: "render" | "structural" | "effect";
 }
 
 /**
@@ -51,7 +51,7 @@ export class Scheduler {
 
   /** Track a native write immediately, then repeat after synchronous Aeolia settlement. */
   render(owner: Owner, run: () => void, structural = false): void {
-    const task = this.createWork(owner, run, structural);
+    const task = this.createWork(owner, run, structural ? "structural" : "render");
 
     if (structural && owner.deferStructural && owner.state === "building") {
       this.renders.add(task);
@@ -70,7 +70,7 @@ export class Scheduler {
 
   /** Register a component effect without running its body before DOM commit. */
   effect(owner: Owner, run: Effect): void {
-    const task = this.createWork(owner, run);
+    const task = this.createWork(owner, run, "effect");
     const effects = this.effects.get(owner) ?? [];
 
     effects.push(task);
@@ -240,7 +240,7 @@ export class Scheduler {
 
         if (this.renders.has(task)) this.renders.delete(task);
 
-        if (this.effects.get(owner)?.includes(task)) {
+        if (task.kind === "effect" && this.effects.has(owner)) {
           task.initial = true;
 
           this.pendingEffects.add(task);
@@ -304,7 +304,7 @@ export class Scheduler {
       owner.context.warn(`Second recreation of ${owner.identity} in one render frame`);
   }
 
-  private createWork(owner: Owner, run: () => unknown, structural = false): Work {
+  private createWork(owner: Owner, run: () => unknown, kind: Work["kind"]): Work {
     owner.assertActive();
 
     const work: Work = {
@@ -314,7 +314,7 @@ export class Scheduler {
       initial: true,
       active: true,
       cleanup: undefined,
-      structural,
+      kind,
     };
 
     work.observer = this.makeObserver(work);
@@ -341,7 +341,7 @@ export class Scheduler {
       const remaining = this.works.get(owner);
 
       if (remaining) {
-        const index = remaining.indexOf(work);
+        const index = remaining.lastIndexOf(work);
 
         if (index >= 0) remaining.splice(index, 1);
 
@@ -396,7 +396,7 @@ export class Scheduler {
     try {
       while (this.renders.size) {
         const batch = [...this.renders].filter(
-          (task) => !this.flushingEffects || effectPassStart || !task.structural,
+          (task) => !this.flushingEffects || effectPassStart || task.kind !== "structural",
         );
 
         if (!batch.length) break;
@@ -522,7 +522,7 @@ export class Scheduler {
         if (task.active) {
           if (task.owner.state === "suspended") return;
 
-          if (this.effects.get(task.owner)?.includes(task)) {
+          if (task.kind === "effect" && this.effects.has(task.owner)) {
             this.pendingEffects.add(task);
 
             this.requestEffects();
