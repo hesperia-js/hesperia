@@ -46,12 +46,43 @@ export function readonlyQueryParams(search: string): ReadonlyQueryParams {
     );
   };
 
+  let checks = 0;
+  let members: Map<string, Set<string>> | undefined;
+
   const view: ReadonlyQueryParams = Object.freeze({
     size: params.size,
     get: (name: string) => params.get(name),
     getAll: (name: string) => params.getAll(name),
-    has: (name: string, value?: string) =>
-      value === undefined ? params.has(name) : params.has(name, value),
+    has: (name: string, value?: string) => {
+      if (value === undefined) return params.has(name);
+
+      // Leave argument coercion and lone surrogate conversion to URLSearchParams.
+      if (
+        typeof name !== "string" ||
+        typeof value !== "string" ||
+        !name.isWellFormed?.() ||
+        !value.isWellFormed?.()
+      )
+        return params.has(name, value);
+
+      if (!members) {
+        // Avoid allocating an index for isolated reads. Only query entries are retained.
+        if (++checks <= 32) return params.has(name, value);
+
+        const index = new Map<string, Set<string>>();
+
+        params.forEach((entry, key) => {
+          const values = index.get(key);
+
+          if (values) values.add(entry);
+          else index.set(key, new Set([entry]));
+        });
+
+        members = index;
+      }
+
+      return members.get(name)?.has(value) ?? false;
+    },
     keys: () => params.keys(),
     values: () => params.values(),
     entries: () => params.entries(),
