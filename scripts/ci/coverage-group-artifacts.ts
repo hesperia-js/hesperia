@@ -1,14 +1,7 @@
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import type { CoverageFamilyId } from "./coverage-collector.ts";
-
-export const coverageFamilies: readonly CoverageFamilyId[] = [
-  "bun-tests-ordinary",
-  "project-worker-owner",
-  "browser-css",
-  "native-editor",
-];
+import { coverageFamilies, type CoverageFamilyId } from "./coverage-collector.ts";
 
 export interface CoverageExecution {
   readonly revision: string;
@@ -178,7 +171,9 @@ export function readCoverageGroups(options: {
     bundles.length !== coverageFamilies.length ||
     bundles.some((entry) => !entry.isDirectory() || entry.isSymbolicLink())
   ) {
-    throw new Error("Coverage aggregate requires exactly four original group bundles");
+    throw new Error(
+      `Coverage aggregate requires exactly ${coverageFamilies.length} original group bundles`,
+    );
   }
 
   const seenFamilies = new Set<string>();

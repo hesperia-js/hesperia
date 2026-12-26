@@ -300,11 +300,11 @@ local coverage requires the extension's existing `engines.vscode` compatibility
 range. An explicit version or prefix adds a strict identity check. It invokes the measured owner launcher
 and final coverage driver. Run it after `bun install --frozen-lockfile` and
 `bun run build`; the caller does not rebuild the workspace. A successful exit
-means all four coverage owners and native evidence completed and passed capture
+means all eleven coverage groups and native evidence completed and passed capture
 validation. It does not decide the combined coverage threshold. Local full
-capture requires all three Playwright engines. Full CI runs each owner as an
-independent job on each OS, then admits all four groups in that OS aggregate;
-see [coverage groups and artifact admission](../docs/ci.md) for the commands and
+capture requires all three Playwright engines. Full CI runs eight ordinary Bun
+shards and three isolated groups per OS, then admits all eleven groups together.
+See [coverage groups and artifact admission](../docs/ci.md) for the commands and
 workflow execution binding.
 
 On Windows, supply a compatible VS Code `Code.exe` path. CI resolves current
@@ -355,7 +355,7 @@ the families completed before failure. CI retains bounded producer bundles and
 final and original run directories in separate per-platform artifacts, including
 after failure. It excludes temporary build-control and launcher directories.
 The group manifest verifies every original file by SHA-256 and binds all
-four groups to the same checkout SHA, Actions run ID, and attempt. Admission
+eleven groups to the same checkout SHA, Actions run ID, and attempt. Admission
 preserves the original bytes, source maps, transform hashes, and UUIDs while
 mapping coverage paths to the aggregate checkout in memory. A failed or missing
 group cannot create an accepted platform receipt.

@@ -165,6 +165,7 @@ function ownerProfiles(
         contextId: "final-coverage-driver",
         sources: [
           driver,
+          "scripts/ci/behavior-shards.ts",
           "scripts/ci/coverage-group-artifacts.ts",
           sourceChecker,
           sourceSaxeChecker,
@@ -175,6 +176,7 @@ function ownerProfiles(
         ],
         requiredHitSources: [
           driver,
+          "scripts/ci/behavior-shards.ts",
           "scripts/ci/coverage-group-artifacts.ts",
           sourceChecker,
           sourceCoverageClassifier,
