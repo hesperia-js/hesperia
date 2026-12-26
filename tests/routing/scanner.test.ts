@@ -202,6 +202,34 @@ test("required rest precedes optional rest and both support static suffixes", as
   ).toStrictEqual({});
 });
 
+test("rest captures backtrack across repeated literals and keep the greediest fallback prefix", () => {
+  const root = resolve("routes");
+  const manifest = scanRouteFiles(root, [
+    resolve(root, "files/[...parts]/edit/[id]/+page.tsx"),
+    resolve(root, "files/[[...parts]]/edit/+not-found.tsx"),
+  ]);
+  const page = matchRoute(manifest, new URL("https://example.test/files/a%2Fb/edit/edit"))!;
+
+  expect(page.params).toStrictEqual({ parts: ["a/b"], id: "edit" });
+
+  expect(Object.isFrozen(page.params.parts)).toBe(true);
+
+  const fallback = matchNotFound(
+    manifest,
+    new URL("https://example.test/files/a%2Fb/edit/edit/extra/tail"),
+  )!;
+
+  expect(fallback.params).toStrictEqual({ parts: ["a/b", "edit"] });
+
+  expect(Object.isFrozen(fallback.params.parts)).toBe(true);
+
+  expect(matchNotFound(manifest, new URL("https://example.test/files/edit"))!.params).toStrictEqual(
+    {},
+  );
+
+  expect(matchNotFound(manifest, new URL("https://example.test/files/archive"))).toBeNull();
+});
+
 test("repeated parameter names, invalid segments, and paths outside the source root fail closed", async () => {
   const root = await files(["users/[id]/posts/[id]/+page.tsx"]);
 

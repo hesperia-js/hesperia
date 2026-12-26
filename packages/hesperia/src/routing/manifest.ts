@@ -89,8 +89,11 @@ function matchSegments(
 
   if (segment.kind === "rest" || segment.kind === "optional-rest") {
     const allowEmpty = segment.kind === "optional-rest";
+    const next = pattern[pi + 1];
 
     for (let end = path.length; end >= ui + (allowEmpty ? 0 : 1); end--) {
+      if (next?.kind === "static" && next.value !== path[end]) continue;
+
       const captured = path.slice(ui, end);
       const result = matchSegments(
         pattern,
