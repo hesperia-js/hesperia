@@ -7,7 +7,7 @@ import { GraphQLWsLink } from "@apollo/client/link/subscriptions";
 import type { TypedDocumentNode } from "@apollo/client";
 import { GraphQLError, parse } from "graphql";
 import { createClient as createNativeWebSocketClient } from "graphql-ws";
-import { Observable } from "rxjs";
+import { Observable, Subject } from "rxjs";
 import { randomUUID } from "node:crypto";
 import { createGraphQLClient } from "../../packages/graphql/src/index.ts";
 import type { GraphQLResult, GraphQLResultError } from "../../packages/graphql/src/index.ts";
@@ -1183,6 +1183,50 @@ test("subscription return, abort, client stop, and external socket disposal reta
   });
 
   expect(await closedAfterSocketClose).toBe("closed");
+});
+
+test("a partially drained GraphQL backlog keeps later events in order before failure", async () => {
+  const events = new Subject<ApolloLink.Result>();
+  const client = makeGraphQLClientWithLink(new ApolloLink(() => events));
+  const definition = client.subscription({
+    name: "graphql-buffered.events",
+    document: nativeEventsDocument,
+    key: ({ id }) => id,
+  });
+  const iterator = definition
+    .open(
+      { id: "backlog" },
+      {
+        abortSignal: new AbortController().signal,
+        graph: "graphql-buffered" as OpenOptions["graph"],
+        key: storeKey("graphql-buffered"),
+        reportGap: () => undefined,
+      },
+    )
+    [Symbol.asyncIterator]();
+  const failure = new Error("connection dropped");
+  const emit = (sequence: number) =>
+    events.next({ data: { events: { sequence, value: "event", broken: null, fatal: "ok" } } });
+
+  for (let i = 0; i < 3000; i++) emit(i);
+
+  for (let i = 0; i < 2000; i++) {
+    const next = await iterator.next();
+
+    expect(next.done ? undefined : next.value.data?.events.sequence).toBe(i);
+  }
+
+  for (let i = 3000; i < 3200; i++) emit(i);
+
+  events.error(failure);
+
+  for (let i = 2000; i < 3200; i++) {
+    const next = await iterator.next();
+
+    expect(next.done ? undefined : next.value.data?.events.sequence).toBe(i);
+  }
+
+  expect(await captureFailure(iterator.next())).toBe(failure);
 });
 
 test("synchronous configured Apollo links preserve policy envelopes and release on completion", async () => {
