@@ -56,17 +56,22 @@ async function initializeRepo(): Promise<string> {
 
   git(repo, ["init", "--quiet"]);
 
-  git(repo, ["config", "user.name", "Hesperia CI fixture"]);
-
-  git(repo, ["config", "user.email", "ci-fixture@example.invalid"]);
-
   return repo;
 }
 
 function commit(repo: string, message: string): string {
   git(repo, ["add", "--all"]);
 
-  git(repo, ["commit", "--quiet", "-m", message]);
+  git(repo, [
+    "-c",
+    "user.name=Hesperia CI fixture",
+    "-c",
+    "user.email=ci-fixture@example.invalid",
+    "commit",
+    "--quiet",
+    "-m",
+    message,
+  ]);
 
   return git(repo, ["rev-parse", "HEAD"]);
 }
@@ -94,10 +99,6 @@ test("selects a known narrow fixture change using the complete real repository g
     git(repo, ["clone", "--quiet", "--shared", "--no-checkout", workspace, "."]);
 
     git(repo, ["checkout", "--quiet", "--detach", git(workspace, ["rev-parse", "HEAD"])]);
-
-    git(repo, ["config", "user.name", "Hesperia CI fixture"]);
-
-    git(repo, ["config", "user.email", "ci-fixture@example.invalid"]);
 
     const base = git(repo, ["rev-parse", "HEAD"]);
     const path = "golden/fixtures/native-identity/Counter.tsx";
