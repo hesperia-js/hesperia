@@ -2,6 +2,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { chromium, firefox, webkit } from "playwright";
 import { resolve } from "node:path";
 import { loadBrowserPageCoverage, type BrowserPageCoverageSuite } from "./browser-page-coverage.ts";
+import { routingContexts } from "./routing-contexts.ts";
 
 let server: ReturnType<typeof Bun.serve>;
 let historyScript: string;
@@ -78,15 +79,16 @@ afterAll(async () => {
 });
 
 for (const engine of [chromium, firefox, webkit]) {
+  const newContext = routingContexts(engine);
+
   test(
     engine.name() +
       " changed-URL direct History writes project author state across reload and released Forward",
     async () => {
-      const browser = await engine.launch();
+      const { context, page, browserVersion } = await newContext();
 
       try {
-        const page = await browser.newPage();
-        const capturePage = await browserCoverage?.preparePage(page, browser.version(), {
+        const capturePage = await browserCoverage?.preparePage(page, browserVersion, {
           engine: engine.name(),
           caseId: "direct-history-navigation-state",
           mode: "default",
@@ -275,18 +277,17 @@ for (const engine of [chromium, firefox, webkit]) {
 
         await capturePage?.();
       } finally {
-        await browser.close();
+        await context.close();
       }
     },
     45_000,
   );
 
   test(`${engine.name()} direct History URL arguments match nullable and base-relative native behavior`, async () => {
-    const browser = await engine.launch();
+    const { context, page, browserVersion } = await newContext();
 
     try {
-      const page = await browser.newPage();
-      const capturePage = await browserCoverage?.preparePage(page, browser.version(), {
+      const capturePage = await browserCoverage?.preparePage(page, browserVersion, {
         engine: engine.name(),
         caseId: "direct-history-url-arguments",
         mode: "history-api",
@@ -522,16 +523,15 @@ for (const engine of [chromium, firefox, webkit]) {
 
       await capturePage?.();
     } finally {
-      await browser.close();
+      await context.close();
     }
   }, 45_000);
 
   test(`${engine.name()} fallback keeps classic and Navigation state separate across reload and traversal`, async () => {
-    const browser = await engine.launch();
+    const { context, page, browserVersion } = await newContext();
 
     try {
-      const page = await browser.newPage();
-      const capturePage = await browserCoverage?.preparePage(page, browser.version(), {
+      const capturePage = await browserCoverage?.preparePage(page, browserVersion, {
         engine: engine.name(),
         caseId: "fallback-state-reload-traversal",
         mode: "legacy",
@@ -682,16 +682,15 @@ for (const engine of [chromium, firefox, webkit]) {
 
       await capturePage?.();
     } finally {
-      await browser.close();
+      await context.close();
     }
   }, 45_000);
 
   test(`${engine.name()} fallback keeps state projection on Back and Forward after Router disposal`, async () => {
-    const browser = await engine.launch();
+    const { context, page, browserVersion } = await newContext();
 
     try {
-      const page = await browser.newPage();
-      const capturePage = await browserCoverage?.preparePage(page, browser.version(), {
+      const capturePage = await browserCoverage?.preparePage(page, browserVersion, {
         engine: engine.name(),
         caseId: "fallback-after-dispose",
         mode: "legacy",
@@ -870,7 +869,7 @@ for (const engine of [chromium, firefox, webkit]) {
 
       await capturePage?.();
     } finally {
-      await browser.close();
+      await context.close();
     }
   }, 45_000);
 }
