@@ -24,6 +24,7 @@ import {
   runtimeKeyRegistry,
   scanRouteFiles,
   type CompilerDiagnostic,
+  type CompileResult,
   type VirtualModule,
   type ProjectCompilation,
   type CheckingSession,
@@ -762,6 +763,15 @@ export async function prepareBuildLocal(root: string, development = false): Prom
       );
   }
 
+  const authoredPaths = new Set(Array.from(sources.keys(), sourceKey));
+  const compiledSources = new Map<string, CompileResult>();
+
+  for (const [filename, compiled] of compilation.modules) {
+    const key = sourceKey(filename);
+
+    if (!compiledSources.has(key)) compiledSources.set(key, compiled);
+  }
+
   const result = await Bun.build({
     entrypoints: [mainEntrypoint, routeTableEntrypoint],
     root,
@@ -942,8 +952,8 @@ export async function prepareBuildLocal(root: string, development = false): Prom
 
             return loadResolvedSource(
               path,
-              sources,
-              compilation,
+              authoredPaths,
+              compiledSources,
               compiledMaps,
               resolution,
               diagnostics,
@@ -967,7 +977,7 @@ export async function prepareBuildLocal(root: string, development = false): Prom
               throw new ProjectError(`Server-only route import: ${path}`, diagnostics);
             }
 
-            return loadCompiledSource(path, compilation, compiledMaps, diagnostics);
+            return loadCompiledSource(path, compiledSources, compiledMaps, diagnostics);
           });
         },
       },
@@ -2891,43 +2901,38 @@ async function projectCompilation(
 
 function loadResolvedSource(
   filename: string,
-  sources: ReadonlyMap<string, string>,
-  compilation: ProjectCompilation,
+  authored: ReadonlySet<string>,
+  compiledSources: ReadonlyMap<string, CompileResult>,
   compiledMaps: Map<string, SourceMapInput>,
   resolution: ModuleResolver,
   diagnostics: ProjectDiagnostic[],
 ): { contents: string; loader: "js" } {
-  const captured = resolution.capturedSources.find(
-    (item) => sourceKey(item.filename) === sourceKey(filename),
-  );
+  const captured = resolution.getCapturedSource(filename);
 
   if (!captured)
     throw new ProjectError(`Resolver did not capture module source: ${filename}`, diagnostics);
 
   const extension = filename.slice(filename.lastIndexOf(".")).toLowerCase();
-  const authored = [...sources.keys()].some((item) => sourceKey(item) === sourceKey(filename));
 
-  if (authored && (extension === ".ts" || extension === ".tsx" || extension === ".mts"))
-    return loadCompiledSource(filename, compilation, compiledMaps, diagnostics);
+  if (extension !== ".ts" && extension !== ".tsx" && extension !== ".mts")
+    return { contents: captured.source, loader: "js" };
 
-  if (!authored && (extension === ".ts" || extension === ".tsx" || extension === ".mts"))
+  if (!authored.has(sourceKey(filename)))
     throw new ProjectError(
       `Captured dependency has no checked browser artifact: ${filename}`,
       diagnostics,
     );
 
-  return { contents: captured.source, loader: "js" };
+  return loadCompiledSource(filename, compiledSources, compiledMaps, diagnostics);
 }
 
 function loadCompiledSource(
   filename: string,
-  compilation: ProjectCompilation,
+  compiledSources: ReadonlyMap<string, CompileResult>,
   compiledMaps: Map<string, SourceMapInput>,
   diagnostics: ProjectDiagnostic[],
 ): { contents: string; loader: "js" } {
-  const compiled = [...compilation.modules].find(
-    ([item]) => sourceKey(item) === sourceKey(filename),
-  )?.[1];
+  const compiled = compiledSources.get(sourceKey(filename));
 
   if (!compiled)
     throw new ProjectError(

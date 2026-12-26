@@ -318,9 +318,7 @@ async function bundleGuard(
           });
 
           builder.onLoad({ filter: /.*/u, namespace: "hesperia-resolved" }, ({ path }) => {
-            const captured = options.resolution?.capturedSources.find(
-              (item) => sourceKey(item.filename) === sourceKey(path),
-            );
+            const captured = options.resolution?.getCapturedSource(path);
 
             if (!captured) throw new Error(`Resolver did not capture module source: ${path}`);
 
@@ -398,9 +396,7 @@ function mapCapabilityDiagnostic(
   if (!start.source || start.line == null || start.column == null) return diagnostic;
 
   const sourceFilename = resolvePath(dirname(module.filename), start.source);
-  const source = options.resolution?.capturedSources.find(
-    (item) => sourceKey(item.filename) === sourceKey(sourceFilename),
-  )?.source;
+  const source = options.resolution?.getCapturedSource(sourceFilename)?.source;
   const mappedStart = source ? positionOffset(source, start.line, start.column) : span.start;
   const mappedEnd =
     source && end.source === start.source && end.line != null && end.column != null
