@@ -1,6 +1,6 @@
 import type { ApplicationHost } from "@hesperia/hosting";
 import { randomUUID } from "node:crypto";
-import type { BigIntStats } from "node:fs";
+import { writeSync, type BigIntStats } from "node:fs";
 import {
   lstat,
   mkdir,
@@ -18,6 +18,7 @@ import {
   type CapturedBrowserBuild,
   type CapturedBuild,
   type CapturedPublicBuild,
+  type CapturedProductionTargetV1,
   type CapturedServerBuild,
   type HostSelection,
   type HostingPublicFileRecord,
@@ -63,6 +64,54 @@ const maxEvidenceBytes = 1024 * 1024 * 1024;
 const compressEvidence = promisify(brotliCompress);
 const controlPath = "/hesperia-build.json";
 const captureIdPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u;
+
+type ServerBuildStep =
+  | "sources"
+  | "discovery"
+  | "guards"
+  | "final-configured"
+  | "validation"
+  | "replace"
+  | "artifacts";
+
+type ServerBuildPhase = `${ServerBuildStep}-${"entered" | "returned"}` | "publication-acquired";
+
+export function serverBuildObserver(binding: CapturedProductionTargetV1) {
+  if (
+    binding.descriptorIdentity !== "hesperia.target/bun-elysia/1" ||
+    binding.declaration.version !== 1 ||
+    binding.declaration.runtime !== "bun" ||
+    binding.declaration.profile !== "elysia"
+  )
+    return;
+
+  try {
+    const key = Symbol.for("hesperia.tooling.server-build.v1");
+    const flag = Object.getOwnPropertyDescriptor(process, key);
+
+    if (!flag || flag.enumerable || flag.writable || !Object.hasOwn(flag, "value")) return;
+
+    const value: unknown = flag.value;
+
+    if (value !== "complete" && value !== "progressive") return;
+
+    let remaining = 7;
+
+    return (phase: ServerBuildPhase) => {
+      if (remaining === 0) return;
+
+      remaining--;
+
+      try {
+        writeSync(2, `HESPERIA_SERVER_BUILD_V1 ${value} ${phase}\n`);
+      } catch {
+        // Preserve the build if stderr is unavailable.
+      }
+    };
+  } catch {
+    return;
+  }
+}
 
 type StaticPublicationCapture = {
   readonly kind: "static";
@@ -455,6 +504,11 @@ export async function publishTargetedBuild(
     kind: "targeted",
     captured,
   });
+  const reportServerBuild =
+    control.kind === "server" ? serverBuildObserver(control.productionTarget) : undefined;
+
+  reportServerBuild?.("validation-entered");
+
   const verification: Promise<VerifiedPublicationCapture> =
     control.kind === "static"
       ? validateTargetedStaticCapturedBuild({ control, inventory }).then(tagStatic)
@@ -469,6 +523,8 @@ export async function publishTargetedBuild(
       throw new TypeError("Prepared control Blob does not match its typed canonical control");
   })();
   const [captured] = await Promise.all([verification, controlVerification]);
+
+  reportServerBuild?.("validation-returned");
   const browserStaticInventory: CapturedBuild | undefined =
     captured.kind === "targeted" &&
     captured.captured.control.productionTarget.descriptorIdentity ===
@@ -481,6 +537,8 @@ export async function publishTargetedBuild(
     throw new TypeError("Application origin requires a browser deployment");
 
   return withBuildPublication(root, async (publication) => {
+    reportServerBuild?.("publication-acquired");
+
     const { output } = publication;
     let deployment: ResolvedDeployment | undefined;
     let deploymentOrigin: DeploymentOriginV1 | undefined;
@@ -536,6 +594,7 @@ export async function publishTargetedBuild(
     let temporaryHandle: FileHandle | undefined;
 
     try {
+      reportServerBuild?.("artifacts-entered");
       await mkdir(capture);
       captureCreated = true;
 
@@ -620,6 +679,8 @@ export async function publishTargetedBuild(
           capture,
         );
 
+      reportServerBuild?.("artifacts-returned");
+
       let completed:
         | PersistedTargetedBuildV3
         | (PersistedTargetedDeploymentV4 & { readonly deploymentOrigin: DeploymentOriginV1 });
@@ -688,8 +749,10 @@ export async function publishTargetedBuild(
       await temporaryHandle.close();
       temporaryHandle = undefined;
 
+      reportServerBuild?.("replace-entered");
       await publication.replace(temporary);
       temporaryCreated = false;
+      reportServerBuild?.("replace-returned");
     } catch (cause) {
       const failures = [cause];
 
