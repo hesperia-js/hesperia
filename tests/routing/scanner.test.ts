@@ -86,6 +86,48 @@ test("filesystem conventions preserve grouped ancestry, boundaries, and determin
   );
 });
 
+test("page and fallback matches freeze the selected chain without unrelated siblings", () => {
+  const root = resolve("routes");
+  const manifest = scanRouteFiles(
+    root,
+    [
+      "+not-found.tsx",
+      "(shop)/products/+not-found.tsx",
+      "(shop)/products/[id]/+page.tsx",
+      "(shop)/products/new/+page.tsx",
+      "support/about/+page.tsx",
+    ].map((file) => resolve(root, file)),
+  );
+  const group = manifest.root.children[0]!;
+  const products = group.children[0]!;
+  const url = new URL("https://example.test/products/new");
+  const page = matchRoute(manifest, url)!;
+
+  expect(page.leaf).toBe(manifest.routes[0]!);
+
+  expect(page.chain).toStrictEqual([manifest.root, group, products, page.leaf]);
+
+  expect(page.chain[2]).toBe(products);
+
+  const missing = new URL("https://example.test/products/new/extra");
+
+  expect(matchRoute(manifest, missing)).toBeNull();
+
+  const fallback = matchNotFound(manifest, missing)!;
+
+  expect(fallback.leaf).toBe(products);
+
+  expect(fallback.chain).toStrictEqual([manifest.root, group, products]);
+
+  for (const match of [page, fallback]) {
+    expect(Object.isFrozen(match)).toBe(true);
+
+    expect(Object.isFrozen(match.chain)).toBe(true);
+
+    expect(Object.isFrozen(match.params)).toBe(true);
+  }
+});
+
 test("real group collisions and renamed parameter siblings reject both paths", async () => {
   const grouped = await files(["(first)/same/+page.tsx", "(second)/same/+page.tsx"]);
 
