@@ -245,6 +245,53 @@ describe("structural ownership and recovery", () => {
     ]);
   });
 
+  test("each list joins only its pending rows before the root joins both lists", async () => {
+    const first = Promise.withResolvers<void>();
+    const second = Promise.withResolvers<void>();
+    const failure = new Error("first list");
+    let left!: Owner;
+    let right!: Owner;
+    let leftRow!: Owner;
+    let rightRow!: Owner;
+    const App = defineComponent((owner) => {
+      left = new Owner(owner.context, owner, "left");
+      right = new Owner(owner.context, owner, "right");
+      leftRow = new Owner(owner.context, left, "row");
+      rightRow = new Owner(owner.context, right, "row");
+
+      leftRow.onCleanup(() => first.promise);
+      rightRow.onCleanup(() => second.promise);
+
+      return null;
+    });
+    const app = mount(container(), App, {});
+
+    await app.settled();
+
+    const removedLeft = leftRow.dispose();
+    const removedRight = rightRow.dispose();
+    const leftDone = left.dispose();
+    const rightDone = right.dispose();
+    const closed = app.dispose();
+
+    second.resolve();
+
+    await Promise.all([removedRight, rightDone]);
+
+    expect(await Promise.race([leftDone, closed, Promise.resolve("pending")])).toBe("pending");
+
+    first.reject(failure);
+
+    for (const result of await Promise.allSettled([removedLeft, leftDone, closed])) {
+      expect(result.status).toBe("rejected");
+
+      if (result.status === "rejected") {
+        expect(result.reason).toBeInstanceOf(AggregateError);
+        expect(result.reason.errors).toStrictEqual([failure]);
+      }
+    }
+  });
+
   test("a destination joins a pending row moved during cleanup", async () => {
     const gate = Promise.withResolvers<void>();
     const failure = new Error("moved row");

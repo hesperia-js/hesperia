@@ -176,7 +176,7 @@ class CleanupRetirementCycleFault extends Error {
 
 interface ActiveOwnerRetirements {
   readonly operations: Set<OwnerRetirementOperation>;
-  sharedParent: Owner | null;
+  sharedDepth: number | undefined;
 }
 
 const ownerRetirementOperations = new WeakMap<RuntimeContext, ActiveOwnerRetirements>();
@@ -360,6 +360,19 @@ function dependOnOwnerRetirement(
   }
 }
 
+function retirementDepth(initiator: Owner): number | undefined {
+  let depth = 0;
+
+  for (let parent = initiator.parent; parent; parent = parent.parent) {
+    // A move invalidates only the pending retirements in the moved owner's context.
+    if (parent.context !== initiator.context) return undefined;
+
+    depth++;
+  }
+
+  return depth;
+}
+
 function registerOwnerRetirement(operation: OwnerRetirementOperation): void {
   const { initiator } = operation;
   const active = ownerRetirementOperations.get(initiator.context);
@@ -367,22 +380,22 @@ function registerOwnerRetirement(operation: OwnerRetirementOperation): void {
   if (!active) {
     ownerRetirementOperations.set(initiator.context, {
       operations: new Set([operation]),
-      sharedParent: initiator.parent,
+      sharedDepth: retirementDepth(initiator),
     });
 
     return;
   }
 
-  // Until a reparent or a different parent, no initiator can be an ancestor of another.
-  const { sharedParent } = active;
+  // At equal depth no pending initiator can be an ancestor of another, even across lists.
+  const { sharedDepth } = active;
 
-  if (sharedParent && sharedParent === initiator.parent) {
+  if (sharedDepth !== undefined && sharedDepth === retirementDepth(initiator)) {
     active.operations.add(operation);
 
     return;
   }
 
-  active.sharedParent = null;
+  active.sharedDepth = undefined;
 
   const pending = [...active.operations].filter((candidate) => !candidate.settled);
   const ancestors = pending
@@ -408,7 +421,7 @@ function registerOwnerRetirement(operation: OwnerRetirementOperation): void {
     if (ownerAncestorDistance(operation.initiator, candidate.initiator) === undefined) continue;
 
     const hasIntermediateOperation =
-      !sharedParent &&
+      sharedDepth === undefined &&
       pending.some(
         (intermediate) =>
           intermediate !== candidate &&
@@ -689,7 +702,7 @@ export class Owner {
     // A cleanup can suspend a subtree and move an owner with a pending retirement.
     const active = ownerRetirementOperations.get(this.context);
 
-    if (active) active.sharedParent = null;
+    if (active) active.sharedDepth = undefined;
 
     this.parentOwner = parent;
 
