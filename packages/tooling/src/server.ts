@@ -2330,6 +2330,39 @@ export async function devProject(
   );
   let closed = false;
   let pending = false;
+
+  function createCssTrace() {
+    let serverAttempt = 0;
+    let seen: Set<string> | undefined;
+
+    return (stage: string) => {
+      try {
+        if (serverAttempt > 4) return;
+
+        const marker = stage === "prepare" && serverAttempt === 4 ? "capped" : stage;
+
+        if (marker === "prepare") {
+          serverAttempt++;
+          seen = undefined;
+        }
+
+        seen ??= new Set<string>();
+
+        if (seen.has(marker)) return;
+        seen.add(marker);
+
+        const row = [Date.now(), serverAttempt, marker].join(" ");
+
+        if (marker === "capped") serverAttempt++;
+        console.warn("[installed-css] " + row);
+      } catch {
+        // Tracing must preserve the original delivery and error paths.
+      }
+    };
+  }
+
+  const traceCss = process.env.HESPERIA_TRACE_INSTALLED_CSS === "1" ? createCssTrace() : undefined;
+
   let building: Promise<void> | undefined;
   let buildAbort: AbortController | undefined;
   const dependencyWatchers = new Map<string, WatcherRegistration>();
@@ -2819,6 +2852,7 @@ export async function devProject(
         client.enqueue(
           encoder.encode(id + "data: " + JSON.stringify(message(connection)) + "\n\n"),
         );
+        traceCss?.(styleTransition ? "legacy-style" : "legacy-other");
       } catch {
         closeClient(client);
       }
@@ -3154,6 +3188,7 @@ export async function devProject(
           : { type: "style-revision", plan: stylePlan, hotUpdate: message };
 
       controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+      traceCss?.(stylePlan ? "managed-style" : "managed-other");
       return true;
     } catch {
       closeClient(controller);
@@ -4091,9 +4126,15 @@ export async function devProject(
           }
 
           try {
-            const changed = canonicalWatchPath(resolve(directory, filename.toString()), "file");
+            const name = filename.toString();
+            const changed = canonicalWatchPath(resolve(directory, name), "file");
 
-            if (registration.targets.some((target) => targetMatches(target, changed))) rebuild();
+            if (registration.targets.some((target) => targetMatches(target, changed))) {
+              if (traceCss && name === "installed.css" && directory === canonicalProjectRoot)
+                traceCss("dependency-css");
+
+              rebuild();
+            }
           } catch {
             rebuild();
           }
@@ -4164,6 +4205,7 @@ export async function devProject(
 
     if (building) {
       buildAbort?.abort();
+      traceCss?.("cancel");
 
       return;
     }
@@ -4206,8 +4248,11 @@ export async function devProject(
         });
 
         try {
+          traceCss?.("prepare");
+
           const candidate = await prepare(controller.signal);
 
+          traceCss?.("returned");
           candidateBuildForBudget = candidate;
           candidateLease = preparedBrowserLease;
           preparedBrowserLease = undefined;
@@ -4344,6 +4389,8 @@ export async function devProject(
                 );
 
               if (handoff.changed || closed || controller.signal.aborted || pending) {
+                if (handoff.changed) traceCss?.("handoff-changed");
+
                 if (!closed) {
                   const recovery = candidateRecoveryWatches();
 
@@ -4361,6 +4408,7 @@ export async function devProject(
 
               assertManagedBrowserBudgetCurrent(candidate);
               closeManagedBrowserBudget(candidate, true);
+              traceCss?.("suppressed");
               managedBrowserHostStages.delete(candidate);
               managedBrowserMainReceipts.delete(candidate);
               build = candidate;
@@ -4372,8 +4420,10 @@ export async function devProject(
                 !closed &&
                 !controller.signal.aborted &&
                 !pending
-              )
+              ) {
+                traceCss?.("coverage");
                 rebuild();
+              }
 
               continue;
             }
@@ -4422,6 +4472,8 @@ export async function devProject(
                 );
 
               if (handoff.changed || closed || controller.signal.aborted || pending) {
+                if (handoff.changed) traceCss?.("handoff-changed");
+
                 if (!closed) {
                   const recovery = candidateRecoveryWatches();
 
@@ -4451,6 +4503,7 @@ export async function devProject(
               );
 
               rememberDevelopmentRoot(host);
+              traceCss?.("publish");
               publishManagedDevelopmentRevision(
                 priorPublication,
                 next.publication,
@@ -4507,8 +4560,10 @@ export async function devProject(
                 !closed &&
                 !controller.signal.aborted &&
                 !pending
-              )
+              ) {
+                traceCss?.("coverage");
                 rebuild();
+              }
             }
           }
         } catch (error) {
@@ -4533,6 +4588,8 @@ export async function devProject(
             failedWatchSources = attempted.sources;
             failedWatchDependencies = attempted.watches;
           }
+
+          traceCss?.(controller.signal.aborted ? "aborted" : "failed");
 
           if (!closed && !controller.signal.aborted) {
             let watchInstall: WatchInstallResult = {
@@ -4584,8 +4641,10 @@ export async function devProject(
               !closed &&
               !controller.signal.aborted &&
               !pending
-            )
+            ) {
+              traceCss?.("coverage");
               rebuild();
+            }
           }
         } finally {
           if (candidateLease) {
@@ -4599,6 +4658,7 @@ export async function devProject(
 
           if (candidateBuildForBudget) closeManagedBrowserBudget(candidateBuildForBudget, true);
 
+          traceCss?.("settled");
           if (buildAbort === controller) buildAbort = undefined;
         }
       }
@@ -4909,8 +4969,10 @@ export async function devProject(
               ["tsconfig.json", "hesperia.config.json"].includes(changed) ||
               checkingInput ||
               rootDirectoryWatch)
-          )
+          ) {
+            if (traceCss && changed === "installed.css") traceCss("root-css");
             rebuild();
+          }
         } catch {
           rebuild();
         }
@@ -4970,9 +5032,14 @@ export async function devProject(
     assertManagedBrowserBudgetCurrent(build);
     closeManagedBrowserBudget(build, true);
 
+    traceCss?.("watch-installed");
+
     if (initialWatchInstall.coverageExpanded)
       queueMicrotask(() => {
-        if (!closed && !pending) rebuild();
+        if (!closed && !pending) {
+          traceCss?.("coverage");
+          rebuild();
+        }
       });
   } catch (error) {
     closed = true;
