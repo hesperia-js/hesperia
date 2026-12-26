@@ -81,6 +81,24 @@ test("product impact selects owner and static dependent roots without unrelated 
 test("owned application fixtures include cross-root opaque readers and local configuration", async () => {
   await withRepo(async (repo) => {
     const path = "tests/tooling/fixtures/applications/example/tsconfig.json";
+    const added = "tests/tooling/fixtures/applications/added/hesperia.config.ts";
+    await put(
+      repo,
+      "tests/tooling/fixtures/applications/example/hesperia.config.ts",
+      "export default {};",
+    );
+    await put(
+      repo,
+      "tests/tooling/config.test.ts",
+      [
+        'import { pathToFileURL } from "node:url";',
+        'import { resolve } from "node:path";',
+        "export function load(root: string) {",
+        '  const file = resolve(root, "hesperia.config.ts");',
+        "  return import(pathToFileURL(file).href);",
+        "}",
+      ].join("\n"),
+    );
     await put(repo, path, '{"compilerOptions":{}}');
     await put(
       repo,
@@ -94,10 +112,12 @@ test("owned application fixtures include cross-root opaque readers and local con
     );
     const base = commit(repo);
     await put(repo, path, '{"compilerOptions":{"strict":true}}');
+    await put(repo, added, "export default {};");
     const result = selectVerification({ repoPath: repo, base, head: commit(repo) });
 
     expect(result.full).toBe(false);
     expect(result.roots).toStrictEqual(["tooling", "routing"]);
+    expect(result.reasons).toContain(`dependent ${added} -> tests/tooling/config.test.ts`);
     expect(
       result.reasons.some((reason) =>
         reason.includes("opaque consumer tests/tooling/fixture-reader.ts"),
@@ -162,6 +182,11 @@ test("unchanged staged fixture inputs retain their compiler consumers on product
 test("removed imports and deleted sources retain their base-side test consumers", async () => {
   await withRepo(async (repo) => {
     const path = "packages/hesperia/src/runtime/removed.ts";
+    await put(
+      repo,
+      "tests/tooling/reader.test.ts",
+      'import "../../packages/hesperia/src/runtime/removed";',
+    );
     await put(repo, path, "export const value = 1;");
     await put(
       repo,
@@ -170,11 +195,16 @@ test("removed imports and deleted sources retain their base-side test consumers"
     );
     const base = commit(repo);
     await rm(join(repo, path));
+    await put(repo, "packages/hesperia/src/runtime/removed.tsx", "export const value = 3;");
     await put(repo, "tests/tooling/removed.test.ts", "export const value = 2;");
     const result = selectVerification({ repoPath: repo, base, head: commit(repo) });
 
     expect(result.full).toBe(false);
     expect(result.roots).toStrictEqual(["runtime", "tooling"]);
+    expect(result.reasons).toContain(`dependent ${path} -> tests/tooling/reader.test.ts`);
+    expect(result.reasons).toContain(
+      "dependent packages/hesperia/src/runtime/removed.tsx -> tests/tooling/reader.test.ts",
+    );
     expect(
       result.reasons.some((reason) =>
         reason.includes("removed.ts -> tests/tooling/removed.test.ts"),
