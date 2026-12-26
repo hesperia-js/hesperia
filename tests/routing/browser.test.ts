@@ -6,6 +6,7 @@ import type { Router } from "../../packages/hesperia/src/routing/index.ts";
 import { startBrowserDiagnostics } from "../tooling/fixtures/drivers/browser-diagnostics.mjs";
 import { startProcessDiagnostics } from "../tooling/fixtures/drivers/process-diagnostics.mjs";
 import { observeFetch } from "../tooling/server-diagnostics.ts";
+import { routingContexts } from "./routing-contexts.ts";
 
 let server: ReturnType<typeof Bun.serve>;
 let serverDiagnostics: ReturnType<typeof startProcessDiagnostics> | undefined;
@@ -45,13 +46,13 @@ afterAll(() => {
 });
 
 for (const engine of [chromium, firefox, webkit]) {
+  const newContext = routingContexts(engine);
+
   for (const legacy of [false, true]) {
     test(`${engine.name()} ${legacy ? "legacy" : "native"}: fragment navigation preserves the page and restores presentation on Back`, async () => {
-      const browser = await engine.launch();
+      const { context, page } = await newContext();
 
       try {
-        const page = await browser.newPage();
-
         if (legacy)
           await page.addInitScript(() => {
             Object.defineProperty(window, "navigation", { configurable: true, value: undefined });
@@ -209,17 +210,15 @@ for (const engine of [chromium, firefox, webkit]) {
 
         expect(await page.locator("main").getAttribute("data-retained")).toBe("true");
       } finally {
-        await browser.close();
+        await context.close();
       }
     }, 30_000);
   }
 
   test(`${engine.name()}: history tracking preserves native calls and distinct entries during nested writes`, async () => {
-    const browser = await engine.launch();
+    const { context, page } = await newContext();
 
     try {
-      const page = await browser.newPage();
-
       await page.goto(`http://127.0.0.1:${server.port}/`);
 
       await page.waitForFunction(
@@ -326,15 +325,14 @@ for (const engine of [chromium, firefox, webkit]) {
         path: "/outer",
       });
     } finally {
-      await browser.close();
+      await context.close();
     }
   }, 20_000);
 
   test(`${engine.name()}: direct history writes retain author state across router adoption and native traversal`, async () => {
-    const browser = await engine.launch();
+    const { context, page } = await newContext();
 
     try {
-      const page = await browser.newPage();
       const errors: string[] = [];
 
       page.on("pageerror", (error) => errors.push(error.message));
@@ -456,16 +454,14 @@ for (const engine of [chromium, firefox, webkit]) {
 
       expect(errors).toStrictEqual([]);
     } finally {
-      await browser.close();
+      await context.close();
     }
   }, 20_000);
 
   test(`${engine.name()}: native links navigate once and preserve modified/download/target/platform behavior`, async () => {
-    const browser = await engine.launch();
+    const { context, page } = await newContext();
 
     try {
-      const page = await browser.newPage();
-
       await page.goto(`http://127.0.0.1:${server.port}/`);
 
       await page.waitForFunction(
@@ -554,16 +550,14 @@ for (const engine of [chromium, firefox, webkit]) {
         ),
       ).toStrictEqual(["install:/", "install:/next"]);
     } finally {
-      await browser.close();
+      await context.close();
     }
   }, 20_000);
 
   test(`${engine.name()}: browser Back restores a route through the history adapter`, async () => {
-    const browser = await engine.launch();
+    const { context, page } = await newContext();
 
     try {
-      const page = await browser.newPage();
-
       await page.goto(`http://127.0.0.1:${server.port}/`);
 
       await page.waitForFunction(
@@ -625,16 +619,14 @@ for (const engine of [chromium, firefox, webkit]) {
         ),
       ).toStrictEqual({ entry: "root" });
     } finally {
-      await browser.close();
+      await context.close();
     }
   }, 20_000);
 
   test(`${engine.name()}: native Back redirects without leaving the physical history entry behind`, async () => {
-    const browser = await engine.launch();
+    const { context, page } = await newContext();
 
     try {
-      const page = await browser.newPage();
-
       await page.goto(`http://127.0.0.1:${server.port}/`);
 
       await page.waitForFunction(
@@ -674,16 +666,14 @@ for (const engine of [chromium, firefox, webkit]) {
         ),
       ).toStrictEqual({ entry: "root" });
     } finally {
-      await browser.close();
+      await context.close();
     }
   }, 20_000);
 
   test(`${engine.name()}: a Back veto restores the exact committed browser entry`, async () => {
-    const browser = await engine.launch();
+    const { context, page } = await newContext();
 
     try {
-      const page = await browser.newPage();
-
       await page.goto(`http://127.0.0.1:${server.port}/`);
 
       await page.waitForFunction(
@@ -720,16 +710,14 @@ for (const engine of [chromium, firefox, webkit]) {
 
       expect(await page.locator("main").textContent()).toBe("/next");
     } finally {
-      await browser.close();
+      await context.close();
     }
   }, 20_000);
 
   test(`${engine.name()}: fallback Back keeps the outgoing native page during an async veto`, async () => {
-    const browser = await engine.launch();
+    const { context, page } = await newContext();
 
     try {
-      const page = await browser.newPage();
-
       await page.addInitScript(() => {
         Object.defineProperty(window, "navigation", {
           configurable: true,
@@ -809,7 +797,7 @@ for (const engine of [chromium, firefox, webkit]) {
 
       expect(await page.evaluate(() => history.length)).toBe(historyLength);
     } finally {
-      await browser.close();
+      await context.close();
     }
   }, 20_000);
 

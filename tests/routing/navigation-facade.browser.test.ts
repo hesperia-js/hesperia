@@ -2,6 +2,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { chromium, firefox, webkit } from "playwright";
 import { resolve } from "node:path";
 import { loadBrowserPageCoverage, type BrowserPageCoverageSuite } from "./browser-page-coverage.ts";
+import { routingContexts } from "./routing-contexts.ts";
 
 let server: ReturnType<typeof Bun.serve>;
 let browserCoverage: BrowserPageCoverageSuite | undefined;
@@ -59,12 +60,13 @@ afterAll(async () => {
 });
 
 for (const engine of [chromium, firefox, webkit]) {
+  const newContext = routingContexts(engine);
+
   test(`${engine.name()} routes two iframe Windows independently through one runtime`, async () => {
-    const browser = await engine.launch();
-    const page = await browser.newPage();
+    const { context, page, browserVersion } = await newContext();
 
     try {
-      const capturePage = await browserCoverage?.preparePage(page, browser.version(), {
+      const capturePage = await browserCoverage?.preparePage(page, browserVersion, {
         engine: engine.name(),
         caseId: "iframe-window-isolation",
         mode: "default",
@@ -175,17 +177,16 @@ for (const engine of [chromium, firefox, webkit]) {
           }
         });
       } finally {
-        await browser.close();
+        await context.close();
       }
     }
   }, 30_000);
 
   test(`${engine.name()} default: same-origin query navigation is routed`, async () => {
-    const browser = await engine.launch();
+    const { context, page, browserVersion } = await newContext();
 
     try {
-      const page = await browser.newPage();
-      const capturePage = await browserCoverage?.preparePage(page, browser.version(), {
+      const capturePage = await browserCoverage?.preparePage(page, browserVersion, {
         engine: engine.name(),
         caseId: "query-navigation",
         mode: "default",
@@ -252,7 +253,7 @@ for (const engine of [chromium, firefox, webkit]) {
 
       await capturePage?.();
     } finally {
-      await browser.close();
+      await context.close();
     }
   }, 30_000);
 
@@ -261,11 +262,10 @@ for (const engine of [chromium, firefox, webkit]) {
 
   for (const mode of modes) {
     test(`${engine.name()} ${mode}: authored navigation uses the routed facade`, async () => {
-      const browser = await engine.launch();
+      const { context, page, browserVersion } = await newContext();
 
       try {
-        const page = await browser.newPage();
-        const capturePage = await browserCoverage?.preparePage(page, browser.version(), {
+        const capturePage = await browserCoverage?.preparePage(page, browserVersion, {
           engine: engine.name(),
           caseId: "authored-navigation",
           mode,
@@ -402,16 +402,15 @@ for (const engine of [chromium, firefox, webkit]) {
 
         await capturePage?.();
       } finally {
-        await browser.close();
+        await context.close();
       }
     }, 30_000);
 
     test(`${engine.name()} ${mode}: exact explicit-fragment navigation skips route work`, async () => {
-      const browser = await engine.launch();
+      const { context, page, browserVersion } = await newContext();
 
       try {
-        const page = await browser.newPage();
-        const capturePage = await browserCoverage?.preparePage(page, browser.version(), {
+        const capturePage = await browserCoverage?.preparePage(page, browserVersion, {
           engine: engine.name(),
           caseId: "exact-fragment",
           mode,
@@ -524,16 +523,15 @@ for (const engine of [chromium, firefox, webkit]) {
 
         await capturePage?.();
       } finally {
-        await browser.close();
+        await context.close();
       }
     }, 30_000);
 
     test(`${engine.name()} ${mode}: direct History writes stay native`, async () => {
-      const browser = await engine.launch();
+      const { context, page, browserVersion } = await newContext();
 
       try {
-        const page = await browser.newPage();
-        const capturePage = await browserCoverage?.preparePage(page, browser.version(), {
+        const capturePage = await browserCoverage?.preparePage(page, browserVersion, {
           engine: engine.name(),
           caseId: "direct-history",
           mode,
@@ -667,7 +665,7 @@ for (const engine of [chromium, firefox, webkit]) {
 
         await capturePage?.();
       } finally {
-        await browser.close();
+        await context.close();
       }
     }, 30_000);
   }
