@@ -1,6 +1,6 @@
 import {
   compareRoutes,
-  matchRoute,
+  matchRoute as matchManifest,
   type RouteManifest,
   type RouteNode,
   type RouteSegment,
@@ -162,6 +162,9 @@ export function snapshotBrowserStaticRouting(value: unknown): BrowserStaticRouti
     outcomes: Object.freeze({ page: 200, missingPage: 404, missingManaged: 404 }),
   });
   const nodes = Object.freeze(pages.map(({ node }) => node));
+
+  indexPageBranches(nodes);
+
   const root: RouteNode = Object.freeze({
     id: "",
     pattern: "/",
@@ -290,6 +293,65 @@ export function classifyBrowserStaticPath(
   return match
     ? { kind: "page", routeId: match.leaf.id, status: captured.outcomes.page }
     : { kind: "missing-page", status: captured.outcomes.missingPage };
+}
+
+interface PageBranches {
+  readonly depth: number;
+  readonly routes: ReadonlyMap<string, readonly RouteNode[]>;
+}
+
+const branches = new WeakMap<readonly RouteNode[], PageBranches>();
+
+function indexPageBranches(nodes: readonly RouteNode[]): void {
+  const prefix: string[] = [];
+  let depth = Infinity;
+  let firstParameter = Infinity;
+
+  for (const node of nodes) {
+    for (const [index, segment] of node.segments.entries()) {
+      if (segment.kind !== "static") {
+        firstParameter = Math.min(firstParameter, index);
+        break;
+      }
+
+      if (prefix[index] === undefined) prefix[index] = segment.value;
+      else if (prefix[index] !== segment.value) depth = Math.min(depth, index);
+    }
+  }
+
+  // Parameters could consume a different number of segments before the branch.
+  if (firstParameter === Infinity || depth >= firstParameter) return;
+
+  const routes = new Map<string, RouteNode[]>();
+
+  for (const node of nodes) {
+    const segment = node.segments[depth];
+
+    if (!segment) continue;
+
+    const group = routes.get(segment.value);
+
+    if (group) group.push(node);
+    else routes.set(segment.value, [node]);
+  }
+
+  branches.set(nodes, { depth, routes });
+}
+
+function matchRoute(manifest: RouteManifest, url: URL) {
+  const branch = branches.get(manifest.routes);
+
+  if (!branch || !url.pathname.startsWith("/")) return matchManifest(manifest, url);
+
+  const value = url.pathname.split("/", branch.depth + 2)[branch.depth + 1];
+
+  if (!value || value.includes("%")) return matchManifest(manifest, url);
+
+  const routes = branch.routes.get(value);
+
+  if (!routes) return null;
+
+  return matchManifest({ root: { ...manifest.root, children: routes }, routes }, url);
 }
 
 function ownFields(
