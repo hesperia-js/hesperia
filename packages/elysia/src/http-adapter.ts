@@ -195,12 +195,12 @@ interface QueryRequestVariant {
 }
 
 interface QueryVariantRegistration {
-  readonly routeId: string;
+  readonly bucket: string;
   readonly reference: WeakRef<QueryRequestVariant>;
 }
 
 interface QueryVariantRegistry {
-  readonly byRoute: Map<string, Set<WeakRef<QueryRequestVariant>>>;
+  readonly byBucket: Map<string, Set<WeakRef<QueryRequestVariant>>>;
   readonly byInvocation: WeakMap<RouteInvocation, Map<string, QueryRequestVariant>>;
   readonly finalizer: FinalizationRegistry<QueryVariantRegistration>;
   nextId: bigint;
@@ -399,18 +399,18 @@ const treatyLowercaseMethods = new Set([
 ]);
 
 function createQueryVariantRegistry(): QueryVariantRegistry {
-  const byRoute = new Map<string, Set<WeakRef<QueryRequestVariant>>>();
-  const finalizer = new FinalizationRegistry<QueryVariantRegistration>(({ routeId, reference }) => {
-    const variants = byRoute.get(routeId);
+  const byBucket = new Map<string, Set<WeakRef<QueryRequestVariant>>>();
+  const finalizer = new FinalizationRegistry<QueryVariantRegistration>(({ bucket, reference }) => {
+    const variants = byBucket.get(bucket);
 
     if (!variants) return;
 
     variants.delete(reference);
 
-    if (variants.size === 0) byRoute.delete(routeId);
+    if (variants.size === 0) byBucket.delete(bucket);
   });
   return {
-    byRoute,
+    byBucket,
     byInvocation: new WeakMap(),
     finalizer,
     nextId: 0n,
@@ -424,6 +424,16 @@ function queryKey(
 ): string {
   const variant = internQueryVariant(route, input, registry);
   return `elysia:${route.operation}:${variant.id}`;
+}
+
+function queryVariantBucket(operation: string, snapshot: string): string {
+  let hash = 0;
+
+  for (let index = 0; index < snapshot.length; index++) {
+    hash = (Math.imul(hash, 31) + snapshot.charCodeAt(index)) | 0;
+  }
+
+  return `${operation}:${hash}`;
 }
 
 function internQueryVariant(
@@ -443,14 +453,15 @@ function internQueryVariant(
   const equalitySnapshot = requireSnapshotSignature(
     JSON.stringify([params.signature, query.signature, headers.signature]),
   );
-  let routeVariants = registry.byRoute.get(route.operation);
+  const bucket = queryVariantBucket(route.operation, equalitySnapshot);
+  const bucketVariants = registry.byBucket.get(bucket);
 
-  if (routeVariants) {
-    for (const reference of routeVariants) {
+  if (bucketVariants) {
+    for (const reference of bucketVariants) {
       const variant = reference.deref();
 
       if (!variant) {
-        routeVariants.delete(reference);
+        bucketVariants.delete(reference);
 
         continue;
       }
@@ -460,12 +471,6 @@ function internQueryVariant(
       rememberInvocationVariant(registry, input, route.operation, variant);
 
       return variant;
-    }
-
-    if (routeVariants.size === 0) {
-      registry.byRoute.delete(route.operation);
-
-      routeVariants = undefined;
     }
   }
 
@@ -478,13 +483,13 @@ function internQueryVariant(
     headers: headers.value,
   });
   const reference = new WeakRef(variant);
-  const variants = routeVariants ?? new Set<WeakRef<QueryRequestVariant>>();
+  const variants = bucketVariants ?? new Set<WeakRef<QueryRequestVariant>>();
 
   variants.add(reference);
 
-  registry.byRoute.set(route.operation, variants);
+  registry.byBucket.set(bucket, variants);
 
-  registry.finalizer.register(variant, { routeId: route.operation, reference }, reference);
+  registry.finalizer.register(variant, { bucket, reference }, reference);
 
   rememberInvocationVariant(registry, input, route.operation, variant);
 
