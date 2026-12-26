@@ -203,3 +203,105 @@ test("compiled structures preserve keyed DOM, scope updates, cleanup, and raw re
 
   expect(final.warnings.filter((message) => !message.includes("unsafe HTML"))).toStrictEqual([]);
 });
+
+test("a keyed promotion avoids moving the intervening rows", async ({ page }) => {
+  await page.goto("/structure");
+
+  await expect(page.locator("html")).toHaveAttribute("data-ready", "true");
+
+  const result = await page.evaluate(() => {
+    const list = document.querySelector("#keyed-rows ul")!;
+    const promoted = list.lastElementChild!;
+    const observer = new MutationObserver(() => {});
+
+    observer.observe(list, { childList: true });
+
+    const fixture = (globalThis as unknown as { structureFixture: StructureFixture })
+      .structureFixture;
+
+    fixture.controls.reorder();
+
+    const removed = observer
+      .takeRecords()
+      .flatMap(({ removedNodes }) =>
+        [...removedNodes]
+          .filter((node) => node instanceof HTMLElement)
+          .map((node) => node.dataset.row),
+      );
+
+    observer.disconnect();
+
+    return {
+      atomicMove: typeof list.moveBefore === "function" && typeof list.getAnimations === "function",
+      removed,
+      first: list.firstElementChild === promoted,
+      errors: fixture.errors,
+    };
+  });
+
+  expect(result.errors).toEqual([]);
+
+  expect(result.first).toBe(true);
+
+  expect(result.removed).toEqual(result.atomicMove ? ["c"] : ["b", "a"]);
+});
+
+test("closed shadow contents keep their connection lifecycle across keyed promotions", async ({
+  page,
+}) => {
+  await page.goto("/structure");
+
+  await expect(page.locator("html")).toHaveAttribute("data-ready", "true");
+
+  const result = await page.evaluate(() => {
+    const list = document.querySelector("#keyed-rows ul")!;
+    const promoted = list.lastElementChild!;
+    const calls: string[] = [];
+    const native = document.querySelector("#native-rows")!;
+    const displaced = native.firstElementChild!;
+
+    customElements.define(
+      "row-badge",
+      class extends HTMLElement {
+        connectedCallback() {
+          calls.push(this.id + " connected");
+        }
+
+        disconnectedCallback() {
+          calls.push(this.id + " disconnected");
+        }
+      },
+    );
+
+    for (const [row, id] of [
+      [promoted, "promoted"],
+      [displaced, "displaced"],
+    ] as const) {
+      const host = document.createElement("span");
+
+      row.append(host);
+
+      host
+        .attachShadow({ mode: "closed" })
+        .append(Object.assign(document.createElement("row-badge"), { id }));
+    }
+
+    const fixture = (globalThis as unknown as { structureFixture: StructureFixture })
+      .structureFixture;
+
+    fixture.controls.reorder();
+
+    return { calls, first: list.firstElementChild === promoted, errors: fixture.errors };
+  });
+
+  expect(result).toEqual({
+    calls: [
+      "promoted connected",
+      "displaced connected",
+      "displaced disconnected",
+      "displaced connected",
+    ],
+    first: true,
+    errors: [],
+  });
+});
