@@ -634,6 +634,7 @@ test("one adopted terminal request survives suspension and deferred commit", asy
       expect(fixture.writes).toEqual([]);
       expect(fixture.finishCount).toBe(0);
       view.close();
+      await fixture.root.dispose();
       expect(await observed).toBe("closed");
     } finally {
       await fixture.retire();
@@ -700,6 +701,7 @@ test("a closed member can await the shared terminal without starting the call", 
     expect(fixture.startCount).toBe(1);
     expect(fixture.writes).toEqual(["surviving payload"]);
     second.view.close();
+    await fixture.root.dispose();
     expect(await pending).toBe("closed");
     expect(await late).toBe("closed");
   } finally {
@@ -732,9 +734,10 @@ test("a refused opening leaves independent queued Channel demand eligible", asyn
     await fixture.root.context.scheduler.settled();
     expect(attempts).toEqual(["reject", "accept"]);
     expect(fixture.startCount).toBe(1);
-    second.view.close();
-    expect(await accepted).toBe("closed");
     expect(await refused).toBe(failure);
+    second.view.close();
+    await fixture.root.dispose();
+    expect(await accepted).toBe("closed");
   } finally {
     await fixture.retire();
   }
