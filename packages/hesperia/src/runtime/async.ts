@@ -174,6 +174,7 @@ export function asyncBoundary(
   const sourceOwners = new Map<QuerySource, Set<Owner>>();
   const ownerSources = new WeakMap<Owner, Map<QuerySource, QueryLeaseRegistration>>();
   const resetSubscriptions = new Map<Graph, () => void>();
+  const recentConsumers = new WeakMap<Graph, Set<Owner>>();
   const observedVersions = new Map<Graph, number>();
   const recoveryTargets = new Map<Graph, AsyncBoundaryRecoveryTarget>();
   const gateSubscriptions = new Map<QuerySource, () => void>();
@@ -230,12 +231,25 @@ export function asyncBoundary(
     recoveryTargets.has(graph) || currentStoresForGraph(graph).size > 0;
 
   const pruneResetSubscriptions = (): void => {
-    for (const [graph, stop] of resetSubscriptions) {
+    subscriptions: for (const [graph, stop] of resetSubscriptions) {
+      // One live consumer proves the graph is still needed. Its source may have
+      // lost all consumers, so a miss still requires the full dependency check.
+      const consumers = recentConsumers.get(graph);
+
+      if (consumers) {
+        for (const consumer of consumers) {
+          if (consumer.state !== "cleaning" && consumer.state !== "destroyed")
+            continue subscriptions;
+        }
+      }
+
       if (dependsOnGraph(graph)) continue;
 
       stop();
 
       resetSubscriptions.delete(graph);
+
+      recentConsumers.delete(graph);
 
       observedVersions.delete(graph);
     }
@@ -386,6 +400,8 @@ export function asyncBoundary(
     consumers.add(consumer);
 
     sourceOwners.set(store, consumers);
+
+    recentConsumers.set(graph, consumers);
 
     const attach = (): void => {
       if (registration.lease) return;
