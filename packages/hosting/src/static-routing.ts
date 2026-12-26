@@ -61,7 +61,33 @@ export type BrowserStaticPath =
   | { readonly kind: "page"; readonly routeId: string; readonly status: 200 }
   | { readonly kind: "missing-page"; readonly status: 404 };
 
-const manifests = new WeakMap<BrowserStaticRoutingV1, RouteManifest>();
+interface CapturedManifest extends RouteManifest {
+  readonly literalPages: ReadonlyMap<string, string> | undefined;
+}
+
+const manifests = new WeakMap<BrowserStaticRoutingV1, CapturedManifest>();
+
+function indexLiteralPages(
+  pages: readonly BrowserStaticPageV1[],
+): ReadonlyMap<string, string> | undefined {
+  // A longer optional route can outrank a literal. Encoded slashes also need segment matching.
+  if (
+    pages.some((page) =>
+      page.segments.some((segment) => segment.kind !== "static" || segment.value.includes("/")),
+    )
+  )
+    return undefined;
+
+  const ids = new Map<string, string>();
+
+  for (const page of pages) {
+    const path = "/" + page.segments.map((segment) => segment.value).join("/");
+
+    if (!ids.has(path)) ids.set(path, page.id);
+  }
+
+  return ids;
+}
 
 /**
  * Snapshot the closed routing data without invoking accessor values.
@@ -170,7 +196,10 @@ export function snapshotBrowserStaticRouting(value: unknown): BrowserStaticRouti
     children: nodes,
   });
 
-  manifests.set(policy, Object.freeze({ root, routes: nodes }));
+  manifests.set(
+    policy,
+    Object.freeze({ root, routes: nodes, literalPages: indexLiteralPages(policy.pages) }),
+  );
 
   return policy;
 }
@@ -285,10 +314,18 @@ export function classifyBrowserStaticPath(
   const pageURL = new URL(url.href);
 
   pageURL.pathname = relative;
-  const match = matchRoute(manifests.get(captured)!, pageURL);
+  const manifest = manifests.get(captured)!;
+  const path = pageURL.pathname;
+  const routeId =
+    manifest.literalPages &&
+    path.startsWith("/") &&
+    !path.includes("%") &&
+    (path === "/" || !path.endsWith("/"))
+      ? manifest.literalPages.get(path)
+      : matchRoute(manifest, pageURL)?.leaf.id;
 
-  return match
-    ? { kind: "page", routeId: match.leaf.id, status: captured.outcomes.page }
+  return routeId !== undefined
+    ? { kind: "page", routeId, status: captured.outcomes.page }
     : { kind: "missing-page", status: captured.outcomes.missingPage };
 }
 
