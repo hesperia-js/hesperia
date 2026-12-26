@@ -3,9 +3,41 @@ import { isAbsolute, resolve } from "node:path";
 import type { Project } from "typescript/unstable/async";
 import type { CheckingView } from "./checking-view.ts";
 import { isImmutableInputList, type CheckingInputSnapshot } from "./checking-inputs.ts";
+import type { ModuleResolver } from "./module-resolution.ts";
 import type { ModuleAnalysis } from "./compilation.ts";
 import type { CheckingSession, ProjectCheckingResult, VirtualModule } from "./checking.ts";
 import { normalizeFilename } from "./utils.ts";
+
+const managedRouteProjections = new WeakMap<object, ManagedRouteProjectionOwner>();
+
+export interface ManagedRouteImportSite {
+  readonly siteId: string;
+  readonly specifier: string;
+  readonly filename: string;
+  readonly start: number;
+  readonly end: number;
+}
+
+export interface ManagedRouteProjectionOwner {
+  readonly resolver: ModuleResolver;
+  readonly root: string;
+  readonly filename: string;
+  readonly checkingFilename: string;
+  readonly source: string;
+  readonly assetAttemptId: string;
+  readonly sites: readonly ManagedRouteImportSite[];
+  readonly current: () => boolean;
+}
+
+export function issueManagedRouteProjection(key: object, owner: ManagedRouteProjectionOwner): void {
+  managedRouteProjections.set(key, Object.freeze(owner));
+}
+
+export function managedRouteProjectionOwner(key: object): ManagedRouteProjectionOwner | undefined {
+  const owner = managedRouteProjections.get(key);
+
+  return owner?.current() ? owner : undefined;
+}
 
 export interface CapturedCheckingModules {
   readonly modules: readonly VirtualModule[];
@@ -71,6 +103,24 @@ const failedResults = new WeakMap<
   CheckingSession,
   (result: ProjectCheckingResult, inputs: CheckingInputSnapshot) => boolean
 >();
+
+interface CheckingDeclarations {
+  readonly resolver: ModuleResolver;
+  readonly root: string;
+  readonly page: string | undefined;
+  readonly jsx: string;
+}
+
+const checkingDeclarations = new WeakMap<CheckingSession, CheckingDeclarations>();
+
+export function takeCheckingDeclarations(session: CheckingSession) {
+  const selection = checkingDeclarations.get(session);
+
+  checkingDeclarations.delete(session);
+
+  return selection;
+}
+
 const projectOwners = new WeakMap<Project, Owner>();
 const sessionOwners = new WeakMap<CheckingSession, Owner>();
 const analysisOwners = new WeakMap<
@@ -206,6 +256,7 @@ export function issueNativeCheckingOrigin(
   isActive: () => boolean,
   checkingDependencyIntact: () => boolean,
   captureTypingEvidence: boolean,
+  declarations?: CheckingDeclarations,
 ): (
   result: ProjectCheckingResult,
   checkingInputs: ProjectCheckingResult["checkingInputs"],
@@ -326,6 +377,19 @@ export function issueNativeCheckingOrigin(
     fixedResult,
     checkingDependencyIntact,
   });
+
+  if (captureTypingEvidence && declarations) {
+    const { root, page, jsx } = declarations;
+
+    if (
+      finalFiles.get(normalizeFilename(resolve(root, ".hesperia", "jsx.d.ts"))) !== jsx ||
+      (page !== undefined &&
+        finalFiles.get(normalizeFilename(resolve(root, "hesperia.d.ts"))) !== page)
+    )
+      return refuse;
+
+    checkingDeclarations.set(session, declarations);
+  }
 
   projectOwners.set(project, owner);
   sessionOwners.set(session, owner);

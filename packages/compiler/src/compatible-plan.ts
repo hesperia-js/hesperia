@@ -20,6 +20,7 @@ import type {
 } from "hesperia/runtime";
 import { readResolvedGeneratedAssets } from "hesperia/runtime";
 import { compareRoutes, type RouteManifest, type RouteNode } from "hesperia/routing";
+import { issueManagedRouteProjection, type ManagedRouteImportSite } from "./checking-origin.ts";
 import { managedNativeUseSiteIdForSourceSite } from "./generate.ts";
 import {
   managedFunctionCreationSiteIdForSourceSite,
@@ -60,8 +61,10 @@ import type {
   BrowserCompilationResolutionSnapshot,
 } from "./typing-inputs.ts";
 import type { ProjectCompilation } from "./project-compilation.ts";
+import type { SvgSourceRangeResolver } from "./svg-advisory-facts.ts";
 import type { CompileResult } from "./compilation.ts";
 import {
+  authoredMarkupRangeResolver,
   matchesStartupNormalization,
   readEmittedAnalysisReferenceSource,
   type EmittedAnalysisReferenceSource,
@@ -1276,6 +1279,7 @@ export function prepareCompiledUpdateFacts(
 
   const compositions = captureRouteCompositionFacts(
     input.route,
+    input.assetAttemptId,
     input.style.topology,
     input.compilation,
     typing,
@@ -1365,6 +1369,7 @@ export function prepareCompiledUpdateFacts(
     queryCapsules: typing.queryCapsules,
     bindings: {
       programPopulation: typing.browserModuleBindings!.programPopulation,
+      executableModules: typing.browserModuleBindings!.executableModules,
       roots: typing.browserModuleBindings!.roots,
       requests: typing.browserModuleBindings!.requests,
       analyses: typing.browserModuleBindings!.analyses,
@@ -2939,11 +2944,23 @@ function decodeSourceMapMappings(
   return Object.freeze(segments);
 }
 
+function validSourceMapOffset(source: string, offset: number): boolean {
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset > source.length) return false;
+  if (offset === 0 || offset === source.length) return true;
+  const previous = source.charCodeAt(offset - 1);
+  const current = source.charCodeAt(offset);
+
+  return (
+    !(isHighSurrogate(previous) && isLowSurrogate(current)) &&
+    !(previous === 0x0d && current === 0x0a)
+  );
+}
+
 function utf16OffsetToSourcePosition(
   source: string,
   offset: number,
 ): { readonly line: number; readonly column: number } | undefined {
-  if (!validUtf16Span(source, { start: offset, end: offset })) return undefined;
+  if (!validSourceMapOffset(source, offset)) return undefined;
   let line = 0;
   let lineStart = 0;
 
@@ -2986,6 +3003,11 @@ function sourcePositionToUtf16Offset(
 
   let currentLine = 0;
   let lineStart = 0;
+  const atColumn = (end: number) => {
+    const offset = lineStart + column;
+
+    return offset <= end && validSourceMapOffset(source, offset) ? offset : undefined;
+  };
 
   for (let index = 0; index < source.length; index += 1) {
     const code = source.charCodeAt(index);
@@ -2993,23 +3015,19 @@ function sourcePositionToUtf16Offset(
     if (code === 0x0d) {
       const lineEnd = index;
 
-      if (currentLine === line)
-        return column <= lineEnd - lineStart ? lineStart + column : undefined;
+      if (currentLine === line) return atColumn(lineEnd);
 
       if (source.charCodeAt(index + 1) === 0x0a) index += 1;
       currentLine += 1;
       lineStart = index + 1;
     } else if (code === 0x0a || code === 0x2028 || code === 0x2029) {
-      if (currentLine === line) return column <= index - lineStart ? lineStart + column : undefined;
+      if (currentLine === line) return atColumn(index);
       currentLine += 1;
       lineStart = index + 1;
     }
   }
 
-  if (currentLine !== line || column > source.length - lineStart) return undefined;
-  const offset = lineStart + column;
-
-  return validUtf16Span(source, { start: offset, end: offset }) ? offset : undefined;
+  return currentLine === line ? atColumn(source.length) : undefined;
 }
 
 // Only the byte-bearing fields of a managed resource have a binary representation.
@@ -9871,6 +9889,7 @@ function preparedCompiledUpdateFactsCurrent(state: PreparedCompiledUpdateFactsSt
   );
   const compositions = captureRouteCompositionFacts(
     input.route,
+    input.assetAttemptId,
     input.style.topology,
     input.compilation,
     state.typing,
@@ -9912,7 +9931,7 @@ function typingQueryCapsulesComplete(typing: SealedProjectTypingEvidence): boole
     return Boolean(
       captured &&
       captured.sourceDigest === module.sourceDigest &&
-      captured.analysisFingerprint === analyses.get(module.filename) &&
+      captured.checkedAnalysisFingerprint === analyses.get(module.filename) &&
       captured.queries.length === module.components.length &&
       captured.queries.every((query, index) => {
         const component = module.components[index];
@@ -9956,6 +9975,7 @@ function browserModuleBindingsComplete(evidence: BrowserModuleBindingsEvidence):
     completeness.program === "complete-source-inventory" &&
     completeness.roots === "complete-owned-population" &&
     completeness.requestsAndDeclarations === "complete-binding-population" &&
+    completeness.executableModules === "complete-package-closure" &&
     completeness.resolver === "complete-same-session-population" &&
     completeness.queryCapsules === "not-captured" &&
     completeness.routeRoles === "not-captured" &&
@@ -10359,14 +10379,183 @@ export function captureCompatibleUpdateSnapshot(
   return reloadOnly("incomplete-evidence");
 }
 
-function expectedRouteTableProjection(
-  input: CompatibleUpdateRouteInput,
+type ManagedRouteProjectionInput = Pick<CompatibleUpdateRouteInput, "root" | "manifest"> & {
+  readonly styleMetadata: Pick<CompatibleUpdateRouteInput["styleMetadata"], "views">;
+};
+
+interface GeneratedRouteTable {
+  readonly code: string;
+  readonly modules: ReadonlyMap<string, string>;
+}
+
+export function createManagedRouteTableSource(
+  input: ManagedRouteProjectionInput,
+  assetAttemptId: string,
   publicFilePaths: readonly string[],
+  parent: ModuleResolver,
+  generated: ReadonlyMap<string, string>,
+):
+  | {
+      readonly table: GeneratedRouteTable;
+      readonly resolver: ModuleResolver;
+      readonly checkingFilename: string;
+    }
+  | undefined {
+  const root = resolve(input.root);
+  const filename = resolve(root, ".hesperia", "generated", "route-table.js");
+  const sites: ManagedRouteImportSite[] = [];
+  const rendered = renderManagedRouteTable(
+    input,
+    filename,
+    assetAttemptId,
+    publicFilePaths,
+    [],
+    sites,
+  );
+
+  if (
+    !rendered ||
+    !sites.length ||
+    sites.length !== rendered.modules.length ||
+    new Set(sites.map((site) => site.siteId)).size !== sites.length ||
+    new Set(sites.map((site) => site.specifier)).size !== sites.length
+  )
+    return undefined;
+
+  const checkingFilename = resolve(root, ".hesperia", "generated", "route-table.ts");
+
+  if (
+    [...generated.keys()].some(
+      (key) => normalizeFilename(resolve(key)) === normalizeFilename(checkingFilename),
+    )
+  )
+    return undefined;
+
+  const modules = new Map(rendered.modules);
+  const table = Object.freeze({ code: rendered.source, modules });
+
+  const current = (): boolean => {
+    if (
+      resolve(input.root) !== root ||
+      modules.size !== rendered.modules.length ||
+      ![...modules].every(
+        ([specifier, path], index) =>
+          specifier === rendered.modules[index]?.[0] && path === rendered.modules[index]?.[1],
+      )
+    )
+      return false;
+
+    const next = renderManagedRouteTable(input, filename, assetAttemptId, publicFilePaths, []);
+
+    return (
+      next?.source === table.code &&
+      next.modules.length === rendered.modules.length &&
+      next.modules.every(
+        ([specifier, path], index) =>
+          specifier === rendered.modules[index]?.[0] && path === rendered.modules[index]?.[1],
+      )
+    );
+  };
+
+  const sources = new Map(generated);
+
+  sources.set(checkingFilename, table.code);
+
+  const resolver = parent.forkWithGeneratedSources(sources, new Map());
+
+  for (const [specifier, target] of modules) {
+    const entry = resolver.resolveGeneratedEntry(checkingFilename, specifier, target);
+
+    if (
+      entry.kind !== "resolved" ||
+      normalizeFilename(entry.filename) !== normalizeFilename(target) ||
+      entry.provenance?.conditionPath.length !== 2 ||
+      entry.provenance.conditionPath[0] !== "generated-entry" ||
+      entry.provenance.conditionPath[1] !== specifier
+    )
+      return undefined;
+  }
+
+  issueManagedRouteProjection(table, {
+    resolver,
+    root,
+    filename,
+    checkingFilename,
+    assetAttemptId,
+    source: table.code,
+    sites: Object.freeze(sites),
+    current,
+  });
+
+  return Object.freeze({ table, resolver, checkingFilename });
+}
+
+export function checkedManagedRouteTableProjection(
+  input: Pick<CompatibleUpdateRouteInput, "root" | "manifest" | "styleMetadata" | "routeTable">,
+  assetAttemptId: string,
+  publicFilePaths: readonly string[],
+  guards: readonly Pick<ManagedRouteGuardCohortInput, "routeFilename" | "outputUrl">[],
 ):
   | { readonly source: string; readonly modules: readonly (readonly [string, string])[] }
   | undefined {
+  const rendered = renderManagedRouteTable(
+    input,
+    input.routeTable.filename,
+    assetAttemptId,
+    publicFilePaths,
+    guards,
+  );
+
+  if (
+    !rendered ||
+    input.routeTable.source !== rendered.source ||
+    input.routeTable.modules.size !== rendered.modules.length
+  )
+    return undefined;
+
+  const actual = [...input.routeTable.modules];
+
+  return actual.length === rendered.modules.length &&
+    actual.every(
+      ([specifier, filename], index) =>
+        specifier === rendered.modules[index]?.[0] &&
+        resolve(filename) === rendered.modules[index]?.[1],
+    )
+    ? rendered
+    : undefined;
+}
+
+function renderManagedRouteTable(
+  input: ManagedRouteProjectionInput,
+  issuer: string,
+  assetAttemptId: string,
+  publicFilePaths: readonly string[],
+  guards: readonly Pick<ManagedRouteGuardCohortInput, "routeFilename" | "outputUrl">[],
+  sites?: ManagedRouteImportSite[],
+):
+  | { readonly source: string; readonly modules: readonly (readonly [string, string])[] }
+  | undefined {
+  if (!validManagedAttemptId(assetAttemptId)) return undefined;
+
   const root = resolve(input.root);
-  const roles = ["page", "layout", "loading", "error", "notFound"] as const;
+  const roles = ["page", "layout", "loading", "error", "notFound", "guard"] as const;
+  const guardUrls = new Map<string, string>();
+  const usedGuards = new Set<string>();
+
+  for (const { routeFilename, outputUrl } of guards) {
+    const key = normalizeFilename(resolve(routeFilename));
+
+    if (guardUrls.has(key) || !outputUrl.startsWith("/assets/") || outputUrl.includes("\\"))
+      return undefined;
+
+    const segments = outputUrl.slice("/assets/".length).split("/");
+
+    if (segments.some((segment) => !segment || segment === "." || segment === ".."))
+      return undefined;
+
+    guardUrls.set(key, outputUrl);
+  }
+
   const moduleIds = new Map<string, string>();
   const modules = new Map<string, string>();
   const nodes: RouteNode[] = [];
@@ -10395,39 +10584,92 @@ function expectedRouteTableProjection(
 
     return specifier;
   };
-  const nodeExpression = (node: RouteNode): string => {
-    const files: string[] = [];
+  let source =
+    "type RouteModuleUsePort={enter(actualCallable:Function):object;leave(span:object,end:object):void;reserve(span:object,siteId:string):object;observe(ticket:object,original:Promise<unknown>):void;threw(ticket:object,cause:unknown):void};\nexport function createRouteTable(routeUsePort:RouteModuleUsePort){\n";
+  let loaderIndex = 0;
 
-    for (const role of roles) {
-      const filename = node.files[role];
-
-      if (!filename) continue;
-
-      const specifier = moduleSpecifier(filename);
-      const rootRelative = relative(root, resolve(filename)).replaceAll("\\", "/");
-
-      files.push(
-        `${JSON.stringify(role)}:{filename:${JSON.stringify(rootRelative)},load:()=>import(${JSON.stringify(specifier)}).then(module=>module.default)}`,
-      );
-    }
-
+  for (const node of [...nodes].reverse()) {
     const segments = `[${node.segments.map((part) => `{kind:${JSON.stringify(part.kind)},value:${JSON.stringify(part.value)}}`).join(",")}]`;
     const children = `[${node.children.map((child) => nodeIds.get(child)!).join(",")}]`;
     const viewStyles = input.styleMetadata.views.get(node.id);
 
-    return `{id:${JSON.stringify(node.id)},pattern:${JSON.stringify(node.pattern)},segments:${segments},files:{${files.join(",")}},children:${children}${viewStyles ? `,viewStyles:${JSON.stringify(viewStyles)}` : ""}}`;
-  };
-  const declarations = [...nodes]
-    .reverse()
-    .map((node) => `const ${nodeIds.get(node)}=${nodeExpression(node)};`)
-    .join("\n");
+    source += `const ${nodeIds.get(node)}={id:${JSON.stringify(node.id)},pattern:${JSON.stringify(node.pattern)},segments:${segments},files:{`;
+
+    let separator = "";
+
+    const route = node.files.route && normalizeFilename(resolve(node.files.route));
+
+    for (const role of roles) {
+      const filename = role === "guard" ? route && guardUrls.get(route) : node.files[role];
+
+      if (!filename) continue;
+
+      const guard = role === "guard";
+      const specifier = guard
+        ? "./" + filename.slice("/assets/".length)
+        : moduleSpecifier(filename);
+      const rootRelative = guard
+        ? filename
+        : relative(root, resolve(filename)).replaceAll("\\", "/");
+      const callable = `__hesperiaRouteLoader${loaderIndex++}`;
+      const expression = `import(${JSON.stringify(specifier)})`;
+
+      source +=
+        `${separator}${guard ? "guard" : JSON.stringify(role)}:{filename:${JSON.stringify(rootRelative)},load:` +
+        `function ${callable}(){const span=routeUsePort.enter(${callable});` +
+        'let end:object={kind:"returned"};try{const ticket=routeUsePort.reserve(span,';
+
+      const beforeImport = `);let original:Promise<typeof ${expression}>;try{original=`;
+      const start = source.length + JSON.stringify("0".repeat(64)).length + beforeImport.length;
+      const siteId = managedNativeUseSiteIdForSourceSite(
+        issuer,
+        { start, end: start + expression.length },
+        specifier,
+        assetAttemptId,
+      );
+
+      if (!siteId) return undefined;
+
+      sites?.push(
+        Object.freeze({
+          siteId,
+          specifier,
+          filename: resolve(filename),
+          start: start + "import(".length,
+          end: start + expression.length - 1,
+        }),
+      );
+
+      source +=
+        `${JSON.stringify(siteId)}${beforeImport}${expression};` +
+        "}catch(cause){try{routeUsePort.threw(ticket,cause);}catch{}throw cause;}" +
+        `try{routeUsePort.observe(ticket,original);}catch{}return original${guard ? "" : ".then(module=>module.default)"};` +
+        '}catch(cause){end={kind:"threw",cause};throw cause;}' +
+        "finally{try{routeUsePort.leave(span,end);}catch{}}}}";
+      separator = ",";
+    }
+
+    if (route && guardUrls.has(route)) {
+      if (usedGuards.has(route)) return undefined;
+
+      usedGuards.add(route);
+    }
+
+    source += `},children:${children}${viewStyles ? `,viewStyles:${JSON.stringify(viewStyles)}` : ""}};\n`;
+  }
+
+  if (guardUrls.size !== usedGuards.size) return undefined;
+
   const publicPaths = JSON.stringify([...new Set(publicFilePaths)].sort());
-  const source = `${declarations}\nconst routeTable={version:1,root:${nodeIds.get(input.manifest.root)},routes:[${input.manifest.routes.map((node) => nodeIds.get(node)!).join(",")}],publicFilePaths:Object.freeze(${publicPaths})};\nexport {routeTable};\nexport default routeTable;\n`;
+
+  source += `const routeTable={version:1,root:${nodeIds.get(input.manifest.root)},routes:[${input.manifest.routes.map((node) => nodeIds.get(node)!).join(",")}],publicFilePaths:Object.freeze(${publicPaths})};\nreturn routeTable;\n}\n`;
+
+  const ordered = [...modules];
 
   return Object.freeze({
     source,
     modules: Object.freeze(
-      [...modules].map(([specifier, filename]) => Object.freeze([specifier, filename] as const)),
+      ordered.map(([specifier, filename]) => Object.freeze([specifier, filename] as const)),
     ),
   });
 }
@@ -10723,6 +10965,7 @@ function expectedRouteStyleMetadata(
 
 function captureRouteCompositionFacts(
   input: CompatibleUpdateRouteInput,
+  assetAttemptId: string,
   styleTopology: CompatibleUpdateStyleInput["topology"],
   compilation: ProjectCompilation,
   typing: SealedProjectTypingEvidence,
@@ -10732,7 +10975,12 @@ function captureRouteCompositionFacts(
 ): readonly CompiledRouteComposition[] | undefined {
   const bindings = typing.browserModuleBindings;
   const lineages = routeNodeLineages(input.manifest);
-  const expectedTable = expectedRouteTableProjection(input, publicFilePaths);
+  const expectedTable = checkedManagedRouteTableProjection(
+    input,
+    assetAttemptId,
+    publicFilePaths,
+    input.routeBuild.guards,
+  );
   const expectedStyles = expectedRouteStyleMetadata(input.root, input.manifest, styleTopology);
 
   if (!bindings || !lineages || !expectedTable || !expectedStyles) return undefined;
@@ -10745,20 +10993,7 @@ function captureRouteCompositionFacts(
     resolve(input.root) !== root ||
     resolve(input.root) !== resolve(typing.environment.projectInputs.root) ||
     input.routeBuild.diagnostics.length > 0 ||
-    input.routeBuild.renderPolicies.length > 0 ||
-    input.routeTable.source !== expectedTable.source ||
-    input.routeTable.modules.size !== expectedTable.modules.length
-  )
-    return undefined;
-
-  const actualRouteModules = [...input.routeTable.modules];
-
-  if (
-    actualRouteModules.some(
-      ([specifier, filename], index) =>
-        specifier !== expectedTable.modules[index]?.[0] ||
-        resolve(filename) !== expectedTable.modules[index]?.[1],
-    )
+    input.routeBuild.renderPolicies.length > 0
   )
     return undefined;
 
@@ -10776,9 +11011,28 @@ function captureRouteCompositionFacts(
   const routeFileSources = new Map(
     typing.environment.sourceFiles.map((source) => [normalizeFilename(source.filename), source]),
   );
-  const routeTableSource = routeFileSources.get(normalizeFilename(input.routeTable.filename));
+  const managed = bindings.requests.filter((request) => request.managedRoute);
+  const checkedTable = managed.length
+    ? resolve(root, ".hesperia", "generated", "route-table.ts")
+    : input.routeTable.filename;
+
+  if (
+    managed.length &&
+    (managed.length !== expectedTable.modules.length ||
+      resolve(input.routeTable.filename) !==
+        resolve(root, ".hesperia", "generated", "route-table.js") ||
+      managed.some(
+        (request) =>
+          request.managedRoute?.assetAttemptId !== assetAttemptId ||
+          request.managedRoute.filename !== input.routeTable.filename ||
+          normalizeFilename(request.importer.filename) !== normalizeFilename(checkedTable),
+      ))
+  )
+    return undefined;
+
+  const routeTableSource = routeFileSources.get(normalizeFilename(checkedTable));
   const tableProgramSource = bindings.programPopulation.find(
-    (source) => normalizeFilename(source.filename) === normalizeFilename(input.routeTable.filename),
+    (source) => normalizeFilename(source.filename) === normalizeFilename(checkedTable),
   );
 
   if (
@@ -10835,8 +11089,7 @@ function captureRouteCompositionFacts(
 
   const routeTableRequests = bindings.requests.filter(
     (request) =>
-      normalizeFilename(request.importer.filename) ===
-        normalizeFilename(input.routeTable.filename) &&
+      normalizeFilename(request.importer.filename) === normalizeFilename(checkedTable) &&
       request.request.kind === "dynamic-import-literal",
   );
 
@@ -10848,6 +11101,7 @@ function captureRouteCompositionFacts(
 
     if (
       matches.length !== 1 ||
+      (managed.length > 0 && !matches[0]!.managedRoute) ||
       !matches[0]!.edge ||
       !matches[0]!.edge.resolvedFilename ||
       normalizeFilename(matches[0]!.edge.resolvedFilename) !== target ||
@@ -10856,7 +11110,8 @@ function captureRouteCompositionFacts(
       !bindings.programPopulation.some(
         (source) =>
           normalizeFilename(source.filename) === target &&
-          source.sourceDigest === matches[0]!.selectedSource!.digest,
+          source.sourceDigest ===
+            (matches[0]!.managedRoute?.programSourceDigest ?? matches[0]!.selectedSource!.digest),
       )
     )
       return undefined;
@@ -11116,6 +11371,57 @@ function defaultRolePreservation(
     : undefined;
 }
 
+export function checkedStyleSourceKeys(
+  typing: SealedProjectTypingEvidence,
+  sources: CompatibleUpdateStyleInput["sources"],
+): ReadonlySet<string> | undefined {
+  const root = typing.environment.projectInputs.root;
+  const identity = (filename: string) => normalizeFilename(resolve(root, filename));
+  const programSources = new Map(
+    typing.environment.sourceFiles.map((source) => [identity(source.filename), source]),
+  );
+
+  if (programSources.size !== typing.environment.sourceFiles.length) return undefined;
+
+  const modules = new Map<string, SealedProjectTypingEvidence["modules"][number]>();
+
+  for (const module of typing.modules) {
+    const key = identity(module.filename);
+
+    if (modules.has(key) || !module.nativeFilename || identity(module.nativeFilename) !== key)
+      return undefined;
+
+    modules.set(key, module);
+  }
+
+  const sourceKeys = new Set<string>();
+
+  for (const [key, source] of sources) {
+    const normalized = identity(source.filename);
+    const programSource = programSources.get(normalized);
+
+    if (identity(key) !== normalized || sourceKeys.has(normalized) || !programSource)
+      return undefined;
+
+    const module = modules.get(normalized);
+
+    if (module) {
+      if (
+        !module.sourceJoin ||
+        !module.checkingAnalysisAvailable ||
+        !module.emittedModuleAvailable ||
+        module.sourceDigest !== hashText(source.current) ||
+        module.checkingViewDigest !== hashText(programSource.source)
+      )
+        return undefined;
+    } else if (programSource.source !== source.current) return undefined;
+
+    sourceKeys.add(normalized);
+  }
+
+  return sourceKeys;
+}
+
 function captureStyleTopologyHash(
   style: CompatibleUpdateStyleInput,
   compilation: ProjectCompilation,
@@ -11135,25 +11441,9 @@ function captureStyleTopologyHash(
   )
     return undefined;
 
-  const programSources = new Map(
-    typing.environment.sourceFiles.map((source) => [normalizeFilename(source.filename), source]),
-  );
-  const sourceKeys = new Set<string>();
+  const sourceKeys = checkedStyleSourceKeys(typing, style.sources);
 
-  for (const [key, source] of style.sources) {
-    const normalized = normalizeFilename(resolve(source.filename));
-    const programSource = programSources.get(normalized);
-
-    if (
-      normalizeFilename(resolve(key)) !== normalized ||
-      sourceKeys.has(normalized) ||
-      !programSource ||
-      programSource.source !== source.current
-    )
-      return undefined;
-
-    sourceKeys.add(normalized);
-  }
+  if (!sourceKeys) return undefined;
 
   const moduleOwners: string[] = [];
 
@@ -12497,33 +12787,24 @@ export function analyzeCompatiblePlan(
     nativeMarkupContext.mapOffset === mapAuthoredOffset,
   );
 
+  const resolveMarkupRange =
+    nativeMarkupContext && nativeMarkupContextIsCurrent && nativeMarkupContext.rows.length > 0
+      ? authoredMarkupRangeResolver(nativeMarkupContext.sourceAnalysis)
+      : undefined;
   const joinNativeMarkupElement = (
     element: CanonicalElement,
     preservation: string,
     renderedComponent: AnalyzedRenderComponent,
   ): void => {
-    if (!nativeMarkupContext || !nativeMarkupContextIsCurrent || !mapAuthoredOffset) return;
+    if (!nativeMarkupContext || !resolveMarkupRange) return;
 
-    let authoredStart: number;
-    let authoredEnd: number;
+    const authored = resolveMarkupRange(element.span, { kind: "element", name: element.tag });
 
-    try {
-      authoredStart = mapAuthoredOffset(element.span.start);
-      authoredEnd = mapAuthoredOffset(element.span.end);
-    } catch {
-      return;
-    }
-
-    if (
-      !Number.isSafeInteger(authoredStart) ||
-      !Number.isSafeInteger(authoredEnd) ||
-      authoredEnd <= authoredStart
-    )
-      return;
+    if (!authored) return;
 
     const matches = nativeMarkupContext.rows.flatMap((row, index) =>
-      row.projection.authoredElementSpan.start === authoredStart &&
-      row.projection.authoredElementSpan.end === authoredEnd &&
+      row.projection.authoredElementSpan.start === authored.start &&
+      row.projection.authoredElementSpan.end === authored.end &&
       row.projection.tag === element.tag &&
       row.projection.namespace === element.namespace
         ? [{ row, index }]
@@ -12563,7 +12844,7 @@ export function analyzeCompatiblePlan(
         nativeMarkupContext.viewCapture.complete &&
         match.row.projection.complete &&
         match.row.projection.namespace !== "terminal" &&
-        nativeMarkupPropertiesJoin(match.row.projection, element, mapAuthoredOffset),
+        nativeMarkupPropertiesJoin(match.row.projection, element, resolveMarkupRange),
     });
   };
 
@@ -13778,7 +14059,7 @@ export function compatibleImportOrigins(
 function nativeMarkupPropertiesJoin(
   projection: CheckedNativeMarkupContext["rows"][number]["projection"],
   element: CanonicalElement,
-  mapAuthoredOffset: (offset: number) => number,
+  resolveMarkupRange: SvgSourceRangeResolver,
 ): boolean {
   if (!projection.complete || projection.namespace === "terminal") return false;
 
@@ -13818,28 +14099,18 @@ function nativeMarkupPropertiesJoin(
   const used = new Set<number>();
 
   for (const attribute of element.attributes) {
-    let authoredStart: number;
-    let authoredEnd: number;
+    const authored = resolveMarkupRange(attribute.span, {
+      kind: "attribute",
+      name: attribute.kind === "event" ? "on:" + attribute.name : attribute.name,
+    });
 
-    try {
-      authoredStart = mapAuthoredOffset(attribute.span.start);
-      authoredEnd = mapAuthoredOffset(attribute.span.end);
-    } catch {
-      return false;
-    }
-
-    if (
-      !Number.isSafeInteger(authoredStart) ||
-      !Number.isSafeInteger(authoredEnd) ||
-      authoredEnd <= authoredStart
-    )
-      return false;
+    if (!authored) return false;
 
     const matches = projection.properties.flatMap((property, index) =>
       property.kind === "property" &&
       property.canonicalKind !== "ignored-key" &&
-      property.authoredSpan.start === authoredStart &&
-      property.authoredSpan.end === authoredEnd &&
+      property.authoredSpan.start === authored.start &&
+      property.authoredSpan.end === authored.end &&
       property.canonicalName === attribute.name &&
       ((attribute.kind === "event" && property.canonicalKind === "event") ||
         (attribute.kind !== "event" && property.canonicalKind === "attribute"))

@@ -2451,3 +2451,88 @@ test("native loader checks resolve inferred results and reject nested transfer h
     await session.dispose();
   }
 });
+
+test("mixed checking retains static page inputs in both programs", async () => {
+  const root = resolve(import.meta.dir, "../..");
+  const route = 'import { route } from "hesperia/routing"; export default route({});';
+  const page = (name: string) => ({
+    filename: "src/routes/static/" + name + "/+page.tsx",
+    source: [
+      'import type { StaticPage } from "hesperia";',
+      'export default function Page(_props: StaticPage.Props<"/static/' + name + '", {}>) {',
+      "  return <main>" + name + "</main>;",
+      "}",
+    ].join("\n"),
+  });
+  const session = await openCheckingProject(
+    [
+      { filename: "src/routes/early/+route.ts", source: route },
+      {
+        filename: "src/routes/early/+page.tsx",
+        source: "export default function Page() { return <main>early</main>; }",
+      },
+      { filename: "src/routes/static/+route.ts", source: route },
+      { filename: "src/routes/static/present/+route.ts", source: route },
+      page("present"),
+      page("absent"),
+    ],
+    {
+      root,
+      routeSelections: [
+        {
+          filename: resolve(root, "src/routes/early/+route.ts"),
+          routeId: "/early",
+          pattern: "/early",
+          modes: ["request"],
+        },
+        {
+          filename: resolve(root, "src/routes/static/+route.ts"),
+          routeId: "/static",
+          pattern: "/static",
+          modes: ["static"],
+          matchedPageRouteIds: ["/static/absent", "/static/present"],
+        },
+        {
+          filename: resolve(root, "src/routes/static/present/+route.ts"),
+          routeId: "/static/present",
+          pattern: "/static/present",
+          modes: ["static"],
+          matchedPageRouteIds: ["/static/present"],
+        },
+      ],
+    },
+  );
+
+  try {
+    const request = checkedRouteModeSession(session, "request");
+    const selected = checkedRouteModeSession(session, "static");
+
+    if (!request || !selected) throw new Error("Both route checking modes must be available");
+
+    expect(request.project).toBeDefined();
+    expect(selected.project).toBeDefined();
+    expect(request.project).not.toBe(selected.project);
+
+    const errors: string[][] = [];
+
+    for (const current of [request, selected]) {
+      expect(current.result.modules).toHaveLength(6);
+
+      for (const module of current.result.modules) {
+        for (const problem of module.diagnostics) {
+          if (problem.severity === "error")
+            errors.push([
+              current === request ? "request" : "static",
+              module.filename,
+              problem.code,
+              problem.message,
+            ]);
+        }
+      }
+    }
+
+    expect(errors).toEqual([]);
+  } finally {
+    await session.dispose();
+  }
+});

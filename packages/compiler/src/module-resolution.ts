@@ -17,6 +17,8 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } 
 import { absolutePathKey as pathKey } from "./utils.ts";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { checkedResumeCheckingDeclarations } from "./render-emission.ts";
+import type { CheckingSession } from "./checking.ts";
+import { takeCheckingDeclarations } from "./checking-origin.ts";
 import type { CompileResult } from "./compilation.ts";
 import type { ProjectCompilation } from "./project-compilation.ts";
 
@@ -677,6 +679,8 @@ export function canonicalModuleFilename(absolute: string): string {
   }
 }
 
+export let captureGeneratedDeclarationPaths: (session: CheckingSession) => void;
+
 /**
  * Resolve dependencies against one build-local capture set. Each observed path is immutable
  * after its first read; distinct dependency paths and manifests are discovered lazily.
@@ -709,9 +713,52 @@ export class ModuleResolver {
   readonly #edges = new Map<string, ModuleResolutionEdge>();
   readonly #generatedAliasOrigins = new Map<string, CapturedGeneratedAliasOrigin>();
   readonly #pathIdentities = new Map<string, string>();
+  readonly #declarationOwners = new Map<string, string>();
 
   readonly #overrides: BrowserResolutionOverrides;
   readonly #generatedImports: Map<string, string>;
+
+  static {
+    captureGeneratedDeclarationPaths = (session) => {
+      const selected = takeCheckingDeclarations(session);
+
+      if (!selected) return;
+
+      const { resolver, root, page } = selected;
+
+      if (pathKey(root) !== pathKey(resolver.#root))
+        throw new TypeError("Checking declarations require the selected resolver root");
+
+      const filenames = [
+        ...(page !== undefined ? [join(root, "hesperia.d.ts")] : []),
+        join(root, ".hesperia", "jsx.d.ts"),
+      ];
+      const pending = new Map<string, string>();
+      const owners = new Map<string, string>();
+
+      for (const filename of filenames) {
+        const key = pathKey(filename);
+        const canonical = resolver.#pathIdentities.get(key) ?? canonicalModuleFilename(filename);
+        const target = pathKey(canonical);
+
+        if (owners.has(target))
+          throw new TypeError("Generated declarations share a canonical path");
+
+        pending.set(key, canonical);
+        owners.set(target, key);
+      }
+
+      for (const [key, canonical] of resolver.#pathIdentities) {
+        const owner = owners.get(pathKey(canonical));
+
+        if (owner !== undefined && owner !== key)
+          throw new TypeError("A generated declaration aliases another captured path");
+      }
+
+      for (const [key, canonical] of pending) resolver.#pathIdentities.set(key, canonical);
+      for (const [target, key] of owners) resolver.#declarationOwners.set(target, key);
+    };
+  }
 
   constructor(
     root: string,
@@ -1105,6 +1152,7 @@ export class ModuleResolver {
     roots: WorkerdPreForkCheckpoint["checkedRoots"],
   ) {
     const sourceRows = [...parent.#sources];
+    const declarationOwners = [...parent.#declarationOwners];
     const manifestRows = [...parent.#manifests];
     const lookupRows = [...parent.#manifestLookups];
     const originRows = [...parent.#generatedAliasOrigins];
@@ -1210,6 +1258,7 @@ export class ModuleResolver {
       sameOrderedWorkerdMap(parent.#generatedAliasOrigins, originRows) &&
       sameOrderedWorkerdMap(parent.#generatedImports, checkpoint.generatedImports) &&
       sameOrderedWorkerdMap(parent.#pathIdentities, checkpoint.pathIdentities) &&
+      sameOrderedWorkerdMap(parent.#declarationOwners, declarationOwners) &&
       sameStringArray([...parent.#missingSources], checkpoint.missingSources) &&
       requestRows.every(
         ([, result], i) =>
@@ -1359,6 +1408,7 @@ export class ModuleResolver {
       retainedWorkerdMap(this.#generatedImports, (r) => r.#generatedImports),
       retainedWorkerdMap(this.#generatedAliasOrigins, (r) => r.#generatedAliasOrigins),
       retainedWorkerdMap(this.#pathIdentities, (r) => r.#pathIdentities),
+      retainedWorkerdMap(this.#declarationOwners, (r) => r.#declarationOwners),
     ];
     const missing = [...this.#missingSources];
     const tablesIntact = (r: ModuleResolver) =>
@@ -1385,6 +1435,7 @@ export class ModuleResolver {
     copyMap(this.#requests, fork.#requests);
     copyMap(this.#edges, fork.#edges);
     copyMap(this.#pathIdentities, fork.#pathIdentities);
+    copyMap(this.#declarationOwners, fork.#declarationOwners);
     copyMap(this.#generatedAliasOrigins, fork.#generatedAliasOrigins);
     copyMap(this.#browserModuleFiles, fork.#browserModuleFiles);
     fork.#resumeChecking = this.#resumeChecking;
@@ -1526,6 +1577,7 @@ export class ModuleResolver {
     if (!this.preservesGeneratedForkOf(origin)) return undefined;
     const aliases = [...origin.#generatedImports];
     const paths = [...origin.#pathIdentities];
+    const declarations = [...origin.#declarationOwners];
     const matches = (
       map: ReadonlyMap<string, string>,
       rows: readonly (readonly [string, string])[],
@@ -1534,7 +1586,9 @@ export class ModuleResolver {
       matches(this.#generatedImports, aliases) &&
       matches(origin.#generatedImports, aliases) &&
       matches(this.#pathIdentities, paths) &&
-      matches(origin.#pathIdentities, paths);
+      matches(origin.#pathIdentities, paths) &&
+      matches(this.#declarationOwners, declarations) &&
+      matches(origin.#declarationOwners, declarations);
     return current() ? current : undefined;
   }
 
@@ -1903,6 +1957,7 @@ export class ModuleResolver {
     copyUnaffectedRequests(this.#edges, fork.#edges);
 
     copyMap(this.#pathIdentities, fork.#pathIdentities);
+    copyMap(this.#declarationOwners, fork.#declarationOwners);
 
     copyMap(this.#generatedAliasOrigins, fork.#generatedAliasOrigins);
 
@@ -3984,6 +4039,11 @@ export class ModuleResolver {
 
     const canonical = canonicalModuleFilename(absolute);
 
+    const owner = this.#declarationOwners.get(pathKey(canonical));
+
+    if (owner !== undefined && owner !== key)
+      throw new TypeError("A captured path aliases a generated declaration");
+
     this.#pathIdentities.set(key, canonical);
 
     return canonical;
@@ -4072,6 +4132,63 @@ function selectBrowserModuleEntry(entry: string): TargetResult {
   const target = entry.startsWith("./") ? entry : `./${entry}`;
 
   return { kind: "target", target, conditionPath: [] };
+}
+
+export function matchesCapturedPackageExport(
+  manifest: CapturedPackageManifest,
+  edge: ModuleResolutionEdge,
+  declaration?: string,
+): boolean {
+  if (
+    edge.outcome !== "resolved" ||
+    edge.provenance.packageManifest !== manifest.filename ||
+    !manifest.exportsPresent ||
+    !manifest.packageName
+  )
+    return false;
+
+  const requested = parsePackageSpecifier(edge.specifier);
+
+  if (
+    requested?.packageName !== manifest.packageName ||
+    requested.subpath !== edge.provenance.packageSubpath
+  )
+    return false;
+
+  const root = dirname(manifest.filename);
+  const conditions = new Set(edge.provenance.conditions);
+  if (conditions.has("types")) return false;
+
+  let fields: unknown;
+
+  try {
+    fields = JSON.parse(manifest.source) as unknown;
+  } catch {
+    return false;
+  }
+
+  if (!fields || typeof fields !== "object" || !("exports" in fields)) return false;
+
+  const runtime = selectExport(fields.exports, requested.subpath, conditions);
+
+  if (
+    runtime.kind !== "target" ||
+    !sameStringArray(runtime.conditionPath, edge.provenance.conditionPath) ||
+    validatePackageTarget(root, runtime.target) !== edge.resolvedFilename
+  )
+    return false;
+
+  if (declaration === undefined) return true;
+
+  conditions.add("types");
+
+  const types = selectExport(fields.exports, requested.subpath, conditions);
+
+  if (types.kind !== "target" || !types.conditionPath.includes("types")) return false;
+
+  const filename = validatePackageTarget(root, types.target);
+
+  return filename !== undefined && pathKey(filename) === pathKey(declaration);
 }
 
 function selectExport(

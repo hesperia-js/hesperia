@@ -7512,6 +7512,19 @@ async function prepareInstalledNodeBuild(
   await guardedOperation(privateTestGuard, () =>
     cp(expressFixtures, application, { recursive: true }),
   );
+
+  if (fixtureName === "nest-fastify-native-runtime.mjs")
+    await copyTestFile(
+      join(
+        import.meta.dir,
+        "fixtures",
+        "applications",
+        "hosting-node-consumer",
+        "nest-fastify-route.ts",
+      ),
+      join(application, "src", "routes", "+route.ts"),
+    );
+
   await guardedOperation(privateTestGuard, () =>
     mkdir(join(application, "public"), { recursive: true }),
   );

@@ -2896,9 +2896,11 @@ function nativeUseCallableNameFor(
   if (suggested && binding && !binding.mutable) return suggested;
   if (binding && !binding.mutable) return binding.name;
 
-  options.nativeUseContext.unprovedReasons.add(
-    "A native-use callable has no immutable generated function identity.",
-  );
+  if (options.nativeUseContext.requiredCallables.has(source) || callableHasNativeImport(source))
+    options.nativeUseContext.unprovedReasons.add(
+      "A native-use callable has no immutable generated function identity.",
+    );
+
   return undefined;
 }
 
@@ -11933,7 +11935,11 @@ function generateExpression(
           const argument = expression.arguments[0];
           const run =
             argument && argument.kind !== "spread"
-              ? generateExpression(argument, options)
+              ? generateArgument(
+                  argument,
+                  options,
+                  options.compatibleBinding ? "rebind-result" : "component-inline",
+                )
               : literal(null, expression.span, options.source);
 
           if (options.compatibleBinding) {
@@ -12273,7 +12279,6 @@ function generateExpression(
           : {
               type: "BlockStatement",
               body: [returnStatement(generated, expression.span, options.source)],
-              ...loc(expression.span, options.source),
             };
       const instrumented = instrumentNativeUseBody(
         blockWithEntryBridges(body, metadataBridgeDeclarations(expression, callableOptions)),
@@ -12403,6 +12408,7 @@ function generateExpression(
 function generateArgument(
   argument: CanonicalArgument,
   options: IndexedGeneratedOptions,
+  inlineRole: GeneratedFunctionCreationRole = options.functionCreationRole ?? "component-inline",
 ): GeneratedNode {
   if (argument.kind === "spread")
     return {
@@ -12418,7 +12424,7 @@ function generateArgument(
     isFunctionArgument && options.functionCreationComponentSource
       ? {
           ...options,
-          functionCreationRole: options.functionCreationRole ?? "component-inline",
+          functionCreationRole: inlineRole,
           functionCreationNameContext: { kind: "none" },
         }
       : options,
@@ -12533,6 +12539,15 @@ function generateImportExpression(
   const constants = options.finiteImportConstants;
 
   if (!options.browserTarget || !constants) return generateNativeImport(expression, options);
+
+  if (
+    !options.nativeUseContext &&
+    !options.nativeImportCapture &&
+    expression.source.kind === "literal" &&
+    typeof expression.source.value === "string" &&
+    expression.options === null
+  )
+    return generateNativeImport(expression, options);
 
   const specifiers = enumerateFiniteImportSpecifiers(expression.source, constants);
 

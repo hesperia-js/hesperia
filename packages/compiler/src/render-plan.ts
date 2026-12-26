@@ -717,7 +717,7 @@ export function analyzeRenderPlan(
       if (!reason) graphCalls.add(call);
     }
 
-    if (isComponent(value)) {
+    if (isRenderPlanComponent(value)) {
       const source = value as unknown as ComponentSource;
       const id = `${renderIdentity ? `${renderIdentity}:` : ""}${module.filename}#${path}`;
       const continuations: AnalyzedRenderContinuation[] = [];
@@ -743,7 +743,7 @@ export function analyzeRenderPlan(
           return;
         }
 
-        if (!isRecord(node) || (!root && isComponent(node))) return;
+        if (!isRecord(node) || (!root && isRenderPlanComponent(node))) return;
         const insideDeferredCallback = deferred || isFunction(node);
 
         if (node.kind === "call") {
@@ -2459,7 +2459,7 @@ function indexBindings(
 
   if (isFunction(value)) {
     for (const parameter of value.parameters as readonly CanonicalPattern[])
-      addPattern(parameter, { parameter: isComponent(value), mutable: true });
+      addPattern(parameter, { parameter: isRenderPlanComponent(value), mutable: true });
 
     module = false;
     ownerFunction = value;
@@ -2561,7 +2561,7 @@ function knownUnsupported(
   return false;
 }
 
-function isComponent(value: Record<string, unknown>): boolean {
+export function isRenderPlanComponent(value: Record<string, unknown>): boolean {
   if (value.kind === "function") {
     const statement = value as unknown as Extract<CanonicalStatement, { kind: "function" }>;
 
@@ -2619,9 +2619,9 @@ function orderSourceFactories(
     if (
       reconstruction &&
       (reconstruction.declaration
-        ? isComponent(reconstruction.declaration as unknown as Record<string, unknown>)
+        ? isRenderPlanComponent(reconstruction.declaration as unknown as Record<string, unknown>)
         : reconstruction.expression
-          ? isComponent(reconstruction.expression as unknown as Record<string, unknown>)
+          ? isRenderPlanComponent(reconstruction.expression as unknown as Record<string, unknown>)
           : false)
     )
       return result;

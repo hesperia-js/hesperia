@@ -8,11 +8,10 @@ export interface RouteViewStyles {
   readonly errors: readonly { readonly boundaryNodeId: string; readonly compositionId: string }[];
 }
 
-export interface RouteStyleMetadata {
+export interface RouteStylePlan {
   readonly compositions: readonly {
     readonly compositionId: string;
     readonly entries: readonly string[];
-    readonly styles: readonly string[];
   }[];
   readonly views: ReadonlyMap<
     string,
@@ -20,10 +19,25 @@ export interface RouteStyleMetadata {
   >;
 }
 
+export interface RouteStyleMetadata extends RouteStylePlan {
+  readonly compositions: readonly {
+    readonly compositionId: string;
+    readonly entries: readonly string[];
+    readonly styles: readonly string[];
+  }[];
+}
+
 /** Build every finite route vector from scanner ancestry and static module closures. */
 export function buildRouteStyleMetadata(
   root: string,
   manifest: RouteManifest,
+  topology: StyleTopology,
+): RouteStyleMetadata {
+  return resolveRouteStyles(planRouteStyles(root, manifest), topology);
+}
+
+export function resolveRouteStyles(
+  plan: RouteStylePlan,
   topology: StyleTopology,
 ): RouteStyleMetadata {
   const entryClosures = new Map<string, readonly string[]>();
@@ -35,7 +49,25 @@ export function buildRouteStyleMetadata(
     entryClosures.set(entry.entryId, entry.closure);
   }
 
-  const compositions: RouteStyleMetadata["compositions"][number][] = [];
+  const compositions = plan.compositions.map(({ compositionId, entries }) => {
+    const styles = new Set<string>();
+
+    for (const id of entries) {
+      const closure = entryClosures.get(id);
+
+      if (!closure) throw new TypeError(`Missing stylesheet entry ${id}`);
+
+      for (const style of closure) styles.add(style);
+    }
+
+    return { compositionId, entries, styles: [...styles] };
+  });
+
+  return { compositions, views: plan.views };
+}
+
+export function planRouteStyles(root: string, manifest: RouteManifest): RouteStylePlan {
+  const compositions: RouteStylePlan["compositions"][number][] = [];
   const compositionIds = new Set<string>();
   const views = new Map<string, { page?: RouteViewStyles; notFound?: RouteViewStyles }>();
   const nodeIds = new Set<string>();
@@ -57,33 +89,9 @@ export function buildRouteStyleMetadata(
 
     compositionIds.add(compositionId);
 
-    const entries: string[] = [];
-    const styles: string[] = [];
-    const seenEntries = new Set<string>();
-    const seenStyles = new Set<string>();
+    const entries = [...new Set(filenames.map(entryId))];
 
-    for (const filename of filenames) {
-      const id = entryId(filename);
-
-      if (seenEntries.has(id)) continue;
-
-      const closure = entryClosures.get(id);
-
-      if (!closure) throw new TypeError(`Missing stylesheet entry ${id}`);
-
-      seenEntries.add(id);
-
-      entries.push(id);
-
-      for (const style of closure)
-        if (!seenStyles.has(style)) {
-          seenStyles.add(style);
-
-          styles.push(style);
-        }
-    }
-
-    compositions.push({ compositionId, entries, styles });
+    compositions.push({ compositionId, entries });
 
     return compositionId;
   };

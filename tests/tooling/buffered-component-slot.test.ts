@@ -396,7 +396,20 @@ async function exerciseSlot(name: "good" | "async-slot" | "async-fragment") {
               return a.data.slice(prefix.length);
             };
 
+            const click = { onOriginal: false };
+
+            if (pair) {
+              window.addEventListener(
+                "click",
+                (event) => {
+                  click.onOriginal = event.isTrusted && event.target === item;
+                },
+                { capture: true, once: true },
+              );
+            }
+
             return {
+              click,
               item,
               other,
               parent,
@@ -583,7 +596,13 @@ async function exerciseSlot(name: "good" | "async-slot" | "async-fragment") {
 
         if (fragment) {
           await checkFragment();
-          expect(await saved.evaluate(({ item }) => item.getAttribute("data-clicked"))).toBe("yes");
+          expect(
+            await saved.evaluate(({ item, click }) => ({
+              onOriginal: click.onOriginal,
+              alias: item.getAttribute("data-alias"),
+              clicked: item.getAttribute("data-clicked"),
+            })),
+          ).toEqual({ onOriginal: true, alias: "item-range", clicked: "yes" });
         } else {
           expect(
             await saved.evaluate(

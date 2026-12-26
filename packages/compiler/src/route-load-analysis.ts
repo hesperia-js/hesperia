@@ -4807,12 +4807,48 @@ async function readRouteDefaultLoadMember(
 
   if (
     !actualDeclaration ||
-    importedDeclaration !== actualDeclaration ||
     actualDeclaration.getSourceFile() !== value.sourceFile ||
     configuration.kind !== SyntaxKind.ObjectLiteralExpression ||
     !(configuration.properties ?? []).includes(actualDeclaration)
   )
     return false;
+
+  if (importedDeclaration !== actualDeclaration) {
+    const call = (value.exportAssignment as ExportAssignmentNode).expression as
+      | CallExpressionNode
+      | undefined;
+
+    if (
+      call?.kind !== SyntaxKind.CallExpression ||
+      call.typeArguments?.length !== 2 ||
+      importedDeclaration?.kind !== SyntaxKind.PropertySignature
+    )
+      return false;
+
+    const signature = await query(() => project.checker.getResolvedSignature(call));
+    const declaration = signature?.declaration
+      ? await query(() => signature.declaration!.resolve(project))
+      : undefined;
+
+    if (!signature || !declaration) return false;
+
+    const overloads = await Promise.all(
+      value.routeFactory.declarations.map((item) => query(() => item.resolve(project))),
+    );
+
+    if (!overloads.includes(declaration)) return false;
+
+    const parameter = await query(() => project.checker.getParameterType(signature, 0));
+
+    if (!parameter || parameter.id !== value.factoryConfigurationType.id) return false;
+
+    const returned = await query(() => project.checker.getReturnTypeOfSignature(signature));
+    const member = returned
+      ? await query(() => project.checker.getPropertyOfType(returned, "load"))
+      : undefined;
+
+    if (member?.id !== importedMember.id) return false;
+  }
 
   const importedType = await query(() => project.checker.getTypeOfSymbol(importedMember));
   const actualType = await query(() => project.checker.getTypeOfSymbol(value.loadMember));
@@ -6818,6 +6854,7 @@ async function routeLoadTypeRequiresAggregateStability(
           ["Array", "ReadonlyArray"],
           "lib.es5.d.ts",
           query,
+          { allowMergedDeclarations: true },
         ))
       )
         return true;

@@ -922,7 +922,7 @@ export interface DevelopmentProjectWorkerIpcV1 {
   retireAfterChildExit(): void;
   /** Resolve when Bun reports the exact child IPC channel disconnected. */
   readonly disconnected: Promise<void>;
-  readonly firstFrameState: "pending" | "received" | "closed" | "failed";
+  frameStateAfter(completed: number): "pending" | "received" | "closed" | "failed";
 }
 
 /** @internal Original subprocess identity and its sole inbound/outbound IPC owner. */
@@ -1070,6 +1070,7 @@ export async function createProjectWorkerLauncher(
       let child: ReturnType<typeof spawnFixedProjectWorker> | undefined;
       let channelClosed = false;
       let channelRequestId: string | undefined;
+      let frameHeaders = 0;
       let failureStarted = false;
       let failureRecorded = false;
       let channelFailure: unknown;
@@ -1132,6 +1133,9 @@ export async function createProjectWorkerLauncher(
               );
 
             const kind = fields.kind;
+
+            if (lane === "frame" && kind === "development-worker-wire-begin-v1") frameHeaders++;
+
             const isChunk =
               kind === "development-worker-wire-body-chunk-v1" ||
               kind === "development-worker-wire-metadata-chunk-v1";
@@ -1170,9 +1174,9 @@ export async function createProjectWorkerLauncher(
         },
         receiveFrame: () => queue.receiveFrame(),
         receiveAcknowledgement: () => queue.receiveAcknowledgement(),
-        get firstFrameState(): DevelopmentProjectWorkerIpcV1["firstFrameState"] {
+        frameStateAfter(completed: number): "pending" | "received" | "closed" | "failed" {
           if (failureStarted) return "failed";
-          if (channelRequestId !== undefined) return "received";
+          if (frameHeaders !== completed) return "received";
 
           return channelClosed ? "closed" : "pending";
         },
