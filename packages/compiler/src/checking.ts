@@ -5105,6 +5105,13 @@ function prepareRouteCheckingSelections(
   });
 }
 
+const pluginEditorRequests = new WeakSet<ProjectCheckingOptions>();
+
+/** @internal Keep the development checking host for editor diagnostics without a build inventory. */
+export function requestPluginEditorChecking(options: ProjectCheckingOptions): void {
+  pluginEditorRequests.add(options);
+}
+
 const checkingCancellationRequests = new WeakMap<ProjectCheckingOptions, AbortSignal>();
 
 /** @internal Bind cancellation to one actual Tooling checker options object. */
@@ -5414,8 +5421,10 @@ function openProjectCheckingSession(
       "Ordinary configured Page imports cannot select a STATIC checking population",
     );
 
-  if (preparedOptions !== options)
+  if (preparedOptions !== options) {
     requestCheckingCancellation(preparedOptions, checkingCancellationRequests.get(options));
+    if (pluginEditorRequests.has(options)) requestPluginEditorChecking(preparedOptions);
+  }
   if (hasRequestedTypingEvidenceCapture(options)) requestTypingEvidenceCapture(preparedOptions);
 
   if (!population?.hasStatic)
@@ -5812,7 +5821,8 @@ async function createCheckingSession(
 
   signal?.throwIfAborted();
 
-  const captureTypingEvidence = hasRequestedTypingEvidenceCapture(options);
+  const retainTypingEvidence = hasRequestedTypingEvidenceCapture(options);
+  const captureTypingEvidence = retainTypingEvidence || pluginEditorRequests.has(options);
   const configuredPages = configuredDispatch?.pages;
   const configuredResolver = configuredDispatch ? options.resolution : undefined;
 
@@ -6999,7 +7009,7 @@ async function createCheckingSession(
       }
     }
 
-    if (typingHost) {
+    if (typingHost && retainTypingEvidence) {
       let initialTypingOrigin: CheckedSourceOrigin | undefined;
       let initialTypingEnvironment: TypingInputEnvironment | undefined;
       const initialResult = session.result;
