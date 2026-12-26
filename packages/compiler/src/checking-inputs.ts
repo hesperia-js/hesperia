@@ -36,7 +36,7 @@ export class CheckingInputSnapshot {
   /** Add a known disk-backed configuration that was loaded before the API host was created. */
   capture(filename: string, source: string): void {
     const canonical = resolve(filename);
-    const key = this.#identity(canonical);
+    const { key } = this.#identity(canonical);
 
     if (this.#captured.has(key) || this.#missing.has(key)) return;
 
@@ -51,7 +51,7 @@ export class CheckingInputSnapshot {
 
     if (lexicalVirtual !== undefined) return lexicalVirtual;
 
-    const key = this.#identity(canonical);
+    const { key } = this.#identity(canonical);
     const identityVirtual = this.#virtualSource(key);
 
     if (identityVirtual !== undefined) return identityVirtual;
@@ -88,13 +88,15 @@ export class CheckingInputSnapshot {
 
     if (this.#files.has(lexicalKey)) return true;
 
-    const key = this.#identity(canonical);
+    const { key, observedMissing } = this.#identity(canonical);
 
     if (this.#virtualSource(key) !== undefined || this.#captured.has(key)) return true;
 
     if (this.#missing.has(key)) return false;
 
-    if (existsSync(canonical)) return this.readFile(canonical) !== null;
+    if (!observedMissing && (isCheckingInput(canonical) || existsSync(canonical))) {
+      return this.readFile(canonical) !== null;
+    }
 
     this.#missing.add(key);
 
@@ -108,16 +110,16 @@ export class CheckingInputSnapshot {
     );
   }
 
-  #identity(filename: string): string {
+  #identity(filename: string): PathIdentity {
     const canonical = resolve(filename);
     const lexicalKey = pathKey(canonical);
     const observed = this.#identities.get(lexicalKey);
 
-    if (observed !== undefined) return observed;
+    if (observed !== undefined) return { key: observed, observedMissing: false };
 
     const identity = existingPathIdentity(canonical);
 
-    this.#identities.set(lexicalKey, identity);
+    this.#identities.set(lexicalKey, identity.key);
 
     return identity;
   }
@@ -142,7 +144,7 @@ export class CheckingInputSnapshot {
 
       this.#indexedVirtualPaths.add(lexicalKey);
 
-      const identity = this.#identity(filename);
+      const { key: identity } = this.#identity(filename);
 
       if (!this.#virtualPathByIdentity.has(identity))
         this.#virtualPathByIdentity.set(identity, lexicalKey);
@@ -152,17 +154,34 @@ export class CheckingInputSnapshot {
   }
 }
 
-function existingPathIdentity(filename: string): string {
+interface PathIdentity {
+  readonly key: string;
+  readonly observedMissing: boolean;
+}
+
+function existingPathIdentity(filename: string): PathIdentity {
+  let observedMissing = false;
   let current = filename;
   const suffix: string[] = [];
 
   while (true) {
     try {
-      return pathKey(resolve(realpathSync.native(current), ...suffix.reverse()));
-    } catch {
+      return {
+        key: pathKey(resolve(realpathSync.native(current), ...suffix.reverse())),
+        observedMissing,
+      };
+    } catch (error) {
+      if (
+        current === filename &&
+        error instanceof Error &&
+        "code" in error &&
+        error.code === "ENOENT"
+      )
+        observedMissing = true;
+
       const parent = dirname(current);
 
-      if (parent === current) return pathKey(filename);
+      if (parent === current) return { key: pathKey(filename), observedMissing };
 
       suffix.push(basename(current));
       current = parent;

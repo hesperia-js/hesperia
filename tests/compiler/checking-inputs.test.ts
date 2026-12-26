@@ -68,7 +68,16 @@ test("captures a declaration on first existence check and keeps its bytes immuta
 
     lateFiles.set(normalizeFilename(aliasedDeclaration), "virtual alias source added later");
 
+    expect(lateVirtual.fileExists(declaration)).toBe(true);
+
     expect(lateVirtual.readFile(declaration)).toBe("virtual alias source added later");
+
+    const supplied = new CheckingInputSnapshot(new Map());
+
+    supplied.capture(aliasedDeclaration, captured.source);
+
+    expect(supplied.fileExists(declaration)).toBe(true);
+    expect(supplied.readFile(declaration)).toBe(captured.source);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -102,6 +111,33 @@ test("remembers a missing declaration instead of falling back after it appears",
     expect(snapshot.readFile(aliasedDeclaration)).toBeNull();
 
     expect(snapshot.captured).toStrictEqual([]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a toolchain read can fall back until an existence check records the missing file", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-checking-toolchain-"));
+  const lib = join(root, "node_modules/typescript/lib");
+  const filename = join(lib, "lib.dom.d.ts");
+
+  try {
+    await mkdir(lib, { recursive: true });
+
+    const fallback = new CheckingInputSnapshot(new Map());
+    const missing = new CheckingInputSnapshot(new Map());
+
+    expect(fallback.readFile(filename)).toBeUndefined();
+    expect(missing.readFile(filename)).toBeUndefined();
+    expect(missing.fileExists(filename)).toBe(false);
+
+    await writeFile(filename, "export type Available = true;");
+
+    expect(fallback.fileExists(filename)).toBe(true);
+    expect(fallback.readFile(filename)).toBe("export type Available = true;");
+    expect(fallback.captured).toStrictEqual([]);
+    expect(missing.fileExists(filename)).toBe(false);
+    expect(missing.readFile(filename)).toBeNull();
   } finally {
     await rm(root, { recursive: true, force: true });
   }
