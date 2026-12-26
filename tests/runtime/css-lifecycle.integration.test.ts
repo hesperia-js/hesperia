@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
-import { mount } from "../../packages/hesperia/src/runtime/dom.ts";
+import { createRuntimeRoot, mount } from "../../packages/hesperia/src/runtime/dom.ts";
+import { Owner } from "../../packages/hesperia/src/runtime/owner.ts";
 import {
   compositionIds,
   compiledStylePlan,
@@ -146,6 +147,53 @@ test("parent and child style references suspend once, resume, and release with t
   expect(faults).toStrictEqual([]);
 
   app.dispose();
+
+  expect(current.links()).toHaveLength(0);
+});
+
+test("activating a building root includes its committed child but excludes other roots", async () => {
+  const current = fixture();
+  const parent = createRuntimeRoot(container(current.document));
+  const child = new Owner(parent.context, parent.owner, "child");
+  const other = createRuntimeRoot(container(current.document));
+  const preload = current.runtime.preloadEntry(entryIds.red, current.head);
+  const link = current.link(styleIds.red, "r1");
+
+  current.completeLoad(link);
+
+  const lease = await preload;
+
+  current.runtime.bindStyles(child, ownerIds.redChild);
+
+  child.commit();
+
+  current.runtime.bindStyles(other.owner, ownerIds.red);
+
+  lease.activate(other.owner);
+
+  expect(current.mediaText(link)).toBe("not all");
+
+  lease.activate(parent.owner);
+
+  expect(current.mediaText(link)).toBe("all");
+
+  child.dispose();
+
+  expect(current.mediaText(link)).toBe("not all");
+
+  other.owner.commit();
+
+  expect(current.mediaText(link)).toBe("all");
+
+  parent.owner.dispose();
+
+  expect(current.mediaText(link)).toBe("all");
+
+  other.owner.dispose();
+
+  expect(current.mediaText(link)).toBe("not all");
+
+  lease.release();
 
   expect(current.links()).toHaveLength(0);
 });
