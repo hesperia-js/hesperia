@@ -14265,12 +14265,23 @@ function prepareRecordedRequiredTransfer(
     )
       throw new RenderFault("resume-source", "A scoped Store has no checked Channel use");
 
-    for (const witness of plan.sources)
-      if (!classified.has(witness.slot))
-        throw new RenderFault(
-          "resume-source",
-          "A reached native source has no actual first-party constructor or Data receipt",
-        );
+    for (const witness of plan.sources) {
+      if (classified.has(witness.slot)) continue;
+
+      const node = plan.image.nodes.find((row) => row.slot === witness.slot);
+      let reason = "other";
+
+      if (witness.store !== undefined) reason = "store";
+      else if (isQueryResultSource(witness.readable)) reason = "result";
+      else if (node?.kind === "computed") reason = "computed";
+      else if (node?.kind === "native") reason = "native";
+      else if (node?.kind === "state") reason = "state";
+
+      throw new RenderFault(
+        "resume-source",
+        `A reached native source has no actual first-party constructor or Data receipt (${reason})`,
+      );
+    }
 
     const sourceWitnesses = plan.sources.filter(
       (witness) => !positionedRows.some((entry) => entry.slot === witness.slot),
@@ -17019,22 +17030,27 @@ function createComponentRecordSnapshotter(
             const capturedFeedSource = sourceBackedFeedCaptures.get(captured);
             const channelSource = capturedChannels.get(captured);
 
-            if (
-              existing &&
-              (existing.bindingId !== bindingId ||
-                existing.bridgeToken !== captured.bridgeToken ||
-                existing.bridgeMutable !== captured.bridgeMutable ||
-                existing.sourceProjection !== captured.sourceProjection ||
-                sourceBackedCaptures.get(existing) !== capturedSource ||
-                sourceBackedFeedCaptures.get(existing) !== capturedFeedSource ||
-                capturedChannels.get(existing) !== channelSource ||
-                !sameAwaitedQueryCapture(existing, captured) ||
-                !Object.is(existing.value, captured.value))
-            )
-              throw new RenderFault(
-                "metadata-source",
-                "A lexical bridge capture identity or value conflicts",
-              );
+            if (existing) {
+              let conflict: string | undefined;
+
+              if (existing.bindingId !== bindingId) conflict = "binding";
+              else if (existing.bridgeToken !== captured.bridgeToken) conflict = "token";
+              else if (existing.bridgeMutable !== captured.bridgeMutable) conflict = "mutability";
+              else if (existing.sourceProjection !== captured.sourceProjection)
+                conflict = "projection";
+              else if (sourceBackedCaptures.get(existing) !== capturedSource) conflict = "reactive";
+              else if (sourceBackedFeedCaptures.get(existing) !== capturedFeedSource)
+                conflict = "feed";
+              else if (capturedChannels.get(existing) !== channelSource) conflict = "channel";
+              else if (!sameAwaitedQueryCapture(existing, captured)) conflict = "awaited";
+              else if (!Object.is(existing.value, captured.value)) conflict = "value";
+
+              if (conflict)
+                throw new RenderFault(
+                  "metadata-source",
+                  `A lexical bridge capture identity or value conflicts (${conflict})`,
+                );
+            }
 
             if (!existing) {
               ids.add(captured.id);
