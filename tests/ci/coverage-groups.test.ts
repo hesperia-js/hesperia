@@ -1,11 +1,11 @@
 import { afterAll, expect, test } from "bun:test";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
-  cpSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -30,6 +30,7 @@ const execution = { revision: "a".repeat(40), runId: "12345", attempt: "1" };
 const source = "packages/sample/src/value.ts";
 const supportSource = "scripts/support.ts";
 const authored = "export function value(input: number) { return input > 0 ? input : 0; }\n";
+const report = "TN:sample\n".repeat(14000) + "end_of_record\n";
 
 afterAll(() => {
   for (const root of temporaryRoots) {
@@ -111,7 +112,8 @@ async function captures() {
       });
     }
 
-    writeFileSync(join(outputDirectory, "lcov.info"), "original family report\n");
+    writeFileSync(join(outputDirectory, "lcov.info"), report);
+    writeFileSync(join(outputDirectory, "empty.log"), "");
 
     writeCoverageGroup({
       repoPath: producer,
@@ -224,9 +226,13 @@ test("group transport preserves original bytes and transform identities across c
       artifacts.map((artifact) => artifact.runId),
     );
 
-    expect(readFileSync(join(group.outputDirectory, "lcov.info"), "utf8")).toBe(
-      "original family report\n",
+    const manifest = JSON.parse(
+      readFileSync(join(fixture.bundles, group.family, "coverage-group.json"), "utf8"),
     );
+
+    expect(manifest.files["lcov.info"]).toBe(createHash("sha256").update(report).digest("hex"));
+    expect(manifest.files["empty.log"]).toBe(createHash("sha256").digest("hex"));
+    expect(readFileSync(join(group.outputDirectory, "lcov.info"), "utf8")).toBe(report);
   }
 
   expect(fixture.originals[0]!.coverage[resolve(fixture.producer, source)]!.path).toBe(
@@ -236,97 +242,79 @@ test("group transport preserves original bytes and transform identities across c
 
 test("group admission rejects missing, foreign, stale, duplicate, failed, and changed evidence", async () => {
   const fixture = await captures();
-  const controls = [
-    {
-      label: "missing",
-      change: (root: string) => rmSync(join(root, coverageFamilies[0]!), { recursive: true }),
-      message: /exactly four/u,
-    },
-    {
-      label: "changed",
-      change: (root: string) => {
-        const manifest = JSON.parse(
-          readFileSync(join(root, coverageFamilies[0]!, "coverage-group.json"), "utf8"),
-        );
+  const group = join(fixture.bundles, coverageFamilies[0]!);
+  const path = join(group, "coverage-group.json");
+  const original = readFileSync(path, "utf8");
+  const manifest = JSON.parse(original);
+  const read = () =>
+    readCoverageGroups({ repoPath: fixture.consumer, bundleRoot: fixture.bundles, execution });
 
-        writeFileSync(
-          join(
-            root,
-            coverageFamilies[0]!,
-            "evidence",
-            "coverage/runs",
-            manifest.runId,
-            "lcov.info",
-          ),
-          "changed",
-        );
-      },
-      message: /evidence changed/u,
-    },
-    {
-      label: "wrapper-changed",
-      change: (root: string) => {
-        const manifest = JSON.parse(
-          readFileSync(join(root, coverageFamilies[0]!, "coverage-group.json"), "utf8"),
-        );
-        const name = Object.keys(manifest.supportFiles)[0]!;
+  function rejectChange(file: string, replacement: string, message: RegExp) {
+    const bytes = readFileSync(file);
 
-        writeFileSync(
-          join(root, coverageFamilies[0]!, "evidence/coverage/final-runs", manifest.runId, name),
-          "{}",
-        );
-      },
-      message: /evidence changed/u,
-    },
-    {
-      label: "foreign",
-      change: (root: string) =>
-        writeFileSync(join(root, coverageFamilies[0]!, "unexpected.json"), "{}"),
-      message: /foreign evidence/u,
-    },
-    ...["status", "revision", "attempt", "execution", "platform", "duplicate", "escaped"].map(
-      (label) => ({
-        label,
-        change: (root: string) => {
-          const path = join(root, coverageFamilies[0]!, "coverage-group.json");
-          const manifest = JSON.parse(readFileSync(path, "utf8"));
+    try {
+      writeFileSync(file, replacement);
 
-          if (label === "status") manifest.status = "failed";
-
-          if (label === "revision") manifest.execution.revision = "b".repeat(40);
-
-          if (label === "attempt") manifest.execution.attempt = "2";
-
-          if (label === "execution") manifest.execution.runId = "999";
-
-          if (label === "platform")
-            manifest.platform = process.platform === "win32" ? "linux" : "win32";
-
-          if (label === "duplicate") manifest.family = coverageFamilies[1];
-
-          if (label === "escaped")
-            manifest.summary.outputDirectory = resolve(fixture.producer, "elsewhere");
-
-          writeFileSync(path, JSON.stringify(manifest));
-        },
-        message: label === "escaped" ? /escaped/u : /failed, foreign, stale, or duplicated/u,
-      }),
-    ),
-  ];
-
-  for (const control of controls) {
-    const root = mkdtempSync(join(tmpdir(), `hesperia-coverage-${control.label}-`));
-
-    temporaryRoots.push(root);
-
-    cpSync(fixture.bundles, root, { recursive: true });
-
-    control.change(root);
-
-    expect(() =>
-      readCoverageGroups({ repoPath: fixture.consumer, bundleRoot: root, execution }),
-    ).toThrow(control.message);
+      expect(read).toThrow(message);
+    } finally {
+      writeFileSync(file, bytes);
+    }
   }
+
+  rejectChange(
+    join(group, "evidence/coverage/runs", manifest.runId, "lcov.info"),
+    report.slice(0, -1) + "!",
+    /evidence changed/u,
+  );
+
+  rejectChange(
+    join(
+      group,
+      "evidence/coverage/final-runs",
+      manifest.runId,
+      Object.keys(manifest.supportFiles)[0]!,
+    ),
+    "{}",
+    /evidence changed/u,
+  );
+
+  const unexpected = join(group, "unexpected.json");
+
+  writeFileSync(unexpected, "{}");
+  expect(read).toThrow(/foreign evidence/u);
+  rmSync(unexpected);
+
+  for (const change of [
+    { status: "failed" },
+    { execution: { ...manifest.execution, revision: "b".repeat(40) } },
+    { execution: { ...manifest.execution, attempt: "2" } },
+    { execution: { ...manifest.execution, runId: "999" } },
+    { platform: process.platform === "win32" ? "linux" : "win32" },
+    { family: coverageFamilies[1] },
+  ]) {
+    rejectChange(
+      path,
+      JSON.stringify({ ...manifest, ...change }),
+      /failed, foreign, stale, or duplicated/u,
+    );
+  }
+
+  rejectChange(
+    path,
+    JSON.stringify({
+      ...manifest,
+      summary: { ...manifest.summary, outputDirectory: resolve(fixture.producer, "elsewhere") },
+    }),
+    /escaped/u,
+  );
+
+  const parked = join(fixture.producer, "missing-group");
+
+  renameSync(group, parked);
+  expect(read).toThrow(/exactly four/u);
+  renameSync(parked, group);
+
+  expect(read()).toHaveLength(coverageFamilies.length);
 
   const artifact = structuredClone(fixture.originals[0]!);
   const record = Object.values(artifact.coverage)[0]!;
