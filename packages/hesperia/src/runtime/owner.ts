@@ -174,7 +174,12 @@ class CleanupRetirementCycleFault extends Error {
   }
 }
 
-const ownerRetirementOperations = new WeakMap<RuntimeContext, Set<OwnerRetirementOperation>>();
+interface ActiveOwnerRetirements {
+  readonly operations: Set<OwnerRetirementOperation>;
+  sharedParent: Owner | null;
+}
+
+const ownerRetirementOperations = new WeakMap<RuntimeContext, ActiveOwnerRetirements>();
 const ownerRetirementByPromise = new WeakMap<Promise<void>, OwnerRetirementOperation>();
 const ownerRetirementByOwner = new WeakMap<Owner, OwnerRetirementOperation>();
 const ownerRetirementAliasesByOwner = new WeakMap<Owner, Set<Promise<void>>>();
@@ -231,9 +236,9 @@ function finishOwnerRetirement(operation: OwnerRetirementOperation): void {
   const aggregate = cleanupFailureAggregate(operation.failures, "Component cleanup failed");
   const active = ownerRetirementOperations.get(operation.initiator.context);
 
-  active?.delete(operation);
+  active?.operations.delete(operation);
 
-  if (active?.size === 0) ownerRetirementOperations.delete(operation.initiator.context);
+  if (active?.operations.size === 0) ownerRetirementOperations.delete(operation.initiator.context);
   operation.dependencies.clear();
   operation.dependencySlots.clear();
 
@@ -356,10 +361,30 @@ function dependOnOwnerRetirement(
 }
 
 function registerOwnerRetirement(operation: OwnerRetirementOperation): void {
-  const active =
-    ownerRetirementOperations.get(operation.initiator.context) ??
-    new Set<OwnerRetirementOperation>();
-  const pending = [...active].filter((candidate) => !candidate.settled);
+  const { initiator } = operation;
+  const active = ownerRetirementOperations.get(initiator.context);
+
+  if (!active) {
+    ownerRetirementOperations.set(initiator.context, {
+      operations: new Set([operation]),
+      sharedParent: initiator.parent,
+    });
+
+    return;
+  }
+
+  // Until a reparent or a different parent, no initiator can be an ancestor of another.
+  const { sharedParent } = active;
+
+  if (sharedParent && sharedParent === initiator.parent) {
+    active.operations.add(operation);
+
+    return;
+  }
+
+  active.sharedParent = null;
+
+  const pending = [...active.operations].filter((candidate) => !candidate.settled);
   const ancestors = pending
     .map((candidate) => ({
       operation: candidate,
@@ -371,8 +396,7 @@ function registerOwnerRetirement(operation: OwnerRetirementOperation): void {
     )
     .sort((left, right) => left.distance - right.distance);
 
-  active.add(operation);
-  ownerRetirementOperations.set(operation.initiator.context, active);
+  active.operations.add(operation);
 
   if (ancestors.length) {
     dependOnOwnerRetirement(ancestors[0]!.operation, operation);
@@ -383,12 +407,14 @@ function registerOwnerRetirement(operation: OwnerRetirementOperation): void {
   for (const candidate of pending) {
     if (ownerAncestorDistance(operation.initiator, candidate.initiator) === undefined) continue;
 
-    const hasIntermediateOperation = pending.some(
-      (intermediate) =>
-        intermediate !== candidate &&
-        ownerAncestorDistance(operation.initiator, intermediate.initiator) !== undefined &&
-        ownerAncestorDistance(intermediate.initiator, candidate.initiator) !== undefined,
-    );
+    const hasIntermediateOperation =
+      !sharedParent &&
+      pending.some(
+        (intermediate) =>
+          intermediate !== candidate &&
+          ownerAncestorDistance(operation.initiator, intermediate.initiator) !== undefined &&
+          ownerAncestorDistance(intermediate.initiator, candidate.initiator) !== undefined,
+      );
 
     if (!hasIntermediateOperation) dependOnOwnerRetirement(operation, candidate);
   }
@@ -659,6 +685,11 @@ export class Owner {
 
       if (index >= 0) this.parentOwner.children.splice(index, 1);
     }
+
+    // A cleanup can suspend a subtree and move an owner with a pending retirement.
+    const active = ownerRetirementOperations.get(this.context);
+
+    if (active) active.sharedParent = null;
 
     this.parentOwner = parent;
 
