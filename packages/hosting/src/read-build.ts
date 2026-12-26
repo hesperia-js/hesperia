@@ -9,6 +9,8 @@ import {
 } from "./captured-build.ts";
 import type { CapturedBrowserBuild, HostingRecordV1 } from "./index.ts";
 
+const assetBatchSize = 16;
+
 export async function readBuildDirectory(buildDirectory: string): Promise<CapturedBrowserBuild> {
   const output = resolve(buildDirectory);
 
@@ -91,36 +93,19 @@ async function readCapture(output: string, recordSource: string): Promise<Captur
 
   const files = new Map<string, Blob>();
 
-  for (const item of hosting.assets) {
-    if (!isRecord(item) || typeof item.path !== "string" || typeof item.contentType !== "string")
-      throw new TypeError("The completed build contains an invalid asset record");
+  // Probe the first file before issuing more reads against a retired capture.
+  for (let start = 0; start < hosting.assets.length;) {
+    const batch = hosting.assets.slice(start, start + (start === 0 ? 1 : assetBatchSize));
+    const results = await Promise.allSettled(batch.map((item) => readAsset(assetsRoot, item)));
 
-    assertCanonicalAssetPath(item.path, "asset path");
+    // Finish this batch before retrying, preserving inventory and failure order.
+    for (const result of results) {
+      if (result.status === "rejected") throw result.reason;
 
-    const segments = item.path.slice("/assets/".length).split("/");
-    let current = assetsRoot;
-
-    for (const [index, segment] of segments.entries()) {
-      current = join(current, segment);
-      let stats: Awaited<ReturnType<typeof lstat>>;
-
-      try {
-        stats = await lstat(current);
-      } catch (error) {
-        if (isMissingFile(error))
-          throw new TypeError(`The completed build asset is missing: ${item.path}`);
-
-        throw error;
-      }
-
-      if (stats.isSymbolicLink())
-        throw new TypeError(`The completed build contains a symlinked asset path: ${item.path}`);
-
-      if (index === segments.length - 1 ? !stats.isFile() : !stats.isDirectory())
-        throw new TypeError(`The completed build asset is missing: ${item.path}`);
+      files.set(result.value.path, result.value.blob);
     }
 
-    files.set(item.path, new Blob([await readFile(current)], { type: item.contentType }));
+    start += batch.length;
   }
 
   const build = { hosting, files };
@@ -134,6 +119,38 @@ async function readCapture(output: string, recordSource: string): Promise<Captur
     throw new TypeError("startupAsset is missing from the captured asset inventory");
 
   return { hosting, files: new Map([...assets].map(([path, item]) => [path, item.blob])) };
+}
+
+async function readAsset(assetsRoot: string, item: unknown): Promise<{ path: string; blob: Blob }> {
+  if (!isRecord(item) || typeof item.path !== "string" || typeof item.contentType !== "string")
+    throw new TypeError("The completed build contains an invalid asset record");
+
+  assertCanonicalAssetPath(item.path, "asset path");
+
+  const segments = item.path.slice("/assets/".length).split("/");
+  let current = assetsRoot;
+
+  for (const [index, segment] of segments.entries()) {
+    current = join(current, segment);
+    let stats: Awaited<ReturnType<typeof lstat>>;
+
+    try {
+      stats = await lstat(current);
+    } catch (error) {
+      if (isMissingFile(error))
+        throw new TypeError(`The completed build asset is missing: ${item.path}`);
+
+      throw error;
+    }
+
+    if (stats.isSymbolicLink())
+      throw new TypeError(`The completed build contains a symlinked asset path: ${item.path}`);
+
+    if (index === segments.length - 1 ? !stats.isFile() : !stats.isDirectory())
+      throw new TypeError(`The completed build asset is missing: ${item.path}`);
+  }
+
+  return { path: item.path, blob: new Blob([await readFile(current)], { type: item.contentType }) };
 }
 
 async function lstatBuildPath(path: string): Promise<Awaited<ReturnType<typeof lstat>>> {
