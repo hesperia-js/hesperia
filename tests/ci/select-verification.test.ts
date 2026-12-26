@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { readFileSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -34,11 +35,11 @@ function commit(repo: string): string {
   return git(repo, "rev-parse", "HEAD");
 }
 
-async function withRepo(run: (repo: string) => Promise<void>, initialize = true): Promise<void> {
+async function withRepo(run: (repo: string) => Promise<void>): Promise<void> {
   const repo = await mkdtemp(join(tmpdir(), "hesperia-verification-selection-"));
 
   try {
-    if (initialize) git(repo, "init", "--quiet");
+    git(repo, "init", "--quiet");
     await run(repo);
   } finally {
     await rm(repo, { recursive: true, force: true });
@@ -529,46 +530,60 @@ test("the CLI publishes the same selected scope consumed by the workflow", async
   });
 });
 
-test.each([
-  { path: "packages/tooling/src/style-topology.ts", root: "tooling", package: true },
-  {
-    path: "tests/tooling/fixtures/applications/type-only-css/app.tsx",
-    root: "tooling",
-    package: false,
-  },
-  { path: "packages/tooling/docs/project-configuration.md", root: undefined, package: true },
-])("the complete repository selects a partial scope for $path", async (entry) => {
-  await withRepo(async (repo) => {
+describe.serial("complete repository selection", () => {
+  let repo: string;
+  let base: string;
+
+  beforeAll(async () => {
     const workspace = resolve(import.meta.dir, "../..");
 
+    repo = await mkdtemp(join(tmpdir(), "hesperia-verification-selection-"));
+    base = git(workspace, "rev-parse", "HEAD");
     git(repo, "clone", "--quiet", "--shared", "--no-checkout", workspace, ".");
-    git(repo, "checkout", "--quiet", "--detach", git(workspace, "rev-parse", "HEAD"));
-    const base = git(repo, "rev-parse", "HEAD");
-    const source = await readFile(join(repo, entry.path), "utf8");
+  });
 
-    await put(
-      repo,
-      entry.path,
-      `${source}\n${entry.path.endsWith(".md") ? "Selection fixture." : "// selection fixture"}\n`,
-    );
-    const result = selectVerification({ repoPath: repo, base, head: commit(repo) });
+  afterAll(async () => {
+    if (repo) await rm(repo, { recursive: true, force: true });
+  });
 
-    console.info(
-      JSON.stringify({
-        canary: entry.path,
-        full: result.full,
-        roots: result.roots,
-        browser: result.browser,
-        package: result.package,
-        vscode: result.vscode,
-        golden: result.golden,
-        fallbackReasons: result.fallbackReasons,
-      }),
-    );
+  for (const entry of [
+    { path: "packages/tooling/src/style-topology.ts", root: "tooling", package: true },
+    {
+      path: "tests/tooling/fixtures/applications/type-only-css/app.tsx",
+      root: "tooling",
+      package: false,
+    },
+    { path: "packages/tooling/docs/project-configuration.md", root: undefined, package: true },
+  ] as const) {
+    test.serial(`the complete repository selects a partial scope for ${entry.path}`, () => {
+      git(repo, "checkout", "--quiet", "--detach", base);
+      const path = join(repo, entry.path);
+      const source = readFileSync(path, "utf8");
 
-    expect(result.full, JSON.stringify(result.fallbackReasons, null, 2)).toBe(false);
-    expect(result.roots.length, JSON.stringify(result.roots)).toBeLessThan(8);
-    if (entry.root) expect(result.roots).toContain(entry.root);
-    if (entry.package) expect(result.package).toBe(true);
-  }, false);
+      writeFileSync(
+        path,
+        `${source}\n${entry.path.endsWith(".md") ? "Selection fixture." : "// selection fixture"}\n`,
+      );
+      const result = selectVerification({ repoPath: repo, base, head: commit(repo) });
+
+      console.info(
+        JSON.stringify({
+          canary: entry.path,
+          full: result.full,
+          roots: result.roots,
+          browser: result.browser,
+          package: result.package,
+          vscode: result.vscode,
+          golden: result.golden,
+          fallbackReasons: result.fallbackReasons,
+        }),
+      );
+
+      expect(result.changedPaths).toStrictEqual([{ path: entry.path, status: "M" }]);
+      expect(result.full, JSON.stringify(result.fallbackReasons, null, 2)).toBe(false);
+      expect(result.roots.length, JSON.stringify(result.roots)).toBeLessThan(8);
+      if (entry.root) expect(result.roots).toContain(entry.root);
+      if (entry.package) expect(result.package).toBe(true);
+    });
+  }
 });
