@@ -18,8 +18,13 @@ import type {
   OperationVariables,
   TypedDocumentNode,
 } from "@apollo/client";
-import type { DocumentNode } from "graphql";
-import type { IgnoreModifier } from "@apollo/client/cache";
+import { visit, type DocumentNode } from "graphql";
+import {
+  MissingFieldError,
+  type DiffIncrementalInfo,
+  type IgnoreModifier,
+} from "@apollo/client/cache";
+import type { DeepPartial } from "@apollo/client/utilities";
 import type { GraphQLResult } from "./types.ts";
 import { affects, createGraph, createMutation, queryStoreLifetime } from "aeolia";
 import type {
@@ -139,6 +144,12 @@ interface ConfirmationBatch {
 
 type BroadcastOptions = Pick<Cache.BatchOptions<InMemoryCache>, "optimistic" | "onWatchUpdated">;
 
+// Apollo uses the same incremental key on write and diff.
+type IncrementalDiff = Record<
+  Extract<keyof Parameters<InMemoryCache["write"]>[0], symbol>,
+  DiffIncrementalInfo | undefined
+>;
+
 interface LayerPopulation {
   next?: LayerReceipt;
   recording?: { readonly update: object; readonly id: string; readonly receipt: LayerReceipt };
@@ -149,7 +160,7 @@ interface LayerPopulation {
   readonly slots: ReplaySlot[];
   readonly layers: Map<string, CachePrediction>;
   batch?: ConfirmationBatch;
-  removing?: { observed: boolean };
+  removing?: { observed: boolean; documents?: WeakMap<DocumentNode, DocumentNode> };
 }
 
 const layerPopulations = new WeakMap<InMemoryCache, LayerPopulation>();
@@ -253,6 +264,8 @@ function applyPrediction<T>(population: LayerPopulation, update: () => T): T {
     return update();
   } finally {
     population.updateDepth--;
+
+    if (population.removing && !population.updateDepth) delete population.removing.documents;
   }
 }
 
@@ -321,6 +334,61 @@ export class GraphQLNativeOptimismCache extends InMemoryCache {
       nextKey: 0,
       pendingNames: new Set(),
     });
+  }
+
+  #replayOptions<Options extends { query: DocumentNode }>(options: Options): Options {
+    const active = layerPopulations.get(this);
+
+    if (!active?.removing || !active.updateDepth) return options;
+
+    // Optimistic layers share Apollo's result cache. A surviving update must read
+    // its rebuilt parent without hitting results from its own previous layer.
+    const documents = (active.removing.documents ??= new WeakMap<DocumentNode, DocumentNode>());
+    const expanded = this.config.fragments?.transform(options.query) ?? options.query;
+    let query = documents.get(expanded);
+
+    if (!query) {
+      query = visit(expanded, {
+        SelectionSet: { leave: (node) => ({ ...node }) },
+        Field: {
+          leave: (node) => (node.name.value === "__typename" ? undefined : { ...node }),
+        },
+      });
+      documents.set(expanded, query);
+    }
+
+    return { ...options, query };
+  }
+
+  override read<TData = unknown>(
+    options: Cache.ReadOptions<TData, OperationVariables> & { returnPartialData: true },
+  ): TData | DeepPartial<TData> | null;
+  override read<TData = unknown>(
+    options: Cache.ReadOptions<TData, OperationVariables>,
+  ): TData | null;
+  override read<TData = unknown>(
+    options: Cache.ReadOptions<TData, OperationVariables>,
+  ): TData | DeepPartial<TData> | null {
+    return super.read<TData>(this.#replayOptions(options));
+  }
+
+  override diff<TData = unknown, TVariables extends OperationVariables = OperationVariables>(
+    options: Cache.DiffOptions<TData, TVariables> & IncrementalDiff,
+  ): Cache.InternalDiffResultWithDataState<TData>;
+  override diff<TData = unknown, TVariables extends OperationVariables = OperationVariables>(
+    options: Cache.DiffOptions<TData, TVariables>,
+  ): Cache.DiffResult<TData>;
+  override diff<TData = unknown, TVariables extends OperationVariables = OperationVariables>(
+    options: Cache.DiffOptions<TData, TVariables>,
+  ): Cache.DiffResult<TData> | Cache.InternalDiffResultWithDataState<TData> {
+    const replay = this.#replayOptions(options);
+    const diff = super.diff<TData, TVariables>(replay);
+
+    if (replay === options || diff.complete || !diff.missing) return diff;
+
+    const { message, path, variables } = diff.missing;
+
+    return { ...diff, missing: new MissingFieldError(message, path, options.query, variables) };
   }
 
   override reset(options?: Cache.ResetOptions): Promise<void> {

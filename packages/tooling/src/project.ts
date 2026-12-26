@@ -228,6 +228,12 @@ import {
   type NativeStaticPrivateQualificationV1,
   type BufferedStaticDocumentV1,
 } from "@hesperia/hosting/internal";
+import {
+  checkGraphQLBrowserInputs,
+  nativeDependencySource,
+  seedGraphQLBrowserInputs,
+  selectGraphQLBrowserInputs,
+} from "./graphql-browser.ts";
 import { capturePublicFiles } from "./public-files.ts";
 import {
   projectConfigurationSourceCapture,
@@ -14336,7 +14342,12 @@ async function prepareNativeRouteGuards(
   const initialSources = new Set([...configured.sources.keys()].map(sourceKey));
   const resolverSources = configured.resolution.capturedSources
     .filter((source) => !initialSources.has(sourceKey(source.filename)))
-    .map(({ filename, source }) => Object.freeze({ filename, source }));
+    .map((item) =>
+      Object.freeze({
+        filename: item.filename,
+        source: nativeDependencySource(item, configured.graphQLInputs),
+      }),
+    );
 
   const requests = new Map<string, NativeGuardResolutionRequest>();
 
@@ -25897,6 +25908,7 @@ interface ConfiguredCompilation {
   readonly transformed: ReadonlyMap<string, TransformedPluginSource>;
   readonly sources: ReadonlyMap<string, string>;
   readonly resolution: ModuleResolver;
+  readonly graphQLInputs: Awaited<ReturnType<typeof selectGraphQLBrowserInputs>>;
   readonly nativeCheckingResolution?: ModuleResolver;
   readonly browserResolutionInvocations: readonly ModuleResolutionInvocation[];
   readonly nativeResolutionInvocations?: readonly ModuleResolutionInvocation[];
@@ -27964,6 +27976,10 @@ async function configuredCompilation(
   }
 
   const resolutionMode = development ? "development" : "production";
+  const graphQLInputs = await selectGraphQLBrowserInputs(root, configuration.plugins);
+
+  if (graphQLInputs) seedGraphQLBrowserInputs(resolverSources, graphQLInputs);
+
   const browserResolutionInvocations: ModuleResolutionInvocation[] = [];
   let resolution = new ModuleResolver(
     root,
@@ -28015,7 +28031,9 @@ async function configuredCompilation(
 
   if (!finalPopulation && filesystem?.staticEntriesPreRows) {
     const checkingResolverSources = new Map(
-      resolution.capturedSources.map((item) => [item.filename, item.source]),
+      resolution.capturedSources.map(
+        (item) => [item.filename, nativeDependencySource(item, graphQLInputs)] as const,
+      ),
     );
     nativeConstructorConditions = Object.freeze([...filesystem.nativePolicy.conditions]);
     checkingResolution = new ModuleResolver(
@@ -28320,7 +28338,9 @@ async function configuredCompilation(
 
   if (filesystem && !finalPopulation && !filesystem.staticEntriesPreRows) {
     const checkingResolverSources = new Map(
-      resolution.capturedSources.map((item) => [item.filename, item.source]),
+      resolution.capturedSources.map(
+        (item) => [item.filename, nativeDependencySource(item, graphQLInputs)] as const,
+      ),
     );
     nativeConstructorConditions = Object.freeze([...filesystem.nativePolicy.conditions]);
     checkingResolution = new ModuleResolver(
@@ -28357,7 +28377,9 @@ async function configuredCompilation(
 
     // The final server Program must check under its selected native conditions.
     const checkingResolverSources = new Map(
-      resolution.capturedSources.map((item) => [item.filename, item.source]),
+      resolution.capturedSources.map(
+        (item) => [item.filename, nativeDependencySource(item, graphQLInputs)] as const,
+      ),
     );
 
     nativeConstructorConditions = Object.freeze([...filesystem.nativePolicy.conditions]);
@@ -28452,6 +28474,13 @@ async function configuredCompilation(
         "native",
         nativeResolutionInvocations,
       );
+  }
+
+  if (graphQLInputs) {
+    checkGraphQLBrowserInputs(graphQLInputs, resolution, "browser");
+
+    if (checkingResolution !== resolution)
+      checkGraphQLBrowserInputs(graphQLInputs, checkingResolution, "original");
   }
 
   const checkingOptionIngredients = {
@@ -29357,6 +29386,8 @@ async function configuredCompilation(
         "The configured Workerd emitter overlay is not owned by the final browser resolver",
       );
 
+    if (graphQLInputs) checkGraphQLBrowserInputs(graphQLInputs, finalResolution, "browser");
+
     if (workerdScope) {
       const row = readLiveWorkerdResolverInvocation(
         workerdScope.input,
@@ -30110,16 +30141,17 @@ async function configuredCompilation(
         const nativeSources = new Map(sources);
 
         for (const item of finalResolution.capturedSources) {
+          const nativeSource = nativeDependencySource(item, graphQLInputs);
           const previous = [...nativeSources].find(
             ([filename]) => sourceKey(filename) === sourceKey(item.filename),
           )?.[1];
 
-          if (previous !== undefined && previous !== item.source)
+          if (previous !== undefined && previous !== nativeSource)
             throw new ProjectError(
               "The native resolver input changed after generated source capture: " + item.filename,
             );
 
-          nativeSources.set(item.filename, item.source);
+          nativeSources.set(item.filename, nativeSource);
         }
 
         const additionalNativeRequestRoots = [
@@ -30730,6 +30762,7 @@ async function configuredCompilation(
       transformed,
       sources,
       resolution: finalResolution,
+      graphQLInputs,
       ...(finalPopulation ? { nativeCheckingResolution: checkingResolution } : {}),
       browserResolutionInvocations: Object.freeze(browserResolutionInvocations),
       ...(nativeResolutionInvocations

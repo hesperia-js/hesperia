@@ -71,7 +71,7 @@ interface DevelopmentTransportBody {
   readonly encoding: DevelopmentTransportEncoding;
   readonly byteLength: number;
   readonly sha256: string;
-  readonly source: string | Uint8Array;
+  readonly source: string | Uint8Array | Blob;
 }
 
 interface DevelopmentTransportSpoolRow {
@@ -505,6 +505,13 @@ function* developmentTransportBodyChunks(body: DevelopmentTransportBody): Iterab
     yield Buffer.from(source.slice(offset, offset + codeUnitsPerChunk), "utf16le");
 }
 
+async function* productionBuildBlobChunks(blob: Blob): AsyncGenerator<Uint8Array> {
+  for (let offset = 0; offset < blob.size; offset += DEVELOPMENT_IPC_CHUNK_LIMIT)
+    yield new Uint8Array(
+      await blob.slice(offset, offset + DEVELOPMENT_IPC_CHUNK_LIMIT).arrayBuffer(),
+    );
+}
+
 function developmentTransportDigest(bytes: Iterable<Uint8Array>): string {
   const hasher = new Bun.CryptoHasher("sha256");
 
@@ -513,7 +520,10 @@ function developmentTransportDigest(bytes: Iterable<Uint8Array>): string {
   return hasher.digest("hex");
 }
 
-function encodeDevelopmentTransportValue(value: unknown): {
+function encodeDevelopmentTransportValue(
+  value: unknown,
+  productionBodies?: ReadonlyMap<Blob, string>,
+): {
   readonly tree: DevelopmentTransportNode;
   readonly bodies: readonly DevelopmentTransportBody[];
 } {
@@ -553,7 +563,26 @@ function encodeDevelopmentTransportValue(value: unknown): {
       if (item.length > DEVELOPMENT_IPC_CONTROL_LIMIT / 8) return addBody(item, "utf16le");
       return ["string", item];
     }
-    if (item instanceof Uint8Array) return addBody(item, "bytes");
+    if (item instanceof Uint8Array) {
+      if (productionBodies)
+        throw new TypeError("Production build binary bodies must be sealed Blobs");
+
+      return addBody(item, "bytes");
+    }
+
+    if (item instanceof Blob) {
+      const sha256 = productionBodies?.get(item);
+
+      if (!sha256) throw new TypeError("Production build Blob has no sealed sender identity");
+
+      const id = bodies.length;
+
+      bodies.push(
+        Object.freeze({ id, encoding: "bytes", byteLength: item.size, sha256, source: item }),
+      );
+
+      return ["body", id, "bytes", item.size, sha256];
+    }
     if (typeof item !== "object")
       throw new TypeError("Development worker IPC frames must contain data values");
     if (ancestors.has(item))
@@ -672,7 +701,7 @@ interface DevelopmentReceivedBody {
 async function decodeDevelopmentTransportValue(
   value: unknown,
   bodies: ReadonlyMap<number, DevelopmentReceivedBody>,
-  readBody: (id: number) => Promise<Uint8Array>,
+  readBody: (id: number) => Promise<Uint8Array | Blob>,
 ): Promise<unknown> {
   const referenced = new Set<number>();
   const visit = async (node: unknown): Promise<unknown> => {
@@ -718,6 +747,14 @@ async function decodeDevelopmentTransportValue(
         throw new TypeError("Development worker transport body reference crossed its sealed row");
       referenced.add(id);
       const bytes = await readBody(id);
+
+      if (bytes instanceof Blob) {
+        if (encoding !== "bytes" || bytes.size !== byteLength)
+          throw new TypeError("Production build Blob crossed its sealed body");
+
+        return bytes;
+      }
+
       if (bytes.byteLength !== byteLength)
         throw new TypeError("Development worker transport body changed after it was sealed");
 
@@ -840,8 +877,12 @@ export async function writeDevelopmentWorkerIpcFrame(
   spool?: DevelopmentWorkerSpool,
   direction: DevelopmentTransportDirection = "parent",
   bodyTable?: DevelopmentWorkerIpcBodyTable,
+  productionBodies?: ReadonlyMap<Blob, string>,
 ): Promise<void> {
-  const encoded = encodeDevelopmentTransportValue(frame);
+  if (productionBodies && (direction !== "worker" || frameId !== 0 || bodyTable || spool))
+    throw new TypeError("Production build bodies require one owned worker response");
+
+  const encoded = encodeDevelopmentTransportValue(frame, productionBodies);
   const references = new Map<number, DevelopmentTransportBodyLocation>();
 
   if (bodyTable)
@@ -931,7 +972,9 @@ export async function writeDevelopmentWorkerIpcFrame(
     let sequence = 0;
     const chunks = spool
       ? spool.readChunks(developmentTransportRowKey(direction, frameId, "body", body.id))
-      : developmentTransportBodyChunks(body);
+      : body.source instanceof Blob
+        ? productionBuildBlobChunks(body.source)
+        : developmentTransportBodyChunks(body);
 
     for await (const bytes of chunks) {
       if (bytes.byteLength === 0 || bytes.byteLength > DEVELOPMENT_IPC_CHUNK_LIMIT)
@@ -1038,6 +1081,9 @@ export async function writeDevelopmentWorkerIpcFrame(
           spoolKey: developmentTransportRowKey(direction, frameId, "body", body.id),
         });
       } else {
+        if (body.source instanceof Blob)
+          throw new TypeError("Production build Blob escaped its one-shot response");
+
         bodyTable.register({
           kind: "source",
           direction,
@@ -1052,18 +1098,40 @@ export async function writeDevelopmentWorkerIpcFrame(
     }
 }
 
+const receivedProductionBuildBlobs = new WeakSet<Blob>();
+
+class IncompleteProductionWorkerResponse extends TypeError {
+  constructor() {
+    super("Production project worker disconnected before its response was complete");
+  }
+}
+
 /** @internal Receive one bounded frame and seal its exact rows before resolving any references. */
 export async function readDevelopmentWorkerIpcFrame(
   requestId: string,
   expectedFrameId: number,
-  receive: DevelopmentTransportReceive,
+  receiveNext: DevelopmentTransportReceive,
   send: DevelopmentTransportSend,
   spool: DevelopmentWorkerSpool | undefined,
   direction: DevelopmentTransportDirection,
   bodyTable?: DevelopmentWorkerIpcBodyTable,
+  productionBuild = false,
 ): Promise<unknown | undefined> {
-  const first = await receive();
+  if (productionBuild && (!spool || bodyTable || direction !== "worker" || expectedFrameId !== 0))
+    throw new TypeError("Production build response requires its original parent-owned spool");
+
+  const first = await receiveNext();
   if (first === undefined) return undefined;
+
+  const receive = productionBuild
+    ? async () => {
+        const message = await receiveNext();
+        if (message === undefined) throw new IncompleteProductionWorkerResponse();
+
+        return message;
+      }
+    : receiveNext;
+
   const begin = workerFrameFields(
     first,
     ["kind", "requestId", "frameId", "bodyCount", "metadataByteLength", "metadataSha256"],
@@ -1405,6 +1473,7 @@ export async function readDevelopmentWorkerIpcFrame(
   }
 
   const resolvedBodies = new Map<number, Uint8Array>();
+  const productionBlobs = productionBuild ? new Set<Blob>() : undefined;
   const result = await decodeDevelopmentTransportValue(tree, bodies, async (id) => {
     const received = bodies.get(id);
     if (!received) throw new TypeError("Development IPC transport body is missing");
@@ -1412,7 +1481,15 @@ export async function readDevelopmentWorkerIpcFrame(
     const location = bodyLocations.get(id);
     if (location) {
       const bytes = await readDevelopmentTransportBodyLocation(location, bodyLocationTable, spool);
-      resolvedBodies.set(id, bytes);
+
+      if (productionBlobs && received.encoding === "bytes") {
+        const blob = new Blob([new Uint8Array(bytes).buffer]);
+
+        productionBlobs.add(blob);
+        return blob;
+      }
+
+      if (bodyTable) resolvedBodies.set(id, bytes);
       return bytes;
     }
 
@@ -1433,6 +1510,30 @@ export async function readDevelopmentWorkerIpcFrame(
     resolvedBodies.set(id, bytes);
     return bytes;
   });
+
+  if (productionBlobs?.size) {
+    const value = isRecord(result) && result.ok === true ? result.value : undefined;
+    const build = isRecord(value) && isRecord(value.build) ? value.build : undefined;
+
+    for (const key of ["files", "publicFiles", "serverFiles", "staticFiles"] as const) {
+      const entries = build?.[key];
+      if (!Array.isArray(entries)) continue;
+
+      for (const entry of entries) {
+        if (
+          Array.isArray(entry) &&
+          entry.length === 3 &&
+          typeof entry[0] === "string" &&
+          typeof entry[1] === "string" &&
+          productionBlobs.delete(entry[2])
+        )
+          receivedProductionBuildBlobs.add(entry[2]);
+      }
+    }
+
+    if (productionBlobs.size)
+      throw new TypeError("Production build binary body is outside its asset inventory");
+  }
 
   if (bodyTable) {
     for (const [bodyId, body] of bodies) {
@@ -4520,6 +4621,7 @@ async function parseBuildValue(
   value: unknown,
   development: boolean,
   expectedRequestId: string,
+  productionBuild = false,
 ): Promise<PreparedBuild> {
   if (!isRecord(value)) throw new TypeError("Project worker build result must be a record");
   assertOnlyKeys(
@@ -4565,15 +4667,15 @@ async function parseBuildValue(
   const build = await snapshotPreparedBuild(
     {
       ...fields,
-      files: hydrateBlobMap(encodedEntries(fields.files, "files")),
+      files: hydrateBuildFiles(fields.files, "files", productionBuild),
       ...(Object.hasOwn(fields, "publicFiles")
-        ? { publicFiles: hydrateBlobMap(encodedEntries(fields.publicFiles, "publicFiles")) }
+        ? { publicFiles: hydrateBuildFiles(fields.publicFiles, "publicFiles", productionBuild) }
         : {}),
       ...(Object.hasOwn(fields, "serverFiles")
-        ? { serverFiles: hydrateBlobMap(encodedEntries(fields.serverFiles, "serverFiles")) }
+        ? { serverFiles: hydrateBuildFiles(fields.serverFiles, "serverFiles", productionBuild) }
         : {}),
       ...(Object.hasOwn(fields, "staticFiles")
-        ? { staticFiles: hydrateBlobMap(encodedEntries(fields.staticFiles, "staticFiles")) }
+        ? { staticFiles: hydrateBuildFiles(fields.staticFiles, "staticFiles", productionBuild) }
         : {}),
     },
     development,
@@ -4948,6 +5050,80 @@ export async function encodePreparedBuild(
   };
 }
 
+/** @internal Prepare one production result without base64 or eager file copies. */
+export async function encodeProductionBuildForIpc(build: PreparedBuild, requestId: string) {
+  const snapshot = await snapshotPreparedBuild(build, false);
+  const bodies = new Map<Blob, string>();
+  const encodeFiles = async (files: ReadonlyMap<string, Blob>) => {
+    const entries: (readonly [string, string, Blob])[] = [];
+
+    for (const [path, blob] of files) {
+      if (!bodies.has(blob)) {
+        const hasher = new Bun.CryptoHasher("sha256");
+
+        for await (const chunk of productionBuildBlobChunks(blob)) hasher.update(chunk);
+
+        bodies.set(blob, hasher.digest("hex"));
+      }
+
+      entries.push([path, blob.type, blob]);
+    }
+
+    return entries;
+  };
+
+  const value = {
+    kind: "hesperia-project-build-v1",
+    requestId,
+    build: {
+      ...snapshot,
+      files: await encodeFiles(snapshot.files),
+      ...("publicFiles" in snapshot
+        ? { publicFiles: await encodeFiles(snapshot.publicFiles) }
+        : {}),
+      ...("serverFiles" in snapshot
+        ? { serverFiles: await encodeFiles(snapshot.serverFiles) }
+        : {}),
+      ...("staticFiles" in snapshot
+        ? { staticFiles: await encodeFiles(snapshot.staticFiles) }
+        : {}),
+    },
+  };
+
+  return { value, bodies };
+}
+
+function hydrateBuildFiles(
+  value: unknown,
+  label: string,
+  productionBuild: boolean,
+): ReadonlyMap<string, Blob> {
+  if (!productionBuild) return hydrateBlobMap(encodedEntries(value, label));
+  if (!Array.isArray(value)) throw new TypeError(`${label} must be an array`);
+
+  const files = new Map<string, Blob>();
+
+  for (const [index, entry] of value.entries()) {
+    if (
+      !Array.isArray(entry) ||
+      entry.length !== 3 ||
+      typeof entry[0] !== "string" ||
+      typeof entry[1] !== "string" ||
+      !(entry[2] instanceof Blob) ||
+      !receivedProductionBuildBlobs.has(entry[2])
+    )
+      throw new TypeError(
+        `${label}[${index}] must contain a path, content type, and sealed build bytes`,
+      );
+
+    if (files.has(entry[0])) throw new TypeError(`${label} contains duplicate path ${entry[0]}`);
+
+    files.set(entry[0], entry[2].slice(0, entry[2].size, entry[1]));
+  }
+
+  return files;
+}
+
 function hydrateBlobMap(entries: readonly EncodedBlobEntry[]): ReadonlyMap<string, Blob> {
   return new Map(
     entries.map(([path, contentType, encodedBytes]) => [
@@ -4962,6 +5138,35 @@ function hydrateBlobMap(entries: readonly EncodedBlobEntry[]): ReadonlyMap<strin
       ),
     ]),
   );
+}
+
+function parseProductionProjectWorkerError(value: unknown): Error {
+  const fields = workerFrameFields(
+    value,
+    ["name", "message"],
+    ["diagnostics", "watch"],
+    "Production project worker error",
+  );
+  const name = fields.get("name");
+  const message = fields.get("message");
+
+  if (typeof name !== "string" || typeof message !== "string")
+    throw new TypeError("Production project worker error name and message must be strings");
+
+  const diagnostics = fields.has("diagnostics")
+    ? parseProjectDiagnostics(fields.get("diagnostics"))
+    : undefined;
+
+  if (name === "ProjectError") {
+    const watch = fields.has("watch") ? parseErrorWatch(fields.get("watch")) : undefined;
+
+    return new ProjectError(message, diagnostics, watch === undefined ? undefined : { watch });
+  }
+
+  if (fields.has("watch"))
+    throw new TypeError("Only a production ProjectError may carry a watch inventory");
+
+  return new Error(message);
 }
 
 /** Run one project revision in a fresh project-root Bun process. */
@@ -4984,24 +5189,56 @@ export async function runProjectWorker(
   signal?.throwIfAborted();
   const selectedWorker = await selectProjectWorker(request);
   signal?.throwIfAborted();
-  const child = await launcher.spawn(resolve(root), signal);
+  const productionRequest =
+    request.kind === "build" && request.development === false ? request : undefined;
+  const spool = productionRequest ? await createDevelopmentWorkerSpool() : undefined;
+  let child: Awaited<ReturnType<typeof launcher.spawn>>;
+  let ipc: Awaited<ReturnType<typeof launcher.spawnDevelopment>>["ipc"] | undefined;
+
+  try {
+    if (productionRequest) {
+      const launched = await launcher.spawnDevelopment(resolve(root), signal);
+
+      child = launched.child;
+      ipc = launched.ipc;
+    } else child = await launcher.spawn(resolve(root), signal);
+  } catch (error) {
+    try {
+      await spool?.cleanup();
+    } catch (cleanup) {
+      throw new AggregateError([error, cleanup], "Project worker launch and spool cleanup failed", {
+        cause: error,
+      });
+    }
+
+    throw error;
+  }
 
   const retirementFailures: unknown[] = [];
   let stopRequested = false;
-  const abort = () => {
+  let abortedOpenProductionChannel = false;
+  const stop = (fromAbort: boolean) => {
     if (stopRequested) return;
+    const interruptsProduction = fromAbort && ipc?.isOpen() === true;
 
     try {
       child.kill();
       stopRequested = true;
+      abortedOpenProductionChannel = interruptsProduction;
     } catch (error) {
       retirementFailures.push(error);
     }
   };
+  const abort = () => stop(true);
   const exit = Promise.resolve().then(() => child.exited);
-  const stdout = Promise.resolve().then(() => new Response(child.stdout).text());
-  const stderr = Promise.resolve().then(() => new Response(child.stderr).text());
-  const retirement = Promise.allSettled([exit, stdout, stderr]);
+  const stdout = Promise.resolve().then(() =>
+    ipc ? readWorkerDiagnosticTail(child.stdout) : new Response(child.stdout).text(),
+  );
+  const stderr = Promise.resolve().then(() =>
+    ipc ? readWorkerDiagnosticTail(child.stderr) : new Response(child.stderr).text(),
+  );
+  const retirement = Promise.allSettled([exit, stdout, stderr, ipc?.disconnected]);
+  let productionWork: Promise<PromiseSettledResult<unknown>[]> | undefined;
   let completed = false;
   let operationFailed = false;
   let operationFailure: unknown;
@@ -5022,19 +5259,64 @@ export async function runProjectWorker(
 
       return child.stdin.end();
     })();
-    const [, code, stdoutText, stderrText] = await Promise.all([input, exit, stdout, stderr]);
+    const response =
+      productionRequest && ipc
+        ? readDevelopmentWorkerIpcFrame(
+            productionRequest.requestId,
+            0,
+            ipc.receiveFrame,
+            ipc.send,
+            spool,
+            "worker",
+            undefined,
+            true,
+          )
+        : undefined;
+
+    if (response) productionWork = Promise.allSettled([input, response]);
+
+    const [, code, stdoutText, stderrText, frame] = await Promise.all([
+      input,
+      exit,
+      stdout,
+      stderr,
+      response,
+      ipc?.disconnected,
+    ]);
     completed = true;
 
     signal?.throwIfAborted();
 
-    const line = stdoutText.split(/\r?\n/u).findLast((item) => item.startsWith(PREFIX));
+    let valueFromWorker: unknown;
 
-    if (!line)
-      throw new Error(
-        `Project worker returned no result (exit ${code}): ${stderrText || stdoutText}`,
+    if (productionRequest) {
+      if (frame === undefined)
+        throw new Error(
+          `Project worker returned no production result (exit ${code}): ${stderrText || stdoutText}`,
+        );
+
+      if (!isRecord(frame) || typeof frame.ok !== "boolean")
+        throw new TypeError("Production project worker response is invalid");
+
+      workerFrameFields(
+        frame,
+        frame.ok ? ["ok", "workerUrl", "value"] : ["ok", "error"],
+        frame.ok ? [] : ["workerUrl"],
+        "production project worker response",
       );
+      valueFromWorker = frame;
+    } else {
+      const line = stdoutText.split(/\r?\n/u).findLast((item) => item.startsWith(PREFIX));
 
-    const result = JSON.parse(line.slice(PREFIX.length)) as {
+      if (!line)
+        throw new Error(
+          `Project worker returned no result (exit ${code}): ${stderrText || stdoutText}`,
+        );
+
+      valueFromWorker = JSON.parse(line.slice(PREFIX.length));
+    }
+
+    const result = valueFromWorker as {
       readonly ok: boolean;
       readonly workerUrl?: unknown;
       readonly value?: unknown;
@@ -5050,6 +5332,7 @@ export async function runProjectWorker(
       throw new Error("Project worker did not return from its exact selected package URL");
 
     if (!result.ok) {
+      if (productionRequest) throw parseProductionProjectWorkerError(result.error);
       const error = result.error;
 
       if (error?.name === "ProjectError") {
@@ -5078,14 +5361,51 @@ export async function runProjectWorker(
       retirementFailures.push(error);
     }
 
-    if (!completed) abort();
+    if (!completed) stop(false);
 
-    for (const outcome of await retirement)
+    const retired = await retirement;
+    const [inputOutcome, responseOutcome] = (await productionWork) ?? [];
+    const interruptedResponse =
+      abortedOpenProductionChannel &&
+      signal?.aborted &&
+      Object.is(operationFailure, signal.reason) &&
+      responseOutcome?.status === "rejected" &&
+      (responseOutcome.reason instanceof IncompleteProductionWorkerResponse ||
+        ipc?.isClosedSendRefusal(responseOutcome.reason) === true);
+
+    for (const outcome of [
+      ...retired,
+      inputOutcome,
+      interruptedResponse ? undefined : responseOutcome,
+    ])
       if (
-        outcome.status === "rejected" &&
-        (!operationFailed || !Object.is(outcome.reason, operationFailure))
+        outcome?.status === "rejected" &&
+        (!operationFailed || !Object.is(outcome.reason, operationFailure)) &&
+        !retirementFailures.includes(outcome.reason)
       )
         retirementFailures.push(outcome.reason);
+
+    if (ipc) {
+      try {
+        ipc.retireAfterChildExit();
+      } catch (error) {
+        if (!Object.is(error, operationFailure) && !retirementFailures.includes(error))
+          retirementFailures.push(error);
+      }
+    }
+
+    if (spool) {
+      try {
+        await spool.cleanup();
+      } catch (error) {
+        retirementFailures.push(error);
+      }
+    }
+  }
+
+  if (!operationFailed && productionRequest && signal?.aborted) {
+    operationFailed = true;
+    operationFailure = signal.reason;
   }
 
   if (operationFailed && retirementFailures.length)
@@ -5134,6 +5454,26 @@ const developmentBrowserWorkerPreparations = new WeakMap<
   object,
   DevelopmentBrowserWorkerPreparationState
 >();
+
+async function readWorkerDiagnosticTail(stream: ReadableStream<Uint8Array>): Promise<string> {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let tail = "";
+
+  try {
+    for (;;) {
+      const next = await reader.read();
+
+      if (next.done) return (tail + decoder.decode()).slice(-DEVELOPMENT_IPC_CONTROL_LIMIT);
+
+      tail = (tail + decoder.decode(next.value, { stream: true })).slice(
+        -DEVELOPMENT_IPC_CONTROL_LIMIT,
+      );
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
 
 async function drainDevelopmentWorkerDiagnostics(
   stream: ReadableStream<Uint8Array>,
@@ -7305,7 +7645,7 @@ export async function buildInProjectProcess(
   try {
     signal?.throwIfAborted();
 
-    const build = await parseBuildValue(value, development, requestId);
+    const build = await parseBuildValue(value, development, requestId, development === false);
 
     if (selectedAdapter) await assertCapturedCloudflareAdapter(build, selectedAdapter);
 

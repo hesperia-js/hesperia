@@ -22,7 +22,7 @@ import { HttpLink } from "@apollo/client/link/http";
 import { GraphQLWsLink } from "@apollo/client/link/subscriptions";
 import { ApolloClient, InMemoryCache } from "@apollo/client";
 import { DocumentTransform } from "@apollo/client/utilities";
-import type { IgnoreModifier } from "@apollo/client/cache";
+import { createFragmentRegistry, type IgnoreModifier } from "@apollo/client/cache";
 import type { ApolloCache, Cache, OperationVariables, TypedDocumentNode } from "@apollo/client";
 import type { StandardSchemaV1 } from "@standard-schema/spec";
 import { GraphQLError, parse } from "graphql";
@@ -803,26 +803,46 @@ test("native cache policies are factory-wide and distinguish cache results from 
 
   cache.writeQuery({ query: partialDocument, data: partialCacheData });
 
+  const sent: OperationVariables[] = [];
+  const policyLink = () =>
+    ApolloLink.from([
+      new ApolloLink((operation, forward) => {
+        if (!forward) throw new Error("Missing cache policy transport");
+
+        sent.push({ ...operation.variables });
+
+        return forward(operation);
+      }),
+      new HttpLink({ uri: fixture.graphqlUrl }),
+    ]);
+
   const cacheFirstClient = createGraphQLClient({
-    link: new HttpLink({ uri: fixture.graphqlUrl }),
+    link: policyLink(),
     nativeCache: { cache, fetchPolicy: "cache-first" },
   });
   const cacheOnlyClient = createGraphQLClient({
-    link: new HttpLink({ uri: fixture.graphqlUrl }),
+    link: policyLink(),
     nativeCache: { cache, fetchPolicy: "cache-only" },
   });
   const networkOnlyCache = new InMemoryCache();
   const networkOnlyClient = createGraphQLClient({
-    link: new HttpLink({ uri: fixture.graphqlUrl }),
+    link: policyLink(),
     nativeCache: { cache: networkOnlyCache, fetchPolicy: "network-only" },
   });
   const defaultCache = new InMemoryCache();
   const defaultNoCacheClient = createGraphQLClient({
-    link: new HttpLink({ uri: fixture.graphqlUrl }),
+    link: policyLink(),
     nativeCache: { cache: defaultCache },
   });
 
+  const incrementalClient = createGraphQLClient({
+    link: policyLink(),
+    nativeCache: { cache: defaultCache, fetchPolicy: "no-cache" },
+    experimentalIncremental: { profile: "graphql17-v0.2" },
+  });
+
   clients.push(cacheFirstClient, cacheOnlyClient, networkOnlyClient, defaultNoCacheClient);
+  clients.push(incrementalClient);
 
   expect(() =>
     createGraphQLClient({
@@ -866,6 +886,11 @@ test("native cache policies are factory-wide and distinguish cache results from 
     document: fullDocument,
     key: ({ value }) => value,
   });
+  const incrementalFull = incrementalClient.query({
+    name: "graphql-cache-policy.incremental-no-cache",
+    document: fullDocument,
+    key: ({ value }) => "incremental/" + value,
+  });
   const contract = defineContract({
     namespace: "graphql-cache-policy",
     operations: {
@@ -876,6 +901,7 @@ test("native cache policies are factory-wide and distinguish cache results from 
       networkOnlyFull,
       networkOnlyRootFailure,
       defaultNoCacheFull,
+      incrementalFull,
     },
   });
   const graph = ownGraph(contract);
@@ -934,9 +960,11 @@ test("native cache policies are factory-wide and distinguish cache results from 
   );
   expect(cacheOnlyPartialMiss).not.toHaveProperty("result");
   expect((await readFixtureState(fixture)).resolverCalls.echo).toBe(0);
+  expect(sent).toEqual([]);
 
   const cacheFirstNetworkResult = await api.cacheFirstFull({ value: "cache-first-miss" }).ready;
 
+  expect(sent).toEqual([{ value: "cache-first-miss" }]);
   expect(cacheFirstNetworkResult.data?.echo).toBe("cache-first-miss");
   expect(cacheFirstNetworkResult.errors).toBeUndefined();
   expect(cacheFirstNetworkResult.extensions).toStrictEqual({
@@ -964,6 +992,12 @@ test("native cache policies are factory-wide and distinguish cache results from 
   expect(networkOnlyNull.extensions).toStrictEqual({
     fixture: { instanceId: fixture.instanceId },
   });
+
+  const networkVariables = { value: "network-only" };
+  const networkSeed = { query: fullDocument, variables: networkVariables };
+
+  networkOnlyCache.writeQuery({ ...networkSeed, data: cachedFull });
+  expect(networkOnlyCache.readQuery(networkSeed)).toMatchObject(cachedFull);
 
   const networkOnlyResult = await api.networkOnlyFull({ value: "network-only" }).ready;
 
@@ -1000,6 +1034,36 @@ test("native cache policies are factory-wide and distinguish cache results from 
     }).complete,
   ).toBe(false);
   expect((await readFixtureState(fixture)).resolverCalls.echo).toBe(3);
+
+  const variables = { value: "seeded-bypass" };
+
+  defaultCache.writeQuery({ query: fullDocument, variables, data: cachedFull });
+
+  const readSeed = () => defaultCache.readQuery({ query: fullDocument, variables });
+
+  expect(readSeed()).toMatchObject(cachedFull);
+
+  const ordinary = await api.defaultNoCacheFull(variables).ready;
+
+  expect(ordinary.data?.echo).toBe(variables.value);
+  expect(readSeed()).toMatchObject(cachedFull);
+  expect(sent).toHaveLength(6);
+  expect((await readFixtureState(fixture)).resolverCalls.echo).toBe(4);
+
+  const incremental = await api.incrementalFull(variables).ready;
+
+  expect(incremental.data?.echo).toBe(variables.value);
+  expect(readSeed()).toMatchObject(cachedFull);
+  expect(sent).toEqual([
+    { value: "cache-first-miss" },
+    {},
+    {},
+    networkVariables,
+    { value: "default-no-cache" },
+    variables,
+    variables,
+  ]);
+  expect((await readFixtureState(fixture)).resolverCalls.echo).toBe(5);
 });
 
 test("opt-in GraphQL incremental progress follows one execution through prepared projections", async () => {
@@ -1916,9 +1980,18 @@ test("a completed deferred error preserves Apollo streaming progress", async () 
 
   expect(outputFailure).toBeInstanceOf(Error);
   expect(deferredOutputValidationCount).toBe(1);
-  expect(deferredOutputValidationInput).toMatchObject({
-    errors: expect.arrayContaining([expect.objectContaining({ message: "fixture root failure" })]),
-  });
+
+  if (
+    !deferredOutputValidationInput ||
+    typeof deferredOutputValidationInput !== "object" ||
+    !("errors" in deferredOutputValidationInput) ||
+    !Array.isArray(deferredOutputValidationInput.errors)
+  )
+    throw new Error("Expected GraphQL errors at deferred output validation");
+
+  expect(deferredOutputValidationInput.errors.map(({ message }) => message)).toContain(
+    "fixture root failure",
+  );
   expect(deferredLinkCompletions).toBe(previousOutputCompletionCount + 1);
   expect(outputFinalFrame.hasNext).toBe(false);
   expect(
@@ -2325,15 +2398,29 @@ test("incremental factories require no-cache and preserve Link failures", async 
   const fixture = await startFixture();
   const incrementalUri = fixture.graphqlUrl.replace("/graphql", "/graphql-incremental");
 
+  let refusedDispatches = 0;
+  const observedLink = ApolloLink.from([
+    new ApolloLink((operation, forward) => {
+      refusedDispatches++;
+
+      if (!forward) throw new Error("Missing incremental policy transport");
+
+      return forward(operation);
+    }),
+    new HttpLink({ uri: incrementalUri }),
+  ]);
+
   for (const fetchPolicy of ["cache-first", "cache-only", "network-only"] as const) {
     expect(() =>
       createGraphQLClient({
-        link: new HttpLink({ uri: incrementalUri }),
+        link: observedLink,
         nativeCache: { cache: new InMemoryCache(), fetchPolicy },
         experimentalIncremental: { profile: "graphql17-v0.2" },
       }),
     ).toThrow("Incremental GraphQL queries require nativeCache.fetchPolicy to be no-cache");
   }
+
+  expect(refusedDispatches).toBe(0);
 
   let incrementalTransportLinkError: unknown;
   const incrementalTransportObserver = new ApolloLink((operation, forward) => {
@@ -4291,6 +4378,137 @@ test("direct-cache confirmation skips the Apollo client default prediction", asy
   }
 });
 
+for (const kind of ["inline", "registered", "rollback"] as const) {
+  test(`removing an unrelated layer replays the preceding ${kind} selection`, () => {
+    type Result = { cards: { __typename: "Card"; id: string; writes: string[] }[] };
+
+    const fragments = createFragmentRegistry(
+      parse("fragment CardList on Query { cards { __typename id writes } }"),
+    );
+    const cache = new GraphQLNativeOptimismCache({ fragments });
+    const query = parse(
+      kind === "registered"
+        ? "query Cards { ...CardList }"
+        : "query Cards { cards { __typename id writes } }",
+    ) as TypedDocumentNode<Result, EmptyVariables>;
+    const marker = parse("query Marker { marker }") as TypedDocumentNode<
+      { marker: boolean },
+      EmptyVariables
+    >;
+    const row = { __typename: "Card" as const, id: "1", writes: ["base"] };
+    const options = { query, variables: {}, optimistic: true };
+    const inputs: { read: string[]; diff: string[] }[] = [];
+    const failure = new Error("replay failed");
+    let refuse = false;
+
+    cache.writeQuery({ query, data: { cards: [row] } });
+    cache.recordOptimisticTransaction((target) => {
+      target.writeQuery({ query: marker, data: { marker: true } });
+    }, "application");
+    cache.recordOptimisticTransaction((target) => {
+      const card = target.readQuery(options)?.cards[0];
+      const diff = target.diff(options);
+
+      if (!card || !diff.complete || !diff.result.cards[0])
+        throw new Error("The replay lost a complete card");
+
+      inputs.push({ read: card.writes, diff: diff.result.cards[0].writes });
+
+      if (refuse) throw failure;
+
+      target.writeQuery({
+        query,
+        data: { cards: [{ ...card, writes: [...card.writes, "direct"] }] },
+      });
+    }, "direct");
+
+    const visible = () => cache.readQuery(options)?.cards[0]?.writes;
+    const markerVisible = () => cache.readQuery({ query: marker, optimistic: true })?.marker;
+    const base = { read: ["base"], diff: ["base"] };
+
+    expect(markerVisible()).toBe(true);
+    expect(inputs).toStrictEqual([base]);
+    expect(visible()).toStrictEqual(["base", "direct"]);
+
+    if (kind === "rollback") {
+      refuse = true;
+      expect(() => cache.removeOptimistic("application")).toThrow(failure);
+      expect(markerVisible()).toBe(true);
+      expect(visible()).toStrictEqual(["base", "direct"]);
+      refuse = false;
+    }
+
+    cache.removeOptimistic("application");
+    expect(markerVisible()).toBeUndefined();
+    expect(inputs).toStrictEqual(kind === "rollback" ? [base, base, base] : [base, base]);
+    expect(visible()).toStrictEqual(["base", "direct"]);
+    expect(cache.readQuery({ query, optimistic: false })?.cards[0]?.writes).toStrictEqual(["base"]);
+    cache.removeOptimistic("direct");
+    expect(visible()).toStrictEqual(["base"]);
+  });
+}
+
+test("replay preserves the caller's incomplete document and the custom entity root", () => {
+  const fragments = createFragmentRegistry(
+    parse("fragment CardFields on Card { __typename id ...CardWrites }"),
+    parse("fragment CardWrites on Card { writes }"),
+  );
+  const cache = new GraphQLNativeOptimismCache({
+    fragments,
+    dataIdFromObject: (record) =>
+      record.__typename === "Card" ? "tenant/Card/" + String(record.id) : undefined,
+  });
+  const row = { __typename: "Card" as const, id: "1", writes: ["base"] };
+  const id = cache.identify(row);
+
+  if (id !== "tenant/Card/1") throw new Error("Expected the configured card address");
+
+  const fragment = parse("fragment CardSnapshot on Card { ...CardFields }");
+  const query = parse("query CardParent { ...CardFields absentMarker }");
+  const marker = parse("query Application { marker }");
+  const parents: string[][] = [];
+
+  cache.writeFragment({ id, fragment, data: row });
+  cache.recordOptimisticTransaction((target) => {
+    target.writeQuery({ query: marker, data: { marker: true } });
+  }, "marker");
+  cache.recordOptimisticTransaction((target) => {
+    const current = target.readFragment<typeof row>({ id, fragment, optimistic: true });
+    const partial = target.diff<typeof row & { absentMarker: boolean }>({
+      id,
+      query,
+      optimistic: true,
+      returnPartialData: true,
+    });
+
+    if (!current || partial.complete || !partial.missing)
+      throw new Error("Expected a complete entity and one missing marker");
+
+    expect(partial.missing.query).toBe(query);
+    expect(partial.missing.missing).toStrictEqual({ absentMarker: expect.any(String) });
+    expect(partial.result?.writes).toStrictEqual(["base"]);
+    parents.push([...current.writes]);
+    target.writeFragment({
+      id,
+      fragment,
+      data: { ...current, writes: [...current.writes, "direct"] },
+    });
+  }, "direct");
+
+  const visible = () => cache.readFragment<typeof row>({ id, fragment, optimistic: true })?.writes;
+
+  expect(visible()).toStrictEqual(["base", "direct"]);
+  cache.removeOptimistic("marker");
+  expect(parents).toStrictEqual([["base"], ["base"]]);
+  expect(visible()).toStrictEqual(["base", "direct"]);
+  expect(cache.extract(true)).not.toHaveProperty("Card:1");
+  expect(cache.readFragment<typeof row>({ id, fragment, optimistic: false })?.writes).toStrictEqual(
+    ["base"],
+  );
+  cache.removeOptimistic("direct");
+  expect(visible()).toStrictEqual(["base"]);
+});
+
 test("normal native optimism joins real adapter and Apollo cache publications", async () => {
   const fixture = await startFixture();
   const cache = new GraphQLNativeOptimismCache();
@@ -4625,6 +4843,9 @@ test("normal native optimism joins real adapter and Apollo cache publications", 
       update: updateActualCache,
     },
   });
+  const partialStateQuery = parse("query ReplayParent { state { revision writes } absentMarker }");
+  const replayParents: string[][] = [];
+  let removingAppMarker = false;
   const directDriver = createGraphQLNativeOptimismDirectCacheDriver({
     source: sourceMutation,
     cache,
@@ -4634,6 +4855,22 @@ test("normal native optimism joins real adapter and Apollo cache publications", 
       const current = target.readQuery({ query: serverStateDocument, variables: {} });
 
       if (current === null) throw new Error("The direct cache transaction has no seeded base");
+
+      if (removingAppMarker) {
+        const partial = target.diff<ServerStateData & { absentMarker: boolean }>({
+          query: partialStateQuery,
+          optimistic: true,
+          returnPartialData: true,
+        });
+
+        if (partial.complete || !partial.missing) throw new Error("Expected the missing marker");
+
+        expect(partial.result?.state?.writes).toStrictEqual(["apollo", "adapter"]);
+        expect(partial.missing.query).toBe(partialStateQuery);
+        expect(partial.missing.missing).toStrictEqual({ absentMarker: expect.any(String) });
+        expect(Object.keys(partial.missing.variables ?? {})).toStrictEqual([]);
+        replayParents.push([...current.state.writes]);
+      }
 
       target.writeQuery({
         query: serverStateDocument,
@@ -4869,6 +5106,12 @@ test("normal native optimism joins real adapter and Apollo cache publications", 
   if (seededBoundValue === undefined)
     throw new Error("The bound query did not retain its actual seeded result");
 
+  const initialBoundState = { revision: 0, writes: [] as string[] };
+  const initialRawState = { __typename: "MutationState", revision: 0, writes: [] as string[] };
+
+  expect(initialState).toStrictEqual(initialRawState);
+  expect(seededBoundValue).toStrictEqual(initialBoundState);
+
   const seededRawWrites = [...initialState.writes];
 
   expect(matchesState(seededBoundValue, initialState)).toBe(true);
@@ -5069,7 +5312,8 @@ test("normal native optimism joins real adapter and Apollo cache publications", 
   expect(refused.protocolFailure).toBeUndefined();
   expect((await readFixtureState(fixture)).gates).toEqual([]);
   expect(readRawState()).toStrictEqual(initialState);
-  expect(readBoundState()).toStrictEqual(initialState);
+  expect(readRawState()).toStrictEqual(initialRawState);
+  expect(readBoundState()).toStrictEqual(initialBoundState);
 
   if (!refused.retirement) throw new Error("Missing selector refusal retirement");
 
@@ -5277,12 +5521,26 @@ test("normal native optimism joins real adapter and Apollo cache publications", 
     (count) => count > olderQueryResponses,
   );
   await olderQueryRefresh;
-  expect(stateCalls.get()).toBeGreaterThan(olderQueryCalls);
+  expect(stateCalls.get()).toBe(olderQueryCalls + 1);
+  expect(pendingStateRequests.get()).toBe(0);
+  expect(rawStore.status.get()).toBe("ready");
+  expect(stateView.status()).toBe("ready");
+
+  const recoveredBase = await rawStore.ready;
+
+  expect(recoveredBase.data?.state).toStrictEqual(initialRawState);
+  expect(await stateView.ready).toStrictEqual(initialBoundState);
+
   const rawRecoveryCalls = stateCalls.get();
   const rawRecoveryCaller = graph.api.state({});
 
   if (!sameStore(rawRecoveryCaller) || !queryStoreLifetime(rawRecoveryCaller).isCurrent())
     throw new Error("The failed raw query did not recover on the same target");
+
+  expect(rawRecoveryCaller.status.get()).toBe("ready");
+  expect(await rawRecoveryCaller.ready).toBe(recoveredBase);
+  expect(stateCalls.get()).toBe(rawRecoveryCalls);
+  await rawRecoveryCaller.revalidate();
 
   await observed(
     () => stateCalls.get(),
@@ -5391,8 +5649,31 @@ test("normal native optimism joins real adapter and Apollo cache publications", 
   expect(appMarker(false)).toBeUndefined();
   expect(visibleWrites()).toEqual(["apollo", "adapter", "direct"]);
 
-  cache.removeOptimistic(appName);
+  const callsBeforeMarkerRemoval = stateCalls.get();
+  const rawBeforeMarkerRemoval = readRawState()?.writes.slice();
+  const beforeRemoval = cache.diff<ServerStateData & { absentMarker: boolean }>({
+    query: partialStateQuery,
+    optimistic: true,
+    returnPartialData: true,
+  });
 
+  expect(beforeRemoval.complete).toBe(false);
+  expect(beforeRemoval.result?.state?.writes).toStrictEqual(["apollo", "adapter", "direct"]);
+  expect(beforeRemoval.missing?.query).toBe(partialStateQuery);
+  expect(rawBeforeMarkerRemoval?.filter((id) => id === "direct")).toHaveLength(1);
+
+  removingAppMarker = true;
+
+  try {
+    cache.removeOptimistic(appName);
+  } finally {
+    removingAppMarker = false;
+  }
+
+  expect(replayParents).toStrictEqual([["apollo", "adapter"]]);
+  expect(readRawState()?.writes).toStrictEqual(rawBeforeMarkerRemoval);
+  expect(stateCalls.get()).toBe(callsBeforeMarkerRemoval);
+  expect((await waitForGate(fixture, "direct", "started")).started).toBe(1);
   expect(appMarker(true)).toBeUndefined();
   expect(visibleWrites()).toEqual(["apollo", "adapter", "direct"]);
   expect(readBoundState()?.writes).toEqual(["apollo", "adapter", "direct"]);
@@ -5545,6 +5826,11 @@ test("normal native optimism joins real adapter and Apollo cache publications", 
     },
   );
   expect(stateCalls.get()).toBe(stateCallsBeforeAdapterSuccess);
+  expect(enrolledSource.status.get()).toBe("revalidating");
+  expect(stateView.status()).toBe("revalidating");
+  expect(matchesState(readRawState(), serverAfterAdapterSuccess)).toBe(true);
+  expect(matchesState(readBoundState(), serverAfterAdapterSuccess)).toBe(true);
+
   const adapterOlderResponses = stateResponses.get();
 
   await controlRequest(fixture, "release?gate=" + adapterOlderGateId, "POST");
@@ -5568,8 +5854,10 @@ test("normal native optimism joins real adapter and Apollo cache publications", 
   };
 
   expect(matchesState(acceptedOlderRaw.data?.state, stateBeforeAdapter)).toBe(true);
-  expect(enrolledSource.status.get()).toBe("stale");
-  expect(stateView.status()).toBe("stale");
+  expect(enrolledSource.status.get()).toBe("ready");
+  expect(stateView.status()).toBe("ready");
+  expect(observedStatuses.slice(statusStart)).toEqual(["revalidating", "ready"]);
+  expect(stateCalls.get()).toBe(stateCallsBeforeAdapterSuccess);
   expect(matchesState(readBoundState(), expectedFinalState)).toBe(true);
 
   expect(matchesState(readRawState(), expectedFinalState)).toBe(true);
@@ -8161,6 +8449,7 @@ test("registered native optimism preserves actual lifecycle outcomes across scop
       watch.recheck();
       const before = watch.prepareTransferCheck();
       const cause = new Error("watch failed during optimistic recording");
+      let recordingWatchActive = true;
       let removed = false;
 
       subscriptions.push(() => {
@@ -8222,6 +8511,10 @@ test("registered native optimism preserves actual lifecycle outcomes across scop
         cache.removeOptimistic("other-" + id);
         expect(() => watch.prepareTransferCheck()).toThrow(pending);
 
+        stop();
+        recordingWatchActive = false;
+        expect(() => watch.prepareTransferCheck()).toThrow(pending);
+
         cache.batch({
           optimistic: false,
           update(target) {
@@ -8251,7 +8544,7 @@ test("registered native optimism preserves actual lifecycle outcomes across scop
         await expect(started.retirement).rejects.toBe(cause);
         await expect(started.actual).rejects.toBe(cause);
       } finally {
-        stop();
+        if (recordingWatchActive) stop();
       }
 
       continue;

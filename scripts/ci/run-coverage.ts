@@ -43,6 +43,13 @@ import {
   type PreparedCoverageSource,
 } from "./coverage-collector.ts";
 
+import {
+  productionProtocolModes,
+  productionProtocolTestPath,
+  type ProductionProtocolMode,
+  type ProductionProtocolReceipt,
+} from "./fixtures/coverage-worker-protocol-controls.ts";
+
 const repoPath = resolve(import.meta.dir, "../..");
 const outputRoot = resolve(repoPath, ".hesperia/coverage/runs");
 const ownerId = "bun-tests";
@@ -93,6 +100,7 @@ interface WorkerInvocationReceipt {
   readonly abortErrorObserved: boolean;
   readonly abortErrorName?: string;
   readonly packageCaptureReceipt?: { readonly fileName: string; readonly sha256: string };
+  readonly expectedProductionExit?: 23;
 }
 
 interface SupportInvocationReceipt {
@@ -119,6 +127,7 @@ interface WorkerInvocationManifest {
   readonly populationFingerprint: string;
   readonly invocations: readonly WorkerInvocationReceipt[];
   readonly supportInvocations?: readonly SupportInvocationReceipt[];
+  readonly productionProtocolFixtures: readonly ProductionProtocolReceipt[];
   readonly uncorrelatedAbortErrors: number;
   readonly untrackedSpawnCount: number;
   readonly writeError?: string;
@@ -793,6 +802,7 @@ function validateWorkerManifest(
     value.populationFingerprint !== population.fingerprint ||
     !Array.isArray(value.invocations) ||
     (value.supportInvocations !== undefined && !Array.isArray(value.supportInvocations)) ||
+    !Array.isArray(value.productionProtocolFixtures) ||
     !Number.isSafeInteger(value.uncorrelatedAbortErrors) ||
     value.uncorrelatedAbortErrors !== 0 ||
     !Number.isSafeInteger(value.untrackedSpawnCount) ||
@@ -803,6 +813,7 @@ function validateWorkerManifest(
   }
 
   const seen = new Set<string>();
+  let expectedProductionExitSeen = false;
   const invocations = value.invocations.map((item) => {
     if (
       !isRecord(item) ||
@@ -852,7 +863,21 @@ function validateWorkerManifest(
       throw new Error(`Project worker cancellation is not correlated for ${item.ownerId}`);
     }
 
-    if (item.exitCode !== 0 && item.exitCode !== 1 && !item.abortErrorObserved) {
+    if (item.expectedProductionExit !== undefined) {
+      if (
+        expectedProductionExitSeen ||
+        item.expectedProductionExit !== 23 ||
+        item.exitCode !== 23 ||
+        item.preTerminationKillCount !== 0 ||
+        item.postTerminationKillCount !== 0 ||
+        item.abortErrorObserved ||
+        item.abortErrorName !== undefined
+      ) {
+        throw new Error(`Invalid production worker early-exit receipt for ${item.ownerId}`);
+      }
+
+      expectedProductionExitSeen = true;
+    } else if (item.exitCode !== 0 && item.exitCode !== 1 && !item.abortErrorObserved) {
       throw new Error(`Project worker exited unexpectedly for ${item.ownerId}: ${item.exitCode}`);
     }
 
@@ -944,10 +969,43 @@ function validateWorkerManifest(
     throw new Error("TypeScript API support receipt does not match the selected coverage owner");
   }
 
+  const observedModes = new Set<ProductionProtocolMode>();
+  const productionProtocolFixtures = value.productionProtocolFixtures.map((item) => {
+    const mode =
+      isRecord(item) && productionProtocolModes.find((candidate) => candidate === item.mode);
+
+    if (
+      !isRecord(item) ||
+      !mode ||
+      observedModes.has(mode) ||
+      item.parentPid !== invocations[0]!.parentPid ||
+      typeof item.childPid !== "number" ||
+      !Number.isSafeInteger(item.childPid) ||
+      item.childPid <= 0 ||
+      item.childPid === item.parentPid ||
+      typeof item.exitCode !== "number" ||
+      !Number.isSafeInteger(item.exitCode) ||
+      item.terminationObserved !== true
+    ) {
+      throw new Error("Invalid production protocol fixture retirement receipt");
+    }
+
+    observedModes.add(mode);
+
+    return {
+      mode,
+      parentPid: invocations[0]!.parentPid,
+      childPid: item.childPid,
+      exitCode: item.exitCode,
+      terminationObserved: true,
+    };
+  });
+
   return {
     ...(value as unknown as WorkerInvocationManifest),
     invocations,
     supportInvocations,
+    productionProtocolFixtures,
   };
 }
 
@@ -1850,6 +1908,9 @@ async function runNativeWorkerCoverage(options: {
       ) ||
       manifest.supportInvocations?.some(
         (record) => record.parentPid !== child.pid || !record.terminationObserved,
+      ) ||
+      manifest.productionProtocolFixtures.some(
+        (record) => record.parentPid !== child.pid || !record.terminationObserved,
       )
     ) {
       throw new Error(
@@ -1861,6 +1922,22 @@ async function runNativeWorkerCoverage(options: {
 
     if (stdout.status !== "fulfilled" || stderr.status !== "fulfilled") {
       throw new Error("Native worker coverage did not complete its stdout and stderr joins");
+    }
+
+    const protocolPath = canonicalPath(resolve(repoPath, productionProtocolTestPath));
+    const protocolSelected = argv
+      .slice(3)
+      .some((path) => canonicalPath(resolve(repoPath, path)) === protocolPath);
+    const protocolFixtures = manifest.productionProtocolFixtures.length;
+    const earlyExit = manifest.invocations.some((record) => record.expectedProductionExit === 23);
+
+    if (
+      (!protocolSelected && (protocolFixtures !== 0 || earlyExit)) ||
+      (protocolSelected &&
+        exit.value === 0 &&
+        (protocolFixtures !== productionProtocolModes.length || !earlyExit))
+    ) {
+      throw new Error("Production protocol receipts do not match the selected coverage owner");
     }
 
     outcome = { result: exit.value };
