@@ -307,6 +307,14 @@ export class ModuleResolver {
     return Object.freeze([...this.#sources.values()]);
   }
 
+  /**
+   * Read an already captured canonical filename without resolving aliases or touching disk.
+   * Missing entries stay uncaptured and may be resolved later in this snapshot.
+   */
+  getCapturedSource(filename: string): CapturedModuleSource | undefined {
+    return this.#sources.get(pathKey(filename));
+  }
+
   /** Captured package manifests, including their original bytes and content digests. */
   get capturedManifests(): readonly CapturedPackageManifest[] {
     return Object.freeze([...this.#manifests.values()]);

@@ -540,6 +540,11 @@ export default defineConfig({
       new Map([[entry, await Bun.file(entry).text()]]),
       "development",
     );
+    const dependency = join(root, "node_modules/mode-package/development.js");
+    const initial = resolver.capturedSources;
+
+    expect(resolver.getCapturedSource(dependency)).toBeUndefined();
+
     const first = resolver.resolve(entry, "mode-package");
 
     expect(first.kind).toBe("resolved");
@@ -555,6 +560,17 @@ export default defineConfig({
 
     expect(second).toStrictEqual(first);
 
+    expect(initial).toHaveLength(1);
+
+    expect(resolver.getCapturedSource(first.filename)).toMatchObject({
+      source: first.source,
+      digest: first.digest,
+    });
+
+    expect(resolver.getCapturedSource(first.filename.toUpperCase())).toBe(
+      process.platform === "win32" ? resolver.getCapturedSource(first.filename) : undefined,
+    );
+
     expect(
       resolver.capturedSources.find((item) => item.filename === first.filename)?.source,
     ).toContain('"development"');
@@ -568,6 +584,8 @@ export default defineConfig({
     await writeFile(compilerEntryPath, "export const runtime = 2;");
 
     expect(resolver.captureCompilerEntry(compilerEntryPath)).toStrictEqual(compilerEntry);
+
+    expect(resolver.getCapturedSource(compilerEntry.filename)).toBe(compilerEntry);
   });
 
   test("keeps a missing package export target missing for the whole resolver snapshot", async () => {
