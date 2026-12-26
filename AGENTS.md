@@ -44,6 +44,19 @@ scripts, compilers, and tests for exact counts, dependency tracing, mechanical
 transforms, and repeatable checks. Inspect and validate scripted changes rather
 than assuming automation made them correct.
 
+For repeated reads of small UTF-8 files on Windows, use a warm Node REPL when
+available. Read from the selected checkout with `node:fs/promises` and
+`readFile(path, "utf8")`. Group independent reads with `Promise.all` and read
+again after edits. If the REPL is unavailable, pass the paths together to
+`Get-Content -Raw -LiteralPath` in one PowerShell call.
+
+When reviewing many files at a pinned commit, use one `git cat-file --batch`
+process. Send one `<full-commit-id>:<repo-relative-path>` per line for
+single-line paths. Check the exit status and each blob header, then consume
+the declared bytes and trailing LF before decoding. Reject missing objects.
+See `readGitObjects` in [source-impact.ts](scripts/ci/source-impact.ts) for
+the binary framing. Read working files directly when local edits matter.
+
 ### 6. Follow the AI contribution policy
 
 Read and follow [AI_POLICY.md](AI_POLICY.md). AI may help draft contributions and
