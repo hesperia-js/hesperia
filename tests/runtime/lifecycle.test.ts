@@ -186,6 +186,97 @@ describe("browser component lifetimes", () => {
     app.dispose();
   });
 
+  test("a bound element follows its moved ancestors and reports removal from its new branch", async () => {
+    const target = container();
+    const errors: unknown[] = [];
+    let read!: () => HTMLInputElement;
+    let input!: HTMLInputElement;
+    const App = defineComponent((owner) => {
+      const bind = createClient(owner).bind<HTMLInputElement>();
+
+      read = bind;
+      input = element(owner, "input", { bind });
+
+      return element(owner, "label", {}, [input]);
+    });
+    const app = mount(target, App, {}, { onError: (error) => errors.push(error) });
+    const window = windows.at(-1)!;
+
+    await app.settled();
+    await window.happyDOM.whenAsyncComplete();
+
+    const branch = target.ownerDocument.createElement("section");
+    const wrapper = target.ownerDocument.createElement("div");
+
+    target.append(branch);
+    branch.append(wrapper);
+    wrapper.append(input.parentElement!);
+
+    await window.happyDOM.whenAsyncComplete();
+
+    expect(read()).toBe(input);
+    expect(errors).toStrictEqual([]);
+
+    wrapper.remove();
+
+    await window.happyDOM.whenAsyncComplete();
+
+    expect(errors).toHaveLength(1);
+    expect((errors[0] as Error).message).toContain("removed from its rendered tree");
+    expect(() => read()).toThrow("no live target");
+
+    app.dispose();
+  });
+
+  test("resume observes the current ancestors of a binding moved during suspension", async () => {
+    const target = container();
+    const errors: unknown[] = [];
+    let current!: Owner;
+    let input!: HTMLInputElement;
+    let read!: () => HTMLInputElement;
+    const App = defineComponent((owner) => {
+      current = owner;
+
+      const bind = createClient(owner).bind<HTMLInputElement>();
+
+      read = bind;
+      input = element(owner, "input", { bind });
+
+      return element(owner, "section", {}, [input]);
+    });
+    const app = mount(target, App, {}, { onError: (error) => errors.push(error) });
+    const window = windows.at(-1)!;
+
+    await app.settled();
+    await window.happyDOM.whenAsyncComplete();
+
+    current.suspend();
+
+    const branch = target.ownerDocument.createElement("aside");
+
+    target.append(branch);
+    branch.append(input);
+
+    await window.happyDOM.whenAsyncComplete();
+
+    current.resume();
+
+    await app.settled();
+
+    expect(read()).toBe(input);
+    expect(errors).toStrictEqual([]);
+
+    input.remove();
+
+    await window.happyDOM.whenAsyncComplete();
+
+    expect(errors).toHaveLength(1);
+    expect((errors[0] as Error).message).toContain("removed from its rendered tree");
+    expect(() => read()).toThrow("no live target");
+
+    app.dispose();
+  });
+
   test("a duplicate target faults before the second attachment can replace the first", () => {
     const App = defineComponent((owner) => {
       const bind = createClient(owner).bind<HTMLInputElement>();

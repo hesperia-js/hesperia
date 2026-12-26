@@ -34,6 +34,8 @@ interface ElementBindingObserver {
 
   observe(): void;
 
+  disconnect(): void;
+
   check(): void;
 }
 
@@ -52,7 +54,7 @@ const detachedDocumentElementBrands = new WeakMap<Document, DetachedDocumentElem
 
 /** @internal Disconnect native binding membership observers while an owner is cached. */
 export function suspendBindings(owner: Owner): void {
-  for (const binding of elementObservers.get(owner) ?? []) binding.observer.disconnect();
+  for (const binding of elementObservers.get(owner) ?? []) binding.disconnect();
 }
 
 /** @internal Reconnect native binding observers and report a genuinely missing target. */
@@ -250,6 +252,8 @@ export function attachElementBinding<T extends Element>(
 
   if (!Observer) throw new RenderFault("dom-observer", "The document has no MutationObserver");
 
+  const { container } = owner.context;
+  let parents: Node[] | undefined;
   const bindingObserver: ElementBindingObserver = {
     owner,
     element,
@@ -257,13 +261,42 @@ export function attachElementBinding<T extends Element>(
     observer: new Observer(() => {
       if (!owner.isCommitted() || record.attachment?.target !== element) return;
 
-      if (!owner.context.container.contains(element)) {
-        bindingObserver.check();
-      }
+      if (container.contains(element)) bindingObserver.observe();
+      else bindingObserver.check();
     }),
 
     observe() {
-      bindingObserver.observer.observe(owner.context.container, { childList: true, subtree: true });
+      const { observer } = bindingObserver;
+      const next: Node[] = [];
+      let parent = element.parentNode;
+
+      while (parent && parent !== container) {
+        next.push(parent);
+        parent = parent.parentNode;
+      }
+
+      if (!parent) {
+        observer.observe(container, { childList: true, subtree: true });
+
+        return;
+      }
+
+      if (parents && parents.length === next.length && parents.every((node, i) => node === next[i]))
+        return;
+
+      if (parents) observer.disconnect();
+
+      parents = next;
+
+      observer.observe(container, { childList: true });
+
+      for (const node of parents) observer.observe(node, { childList: true });
+    },
+
+    disconnect() {
+      parents = undefined;
+
+      bindingObserver.observer.disconnect();
     },
 
     check() {
@@ -271,7 +304,7 @@ export function attachElementBinding<T extends Element>(
 
       if (owner.context.container.contains(element)) return;
 
-      bindingObserver.observer.disconnect();
+      bindingObserver.disconnect();
 
       record.attachment = undefined;
       record.published = false;
@@ -294,7 +327,7 @@ export function attachElementBinding<T extends Element>(
   elementObservers.set(owner, observers);
 
   owner.onRelease(() => {
-    bindingObserver.observer.disconnect();
+    bindingObserver.disconnect();
 
     observers.delete(bindingObserver);
   });
