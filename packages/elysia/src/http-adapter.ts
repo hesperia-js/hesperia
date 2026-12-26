@@ -232,6 +232,7 @@ export function createElysiaHttpApi<Client extends object>(
 ): ElysiaHttpApi<Client> {
   const routes = makeRouteEntries(routeFacts);
   const effects = checkedRouteEffects(routes, effectFacts);
+  const root = indexRoutePrefixes(routes);
   const variants = createQueryVariantRegistry();
   const operations: Record<string, OperationDefinition> = Object.create(null);
   const queries = new Map<string, QueryDefinition<RouteInvocation, unknown, string>>();
@@ -275,7 +276,14 @@ export function createElysiaHttpApi<Client extends object>(
   return markImportedApi(
     graph,
     contract,
-    (bound) => createRouteFacade(bound, routes, [], []) as unknown as ElysiaHttpApi<Client>,
+    (bound) =>
+      createRouteFacade(
+        bound,
+        root.routes,
+        [],
+        [],
+        root.children,
+      ) as unknown as ElysiaHttpApi<Client>,
   );
 }
 
@@ -627,11 +635,45 @@ function requireSnapshotSignature(signature: string | undefined): string {
   return signature;
 }
 
+interface RoutePrefix {
+  readonly routes: RouteEntry[];
+  readonly children: Map<string, RoutePrefix>;
+}
+
+function indexRoutePrefixes(routes: readonly RouteEntry[]): RoutePrefix {
+  const root: RoutePrefix = { routes: [], children: new Map() };
+
+  for (const route of routes) {
+    let prefix = root;
+
+    for (const segment of route.path.split("/").filter(Boolean)) {
+      // An optional parameter can be skipped. Keep the entire suffix in the
+      // ordinary matcher from the first parameter onward.
+      if (segment.startsWith(":")) break;
+
+      let child = prefix.children.get(segment);
+
+      if (child === undefined) {
+        child = { routes: [], children: new Map() };
+
+        prefix.children.set(segment, child);
+      }
+
+      prefix = child;
+    }
+
+    prefix.routes.push(route);
+  }
+
+  return root;
+}
+
 function createRouteFacade(
   bound: object,
   routes: readonly RouteEntry[],
   pathSegments: readonly string[],
   captures: readonly PathCapture[],
+  children?: ReadonlyMap<string, RoutePrefix>,
 ): object {
   const pathBuilder = (..._args: readonly unknown[]): unknown => undefined;
 
@@ -644,7 +686,15 @@ function createRouteFacade(
 
       if (route) return makeRouteMember(bound, route, captures);
 
-      return createRouteFacade(bound, routes, [...pathSegments, property], captures);
+      const child = children?.get(property);
+
+      return createRouteFacade(
+        bound,
+        child ? [...routes, ...child.routes] : routes,
+        [...pathSegments, property],
+        captures,
+        child?.children,
+      );
     },
 
     apply(_target, _thisArgument, args) {
@@ -655,6 +705,7 @@ function createRouteFacade(
         routes,
         [...pathSegments, ...additions.map(({ name }) => `:${name}`)],
         [...captures, ...additions],
+        additions.length === 0 ? children : undefined,
       );
     },
   });

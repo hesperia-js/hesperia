@@ -10,7 +10,8 @@ import type { RouteTable } from "hesperia/routing";
 import { compile } from "../../packages/compiler/src/index.ts";
 import { ProjectError } from "../../packages/tooling/src/project.ts";
 import { buildInProjectProcess } from "../../packages/tooling/src/project-worker-client.ts";
-import { mount } from "hesperia/runtime";
+import { bindImported, defineComponent, mount } from "hesperia/runtime";
+import { createElysiaHttpApi } from "../../packages/elysia/src/http-adapter.ts";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "../tooling/fixture-dependencies.ts";
 import { installHistoryCloneAdapter } from "../routing/history-platform.ts";
 
@@ -319,6 +320,46 @@ export function App() {
     }
   } finally {
     await Promise.all([unlink(apiFile), unlink(componentFile), unlink(shimFile)]);
+  }
+});
+
+test("an optional Eden prefix remains eligible alongside literal siblings", async () => {
+  const window = new Window({ url: "https://example.test/" });
+  const facts = [
+    { method: "GET", path: "/api/:region?/people" },
+    { method: "GET", path: "/api/status" },
+    { method: "GET", path: "/api/alerts" },
+    { method: "GET", path: "/api/:region?/alerts" },
+  ];
+  const endpoint = (data: string) => ({
+    get: async () => ({ data, error: null }),
+  });
+  const imported = createElysiaHttpApi(
+    { api: { people: endpoint("people"), status: endpoint("status"), alerts: endpoint("alerts") } },
+    facts,
+  );
+  let bound!: typeof imported;
+  const probe = defineComponent<Record<string, never>>((owner) => {
+    bound = bindImported(owner, imported) as typeof imported;
+    return "ready";
+  });
+
+  const mounted = mount(window.document.body as unknown as Element, probe, {});
+
+  try {
+    await mounted.settled();
+
+    expect(await bound.api.status.get().ready).toBe("status");
+
+    expect(await bound.api.people.get().ready).toBe("people");
+
+    expect(() => bound.api.alerts.get).toThrow(
+      "Eden route access is ambiguous for GET /api/alerts.",
+    );
+  } finally {
+    mounted.dispose();
+
+    window.close();
   }
 });
 
