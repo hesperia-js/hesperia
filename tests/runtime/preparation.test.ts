@@ -158,3 +158,30 @@ test("required publication checks wait until the prepared owner is installed", a
 
   expect((errors[0] as { kind: string }).kind).toBe("binding-missing");
 });
+
+test("a waiter created during detached reconciliation resolves before effects can run", async () => {
+  const { target, runtime } = root();
+  const { scheduler } = runtime.context;
+  const seen: string[] = [];
+  const prepared = prepareTree(runtime.owner, () => {
+    createClient(runtime.owner).effect(() => {
+      seen.push(target.textContent ?? "");
+    });
+
+    return element(runtime.owner, "span", {}, ["ready"]);
+  });
+
+  try {
+    await scheduler.reconcile(() => scheduler.settled());
+
+    expect(seen).toStrictEqual([]);
+
+    prepared.install(target);
+
+    await scheduler.settled();
+
+    expect(seen).toStrictEqual(["ready"]);
+  } finally {
+    prepared.dispose();
+  }
+});

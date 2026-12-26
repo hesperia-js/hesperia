@@ -563,6 +563,14 @@ export class Scheduler {
   }
 
   private finishIfSettled(): void {
+    if (
+      this.waiters.length === 0 &&
+      this.flushCount === 0 &&
+      this.recreationCounts.size === 0 &&
+      this.rawReplacementCounts.size === 0
+    )
+      return;
+
     if (this.hasPendingWork()) return;
 
     this.recreationCounts.clear();
