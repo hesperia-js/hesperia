@@ -234,7 +234,7 @@ test("coverage runner captures Creator engine hits separately in CLI children an
     name.startsWith(`${summary.runId}-bun-tests-creator-cli-`),
   );
 
-  expect(creatorFragments).toHaveLength(15);
+  expect(creatorFragments).toHaveLength(19);
 
   const creatorImplementationPath = resolve(repoPath, "packages/create-hesperia/src/creator.ts");
 
@@ -254,11 +254,19 @@ test("coverage runner captures Creator engine hits separately in CLI children an
 
   expect(childIdentities.every((identity) => identity !== null)).toBe(true);
 
+  const windows = process.platform === "win32";
+  const expected = Array.from({ length: windows ? 18 : 19 }, (_, index) => index + 1);
+  const firstInvocations = creatorFragments
+    .filter((_, index) => childIdentities[index]![1] === "1")
+    .map(({ artifact }) => Object.keys(artifact.coverage).length)
+    .sort((left, right) => left - right);
+
+  expect(firstInvocations).toStrictEqual(windows ? [2, 5] : [2]);
   expect(
     childIdentities.map((identity) => Number(identity![1])).sort((left, right) => left - right),
-  ).toStrictEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+  ).toStrictEqual(windows ? [1, ...expected] : expected);
 
-  expect(new Set(childIdentities.map((identity) => identity![2])).size).toBe(15);
+  expect(new Set(childIdentities.map((identity) => identity![2])).size).toBe(19);
 
   const parentFragments = namedArtifacts.filter(({ name }) =>
     name.startsWith(`${summary.runId}-bun-tests-coverage-runner-hits-`),

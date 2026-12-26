@@ -271,11 +271,12 @@ const creatorCliSources = [
 
 export const creatorCliCaptureCounts = {
   preflight: 12,
-  // Windows runs the cancellation control under the existing independent ConPTY wrapper.
-  admitted: process.platform === "win32" ? 6 : 7,
+  admitted: 7,
 } as const;
+// The independent ConPTY wrapper contributes one admitted child from its own process.
+const creatorWrapperInvocations = process.platform === "win32" ? 1 : 0;
 const creatorParentInvocationLimit =
-  creatorCliCaptureCounts.preflight + creatorCliCaptureCounts.admitted;
+  creatorCliCaptureCounts.preflight + creatorCliCaptureCounts.admitted - creatorWrapperInvocations;
 let creatorParentInvocationCount = 0;
 const configuredPluginBuildChildMarker = "HESPERIA_COVERAGE_CONFIGURED_PLUGIN_BUILD_CHILD";
 const configuredPluginBuildChildConfig = "HESPERIA_COVERAGE_CONFIGURED_PLUGIN_BUILD_CONFIG";
