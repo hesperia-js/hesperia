@@ -4015,14 +4015,24 @@ test("a rejected Channel text publication restores the original node and release
   await checkBufferedChannels({ preconnect: true, serverState: "empty", rejectPublication: true });
 });
 
+test("the resumed Sales terminal starts the call before its first message", async () => {
+  await checkBufferedChannels({
+    preconnect: false,
+    serverState: "empty",
+    observeSales: true,
+  });
+});
+
 async function checkBufferedChannels({
   preconnect,
   serverState,
   rejectPublication = false,
   alias = false,
+  observeSales = false,
 }: {
   rejectPublication?: boolean;
   alias?: boolean;
+  observeSales?: boolean;
   preconnect: boolean;
   serverState: "empty" | "live" | "completed";
 }) {
@@ -4045,8 +4055,10 @@ async function checkBufferedChannels({
     readonly operands: string[];
     readonly keys: string[];
     readonly openings: string[];
+    readonly dispatches: number[];
     readonly sent: PromiseWithResolvers<number | undefined>;
     readonly completed: PromiseWithResolvers<number>;
+    readonly observedSale: PromiseWithResolvers<number>;
   };
 
   const parent = resolve(import.meta.dir, "../../.hesperia");
@@ -4077,8 +4089,11 @@ import { ServiceAll } from "../../tests/native/fixtures/grpc/service-all_pb.ts";
 export const keys: string[] = [];
 export const operands: string[] = [];
 export const openings: string[] = [];
+export const dispatches: number[] = [];
 export const sent = Promise.withResolvers<number | undefined>();
 export const completed = Promise.withResolvers<number>();
+export const observedSale = Promise.withResolvers<number>();
+void observedSale.promise.catch(() => undefined);
 void sent.promise.catch(() => undefined);
 void completed.promise.catch(() => undefined);
 
@@ -4136,7 +4151,21 @@ export function connectSupport(
   });
 }`;
   const supportCall = `api.support(opening(${JSON.stringify(supportInput)}))`;
-  const pageSource = `import { api, completed, opening, salesMessage, sent, supportMessage } from "./channel-api.ts";
+  const observeButton = observeSales
+    ? `<button id="observe" on:click={() => {
+          void sales.then((reply) => observedSale.resolve(reply.value), observedSale.reject);
+        }}>Observe</button>`
+    : "";
+  const pageSource = `import {
+  api,
+  completed,
+  dispatches,
+  observedSale,
+  opening,
+  salesMessage,
+  sent,
+  supportMessage,
+} from "./channel-api.ts";
 import { createObserver, Signal } from "aeolia";
 
 export let runs = 0;
@@ -4157,6 +4186,7 @@ ${alias ? '        <output id="second">{second.value()?.value ?? "empty"}</outpu
         <output id="untracked">{untrackedLabel(support)}</output>
         <output id="nested">{nestedLabel(support)}</output>
         <button id="send" on:click={() => {
+          dispatches.push(dispatches.length + 1);
           const beforeSend = support.value()?.value;
           void support.send(supportMessage("A")).then(() => support.finish()).then(
             () => sent.resolve(beforeSend),
@@ -4167,6 +4197,7 @@ ${alias ? '        <output id="second">{second.value()?.value ?? "empty"}</outpu
             (cause) => completed.reject(cause),
           );
         }}>Send</button>
+        ${observeButton}
       </body>
     </html>
   );
@@ -4424,10 +4455,10 @@ function observeSupport(value: number | "empty"): number | "empty" {
       duplicate: "A Channel address has two native Store slots",
       swapped: "The original Channel Graph or member changed",
     };
-    const cases: (keyof typeof failures | "valid")[] =
-      preconnect || hasServerValue
+    const cases: (keyof typeof failures | "disposeDormant" | "valid")[] =
+      preconnect || hasServerValue || observeSales
         ? ["valid"]
-        : ["owner", "component", "duplicate", "swapped", "valid"];
+        : ["owner", "component", "duplicate", "swapped", "disposeDormant", "valid"];
 
     for (const scenario of cases) {
       const path = await directory();
@@ -4797,6 +4828,7 @@ function observeSupport(value: number | "empty"): number | "empty" {
         assertRestored();
         expect(local.value.get()?.value).toBe(7);
         button.click();
+        expect(receiver.dispatches).toEqual([]);
         peer.writeHeldResponse();
         await within(afterUnmount.promise, "Receiving Support after rejected publication");
         expect(local.value.get()?.value).toBe(8);
@@ -4810,7 +4842,7 @@ function observeSupport(value: number | "empty"): number | "empty" {
         continue;
       }
 
-      if (scenario !== "valid") {
+      if (scenario !== "valid" && scenario !== "disposeDormant") {
         if (Object.hasOwn(button, "addEventListener"))
           throw new Error("Expected inherited event methods");
 
@@ -4833,6 +4865,8 @@ function observeSupport(value: number | "empty"): number | "empty" {
         }
 
         expect(handlers).toEqual([]);
+        button.click();
+        expect(receiver.dispatches).toEqual([]);
         expect(document.querySelector("button")).toBe(button);
         expect(document.querySelector("#support")).toBe(output);
         expect(text.parentNode).toBe(output);
@@ -4896,7 +4930,37 @@ function observeSupport(value: number | "empty"): number | "empty" {
 
       observingFirstResume = false;
       reportPreconnectFailure = undefined;
+
+      if (scenario === "disposeDormant") {
+        await retire(() => application.dispose(), "Disposing before Channel dispatch");
+        applications.delete(application);
+        button.click();
+        expect(receiver.dispatches).toEqual([]);
+        await retire(() => receiver.graph.retire(), "Retiring the unused receiver");
+        expect(receiver.keys).toEqual([]);
+        expect(receiver.operands).toEqual([]);
+        expect(receiver.openings).toEqual([]);
+        expect(peer.observations.calls).toEqual([]);
+        expect(peer.observations.serverErrors).toEqual([]);
+        receiver.sessionManager.abort();
+        expect(receiver.sessionManager.state()).toBe("closed");
+        modules.delete(receiver);
+        continue;
+      }
+
+      if (observeSales) {
+        const observe = document.querySelector("#observe");
+
+        if (!(observe instanceof window.HTMLButtonElement)) throw new Error("Missing Sales demand");
+
+        observe.click();
+        await within(peer.waitForEvent("request-started", "success"), "Opening Sales before send");
+        expect(receiver.openings).toEqual(["sales/success"]);
+        expect(peer.observations.calls.map(({ label }) => label)).toEqual(["success"]);
+      }
+
       button.click();
+      expect(receiver.dispatches).toEqual([1]);
 
       const [heldRequest, successfulRequest, beforeSend] = await Promise.all([
         peer.waitForEvent("request-ended", supportInput),
@@ -4947,6 +5011,13 @@ function observeSupport(value: number | "empty"): number | "empty" {
 
       peer.releaseTerminal("success");
       expect(await within(receiver.completed.promise, "Finishing sales")).toBe(7);
+
+      if (observeSales) {
+        const observed = await within(receiver.observedSale.promise, "Observing the sales result");
+
+        expect(observed).toBe(7);
+      }
+
       await peer.waitForEvent("request-closed", "success");
       expectCalls();
 
