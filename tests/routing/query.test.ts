@@ -1,6 +1,32 @@
 import { expect, test } from "bun:test";
 import { readonlyQueryParams } from "../../packages/hesperia/src/routing/query.ts";
 
+test("repeated query reads keep the first decoded value for each key in each snapshot", () => {
+  const entries = Array.from({ length: 64 }, (_, i) => `a${i}=${i}`).join("&");
+  const search = entries + "&a0=later&x+y=%2B&empty=&empty=other&%EF%BF%BD=encoded";
+  const { get } = readonlyQueryParams(search);
+  const native = new URLSearchParams(search);
+
+  for (let i = 0; i < 128; i++) expect(get(`a${i % 64}`)).toBe(String(i % 64));
+
+  for (let i = 0; i < 16; i++) expect(get("missing")).toBeNull();
+
+  expect(get("a0")).toBe("0");
+  expect(get("x y")).toBe("+");
+  expect(get("empty")).toBe("");
+  expect(get("absent")).toBeNull();
+  expect(get("a0")).toBe("0");
+  expect(get("empty")).toBe("");
+  expect(get("\uD800")).toBe(native.get("\uD800"));
+  expect(Reflect.apply(get, undefined, [{ toString: () => "a1" }])).toBe("1");
+
+  const next = readonlyQueryParams("a0=new&" + entries);
+
+  for (let i = 0; i < 64; i++) expect(next.get("a0")).toBe("new");
+
+  expect(get("a0")).toBe("0");
+});
+
 test("readonly query snapshots retain URL encoding, repeated entries, and destructurable read methods", () => {
   const query = readonlyQueryParams("name=Ana+Mar%C3%ADa&tag=one&tag=two&empty=");
   const { get, getAll, has, keys, values, entries, forEach, toString } = query;
