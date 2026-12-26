@@ -11788,22 +11788,12 @@ async function prepareRequiredTransferResumeAdoptionCore(
       discards.push(observationPublication.discard);
     }
 
-    const boundGraphs = new Set<Graph>();
-
-    for (let index = 0; index < transfer.image.graphs.length; index++) {
-      const graph = graphs[index];
-
-      if (graph === undefined)
+    for (let index = 0; index < transfer.image.graphs.length; index++)
+      if (graphs[index] === undefined)
         throw new RenderFault(
           "resume-source",
           "A required graph has no actual Data source counterpart",
         );
-
-      if (boundGraphs.has(graph))
-        throw new RenderFault("resume-source", "Two transfer indices select the same local Graph");
-
-      boundGraphs.add(graph);
-    }
 
     const codec: RequiredTransferCodec = {
       encodeValue: () => {
