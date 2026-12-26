@@ -314,6 +314,9 @@ test("a changed reviewed reader invalidates its clean fixture-only input contrac
 
     await fixtureFile(repo, reader, original);
     await fixtureFile(repo, fixture, "export const value = 1;\n");
+    const shared = "golden/fixtures/lifecycle/shared.ts";
+
+    await fixtureFile(repo, shared, "export const shared = true;\n");
     await fixtureFile(repo, "src/unrelated.ts", "export const unrelated = true;\n");
     await fixtureFile(
       repo,
@@ -323,9 +326,11 @@ test("a changed reviewed reader invalidates its clean fixture-only input contrac
         behaviors: [
           { id: "reader", paths: [reader] },
           { id: "fixture", paths: [fixture] },
+          { id: "shared", paths: [shared] },
           { id: "unrelated", paths: ["src/unrelated.ts"] },
         ],
         cases: [
+          { id: "shared-case", suite: "tests/lifecycle.spec.ts", behaviors: ["shared"] },
           { id: "reader-case", suite: "tests/reader.spec.ts", behaviors: ["reader"] },
           { id: "fixture-case", suite: "tests/native-identity.spec.ts", behaviors: ["fixture"] },
           { id: "unrelated-case", suite: "tests/unrelated.spec.ts", behaviors: ["unrelated"] },
@@ -351,7 +356,7 @@ test("a changed reviewed reader invalidates its clean fixture-only input contrac
 
     expect(valid.fullSuite, JSON.stringify(valid.fallbackReasons)).toBe(false);
     expect(valid.fallbackReasons).toStrictEqual([]);
-    expect(valid.selectedCaseIds).toStrictEqual(["fixture-case"]);
+    expect(valid.selectedCaseIds).toStrictEqual(["fixture-case", "shared-case"]);
     await fixtureFile(
       repo,
       reader,
@@ -431,3 +436,64 @@ test.each([
     }
   },
 );
+
+test("only standalone edits outside reviewed golden inputs omit golden jobs", async () => {
+  const repo = await mkdtemp(join(tmpdir(), "hesperia-standalone-test-"));
+  const entry = "tests/tooling/project.test.ts";
+
+  try {
+    fixtureGit(repo, "init", "--quiet");
+
+    for (const file of [
+      "golden/verify-packages.ts",
+      "golden/catalog.json",
+      "golden/dependency-graph.json",
+    ]) {
+      await fixtureFile(
+        repo,
+        file,
+        await Bun.file(new URL("../../" + file, import.meta.url)).text(),
+      );
+    }
+
+    await fixtureFile(repo, entry, "export const value = 1;\n");
+    const base = fixtureCommit(repo);
+
+    await fixtureFile(repo, entry, "export const value = 2;\n");
+    const head = fixtureCommit(repo);
+    const result = selectVerification({ repoPath: repo, base, head });
+
+    expect(result.full, JSON.stringify(result.fallbackReasons)).toBe(false);
+    expect(result.roots).toContain("tooling");
+    expect(result.golden).toBe(false);
+
+    await fixtureFile(
+      repo,
+      "golden/tests/importer.spec.ts",
+      'import "../../tests/tooling/project.test.ts";\n',
+    );
+    const imported = fixtureCommit(repo);
+
+    await fixtureFile(repo, entry, "export const value = 3;\n");
+    const next = fixtureCommit(repo);
+    const consumer = selectVerification({ repoPath: repo, base: imported, head: next });
+
+    expect(consumer.full).toBe(false);
+    expect(consumer.golden).toBe(true);
+
+    const reader = "golden/verify-packages.ts";
+    const original = await Bun.file(new URL("../../" + reader, import.meta.url)).text();
+
+    await fixtureFile(repo, "golden/tests/importer.spec.ts", "export {};\n");
+    await fixtureFile(repo, reader, original + "\n// Unreviewed revision.\n");
+    const stale = fixtureCommit(repo);
+
+    await fixtureFile(repo, entry, "export const value = 4;\n");
+    const guarded = selectVerification({ repoPath: repo, base: stale, head: fixtureCommit(repo) });
+
+    expect(guarded.full).toBe(false);
+    expect(guarded.golden).toBe(true);
+  } finally {
+    await rm(repo, { recursive: true, force: true });
+  }
+});

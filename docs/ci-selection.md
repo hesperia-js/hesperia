@@ -81,7 +81,24 @@ The pins apply to reviewed input domains; they do not exempt arbitrary file acce
 With these readers present, partial golden selection is limited to changes
 entirely within the ten reviewed `golden/fixtures/<scenario>/` input domains.
 Each domain selects its complete catalog suite, including sibling controls,
-alongside existing source and configuration impacts. Product changes and other
+alongside existing source and configuration impacts. The server batches TSX
+from blob attributes, embeds, lifecycle, native events, native identity and
+task cancellation into one checking session. Changing any of these six selects
+all six. The other four applications each have a separate build root.
+
+The server owner starts `server.ts` from the golden directory. Targeted publication
+reads the lock and captures under the temporary build destination. The compiler
+and worker readers resolve the supplied inputs, project configuration, plugin
+files and module dependencies. These reviewed inputs exclude standalone Bun
+test entries. For a PR modifying only existing top-level `*.test.ts` entries
+under ordinary test roots or `tests/package`, the ordinary selector can omit the
+golden matrix when no tracked consumer imports them. It checks both snapshots
+of the readers reachable from the golden tree, catalog and supplemental graph.
+New or stale readers, unknown dependencies, changed metadata, additions,
+deletions and mixed changes keep conservative selection. All other gates retain
+their existing rules.
+
+Product changes and other
 inputs outside those domains keep full golden coverage even when the ordinary
 selector chooses fewer test roots. The existing unknown-path guard still applies:
 a newly added unmapped fixture asset can require the full suite. Configuration,
