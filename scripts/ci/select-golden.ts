@@ -1,7 +1,6 @@
 import {
   readRevisionFile,
   readSourceImpact,
-  traceImpacts,
   dependencyClosure,
   type ChangedPath,
   type PathImpact,
@@ -223,6 +222,7 @@ function selectFromInputs(input: {
   readonly catalog: Catalog;
   readonly graph: SourceDependencyGraph;
   readonly changedPaths: readonly ChangedPath[];
+  readonly affectedPaths: readonly PathImpact[];
   readonly releaseCandidate: boolean;
   readonly graphReadReasons: readonly string[];
   readonly readerImpacts: readonly { readonly id: string; readonly reason: string }[];
@@ -255,9 +255,8 @@ function selectFromInputs(input: {
     graph.dependenciesByConsumer,
   );
 
-  const pathImpacts: PathImpact[] = [];
-  const impactSeeds = input.changedPaths.filter(
-    (changed) => changed.path !== input.graphPath && changed.path !== input.catalogPath,
+  const affectedPaths = input.affectedPaths.filter(
+    ({ changedPath }) => changedPath !== input.graphPath && changedPath !== input.catalogPath,
   );
 
   if (input.changedPaths.length === 0) {
@@ -295,30 +294,26 @@ function selectFromInputs(input: {
     }
   }
 
-  for (const changed of impactSeeds) {
-    for (const impact of traceImpacts(changed.path, graph.reverseDependencies)) {
-      pathImpacts.push(impact);
+  for (const impact of affectedPaths) {
+    relevantDependencyPaths.add(impact.path);
 
-      relevantDependencyPaths.add(impact.path);
+    for (const behaviorId of behaviorByPath.get(impact.path) ?? []) {
+      if (!behaviorIds.has(behaviorId)) continue;
 
-      for (const behaviorId of behaviorByPath.get(impact.path) ?? []) {
-        if (!behaviorIds.has(behaviorId)) continue;
+      const revisions =
+        impact.revisions.length > 0
+          ? ` through ${[...new Set(impact.revisions)].join(" and ")} graph edge(s)`
+          : "";
+      const chain = impact.dependencyChain.join(" -> ");
+      const reason =
+        impact.path === impact.changedPath
+          ? `changed path ${impact.changedPath} maps to behavior ${behaviorId}`
+          : `changed path ${impact.changedPath} reaches ${impact.path} via ${chain}${revisions}; that path maps to behavior ${behaviorId}`;
+      const reasons = impactedBehaviorReasons.get(behaviorId) ?? new Set<string>();
 
-        const revisions =
-          impact.revisions.length > 0
-            ? ` through ${[...new Set(impact.revisions)].join(" and ")} graph edge(s)`
-            : "";
-        const chain = impact.dependencyChain.join(" -> ");
-        const reason =
-          impact.path === changed.path
-            ? `changed path ${changed.path} maps to behavior ${behaviorId}`
-            : `changed path ${changed.path} reaches ${impact.path} via ${chain}${revisions}; that path maps to behavior ${behaviorId}`;
-        const reasons = impactedBehaviorReasons.get(behaviorId) ?? new Set<string>();
+      reasons.add(reason);
 
-        reasons.add(reason);
-
-        impactedBehaviorReasons.set(behaviorId, reasons);
-      }
+      impactedBehaviorReasons.set(behaviorId, reasons);
     }
   }
 
@@ -401,21 +396,11 @@ function selectFromInputs(input: {
       reasons: [...(selectedReasons.get(item.id) ?? [])].sort(),
     }))
     .sort((left, right) => left.id.localeCompare(right.id));
-  const affectedPaths = pathImpacts
-    .sort(
-      (left, right) =>
-        left.path.localeCompare(right.path) || left.changedPath.localeCompare(right.changedPath),
-    )
-    .filter(
-      (impact, index, impacts) =>
-        index ===
-        impacts.findIndex(
-          (candidate) =>
-            candidate.path === impact.path &&
-            candidate.changedPath === impact.changedPath &&
-            candidate.dependencyChain.join("\0") === impact.dependencyChain.join("\0"),
-        ),
-    );
+
+  affectedPaths.sort(
+    (left, right) =>
+      left.path.localeCompare(right.path) || left.changedPath.localeCompare(right.changedPath),
+  );
 
   return {
     schemaVersion: 1,
@@ -454,6 +439,7 @@ export function selectGoldenCases(options: SelectorOptions): GoldenSelection {
     catalog,
     graph: impact.graph,
     changedPaths: impact.changedPaths,
+    affectedPaths: impact.affectedPaths,
     releaseCandidate: options.releaseCandidate ?? false,
     graphReadReasons: [...impact.reasons, ...readers.fallbackReasons],
     readerImpacts: readers.affectedBehaviors,

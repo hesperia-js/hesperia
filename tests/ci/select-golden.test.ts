@@ -707,12 +707,22 @@ test("acquires a newly changed source import from the head workspace", async () 
 
     expect(result.selectedCaseIds).not.toContain("unrelated-case");
 
-    expect(result.affectedPaths).toContainEqual({
-      path: "tests/feature.test.ts",
-      changedPath: "src/new-dependency.ts",
-      dependencyChain: ["src/new-dependency.ts", "src/consumer.ts", "tests/feature.test.ts"],
-      revisions: ["base", "head"],
-    });
+    expect(
+      result.affectedPaths.filter((item) => item.path === "tests/feature.test.ts"),
+    ).toStrictEqual([
+      {
+        path: "tests/feature.test.ts",
+        changedPath: "src/consumer.ts",
+        dependencyChain: ["src/consumer.ts", "tests/feature.test.ts"],
+        revisions: ["base", "head"],
+      },
+      {
+        path: "tests/feature.test.ts",
+        changedPath: "src/new-dependency.ts",
+        dependencyChain: ["src/new-dependency.ts", "src/consumer.ts", "tests/feature.test.ts"],
+        revisions: ["base", "head"],
+      },
+    ]);
   } finally {
     await rm(repo, { recursive: true, force: true });
   }
@@ -1243,6 +1253,8 @@ test("falls back when the golden catalog changes even if no case maps to it", as
 
     expect(catalogResult.fullSuite).toBe(true);
 
+    expect(catalogResult.affectedPaths).toStrictEqual([]);
+
     expect(catalogResult.fallbackReasons).toContain(
       `the golden case catalog changed: ${CATALOG_PATH}`,
     );
@@ -1327,6 +1339,8 @@ test("falls back when a graph-only change maps to no cases", async () => {
     const result = selection(repo, base, head);
 
     expect(result.fullSuite).toBe(true);
+
+    expect(result.affectedPaths).toStrictEqual([]);
 
     expect(result.fallbackReasons).toContain("the known code impact maps to no golden cases");
   } finally {
