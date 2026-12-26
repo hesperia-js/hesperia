@@ -81,7 +81,10 @@ assertions, timeouts, and retry policy.
 On partial runs, Bun splits the selected tooling tests into five jobs per OS,
 compiler tests into two, and CI tests into two. One more job runs any remaining
 selected roots and, when tooling is selected, the public source swaps and Saxe
-capture. Each job keeps its own browser failure diagnostics.
+capture. Tooling and the remaining roots keep Playwright, the selected Chrome
+build, and browser diagnostics. Compiler and CI shards run without downloading
+browsers. The golden inventory tests in CI list cases without launching an
+engine. A new browser launch in either root needs the corresponding setup.
 
 [File timings](../.github/test-timings.json) are rounded milliseconds from the
 passing tests in [Windows job 153175441642](https://github.com/hesperia-js/hesperia/actions/runs/49724305751/job/153175441642).

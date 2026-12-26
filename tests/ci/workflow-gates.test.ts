@@ -110,8 +110,38 @@ test("browser-bearing jobs require the selected Chrome before running tests", ()
 
     expect(job.env?.HESPERIA_REQUIRE_CHROME_EXECUTABLE_PATH).toBe("1");
     expect(setupIndex).toBeGreaterThanOrEqual(0);
-    expect(job.steps[setupIndex]!.if).toBeUndefined();
     expect(testIndex).toBeGreaterThan(setupIndex);
+
+    if (name !== "source-quality") {
+      expect(job.steps[setupIndex]!.if).toBeUndefined();
+      continue;
+    }
+
+    const installs = job.steps.filter((step) => step.name?.startsWith("Install browser engines"));
+    const enabled = (condition: string, suite: string, os: string) =>
+      new Function("matrix", "runner", `return (${condition});`)(
+        { batch: { suite } },
+        { os },
+      ) as boolean;
+
+    expect(installs).toHaveLength(2);
+
+    for (const os of ["Linux", "Windows"]) {
+      for (const suite of ["tooling", "other", "compiler", "ci", "unknown"]) {
+        const required = suite !== "compiler" && suite !== "ci";
+        const selected = installs.filter((step) => enabled(step.if!, suite, os));
+
+        expect(enabled(job.steps[setupIndex]!.if!, suite, os)).toBe(required);
+        expect(selected).toHaveLength(required ? 1 : 0);
+
+        if (required) {
+          expect(selected[0]!.run).toContain(
+            os === "Linux" ? "install-playwright-linux.sh" : "playwright/cli.js",
+          );
+          expect(job.steps.indexOf(selected[0]!)).toBeLessThan(setupIndex);
+        }
+      }
+    }
   }
 
   const coverage = jobs["coverage-groups"]!;
