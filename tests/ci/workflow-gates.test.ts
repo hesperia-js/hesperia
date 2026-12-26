@@ -3,10 +3,21 @@ import { describe, expect, test } from "bun:test";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
+
+interface WorkflowStep {
+  id?: string;
+  name?: string;
+  if?: string;
+  run?: string;
+  env?: Record<string, string>;
+  uses?: string;
+  with?: { "fetch-depth"?: number };
+}
+
 const workflow = Bun.YAML.parse(
   await Bun.file(new URL("../../.github/workflows/verify.yml", import.meta.url)).text(),
 ) as {
-  jobs: Record<string, { steps: { name?: string; run?: string; env?: Record<string, string> }[] }>;
+  jobs: Record<string, { steps: WorkflowStep[] }>;
 };
 
 function workflowScript(job: string, name: string) {
@@ -26,6 +37,17 @@ const resultScript = workflowScript("result", "Require every selected verificati
 const scopeExpression = workflow.jobs.checks!.steps.find(
   (step) => step.name === "Resolve verification scope",
 )!.env!.FULL!;
+
+test("selectors and first-parent tests keep history while consumers fetch one revision", () => {
+  const needsHistory = ["checks", "golden-plan", "source-quality", "coverage-groups"];
+
+  for (const [name, job] of Object.entries(workflow.jobs)) {
+    if (name === "result") continue;
+    const checkout = job.steps.find((step) => step.uses?.startsWith("actions/checkout@"));
+
+    expect(checkout?.with?.["fetch-depth"]).toBe(needsHistory.includes(name) ? 0 : 1);
+  }
+});
 
 test("full coverage runs four independent groups per OS before platform and combined admission", () => {
   const jobs = workflow.jobs as unknown as Record<
@@ -85,6 +107,36 @@ test("installed native Oxlint must pass on both selected editor platforms", () =
   ).toBe("${{ needs.checks.outputs.revision }}");
   expect(jobs.result!.needs).toContain(name);
   expect(jobs["coverage-platform"]!.needs).not.toContain(name);
+});
+
+test("headless installs keep all selected engines and Linux system dependencies", async () => {
+  const all = "chromium firefox webkit";
+
+  for (const [name, engines] of [
+    ["source-quality", [all]],
+    ["browser", [all]],
+    ["package", [all]],
+    ["coverage-groups", [all, "chromium"]],
+    ["golden", ['"$GOLDEN_PROJECT"']],
+  ] as const) {
+    const commands = workflow.jobs[name]!.steps.map((step) => step.run);
+
+    for (const selection of engines) {
+      expect(commands).toContain(`bash scripts/ci/install-playwright-linux.sh ${selection}`);
+
+      expect(commands).toContain(
+        `node node_modules/playwright/cli.js install --only-shell ${selection}`,
+      );
+    }
+  }
+
+  const linux = await Bun.file(
+    new URL("../../scripts/ci/install-playwright-linux.sh", import.meta.url),
+  ).text();
+
+  expect(linux).toContain('install --with-deps --only-shell "$@"');
+  expect(linux).toContain('install-deps "$@"');
+  expect(linux).toContain('install --only-shell "$@"');
 });
 
 test("browser-bearing jobs require the selected Chrome before running tests", () => {
@@ -221,6 +273,15 @@ function requestsFull(outcome: string, outputs: Record<string, string>, full = f
 
 describe("verification scope fallback", () => {
   const known = { all_count: "1", full: "false", policy: "false", scope_complete: "true" };
+
+  test("only explicit full runs bypass ordinary change selection", () => {
+    const selector = workflow.jobs.checks!.steps.find((step) => step.id === "paths")!;
+    const shouldSelect = new Function("inputs", `return (${selector.if});`);
+
+    expect(shouldSelect({ full: false })).toBe(true);
+    expect(shouldSelect({ full: true })).toBe(false);
+    expect(requestsFull("skipped", {}, true)).toBe(true);
+  });
 
   test("retains partial verification only after a nonempty known comparison", () => {
     expect(requestsFull("success", known)).toBe(false);
