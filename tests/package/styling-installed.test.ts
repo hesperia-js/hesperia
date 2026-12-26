@@ -392,6 +392,7 @@ test("packed PostCSS, Tailwind, and StyleX work in an installed development and 
         [process.execPath, "node_modules/@hesperia/tooling/dist/cli.js", "dev", "--port", "0"],
         {
           cwd: application,
+          env: { ...process.env, HESPERIA_TRACE_INSTALLED_CSS: "1" },
           stdout: "pipe",
           stderr: "pipe",
         },
@@ -404,6 +405,55 @@ test("packed PostCSS, Tailwind, and StyleX work in an installed development and 
       const devPage = await browser.newPage();
 
       devPage.on("pageerror", (error) => errors.push(error.message));
+
+      const origin = new URL(devUrl).origin;
+      const browserCounts = {
+        streamResponses: 0,
+        finished: 0,
+        failed: 0,
+        httpErrors: 0,
+        navigations: 0,
+        warnings: 0,
+        errors: 0,
+      };
+      let firstSheet: { elapsedMs: number; status: number } | undefined;
+      let edit = 0;
+      let streamResponded = false;
+      const count = (name: keyof typeof browserCounts) => {
+        if (edit && browserCounts[name] < 99) browserCounts[name]++;
+      };
+
+      devPage.on("response", (response) => {
+        if (!response.url().startsWith(origin + "/")) return;
+
+        const type = response.request().resourceType();
+        const status = response.status();
+
+        if (type === "eventsource" && status === 200) {
+          streamResponded = true;
+          count("streamResponses");
+        }
+
+        if (edit && type === "stylesheet") {
+          firstSheet ??= { elapsedMs: Date.now() - edit, status };
+          if (status >= 400) count("httpErrors");
+        }
+      });
+      devPage.on("requestfinished", (request) => {
+        if (request.resourceType() === "stylesheet" && request.url().startsWith(origin + "/"))
+          count("finished");
+      });
+      devPage.on("requestfailed", (request) => {
+        if (request.resourceType() === "stylesheet" && request.url().startsWith(origin + "/"))
+          count("failed");
+      });
+      devPage.on("framenavigated", (frame) => {
+        if (frame === devPage.mainFrame()) count("navigations");
+      });
+      devPage.on("console", (message) => {
+        if (message.type() === "warning") count("warnings");
+      });
+      devPage.on("pageerror", () => count("errors"));
 
       await devPage.goto(devUrl);
 
@@ -464,16 +514,81 @@ test("packed PostCSS, Tailwind, and StyleX work in an installed development and 
       if (revisedCss === originalCss)
         throw new Error("CSS fixture update did not change its input");
 
+      const sawStreamResponseBeforeEdit = streamResponded;
+
+      edit = Date.now();
       await writeFile(cssPath, revisedCss);
       stage("CSS revision input written");
 
-      await devPage.waitForFunction(
-        () =>
-          getComputedStyle(document.querySelector("#css-update-proof")!).backgroundColor ===
-          "rgb(20, 180, 60)",
-        undefined,
-        { timeout: 15_000 },
-      );
+      let visible = false;
+      const waitStarted = Date.now();
+
+      try {
+        await devPage.waitForFunction(
+          () =>
+            getComputedStyle(document.querySelector("#css-update-proof")!).backgroundColor ===
+            "rgb(20, 180, 60)",
+          undefined,
+          { timeout: 15_000 },
+        );
+        visible = true;
+      } finally {
+        try {
+          const end = Date.now();
+          const stderr = devStderr.snapshot();
+          const knownStages = new Set([
+            "aborted",
+            "handoff-changed",
+            "capped",
+            "watch-installed",
+            "coverage",
+            "root-css",
+            "dependency-css",
+            "prepare",
+            "cancel",
+            "returned",
+            "suppressed",
+            "publish",
+            "legacy-style",
+            "legacy-other",
+            "managed-style",
+            "managed-other",
+            "failed",
+            "settled",
+          ]);
+          const rows = stderr
+            .split(/\r?\n/u)
+            .filter((line) => line.startsWith("[installed-css] "))
+            .map((line) => line.slice("[installed-css] ".length))
+            .filter((row) => {
+              const [clock, attempt, stageName, extra] = row.split(" ");
+
+              if (!clock || !attempt || !stageName || extra !== undefined) return false;
+              if (!/^\d{13}$/u.test(clock) || !/^[0-4]$/u.test(attempt)) return false;
+              return knownStages.has(stageName);
+            })
+            .slice(-95);
+
+          console.error("[installed-css]", {
+            edit,
+            waitStarted,
+            end,
+            visible,
+            sawStreamResponseBeforeEdit,
+            browserCounts,
+            firstSheet,
+            watchInstalled: rows.some((row) => row.endsWith(" watch-installed")),
+            truncated: stderr.startsWith("[stderr earlier bytes discarded; "),
+            readFailed: stderr.split("\n", 1)[0]?.includes("read failed:"),
+            stillDraining: stderr.split("\n", 1)[0]?.endsWith("still draining]"),
+            capped: rows.some((row) => row.endsWith(" capped")),
+            rows,
+          });
+        } catch {
+          // Preserve the browser result if diagnostics fail.
+        }
+      }
+
       stage("CSS revision visible");
 
       expect(await counter.textContent()).toBe("Count: 2");
