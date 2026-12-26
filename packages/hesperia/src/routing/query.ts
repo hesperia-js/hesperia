@@ -38,6 +38,7 @@ export interface ReadonlyQueryParams<K extends string = string> extends Iterable
 /** Build an immutable query value without exposing the underlying mutable URLSearchParams. */
 export function readonlyQueryParams(search: string): ReadonlyQueryParams {
   const params = new URLSearchParams(search);
+  let serialized: string | undefined;
 
   const deny = () => {
     throw new RenderFault(
@@ -64,7 +65,7 @@ export function readonlyQueryParams(search: string): ReadonlyQueryParams {
       params.forEach((value, key) => callback.call(thisArg, value, key, view));
     },
 
-    toString: () => params.toString(),
+    toString: () => (serialized ??= params.toString()),
     append: deny,
     delete: deny,
     set: deny,
