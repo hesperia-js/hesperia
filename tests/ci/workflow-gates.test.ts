@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, expect, test } from "bun:test";
+import { coverageFamilies } from "../../scripts/ci/coverage-collector.ts";
 import { fileURLToPath } from "node:url";
 import { selectedBehaviorBatches } from "../../scripts/ci/select-verification.ts";
 
@@ -28,7 +29,7 @@ const scopeExpression = workflow.jobs.checks!.steps.find(
   (step) => step.name === "Resolve verification scope",
 )!.env!.FULL!;
 
-test("full coverage runs four independent groups per OS before platform and combined admission", () => {
+test("full coverage runs every required group per OS before platform and combined admission", () => {
   const jobs = workflow.jobs as unknown as Record<
     string,
     {
@@ -41,12 +42,13 @@ test("full coverage runs four independent groups per OS before platform and comb
 
   expect(groups.strategy?.matrix.platform).toEqual(["ubuntu-24.04", "windows-2025"]);
 
-  expect(groups.strategy?.matrix.group).toEqual([
-    "bun-tests-ordinary",
-    "project-worker-owner",
-    "browser-css",
-    "native-editor",
-  ]);
+  expect(groups.strategy?.matrix.group).toEqual([...coverageFamilies]);
+
+  const manifestCheck = workflow.jobs["coverage-platform"]!.steps.find(
+    (step) => step.name === "Check coverage groups before setup",
+  );
+
+  expect(manifestCheck?.run).toContain("${#manifests[@]} != " + coverageFamilies.length + " ))");
 
   expect(groups.strategy?.["fail-fast"]).toBe(false);
 
@@ -125,21 +127,42 @@ test("browser-bearing jobs require the selected Chrome before running tests", ()
 
   const setupCondition = coverage.steps[setupIndex]!.if!;
   const requiredExpression = coverage.env!.HESPERIA_REQUIRE_CHROME_EXECUTABLE_PATH!;
-  const evaluate = (expression: string, group: string) =>
-    new Function("matrix", `return (${expression.replace(/^\$\{\{\s*|\s*\}\}$/g, "")});`)({
-      group,
-    });
+  const evaluate = (expression: string, group: string, os?: string, install = false) =>
+    new Function(
+      "matrix",
+      "runner",
+      "env",
+      "startsWith",
+      `return (${expression.replace(/^\$\{\{\s*|\s*\}\}$/g, "")});`,
+    )(
+      { group },
+      { os },
+      { INSTALL_TEST_BROWSERS: String(install) },
+      (value: string, prefix: string) => value.startsWith(prefix),
+    );
 
-  for (const group of [
-    "bun-tests-ordinary",
-    "project-worker-owner",
-    "browser-css",
-    "native-editor",
-  ]) {
-    const hasBrowser = group === "bun-tests-ordinary" || group === "browser-css";
+  for (const group of coverageFamilies) {
+    const ordinary = group.startsWith("bun-tests-");
+    const install =
+      ordinary && !["bun-tests-compiler", "bun-tests-checking", "bun-tests-ci"].includes(group);
 
-    expect(Boolean(evaluate(setupCondition, group))).toBe(hasBrowser);
-    expect(evaluate(requiredExpression, group)).toBe(hasBrowser ? "1" : "0");
+    expect(evaluate(coverage.env!.INSTALL_TEST_BROWSERS!, group)).toBe(install);
+    expect(evaluate(setupCondition, group, undefined, install)).toBe(
+      install || group === "browser-css",
+    );
+    expect(evaluate(requiredExpression, group)).toBe(
+      ordinary || group === "browser-css" ? "1" : "0",
+    );
+
+    for (const os of ["Linux", "Windows"]) {
+      const installs = coverage.steps.filter(
+        (step) =>
+          step.name?.startsWith("Install ordinary test browser engines") &&
+          evaluate(step.if!, group, os, install),
+      );
+
+      expect(installs).toHaveLength(install ? 1 : 0);
+    }
   }
 });
 

@@ -13,6 +13,7 @@ import {
   win32,
 } from "node:path";
 import { plugin } from "bun";
+import { behaviorShards } from "./behavior-shards.ts";
 import { coverageSourceFiles } from "./coverage-inventory.ts";
 
 const require = createRequire(import.meta.url);
@@ -82,13 +83,17 @@ export interface CoverageArtifact {
   readonly coverage: Record<string, CoverageFile>;
 }
 
+export const coverageFamilies = [
+  ...behaviorShards.map((shard) => `bun-tests-${shard}` as const),
+  "project-worker-owner",
+  "browser-css",
+  "native-editor",
+] as const;
+
+export type CoverageFamilyId = (typeof coverageFamilies)[number];
+
 export interface CoverageRunArtifacts {
-  readonly family:
-    | "bun-tests-ordinary"
-    | "project-worker-owner"
-    | "browser-css"
-    | "native-editor"
-    | "final-aggregate";
+  readonly family: CoverageFamilyId | "final-aggregate";
   readonly runId: string;
   readonly platform: string;
   readonly seeds: readonly CoverageArtifact[];
@@ -96,8 +101,6 @@ export interface CoverageRunArtifacts {
 }
 
 export type CoveragePlatform = "win32" | "linux";
-
-export type CoverageFamilyId = Exclude<CoverageRunArtifacts["family"], "final-aggregate">;
 
 export interface PlatformCoverageFamilyRun {
   readonly family: CoverageFamilyId;
@@ -1478,12 +1481,11 @@ export async function mergeCoverageRuns(options: {
     readonly coverage: CoverageMap;
   }) => Promise<CoverageRunArtifacts>;
 }): Promise<MergedCoverageRuns> {
-  const sourceFamilies = options.runs.map((run) => run.family).sort();
+  const sourceFamilies = new Set(options.runs.map((run) => run.family));
 
   if (
-    options.runs.length !== 4 ||
-    JSON.stringify(sourceFamilies) !==
-      JSON.stringify(["browser-css", "bun-tests-ordinary", "native-editor", "project-worker-owner"])
+    options.runs.length !== coverageFamilies.length ||
+    coverageFamilies.some((family) => !sourceFamilies.has(family))
   ) {
     throw new Error("Final coverage requires one original run from each required test owner");
   }
@@ -1521,7 +1523,7 @@ export async function mergeCoverageRuns(options: {
 
     if (
       admitted.some((entry) => entry.input.family === input.family) ||
-      (input.family === "final-aggregate") !== admitted.length >= 4
+      (input.family === "final-aggregate") !== admitted.length >= coverageFamilies.length
     ) {
       throw new Error(
         `Coverage aggregate contains a duplicate or unexpected family: ${input.family}`,
@@ -1673,12 +1675,6 @@ export async function mergeCoverageRuns(options: {
 }
 
 const coverageRunIdentity = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/u;
-const requiredCoverageFamilies: readonly CoverageFamilyId[] = [
-  "bun-tests-ordinary",
-  "project-worker-owner",
-  "browser-css",
-  "native-editor",
-];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -1700,7 +1696,7 @@ function validatePortableFamilyRuns(
   platform: CoveragePlatform,
   aggregateRunId: string,
 ): void {
-  if (runs.length !== requiredCoverageFamilies.length) {
+  if (runs.length !== coverageFamilies.length) {
     throw new Error("Platform coverage capture omitted a required family run");
   }
 
@@ -1710,7 +1706,7 @@ function validatePortableFamilyRuns(
   for (const run of runs) {
     if (
       !isRecord(run) ||
-      !requiredCoverageFamilies.includes(run.family) ||
+      !coverageFamilies.includes(run.family) ||
       run.platform !== platform ||
       !coverageRunIdentity.test(run.runId) ||
       seenFamilies.has(run.family) ||
@@ -1763,7 +1759,7 @@ function validatePortableFamilyRuns(
     }
   }
 
-  if (requiredCoverageFamilies.some((family) => !seenFamilies.has(family))) {
+  if (coverageFamilies.some((family) => !seenFamilies.has(family))) {
     throw new Error("Platform coverage capture omitted a required family run");
   }
 }

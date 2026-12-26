@@ -220,19 +220,24 @@ the native editor. A separate owner records the final driver's own support-code
 hits. Each run keeps its original identity, report path, proof, and source maps.
 The per-platform join requires matching complete source populations, authored
 source hashes, and canonical maps. It records a versioned platform-capture
-receipt only after all four owners and the native proof complete. This command
+receipt only after all eleven groups and the native proof complete. This command
 establishes capture completeness; it does not apply the combined acceptance
 threshold. Branch records are reported when measured and do not contribute to
 the combined line or function result. An absent branch record is unmeasured,
 and is not evidence that the branch passed.
 
-Full CI runs eight independent coverage jobs: `bun-tests-ordinary`,
-`project-worker-owner`, `browser-css`, and `native-editor` on each OS. The
-ordinary group keeps the complete ordinary test selection, including `tests/ci`
-and `tests/package/check-installed.test.ts`. The worker group keeps its isolated
-selection. Browser CSS installs Chromium; native editor installs the verified
-editor and native observer tools. The ordinary group retains all three browser
-engines. Each producer runs the existing owner through:
+Full CI runs eleven independent coverage jobs per OS. Eight `bun-tests-*` jobs
+partition the ordinary suite by [test path](../scripts/ci/behavior-shards.ts).
+Each file runs in one shard, which records its selected paths. The aggregate
+checks these against the same checkout. The compiler, checking and CI shards
+need no browser installation. The other five shards install all three engines.
+The build shard groups the hosting production and public routing browser
+tests so they can share the instrumented browser build.
+`bun-tests-ordinary` includes the installed CLI test and runs the separate Saxe
+and public source swap checks. The `project-worker-owner`, `browser-css`, and
+`native-editor` jobs keep their isolated test selections. Browser CSS installs
+Chromium. The native editor job installs the verified editor and observer tools.
+Run a single group with the owner launcher.
 
 ```sh
 bun run scripts/ci/coverage-owner-launcher.ts scripts/ci/run-final-coverage.ts -- \
@@ -263,7 +268,7 @@ to the actual family context and snapshots executed support code. The aggregate
 validates the child summary and counts before admitting these separate wrapper
 records; it does not change the child summary or relabel captured evidence.
 
-The aggregate requires exactly four completed groups from its OS and execution.
+The aggregate requires exactly eleven completed groups from its OS and execution.
 Missing, failed, stale, duplicate, foreign, or changed evidence fails admission.
 The aggregate preserves original evidence bytes and UUIDs, validates producer
 path containment, and relocates coverage paths only in memory. Existing source,
@@ -272,7 +277,7 @@ measures its own support code before creating the platform receipt. The
 aggregate also runs after a producer failure to report invalid or missing inputs;
 the verification result requires every producer and aggregate to succeed.
 Artifact names and execution binding include the attempt. Each platform
-downloads and checks for all four group manifests before installing workspace
+downloads and checks for all eleven group manifests before installing workspace
 dependencies. After fixing any failed groups, choose **Re-run all jobs** to
 collect coverage from one attempt. A failed-jobs-only rerun leaves previously
 successful groups in the earlier attempt.

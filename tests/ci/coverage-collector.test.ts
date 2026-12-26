@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { generatedPositionFor, originalPositionFor, TraceMap } from "@jridgewell/trace-mapping";
 import {
+  coverageFamilies,
   coverageVariable,
   createCoverageArtifact,
   installCoverageInstrumentation,
@@ -423,12 +424,6 @@ test("direct TS collection preserves behavior and merges canonical hits with off
   const aggregateStatement = Object.keys(usedSeed.s)[0]!;
   const aggregateFunction = Object.keys(usedSeed.f)[0]!;
   const aggregateBranch = Object.keys(usedSeed.b)[0]!;
-  const aggregateFamilies = [
-    "bun-tests-ordinary",
-    "project-worker-owner",
-    "browser-css",
-    "native-editor",
-  ] as const;
 
   const runWithContribution = (
     family: CoverageRunArtifacts["family"],
@@ -474,9 +469,10 @@ test("direct TS collection preserves behavior and merges canonical hits with off
     };
   };
 
-  const originalRuns = aggregateFamilies.map((family, index) =>
-    runWithContribution(family, index + 1, [2, 3, 5, 7][index]!),
+  const originalRuns = coverageFamilies.map((family, index) =>
+    runWithContribution(family, index + 1, index + 1),
   );
+  const expectedHits = (coverageFamilies.length * (coverageFamilies.length + 1)) / 2;
   let aggregateCaptureCount = 0;
   const finalAggregate = await mergeCoverageRuns({
     repoPath: root,
@@ -489,13 +485,15 @@ test("direct TS collection preserves behavior and merges canonical hits with off
 
       const admitted = coverage.fileCoverageFor(usedPath!).toJSON();
 
-      expect(admitted.s[aggregateStatement]).toBe(17);
+      expect(admitted.s[aggregateStatement]).toBe(expectedHits);
 
-      expect(admitted.f[aggregateFunction]).toBe(17);
+      expect(admitted.f[aggregateFunction]).toBe(expectedHits);
 
-      expect(admitted.b[aggregateBranch]).toEqual(usedSeed.b[aggregateBranch]!.map(() => 17));
+      expect(admitted.b[aggregateBranch]).toEqual(
+        usedSeed.b[aggregateBranch]!.map(() => expectedHits),
+      );
 
-      return runWithContribution("final-aggregate", 5, 11);
+      return runWithContribution("final-aggregate", coverageFamilies.length + 1, 11);
     },
   });
 
@@ -503,11 +501,13 @@ test("direct TS collection preserves behavior and merges canonical hits with off
 
   const aggregateUsed = finalAggregate.coverage.fileCoverageFor(usedPath!).toJSON();
 
-  expect(aggregateUsed.s[aggregateStatement]).toBe(28);
+  expect(aggregateUsed.s[aggregateStatement]).toBe(expectedHits + 11);
 
-  expect(aggregateUsed.f[aggregateFunction]).toBe(28);
+  expect(aggregateUsed.f[aggregateFunction]).toBe(expectedHits + 11);
 
-  expect(aggregateUsed.b[aggregateBranch]).toEqual(usedSeed.b[aggregateBranch]!.map(() => 28));
+  expect(aggregateUsed.b[aggregateBranch]).toEqual(
+    usedSeed.b[aggregateBranch]!.map(() => expectedHits + 11),
+  );
 
   for (const key of ["statementMap", "fnMap", "branchMap"] as const) {
     expect(JSON.parse(JSON.stringify(aggregateUsed[key]))).toStrictEqual(
@@ -609,7 +609,7 @@ test("direct TS collection preserves behavior and merges canonical hits with off
   const incompatibleRuns = [...originalRuns];
 
   incompatibleRuns[2] = runWithContribution(
-    "browser-css",
+    originalRuns[2]!.family,
     3,
     5,
     incompatibleCoverage,

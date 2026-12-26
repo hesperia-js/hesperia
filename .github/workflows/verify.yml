@@ -238,12 +238,20 @@ jobs:
           - windows-2025
         group:
           - bun-tests-ordinary
+          - bun-tests-http
+          - bun-tests-development
+          - bun-tests-build
+          - bun-tests-compiler
+          - bun-tests-checking
+          - bun-tests-ci
+          - bun-tests-integration
           - project-worker-owner
           - browser-css
           - native-editor
     env:
       HESPERIA_CI_COVERAGE_REVISION: ${{ needs.checks.outputs.revision }}
-      HESPERIA_REQUIRE_CHROME_EXECUTABLE_PATH: ${{ (matrix.group == 'bun-tests-ordinary' || matrix.group == 'browser-css') && '1' || '0' }}
+      HESPERIA_REQUIRE_CHROME_EXECUTABLE_PATH: ${{ (startsWith(matrix.group, 'bun-tests-') || matrix.group == 'browser-css') && '1' || '0' }}
+      INSTALL_TEST_BROWSERS: ${{ startsWith(matrix.group, 'bun-tests-') && matrix.group != 'bun-tests-compiler' && matrix.group != 'bun-tests-checking' && matrix.group != 'bun-tests-ci' }}
       DONT_PROMPT_WSL_INSTALL: 1
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
@@ -255,11 +263,11 @@ jobs:
       - name: "Build workspace packages"
         run: "bun run build"
       - name: "Install ordinary test browser engines and system dependencies"
-        if: "matrix.group == 'bun-tests-ordinary' && runner.os == 'Linux'"
+        if: "env.INSTALL_TEST_BROWSERS == 'true' && runner.os == 'Linux'"
         timeout-minutes: 35
         run: "bash scripts/ci/install-playwright-linux.sh chromium firefox webkit"
       - name: "Install ordinary test browser engines"
-        if: "matrix.group == 'bun-tests-ordinary' && runner.os == 'Windows'"
+        if: "env.INSTALL_TEST_BROWSERS == 'true' && runner.os == 'Windows'"
         run: "node node_modules/playwright/cli.js install chromium firefox webkit"
       - name: "Install CSS capture Chromium and system dependencies"
         if: "matrix.group == 'browser-css' && runner.os == 'Linux'"
@@ -269,7 +277,7 @@ jobs:
         if: "matrix.group == 'browser-css' && runner.os == 'Windows'"
         run: "node node_modules/playwright/cli.js install chromium"
       - uses: ./.github/actions/setup-chrome
-        if: "matrix.group == 'bun-tests-ordinary' || matrix.group == 'browser-css'"
+        if: "env.INSTALL_TEST_BROWSERS == 'true' || matrix.group == 'browser-css'"
       - name: "Set up the real editor"
         id: editor
         if: "matrix.group == 'native-editor'"
@@ -372,8 +380,8 @@ jobs:
         run: |
           shopt -s nullglob
           manifests=(.coverage-groups/*/coverage-group.json)
-          if (( ${#manifests[@]} != 4 )); then
-            printf 'Expected four coverage group manifests from attempt %s, found %s.\n' \
+          if (( ${#manifests[@]} != 11 )); then
+            printf 'Expected 11 coverage group manifests from attempt %s, found %s.\n' \
               "$GITHUB_RUN_ATTEMPT" "${#manifests[@]}" >&2
             printf 'After fixing any failed groups, use Re-run all jobs to collect coverage from one attempt.\n' >&2
             exit 1
@@ -384,7 +392,7 @@ jobs:
           name: "hesperia-installed-editor-coverage-${{ matrix.platform }}-${{ github.run_attempt }}"
           path: .coverage-installed-editor
       - uses: ./.github/actions/setup
-      - name: "Admit the four groups and installed editor capture"
+      - name: "Admit all groups and installed editor capture"
         run: "bun run scripts/ci/coverage-owner-launcher.ts scripts/ci/run-final-coverage.ts -- --aggregate .coverage-groups --installed-editor .coverage-installed-editor"
       - name: "Retain final and original coverage evidence"
         if: "always()"

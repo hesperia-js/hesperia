@@ -6,12 +6,14 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
+  coverageFamilies,
   createCoverageArtifact,
   mergeCoverageArtifacts,
   relocateCoverageArtifact,
@@ -20,10 +22,11 @@ import {
   type CoverageArtifact,
 } from "../../scripts/ci/coverage-collector.ts";
 import {
-  coverageFamilies,
   readCoverageGroups,
   writeCoverageGroup,
 } from "../../scripts/ci/coverage-group-artifacts.ts";
+import { projectWorkerOwnerTestPaths } from "../../scripts/ci/coverage-owner-launcher.ts";
+import { ordinaryCoverageGroups } from "../../scripts/ci/run-final-coverage.ts";
 
 const temporaryRoots: string[] = [];
 const execution = { revision: "a".repeat(40), runId: "12345", attempt: "1" };
@@ -35,6 +38,46 @@ afterAll(() => {
   for (const root of temporaryRoots) {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("ordinary shards cover each test once and leave project workers isolated", () => {
+  const groups = ordinaryCoverageGroups();
+  const selected = groups.flatMap((group) => group.arguments).sort();
+  const expected = readdirSync(resolve(import.meta.dir, ".."), {
+    recursive: true,
+    encoding: "utf8",
+  })
+    .map((path) => "tests/" + path.replaceAll("\\", "/"))
+    .filter((path) =>
+      /^tests\/(compiler|runtime|data|tooling|routing|editor|hosting|ci)\/.*\.(test|spec)\.[cm]?[jt]sx?$/u.test(
+        path,
+      ),
+    );
+
+  expected.push("tests/package/check-installed.test.ts");
+
+  expect([...selected, ...projectWorkerOwnerTestPaths].sort()).toStrictEqual(expected.sort());
+  expect(coverageFamilies.filter((family) => family.startsWith("bun-tests-"))).toStrictEqual(
+    groups.map((group) => group.family),
+  );
+  expect(groups.find((group) => group.family === "bun-tests-ordinary")!.arguments).toContain(
+    "tests/package/check-installed.test.ts",
+  );
+
+  const build = groups.find((group) => group.family === "bun-tests-build")!;
+
+  expect(build.arguments).toContain("tests/tooling/hosting-production.test.ts");
+  expect(build.arguments).toContain("tests/tooling/routing-public-flows.test.ts");
+
+  const http = "tests/tooling/hosting-production-http.test.ts";
+
+  expect(groups.find((group) => group.family === "bun-tests-http")!.arguments).toStrictEqual([
+    http,
+  ]);
+  expect(() => ordinaryCoverageGroups([...selected, http])).toThrow(/duplicate test paths/u);
+  expect(() => ordinaryCoverageGroups(selected.filter((path) => path !== http))).toThrow(
+    /Empty coverage shard: http/u,
+  );
 });
 
 async function captures() {
@@ -240,7 +283,7 @@ test("group admission rejects missing, foreign, stale, duplicate, failed, and ch
     {
       label: "missing",
       change: (root: string) => rmSync(join(root, coverageFamilies[0]!), { recursive: true }),
-      message: /exactly four/u,
+      message: /exactly 11 original group bundles/u,
     },
     {
       label: "changed",
@@ -314,18 +357,21 @@ test("group admission rejects missing, foreign, stale, duplicate, failed, and ch
     ),
   ];
 
+  const target = join(fixture.bundles, coverageFamilies[0]!);
+  const original = join(fixture.producer, "original-bundle");
+
+  renameSync(target, original);
+
   for (const control of controls) {
-    const root = mkdtempSync(join(tmpdir(), `hesperia-coverage-${control.label}-`));
+    cpSync(original, target, { recursive: true });
 
-    temporaryRoots.push(root);
-
-    cpSync(fixture.bundles, root, { recursive: true });
-
-    control.change(root);
+    control.change(fixture.bundles);
 
     expect(() =>
-      readCoverageGroups({ repoPath: fixture.consumer, bundleRoot: root, execution }),
+      readCoverageGroups({ repoPath: fixture.consumer, bundleRoot: fixture.bundles, execution }),
     ).toThrow(control.message);
+
+    rmSync(target, { recursive: true, force: true });
   }
 
   const artifact = structuredClone(fixture.originals[0]!);

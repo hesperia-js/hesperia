@@ -12,6 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, join, relative, resolve } from "node:path";
+import { behaviorShard, behaviorShards } from "./behavior-shards.ts";
 import {
   bindCoverageOwnerRun,
   coverageOwnerProfile,
@@ -21,6 +22,7 @@ import {
 import {
   createCoverageArtifact,
   createPlatformCoverageCapture,
+  coverageFamilies,
   coverageProvenancePath,
   inventoryCoverageSources,
   mergeCoverageRuns,
@@ -41,7 +43,6 @@ import {
 } from "./coverage-collector.ts";
 import {
   coverageExecution,
-  coverageFamilies,
   readCoverageGroups,
   writeCoverageGroup,
 } from "./coverage-group-artifacts.ts";
@@ -68,7 +69,7 @@ const runIdentity = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{1
 const workerSeedFilename =
   /^tooling-project-worker_([0-9a-f-]{36})-project-worker-seed-\1-\d+-\d+-[0-9a-f-]{36}\.json$/u;
 
-type FamilyId = "bun-tests-ordinary" | "project-worker-owner" | "browser-css" | "native-editor";
+type FamilyId = CoverageFamilyId;
 
 interface FamilySummary {
   readonly status: "completed" | "failed";
@@ -364,6 +365,20 @@ function ordinaryTestPaths(): readonly string[] {
   }
 
   return [...tests].sort();
+}
+
+export function ordinaryCoverageGroups(paths: readonly string[] = ordinaryTestPaths()) {
+  if (new Set(paths).size !== paths.length) {
+    throw new Error("Ordinary coverage contains duplicate test paths");
+  }
+
+  return behaviorShards.map((shard) => {
+    const tests = paths.filter((path) => behaviorShard(path) === shard);
+
+    if (tests.length === 0) throw new Error(`Empty coverage shard: ${shard}`);
+
+    return { family: `bun-tests-${shard}` as const, arguments: tests };
+  });
 }
 
 function nativeEditorArguments(args: readonly string[]): readonly string[] {
@@ -916,7 +931,7 @@ function admitFamily(options: {
   }
 
   if (
-    (options.family === "bun-tests-ordinary" || options.family === "project-worker-owner") &&
+    (options.family.startsWith("bun-tests-") || options.family === "project-worker-owner") &&
     (summary.seedArtifacts !== seeds.length ||
       summary.hitArtifacts !== fragments.length ||
       summary.mergedSources !== options.expectedSources.length)
@@ -924,7 +939,7 @@ function admitFamily(options: {
     throw new Error("Bun coverage child summary does not match its admitted original artifacts");
   }
 
-  if (options.family === "bun-tests-ordinary" && summary.workerInvocations !== undefined) {
+  if (options.family.startsWith("bun-tests-") && summary.workerInvocations !== undefined) {
     throw new Error("Ordinary Bun coverage unexpectedly includes the isolated worker owner");
   }
 
@@ -1071,7 +1086,7 @@ async function main(): Promise<void> {
       !aggregateRoot && (!group || group === "native-editor")
         ? nativeEditorArguments(editorArguments)
         : [];
-    const ordinaryTests = ordinaryTestPaths();
+    const ordinaryGroups = ordinaryCoverageGroups();
     const expectedSources = inventoryCoverageSources(repoPath);
     const execution = group || aggregateRoot ? coverageExecution() : undefined;
 
@@ -1103,13 +1118,12 @@ async function main(): Promise<void> {
     }
 
     const familyDefinitions = [
-      {
-        family: "bun-tests-ordinary" as const,
+      ...ordinaryGroups.map((selection) => ({
+        ...selection,
         driver: "scripts/ci/run-coverage.ts",
         outputRoot: resolve(repoPath, ".hesperia/coverage/runs"),
-        arguments: ordinaryTests,
         expectedSources,
-      },
+      })),
       {
         family: "project-worker-owner" as const,
         driver: "scripts/ci/run-coverage.ts",
@@ -1157,6 +1171,13 @@ async function main(): Promise<void> {
             imported,
           })
         : await runFamily(definition);
+
+      if (
+        definition.driver === "scripts/ci/run-coverage.ts" &&
+        JSON.stringify(run.summary.testPaths) !== JSON.stringify(definition.arguments)
+      ) {
+        throw new Error(`Test selection differs from the expected coverage group: ${run.family}`);
+      }
 
       if (familyRuns.some((previous) => previous.artifacts.runId === run.artifacts.runId)) {
         throw new Error(
@@ -1278,8 +1299,8 @@ async function main(): Promise<void> {
       return;
     }
 
-    if (familyRuns.length !== 4) {
-      throw new Error("Final coverage did not complete all four source owners");
+    if (familyRuns.length !== coverageFamilies.length) {
+      throw new Error("Final coverage did not complete all source owners");
     }
 
     const finalRun = await mergeCoverageRuns({

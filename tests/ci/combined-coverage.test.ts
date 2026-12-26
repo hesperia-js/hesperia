@@ -14,6 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
+  coverageFamilies,
   createPlatformCoverageCapture,
   seedCoverageSources,
 } from "../../scripts/ci/coverage-collector.ts";
@@ -78,7 +79,6 @@ function writeCapture(options: {
 }): string {
   const runIds = {
     aggregate: randomUUID(),
-    ordinary: randomUUID(),
     worker: randomUUID(),
     browser: randomUUID(),
     native: randomUUID(),
@@ -134,7 +134,9 @@ function writeCapture(options: {
   writeFileSync(nativeObservationPath, nativeObservationBytes);
 
   const familyRuns: PlatformCoverageCapture["runs"] = [
-    { family: "bun-tests-ordinary", runId: runIds.ordinary, platform: options.platform },
+    ...coverageFamilies
+      .filter((family) => family.startsWith("bun-tests-"))
+      .map((family) => ({ family, runId: randomUUID(), platform: options.platform })),
     {
       family: "project-worker-owner",
       runId: runIds.worker,

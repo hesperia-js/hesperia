@@ -2133,6 +2133,7 @@ async function main(): Promise<void> {
         status: "completed",
         runId,
         ownerId,
+        testPaths,
         outputDirectory,
         lcovPath,
         seedArtifacts: artifacts.seeds.length,
