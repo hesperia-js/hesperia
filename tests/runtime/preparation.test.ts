@@ -97,6 +97,41 @@ test("disposing a detached candidate removes its owned nodes without touching co
   runtime.owner.dispose();
 });
 
+test("teardown keeps remaining siblings in order during reentrant cleanup", () => {
+  const { runtime } = root();
+  const parent = runtime.owner;
+  const first = new Owner(runtime.context, parent, "first");
+  const next = new Owner(runtime.context, parent, "next");
+  const middle = new Owner(runtime.context, parent, "middle");
+  const last = new Owner(runtime.context, parent, "last");
+  const siblings = parent.children;
+  const traces: string[][] = [];
+
+  first.onCleanup(() => {
+    middle.dispose();
+
+    traces.push(siblings.map((owner) => owner.identity));
+
+    last.dispose();
+
+    traces.push(siblings.map((owner) => owner.identity));
+  });
+
+  next.onCleanup(() => {
+    traces.push(siblings.map((owner) => owner.identity));
+  });
+
+  parent.commit();
+
+  parent.dispose();
+
+  expect(parent.children).toBe(siblings);
+
+  expect(siblings).toStrictEqual([]);
+
+  expect(traces).toStrictEqual([["first", "next", "last"], ["first", "next"], ["next"]]);
+});
+
 test("render failures dispose the candidate and leave existing DOM in place", () => {
   const { target, runtime } = root();
   const existing = target.ownerDocument.createElement("p");
