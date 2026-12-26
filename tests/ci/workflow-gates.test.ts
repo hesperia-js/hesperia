@@ -177,7 +177,10 @@ test("browser-bearing jobs require the selected Chrome before running tests", ()
   for (const [name, command] of [
     ["source-quality", "bun test --timeout=45000 tests/tooling"],
     ["browser", "bun run test:browser"],
-    ["package", "bun test --timeout=60000 tests/package"],
+    [
+      "package",
+      "bun test --timeout=60000 tests/package --parallel=2 --timings=.github/test-timings.json",
+    ],
   ] as const) {
     const job = jobs[name]!;
     const setupIndex = job.steps.findIndex((step) => step.uses === setup);
