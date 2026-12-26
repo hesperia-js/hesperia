@@ -280,7 +280,7 @@ export function classifyBrowserStaticPath(
   if (relative === "/_hesperia" || relative.startsWith("/_hesperia/"))
     return { kind: "managed", pathname: relative };
 
-  if (captured.publicFiles.includes(relative)) return { kind: "public", urlPath: relative };
+  if (hasPublicFile(captured.publicFiles, relative)) return { kind: "public", urlPath: relative };
 
   const pageURL = new URL(url.href);
 
@@ -345,6 +345,23 @@ function requiredString(value: unknown, label: string, allowEmpty = false): stri
     throw new TypeError(`${label} must be ${allowEmpty ? "a string" : "a nonempty string"}`);
 
   return value;
+}
+
+function hasPublicFile(paths: readonly string[], pathname: string): boolean {
+  let start = 0;
+  let end = paths.length;
+
+  while (start < end) {
+    const middle = Math.floor((start + end) / 2);
+    const order = compareStrings(paths[middle]!, pathname);
+
+    if (order === 0) return true;
+
+    if (order < 0) start = middle + 1;
+    else end = middle;
+  }
+
+  return false;
 }
 
 function compareStrings(left: string, right: string): number {

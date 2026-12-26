@@ -9,6 +9,10 @@ import {
   type HostingRecordV2,
   type HostingRecordV1,
 } from "../../packages/hosting/src/index.ts";
+import {
+  classifyBrowserStaticPath,
+  snapshotBrowserStaticRouting,
+} from "../../packages/hosting/src/internal/index.ts";
 
 interface Fixture {
   readonly build: CapturedBrowserBuild;
@@ -93,6 +97,43 @@ async function publicFixture(relativePath = "assets/published.txt"): Promise<{
 function request(path: string, init?: RequestInit): Request {
   return new Request(`https://example.test${path}`, init);
 }
+
+test("static routing gives exact public paths priority on each captured inventory", () => {
+  const publicFiles = ["/z.txt", "/file%20one", "/A.txt", "/file"];
+  const policy = {
+    version: 1,
+    kind: "browser-static-routing",
+    mountURL: "/app",
+    pages: [{ id: "item", pattern: "/:id", segments: [{ kind: "param", value: "id" }] }],
+    publicFiles,
+    outcomes: { page: 200, missingPage: 404, missingManaged: 404 },
+  } as const;
+  const saved = snapshotBrowserStaticRouting(policy);
+
+  expect(saved.publicFiles).toStrictEqual(["/A.txt", "/file", "/file%20one", "/z.txt"]);
+
+  for (const urlPath of publicFiles) {
+    const url = new URL(`https://example.test/app${urlPath}?v=2`);
+
+    expect(classifyBrowserStaticPath(saved, url)).toStrictEqual({ kind: "public", urlPath });
+  }
+
+  const url = new URL("https://example.test/app/file2");
+
+  expect(classifyBrowserStaticPath(policy, url)).toStrictEqual({
+    kind: "page",
+    routeId: "item",
+    status: 200,
+  });
+
+  publicFiles.push("/file2");
+
+  expect(classifyBrowserStaticPath(policy, url)).toStrictEqual({
+    kind: "public",
+    urlPath: "/file2",
+  });
+  expect(classifyBrowserStaticPath(saved, url).kind).toBe("page");
+});
 
 describe("createHost", () => {
   test("serves a legacy static-routing asset as captured bytes", async () => {
