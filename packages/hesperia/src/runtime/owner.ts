@@ -136,7 +136,6 @@ interface OwnerRetirementOperation {
   readonly mode: OwnerRetirementMode;
   readonly reportSynchronous: boolean;
   readonly failures: CleanupFailureSlot[];
-  readonly synchronousFailures: unknown[];
   readonly promise: Promise<void>;
   readonly dependencies: Set<OwnerRetirementOperation>;
   readonly dependencySlots: Map<OwnerRetirementOperation, CleanupFailureSlot>;
@@ -146,6 +145,7 @@ interface OwnerRetirementOperation {
   teardownFinished: boolean;
   incomplete: boolean;
   settled: boolean;
+  hasSynchronousFailure: boolean;
   synchronousReported: boolean;
   asynchronousReported: boolean;
 }
@@ -285,18 +285,9 @@ function storeSynchronousIncompleteFailure(
   slot: CleanupFailureSlot,
   reason: unknown,
 ): void {
-  let synchronousIndex = 0;
+  recordCleanupFailureAtSlot(operation, slot, reason);
 
-  for (const current of operation.failures) {
-    if (current === slot) break;
-    if (!current.asynchronous && current.state === "rejected") synchronousIndex++;
-  }
-
-  slot.asynchronous = false;
   slot.incomplete = true;
-  slot.state = "rejected";
-  slot.reason = reason;
-  operation.synchronousFailures.splice(synchronousIndex, 0, reason);
   operation.incomplete = true;
 }
 
@@ -411,7 +402,6 @@ function makeOwnerRetirementOperation(
     mode,
     reportSynchronous,
     failures: [],
-    synchronousFailures: [],
     promise,
     dependencies: new Set(),
     dependencySlots: new Map(),
@@ -421,6 +411,7 @@ function makeOwnerRetirementOperation(
     teardownFinished: false,
     incomplete: false,
     settled: false,
+    hasSynchronousFailure: false,
     synchronousReported: false,
     asynchronousReported: false,
   };
@@ -439,7 +430,7 @@ function recordCleanupFailure(operation: OwnerRetirementOperation, reason: unkno
   };
 
   operation.failures.push(slot);
-  operation.synchronousFailures.push(reason);
+  operation.hasSynchronousFailure = true;
 }
 
 function recordCleanupFailureAtSlot(
@@ -447,17 +438,10 @@ function recordCleanupFailureAtSlot(
   slot: CleanupFailureSlot,
   reason: unknown,
 ): void {
-  let synchronousIndex = 0;
-
-  for (const current of operation.failures) {
-    if (current === slot) break;
-    if (!current.asynchronous && current.state === "rejected") synchronousIndex++;
-  }
-
   slot.asynchronous = false;
   slot.state = "rejected";
   slot.reason = reason;
-  operation.synchronousFailures.splice(synchronousIndex, 0, reason);
+  operation.hasSynchronousFailure = true;
 }
 
 function storeCleanupObservationFault(
@@ -868,7 +852,7 @@ export class Owner {
       operation.mode === "sync" &&
       operation.reportSynchronous &&
       !operation.synchronousReported &&
-      operation.synchronousFailures.length
+      operation.hasSynchronousFailure
     ) {
       operation.synchronousReported = true;
       const report = reportRetirementFailures(

@@ -635,6 +635,87 @@ describe("browser component lifetimes", () => {
     });
   });
 
+  test("disposeSync reports incomplete cleanups even without a thrown callback", async () => {
+    const reports: unknown[] = [];
+    let app!: ReturnType<typeof mount>;
+    const App = defineComponent((owner) => {
+      const client = createClient(owner);
+
+      client.cleanup(() => app.dispose());
+
+      client.cleanup(() => ({}));
+
+      return null;
+    });
+
+    app = mount(container(), App, {}, { onError: (error) => reports.push(error) });
+
+    app.disposeSync();
+
+    expect(reports).toHaveLength(1);
+
+    const immediate = (reports[0] as AggregateError).errors;
+
+    expect(immediate).toHaveLength(2);
+
+    expect(immediate[0]).toMatchObject({ kind: "cleanup-observation", incomplete: true });
+
+    expect(immediate[1]).toMatchObject({ kind: "cleanup-retirement-cycle", incomplete: true });
+
+    const joined = await app.dispose().catch((error: AggregateError) => error);
+
+    expect(joined).toBeInstanceOf(AggregateError);
+
+    expect((joined as AggregateError).errors).toStrictEqual(immediate);
+
+    expect(reports).toHaveLength(1);
+  });
+
+  test("a nested child disposal preserves its parent's earlier cleanup slot", async () => {
+    const reports: unknown[] = [];
+    const outer = new Error("outer");
+    const nested = new Error("nested");
+    const later = new Error("async");
+    let childOwner!: Owner;
+    const Child = defineComponent((owner) => {
+      childOwner = owner;
+
+      createClient(owner).cleanup(() => {
+        throw nested;
+      });
+
+      return null;
+    });
+    const App = defineComponent((owner) => {
+      const client = createClient(owner);
+
+      client.cleanup(() => Promise.reject(later));
+
+      client.cleanup(() => {
+        childOwner.disposeSync();
+
+        throw outer;
+      });
+
+      return component(owner, Child, {});
+    });
+    const app = mount(container(), App, {}, { onError: (error) => reports.push(error) });
+
+    app.disposeSync();
+
+    expect(reports).toHaveLength(1);
+
+    expect((reports[0] as AggregateError).errors).toStrictEqual([outer, nested]);
+
+    const joined = await app.dispose().catch((error: AggregateError) => error);
+
+    expect((joined as AggregateError).errors).toStrictEqual([outer, nested, later]);
+
+    expect(reports).toHaveLength(2);
+
+    expect((reports[1] as AggregateError).errors).toStrictEqual([later]);
+  });
+
   test("sync-first disposal reports failures once and a later dispose joins cleanup", async () => {
     const target = container();
     const errors: unknown[] = [];
