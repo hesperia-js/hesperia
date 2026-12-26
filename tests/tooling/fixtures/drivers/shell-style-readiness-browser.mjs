@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
+import { verifyBrowsers } from "./verify-browsers.mjs";
 
 const [playwrightModuleURL, serverURL] = process.argv.slice(2);
 const { chromium, firefox, webkit } = /** @type {typeof import("playwright")} */ (
   await import(playwrightModuleURL)
 );
 
-for (const engine of [chromium, firefox, webkit]) {
+await verifyBrowsers([chromium, firefox, webkit], async (engine) => {
   const browser = await engine.launch();
 
   try {
@@ -151,8 +152,8 @@ for (const engine of [chromium, firefox, webkit]) {
       }
     }
 
-    console.log(`${engine.name()} shell CSS verified (${modes.join(", ")})`);
+    return `${engine.name()} shell CSS verified (${modes.join(", ")})`;
   } finally {
     await browser.close();
   }
-}
+});

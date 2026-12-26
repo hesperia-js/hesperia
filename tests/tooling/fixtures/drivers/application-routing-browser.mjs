@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { installApplicationRoutingDiagnostics } from "./application-routing-diagnostics.mjs";
 import { startBrowserDiagnostics } from "./browser-diagnostics.mjs";
 import { startProcessDiagnostics } from "./process-diagnostics.mjs";
+import { verifyBrowsers } from "./verify-browsers.mjs";
 
 /** @typedef {import("playwright").BrowserType} BrowserType */
 /** @typedef {import("playwright").Route} Route */
@@ -17,7 +18,7 @@ const { chromium, firefox, webkit } = /** @type {typeof import("playwright")} */
   await import(playwrightModuleUrl)
 );
 
-for (const engine of [chromium, firefox, webkit]) {
+await verifyBrowsers([chromium, firefox, webkit], async (engine) => {
   driver.mark("browser-launch", { engine: engine.name() });
 
   const browser = await engine.launch();
@@ -395,7 +396,7 @@ for (const engine of [chromium, firefox, webkit]) {
 
     assert.deepEqual(errors, []);
 
-    console.log(engine.name() + " async routing verified");
+    return engine.name() + " async routing verified";
   } catch (error) {
     failed = true;
 
@@ -422,4 +423,4 @@ for (const engine of [chromium, firefox, webkit]) {
       );
     }
   }
-}
+});

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { verifyBrowsers } from "./verify-browsers.mjs";
 
 /** @typedef {import("playwright").BrowserType} BrowserType */
 /** @typedef {import("playwright").Route} Route */
@@ -9,7 +10,7 @@ const { chromium, firefox, webkit } = /** @type {typeof import("playwright")} */
   await import(playwrightModuleUrl)
 );
 
-for (const engine of [chromium, firefox, webkit]) {
+await verifyBrowsers([chromium, firefox, webkit], async (engine) => {
   const browser = await engine.launch();
 
   try {
@@ -111,10 +112,10 @@ for (const engine of [chromium, firefox, webkit]) {
 
     assert.deepEqual(errors, []);
 
-    console.log(engine.name() + " async outcomes verified");
+    return engine.name() + " async outcomes verified";
   } catch (error) {
     throw new Error(engine.name() + " async outcome failed", { cause: error });
   } finally {
     await browser.close();
   }
-}
+});

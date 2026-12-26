@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { verifyBrowsers } from "./verify-browsers.mjs";
 
 const [playwrightModuleUrl, applicationUrl] = process.argv.slice(2);
 
@@ -6,7 +7,7 @@ const { chromium, firefox, webkit } = /** @type {typeof import("playwright")} */
   await import(playwrightModuleUrl)
 );
 
-for (const engine of [chromium, firefox, webkit]) {
+await verifyBrowsers([chromium, firefox, webkit], async (engine) => {
   const browser = await engine.launch();
 
   try {
@@ -117,8 +118,8 @@ for (const engine of [chromium, firefox, webkit]) {
 
     assert.equal(await evictedTask.evaluate((node) => node.isConnected), false);
 
-    console.log(engine.name() + " parked task and eviction verified");
+    return engine.name() + " parked task and eviction verified";
   } finally {
     await browser.close();
   }
-}
+});
