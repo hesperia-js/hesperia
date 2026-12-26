@@ -955,6 +955,20 @@ function assertSameTopology(current: NormalizedPlan, next: NormalizedPlan): void
   }
 }
 
+function retainedGroups(state: RuntimeState, head: HTMLHeadElement): Set<PhysicalStyleGroup> {
+  const groups = new Set<PhysicalStyleGroup>();
+
+  for (const lease of state.leases) {
+    if (lease.role !== "revision" && lease.group.head === head) groups.add(lease.group);
+  }
+
+  for (const selection of state.selections.values()) {
+    if (selection.group.head === head) groups.add(selection.group);
+  }
+
+  return groups;
+}
+
 function makeRevisionHandle(attempt: RevisionAttempt): PreparedStyleRevision {
   const release = (): void => {
     if (!attempt.active) return;
@@ -1015,23 +1029,13 @@ function makeRevisionHandle(attempt: RevisionAttempt): PreparedStyleRevision {
 
       const state = attempt.state;
 
-      const coveredVectors = new Set(attempt.staged.keys());
-      const currentVectors = new Set<string>();
+      const replacements = new Map<PhysicalStyleGroup, PhysicalStyleGroup>();
 
-      const vectorKey = (group: PhysicalStyleGroup): string =>
-        JSON.stringify(group.styles.map(({ id }) => id));
+      // Leases and selections can change while the staged links load.
+      for (const group of retainedGroups(state, attempt.head)) {
+        const replacement = attempt.staged.get(JSON.stringify(group.styles.map(({ id }) => id)));
 
-      for (const lease of state.leases) {
-        if (lease.role !== "revision" && lease.group.head === attempt.head)
-          currentVectors.add(vectorKey(lease.group));
-      }
-
-      for (const selection of state.selections.values()) {
-        if (selection.group.head === attempt.head) currentVectors.add(vectorKey(selection.group));
-      }
-
-      for (const vector of currentVectors) {
-        if (!coveredVectors.has(vector)) {
+        if (!replacement) {
           release();
 
           throw new RenderFault(
@@ -1039,18 +1043,18 @@ function makeRevisionHandle(attempt: RevisionAttempt): PreparedStyleRevision {
             "A stylesheet vector was retained after this revision was staged; prepare it again before publishing",
           );
         }
+
+        replacements.set(group, replacement);
       }
 
-      const nextFor = (group: PhysicalStyleGroup) => attempt.staged.get(vectorKey(group));
-
-      const shiftedSelections: { old: RootSelection; next: RootSelection }[] = [];
-
+      const shiftedSelections: RootSelection[] = [];
+      const retired = new Set<PhysicalStyleGroup>();
       const touched = new Set<PhysicalStyleGroup>();
 
       for (const selection of state.selections.values()) {
         if (selection.group.head !== attempt.head) continue;
 
-        const replacement = nextFor(selection.group);
+        const replacement = replacements.get(selection.group);
 
         if (!replacement || replacement === selection.group) continue;
 
@@ -1064,26 +1068,26 @@ function makeRevisionHandle(attempt: RevisionAttempt): PreparedStyleRevision {
           group: replacement,
         };
 
-        shiftedSelections.push({ old: selection, next });
+        shiftedSelections.push(selection);
+
+        retired.add(selection.group);
 
         state.selections.set(selection.root, next);
 
         touched.add(replacement);
       }
 
-      const shiftedLeases: { lease: LeaseRecord; old: PhysicalStyleGroup }[] = [];
-
       for (const lease of state.leases) {
         if (lease.role === "revision" || lease.group.head !== attempt.head) continue;
 
-        const replacement = nextFor(lease.group);
+        const replacement = replacements.get(lease.group);
 
         if (!replacement || replacement === lease.group) continue;
 
         replacement.retained++;
         lease.group.retained--;
 
-        shiftedLeases.push({ lease, old: lease.group });
+        retired.add(lease.group);
 
         lease.group.leases.delete(lease);
 
@@ -1094,15 +1098,13 @@ function makeRevisionHandle(attempt: RevisionAttempt): PreparedStyleRevision {
         touched.add(replacement);
       }
 
-      for (const { old } of shiftedSelections) {
+      for (const old of shiftedSelections) {
         changeActiveRefs(old.group, old.refs, -1, true);
 
         old.group.selectedRoots.delete(old.root);
-
-        touched.add(old.group);
       }
 
-      for (const { old } of shiftedLeases) touched.add(old);
+      for (const group of retired) touched.add(group);
 
       state.plan = attempt.next;
 
@@ -1120,9 +1122,7 @@ function makeRevisionHandle(attempt: RevisionAttempt): PreparedStyleRevision {
 
       release();
 
-      for (const { old } of shiftedSelections) maybeCollectGroup(old.group);
-
-      for (const { old } of shiftedLeases) maybeCollectGroup(old);
+      for (const group of retired) maybeCollectGroup(group);
     },
 
     release,
@@ -1425,22 +1425,10 @@ class StyleRuntime implements InternalStyleRuntime {
 
     const vectors = new Map<string, readonly StyleId[]>();
 
-    for (const lease of state.leases) {
-      if (lease.role !== "revision" && lease.group.head === head) {
-        vectors.set(
-          JSON.stringify(lease.group.styles.map(({ id: styleId }) => styleId)),
-          lease.group.styles.map(({ id: styleId }) => styleId),
-        );
-      }
-    }
+    for (const group of retainedGroups(state, head)) {
+      const ids = group.styles.map(({ id: styleId }) => styleId);
 
-    for (const selection of state.selections.values()) {
-      if (selection.group.head === head) {
-        vectors.set(
-          JSON.stringify(selection.group.styles.map(({ id: styleId }) => styleId)),
-          selection.group.styles.map(({ id: styleId }) => styleId),
-        );
-      }
+      vectors.set(JSON.stringify(ids), ids);
     }
 
     try {
