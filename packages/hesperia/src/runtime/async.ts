@@ -208,26 +208,22 @@ export function asyncBoundary(
     resolveReady();
   };
 
-  const currentStoresForGraph = (graph: Graph): Set<QuerySource> => {
-    const stores = new Set<QuerySource>();
-
+  function* currentStoresForGraph(graph: Graph): Generator<QuerySource> {
     for (const [store, consumers] of sourceOwners) {
       if (store.graph !== graph) continue;
 
       for (const consumer of consumers) {
         if (consumer.state !== "cleaning" && consumer.state !== "destroyed") {
-          stores.add(store);
+          yield store;
 
           break;
         }
       }
     }
-
-    return stores;
-  };
+  }
 
   const dependsOnGraph = (graph: Graph): boolean =>
-    recoveryTargets.has(graph) || currentStoresForGraph(graph).size > 0;
+    recoveryTargets.has(graph) || !currentStoresForGraph(graph).next().done;
 
   const pruneResetSubscriptions = (): void => {
     for (const [graph, stop] of resetSubscriptions) {

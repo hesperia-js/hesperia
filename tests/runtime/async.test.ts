@@ -527,3 +527,66 @@ test("query continuation uses the awaiting owner, and failures reach the nearest
 
   app.dispose();
 });
+
+test("removing a queried row preserves reset recovery for every remaining row", async () => {
+  const target = container();
+  const pending = [deferred<string>(), deferred<string>(), deferred<string>()];
+  let refreshing = false;
+  const requests: number[] = [];
+  const query = createQuery({
+    name: "async.rows",
+    key: (id: number) => `row/${id}`,
+    fetch: (id: number) => {
+      if (!refreshing) return Promise.resolve(String(id));
+
+      requests.push(id);
+
+      return pending[id]!.promise;
+    },
+  });
+  const contract = defineContract({ namespace: "async-rows", operations: { query } });
+  const graph = createGraph({ contract });
+  const ids = [0, 1, 2];
+  await Promise.all(ids.map((id) => graph.api.query(id).revalidate()));
+
+  let visible!: State<number[]>;
+  const Row = defineComponent<{ id: number }>((owner, props) =>
+    createContractApi(owner, graph, contract).query(props.id()).value(),
+  );
+  const App = defineComponent((owner) => {
+    visible = createClient(owner).state(ids);
+    return asyncBoundary(
+      owner,
+      "rows",
+      () => "loading",
+      (content) =>
+        region(content, "list", () => visible().map((id) => componentItem(Row, { id }, "row", id))),
+    );
+  });
+  const app = mount(target, App, {});
+  try {
+    await app.settled();
+    expect(target.textContent).toBe("012");
+
+    visible.set([1, 2]);
+    await app.settled();
+    expect(target.textContent).toBe("12");
+
+    refreshing = true;
+    const reset = graph.reset();
+    expect(target.textContent).toBe("loading");
+    pending[1]!.resolve("first");
+    await graph.api.query(1).ready;
+    await app.settled();
+    expect(target.textContent).toBe("loading");
+
+    pending[2]!.resolve("second");
+    await reset;
+    await app.settled();
+    expect(target.textContent).toBe("firstsecond");
+    expect(requests.sort()).toStrictEqual([1, 2]);
+  } finally {
+    app.dispose();
+    graph.dispose();
+  }
+});
