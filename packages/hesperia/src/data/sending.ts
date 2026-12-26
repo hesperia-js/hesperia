@@ -566,7 +566,8 @@ class Sender<Message> implements ChannelSender<Message> {
   }
 }
 
-function captureOptions(
+/** Capture the caller's fields before the first use of a prepared Page view. @internal */
+export function captureOptions(
   value: unknown,
   allowTimeout: boolean,
   assertActive: () => void,

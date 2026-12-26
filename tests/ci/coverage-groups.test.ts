@@ -964,6 +964,64 @@ test.each([
   expect(written.join("")).not.toContain("omitted");
 });
 
+test("ordinary progress limits GraphQL failure frames to the selected test file", async () => {
+  const file = "tests/data/graphql.integration.test.ts";
+  const absolute = resolve(import.meta.dir, "../..", file).replaceAll("\\", "/");
+  const windows = absolute.replaceAll("/", "\\");
+  const { observe, observations, written } = collectOrdinaryProgress([file, ordinaryTestPath]);
+  const frame = (path: string, line: number) => `      at <anonymous> (${path}:${line}:25)\r\n`;
+  const header = `::group::${win32.normalize(file)}:\r\n`;
+  const input = new TextEncoder().encode(
+    header +
+      frame(absolute, 1) +
+      "(pass) preceding result\r\n" +
+      "error: private error text\r\n" +
+      frame(`/other/${file}`, 2) +
+      frame(`D:\\other\\${win32.normalize(file)}`, 3) +
+      frame(absolute + ".bak", 4) +
+      frame(absolute, 0) +
+      frame(absolute, 1_000_000_000) +
+      frame(windows, 1946) +
+      frame(absolute, 1946) +
+      "(fail) deferred completion\r\n" +
+      frame(absolute, 5) +
+      "::endgroup::\r\n" +
+      `##[group]${ordinaryTestPath}:\n` +
+      frame(absolute, 6) +
+      "(fail) foreign group\n##[endgroup]\n" +
+      `##[group]${file}:\n` +
+      "(fail) no location\n" +
+      frame(absolute, 7) +
+      "x".repeat(1025) +
+      "\n(fail) discarded line\n" +
+      Array.from({ length: 7 }, (_, index) => frame(absolute, 100 + index)).join("") +
+      "✗ bounded failure\n##[endgroup]\n",
+  );
+
+  expect(await readObservedBytes(observe, input, 7)).toEqual(input);
+  const rows = observations();
+  const failures = rows.filter((row) => row.ordinaryCoverageProgress === "failure");
+
+  expect(failures).toHaveLength(5);
+  expect(failures[0]).toMatchObject({
+    file,
+    observed: 2,
+    frames: ["graphql.integration.test.ts:1946"],
+    clipped: false,
+  });
+  expect(failures[1]?.frames).toBeUndefined();
+  expect(failures[2]).toMatchObject({ frames: [], clipped: false });
+  expect(failures[3]).toMatchObject({ frames: [], clipped: true });
+  expect(failures[4]).toMatchObject({
+    frames: Array.from({ length: 6 }, (_, index) => `graphql.integration.test.ts:${100 + index}`),
+    clipped: true,
+  });
+  expect(rows.filter((row) => row.frames !== undefined)).toHaveLength(4);
+  expect(written.join("")).not.toContain("private error text");
+  expect(written.join("")).not.toContain("<anonymous>");
+  expect(written.join("")).not.toContain("1946:25");
+});
+
 test("ordinary progress shares its bounded record budget across both stream readers", async () => {
   const { observe, observations } = collectOrdinaryProgress();
   const input = new TextEncoder().encode(

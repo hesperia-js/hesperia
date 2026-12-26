@@ -127,6 +127,7 @@ test("keeps native fixture impact when Golden requires the full suite", async ()
         "packages/hosting/src/native-target-host.ts",
         "packages/tooling/src/cli-startup.ts",
         "packages/tooling/src/configuration.ts",
+        "packages/tooling/src/graphql-browser.ts",
         "packages/tooling/src/project.ts",
       ].flatMap((source) =>
         ["base", "workspace head"].map(

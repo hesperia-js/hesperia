@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
+import { writeSync } from "node:fs";
 import { readFile, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -84,6 +85,8 @@ if (!buildDirectoryArgument || !expectedHostingVersion)
 
 if (Bun.version !== "1.4.4") throw new TypeError("The H3 Bun process must use Bun 1.4.4");
 
+reportPhase("runtime.enter");
+
 const buildDirectory = await realpath(buildDirectoryArgument);
 const [hostingManifest, h3Manifest, srvxManifest] = await Promise.all([
   readInstalledManifest("@hesperia/hosting/h3/bun", "@hesperia/hosting"),
@@ -153,6 +156,15 @@ let host;
 let controlServer;
 /** @type {WeakSet<Request>} */
 const nativeCallbackRequests = new WeakSet();
+
+/** @param {string} phase */
+function reportPhase(phase) {
+  try {
+    writeSync(2, `[hesperia-h3-bun] ${phase}\n`);
+  } catch {
+    // Preserve the consumer result if stderr is unavailable.
+  }
+}
 
 try {
   controlServer = Bun.serve({
@@ -317,15 +329,23 @@ try {
     if (project === "late-final") {
       if (!response.body) throw new TypeError("The claimed H3 response has no body to forward");
       const originalReader = response.body.getReader();
+      let cancelStarted = false;
       const finalBody = new ReadableStream(
         {
           async pull(controller) {
+            if (!originalBodyPullStarted) reportPhase("original.read.begin");
+
             originalBodyPullStarted = true;
             const next = await originalReader.read();
+
+            if (cancelStarted) reportPhase("original.read.resumed-during-cancel");
 
             if (next.done) {
               originalReader.releaseLock();
               originalBodyCompleted = true;
+
+              reportPhase("original.read.complete");
+
               controller.close();
               return;
             }
@@ -333,13 +353,23 @@ try {
             controller.enqueue(next.value);
           },
           async cancel(reason) {
+            cancelStarted = true;
+
             try {
+              reportPhase("original.cancel.begin");
+
               await originalReader.cancel(reason);
+            } catch (cause) {
+              reportPhase("original.cancel.rejected");
+
+              throw cause;
             } finally {
               originalReader.releaseLock();
             }
 
             originalBodyCancelled = true;
+
+            reportPhase("original.cancel.complete");
           },
         },
         { highWaterMark: 0 },
@@ -442,6 +472,8 @@ try {
     };
   }
 
+  reportPhase("same.wait");
+
   const same = await readResponse("/app/child?project=same&view=rewritten", {
     headers: { ...documentRequest.headers, "x-h3-delete": "remove-me" },
   });
@@ -461,6 +493,8 @@ try {
       return result;
     },
   );
+
+  reportPhase("on-response.wait");
 
   await onResponseReady.promise;
   const onResponseState = await (await fetch(new URL("/state", controlOrigin))).json();
@@ -540,6 +574,8 @@ try {
     (cause) => (cause instanceof Error ? cause.name : String(cause)),
   );
 
+  reportPhase("after-selection.wait");
+
   await afterSelectionReady.promise;
 
   const beforeHostAbort = new AbortController();
@@ -550,6 +586,8 @@ try {
     () => "completed",
     (cause) => (cause instanceof Error ? cause.name : String(cause)),
   );
+
+  reportPhase("before-host.wait");
 
   await beforeHostReady.promise;
 
@@ -562,6 +600,8 @@ try {
     (cause) => (cause instanceof Error ? cause.name : String(cause)),
   );
 
+  reportPhase("loader.wait");
+
   await loaderReady.promise;
   afterSelectionAbort.abort();
   beforeHostAbort.abort();
@@ -569,19 +609,37 @@ try {
 
   const closePromise = host.close();
 
+  function reportReaderStateAtClose() {
+    reportPhase("close.settled");
+
+    if (originalBodyCompleted) reportPhase("close.read.done");
+
+    if (originalBodyCancelled) reportPhase("close.cancel.fulfilled");
+  }
+
   closePromise.then(
     () => {
       closeSettled = true;
+
+      reportReaderStateAtClose();
     },
     () => {
       closeSettled = true;
+
+      reportReaderStateAtClose();
     },
   );
+
+  reportPhase("close.called");
+
   assert.strictEqual(host.close(), closePromise);
   const beforeHostRelease = await (await fetch(new URL("/state", controlOrigin))).json();
 
   assert.equal(beforeHostRelease.closeSettled, false);
   releaseBeforeHost.resolve();
+
+  reportPhase("before-host-final.wait");
+
   await beforeHostFinalReady.promise;
   const beforeHostFinalRelease = await (await fetch(new URL("/state", controlOrigin))).json();
 
@@ -597,6 +655,9 @@ try {
 
   assert.equal(beforeLoaderRelease.closeSettled, false);
   releaseLoader.resolve();
+
+  reportPhase("late-final.wait");
+
   await lateFinalReady.promise;
   const beforeFinalSelection = await (await fetch(new URL("/state", controlOrigin))).json();
 
@@ -604,15 +665,23 @@ try {
   assert.equal(beforeFinalSelection.originalBodyPullStarted, false);
   assert.equal(beforeFinalSelection.originalBodyCompleted, false);
   assert.equal(beforeFinalSelection.originalBodyCancelled, false);
+
+  reportPhase("late-final.release");
+
   releaseLateFinal.resolve();
 
   const closeOutcome = await settle(closePromise);
+
+  reportPhase("close." + closeOutcome.status);
 
   await beforeHostRequest;
   await lateRequest;
   const afterClose = await (await fetch(new URL("/state", controlOrigin))).json();
 
   assert.equal(afterClose.lateFinalObserved, true);
+
+  reportPhase("listener.check");
+
   const listenerAvailableAfterClose = await fetch(origin).then(
     () => true,
     () => false,
@@ -671,6 +740,10 @@ try {
       lateRequestOutcome: await lateRequest,
     }) + "\n",
   );
+} catch (cause) {
+  reportPhase("failed.before-cleanup");
+
+  throw cause;
 } finally {
   releaseLoader.resolve();
   releaseLateFinal.resolve();
@@ -679,8 +752,12 @@ try {
   releaseBeforeHostFinal.resolve();
   releaseAfterSelection.resolve();
 
+  reportPhase("cleanup.host.wait");
+
   if (host) await host.close().catch(() => {});
   else await resource.close().catch(() => {});
+
+  reportPhase("cleanup.control.wait");
 
   if (controlServer) await controlServer.stop(true);
 }

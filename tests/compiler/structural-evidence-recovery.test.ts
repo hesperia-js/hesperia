@@ -8,7 +8,7 @@ import {
   requestTypingEvidenceCapture,
 } from "../../packages/compiler/src/typing-inputs.ts";
 
-async function capture(source: string, filename: string) {
+async function capture(source: string, filename: string, expectedJoin: "matched" | "ambiguous") {
   const session = await openCheckingProject(
     [{ filename, source }],
     requestTypingEvidenceCapture({ root: resolve(import.meta.dir, "../..") }),
@@ -24,7 +24,25 @@ async function capture(source: string, filename: string) {
 
     if (!module) throw new Error("Checking session did not retain the component module");
 
-    return { diagnostics: compilation.checking.diagnostics, evidence, module };
+    const parameterStart = source.indexOf("props: Component");
+    const view = module.components.filter(
+      (component) => component.parameterStart === parameterStart,
+    );
+    const app = module.components.filter((component) => component.parameterStart === undefined);
+
+    expect(parameterStart).toBeGreaterThanOrEqual(0);
+    expect(module.components).toHaveLength(2);
+    expect(view).toHaveLength(1);
+    expect(app).toHaveLength(1);
+    expect(app[0]).toMatchObject({
+      emittedComponentJoin: expectedJoin,
+      props:
+        expectedJoin === "matched"
+          ? { kind: "none" }
+          : { kind: "unproved", reason: "ambiguous-join" },
+    });
+
+    return { diagnostics: compilation.checking.diagnostics, evidence, module, view: view[0]! };
   } finally {
     await session.dispose();
   }
@@ -56,6 +74,7 @@ const item: Sequence = { [Symbol.iterator]() { return { next() { return { value:
 function View(props: Component.Props<{ item: Sequence }>) { return <span>{props.item().toString()}</span>; }
 export function App() { return <View item={item} />; }`,
     "iterator-props.tsx",
+    "matched",
   );
   const lookalike = await capture(
     `import type { Component } from "hesperia";
@@ -66,12 +85,12 @@ const item: Sequence = { [Symbol.iterator]() { return "local"; } };
 function View(props: Component.Props<{ item: Sequence }>) { return <span>{props.item().toString()}</span>; }
 export function App() { return <View item={item} />; }`,
     "local-symbol-props.tsx",
+    "matched",
   );
 
   expect(genuine.diagnostics).toStrictEqual([]);
   expect(genuine.module.sourceJoin).toBe(true);
-  expect(genuine.module.components).toHaveLength(1);
-  expect(genuine.module.components[0]).toMatchObject({
+  expect(genuine.view).toMatchObject({
     emittedComponentJoin: "matched",
     props: {
       kind: "props",
@@ -91,8 +110,7 @@ export function App() { return <View item={item} />; }`,
   });
   expect(lookalike.diagnostics).toStrictEqual([]);
   expect(lookalike.module.sourceJoin).toBe(true);
-  expect(lookalike.module.components).toHaveLength(1);
-  expect(lookalike.module.components[0]).toMatchObject({
+  expect(lookalike.view).toMatchObject({
     emittedComponentJoin: "matched",
     props: {
       kind: "props",
@@ -110,12 +128,11 @@ const account = new Account();
 function handler<T extends string>(value: T): Uppercase<T> { return value.toUpperCase() as Uppercase<T>; }
 function View(props: Component.Props<{ account: Account; mode: Mode; handler: Handler }>) { return <span>{props.account().name}:{props.mode()}:{props.handler("open")}</span>; }
 export function App() { return <View account={account} mode="open" handler={handler} />; }`;
-  const result = await capture(source, "generic-callback-props.tsx");
+  const result = await capture(source, "generic-callback-props.tsx", "matched");
 
   expect(result.diagnostics).toStrictEqual([]);
   expect(result.module.sourceJoin).toBe(true);
-  expect(result.module.components).toHaveLength(1);
-  const signature = callbackSignature(result.module.components[0], "handler");
+  const signature = callbackSignature(result.view, "handler");
   const parameter = signature.typeParameters[0];
   const input = signature.parameters[0]?.type;
   const output = signature.returns;
@@ -132,8 +149,7 @@ export function App() { return <View account={account} mode="open" handler={hand
   expect(input.identity).toBe(parameter.identity);
   expect(output.target.identity).toBe(parameter.identity);
 
-  expect(result.module.components[0]).toMatchObject({
-    parameterStart: source.indexOf("props: Component"),
+  expect(result.view).toMatchObject({
     emittedComponentJoin: "matched",
     props: {
       kind: "props",
@@ -198,7 +214,7 @@ test("erroneous JSX cannot join its component to trusted checked props", async (
   const source = `import type { Component } from "hesperia";
 function View(props: Component.Props<{ label: string }>) { return <span>{props.label()}</span>; }
 export function App() { return <View label={12} />; }`;
-  const invalid = await capture(source, "invalid-component-props.tsx");
+  const invalid = await capture(source, "invalid-component-props.tsx", "ambiguous");
 
   expect(
     invalid.diagnostics.some((item) => item.code === "TS2769" && item.severity === "error"),
@@ -206,8 +222,7 @@ export function App() { return <View label={12} />; }`;
   expect(invalid.evidence.checkingHasErrors).toBe(true);
   expect(invalid.module.sourceJoin).toBe(false);
   expect(invalid.module.emittedModuleAvailable).toBe(false);
-  expect(invalid.module.components).toHaveLength(1);
-  expect(invalid.module.components[0]).toMatchObject({
+  expect(invalid.view).toMatchObject({
     emittedComponentJoin: "ambiguous",
     props: { kind: "unproved", reason: "ambiguous-join" },
   });
@@ -215,14 +230,14 @@ export function App() { return <View label={12} />; }`;
   const valid = await capture(
     source.replace("label={12}", 'label={"checked"}'),
     "invalid-component-props.tsx",
+    "matched",
   );
 
   expect(valid.diagnostics).toStrictEqual([]);
   expect(valid.evidence.checkingHasErrors).toBe(false);
   expect(valid.module.sourceJoin).toBe(true);
   expect(valid.module.emittedModuleAvailable).toBe(true);
-  expect(valid.module.components).toHaveLength(1);
-  expect(valid.module.components[0]).toMatchObject({
+  expect(valid.view).toMatchObject({
     emittedComponentJoin: "matched",
     props: { kind: "props" },
   });
@@ -236,13 +251,11 @@ type Pair = readonly [label: string, count?: number];
 function select<K extends keyof Catalog>(key: K, value: Catalog[K]): K extends "title" ? \`title:\${string}\` : \`count:\${number}\` { return (key + ":" + value) as never; }
 function View(props: Component.Props<{ select: Select; pair: Pair; values: readonly string[]; lookup: Record<string, number> }>) { return <span>{props.pair()[0]} {props.select("title", "x")} {props.values()[0]} {props.lookup().x}</span>; }
 export function App() { return <View select={select} pair={["a", 1]} values={["x"]} lookup={{x: 1}} />; }`;
-  const result = await capture(source, "complex-live-props.tsx");
+  const result = await capture(source, "complex-live-props.tsx", "matched");
 
   expect(result.diagnostics).toStrictEqual([]);
   expect(result.module.sourceJoin).toBe(true);
-  expect(result.module.components).toHaveLength(1);
-  expect(result.module.components[0]).toMatchObject({
-    parameterStart: source.indexOf("props: Component"),
+  expect(result.view).toMatchObject({
     emittedComponentJoin: "matched",
     props: {
       kind: "props",
@@ -318,7 +331,7 @@ export function App() { return <View select={select} pair={["a", 1]} values={["x
     },
   });
 
-  const signature = callbackSignature(result.module.components[0], "select");
+  const signature = callbackSignature(result.view, "select");
   const typeParameter = signature.typeParameters[0];
   const key = signature.parameters[0]?.type;
   const value = signature.parameters[1]?.type;
@@ -342,6 +355,7 @@ export function App() { return <View select={select} pair={["a", 1]} values={["x
   const invalid = await capture(
     source.replace('props.select("title", "x")', 'props.select("title", 1)'),
     "invalid-generic-props.tsx",
+    "ambiguous",
   );
 
   expect(
@@ -349,4 +363,8 @@ export function App() { return <View select={select} pair={["a", 1]} values={["x
   ).toBe(true);
   expect(invalid.evidence.checkingHasErrors).toBe(true);
   expect(invalid.module.sourceJoin).toBe(false);
+  expect(invalid.view).toMatchObject({
+    emittedComponentJoin: "ambiguous",
+    props: { kind: "unproved", reason: "ambiguous-join" },
+  });
 }, 120_000);

@@ -6,7 +6,11 @@ import { pathToFileURL } from "node:url";
 import { Window } from "happy-dom";
 import {
   acquireServerRenderSessionLifetime,
+  componentResumeDescriptor,
   decodeResumeGraph,
+  defineComponent,
+  readResumeCapture,
+  rejoinCapturedRenderedArray,
   renderServerComponent,
   preflightOrdinaryServerResumeGraph,
   type ResumeValue,
@@ -718,6 +722,179 @@ test("generated server captures resume called sources without evaluating skipped
   }
 
   if (cleanupErrors.length > 0) throw new AggregateError(cleanupErrors, "Test cleanup failed");
+});
+
+test("a checked rendered array requires its declaration, ordered claims and active record", async () => {
+  const filename = "shared-array.tsx";
+  const source = await readFile(
+    join(
+      import.meta.dir,
+      "../tooling/fixtures/applications/buffered-shared-array/src/routes/shared-array/+page.tsx",
+    ),
+    "utf8",
+  );
+  const session = await openCheckingProject([{ filename, source }], {
+    root: resolve(import.meta.dir, "../.."),
+  });
+
+  try {
+    expect(session.result.diagnostics).toStrictEqual([]);
+
+    const renderIdentity = "buffered-rendered-array";
+    const server = emitCheckingSession(session, { renderTarget: "server", renderIdentity });
+    const resume = emitCheckingSession(session, { renderTarget: "resume", renderIdentity });
+    const pair = checkedRenderPair(server, resume);
+    const component = pair?.modules
+      .find((item) => item.filename === filename)
+      ?.renderPlan.components.find((item) => item.name === "Page");
+    const serverModule = server.modules.get(filename);
+    const resumeModule = resume.modules.get(filename);
+    const name = resumeModule?.resumeExports?.descriptors;
+
+    if (!component || !serverModule || !resumeModule || !name)
+      throw new Error("The checked Page has no paired emissions");
+
+    const generated = await importGenerated<{ default: Component<Record<string, never>> }>(
+      serverModule.code,
+    );
+    const receiver = await importGenerated<Record<string, ComponentResumeDescriptor[]>>(
+      resumeModule.code,
+    );
+    const descriptor = receiver[name]?.find((item) => item.componentId === component.id);
+
+    if (!descriptor?.definition) throw new Error("The generated Page lost its declaration");
+
+    const { definition, ...detached } = descriptor;
+
+    expect(componentResumeDescriptor(definition).resume).toBe(descriptor.resume);
+
+    const rendered = await renderBufferedServer({
+      identity: renderIdentity,
+      format: "fragment",
+      render: (lifetime) => renderServerComponent(lifetime, generated.default, {}),
+    });
+    const entry = import.meta.resolve("hesperia/runtime");
+    const { prepareResumeTree } = (await import(
+      new URL("resume.js", entry).href
+    )) as typeof import("../../packages/hesperia/dist/runtime/resume.js");
+
+    const rows = component.continuations.flatMap((item) =>
+      item.captures.flatMap((capture) =>
+        capture.renderedArrayAlias
+          ? [{ continuationId: item.id, captureId: capture.id, ...capture.renderedArrayAlias }]
+          : [],
+      ),
+    );
+
+    expect(rows).toHaveLength(1);
+    const copy = defineComponent(
+      () => {
+        throw new Error("The lookalike factory must not run");
+      },
+      {
+        id: descriptor.componentId,
+        resume: descriptor.resume,
+        ...(descriptor.sourceUses ? { sourceUses: descriptor.sourceUses } : {}),
+        renderedArrayAliases: rows,
+      },
+    );
+    const lookalike = componentResumeDescriptor(copy);
+
+    expect(lookalike.definition).not.toBe(definition);
+    expect(lookalike.componentId).toBe(descriptor.componentId);
+    expect(lookalike.resume).toBe(descriptor.resume);
+    expect(lookalike.sourceUses).toBe(descriptor.sourceUses);
+
+    for (const mode of ["detached", "lookalike", "reversed", "original"]) {
+      const window = new Window();
+
+      try {
+        const target = window.document.body as unknown as Element;
+
+        target.innerHTML = rendered.html;
+        const carrier = window.document.createElement("template");
+
+        carrier.innerHTML = rendered.resumeCarrier;
+        const data = carrier.content.querySelector("script[data-hesperia-resume]")?.textContent;
+        const first = target.querySelector("#shared-array-first");
+        const second = target.querySelector("#shared-array-second");
+
+        if (!data || !first || !second) throw new Error("Missing buffered array or elements");
+
+        const snapshot = JSON.parse(data) as Parameters<typeof resumeServerTree>[1];
+        const prepared = prepareResumeTree(target, snapshot, [
+          mode === "detached" ? detached : mode === "lookalike" ? lookalike : descriptor,
+        ]);
+
+        try {
+          const record = prepared.records.find((item) => item.componentId === component.id);
+          const owner = record && prepared.owners.get(record.owner);
+          const continuation = component.continuations.find(
+            (item) => item.id === record?.continuationId,
+          );
+          const capture = continuation?.captures.find((item) => item.name === "alias");
+
+          if (!record || !owner || !capture?.renderedArrayAlias)
+            throw new Error("The live Page does not own the checked alias");
+
+          const occurrences = capture.renderedArrayAlias.elementOccurrences;
+          const value = readResumeCapture(owner, record, capture.id);
+
+          if (!Array.isArray(value)) throw new Error("The captured alias is not an array");
+
+          expect(value).toHaveLength(2);
+          expect(value[0]).toBe(first);
+          expect(value[1]).toBe(second);
+
+          const assertOriginalNodes = () => {
+            expect(target.querySelector("#shared-array-first")).toBe(first);
+            expect(target.querySelector("#shared-array-second")).toBe(second);
+          };
+
+          if (mode === "detached") {
+            expect(() => prepared.activate()).toThrow(
+              "A rendered array has no exact active capture and continuation",
+            );
+          } else if (mode === "lookalike") {
+            expect(() => prepared.activate()).toThrow(
+              "A rendered array belongs to a different compiled declaration",
+            );
+          } else if (mode === "reversed") {
+            value.reverse();
+            expect(() => prepared.activate()).toThrow(
+              "A rendered array does not contain its exact claimed elements",
+            );
+          } else {
+            prepared.activate();
+            const replay = () =>
+              rejoinCapturedRenderedArray(
+                owner,
+                record,
+                record.continuationId,
+                capture.id,
+                definition,
+                value,
+                [first, second],
+                occurrences,
+              );
+
+            expect(replay).toThrow("A rendered array has no exact active capture and continuation");
+            assertOriginalNodes();
+            await prepared.root.owner.dispose();
+            expect(replay).toThrow("is no longer active");
+          }
+
+          if (mode !== "original") assertOriginalNodes();
+        } finally {
+          await prepared.root.owner.dispose();
+        }
+      } finally {
+        window.close();
+      }
+    }
+  } finally {
+    await session.dispose();
+  }
 });
 
 test("ordinary metadata resume updates repeated readers and preserves head nodes", async () => {
@@ -1465,19 +1642,69 @@ test("ordinary generated metadata adopts an awaited Query without replaying it",
         record !== null &&
         (record as DecodedComponentRecord).componentId === appPlan.id,
     );
-    const awaitedCapture = appRecords
-      .flatMap((record) => record.captures ?? [])
-      .find(
-        (capture): capture is DecodedCapture =>
-          typeof capture === "object" &&
-          capture !== null &&
-          (capture as DecodedCapture).sourceUseAlias === "awaited" &&
-          (capture as DecodedCapture).sourceUseId === queryUse.id &&
-          (capture as DecodedCapture).sourceComponentId === appPlan.id,
-      );
+    const appCaptures = appRecords.flatMap((record) => record.captures ?? []);
+    const awaitedCaptures = appCaptures.filter(
+      (capture): capture is DecodedCapture =>
+        typeof capture === "object" &&
+        capture !== null &&
+        (capture as DecodedCapture).sourceUseAlias === "awaited" &&
+        (capture as DecodedCapture).sourceUseId === queryUse.id &&
+        (capture as DecodedCapture).sourceComponentId === appPlan.id,
+    );
+
+    expect(awaitedCaptures.length).toBe(1);
+    const [awaitedCapture] = awaitedCaptures;
 
     if (!awaitedCapture)
       throw new Error("The actual App capture omitted its awaited Query alias coordinates");
+
+    if (
+      typeof awaitedCapture.id !== "string" ||
+      !awaitedCapture.id ||
+      typeof awaitedCapture.bindingId !== "string" ||
+      !awaitedCapture.bindingId
+    )
+      throw new Error("The awaited Query has no lexical capture and binding identity");
+
+    const consumerRecords = appRecords.filter(
+      (record) => record.owner === awaitedCapture.sourceConsumerOwnerId,
+    );
+
+    expect(consumerRecords.length).toBe(1);
+
+    const consumerCaptures = consumerRecords[0]?.captures ?? [];
+
+    expect(consumerCaptures.includes(awaitedCapture)).toBe(true);
+
+    const queryBindings: DecodedCapture[] = [];
+
+    for (const capture of consumerCaptures) {
+      if (
+        typeof capture !== "object" ||
+        capture === null ||
+        (capture as DecodedCapture).id !== "hesperia:metadata-calls"
+      )
+        continue;
+
+      const calls = (capture as DecodedCapture).value;
+
+      if (!Array.isArray(calls)) throw new Error("The App metadata calls have no rows");
+
+      for (const call of calls as DecodedCapture[]) {
+        if (!Array.isArray(call.bindings)) throw new Error("A metadata call has no bindings");
+
+        for (const binding of call.bindings as DecodedCapture[])
+          if (
+            binding.bindingId === awaitedCapture.bindingId ||
+            binding.captureId === awaitedCapture.id
+          )
+            queryBindings.push(binding);
+      }
+    }
+
+    expect(queryBindings.length).toBe(1);
+    expect(queryBindings[0]?.bindingId === awaitedCapture.bindingId).toBe(true);
+    expect(queryBindings[0]?.captureId === awaitedCapture.id).toBe(true);
 
     expect(awaitedCapture.value).toBeUndefined();
     expect(awaitedCapture.sourceUseId).toBe(queryUse.id);
@@ -1553,7 +1780,30 @@ test("ordinary generated metadata adopts an awaited Query without replaying it",
     if (!rawCaller || typeof rawStoreSlot !== "string")
       throw new Error("The genuine Query image has no caller for the orphan Watch control");
 
+    const shellPlan = page.renderPlan.components.find((component) => component.name === "Shell");
+
+    if (!shellPlan) throw new Error("The checked page omitted its Shell component");
+
+    const shellOwner = decodedRecords.find(
+      (record): record is DecodedComponentRecord =>
+        typeof record === "object" &&
+        record !== null &&
+        (record as DecodedComponentRecord).componentId === shellPlan.id,
+    )?.owner;
+
+    if (typeof shellOwner !== "string" || !shellOwner || shellOwner === rawCaller.ownerId)
+      throw new Error("The Query refusal needs a distinct document Shell Owner");
+
     const refusals = [
+      {
+        transfer: {
+          ...requiredTransfer,
+          queries: requiredTransfer.queries.map((row) =>
+            row === rawCaller ? { ...row, ownerId: shellOwner } : row,
+          ),
+        },
+        message: "An ordinary Query row lost its exact checked image identity",
+      },
       {
         transfer: {
           ...requiredTransfer,
@@ -2054,6 +2304,7 @@ type OrdinaryStructuredQueryApiModule = {
   readonly queryKeySnapshots: { id: string; label: string }[];
   readonly queryOperandInputs: OrdinaryStructuredQueryInput[];
   readonly queryOptionsReads?: number;
+  readonly outsideReads?: number;
   readonly queryFetchInputs: (OrdinaryStructuredQueryInput | undefined)[];
   readonly queryFetchSnapshots: { id: string; label: string }[];
   readonly queryFetchStarted: Promise<void>;
@@ -2109,6 +2360,7 @@ function ordinaryStructuredErrorMessages(error: unknown, kind?: string): string[
 async function runOrdinaryStructuredQueryScenario(
   mutateBeforeCapture: boolean,
   options?: { form: "positional" } | { form: "branded"; onCaptureFailure(cause: unknown): void },
+  onUnownedCaptureFailure?: (cause: unknown) => void,
 ) {
   const optionsForm = options?.form;
   const nonce = randomUUID();
@@ -2116,6 +2368,18 @@ async function runOrdinaryStructuredQueryScenario(
   const pageFilename = "app.tsx";
   const renderIdentity = "ordinary-structured-query-" + nonce;
   const apiSource = [
+    ...(onUnownedCaptureFailure
+      ? [
+          'import { signal } from "aeolia";',
+          'const outside = signal("foreign");',
+          "export let outsideReads = 0;",
+          "export function readOutside() {",
+          "  const value = outside.get();",
+          "  outsideReads++;",
+          "  return value;",
+          "}",
+        ]
+      : []),
     'import { createGraph, createQuery, defineContract } from "aeolia";',
     'import { withAeolia } from "hesperia/aeolia";',
     ...(optionsForm === undefined
@@ -2192,6 +2456,7 @@ async function runOrdinaryStructuredQueryScenario(
   const source = [
     'import * as client from "hesperia/client";',
     "import { api, " + operand + ' } from "./' + apiFilename + '";',
+    ...(onUnownedCaptureFailure ? ['import { readOutside } from "./' + apiFilename + '";'] : []),
     ...(optionsForm === "branded" ? ['import { queryOptions } from "hesperia/aeolia";'] : []),
     'import { AsyncBoundary } from "hesperia";',
     'import type { Component } from "hesperia";',
@@ -2211,6 +2476,7 @@ async function runOrdinaryStructuredQueryScenario(
     ...(optionsForm === undefined ? [] : ["  completedQuery = message().message;"]),
     "  client.metadata(() => {",
     "    metadataInputs.push({ input, alias: inputAlias, nested: nestedAlias });",
+    ...(onUnownedCaptureFailure ? ["    readOutside();"] : []),
     '    metadataEvents.push("metadata:" + revision());',
     "    return {",
     '      title: "Query " + message().message + " " + inputAlias.id + " " + revision(),',
@@ -2394,6 +2660,22 @@ async function runOrdinaryStructuredQueryScenario(
 
     serverApi.releaseQueryFetch();
     fetchReleased = true;
+
+    if (onUnownedCaptureFailure) {
+      await renderPromise.catch((reason: unknown) => {
+        expect(serverApi.outsideReads).toBeGreaterThan(0);
+        expect(serverApi.queryFetchInputs.length).toBe(1);
+        expect(generatedResume.componentRuns).toBe(0);
+        expect(receiverApi.outsideReads).toBe(0);
+        expect(receiverApi.queryFetchInputs.length).toBe(0);
+        onUnownedCaptureFailure(reason);
+
+        throw reason;
+      });
+
+      throw new Error("The unowned signal unexpectedly produced a resume image");
+    }
+
     const rendered =
       options?.form === "branded"
         ? await renderPromise.catch((reason: unknown) => {
@@ -2619,6 +2901,29 @@ async function runOrdinaryStructuredQueryScenario(
       await rm(directory, { recursive: true, force: true });
   }
 }
+
+test("ordinary generated Query metadata refuses a signal without an issued source", async () => {
+  const failures: unknown[] = [];
+  let refusal: unknown;
+
+  try {
+    await runOrdinaryStructuredQueryScenario(false, undefined, (error) => failures.push(error));
+  } catch (error) {
+    refusal = error;
+  }
+
+  expect(failures.length).toBe(1);
+  expect(refusal === failures[0]).toBe(true);
+
+  const messages = ordinaryStructuredErrorMessages(refusal, "resume-source");
+
+  const receiptFault =
+    "A reached native source has no actual first-party constructor or Data receipt";
+
+  expect(
+    messages.some((message) => message === receiptFault || message === receiptFault + " (state)"),
+  ).toBe(true);
+});
 
 test("ordinary generated Query preserves shared structured argument aliases in one arena", async () => {
   const result = await runOrdinaryStructuredQueryScenario(false);
@@ -4003,16 +4308,36 @@ test("a dormant Page transfers the last Support value after the original call fi
   await checkBufferedChannels({ preconnect: false, serverState: "completed" });
 });
 
+test("an active empty Support call keeps its absence after the server call finishes", async () => {
+  await checkBufferedChannels({ preconnect: true, serverState: "completed" });
+});
+
+test("two checked Support uses share one saved Store and one call alongside Sales", async () => {
+  await checkBufferedChannels({ preconnect: false, serverState: "completed", alias: true });
+});
+
 test("a rejected Channel text publication restores the original node and releases its click handler", async () => {
   await checkBufferedChannels({ preconnect: true, serverState: "empty", rejectPublication: true });
+});
+
+test("the resumed Sales terminal starts the call before its first message", async () => {
+  await checkBufferedChannels({
+    preconnect: false,
+    serverState: "empty",
+    observeSales: true,
+  });
 });
 
 async function checkBufferedChannels({
   preconnect,
   serverState,
   rejectPublication = false,
+  alias = false,
+  observeSales = false,
 }: {
   rejectPublication?: boolean;
+  alias?: boolean;
+  observeSales?: boolean;
   preconnect: boolean;
   serverState: "empty" | "live" | "completed";
 }) {
@@ -4035,8 +4360,10 @@ async function checkBufferedChannels({
     readonly operands: string[];
     readonly keys: string[];
     readonly openings: string[];
+    readonly dispatches: number[];
     readonly sent: PromiseWithResolvers<number | undefined>;
     readonly completed: PromiseWithResolvers<number>;
+    readonly observedSale: PromiseWithResolvers<number>;
   };
 
   const parent = resolve(import.meta.dir, "../../.hesperia");
@@ -4067,8 +4394,11 @@ import { ServiceAll } from "../../tests/native/fixtures/grpc/service-all_pb.ts";
 export const keys: string[] = [];
 export const operands: string[] = [];
 export const openings: string[] = [];
+export const dispatches: number[] = [];
 export const sent = Promise.withResolvers<number | undefined>();
 export const completed = Promise.withResolvers<number>();
+export const observedSale = Promise.withResolvers<number>();
+void observedSale.promise.catch(() => undefined);
 void sent.promise.catch(() => undefined);
 void completed.promise.catch(() => undefined);
 
@@ -4125,25 +4455,43 @@ export function connectSupport(
     lifetime,
   });
 }`;
-  const pageSource = `import { api, completed, opening, salesMessage, sent, supportMessage } from "./channel-api.ts";
+  const supportCall = `api.support(opening(${JSON.stringify(supportInput)}))`;
+  const observeButton = observeSales
+    ? `<button id="observe" on:click={() => {
+          void sales.then((reply) => observedSale.resolve(reply.value), observedSale.reject);
+        }}>Observe</button>`
+    : "";
+  const pageSource = `import {
+  api,
+  completed,
+  dispatches,
+  observedSale,
+  opening,
+  salesMessage,
+  sent,
+  supportMessage,
+} from "./channel-api.ts";
 import { createObserver, Signal } from "aeolia";
 
 export let runs = 0;
 
 export default function App() {
   runs++;
-  const support = api.support(opening(${JSON.stringify(supportInput)}));
+  const support = ${supportCall};
   const sales = api.sales(opening("success"));
+${alias ? `  const second = ${supportCall};` : ""}
 
   return (
     <html>
       <head><title>Channel resume</title></head>
       <body>
         <output id="support">{observeSupport(support.value()?.value ?? "empty")}</output>
+${alias ? '        <output id="second">{second.value()?.value ?? "empty"}</output>' : ""}
         <output id="ordinary-sibling">{ordinaryLabel()}</output>
         <output id="untracked">{untrackedLabel(support)}</output>
         <output id="nested">{nestedLabel(support)}</output>
         <button id="send" on:click={() => {
+          dispatches.push(dispatches.length + 1);
           const beforeSend = support.value()?.value;
           void support.send(supportMessage("A")).then(() => support.finish()).then(
             () => sent.resolve(beforeSend),
@@ -4154,6 +4502,7 @@ export default function App() {
             (cause) => completed.reject(cause),
           );
         }}>Send</button>
+        ${observeButton}
       </body>
     </html>
   );
@@ -4315,8 +4664,9 @@ function observeSupport(value: number | "empty"): number | "empty" {
     );
 
     expect(uses.map(({ span }) => pageSource.slice(span.start, span.end))).toStrictEqual([
-      `api.support(opening(${JSON.stringify(supportInput)}))`,
+      supportCall,
       'api.sales(opening("success"))',
+      ...(alias ? [supportCall] : []),
     ]);
     const sender = await loadApi(root, serverApi.code);
     const page = join(root, "page.mjs");
@@ -4390,16 +4740,32 @@ function observeSupport(value: number | "empty"): number | "empty" {
     });
 
     expect(original.runs).toBe(1);
-    expect(sender.operands).toEqual([supportInput, "success"]);
+    expect(sender.operands).toEqual([supportInput, "success", ...(alias ? [supportInput] : [])]);
     const serverKeys = hasServerValue ? ["support/" + serverInput] : [];
     const serverCalls = hasServerValue ? [serverInput] : [];
 
-    expect(sender.keys).toEqual([...serverKeys, "support/" + supportInput, "sales/success"]);
+    expect(sender.keys).toEqual([
+      ...serverKeys,
+      "support/" + supportInput,
+      "sales/success",
+      ...(alias ? ["support/" + supportInput] : []),
+    ]);
     expect(sender.openings).toEqual(serverKeys);
     expect(peer.observations.calls.map(({ label }) => label)).toEqual(serverCalls);
     if (hasServerValue) await peer.waitForEvent("request-closed", serverInput);
 
-    for (const swapped of preconnect || hasServerValue ? [false] : [true, false]) {
+    const failures = {
+      owner: "A Channel has no unique local component and use",
+      component: "A Channel has no unique local component and use",
+      duplicate: "A Channel address has two native Store slots",
+      swapped: "The original Channel Graph or member changed",
+    };
+    const cases: (keyof typeof failures | "disposeDormant" | "valid")[] =
+      preconnect || hasServerValue || observeSales
+        ? ["valid"]
+        : ["owner", "component", "duplicate", "swapped", "disposeDormant", "valid"];
+
+    for (const scenario of cases) {
       const path = await directory();
       const receiver = await loadApi(path, resumeApi.code);
 
@@ -4431,6 +4797,13 @@ function observeSupport(value: number | "empty"): number | "empty" {
       const initial = serverState === "live" ? "7" : "empty";
 
       expect(output.textContent).toBe(initial);
+      const secondOutput = document.querySelector("#second");
+
+      if (alias) {
+        if (!secondOutput) throw new Error("Missing the second Support reader");
+        expect(secondOutput.textContent).toBe(initial);
+      }
+
       const sibling = document.querySelector("#ordinary-sibling");
 
       if (!sibling) throw new Error("Missing the ordinary sibling");
@@ -4482,7 +4855,14 @@ function observeSupport(value: number | "empty"): number | "empty" {
 
       const snapshot = JSON.parse(data) as Parameters<typeof resumeServerTree>[1];
       const transfer = snapshot.graph.requiredTransfer as {
-        channels: { memberName: string; storeSlot: string; useId: string; opening: string }[];
+        channels: {
+          ownerId: string;
+          componentId: string;
+          memberName: string;
+          storeSlot: string;
+          useId: string;
+          opening: string;
+        }[];
         image: {
           version: number;
           scopedStreams: {
@@ -4497,7 +4877,7 @@ function observeSupport(value: number | "empty"): number | "empty" {
 
       expect(snapshot.identity).toBe(rendered.identity);
       expect(transfer.image.version).toBe(3);
-      expect(transfer.channels).toHaveLength(2);
+      expect(transfer.channels).toHaveLength(uses.length);
       expect(transfer.image.scopedStreams).toHaveLength(2);
       const support = transfer.channels.find((row) => row.memberName === "support");
       const sales = transfer.channels.find((row) => row.memberName === "sales");
@@ -4506,8 +4886,18 @@ function observeSupport(value: number | "empty"): number | "empty" {
         throw new Error("The capture collapsed two distinct Channel bindings");
 
       expect([support.opening, sales.opening]).toEqual([supportInput, "success"]);
-      expect([support.useId, sales.useId]).toEqual(uses.map((use) => use.id));
+      expect([support.useId, sales.useId]).toEqual(uses.slice(0, 2).map((use) => use.id));
       expect(support.storeSlot).not.toBe(sales.storeSlot);
+
+      if (alias) {
+        const second = transfer.channels.find((row) => row.useId === uses[2]?.id);
+
+        expect(uses[2]?.id).not.toBe(support.useId);
+        expect(second?.memberName).toBe("support");
+        expect(second?.opening).toBe(supportInput);
+        expect(second?.storeSlot).toBe(support.storeSlot);
+      }
+
       const references = new Set<string>();
 
       for (const row of transfer.image.scopedStreams) {
@@ -4531,7 +4921,19 @@ function observeSupport(value: number | "empty"): number | "empty" {
         [support.storeSlot, sales.storeSlot].sort(),
       );
 
-      if (swapped) [support.storeSlot, sales.storeSlot] = [sales.storeSlot, support.storeSlot];
+      if (scenario === "owner") support.ownerId += "/unknown";
+      if (scenario === "component") support.componentId += "/foreign";
+
+      if (scenario === "duplicate") {
+        const [first, second] = transfer.image.scopedStreams;
+
+        if (!first || !second) throw new Error("Missing the two Channel Store slots");
+
+        second.address = { ...first.address };
+      }
+
+      if (scenario === "swapped")
+        [support.storeSlot, sales.storeSlot] = [sales.storeSlot, support.storeSlot];
 
       const binding = dataBinding();
       const supportNotifications: string[] = [];
@@ -4628,7 +5030,9 @@ function observeSupport(value: number | "empty"): number | "empty" {
       };
 
       if (rejectPublication) {
-        if (!local || swapped || serverState !== "empty") throw new Error("Missing live Support");
+        if (!local || scenario !== "valid" || serverState !== "empty")
+          throw new Error("Missing live Support");
+
         const failure = new Error("Interrupted Channel text publication");
         const events: string[] = [];
         const listeners: unknown[] = [];
@@ -4729,6 +5133,7 @@ function observeSupport(value: number | "empty"): number | "empty" {
         assertRestored();
         expect(local.value.get()?.value).toBe(7);
         button.click();
+        expect(receiver.dispatches).toEqual([]);
         peer.writeHeldResponse();
         await within(afterUnmount.promise, "Receiving Support after rejected publication");
         expect(local.value.get()?.value).toBe(8);
@@ -4742,13 +5147,40 @@ function observeSupport(value: number | "empty"): number | "empty" {
         continue;
       }
 
-      const attempt = adopt();
+      if (scenario !== "valid" && scenario !== "disposeDormant") {
+        if (Object.hasOwn(button, "addEventListener"))
+          throw new Error("Expected inherited event methods");
 
-      if (swapped) {
-        await expect(attempt).rejects.toThrow("The original Channel Graph or member changed");
+        const addListener = button.addEventListener;
+        const handlers: unknown[] = [];
+
+        try {
+          Object.defineProperty(button, "addEventListener", {
+            configurable: true,
+            value(this: object, ...args: unknown[]) {
+              if (args[0] === "click") handlers.push(args[1]);
+
+              return Reflect.apply(addListener, this, args);
+            },
+          });
+
+          await expect(adopt()).rejects.toThrow(failures[scenario]);
+        } finally {
+          Reflect.deleteProperty(button, "addEventListener");
+        }
+
+        expect(handlers).toEqual([]);
+        button.click();
+        expect(receiver.dispatches).toEqual([]);
+        expect(document.querySelector("button")).toBe(button);
         expect(document.querySelector("#support")).toBe(output);
         expect(text.parentNode).toBe(output);
         expect(text.textContent).toBe(initial);
+        expect(output.textContent).toBe(initial);
+        expect(generated.runs).toBe(0);
+        expect(generated.supportTrace.samples).toEqual([]);
+        expect(generated.siblingReads).toBe(0);
+        expect(generated.excludedReads).toEqual({ untracked: [], nested: [] });
         assertSibling();
         expect(receiver.operands).toEqual([]);
         expect(receiver.keys).toEqual([]);
@@ -4757,7 +5189,7 @@ function observeSupport(value: number | "empty"): number | "empty" {
         continue;
       }
 
-      const application = await attempt;
+      const application = await adopt();
 
       resumeStage = "settling";
       await within(application.settled(), "Settling the resumed application");
@@ -4767,10 +5199,24 @@ function observeSupport(value: number | "empty"): number | "empty" {
       expect(generated.runs).toBe(0);
       expect(receiver.operands).toEqual([]);
       expect(receiver.keys).toEqual(preconnect ? ["support/" + supportInput] : []);
+      expect(receiver.openings).toEqual(preconnect ? ["support/" + supportInput] : []);
+      expect(peer.observations.calls.map(({ label }) => label)).toEqual(
+        preconnect ? [...serverCalls, supportInput] : serverCalls,
+      );
+
+      if (secondOutput) {
+        expect(document.querySelector("#second")).toBe(secondOutput);
+        expect(secondOutput.textContent).toBe("7");
+      }
 
       if (hasServerValue) {
         expect(output.textContent).toBe(preconnect ? "empty" : "7");
-        if (local) expect(local.available.get()).toBe(false);
+
+        if (local) {
+          expect(local.available.get()).toBe(false);
+          expect(local.value.get()).toBeUndefined();
+          expect(supportNotifications).toEqual([]);
+        }
       } else if (preconnect) expect(output.textContent).toBe("7");
 
       assertSibling();
@@ -4789,7 +5235,37 @@ function observeSupport(value: number | "empty"): number | "empty" {
 
       observingFirstResume = false;
       reportPreconnectFailure = undefined;
+
+      if (scenario === "disposeDormant") {
+        await retire(() => application.dispose(), "Disposing before Channel dispatch");
+        applications.delete(application);
+        button.click();
+        expect(receiver.dispatches).toEqual([]);
+        await retire(() => receiver.graph.retire(), "Retiring the unused receiver");
+        expect(receiver.keys).toEqual([]);
+        expect(receiver.operands).toEqual([]);
+        expect(receiver.openings).toEqual([]);
+        expect(peer.observations.calls).toEqual([]);
+        expect(peer.observations.serverErrors).toEqual([]);
+        receiver.sessionManager.abort();
+        expect(receiver.sessionManager.state()).toBe("closed");
+        modules.delete(receiver);
+        continue;
+      }
+
+      if (observeSales) {
+        const observe = document.querySelector("#observe");
+
+        if (!(observe instanceof window.HTMLButtonElement)) throw new Error("Missing Sales demand");
+
+        observe.click();
+        await within(peer.waitForEvent("request-started", "success"), "Opening Sales before send");
+        expect(receiver.openings).toEqual(["sales/success"]);
+        expect(peer.observations.calls.map(({ label }) => label)).toEqual(["success"]);
+      }
+
       button.click();
+      expect(receiver.dispatches).toEqual([1]);
 
       const [heldRequest, successfulRequest, beforeSend] = await Promise.all([
         peer.waitForEvent("request-ended", supportInput),
@@ -4805,14 +5281,19 @@ function observeSupport(value: number | "empty"): number | "empty" {
 
       const waitForValue = async (value: string) => {
         const received = Promise.withResolvers<void>();
+        const ready = () =>
+          output.textContent === value && (!secondOutput || secondOutput.textContent === value);
         const observer = new window.MutationObserver(() => {
-          if (output.textContent === value) received.resolve();
+          if (ready()) received.resolve();
         });
 
         try {
-          observer.observe(output, { characterData: true, childList: true, subtree: true });
+          const options = { characterData: true, childList: true, subtree: true };
 
-          if (output.textContent === value) received.resolve();
+          observer.observe(output, options);
+          if (secondOutput) observer.observe(secondOutput, options);
+
+          if (ready()) received.resolve();
 
           await within(received.promise, "Receiving " + value);
         } finally {
@@ -4821,6 +5302,11 @@ function observeSupport(value: number | "empty"): number | "empty" {
 
         expect(document.querySelector("#support")).toBe(output);
         expect(output.textContent).toBe(value);
+
+        if (secondOutput) {
+          expect(document.querySelector("#second")).toBe(secondOutput);
+          expect(secondOutput.textContent).toBe(value);
+        }
       };
 
       if (hasServerValue && preconnect) {
@@ -4830,6 +5316,13 @@ function observeSupport(value: number | "empty"): number | "empty" {
 
       peer.releaseTerminal("success");
       expect(await within(receiver.completed.promise, "Finishing sales")).toBe(7);
+
+      if (observeSales) {
+        const observed = await within(receiver.observedSale.promise, "Observing the sales result");
+
+        expect(observed).toBe(7);
+      }
+
       await peer.waitForEvent("request-closed", "success");
       expectCalls();
 
@@ -4866,6 +5359,7 @@ function observeSupport(value: number | "empty"): number | "empty" {
 
       await peer.waitForEvent("request-closed", supportInput);
       expectCalls();
+      expect([...receiver.openings].sort()).toEqual(["sales/success", "support/" + supportInput]);
       expect(peer.observations.serverErrors).toEqual([]);
     }
   } catch (cause) {

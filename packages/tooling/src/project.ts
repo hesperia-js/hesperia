@@ -108,6 +108,7 @@ import {
   runtimeKeyRegistry,
   scanRouteFiles,
   requestCheckingCancellation,
+  requestPluginEditorChecking,
   requestTypingEvidenceCapture,
   registerMappedProjectCompilation,
   deferredProjectTypingEvidence,
@@ -228,6 +229,12 @@ import {
   type NativeStaticPrivateQualificationV1,
   type BufferedStaticDocumentV1,
 } from "@hesperia/hosting/internal";
+import {
+  checkGraphQLBrowserInputs,
+  nativeDependencySource,
+  seedGraphQLBrowserInputs,
+  selectGraphQLBrowserInputs,
+} from "./graphql-browser.ts";
 import { capturePublicFiles } from "./public-files.ts";
 import {
   projectConfigurationSourceCapture,
@@ -251,6 +258,7 @@ import {
 import { escapeRegExp, isMissingFile, sourceKey } from "./utils.ts";
 import { writeProjectTypes } from "./page-types.ts";
 import {
+  serverBuildObserver,
   publishTargetedBuild,
   withBuildPublication,
   createStaticOutputLayout,
@@ -5431,7 +5439,15 @@ async function prepareBuildLocalAttempt(
       "Cloudflare adapter setup requires a Workerd module-worker production server target",
     );
 
+  const reportServerBuild =
+    !development && !adapter && productionTarget
+      ? serverBuildObserver(productionTarget.binding)
+      : undefined;
+
+  reportServerBuild?.("sources-entered");
   const authored = suppliedAuthored ?? (await readProject(root));
+
+  reportServerBuild?.("sources-returned");
 
   if (productionTarget && productionTarget.binding.declaration.runtime !== "browser")
     return prepareServerBuildLocal(
@@ -7844,6 +7860,20 @@ function cloudflareStaticProviderRouteTarget(
   });
 }
 
+type InstalledWorkerdCheckPhase =
+  | `${"inputs" | "original" | "browser" | "root" | "bindings" | "project"}-${"entered" | "returned"}`
+  | "rebuild";
+
+function reportInstalledWorkerdCheck(phase: InstalledWorkerdCheckPhase): void {
+  try {
+    console.error(
+      `HESPERIA_WORKERD_CHECK_R40_V1 ${phase} ${process.pid} ${Math.trunc(performance.now())}`,
+    );
+  } catch {
+    // Observation cannot change compilation or the original failure.
+  }
+}
+
 function reportInstalledWorkerdPreparePhase(
   phase:
     | "discovery-entered"
@@ -7910,7 +7940,7 @@ async function prepareServerBuildLocal(
       "The invalidation policy has no exact configuration capture for this root",
     );
 
-  const reportPreparePhase =
+  const localJSON =
     process.env.HESPERIA_INSTALLED_WORKERD_BUILD_TRACE === "r40-v1" &&
     !development &&
     adapter === undefined &&
@@ -7919,18 +7949,38 @@ async function prepareServerBuildLocal(
     configurationCapture.kind === "json" &&
     configurationCapture.filename === join(root, "hesperia.config.json") &&
     configurationCapture.candidates.some(
+      ({ filename, status }) =>
+        filename === join(root, "hesperia.config.ts") && status === "missing",
+    );
+  const reportPreparePhase =
+    localJSON &&
+    configurationCapture.candidates.some(
       ({ filename, status, realpath }) =>
         filename === configurationCapture.filename &&
         status === "file" &&
         realpath !== undefined &&
         sourceKey(realpath) === sourceKey(filename),
-    ) &&
-    configurationCapture.candidates.some(
-      ({ filename, status }) =>
-        filename === join(root, "hesperia.config.ts") && status === "missing",
     )
       ? reportInstalledWorkerdPreparePhase
       : undefined;
+
+  if (
+    reportPreparePhase ||
+    (localJSON &&
+      configurationCapture.candidates.some(
+        ({ filename, status }) => filename === configurationCapture.filename && status === "file",
+      ))
+  ) {
+    try {
+      const selection = reportPreparePhase ? "matched" : "unproved";
+
+      console.error(
+        `HESPERIA_WORKERD_SELECT_R40_V1 ${selection} ${process.pid} ${Math.trunc(performance.now())}`,
+      );
+    } catch {
+      // Physical-path evidence cannot change the existing eligibility decision.
+    }
+  }
 
   const invalidationPolicyResolution = Object.freeze({
     ...configurationCapture.invalidationPolicy,
@@ -7950,6 +8000,12 @@ async function prepareServerBuildLocal(
   const runtimeModule = development
     ? "hesperia:compiler-runtime:development"
     : `hesperia:compiler-runtime:render:${renderIdentity}`;
+  const reportServerBuild =
+    !development && !adapter && configurationCapture.kind === "json"
+      ? serverBuildObserver(nativePolicy.binding)
+      : undefined;
+
+  reportServerBuild?.("discovery-entered");
   reportPreparePhase?.("discovery-entered");
   let configured = await configuredCompilation(
     authored,
@@ -7981,6 +8037,7 @@ async function prepareServerBuildLocal(
 
   try {
     reportPreparePhase?.("discovery-returned");
+    reportServerBuild?.("discovery-returned");
     if (configured.diagnostics.some((item) => item.severity === "error"))
       throw new ProjectError("Hesperia checking failed", configured.diagnostics);
 
@@ -8336,6 +8393,7 @@ async function prepareServerBuildLocal(
       paired,
       development,
     );
+    reportServerBuild?.("guards-entered");
     reportPreparePhase?.("guards-entered");
     const nativeRouteGuards = await prepareNativeRouteGuards(
       root,
@@ -8345,6 +8403,7 @@ async function prepareServerBuildLocal(
       browserStyleSelection,
     );
     reportPreparePhase?.("guards-returned");
+    reportServerBuild?.("guards-returned");
     let browserResolutionBeforeEmission = resolutionProvenance(root, configured.resolution);
     const staticRouteInputs = captureStaticRouteInputs(
       root,
@@ -10159,6 +10218,7 @@ async function prepareServerBuildLocal(
         expectedProjectionDigest: pluginProjectionDigest(staticRoleConfigured.projections),
       });
     }
+    reportServerBuild?.("final-configured-entered");
     reportPreparePhase?.("final-configured-entered");
     const finalConfigured = await configuredCompilation(
       authored,
@@ -10175,6 +10235,7 @@ async function prepareServerBuildLocal(
         renderIdentity,
         ...(adapter ? { routeRole: "request" as const } : {}),
         finalPopulation,
+        ...(reportPreparePhase ? { installedWorkerdCheck: reportInstalledWorkerdCheck } : {}),
         ...(development || resumeExpectation
           ? { preparedInputs: configured.inputPreparation }
           : {}),
@@ -10182,6 +10243,7 @@ async function prepareServerBuildLocal(
     );
 
     reportPreparePhase?.("final-configured-returned");
+    reportServerBuild?.("final-configured-returned");
     if (finalConfigured.diagnostics.some((item) => item.severity === "error"))
       throw new ProjectError(
         "The final Hesperia checking session failed",
@@ -14336,7 +14398,12 @@ async function prepareNativeRouteGuards(
   const initialSources = new Set([...configured.sources.keys()].map(sourceKey));
   const resolverSources = configured.resolution.capturedSources
     .filter((source) => !initialSources.has(sourceKey(source.filename)))
-    .map(({ filename, source }) => Object.freeze({ filename, source }));
+    .map((item) =>
+      Object.freeze({
+        filename: item.filename,
+        source: nativeDependencySource(item, configured.graphQLInputs),
+      }),
+    );
 
   const requests = new Map<string, NativeGuardResolutionRequest>();
 
@@ -25897,6 +25964,7 @@ interface ConfiguredCompilation {
   readonly transformed: ReadonlyMap<string, TransformedPluginSource>;
   readonly sources: ReadonlyMap<string, string>;
   readonly resolution: ModuleResolver;
+  readonly graphQLInputs: Awaited<ReturnType<typeof selectGraphQLBrowserInputs>>;
   readonly nativeCheckingResolution?: ModuleResolver;
   readonly browserResolutionInvocations: readonly ModuleResolutionInvocation[];
   readonly nativeResolutionInvocations?: readonly ModuleResolutionInvocation[];
@@ -27474,6 +27542,7 @@ async function configuredCompilation(
     readonly finalPopulation?: FilesystemGeneratedPopulation;
     readonly staticEntriesPreRows?: readonly FilesystemStaticEntriesPreRowInput[];
     readonly preparedInputs?: ConfiguredCompilationInputsV1;
+    readonly installedWorkerdCheck?: typeof reportInstalledWorkerdCheck;
     readonly serverDescriptorModulesByView?: FilesystemGeneratedPopulation["serverDescriptorModulesByView"];
     readonly enrollPluginWatch?: (watch: PluginWatch) => Promise<void>;
   },
@@ -27490,6 +27559,7 @@ async function configuredCompilation(
       ? finalPopulation
       : undefined;
   const workerdFinalPopulation = workerdPopulation !== undefined;
+  const reportCheck = filesystem?.installedWorkerdCheck;
   let nativeConstructorConditions: readonly string[] | undefined;
 
   if (filesystem && !renderIdentity?.trim())
@@ -27539,11 +27609,13 @@ async function configuredCompilation(
         /\.(?:ts|tsx|mts)$/iu.test(filename) && !projectSourceKeys.has(sourceKey(filename)),
     ),
   );
+  reportCheck?.("inputs-entered");
   const declarations = preparedInputs?.declarations ?? pipeline.collectProjectDeclarations(root);
   const prepared =
     preparedInputs?.prepared ?? (await pipeline.prepareImports(browserAuthored, root));
   const transformed =
     preparedInputs?.transformed ?? (await pipeline.transformSources(prepared.sources, root));
+  reportCheck?.("inputs-returned");
 
   if (
     finalPopulation &&
@@ -27964,6 +28036,10 @@ async function configuredCompilation(
   }
 
   const resolutionMode = development ? "development" : "production";
+  const graphQLInputs = await selectGraphQLBrowserInputs(root, configuration.plugins);
+
+  if (graphQLInputs) seedGraphQLBrowserInputs(resolverSources, graphQLInputs);
+
   const browserResolutionInvocations: ModuleResolutionInvocation[] = [];
   let resolution = new ModuleResolver(
     root,
@@ -28015,7 +28091,9 @@ async function configuredCompilation(
 
   if (!finalPopulation && filesystem?.staticEntriesPreRows) {
     const checkingResolverSources = new Map(
-      resolution.capturedSources.map((item) => [item.filename, item.source]),
+      resolution.capturedSources.map(
+        (item) => [item.filename, nativeDependencySource(item, graphQLInputs)] as const,
+      ),
     );
     nativeConstructorConditions = Object.freeze([...filesystem.nativePolicy.conditions]);
     checkingResolution = new ModuleResolver(
@@ -28114,6 +28192,7 @@ async function configuredCompilation(
     );
 
   signal?.throwIfAborted();
+  reportCheck?.("original-entered");
   const originalChecking = await checkProjectModules(
     [...prepared.sources].map(([filename, source]) => ({ filename, source: source.current })),
     requestCheckingCancellation(
@@ -28133,7 +28212,7 @@ async function configuredCompilation(
       signal,
     ),
   );
-
+  reportCheck?.("original-returned");
   signal?.throwIfAborted();
   const currentOriginalTypeDiagnostics = originalChecking.modules.flatMap((module) =>
     module.diagnostics
@@ -28320,7 +28399,9 @@ async function configuredCompilation(
 
   if (filesystem && !finalPopulation && !filesystem.staticEntriesPreRows) {
     const checkingResolverSources = new Map(
-      resolution.capturedSources.map((item) => [item.filename, item.source]),
+      resolution.capturedSources.map(
+        (item) => [item.filename, nativeDependencySource(item, graphQLInputs)] as const,
+      ),
     );
     nativeConstructorConditions = Object.freeze([...filesystem.nativePolicy.conditions]);
     checkingResolution = new ModuleResolver(
@@ -28357,7 +28438,9 @@ async function configuredCompilation(
 
     // The final server Program must check under its selected native conditions.
     const checkingResolverSources = new Map(
-      resolution.capturedSources.map((item) => [item.filename, item.source]),
+      resolution.capturedSources.map(
+        (item) => [item.filename, nativeDependencySource(item, graphQLInputs)] as const,
+      ),
     );
 
     nativeConstructorConditions = Object.freeze([...filesystem.nativePolicy.conditions]);
@@ -28454,6 +28537,13 @@ async function configuredCompilation(
       );
   }
 
+  if (graphQLInputs) {
+    checkGraphQLBrowserInputs(graphQLInputs, resolution, "browser");
+
+    if (checkingResolution !== resolution)
+      checkGraphQLBrowserInputs(graphQLInputs, checkingResolution, "original");
+  }
+
   const checkingOptionIngredients = {
     root,
     ...configuration,
@@ -28487,7 +28577,9 @@ async function configuredCompilation(
   requestCheckingCancellation(checkingOptions, signal);
   if (browserCheckingOptions) requestCheckingCancellation(browserCheckingOptions, signal);
 
-  if (development || finalPopulation) requestTypingEvidenceCapture(checkingOptions);
+  if (development && runtimeModule === undefined && !filesystem)
+    requestPluginEditorChecking(checkingOptions);
+  else if (development || finalPopulation) requestTypingEvidenceCapture(checkingOptions);
   if (workerdFinalPopulation && browserCheckingOptions)
     requestTypingEvidenceCapture(browserCheckingOptions);
 
@@ -28527,7 +28619,9 @@ async function configuredCompilation(
 
     if (browserCheckingOptions) {
       if (hasFilesystemGuards) requestCheckedRouteGuardAnalyses(browserCheckingOptions);
+      reportCheck?.("browser-entered");
       browserSession = await openCheckingProject(checkingModules, browserCheckingOptions);
+      reportCheck?.("browser-returned");
       ownedSessions.push(browserSession);
       signal?.throwIfAborted();
     }
@@ -28555,6 +28649,7 @@ async function configuredCompilation(
         throw new ProjectError("The configured native Page has no discovery continuation");
 
       const open = configuredNativeReservation.arm(checkingModules, selectedPageDispatch);
+      reportCheck?.("root-entered");
       rootSession = await open(checkingModules, checkingOptions);
     } else {
       if (configuredNativeReservation)
@@ -28563,8 +28658,10 @@ async function configuredCompilation(
           filesystemPrimary?.diagnostics ?? [],
         );
 
+      reportCheck?.("root-entered");
       rootSession = await openCheckingProject(checkingModules, checkingOptions);
     }
+    reportCheck?.("root-returned");
     ownedSessions.push(rootSession);
     signal?.throwIfAborted();
 
@@ -28997,9 +29094,11 @@ async function configuredCompilation(
         filesystemPrimary !== undefined &&
         filesystemPrimary.staticPlans.length === 0 &&
         filesystemPrimary.requestStaticSelections.length === 0;
+      reportCheck?.("bindings-entered");
       const bindingRead = ordinaryRequest
         ? await captureWorkerdBindingScope(bindingInput)
         : await readBrowserNativeModuleBindings(bindingInput);
+      reportCheck?.("bindings-returned");
       const mapCheckingDiagnostics = (
         checkingSession: CheckingSession,
       ): readonly ProjectDiagnostic[] =>
@@ -29156,6 +29255,7 @@ async function configuredCompilation(
 
     const checkingSources = projectCheckingSources(transformed, projectSourceSnapshots);
     signal?.throwIfAborted();
+    reportCheck?.("project-entered");
     const projectBodies = await pipeline.analyzeProject(
       () =>
         createProjectHookLease(root, pluginSession, checkingSources, () =>
@@ -29170,6 +29270,7 @@ async function configuredCompilation(
       root,
     );
 
+    reportCheck?.("project-returned");
     signal?.throwIfAborted();
 
     if (finalPopulation) {
@@ -29356,6 +29457,8 @@ async function configuredCompilation(
       throw new ProjectError(
         "The configured Workerd emitter overlay is not owned by the final browser resolver",
       );
+
+    if (graphQLInputs) checkGraphQLBrowserInputs(graphQLInputs, finalResolution, "browser");
 
     if (workerdScope) {
       const row = readLiveWorkerdResolverInvocation(
@@ -30110,16 +30213,17 @@ async function configuredCompilation(
         const nativeSources = new Map(sources);
 
         for (const item of finalResolution.capturedSources) {
+          const nativeSource = nativeDependencySource(item, graphQLInputs);
           const previous = [...nativeSources].find(
             ([filename]) => sourceKey(filename) === sourceKey(item.filename),
           )?.[1];
 
-          if (previous !== undefined && previous !== item.source)
+          if (previous !== undefined && previous !== nativeSource)
             throw new ProjectError(
               "The native resolver input changed after generated source capture: " + item.filename,
             );
 
-          nativeSources.set(item.filename, item.source);
+          nativeSources.set(item.filename, nativeSource);
         }
 
         const additionalNativeRequestRoots = [
@@ -30730,6 +30834,7 @@ async function configuredCompilation(
       transformed,
       sources,
       resolution: finalResolution,
+      graphQLInputs,
       ...(finalPopulation ? { nativeCheckingResolution: checkingResolution } : {}),
       browserResolutionInvocations: Object.freeze(browserResolutionInvocations),
       ...(nativeResolutionInvocations
@@ -30977,6 +31082,7 @@ async function configuredCompilation(
     if (!filesystem)
       throw new ProjectError("A resolver population rebuild has no owning filesystem compilation");
 
+    reportCheck?.("rebuild");
     return configuredCompilation(authored, root, configuration, development, runtimeModule, {
       ...filesystem,
       ...(signal ? { signal } : {}),

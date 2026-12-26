@@ -51,7 +51,7 @@ import type {
   StandaloneChannel,
 } from "./channel-types.ts";
 import { registerFrameworkAwaitable } from "./protocol.ts";
-import { ChannelSendLedger, type ChannelSender } from "./sending.ts";
+import { captureOptions, ChannelSendLedger, type ChannelSender } from "./sending.ts";
 import type { FeedPolicy } from "./types.ts";
 import {
   acquirePhysicalBindingContext,
@@ -1245,14 +1245,21 @@ function createView<Opening, Incoming, Message, Result>(
 
     projections.add(close);
   };
-  const assertActive = (): void => {
+  const assertUsable = (): void => {
     owner?.assertActive();
 
     assertMembership();
     assertOutsideBody(owner);
     assertOperation(operation);
+  };
+  const assertActive = (): void => {
+    assertUsable();
 
     if (operation.phase !== "active") throw lifecycle("The channel is not active for sending");
+  };
+  const assertSender = (): void => {
+    if (passiveTarget && operation.phase === "prepared") assertUsable();
+    else assertActive();
   };
   const assertDispatchEligible = (): void => {
     if (owner && !owner.isCommitted()) {
@@ -1260,13 +1267,16 @@ function createView<Opening, Incoming, Message, Result>(
     }
   };
   const getSender = (): ChannelSender<Message> => {
-    assertActive();
+    assertSender();
 
     if (!sender) {
       sender = operation.slot.ledger.createSender({
-        call: operation.call!,
+        // A capacity waiter can own this sender before its first admitted write.
+        get call() {
+          return operation.call!;
+        },
         signal: controller.signal,
-        assertActive,
+        assertActive: assertSender,
         assertDispatchEligible,
         maxPendingSends: operation.maxPendingSends,
         sendTimeoutMs: operation.registration.recipe.sendTimeoutMs ?? defaults.sendTimeoutMs,
@@ -1358,11 +1368,74 @@ function createView<Opening, Incoming, Message, Result>(
     return attachOperation(operation, recipient);
   };
 
-  if (owner)
+  // A resumed Page can publish its claimed Store without opening an RPC.
+  if (!owner) source();
+  else if (!passiveTarget)
     owner.onCommit(() => {
       if (!signalAborted.call(controller.signal)) source();
     });
-  else source();
+
+  const activateForUse = (): void => {
+    if (!passiveTarget || operation.phase !== "prepared") return;
+
+    assertUsable();
+    assertDispatchEligible();
+    source();
+  };
+
+  let deferredTerminal: Promise<Result> | undefined;
+
+  const observeTerminal = (): Promise<Result> => {
+    const terminal = operation.terminal;
+
+    if (
+      !owner ||
+      !passiveTarget ||
+      operation.phase !== "prepared" ||
+      signalAborted.call(controller.signal)
+    )
+      return terminal;
+
+    if (owner.isCommitted()) {
+      try {
+        activateForUse();
+      } catch (cause) {
+        if (!operation.cancellation) return Promise.reject<Result>(cause);
+      }
+
+      return terminal;
+    }
+
+    if (deferredTerminal) return deferredTerminal;
+
+    // Unlike onCommit, publication checks revisit retained and deferred subtrees.
+    deferredTerminal = new Promise<Result>((resolve, reject) => {
+      const detach = (): void => {
+        owner.publicationChecks.delete(publish);
+        removeSignalListener.call(controller.signal, "abort", detach);
+      };
+      const publish = (): void => {
+        if (!owner.isCommitted()) return;
+
+        detach();
+        if (signalAborted.call(controller.signal) || operation.phase !== "prepared") return;
+
+        try {
+          activateForUse();
+        } catch (cause) {
+          if (!operation.cancellation) reject(cause);
+        }
+      };
+
+      void terminal.then(resolve, reject);
+      void terminal.then(detach, detach);
+      owner.publicationChecks.add(publish);
+      addSignalListener.call(controller.signal, "abort", detach, { once: true });
+      owner.context.scheduler.requestEffects();
+    });
+
+    return deferredTerminal;
+  };
 
   const facet =
     <T>(
@@ -1404,8 +1477,25 @@ function createView<Opening, Incoming, Message, Result>(
     key: operation.slot.key as StreamStore<Incoming>["key"],
     graph: lease.scope.graph.id,
     send(message: Message, options?: Parameters<ChannelSender<Message>["send"]>[1]) {
-      assertActive();
+      if (passiveTarget && operation.phase === "prepared" && options !== undefined) {
+        const check = (): void => {
+          assertUsable();
+          assertDispatchEligible();
+        };
 
+        check();
+        const captured = captureOptions(options, true, check);
+
+        check();
+
+        if (captured.signal && signalAborted.call(captured.signal))
+          throw signalReason.call(captured.signal);
+
+        options = captured;
+      }
+
+      activateForUse();
+      assertActive();
       assertDispatchEligible();
 
       const handle = getSender().send(message, options);
@@ -1416,6 +1506,7 @@ function createView<Opening, Incoming, Message, Result>(
       return getSender().waitForCapacity(options);
     },
     finish() {
+      activateForUse();
       assertActive();
       assertDispatchEligible();
 
@@ -1438,7 +1529,12 @@ function createView<Opening, Incoming, Message, Result>(
     close: membership.close,
     // The public channel contract awaits this fixed RPC terminal.
     // oxlint-disable-next-line unicorn/no-thenable
-    then: operation.terminal.then.bind(operation.terminal),
+    then<Success = Result, Failure = never>(
+      fulfilled?: ((result: Result) => Success | PromiseLike<Success>) | null,
+      rejected?: ((reason: unknown) => Failure | PromiseLike<Failure>) | null,
+    ) {
+      return observeTerminal().then(fulfilled, rejected);
+    },
   };
 
   if (owner) {
@@ -1488,13 +1584,13 @@ function createView<Opening, Incoming, Message, Result>(
       Result
     >;
     const terminalForOwner = (): Promise<Result> => {
-      if (!owner.isCommitted() || !operation.store)
+      if (!owner.isCommitted())
         throw new RenderFault(
           "channel-dormant-await",
           "A prepared channel cannot be awaited in a component body before owner commit",
         );
 
-      return operation.terminal;
+      return observeTerminal();
     };
 
     return Object.freeze(
@@ -1542,7 +1638,7 @@ function createView<Opening, Incoming, Message, Result>(
 }
 
 /**
- * Prepare a fixed owner-bound operation; actual source attachment waits for commit.
+ * Prepare a fixed owner-bound operation. Resumed readers keep their claimed Store until demand.
  * @param owner - Actual component owner used for lifetime and await provenance.
  * @param graph - Actual request-substituted native graph.
  * @param declaration - Genuine registered one-leaf contract declaration.
@@ -1574,6 +1670,7 @@ export function createChannelView<Opening, Incoming, Message, Result>(
     existing?: PassiveTransferClaim<Incoming, never, StreamStore<Incoming>>,
   ) => {
     readonly claim: PassiveTransferClaim<Incoming, never, StreamStore<Incoming>>;
+    readonly receiver: ScopedStreamSession<Incoming> | undefined;
     readonly target: ReturnType<typeof signal<StreamStore<Incoming> | undefined>>;
     readonly construction: ReturnType<
       typeof captureReactiveConstruction<StreamStore<Incoming> | undefined>
@@ -1686,7 +1783,11 @@ export function createChannelView<Opening, Incoming, Message, Result>(
       if (!passiveTarget)
         throw lifecycle("Only a prepared browser Channel can reserve a page value");
 
-      session();
+      const receiver = session();
+      const recheckReceiver = (): void => {
+        if (session() !== receiver)
+          throw lifecycle("The local Channel session changed during adoption");
+      };
 
       if (existing !== undefined && slot.pageClaim !== existing)
         throw lifecycle("The Channel page claim belongs to another operation");
@@ -1698,7 +1799,7 @@ export function createChannelView<Opening, Incoming, Message, Result>(
       const claim = existing ?? slot.binding.native.prepareAdoption(slot.key);
 
       try {
-        session();
+        recheckReceiver();
       } catch (cause) {
         if (existing === undefined) {
           try {
@@ -1725,10 +1826,11 @@ export function createChannelView<Opening, Incoming, Message, Result>(
 
       return Object.freeze({
         claim,
+        receiver,
         target: passiveTarget,
         construction,
         recheck() {
-          session();
+          recheckReceiver();
           if (slot.pageClaim !== claim) throw lifecycle("The Channel page claim has retired");
         },
       });

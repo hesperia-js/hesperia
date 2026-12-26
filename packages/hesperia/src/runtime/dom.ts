@@ -6,7 +6,7 @@ import {
   installTemplateCreationDocument,
   isDocumentOwner,
   ownerCreationDocument,
-  readPageChannelChild,
+  readClaimedScalarChild,
   removeNativeTableChild,
   RenderFault,
   runComponentBody,
@@ -4833,20 +4833,23 @@ export function adoptClaimedChild(
   if (nativeRange.owner !== owner)
     throw new RenderFault("resume-claim", "An adopted range belongs to another actual Owner");
 
-  let pending =
+  const activation =
     initialParts.length === 1 && initialParts[0]?.nodeType === 3 && segments.length === 1
-      ? pendingScalarActivation(owner)?.writes
+      ? pendingScalarActivation(owner)
       : undefined;
+  let pending = activation?.writes;
   let sampled: (() => boolean | undefined) | undefined;
 
   runtimeChild(
     owner,
     () => {
       const value = pending
-        ? readPageChannelChild(
+        ? readClaimedScalarChild(
             owner,
             read,
-            (target, store) => matchesPageChannelRead(owner, target, store),
+            activation?.query
+              ? "query"
+              : (target, store) => matchesPageChannelRead(owner, target, store),
             (current) => {
               sampled = current;
             },
@@ -4958,7 +4961,7 @@ export function adoptClaimedChild(
             text.data !== expected ||
             !current()
           )
-            throw new RenderFault("resume-claim", "The selected Channel text became stale");
+            throw new RenderFault("resume-claim", "The selected scalar text became stale");
         };
         let attempted = false;
 
