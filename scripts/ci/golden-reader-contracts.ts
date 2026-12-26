@@ -23,7 +23,7 @@ const REVIEWED_READERS: Readonly<Record<string, string>> = {
   "packages/elysia/src/effect-analysis.ts":
     "adf18283259f32f663d162bf6d3bcb02daf4994398c78db7b8fab22d09f193d7",
   "packages/hosting/src/read-build.ts":
-    "59345372a83d6f46481df0e9dc37172eacf6493d6def8992cd6cbdaad4174450",
+    "635435d2e0a1bbe1e26d71306ec3a90509d7d715d148e142ac83aea7bf229d59",
   "packages/tooling/src/configuration.ts":
     "fc8d0a967a20784941dd9ff50235ce0112087dc66803497100ad7110b6b889da",
   "packages/tooling/src/css-bundling.ts":
