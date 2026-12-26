@@ -305,6 +305,12 @@ describe("browser module resolution integration", () => {
       ]),
     );
 
+    for (const { resolution } of [developmentRecord, productionRecord]) {
+      for (const { filename, digest } of resolution.generatedSources) {
+        expect(resolution.capturedSources).toContainEqual({ filename, digest });
+      }
+    }
+
     const productionScripts = await Promise.all(
       [...production.files].filter(([path]) => path.endsWith(".js")).map(([, file]) => file.text()),
     );
