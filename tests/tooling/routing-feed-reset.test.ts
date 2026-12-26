@@ -64,13 +64,13 @@ async function verifyFeedReset(group: "continuation" | "terminal"): Promise<void
   }
 }
 
-test(
+test.concurrent(
   "cached feed projections preserve continuation and discard pre-reset values",
   () => verifyFeedReset("continuation"),
   90_000,
 );
 
-test(
+test.concurrent(
   "terminal feed projections clear errors on reset and retain their lifecycle",
   () => verifyFeedReset("terminal"),
   90_000,
