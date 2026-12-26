@@ -420,3 +420,79 @@ test("retiring one document head releases only its groups and permits same-root 
 
   expect(otherBlue.parentNode).toBeNull();
 });
+
+test("preparing the same CSS after failure and release installs fresh links", async () => {
+  const current = fixture();
+  const prepare = () => current.runtime.prepareInstalledHead(compositionIds.red, current.head);
+  const failed = prepare();
+  const first = current.link(styleIds.red, "r1");
+
+  current.failLoad(first);
+
+  await expect(failed).rejects.toMatchObject({ kind: "stylesheet-load" });
+
+  expect(first.parentNode).toBeNull();
+
+  const retry = prepare();
+  const shared = prepare();
+  const second = current.link(styleIds.red, "r1");
+
+  expect(second).not.toBe(first);
+
+  current.completeLoad(second);
+
+  (await retry).release();
+
+  expect(second.parentNode).toBe(current.head);
+
+  (await shared).release();
+
+  expect(second.parentNode).toBeNull();
+
+  const next = prepare();
+  const third = current.link(styleIds.red, "r1");
+
+  expect(third).not.toBe(second);
+
+  current.completeLoad(third);
+
+  (await next).release();
+
+  expect(current.links()).toStrictEqual([]);
+});
+
+test("preloading a stylesheet respects changes to authored link attributes", async () => {
+  const current = fixture();
+  const plan = compiledStylePlan();
+  const link = { rel: "stylesheet", title: "first" };
+  const revision = await current.runtime.prepareRevision(
+    { ...plan, assets: plan.assets.map((asset) => ({ ...asset, link })) },
+    current.head,
+  );
+
+  revision.publish();
+
+  const first = current.runtime.preloadEntry(entryIds.red, current.head);
+  const original = current.link(styleIds.red, "r1");
+
+  current.completeLoad(original);
+
+  const lease = await first;
+
+  link.title = "second";
+
+  const second = current.runtime.preloadEntry(entryIds.red, current.head);
+  const links = current.links();
+
+  expect(links.map((node) => node.title)).toStrictEqual(["first", "second"]);
+
+  current.completeLoad(links[1]!);
+
+  (await second).release();
+
+  expect(current.links()).toStrictEqual([original]);
+
+  lease.release();
+
+  expect(current.links()).toStrictEqual([]);
+});

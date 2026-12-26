@@ -219,6 +219,7 @@ interface EntryMountBinding {
   readonly documentCompositionId?: StyleCompositionId;
 }
 
+const physicalKeys = new WeakMap<readonly StyleId[], string>();
 const physicalGroups = new WeakMap<HTMLHeadElement, Map<string, PhysicalStyleGroup>>();
 const physicalHeads = new WeakMap<Document, Set<HTMLHeadElement>>();
 const entryMountBindings = new WeakMap<Function, EntryMountBinding>();
@@ -555,6 +556,11 @@ function groupFor(
 
   retireDisconnectedHeads(head.ownerDocument, head);
 
+  const key = physicalKeys.get(ids);
+  const existing = key === undefined ? undefined : physicalGroups.get(head)?.get(key);
+
+  if (existing && existing.status !== "failed" && existing.status !== "cancelled") return existing;
+
   const styles = ids.map((id) => {
     const asset = plan.assets.get(id);
 
@@ -563,7 +569,22 @@ function groupFor(
     return asset;
   });
 
-  return createPhysicalGroup(head, styles);
+  const group = createPhysicalGroup(head, styles);
+
+  // Each normalized plan owns fresh frozen vectors. Authored link options remain mutable.
+  if (
+    Object.isFrozen(ids) &&
+    styles.every(
+      (asset) =>
+        asset.link === undefined &&
+        typeof asset.id === "string" &&
+        typeof asset.href === "string" &&
+        typeof asset.revision === "string",
+    )
+  )
+    physicalKeys.set(ids, group.key);
+
+  return group;
 }
 
 function retainGroup(
