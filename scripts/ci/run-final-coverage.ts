@@ -40,7 +40,7 @@ import {
   writeCoverageGroup,
 } from "./coverage-group-artifacts.ts";
 import { browserCssCoverageReceiptNames } from "./browser-css-coverage-contract.ts";
-import { checkCoverage } from "./check-coverage.ts";
+import { createCoverageChecker } from "./check-coverage.ts";
 
 const repoPath = resolve(import.meta.dir, "../..");
 const launcherPath = resolve(repoPath, "scripts/ci/coverage-owner-launcher.ts");
@@ -1037,6 +1037,7 @@ async function main(): Promise<void> {
       throw new Error("Final coverage did not complete all four source owners");
     }
 
+    const checkCoverage = createCoverageChecker();
     const finalRun = await mergeCoverageRuns({
       repoPath,
       expectedSources,
