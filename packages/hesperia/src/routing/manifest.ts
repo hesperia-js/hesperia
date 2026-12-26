@@ -135,6 +135,43 @@ export function matchNotFound(manifest: RouteManifest, url: URL): RouteMatch | n
   return matchManifest(manifest, url, true);
 }
 
+function notFoundCandidates(root: RouteNode): RouteNode[] {
+  const candidates: RouteNode[] = [];
+
+  function visit(node: RouteNode): void {
+    if (node.files.notFound) candidates.push(node);
+
+    for (const child of node.children) visit(child);
+  }
+
+  visit(root);
+
+  return candidates.sort(compareRoutes);
+}
+
+function findChain(
+  node: RouteNode,
+  leaf: RouteNode,
+  path: RouteNode[],
+): readonly RouteNode[] | undefined {
+  path.push(node);
+
+  if (node === leaf) return Object.freeze(path);
+
+  // A shared node keeps the last path from the original depth-first traversal.
+  for (let index = node.children.length - 1; index >= 0; index--) {
+    const child = node.children[index]!;
+
+    if (child !== leaf && child.children.length === 0) continue;
+
+    const chain = findChain(child, leaf, path);
+
+    if (chain) return chain;
+  }
+
+  path.pop();
+}
+
 function matchManifest(manifest: RouteManifest, url: URL, notFound: boolean): RouteMatch | null {
   const parts = url.pathname.split("/");
 
@@ -150,26 +187,12 @@ function matchManifest(manifest: RouteManifest, url: URL, notFound: boolean): Ro
     return null;
   }
 
-  const ancestors = new Map<RouteNode, readonly RouteNode[]>();
-
-  const visit = (node: RouteNode, chain: readonly RouteNode[]) => {
-    const next = Object.freeze([...chain, node]);
-
-    ancestors.set(node, next);
-
-    for (const child of node.children) visit(child, next);
-  };
-
-  visit(manifest.root, []);
-
-  const candidates = notFound
-    ? [...ancestors.keys()].filter((node) => node.files.notFound).sort(compareRoutes)
-    : manifest.routes;
+  const candidates = notFound ? notFoundCandidates(manifest.root) : manifest.routes;
 
   for (const leaf of candidates) {
     const params = matchSegments(leaf.segments, decoded, 0, 0, {}, notFound);
 
-    if (params) return Object.freeze({ leaf, chain: ancestors.get(leaf)!, params });
+    if (params) return Object.freeze({ leaf, chain: findChain(manifest.root, leaf, [])!, params });
   }
 
   return null;
