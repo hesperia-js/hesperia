@@ -1574,6 +1574,7 @@ export function createChannelView<Opening, Incoming, Message, Result>(
     existing?: PassiveTransferClaim<Incoming, never, StreamStore<Incoming>>,
   ) => {
     readonly claim: PassiveTransferClaim<Incoming, never, StreamStore<Incoming>>;
+    readonly receiver: ScopedStreamSession<Incoming> | undefined;
     readonly target: ReturnType<typeof signal<StreamStore<Incoming> | undefined>>;
     readonly construction: ReturnType<
       typeof captureReactiveConstruction<StreamStore<Incoming> | undefined>
@@ -1686,7 +1687,11 @@ export function createChannelView<Opening, Incoming, Message, Result>(
       if (!passiveTarget)
         throw lifecycle("Only a prepared browser Channel can reserve a page value");
 
-      session();
+      const receiver = session();
+      const recheckReceiver = (): void => {
+        if (session() !== receiver)
+          throw lifecycle("The local Channel session changed during adoption");
+      };
 
       if (existing !== undefined && slot.pageClaim !== existing)
         throw lifecycle("The Channel page claim belongs to another operation");
@@ -1698,7 +1703,7 @@ export function createChannelView<Opening, Incoming, Message, Result>(
       const claim = existing ?? slot.binding.native.prepareAdoption(slot.key);
 
       try {
-        session();
+        recheckReceiver();
       } catch (cause) {
         if (existing === undefined) {
           try {
@@ -1725,10 +1730,11 @@ export function createChannelView<Opening, Incoming, Message, Result>(
 
       return Object.freeze({
         claim,
+        receiver,
         target: passiveTarget,
         construction,
         recheck() {
-          session();
+          recheckReceiver();
           if (slot.pageClaim !== claim) throw lifecycle("The Channel page claim has retired");
         },
       });
