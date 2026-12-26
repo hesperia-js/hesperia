@@ -17,8 +17,8 @@ afterEach(() => {
   for (const window of windows.splice(0)) window.close();
 });
 
-function fixture(): CssLifecycleFixture {
-  const created = createCssLifecycleFixture();
+function fixture(plan = compiledStylePlan()): CssLifecycleFixture {
+  const created = createCssLifecycleFixture(plan);
 
   windows.push(created.window);
 
@@ -96,6 +96,36 @@ test("shared prepared CSS stays inactive until mounted owners activate it", asyn
   installed.release();
 
   expect(link.parentNode).toBeNull();
+});
+
+test("each ordered CSS group enables only its own link for the same owner style", async () => {
+  const current = fixture({
+    ...compiledStylePlan(),
+    entries: [
+      { entryId: entryIds.red, closure: [styleIds.red, styleIds.blue] },
+      { entryId: entryIds.blue, closure: [styleIds.blue, styleIds.red] },
+    ],
+    compositions: [],
+  });
+  const first = current.makeComponent("first", ownerIds.red, entryIds.red);
+  const second = current.makeComponent("second", ownerIds.red, entryIds.blue);
+  const left = mount(container(current.document), first.definition, {});
+  const right = mount(container(current.document), second.definition, {});
+  const links = current.links();
+
+  for (const link of links) current.completeLoad(link);
+
+  await Promise.all([left.settled(), right.settled()]);
+
+  expect(links.map(current.mediaText)).toStrictEqual(["all", "not all", "not all", "all"]);
+
+  left.dispose();
+
+  expect(links.map(current.mediaText)).toStrictEqual(["not all", "not all", "not all", "all"]);
+
+  right.dispose();
+
+  expect(current.links()).toStrictEqual([]);
 });
 
 test("parent and child style references suspend once, resume, and release with their Owners", async () => {

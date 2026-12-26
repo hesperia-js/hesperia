@@ -146,7 +146,7 @@ interface PhysicalStyleGroup {
   readonly key: string;
   readonly styles: readonly StyleAsset[];
   readonly links: readonly HTMLLinkElement[];
-  readonly enabled: Map<StyleId, boolean>;
+  readonly linkStates: ReadonlyMap<StyleId, { readonly index: number; enabled: boolean }>;
   readonly activeRefs: Map<StyleId, number>;
   readonly selectedRoots: Map<Owner, RuntimeState>;
   readonly leases: Set<LeaseRecord>;
@@ -442,7 +442,7 @@ function createPhysicalGroup(
     key,
     styles: Object.freeze([...styles]),
     links: Object.freeze(links),
-    enabled: new Map(styles.map(({ id }) => [id, false])),
+    linkStates: new Map(styles.map(({ id }, index) => [id, { index, enabled: false }])),
     activeRefs: new Map(),
     selectedRoots: new Map(),
     leases: new Set(),
@@ -599,15 +599,15 @@ function releaseRecord(record: LeaseRecord): void {
 }
 
 function setLinkEnabled(group: PhysicalStyleGroup, style: StyleId, enabled: boolean): void {
-  const index = group.styles.findIndex((asset) => asset.id === style);
+  const state = group.linkStates.get(style);
 
-  if (index < 0) throw new RenderFault("style-vector", `Style ${style} is absent from its group`);
+  if (!state) throw new RenderFault("style-vector", `Style ${style} is absent from its group`);
 
-  if (group.enabled.get(style) === enabled) return;
+  if (state.enabled === enabled) return;
 
-  const link = group.links[index]!;
+  const link = group.links[state.index]!;
   const sheet = link.sheet;
-  const asset = group.styles[index]!;
+  const asset = group.styles[state.index]!;
 
   if (
     (!sheet && !asset.link?.disabled) ||
@@ -625,7 +625,7 @@ function setLinkEnabled(group: PhysicalStyleGroup, style: StyleId, enabled: bool
   if (sheet) sheet.media.mediaText = media;
   else link.media = media;
 
-  group.enabled.set(style, enabled);
+  state.enabled = enabled;
 }
 
 function changeActiveRefs(
@@ -637,7 +637,7 @@ function changeActiveRefs(
   for (const [style, amount] of refs) {
     if (amount === 0) continue;
 
-    if (!group.enabled.has(style))
+    if (!group.linkStates.has(style))
       throw new RenderFault(
         "style-vector",
         `Active owner requires style ${style} outside its vector`,
@@ -666,15 +666,13 @@ function refsForRoot(
   root: Owner,
   group: PhysicalStyleGroup,
 ): Map<StyleId, number> {
-  const available = new Set(group.styles.map(({ id }) => id));
-
   const refs = new Map<StyleId, number>();
 
   for (const binding of state.owners.values()) {
     if (!binding.active || !includesOwner(binding.owner, root)) continue;
 
     for (const id of binding.styles) {
-      if (!available.has(id)) {
+      if (!group.linkStates.has(id)) {
         throw new RenderFault(
           "style-vector",
           `Active Owner ${binding.ownerId} requires ${id}, absent from its prepared vector`,
@@ -1114,7 +1112,7 @@ function makeRevisionHandle(attempt: RevisionAttempt): PreparedStyleRevision {
         for (const { id } of group.styles) {
           const enabled = (group.activeRefs.get(id) ?? 0) > 0;
 
-          if (group.enabled.get(id) !== enabled) setLinkEnabled(group, id, enabled);
+          setLinkEnabled(group, id, enabled);
         }
       }
 
