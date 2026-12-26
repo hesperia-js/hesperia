@@ -441,6 +441,51 @@ function attachOptionalChainFacts(
 
 const authoredSourceByModule = new WeakMap<object, AuthoredModuleCapture>();
 
+function parseNormalizedSyntax(filename: string, code: string) {
+  return parseSync(filename, code, {
+    lang: "jsx",
+    astType: "js",
+    range: true,
+    sourceType: "module",
+  });
+}
+
+export function authoredMarkupRangeResolver(
+  analysis: ModuleAnalysis,
+): SvgSourceRangeResolver | undefined {
+  const captured = authoredSourceByModule.get(analysis.result.ir);
+  const normalized = analysis.normalized;
+
+  if (
+    !captured ||
+    !normalized ||
+    captured.normalized !== normalized ||
+    captured.normalizedCode !== normalized.code ||
+    captured.normalizedMap !== normalized.map ||
+    captured.mapOffset !== analysis.mapOffset ||
+    captured.sourceDigest !== analysis.authoredSourceDigest ||
+    captured.normalizedMapDigest === undefined
+  )
+    return undefined;
+
+  const encoding = checkedDataEncoding(normalized.map, true);
+
+  if (encoding === undefined || sha256(encoding) !== captured.normalizedMapDigest) return undefined;
+
+  const filename = analysis.result.ir.filename;
+  const parsed = parseNormalizedSyntax(filename, normalized.code);
+
+  if (parsed.errors.some((error) => error.severity !== "Warning")) return undefined;
+
+  return createSvgSourceRangeResolver(
+    filename,
+    captured.source,
+    normalized.code,
+    normalized.map,
+    parsed.program,
+  );
+}
+
 declare const preparedAnalysisBrand: unique symbol;
 
 /** @internal Opaque one-use emission state backed by a private WeakMap. */
@@ -727,12 +772,7 @@ function analyzeSource(
   const normalizedMapEncoding = compiling ? checkedDataEncoding(normalized.map, true) : undefined;
   const normalizedMapDigest =
     normalizedMapEncoding === undefined ? undefined : sha256(normalizedMapEncoding);
-  const parsed = parseSync(filename, normalized.code, {
-    lang: "jsx",
-    astType: "js",
-    range: true,
-    sourceType: "module",
-  });
+  const parsed = parseNormalizedSyntax(filename, normalized.code);
 
   diagnostics.push(
     ...oxcDiagnostics(parsed.errors).map((item) => mapDiagnostic(item, authoredOffset)),

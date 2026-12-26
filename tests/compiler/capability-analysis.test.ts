@@ -1987,6 +1987,31 @@ export default function Page() {
   const count = client.state(0);
   return <button on:click={() => count.update(value => value + 1)}>{count()}</button>;
 }`,
+    effect: `import * as client from "hesperia/client";
+export default function Page() {
+  const log = client.state("");
+  client.effect(() => {
+    log.update(value => value + "setup");
+    return () => log.update(value => value + "cleanup");
+  });
+  return <output>{log()}</output>;
+}`,
+    namedEffect: `import * as client from "hesperia/client";
+export default function Page() {
+  client.effect(function listen() {});
+  return <main />;
+}`,
+    retained: `import * as client from "hesperia/client";
+export default function Page() {
+  const count = client.state(0);
+  function retainedIncrement() {
+    [0].join();
+    function localSentinel() {}
+    count.update(value => value + 5);
+  }
+  const retainedHandler = retainedIncrement;
+  return <button on:click={retainedHandler}>{count()}</button>;
+}`,
     sibling: `${load}
 export default function Page() { return <button on:click={() => 1}>Click</button>; }`,
     direct:
@@ -2073,6 +2098,98 @@ export default function Page() { return <button on:click={() => loadPart()}>Clic
         expect(sources).toContain("(value) => value + 1");
         expect(new Set(callbacks.map((site) => site.siteId)).size).toBe(callbacks.length);
         expect(new Set(callbacks.map((site) => site.componentPreservation)).size).toBe(1);
+      }
+
+      if (name === "effect" || name === "namedEffect") {
+        const callback = name === "effect" ? "() => {" : "function listen()";
+        const roles = evidence.functionCreations
+          .filter(({ sourceSpan }) =>
+            reference?.normalizedSource
+              .slice(sourceSpan.start, sourceSpan.end)
+              .startsWith(callback),
+          )
+          .map((site) => site.role);
+
+        expect(roles.toSorted()).toStrictEqual(["component-inline", "rebind-result"]);
+        expect(new Set(ids).size).toBe(ids.length);
+
+        if (name === "effect") {
+          for (const prefix of [
+            "() => log.update",
+            '(value) => value + "setup"',
+            '(value) => value + "cleanup"',
+          ]) {
+            const nested = evidence.functionCreations.filter(({ sourceSpan }) =>
+              reference?.normalizedSource
+                .slice(sourceSpan.start, sourceSpan.end)
+                .startsWith(prefix),
+            );
+
+            expect(nested.map((site) => site.role).toSorted()).toStrictEqual([
+              "component-inline",
+              "rebind-result",
+            ]);
+          }
+        }
+      }
+
+      if (name === "retained") {
+        const helper = evidence.functionCreations.find((site) => site.role === "compatible-helper");
+        const nested = evidence.functionCreations.find(
+          (site) => site.placement === "post-declaration" && site.ownerKind === "owner-local",
+        );
+
+        if (!helper || !nested) throw new Error("Missing regenerated helper or local declaration");
+
+        const bytes = Buffer.from(evidence.factoryCode);
+        const start = helper.emittedFunctionSpan.start;
+        const end = nested.emittedOperationSpan.start;
+        const prefix = bytes.subarray(start, end).toString();
+        const owner = prefix
+          .slice(prefix.indexOf("{") + 1)
+          .trim()
+          .replace(/;$/u, "");
+        const parse = (text: string) =>
+          readFinalManagedFunctionCreations(
+            filename,
+            text,
+            evidence.factoryName,
+            evidence.factoryPortName,
+            evidence.functionCreations,
+            evidence.functionCreationManifests,
+          );
+
+        expect(owner).toContain("const " + nested.ownerName);
+        expect(owner).toContain("/owner");
+        expect(parse(evidence.factoryCode)?.creations.map((site) => site.siteId)).toStrictEqual(
+          ids,
+        );
+
+        const capture = bytes.subarray(end, nested.emittedOperationSpan.end).toString();
+
+        for (const replacement of [
+          owner.replace("/owner", "/other"),
+          owner.replace("read()", "read(1)"),
+          owner.replace("const ", "let "),
+          owner + ", extra = 0",
+          owner + "; sideEffect()",
+        ]) {
+          const changed = evidence.factoryCode.replace(owner, replacement);
+
+          expect(changed).not.toBe(evidence.factoryCode);
+          expect(parse(changed)).toBeUndefined();
+        }
+
+        const moved =
+          bytes.subarray(0, start).toString() +
+          prefix.slice(0, prefix.indexOf("{") + 1) +
+          capture +
+          ";" +
+          owner +
+          ";" +
+          bytes.subarray(nested.emittedOperationSpan.end).toString();
+
+        expect(parse(moved)).toBeUndefined();
       }
 
       expect(ids.length).toBeGreaterThan(0);

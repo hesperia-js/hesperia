@@ -11905,7 +11905,11 @@ function generateExpression(
           const argument = expression.arguments[0];
           const run =
             argument && argument.kind !== "spread"
-              ? generateExpression(argument, options)
+              ? generateArgument(
+                  argument,
+                  options,
+                  options.compatibleBinding ? "rebind-result" : "component-inline",
+                )
               : literal(null, expression.span, options.source);
 
           if (options.compatibleBinding) {
@@ -12374,6 +12378,7 @@ function generateExpression(
 function generateArgument(
   argument: CanonicalArgument,
   options: IndexedGeneratedOptions,
+  inlineRole: GeneratedFunctionCreationRole = options.functionCreationRole ?? "component-inline",
 ): GeneratedNode {
   if (argument.kind === "spread")
     return {
@@ -12389,7 +12394,7 @@ function generateArgument(
     isFunctionArgument && options.functionCreationComponentSource
       ? {
           ...options,
-          functionCreationRole: options.functionCreationRole ?? "component-inline",
+          functionCreationRole: inlineRole,
           functionCreationNameContext: { kind: "none" },
         }
       : options,
