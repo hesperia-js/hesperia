@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, watch, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { devProject, type ProjectServer } from "../../packages/tooling/src/server.ts";
-import type { BrowserBuild } from "../../packages/tooling/src/project.ts";
+import { prepareBuildLocal, type BrowserBuild } from "../../packages/tooling/src/project.ts";
 
 function deferred() {
   let resolve!: () => void;
@@ -328,3 +328,32 @@ test("CSS-only publication keeps previous hashed sheets available", async () => 
     await rm(root, { recursive: true, force: true });
   }
 }, 20_000);
+
+test("a superseded local development build stops before generating project files", async () => {
+  const parent = join(import.meta.dir, "../../.hesperia");
+
+  await mkdir(parent, { recursive: true });
+
+  const root = await mkdtemp(join(parent, "cancel-development-"));
+
+  try {
+    await mkdir(join(root, "src"));
+    await writeFile(
+      join(root, "app.tsx"),
+      "export default function App() { return <html><head></head><body></body></html>; }",
+    );
+
+    const controller = new AbortController();
+    const reason = new Error("superseded");
+    const revision = prepareBuildLocal(root, true, controller.signal);
+
+    controller.abort(reason);
+
+    const failure: unknown = await revision.catch((error: unknown) => error);
+
+    expect(failure).toBe(reason);
+    expect(await Bun.file(join(root, "hesperia.d.ts")).exists()).toBe(false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
