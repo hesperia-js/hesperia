@@ -477,7 +477,7 @@ test("direct TS collection preserves behavior and merges canonical hits with off
   let aggregateCaptureCount = 0;
   const finalAggregate = await mergeCoverageRuns({
     repoPath: root,
-    expectedSources: sourcePaths,
+    expectedSources: [...sourcePaths].reverse(),
     runs: originalRuns,
     capture: async ({ population, coverage }) => {
       aggregateCaptureCount += 1;
@@ -534,6 +534,15 @@ test("direct TS collection preserves behavior and merges canonical hits with off
     invalidCaptureCalls += 1;
     throw new Error("Invalid source runs reached aggregate capture");
   };
+
+  await expect(
+    mergeCoverageRuns({
+      repoPath: root,
+      expectedSources: [...sourcePaths, "packages/sample/src/../src/resolve.ts"],
+      runs: originalRuns,
+      capture: invalidCapture,
+    }),
+  ).rejects.toThrow("Coverage aggregate source inventory contains duplicates");
 
   let duplicateAggregateIdError: unknown;
   const duplicateAggregateIdRuns = [...originalRuns];
