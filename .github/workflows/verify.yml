@@ -167,13 +167,14 @@ jobs:
       - name: "Build workspace packages"
         run: "bun run build"
       - name: "Install browser engines and system dependencies"
-        if: "runner.os == 'Linux'"
+        if: "runner.os == 'Linux' && matrix.batch.suite != 'compiler' && matrix.batch.suite != 'ci'"
         timeout-minutes: 25
         run: "bash scripts/ci/install-playwright-linux.sh chromium firefox webkit"
       - name: "Install browser engines"
-        if: "runner.os == 'Windows'"
+        if: "runner.os == 'Windows' && matrix.batch.suite != 'compiler' && matrix.batch.suite != 'ci'"
         run: "node node_modules/playwright/cli.js install chromium firefox webkit"
       - uses: ./.github/actions/setup-chrome
+        if: "matrix.batch.suite != 'compiler' && matrix.batch.suite != 'ci'"
       - name: "Test compiler"
         if: "matrix.batch.suite == 'compiler'"
         run: "bun test --timeout=45000 tests/compiler --shard=${{ matrix.batch.index }}/${{ matrix.batch.count }} --timings=.github/test-timings.json"
