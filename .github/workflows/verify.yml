@@ -503,12 +503,14 @@ jobs:
       - uses: ./.github/actions/setup
       - name: "Build packages"
         run: "bun run build"
-      - name: "Install all browser engines"
+      - name: "Install the selected browser engine"
         if: "runner.os == 'Linux'"
-        run: "node node_modules/playwright/cli.js install --with-deps chromium firefox webkit"
-      - name: "Install all browser engines"
+        run: 'node node_modules/playwright/cli.js install --with-deps --only-shell "$GOLDEN_PROJECT"'
+        shell: bash
+      - name: "Install the selected browser engine"
         if: "runner.os == 'Windows'"
-        run: "node node_modules/playwright/cli.js install chromium firefox webkit"
+        run: 'node node_modules/playwright/cli.js install --only-shell "$GOLDEN_PROJECT"'
+        shell: bash
       - name: "Run every selected suite in the matrix browser"
         run: |
           mapfile -t suites < <(node -e 'for (const suite of JSON.parse(process.env.GOLDEN_SUITES_JSON)) console.log(suite)')
