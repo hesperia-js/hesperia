@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
-import { readonlyQueryParams } from "../../packages/hesperia/src/routing/query.ts";
+import {
+  createQueryParams,
+  readonlyQueryParams,
+} from "../../packages/hesperia/src/routing/query.ts";
 
 test("readonly query snapshots retain URL encoding, repeated entries, and destructurable read methods", () => {
   const query = readonlyQueryParams("name=Ana+Mar%C3%ADa&tag=one&tag=two&empty=");
@@ -44,4 +47,31 @@ test("readonly query snapshots retain URL encoding, repeated entries, and destru
     expect(() => Reflect.get(query, method)("tag", "bad")).toThrow("read-only");
 
   expect(getAll("tag")).toStrictEqual(["one", "two"]);
+});
+
+test("query serialization belongs to one immutable snapshot across updates", () => {
+  const { read, update } = createQueryParams(
+    "?tag=one%20two&tag=%2b&empty",
+    new AbortController().signal,
+  );
+  const first = read();
+  const { toString } = first;
+
+  expect(toString()).toBe("tag=one+two&tag=%2B&empty=");
+
+  update("tag=one+two&tag=%2B&empty=");
+
+  expect(read()).toBe(first);
+
+  update("tag=new");
+
+  expect(read().toString()).toBe("tag=new");
+
+  expect(toString()).toBe("tag=one+two&tag=%2B&empty=");
+
+  update("");
+
+  expect(read().toString()).toBe("");
+
+  expect(read().toString()).toBe("");
 });
