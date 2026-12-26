@@ -37,9 +37,13 @@ test("recovers aliases and preserves optional callback/value semantics", async (
       requiredUndefined: (() => void) | undefined;
       bind?: { read(): string };
     };
+    type Shared = Component.Props<Props<() => string>>;
     function Child(props: Component.Props<Props<() => string>>) {
       return <span>{props.requiredValue()}</span>;
     }
+    function First(one: Shared) { return <span>{one.requiredValue()}</span>; }
+    const Empty = () => null;
+    const Second = (two: Shared) => <span>{two.requiredValue()}</span>;
   `;
   const result = await analyze(source);
   const key = String(source.indexOf("props: Component"));
@@ -53,6 +57,13 @@ test("recovers aliases and preserves optional callback/value semantics", async (
     requiredUndefined: { kind: "value", optional: false },
     bind: { kind: "binding", optional: true },
   });
+
+  const first = String(source.indexOf("one: Shared"));
+  const second = String(source.indexOf("two: Shared"));
+
+  expect(Object.keys(result.byParameterStart)).toStrictEqual([key, first, second]);
+  expect(result.byParameterStart[first]?.props).toStrictEqual(result.byParameterStart[key]?.props);
+  expect(result.byParameterStart[second]?.props).toStrictEqual(result.byParameterStart[key]?.props);
 });
 
 test("handles destructured and contextually typed component parameters", async () => {
@@ -150,6 +161,9 @@ test("keeps constrained generic properties and rejects open index contracts", as
     function Open<P extends Record<string, unknown>>(props: Component.Props<P>) {
       return <span />;
     }
+    type Indexed = Component.Props<{ [key: string]: string }>;
+    function First(one: Indexed) { return null; }
+    function Second(two: Indexed) { return null; }
   `;
   const result = await analyze(source);
   const constrainedKey = String(source.indexOf("props: Component"));
@@ -158,7 +172,11 @@ test("keeps constrained generic properties and rejects open index contracts", as
     value: { kind: "value", optional: false },
   });
 
-  expect(result.diagnostics).toHaveLength(1);
+  expect(result.diagnostics.map((item) => item.span?.start)).toStrictEqual([
+    source.indexOf("props: Component", source.indexOf("function Open")),
+    source.indexOf("one: Indexed"),
+    source.indexOf("two: Indexed"),
+  ]);
 
   expect(result.diagnostics[0]?.code).toBe("HES-PROPS");
 
