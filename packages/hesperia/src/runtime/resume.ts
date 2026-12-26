@@ -23,6 +23,7 @@ import {
   type ComponentInstance,
 } from "./components.ts";
 import { bootstrapDataBindingRoot } from "../data/environment.ts";
+import { hasResumedQueryCalls } from "../data/query.ts";
 import {
   createPassiveQueryObservationCohort,
   discardPassiveQueryObservationCohort,
@@ -768,7 +769,7 @@ interface ClaimedScalarWrite {
 }
 
 interface ResumeClaim {
-  scalarActivation?: { writes: ClaimedScalarWrite[]; committed: boolean };
+  scalarActivation?: { writes: ClaimedScalarWrite[]; committed: boolean; query?: true };
   readonly progressive: boolean;
   readonly asyncBoundariesRequired: boolean;
   readonly errorBoundariesRequired: boolean;
@@ -1440,11 +1441,15 @@ function registerErrorBoundaryClaim(
   claim.errorBoundaries.set(identity, entry);
 }
 
-/** @internal Only ordinary, published Native claims accept receiver text during activation. */
+/** @internal Select a published Channel or an awaited route Query during activation. */
 export function pendingScalarActivation(owner: Owner): ResumeClaim["scalarActivation"] {
   const activation = claims.get(owner.context)?.scalarActivation;
 
-  return activation && hasPageChannelCalls(owner) ? activation : undefined;
+  if (!activation) return undefined;
+
+  return (activation.query ? hasResumedQueryCalls(owner) : hasPageChannelCalls(owner))
+    ? activation
+    : undefined;
 }
 
 /** @internal Defer behavior attachment until every required address has been claimed. */
@@ -3015,7 +3020,8 @@ function prepareResumeTreeCore(
 
   // A decoded native reference also populates logicalRanges. Only the component's
   // own layout roster proves that the Host selected this slot for the response.
-  const bufferedReceipts = route?.componentOutputs ? new Set<string>() : undefined;
+  const bufferedReceipts =
+    route?.componentOutputs && !route.progressive ? new Set<string>() : undefined;
 
   const registerComponents = (incoming: readonly ComponentResumeRecord[]): void => {
     createOwners(incoming);
@@ -3244,7 +3250,7 @@ function prepareResumeTreeCore(
       if (!owner) return claimFault("A rendered reference has no recorded originating owner");
       const component = slotComponent(owner, projection.slot);
 
-      if (route?.componentOutputs && projection.slot.startsWith("component:")) {
+      if (bufferedReceipts && projection.slot.startsWith("component:")) {
         const { inner, innerKey } = bufferedSlot(owner, projection.slot, component);
 
         if (inner) {
@@ -3359,8 +3365,7 @@ function prepareResumeTreeCore(
     claim.componentSlot = (owner, slot) => {
       const item = slotComponent(owner, slot);
 
-      if (!route?.componentOutputs || !slot.startsWith("component:"))
-        return claim.resume(item.identity);
+      if (!bufferedReceipts || !slot.startsWith("component:")) return claim.resume(item.identity);
 
       const { region, key, outer, innerKey, inner } = bufferedSlot(owner, slot, item);
 
@@ -3506,7 +3511,20 @@ function prepareResumeTreeCore(
             return claimFault("A structural item has conflicting actual rendered output identity");
 
           projectedOutputs.set(item.owner.identity, item.output);
-          claim.resume(item.owner.identity, descriptor);
+
+          if (route && structuralRestore && hasResumedQueryCalls(item.owner)) {
+            const component = components.get(item.owner.identity);
+
+            if (owners.get(item.owner.identity) !== item.owner || !component)
+              return claimFault("A required child occurrence is missing");
+
+            if (descriptor.componentId !== component.componentId)
+              return claimFault("The keyed child occurrence has a different component identity");
+
+            if (resuming.has(item.owner.identity))
+              return claimFault("A component resume continuation is recursive");
+          } else claim.resume(item.owner.identity, descriptor);
+
           const output = item.output;
 
           if (structuralRestore)
@@ -4533,7 +4551,12 @@ function prepareResumeTreeCore(
         if (route) activated = true;
 
         route?.beforeCommit?.();
-        if (route) prepareCandidateLogicalCellPublication(sourceCandidate, true)();
+
+        if (route) {
+          prepareCandidateLogicalCellPublication(sourceCandidate, true)();
+          claim.scalarActivation = { writes: pending, committed: false, query: true };
+        }
+
         resumeComponents(records);
         this.assertNoUnclaimedAsyncBoundaries();
         this.assertNoUnclaimedErrorBoundaries();
