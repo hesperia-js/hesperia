@@ -50,7 +50,9 @@ jobs:
       - name: "Record the checked out revision"
         id: revision
         shell: bash
-        run: 'printf "sha=%s\n" "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"'
+        run: |
+          sha=$(git rev-parse --verify HEAD)
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/setup
       - name: "Check repository branch name"
         if: "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
@@ -106,12 +108,8 @@ jobs:
           done
       - name: "Build workspace packages"
         run: "bun run build"
-      - name: "Check types"
-        run: "bun run typecheck"
-      - name: Lint
-        run: "bun run lint"
-      - name: "Check formatting"
-        run: "bun run fmt:check"
+      - name: "Check types, lint and formatting"
+        run: "bun run --parallel typecheck lint fmt:check"
       - name: "Check release version"
         if: inputs.release-pr
         run: "bun scripts/ci/check-release.ts"
@@ -514,21 +512,24 @@ jobs:
           package-manager-cache: false
       - name: "Record Node 24 scheduling profile"
         shell: bash
-        run: "printf 'HESPERIA_SCHEDULING_NODE_24_22_0_EXE=%s\\n' \"$(node -p 'process.execPath')\" >> \"$GITHUB_ENV\""
+        run: |
+          node -p '"HESPERIA_SCHEDULING_NODE_24_22_0_EXE=" + process.execPath' >> "$GITHUB_ENV"
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
           node-version: 26.10.0
           package-manager-cache: false
       - name: "Record Node 26.10 scheduling profile"
         shell: bash
-        run: "printf 'HESPERIA_SCHEDULING_NODE_26_10_0_EXE=%s\\n' \"$(node -p 'process.execPath')\" >> \"$GITHUB_ENV\""
+        run: |
+          node -p '"HESPERIA_SCHEDULING_NODE_26_10_0_EXE=" + process.execPath' >> "$GITHUB_ENV"
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
           node-version: 26.12.0
           package-manager-cache: false
       - name: "Record Node 26.12 scheduling profile"
         shell: bash
-        run: "printf 'HESPERIA_SCHEDULING_NODE_26_12_0_EXE=%s\\n' \"$(node -p 'process.execPath')\" >> \"$GITHUB_ENV\""
+        run: |
+          node -p '"HESPERIA_SCHEDULING_NODE_26_12_0_EXE=" + process.execPath' >> "$GITHUB_ENV"
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
           node-version: 22.23.2
@@ -553,7 +554,8 @@ jobs:
       - name: "Run installed and linked package behavior"
         shell: bash
         run: |
-          export HESPERIA_SCHEDULING_NODE_22_23_2_EXE="$(node -p 'process.execPath')"
+          HESPERIA_SCHEDULING_NODE_22_23_2_EXE=$(node -p 'process.execPath')
+          export HESPERIA_SCHEDULING_NODE_22_23_2_EXE
           bun test --timeout=60000 tests/package
         env:
           HESPERIA_RELEASE_CANDIDATE_DIR: ${{ format('{0}/.hesperia/release-candidate', github.workspace) }}
@@ -604,7 +606,7 @@ jobs:
     env:
       GOLDEN_PROJECT: ${{ matrix.project }}
       GOLDEN_SUITES_JSON: ${{ toJSON(matrix.suites) }}
-      HESPERIA_REQUIRE_CHROME_EXECUTABLE_PATH: "1"
+      HESPERIA_REQUIRE_CHROME_EXECUTABLE_PATH: ${{ matrix.project == 'chromium' && '1' || '0' }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -624,13 +626,17 @@ jobs:
         run: 'node node_modules/playwright/cli.js install "$GOLDEN_PROJECT"'
         shell: bash
       - uses: ./.github/actions/setup-chrome
+        if: "matrix.project == 'chromium'"
       - name: "Run every selected suite in the matrix browser"
         run: |
-          mapfile -t suites < <(node -e 'for (const suite of JSON.parse(process.env.GOLDEN_SUITES_JSON)) console.log(suite)')
-          if [ "${#suites[@]}" -eq 0 ]; then
-            echo "The golden plan returned no runnable suites" >&2
-            exit 1
-          fi
+          suites_text=$(node -e '
+            const suites = JSON.parse(process.env.GOLDEN_SUITES_JSON);
+            if (!Array.isArray(suites) || !suites.length || suites.some(suite =>
+              typeof suite !== "string" || !/^tests\/.+\.spec\.ts$/.test(suite) || /[\r\n\0]/.test(suite)
+            )) throw new Error("The golden plan returned an invalid suite list");
+            process.stdout.write(suites.join("\n"));
+          ')
+          mapfile -t suites <<< "$suites_text"
 
           if [ "$RUNNER_OS" = "Windows" ] && [ "$GOLDEN_PROJECT" = "firefox" ]; then
             export DEBUG=pw:protocol,pw:browser
