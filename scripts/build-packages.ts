@@ -385,7 +385,7 @@ export async function buildWorkspacePackages(workspaceRoot: string): Promise<voi
 
   console.log(`Building ${plan.length} publishable workspace packages in dependency order`);
 
-  for (const target of plan) {
+  async function build(target: PackageBuildTarget): Promise<void> {
     console.log(`Building ${target.name} (${target.directory})`);
 
     const process_ = Bun.spawn([process.execPath, "run", "--cwd", target.directory, "build"], {
@@ -402,6 +402,28 @@ export async function buildWorkspacePackages(workspaceRoot: string): Promise<voi
     console.log(
       `Validated ${target.exportTargets.length} dist export targets and ${target.binTargets.length} bin targets for ${target.name}`,
     );
+  }
+
+  const pending = new Set(plan);
+  const built = new Set<string>();
+
+  while (pending.size > 0) {
+    const batch = [...pending]
+      .filter((target) => target.workspaceDependencies.every((name) => built.has(name)))
+      .slice(0, 3);
+
+    if (batch.length === 0) throw new Error("No workspace package is ready to build");
+
+    const results = await Promise.allSettled(batch.map(build));
+
+    for (const result of results) {
+      if (result.status === "rejected") throw result.reason;
+    }
+
+    for (const target of batch) {
+      pending.delete(target);
+      built.add(target.name);
+    }
   }
 }
 
