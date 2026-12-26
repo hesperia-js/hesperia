@@ -47,7 +47,12 @@ After the first successful run, require the **Required** check from `CI` in the
 repository ruleset targeting `main` and `release/*`. Keep its bypass list empty.
 The reusable workflow also has an always-running result job. Both aggregate
 checks reject failed, cancelled, or unexpectedly skipped dependencies. A job
-may be skipped only when a successful scope decision explicitly excludes it.
+may be skipped on a passing run only when the scope decision excludes it.
+
+On ordinary pull requests, a failing selected behavior, coverage group, browser,
+package, or golden job stops its matrix siblings. Independent matrices continue.
+A PR can select full coverage and still stop early. Pushes, manual runs, release
+PRs and callers requesting full verification keep all matrix diagnostics.
 
 The check rejects incorrectly named branches at PR verification time. To also
 restrict branch creation, create a separate branch ruleset targeting all branches,
@@ -247,9 +252,12 @@ binds the capture to the immutable checkout SHA recorded by `checks`, plus
 SHA, including a merge commit when the workflow verifies one; the binding does
 not substitute the pull request's head SHA.
 
-Both matrices use `fail-fast: false`. A failed group retains its child logs and
+On ordinary PRs, aggregation waits for successful groups and both installed
+editors. Missing inputs skip aggregation and fail the verification gate. Other
+runs still attempt both aggregates for diagnostics. The two platform aggregates
+always run independently of each other. A failed group retains its child logs and
 available original failure evidence. It never writes a completed group manifest.
-After all producers finish, each OS aggregate downloads separate group bundles
+Each scheduled OS aggregate downloads separate group bundles
 and runs:
 
 ```sh

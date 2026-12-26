@@ -33,7 +33,10 @@ test("full coverage runs four independent groups per OS before platform and comb
     string,
     {
       needs?: string | string[];
-      strategy?: { "fail-fast": boolean; matrix: { platform: string[]; group?: string[] } };
+      strategy?: {
+        "fail-fast": boolean | string;
+        matrix: { platform: string[]; group?: string[] };
+      };
       steps: { uses?: string; with?: { ref?: string } }[];
     }
   >;
@@ -47,8 +50,6 @@ test("full coverage runs four independent groups per OS before platform and comb
     "browser-css",
     "native-editor",
   ]);
-
-  expect(groups.strategy?.["fail-fast"]).toBe(false);
 
   expect(jobs["coverage-platform"]!.needs).toContain("coverage-groups");
 
@@ -178,11 +179,10 @@ test("full coverage retains Saxe evidence after running the original group", () 
 
 test("selected behavior schedules every shard and one job for supporting checks per OS", () => {
   const job = workflow.jobs["source-quality"] as unknown as {
-    strategy: { "fail-fast": boolean; matrix: { platform: string[]; batch: string } };
+    strategy: { matrix: { platform: string[]; batch: string } };
     steps: { if?: string; run?: string }[];
   };
 
-  expect(job.strategy["fail-fast"]).toBe(false);
   expect(job.strategy.matrix.platform).toEqual(["ubuntu-24.04", "windows-2025"]);
   expect(job.strategy.matrix.batch).toBe("${{ fromJSON(needs.checks.outputs.batches) }}");
 
@@ -401,6 +401,62 @@ function verification(full: boolean, integrations: boolean, behavior = true) {
 function aggregate(jobs: ReturnType<typeof verification>) {
   return execute(resultScript, { RESULTS: JSON.stringify(jobs) });
 }
+
+test("only ordinary PRs stop sibling jobs after a failure", () => {
+  const jobs = workflow.jobs as unknown as Record<
+    string,
+    {
+      outputs?: { fail_fast: string };
+      strategy?: { "fail-fast": string | boolean };
+    }
+  >;
+  const expression = jobs
+    .checks!.outputs!.fail_fast.slice(4, -3)
+    .replace("inputs.release-pr", 'inputs["release-pr"]');
+  const evaluate = new Function("github", "inputs", `return (${expression});`);
+
+  for (const [event, full, release, enabled] of [
+    ["pull_request", false, false, true],
+    ["pull_request", true, false, false],
+    ["pull_request", false, true, false],
+    ["push", false, false, false],
+    ["workflow_dispatch", false, false, false],
+  ] as const) {
+    expect(evaluate({ event_name: event }, { full, "release-pr": release })).toBe(enabled);
+  }
+
+  for (const name of ["source-quality", "coverage-groups", "browser", "package", "golden"]) {
+    expect(jobs[name]!.strategy!["fail-fast"]).toBe(
+      "${{ needs.checks.outputs.fail_fast == 'true' }}",
+    );
+  }
+});
+
+test("PR aggregation needs every producer and missing inputs still fail the required gate", () => {
+  const job = workflow.jobs["coverage-platform"] as unknown as { if: string };
+  const expression = job.if.replace(/needs\.([\w-]+)/g, 'needs["$1"]');
+  const aggregateIf = new Function("needs", "always", `return (${expression});`);
+  const shouldRun = (jobs: ReturnType<typeof verification>, fast: boolean) => {
+    jobs.checks!.outputs!.fail_fast = String(fast);
+    return aggregateIf(jobs, () => true) as boolean;
+  };
+
+  expect(shouldRun(verification(true, true), true)).toBe(true);
+  expect(shouldRun(verification(false, true), true)).toBe(false);
+
+  for (const producer of ["coverage-groups", "vscode", "vscode-installed-linux"]) {
+    for (const result of ["failure", "cancelled", "skipped"] as const) {
+      const jobs = verification(true, true);
+
+      jobs[producer]!.result = result;
+      expect(shouldRun(jobs, false)).toBe(true);
+      expect(shouldRun(jobs, true)).toBe(false);
+      jobs["coverage-platform"]!.result = "skipped";
+      jobs["combined-coverage"]!.result = "skipped";
+      expect(aggregate(jobs).exitCode).not.toBe(0);
+    }
+  }
+});
 
 describe("verification result gate", () => {
   test("accepts successful full verification and explicitly excluded partial gates", () => {
