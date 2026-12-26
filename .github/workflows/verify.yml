@@ -36,6 +36,7 @@ jobs:
       hosting: ${{ steps.scope.outputs.hosting }}
       ci: ${{ steps.scope.outputs.ci }}
       full: ${{ steps.scope.outputs.full }}
+      fail_fast: ${{ github.event_name == 'pull_request' && !inputs.full && !inputs.release-pr }}
       behavior: ${{ steps.scope.outputs.full == 'true' || steps.scope.outputs.compiler == 'true' || steps.scope.outputs.runtime == 'true' || steps.scope.outputs.data == 'true' || steps.scope.outputs.tooling == 'true' || steps.scope.outputs.routing == 'true' || steps.scope.outputs.editor == 'true' || steps.scope.outputs.hosting == 'true' || steps.scope.outputs.ci == 'true' }}
       browser: ${{ steps.scope.outputs.browser }}
       package: ${{ steps.scope.outputs.package }}
@@ -151,7 +152,7 @@ jobs:
     env:
       HESPERIA_REQUIRE_CHROME_EXECUTABLE_PATH: "1"
     strategy:
-      fail-fast: false
+      fail-fast: ${{ needs.checks.outputs.fail_fast == 'true' }}
       matrix:
         platform:
           - ubuntu-24.04
@@ -231,7 +232,7 @@ jobs:
     runs-on: ${{ matrix.platform }}
     timeout-minutes: 60
     strategy:
-      fail-fast: false
+      fail-fast: ${{ needs.checks.outputs.fail_fast == 'true' }}
       matrix:
         platform:
           - ubuntu-24.04
@@ -345,7 +346,11 @@ jobs:
       - coverage-groups
       - vscode
       - vscode-installed-linux
-    if: "always() && needs.checks.result == 'success' && needs.checks.outputs.full == 'true'"
+    if: >-
+      always() && needs.checks.result == 'success' && needs.checks.outputs.full == 'true' &&
+      (needs.checks.outputs.fail_fast != 'true' ||
+        (needs.coverage-groups.result == 'success' && needs.vscode.result == 'success' &&
+          needs.vscode-installed-linux.result == 'success'))
     runs-on: ${{ matrix.platform }}
     timeout-minutes: 60
     strategy:
@@ -441,7 +446,7 @@ jobs:
     env:
       HESPERIA_REQUIRE_CHROME_EXECUTABLE_PATH: "1"
     strategy:
-      fail-fast: false
+      fail-fast: ${{ needs.checks.outputs.fail_fast == 'true' }}
       matrix:
         platform:
           - ubuntu-24.04
@@ -484,7 +489,7 @@ jobs:
     env:
       HESPERIA_REQUIRE_CHROME_EXECUTABLE_PATH: "1"
     strategy:
-      fail-fast: false
+      fail-fast: ${{ needs.checks.outputs.fail_fast == 'true' }}
       matrix:
         platform:
           - ubuntu-24.04
@@ -598,7 +603,7 @@ jobs:
       - golden-plan
     runs-on: ${{ matrix.platform }}
     strategy:
-      fail-fast: false
+      fail-fast: ${{ needs.checks.outputs.fail_fast == 'true' }}
       matrix: ${{ fromJSON(needs.golden-plan.outputs.matrix) }}
     env:
       GOLDEN_PROJECT: ${{ matrix.project }}
