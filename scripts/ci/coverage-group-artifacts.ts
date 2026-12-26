@@ -1,5 +1,15 @@
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  readdirSync,
+  writeFileSync,
+} from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { CoverageFamilyId } from "./coverage-collector.ts";
 
@@ -49,8 +59,21 @@ export function coverageExecution(): CoverageExecution {
   return { revision, runId, attempt };
 }
 
-function sha256(path: string): string {
-  return createHash("sha256").update(readFileSync(path)).digest("hex");
+function sha256(path: string, buffer: Buffer): string {
+  const hash = createHash("sha256");
+  const file = openSync(path, "r");
+
+  try {
+    for (;;) {
+      const length = readSync(file, buffer, 0, buffer.length, null);
+
+      if (length === 0) return hash.digest("hex");
+
+      hash.update(buffer.subarray(0, length));
+    }
+  } finally {
+    closeSync(file);
+  }
 }
 
 function runRelativeDirectory(family: CoverageFamilyId, runId: string): string {
@@ -99,8 +122,9 @@ export function writeCoverageGroup(options: {
     throw new Error("Coverage group has an unsupported family");
   }
 
+  const buffer = Buffer.allocUnsafe(64 * 1024);
   const files = Object.fromEntries(
-    filesIn(expected).map((name) => [name, sha256(join(expected, name))]),
+    filesIn(expected).map((name) => [name, sha256(join(expected, name), buffer)]),
   );
 
   mkdirSync(options.bundlePath);
@@ -117,7 +141,7 @@ export function writeCoverageGroup(options: {
   options.captureSupport(supportPath);
 
   const supportFiles = Object.fromEntries(
-    filesIn(supportPath).map((name) => [name, sha256(join(supportPath, name))]),
+    filesIn(supportPath).map((name) => [name, sha256(join(supportPath, name), buffer)]),
   );
 
   cpSync(supportPath, join(options.bundlePath, "evidence", supportDirectory), {
@@ -181,6 +205,7 @@ export function readCoverageGroups(options: {
     throw new Error("Coverage aggregate requires exactly four original group bundles");
   }
 
+  const buffer = Buffer.allocUnsafe(64 * 1024);
   const seenFamilies = new Set<string>();
   const seenRunIds = new Set<string>();
   const admitted = bundles.map((bundle) => {
@@ -250,7 +275,7 @@ export function readCoverageGroups(options: {
         if (
           !expectedSha256 ||
           !/^[a-f0-9]{64}$/u.test(expectedSha256) ||
-          sha256(join(evidence, name)) !== expectedSha256
+          sha256(join(evidence, name), buffer) !== expectedSha256
         ) {
           throw new Error(`Coverage group original evidence changed: ${name}`);
         }
