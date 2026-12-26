@@ -1,41 +1,60 @@
 import { expect, test } from "bun:test";
 import { EditorProject } from "../../packages/language-server/src/project.ts";
 
-test("native event completion works in unfinished attributes and replaces only the event name", async () => {
-  for (const markup of ["<button on:| />", "<button on:|", "<button on:dr|agend />"]) {
-    const authored = `const emoji = "🐈";\r\nexport const App = () => ${markup}`;
-    const offset = authored.indexOf("|");
-    const source = authored.replace("|", "");
-    const project = await EditorProject.create([{ filename: "events.tsx", source }]);
+async function completionsFor<T>(cases: readonly T[], author: (entry: T) => string) {
+  const requests = cases.map((entry, index) => {
+    const authored = author(entry);
+    return {
+      entry,
+      filename: `events-${index}.tsx`,
+      offset: authored.indexOf("|"),
+      source: authored.replace("|", ""),
+    };
+  });
+  const project = await EditorProject.create(requests);
 
-    try {
-      const items = await project.completions("events.tsx", offset);
-      const drag = items.find((item) => item.label === "dragstart");
-
-      expect(drag).toBeDefined();
-
-      expect(items.some((item) => item.label === "dragStart")).toBe(false);
-
-      expect(drag?.insertText).toBe("dragstart");
-
-      expect(drag?.replacement).toStrictEqual({
-        start: source.indexOf("on:") + 3,
-        end: source.indexOf("on:") + 3 + (markup.includes("dr|agend") ? 7 : 0),
-      });
-
-      if (markup.includes("dr|"))
-        expect(items.every((item) => item.label.startsWith("dr"))).toBe(true);
-      else
-        for (const event of ["click", "dragend", "mouseenter", "mouseleave", "keydown"])
-          expect(items.some((item) => item.label === event)).toBe(true);
-    } finally {
-      await project.dispose();
+  try {
+    const replies = [];
+    for (const { entry, filename, offset, source } of requests) {
+      replies.push({ entry, source, items: await project.completions(filename, offset) });
     }
+    return replies;
+  } finally {
+    await project.dispose();
+  }
+}
+
+test("native event completion works in unfinished attributes and replaces only the event name", async () => {
+  const cases = ["<button on:| />", "<button on:|", "<button on:dr|agend />"];
+  const replies = await completionsFor(
+    cases,
+    (markup) => `const emoji = "🐈";\r\nexport const App = () => ${markup}`,
+  );
+
+  for (const { entry: markup, source, items } of replies) {
+    const drag = items.find((item) => item.label === "dragstart");
+
+    expect(drag).toBeDefined();
+
+    expect(items.some((item) => item.label === "dragStart")).toBe(false);
+
+    expect(drag?.insertText).toBe("dragstart");
+
+    expect(drag?.replacement).toStrictEqual({
+      start: source.indexOf("on:") + 3,
+      end: source.indexOf("on:") + 3 + (markup.includes("dr|agend") ? 7 : 0),
+    });
+
+    if (markup.includes("dr|"))
+      expect(items.every((item) => item.label.startsWith("dr"))).toBe(true);
+    else
+      for (const event of ["click", "dragend", "mouseenter", "mouseleave", "keydown"])
+        expect(items.some((item) => item.label === event)).toBe(true);
   }
 });
 
 test("event completion uses the matching DOM event map for complete and unfinished JSX", async () => {
-  for (const [markup, event] of [
+  const cases = [
     ["<button on:| />", "htmlEvent"],
     ["<svg><circle on:| /></svg>", "svgEvent"],
     ["<math><mi on:| /></math>", "mathEvent"],
@@ -47,51 +66,39 @@ test("event completion uses the matching DOM event map for complete and unfinish
     ["<button on:html| />", "htmlEvent"],
     ["<svg><circle on:svg| /></svg>", "svgEvent"],
     ["<math><mi on:math| /></math>", "mathEvent"],
-  ] as const) {
-    const authored = `declare global {
+  ] as const;
+  const replies = await completionsFor(
+    cases,
+    ([markup]) => `declare global {
       interface HTMLElementEventMap { htmlEvent: MouseEvent }
       interface SVGElementEventMap { svgEvent: MouseEvent }
       interface MathMLElementEventMap { mathEvent: MouseEvent }
     }
-    export const App = () => ${markup}`;
-    const project = await EditorProject.create([
-      { filename: "events.tsx", source: authored.replace("|", "") },
-    ]);
+    export const App = () => ${markup}`,
+  );
 
-    try {
-      const items = await project.completions("events.tsx", authored.indexOf("|"));
+  for (const {
+    entry: [, event],
+    items,
+  } of replies) {
+    expect(items.find((item) => item.label === event)?.detail).toContain("MouseEvent");
 
-      expect(items.find((item) => item.label === event)?.detail).toContain("MouseEvent");
-
-      for (const other of ["htmlEvent", "svgEvent", "mathEvent"].filter((name) => name !== event))
-        expect(items.some((item) => item.label === other)).toBe(false);
-    } finally {
-      await project.dispose();
-    }
+    for (const other of ["htmlEvent", "svgEvent", "mathEvent"].filter((name) => name !== event))
+      expect(items.some((item) => item.label === other)).toBe(false);
   }
 }, 45000);
 
 test("native event completion stays out of expressions, strings, comments and components", async () => {
-  for (const source of [
+  const cases = [
     'export const text = "on:|";',
     'export const App = () => <button title="on:|" />;',
     'export const App = () => <button>{"on:|"}</button>;',
     "export const App = () => <button data-on:dr| />;",
     "export const App = () => <Child on:| />;",
     "// on:|\nexport const value = 1;",
-  ]) {
-    const project = await EditorProject.create([
-      { filename: "events.tsx", source: source.replace("|", "") },
-    ]);
-
-    try {
-      expect(
-        (await project.completions("events.tsx", source.indexOf("|"))).some(
-          (item) => item.label === "dragstart",
-        ),
-      ).toBe(false);
-    } finally {
-      await project.dispose();
-    }
+  ];
+  const replies = await completionsFor(cases, (source) => source);
+  for (const { items } of replies) {
+    expect(items.some((item) => item.label === "dragstart")).toBe(false);
   }
 }, 45000);
