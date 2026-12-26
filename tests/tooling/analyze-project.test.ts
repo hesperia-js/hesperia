@@ -1734,6 +1734,11 @@ test("referenced declarations require a browser body", async () => {
           name: "missing",
           projectDeclarations: [
             { id, code: `declare module "${id}" { export const value: number; }`, origin },
+            {
+              id: "hesperia:plugin/missing/unused",
+              code: 'declare module "hesperia:plugin/missing/unused" { export const unused: number; }',
+              origin,
+            },
           ],
 
           analyzeProject: () => ({}),
@@ -1742,12 +1747,12 @@ test("referenced declarations require a browser body", async () => {
     },
   );
 
-  expect(
-    prepared.diagnostics.some(
-      (item) =>
-        item.code === "HES-PLUGIN" && item.message.includes("did not return browser module"),
-    ),
-  ).toBe(true);
+  const missing = prepared.diagnostics.filter(
+    (item) => item.code === "HES-PLUGIN" && item.message.includes("did not return browser module"),
+  );
+
+  expect(missing).toHaveLength(1);
+  expect(missing[0]?.message).toContain(id);
 });
 
 test("a configured analysis hook is cancelled with its project-worker operation", async () => {
