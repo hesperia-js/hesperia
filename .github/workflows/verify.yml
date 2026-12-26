@@ -26,6 +26,7 @@ jobs:
     timeout-minutes: 20
     outputs:
       revision: ${{ steps.revision.outputs.sha }}
+      batches: ${{ steps.paths.outputs.batches }}
       compiler: ${{ steps.scope.outputs.compiler }}
       runtime: ${{ steps.scope.outputs.runtime }}
       data: ${{ steps.scope.outputs.data }}
@@ -142,7 +143,7 @@ jobs:
           include-hidden-files: true
           retention-days: 14
   source-quality:
-    name: "Selected behavior (${{ matrix.platform }})"
+    name: "Selected behavior (${{ matrix.platform }}, ${{ matrix.batch.suite }} ${{ matrix.batch.index }}/${{ matrix.batch.count }})"
     needs: checks
     if: "needs.checks.outputs.behavior == 'true' && needs.checks.outputs.full == 'false'"
     runs-on: ${{ matrix.platform }}
@@ -155,10 +156,11 @@ jobs:
         platform:
           - ubuntu-24.04
           - windows-2025
+        batch: ${{ fromJSON(needs.checks.outputs.batches) }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ needs.checks.outputs.revision }}
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup
@@ -173,25 +175,25 @@ jobs:
         run: "node node_modules/playwright/cli.js install chromium firefox webkit"
       - uses: ./.github/actions/setup-chrome
       - name: "Test compiler"
-        if: "needs.checks.outputs.full == 'false' && needs.checks.outputs.compiler == 'true'"
-        run: "bun test --timeout=45000 tests/compiler"
+        if: "matrix.batch.suite == 'compiler'"
+        run: "bun test --timeout=45000 tests/compiler --shard=${{ matrix.batch.index }}/${{ matrix.batch.count }} --timings=.github/test-timings.json"
       - name: "Test runtime"
-        if: "needs.checks.outputs.full == 'false' && needs.checks.outputs.runtime == 'true'"
+        if: "matrix.batch.suite == 'other' && needs.checks.outputs.runtime == 'true'"
         run: "bun test --timeout=45000 tests/runtime"
       - name: "Test data"
-        if: "needs.checks.outputs.full == 'false' && needs.checks.outputs.data == 'true'"
+        if: "matrix.batch.suite == 'other' && needs.checks.outputs.data == 'true'"
         run: "bun test --timeout=45000 tests/data"
       - name: "Test tooling"
-        if: "needs.checks.outputs.full == 'false' && needs.checks.outputs.tooling == 'true'"
-        run: "bun test --timeout=45000 tests/tooling"
+        if: "matrix.batch.suite == 'tooling'"
+        run: "bun test --timeout=45000 tests/tooling --shard=${{ matrix.batch.index }}/${{ matrix.batch.count }} --timings=.github/test-timings.json"
       - name: "Test public source swaps"
-        if: "needs.checks.outputs.full == 'false' && needs.checks.outputs.tooling == 'true'"
+        if: "matrix.batch.suite == 'other' && needs.checks.outputs.tooling == 'true'"
         run: "bun test --isolate --timeout=45000 ./tests/tooling/fixtures/q10-public-source-swap.fixture.ts"
       - name: "Check Saxe supported-mode coverage"
-        if: "needs.checks.outputs.full == 'false' && needs.checks.outputs.tooling == 'true'"
+        if: "matrix.batch.suite == 'other' && needs.checks.outputs.tooling == 'true'"
         run: "bun run scripts/ci/check-saxe-integration-coverage.ts --capture"
       - name: "Retain Saxe coverage evidence"
-        if: "always() && needs.checks.outputs.full == 'false' && needs.checks.outputs.tooling == 'true'"
+        if: "always() && matrix.batch.suite == 'other' && needs.checks.outputs.tooling == 'true'"
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: "hesperia-saxe-coverage-${{ matrix.platform }}-${{ github.run_attempt }}"
@@ -202,22 +204,22 @@ jobs:
             .hesperia/coverage/runs/
           retention-days: 14
       - name: "Test routing"
-        if: "needs.checks.outputs.full == 'false' && needs.checks.outputs.routing == 'true'"
+        if: "matrix.batch.suite == 'other' && needs.checks.outputs.routing == 'true'"
         run: "bun test --timeout=45000 tests/routing"
       - name: "Test editor"
-        if: "needs.checks.outputs.full == 'false' && needs.checks.outputs.editor == 'true'"
+        if: "matrix.batch.suite == 'other' && needs.checks.outputs.editor == 'true'"
         run: "bun test --timeout=45000 tests/editor"
       - name: "Test hosting"
-        if: "needs.checks.outputs.full == 'false' && needs.checks.outputs.hosting == 'true'"
+        if: "matrix.batch.suite == 'other' && needs.checks.outputs.hosting == 'true'"
         run: "bun test --timeout=45000 tests/hosting"
       - name: "Test ci"
-        if: "needs.checks.outputs.full == 'false' && needs.checks.outputs.ci == 'true'"
-        run: "bun test --timeout=45000 tests/ci"
+        if: "matrix.batch.suite == 'ci'"
+        run: "bun test --timeout=45000 tests/ci --shard=${{ matrix.batch.index }}/${{ matrix.batch.count }} --timings=.github/test-timings.json"
       - name: "Retain browser failure diagnostics"
         if: "failure()"
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: "hesperia-browser-diagnostics-${{ matrix.platform }}-${{ github.run_attempt }}"
+          name: "hesperia-browser-diagnostics-${{ matrix.platform }}-${{ matrix.batch.suite }}-${{ matrix.batch.index }}-${{ github.run_attempt }}"
           if-no-files-found: ignore
           include-hidden-files: true
           path: .hesperia/browser-diagnostics/
