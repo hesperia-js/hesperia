@@ -767,6 +767,12 @@ type DevelopmentTransportDirection = "parent" | "worker";
 type DevelopmentTransportSend = (message: unknown) => void;
 type DevelopmentTransportReceive = () => Promise<unknown | undefined>;
 
+class MissingDevelopmentBodyHeader extends TypeError {
+  constructor() {
+    super("development IPC body header must be a record");
+  }
+}
+
 function developmentTransportRowKey(
   direction: DevelopmentTransportDirection,
   frameId: number,
@@ -1097,6 +1103,9 @@ export async function readDevelopmentWorkerIpcFrame(
 
   for (let expectedBodyId = 0; expectedBodyId < bodyCount; expectedBodyId++) {
     const bodyStart = await receive();
+
+    if (bodyStart === undefined && expectedBodyId === 0) throw new MissingDevelopmentBodyHeader();
+
     if (isRecord(bodyStart) && bodyStart.kind === "development-worker-wire-body-reference-v1") {
       const referenceFields = workerFrameFields(
         bodyStart,
@@ -5353,6 +5362,7 @@ export async function runDevelopmentProjectWorker(
   let inputEnded = false;
   let cancelSent = false;
   let cancelledAfterWatches: number | undefined;
+  let cancelledBeforeFirstBody: number | undefined;
   let acknowledgedWatches = 0;
   let cancelTask: Promise<void> | undefined;
   let managedBrowserFinalizationPending = false;
@@ -5496,17 +5506,22 @@ export async function runDevelopmentProjectWorker(
     const error = signal?.reason ?? new Error("Development project worker operation was cancelled");
     transportAbortController.abort(error);
     try {
-      const pending =
+      const ownerAbort =
         signal?.aborted === true &&
         !childExited &&
         !child.killed &&
         child.exitCode === null &&
-        child.signalCode === null &&
-        ipc.frameStateAfter(acknowledgedWatches) === "pending";
+        child.signalCode === null;
+      const betweenFrames = ownerAbort && ipc.frameStateAfter(acknowledgedWatches) === "pending";
+      const firstBodyPending =
+        ownerAbort &&
+        nextWorkerFrameId === acknowledgedWatches &&
+        ipc.frameStateAfter(acknowledgedWatches + 1) === "pending";
 
       child.kill();
 
-      if (pending) cancelledAfterWatches = acknowledgedWatches;
+      if (betweenFrames) cancelledAfterWatches = acknowledgedWatches;
+      if (firstBodyPending) cancelledBeforeFirstBody = acknowledgedWatches + 1;
     } catch (killError) {
       retirementFailures.push(killError);
     }
@@ -5897,7 +5912,20 @@ export async function runDevelopmentProjectWorker(
 
     if (signal?.aborted) cancel();
 
-    let frame = await readWorkerFrame();
+    let frame = await readWorkerFrame().catch(async (error: unknown) => {
+      if (
+        error instanceof MissingDevelopmentBodyHeader &&
+        cancelledBeforeFirstBody === nextWorkerFrameId + 1 &&
+        signal?.aborted &&
+        ipc.frameStateAfter(cancelledBeforeFirstBody) === "closed"
+      ) {
+        await exit;
+
+        if (child.killed && child.signalCode === "SIGTERM") throw signal.reason;
+      }
+
+      throw error;
+    });
 
     if (frame === undefined) {
       if (
