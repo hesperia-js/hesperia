@@ -347,11 +347,20 @@ export class ModuleResolver {
 
     copyMap(this.#manifestLookups, fork.#manifestLookups);
 
-    const deferredSpecifiers = [...generatedImports.keys()];
+    // Match every NUL-delimited suffix, including virtual IDs containing a NUL.
+    const isDeferred = (key: string) => {
+      for (let index = key.indexOf("\0"); index !== -1; index = key.indexOf("\0", index + 1)) {
+        if (generatedImports.has(key.slice(index + 1))) return true;
+      }
+
+      return false;
+    };
 
     const copyUnaffectedRequests = <T>(source: ReadonlyMap<string, T>, target: Map<string, T>) => {
+      if (generatedImports.size === 0) return copyMap(source, target);
+
       for (const [cacheKey, value] of source) {
-        if (deferredSpecifiers.some((specifier) => cacheKey.endsWith(`\0${specifier}`))) continue;
+        if (isDeferred(cacheKey)) continue;
 
         target.set(cacheKey, value);
       }
