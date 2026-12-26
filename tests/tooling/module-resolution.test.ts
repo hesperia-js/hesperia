@@ -224,6 +224,16 @@ describe("browser module resolution integration", () => {
 
     expect(productionRecord.resolution.mode).toBe("production");
 
+    for (const record of [developmentRecord, productionRecord]) {
+      for (const generated of record.resolution.generatedSources) {
+        expect(record.resolution.capturedSources).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ filename: generated.filename, digest: generated.digest }),
+          ]),
+        );
+      }
+    }
+
     expect(productionRecord.resolution.runtimeKeyRegistry).toStrictEqual(
       developmentRecord.resolution.runtimeKeyRegistry,
     );
