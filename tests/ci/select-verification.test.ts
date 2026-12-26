@@ -368,7 +368,17 @@ test.each([
 ])("the complete repository selects a partial scope for $path", async (entry) => {
   await withRepo(async (repo) => {
     const workspace = resolve(import.meta.dir, "../..");
-    git(repo, "clone", "--quiet", "--shared", "--no-checkout", workspace, ".");
+    git(
+      repo,
+      "clone",
+      "--quiet",
+      "--no-local",
+      "--depth=1",
+      "--no-tags",
+      "--no-checkout",
+      workspace,
+      ".",
+    );
     git(repo, "checkout", "--quiet", "--detach", git(workspace, "rev-parse", "HEAD"));
     const base = git(repo, "rev-parse", "HEAD");
     const source = await readFile(join(repo, entry.path), "utf8");
