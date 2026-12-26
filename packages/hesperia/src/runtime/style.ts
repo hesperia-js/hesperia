@@ -814,7 +814,12 @@ function activateGroup(state: RuntimeState, group: PhysicalStyleGroup, rootOwner
     );
   }
 
-  const refs = refsForRoot(state, rootOwner, group);
+  const refs =
+    rootOwner.state === "building" &&
+    rootOwner.children.length === 0 &&
+    !state.owners.get(rootOwner)?.active
+      ? new Map<StyleId, number>()
+      : refsForRoot(state, rootOwner, group);
 
   const current = state.selections.get(rootOwner);
 
