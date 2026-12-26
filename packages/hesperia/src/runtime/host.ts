@@ -8019,6 +8019,10 @@ const channelRowsByCandidate = new WeakMap<
   WeakMap<object, ReadonlyMap<string, PageChannelCall>>
 >();
 
+function channelAddressId(graph: number, reference: string, key: string): string {
+  return JSON.stringify([graph, reference, key]);
+}
+
 function channelRows(sidecar: object): ChannelAddress[] {
   const image = readOwnResumeField(sidecar, "image").value;
   const fields = readOwnResumeField(sidecar, "channels");
@@ -8036,6 +8040,7 @@ function channelRows(sidecar: object): ChannelAddress[] {
 
   const graphs = readDenseOrdinaryResumeArray(readOwnResumeField(image, "graphs").value, "graphs");
   const slots = new Map<string, { graph: number; key: string; reference: string }>();
+  const addresses = new Set<string>();
 
   for (const item of readDenseOrdinaryResumeArray(streams.value, "scoped Streams")) {
     if (!item || typeof item !== "object" || Array.isArray(item))
@@ -8066,6 +8071,12 @@ function channelRows(sidecar: object): ChannelAddress[] {
     if (typeof key !== "string" || !key || typeof reference !== "string" || !reference)
       throw new RenderFault("resume-source", "Missing the original Channel binding or key");
 
+    const id = channelAddressId(graph, reference, key);
+
+    if (addresses.has(id))
+      throw new RenderFault("resume-source", "A Channel address has two native Store slots");
+
+    addresses.add(id);
     slots.set(slot, { graph, key, reference });
   }
 
@@ -10411,7 +10422,9 @@ type RequiredChannelRow = {
   readonly opening: ResumeValue;
 };
 
-type PageStreamBindings = NonNullable<RequiredAdoptionOptions["streamBindings"]>[number][];
+type PageStreamBindings = (NonNullable<RequiredAdoptionOptions["streamBindings"]>[number] & {
+  readonly graph: Graph;
+})[];
 
 function channelBindingReference(graph: Graph, memberName: string): string {
   const use = readActualGraphConstruction(graph)?.checkedUse;
@@ -10442,9 +10455,15 @@ function retainPageBinding(entries: PageStreamBindings, channel: ActualChannelPr
   const reference = channelBindingReference(channel.graph, channel.memberName);
   const current = entries.find((item) => item.binding === channel.binding);
 
-  if (!current) entries.push({ binding: channel.binding, reference });
-  else if (current.reference !== reference)
-    throw new RenderFault("resume-source", "One Channel binding has two references");
+  if (current) {
+    if (current.graph !== channel.graph || current.reference !== reference)
+      throw new RenderFault("resume-source", "One Channel binding has two addresses");
+  } else {
+    if (entries.some((item) => item.graph === channel.graph && item.reference === reference))
+      throw new RenderFault("resume-source", "One checked Channel member has two bindings");
+
+    entries.push({ graph: channel.graph, binding: channel.binding, reference });
+  }
 
   return reference;
 }
@@ -11656,7 +11675,7 @@ async function prepareRequiredTransferResumeAdoptionCore(
     const channelRoots: { owner: Owner; use: ResumeSourceUse; value: object }[] = [];
     const channelClaims = new Map<
       string,
-      ReturnType<ActualChannelPreparation["preparePageAdoption"]>["claim"]
+      ReturnType<ActualChannelPreparation["preparePageAdoption"]>
     >();
     const selected = channelRows(sidecar);
     const selectedCandidate =
@@ -11728,21 +11747,32 @@ async function prepareRequiredTransferResumeAdoptionCore(
       if (!prior && sourceSlots.has(row.storeSlot))
         throw new RenderFault("resume-source", "A scoped Store conflicts with another source");
 
-      const prepared = channel.preparePageAdoption(prior);
+      const prepared = channel.preparePageAdoption(prior?.claim);
 
       if (!prior) {
         discards.push(() => prepared.claim.discard());
-        channelClaims.set(row.storeSlot, prepared.claim);
+        channelClaims.set(row.storeSlot, prepared);
         sourceSlots.add(row.storeSlot);
         sources.push({ slot: row.storeSlot, claim: prepared.claim });
-      } else if (prior !== prepared.claim)
-        throw new RenderFault("resume-source", "A shared Channel has two native reservations");
+      } else if (prior.claim !== prepared.claim || prior.receiver !== prepared.receiver)
+        throw new RenderFault("resume-source", "A shared Channel changed its receiver");
 
       rechecks.push(recheck, prepared.recheck);
       channelRoots.push({ owner: creator, use: source.use, value: source.actual });
       const store = prepared.claim.store;
 
-      if (ordinaryCandidate) pageChannelReads.set(prepared.target, { entry, store });
+      if (ordinaryCandidate) {
+        const read = { entry, store };
+        const release = () => {
+          if (pageChannelReads.get(prepared.target) === read)
+            pageChannelReads.delete(prepared.target);
+        };
+
+        pageChannelReads.set(prepared.target, read);
+        discards.push(release);
+        creator.onRelease(release);
+      }
+
       channelWrites.push({
         target: prepared.target,
         construction: prepared.construction,
@@ -11877,7 +11907,7 @@ async function prepareRequiredTransferResumeAdoptionCore(
         graphs,
         sources,
         positioned,
-        streamBindings,
+        streamBindings: streamBindings.map(({ binding, reference }) => ({ binding, reference })),
         reactive,
         codec,
         mappedStateWrites: [...mappedStateWrites, ...channelWrites],
@@ -12514,8 +12544,6 @@ function prepareRecordedRequiredTransfer(
   const idle = new Map<object, Set<string>>();
   const selectedChannels = new Map<string, ActualResumeSource[]>();
   const rootStores = new Set<object>();
-  const addressId = (graph: number, reference: string, key: string) =>
-    JSON.stringify([graph, reference, key]);
 
   for (const source of required) {
     if (source.use.kind !== "channel") continue;
@@ -12526,7 +12554,7 @@ function prepareRecordedRequiredTransfer(
 
     if (!graphs.includes(channel.graph)) graphs.push(channel.graph);
 
-    const id = addressId(graphs.indexOf(channel.graph), reference, channel.key);
+    const id = channelAddressId(graphs.indexOf(channel.graph), reference, channel.key);
     const sources = selectedChannels.get(id) ?? [];
 
     sources.push(source);
@@ -13356,7 +13384,7 @@ function prepareRecordedRequiredTransfer(
     const channelSlots = new Set<string>();
 
     for (const row of plan.image.scopedStreams ?? []) {
-      const id = addressId(row.graph, row.address.reference, row.address.key);
+      const id = channelAddressId(row.graph, row.address.reference, row.address.key);
       const selected = selectedChannels.get(id);
       const witness = witnessesBySlot.get(row.slot);
 
