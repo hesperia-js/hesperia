@@ -8,6 +8,29 @@ Linux gates. Its golden jobs use the [implemented case catalog](../golden/catalo
 and [affected-case selector](ci-selection.md). The [test guide](../tests/README.md)
 describes the individual suites and their evidence.
 
+## Aeolia preview
+
+While [Aeolia #28](https://github.com/hesperia-js/aeolia/pull/28) is under
+review, [prepare the SDK archive](../CONTRIBUTING.md#getting-started) before
+installing this draft. CI checks out the exact SDK commit
+`e84b2e32a7e8f9a7270819ce6e087c850df3b6cf` on Ubuntu, installs its frozen
+dependencies with Bun 1.4.2 and packs its build once. The SHA-256 must match
+the [original build](https://github.com/hesperia-js/aeolia/actions/runs/49167817961).
+Windows and Linux use that same archive for the workspace, package consumers
+and installed editor projects. Hesperia still builds with Bun 1.4.4.
+
+If the original artifact has expired, use the `aeolia-preview-e84b2e32`
+artifact from a successful build of this draft. Keep its filename
+`aeolia.tgz` and the same destination. The verification script checks the
+archive against the pinned integrity before installation.
+
+This is a temporary source preview. Before merging, remove the preview
+override and setup, generate the registry lock for the published SDK, and
+run the normal checks again. The package manifests continue to specify
+the exact version.
+
+## Workflow selection
+
 The `CI` workflow runs for pull requests targeting `main` or `release/*`, pushes
 to `main`, version tags, and manual dispatch. It calls the reusable `Verify`
 workflow with the same checkout for every job. Main pushes, version tags,
@@ -70,8 +93,8 @@ when selected; full verification selects every gate.
 
 The workflow pins Bun 1.4.2, Node.js 22.23.2, and action releases by full
 commit SHA. Each job checks out Hesperia at the supplied revision and installs
-the workspace with `bun install --frozen-lockfile`. Aeolia is the exact published
-dependency `1.0.0-alpha.1`; CI does not need a sibling Aeolia checkout.
+the workspace with `bun install --frozen-lockfile`. The registry must provide
+the exact Aeolia version in the root manifest. CI needs no sibling checkout.
 
 Windows CI runs the browser and golden suites with one Playwright worker per job
 to reduce contention between browser processes. Linux CI and local runs use three

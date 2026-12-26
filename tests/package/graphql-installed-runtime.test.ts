@@ -1,3 +1,9 @@
+import {
+  verifyPreviewInstall,
+  previewArchive,
+  previewLocator,
+  previewIntegrity,
+} from "../../scripts/ci/aeolia-preview.ts";
 import assert from "node:assert/strict";
 import {
   copyFile,
@@ -415,6 +421,7 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
     const rootManifest = JSON.parse(rootManifestText) as PackageManifest;
     const graphqlManifest = JSON.parse(graphqlManifestText) as PackageManifest;
     const rootAeolia = await readPinnedAeoliaVersion(packageRoot);
+    const aeolia = await previewArchive(packageRoot, rootAeolia);
     const packageDependencies = graphqlManifest.dependencies ?? {};
     const packagePeers = graphqlManifest.peerDependencies ?? {};
     const packageName = graphqlManifest.name;
@@ -456,6 +463,7 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
     };
     const nativeOverrides = {
       ...nativeVersions,
+      aeolia,
       "@graphql-typed-document-node/core": "3.2.0",
       "@wry/caches": "1.0.1",
       "@wry/context": "0.7.4",
@@ -511,8 +519,18 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
             : [];
         }),
       );
+      const sdk = lock.packages.aeolia;
+
+      if (
+        !Array.isArray(sdk) ||
+        sdk[0] !== "aeolia@" + previewLocator ||
+        sdk.at(-1) !== previewIntegrity
+      )
+        throw new Error("The preview cache must use the reviewed Aeolia archive");
+
       const cacheInputs = {
         ...nativeOverrides,
+        aeolia: previewLocator,
         "@standard-schema/spec": exactVersion(hesperiaManifest, "@standard-schema/spec"),
       };
 
@@ -562,6 +580,9 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
       boundedTimeout(120_000, deadlineAt),
       nativeInstallEnv,
     );
+
+    await verifyPreviewInstall(cachePreparationRoot);
+
     const cachePreparationLock = await readFile(join(cachePreparationRoot, "bun.lock"), "utf8");
 
     evidence.cachePreparation = cachePreparation;
@@ -601,6 +622,7 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
       type: "module",
       dependencies: {
         ...nativeVersions,
+        aeolia,
         ...subscriptionVersions,
         "happy-dom": versions["happy-dom"],
         hesperia: hesperiaArchive,
@@ -635,6 +657,8 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
     );
 
     evidence.install = install;
+
+    await verifyPreviewInstall(application);
 
     const generatedLock = await readFile(join(application, "bun.lock"), "utf8");
     const generatedLockIntegrity = archiveIntegrity(new TextEncoder().encode(generatedLock));

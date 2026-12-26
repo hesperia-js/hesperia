@@ -11,7 +11,7 @@ The Elysia integration connects four parts of an application:
 
 The server module is analyzed for types. Hesperia does not execute it in the browser or import its runtime values into the client bundle. At runtime, `treaty<App>(url)` is an Eden proxy configured with a URL; the generic `App` parameter supplies types, while the URL supplies the request destination.
 
-The integration is part of Hesperia's alpha release channel. Use matching Hesperia alpha packages, Eden 1.4.10, and Aeolia 1.0.0-alpha.1.
+The integration is part of Hesperia's alpha release channel. Use matching Hesperia alpha packages, Eden 1.4.10, and Aeolia 1.0.0-alpha.2.
 
 ## Select the server App
 

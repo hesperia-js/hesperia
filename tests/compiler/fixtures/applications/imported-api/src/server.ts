@@ -184,7 +184,7 @@ export const app = new Elysia({ systemRouter: false })
       return { saved: body.name, source: query.source, marker: headers["x-save"] };
     },
     {
-      body: t.Object({ name: t.String() }),
+      body: t.Object({ name: t.String(), optimistic: t.String() }),
       query: t.Object({ source: t.String() }),
       headers: t.Object({ "x-save": t.String() }),
     },

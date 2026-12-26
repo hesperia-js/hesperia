@@ -51,6 +51,35 @@ jobs:
         id: revision
         shell: bash
         run: 'printf "sha=%s\n" "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"'
+      - name: Set up the pinned Aeolia build tool
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.2
+      - name: Build the Aeolia Git preview for this run
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk=e84b2e32a7e8f9a7270819ce6e087c850df3b6cf
+          dir="$(mktemp -d "$RUNNER_TEMP/aeolia.XXXXXXXX")"
+          git init --quiet "$dir"
+          cd "$dir"
+          git fetch --depth=1 --no-tags https://github.com/hesperia-js/aeolia.git "$sdk"
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$sdk"
+          test "$(git rev-parse HEAD^{tree})" = e180343551cfa85c98c37fb1b6e807b0f3fe31b5
+          bun install --frozen-lockfile
+          bun run build
+          archive="$RUNNER_TEMP/aeolia.tgz"
+          bun pm pack --filename "$archive"
+          echo "bafbb5dafeeb71eb33f4b328c0d4b65110d08acdaaa6b96699a88509276b5461  $archive" | sha256sum --check
+      - name: Share the verified Aeolia preview
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: aeolia-preview-e84b2e32
+          path: ${{ runner.temp }}/aeolia.tgz
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
       - uses: ./.github/actions/setup
       - name: "Check repository branch name"
         if: "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
