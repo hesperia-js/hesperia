@@ -17,6 +17,23 @@ test("readonly query snapshots retain URL encoding, repeated entries, and destru
 
   expect(has("tag", "missing")).toBe(false);
 
+  const encoded = readonlyQueryParams("tag=%2B&tag=+&tag=%EF%BF%BD&other=two&empty");
+  const native = new URLSearchParams(encoded.toString());
+
+  for (let i = 0; i < 64; i++) {
+    expect(encoded.has("tag", "+")).toBe(true);
+    expect(encoded.has("other", "two")).toBe(true);
+  }
+
+  expect(encoded.has("tag", " ")).toBe(true);
+  expect(encoded.has("tag", "")).toBe(false);
+  expect(encoded.has("tag", "two")).toBe(false);
+  expect(encoded.has("other", "+")).toBe(false);
+  expect(encoded.has("empty", "")).toBe(true);
+  expect(encoded.has("tag", "\uD800")).toBe(native.has("tag", "\uD800"));
+  expect(encoded.has("tag", "one")).toBe(false);
+  expect(has("tag", "one")).toBe(true);
+
   expect(has("empty")).toBe(true);
 
   expect([...keys()]).toStrictEqual(["name", "tag", "tag", "empty"]);
