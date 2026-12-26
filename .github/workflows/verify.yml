@@ -249,6 +249,7 @@ jobs:
     env:
       HESPERIA_CI_COVERAGE_REVISION: ${{ needs.checks.outputs.revision }}
       HESPERIA_REQUIRE_CHROME_EXECUTABLE_PATH: ${{ (startsWith(matrix.group, 'bun-tests-') || matrix.group == 'browser-css') && '1' || '0' }}
+      INSTALL_TEST_BROWSERS: ${{ startsWith(matrix.group, 'bun-tests-') && matrix.group != 'bun-tests-compiler' && matrix.group != 'bun-tests-checking' && matrix.group != 'bun-tests-ci' }}
       DONT_PROMPT_WSL_INSTALL: 1
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
@@ -260,11 +261,11 @@ jobs:
       - name: "Build workspace packages"
         run: "bun run build"
       - name: "Install ordinary test browser engines and system dependencies"
-        if: "startsWith(matrix.group, 'bun-tests-') && runner.os == 'Linux'"
+        if: "env.INSTALL_TEST_BROWSERS == 'true' && runner.os == 'Linux'"
         timeout-minutes: 35
         run: "bash scripts/ci/install-playwright-linux.sh chromium firefox webkit"
       - name: "Install ordinary test browser engines"
-        if: "startsWith(matrix.group, 'bun-tests-') && runner.os == 'Windows'"
+        if: "env.INSTALL_TEST_BROWSERS == 'true' && runner.os == 'Windows'"
         run: "node node_modules/playwright/cli.js install chromium firefox webkit"
       - name: "Install CSS capture Chromium and system dependencies"
         if: "matrix.group == 'browser-css' && runner.os == 'Linux'"
@@ -274,7 +275,7 @@ jobs:
         if: "matrix.group == 'browser-css' && runner.os == 'Windows'"
         run: "node node_modules/playwright/cli.js install chromium"
       - uses: ./.github/actions/setup-chrome
-        if: "startsWith(matrix.group, 'bun-tests-') || matrix.group == 'browser-css'"
+        if: "env.INSTALL_TEST_BROWSERS == 'true' || matrix.group == 'browser-css'"
       - name: "Set up the real editor"
         id: editor
         if: "matrix.group == 'native-editor'"

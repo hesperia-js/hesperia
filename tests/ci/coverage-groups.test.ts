@@ -64,6 +64,11 @@ test("ordinary shards cover each test once and leave project workers isolated", 
     "tests/package/check-installed.test.ts",
   );
 
+  const build = groups.find((group) => group.family === "bun-tests-build")!;
+
+  expect(build.arguments).toContain("tests/tooling/hosting-production.test.ts");
+  expect(build.arguments).toContain("tests/tooling/routing-public-flows.test.ts");
+
   const http = "tests/tooling/hosting-production-http.test.ts";
 
   expect(groups.find((group) => group.family === "bun-tests-http")!.arguments).toStrictEqual([

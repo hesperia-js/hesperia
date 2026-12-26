@@ -126,29 +126,41 @@ test("browser-bearing jobs require the selected Chrome before running tests", ()
 
   const setupCondition = coverage.steps[setupIndex]!.if!;
   const requiredExpression = coverage.env!.HESPERIA_REQUIRE_CHROME_EXECUTABLE_PATH!;
-  const evaluate = (expression: string, group: string, os?: string) =>
+  const evaluate = (expression: string, group: string, os?: string, install = false) =>
     new Function(
       "matrix",
       "runner",
+      "env",
       "startsWith",
       `return (${expression.replace(/^\$\{\{\s*|\s*\}\}$/g, "")});`,
-    )({ group }, { os }, (value: string, prefix: string) => value.startsWith(prefix));
+    )(
+      { group },
+      { os },
+      { INSTALL_TEST_BROWSERS: String(install) },
+      (value: string, prefix: string) => value.startsWith(prefix),
+    );
 
   for (const group of coverageFamilies) {
     const ordinary = group.startsWith("bun-tests-");
-    const hasBrowser = ordinary || group === "browser-css";
+    const install =
+      ordinary && !["bun-tests-compiler", "bun-tests-checking", "bun-tests-ci"].includes(group);
 
-    expect(Boolean(evaluate(setupCondition, group))).toBe(hasBrowser);
-    expect(evaluate(requiredExpression, group)).toBe(hasBrowser ? "1" : "0");
+    expect(evaluate(coverage.env!.INSTALL_TEST_BROWSERS!, group)).toBe(install);
+    expect(evaluate(setupCondition, group, undefined, install)).toBe(
+      install || group === "browser-css",
+    );
+    expect(evaluate(requiredExpression, group)).toBe(
+      ordinary || group === "browser-css" ? "1" : "0",
+    );
 
     for (const os of ["Linux", "Windows"]) {
       const installs = coverage.steps.filter(
         (step) =>
           step.name?.startsWith("Install ordinary test browser engines") &&
-          evaluate(step.if!, group, os),
+          evaluate(step.if!, group, os, install),
       );
 
-      expect(installs).toHaveLength(ordinary ? 1 : 0);
+      expect(installs).toHaveLength(install ? 1 : 0);
     }
   }
 });
