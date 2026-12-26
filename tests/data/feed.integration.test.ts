@@ -396,6 +396,158 @@ describe("owner-bound shared feeds", () => {
     graph.dispose();
   });
 
+  test("a delayed history read captures a stable window before live delivery", async () => {
+    const backend = testBackend();
+    const graph = streamGraph("delayed-history", backend);
+    const current = makeOwner();
+    const latest = createFeed(current, () => graph.api.stream(undefined) as StreamStore<number>);
+    const history = latest.project({ kind: "accumulate", max: 2, onOverflow: "drop-oldest" });
+    const failed = latest.project({ kind: "accumulate", max: 2 });
+
+    current.commit();
+
+    const received = waitFor(
+      computed(() => latest.value()),
+      (value) => value === 3,
+    );
+
+    for (const item of [1, 2, 3]) backend.emit("delayed-history", item);
+
+    await received;
+
+    const snapshot = history.value();
+
+    expect(snapshot).toStrictEqual([2, 3]);
+
+    expect(history.value()).toBe(snapshot);
+
+    expect(failed.status()).toBe("failed");
+
+    expect(failed.value()).toStrictEqual([1, 2]);
+
+    const values: (readonly number[])[] = [];
+    const stop = subscribe(
+      computed(() => history.value()),
+      (value) => values.push(value),
+    );
+    const closed = waitFor(
+      computed(() => history.status()),
+      (status) => status === "closed",
+    );
+
+    backend.emit("delayed-history", 3);
+
+    backend.emit("delayed-history", 4);
+
+    backend.end("delayed-history");
+
+    await closed;
+
+    stop();
+
+    expect(values).toStrictEqual([
+      [2, 3],
+      [3, 3],
+      [3, 4],
+    ]);
+
+    expect(snapshot).toStrictEqual([2, 3]);
+
+    expect(history.value()).toBe(values[2]!);
+
+    graph.dispose();
+  });
+
+  test("reset restores the original seed after an unread accumulation", async () => {
+    const backend = testBackend();
+    const graph = streamGraph("unread-reset", backend);
+    const current = makeOwner();
+    const latest = createFeed(current, () => graph.api.stream(undefined) as StreamStore<number>);
+    const history = latest.project({ kind: "accumulate", max: 2, onOverflow: "drop-oldest" });
+
+    current.commit();
+
+    const received = waitFor(
+      computed(() => latest.value()),
+      (value) => value === 2,
+    );
+
+    backend.emit("unread-reset", 1);
+
+    backend.emit("unread-reset", 2);
+
+    await received;
+
+    await graph.reset();
+
+    expect(history.value()).toStrictEqual([]);
+
+    graph.dispose();
+  });
+
+  for (const action of ["suspend", "resume", "dispose", "gap"] as const) {
+    test(`a policy getter cannot append a discarded event during ${action}`, async () => {
+      const backend = testBackend();
+      const graph = streamGraph("policy-change", backend);
+      const current = makeOwner();
+      current.context.scheduler = new Scheduler(current);
+      const latest = createFeed(current, () => graph.api.stream(undefined) as StreamStore<number>);
+      let armed = false;
+      const interrupted = Promise.withResolvers<void>();
+
+      const history = latest.project({
+        kind: "accumulate",
+        get max() {
+          if (armed && action === "suspend") {
+            current.suspend();
+
+            interrupted.resolve();
+          }
+
+          return 2;
+        },
+        get onOverflow() {
+          if (action === "resume") {
+            current.suspend();
+
+            current.resume();
+          } else if (action === "dispose") {
+            graph.dispose();
+          } else if (action === "gap") {
+            backend.gap("policy-change");
+          }
+
+          interrupted.resolve();
+
+          return "drop-oldest" as const;
+        },
+      });
+
+      current.commit();
+
+      const ready = waitFor(
+        computed(() => latest.value()),
+        (value) => value === 2,
+      );
+
+      backend.emit("policy-change", 1);
+
+      backend.emit("policy-change", 2);
+
+      await ready;
+
+      armed = true;
+
+      backend.emit("policy-change", 3);
+
+      await interrupted.promise;
+
+      expect(history.value()).toStrictEqual([1, 2]);
+
+      graph.dispose();
+    });
+  }
+
   test("an invalid accumulation bound fails the projected view at activation", () => {
     let reported: unknown;
     const backend = testBackend();
