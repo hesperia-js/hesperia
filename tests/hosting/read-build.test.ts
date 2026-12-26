@@ -7,9 +7,9 @@ import { readBuild } from "../../packages/hosting/src/index.ts";
 async function fixture() {
   const output = await filesystem.mkdtemp(join(tmpdir(), "hesperia-read-build-"));
 
-  const write = async (revision: string, mode = "production") => {
+  const write = async (revision: string, mode = "production", extra: string[] = []) => {
     const directory = `.captures/${revision === "old" ? "11111111-1111-1111-1111-111111111111" : "22222222-2222-2222-2222-222222222222"}/assets`;
-    const assets = ["/assets/@team/main+a.js", "/assets/lazy.js"].map((path) => ({
+    const assets = ["/assets/@team/main+a.js", "/assets/lazy.js", ...extra].map((path) => ({
       path,
       sha256: new Bun.CryptoHasher("sha256").update(revision).digest("hex"),
       contentType: "text/javascript",
@@ -68,6 +68,55 @@ test("readBuild validates a copied deployment without an application source tree
       "Cannot serve a development build as production",
     );
   } finally {
+    await filesystem.rm(output, { recursive: true, force: true });
+  }
+});
+
+test("readBuild joins overlapping reads and reports the first failure in inventory order", async () => {
+  const { output, write } = await fixture();
+  const directory = await write("old", "production", ["/assets/other.js"]);
+  const original = filesystem.readFile;
+  const first = new Error("lazy");
+  const second = new Error("other");
+  const gate = Promise.withResolvers<void>();
+  let waiting = 0;
+
+  const interception = spyOn(filesystem, "readFile").mockImplementation((async (
+    ...args: Parameters<typeof filesystem.readFile>
+  ) => {
+    if (args[0] === join(directory, "other.js")) {
+      gate.resolve();
+
+      throw second;
+    }
+
+    if (args[0] === join(directory, "lazy.js")) {
+      waiting++;
+      const timeout = setTimeout(() => gate.reject(new Error("reads did not overlap")), 2000);
+
+      try {
+        await gate.promise;
+
+        throw first;
+      } finally {
+        clearTimeout(timeout);
+
+        waiting--;
+      }
+    }
+
+    return original(...args);
+  }) as typeof filesystem.readFile);
+
+  try {
+    await expect(readBuild(output)).rejects.toBe(first);
+
+    expect(waiting).toBe(0);
+  } finally {
+    gate.resolve();
+
+    interception.mockRestore();
+
     await filesystem.rm(output, { recursive: true, force: true });
   }
 });
