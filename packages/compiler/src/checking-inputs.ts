@@ -33,6 +33,7 @@ export class CheckingInputSnapshot {
   readonly #virtualDirectories = new Set<string>();
   readonly #identities = new Map<string, string>();
   readonly #captured = new Map<string, CapturedCheckingInput>();
+  readonly #projectInputs: CapturedCheckingInput[] = [];
   readonly #missing = new Set<string>();
   readonly #readFiles = new Map<string, string | null | undefined>();
   readonly #fileExistence = new Map<string, boolean | undefined>();
@@ -66,7 +67,11 @@ export class CheckingInputSnapshot {
 
     if (this.#captured.has(key) || this.#missing.has(key)) return;
 
-    this.#captured.set(key, Object.freeze({ filename: canonical, source, digest: digest(source) }));
+    const input = Object.freeze({ filename: canonical, source, digest: digest(source) });
+
+    this.#captured.set(key, input);
+
+    if (isCheckingInput(canonical)) this.#projectInputs.push(input);
   }
 
   /** Read one virtual or disk file without allowing a later disk reread. */
@@ -164,7 +169,7 @@ export class CheckingInputSnapshot {
   fileExists(filename: string): boolean | undefined {
     const canonical = resolve(filename);
     const lexicalKey = pathKey(canonical);
-    const key = this.#identity(canonical);
+    const { key, observedMissing } = this.#lookupIdentity(canonical);
 
     if (this.#fileExistence.has(lexicalKey)) {
       const previous = this.#fileExistence.get(lexicalKey);
@@ -197,6 +202,8 @@ export class CheckingInputSnapshot {
 
       return true;
     }
+
+    if (observedMissing && process.platform === "win32") this.#missing.add(key);
 
     if (this.#missing.has(key)) {
       this.#fileExistence.set(lexicalKey, false);
@@ -402,9 +409,7 @@ export class CheckingInputSnapshot {
 
   /** Project and dependency inputs in first-read order; pinned TypeScript toolchain files are omitted. */
   get captured(): readonly CapturedCheckingInput[] {
-    const inputs = Object.freeze(
-      [...this.#captured.values()].filter((input) => isCheckingInput(input.filename)),
-    );
+    const inputs = Object.freeze([...this.#projectInputs]);
 
     if (inputs.every((input) => typeof input.source === "string")) immutableInputLists.add(inputs);
 
@@ -414,24 +419,27 @@ export class CheckingInputSnapshot {
   /** Verify an issued array contains exactly the rows captured by this snapshot owner. */
   ownsCaptured(value: readonly CapturedCheckingInput[]): boolean {
     if (!Array.isArray(value) || !Object.isFrozen(value)) return false;
-    const expected = [...this.#captured.values()].filter((input) =>
-      isCheckingInput(input.filename),
-    );
+
     return (
-      value.length === expected.length && expected.every((input, index) => value[index] === input)
+      value.length === this.#projectInputs.length &&
+      this.#projectInputs.every((input, index) => value[index] === input)
     );
   }
 
   #identity(filename: string): string {
+    return this.#lookupIdentity(filename).key;
+  }
+
+  #lookupIdentity(filename: string): CheckingPathIdentity {
     const canonical = resolve(filename);
     const lexicalKey = pathKey(canonical);
     const observed = this.#identities.get(lexicalKey);
 
-    if (observed !== undefined) return observed;
+    if (observed !== undefined) return { key: observed, observedMissing: false };
 
     const identity = existingPathIdentity(canonical);
 
-    this.#identities.set(lexicalKey, identity);
+    this.#identities.set(lexicalKey, identity.key);
 
     return identity;
   }
@@ -701,17 +709,27 @@ function hasPathErrorCode(error: unknown, code: string): boolean {
   return typeof error === "object" && error !== null && "code" in error && error.code === code;
 }
 
-function existingPathIdentity(filename: string): string {
+type CheckingPathIdentity = {
+  readonly key: string;
+  readonly observedMissing: boolean;
+};
+
+function existingPathIdentity(filename: string): CheckingPathIdentity {
   let current = filename;
+  let observedMissing = false;
   const suffix: string[] = [];
 
   while (true) {
     try {
-      return pathKey(resolve(realpathSync.native(current), ...suffix.reverse()));
-    } catch {
+      const key = pathKey(resolve(realpathSync.native(current), ...suffix.reverse()));
+
+      return { key, observedMissing };
+    } catch (error) {
+      if (current === filename) observedMissing = isMissingPath(error);
+
       const parent = dirname(current);
 
-      if (parent === current) return pathKey(filename);
+      if (parent === current) return { key: pathKey(filename), observedMissing };
 
       suffix.push(basename(current));
       current = parent;

@@ -16,9 +16,11 @@ const { ProjectError }: typeof import("../../packages/tooling/dist/project.js") 
 const { createManagedDevelopmentHost }: typeof import("../../packages/tooling/dist/server.js") =
   await import(new URL("server.js", development).href);
 
-async function checkFirstFrame(mode: "cancel" | "exit") {
+async function checkFirstFrame(mode: "cancel" | "exit" | "reject", watched = false) {
   const root = await mkdtemp(join(tmpdir(), "hesperia-development-first-frame-"));
   const started = join(root, "started");
+  const watchedFile = join(root, "app.tsx");
+  const attempts: string[] = [];
   const controller = new AbortController();
   const reason = new Error("Owner retired during analysis");
   let outcome: Promise<unknown> | undefined;
@@ -34,18 +36,24 @@ async function checkFirstFrame(mode: "cancel" | "exit") {
       join(root, "src/routes/+page.tsx"),
       "export default function Page() { return <main>Before first result</main>; }",
     );
+    const firstPlugin = watched
+      ? `{ name: "watch-before-result", analyzeProject() {
+          return { watch: [{ kind: "file", file: ${JSON.stringify(watchedFile)} }] };
+        } },`
+      : "";
+
     await writeFile(
       join(root, "hesperia.config.ts"),
       `import { rename, writeFile } from "node:fs/promises";
   import { defineConfig } from "@hesperia/tooling";
   export default defineConfig({
     target: { version: 1, runtime: "browser", profile: "static" },
-    plugins: [{ name: "first-frame", async analyzeProject() {
+    plugins: [${firstPlugin}{ name: "first-frame", async analyzeProject() {
       if (process.pid === ${process.pid}) throw new Error("Expected a dedicated worker");
       const marker = ${JSON.stringify(started)};
       await writeFile(marker + ".pending", "entered");
       await rename(marker + ".pending", marker);
-      ${mode === "exit" ? "process.exit(23);" : "await new Promise(() => {});"}
+      ${mode !== "cancel" ? "process.exit(23);" : "await new Promise(() => {});"}
       return {};
     } }],
   });`,
@@ -61,6 +69,15 @@ async function checkFirstFrame(mode: "cancel" | "exit") {
           throw new Error("Unexpected SSR preparation");
         },
         controller.signal,
+        watched
+          ? async (watch) => {
+              if (watch.kind !== "file") throw new Error("Expected the fixture file watch");
+
+              attempts.push(watch.file);
+
+              if (mode === "reject") throw undefined;
+            }
+          : undefined,
       )
       .then(
         () => undefined,
@@ -75,10 +92,30 @@ async function checkFirstFrame(mode: "cancel" | "exit") {
     while (!settled && !(await Bun.file(started).exists()) && Date.now() < deadline)
       await Bun.sleep(20);
 
+    if (mode === "reject") {
+      const failure = await outcome;
+
+      assert.deepEqual(attempts, [watchedFile]);
+      assert.equal(controller.signal.aborted, false);
+      assert.equal(await Bun.file(started).exists(), false);
+      assert.ok(failure instanceof ProjectError);
+      assert.ok(
+        failure.diagnostics.some(
+          (item) =>
+            item.code === "HES-PLUGIN" &&
+            item.severity === "error" &&
+            item.message ===
+              "Plugin watch-before-result analyzeProject failed: The parent rejected a plugin watch",
+        ),
+      );
+      return;
+    }
+
     if (settled && !(await Bun.file(started).exists()))
       throw new Error("Worker did not enter project analysis", { cause: await outcome });
 
     assert.equal(await readFile(started, "utf8"), "entered");
+    assert.deepEqual(attempts, watched ? [watchedFile] : []);
 
     if (mode === "cancel") {
       assert.equal(settled, false);
@@ -184,6 +221,9 @@ async function checkManagedWorkerFailure(stage: "host" | "finalization") {
 const mode = process.argv[2];
 
 if (mode === "cancel" || mode === "exit") await checkFirstFrame(mode);
+else if (mode === "watch-cancel") await checkFirstFrame("cancel", true);
+else if (mode === "watch-exit") await checkFirstFrame("exit", true);
+else if (mode === "watch-reject") await checkFirstFrame("reject", true);
 else if (mode === "host" || mode === "finalization") await checkManagedWorkerFailure(mode);
 else throw new Error("Expected a managed worker check");
 

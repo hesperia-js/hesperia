@@ -34,9 +34,11 @@ import {
   isCurrentCheckedNativeMarkupContext,
   isRetainedCheckedNativeMarkupContext,
   readIssuedBrowserModuleBindings,
+  browserExecutableModulesIntact,
 } from "./checking.ts";
 import type { CompileOptions, CompileResult, ModuleAnalysis } from "./compilation.ts";
 import type { ProjectCompilation } from "./project-compilation.ts";
+import { isRenderPlanComponent } from "./render-plan.ts";
 import {
   checkedNativeMarkupJoinForEmission,
   retainedNativeMarkupJoinForSealedEmission,
@@ -44,6 +46,7 @@ import {
 } from "./compatible-plan.ts";
 import {
   compareNativeMarkupEvidence,
+  compareTypeEvidence,
   snapshotChannelProjectDefaults,
   type ChannelProjectDefaults,
   type CompiledProjectPolicy,
@@ -53,6 +56,7 @@ import { checkingViewNativeMarkupCapture } from "./checking-view.ts";
 import { normalizeFilename as normalizePath } from "./utils.ts";
 import { compatibleStateSiteCapture } from "./compatible-state-sites.ts";
 import {
+  analysisFingerprint,
   checkedSourceOrigin,
   isCurrentCheckingFailure,
   type CheckedSourceOrigin,
@@ -1917,6 +1921,7 @@ export interface TypingHostObservation {
 
 export class TypingHostObservationRecorder {
   readonly #observations: TypingHostObservation[] = [];
+  #snapshotRows: readonly TypingHostObservation[] | undefined;
   #closed = false;
   #lateObservation = false;
   #delegated = false;
@@ -1948,6 +1953,7 @@ export class TypingHostObservationRecorder {
           : {}),
       }),
     );
+    this.#snapshotRows = undefined;
   }
 
   close(): void {
@@ -1969,8 +1975,10 @@ export class TypingHostObservationRecorder {
     readonly delegated: boolean;
     readonly lateObservation: boolean;
   } {
+    this.#snapshotRows ??= Object.freeze([...this.#observations]);
+
     return Object.freeze({
-      observations: Object.freeze([...this.#observations]),
+      observations: this.#snapshotRows,
       delegated: this.#delegated,
       lateObservation: this.#lateObservation,
     });
@@ -2737,6 +2745,7 @@ export interface SealedTypingQueryCapsules {
     readonly filename: string;
     readonly sourceDigest: string;
     readonly analysisFingerprint: string;
+    readonly checkedAnalysisFingerprint: string;
     readonly queries: readonly {
       readonly canonicalPath: readonly (string | number)[];
       readonly parameterStart?: number;
@@ -3020,13 +3029,30 @@ function nativeMarkupCompatibleComponentsMatch(
     const nativeMarkup = facts?.nativeMarkup;
     const nativeSites = nativeMarkup?.kind === "sites" ? nativeMarkup.entries : [];
     const siteMatches = operation ? nativeSites.filter((site) => site.operation === operation) : [];
+    const query = row.row.contextualQuery;
 
-    return (
-      identityMatches.length === 1 &&
-      factMatches.length === 1 &&
-      nativeMarkup?.kind === "sites" &&
-      siteMatches.length === 1
-    );
+    if (
+      identityMatches.length !== 1 ||
+      factMatches.length !== 1 ||
+      nativeMarkup?.kind !== "sites" ||
+      siteMatches.length !== 1 ||
+      !query ||
+      capture.context.rows[query.projectionIndex] !== row.row ||
+      capture.context.viewCapture.projections[query.projectionIndex] !== row.row.projection
+    )
+      return false;
+
+    const checked = row.row.propsType;
+    const emitted = siteMatches[0]!.valueType;
+
+    if (checked.kind === "unproved")
+      return (
+        checked.reason !== "checker-error" &&
+        emitted.kind === "unproved" &&
+        emitted.reason === checked.reason
+      );
+
+    return compareTypeEvidence(checked, emitted).kind === "same";
   });
 
   if (!rowJoins) return false;
@@ -3043,17 +3069,46 @@ function nativeMarkupCompatibleComponentsMatch(
         evidence.kind === "none" && compareNativeMarkupEvidence(evidence, evidence).kind === "same"
       );
 
-    if (
-      evidence.kind !== "sites" ||
-      evidence.entries.length !== expectedRows.length ||
-      compareNativeMarkupEvidence(evidence, evidence).kind !== "same"
-    )
-      return false;
+    if (evidence.kind !== "sites" || evidence.entries.length !== expectedRows.length) return false;
 
     const expectedOperations = expectedRows.map((row) => row.element!.occurrence).sort();
 
     return evidence.entries.every((site, index) => site.operation === expectedOperations[index]);
   });
+}
+
+function nativeMarkupHelperMatchesProgram(
+  context: CheckedNativeMarkupContext,
+  environment: TypingInputEnvironment,
+): boolean {
+  if (context.rows.length === 0) return true;
+
+  const helper = context.rows[0]?.contextualQuery?.helper;
+  const filename = normalizePath(join(environment.projectInputs.root, ".hesperia", "jsx.d.ts"));
+
+  if (
+    !helper ||
+    helper.filename !== filename ||
+    context.rows.some((row) => row.contextualQuery?.helper !== helper)
+  )
+    return false;
+
+  const sources = environment.sourceFiles.filter(
+    (file) => normalizePath(file.filename) === filename,
+  );
+  const source = sources[0];
+  const { declarationSpan, propsParameterSpan } = helper;
+
+  return (
+    sources.length === 1 &&
+    source !== undefined &&
+    source.digest === helper.sourceDigest &&
+    declarationSpan.start >= 0 &&
+    declarationSpan.start < propsParameterSpan.start &&
+    propsParameterSpan.start < propsParameterSpan.end &&
+    propsParameterSpan.end < declarationSpan.end &&
+    declarationSpan.end <= source.source.length
+  );
 }
 
 function nativeMarkupContextMatchesModule(
@@ -3078,6 +3133,7 @@ function nativeMarkupContextMatchesModule(
   return (
     context.session === session &&
     context.project === state.project &&
+    nativeMarkupHelperMatchesProgram(context, state.environment) &&
     context.origin === state.origin &&
     context.sourceAnalysis === analysis &&
     context.filename === module.filename &&
@@ -4352,6 +4408,7 @@ export async function retainBrowserModuleBindings(
       completeness.program !== "complete-source-inventory" ||
       completeness.roots !== "complete-owned-population" ||
       completeness.requestsAndDeclarations !== "complete-binding-population" ||
+      completeness.executableModules !== "complete-package-closure" ||
       completeness.resolver !== "complete-same-session-population" ||
       completeness.queryCapsules !== "not-captured" ||
       completeness.routeRoles !== "not-captured" ||
@@ -4384,7 +4441,7 @@ export async function retainBrowserModuleBindings(
     if (
       !sameBrowserStrings(resolution.conditions, state.resolutionConditions) ||
       !sameBrowserBindingsResolver(read.evidence, resolution) ||
-      !browserModuleBindingObservationsMatch(read.evidence, state.environment, resolution)
+      !browserModuleBindingObservationsMatch(read.evidence, state.environment, resolution, resolver)
     )
       return false;
 
@@ -4838,6 +4895,14 @@ function sealProjectTypingEvidenceUnchecked(
       state.modules.length &&
     state.modules.every(
       (module, index) => nativeMarkupCaptures[index]?.filename === module.filename,
+    ) &&
+    nativeMarkupCaptures.every(
+      (capture) =>
+        capture.kind === "absent" ||
+        capture.capture.analysis.facts.components.every(
+          ({ nativeMarkup }) =>
+            compareNativeMarkupEvidence(nativeMarkup, nativeMarkup).kind === "same",
+        ),
     );
   const browserModuleBindings = state.origin
     ? retainedBrowserModuleBindingsForEmission(
@@ -4971,6 +5036,7 @@ function retainedBrowserModuleBindingsForEmission(
       retained.evidence,
       state.environment,
       retained.resolution,
+      resolver,
     ) ||
     !retained.evidence.liveTyping.currentHost ||
     !sameHostObservationSnapshot(retained.evidence.liveTyping.currentHost, currentHost)
@@ -5003,6 +5069,7 @@ function browserModuleBindingsCompletenessIntact(evidence: BrowserModuleBindings
     completeness.program === "complete-source-inventory" &&
     completeness.roots === "complete-owned-population" &&
     completeness.requestsAndDeclarations === "complete-binding-population" &&
+    completeness.executableModules === "complete-package-closure" &&
     completeness.resolver === "complete-same-session-population" &&
     completeness.queryCapsules === "not-captured" &&
     completeness.routeRoles === "not-captured" &&
@@ -5025,7 +5092,7 @@ function browserBindingAnalysesMatch(
   )
     return false;
 
-  return state.analysisEntries.every(({ filename, analysis }) => {
+  return state.analysisEntries.every(({ filename, analysis, fingerprint }) => {
     const captured = analyses.get(normalizePath(filename));
     const source = state.modules.find(
       (module) => normalizePath(module.filename) === normalizePath(filename),
@@ -5035,7 +5102,8 @@ function browserBindingAnalysesMatch(
       captured?.kind === "analyzed" &&
       source &&
       captured.sourceDigest === sourceDigest(source.source) &&
-      captured.fingerprint === moduleAnalysisFingerprint(analysis),
+      captured.fingerprint === analysisFingerprint(analysis) &&
+      fingerprint === moduleAnalysisFingerprint(analysis),
     );
   });
 }
@@ -5239,7 +5307,13 @@ function browserModuleBindingObservationsMatch(
   evidence: BrowserModuleBindingsEvidence,
   environment: TypingInputEnvironment,
   resolution: BrowserCompilationResolutionSnapshot,
+  resolver: ModuleResolver,
 ): boolean {
+  if (!browserExecutableModulesIntact(evidence, resolver)) return false;
+
+  const executables = new Map(
+    evidence.executableModules.map((source) => [normalizePath(source.filename), source]),
+  );
   const sourceByPath = new Map(
     environment.sourceFiles.map((source) => [normalizePath(source.filename), source]),
   );
@@ -5248,6 +5322,9 @@ function browserModuleBindingObservationsMatch(
   );
 
   if (
+    sourceByPath.size !== environment.sourceFiles.length ||
+    executables.size !== evidence.executableModules.length ||
+    resolverSources.size !== resolution.sources.length ||
     evidence.roots.some((root) => {
       if (
         root.owner === "unowned" ||
@@ -5288,14 +5365,50 @@ function browserModuleBindingObservationsMatch(
       return false;
 
     if (request.selectedSource) {
-      const selected = sourceByPath.get(normalizePath(request.selectedSource.filename));
-      const resolved = resolverSources.get(normalizePath(request.selectedSource.filename));
+      const key = normalizePath(request.selectedSource.filename);
+      const selected = sourceByPath.get(key) ?? executables.get(key);
+      const resolved = resolverSources.get(key);
 
       if (
         !selected ||
         !resolved ||
-        selected.digest !== request.selectedSource.digest ||
+        selected.digest !==
+          (request.managedRoute?.programSourceDigest ?? request.selectedSource.digest) ||
         resolved.digest !== request.selectedSource.digest
+      )
+        return false;
+    }
+
+    if (request.managedRoute) {
+      const route = request.managedRoute;
+      const member = route.defaultExport;
+      const key = normalizePath(route.programFilename);
+      const actual = sourceByPath.get(key);
+      const authored = resolverSources.get(key);
+
+      if (
+        !actual ||
+        !authored ||
+        !request.selectedSource ||
+        request.edge?.outcome !== "resolved" ||
+        normalizePath(request.selectedSource.filename) !== key ||
+        sourceDigest(authored.source) !== request.selectedSource.digest ||
+        request.edge.resolvedDigest !== request.selectedSource.digest ||
+        actual.digest !== route.programSourceDigest ||
+        member.sourceDigest !== actual.digest ||
+        normalizePath(member.filename) !== key ||
+        member.start < 0 ||
+        member.end < member.start ||
+        member.end > actual.source.length ||
+        sourceDigest(actual.source.slice(member.start, member.end)) !== member.textDigest ||
+        evidence.roots.filter(
+          (root) =>
+            root.owner === "checked-module" &&
+            root.programFilename &&
+            normalizePath(root.programFilename) === key &&
+            root.programSourceDigest === actual.digest &&
+            root.sourceDigest === request.selectedSource?.digest,
+        ).length !== 1
       )
         return false;
     }
@@ -5427,6 +5540,7 @@ function sameBrowserStrings(left: readonly string[], right: readonly string[]): 
 
 /**
  * @internal Read the sealed private JSX-context coverage for this exact emitted compilation.
+ * A confirmed query can retain an unproved type. It remains unavailable for hot replacement.
  * @param compilation The final compilation whose private evidence binding must still be current.
  * @returns One source-bound record per checked module, including authenticated zero-site modules,
  * or undefined when any module, view, or emitted identity is missing or changed.
@@ -5531,6 +5645,7 @@ function typingQueryCapsulesCurrent(binding: CompilationBinding): boolean {
       capsule.filename === captured.filename &&
       capsule.sourceDigest === module.sourceDigest &&
       capsule.analysisFingerprint === captured.fingerprint &&
+      capsule.checkedAnalysisFingerprint === analysisFingerprint(captured.analysis) &&
       capsule.queries.length === module.components.length &&
       moduleAnalysisFingerprint(captured.analysis) === captured.fingerprint,
     );
@@ -5602,6 +5717,7 @@ function issuedProjectTypingEvidenceUnchecked(
           browserBindings.evidence,
           binding.evidence.environment,
           browserBindings.resolution,
+          browserBindings.resolver,
         ) ||
         !sameBrowserCompilationResolution(
           snapshotBrowserCompilationResolution(browserBindings.resolver),
@@ -6222,10 +6338,12 @@ function captureTypingQueryCapsules(
     const module = moduleByFilename.get(filename);
     const source = state.modules.find((item) => item.filename === filename);
     const components = canonicalComponents(analysis.result.ir, filename, analysis);
+    const checkedAnalysisFingerprint = analysisFingerprint(analysis);
 
     if (
       !module ||
       !source ||
+      !checkedAnalysisFingerprint ||
       module.sourceDigest !== sourceDigest(source.source) ||
       components.length !== module.components.length
     )
@@ -6299,6 +6417,7 @@ function captureTypingQueryCapsules(
       filename,
       sourceDigest: module.sourceDigest,
       analysisFingerprint: fingerprint,
+      checkedAnalysisFingerprint,
       queries: Object.freeze(queries),
     });
 
@@ -6350,9 +6469,7 @@ function canonicalComponents(
 
     const node = value as {
       readonly kind?: string;
-      readonly component?: boolean;
       readonly generator?: boolean;
-      readonly props?: unknown;
       readonly span?: { readonly start: number; readonly end: number };
       readonly parameters?: readonly { readonly span?: { readonly start: number } }[];
     };
@@ -6373,14 +6490,12 @@ function canonicalComponents(
       Object.prototype.hasOwnProperty.call(checkedPropsByParameterStart, checkedPropsOffset) &&
       checkedPropsByParameterStart[checkedPropsOffset] !== undefined;
     const checkedFunctionProps =
-      node.kind === "function" &&
-      node.generator !== true &&
-      (node.props !== undefined || hasCheckedProps);
+      node.kind === "function" && node.generator !== true && hasCheckedProps;
 
     if (
-      (node.component === true || checkedFunctionProps) &&
+      node.span &&
       (node.kind === "function" || node.kind === "arrow" || node.kind === "function-expression") &&
-      node.span
+      (checkedFunctionProps || isRenderPlanComponent(node))
     )
       found.push(
         Object.freeze({

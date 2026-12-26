@@ -192,7 +192,16 @@ async function checkManagedRejections(
   }
 }
 
-async function checkDevelopmentWorker(mode: "cancel" | "exit" | "host" | "finalization") {
+async function checkDevelopmentWorker(
+  mode:
+    | "cancel"
+    | "exit"
+    | "watch-cancel"
+    | "watch-exit"
+    | "watch-reject"
+    | "host"
+    | "finalization",
+) {
   const child = Bun.spawn(
     [
       process.execPath,
@@ -220,6 +229,18 @@ test("cancellation before the first development frame preserves the owner's reas
 
 test("a development worker that exits before its first frame still fails", async () => {
   await checkDevelopmentWorker("exit");
+}, 90_000);
+
+test("cancellation after an acknowledged plugin watch preserves the owner's reason", async () => {
+  await checkDevelopmentWorker("watch-cancel");
+}, 90_000);
+
+test("a development worker that exits after an acknowledged plugin watch still fails", async () => {
+  await checkDevelopmentWorker("watch-exit");
+}, 90_000);
+
+test("a plugin watch rejected with undefined stops project analysis", async () => {
+  await checkDevelopmentWorker("watch-reject");
 }, 90_000);
 
 test("managed worker keeps the Host failure when the cancelled child retires", async () => {
