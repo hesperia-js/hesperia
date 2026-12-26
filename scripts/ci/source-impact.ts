@@ -1141,7 +1141,16 @@ function resolveRelativeImport(
   return sources?.size === 1 ? [...sources][0] : undefined;
 }
 
-function acquireSourceGraph(snapshot: SourceSnapshot, label: string): SourceGraph {
+interface ParsedSource {
+  readonly source: string;
+  readonly imports: ReturnType<typeof collectModuleSpecifiers>;
+}
+
+function acquireSourceGraph(
+  snapshot: SourceSnapshot,
+  label: string,
+  parsedSources: Map<string, ParsedSource>,
+): SourceGraph {
   const nodes = new Set<string>();
   const edges: DependencyEdge[] = [];
   const incompleteDependencies: IncompleteDependency[] = [];
@@ -1153,7 +1162,15 @@ function acquireSourceGraph(snapshot: SourceSnapshot, label: string): SourceGrap
   for (const [consumer, source] of snapshot.sourceFiles) {
     nodes.add(consumer);
 
-    const parsed = collectModuleSpecifiers(source, consumer, snapshot.paths);
+    const previous = parsedSources.get(consumer);
+    const parsed =
+      previous?.source === source
+        ? previous.imports
+        : collectModuleSpecifiers(source, consumer, snapshot.paths);
+
+    if (!previous && !parsed.issue && parsed.dynamicTargets.length === 0) {
+      parsedSources.set(consumer, { source, imports: parsed });
+    }
 
     if (parsed.opaque) opaqueConsumers.add(consumer);
 
@@ -1515,9 +1532,13 @@ export function readSourceImpact(options: {
   );
   const baseSnapshot = parseGitTree(repoPath, base);
   const headSnapshot = readWorkspaceSnapshot(repoPath);
-  const baseSource = safeAcquireSourceGraph(() => acquireSourceGraph(baseSnapshot, "base"), "base");
+  const parsedSources = new Map<string, ParsedSource>();
+  const baseSource = safeAcquireSourceGraph(
+    () => acquireSourceGraph(baseSnapshot, "base", parsedSources),
+    "base",
+  );
   const headSource = safeAcquireSourceGraph(
-    () => acquireSourceGraph(headSnapshot, "workspace head"),
+    () => acquireSourceGraph(headSnapshot, "workspace head", parsedSources),
     "workspace head",
   );
   const baseSupplement = options.graphPath
