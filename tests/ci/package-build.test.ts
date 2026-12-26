@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promis
 import { join, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import {
+  buildWorkspacePackages,
   discoverPackageBuildPlan,
   validatePackageBuildOutputs,
 } from "../../scripts/build-packages.ts";
@@ -125,6 +126,64 @@ test("build order follows workspace dependencies and development dependencies", 
     ]);
   });
 });
+
+test.each(["present", "missing"] as const)(
+  "consumers wait for both independent packages to validate with a %s library declaration",
+  async (declaration) => {
+    const complete = declaration === "present";
+
+    await withWorkspace(async (root) => {
+      const scripts = { build: "bun run build.ts" };
+
+      for (const name of ["library", "adapter"]) {
+        await writePackage(root, name, packageManifest(name, { scripts }));
+        await writeFile(
+          join(root, "packages", name, "build.ts"),
+          [
+            'await Bun.write("dist/index.js", "export {};");',
+            complete || name === "adapter"
+              ? 'await Bun.write("dist/index.d.ts", "export {};");'
+              : "",
+          ].join("\n"),
+        );
+      }
+
+      await writePackage(
+        root,
+        "app",
+        packageManifest("app", {
+          scripts,
+          dependencies: { library: "workspace:*" },
+          devDependencies: { adapter: "workspace:*" },
+        }),
+      );
+
+      const app = join(root, "packages", "app");
+      await writeFile(
+        join(app, "build.ts"),
+        [
+          'await Bun.write("started", "yes");',
+          'await Bun.write("dist/index.js", await Bun.file("../library/dist/index.js").text());',
+          'await Bun.write("dist/index.d.ts", await Bun.file("../adapter/dist/index.d.ts").text());',
+        ].join("\n"),
+      );
+
+      if (complete) {
+        await buildWorkspacePackages(root);
+        expect(await readFile(join(app, "dist", "index.d.ts"), "utf8")).toBe("export {};");
+      } else {
+        await expect(buildWorkspacePackages(root)).rejects.toThrow(
+          "Build for library did not emit ./dist/index.d.ts",
+        );
+        expect(await Bun.file(join(app, "started")).exists()).toBe(false);
+      }
+
+      expect(await readFile(join(root, "packages/adapter/dist/index.js"), "utf8")).toBe(
+        "export {};",
+      );
+    });
+  },
+);
 
 test("a publishable package without a build script fails inventory discovery", async () => {
   await withWorkspace(async (workspaceRoot) => {
