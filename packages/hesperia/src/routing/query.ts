@@ -37,6 +37,9 @@ export interface ReadonlyQueryParams<K extends string = string> extends Iterable
 
 /** Build an immutable query value without exposing the underlying mutable URLSearchParams. */
 export function readonlyQueryParams(search: string): ReadonlyQueryParams {
+  let reads = 0;
+  let firstValues: Map<string, string> | undefined;
+  let remaining: IterableIterator<[string, string]> | undefined;
   const params = new URLSearchParams(search);
 
   const deny = () => {
@@ -48,7 +51,41 @@ export function readonlyQueryParams(search: string): ReadonlyQueryParams {
 
   const view: ReadonlyQueryParams = Object.freeze({
     size: params.size,
-    get: (name: string) => params.get(name),
+    get: (name: string) => {
+      if (++reads <= 32 || params.size < 32) return params.get(name);
+
+      // URLSearchParams coerces non-strings and replaces lone surrogates.
+      if (typeof name !== "string" || !name.isWellFormed?.()) return params.get(name);
+
+      if (!firstValues) {
+        firstValues = new Map();
+        remaining = params.entries();
+      }
+
+      const known = firstValues.get(name);
+
+      if (known !== undefined) return known;
+
+      // Spread indexing over many lookups. A miss should not build the entire index.
+      let budget = Math.ceil(params.size / 512);
+
+      while (remaining && budget-- > 0) {
+        const entry = remaining.next();
+
+        if (entry.done) {
+          remaining = undefined;
+          break;
+        }
+
+        const [key, value] = entry.value;
+
+        if (!firstValues.has(key)) firstValues.set(key, value);
+
+        if (key === name) return value;
+      }
+
+      return remaining ? params.get(name) : null;
+    },
     getAll: (name: string) => params.getAll(name),
     has: (name: string, value?: string) =>
       value === undefined ? params.has(name) : params.has(name, value),
