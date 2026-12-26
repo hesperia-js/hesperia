@@ -15,7 +15,7 @@ const REVIEWED_READERS: Readonly<Record<string, string>> = {
   "packages/compiler/src/checking.ts":
     "322d961690a2076d8555480091d460aafc2d3b2a7d0319bf18c068882f7e78ed",
   "packages/compiler/src/module-resolution.ts":
-    "1c7a7d70616640c37e7e70de5772c55f7bf0c1c204923cd07177ed589ffbf065",
+    "fb1a6c9d74653a5819393da511af3e8a25bc1e3181e7737c430d207425aab212",
   "packages/compiler/src/scanner.ts":
     "699e3c81e01a7c51152e8b831e002105ad173bc2325b333cbc1969fed7e907ea",
   "packages/elysia/src/app-analysis.ts":
@@ -35,7 +35,7 @@ const REVIEWED_READERS: Readonly<Record<string, string>> = {
   "packages/tooling/src/project-worker-client.ts":
     "8886e4daee86bdf8543f62c8d900e24f7fc17824b9ff1d7be335b6f86dbcbe7c",
   "packages/tooling/src/project.ts":
-    "9f18929a3bdbb9e06735703731c2e56c2a8145174d1fac2898460c2504a0121a",
+    "cea8da555a419ab3b8917753af41ab779d32d9d1a7ca069a82357af1f6d3f716",
 };
 
 // Server entrypoints and project roots are finite. Each domain owns every case in
