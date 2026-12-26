@@ -4696,6 +4696,7 @@ function observeSupport(value: number | "empty"): number | "empty" {
       if (rejectPublication) {
         if (!local || scenario !== "valid" || serverState !== "empty")
           throw new Error("Missing live Support");
+
         const failure = new Error("Interrupted Channel text publication");
         const events: string[] = [];
         const listeners: unknown[] = [];
