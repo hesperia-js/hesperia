@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { snapshotChannelProjectDefaults } from "hesperia/runtime";
 import type { ProjectLintEngine } from "./configuration.ts";
 import {
   ProjectError,
@@ -483,10 +484,13 @@ export async function editorInProjectProcess(
     },
     signal,
   )) as PreparedPluginEditorWire;
+  const channelDefaults = snapshotChannelProjectDefaults(wire.configuration.channelDefaults);
+
   return {
     ...wire,
     configuration: {
       ...wire.configuration,
+      channelDefaults,
       ...(wire.publicData
         ? {
             public: decodePublicValue(wire.publicData) as Readonly<

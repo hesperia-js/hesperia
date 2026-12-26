@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 
 const packageRoot = resolve(import.meta.dir, "../..");
 const serverFixture = resolve(import.meta.dir, "fixtures/grpc-server.fixture.mjs");
+const channelFixture = resolve(import.meta.dir, "fixtures/grpc-channel-server.fixture.mjs");
 const nodeVersion = "22.23.2";
 const setupWorkBudgetMs = 35_000;
 const nodeProbeTimeoutMs = 3_000;
@@ -565,6 +566,10 @@ const requiredChecks = [
   "late-error",
   "early-return",
   "cancelled-opening-returns-original-response",
+  "hesperia-owned-client-streaming-channel",
+  "channel-shared-standalone",
+  "channel-foreign-member-before-key",
+  "channel-sibling-during-cleanup",
 ];
 
 test("native gRPC works through the emitted package on Node 22.23.2", async () => {
@@ -793,7 +798,7 @@ test("native gRPC works through the emitted package on Node 22.23.2", async () =
       );
     }
 
-    command = [selectedNodeExecutable, selectedConsumerPath, serverFixture];
+    command = [selectedNodeExecutable, selectedConsumerPath, serverFixture, channelFixture];
 
     const nativeBudget = Math.min(
       nativeTimeoutMs,
@@ -876,6 +881,34 @@ test("native gRPC works through the emitted package on Node 22.23.2", async () =
     for (const name of requiredChecks) {
       expect(checks, `missing native scenario ${name}`).toContain(name);
     }
+
+    expect(completed.channel).toMatchObject({
+      originalIteratorReturns: 1,
+      siblingResult: 8,
+      calls: [
+        {
+          label: "success",
+          closeCode: 0,
+          path: "/spec.ServiceAll/ClientStream",
+          requestFrames: [
+            "00000000070a056669727374",
+            "00000000030a0143",
+            "00000000080a067365636f6e64",
+          ],
+          responseFrames: ["00000000020807"],
+          requestErrors: [],
+        },
+        { label: "held", closeCode: 8 },
+        {
+          label: "isolated",
+          closeCode: 0,
+          path: "/spec.ServiceAll/ClientStream",
+          requestFrames: ["00000000030a0143", "00000000030a0153"],
+          responseFrames: ["00000000020808"],
+          requestErrors: [],
+        },
+      ],
+    });
 
     await withTimeout(
       Promise.all([stdout.done, stderr.done]),

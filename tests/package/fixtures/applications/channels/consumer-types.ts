@@ -32,6 +32,8 @@ declare const room: MainChannelDeclaration<Opening, Incoming, Message, Result>;
 
 declare const voidRoom: MainChannelDeclaration<void, Incoming, Message, Result>;
 
+declare const upload: MainChannelDeclaration<Opening, never, Message, Result>;
+
 declare const carrier: MainChannelCarrier<Opening>;
 
 declare const operationIdentity: object;
@@ -62,12 +64,20 @@ declare const wrongResult: MainChannelDeclaration<Opening, Incoming, Message, st
 function checkRawAeoliaContractTypes(): void {
   const contract = defineContract({
     namespace: "channel-types",
-    operations: { room, voidRoom },
+    operations: { room, voidRoom, upload },
   });
 
   const graph = createGraph({ contract });
 
   const incoming: StreamStore<Incoming> = graph.api.room.incoming(carrier);
+
+  const messages = graph.api.upload.incoming(carrier);
+  const empty: StreamStore<never> = messages;
+
+  // @ts-expect-error A client-streaming response is terminal and cannot enter the incoming Stream.
+  messages.set(incomingPayload);
+
+  void empty;
 
   const voidCarrier: MainChannelCarrier<void> = {
     opening: undefined,
@@ -97,6 +107,10 @@ function checkRawAeoliaContractTypes(): void {
   const rejectedIncoming: MainChannelDeclaration<Opening, Incoming, Message, Result> =
     wrongIncoming;
 
+  // @ts-expect-error A client-streaming declaration cannot promise incoming messages.
+  const rejectedUpload: MainChannelDeclaration<Opening, Incoming, Message, Result> = upload;
+
+  void rejectedUpload;
   void rejectedUnbranded;
   void rejectedIncoming;
 

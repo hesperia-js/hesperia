@@ -1,3 +1,4 @@
+import { previewArchive, verifyPreviewInstall } from "./aeolia-preview.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
@@ -47,6 +48,7 @@ async function installEditorFixture(
 
   recordInstalledEditorChild(coverage, role, argv, project, install.pid, status);
   assert.equal(status, 0, "Candidate npm installation failed");
+  await verifyPreviewInstall(project);
 }
 
 async function readFixturePackage(
@@ -143,6 +145,7 @@ async function testEditorPackage() {
   const project = await realpath(
     await mkdtemp(join(tmpdir(), "hesperia-installed-editor-packages-")),
   );
+  const aeolia = await previewArchive(workspaceRoot, rootManifest.devDependencies.aeolia);
   const fixtureManifest = {
     name: "hesperia-installed-editor-consumer",
     private: true,
@@ -150,9 +153,9 @@ async function testEditorPackage() {
     dependencies: {
       hesperia: archives.hesperia,
       "@hesperia/language-server": archives["@hesperia/language-server"],
-      aeolia: rootManifest.devDependencies.aeolia,
+      aeolia,
     },
-    overrides: archives,
+    overrides: { ...archives, aeolia },
   };
 
   let nativeProject: string | undefined;

@@ -8,3 +8,5 @@ export { createGrpcTransport } from "@connectrpc/connect-node";
 
 /** Options accepted by {@link createGrpcTransport}. */
 export type { GrpcTransportOptions } from "@connectrpc/connect-node";
+export { nativeGrpcChannel } from "./native-channel.ts";
+export type { NativeGrpcChannelOptions } from "./native-channel.ts";

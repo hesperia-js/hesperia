@@ -48,6 +48,33 @@ export function createFeed<T, V = T>(
   policy?: FeedPolicy<T, V>,
   resetVersion?: Readable<number>,
 ): Feed<T> | FeedProjection<T, V> {
+  return createFeedController(owner, sourceOrFactory, policy, resetVersion).view;
+}
+
+interface FeedController<View> {
+  readonly view: View;
+  close(): void;
+}
+
+/** @internal Close a Channel projection without releasing sibling listeners or their source. */
+export function createFeedController<T, V>(
+  owner: Owner,
+  sourceOrFactory: FeedSource<T>,
+  policy: FeedPolicy<T, V>,
+  resetVersion?: Readable<number>,
+): FeedController<FeedProjection<T, V>>;
+export function createFeedController<T, V = T>(
+  owner: Owner,
+  sourceOrFactory: FeedSource<T>,
+  policy?: FeedPolicy<T, V>,
+  resetVersion?: Readable<number>,
+): FeedController<Feed<T> | FeedProjection<T, V>>;
+export function createFeedController<T, V = T>(
+  owner: Owner,
+  sourceOrFactory: FeedSource<T>,
+  policy?: FeedPolicy<T, V>,
+  resetVersion?: Readable<number>,
+): FeedController<Feed<T> | FeedProjection<T, V>> {
   owner.assertActive();
 
   const failure = signal<{ readonly error: unknown } | undefined>(undefined, {
@@ -71,6 +98,8 @@ export function createFeed<T, V = T>(
   let released = false;
 
   const setSource = (candidate: StreamStore<T>): void => {
+    if (released) return;
+
     source = candidate;
 
     sourceCell.set(candidate);
@@ -121,6 +150,9 @@ export function createFeed<T, V = T>(
     },
   };
 
+  // Reading a policy's initial value can synchronously dispose the Owner.
+  owner.assertActive();
+
   const ownerLifecycles = lifecycles.get(owner) ?? new Set<FeedLifecycle>();
 
   ownerLifecycles.add(lifecycle);
@@ -169,6 +201,13 @@ export function createFeed<T, V = T>(
         }) as unknown as Projection<V>;
       }
 
+      if (released) {
+        projection.close();
+        projection = undefined;
+
+        return;
+      }
+
       const stopValue = subscribe(projection, (value) => projectedValue!.set(value));
       const stopStatus = subscribe(projection.status, (status) => {
         if (status === "failed") failProjection(projection!.error.get());
@@ -184,6 +223,8 @@ export function createFeed<T, V = T>(
 
         projection = undefined;
       };
+
+      if (released) lifecycle.suspend();
     } catch (error) {
       failProjection(error);
 
@@ -210,13 +251,15 @@ export function createFeed<T, V = T>(
     }
   };
 
-  owner.onCommit(activate);
-
-  owner.onRelease(() => {
-    lifecycle.release();
+  const close = (): void => {
+    if (released) return;
 
     ownerLifecycles.delete(lifecycle);
-  });
+    lifecycle.release();
+  };
+
+  owner.onRelease(close);
+  owner.onCommit(activate);
 
   if (policy !== undefined && resetVersion !== undefined) {
     let observedVersion = resetVersion.get();
@@ -324,7 +367,7 @@ export function createFeed<T, V = T>(
       writable: false,
     });
 
-    return Object.freeze(state) as Feed<T>;
+    return { view: Object.freeze(state) as Feed<T>, close };
   }
 
   Object.defineProperty(state, "value", {
@@ -334,7 +377,7 @@ export function createFeed<T, V = T>(
     writable: false,
   });
 
-  return Object.freeze(state) as FeedProjection<T, V>;
+  return { view: Object.freeze(state) as FeedProjection<T, V>, close };
 }
 
 export type { Feed, FeedPolicy, FeedProjection } from "./types.ts";

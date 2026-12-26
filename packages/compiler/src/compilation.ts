@@ -7,6 +7,7 @@ import {
   TraceMap,
   type SourceMapInput,
 } from "@jridgewell/trace-mapping";
+import type { ChannelProjectDefaults } from "hesperia/runtime";
 import { canonicalize } from "./canonical.ts";
 import type { CapabilityBindingKeys } from "./resolve.ts";
 import {
@@ -50,6 +51,13 @@ import type { OperationCallAnalysis } from "./operation-call-analysis.ts";
 import { resolveModuleSemantics, type ModuleSemantics } from "./semantics.ts";
 import { lfLineStarts as lineStarts } from "./utils.ts";
 import { checkedAnalysisOrigin } from "./checking-origin.ts";
+import {
+  checkedObjectProfileDiagnostics,
+  inheritTarget,
+  targetFor,
+  terminalModuleDiagnostics,
+  terminalOptionDiagnostics,
+} from "./terminal-cli.ts";
 
 interface SourceMap {
   readonly version: 3;
@@ -71,6 +79,8 @@ export interface CompileOptions {
   readonly allowUnsafeHTML?: boolean;
   /** Associate the project's embedded-document permission with compiled definitions. */
   readonly allowUnsafeEmbed?: boolean;
+  /** Complete project channel fallback pair; omission uses 10000 ms and 64 unfinished sends. */
+  readonly channelDefaults?: ChannelProjectDefaults;
   /** Permit the validated whole-document root shell in this module. */
   readonly documentShell?: boolean;
   /** Enable finite dynamic-import lowering for browser bundlers. */
@@ -146,7 +156,17 @@ function analyzeSource(
   purpose: "compile" | { readonly capabilityKeys: CapabilityBindingKeys },
 ): ModuleAnalysis {
   const filename = options.filename ?? "module.tsx";
-  const diagnostics: CompilerDiagnostic[] = [];
+  const diagnostics = terminalOptionDiagnostics(options);
+
+  if (diagnostics.length)
+    return retainAnalysisTarget(
+      {
+        result: failedResult(filename, diagnostics),
+        svgFacts: unavailableSvgAdvisoryFacts("analysis-unavailable-before-normalization"),
+      },
+      options,
+    );
+
   const normalized = transformSync(filename, source, {
     lang: filename.endsWith(".tsx") ? "tsx" : "ts",
     jsx: "preserve",
@@ -157,10 +177,13 @@ function analyzeSource(
   diagnostics.push(...oxcDiagnostics(normalized.errors));
 
   if (diagnostics.some((item) => item.severity === "error"))
-    return {
-      result: failedResult(filename, diagnostics),
-      svgFacts: unavailableSvgAdvisoryFacts("analysis-unavailable-before-normalization"),
-    };
+    return retainAnalysisTarget(
+      {
+        result: failedResult(filename, diagnostics),
+        svgFacts: unavailableSvgAdvisoryFacts("analysis-unavailable-before-normalization"),
+      },
+      options,
+    );
 
   const authoredOffset = offsetMapper(normalized.code, source, normalized.map);
   const parsed = parseSync(filename, normalized.code, {
@@ -175,15 +198,20 @@ function analyzeSource(
   );
 
   if (diagnostics.some((item) => item.severity === "error"))
-    return {
-      result: failedResult(filename, diagnostics),
-      svgFacts: unavailableSvgAdvisoryFacts("analysis-unavailable-before-canonical-ir"),
-    };
+    return retainAnalysisTarget(
+      {
+        result: failedResult(filename, diagnostics),
+        svgFacts: unavailableSvgAdvisoryFacts("analysis-unavailable-before-canonical-ir"),
+      },
+      options,
+    );
 
   const program = parsed.program;
+  const terminal = targetFor(options).kind === "terminal-cli";
   const ir = canonicalize(program, filename, {
     capabilityKeys: purpose === "compile" ? undefined : purpose.capabilityKeys,
     documentShell: options.documentShell,
+    terminalCli: terminal,
   });
   let htmlRanges: ReadonlyMap<CompilerDiagnostic, SourceSpan> | undefined;
 
@@ -208,6 +236,11 @@ function analyzeSource(
     }),
   );
 
+  if (terminal)
+    diagnostics.push(
+      ...terminalModuleDiagnostics(ir).map((item) => mapDiagnostic(item, authoredOffset)),
+    );
+
   diagnostics.push(
     ...validateComponentBindingReads(ir).map((item) => mapDiagnostic(item, authoredOffset)),
     ...validateStructuralAssignments(ir).map((item) => mapDiagnostic(item, authoredOffset)),
@@ -229,7 +262,7 @@ function analyzeSource(
   const semantics = resolveModuleSemantics(ir);
   const { debug, mayHaveSvgFacts } = inspectCanonicalSource(ir);
 
-  return {
+  const analysis: ModuleAnalysis = {
     // Dependency analysis may retain methods the render emitter cannot represent.
     normalized: purpose === "compile" ? normalized : undefined,
     authoredSourceDigest: sha256(source),
@@ -262,6 +295,13 @@ function analyzeSource(
       debug: authoredDebug(debug, authoredOffset),
     },
   };
+
+  return retainAnalysisTarget(analysis, options);
+}
+
+function retainAnalysisTarget(analysis: ModuleAnalysis, options: CompileOptions): ModuleAnalysis {
+  inheritTarget(options, analysis);
+  return analysis;
 }
 
 /** Emit one already analyzed canonical snapshot through esrap and Oxc browser lowering. */
@@ -270,6 +310,11 @@ export function emitAnalysis(
   options: CompileOptions = {},
 ): CompileResult {
   const { result, normalized } = analysis;
+  const profileDiagnostics = checkedObjectProfileDiagnostics(analysis, options);
+
+  if (profileDiagnostics.length)
+    return { ...result, code: "", diagnostics: [...result.diagnostics, ...profileDiagnostics] };
+
   const pendingRendered = unprovedRenderedPropDiagnostics(undefined, result.ir, analysis.mapOffset);
   const renderedProof =
     pendingRendered.length > 0 && checkedAnalysisOrigin(analysis)
@@ -287,7 +332,11 @@ export function emitAnalysis(
     return { ...result, code: "", diagnostics: inputDiagnostics };
 
   const filename = options.filename ?? "module.tsx";
-  const runtimeModule = options.runtimeModule ?? "hesperia/runtime";
+  const profile = targetFor(options);
+  const runtimeModule =
+    profile.kind === "terminal-cli"
+      ? profile.runtimeModule
+      : (options.runtimeModule ?? "hesperia/runtime");
   const ir = attachCheckedMetadata(
     result.ir,
     analysis.componentProps,
@@ -296,6 +345,14 @@ export function emitAnalysis(
     renderedProof,
   );
   const diagnostics = [...inputDiagnostics, ...obsoleteNavigationDiagnostics(ir)];
+
+  if (profile.kind === "terminal-cli")
+    diagnostics.push(
+      ...terminalModuleDiagnostics(ir, true).map((item) =>
+        mapDiagnostic(item, analysis.mapOffset ?? ((offset) => offset)),
+      ),
+    );
+
   const clientBindings = resolveClientBindings(ir);
   const prepared = prepareGeneratedModule(ir, {
     filename,
@@ -304,6 +361,7 @@ export function emitAnalysis(
     clientBindings,
     browserTarget: options.browserTarget,
     allowUnsafeEmbed: options.allowUnsafeEmbed,
+    channelDefaults: options.channelDefaults,
     styleRuntimeModule: options.styleRuntimeModule,
     styleEntryId: options.styleEntryId,
     stylePreloadEntry: options.stylePreloadEntry,

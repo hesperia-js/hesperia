@@ -30,8 +30,12 @@ export interface ChannelCarrier<Opening> {
  * than a channel acquisition function.
  */
 export type ChannelDeclaration<Opening, Incoming, Message, Result> = {
-  /** Aeolia declaration that supplies incoming values for this channel. */
-  readonly incoming: StreamDefinition<ChannelCarrier<Opening>, Incoming>;
+  /**
+   * Aeolia Stream for incoming values. A client-streaming call has no incoming
+   * messages, so its declaration has no equality callback for that direction.
+   */
+  readonly incoming: StreamDefinition<ChannelCarrier<Opening>, Incoming> &
+    ([Incoming] extends [never] ? { readonly equals?: never } : unknown);
   /** Type-only channel metadata used to preserve the four inferred types. */
   readonly [channelType]: {
     readonly opening: Opening;
@@ -46,8 +50,8 @@ export interface ChannelSendOptions {
   /**
    * Positive finite deadline override for this send.
    *
-   * When omitted, the effective deadline follows the channel default, then the
-   * Hesperia project default when available, then the built-in default.
+   * When omitted, the effective channel deadline follows the configured
+   * channel, Hesperia project, and built-in defaults.
    */
   readonly timeoutMs?: number;
   /** Caller-owned signal that cancels this send without cancelling sibling sends. */

@@ -9,8 +9,8 @@ export { queryOptions } from "aeolia";
  * Hesperia components.
  *
  * The graph must be the graph created from the supplied contract. The graph and
- * its stores remain shared; query, stream, and mutation handles are projected
- * for the component owner when the imported value is read. Components import
+ * its stores remain shared. The component owner receives query, stream, mutation,
+ * and Channel handles. Channel views activate on owner commit. Components import
  * the returned API directly from their ordinary module; no startup registration
  * is required.
  *
@@ -22,6 +22,10 @@ export { queryOptions } from "aeolia";
 export function withAeolia<C extends Contract>(graph: Graph<C>, contract: C): ImportedApi<C> {
   return markImportedApi(graph, contract);
 }
+
+/** Acquire a registered Channel outside a component with an explicit application and lifetime. */
+export { bindChannel } from "../data/channel.ts";
+export type { StandaloneChannelContext } from "../data/channel.ts";
 
 /** Reset the shared Aeolia graph behind an imported or owner-bound API. */
 export function reset(api: object): Promise<void> {
