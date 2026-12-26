@@ -74,6 +74,53 @@ test.each(dependencyCases)("built CSS ownership follows $name runtime semantics"
   ).toStrictEqual(expected);
 });
 
+test("built route styles follow a captured ESM bridge without preloading deferred styles", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-route-style-bridge-"));
+
+  roots.push(root);
+
+  await linkFrameworkPackages(root);
+
+  await mkdir(join(root, "src", "routes"), { recursive: true });
+
+  const files = new Map([
+    [
+      "app.tsx",
+      "export default function App(props: { children: () => unknown }) { return <html><head></head><body>{props.children()}</body></html>; }",
+    ],
+    [
+      "src/routes/+page.tsx",
+      'import { Card } from "../card-bridge.mjs"; import type { Marker } from "../type-helper.ts"; export default function Page() { const marker: Marker = 1; void marker; void import("../Lazy.tsx"); return <Card/>; }',
+    ],
+    ["src/card-bridge.mjs", 'export { Card } from "./Card.tsx";'],
+    ["src/card-bridge.d.mts", 'export { Card } from "./Card.tsx";'],
+    ["src/Card.tsx", 'import "./card.css"; export function Card() { return <h1>Card</h1>; }'],
+    ["src/card.css", ".card{color:blue}"],
+    ["src/type-helper.ts", 'import "./type-only.css"; export type Marker = number;'],
+    ["src/type-only.css", ".type-only{color:red}"],
+    ["src/Lazy.tsx", 'import "./lazy.css"; export default function Lazy() { return <p>Lazy</p>; }'],
+    ["src/lazy.css", ".lazy{color:green}"],
+  ]);
+
+  for (const [name, source] of files) await writeFile(join(root, name), source);
+
+  const built = await prepareBuild(root, true);
+  const plan = built.styleRevision!.plan;
+  const page = plan.entries.find((item) => item.entryId === "src/routes/+page.tsx");
+  const card = plan.owners.find((item) => item.ownerId.startsWith("src/Card.tsx#"));
+  const route = plan.compositions.find((item) => item.entries.includes("src/routes/+page.tsx"));
+
+  expect(built.diagnostics).toStrictEqual([]);
+
+  expect(plan.entries.find((item) => item.entryId === "app.tsx")?.closure).toStrictEqual([]);
+
+  expect(page?.closure).toStrictEqual(["css:src/card.css"]);
+
+  expect(card?.styles).toStrictEqual(["css:src/card.css"]);
+
+  expect(route?.styles).toStrictEqual(["css:src/card.css"]);
+});
+
 test("built page and not-found modes share shell and layout CSS but select distinct views", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-route-style-"));
 

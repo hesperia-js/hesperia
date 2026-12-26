@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { readFileSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -34,20 +35,41 @@ function commit(repo: string): string {
   return git(repo, "rev-parse", "HEAD");
 }
 
-async function withRepo(run: (repo: string) => Promise<void>, initialize = true): Promise<void> {
+async function withRepo(run: (repo: string) => Promise<void>): Promise<void> {
   const repo = await mkdtemp(join(tmpdir(), "hesperia-verification-selection-"));
 
   try {
-    if (initialize) git(repo, "init", "--quiet");
+    git(repo, "init", "--quiet");
     await run(repo);
   } finally {
     await rm(repo, { recursive: true, force: true });
   }
 }
 
+test.each([
+  "packages/tooling/src/vendor/saxe/parser.ts",
+  "packages/tooling/src/builtin-assets.ts",
+  "tests/tooling/builtin-assets.test.ts",
+])("Saxe integration owner changes select tooling verification: %s", async (path) => {
+  await withRepo(async (repo) => {
+    await put(repo, path, "export const value = 1;");
+
+    const base = commit(repo);
+
+    await put(repo, path, "export const value = 2;");
+
+    const result = selectVerification({ repoPath: repo, base, head: commit(repo) });
+
+    expect(result.full).toBe(false);
+
+    expect(result.roots).toContain("tooling");
+  });
+});
+
 test("product impact selects owner and static dependent roots without unrelated roots", async () => {
   await withRepo(async (repo) => {
     const path = "packages/hesperia/src/data/feed.ts";
+
     await put(repo, path, "export const value = 1;");
     await put(
       repo,
@@ -61,6 +83,7 @@ test("product impact selects owner and static dependent roots without unrelated 
     );
     await put(repo, "tests/hosting/unrelated.test.ts", "export const unrelated = true;");
     const base = commit(repo);
+
     await put(repo, path, "export const value = 2;");
     const result = selectVerification({ repoPath: repo, base, head: commit(repo) });
 
@@ -78,9 +101,135 @@ test("product impact selects owner and static dependent roots without unrelated 
   });
 });
 
+test.each(["packages/hesperia/src/scheduling.ts", "packages/hesperia/src/scheduling/node.ts"])(
+  "conditional workspace export selects consumers of %s",
+  async (changed) => {
+    await withRepo(async (repo) => {
+      await put(
+        repo,
+        "packages/hesperia/package.json",
+        JSON.stringify({
+          name: "hesperia",
+          exports: {
+            "./scheduling": {
+              types: "./dist/scheduling.d.ts",
+              node: { import: "./dist/scheduling/node.js", default: "./dist/scheduling/node.js" },
+              default: "./dist/scheduling.js",
+            },
+          },
+        }),
+      );
+      await put(repo, "packages/hesperia/src/scheduling.ts", "export const value = 1;");
+      await put(repo, "packages/hesperia/src/scheduling/node.ts", "export const value = 1;");
+      await put(
+        repo,
+        "tests/tooling/scheduling.test.ts",
+        'import { value } from "hesperia/scheduling"; export { value };',
+      );
+      const base = commit(repo);
+
+      await put(repo, changed, "export const value = 2;");
+      const result = selectVerification({ repoPath: repo, base, head: commit(repo) });
+
+      expect(result.full, JSON.stringify(result.fallbackReasons)).toBe(false);
+      expect(result.roots).toContain("runtime");
+      expect(result.roots).toContain("tooling");
+      expect(
+        result.reasons.some((reason) => reason.includes("tests/tooling/scheduling.test.ts")),
+      ).toBe(true);
+    });
+  },
+);
+
+test.each(["missing target", "ambiguous target", "duplicate owner", "fallback array"] as const)(
+  "unsafe workspace exports stay full: %s",
+  async (scenario) => {
+    await withRepo(async (repo) => {
+      const changed = "packages/hesperia/src/scheduling.ts";
+      const node = "packages/hesperia/src/scheduling/node.ts";
+      const targets = {
+        types: "./dist/scheduling.d.ts",
+        node: "./dist/scheduling/node.js",
+        default: "./dist/scheduling.js",
+      };
+
+      await put(
+        repo,
+        "packages/hesperia/package.json",
+        JSON.stringify({
+          name: "hesperia",
+          exports: {
+            "./scheduling": scenario === "fallback array" ? Object.values(targets) : targets,
+          },
+        }),
+      );
+      await put(repo, changed, "export const value = 1;");
+      if (scenario !== "missing target") await put(repo, node, "export const value = 1;");
+
+      if (scenario === "ambiguous target")
+        await put(repo, "packages/hesperia/src/scheduling.tsx", "export const value = 1;");
+
+      if (scenario === "duplicate owner")
+        await put(repo, "packages/duplicate/package.json", JSON.stringify({ name: "hesperia" }));
+
+      await put(
+        repo,
+        "tests/tooling/scheduling.test.ts",
+        'import { value } from "hesperia/scheduling"; export { value };',
+      );
+      const base = commit(repo);
+
+      await put(repo, changed, "export const value = 2;");
+      const result = selectVerification({ repoPath: repo, base, head: commit(repo) });
+
+      expect(result.full).toBe(true);
+      expect(
+        result.fallbackReasons.some((reason) =>
+          reason.includes('local import "hesperia/scheduling"'),
+        ),
+      ).toBe(true);
+    });
+  },
+);
+
+test("single-source workspace exports retain legacy selection", async () => {
+  await withRepo(async (repo) => {
+    const changed = "packages/hesperia/src/single.ts";
+
+    await put(
+      repo,
+      "packages/hesperia/package.json",
+      JSON.stringify({
+        name: "hesperia",
+        exports: {
+          "./single": "./dist/single.js",
+          "./conditional-single": {
+            types: "./dist/single.d.ts",
+            default: "./dist/single.js",
+          },
+        },
+      }),
+    );
+    await put(repo, changed, "export const value = 1;");
+    await put(
+      repo,
+      "tests/tooling/single.test.ts",
+      'import "hesperia/single"; import "hesperia/conditional-single";',
+    );
+    const base = commit(repo);
+
+    await put(repo, changed, "export const value = 2;");
+    const result = selectVerification({ repoPath: repo, base, head: commit(repo) });
+
+    expect(result.full, JSON.stringify(result.fallbackReasons)).toBe(false);
+    expect(result.roots).toContain("tooling");
+  });
+});
+
 test("owned application fixtures include cross-root opaque readers and local configuration", async () => {
   await withRepo(async (repo) => {
     const path = "tests/tooling/fixtures/applications/example/tsconfig.json";
+
     await put(repo, path, '{"compilerOptions":{}}');
     await put(
       repo,
@@ -93,6 +242,7 @@ test("owned application fixtures include cross-root opaque readers and local con
       'import { read } from "../tooling/fixture-reader.ts"; export { read };',
     );
     const base = commit(repo);
+
     await put(repo, path, '{"compilerOptions":{"strict":true}}');
     const result = selectVerification({ repoPath: repo, base, head: commit(repo) });
 
@@ -109,8 +259,10 @@ test("owned application fixtures include cross-root opaque readers and local con
 test("distributed documentation selects package consumers without coverage", async () => {
   await withRepo(async (repo) => {
     const path = "packages/tooling/docs/project-configuration.md";
+
     await put(repo, path, "Before");
     const base = commit(repo);
+
     await put(repo, path, "After");
     const result = selectVerification({ repoPath: repo, base, head: commit(repo) });
 
@@ -124,6 +276,7 @@ test("distributed documentation selects package consumers without coverage", asy
 test("an unchanged unconstrained loader remains selected without a reverse edge", async () => {
   await withRepo(async (repo) => {
     const path = "packages/hesperia/src/data/feed.ts";
+
     await put(repo, path, "export const value = 1;");
     await put(
       repo,
@@ -131,6 +284,7 @@ test("an unchanged unconstrained loader remains selected without a reverse edge"
       "export const load = (name: string) => import(name);",
     );
     const base = commit(repo);
+
     await put(repo, path, "export const value = 2;");
     const result = selectVerification({ repoPath: repo, base, head: commit(repo) });
 
@@ -144,6 +298,7 @@ test("an unchanged unconstrained loader remains selected without a reverse edge"
 test("unchanged staged fixture inputs retain their compiler consumers on production edits", async () => {
   await withRepo(async (repo) => {
     const path = "packages/hesperia/src/data/feed.ts";
+
     await put(repo, path, "export const value = 1;");
     await put(
       repo,
@@ -151,6 +306,7 @@ test("unchanged staged fixture inputs retain their compiler consumers on product
       'export { generated } from "./created-by-test.ts";',
     );
     const base = commit(repo);
+
     await put(repo, path, "export const value = 2;");
     const result = selectVerification({ repoPath: repo, base, head: commit(repo) });
 
@@ -162,6 +318,7 @@ test("unchanged staged fixture inputs retain their compiler consumers on product
 test("removed imports and deleted sources retain their base-side test consumers", async () => {
   await withRepo(async (repo) => {
     const path = "packages/hesperia/src/runtime/removed.ts";
+
     await put(repo, path, "export const value = 1;");
     await put(
       repo,
@@ -169,6 +326,7 @@ test("removed imports and deleted sources retain their base-side test consumers"
       'export { value } from "../../packages/hesperia/src/runtime/removed.ts";',
     );
     const base = commit(repo);
+
     await rm(join(repo, path));
     await put(repo, "tests/tooling/removed.test.ts", "export const value = 2;");
     const result = selectVerification({ repoPath: repo, base, head: commit(repo) });
@@ -187,6 +345,7 @@ test("new unimported source files retain their subsystem owner", async () => {
   await withRepo(async (repo) => {
     await put(repo, "README.md", "Fixture");
     const base = commit(repo);
+
     await put(repo, "packages/hesperia/src/runtime/new.ts", "export const value = 1;");
     const result = selectVerification({ repoPath: repo, base, head: commit(repo) });
 
@@ -211,6 +370,7 @@ test.each([
   await withRepo(async (repo) => {
     await put(repo, path, path.endsWith(".json") ? "{}" : "before");
     const base = commit(repo);
+
     await put(repo, path, path.endsWith(".json") ? '{"changed":true}' : "after");
     const result = selectVerification({ repoPath: repo, base, head: commit(repo) });
 
@@ -223,9 +383,11 @@ test.each([
 test("unowned opaque consumers fail closed rather than dropping possible dependencies", async () => {
   await withRepo(async (repo) => {
     const path = "packages/hesperia/src/data/feed.ts";
+
     await put(repo, path, "export const value = 1;");
     await put(repo, "unmapped/loader.ts", "export const load = (name: string) => import(name);");
     const base = commit(repo);
+
     await put(repo, path, "export const value = 2;");
     const result = selectVerification({ repoPath: repo, base, head: commit(repo) });
 
@@ -241,9 +403,11 @@ test.each(['export { value } from "./missing.ts";', "export const = ;"])(
   async (source) => {
     await withRepo(async (repo) => {
       const path = "packages/hesperia/src/data/feed.ts";
+
       await put(repo, path, "export const value = 1;");
       await put(repo, "tests/tooling/invalid.test.ts", source);
       const base = commit(repo);
+
       await put(repo, path, "export const value = 2;");
       const result = selectVerification({ repoPath: repo, base, head: commit(repo) });
 
@@ -263,9 +427,11 @@ test.each([
 ])("unowned or executable fixture errors stay full: %s", async (fixture) => {
   await withRepo(async (repo) => {
     const path = "packages/hesperia/src/data/feed.ts";
+
     await put(repo, path, "export const value = 1;");
     await put(repo, fixture, 'export { value } from "./missing.ts";');
     const base = commit(repo);
+
     await put(repo, path, "export const value = 2;");
     const result = selectVerification({ repoPath: repo, base, head: commit(repo) });
 
@@ -280,6 +446,7 @@ test("explicit full, empty comparisons, dirty workspaces and invalid revisions s
   await withRepo(async (repo) => {
     await put(repo, "README.md", "Fixture");
     const base = commit(repo);
+
     await put(repo, "README.md", "Changed");
     const head = commit(repo);
 
@@ -294,8 +461,10 @@ test("explicit full, empty comparisons, dirty workspaces and invalid revisions s
 test("the CLI publishes the same selected scope consumed by the workflow", async () => {
   await withRepo(async (repo) => {
     const path = "packages/tooling/docs/project-configuration.md";
+
     await put(repo, path, "Before");
     const base = commit(repo);
+
     await put(repo, path, "After");
     const head = commit(repo);
     const output = join(tmpdir(), `hesperia-verification-output-${crypto.randomUUID()}`);
@@ -311,6 +480,7 @@ test("the CLI publishes the same selected scope consumed by the workflow", async
 
       expect(result.exitCode).toBe(0);
       const selection = JSON.parse(new TextDecoder().decode(result.stdout));
+
       expect(selection.full).toBe(false);
       expect(selection.package).toBe(true);
       const outputs = Object.fromEntries(
@@ -319,10 +489,13 @@ test("the CLI publishes the same selected scope consumed by the workflow", async
           .split("\n")
           .map((line) => line.split("=")),
       );
+
       expect(outputs.full).toBe("false");
       expect(outputs.all_count).toBe("1");
       expect(outputs.package).toBe("true");
+      expect(outputs.batches).toBe("[]");
       expect(outputs.scope_complete).toBe("true");
+
       for (const root of [
         "compiler",
         "runtime",
@@ -357,44 +530,60 @@ test("the CLI publishes the same selected scope consumed by the workflow", async
   });
 });
 
-test.each([
-  { path: "packages/tooling/src/style-topology.ts", root: "tooling", package: true },
-  {
-    path: "tests/tooling/fixtures/applications/type-only-css/app.tsx",
-    root: "tooling",
-    package: false,
-  },
-  { path: "packages/tooling/docs/project-configuration.md", root: undefined, package: true },
-])("the complete repository selects a partial scope for $path", async (entry) => {
-  await withRepo(async (repo) => {
+describe.serial("complete repository selection", () => {
+  let repo: string;
+  let base: string;
+
+  beforeAll(async () => {
     const workspace = resolve(import.meta.dir, "../..");
+
+    repo = await mkdtemp(join(tmpdir(), "hesperia-verification-selection-"));
+    base = git(workspace, "rev-parse", "HEAD");
     git(repo, "clone", "--quiet", "--shared", "--no-checkout", workspace, ".");
-    git(repo, "checkout", "--quiet", "--detach", git(workspace, "rev-parse", "HEAD"));
-    const base = git(repo, "rev-parse", "HEAD");
-    const source = await readFile(join(repo, entry.path), "utf8");
-    await put(
-      repo,
-      entry.path,
-      `${source}\n${entry.path.endsWith(".md") ? "Selection fixture." : "// selection fixture"}\n`,
-    );
-    const result = selectVerification({ repoPath: repo, base, head: commit(repo) });
+  });
 
-    console.info(
-      JSON.stringify({
-        canary: entry.path,
-        full: result.full,
-        roots: result.roots,
-        browser: result.browser,
-        package: result.package,
-        vscode: result.vscode,
-        golden: result.golden,
-        fallbackReasons: result.fallbackReasons,
-      }),
-    );
+  afterAll(async () => {
+    if (repo) await rm(repo, { recursive: true, force: true });
+  });
 
-    expect(result.full, JSON.stringify(result.fallbackReasons, null, 2)).toBe(false);
-    expect(result.roots.length, JSON.stringify(result.roots)).toBeLessThan(8);
-    if (entry.root) expect(result.roots).toContain(entry.root);
-    if (entry.package) expect(result.package).toBe(true);
-  }, false);
+  for (const entry of [
+    { path: "packages/tooling/src/style-topology.ts", root: "tooling", package: true },
+    {
+      path: "tests/tooling/fixtures/applications/type-only-css/app.tsx",
+      root: "tooling",
+      package: false,
+    },
+    { path: "packages/tooling/docs/project-configuration.md", root: undefined, package: true },
+  ] as const) {
+    test.serial(`the complete repository selects a partial scope for ${entry.path}`, () => {
+      git(repo, "checkout", "--quiet", "--detach", base);
+      const path = join(repo, entry.path);
+      const source = readFileSync(path, "utf8");
+
+      writeFileSync(
+        path,
+        `${source}\n${entry.path.endsWith(".md") ? "Selection fixture." : "// selection fixture"}\n`,
+      );
+      const result = selectVerification({ repoPath: repo, base, head: commit(repo) });
+
+      console.info(
+        JSON.stringify({
+          canary: entry.path,
+          full: result.full,
+          roots: result.roots,
+          browser: result.browser,
+          package: result.package,
+          vscode: result.vscode,
+          golden: result.golden,
+          fallbackReasons: result.fallbackReasons,
+        }),
+      );
+
+      expect(result.changedPaths).toStrictEqual([{ path: entry.path, status: "M" }]);
+      expect(result.full, JSON.stringify(result.fallbackReasons, null, 2)).toBe(false);
+      expect(result.roots.length, JSON.stringify(result.roots)).toBeLessThan(8);
+      if (entry.root) expect(result.roots).toContain(entry.root);
+      if (entry.package) expect(result.package).toBe(true);
+    });
+  }
 });

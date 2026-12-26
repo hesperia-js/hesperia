@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { fileURLToPath } from "node:url";
 import {
   createGraph,
   createMutation,
@@ -242,6 +243,36 @@ test("a caller abort cancels the adapted task without publishing a failure", asy
 
   graph.dispose();
 });
+
+test("an adapted mutation observes a late operation rejection after reentrant caller cancellation", async () => {
+  const fixture = fileURLToPath(
+    new URL("./fixtures/mutation-reentrant-abort.fixture.ts", import.meta.url),
+  );
+  const child = Bun.spawn([process.execPath, fixture], {
+    stdout: "pipe",
+    stderr: "pipe",
+    signal: AbortSignal.timeout(10_000),
+  });
+  const [exit, stdout, stderr] = await Promise.allSettled([
+    child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]);
+
+  if (exit.status === "rejected" || stdout.status === "rejected" || stderr.status === "rejected") {
+    const failures = [exit, stdout, stderr].flatMap((result) =>
+      result.status === "rejected" ? [result.reason as unknown] : [],
+    );
+
+    throw new AggregateError(
+      failures,
+      "Could not join the mutation regression process and output.",
+    );
+  }
+
+  expect(exit.value, stderr.value).toBe(0);
+  expect(stdout.value.trim()).toBe("Observed cancellation and checked for unhandled rejection.");
+}, 15_000);
 
 test("one adapted mutation task reuses fresh payloads and publishes only its latest result", async () => {
   const backend = testBackend();

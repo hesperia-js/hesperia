@@ -1,7 +1,17 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
-import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  posix,
+  relative,
+  resolve,
+  sep,
+  win32,
+} from "node:path";
 import { plugin } from "bun";
 import { coverageSourceFiles } from "./coverage-inventory.ts";
 
@@ -116,7 +126,41 @@ export interface PlatformCoverageCapture {
   readonly runId: string;
   readonly population: CoveragePopulation;
   readonly runs: readonly PlatformCoverageFamilyRun[];
+  readonly installedEditor?: InstalledEditorCoverageEvidence;
   readonly coverage: Record<string, CoverageFile>;
+}
+
+export interface InstalledEditorEvidenceFile {
+  readonly path: string;
+  readonly sha256: string;
+  readonly bytes: number;
+}
+
+export interface InstalledEditorCoverageCounters {
+  readonly s: Readonly<Record<string, number>>;
+  readonly f: Readonly<Record<string, number>>;
+  readonly b: Readonly<Record<string, readonly number[]>>;
+}
+
+export interface InstalledEditorCoverageEvidence {
+  readonly runId: string;
+  readonly driver: string;
+  readonly platform: CoveragePlatform;
+  readonly execution: {
+    readonly revision: string;
+    readonly runId: string;
+    readonly attempt: string;
+  };
+  readonly producerRepoPath: string;
+  readonly populationFingerprint: string;
+  readonly capture: InstalledEditorEvidenceFile;
+  readonly exit: InstalledEditorEvidenceFile;
+  readonly files: Readonly<Record<string, InstalledEditorEvidenceFile>>;
+  readonly appliedSources: readonly {
+    readonly source: string;
+    readonly before: InstalledEditorCoverageCounters;
+    readonly sha256: string;
+  }[];
 }
 
 export interface MergedCoverageRuns {
@@ -181,7 +225,11 @@ export interface SeededCoverageSources {
 export interface CoverageMap {
   files(): string[];
 
-  fileCoverageFor(path: string): { toJSON(): CoverageFile };
+  fileCoverageFor(path: string): {
+    toJSON(): CoverageFile;
+
+    getLineCoverage(): Record<string, number>;
+  };
 
   toJSON(): Record<string, CoverageFile>;
 
@@ -205,6 +253,7 @@ function canonicalKey(path: string, repoPath: string): string | undefined {
     return undefined;
 
   const normalized = relativePath.split(sep).join("/");
+
   return process.platform === "win32" ? normalized.toLowerCase() : normalized;
 }
 
@@ -215,6 +264,7 @@ function stableJson(value: unknown): string {
     const entries = Object.entries(value as Record<string, unknown>)
       .filter(([, entry]) => entry !== undefined)
       .sort(([left], [right]) => compareStrings(left, right));
+
     return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${stableJson(entry)}`).join(",")}}`;
   }
 
@@ -421,6 +471,7 @@ function ownerFileFromCoverage(coverage: CoverageFile, repoPath: string): Covera
 
 function preparedSourceFilter(paths: readonly string[]): RegExp {
   const escaped = paths.map((path) => path.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&"));
+
   return new RegExp(`^(?:${escaped.join("|")})$`, process.platform === "win32" ? "iu" : "u");
 }
 
@@ -545,6 +596,7 @@ function typecheckCoverageBootstrap(
     source.slice(suppressionStart + "// @ts-ignore".length, tailStart) +
     typedTail +
     source.slice(bootstrapEnd);
+
   return { source: result, bootstrapHash };
 }
 
@@ -646,6 +698,7 @@ export async function prepareCoverageSource(
 
     sourceMap = normalizeInstrumentedSourceMap(rawSourceMap, sourcePath, root, authoredSource);
     const bootstrap = typecheckCoverageBootstrap(instrumentedSource, relativePath, sourcePath);
+
     instrumentedSource = bootstrap.source;
     bootstrapHash = bootstrap.bootstrapHash;
     const typedBootstrap = instrumentedSource.replace(
@@ -665,6 +718,7 @@ export async function prepareCoverageSource(
     ? `${instrumentedSource}\n;(globalThis as any)[${JSON.stringify(coverageVariable)}][${JSON.stringify(sourcePath)}].inputSourceMap=${JSON.stringify(sourceMap)};` +
       `(globalThis as any)[${JSON.stringify(coverageVariable)}][${JSON.stringify(sourcePath)}].__hesperiaInstrumentedSourceSha256=${JSON.stringify(instrumentedSourceIdentity)};\n`
     : instrumentedSource;
+
   seed.inputSourceMap = sourceMap;
   seed.__hesperiaInstrumentedSourceSha256 = instrumentedSourceIdentity;
 
@@ -678,6 +732,7 @@ export async function prepareCoverageSource(
     instrumentedSourceSha256: instrumentedSourceIdentity,
     unitLayoutSha256: unitLayoutSha256(seed),
   };
+
   return {
     path: sourcePath,
     relativePath,
@@ -842,6 +897,7 @@ export async function seedCoverageSources(
     fingerprint: populationSha256(populationFiles),
     files: populationFiles,
   };
+
   return { prepared, coverage, ownerFiles: prepared.map((item) => item.ownerFile), population };
 }
 
@@ -1719,6 +1775,7 @@ export function createPlatformCoverageCapture(options: {
   readonly population: CoveragePopulation;
   readonly runs: readonly PlatformCoverageFamilyRun[];
   readonly coverage: CoverageMap;
+  readonly installedEditor?: InstalledEditorCoverageEvidence;
 }): PlatformCoverageCapture {
   const root = resolve(options.repoPath);
 
@@ -1792,6 +1849,17 @@ export function createPlatformCoverageCapture(options: {
     };
   }
 
+  if (options.installedEditor) {
+    validateInstalledEditorCoverageEvidence(options.installedEditor, {
+      repoPath: root,
+      artifactRoot: resolve(root, ".hesperia"),
+      platform: options.platform,
+      aggregateRunId: options.runId,
+      population: options.population,
+      coverage,
+    });
+  }
+
   return {
     format: "hesperia-platform-coverage-capture",
     version: 1,
@@ -1801,6 +1869,7 @@ export function createPlatformCoverageCapture(options: {
     runId: options.runId,
     population: options.population,
     runs: options.runs,
+    ...(options.installedEditor ? { installedEditor: options.installedEditor } : {}),
     coverage,
   };
 }
@@ -1829,6 +1898,910 @@ function requireEvidenceSha(path: string, expected: string, label: string): void
   if (sha256(readFileSync(path)) !== expected) {
     throw new Error(`${label} does not match its captured SHA-256 identity`);
   }
+}
+
+function requireExactEvidenceKeys<T extends Record<string, unknown> = Record<string, unknown>>(
+  value: unknown,
+  expected: readonly string[],
+  label: string,
+): T {
+  if (!isRecord(value)) throw new Error(`${label} is malformed`);
+
+  const actual = Object.keys(value).sort(compareStrings);
+  const required = [...expected].sort(compareStrings);
+
+  if (stableJson(actual) !== stableJson(required)) {
+    throw new Error(`${label} has unexpected or missing fields`);
+  }
+
+  return value as T;
+}
+
+function installedEditorDriver(platform: CoveragePlatform): string {
+  return platform === "win32"
+    ? "scripts/ci/test-editor-package.ts"
+    : "scripts/ci/test-editor-package-linux.ts";
+}
+
+function platformPathApi(platform: CoveragePlatform): typeof posix | typeof win32 {
+  return platform === "win32" ? win32 : posix;
+}
+
+function platformAbsolute(path: unknown, platform: CoveragePlatform, label: string): string {
+  const api = platformPathApi(platform);
+
+  if (typeof path !== "string" || !api.isAbsolute(path)) {
+    throw new Error(`${label} is not an absolute ${platform} path`);
+  }
+
+  return api.normalize(path);
+}
+
+function platformPathEqual(left: string, right: string, platform: CoveragePlatform): boolean {
+  const api = platformPathApi(platform);
+  const a = api.normalize(left);
+  const b = api.normalize(right);
+
+  return platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+function portableRecordSource(
+  record: CoverageFile,
+  producerRepoPath: string,
+  platform: CoveragePlatform,
+): string {
+  const api = platformPathApi(platform);
+  const recordPath = platformAbsolute(record.path, platform, "Installed coverage record path");
+  const rootPath = platformAbsolute(
+    producerRepoPath,
+    platform,
+    "Installed producer repository path",
+  );
+  const relativeRecord = api.relative(rootPath, recordPath).replaceAll("\\", "/");
+
+  if (
+    !relativeRecord ||
+    relativeRecord === ".." ||
+    relativeRecord.startsWith("../") ||
+    relativeRecord.startsWith("/")
+  ) {
+    throw new Error("Installed coverage record escaped its producer repository");
+  }
+
+  const sourceMap = record.inputSourceMap;
+
+  if (
+    !sourceMap ||
+    sourceMap.version !== 3 ||
+    !Array.isArray(sourceMap.sources) ||
+    sourceMap.sources.length !== 1 ||
+    typeof sourceMap.sources[0] !== "string" ||
+    typeof sourceMap.mappings !== "string"
+  ) {
+    throw new Error(`Installed coverage record has a malformed source map: ${relativeRecord}`);
+  }
+
+  const mappedSource = sourceMap.sources[0];
+  const sourceRoot = typeof sourceMap.sourceRoot === "string" ? sourceMap.sourceRoot : "";
+  const mappedPath = api.isAbsolute(mappedSource)
+    ? api.normalize(mappedSource)
+    : api.resolve(api.dirname(recordPath), sourceRoot, mappedSource);
+  const relativeSource = api.relative(rootPath, mappedPath).replaceAll("\\", "/");
+
+  if (relativeSource !== relativeRecord) {
+    throw new Error(`Installed coverage source map does not match ${relativeRecord}`);
+  }
+
+  return relativeRecord;
+}
+
+function coverageRecordSha256(record: CoverageFile): string {
+  return sha256(
+    stableJson({
+      statementMap: record.statementMap,
+      fnMap: record.fnMap,
+      branchMap: record.branchMap,
+      s: record.s,
+      f: record.f,
+      b: record.b,
+    }),
+  );
+}
+
+function readPortableInstalledFile(
+  artifactRoot: string,
+  metadata: InstalledEditorEvidenceFile,
+  label: string,
+): Buffer {
+  assertSha256(metadata.sha256, `${label} SHA-256`);
+
+  if (
+    !Number.isSafeInteger(metadata.bytes) ||
+    metadata.bytes < 0 ||
+    metadata.bytes > 16 * 1024 * 1024
+  ) {
+    throw new Error(`${label} has an invalid size`);
+  }
+
+  const path = portableEvidencePath(artifactRoot, metadata.path);
+  const before = lstatSync(path);
+
+  if (!before.isFile() || before.isSymbolicLink() || before.size !== metadata.bytes) {
+    throw new Error(`${label} is not the captured regular file`);
+  }
+
+  const contents = readFileSync(path);
+  const after = lstatSync(path);
+
+  if (
+    !after.isFile() ||
+    after.isSymbolicLink() ||
+    before.dev !== after.dev ||
+    before.ino !== after.ino ||
+    before.mtimeMs !== after.mtimeMs ||
+    before.size !== after.size ||
+    contents.length !== metadata.bytes ||
+    sha256(contents) !== metadata.sha256
+  ) {
+    throw new Error(`${label} changed or does not match its captured SHA-256`);
+  }
+
+  return contents;
+}
+
+export function validateInstalledEditorCoverageEvidence(
+  value: unknown,
+  options: {
+    readonly repoPath: string;
+    readonly artifactRoot: string;
+    readonly platform: CoveragePlatform;
+    readonly aggregateRunId: string;
+    readonly population: CoveragePopulation;
+    readonly coverage?: Readonly<Record<string, CoverageFile>>;
+    readonly expectedExecution?: {
+      readonly revision: string;
+      readonly runId: string;
+      readonly attempt: string;
+    };
+  },
+): InstalledEditorCoverageEvidence {
+  const evidenceValue = requireExactEvidenceKeys(
+    value,
+    [
+      "runId",
+      "driver",
+      "platform",
+      "execution",
+      "producerRepoPath",
+      "populationFingerprint",
+      "capture",
+      "exit",
+      "files",
+      "appliedSources",
+    ],
+    "Installed editor platform evidence",
+  );
+
+  if (!isRecord(evidenceValue.files) || !Array.isArray(evidenceValue.appliedSources)) {
+    throw new Error("Installed editor evidence files or applied-source rows are malformed");
+  }
+
+  const evidence = evidenceValue as unknown as InstalledEditorCoverageEvidence;
+  const platform = options.platform;
+  const api = platformPathApi(platform);
+  const driver = installedEditorDriver(platform);
+  const expectedSources = [driver, "scripts/ci/coverage-installed-editor.ts"].sort(compareStrings);
+
+  if (
+    !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/u.test(evidence.runId) ||
+    evidence.driver !== driver ||
+    evidence.platform !== platform ||
+    evidence.populationFingerprint !== options.population.fingerprint
+  ) {
+    throw new Error("Installed editor evidence does not match its platform, driver, or population");
+  }
+
+  const execution = requireExactEvidenceKeys(
+    evidence.execution,
+    ["revision", "runId", "attempt"],
+    "Installed editor workflow execution",
+  );
+
+  if (
+    typeof execution.revision !== "string" ||
+    !/^[a-f0-9]{40}$/u.test(execution.revision) ||
+    typeof execution.runId !== "string" ||
+    !/^\d+$/u.test(execution.runId) ||
+    typeof execution.attempt !== "string" ||
+    !/^\d+$/u.test(execution.attempt) ||
+    (options.expectedExecution !== undefined &&
+      stableJson(evidence.execution) !== stableJson(options.expectedExecution))
+  ) {
+    throw new Error("Installed editor evidence belongs to a different workflow execution");
+  }
+
+  const producerRepoPath = platformAbsolute(
+    evidence.producerRepoPath,
+    platform,
+    "Installed producer repository path",
+  );
+  const aggregateRunId = options.aggregateRunId;
+  const runDirectory = `.hesperia/coverage/final-runs/${aggregateRunId}/installed-editor/${evidence.runId}`;
+  const expectedCapturePath = `${runDirectory}/installed-editor-capture.json`;
+  const expectedExitPath = `${runDirectory}/installed-editor-exit.json`;
+
+  requireExactEvidenceKeys(evidence.capture, ["path", "sha256", "bytes"], "Installed capture file");
+  requireExactEvidenceKeys(evidence.exit, ["path", "sha256", "bytes"], "Installed exit file");
+
+  if (evidence.capture.path !== expectedCapturePath || evidence.exit.path !== expectedExitPath) {
+    throw new Error("Installed editor evidence paths do not match the aggregate run identity");
+  }
+
+  const captureBytes = readPortableInstalledFile(
+    options.artifactRoot,
+    evidence.capture,
+    "Installed editor capture",
+  );
+  const exitBytes = readPortableInstalledFile(
+    options.artifactRoot,
+    evidence.exit,
+    "Installed editor child exit",
+  );
+  let capture: unknown;
+  let exit: unknown;
+
+  try {
+    capture = JSON.parse(captureBytes.toString("utf8")) as unknown;
+    exit = JSON.parse(exitBytes.toString("utf8")) as unknown;
+  } catch (error) {
+    throw new Error("Installed editor capture or exit receipt is malformed", { cause: error });
+  }
+
+  const captureObject = requireExactEvidenceKeys(
+    capture,
+    [
+      "format",
+      "version",
+      "status",
+      "driver",
+      "runId",
+      "platform",
+      "producerRepoPath",
+      "execution",
+      "populationFingerprint",
+      "owner",
+      "children",
+      "fragments",
+      "receipts",
+    ],
+    "Installed editor capture",
+  );
+  const exitObject = requireExactEvidenceKeys(
+    exit,
+    [
+      "format",
+      "version",
+      "runId",
+      "driver",
+      "platform",
+      "pid",
+      "argv",
+      "cwd",
+      "exitCode",
+      "captureSha256",
+    ],
+    "Installed editor exit receipt",
+  );
+  const owner = requireExactEvidenceKeys(
+    captureObject.owner,
+    ["pid", "argv", "cwd", "execPath", "bunVersion"],
+    "Installed editor owner process",
+  );
+
+  if (
+    captureObject.format !== "hesperia-installed-editor-coverage" ||
+    captureObject.version !== 1 ||
+    captureObject.status !== "completed" ||
+    captureObject.driver !== driver ||
+    captureObject.runId !== evidence.runId ||
+    captureObject.platform !== platform ||
+    captureObject.populationFingerprint !== evidence.populationFingerprint ||
+    !isRecord(captureObject.execution) ||
+    stableJson(captureObject.execution) !== stableJson(evidence.execution) ||
+    !platformPathEqual(
+      platformAbsolute(captureObject.producerRepoPath, platform, "Capture producer path"),
+      producerRepoPath,
+      platform,
+    )
+  ) {
+    throw new Error("Installed editor capture does not match its admitted platform evidence");
+  }
+
+  const ownerPid = owner.pid;
+  const ownerArgv = owner.argv;
+  const ownerCwd = platformAbsolute(
+    owner.cwd,
+    platform,
+    "Installed editor owner working directory",
+  );
+  const ownerExecPath = platformAbsolute(
+    owner.execPath,
+    platform,
+    "Installed editor owner executable",
+  );
+
+  if (
+    !Number.isSafeInteger(ownerPid) ||
+    Number(ownerPid) <= 0 ||
+    !Array.isArray(ownerArgv) ||
+    ownerArgv.length !== 4 ||
+    ownerArgv.some((argument) => typeof argument !== "string") ||
+    !platformPathEqual(ownerCwd, producerRepoPath, platform) ||
+    !platformPathEqual(
+      platformAbsolute(ownerArgv[0], platform, "Installed driver argv executable"),
+      ownerExecPath,
+      platform,
+    ) ||
+    !platformPathEqual(
+      api.resolve(producerRepoPath, ownerArgv[1] as string),
+      api.resolve(producerRepoPath, driver),
+      platform,
+    ) ||
+    typeof owner.bunVersion !== "string" ||
+    owner.bunVersion.length === 0
+  ) {
+    throw new Error("Installed editor owner process identity is malformed");
+  }
+
+  const eslintFlag = (ownerArgv as string[]).indexOf("--native-eslint-vsix");
+
+  if (
+    eslintFlag !== 2 ||
+    ownerArgv.length !== 4 ||
+    typeof ownerArgv[3] !== "string" ||
+    ownerArgv[3].length === 0
+  ) {
+    throw new Error("Installed editor owner argv omits the explicit native ESLint VSIX");
+  }
+
+  const expectedReceiptNames =
+    platform === "win32"
+      ? [
+          "candidate.json",
+          "editor-result.json",
+          "native-eslint-cold-editor-result.json",
+          "native-eslint-consumer-dependencies.json",
+          "native-eslint-consumer.bun.lock",
+        ]
+      : [
+          "candidate.json",
+          "linux-installed-native-eslint.json",
+          "native-eslint-consumer-dependencies.json",
+          "native-eslint-consumer.bun.lock",
+        ];
+  const fragments = requireExactEvidenceKeys<Record<string, unknown>>(
+    captureObject.fragments,
+    isRecord(captureObject.fragments) ? Object.keys(captureObject.fragments) : [],
+    "Installed editor fragments",
+  );
+  const receipts = requireExactEvidenceKeys<Record<string, unknown>>(
+    captureObject.receipts,
+    expectedReceiptNames,
+    "Installed editor receipts",
+  );
+  const fragmentNames = Object.keys(fragments).sort(compareStrings);
+  const fragmentPattern = new RegExp(
+    `^${evidence.runId}-installed-editor-driver-installed-editor-driver-(seed|hits)-${ownerPid}-\\d+-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\\.json$`,
+    "u",
+  );
+
+  const fragmentKinds = fragmentNames.map(
+    (name) => /-installed-editor-driver-installed-editor-driver-(seed|hits)-/u.exec(name)?.[1],
+  );
+
+  if (
+    stableJson(Object.keys(fragments).sort(compareStrings)) !== stableJson(fragmentNames) ||
+    fragmentNames.length !== 2 ||
+    fragmentNames.some((name) => !fragmentPattern.test(name)) ||
+    fragmentKinds.filter((kind) => kind === "seed").length !== 1 ||
+    fragmentKinds.filter((kind) => kind === "hits").length !== 1 ||
+    new Set(fragmentNames.map((name) => /-([a-f0-9]{8}-[a-f0-9-]{27})\.json$/u.exec(name)?.[1]))
+      .size !== 2
+  ) {
+    throw new Error("Installed editor fragments are missing, duplicated, or foreign");
+  }
+
+  const expectedFileNames = [...fragmentNames, ...expectedReceiptNames].sort(compareStrings);
+  const fileNames = Object.keys(evidence.files).sort(compareStrings);
+
+  if (stableJson(fileNames) !== stableJson(expectedFileNames)) {
+    throw new Error("Installed editor evidence file map differs from its capture manifest");
+  }
+
+  const directory = portableEvidencePath(options.artifactRoot, evidence.capture.path).replace(
+    /installed-editor-capture\.json$/u,
+    "",
+  );
+  const directNames = [
+    "installed-editor-capture.json",
+    "installed-editor-exit.json",
+    ...fragmentNames,
+    "receipts",
+  ].sort(compareStrings);
+  const entries = readdirSync(directory, { withFileTypes: true }).sort((left, right) =>
+    compareStrings(left.name, right.name),
+  );
+
+  if (
+    stableJson(entries.map((entry) => entry.name)) !== stableJson(directNames) ||
+    entries.some(
+      (entry) =>
+        entry.isSymbolicLink() ||
+        (entry.name === "receipts" ? !entry.isDirectory() : !entry.isFile()),
+    )
+  ) {
+    throw new Error("Installed editor evidence directory contains missing or foreign files");
+  }
+
+  const receiptDirectory = join(directory, "receipts");
+  const receiptEntries = readdirSync(receiptDirectory, { withFileTypes: true }).sort(
+    (left, right) => compareStrings(left.name, right.name),
+  );
+
+  if (
+    stableJson(receiptEntries.map((entry) => entry.name)) !==
+      stableJson(expectedReceiptNames.sort(compareStrings)) ||
+    receiptEntries.some((entry) => !entry.isFile() || entry.isSymbolicLink())
+  ) {
+    throw new Error("Installed editor receipt directory contains missing or foreign files");
+  }
+
+  const recordsByKind = new Map<string, CoverageFile[]>();
+  const ownerFilesByKind = new Map<string, Map<string, CoverageOwnerFile>>();
+
+  for (const name of fragmentNames) {
+    const file = evidence.files[name];
+
+    if (!file) throw new Error(`Installed fragment is missing from its evidence map: ${name}`);
+    const manifestFile = requireExactEvidenceKeys<Record<string, unknown>>(
+      fragments[name],
+      ["sha256", "bytes"],
+      `Capture fragment ${name}`,
+    );
+
+    requireExactEvidenceKeys(file, ["path", "sha256", "bytes"], `Installed fragment ${name}`);
+
+    if (manifestFile.sha256 !== file.sha256 || manifestFile.bytes !== file.bytes) {
+      throw new Error(`Installed fragment differs from its capture manifest: ${name}`);
+    }
+
+    const expectedPath = name.endsWith(".json") ? `${runDirectory}/${name}` : "";
+
+    if (file.path !== expectedPath) throw new Error(`Installed fragment path differs: ${name}`);
+
+    const bytes = readPortableInstalledFile(
+      options.artifactRoot,
+      file,
+      `Installed fragment ${name}`,
+    );
+    let artifact: unknown;
+
+    try {
+      artifact = JSON.parse(bytes.toString("utf8")) as unknown;
+    } catch (error) {
+      throw new Error(`Installed coverage fragment is malformed: ${name}`, { cause: error });
+    }
+
+    if (!isRecord(artifact)) throw new Error(`Installed coverage fragment is malformed: ${name}`);
+
+    const kind = name.includes("-seed-") ? "seed" : "hits";
+
+    if (
+      artifact.format !== "hesperia-coverage" ||
+      artifact.version !== 2 ||
+      artifact.kind !== kind ||
+      artifact.runId !== evidence.runId ||
+      artifact.ownerId !== "installed-editor-driver" ||
+      artifact.platform !== platform ||
+      artifact.populationFingerprint !== evidence.populationFingerprint ||
+      !Array.isArray(artifact.ownerFiles) ||
+      artifact.ownerFiles.length !== expectedSources.length ||
+      artifact.coverage === null ||
+      typeof artifact.coverage !== "object" ||
+      Array.isArray(artifact.coverage)
+    ) {
+      throw new Error(`Installed coverage fragment identity differs: ${name}`);
+    }
+
+    const sourceNames = artifact.ownerFiles
+      .flatMap((ownerFile) =>
+        isRecord(ownerFile) && Array.isArray(ownerFile.sources) ? ownerFile.sources : [],
+      )
+      .filter((source): source is string => typeof source === "string")
+      .sort(compareStrings);
+
+    if (
+      stableJson(sourceNames) !== stableJson(expectedSources) ||
+      Object.keys(artifact.coverage).length !== expectedSources.length
+    ) {
+      throw new Error(`Installed coverage fragment owns the wrong sources: ${name}`);
+    }
+
+    for (const [recordPath, rawRecord] of Object.entries(artifact.coverage)) {
+      if (!isRecord(rawRecord) || rawRecord.path !== recordPath) {
+        throw new Error(`Installed coverage record path is malformed: ${name}`);
+      }
+
+      const coverage = rawRecord as unknown as CoverageFile;
+      const source = portableRecordSource(coverage, producerRepoPath, platform);
+      const ownerFile = artifact.ownerFiles.find(
+        (value) => isRecord(value) && Array.isArray(value.sources) && value.sources[0] === source,
+      );
+      const sourcePopulation = options.population.files.find((file) => file.source === source);
+      const authoredPath = resolve(options.repoPath, source.replaceAll("/", sep));
+
+      if (
+        !ownerFile ||
+        !sourcePopulation ||
+        ownerFile.unitLayoutSha256 !== unitLayoutSha256(coverage) ||
+        ownerFile.sourceMapSha256 !== sourceMapSha256(coverage.inputSourceMap!, [source]) ||
+        ownerFile.instrumentedSourceSha256 !== coverage.__hesperiaInstrumentedSourceSha256 ||
+        sourcePopulation.canonicalUnitsSha256 !== ownerFile.unitLayoutSha256 ||
+        sourcePopulation.sourceSha256 !== sha256(readFileSync(authoredPath, "utf8"))
+      ) {
+        throw new Error(`Installed coverage owner map differs from the population: ${source}`);
+      }
+
+      const checkedOwner = requireExactEvidenceKeys(
+        ownerFile,
+        ["sources", "sourceMapSha256", "instrumentedSourceSha256", "unitLayoutSha256"],
+        `Installed coverage owner ${source}`,
+      );
+
+      if (!Array.isArray(checkedOwner.sources) || checkedOwner.sources.length !== 1) {
+        throw new Error(`Installed coverage owner has an invalid source roster: ${source}`);
+      }
+
+      validateCoverageCounters(coverage, source);
+      validateEmbeddedSource(coverage, readFileSync(authoredPath, "utf8"), source);
+      const artifactRecord = coverage;
+
+      if (kind === "seed" ? hasHits(artifactRecord) : !hasHits(artifactRecord)) {
+        throw new Error(`Installed coverage fragment has an invalid seed/hit state: ${source}`);
+      }
+
+      const kindRecords = recordsByKind.get(kind) ?? [];
+
+      kindRecords.push(coverage);
+      recordsByKind.set(kind, kindRecords);
+      const ownerFiles = ownerFilesByKind.get(kind) ?? new Map<string, CoverageOwnerFile>();
+
+      ownerFiles.set(source, ownerFile as CoverageOwnerFile);
+      ownerFilesByKind.set(kind, ownerFiles);
+    }
+  }
+
+  for (const source of expectedSources) {
+    const seed = recordsByKind
+      .get("seed")
+      ?.find((record) => portableRecordSource(record, producerRepoPath, platform) === source);
+    const hit = recordsByKind
+      .get("hits")
+      ?.find((record) => portableRecordSource(record, producerRepoPath, platform) === source);
+    const seedOwner = ownerFilesByKind.get("seed")?.get(source);
+    const hitOwner = ownerFilesByKind.get("hits")?.get(source);
+
+    if (
+      !seed ||
+      !hit ||
+      !seedOwner ||
+      !hitOwner ||
+      stableJson(seedOwner) !== stableJson(hitOwner)
+    ) {
+      throw new Error(`Installed editor seed and hit ownership differ for ${source}`);
+    }
+
+    mergeCoverageFragment(seed, hit, source);
+  }
+
+  const exitRecord = exitObject;
+
+  if (
+    exitRecord.format !== "hesperia-installed-editor-driver-exit" ||
+    exitRecord.version !== 1 ||
+    exitRecord.runId !== evidence.runId ||
+    exitRecord.driver !== driver ||
+    exitRecord.platform !== platform ||
+    exitRecord.pid !== ownerPid ||
+    exitRecord.exitCode !== 0 ||
+    exitRecord.captureSha256 !== evidence.capture.sha256 ||
+    stableJson(exitRecord.argv) !== stableJson(ownerArgv) ||
+    !platformPathEqual(
+      platformAbsolute(exitRecord.cwd, platform, "Installed driver exit working directory"),
+      ownerCwd,
+      platform,
+    )
+  ) {
+    throw new Error("Installed editor child exit receipt does not bind the captured owner");
+  }
+
+  const children = captureObject.children;
+  const requiredRoles =
+    platform === "win32"
+      ? [
+          "install-editor-project",
+          "editor",
+          "install-native-eslint-project",
+          "native-eslint-editor",
+        ]
+      : ["install-native-eslint-project", "native-eslint-editor"];
+
+  if (!Array.isArray(children) || children.length !== requiredRoles.length) {
+    throw new Error("Installed editor child receipt roster is incomplete");
+  }
+
+  const childPids = new Set<number>();
+
+  children.forEach((child, index) => {
+    const row = requireExactEvidenceKeys(
+      child,
+      ["role", "argv", "cwd", "pid", "exitCode"],
+      "Installed editor child process",
+    );
+
+    if (
+      row.role !== requiredRoles[index] ||
+      !Array.isArray(row.argv) ||
+      row.argv.length === 0 ||
+      row.argv.some((argument) => typeof argument !== "string") ||
+      !Number.isSafeInteger(row.pid) ||
+      Number(row.pid) <= 0 ||
+      row.pid === ownerPid ||
+      childPids.has(Number(row.pid)) ||
+      row.exitCode !== 0
+    ) {
+      throw new Error("Installed editor child process identities are invalid or duplicated");
+    }
+
+    platformAbsolute(row.cwd, platform, "Installed editor child working directory");
+    childPids.add(Number(row.pid));
+  });
+
+  for (const name of expectedReceiptNames) {
+    const file = evidence.files[name];
+
+    if (!file) throw new Error(`Installed receipt is missing from its evidence map: ${name}`);
+    const manifestFile = requireExactEvidenceKeys<Record<string, unknown>>(
+      receipts[name],
+      ["sha256", "bytes"],
+      `Capture receipt ${name}`,
+    );
+
+    requireExactEvidenceKeys(file, ["path", "sha256", "bytes"], `Installed receipt ${name}`);
+
+    if (manifestFile.sha256 !== file.sha256 || manifestFile.bytes !== file.bytes) {
+      throw new Error(`Installed receipt differs from its capture manifest: ${name}`);
+    }
+
+    if (file.path !== `${runDirectory}/receipts/${name}`) {
+      throw new Error(`Installed receipt path differs: ${name}`);
+    }
+
+    const bytes = readPortableInstalledFile(
+      options.artifactRoot,
+      file,
+      `Installed receipt ${name}`,
+    );
+
+    if (name.endsWith(".json")) {
+      let receipt: unknown;
+
+      try {
+        receipt = JSON.parse(bytes.toString("utf8")) as unknown;
+      } catch (error) {
+        throw new Error(`Installed receipt is malformed: ${name}`, { cause: error });
+      }
+
+      if (!isRecord(receipt)) throw new Error(`Installed receipt is malformed: ${name}`);
+
+      const expectedState =
+        name === "linux-installed-native-eslint.json"
+          ? "installed-linux-native-eslint-passed"
+          : name === "native-eslint-cold-editor-result.json"
+            ? "cold-native-eslint-installed-passed"
+            : undefined;
+
+      if (expectedState !== undefined && receipt.state !== expectedState) {
+        throw new Error(`Installed editor receipt is not a passing native result: ${name}`);
+      }
+    }
+  }
+
+  if (options.coverage) {
+    const appliedSources = evidence.appliedSources;
+
+    if (!Array.isArray(appliedSources) || appliedSources.length !== expectedSources.length) {
+      throw new Error("Installed editor applied-source receipt is incomplete");
+    }
+
+    const appliedBySource = new Map<string, Record<string, unknown>>();
+
+    for (const value of appliedSources) {
+      const row = requireExactEvidenceKeys(
+        value,
+        ["source", "before", "sha256"],
+        "Installed editor applied source",
+      );
+      const source = row.source;
+      const before = requireExactEvidenceKeys(
+        row.before,
+        ["s", "f", "b"],
+        "Installed editor prior counters",
+      );
+
+      if (
+        typeof source !== "string" ||
+        !expectedSources.includes(source) ||
+        appliedBySource.has(source)
+      ) {
+        throw new Error("Installed editor applied-source roster is invalid");
+      }
+
+      assertSha256(row.sha256, `Installed editor applied coverage ${source}`);
+
+      for (const counterName of ["s", "f", "b"] as const) {
+        const counters = before[counterName];
+
+        if (counters === null || typeof counters !== "object" || Array.isArray(counters)) {
+          throw new Error(`Installed editor prior ${counterName} counters are malformed`);
+        }
+      }
+
+      appliedBySource.set(source, row);
+    }
+
+    if (
+      stableJson([...appliedBySource.keys()].sort(compareStrings)) !== stableJson(expectedSources)
+    ) {
+      throw new Error("Installed editor applied-source set differs from its exact owner");
+    }
+
+    for (const source of expectedSources) {
+      const record = options.coverage[source];
+      const applied = appliedBySource.get(source)!;
+
+      if (!record || coverageRecordSha256(record) !== applied.sha256) {
+        throw new Error(
+          `Installed editor applied coverage does not match final capture: ${source}`,
+        );
+      }
+
+      const before = applied.before as unknown as InstalledEditorCoverageCounters;
+      const beforeRecord: CoverageFile = {
+        ...record,
+        s: { ...before.s },
+        f: { ...before.f },
+        b: Object.fromEntries(Object.entries(before.b).map(([key, counts]) => [key, [...counts]])),
+      };
+      const hitRecord = recordsByKind
+        .get("hits")
+        ?.find(
+          (candidate) => portableRecordSource(candidate, producerRepoPath, platform) === source,
+        );
+
+      if (!hitRecord || !hasHits(hitRecord))
+        throw new Error(`Installed editor hit fragment omitted ${source}`);
+
+      const merged = mergeCoverageFragment(beforeRecord, hitRecord, source);
+
+      if (
+        stableJson({ s: merged.s, f: merged.f, b: merged.b }) !==
+        stableJson({ s: record.s, f: record.f, b: record.b })
+      ) {
+        throw new Error(`Installed editor hit fragment was not merged exactly once: ${source}`);
+      }
+    }
+  }
+
+  return evidence;
+}
+
+export function applyInstalledEditorHitCoverage(options: {
+  readonly repoPath: string;
+  readonly coverage: CoverageMap;
+  readonly evidence: InstalledEditorCoverageEvidence;
+}): { readonly coverage: CoverageMap; readonly evidence: InstalledEditorCoverageEvidence } {
+  const root = resolve(options.repoPath);
+  const hitName = Object.keys(options.evidence.files).find((name) => name.includes("-hits-"));
+
+  if (!hitName) throw new Error("Installed editor hit fragment is missing");
+
+  const hitMetadata = options.evidence.files[hitName]!;
+  const hitPath = portableEvidencePath(resolve(root, ".hesperia"), hitMetadata.path);
+  const hitArtifact = JSON.parse(readFileSync(hitPath, "utf8")) as unknown;
+
+  if (!isRecord(hitArtifact) || !isRecord(hitArtifact.coverage)) {
+    throw new Error("Installed editor hit fragment is malformed");
+  }
+
+  const hitBySource = new Map<string, CoverageFile>();
+
+  for (const value of Object.values(hitArtifact.coverage)) {
+    if (!isRecord(value)) throw new Error("Installed editor hit record is malformed");
+    const record = value as unknown as CoverageFile;
+    const source = portableRecordSource(
+      record,
+      options.evidence.producerRepoPath,
+      options.evidence.platform,
+    );
+
+    if (hitBySource.has(source)) throw new Error(`Installed editor hit fragment repeats ${source}`);
+    hitBySource.set(source, record);
+  }
+
+  const records = { ...options.coverage.toJSON() };
+  const appliedSources: InstalledEditorCoverageEvidence["appliedSources"][number][] = [];
+
+  for (const source of [options.evidence.driver, "scripts/ci/coverage-installed-editor.ts"].sort(
+    compareStrings,
+  )) {
+    const path = Object.keys(records).find((candidate) => canonicalKey(candidate, root) === source);
+    const before = path ? options.coverage.fileCoverageFor(path).toJSON() : undefined;
+    const hit = hitBySource.get(source);
+
+    if (!path || !before || !hit || !hasHits(hit)) {
+      throw new Error(`Installed editor coverage omits a required hit record: ${source}`);
+    }
+
+    const merged = mergeCoverageFragment(before, hit, path);
+
+    appliedSources.push({
+      source,
+      before: {
+        s: { ...before.s },
+        f: { ...before.f },
+        b: Object.fromEntries(Object.entries(before.b).map(([key, counts]) => [key, [...counts]])),
+      },
+      sha256: coverageRecordSha256(merged),
+    });
+    records[path] = merged;
+  }
+
+  return {
+    coverage: createCoverageMap(records),
+    evidence: { ...options.evidence, appliedSources },
+  };
+}
+
+export function overlayPreparedInstalledEditorCoverage(options: {
+  readonly finalCoverage: CoverageMap;
+  readonly preparedCoverage: CoverageMap;
+  readonly evidence: InstalledEditorCoverageEvidence;
+  readonly repoPath: string;
+}): CoverageMap {
+  const root = resolve(options.repoPath);
+  const finalRecords = { ...options.finalCoverage.toJSON() };
+
+  for (const applied of options.evidence.appliedSources) {
+    const path = Object.keys(finalRecords).find(
+      (candidate) => canonicalKey(candidate, root) === applied.source,
+    );
+    const current = path ? options.finalCoverage.fileCoverageFor(path).toJSON() : undefined;
+    const prepared = path ? options.preparedCoverage.fileCoverageFor(path).toJSON() : undefined;
+
+    if (
+      !path ||
+      !current ||
+      !prepared ||
+      stableJson({ s: current.s, f: current.f, b: current.b }) !== stableJson(applied.before)
+    ) {
+      throw new Error(`Final aggregate changed installed-editor base coverage: ${applied.source}`);
+    }
+
+    finalRecords[path] = prepared;
+  }
+
+  return createCoverageMap(finalRecords);
 }
 
 function validatePortableFamilyEvidence(
@@ -1876,6 +2849,11 @@ function validatePlatformCapture(
   repoPath: string,
   artifactRoot: string,
   expectedPlatform: CoveragePlatform,
+  expectedExecution?: {
+    readonly revision: string;
+    readonly runId: string;
+    readonly attempt: string;
+  },
 ): PlatformCoverageCapture {
   if (
     !isRecord(value) ||
@@ -1966,6 +2944,18 @@ function validatePlatformCapture(
     absoluteRecords[absolutePath] = absoluteRecord;
   }
 
+  if (capture.installedEditor) {
+    validateInstalledEditorCoverageEvidence(capture.installedEditor, {
+      repoPath: root,
+      artifactRoot,
+      platform: expectedPlatform,
+      aggregateRunId: capture.runId,
+      population: capture.population,
+      coverage: capture.coverage,
+      ...(expectedExecution ? { expectedExecution } : {}),
+    });
+  }
+
   return { ...capture, coverage: absoluteRecords };
 }
 
@@ -1973,6 +2963,12 @@ export function mergePlatformCoverageCaptures(options: {
   readonly repoPath: string;
   readonly captures: readonly unknown[];
   readonly artifactRoots: Readonly<Record<CoveragePlatform, string>>;
+  readonly requireInstalledEditor?: boolean;
+  readonly expectedExecution?: {
+    readonly revision: string;
+    readonly runId: string;
+    readonly attempt: string;
+  };
 }): {
   readonly coverage: CoverageMap;
   readonly population: CoveragePopulation;
@@ -2001,9 +2997,18 @@ export function mergePlatformCoverageCaptures(options: {
       options.repoPath,
       options.artifactRoots[platform],
       platform,
+      options.expectedExecution,
     );
 
-    for (const runId of [capture.runId, ...capture.runs.map((run) => run.runId)]) {
+    if (options.requireInstalledEditor && !capture.installedEditor) {
+      throw new Error(`Combined coverage omitted required ${platform} installed-editor evidence`);
+    }
+
+    for (const runId of [
+      capture.runId,
+      ...capture.runs.map((run) => run.runId),
+      ...(capture.installedEditor ? [capture.installedEditor.runId] : []),
+    ]) {
       if (usedRunIds.has(runId)) {
         throw new Error(`Combined coverage received duplicate original run identity: ${runId}`);
       }
@@ -2045,6 +3050,7 @@ export function mergePlatformCoverageCaptures(options: {
     },
     {},
   );
+
   return {
     coverage: createCoverageMap(merged),
     population: windows.population,
