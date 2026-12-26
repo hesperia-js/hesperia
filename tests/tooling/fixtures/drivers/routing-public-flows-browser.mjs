@@ -31,9 +31,6 @@ const { chromium, firefox, webkit } = /** @type {typeof import("playwright")} */
 /** @type {BrowserPageCoverageConfig | null | undefined} */
 const browserCoverage = runtimeConfig.browserCoverage;
 
-/** @type {BrowserPageCoverageCapture[]} */
-const browserCoverageCaptures = [];
-
 /**
  * @param {BrowserEngineName} engine
  * @param {string} browserVersion
@@ -276,7 +273,7 @@ async function drainPagehideCapture(page, storageKey, before, currentDocumentTim
 
   countersInclude(before.coverage, capture.coverage);
 
-  browserCoverageCaptures.push(capture);
+  return capture;
 }
 
 /** @param {Page} page @param {BrowserPageCoverageContext} context */
@@ -305,10 +302,13 @@ async function captureCurrentDocument(page, context) {
 
   assertCounterSnapshot(capture.coverage, context.captureId + " final");
 
-  browserCoverageCaptures.push(capture);
+  return capture;
 }
 
-for (const engine of [chromium, firefox, webkit]) {
+/** @param {import("playwright").BrowserType} engine */
+async function verifyPublicFlows(engine) {
+  /** @type {BrowserPageCoverageCapture[]} */
+  const captures = [];
   const browser = await engine.launch();
 
   try {
@@ -632,9 +632,11 @@ for (const engine of [chromium, firefox, webkit]) {
       assert.equal(startupVeto.persisted, null, "Startup veto did not persist an unload trace");
 
       if (browserCoverage)
-        await captureCurrentDocument(
-          startupPage,
-          createCaptureContext(engine.name(), browser.version(), "startup", 0),
+        captures.push(
+          await captureCurrentDocument(
+            startupPage,
+            createCaptureContext(engine.name(), browser.version(), "startup", 0),
+          ),
         );
     } finally {
       await startupPage.close();
@@ -907,9 +909,11 @@ for (const engine of [chromium, firefox, webkit]) {
       );
 
       if (browserCoverage)
-        await captureCurrentDocument(
-          supersessionPage,
-          createCaptureContext(engine.name(), browser.version(), "supersession", 0),
+        captures.push(
+          await captureCurrentDocument(
+            supersessionPage,
+            createCaptureContext(engine.name(), browser.version(), "supersession", 0),
+          ),
         );
     } finally {
       await supersessionPage.close();
@@ -1650,11 +1654,13 @@ for (const engine of [chromium, firefox, webkit]) {
     if (browserCoverage) {
       const newDocumentTimeOrigin = await page.evaluate(() => performance.timeOrigin);
 
-      await drainPagehideCapture(
-        page,
-        /** @type {string} */ (mainStorageKey),
-        /** @type {Awaited<ReturnType<typeof armPagehideCapture>>} */ (authoredReloadBefore),
-        newDocumentTimeOrigin,
+      captures.push(
+        await drainPagehideCapture(
+          page,
+          /** @type {string} */ (mainStorageKey),
+          /** @type {Awaited<ReturnType<typeof armPagehideCapture>>} */ (authoredReloadBefore),
+          newDocumentTimeOrigin,
+        ),
       );
     }
 
@@ -1990,11 +1996,13 @@ for (const engine of [chromium, firefox, webkit]) {
     if (browserCoverage) {
       const newDocumentTimeOrigin = await page.evaluate(() => performance.timeOrigin);
 
-      await drainPagehideCapture(
-        page,
-        /** @type {string} */ (mainStorageKey),
-        /** @type {Awaited<ReturnType<typeof armPagehideCapture>>} */ (browserReloadBefore),
-        newDocumentTimeOrigin,
+      captures.push(
+        await drainPagehideCapture(
+          page,
+          /** @type {string} */ (mainStorageKey),
+          /** @type {Awaited<ReturnType<typeof armPagehideCapture>>} */ (browserReloadBefore),
+          newDocumentTimeOrigin,
+        ),
       );
     }
 
@@ -2046,21 +2054,33 @@ for (const engine of [chromium, firefox, webkit]) {
     );
 
     if (browserCoverage)
-      await captureCurrentDocument(
-        page,
-        createCaptureContext(engine.name(), browser.version(), "main", 2),
+      captures.push(
+        await captureCurrentDocument(
+          page,
+          createCaptureContext(engine.name(), browser.version(), "main", 2),
+        ),
       );
 
     assert.deepEqual(errors, []);
 
-    console.log(
-      engine.name() + " public routing flows and authored and browser API reload verified",
-    );
+    return { name: engine.name(), captures };
   } catch (error) {
     throw new Error(engine.name() + " public routing flow failed", { cause: error });
   } finally {
     await browser.close();
   }
+}
+
+const results = await Promise.allSettled([chromium, firefox, webkit].map(verifyPublicFlows));
+const browserCoverageCaptures = [];
+
+for (const result of results) {
+  if (result.status === "rejected") throw result.reason;
+
+  browserCoverageCaptures.push(...result.value.captures);
+  console.log(
+    result.value.name + " public routing flows and authored and browser API reload verified",
+  );
 }
 
 if (browserCoverage) {
