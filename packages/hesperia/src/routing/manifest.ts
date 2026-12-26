@@ -107,6 +107,12 @@ function matchSegments(
     return null;
   }
 
+  if (segment.kind === "optional" && !prefix) {
+    const last = pattern[pattern.length - 1]!;
+
+    if (last.kind === "static" && last.value !== path[path.length - 1]) return null;
+  }
+
   if (ui < path.length) {
     const result = matchSegments(
       pattern,
