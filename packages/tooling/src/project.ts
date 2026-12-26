@@ -251,6 +251,7 @@ import {
 import { escapeRegExp, isMissingFile, sourceKey } from "./utils.ts";
 import { writeProjectTypes } from "./page-types.ts";
 import {
+  serverBuildObserver,
   publishTargetedBuild,
   withBuildPublication,
   createStaticOutputLayout,
@@ -5431,7 +5432,15 @@ async function prepareBuildLocalAttempt(
       "Cloudflare adapter setup requires a Workerd module-worker production server target",
     );
 
+  const reportServerBuild =
+    !development && !adapter && productionTarget
+      ? serverBuildObserver(productionTarget.binding)
+      : undefined;
+
+  reportServerBuild?.("sources-entered");
   const authored = suppliedAuthored ?? (await readProject(root));
+
+  reportServerBuild?.("sources-returned");
 
   if (productionTarget && productionTarget.binding.declaration.runtime !== "browser")
     return prepareServerBuildLocal(
@@ -7950,6 +7959,12 @@ async function prepareServerBuildLocal(
   const runtimeModule = development
     ? "hesperia:compiler-runtime:development"
     : `hesperia:compiler-runtime:render:${renderIdentity}`;
+  const reportServerBuild =
+    !development && !adapter && configurationCapture.kind === "json"
+      ? serverBuildObserver(nativePolicy.binding)
+      : undefined;
+
+  reportServerBuild?.("discovery-entered");
   reportPreparePhase?.("discovery-entered");
   let configured = await configuredCompilation(
     authored,
@@ -7981,6 +7996,7 @@ async function prepareServerBuildLocal(
 
   try {
     reportPreparePhase?.("discovery-returned");
+    reportServerBuild?.("discovery-returned");
     if (configured.diagnostics.some((item) => item.severity === "error"))
       throw new ProjectError("Hesperia checking failed", configured.diagnostics);
 
@@ -8336,6 +8352,7 @@ async function prepareServerBuildLocal(
       paired,
       development,
     );
+    reportServerBuild?.("guards-entered");
     reportPreparePhase?.("guards-entered");
     const nativeRouteGuards = await prepareNativeRouteGuards(
       root,
@@ -8345,6 +8362,7 @@ async function prepareServerBuildLocal(
       browserStyleSelection,
     );
     reportPreparePhase?.("guards-returned");
+    reportServerBuild?.("guards-returned");
     let browserResolutionBeforeEmission = resolutionProvenance(root, configured.resolution);
     const staticRouteInputs = captureStaticRouteInputs(
       root,
@@ -10159,6 +10177,7 @@ async function prepareServerBuildLocal(
         expectedProjectionDigest: pluginProjectionDigest(staticRoleConfigured.projections),
       });
     }
+    reportServerBuild?.("final-configured-entered");
     reportPreparePhase?.("final-configured-entered");
     const finalConfigured = await configuredCompilation(
       authored,
@@ -10182,6 +10201,7 @@ async function prepareServerBuildLocal(
     );
 
     reportPreparePhase?.("final-configured-returned");
+    reportServerBuild?.("final-configured-returned");
     if (finalConfigured.diagnostics.some((item) => item.severity === "error"))
       throw new ProjectError(
         "The final Hesperia checking session failed",

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { once } from "node:events";
+import { writeSync } from "node:fs";
 import { readFile, realpath, stat } from "node:fs/promises";
 import http from "node:http";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
@@ -22,6 +23,21 @@ const supplierFailureMessage = "The supplier control must use an exact loopback 
 const cleanupControlHeader = "x-hesperia-fixture-request-cleanup";
 const cleanupFailureMarker = "INSTALLED_HOST_DATA_DETACH_FAILURE_MARKER";
 const pageMarker = "EXPRESS_INSTALLED_HOST_MARKER";
+
+let phaseCount = 0;
+
+/** @param {string} phase */
+function reportPhase(phase) {
+  if (phaseCount >= 96) return;
+
+  phaseCount++;
+
+  try {
+    writeSync(2, "[hesperia-elysia-phase] " + phase + "\n");
+  } catch {
+    // A diagnostic write must preserve the original fixture outcome.
+  }
+}
 
 /** @typedef {{ readonly name?: unknown; readonly version?: unknown }} PackageManifest */
 /** @typedef {import("node:http").ClientRequest} NodeClientRequest */
@@ -376,11 +392,15 @@ async function createRunningApplication(capture, options = {}) {
     return response;
   });
 
+  reportPhase("listener-start");
+
   try {
     application.listen({ hostname: "127.0.0.1", port: 0 });
     await waitWithin(started.promise, 15_000, "The Elysia native listener startup");
   } catch (cause) {
     try {
+      reportPhase("startup-cleanup");
+
       await waitWithin(host.close(), 5_000, "Elysia startup cleanup");
     } catch {
       // Preserve the original startup failure.
@@ -453,6 +473,8 @@ async function inspectServerStop(running) {
   let onStopObserved = false;
 
   try {
+    reportPhase("on-stop");
+
     await waitWithin(running.stopped.promise, 5_000, "The Elysia post-native onStop hook");
     onStopObserved = true;
   } catch {
@@ -460,6 +482,9 @@ async function inspectServerStop(running) {
   }
 
   const applicationServerCleared = running.application.server === undefined;
+
+  reportPhase("fresh-connection");
+
   const freshConnectionRefused = await refusesFreshConnection(running.origin);
 
   return {
@@ -661,7 +686,12 @@ async function runApplicationClose(running, supplier) {
     accept: "text/html",
   });
 
+  reportPhase("application-hold");
+
   await waitWithin(supplier.holdStarted, 15_000, "The captured data-binding supplier hold");
+
+  reportPhase("application-stop-observe");
+
   const originalStop = running.application.stop();
 
   if (originalStop === undefined)
@@ -673,12 +703,20 @@ async function runApplicationClose(running, supplier) {
 
   supplier.release();
 
+  reportPhase("application-response");
+
   const heldOutcome = await settleWithin(
     heldRequest.response,
     20_000,
     "The held native page response",
   );
+
+  reportPhase("application-stop");
+
   const stopOutcome = await settleWithin(stopPromise, 20_000, "The original Elysia app.stop()");
+
+  reportPhase("application-return");
+
   const returnedObserved = await settleWithin(
     supplier.returned,
     5_000,
@@ -718,7 +756,12 @@ async function runHostingClose(running, supplier) {
     accept: "text/html",
   });
 
+  reportPhase("hosting-hold");
+
   await waitWithin(supplier.holdStarted, 15_000, "The captured data-binding supplier hold");
+
+  reportPhase("hosting-close-observe");
+
   const closePromise = running.host.close();
   const repeatedClosePromise = running.host.close();
   const closeObservation = settle(closePromise);
@@ -726,12 +769,20 @@ async function runHostingClose(running, supplier) {
 
   supplier.release();
 
+  reportPhase("hosting-response");
+
   const heldOutcome = await settleWithin(
     heldRequest.response,
     20_000,
     "The held native page response",
   );
+
+  reportPhase("hosting-close");
+
   const closeOutcome = await settleWithin(closePromise, 20_000, "The Hosting close operation");
+
+  reportPhase("hosting-return");
+
   const returnedObserved = await settleWithin(
     supplier.returned,
     5_000,
@@ -787,6 +838,8 @@ async function runHostingClose(running, supplier) {
  */
 async function cleanupRunningApplication(running) {
   try {
+    reportPhase("application-cleanup");
+
     await waitWithin(running.host.close(), 8_000, "Elysia Hosting cleanup");
   } catch (cause) {
     process.stderr.write(JSON.stringify({ elysiaCleanup: collectErrorMessages(cause) }) + "\n");
@@ -802,6 +855,8 @@ async function cleanupSupplier(supplier) {
   }
 
   try {
+    reportPhase("supplier-cleanup");
+
     await waitWithin(supplier.close(), 5_000, "Supplier control cleanup");
   } catch (cause) {
     process.stderr.write(JSON.stringify({ supplierCleanup: collectErrorMessages(cause) }) + "\n");
@@ -872,6 +927,8 @@ async function run() {
   if (typeof Bun === "undefined" || Bun.version !== "1.4.4")
     throw new TypeError("The Elysia fixture requires Bun 1.4.4");
 
+  reportPhase("installed-packages");
+
   const moduleRoot = await realpath(moduleRootArgument);
   const [hostingPackage, elysiaPackage, edenPackage] = await Promise.all([
     readInstalledManifest("@hesperia/hosting", "@hesperia/hosting", moduleRoot),
@@ -894,6 +951,8 @@ async function run() {
     assertWithin(moduleRoot, entry, specifier);
   }
 
+  reportPhase("captures");
+
   const [
     { capture: completeCapture, selectedPage: completePage },
     { capture: progressiveCapture, selectedPage: progressivePage },
@@ -910,14 +969,23 @@ async function run() {
   const suppliers = [];
 
   try {
+    reportPhase("complete-start");
+
     const main = await createRunningApplication(completeCapture);
 
     applications.push(main);
 
+    reportPhase("frontend-fetch");
+
     const frontendResponse = await fetch(main.origin + "/app/", {
       headers: { accept: "text/html" },
     });
+
+    reportPhase("frontend-body");
+
     const frontendBody = await frontendResponse.text();
+
+    reportPhase("backend-post");
 
     const backendRequest = startHttpRequest(
       main.origin + backendPath,
@@ -942,14 +1010,22 @@ async function run() {
     const backendObservation = main.observeBackend();
     const backendHeaders =
       backendOutcome.status === "fulfilled" ? backendOutcome.value.headers : undefined;
+
+    reportPhase("application-supplier");
+
     const applicationCloseSupplier = await startSupplierGate();
 
     suppliers.push(applicationCloseSupplier);
     const applicationClose = await runApplicationClose(main, applicationCloseSupplier);
 
+    reportPhase("hosting-supplier");
+
     const hostingCloseSupplier = await startSupplierGate();
 
     suppliers.push(hostingCloseSupplier);
+
+    reportPhase("hosting-start");
+
     const hostingCloseApp = await createRunningApplication(completeCapture);
 
     applications.push(hostingCloseApp);
@@ -957,14 +1033,24 @@ async function run() {
 
     /** @param {string} pathname @param {Record<string, string>} [headers] */
     const probeFailure = async (pathname, headers = {}) => {
+      reportPhase("failure-start");
+
       const running = await createRunningApplication(completeCapture);
 
       applications.push(running);
 
+      reportPhase("failure-fetch");
+
       const response = await fetch(running.origin + pathname, {
         headers: { accept: "text/html", ...headers },
       });
+
+      reportPhase("failure-body");
+
       const body = await response.text();
+
+      reportPhase("failure-close");
+
       const close = running.host.close();
       const cachedClosePromise = running.host.close() === close;
       const closeOutcome = await settleWithin(close, 20_000, "The Elysia Host failure close");
@@ -987,10 +1073,18 @@ async function run() {
       };
     };
 
+    reportPhase("authored-failure");
+
     const authoredFailure = await probeFailure("/app/fault");
+
+    reportPhase("host-failure");
+
     const hostFailure = await probeFailure("/app/", {
       [supplierControlHeader]: "https://127.0.0.1:1",
     });
+
+    reportPhase("cleanup-failure");
+
     const cleanupFailure = await probeFailure("/app/", {
       [cleanupControlHeader]: "fail-detach",
     });
@@ -1007,14 +1101,25 @@ async function run() {
       (cause) => cause instanceof Error && cause.message === cleanupFailureMarker,
     );
 
+    reportPhase("progressive-start");
+
     const progressiveApp = await createRunningApplication(progressiveCapture);
 
     applications.push(progressiveApp);
+
+    reportPhase("progressive-fetch");
+
     const progressiveResponse = await fetch(progressiveApp.origin + "/app/", {
       headers: { accept: "text/html" },
     });
+
+    reportPhase("progressive-body");
+
     const progressiveBody = await progressiveResponse.text();
     const progressiveWire = inspectProgressiveFrame(progressiveBody);
+
+    reportPhase("progressive-close");
+
     const progressiveClose = await settleWithin(
       progressiveApp.host.close(),
       20_000,
@@ -1022,14 +1127,22 @@ async function run() {
     );
     const progressiveStop = await inspectServerStop(progressiveApp);
 
+    reportPhase("cancellation-supplier");
+
     const cancellationSupplier = await startSupplierGate();
 
     suppliers.push(cancellationSupplier);
+
+    reportPhase("cancellation-start");
+
     const cancellationApp = await createRunningApplication(progressiveCapture, {
       observeSupplierAbort: true,
     });
 
     applications.push(cancellationApp);
+
+    reportPhase("cancellation-hold");
+
     const cancellationRequest = startHttpRequest(cancellationApp.origin + "/app/", {
       [supplierControlHeader]: cancellationSupplier.origin,
       accept: "text/html",
@@ -1042,13 +1155,21 @@ async function run() {
     );
     const clientClosed = cancellationRequest.closed;
 
+    reportPhase("cancellation-client-close");
+
     cancellationRequest.client.destroy(new Error("Native Elysia client abort before response"));
     const clientCloseOutcome = await settleWithin(clientClosed, 5_000, "The native client close");
+
+    reportPhase("cancellation-signal");
+
     const signalAbortOutcome = await settleWithin(
       cancellationApp.requestSignalAborted.promise,
       5_000,
       "The actual Elysia Request abort signal",
     );
+
+    reportPhase("cancellation-host-close");
+
     const cancellationClosePromise = cancellationApp.host.close();
     const cancellationCloseObservation = settle(cancellationClosePromise);
     const cancellationPendingBeforeRelease = await isPendingAfterTurn(
@@ -1056,24 +1177,36 @@ async function run() {
       0,
     );
 
+    reportPhase("cancellation-release");
+
     cancellationSupplier.release();
+
+    reportPhase("cancellation-response");
 
     const cancellationResponseOutcome = await settleWithin(
       cancellationRequest.response,
       10_000,
       "The cancelled native Elysia request",
     );
+
+    reportPhase("cancellation-return");
+
     const cancellationReturnedOutcome = await settleWithin(
       cancellationSupplier.returned,
       5_000,
       "The cancellation supplier return",
     );
+
+    reportPhase("cancellation-close-join");
+
     const cancellationCloseOutcome = await settleWithin(
       cancellationClosePromise,
       20_000,
       "The cancelled progressive Hosting close",
     );
     const cancellationStop = await inspectServerStop(cancellationApp);
+
+    reportPhase("release-suppliers");
 
     for (const supplier of suppliers) supplier.release();
 
@@ -1156,6 +1289,8 @@ async function run() {
       progressiveTarget,
     };
 
+    reportPhase("result-ready");
+
     return result;
   } finally {
     for (const supplier of suppliers) await cleanupSupplier(supplier);
@@ -1165,7 +1300,15 @@ async function run() {
 }
 
 run()
-  .then((result) => process.stdout.write(JSON.stringify(result) + "\n"))
+  .then((result) => {
+    reportPhase("write-result");
+
+    const written = process.stdout.write(JSON.stringify(result) + "\n");
+
+    reportPhase("await-exit");
+
+    return written;
+  })
   .catch((cause) => {
     process.stderr.write(
       JSON.stringify({ fixtureFailure: collectErrorMessages(cause) }, null, 2) + "\n",
