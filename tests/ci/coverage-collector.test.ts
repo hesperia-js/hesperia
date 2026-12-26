@@ -338,6 +338,20 @@ test("direct TS collection preserves behavior and merges canonical hits with off
     population: seeded.population,
     coverage: seeded.coverage,
   });
+
+  const optionalCoverage = structuredClone(seeded.coverage);
+  const statement = Object.values(optionalCoverage[usedPath!]!.statementMap)[0]!;
+
+  Object.assign(statement, { before: undefined, optional: undefined, trailing: undefined });
+
+  const optionalSeed = createCoverageArtifact({
+    ...seedArtifact,
+    repoPath: root,
+    coverage: optionalCoverage,
+  });
+
+  expect(optionalSeed.ownerFiles).toStrictEqual(seedArtifact.ownerFiles);
+
   let legacyArtifactError: unknown;
 
   try {
