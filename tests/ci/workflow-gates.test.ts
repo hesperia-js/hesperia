@@ -65,6 +65,82 @@ test("full coverage runs four independent groups per OS before platform and comb
   }
 });
 
+test("parallel checks still require the build and all three project scripts", async () => {
+  const steps = workflow.jobs.checks!.steps;
+  const build = steps.findIndex((step) => step.run === "bun run build");
+  const gate = steps.findIndex(
+    (step) => step.run === "bun run --parallel typecheck lint fmt:check",
+  );
+  const prepare = steps.findIndex((step) => step.name === "Prepare the package candidate");
+  const { scripts } = await Bun.file(new URL("../../package.json", import.meta.url)).json();
+
+  expect(build).toBeGreaterThanOrEqual(0);
+  expect(gate).toBeGreaterThan(build);
+  expect(prepare).toBeGreaterThan(gate);
+  expect(steps[gate]).not.toHaveProperty("continue-on-error");
+  for (const key of ["typecheck", "lint", "fmt:check"]) expect(scripts[key]).toBeTruthy();
+});
+
+test("golden jobs install and require pinned Chrome only for Chromium", () => {
+  const golden = workflow.jobs.golden as {
+    env: Record<string, string>;
+    steps: { uses?: string; if?: string; run?: string }[];
+  };
+  const setup = golden.steps.findIndex((step) => step.uses === "./.github/actions/setup-chrome");
+  const run = golden.steps.findIndex((step) =>
+    step.run?.includes(
+      'node ../node_modules/@playwright/test/cli.js test --project="$GOLDEN_PROJECT" "${suites[@]}"',
+    ),
+  );
+
+  expect(setup).toBeGreaterThanOrEqual(0);
+  expect(run).toBeGreaterThan(setup);
+  expect(golden.steps[setup]!.if).toBe("matrix.project == 'chromium'");
+  expect(golden.env.HESPERIA_REQUIRE_CHROME_EXECUTABLE_PATH).toBe(
+    "${{ matrix.project == 'chromium' && '1' || '0' }}",
+  );
+});
+
+test("the golden runner passes suites separately and rejects empty or malformed input", () => {
+  const run = workflow.jobs.golden!.steps.find(
+    (step) => step.name === "Run every selected suite in the matrix browser",
+  )!.run!;
+  const parse = /suites_text=\$\(node -e '([\s\S]*?)'\)/.exec(run)?.[1];
+
+  assert.ok(parse);
+  expect(run).toContain('mapfile -t suites <<< "$suites_text"');
+  const decode = (json: string) => {
+    let output = "";
+
+    new Function("process", parse)({
+      env: { GOLDEN_SUITES_JSON: json },
+      stdout: {
+        write: (value: string) => {
+          output += value;
+        },
+      },
+    });
+    return output;
+  };
+
+  const suites = ["tests/checklist.spec.ts", "tests/another case.spec.ts"];
+
+  expect(decode(JSON.stringify(suites))).toBe(suites.join("\n"));
+
+  for (const invalid of [
+    "[",
+    "[]",
+    "{}",
+    '""',
+    "[null]",
+    '["--list"]',
+    '["tests/a\\nb.spec.ts"]',
+    '["tests/a\\u0000b.spec.ts"]',
+  ]) {
+    expect(() => decode(invalid)).toThrow();
+  }
+});
+
 test("installed native Oxlint must pass on both selected editor platforms", () => {
   const jobs = workflow.jobs as unknown as Record<
     string,
@@ -102,7 +178,6 @@ test("browser-bearing jobs require the selected Chrome before running tests", ()
     ["source-quality", "bun test --timeout=45000 tests/tooling"],
     ["browser", "bun run test:browser"],
     ["package", "bun test --timeout=60000 tests/package"],
-    ["golden", "node ../node_modules/@playwright/test/cli.js test"],
   ] as const) {
     const job = jobs[name]!;
     const setupIndex = job.steps.findIndex((step) => step.uses === setup);
