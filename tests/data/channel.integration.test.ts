@@ -9,7 +9,11 @@ import { mount, type MountedApplication } from "hesperia/runtime";
 import { createGraph, createQuery, defineContract, subscribe } from "aeolia";
 import { bindChannel, withAeolia } from "../../packages/hesperia/src/aeolia/index.ts";
 import { bindImported } from "../../packages/hesperia/src/data/api.ts";
-import { createContractApi } from "../../packages/hesperia/src/data/contract.ts";
+import {
+  createContractApi,
+  recordActualChannelCall,
+  resolveOwnerBoundChannelApiMember,
+} from "../../packages/hesperia/src/data/contract.ts";
 import {
   bootstrapDataBindingRoot,
   createDataApplication,
@@ -595,6 +599,274 @@ test("a Channel owner joins the original iterator return after reentrant receive
   }
 }, 45_000);
 
+test("one adopted terminal request survives suspension and deferred commit", async () => {
+  for (const pause of ["suspended", "deferred"] as const) {
+    const attempts: string[] = [];
+    const fixture = createChannelSiblingFixture((opening) => {
+      attempts.push(opening);
+    });
+
+    try {
+      const { owner, view } = fixture.prepareView(pause, "shared");
+
+      fixture.root.commit();
+
+      if (pause === "suspended") owner.suspend();
+      else fixture.root.commitDeferred = true;
+
+      const observed = view.then((value) => value);
+
+      await fixture.root.context.scheduler.settled();
+      expect(attempts).toEqual([]);
+      expect(fixture.startCount).toBe(0);
+      expect(fixture.keyCount).toBe(0);
+
+      if (pause === "suspended") owner.resume();
+      else {
+        fixture.root.commitDeferred = false;
+        fixture.root.commit();
+        fixture.root.context.scheduler.requestEffects();
+      }
+
+      await fixture.root.context.scheduler.settled();
+      expect(attempts).toEqual(["shared"]);
+      expect(fixture.startCount).toBe(1);
+      expect(fixture.writes).toEqual([]);
+      expect(fixture.finishCount).toBe(0);
+      view.close();
+      await fixture.root.dispose();
+      expect(await observed).toBe("closed");
+    } finally {
+      await fixture.retire();
+    }
+  }
+}, 45_000);
+
+test("capacity and rejected first sends leave a resumed Channel prepared for finish", async () => {
+  const attempts: string[] = [];
+  const fixture = createChannelSiblingFixture((opening) => {
+    attempts.push(opening);
+  });
+
+  try {
+    const { view } = fixture.prepareView("first-finish", "shared");
+
+    fixture.root.commit();
+    await view.waitForCapacity();
+
+    const refused = new Error("Cancelled before the first Channel send");
+    const signal = AbortSignal.abort(refused);
+
+    await expect(view.waitForCapacity({ signal })).rejects.toBe(refused);
+    expect(() => view.send("invalid", { timeoutMs: 0 })).toThrow();
+    expect(() => view.send("cancelled", { signal })).toThrow(refused);
+    expect(attempts).toEqual([]);
+    expect(fixture.startCount).toBe(0);
+    expect(fixture.writes).toEqual([]);
+    expect(fixture.finishCount).toBe(0);
+    await view.finish();
+    expect(attempts).toEqual(["shared"]);
+    expect(fixture.startCount).toBe(1);
+    expect(fixture.finishCount).toBe(1);
+    expect(fixture.keyCount).toBe(0);
+    expect(() => view.send("after finish")).toThrow();
+    await expect(view.waitForCapacity()).rejects.toThrow();
+    view.close();
+  } finally {
+    await fixture.retire();
+  }
+}, 45_000);
+
+test("a closed member can await the shared terminal without starting the call", async () => {
+  const fixture = createChannelSiblingFixture();
+
+  try {
+    const first = fixture.prepareView("first", "shared");
+    const second = fixture.prepareView("second", "shared");
+
+    fixture.root.commit();
+    first.owner.suspend();
+
+    const pending = first.view.then((value) => value);
+
+    first.view.close();
+    first.owner.resume();
+    await fixture.root.context.scheduler.settled();
+    expect(fixture.startCount).toBe(0);
+
+    const late = first.view.then((value) => value);
+
+    await second.view.send("surviving payload");
+    await second.view.finish();
+    expect(fixture.startCount).toBe(1);
+    expect(fixture.writes).toEqual(["surviving payload"]);
+    second.view.close();
+    await fixture.root.dispose();
+    expect(await pending).toBe("closed");
+    expect(await late).toBe("closed");
+  } finally {
+    await fixture.retire();
+  }
+}, 45_000);
+
+test("a refused opening leaves independent queued Channel demand eligible", async () => {
+  const failure = new Error("Rejected the first transport attachment");
+  const attempts: string[] = [];
+  const fixture = createChannelSiblingFixture((opening) => {
+    attempts.push(opening);
+    if (opening === "reject") throw failure;
+  });
+
+  try {
+    const first = fixture.prepareView("first", "reject");
+    const second = fixture.prepareView("second", "accept");
+    const refused = first.view.then(
+      () => {
+        throw new Error("A rejected opening returned a result");
+      },
+      (cause: unknown) => cause,
+    );
+    const accepted = second.view.then((result) => result);
+
+    expect(attempts).toEqual([]);
+    fixture.root.commit();
+    fixture.root.context.scheduler.requestEffects();
+    await fixture.root.context.scheduler.settled();
+    expect(attempts).toEqual(["reject", "accept"]);
+    expect(fixture.startCount).toBe(1);
+    expect(await refused).toBe(failure);
+    second.view.close();
+    await fixture.root.dispose();
+    expect(await accepted).toBe("closed");
+  } finally {
+    await fixture.retire();
+  }
+}, 45_000);
+
+test("retiring dormant demand cannot wake a replacement at the same key", async () => {
+  const attempts: string[] = [];
+  const fixture = createChannelSiblingFixture((opening) => {
+    attempts.push(opening);
+  });
+
+  try {
+    const retired = fixture.prepareView("released", "shared");
+
+    fixture.root.commit();
+    retired.owner.suspend();
+
+    const stopped = retired.view.then(
+      () => {
+        throw new Error("A dormant operation fulfilled after cancellation");
+      },
+      (reason: unknown) => reason,
+    );
+    const reason = new Error("Retiring a suspended Page receiver");
+
+    retired.view.close(reason);
+    expect(await stopped).toBe(reason);
+
+    const replacement = fixture.prepareView("replacement", "shared");
+
+    fixture.root.commit();
+    retired.owner.resume();
+    await fixture.root.context.scheduler.settled();
+    expect(attempts).toEqual([]);
+    expect(fixture.startCount).toBe(0);
+    expect(fixture.writes).toEqual([]);
+    expect(() => retired.view.send("stale")).toThrow(reason);
+    await replacement.view.send("replacement");
+    expect(attempts).toEqual(["shared"]);
+    expect(fixture.startCount).toBe(1);
+    expect(fixture.writes).toEqual(["replacement"]);
+    replacement.view.close();
+  } finally {
+    await fixture.retire();
+  }
+}, 45_000);
+
+test("a caller can abort or close during the first send option capture", async () => {
+  const attempts: string[] = [];
+  const fixture = createChannelSiblingFixture((opening) => {
+    attempts.push(opening);
+  });
+
+  try {
+    const first = fixture.prepareView("revoked", "shared");
+    const remaining = fixture.prepareView("remaining", "shared");
+
+    fixture.root.commit();
+
+    const detached = new Error("Membership lost during option capture");
+    const cancelled = new Error("Cancelled during option capture");
+    const controller = new AbortController();
+    const revoked = new Proxy(
+      {},
+      {
+        ownKeys() {
+          first.view.close(detached);
+          return [];
+        },
+      },
+    );
+    const aborted = new Proxy(
+      { signal: controller.signal },
+      {
+        getOwnPropertyDescriptor(target, key) {
+          controller.abort(cancelled);
+
+          return Reflect.getOwnPropertyDescriptor(target, key);
+        },
+      },
+    );
+
+    expect(() => first.view.send("stale", revoked)).toThrow(detached);
+    expect(() => remaining.view.send("cancelled", aborted)).toThrow(cancelled);
+    expect(attempts).toEqual([]);
+    expect(fixture.startCount).toBe(0);
+    expect(fixture.writes).toEqual([]);
+    await remaining.view.send("accepted");
+    expect(attempts).toEqual(["shared"]);
+    expect(fixture.startCount).toBe(1);
+    expect(fixture.writes).toEqual(["accepted"]);
+    remaining.view.close();
+  } finally {
+    await fixture.retire();
+  }
+}, 45_000);
+
+test("an abort inside attachment leaves the sibling able to use the fixed call", async () => {
+  const controller = new AbortController();
+  const reason = new Error("Aborted during the first native opening");
+  const attempts: string[] = [];
+  const fixture = createChannelSiblingFixture((opening) => {
+    attempts.push(opening);
+    controller.abort(reason);
+  });
+
+  try {
+    const first = fixture.prepareView("first", "shared");
+    const sibling = fixture.prepareView("sibling", "shared");
+
+    fixture.root.commit();
+    expect(() => first.view.send("lost", { signal: controller.signal })).toThrow(reason);
+    expect(attempts).toEqual(["shared"]);
+    expect(fixture.startCount).toBe(1);
+    expect(fixture.writes).toEqual([]);
+    await sibling.view.send("preserved");
+    expect(fixture.writes).toEqual(["preserved"]);
+    expect(attempts).toEqual(["shared"]);
+    await sibling.view.finish();
+    expect(fixture.finishCount).toBe(1);
+    expect(() => first.view.send("after shared finish")).toThrow();
+    await expect(first.view.waitForCapacity()).rejects.toThrow();
+    first.view.close();
+    sibling.view.close();
+  } finally {
+    await fixture.retire();
+  }
+}, 45_000);
+
 test("a Channel handle can send and finish only from a committed Owner outside component bodies", async () => {
   const fixture = createChannelSiblingFixture();
 
@@ -890,7 +1162,7 @@ test("two Channel bindings and a raw Store keep independent values at the same k
     throw new AggregateError(failures, "Channel delivery and retirement failed");
 }, 45_000);
 
-function createSiblingChannel(name: string) {
+function createSiblingChannel(name: string, beforeCall?: (opening: string) => void) {
   const started = Promise.withResolvers<void>();
   const receive = Promise.withResolvers<string | undefined>();
   const stop = Promise.withResolvers<void>();
@@ -907,49 +1179,53 @@ function createSiblingChannel(name: string) {
       keyCount++;
       return "channel-sibling/" + opening;
     },
-    createCall: () => ({
-      incoming: {
-        async *[Symbol.asyncIterator]() {
-          receiving = true;
+    createCall: (opening) => {
+      beforeCall?.(opening);
 
-          try {
-            const value = await receive.promise;
+      return {
+        incoming: {
+          async *[Symbol.asyncIterator]() {
+            receiving = true;
 
-            if (value !== undefined) yield value;
+            try {
+              const value = await receive.promise;
 
-            await stop.promise;
-          } finally {
-            receiving = false;
-            released.resolve();
-          }
+              if (value !== undefined) yield value;
+
+              await stop.promise;
+            } finally {
+              receiving = false;
+              released.resolve();
+            }
+          },
         },
-      },
-      terminal: terminal.promise,
-      released: released.promise,
-      start() {
-        startCount++;
-        started.resolve();
-      },
-      write(message) {
-        writes.push(message);
+        terminal: terminal.promise,
+        released: released.promise,
+        start() {
+          startCount++;
+          started.resolve();
+        },
+        write(message) {
+          writes.push(message);
 
-        const done = Promise.resolve();
+          const done = Promise.resolve();
 
-        return { completion: done, released: done };
-      },
-      finish() {
-        finishCount++;
+          return { completion: done, released: done };
+        },
+        finish() {
+          finishCount++;
 
-        return Promise.resolve();
-      },
-      cancel() {
-        terminal.resolve({ result: "closed" });
-        receive.resolve(undefined);
-        stop.resolve();
+          return Promise.resolve();
+        },
+        cancel() {
+          terminal.resolve({ result: "closed" });
+          receive.resolve(undefined);
+          stop.resolve();
 
-        if (!receiving) released.resolve();
-      },
-    }),
+          if (!receiving) released.resolve();
+        },
+      };
+    },
   });
 
   return {
@@ -969,10 +1245,10 @@ function createSiblingChannel(name: string) {
   };
 }
 
-function createChannelSiblingFixture() {
+function createChannelSiblingFixture(beforeCall?: (opening: string) => void) {
   const window = new Window({ url: "https://channel-sibling.test/" });
   const runtime = createRuntimeRoot(window.document.body as unknown as Element);
-  const source = createSiblingChannel("channel-sibling");
+  const source = createSiblingChannel("channel-sibling", beforeCall);
   const { channel } = source;
   const contract = defineContract({
     namespace: "channel-sibling",
@@ -986,13 +1262,32 @@ function createChannelSiblingFixture() {
     security: () => ({ kind: "none" }),
   });
 
-  const open = (owner: Owner) =>
-    (bindImported(owner, imported) as typeof imported).channel("shared");
+  const open = (owner: Owner, savedInput?: string) => {
+    const receiver = bindImported(owner, imported) as typeof imported;
+
+    if (savedInput === undefined) return receiver.channel("shared");
+
+    const binding = resolveOwnerBoundChannelApiMember(owner, receiver, "channel");
+
+    if (!binding) throw new Error("Missing the original owner-bound Channel member");
+
+    return recordActualChannelCall(owner, {}, () => receiver.channel(savedInput), {
+      graph,
+      receiver,
+      memberName: "channel",
+      nativeMember: binding.nativeMember,
+      opening: savedInput,
+      key: "channel-sibling/" + savedInput,
+    });
+  };
 
   return {
     root: runtime.owner,
     started: source.started,
     receive: source.receive,
+    get keyCount() {
+      return source.keyCount;
+    },
     writes: source.writes,
     get startCount() {
       return source.startCount;
@@ -1000,11 +1295,11 @@ function createChannelSiblingFixture() {
     get finishCount() {
       return source.finishCount;
     },
-    prepareView(identity: string) {
+    prepareView(identity: string, savedInput?: string) {
       const owner = new Owner(runtime.owner.context, runtime.owner, identity);
       const views: ReturnType<typeof open>[] = [];
       const Body = defineComponent<object>((componentOwner) => {
-        views.push(open(componentOwner));
+        views.push(open(componentOwner, savedInput));
 
         return null;
       });

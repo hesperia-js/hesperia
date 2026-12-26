@@ -45,6 +45,7 @@ const GENERATED_ASSETS_TARGET = "./dist/runtime/generated-assets.js";
 const WORKER_MODULE_PREFIX = "__hesperia_internal__/";
 const APPLICATION_MODULE_PREFIX = "__hesperia_application__/";
 const MAIN_MODULE_NAME = `${WORKER_MODULE_PREFIX}main.mjs`;
+const CLOUDFLARE_MAIN_MODULE_NAME = "main.mjs";
 const CAPTURE_MODULE_NAME = `${WORKER_MODULE_PREFIX}capture-data.mjs`;
 const SOCKET_NAME = "hesperia-http";
 const CONFIG_FILENAME = "workerd.capnp";
@@ -502,10 +503,10 @@ export async function writeCloudflareWranglerPackage(
   const directory = join(captureDirectory, "cloudflare");
   const files = new Map(graph.files);
 
-  if (files.has(MAIN_MODULE_NAME) || files.has(CAPTURE_MODULE_NAME))
+  if (files.has(CLOUDFLARE_MAIN_MODULE_NAME) || files.has(CAPTURE_MODULE_NAME))
     throw new TypeError("Cloudflare generated modules collide with the verified graph");
 
-  files.set(MAIN_MODULE_NAME, {
+  files.set(CLOUDFLARE_MAIN_MODULE_NAME, {
     kind: "esModule",
     bytes: encodeUtf8(createMainModuleSource(graph.entry, graph.bootstrap, true)),
   });
@@ -538,7 +539,7 @@ export async function writeCloudflareWranglerPackage(
   const config = {
     name: setup.resources.workerName,
     account_id: setup.resources.accountId,
-    main: MAIN_MODULE_NAME,
+    main: CLOUDFLARE_MAIN_MODULE_NAME,
     compatibility_date: WORKERD_OUTPUT_COHORT.compatibilityDate,
     compatibility_flags: WORKERD_OUTPUT_COHORT.compatibilityFlags,
     no_bundle: true,
@@ -1269,20 +1270,23 @@ function createMainModuleSource(
         );
     }
 
-    const applicationModuleName = `${APPLICATION_MODULE_PREFIX}${entry.artifactPath}`;
-    const applicationSpecifier = posix.relative(
-      posix.dirname(MAIN_MODULE_NAME),
-      applicationModuleName,
+    const mainDirectory = posix.dirname(
+      cloudflare ? CLOUDFLARE_MAIN_MODULE_NAME : MAIN_MODULE_NAME,
     );
-    const bridgeSpecifier = posix.relative(
-      posix.dirname(MAIN_MODULE_NAME),
-      `${APPLICATION_MODULE_PREFIX}${bootstrap.bridgeArtifactPath}`,
-    );
+    const fromMain = (moduleName: string): string => {
+      const path = posix.relative(mainDirectory, moduleName);
 
-    if (!applicationSpecifier.startsWith("../") || !bridgeSpecifier.startsWith("../"))
-      throw new TypeError(
-        "Selected Workerd application and bridge do not resolve from the fixed worker main",
-      );
+      return path.startsWith("../") ? path : "./" + path;
+    };
+    const fromApplication = (artifactPath: string): string => {
+      const portableSpecifier = workerdApplicationSpecifier(artifactPath);
+
+      return cloudflare ? fromMain(APPLICATION_MODULE_PREFIX + artifactPath) : portableSpecifier;
+    };
+    const applicationSpecifier = fromApplication(entry.artifactPath);
+    const bridgeSpecifier = fromApplication(bootstrap.bridgeArtifactPath);
+    const captureSpecifier = fromMain(CAPTURE_MODULE_NAME);
+    const hostingSpecifier = fromMain(WORKER_MODULE_PREFIX + "hosting/worker-runtime.js");
 
     const cloudflareBootstrap = bootstrap.kind === "standalone" ? undefined : bootstrap;
 
@@ -1300,14 +1304,13 @@ function createMainModuleSource(
       },
     };
     const providerWorkerSpecifier =
-      cloudflareBootstrap && workerdApplicationSpecifier(cloudflareBootstrap.providerWorkerPath);
+      cloudflareBootstrap && fromApplication(cloudflareBootstrap.providerWorkerPath);
     const providerAuthoritySpecifier =
-      cloudflareBootstrap &&
-      workerdApplicationSpecifier(cloudflareBootstrap.providerDurableObjectPath);
+      cloudflareBootstrap && fromApplication(cloudflareBootstrap.providerDurableObjectPath);
 
     return [
-      'import capture from "./capture-data.mjs";',
-      'import { createWorkerServerHost, decodeWorkerCaptureDataV2 } from "./hosting/worker-runtime.js";',
+      `import capture from ${JSON.stringify(captureSpecifier)};`,
+      `import { createWorkerServerHost, decodeWorkerCaptureDataV2 } from ${JSON.stringify(hostingSpecifier)};`,
       'import { AsyncLocalStorage } from "node:async_hooks";',
       ...(cloudflare
         ? [
@@ -1506,8 +1509,8 @@ function createMainModuleSource(
                   "    super(state, environment, Object.freeze({",
                   `      buildIdentity: ${JSON.stringify(cloudflareBootstrap.buildIdentity)},`,
                   "      closureBindings: freeze(closureBindings),",
-                  `      importNativeOwner: () => import(${JSON.stringify(cloudflareBootstrap.ownerSpecifier)}),`,
-                  `      importPerOwnerInput: () => import(${JSON.stringify(cloudflareBootstrap.perOwnerInputSpecifier)}),`,
+                  `      importNativeOwner: () => import(${JSON.stringify(fromApplication(cloudflareBootstrap.ownerPath))}),`,
+                  `      importPerOwnerInput: () => import(${JSON.stringify(fromApplication(cloudflareBootstrap.perOwnerInputPath))}),`,
                   "      configuration: stableConfiguration,",
                   "      invalidationPolicy: freeze(invalidationPolicy),",
                   "      bucket: environment.STATIC_ARTIFACTS,",
@@ -1529,8 +1532,8 @@ function createMainModuleSource(
                   `      buildIdentity: ${JSON.stringify(cloudflareBootstrap.buildIdentity)},`,
                   "      staticClosureBindings: freeze(closureBindings),",
                   "      regenerationBuildObservation: freeze(regenerationBuildObservation),",
-                  `      importNativeOwner: () => import(${JSON.stringify(cloudflareBootstrap.staticOwnerSpecifier)}),`,
-                  `      importStaticProviderInput: () => import(${JSON.stringify(cloudflareBootstrap.staticProviderInputSpecifier)}),`,
+                  `      importNativeOwner: () => import(${JSON.stringify(fromApplication(cloudflareBootstrap.staticOwnerPath))}),`,
+                  `      importStaticProviderInput: () => import(${JSON.stringify(fromApplication(cloudflareBootstrap.staticProviderInputPath))}),`,
                   "      configuration: stableConfiguration,",
                   "      invalidationPolicy: freeze(invalidationPolicy),",
                   "      bucket: environment.STATIC_ARTIFACTS,",

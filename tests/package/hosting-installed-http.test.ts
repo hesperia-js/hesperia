@@ -1792,54 +1792,95 @@ function readInstalledWorkerdBuildPhasePrefix(stderr: string, pid: number): stri
 function readInstalledWorkerdPreparePhasePrefix(
   stderr: string,
   pid: number,
+  complete = false,
 ): readonly { phase: string; monotonicMs: number }[] | undefined {
-  if (stderr.length > 4096) return undefined;
+  if (stderr.length > 4096 || Buffer.byteLength(stderr) > 4096) return undefined;
 
-  const outerPhases = ["prepare-entered", "prepare-returned", "write-entered", "write-returned"];
-  const preparePhases = [
-    "discovery-entered",
-    "discovery-returned",
-    "guards-entered",
-    "guards-returned",
-    "final-configured-entered",
-    "final-configured-returned",
+  const checks = [
+    "CHECK inputs-entered",
+    "CHECK inputs-returned",
+    "CHECK original-entered",
+    "CHECK original-returned",
+    "CHECK browser-entered",
+    "CHECK browser-returned",
+    "CHECK root-entered",
+    "CHECK root-returned",
+    "CHECK bindings-entered",
+    "CHECK bindings-returned",
+  ];
+  const inner = [
+    "PREPARE discovery-entered",
+    "PREPARE discovery-returned",
+    "PREPARE guards-entered",
+    "PREPARE guards-returned",
+    "PREPARE final-configured-entered",
+    ...checks,
+    "CHECK project-entered",
+    "CHECK project-returned",
+    "PREPARE final-configured-returned",
+  ];
+  const pending = [
+    "BUILD prepare-entered",
+    "SELECT matched",
+    ...inner,
+    "BUILD prepare-returned",
+    "BUILD write-entered",
+    "BUILD write-returned",
   ];
   const namespace = "HESPERIA_WORKERD_";
   const record =
-    /^HESPERIA_WORKERD_(BUILD|PREPARE)_R40_V1 (local-workerd-json )?([a-z-]+) ([1-9][0-9]{0,9}) (0|[1-9][0-9]{0,11})\r?$/u;
+    /^HESPERIA_WORKERD_(BUILD|SELECT|PREPARE|CHECK)_R40_V1 (local-workerd-json )?([a-z-]+) ([1-9][0-9]{0,9}) (0|[1-9][0-9]{0,11})\r?$/u;
   const lines = stderr.split("\n");
+  const tail = lines.pop();
 
-  if (lines.pop()?.startsWith(namespace)) return undefined;
+  function traceFragment(line: string): boolean {
+    const content = line.endsWith("\r") ? line.slice(0, -1) : line;
+
+    return (
+      content.startsWith("HESPERIA_WORKERD") ||
+      (content.startsWith("HESPERIA_") && namespace.startsWith(content))
+    );
+  }
+
+  if (tail && (tail.includes(namespace) || traceFragment(tail))) return undefined;
 
   const observed: { phase: string; monotonicMs: number }[] = [];
-  let outerCount = 0;
+  let rebuilt = false;
   let previousTime = -1;
 
   for (const line of lines) {
-    if (!line.startsWith(namespace)) continue;
+    if (!line.includes(namespace)) {
+      if (traceFragment(line)) return undefined;
+
+      continue;
+    }
 
     const match = record.exec(line);
 
     if (!match || match[4] !== String(pid)) return undefined;
+
+    const [, kind, role, phase] = match;
+
+    if ((kind === "PREPARE") !== (role !== undefined) || phase === undefined) return undefined;
 
     const monotonicMs = Number(match[5]);
 
     if (monotonicMs < previousTime) return undefined;
     previousTime = monotonicMs;
 
-    if (match[1] === "BUILD") {
-      if (match[2] !== undefined || match[3] !== outerPhases[outerCount]) return undefined;
+    const event = `${kind} ${phase}`;
 
-      outerCount += 1;
-    } else {
-      const phase = preparePhases[observed.length];
+    if (event === "SELECT unproved" && pending[0] === "SELECT matched") {
+      pending.splice(0, 1 + inner.length);
+    } else if (event === "CHECK rebuild" && pending[0] === "CHECK project-entered" && !rebuilt) {
+      pending.unshift(...checks);
+      rebuilt = true;
+    } else if (event !== pending.shift()) return undefined;
 
-      if (outerCount !== 1 || match[2] === undefined || phase === undefined || match[3] !== phase)
-        return undefined;
-
-      observed.push({ phase, monotonicMs });
-    }
+    if (kind !== "BUILD") observed.push({ phase, monotonicMs });
   }
+
+  if (complete && pending.length > 0) return undefined;
 
   return observed.length === 0 ? undefined : observed;
 }
@@ -1857,7 +1898,7 @@ async function runCommand(
   setup?: { readonly signal: AbortSignal; readonly deadlineAt: number },
   admission?: AdmittedConsumer,
   caseId?: "N22-DRIFT",
-): Promise<{ readonly stdout: string; readonly stderr: string }> {
+): Promise<{ readonly stdout: string; readonly stderr: string; readonly workerdPid?: number }> {
   const timeoutMs = typeof budget === "number" ? budget : budget.executionMs;
   const gracefulStopMs = typeof budget === "number" ? gracefulTerminationMs : budget.gracefulStopMs;
 
@@ -1980,6 +2021,7 @@ async function runCommand(
             workerdLivePublication = scheduleWorkerdPublicationSample(
               process_,
               cwd,
+              () => stdout.partial(),
               workerdSampleClock,
               effectiveTimeoutMs,
             );
@@ -2199,7 +2241,13 @@ async function runCommand(
       `${command.join(" ")} failed (${outcome.status})\n${outcome.stdout}\n${outcome.stderr}`,
     );
 
-  return { stdout: outcome.stdout, stderr: outcome.stderr };
+  return {
+    stdout: outcome.stdout,
+    stderr: outcome.stderr,
+    ...(typeof budget !== "number" && budget.reportTimeoutProgress === true
+      ? { workerdPid: process_.pid }
+      : {}),
+  };
 }
 
 async function run(
@@ -9668,6 +9716,7 @@ if (!anyAdmissionRequested) {
 function scheduleWorkerdPublicationSample(
   child: Bun.ReadableSubprocess,
   application: string,
+  readStdout: () => string,
   startedAt: number,
   timeoutMs: number,
 ) {
@@ -9693,7 +9742,7 @@ function scheduleWorkerdPublicationSample(
 
     if (startedMs >= timeoutMs || controller.signal.aborted || !exitUnreported()) return;
 
-    const publication = await readWorkerdPublication(application, undefined, controller.signal);
+    const publication = await readWorkerdPublication(application, readStdout(), controller.signal);
     const completedMs = performance.now() - startedAt;
 
     if (completedMs < timeoutMs && !controller.signal.aborted && exitUnreported())
@@ -9715,13 +9764,15 @@ function scheduleWorkerdPublicationSample(
 
 async function readWorkerdPublication(
   application: string,
-  stdout: string | undefined,
+  stdout: string,
   cancellation?: AbortSignal,
 ) {
   const metadata = join(application, ".hesperia");
   const build = join(metadata, "build");
-  const writerReturnReported =
-    stdout?.slice(-4096).split(/\r?\n/u).includes(`Built browser application in ${build}`) === true;
+  const writerReturnReported = stdout
+    .slice(-4096)
+    .split(/\r?\n/u)
+    .includes(`Built browser application in ${build}`);
   const readback = AbortSignal.timeout(500);
 
   async function statPath(path: string) {
@@ -9749,7 +9800,8 @@ async function readWorkerdPublication(
     const captures = await statPath(join(build, ".captures"));
     const publicationStagingObserved = lock?.isFile() === true || captures?.isDirectory() === true;
 
-    if (stdout === undefined) return { state: "staging-sampled", publicationStagingObserved };
+    if (cancellation)
+      return { state: "staging-sampled", writerReturnReported, publicationStagingObserved };
 
     const recordPath = join(build, "hesperia-build.json");
     const file = await statPath(recordPath);
@@ -9907,13 +9959,13 @@ async function prepareInstalledWorkerdApplication(name: string) {
   if (cli !== join(await realpath(installedModules), "@hesperia/tooling/dist/cli.js"))
     throw new Error("The Workerd build CLI escaped the packed installed graph");
 
-  await runCommand([process.execPath, cli, "build"], application, {
+  const built = await runCommand([process.execPath, cli, "build"], application, {
     executionMs: 120_000,
     gracefulStopMs: gracefulTerminationMs,
     reportTimeoutProgress: true,
   });
 
-  return { application, installedModules, cli, workerdExecutable, workerdSha256 };
+  return { application, installedModules, cli, workerdExecutable, workerdSha256, built };
 }
 
 if (
@@ -9921,15 +9973,91 @@ if (
   process.arch === "x64" &&
   !anyAdmissionRequested
 ) {
+  test("packed Workerd evidence distinguishes a checking prefix from an ordered completion", () => {
+    const pid = 17;
+    const start = "HESPERIA_WORKERD_BUILD_R40_V1 prepare-entered 17 1";
+    const matched = "HESPERIA_WORKERD_SELECT_R40_V1 matched 17 2";
+    const local = "HESPERIA_WORKERD_PREPARE_R40_V1 local-workerd-json ";
+    const check = "HESPERIA_WORKERD_CHECK_R40_V1 ";
+    const opening = [
+      start,
+      matched,
+      local + "discovery-entered 17 2",
+      local + "discovery-returned 17 3",
+      local + "guards-entered 17 4",
+      local + "guards-returned 17 5",
+      local + "final-configured-entered 17 6",
+    ];
+    const pair = (name: string) => [
+      check + name + "-entered 17 7",
+      check + name + "-returned 17 7",
+    ];
+    const pass = ["inputs", "original", "browser", "root", "bindings"].flatMap(pair);
+    const end = [
+      "HESPERIA_WORKERD_BUILD_R40_V1 prepare-returned 17 9",
+      "HESPERIA_WORKERD_BUILD_R40_V1 write-entered 17 9",
+      "HESPERIA_WORKERD_BUILD_R40_V1 write-returned 17 10",
+    ];
+    const tail = [...pair("project"), local + "final-configured-returned 17 8", ...end];
+    const rebuild = [check + "rebuild 17 7", ...pass];
+    const active = [...opening, ...pass];
+    const full = [...active, ...tail];
+    const encoded = (lines: readonly string[]) => lines.join("\r\n") + "\r\n";
+    const prefix = encoded(active.slice(0, -1));
+    const alias = [start, "HESPERIA_WORKERD_SELECT_R40_V1 unproved 17 1"];
+
+    expect(readInstalledWorkerdPreparePhasePrefix(prefix, pid)?.at(-1)).toEqual({
+      phase: "bindings-entered",
+      monotonicMs: 7,
+    });
+    expect(readInstalledWorkerdPreparePhasePrefix(prefix, pid, true)).toBeUndefined();
+    expect(readInstalledWorkerdPreparePhasePrefix(encoded(full), pid, true)?.at(-1)?.phase).toBe(
+      "final-configured-returned",
+    );
+    expect(
+      readInstalledWorkerdPreparePhasePrefix(encoded([...active, ...rebuild, ...tail]), pid, true),
+    ).toHaveLength(30);
+    expect(readInstalledWorkerdPreparePhasePrefix(encoded(alias), pid, true)).toBeUndefined();
+    expect(readInstalledWorkerdPreparePhasePrefix(encoded([...alias, ...end]), pid, true)).toEqual([
+      { phase: "unproved", monotonicMs: 1 },
+    ]);
+    expect(readInstalledWorkerdPreparePhasePrefix("Hello\n" + prefix + "H", pid)).toEqual(
+      readInstalledWorkerdPreparePhasePrefix(prefix, pid),
+    );
+    expect(readInstalledWorkerdPreparePhasePrefix(prefix, pid + 1)).toBeUndefined();
+
+    for (const broken of [
+      encoded([...active, ...rebuild, ...rebuild, ...tail]),
+      encoded([...alias, ...opening.slice(2)]),
+      encoded([...active, local + "final-configured-returned 17 8"]),
+      encoded([...active.slice(0, -1), ...tail]),
+      encoded([...active, ...active]),
+      encoded([start, matched, local + "discovery-entered 17 1"]),
+      encoded([start, matched, local + "discovery-entered 17 02"]),
+      encoded([start, matched, local + "discovery-entered 18 2"]),
+      encoded([start, matched, local + "discovery-entered 017 2"]),
+      encoded([start, matched, local + "unknown 17 4"]),
+      encoded([start, matched, "HESPERIA_WORKERD"]),
+      encoded([start, matched, "HESPERIA_WORKERD_BUILD_R40_V1 prepare-returned 17 2"]),
+      encoded([start, matched, "HESPERIA_WORKERD_CHECK_R40_V1 /private 17 4"]),
+      encoded([start, matched, "HESPERIA_WORKERDX"]),
+      prefix + "HESPERIA_WORKERDX",
+      prefix + "HESPERIA_WORKER",
+      prefix + "HESPERIA_WORKERD_",
+      prefix + "HESPERIA_WORKERD_CHECK_R40_V1 bindings-returned 17 8",
+      "x".repeat(4096) + prefix,
+    ])
+      expect(readInstalledWorkerdPreparePhasePrefix(broken, pid)).toBeUndefined();
+  });
+
   const workerdReplayTestMs = 450_000;
 
   test(
     "packed standalone Workerd refuses missing and changed enrolled resolver proof",
     async () => {
       const setup = createSetupGuard(workerdReplayTestMs);
-      const { application, installedModules, cli } = await prepareInstalledWorkerdApplication(
-        "external Workerd enrolled replay refusal app",
-      );
+      const { application, installedModules, cli, built } =
+        await prepareInstalledWorkerdApplication("external Workerd enrolled replay refusal app");
       const driverName = "workerd-enrolled-replay-refusals.mjs";
       const driver = join(application, driverName);
 
@@ -9968,6 +10096,46 @@ if (
 
       applicationDirectories.push(application);
       retainedWorkerdApplications.delete(application);
+
+      // Check the same installed capture after the real baseline and every proof refusal.
+      const published = await guardedOperation(setup, () =>
+        readWorkerdPublication(application, built.stdout),
+      );
+      const silent = await guardedOperation(setup, () => readWorkerdPublication(application, ""));
+
+      expect(published.state).toBe("workerd-v4-pointer-observed");
+      expect(silent).toEqual({ ...published, writerReturnReported: false });
+
+      if (published.writerReturnReported !== true) {
+        const physical = await guardedOperation(setup, () => realpath(application));
+        const canonical = await guardedOperation(setup, () =>
+          readWorkerdPublication(physical, built.stdout),
+        );
+
+        expect(canonical).toEqual({ ...published, writerReturnReported: true });
+      }
+
+      const empty = await guardedOperation(setup, async () => {
+        const directory = await mkdtemp(join(dirname(application), "unpublished-workerd-"));
+
+        applicationDirectories.push(directory);
+        return directory;
+      });
+
+      const line = `Built browser application in ${join(empty, ".hesperia", "build")}`;
+      const absent = await guardedOperation(setup, () => readWorkerdPublication(empty, line));
+
+      expect(absent).toEqual({ state: "build-path-absent", writerReturnReported: true });
+
+      if (built.workerdPid === undefined) throw new Error("Missing packed build PID");
+
+      const progress = readInstalledWorkerdPreparePhasePrefix(built.stderr, built.workerdPid, true);
+
+      if (progress?.[0]?.phase === "unproved") {
+        expect(progress).toHaveLength(1);
+      } else {
+        expect(progress?.at(-1)?.phase).toBe("final-configured-returned");
+      }
     },
     workerdReplayTestMs,
   );

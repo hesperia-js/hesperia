@@ -67,6 +67,12 @@
     "parse5": "8.0.1"
   },
   "peerDependencies": {
+    "@hesperia/graphql": "1.0.0-alpha.3",
     "typescript": "7.0.2"
+  },
+  "peerDependenciesMeta": {
+    "@hesperia/graphql": {
+      "optional": true
+    }
   }
 }

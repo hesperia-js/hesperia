@@ -2,10 +2,19 @@ import * as client from "hesperia/client";
 import { precommit } from "../../app.config.ts";
 import { api, graph, moduleIdentity, providerCalls, schemaCalls } from "../../api";
 
+function initialObservation(): string {
+  if (typeof window !== "undefined") {
+    window.performance.mark("q15-initializer-replay");
+    return "client initialized";
+  }
+
+  return "server initialized";
+}
+
 export default async function Page() {
   const view = api.message("q15");
   const projected = await view;
-  const observation = client.state("not observed");
+  const observation = client.state(initialObservation());
   const origin = JSON.stringify({
     providerCalls: providerCalls.count,
     schemaCalls: schemaCalls.count,

@@ -15,6 +15,8 @@ import {
   inventoryCoverageSources,
   type CoverageArtifact,
 } from "../../scripts/ci/coverage-collector.ts";
+import { creatorCliStdio } from "../../scripts/ci/coverage-installed-cli.ts";
+import { productionProtocolModes } from "../../scripts/ci/fixtures/coverage-worker-protocol-controls.ts";
 
 interface CoverageRunSummary {
   readonly status: "completed" | "failed";
@@ -207,6 +209,16 @@ function lcovCount(record: string, name: "LH" | "FNH"): number {
   return match ? Number(match[1]) : 0;
 }
 
+test("Creator coverage inherits the wrapper input only when requested", () => {
+  const inherited = creatorCliStdio({ stdin: "inherit" });
+  const ordinary = creatorCliStdio({});
+
+  expect(Object.hasOwn(inherited, "stdin")).toBe(true);
+  expect(inherited).toStrictEqual({ stdin: "inherit", stdout: "pipe", stderr: "pipe" });
+  expect(Object.hasOwn(ordinary, "stdin")).toBe(false);
+  expect(ordinary).toStrictEqual({ stdout: "pipe", stderr: "pipe" });
+});
+
 test("coverage runner captures Creator engine hits separately in CLI children and the ordinary parent", () => {
   const result = runCoverageOwner(creatorOwnerPath);
 
@@ -234,7 +246,7 @@ test("coverage runner captures Creator engine hits separately in CLI children an
     name.startsWith(`${summary.runId}-bun-tests-creator-cli-`),
   );
 
-  expect(creatorFragments).toHaveLength(15);
+  expect(creatorFragments).toHaveLength(19);
 
   const creatorImplementationPath = resolve(repoPath, "packages/create-hesperia/src/creator.ts");
 
@@ -254,11 +266,19 @@ test("coverage runner captures Creator engine hits separately in CLI children an
 
   expect(childIdentities.every((identity) => identity !== null)).toBe(true);
 
+  const windows = process.platform === "win32";
+  const expected = Array.from({ length: windows ? 18 : 19 }, (_, index) => index + 1);
+  const firstInvocations = creatorFragments
+    .filter((_, index) => childIdentities[index]![1] === "1")
+    .map(({ artifact }) => Object.keys(artifact.coverage).length)
+    .sort((left, right) => left - right);
+
+  expect(firstInvocations).toStrictEqual(windows ? [2, 5] : [2]);
   expect(
     childIdentities.map((identity) => Number(identity![1])).sort((left, right) => left - right),
-  ).toStrictEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+  ).toStrictEqual(windows ? [1, ...expected] : expected);
 
-  expect(new Set(childIdentities.map((identity) => identity![2])).size).toBe(15);
+  expect(new Set(childIdentities.map((identity) => identity![2])).size).toBe(19);
 
   const parentFragments = namedArtifacts.filter(({ name }) =>
     name.startsWith(`${summary.runId}-bun-tests-coverage-runner-hits-`),
@@ -317,9 +337,16 @@ test("coverage runner captures each compiled project worker process under its ow
     readFileSync(join(summary.outputDirectory, "worker-invocations.json"), "utf8"),
   ) as {
     untrackedSpawnCount: number;
+    productionProtocolFixtures: {
+      mode: string;
+      parentPid: number;
+      childPid: number;
+      terminationObserved: boolean;
+    }[];
     invocations: {
       invocationId: string;
       ownerId: string;
+      parentPid: number;
       childPid: number;
       seedArtifact: string;
       exitCode: number;
@@ -327,12 +354,13 @@ test("coverage runner captures each compiled project worker process under its ow
       preTerminationKillCount: number;
       postTerminationKillCount: number;
       abortErrorObserved: boolean;
+      expectedProductionExit?: 23;
     }[];
   };
 
   expect(receipt.untrackedSpawnCount).toBe(0);
 
-  expect(receipt.invocations).toHaveLength(15);
+  expect(receipt.invocations).toHaveLength(16);
 
   expect(receipt.invocations.filter((item) => item.exitCode === 0)).toHaveLength(9);
 
@@ -342,6 +370,29 @@ test("coverage runner captures each compiled project worker process under its ow
         item.exitCode === 1 && !item.abortErrorObserved && item.preTerminationKillCount === 0,
     ),
   ).toHaveLength(5);
+
+  const earlyExit = receipt.invocations.filter((item) => item.expectedProductionExit === 23);
+
+  expect(earlyExit).toHaveLength(1);
+  expect(earlyExit[0]).toMatchObject({
+    exitCode: 23,
+    terminationObserved: true,
+    preTerminationKillCount: 0,
+    postTerminationKillCount: 0,
+    abortErrorObserved: false,
+  });
+
+  expect(receipt.productionProtocolFixtures.map(({ mode }) => mode).sort()).toEqual(
+    [...productionProtocolModes].sort(),
+  );
+  expect(
+    receipt.productionProtocolFixtures.every(
+      (fixture) =>
+        fixture.terminationObserved &&
+        fixture.parentPid === earlyExit[0]!.parentPid &&
+        fixture.childPid > 0,
+    ),
+  ).toBe(true);
 
   const abortedInvocations = receipt.invocations.filter((item) => item.abortErrorObserved);
 

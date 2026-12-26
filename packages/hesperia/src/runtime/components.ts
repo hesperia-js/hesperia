@@ -224,6 +224,14 @@ export interface CompatibleDefinitions {
 
 /** Compiler-produced contract used before incoming values are published. */
 export interface ComponentOptions {
+  /** @internal Direct async render results keyed by the generated continuation. */
+  readonly asyncSlotFragments?: readonly {
+    readonly continuationId: string;
+    readonly fragmentOccurrence: string;
+    readonly elementOccurrences: readonly string[];
+  }[];
+  /** @internal Direct rendered-array aliases owned by this generated declaration. */
+  readonly renderedArrayAliases?: readonly RenderedArrayAliasManifestEntry[];
   /** @internal Canonical structural sites owned by this exact generated declaration. */
   readonly structuralSites?: readonly StructuralSiteManifestEntry[];
   /** @internal Bind one late native site from this declaration without replaying its return. */
@@ -357,6 +365,216 @@ interface StagedCompatibleCode<Capabilities extends object> {
 
 const definitions = new WeakMap<Function, Definition>();
 
+interface RenderedArrayAliasManifestEntry {
+  readonly continuationId: string;
+  readonly captureId: string;
+  readonly bindingId: string;
+  readonly fragmentOccurrence: string;
+  readonly elementOccurrences: readonly string[];
+}
+
+const asyncSlotManifests = new WeakMap<
+  Definition,
+  {
+    readonly componentId: string;
+    readonly resume: NonNullable<ComponentOptions["resume"]>;
+    readonly rows: ReadonlyMap<string, readonly string[]>;
+  }
+>();
+
+function registerAsyncSlotFragments(entry: Definition, options: ComponentOptions): void {
+  if (!Object.hasOwn(options, "asyncSlotFragments")) return;
+
+  const source = structuralData(options, "asyncSlotFragments");
+
+  if (
+    options.async !== true ||
+    !options.id ||
+    typeof options.resume !== "function" ||
+    !Array.isArray(source) ||
+    !source.length
+  )
+    return structuralFault("Invalid asynchronous slot fragment declaration");
+
+  const rows = new Map<string, readonly string[]>();
+  const fragments = new Set<string>();
+
+  for (let i = 0; i < source.length; i++) {
+    const row = structuralData(source, String(i));
+
+    if (!row || typeof row !== "object")
+      return structuralFault("Invalid asynchronous slot fragment row");
+
+    const id = structuralData(row, "continuationId");
+    const fragment = structuralData(row, "fragmentOccurrence");
+    const members = structuralData(row, "elementOccurrences");
+
+    if (
+      typeof id !== "string" ||
+      !id ||
+      rows.has(id) ||
+      typeof fragment !== "string" ||
+      !fragment ||
+      fragments.has(fragment) ||
+      !Array.isArray(members) ||
+      !members.length
+    )
+      return structuralFault("Invalid asynchronous slot fragment identity");
+
+    const occurrences = new Set<string>();
+
+    for (let j = 0; j < members.length; j++) {
+      const key = structuralData(members, String(j));
+
+      if (typeof key !== "string" || !key || key === fragment || occurrences.has(key))
+        return structuralFault("Invalid asynchronous slot element occurrence");
+
+      occurrences.add(key);
+    }
+
+    fragments.add(fragment);
+    rows.set(id, Object.freeze([...occurrences]));
+  }
+
+  asyncSlotManifests.set(entry, { componentId: options.id, resume: options.resume, rows });
+}
+
+export function asyncSlotFragmentElements(
+  descriptor: ComponentResumeDescriptor,
+  continuationId: string,
+): readonly string[] | undefined {
+  const entry = descriptor.definition && definitions.get(descriptor.definition);
+  const manifest = entry && asyncSlotManifests.get(entry);
+
+  if (
+    !entry ||
+    !manifest ||
+    !hasAsyncSlotDeclaration(descriptor) ||
+    manifest.componentId !== descriptor.componentId ||
+    manifest.resume !== descriptor.resume
+  )
+    return undefined;
+
+  return manifest.rows.get(continuationId);
+}
+
+const renderedArrayManifests = new WeakMap<
+  Definition,
+  {
+    readonly componentId: string;
+    readonly resume: NonNullable<ComponentOptions["resume"]>;
+    readonly rows: readonly RenderedArrayAliasManifestEntry[];
+  }
+>();
+
+function readRenderedArrayManifest(
+  options: ComponentOptions,
+): readonly RenderedArrayAliasManifestEntry[] {
+  if (options.renderedArrayAliases === undefined) return Object.freeze([]);
+
+  if (
+    !Array.isArray(options.renderedArrayAliases) ||
+    !options.id ||
+    typeof options.resume !== "function"
+  )
+    throw new RenderFault("resume-component", "Invalid rendered array alias manifest");
+
+  const keys = new Set<string>();
+
+  return Object.freeze(
+    options.renderedArrayAliases.map((row) => {
+      if (!row || typeof row !== "object")
+        throw new RenderFault("resume-component", "Invalid rendered array alias row");
+
+      const continuationId = structuralData(row, "continuationId");
+      const captureId = structuralData(row, "captureId");
+      const bindingId = structuralData(row, "bindingId");
+      const fragmentOccurrence = structuralData(row, "fragmentOccurrence");
+      const elementOccurrences = structuralData(row, "elementOccurrences");
+
+      if (
+        typeof continuationId !== "string" ||
+        !continuationId ||
+        typeof captureId !== "string" ||
+        !captureId ||
+        typeof bindingId !== "string" ||
+        !bindingId ||
+        typeof fragmentOccurrence !== "string" ||
+        !fragmentOccurrence ||
+        !Array.isArray(elementOccurrences) ||
+        !elementOccurrences.length
+      )
+        throw new RenderFault("resume-component", "Invalid rendered array alias identity");
+
+      const elements: string[] = [];
+
+      for (let index = 0; index < elementOccurrences.length; index++) {
+        const descriptor = Object.getOwnPropertyDescriptor(elementOccurrences, String(index));
+
+        if (
+          !descriptor ||
+          !("value" in descriptor) ||
+          typeof descriptor.value !== "string" ||
+          !descriptor.value
+        )
+          throw new RenderFault("resume-component", "Invalid rendered array element identity");
+
+        elements.push(descriptor.value);
+      }
+
+      if (new Set(elements).size !== elements.length)
+        throw new RenderFault("resume-component", "Duplicate rendered array element identity");
+
+      const key = JSON.stringify([continuationId, captureId]);
+
+      if (keys.has(key))
+        throw new RenderFault("resume-component", "Duplicate rendered array alias");
+
+      keys.add(key);
+      return Object.freeze({
+        continuationId,
+        captureId,
+        bindingId,
+        fragmentOccurrence,
+        elementOccurrences: Object.freeze(elements),
+      });
+    }),
+  );
+}
+
+/** @internal Only the original registered declaration can authorize its exact alias row. */
+export function hasRegisteredRenderedArrayAlias(
+  definition: Function | undefined,
+  componentId: string,
+  resume: ComponentResumeDescriptor["resume"],
+  continuationId: string,
+  captureId: string,
+  occurrences: readonly string[],
+): boolean {
+  const entry = definition && definitions.get(definition);
+  const manifest = entry && renderedArrayManifests.get(entry);
+
+  if (
+    !entry ||
+    !manifest ||
+    entry.options.id !== manifest.componentId ||
+    entry.options.resume !== manifest.resume ||
+    manifest.componentId !== componentId ||
+    manifest.resume !== resume
+  )
+    return false;
+
+  const matches = manifest.rows.filter(
+    (row) => row.continuationId === continuationId && row.captureId === captureId,
+  );
+
+  return (
+    matches.length === 1 &&
+    matches[0]!.elementOccurrences.length === occurrences.length &&
+    matches[0]!.elementOccurrences.every((value, index) => value === occurrences[index])
+  );
+}
+
 export interface StructuralCaptureLayout {
   readonly bindingId: string;
   readonly name: string;
@@ -428,7 +646,7 @@ const actualInstancesByOwner = new WeakMap<
   ComponentInstance<unknown, RuntimeServices>
 >();
 
-type ServerComponentResult = { readonly output: Rendered };
+type ServerComponentResult = { readonly output: Rendered; readonly asynchronous: boolean };
 const serverComponentResults = new WeakMap<object, { result?: ServerComponentResult }>();
 
 /** @internal Read the settled output of the actual server document component instance. */
@@ -3929,6 +4147,18 @@ export function restoreMappedProps(owner: Owner, value: unknown): unknown {
     : mapped.slots.values().next().value?.bodyValue;
 }
 
+/** @internal Only the registered asynchronous declaration may project an item range. */
+export function hasAsyncSlotDeclaration(descriptor: ComponentResumeDescriptor): boolean {
+  const entry = descriptor.definition && definitions.get(descriptor.definition);
+
+  return (
+    !!entry &&
+    entry.options.id === descriptor.componentId &&
+    entry.options.resume === descriptor.resume &&
+    entry.options.async === true
+  );
+}
+
 /** @internal Resolve a generated continuation from an actual compiled declaration. */
 export function componentResumeDescriptor(definition: Function): ComponentResumeDescriptor {
   const entry = definitions.get(definition);
@@ -3996,6 +4226,19 @@ export function defineComponent<P>(
   };
 
   definitions.set(definition, entry);
+  registerAsyncSlotFragments(entry, options);
+  const renderedArrayRows = readRenderedArrayManifest(options);
+
+  if (renderedArrayRows.length && options.id && options.resume)
+    renderedArrayManifests.set(
+      entry,
+      Object.freeze({
+        componentId: options.id,
+        resume: options.resume,
+        rows: renderedArrayRows,
+      }),
+    );
+
   structuralManifests.set(entry, readStructuralManifest(options));
 
   const functionCreationManifest = readFunctionCreationManifest(options);
@@ -4748,7 +4991,7 @@ function instantiateSharedComponent<Output, Context extends RuntimeServices>(
 
           owner.executingBody = false;
           owner.commitDeferred = false;
-          if (serverResult) serverResult.result = { output: value as Rendered };
+          if (serverResult) serverResult.result = { output: value as Rendered, asynchronous: true };
           return value;
         },
         (error: unknown) => {
@@ -4758,7 +5001,7 @@ function instantiateSharedComponent<Output, Context extends RuntimeServices>(
       );
     } else {
       owner.executingBody = false;
-      if (serverResult) serverResult.result = { output: output as Rendered };
+      if (serverResult) serverResult.result = { output: output as Rendered, asynchronous: false };
     }
 
     const instance = { owner, definition: prepared.definition, output, props, slots };

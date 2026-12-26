@@ -7544,6 +7544,31 @@ interface CheckedSourceCallRecord {
 
 const checkedSourceCalls = new WeakMap<Owner<RuntimeServices>, Set<CheckedSourceCallRecord>>();
 
+export function prepareCheckedRouteOrder(
+  owner: Owner<RuntimeServices>,
+  expected: readonly CheckedResumeSourceUse[],
+): () => void {
+  const start = checkedSourceCalls.get(owner)?.size ?? 0;
+
+  return () => {
+    const calls = [...(checkedSourceCalls.get(owner) ?? [])].slice(start);
+
+    if (
+      calls.length !== expected.length ||
+      calls.some(
+        (call, index) =>
+          call.owner !== owner ||
+          call.use !== expected[index] ||
+          call.state !== "returned" ||
+          call.failure ||
+          !call.receipt ||
+          call.declaration !== checkedSourceDeclaration(owner, call.use),
+      )
+    )
+      throw new TypeError("A route did not construct its checked sources in order");
+  };
+}
+
 function checkedSourceDeclaration(
   owner: Owner<RuntimeServices>,
   use: CheckedResumeSourceUse,
