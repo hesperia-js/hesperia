@@ -8,6 +8,7 @@ import { Window, type HTMLButtonElement as HappyDOMHTMLButtonElement } from "hap
 import type { Component, Rendered } from "hesperia";
 import type { RouteTable } from "hesperia/routing";
 import { compile } from "../../packages/compiler/src/index.ts";
+import { openCheckingProject } from "../../packages/compiler/src/checking.ts";
 import { ProjectError } from "../../packages/tooling/src/project.ts";
 import { buildInProjectProcess } from "../../packages/tooling/src/project-worker-client.ts";
 import { mount } from "hesperia/runtime";
@@ -319,6 +320,65 @@ export function App() {
     }
   } finally {
     await Promise.all([unlink(apiFile), unlink(componentFile), unlink(shimFile)]);
+  }
+});
+
+test("operation calls use the Elysia provider imported only by a supplementary declaration", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-operation-provider-"));
+
+  try {
+    await linkFrameworkPackages(root, { elysiaAdapter: true });
+
+    const filename = "consumer.ts";
+    const valid = 'api.users.get({ query: { id: "ada" } })';
+    const invalid = 'api.users.get(queryOptions({ initial: "Ada" }))';
+    const source = `import { api } from "./provider";
+import { queryOptions } from "hesperia/aeolia";
+export const user = ${valid};
+export const missingInput = ${invalid};`;
+    const session = await openCheckingProject([{ filename, source }], {
+      root,
+      additionalFiles: [
+        {
+          filename: "provider.d.ts",
+          source: `import type { ElysiaHttpApi as Client } from '@hesperia/elysia/client';
+export declare const api: Client<{
+  users: {
+    get(options: { query: { id: string } }): Promise<{ data: string; error: null }>;
+  };
+}>;`,
+        },
+      ],
+    });
+
+    try {
+      const start = source.indexOf(valid);
+      const end = start + valid.length;
+
+      expect(
+        session.analyses.get(filename)?.operationCalls?.bySpan[`${start}:${end}`],
+      ).toStrictEqual({
+        span: { start, end },
+        argument: "input",
+      });
+
+      const errors = session.result.diagnostics.filter((item) => item.code === "HES-API-CALL");
+      const invalidStart = source.indexOf(invalid);
+
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toMatchObject({
+        severity: "error",
+        span: { start: invalidStart, end: invalidStart + invalid.length },
+      });
+      expect(errors[0]?.message).toContain(
+        "Supply its input and queryOptions in separate arguments",
+      );
+    } finally {
+      await session.dispose();
+    }
+  } finally {
+    await unlinkFrameworkPackages(root);
+    await rm(root, { recursive: true, force: true });
   }
 });
 
