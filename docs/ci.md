@@ -304,13 +304,19 @@ nonzero and leaves a failed summary listing completed families. Existing
 per-platform summaries remain unchanged; older 90% floor failures are historical
 results and do not count as new capture receipts. The combined output directory
 contains `combined-coverage-summary.json`, `lcov.info`, `coverage-final.json`,
-and `html/index.html` when both receipts are valid. CI retains the hidden
-final and original run directories in separate
-`hesperia-coverage-<platform>-<attempt>` artifacts, including after failure. It uploads only
-`coverage/final-runs/`, `coverage/runs/`, `coverage/browser-css-runs/`, and `ec/`;
-temporary owner-launch and build-control trees are excluded. Producer bundles
-use separate `hesperia-coverage-group-<platform>-<family>-<attempt>` artifacts. Native
-rejection controls under `coverage/editor-controls/` and package capture receipts
+and `html/index.html` when both receipts are valid. CI retains each original
+producer bundle for 14 days in
+`hesperia-coverage-group-<platform>-<family>-<attempt>`.
+
+On success, `hesperia-coverage-<platform>-<attempt>` contains
+`coverage/final-runs/` (including installed editor evidence), the worker
+invocation record and both native editor proof files. The combined job
+rechecks these files against the platform receipt. Retrieve raw family hits
+from the matching producer bundle. After a failed aggregate, the platform
+artifact keeps all available `coverage/final-runs/`, `coverage/runs/`,
+`coverage/browser-css-runs/` and `ec/` directories for diagnosis.
+
+Native rejection controls under `coverage/editor-controls/` and package capture receipts
 under `coverage/worker-builds/<runId>/captures/` remain in separate per-group
 `hesperia-coverage-diagnostics-<platform>-<family>-<attempt>` artifacts. If group admission
 fails, a separate failed-group artifact retains its original run and wrapper
