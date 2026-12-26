@@ -119,6 +119,30 @@ test("real group collisions and renamed parameter siblings reject both paths", a
   await expect(scanRoutes(separated)).rejects.toBeInstanceOf(RouteScanError);
 });
 
+test("optional captures require the page suffix but not-found boundaries can match a prefix", async () => {
+  const root = await files([
+    "docs/[[lang]]/[[section]]/intro/+page.tsx",
+    "docs/[[lang]]/[[section]]/intro/+not-found.tsx",
+    "docs/[[lang]]/[[section]]/news/+page.tsx",
+  ]);
+  const manifest = await scanRoutes(root);
+  const url = new URL("https://example.test/docs/fr/intro/missing");
+
+  expect(matchRoute(manifest, url)).toBeNull();
+
+  expect(matchNotFound(manifest, url)!.params).toStrictEqual({ lang: "fr" });
+
+  expect(
+    matchRoute(manifest, new URL("https://example.test/docs/fr/%6Eews"))!.params,
+  ).toStrictEqual({
+    lang: "fr",
+  });
+
+  expect(matchRoute(manifest, new URL("https://example.test/docs/intro"))!.params).toStrictEqual(
+    {},
+  );
+});
+
 test("optional and rest matching backtrack without treating empty internal path segments as absent", async () => {
   const root = await files([
     "docs/[[lang]]/intro/+page.tsx",
