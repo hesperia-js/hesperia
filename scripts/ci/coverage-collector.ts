@@ -212,10 +212,18 @@ function stableJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
 
   if (value !== null && typeof value === "object") {
-    const entries = Object.entries(value as Record<string, unknown>)
-      .filter(([, entry]) => entry !== undefined)
-      .sort(([left], [right]) => compareStrings(left, right));
-    return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${stableJson(entry)}`).join(",")}}`;
+    const entries = Object.entries(value as Record<string, unknown>);
+    entries.sort(([left], [right]) => compareStrings(left, right));
+    let result = "{";
+
+    for (const [key, entry] of entries) {
+      if (entry === undefined) continue;
+
+      if (result.length > 1) result += ",";
+      result += JSON.stringify(key) + ":" + stableJson(entry);
+    }
+
+    return result + "}";
   }
 
   return JSON.stringify(value) ?? "undefined";
