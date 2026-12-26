@@ -247,6 +247,83 @@ test("a failed multi-vector revision preserves old active bytes after another ve
   blueLease.release();
 });
 
+test("a revision moves every group sharing style IDs in its own head, including late leases", async () => {
+  const current = fixture();
+  const other = fixture();
+  const { runtime } = current;
+  const target = container(current.document);
+  const component = current.makeComponent("red");
+  const app = mount(target, component.definition, {});
+  const original = current.link(styleIds.red, "r1");
+
+  current.completeLoad(original);
+
+  await app.settled();
+
+  const first = await runtime.prepareInstalledHead(compositionIds.red, current.head);
+  const preload = runtime.preloadEntry(entryIds.red, other.head);
+
+  other.completeLoad(other.link(styleIds.red, "r1"));
+
+  const foreign = await preload;
+  const update = runtime.prepareRevision(compiledStylePlan("r2", "r1"), other.head);
+  const foreignLink = other.link(styleIds.red, "r2");
+
+  other.completeLoad(foreignLink);
+
+  (await update).publish();
+
+  const pending = runtime.preloadEntry(entryIds.red, current.head);
+  const second = current.link(styleIds.red, "r2");
+
+  current.completeLoad(second);
+
+  const early = await pending;
+  const revision = runtime.prepareRevision(compiledStylePlan("r3", "r1"), current.head);
+  const next = current.link(styleIds.red, "r3");
+  const late = await runtime.prepareInstalledHead(compositionIds.red, current.head);
+
+  expect(current.links().length).toBe(3);
+
+  expect(current.mediaText(original)).toBe("all");
+
+  expect(current.mediaText(next)).toBe("not all");
+
+  current.completeLoad(next);
+
+  (await revision).publish();
+
+  expect(current.links().length).toBe(1);
+
+  expect(next.isConnected).toBe(true);
+
+  expect(current.mediaText(next)).toBe("all");
+
+  expect(target.querySelector("button")).toBe(component.nodes[0]!);
+
+  expect(foreignLink.isConnected).toBe(true);
+
+  app.dispose();
+
+  first.release();
+
+  early.release();
+
+  expect(current.mediaText(next)).toBe("not all");
+
+  expect(next.isConnected).toBe(true);
+
+  late.release();
+
+  expect(current.links()).toHaveLength(0);
+
+  expect(foreignLink.isConnected).toBe(true);
+
+  foreign.release();
+
+  expect(other.links()).toHaveLength(0);
+});
+
 test("publishing a revision staged before a new active vector fails without changing either root", async () => {
   const current = fixture();
   const redTarget = container(current.document);
