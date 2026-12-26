@@ -1808,3 +1808,57 @@ export default defineConfig({ plugins: [elysia({ serverModule: "./src/server.ts"
     });
   }
 }
+
+test("Eden queries keep colliding tenant headers separate and reuse exact requests", async () => {
+  const { bindImported, defineComponent } = await import("hesperia/runtime");
+  const { createElysiaHttpApi } = await import("../../packages/elysia/src/http-adapter.ts");
+  const window = new Window({ url: "https://example.test/" });
+  const reads: string[] = [];
+  const people = {
+    get: async ({ headers }: { headers: Record<string, string> }) => {
+      const tenant = headers["x-tenant"]!;
+
+      reads.push(tenant);
+
+      return { data: tenant, error: null };
+    },
+  };
+  const imported = createElysiaHttpApi({ people }, [{ method: "GET", path: "/people" }]);
+  let bound!: typeof imported;
+  const probe = defineComponent<Record<string, never>>((owner) => {
+    bound = bindImported(owner, imported) as typeof imported;
+    return "ready";
+  });
+  const mounted = mount(window.document.body as unknown as Element, probe, {});
+
+  try {
+    await mounted.settled();
+
+    const request = { headers: { "X-Tenant": "Aa" } };
+    const first = bound.people.get(request);
+
+    request.headers["X-Tenant"] = "BB";
+
+    const second = bound.people.get(request);
+
+    expect(await first.ready).toBe("Aa");
+
+    expect(await second.ready).toBe("BB");
+
+    expect(await bound.people.get({ headers: { "x-tenant": "Aa" } }).ready).toBe("Aa");
+
+    expect(await bound.people.get(request).ready).toBe("BB");
+
+    expect(reads).toStrictEqual(["Aa", "BB"]);
+
+    await first.revalidate();
+
+    expect(reads).toStrictEqual(["Aa", "BB", "Aa"]);
+
+    expect(second.value()).toBe("BB");
+  } finally {
+    mounted.dispose();
+
+    window.close();
+  }
+});
