@@ -53,9 +53,8 @@ interface ImportTypeNode extends Node {
 /**
  * Recover runtime prop contracts from the native TypeScript checker.
  *
- * Syntax traversal stays local and deterministic. Semantic requests then run
- * sequentially in source order, and the result retains only plain data for
- * emission after the project snapshot is disposed.
+ * Resolve parameter types in one request per source, then analyze parameters
+ * in source order. Only plain data survives project snapshot disposal.
  *
  * @param project Native TypeScript project from an open checking session.
  * @param filename Absolute authored source filename in that project.
@@ -72,15 +71,18 @@ export async function analyzeComponentProps(
 
   if (!source) return { byParameterStart: {}, diagnostics: [] };
 
-  const functions: FunctionLikeNode[] = [];
+  const parameters: ParameterNode[] = [];
 
   const collectFunctions = (node: Node): void => {
     if (
       node.kind === SyntaxKind.FunctionDeclaration ||
       node.kind === SyntaxKind.FunctionExpression ||
       node.kind === SyntaxKind.ArrowFunction
-    )
-      functions.push(node as FunctionLikeNode);
+    ) {
+      const parameter = (node as FunctionLikeNode).parameters?.[0];
+
+      if (parameter) parameters.push(parameter as ParameterNode);
+    }
 
     node.forEachChild(collectFunctions);
   };
@@ -89,42 +91,55 @@ export async function analyzeComponentProps(
 
   const byParameterStart: Record<string, ComponentPropsMetadata> = {};
   const diagnostics: CompilerDiagnostic[] = [];
-  const trusted = await findTrustedBrands(project);
+  if (parameters.length === 0) return { byParameterStart, diagnostics: [] };
 
-  for (const functionNode of functions)
-    await analyzeFunction(
-      functionNode,
+  const trusted = await findTrustedBrands(project);
+  const types = await project.checker.getTypeAtLocation(
+    parameters.map((parameter) => parameter.type ?? parameter),
+  );
+  const brands = new Map<Type, ParameterBrands>();
+
+  for (const [index, parameter] of parameters.entries()) {
+    const mapped = types[index];
+    if (!mapped) continue;
+
+    let match = brands.get(mapped);
+
+    if (!match) {
+      match = await findParameterBrands(project, mapped, trusted);
+      brands.set(mapped, match);
+    }
+
+    await analyzeParameter(
+      parameter,
+      mapped,
+      match,
       source,
       project,
-      trusted,
       byParameterStart,
       diagnostics,
       mapOffset,
     );
+  }
 
   return { byParameterStart, diagnostics };
 }
 
-async function analyzeFunction(
-  functionNode: FunctionLikeNode,
+interface ParameterBrands {
+  readonly pageBrand: Symbol | undefined;
+  readonly brand: Symbol | undefined;
+}
+
+async function analyzeParameter(
+  parameter: ParameterNode,
+  mapped: Type,
+  { pageBrand, brand }: ParameterBrands,
   source: SourceFile,
   project: Project,
-  trusted: { readonly component: ReadonlySet<number>; readonly pageProps: ReadonlySet<number> },
   byParameterStart: Record<string, ComponentPropsMetadata>,
   diagnostics: CompilerDiagnostic[],
   mapOffset: (offset: number) => number,
 ): Promise<void> {
-  const parameter = functionNode.parameters?.[0] as ParameterNode | undefined;
-
-  if (!parameter) return;
-
-  const mapped = await project.checker.getTypeAtLocation(parameter.type ?? parameter);
-
-  if (!mapped) return;
-
-  const pageBrand = await findBrandProperty(project, mapped, trusted.pageProps);
-  const brand = await findBrandProperty(project, mapped, trusted.component);
-
   if (!pageBrand && !brand) return;
 
   if (pageBrand) {
@@ -310,12 +325,20 @@ async function analyzePageFunction(
   };
 }
 
-async function findBrandProperty(
+interface TrustedBrands {
+  readonly component: ReadonlySet<number>;
+  readonly pageProps: ReadonlySet<number>;
+}
+
+async function findParameterBrands(
   project: Project,
   mapped: Type,
-  expected: ReadonlySet<number>,
-): Promise<Symbol | undefined> {
-  if (expected.size === 0) return undefined;
+  expected: TrustedBrands,
+): Promise<ParameterBrands> {
+  let pageBrand: Symbol | undefined;
+  let brand: Symbol | undefined;
+
+  if (!expected.pageProps.size && !expected.component.size) return { pageBrand, brand };
 
   for (const property of await project.checker.getPropertiesOfType(mapped)) {
     for (const handle of property.declarations) {
@@ -326,19 +349,22 @@ async function findBrandProperty(
 
       if (!name || name.kind !== SyntaxKind.ComputedPropertyName || !name.expression) continue;
 
-      const brand = await project.checker.getSymbolAtLocation(name.expression);
+      const symbol = await project.checker.getSymbolAtLocation(name.expression);
 
-      if (brand && expected.has(brand.id)) return property;
+      if (!symbol) continue;
+
+      if (!pageBrand && expected.pageProps.has(symbol.id)) pageBrand = property;
+      if (!brand && expected.component.has(symbol.id)) brand = property;
+
+      if ((pageBrand || !expected.pageProps.size) && (brand || !expected.component.size))
+        return { pageBrand, brand };
     }
   }
 
-  return undefined;
+  return { pageBrand, brand };
 }
 
-async function findTrustedBrands(project: Project): Promise<{
-  readonly component: ReadonlySet<number>;
-  readonly pageProps: ReadonlySet<number>;
-}> {
+async function findTrustedBrands(project: Project): Promise<TrustedBrands> {
   const component = new Set<number>();
   const pageProps = new Set<number>();
   const virtualSource = (await project.program.getSourceFileNames()).find((filename) =>
