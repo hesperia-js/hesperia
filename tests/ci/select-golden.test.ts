@@ -91,7 +91,16 @@ test("selects a known narrow fixture change using the complete real repository g
   const workspace = resolve(import.meta.dir, "../..");
 
   try {
-    git(repo, ["clone", "--quiet", "--shared", "--no-checkout", workspace, "."]);
+    git(repo, [
+      "clone",
+      "--quiet",
+      "--no-local",
+      "--depth=1",
+      "--no-tags",
+      "--no-checkout",
+      workspace,
+      ".",
+    ]);
 
     git(repo, ["checkout", "--quiet", "--detach", git(workspace, ["rev-parse", "HEAD"])]);
 
