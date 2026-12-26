@@ -67,7 +67,7 @@ export {
   recordResumeSource,
   readResumeSource,
 } from "./host.ts";
-export { claimComponentSlot } from "./resume.ts";
+export { claimComponentSlot, rejoinCapturedRenderedArray } from "./resume.ts";
 export { asyncBoundary, awaitComponent, resumeAsyncBoundary, runAsyncBody } from "./async.ts";
 export { rawHTML } from "./raw.ts";
 
