@@ -2355,6 +2355,9 @@ function referencedProjectIds(
   declarations: ReadonlySet<string>,
 ): ReadonlySet<string> {
   const referenced = new Set<string>();
+
+  if (declarations.size === 0) return referenced;
+
   const modules = [...sources, ...bodies.map((body) => [body.filename, body.source] as const)];
 
   for (const [filename, source] of modules)
