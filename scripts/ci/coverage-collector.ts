@@ -1210,8 +1210,8 @@ interface OwnerSeedRecord {
   readonly identity: string;
 }
 
-function ownerSeedIdentity(coverage: CoverageFile, ownerFile: CoverageOwnerFile): string {
-  return stableJson({ ownerFile, unitLayoutSha256: unitLayoutSha256(coverage) });
+function ownerSeedIdentity(layout: string, ownerFile: CoverageOwnerFile): string {
+  return stableJson({ ownerFile, unitLayoutSha256: layout });
 }
 
 export async function mergeCoverageArtifacts(options: {
@@ -1322,7 +1322,10 @@ export async function mergeCoverageArtifacts(options: {
       if (!expected.has(source)) throw new Error(`Unexpected seeded coverage source: ${source}`);
 
       const ownerFile = ownerFileBySource.get(source)!;
-      const identity = ownerSeedIdentity(coverage, ownerFile);
+      const canonical =
+        artifact.population === undefined ? undefined : canonicalCoverageFile(coverage, root);
+      const layout = unitLayoutSha256(canonical ?? coverage);
+      const identity = ownerSeedIdentity(layout, ownerFile);
       const previous = byOwner.get(source);
 
       if (previous && previous.identity !== identity) {
@@ -1331,11 +1334,10 @@ export async function mergeCoverageArtifacts(options: {
 
       if (!previous) byOwner.set(source, { coverage, ownerFile, identity });
 
-      if (artifact.population !== undefined) {
-        const canonical = canonicalCoverageFile(coverage, root);
+      if (canonical) {
         const populationRecord = populationBySource.get(source)!;
 
-        if (unitLayoutSha256(canonical) !== populationRecord.canonicalUnitsSha256) {
+        if (layout !== populationRecord.canonicalUnitsSha256) {
           throw new Error(`Canonical seed layout does not match population for ${source}`);
         }
 
@@ -1397,7 +1399,7 @@ export async function mergeCoverageArtifacts(options: {
         throw new Error(`Coverage hit source map does not match its owner seed for ${source}`);
       }
 
-      if (ownerSeedIdentity(coverage, hitOwnerFile) !== seedRecord.identity) {
+      if (ownerSeedIdentity(unitLayoutSha256(coverage), hitOwnerFile) !== seedRecord.identity) {
         throw new Error(`Coverage hit transform does not match its owner seed for ${source}`);
       }
 

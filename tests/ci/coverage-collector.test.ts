@@ -600,6 +600,31 @@ test("direct TS collection preserves behavior and merges canonical hits with off
     fingerprint: fixtureSha256({ schema: 1, files: incompatiblePopulationFiles }),
     files: incompatiblePopulationFiles,
   };
+  const mismatchedLayout = runWithContribution("browser-css", 3, 5, incompatibleCoverage);
+
+  await expect(
+    mergeCoverageArtifacts({
+      repoPath: root,
+      expectedSources: sourcePaths,
+      seeds: mismatchedLayout.seeds,
+      fragments: [],
+    }),
+  ).rejects.toThrow("Canonical seed layout does not match population");
+
+  const hiddenLayout = structuredClone(originalRuns[0]!.seeds);
+  const hiddenRecord = hiddenLayout[0]!.coverage[usedPath!]!;
+
+  Object.defineProperty(hiddenRecord, "statementMap", { enumerable: false });
+
+  await expect(
+    mergeCoverageArtifacts({
+      repoPath: root,
+      expectedSources: sourcePaths,
+      seeds: hiddenLayout,
+      fragments: [],
+    }),
+  ).rejects.toThrow("Canonical seed layout does not match population");
+
   const incompatibleRuns = [...originalRuns];
   incompatibleRuns[2] = runWithContribution(
     "browser-css",
