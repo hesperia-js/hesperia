@@ -445,13 +445,25 @@ export class Scheduler {
 
       const ordered: Work[] = [];
 
-      this.visit(this.root, (owner) => {
-        if (!owner.isCommitted()) return;
+      if (this.pendingEffects.size === 1) {
+        for (const task of this.pendingEffects) {
+          let owner: Owner | null = task.owner;
 
-        for (const task of this.effects.get(owner) ?? []) {
-          if (this.pendingEffects.has(task)) ordered.push(task);
+          while (owner && owner !== this.root && owner.parent?.children.includes(owner)) {
+            owner = owner.parent;
+          }
+
+          if (owner === this.root) ordered.push(task);
         }
-      });
+      } else if (this.pendingEffects.size > 1) {
+        this.visit(this.root, (owner) => {
+          if (!owner.isCommitted()) return;
+
+          for (const task of this.effects.get(owner) ?? []) {
+            if (this.pendingEffects.has(task)) ordered.push(task);
+          }
+        });
+      }
 
       for (const task of ordered) {
         if (!task.owner.isCommitted()) continue;
