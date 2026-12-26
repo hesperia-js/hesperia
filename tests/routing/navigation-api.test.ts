@@ -662,6 +662,51 @@ test("History fallback rejects a denied Back after the adapter restores the curr
   harness.dispose();
 });
 
+test("fallback history exposes the new bounds during traversal and branch disposal", async () => {
+  const harness = createHarness();
+  const navigation = harness.reservation.facade;
+  const flags = () => [navigation.canGoBack, navigation.canGoForward];
+
+  await harness.start();
+
+  expect(flags()).toStrictEqual([false, false]);
+
+  const first = navigation.currentEntry!;
+
+  for (const path of ["/two", "/three", "/four"]) {
+    harness.window.history.pushState(null, "", path);
+  }
+
+  expect(flags()).toStrictEqual([true, false]);
+
+  const last = navigation.currentEntry!;
+  const disposed: boolean[][] = [];
+
+  last.addEventListener("dispose", () => disposed.push(flags()));
+
+  await navigation.back().finished;
+
+  expect(flags()).toStrictEqual([true, true]);
+
+  await navigation.traverseTo(first.key).finished;
+
+  expect(flags()).toStrictEqual([false, true]);
+
+  harness.window.history.replaceState(null, "", "/replacement");
+
+  expect(flags()).toStrictEqual([false, true]);
+
+  harness.window.history.pushState(null, "", "/branch");
+
+  expect(disposed).toStrictEqual([[true, false]]);
+
+  expect(navigation.entries().map((entry) => entry.index)).toStrictEqual([0, 1]);
+
+  expect(flags()).toStrictEqual([true, false]);
+
+  harness.dispose();
+});
+
 test("fallback tracks direct History writes made after reservation", async () => {
   const harness = createHarness();
 
