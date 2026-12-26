@@ -242,6 +242,99 @@ function moveEntry(entry: Entry, parent: Node, before: Node): void {
   for (const node of nodes) parent.insertBefore(node, before);
 }
 
+// A backward walk would detach every row crossed by one promoted key.
+// Pre-position that range only when the browser can preserve its live state.
+function promoteEntry(entries: Entry[], next: Entry[], parent: ParentNode): void {
+  if (entries.length < 3 || typeof parent.moveBefore !== "function") return;
+
+  let first = 0;
+  let last = entries.length - 1;
+
+  while (first < last && entries[first] === next[first]) first++;
+
+  while (last > first && entries[last] === next[last]) last--;
+
+  const promoted = entries[last]!;
+
+  if (last - first < 2 || next[first] !== promoted) return;
+
+  for (let index = first; index < last; index++) {
+    const displaced = entries[index]!;
+
+    if (next[index + 1] !== displaced || displaced.end.nextSibling !== entries[index + 1]!.start)
+      return;
+  }
+
+  const document = promoted.start.ownerDocument;
+  const view = document.defaultView;
+
+  if (
+    !view ||
+    !(parent instanceof view.HTMLElement) ||
+    !["ul", "ol", "tbody", "thead", "tfoot"].includes(parent.localName) ||
+    parent.getRootNode() !== document ||
+    parent.contains(document.activeElement) ||
+    document.getSelection()?.rangeCount ||
+    typeof parent.getAnimations !== "function" ||
+    parent.getAnimations({ subtree: true }).length
+  )
+    return;
+
+  for (let index = first; index <= last; index++) {
+    const entry = entries[index]!;
+    let node = entry.start.nextSibling;
+    let hasRow = false;
+
+    while (node && node !== entry.end) {
+      if (!hasRow && node.nodeType === view.Node.ELEMENT_NODE) hasRow = true;
+      else if (node.nodeType !== view.Node.COMMENT_NODE) return;
+
+      node = node.nextSibling;
+    }
+
+    if (!hasRow || node !== entry.end || node.parentNode !== parent) return;
+  }
+
+  // These HTML elements cannot host a closed shadow tree. Check prototypes
+  // because customized built-ins can omit the is attribute in the live DOM.
+  const prototypes = new Map<string, object>([
+    ["li", view.HTMLLIElement.prototype],
+    ["button", view.HTMLButtonElement.prototype],
+    ["tr", view.HTMLTableRowElement.prototype],
+    ["td", view.HTMLTableCellElement.prototype],
+    ["th", view.HTMLTableCellElement.prototype],
+    ["b", view.HTMLElement.prototype],
+    ["em", view.HTMLElement.prototype],
+    ["strong", view.HTMLElement.prototype],
+  ]);
+
+  const elements = document.createTreeWalker(parent, view.NodeFilter.SHOW_ELEMENT);
+
+  for (let node = elements.nextNode(); node; node = elements.nextNode()) {
+    const element = node as Element;
+
+    if (
+      prototypes.get(element.localName) !== Object.getPrototypeOf(element) ||
+      element.hasAttribute("is") ||
+      element.hasAttribute("popover")
+    )
+      return;
+  }
+
+  const before = entries[first]!.start;
+  let node: Node = promoted.start;
+
+  for (;;) {
+    const sibling = node.nextSibling!;
+
+    parent.moveBefore(node, before);
+
+    if (node === promoted.end) break;
+
+    node = sibling;
+  }
+}
+
 /**
  * Observe a structural region, preserving keyed owner ranges on moves and
  * publishing validated props into retained instances. Missing/duplicate keys
@@ -329,6 +422,9 @@ export function region(parent: Owner, slot: string, read: () => RegionValue): Do
           }
 
           const container = end.parentNode!;
+
+          if (retained.size === next.length && entries.length === next.length)
+            promoteEntry(entries, next, container);
 
           let before: Node = end;
 
