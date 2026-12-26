@@ -610,6 +610,13 @@ test("a generated-source fork replaces only cached requests for newly supplied v
     const resolver = new ModuleResolver(root, new Map([[app, "export default 1;"]]), "production");
     const cachedGeneratedFailure = resolver.resolve(app, generatedId);
     const cachedOrdinaryFailure = resolver.resolve(app, "still-missing");
+    const otherId = `prefix-${generatedId}`;
+    const other = resolver.resolveGeneratedEntry(app, otherId, app);
+    const second = write(root, "second.ts", "export {};");
+
+    expect(resolver.resolve(second, generatedId)).toMatchObject({ kind: "failure" });
+
+    expect(other.kind).toBe("resolved");
 
     expect(cachedGeneratedFailure).toMatchObject({ kind: "failure" });
 
@@ -626,13 +633,26 @@ test("a generated-source fork replaces only cached requests for newly supplied v
       source: "export const answer = 42;",
     });
 
-    expect(fork.resolve(app, "still-missing")).toEqual(cachedOrdinaryFailure);
+    expect(fork.resolve(app, "still-missing")).toBe(cachedOrdinaryFailure);
+
+    expect(fork.resolve(app, otherId)).toBe(other);
+
+    expect(fork.capturedEdges.map((item) => item.specifier)).toStrictEqual([
+      "still-missing",
+      otherId,
+      generatedId,
+    ]);
 
     expect(resolver.resolve(app, generatedId)).toEqual(cachedGeneratedFailure);
 
     expect(fork.capturedEdges.filter((item) => item.specifier === generatedId)).toMatchObject([
       { outcome: "resolved", resolvedFilename: bodyFilename },
     ]);
+
+    expect(fork.resolve(second, generatedId)).toMatchObject({
+      kind: "resolved",
+      filename: bodyFilename,
+    });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
