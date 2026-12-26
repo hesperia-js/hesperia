@@ -21,6 +21,7 @@ import type {
 import {
   currentRenderOwner,
   isExecutingCleanup,
+  recordResumedQueryRead,
   registerOwnerResourceLifecycle,
   RenderFault,
   type Owner,
@@ -82,6 +83,7 @@ export interface ActualQueryCallFacts {
 interface PreparedQueryWaitReadPort<T> {
   readonly source: object;
   readonly projected: boolean;
+  readonly passive: boolean;
   readValue(): T | undefined;
   readStatus(): StoreStatus;
   readRawStatus(): StoreStatus;
@@ -311,6 +313,13 @@ interface ActualQueryPreparationRecord extends Omit<
 const actualQueryPreparations = new WeakMap<object, ActualQueryPreparationRecord>();
 const actualQueryAwaitAliases = new WeakMap<object, ActualQueryAwaitAlias>();
 const actualQueryResumeAwaitAliases = new WeakMap<object, ActualQueryAwaitAlias>();
+const resumedQueryOwners = new WeakSet<Owner>();
+
+/** @internal Select only Owners issued an actual awaited Query alias. */
+export function hasResumedQueryCalls(owner: Owner): boolean {
+  return resumedQueryOwners.has(owner);
+}
+
 const actualQueryPreparationsBySource = new WeakMap<object, ActualQueryPreparationRecord[]>();
 const actualQuerySourceRechecks = new WeakMap<ActualQueryPreparationRecord, () => void>();
 
@@ -595,6 +604,7 @@ export function prepareResumeQueryAccessor(
 
   actualQueryPreparations.set(accessorKey, record);
   actualQueryResumeAwaitAliases.set(accessorKey, alias);
+  resumedQueryOwners.add(consumerOwner);
 
   if (record.acquiredSource !== undefined) record.acquiredSource.bindAwaiter(waiter);
 
@@ -2326,6 +2336,15 @@ export function prepareActualQueryWait<T, P = never>(
 
     const currentValue = readValue();
 
+    if (
+      resumedAccessor &&
+      currentPort.projected &&
+      currentPort.passive &&
+      actualQueryResumeAwaitAliases.get(accessor)?.owner === owner &&
+      actualQueryPreparations.get(accessor)?.acquiredSource?.store === currentPort.source
+    )
+      recordResumedQueryRead(owner);
+
     cachedValue = currentValue;
     hasCachedValue = true;
     return currentValue;
@@ -2535,6 +2554,7 @@ export function prepareActualQueryWait<T, P = never>(
     port = {
       source: sourceStore,
       projected: result !== undefined,
+      passive: passiveSource,
       readValue: () => {
         if (!result) return sourceStore.value.get();
 

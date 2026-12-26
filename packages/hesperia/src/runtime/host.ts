@@ -196,6 +196,7 @@ import {
   recordCheckedResumeSourceCall,
   prepareCheckedResumeSourceCall,
   prepareCheckedResumeSourceGuard,
+  prepareCheckedRouteOrder,
   prepareCheckedResumeSourceProof,
   recheckRetainedCheckedResumeSourceProof,
   runCheckedSourcePlanPreparation,
@@ -2155,16 +2156,24 @@ export function createFilesystemProgressiveCapture(
         }
 
       const initialInputs = [...shellOwners.keys()].map(inputFor);
-      const initialComponents = [...state.records.entries()]
-        .filter(([owner]) => visible.ownerIds.has(owner.identity))
-        .map(([, record]) => snapshotComponent(record, visible.ownerIds, visible.nativeRangeKeys));
-      const { input, root } = createFilesystemResumeRoot(
+      const selectedComponents = [...state.records].filter(([owner]) =>
+        visible.ownerIds.has(owner.identity),
+      );
+      const initialComponents = selectedComponents.map(([, record]) =>
+        snapshotComponent(record, visible.ownerIds, visible.nativeRangeKeys),
+      );
+      const { input, root: capturedRoot } = createFilesystemResumeRoot(
         session,
         composition,
         initialInputs,
         initialComponents,
         shellBoundaryOwnerIds,
       );
+
+      const root: RouteResumeGraphRootV1 = {
+        ...capturedRoot,
+        componentOutputs: Object.freeze(shellOutputs(selectedComponents, initialComponents)),
+      };
 
       const shellEncoder = createRouteResumeGraphEncoderSession(
         root,
@@ -2185,9 +2194,7 @@ export function createFilesystemProgressiveCapture(
           asyncBoundaries: shell.asyncBoundaries,
           errorBoundaries: shellErrors,
         },
-        [...state.records.entries()]
-          .filter(([owner]) => visible.ownerIds.has(owner.identity))
-          .map(([, record]) => record),
+        selectedComponents.map(([, record]) => record),
       );
       const discardNative = prepared.native?.discard;
       const discardGraph = prepared.discard;
@@ -2856,6 +2863,51 @@ export function createFilesystemProgressiveCapture(
 
       return encoderState.encoder.seal();
     },
+  });
+}
+
+function shellOutputs(
+  selected: readonly [Owner, PendingComponentRecord][],
+  components: readonly ComponentResumeRecord[],
+) {
+  const items = new Map<string, StructuralItemResumeRecord>();
+
+  for (const component of components) {
+    for (const region of component.structuralRegions ?? []) {
+      for (const item of region.items) {
+        if (item.kind !== "component") continue;
+
+        if (items.has(item.ownerId))
+          throw new RenderFault("resume-route", "A shell component has two structural projections");
+
+        items.set(item.ownerId, item);
+      }
+    }
+  }
+
+  return selected.map((pair) => {
+    const row = snapshotRouteComponentOutput(pair);
+    const item = items.get(row.ownerId);
+
+    if (!item) return row;
+
+    if (item.componentId !== row.componentId)
+      throw new RenderFault("resume-route", "A structural projection changed component identity");
+
+    return Object.freeze({ ...row, output: item.output });
+  });
+}
+
+function snapshotRouteComponentOutput([owner, record]: [Owner, PendingComponentRecord]) {
+  const settled = readServerComponentResult(owner);
+
+  if (!settled)
+    throw new RenderFault("resume-route", "A delivered component has no settled server output");
+
+  return Object.freeze({
+    ownerId: owner.identity,
+    componentId: record.componentId,
+    output: settled.output,
   });
 }
 
@@ -9187,6 +9239,105 @@ export function assertPreparedSourceCapturesBound(owners: ReadonlyMap<string, Ow
     }
 }
 
+const routeOrderId = "hesperia:route-source-order";
+
+function prepareRouteSourceOrder(
+  owner: Owner,
+  record: ComponentResumeRecord,
+  descriptor: ComponentResumeDescriptor,
+) {
+  const orders = record.captures.filter((capture) => capture.id === routeOrderId);
+
+  if (
+    record.effects.some((effect) => effect.captures.some((capture) => capture.id === routeOrderId))
+  )
+    throw new RenderFault(
+      "resume-source",
+      "A component route order cannot be supplied by an effect",
+    );
+
+  if (!orders.length) return;
+
+  const order = orders[0]!;
+  const calls = record.captures.filter((capture) => capture.id === "hesperia:source-calls");
+
+  if (
+    resumeSourceCandidateKind(owner) !== "route" ||
+    orders.length !== 1 ||
+    order.kind !== "value" ||
+    calls.length !== 1 ||
+    calls[0]!.kind !== "value"
+  )
+    throw new RenderFault("resume-source", "A route source order has no unique checked record");
+
+  const keys = readDenseOrdinaryResumeArray(
+    readResumeCapture(owner, record, routeOrderId),
+    "route source order",
+  );
+  const entries = readDenseOrdinaryResumeArray(
+    readResumeCapture(owner, record, "hesperia:source-calls"),
+    "route State calls",
+  );
+  const byId = new Map((descriptor.sourceUses ?? []).map((use) => [use.id, use] as const));
+  const expected = keys.map((key) => {
+    const use = typeof key === "string" && byId.get(key);
+
+    if (
+      !use ||
+      use.component !== record.componentId ||
+      (use.kind !== "query" && use.kind !== "state" && use.kind !== "derived")
+    )
+      throw new RenderFault("resume-source", "A route source order has an unknown checked use");
+
+    return use;
+  });
+
+  const states = expected.filter((use) => use.kind === "state");
+
+  if (
+    byId.size !== descriptor.sourceUses?.length ||
+    new Set(expected).size !== expected.length ||
+    expected.at(-1)?.kind !== "state" ||
+    expected.length === states.length ||
+    states.length !== entries.length ||
+    states.some((use, index) => {
+      const entry = entries[index];
+
+      return (
+        !entry ||
+        typeof entry !== "object" ||
+        readOwnResumeField(entry, "kind").value !== "state" ||
+        readOwnResumeField(entry, "useId").value !== use.id
+      );
+    })
+  )
+    throw new RenderFault("resume-source", "A route State has an inconsistent checked call order");
+
+  const verify = prepareCheckedRouteOrder(owner, expected);
+  const start = ownerPerformedResumeSources.get(owner)?.length ?? 0;
+
+  return () => {
+    const actual = ownerPerformedResumeSources.get(owner) ?? [];
+
+    verify();
+
+    if (actual.length !== start + expected.length)
+      throw new RenderFault("resume-source", "Route preparation changed the number of sources");
+
+    for (const [index, use] of expected.entries()) {
+      const source = actual[start + index];
+
+      if (
+        !source ||
+        source.owner !== owner ||
+        source.use !== use ||
+        readActualResumeSource(owner.context, source.actual) !== source
+      )
+        throw new RenderFault("resume-source", "Route preparation changed checked source order");
+    }
+  };
+}
+
 /** @internal Construct one actual descriptor's targets from its admitted candidate input values. */
 export function prepareResumeComponentSources(
   owner: Owner,
@@ -9226,7 +9377,10 @@ export function prepareResumeComponentSources(
   preparingResumeSourceOwners.set(owner, preparationDepth + 1);
 
   try {
+    const verifyOrder = prepareRouteSourceOrder(owner, record, descriptor);
+
     descriptor.prepare?.(owner, record, observationCohort);
+    verifyOrder?.();
     bindPreparedSourceCaptures(owner, record);
   } finally {
     if (preparationDepth === 0) preparingResumeSourceOwners.delete(owner);
@@ -9270,7 +9424,10 @@ export function prepareOrdinaryResumeComponentSources(
   preparingOrdinarySourceOwners.set(owner, ordinaryDepth + 1);
 
   try {
+    const verifyOrder = prepareRouteSourceOrder(owner, record, descriptor);
+
     descriptor.prepare?.(owner, record, observationCohort);
+    verifyOrder?.();
     bindPreparedSourceCaptures(owner, record);
   } finally {
     if (preparationDepth === 0) preparingResumeSourceOwners.delete(owner);
@@ -17127,42 +17284,35 @@ function createComponentRecordSnapshotter(
             throw new RenderFault("resume-source", "A Channel root changed its checked identity");
 
           pendingChannels.set(source.actual, source);
+        } else if (!route && source?.use.kind === "feed") {
+          if (source.use !== root.use || source.owner !== actual || source.actual !== root.source)
+            throw new RenderFault(
+              "resume-source",
+              "A Feed source root changed its actual checked identity",
+            );
+
+          trackFeedSource(source);
+        } else if (source?.use.kind === "state") {
+          const receipt = source.reactive;
+
+          if (
+            source.use !== root.use ||
+            source.owner !== actual ||
+            source.owner.context !== actual.context ||
+            source.actual !== root.source ||
+            !receipt ||
+            receipt.kind !== "state" ||
+            readActualReactiveConstruction(actual, source.actual) !== receipt ||
+            !readActualReactiveConstructionLedger(actual).includes(receipt)
+          )
+            throw new RenderFault(
+              "resume-source",
+              "A State source root changed its actual checked construction",
+            );
+
+          trackPendingSource(source);
         }
       }
-
-      if (!route)
-        for (const root of inputs?.sourceRoots ?? []) {
-          const source = readActualResumeSource(actual.context, root.source);
-
-          if (source?.use.kind === "feed") {
-            if (source.use !== root.use || source.owner !== actual || source.actual !== root.source)
-              throw new RenderFault(
-                "resume-source",
-                "A Feed source root changed its actual checked identity",
-              );
-
-            trackFeedSource(source);
-          } else if (source?.use.kind === "state") {
-            const receipt = source.reactive;
-
-            if (
-              source.use !== root.use ||
-              source.owner !== actual ||
-              source.owner.context !== actual.context ||
-              source.actual !== root.source ||
-              !receipt ||
-              receipt.kind !== "state" ||
-              readActualReactiveConstruction(actual, source.actual) !== receipt ||
-              !readActualReactiveConstructionLedger(actual).includes(receipt)
-            )
-              throw new RenderFault(
-                "resume-source",
-                "A State source root changed its actual checked construction",
-              );
-
-            trackPendingSource(source);
-          }
-        }
     }
 
     if (useNativeSources) {
@@ -17708,7 +17858,7 @@ function createComponentRecordSnapshotter(
             readonly row: SourceCallSnapshotRow | MetadataResumeSnapshotRow;
             readonly attempt: Attempt;
           }
-        | { readonly query: ActualResumeSource; readonly attempt: Attempt }
+        | { readonly dependency: ActualResumeSource; readonly attempt: Attempt }
       )[] = [];
       const addEvent = (
         row: SourceCallSnapshotRow | MetadataResumeSnapshotRow,
@@ -17847,7 +17997,84 @@ function createComponentRecordSnapshotter(
 
           if (representedQueries.has(dependency)) continue;
           representedQueries.add(dependency);
-          events.push({ query: dependency, attempt });
+          events.push({ dependency, attempt });
+        }
+      }
+
+      if (
+        route &&
+        events.length &&
+        events.every((event) => "row" in event && "kind" in event.row && event.row.kind === "state")
+      ) {
+        const admitted = new Set(events.map((event) => event.attempt));
+        const end = events.reduce((n, event) => Math.max(n, event.attempt.entered), -1);
+        const prefix = checkedCalls.filter((attempt) => attempt.entered <= end);
+
+        if (prefix.some((attempt) => !admitted.has(attempt))) {
+          if (prefix.length !== checkedCalls.length)
+            throw new RenderFault("resume-source", "A mixed route has unchecked trailing sources");
+
+          const order: string[] = [];
+          const ids = new Set<string>();
+
+          for (const attempt of prefix) {
+            const dependency = attempt.source;
+            const use = attempt.use;
+
+            if (
+              !dependency ||
+              dependency.owner !== actual ||
+              dependency.use !== use ||
+              use.component !== record.componentId ||
+              attempt.parentEntered !== undefined ||
+              attempt.completed === undefined ||
+              attempt.failure ||
+              ids.has(use.id) ||
+              readActualResumeSource(actual.context, dependency.actual) !== dependency
+            )
+              throw new RenderFault(
+                "resume-source",
+                "A route source has no unique direct checked call",
+              );
+
+            ids.add(use.id);
+            order.push(use.id);
+
+            if (admitted.has(attempt)) continue;
+
+            if (use.kind === "query") {
+              if (
+                !dependency.query ||
+                dependency.query.checkedUse !== use ||
+                dependency.query.view !== dependency.actual
+              )
+                throw new RenderFault("resume-source", "A route Query has no checked view");
+            } else if (use.kind === "derived") {
+              if (
+                !dependency.reactive ||
+                dependency.reactive.kind !== "derived" ||
+                readActualReactiveConstruction(actual, dependency.actual) !== dependency.reactive
+              )
+                throw new RenderFault(
+                  "resume-source",
+                  "A route Derived has no checked construction",
+                );
+            } else
+              throw new RenderFault(
+                "resume-source",
+                "A route State cannot cross an unrepresented call",
+              );
+
+            events.push({ dependency, attempt });
+          }
+
+          if ([...ordinary, ...extra].some((capture) => capture.id === routeOrderId))
+            throw new RenderFault(
+              "resume-source",
+              "The route source order conflicts with a capture",
+            );
+
+          extra.push({ id: routeOrderId, kind: "value", value: order });
         }
       }
 
