@@ -1524,24 +1524,26 @@ export async function mergeCoverageRuns(options: {
       throw new Error("Coverage aggregate cannot combine runs from different platforms");
     }
 
-    const files = coverage.files().map((path) => canonicalKey(path, root));
+    const paths = coverage.files();
+    const sources = paths.map((path) => canonicalKey(path, root));
+    const inventory = new Set(sources);
 
     if (
-      files.some((source) => source === undefined) ||
-      files.length !== expectedSources.size ||
-      new Set(files as string[]).size !== files.length ||
-      [...expectedSources].some((source) => !files.includes(source))
+      inventory.has(undefined) ||
+      paths.length !== expectedSources.size ||
+      inventory.size !== paths.length ||
+      [...expectedSources].some((source) => !inventory.has(source))
     ) {
       throw new Error(
         `Coverage aggregate run does not contain the complete source inventory: ${input.runId}`,
       );
     }
 
-    for (const path of coverage.files()) {
+    const populationBySource = new Map(population.files.map((file) => [file.source, file]));
+
+    for (const [index, path] of paths.entries()) {
       const record = coverage.fileCoverageFor(path).toJSON();
-      const populationFile = population.files.find(
-        (file) => file.source === canonicalKey(path, root),
-      );
+      const populationFile = populationBySource.get(sources[index]!);
 
       if (!populationFile || unitLayoutSha256(record) !== populationFile.canonicalUnitsSha256) {
         throw new Error(`Coverage aggregate source-unit map differs from its population: ${path}`);
