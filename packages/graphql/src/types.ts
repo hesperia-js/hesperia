@@ -2,23 +2,29 @@ import type { GraphQLFormattedError } from "graphql";
 import type { DeepPartial } from "@apollo/client/utilities";
 
 /**
- * The fields available on a GraphQL response envelope.
+ * The fields available from GraphQL execution or a complete native-cache value.
  *
  * @remarks
- * `data` is absent when a request fails before GraphQL execution and is `null`
- * when execution completes without producing data. Field errors may accompany
- * partial data. Transport, decoding, and cancellation failures do not have a
- * response envelope.
+ * For execution responses, `data` is absent when a request fails before
+ * execution and is `null` when execution completes without producing data.
+ * Field errors may accompany partial execution data. Transport, decoding, and
+ * cancellation failures do not have a response envelope.
  *
  * Subscription `Next` events follow the selected native subscription policy.
  * An errorful event is nonterminal; `none` omits its data while retaining its
  * available errors and extensions. Protocol and transport failures terminate
  * the source instead of producing a successful envelope.
  *
+ * A qualified complete native-cache notification supplies a fresh `{ data }`
+ * value. Its absent `errors` and `extensions` mean that metadata was unavailable
+ * from the notification, not that execution was error-free. Incomplete cache
+ * diffs are not completed results. Cache selection completeness does not imply
+ * request completion or change query request errors or freshness.
+ *
  * @typeParam TData - The declared data shape for the operation.
  */
 export interface GraphQLResult<TData = unknown> {
-  /** Data produced by GraphQL execution, `null`, or absent before execution. */
+  /** Execution data or a complete native-cache value; execution may yield `null`. */
   data?: TData | null;
 
   /** Formatted GraphQL request or execution errors returned by the server. */

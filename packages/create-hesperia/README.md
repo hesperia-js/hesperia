@@ -14,31 +14,27 @@ cd my-app
 bun run dev
 ```
 
-The destination must be new or empty. In an interactive terminal, the creator asks
-which host integration to use: Enter selects Elysia, and option 2 selects no host.
-Without an interactive terminal, it defaults to Elysia. Dependencies install
-automatically unless you pass `--no-install`.
+The destination must be new or empty. Dependencies install automatically unless
+you pass `--no-install`.
 
-Run `bunx create-hesperia@alpha --help` to see the available options, or use
-`--version` to print the installed creator version. These options run on their
-own and do not create an application.
+By default, omitting the destination or host in a usable terminal opens an
+interactive form. Supplying both uses terminal-free output. Pass `--interactive`
+to open the form explicitly, or `--no-interactive` to require terminal-free
+execution. Explicit interactive mode requires usable stdin and stdout terminals.
+Without a terminal, a destination is required and an omitted host defaults to
+Elysia. `--no-interactive` also uses that host default. The two interaction flags
+cannot be combined.
 
-Use `--json` for a noninteractive command that writes one final JSON object to
-stdout. Progress, installer output, and diagnostics go to stderr. The result has
-`schemaVersion: 1`, a `status` of `created`, `failed`, or `cancelled`, and a
-`retirement` of `not-started`, `complete`, or `incomplete`. It includes
-`projectRoot` and `packageName` when known, `installation` only when confirmed,
-an optional failure `message`, and a `cleanup` report when one exists. Unknown
-optional fields are omitted.
+When interactive creation returns a created result, Creator closes the form and
+prints the package name and destination. Cleanup observations are reported
+separately and cause a nonzero exit code.
 
-`cleanup` describes generated files. `retirement` is `not-started` when the
-creator engine was not invoked, `complete` when its owned file work and direct
-installer have finished, and `incomplete` when that could not be confirmed at
-the time of the result. An incomplete result is not updated later. Retirement
-does not report the lifetime of the caller's output streams or other processes.
-If the creator loses track of the installer after it starts, it requests a
-bounded stop, keeps the completed project and reports incomplete retirement.
-The command keeps its existing exit codes.
+`--development-runtime` selects the generated application's development runtime.
+It defaults to `bun`, which the bundled browser/static starters support. The
+`deployment` value is recognized, but Creator rejects it before opening the
+interactive form or writing files because these starters do not have a compatible
+production target. The setting is separate from the runtime that launches Creator
+and from the application's production target.
 
 Choose the frontend-only starter explicitly and install its dependencies later:
 
@@ -55,15 +51,53 @@ bun run dev
 `bun run start` serves the latest completed build. Frontend-only `preview` serves
 an existing build, so run `bun run build` first.
 
+## Read a result as JSON
+
+Use `--json` to write one final JSON object to stdout:
+
+```sh
+bunx create-hesperia@alpha my-app --host elysia --no-install --json
+```
+
+JSON mode requires a destination, uses the Elysia host when none is supplied,
+and never opens the interactive form. `--json` and `--interactive` cannot be
+combined. Progress, human diagnostics, and both installer output channels go to
+stderr. Standalone `--help`, `-h`, and `--version` retain their ordinary text output.
+
+The result has these fields. Unknown optional values are omitted.
+
+| Field                        | Meaning                                                                                                                                                     |
+| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `schemaVersion`              | `1`.                                                                                                                                                        |
+| `status`                     | `"created"`, `"failed"`, or `"cancelled"`.                                                                                                                  |
+| `projectRoot`, `packageName` | The resolved destination and package name, when known.                                                                                                      |
+| `installation`               | `"installed"` or `"skipped"`, only when confirmed.                                                                                                          |
+| `message`                    | An optional human-readable failure explanation.                                                                                                             |
+| `cleanup`                    | The actual generated-file cleanup report, when available: `status` (`"not-needed"`, `"complete"`, or `"retained"`), `retainedPaths`, and optional `reason`. |
+| `retirement`                 | `"not-started"`, `"complete"`, or `"incomplete"` for the owned operation resources.                                                                         |
+
+File cleanup and resource retirement are separate. For example, project files
+can be retained after an installer failure even when all operation resources
+have retired. `"created"` requires confirmed retirement. An `"incomplete"`
+retirement is the final snapshot for that invocation; later retirement does not
+produce another stdout object. Detailed resource diagnostics remain on stderr.
+If exit observation fails after installation starts, the creator requests a
+bounded stop and retains the completed project. An exit status can prevent a
+second stop request, but cannot confirm retirement on its own.
+
+Creation exits with code 0, failure with code 1, and cancellation with code 130
+(143 for SIGTERM). The result does not include raw causes, stacks, process IDs,
+Promises, or internal operation handles.
+
 ## Edit the generated project
 
-| File                   | Purpose                                                 |
-| ---------------------- | ------------------------------------------------------- |
-| `app.tsx`              | The application's document shell and global CSS import. |
-| `src/routes/+page.tsx` | The initial counter page.                               |
-| `hesperia.config.ts`   | Build settings, mount path, and plugins.                |
-| `app.config.ts`        | Application startup settings, including the page cache. |
-| `src/server.ts`        | Elysia routes, when the host integration is selected.   |
+| File                   | Purpose                                                       |
+| ---------------------- | ------------------------------------------------------------- |
+| `app.tsx`              | The application's document shell and global CSS import.       |
+| `src/routes/+page.tsx` | The initial counter page.                                     |
+| `hesperia.config.ts`   | Build settings, development runtime, mount path, and plugins. |
+| `app.config.ts`        | Application startup settings, including the page cache.       |
+| `src/server.ts`        | Elysia routes, when the host integration is selected.         |
 
 The generated project pins matching Hesperia package versions. See the
 [application authoring guide](https://github.com/hesperia-js/hesperia/blob/main/docs/getting-started.md),

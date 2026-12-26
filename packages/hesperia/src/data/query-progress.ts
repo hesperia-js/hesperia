@@ -92,7 +92,7 @@ export function prepareQueryProgressView<T, P>(
   guard: () => void,
   beforeEvent: (store: QueryStore<T, P>, observation: QueryProgressObservation<P>) => void,
 ): { readonly view: QueryProgressView<unknown>; readonly entry: QueryProgressCohortEntry<T, P> } {
-  const runtime = createQueryProgressProjection(owner, policy, guard, beforeEvent);
+  const runtime = createQueryProgressProjection(owner, policy, guard, beforeEvent, guard);
 
   return Object.freeze({ view: runtime.view, entry: runtime.entry });
 }
@@ -133,7 +133,13 @@ export function createQueryProgressView<P, V = unknown>(
   policy?: PreparedQueryProgressPolicy<P, V>,
   guard: () => void = () => owner.assertReadable(),
 ): QueryProgressView<unknown> {
-  const runtime = createQueryProgressProjection<unknown, P, V>(owner, policy, guard, () => {});
+  const runtime = createQueryProgressProjection<unknown, P, V>(
+    owner,
+    policy,
+    guard,
+    () => {},
+    () => {},
+  );
   const unsubscribe = source.subscribe((event) => runtime.process(event, source));
 
   runtime.installStop(unsubscribe);
@@ -146,6 +152,7 @@ function createQueryProgressProjection<T, P, V>(
   policy: PreparedQueryProgressPolicy<P, V>,
   guard: () => void,
   beforeEvent: (store: QueryStore<T, P>, observation: QueryProgressObservation<P>) => void,
+  eventGuard: () => void,
 ): QueryProgressProjectionRuntime<T, P> {
   owner.assertActive();
 
@@ -276,7 +283,7 @@ function createQueryProgressProjection<T, P, V>(
     if (policy?.kind === "reduce") {
       if (released || closed) return undefined;
 
-      guard();
+      eventGuard();
 
       try {
         before = source.capture();
@@ -301,7 +308,7 @@ function createQueryProgressProjection<T, P, V>(
 
       if (released || closed) return undefined;
 
-      guard();
+      eventGuard();
     } else {
       try {
         if (policy === undefined) nextValue = snapshot.value;
@@ -346,7 +353,7 @@ function createQueryProgressProjection<T, P, V>(
     if (released || closed) return;
 
     currentObservation = source;
-    guard();
+    eventGuard();
 
     const { snapshot } = event;
 

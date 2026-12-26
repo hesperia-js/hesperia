@@ -239,9 +239,29 @@ jobs:
       - name: "Test hosting"
         if: "needs.checks.outputs.full == 'false' && needs.checks.outputs.hosting == 'true'"
         run: "bun test --timeout=45000 tests/hosting"
+      - name: "Prepare the isolated worker coverage checkout"
+        id: worker-checkout
+        if: "needs.checks.outputs.full == 'false' && needs.checks.outputs.ci == 'true'"
+        env:
+          HESPERIA_CI_COVERAGE_REVISION: ${{ needs.checks.outputs.revision }}
+        run: "bun run scripts/ci/prepare-native-worker-checkout.ts"
       - name: "Test ci"
         if: "needs.checks.outputs.full == 'false' && needs.checks.outputs.ci == 'true'"
+        env:
+          HESPERIA_CI_COVERAGE_REVISION: ${{ needs.checks.outputs.revision }}
         run: "bun test --timeout=45000 tests/ci"
+      - name: "Retain isolated worker coverage evidence"
+        if: "always() && steps.worker-checkout.outputs.path != ''"
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: "hesperia-native-worker-focused-selected-${{ matrix.platform }}-${{ github.run_attempt }}"
+          if-no-files-found: warn
+          include-hidden-files: true
+          path: |
+            ${{ steps.worker-checkout.outputs.path }}/.hesperia/native-worker-*
+            ${{ steps.worker-checkout.outputs.path }}/.hesperia/coverage/runs/*/worker-invocations.json
+            ${{ steps.worker-checkout.outputs.path }}/.hesperia/coverage/worker-builds/*/native-adoption/*.json
+          retention-days: 14
       - name: "Retain browser failure diagnostics"
         if: "failure()"
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
@@ -308,13 +328,21 @@ jobs:
       - name: "Test public source swaps"
         if: "matrix.group == 'bun-tests-ordinary'"
         run: "bun test --isolate --timeout=45000 ./tests/tooling/fixtures/q10-public-source-swap.fixture.ts"
+      - name: "Prepare the isolated worker coverage checkout"
+        id: worker-checkout
+        if: "matrix.group == 'bun-tests-ordinary' || matrix.group == 'project-worker-owner'"
+        run: "bun run scripts/ci/prepare-native-worker-checkout.ts ${{ matrix.group == 'project-worker-owner' && '--elysia' || '' }}"
       - name: "Run the original coverage group"
         env:
           COVERAGE_GROUP: ${{ matrix.group }}
           CODE_PATH: ${{ steps.editor.outputs.code-path }}
           CODE_VERSION: ${{ steps.editor.outputs.code-version }}
         shell: bash
+        working-directory: ${{ matrix.group == 'project-worker-owner' && steps.worker-checkout.outputs.path || github.workspace }}
         run: |
+          if [ "$COVERAGE_GROUP" = project-worker-owner ]; then
+            : "${HESPERIA_NATIVE_WORKER_COVERAGE_ROOT:?Missing isolated Elysia worker checkout}"
+          fi
           args=(--group "$COVERAGE_GROUP")
           if [ "$COVERAGE_GROUP" = native-editor ]; then
             args+=("$CODE_PATH" "$CODE_VERSION")
@@ -331,39 +359,51 @@ jobs:
             .hesperia/saxe-integration-coverage/
             .hesperia/coverage/runs/
           retention-days: 14
+      - name: "Retain isolated worker coverage evidence"
+        if: "always() && steps.worker-checkout.outputs.path != ''"
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: "hesperia-native-worker-${{ matrix.group == 'project-worker-owner' && 'elysia' || 'focused-ordinary' }}-${{ matrix.platform }}-${{ github.run_attempt }}"
+          if-no-files-found: warn
+          include-hidden-files: true
+          path: |
+            ${{ steps.worker-checkout.outputs.path }}/.hesperia/native-worker-*
+            ${{ steps.worker-checkout.outputs.path }}/.hesperia/coverage/runs/*/worker-invocations.json
+            ${{ steps.worker-checkout.outputs.path }}/.hesperia/coverage/worker-builds/*/native-adoption/*.json
+          retention-days: 14
       - name: "Retain the original group evidence"
-        if: "always()"
+        if: "always() && (matrix.group != 'project-worker-owner' || steps.worker-checkout.outputs.path != '')"
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: "hesperia-coverage-group-${{ matrix.platform }}-${{ matrix.group }}-${{ github.run_attempt }}"
           if-no-files-found: warn
           include-hidden-files: true
-          path: .hesperia/coverage/group-artifact/
+          path: ${{ matrix.group == 'project-worker-owner' && steps.worker-checkout.outputs.path || github.workspace }}/.hesperia/coverage/group-artifact/
           retention-days: 14
       - name: "Retain native controls and package capture receipts"
-        if: "always()"
+        if: "always() && (matrix.group != 'project-worker-owner' || steps.worker-checkout.outputs.path != '')"
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: "hesperia-coverage-diagnostics-${{ matrix.platform }}-${{ matrix.group }}-${{ github.run_attempt }}"
           if-no-files-found: ignore
           include-hidden-files: true
           path: |
-            .hesperia/coverage/editor-controls/
-            .hesperia/coverage/worker-builds/*/captures/
+            ${{ matrix.group == 'project-worker-owner' && steps.worker-checkout.outputs.path || github.workspace }}/.hesperia/coverage/editor-controls/
+            ${{ matrix.group == 'project-worker-owner' && steps.worker-checkout.outputs.path || github.workspace }}/.hesperia/coverage/worker-builds/*/captures/
           retention-days: 14
       - name: "Retain original evidence after failed group admission"
-        if: "failure()"
+        if: "failure() && (matrix.group != 'project-worker-owner' || steps.worker-checkout.outputs.path != '')"
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: "hesperia-coverage-failed-group-${{ matrix.platform }}-${{ matrix.group }}-${{ github.run_attempt }}"
           if-no-files-found: ignore
           include-hidden-files: true
           path: |
-            .hesperia/coverage/final-runs/
-            .hesperia/coverage/runs/
-            .hesperia/coverage/browser-css-runs/
-            .hesperia/ec/
-            .hesperia/browser-diagnostics/
+            ${{ matrix.group == 'project-worker-owner' && steps.worker-checkout.outputs.path || github.workspace }}/.hesperia/coverage/final-runs/
+            ${{ matrix.group == 'project-worker-owner' && steps.worker-checkout.outputs.path || github.workspace }}/.hesperia/coverage/runs/
+            ${{ matrix.group == 'project-worker-owner' && steps.worker-checkout.outputs.path || github.workspace }}/.hesperia/coverage/browser-css-runs/
+            ${{ matrix.group == 'project-worker-owner' && steps.worker-checkout.outputs.path || github.workspace }}/.hesperia/ec/
+            ${{ matrix.group == 'project-worker-owner' && steps.worker-checkout.outputs.path || github.workspace }}/.hesperia/browser-diagnostics/
           retention-days: 14
   coverage-platform:
     name: "Coverage aggregate (${{ matrix.platform }})"
@@ -561,6 +601,13 @@ jobs:
           package-manager-cache: false
       - name: "Build workspace packages"
         run: "bun run build"
+      - name: "Verify the public native gRPC Channel on Node 22"
+        shell: bash
+        env:
+          HESPERIA_GRPC_CHANNEL_OUTPUT_ROOT: ${{ github.workspace }}
+        run: |
+          export HESPERIA_GRPC_NODE="$(node -p 'process.execPath')"
+          bun run test:native-channel
       - name: "Install browser engines and system dependencies"
         if: "runner.os == 'Linux'"
         timeout-minutes: 35

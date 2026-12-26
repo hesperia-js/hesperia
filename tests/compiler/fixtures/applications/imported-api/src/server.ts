@@ -68,9 +68,13 @@ function privateHandler() {
   return { value: privateServerValue, handler: privateHandlerName };
 }
 
-export const app = new Elysia({ systemRouter: false })
+export const app = new Elysia()
   .get(
     "/users/:id",
+    {
+      query: t.Object({ sort: t.String() }),
+      headers: t.Object({ "x-tenant": t.String() }),
+    },
     ({ params, query, headers }) => {
       const data = { id: params.id, sort: query.sort, tenant: headers["x-tenant"] };
 
@@ -78,42 +82,26 @@ export const app = new Elysia({ systemRouter: false })
 
       return data;
     },
-    {
-      query: t.Object({ sort: t.String() }),
-      headers: t.Object({ "x-tenant": t.String() }),
-    },
   )
-  .get(
-    "/query-array",
-    ({ query }) => {
-      const data = { values: query.values, delivery: ++queryArrayDelivery };
+  .get("/query-array", { query: t.Object({ values: t.Array(t.String()) }) }, ({ query }) => {
+    const data = { values: query.values, delivery: ++queryArrayDelivery };
 
-      capture("query-array", data);
+    capture("query-array", data);
 
-      return data;
-    },
-    { query: t.Object({ values: t.Array(t.String()) }) },
-  )
-  .get(
-    "/global-head",
-    ({ headers }) => {
-      const data = { head: headers["x-global-head"] };
+    return data;
+  })
+  .get("/global-head", { headers: t.Object({ "x-global-head": t.String() }) }, ({ headers }) => {
+    const data = { head: headers["x-global-head"] };
 
-      capture("global-head", data);
+    capture("global-head", data);
 
-      return data;
-    },
-    { headers: t.Object({ "x-global-head": t.String() }) },
-  )
-  .get(
-    "/nullable",
-    () => {
-      capture("nullable", null);
+    return data;
+  })
+  .get("/nullable", { response: t.Null() }, () => {
+    capture("nullable", null);
 
-      return new Response("null", { headers: { "content-type": "application/json" } });
-    },
-    { response: t.Null() },
-  )
+    return new Response("null", { headers: { "content-type": "application/json" } });
+  })
   .get("/failure", ({ set }) => {
     capture("failure", { status: 422 });
 
@@ -178,28 +166,28 @@ export const app = new Elysia({ systemRouter: false })
   .get("/private", privateHandler)
   .post(
     "/save",
-    ({ body, query, headers }) => {
-      capture("save", { body, query, saveHeader: headers["x-save"] });
-
-      return { saved: body.name, source: query.source, marker: headers["x-save"] };
-    },
     {
       body: t.Object({ name: t.String(), optimistic: t.String() }),
       query: t.Object({ source: t.String() }),
       headers: t.Object({ "x-save": t.String() }),
     },
+    ({ body, query, headers }) => {
+      capture("save", { body, query, saveHeader: headers["x-save"] });
+
+      return { saved: body.name, source: query.source, marker: headers["x-save"] };
+    },
   )
   .route(
     "M-SEARCH",
     "/custom",
+    {
+      body: t.Object({ kind: t.String() }),
+      query: t.Object({ source: t.String() }),
+    },
     ({ body, query }) => {
       capture("m-search", { body, query });
 
       return { kind: body.kind, source: query.source };
-    },
-    {
-      body: t.Object({ kind: t.String() }),
-      query: t.Object({ source: t.String() }),
     },
   )
   .post("/empty-mutation", () => {
@@ -209,6 +197,7 @@ export const app = new Elysia({ systemRouter: false })
   })
   .post(
     "/preview-refresh",
+    { body: t.Object({ fileId: t.String(), title: t.String() }) },
     ({ body }) => {
       previewTitles.set(body.fileId, body.title);
 
@@ -216,18 +205,13 @@ export const app = new Elysia({ systemRouter: false })
 
       return { refreshed: body.fileId, title: body.title };
     },
-    { body: t.Object({ fileId: t.String(), title: t.String() }) },
   )
-  .post(
-    "/pending",
-    async ({ body }) => {
-      capture("pending", body);
+  .post("/pending", { body: t.Object({ note: t.String() }) }, async ({ body }) => {
+    capture("pending", body);
 
-      beginPending();
+    beginPending();
 
-      await pendingGate;
+    await pendingGate;
 
-      return { complete: true };
-    },
-    { body: t.Object({ note: t.String() }) },
-  );
+    return { complete: true };
+  });

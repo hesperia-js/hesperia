@@ -1,6 +1,12 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { parseSync } from "oxc-parser";
-import type { CompileResult, ModuleResolver, ProjectCompilation } from "@hesperia/compiler/tooling";
+import type {
+  CompileResult,
+  ModuleResolver,
+  ProjectCompilation,
+  VirtualModule,
+} from "@hesperia/compiler/tooling";
 import type { BundledCssRoot } from "./css-bundling.ts";
 import type {
   PreparedMarkupStyleImport,
@@ -8,6 +14,26 @@ import type {
   TransformedPluginSource,
 } from "./plugin-pipeline.ts";
 import type { PluginStyleArtifact } from "./plugins.ts";
+
+type StyleOwnerInput = { readonly id: string; readonly name?: string };
+
+export interface StyleTopologyComparison {
+  readonly discovery: {
+    readonly topology: StyleTopology;
+    readonly compilation: ReturnType<typeof readStyleCompilationInputs>;
+  };
+  readonly orderedModules: readonly string[];
+  readonly generatedOwners: readonly {
+    readonly filename: string;
+    readonly owners: readonly StyleOwnerInput[];
+  }[];
+  readonly verified: () => void;
+}
+
+interface GeneratedBrowserStyleSources {
+  readonly roots: readonly VirtualModule[];
+  readonly modules: readonly VirtualModule[];
+}
 
 export interface StyleTopology {
   readonly entries: readonly {
@@ -49,6 +75,8 @@ export function buildStyleTopology(
   bundled: readonly BundledCssRoot[],
   authoredOffset: (filename: string, generatedOffset: number) => number,
   markupImports: readonly PreparedMarkupStyleImport[] = [],
+  generatedBrowser?: GeneratedBrowserStyleSources,
+  comparison?: StyleTopologyComparison,
 ): StyleTopology {
   const sourceNames = new Map([...sources.keys()].map((name) => [key(name), name]));
 
@@ -162,14 +190,65 @@ export function buildStyleTopology(
     }
   }
 
-  const bridgeSources = new Map<string, ModuleResolver["capturedSources"][number]>();
-  let captured: ReadonlyMap<string, ModuleResolver["capturedSources"][number]> | undefined;
+  type CapturedSource = ModuleResolver["capturedSources"][number];
+  const capturedStyles = new Map<
+    string,
+    { readonly source: CapturedSource; readonly kind: "bridge" | "generated" }
+  >();
+  let captured: ReadonlyMap<string, CapturedSource> | undefined;
+  const generatedByName = new Map<string, VirtualModule>();
+  const emitted = generatedBrowser && new Set([...compilation.modules.keys()].map(key));
+
+  for (const module of generatedBrowser?.modules ?? []) {
+    const canonical = key(module.filename);
+    const previous = generatedByName.get(canonical);
+
+    if (previous && (previous.filename !== module.filename || previous.source !== module.source))
+      throw new TypeError(`Conflicting generated stylesheet source: ${module.filename}`);
+
+    generatedByName.set(canonical, module);
+  }
+
+  const capturedSource = (filename: string): CapturedSource | undefined => {
+    captured ??= new Map(resolution.capturedSources.map((row) => [key(row.filename), row]));
+    return captured.get(key(filename));
+  };
+
+  const enrollGenerated = (module: VirtualModule, digest?: string): string => {
+    const canonical = key(module.filename);
+    const original = capturedSource(module.filename);
+
+    if (
+      !emitted?.has(canonical) ||
+      sourceNames.has(canonical) ||
+      !original ||
+      original.source !== module.source ||
+      (digest !== undefined && original.digest !== digest)
+    )
+      throw new TypeError(`Missing checked generated stylesheet source: ${module.filename}`);
+
+    capturedStyles.set(canonical, { source: original, kind: "generated" });
+    return original.filename;
+  };
+
+  for (const root of generatedBrowser?.roots ?? []) {
+    const registered = generatedByName.get(key(root.filename));
+
+    if (!registered || registered.filename !== root.filename || registered.source !== root.source)
+      throw new TypeError(`Missing generated browser stylesheet root: ${root.filename}`);
+
+    enrollGenerated(registered);
+  }
 
   const styleSource = (filename: string, digest: string): string | undefined => {
     const canonical = key(filename);
     const transformed = sourceNames.get(canonical);
 
     if (transformed) return transformed;
+
+    const generatedModule = generatedByName.get(canonical);
+
+    if (generatedModule) return enrollGenerated(generatedModule, digest);
 
     const projectPath = relative(root, filename);
     const components = projectPath.split(sep);
@@ -182,19 +261,21 @@ export function buildStyleTopology(
     )
       return undefined;
 
-    captured ??= new Map(resolution.capturedSources.map((row) => [key(row.filename), row]));
-
-    const bytes = captured.get(canonical);
+    const bytes = capturedSource(filename);
 
     if (!bytes || bytes.digest !== digest)
       throw new TypeError(`Missing captured stylesheet bridge source: ${filename}`);
 
-    bridgeSources.set(canonical, bytes);
+    capturedStyles.set(canonical, { source: bytes, kind: "bridge" });
     return bytes.filename;
   };
 
   for (const [filename, source] of sources) {
-    for (const { position, specifier } of staticStyleImports(filename, source.current, false)) {
+    for (const { position, specifier } of staticStyleImports(
+      filename,
+      source.current,
+      "transformed",
+    )) {
       const target = resolution.resolve(filename, specifier);
 
       if (target.kind !== "resolved") continue;
@@ -210,25 +291,29 @@ export function buildStyleTopology(
     }
   }
 
-  for (const bridge of bridgeSources.values()) {
+  for (const { source, kind } of capturedStyles.values()) {
     for (const { position, specifier } of staticStyleImports(
-      bridge.filename,
-      bridge.source,
-      true,
+      source.filename,
+      source.source,
+      kind,
     )) {
-      const target = resolution.capturedResolution(bridge.filename, specifier);
+      const edge = resolution.capturedRequestEdge(source.filename, specifier);
 
-      if (target?.kind !== "resolved")
+      if (
+        edge?.outcome !== "resolved" ||
+        edge.from !== source.filename ||
+        edge.specifier !== specifier
+      )
         throw new TypeError(
-          "Missing captured stylesheet bridge request: " + bridge.filename + " → " + specifier,
+          `Missing captured stylesheet request: ${source.filename} → ${specifier}`,
         );
 
-      const actual = styleSource(target.filename, target.digest);
+      const actual = styleSource(edge.resolvedFilename, edge.resolvedDigest);
 
-      if (actual) add(bridge.filename, { kind: "module", filename: actual, position });
-      else if (target.filename.endsWith(".css"))
+      if (actual) add(source.filename, { kind: "module", filename: actual, position });
+      else if (edge.resolvedFilename.endsWith(".css"))
         throw new TypeError(
-          "A captured stylesheet bridge has no prepared owner for " + target.filename,
+          `A captured stylesheet request has no prepared owner for ${edge.resolvedFilename}`,
         );
     }
   }
@@ -264,29 +349,32 @@ export function buildStyleTopology(
     }
   };
 
-  const entries = [...compilation.modules.keys()].map((filename) => {
+  const entryId = (filename: string) => relative(root, filename).replaceAll("\\", "/");
+  const entryFor = (filename: string): StyleTopology["entries"][number] => {
     const closure: string[] = [];
 
     walk(filename, closure, new Set(), new Set(), false);
 
-    return { entryId: relative(root, filename).replaceAll("\\", "/"), closure };
-  });
+    return { entryId: entryId(filename), closure };
+  };
+  const entries = [...compilation.modules.keys()].map(entryFor);
 
   const markupEntries = [...directGenerated]
     .filter(([ownerId]) => ownerId.endsWith("#__markup"))
     .map(([entryId, closure]) => ({ entryId, closure: [...closure] }));
 
+  const ownerFor = (filename: string, id: string): StyleTopology["owners"][number] => {
+    const styles: string[] = [];
+
+    walk(filename, styles, new Set(), new Set(), true, id);
+
+    for (const generatedId of directGenerated.get(id) ?? [])
+      if (!styles.includes(generatedId)) styles.push(generatedId);
+
+    return { ownerId: id, styles };
+  };
   const owners = [...compilation.modules].flatMap(([filename, compiled]) =>
-    (compiled.styleOwners ?? []).map(({ id }) => {
-      const styles: string[] = [];
-
-      walk(filename, styles, new Set(), new Set(), true, id);
-
-      for (const generatedId of directGenerated.get(id) ?? [])
-        if (!styles.includes(generatedId)) styles.push(generatedId);
-
-      return { ownerId: id, styles };
-    }),
+    (compiled.styleOwners ?? []).map(({ id }) => ownerFor(filename, id)),
   );
   const knownOwners = new Set(owners.map((item) => item.ownerId));
 
@@ -294,13 +382,141 @@ export function buildStyleTopology(
     .filter(([ownerId]) => ownerId.endsWith("#__markup") && !knownOwners.has(ownerId))
     .map(([ownerId, styles]) => ({ ownerId, styles: [...styles] }));
 
-  return {
+  const topology = {
     entries: [...entries, ...markupEntries],
     owners: [...owners, ...markupOwners],
   };
+
+  if (comparison) {
+    const expected = readExpectedStyleTopology(
+      comparison,
+      readStyleCompilationInputs(compilation),
+      entryId,
+      entryFor,
+      ownerFor,
+    );
+
+    if (expected && isDeepStrictEqual(topology, expected)) comparison.verified();
+  }
+
+  return topology;
 }
 
-function staticStyleImports(filename: string, source: string, bridge: boolean) {
+/**
+ * Keep each discovery row and use the checked generated population to derive new rows
+ * from the admitted stylesheet events. The observed topology is only the comparison target.
+ */
+function readExpectedStyleTopology(
+  comparison: StyleTopologyComparison,
+  actual: ReturnType<typeof readStyleCompilationInputs>,
+  entryId: (filename: string) => string,
+  entryFor: (filename: string) => StyleTopology["entries"][number],
+  ownerFor: (filename: string, id: string) => StyleTopology["owners"][number],
+): StyleTopology | undefined {
+  const { discovery, orderedModules, generatedOwners } = comparison;
+  const oldModules = new Map(discovery.compilation.modules.map((row) => [row.filename, row]));
+  const newModules = new Map(
+    generatedOwners.map(({ filename, owners }) => [
+      filename,
+      { filename, owners: owners.map(({ id, name }) => ({ id, name })) },
+    ]),
+  );
+  const expectedEntries = new Map(discovery.topology.entries.map((row) => [row.entryId, row]));
+  const expectedOwners = new Map(discovery.topology.owners.map((row) => [row.ownerId, row]));
+
+  if (
+    oldModules.size !== discovery.compilation.modules.length ||
+    newModules.size !== generatedOwners.length ||
+    expectedEntries.size !== discovery.topology.entries.length ||
+    expectedOwners.size !== discovery.topology.owners.length ||
+    new Set(orderedModules).size !== orderedModules.length ||
+    oldModules.size + newModules.size !== orderedModules.length ||
+    !isDeepStrictEqual(
+      orderedModules.filter((filename) => oldModules.has(filename)),
+      [...oldModules.keys()],
+    ) ||
+    !isDeepStrictEqual(
+      orderedModules.filter((filename) => !oldModules.has(filename)),
+      [...newModules.keys()],
+    ) ||
+    actual.appDefaultExport !== discovery.compilation.appDefaultExport
+  )
+    return undefined;
+
+  const entries: StyleTopology["entries"][number][] = [];
+  const owners: StyleTopology["owners"][number][] = [];
+  const usedEntries = new Set<string>();
+  const usedOwners = new Set<string>();
+  const expectedModules: (typeof actual.modules)[number][] = [];
+
+  for (const filename of orderedModules) {
+    const old = oldModules.get(filename);
+    const next = old ?? newModules.get(filename);
+    const id = entryId(filename);
+
+    if (!next || usedEntries.has(id)) return undefined;
+
+    expectedModules.push(next);
+    usedEntries.add(id);
+
+    if (old) {
+      const row = expectedEntries.get(id);
+
+      if (!row) return undefined;
+
+      entries.push(row);
+    } else {
+      if (expectedEntries.has(id)) return undefined;
+
+      entries.push(entryFor(filename));
+    }
+
+    for (const owner of next.owners ?? []) {
+      if (usedOwners.has(owner.id)) return undefined;
+
+      usedOwners.add(owner.id);
+
+      if (old) {
+        const row = expectedOwners.get(owner.id);
+
+        if (!row) return undefined;
+
+        owners.push(row);
+      } else {
+        if (expectedOwners.has(owner.id)) return undefined;
+
+        owners.push(ownerFor(filename, owner.id));
+      }
+    }
+  }
+
+  if (!isDeepStrictEqual(expectedModules, actual.modules)) return undefined;
+
+  entries.push(...discovery.topology.entries.filter((row) => !usedEntries.has(row.entryId)));
+  owners.push(...discovery.topology.owners.filter((row) => !usedOwners.has(row.ownerId)));
+
+  if (
+    !isDeepStrictEqual(
+      entries.filter((row) => expectedEntries.has(row.entryId)),
+      discovery.topology.entries,
+    ) ||
+    !isDeepStrictEqual(
+      owners.filter((row) => expectedOwners.has(row.ownerId)),
+      discovery.topology.owners,
+    )
+  )
+    return undefined;
+
+  return { entries, owners };
+}
+
+function staticStyleImports(
+  filename: string,
+  source: string,
+  kind: "transformed" | "bridge" | "generated",
+) {
+  const bridge = kind === "bridge";
+  const captured = kind !== "transformed";
   const parsed = parseSync(filename, source, {
     lang: bridge ? "js" : filename.endsWith(".tsx") ? "tsx" : "ts",
     astType: bridge ? "js" : "ts",
@@ -308,8 +524,8 @@ function staticStyleImports(filename: string, source: string, bridge: boolean) {
     sourceType: "module",
   });
 
-  if (bridge && parsed.errors.length)
-    throw new TypeError(`Invalid captured stylesheet bridge source: ${filename}`);
+  if (captured && parsed.errors.length)
+    throw new TypeError(`Invalid captured stylesheet source: ${filename}`);
 
   const imports: { position: number; specifier: string }[] = [];
 
@@ -330,21 +546,43 @@ function staticStyleImports(filename: string, source: string, bridge: boolean) {
       continue;
 
     if (node.importKind === "type" || node.exportKind === "type") continue;
-    if (bridge && node.phase === "defer") continue;
+    if (captured && node.phase === "defer") continue;
 
     const specifier = node.source?.value;
 
     if (typeof specifier !== "string") continue;
 
-    if (bridge && (node.phase || node.attributes?.length))
-      throw new TypeError(
-        `Unsupported captured stylesheet bridge request: ${filename} → ${specifier}`,
-      );
+    if (captured && (node.phase || node.attributes?.length))
+      throw new TypeError(`Unsupported captured stylesheet request: ${filename} → ${specifier}`);
 
     imports.push({ position: node.start, specifier });
   }
 
   return imports;
+}
+
+export function readStyleCompilationInputs(compilation: ProjectCompilation) {
+  const modules = [...compilation.modules];
+  const app = modules.find(([filename]) => filename.endsWith("app.tsx"));
+
+  return {
+    modules: modules.map(([filename, module]) => ({
+      filename,
+      owners:
+        module.styleOwners &&
+        Array.from(module.styleOwners, (owner) => {
+          if (
+            !owner ||
+            typeof owner.id !== "string" ||
+            (owner.name !== undefined && typeof owner.name !== "string")
+          )
+            throw new TypeError("Expected an emitted stylesheet owner");
+
+          return { id: owner.id, name: owner.name };
+        }),
+    })),
+    appDefaultExport: app && defaultExportName(app[1]),
+  };
 }
 
 function defaultExportName(module: CompileResult): string | undefined {

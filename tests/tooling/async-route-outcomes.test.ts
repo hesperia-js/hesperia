@@ -18,10 +18,11 @@ test("compiled async routes surface rejection, bubble fallback faults, and cance
 
   try {
     const sourceFiles = [
-      "app.tsx",
       "hesperia.config.json",
+      "app.tsx",
       "api.ts",
       "src/routes/+route.ts",
+      "src/routes/+layout.tsx",
       "src/routes/+loading.tsx",
       "src/routes/+error.tsx",
       "src/routes/+page.tsx",

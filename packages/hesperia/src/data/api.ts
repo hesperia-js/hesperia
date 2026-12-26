@@ -2,13 +2,18 @@ import type { Contract, Graph, GraphOptions, OperationDefinition, OperationTree 
 import {
   createContractApi,
   createProviderBinding,
-  resolveOwnerBoundQueryApiMember,
   type BindOperation,
+  resolveOwnerBoundChannelApiMember,
+  resolveOwnerBoundPositionedFeedApiMember,
+  resolveOwnerBoundQueryApiMember,
   type HesperiaContractApi,
+  type OwnerBoundPositionedFeedApiMember,
   type OwnerBoundQueryApiMember,
 } from "./contract.ts";
-import type { Owner } from "../runtime/owner.ts";
+import { isDocumentOwner, type Owner, type RuntimeServices } from "../runtime/owner.ts";
+import type { NativeOperationPolicy } from "../validation/native-operation.ts";
 import { isObjectLike } from "../utils.ts";
+import { currentDataBindingEnvironment } from "./environment.ts";
 import {
   acquirePhysicalExecutionGraphConstruction,
   acquirePhysicalRequestGraphConstruction,
@@ -22,7 +27,6 @@ import {
   type PhysicalNativeExecutionLifetime,
   type PhysicalNativeRequestLifetime,
 } from "../runtime/retirement.ts";
-import type { NativeOperationPolicy } from "../validation/native-operation.ts";
 
 type FiniteOperation = Extract<OperationDefinition, { readonly kind: "query" | "mutation" }>;
 type OperationPolicies = ReadonlyMap<FiniteOperation, NativeOperationPolicy>;
@@ -34,9 +38,9 @@ interface AdaptedApiRecord {
   readonly policies?: OperationPolicies;
 }
 
-/** One checked, projector-free Query member from its issuing API. @internal */
+/** Internal issuer result for one direct no-project Owner-bound Query member. @internal */
 export interface ProjectorFreeImportedApiMember {
-  readonly owner: Owner;
+  readonly owner: Owner<RuntimeServices>;
   readonly checkedUse: object;
   readonly graph: Graph;
   readonly sourceGraphUse: CheckedGraphSourceUse;
@@ -49,9 +53,23 @@ export interface ProjectorFreeImportedApiMember {
   recheck(): void;
 }
 
+/** Internal issuer result for one direct no-project Owner-bound positioned Feed member. @internal */
+export interface ProjectorFreeImportedPositionedFeedMember {
+  readonly owner: Owner<RuntimeServices>;
+  readonly checkedUse: object;
+  readonly graph: Graph;
+  readonly sourceGraphUse: CheckedGraphSourceUse;
+  readonly member: Function;
+  readonly receiver: object;
+  readonly definition: object;
+  readonly nativeMember: OwnerBoundPositionedFeedApiMember["nativeMember"];
+  readonly source: object;
+  readonly receipt: object;
+  recheck(): void;
+}
 interface ProjectorFreeImportedApiMemberReceipt {
   readonly capability: ProjectorFreeImportedApiMember;
-  readonly owner: Owner;
+  readonly owner: Owner<RuntimeServices>;
   readonly checkedUse: object;
   readonly rawImportedMarker: object;
   readonly adaptedApiRecord: AdaptedApiRecord;
@@ -64,6 +82,20 @@ interface ProjectorFreeImportedApiMemberReceipt {
   readonly requestScopeRecord: PhysicalRequestApiScopeRecord | undefined;
 }
 
+interface ProjectorFreeImportedPositionedFeedMemberReceipt {
+  readonly capability: ProjectorFreeImportedPositionedFeedMember;
+  readonly owner: Owner<RuntimeServices>;
+  readonly checkedUse: object;
+  readonly rawImportedMarker: object;
+  readonly adaptedApiRecord: AdaptedApiRecord;
+  readonly boundApi: object;
+  readonly memberName: string;
+  readonly contractMember: OwnerBoundPositionedFeedApiMember;
+  readonly graphConstruction: RecordedGraphConstruction;
+  readonly graphRecipe: RecordedGraphRecipe;
+  readonly requestScope: RequestApiScope | undefined;
+  readonly requestScopeRecord: PhysicalRequestApiScopeRecord | undefined;
+}
 interface CapturedGraphOptions {
   readonly prototype: object | null;
   readonly descriptors: readonly (readonly [PropertyKey, PropertyDescriptor])[];
@@ -138,6 +170,10 @@ export interface RequestApiScope {
 export type ImportedApi<C extends Contract = Contract> = HesperiaContractApi<C>;
 
 const adaptedApis = new WeakMap<object, AdaptedApiRecord>();
+const projectorFreeImportedPositionedFeedMemberReceipts = new WeakMap<
+  object,
+  ProjectorFreeImportedPositionedFeedMemberReceipt
+>();
 const projectorFreeImportedApiMemberReceipts = new WeakMap<
   object,
   ProjectorFreeImportedApiMemberReceipt
@@ -333,129 +369,6 @@ function captureGraphOptions<C extends Contract>(options: GraphOptions<C>): Capt
   };
 }
 
-function restoreGraphOptions<C extends Contract>(
-  captured: CapturedGraphOptions,
-  contract: C,
-): GraphOptions<C> {
-  const options: GraphOptions<C> = { contract };
-
-  Object.setPrototypeOf(options, captured.prototype);
-  Reflect.deleteProperty(options, "contract");
-
-  for (const [key, capturedDescriptor] of captured.descriptors) {
-    Object.defineProperty(options, key, { ...capturedDescriptor });
-  }
-
-  return options;
-}
-
-/**
- * Mark a graph and contract pair for direct component imports.
- *
- * Provider adapters own their public constructor and may use this internal
- * marker to defer Hesperia's owner-bound projection until a component reads the
- * imported value. With a projector, the compiled component receives its
- * facade from the already owner-bound API; the projector never receives the
- * owner or graph. The marker itself never exposes a graph to authored code.
- *
- * @param graph - Public Aeolia graph that owns the declared operation state.
- * @param contract - The same public Aeolia contract used to create `graph`.
- * @param project - Optional provider projection applied after Hesperia binds
- * the graph and contract to a component owner. For an ordinary provider,
- * its second parameter binds a top-level finite operation to an input projection.
- * The bound operation runs that projection after resolving the caller's options.
- * @param policies - Preparation policies keyed by finite declarations in this contract.
- * @returns A marker resolved to the owner-bound API, or to `Facade` when a
- * projector is supplied.
- */
-export function markImportedApi<C extends Contract>(graph: Graph<C>, contract: C): ImportedApi<C>;
-
-export function markImportedApi<C extends Contract, Facade extends object>(
-  graph: Graph<C>,
-  contract: C,
-  project: (bound: HesperiaContractApi<C>, bindOperation: BindOperation) => Facade,
-): Facade;
-
-export function markImportedApi<C extends Contract, Facade extends object>(
-  graph: Graph<C>,
-  contract: C,
-  project: (bound: HesperiaContractApi<C, true>) => Facade,
-  policies: OperationPolicies,
-): Facade;
-
-export function markImportedApi<C extends Contract, Facade extends object>(
-  graph: Graph<C>,
-  contract: C,
-  project?: (bound: HesperiaContractApi<C>, bindOperation: BindOperation) => Facade,
-  policies?: OperationPolicies,
-): ImportedApi<C> | Facade {
-  const value = Object.freeze(Object.create(null)) as object;
-  const capturedPolicies = snapshotPolicies(contract.operations, policies);
-  const record: AdaptedApiRecord = project
-    ? {
-        graph,
-        contract,
-        project: (bound, bindOperation) =>
-          bindOperation === undefined
-            ? (project as (bound: object) => Facade)(bound)
-            : project(bound as HesperiaContractApi<C>, bindOperation),
-        ...(capturedPolicies === undefined ? {} : { policies: capturedPolicies }),
-      }
-    : {
-        graph,
-        contract,
-        ...(capturedPolicies === undefined ? {} : { policies: capturedPolicies }),
-      };
-
-  adaptedApis.set(value, Object.freeze(record));
-
-  return value as ImportedApi<C> | Facade;
-}
-
-function snapshotPolicies(
-  operations: OperationTree,
-  policies: OperationPolicies | undefined,
-): OperationPolicies | undefined {
-  if (policies === undefined) return undefined;
-
-  const definitions = new Set<object>();
-  const visited = new Set<object>();
-  const collect = (tree: object): void => {
-    if (visited.has(tree)) return;
-
-    visited.add(tree);
-
-    for (const declaration of Object.values(tree)) {
-      if (!isObjectLike(declaration)) continue;
-
-      const kind = Reflect.get(declaration, "kind");
-
-      if (kind === "query" || kind === "mutation") definitions.add(declaration);
-      else if (kind !== "store" && kind !== "stream") collect(declaration);
-    }
-  };
-
-  collect(operations);
-
-  const captured = new Map<FiniteOperation, NativeOperationPolicy>();
-
-  for (const [definition, policy] of policies) {
-    if (!definitions.has(definition))
-      throw new TypeError(
-        "Native operation policies must reference finite operations in their contract",
-      );
-
-    const prepare = policy?.prepare;
-
-    if (typeof prepare !== "function")
-      throw new TypeError("Native operation policies require a preparation function");
-
-    captured.set(definition, Object.freeze({ prepare }));
-  }
-
-  return captured;
-}
-
 /**
  * Create one server session's matching graph/contract pair per adapted source graph.
  * Root abortion cancels pending work while retaining readables through owner
@@ -468,7 +381,10 @@ export function createRequestApiScope(rootSignal: AbortSignal): RequestApiScope 
 }
 
 /** @internal Bind one issued scope to its actual admitted server request before selection. */
-export function bindPhysicalRequestApiScope(owner: Owner, scope: RequestApiScope): void {
+export function bindPhysicalRequestApiScope(
+  owner: Owner<RuntimeServices>,
+  scope: RequestApiScope,
+): void {
   const nativeRequest = physicalNativeRequestForOwner(owner);
 
   if (!nativeRequest)
@@ -484,7 +400,10 @@ export function bindPhysicalRequestApiScope(owner: Owner, scope: RequestApiScope
 }
 
 /** @internal Bind one issued scope to its actual admitted server execution before selection. */
-export function bindPhysicalExecutionApiScope(owner: Owner, scope: RequestApiScope): void {
+export function bindPhysicalExecutionApiScope(
+  owner: Owner<RuntimeServices>,
+  scope: RequestApiScope,
+): void {
   const nativeExecution = physicalNativeExecutionForOwner(owner);
 
   if (!nativeExecution)
@@ -687,15 +606,146 @@ function isRecordedGraphRecipeFor<C extends Contract>(
   return recipe.contract === contract;
 }
 
-const ownerCaches = new WeakMap<Owner, WeakMap<object, unknown>>();
-const adaptedNamespaces = new WeakMap<Owner, WeakSet<object>>();
+function restoreGraphOptions<C extends Contract>(
+  captured: CapturedGraphOptions,
+  contract: C,
+): GraphOptions<C> {
+  const options: GraphOptions<C> = { contract };
+
+  Object.setPrototypeOf(options, captured.prototype);
+  Reflect.deleteProperty(options, "contract");
+
+  for (const [key, capturedDescriptor] of captured.descriptors) {
+    Object.defineProperty(options, key, { ...capturedDescriptor });
+  }
+
+  return options;
+}
+
+/**
+ * Mark a graph and contract pair for direct component imports.
+ *
+ * Provider adapters own their public constructor and may use this internal
+ * marker to defer Hesperia's owner-bound projection until a component reads the
+ * imported value. With a projector, the compiled component receives its
+ * facade from the already owner-bound API; the projector never receives the
+ * owner or graph. The marker itself never exposes a graph to authored code.
+ *
+ * @param graph - Public Aeolia graph that owns the declared operation state.
+ * @param contract - The same public Aeolia contract used to create `graph`.
+ * @param project - Optional provider projection applied after Hesperia binds
+ * the graph and contract to a component owner.
+ * @param policies - Private preparation policies keyed by this contract's exact
+ * query and mutation declarations; copied before the marker is exposed.
+ * @returns A marker resolved to the owner-bound API, or to `Facade` when a
+ * projector is supplied.
+ */
+export function markImportedApi<C extends Contract>(graph: Graph<C>, contract: C): ImportedApi<C>;
+
+export function markImportedApi<C extends Contract, Facade extends object>(
+  graph: Graph<C>,
+  contract: C,
+  project: (bound: HesperiaContractApi<C>, bindOperation: BindOperation) => Facade,
+): Facade;
+
+export function markImportedApi<C extends Contract, Facade extends object>(
+  graph: Graph<C>,
+  contract: C,
+  project: (bound: HesperiaContractApi<C, true>) => Facade,
+  policies: OperationPolicies,
+): Facade;
+
+export function markImportedApi<C extends Contract, Facade extends object>(
+  graph: Graph<C>,
+  contract: C,
+  project?: (bound: HesperiaContractApi<C>, bindOperation: BindOperation) => Facade,
+  policies?: OperationPolicies,
+): ImportedApi<C> | Facade {
+  const recipe = recordedGraphRecipes.get(graph);
+
+  if (recipe && recipe.contract !== contract)
+    throw new TypeError("Aeolia API contract does not match its recorded graph creation");
+
+  const capturedPolicies = snapshotPolicies(contract.operations, policies);
+  const value = Object.freeze(Object.create(null)) as object;
+  const record: AdaptedApiRecord = project
+    ? {
+        graph,
+        contract,
+        project: (bound, bindOperation) =>
+          bindOperation === undefined
+            ? (project as (bound: object) => Facade)(bound)
+            : project(bound as unknown as HesperiaContractApi<C>, bindOperation),
+        ...(capturedPolicies === undefined ? {} : { policies: capturedPolicies }),
+      }
+    : {
+        graph,
+        contract,
+        ...(capturedPolicies === undefined ? {} : { policies: capturedPolicies }),
+      };
+
+  adaptedApis.set(value, Object.freeze(record));
+
+  return value as ImportedApi<C> | Facade;
+}
+
+function snapshotPolicies(
+  operations: OperationTree,
+  policies: OperationPolicies | undefined,
+): OperationPolicies | undefined {
+  if (policies === undefined) return undefined;
+
+  const definitions = new Set<object>();
+  const visited = new Set<object>();
+
+  const collect = (tree: object): void => {
+    if (visited.has(tree)) return;
+
+    visited.add(tree);
+
+    for (const declaration of Object.values(tree)) {
+      if (!isObjectLike(declaration)) continue;
+
+      const kind = Reflect.get(declaration, "kind");
+
+      if (kind === "query" || kind === "mutation") definitions.add(declaration);
+      else if (kind !== "store" && kind !== "stream") collect(declaration);
+    }
+  };
+
+  collect(operations);
+
+  const captured = new Map<FiniteOperation, NativeOperationPolicy>();
+
+  for (const [definition, policy] of policies) {
+    if (!definitions.has(definition))
+      throw new TypeError(
+        "Native operation policies must reference finite operations in their contract",
+      );
+
+    const prepare = policy?.prepare;
+
+    if (typeof prepare !== "function")
+      throw new TypeError("Native operation policies require a preparation function");
+
+    captured.set(definition, Object.freeze({ prepare }));
+  }
+
+  return captured;
+}
+
+const ownerCaches = new WeakMap<Owner<RuntimeServices>, WeakMap<object, unknown>>();
+const adaptedNamespaces = new WeakMap<Owner<RuntimeServices>, WeakSet<object>>();
 
 /**
  * Resolve a direct import against the current generated component owner.
  * Unmarked imports are returned unchanged, preserving ordinary module values.
+ * Adapted APIs require document runtime services; namespaced API exports are
+ * checked when accessed.
+ * @throws {TypeError} If an adapted API is bound without document runtime services.
  */
 export function bindImported(
-  owner: Owner,
+  owner: Owner<RuntimeServices>,
   value: unknown,
   mode: "direct" | "namespace" = "direct",
 ): unknown {
@@ -720,7 +770,7 @@ export function bindImported(
  * @internal
  */
 export function resolveProjectorFreeImportedApiMember(
-  owner: Owner,
+  owner: Owner<RuntimeServices>,
   checkedUse: object,
   rawImportedMarker: unknown,
   literalMemberName: string,
@@ -755,6 +805,9 @@ export function resolveProjectorFreeImportedApiMember(
   )
     return undefined;
 
+  if (!isDocumentOwner(owner))
+    throw new TypeError("Aeolia API binding requires document runtime services");
+
   const context = owner.context;
   const requestScope = context.target === "server" ? context.requestApiScope : undefined;
   const requestScopeRecord =
@@ -762,9 +815,7 @@ export function resolveProjectorFreeImportedApiMember(
 
   if (
     context.target === "server" &&
-    (requestScopeRecord === undefined ||
-      !requestScopeRecord.ownerBound ||
-      requestScopeRecord.rootSignal.aborted)
+    (requestScopeRecord === undefined || requestScopeRecord.rootSignal.aborted)
   )
     return undefined;
 
@@ -820,8 +871,7 @@ export function resolveProjectorFreeImportedApiMember(
         (owner.context !== context ||
           context.requestApiScope !== requestScope ||
           physicalRequestApiScopes.get(requestScope) !== requestScopeRecord ||
-          !requestScopeRecord?.ownerBound ||
-          requestScopeRecord.rootSignal.aborted)) ||
+          requestScopeRecord?.rootSignal.aborted === true)) ||
       ownerCaches.get(owner)?.get(marker) !== boundApi ||
       adaptedApiGraphs.get(boundApi) !== contractMember.graph ||
       !Object.isFrozen(boundApi) ||
@@ -874,8 +924,175 @@ export function resolveProjectorFreeImportedApiMember(
   return capability;
 }
 
+/**
+ * Resolve one genuine positioned Feed wrapper from a direct no-project adapted import before
+ * any projector or authored member lookup can run.
+ * @internal
+ */
+export function resolveProjectorFreeImportedPositionedFeedMember(
+  owner: Owner<RuntimeServices>,
+  checkedUse: object,
+  rawImportedMarker: unknown,
+  literalMemberName: string,
+): ProjectorFreeImportedPositionedFeedMember | undefined {
+  owner.assertActive();
+
+  if (
+    checkedUse === null ||
+    (typeof checkedUse !== "object" && typeof checkedUse !== "function") ||
+    rawImportedMarker === null ||
+    (typeof rawImportedMarker !== "object" && typeof rawImportedMarker !== "function") ||
+    typeof literalMemberName !== "string" ||
+    literalMemberName.length === 0
+  )
+    return undefined;
+
+  const marker = rawImportedMarker as object;
+  const adaptedApiRecord = adaptedApis.get(marker);
+
+  if (adaptedApiRecord === undefined || adaptedApiRecord.project !== undefined) return undefined;
+
+  const graphConstruction = readActualGraphConstruction(adaptedApiRecord.graph);
+  const graphRecipe = recordedGraphRecipes.get(adaptedApiRecord.graph);
+
+  if (
+    graphConstruction === undefined ||
+    graphConstruction.graph !== adaptedApiRecord.graph ||
+    graphConstruction.contract !== adaptedApiRecord.contract ||
+    graphConstruction.checkedUse === undefined ||
+    graphRecipe === undefined ||
+    graphRecipe.contract !== adaptedApiRecord.contract
+  )
+    return undefined;
+
+  if (!isDocumentOwner(owner))
+    throw new TypeError("Aeolia API binding requires document runtime services");
+
+  const context = owner.context;
+  const requestScope = context.target === "server" ? context.requestApiScope : undefined;
+  const requestScopeRecord =
+    requestScope === undefined ? undefined : physicalRequestApiScopes.get(requestScope);
+
+  if (
+    context.target === "server" &&
+    (requestScopeRecord === undefined || requestScopeRecord.rootSignal.aborted)
+  )
+    return undefined;
+
+  const cache = ownerCaches.get(owner) ?? new WeakMap<object, unknown>();
+
+  ownerCaches.set(owner, cache);
+  const namespaces = adaptedNamespaces.get(owner) ?? new WeakSet<object>();
+
+  adaptedNamespaces.set(owner, namespaces);
+
+  const boundValue = bindValue(owner, marker, cache, namespaces, "direct");
+
+  if (boundValue === null || typeof boundValue !== "object") return undefined;
+
+  const boundApi = boundValue as object;
+  const contractMember = resolveOwnerBoundPositionedFeedApiMember(
+    owner,
+    boundApi,
+    literalMemberName,
+  );
+
+  if (contractMember === undefined || adaptedApiGraphs.get(boundApi) !== contractMember.graph)
+    return undefined;
+
+  const receipt = Object.freeze(Object.create(null)) as object;
+  let capability!: ProjectorFreeImportedPositionedFeedMember;
+
+  const recheck = (): void => {
+    const issued = projectorFreeImportedPositionedFeedMemberReceipts.get(receipt);
+
+    if (issued === undefined || issued.capability !== capability)
+      throw new TypeError("The projector-free positioned Feed receipt is not authentic");
+
+    owner.assertActive();
+
+    if (
+      issued.owner !== owner ||
+      issued.checkedUse !== checkedUse ||
+      issued.rawImportedMarker !== marker ||
+      issued.adaptedApiRecord !== adaptedApiRecord ||
+      issued.boundApi !== boundApi ||
+      issued.memberName !== literalMemberName ||
+      issued.contractMember !== contractMember ||
+      issued.graphConstruction !== graphConstruction ||
+      issued.graphRecipe !== graphRecipe ||
+      issued.requestScope !== requestScope ||
+      issued.requestScopeRecord !== requestScopeRecord ||
+      adaptedApis.get(marker) !== adaptedApiRecord ||
+      adaptedApiRecord.project !== undefined ||
+      readActualGraphConstruction(adaptedApiRecord.graph) !== graphConstruction ||
+      graphConstruction.graph !== adaptedApiRecord.graph ||
+      graphConstruction.contract !== adaptedApiRecord.contract ||
+      graphConstruction.checkedUse === undefined ||
+      recordedGraphRecipes.get(adaptedApiRecord.graph) !== graphRecipe ||
+      graphRecipe.contract !== adaptedApiRecord.contract ||
+      (requestScope !== undefined &&
+        (owner.context !== context ||
+          context.requestApiScope !== requestScope ||
+          physicalRequestApiScopes.get(requestScope) !== requestScopeRecord ||
+          requestScopeRecord?.rootSignal.aborted === true)) ||
+      ownerCaches.get(owner)?.get(marker) !== boundApi ||
+      adaptedApiGraphs.get(boundApi) !== contractMember.graph ||
+      !Object.isFrozen(boundApi) ||
+      capability.member !== contractMember.apiMember ||
+      capability.receiver !== contractMember.receiver ||
+      capability.definition !== contractMember.definition ||
+      capability.nativeMember !== contractMember.nativeMember ||
+      capability.source !== contractMember.source ||
+      capability.graph !== contractMember.graph
+    )
+      throw new TypeError("The projector-free positioned Feed source changed");
+
+    if (
+      resolveOwnerBoundPositionedFeedApiMember(owner, boundApi, literalMemberName) !==
+      contractMember
+    )
+      throw new TypeError("The Owner-bound positioned Feed member descriptor changed");
+  };
+
+  capability = Object.freeze({
+    owner,
+    checkedUse,
+    graph: contractMember.graph,
+    sourceGraphUse: graphConstruction.checkedUse,
+    member: contractMember.apiMember,
+    receiver: contractMember.receiver,
+    definition: contractMember.definition,
+    nativeMember: contractMember.nativeMember,
+    source: contractMember.source,
+    receipt,
+    recheck,
+  });
+
+  projectorFreeImportedPositionedFeedMemberReceipts.set(
+    receipt,
+    Object.freeze({
+      capability,
+      owner,
+      checkedUse,
+      rawImportedMarker: marker,
+      adaptedApiRecord,
+      boundApi,
+      memberName: literalMemberName,
+      contractMember,
+      graphConstruction,
+      graphRecipe,
+      requestScope,
+      requestScopeRecord,
+    }),
+  );
+  recheck();
+
+  return capability;
+}
+
 function bindValue(
-  owner: Owner,
+  owner: Owner<RuntimeServices>,
   value: object,
   cache: WeakMap<object, unknown>,
   namespaces: WeakSet<object>,
@@ -883,7 +1100,12 @@ function bindValue(
 ): unknown {
   const record = adaptedApis.get(value);
 
-  if (record !== undefined) owner.assertActive();
+  if (record !== undefined) {
+    owner.assertActive();
+
+    if (!isDocumentOwner(owner))
+      throw new TypeError("Aeolia API binding requires document runtime services");
+  }
 
   const existing = cache.get(value);
 
@@ -896,12 +1118,15 @@ function bindValue(
   if (record !== undefined) {
     owner.assertActive();
 
+    if (!isDocumentOwner(owner))
+      throw new TypeError("Aeolia API binding requires document runtime services");
+
+    const server = owner.context.target === "server";
+    const requestScope = owner.context.requestApiScope;
     let graph = record.graph;
     let contract = record.contract;
 
-    if (owner.context.target === "server") {
-      const requestScope = owner.context.requestApiScope;
-
+    if (server) {
       if (!requestScope)
         throw new TypeError("Server Aeolia API binding requires a request API scope");
 
@@ -911,11 +1136,14 @@ function bindValue(
       contract = pair.contract;
     }
 
+    const resolveEnvironment = () => currentDataBindingEnvironment(owner.context);
     const provider =
       record.project && record.policies === undefined
-        ? createProviderBinding(owner, graph, contract)
+        ? createProviderBinding(owner, graph, contract, resolveEnvironment)
         : undefined;
-    const bound = provider?.bound ?? createContractApi(owner, graph, contract, record.policies);
+    const bound =
+      provider?.bound ??
+      createContractApi(owner, graph, contract, record.policies, resolveEnvironment);
 
     adaptedApiGraphs.set(bound as object, graph);
 
@@ -987,4 +1215,59 @@ export function reset(api: object): Promise<void> {
   if (!graph) throw new TypeError("reset expects an API returned by withAeolia");
 
   return graph.reset();
+}
+
+/** Resolve one direct Channel import through the original Graph and Owner cache. @internal */
+export function resolveProjectorFreeImportedChannelMember(
+  owner: Owner<RuntimeServices>,
+  marker: unknown,
+  memberName: string,
+) {
+  owner.assertActive();
+
+  if (!isDocumentOwner(owner) || !isObjectLike(marker) || !memberName) return undefined;
+
+  const api = adaptedApis.get(marker);
+
+  if (!api || api.project !== undefined) return undefined;
+
+  const construction = readActualGraphConstruction(api.graph);
+  const recipe = recordedGraphRecipes.get(api.graph);
+
+  if (
+    !construction ||
+    construction.contract !== api.contract ||
+    !recipe ||
+    recipe.contract !== api.contract
+  )
+    return undefined;
+
+  const cache = ownerCaches.get(owner) ?? new WeakMap<object, unknown>();
+  const namespaces = adaptedNamespaces.get(owner) ?? new WeakSet<object>();
+
+  ownerCaches.set(owner, cache);
+  adaptedNamespaces.set(owner, namespaces);
+  const receiver = bindValue(owner, marker, cache, namespaces, "direct");
+  const member = resolveOwnerBoundChannelApiMember(owner, receiver, memberName);
+
+  if (!member || member.graph !== api.graph) return undefined;
+
+  const recheck = () => {
+    owner.assertActive();
+
+    if (
+      adaptedApis.get(marker) !== api ||
+      api.project !== undefined ||
+      readActualGraphConstruction(api.graph) !== construction ||
+      recordedGraphRecipes.get(api.graph) !== recipe ||
+      ownerCaches.get(owner)?.get(marker) !== receiver ||
+      adaptedApiGraphs.get(member.receiver) !== member.graph ||
+      resolveOwnerBoundChannelApiMember(owner, receiver, memberName) !== member
+    )
+      throw new TypeError("The original Channel API binding changed");
+  };
+
+  recheck();
+
+  return Object.freeze({ member, recheck });
 }

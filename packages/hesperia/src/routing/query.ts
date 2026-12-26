@@ -35,6 +35,13 @@ export interface ReadonlyQueryParams<K extends string = string> extends Iterable
   toString(): string;
 }
 
+const querySnapshots = new WeakMap<object, string>();
+
+/** @internal Read provenance only for immutable query snapshots created by this runtime. */
+export function recordedQuerySnapshot(value: unknown): string | undefined {
+  return typeof value === "object" && value !== null ? querySnapshots.get(value) : undefined;
+}
+
 /** Build an immutable query value without exposing the underlying mutable URLSearchParams. */
 export function readonlyQueryParams(search: string): ReadonlyQueryParams {
   const params = new URLSearchParams(search);
@@ -71,22 +78,37 @@ export function readonlyQueryParams(search: string): ReadonlyQueryParams {
     sort: deny,
   });
 
+  querySnapshots.set(view, params.toString());
+
   return view;
 }
 
 /**
  * Owner-controlled reactive query view; its updater is retained only by the navigation runtime.
  * @param search - Initial platform query string, with or without its leading question mark.
+ * Undefined represents requestless generation, which has no live query value.
  * @param signalLifetime - Revokes the view when its route lifetime ends.
  * @param cleaning - Permits reads while the revoked route's owner is running cleanup.
  * @returns A reactive reader and runtime updater. Reads return immutable snapshots;
- * equivalent serialized updates do not publish a new value.
+ * equivalent serialized updates do not publish a new value. In requestless generation,
+ * both operations throw a static-query RenderFault without creating a query snapshot.
  */
 export function createQueryParams(
-  search: string,
+  search: string | undefined,
   signalLifetime: AbortSignal,
   cleaning: () => boolean = () => false,
 ): { readonly read: Accessor<ReadonlyQueryParams>; readonly update: (search: string) => void } {
+  if (search === undefined) {
+    const unavailable = (): never => {
+      throw new RenderFault(
+        "static-query",
+        "A live query is not available during static generation",
+      );
+    };
+
+    return { read: unavailable, update: unavailable };
+  }
+
   const source = signal(readonlyQueryParams(search));
 
   const assertLive = () => {

@@ -1,19 +1,23 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import {
+  copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
+  unlinkSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseSync } from "oxc-parser";
-import { buildCoverageWorkerGraph } from "./coverage-worker-build.ts";
+import { buildCoverageWorkerGraph, elysiaWorkerCoveragePackages } from "./coverage-worker-build.ts";
 import {
   bindCoverageOwnerRun,
   classifyProjectWorkerOwnerSelection,
@@ -22,7 +26,11 @@ import {
   snapshotCoverageOwnerHits,
 } from "./coverage-owner-launcher.ts";
 import type { WorkerCoverageOutput, WorkerCoverageSourceOutput } from "./coverage-worker-build.ts";
-import { installedCliSiblingModules, installedCliSiblingSource } from "./coverage-installed-cli.ts";
+import {
+  creatorCliCaptureCounts,
+  installedCliSiblingModules,
+  installedCliSiblingSource,
+} from "./coverage-installed-cli.ts";
 import {
   inventoryCoverageSources,
   mergeCoverageArtifacts,
@@ -678,23 +686,32 @@ function assertCreatorCliCapture(
       Object.keys(artifact.coverage).some((path) => canonicalPath(path) === creatorEntryPath),
   );
 
-  if (creatorHits.length !== 15) {
+  const expectedChildCount = creatorCliCaptureCounts.preflight + creatorCliCaptureCounts.admitted;
+
+  if (creatorHits.length !== expectedChildCount) {
     throw new Error(
-      `Creator CLI coverage expected fifteen genuine child fragments; found ${creatorHits.length}`,
+      `Creator CLI coverage expected ${expectedChildCount} genuine child fragments; found ${creatorHits.length}`,
     );
   }
 
+  const preflightPaths = [
+    creatorEntryPath,
+    canonicalPath(resolve(repoPath, installedCliChildSource)),
+  ];
+  let preflightCount = 0;
+  let admittedCount = 0;
+
   for (const artifact of creatorHits) {
     const entries = Object.entries(artifact.coverage);
-    const entryPaths = entries.map(([path]) => canonicalPath(path));
+    const entryPaths = new Set(entries.map(([path]) => canonicalPath(path)));
+    const hasExactly = (paths: readonly string[]): boolean =>
+      entries.length === paths.length &&
+      entryPaths.size === paths.length &&
+      paths.every((path) => entryPaths.has(path));
 
-    if (
-      entries.length !== authoredPaths.length ||
-      new Set(entryPaths).size !== authoredPaths.length ||
-      !authoredPaths.every((path) => entryPaths.includes(path))
-    ) {
-      throw new Error("Creator CLI child fragment has an unexpected authored-source set");
-    }
+    if (hasExactly(preflightPaths)) preflightCount++;
+    else if (hasExactly(authoredPaths)) admittedCount++;
+    else throw new Error("Creator CLI child fragment has an unexpected authored-source set");
 
     for (const [path, coverage] of entries) {
       const key = canonicalPath(path);
@@ -717,6 +734,15 @@ function assertCreatorCliCapture(
         throw new Error("Creator CLI child maps or source identity differ from its ordinary seed");
       }
     }
+  }
+
+  if (
+    preflightCount !== creatorCliCaptureCounts.preflight ||
+    admittedCount !== creatorCliCaptureCounts.admitted
+  ) {
+    throw new Error(
+      `Creator CLI child coverage cohort differs: ${preflightCount} preflight, ${admittedCount} admitted`,
+    );
   }
 }
 
@@ -1559,6 +1585,341 @@ function assertDriverSupportCapture(hits: readonly CoverageArtifact[]): void {
   }
 }
 
+type NativeWorkerCoverageSelection = NonNullable<
+  ReturnType<typeof classifyProjectWorkerOwnerSelection>
+>;
+
+function requireIsolatedNativeWorkerCheckout(selection: NativeWorkerCoverageSelection): void {
+  const selected = process.env.HESPERIA_NATIVE_WORKER_COVERAGE_ROOT;
+  const temp = process.env.RUNNER_TEMP;
+  const ordinary = process.env.GITHUB_WORKSPACE;
+
+  if (process.env.GITHUB_ACTIONS !== "true" || !selected || !temp || !ordinary) {
+    throw new Error("Native worker coverage requires a selected isolated hosted checkout");
+  }
+
+  const canonicalRoot = realpathSync(repoPath);
+  const tempRelative = relative(realpathSync(temp), canonicalRoot);
+  const ordinaryRoot = realpathSync(ordinary);
+  const ordinaryRelative = relative(ordinaryRoot, canonicalRoot);
+  const workspaceRelative = relative(canonicalRoot, ordinaryRoot);
+
+  if (
+    canonicalPath(canonicalRoot) !== canonicalPath(repoPath) ||
+    canonicalPath(realpathSync(selected)) !== canonicalPath(canonicalRoot) ||
+    !tempRelative ||
+    isAbsolute(tempRelative) ||
+    tempRelative === ".." ||
+    tempRelative.startsWith(`..${sep}`) ||
+    (!isAbsolute(ordinaryRelative) &&
+      ordinaryRelative !== ".." &&
+      !ordinaryRelative.startsWith(`..${sep}`)) ||
+    (!isAbsolute(workspaceRelative) &&
+      workspaceRelative !== ".." &&
+      !workspaceRelative.startsWith(`..${sep}`))
+  ) {
+    throw new Error(
+      "Native worker coverage checkout must be physically isolated under RUNNER_TEMP",
+    );
+  }
+
+  const receipt: unknown = JSON.parse(
+    readFileSync(join(canonicalRoot, ".hesperia/native-worker-checkout.json"), "utf8"),
+  );
+  const revision = process.env.HESPERIA_CI_COVERAGE_REVISION;
+
+  if (
+    !isRecord(receipt) ||
+    !revision ||
+    !/^[0-9a-f]{40}$/u.test(revision) ||
+    receipt.revision !== revision ||
+    receipt.ordinary !== ordinaryRoot ||
+    receipt.stage !== canonicalRoot ||
+    receipt.selection !== selection
+  ) {
+    throw new Error(
+      "Native worker coverage checkout does not match the selected workflow revision and owner",
+    );
+  }
+}
+
+function snapshotNativeStage(path: string): Record<string, string> {
+  const files: Record<string, string> = Object.create(null);
+
+  const visit = (entryPath: string, key: string): void => {
+    if (canonicalPath(realpathSync(entryPath)) !== canonicalPath(entryPath)) {
+      throw new Error(`Native worker coverage stage contains a redirected path: ${entryPath}`);
+    }
+
+    const stat = statSync(entryPath);
+
+    if (stat.isDirectory()) {
+      for (const name of readdirSync(entryPath).sort())
+        visit(join(entryPath, name), key + "/" + name);
+    } else if (stat.isFile()) {
+      files[key] = createHash("sha256").update(readFileSync(entryPath)).digest("hex");
+    } else {
+      throw new Error(`Native worker coverage stage contains a non-file entry: ${entryPath}`);
+    }
+  };
+
+  visit(path, "");
+
+  return files;
+}
+
+async function runNativeWorkerCoverage(options: {
+  readonly selection: NativeWorkerCoverageSelection;
+  readonly buildDirectory: string;
+  readonly bootstrapDirectory: string;
+  readonly outputDirectory: string;
+  readonly runId: string;
+  readonly population: CoveragePopulation;
+  readonly outputs: readonly WorkerCoverageOutput[];
+  readonly argv: string[];
+  readonly environment: Record<string, string | undefined>;
+}): Promise<number> {
+  const { selection, buildDirectory, bootstrapDirectory, argv, environment } = options;
+
+  requireIsolatedNativeWorkerCheckout(selection);
+  const adoption = join(buildDirectory, "native-adoption");
+  const lock = resolve(repoPath, ".hesperia/coverage/native-worker-stage.lock");
+  const lockRoot = dirname(lock);
+
+  if (canonicalPath(realpathSync(lockRoot)) !== canonicalPath(lockRoot)) {
+    throw new Error("Native worker coverage lock root must be physically inside its checkout");
+  }
+
+  mkdirSync(adoption);
+
+  const packages =
+    selection === "elysia"
+      ? elysiaWorkerCoveragePackages
+      : (["tooling", "compiler", "hosting"] as const);
+  const mutable = new Set(
+    options.outputs.flatMap(({ originalPath }) => [
+      canonicalPath(originalPath),
+      canonicalPath(`${originalPath}.map`),
+    ]),
+  );
+  const files = packages.map((name) => {
+    const packageRoot = resolve(repoPath, "packages", name);
+    const graphRoot = join(buildDirectory, "packages", name);
+    const canonical = join(packageRoot, "dist");
+    const staged = join(graphRoot, "dist");
+    const prepared = join(adoption, name);
+    const stock = snapshotNativeStage(canonical);
+    const graph = snapshotNativeStage(staged);
+    const manifest = snapshotNativeStage(join(packageRoot, "package.json"));
+
+    if (
+      JSON.stringify(manifest) !==
+        JSON.stringify(snapshotNativeStage(join(graphRoot, "package.json"))) ||
+      JSON.stringify(Object.keys(stock)) !== JSON.stringify(Object.keys(graph)) ||
+      Object.keys(stock).some(
+        (key) => stock[key] !== graph[key] && !mutable.has(canonicalPath(join(canonical, key))),
+      )
+    ) {
+      throw new Error(
+        `Native worker coverage detected inventory or retained-file drift for ${name}`,
+      );
+    }
+
+    cpSync(staged, prepared, { recursive: true, force: false, errorOnExist: true });
+
+    if (JSON.stringify(snapshotNativeStage(prepared)) !== JSON.stringify(graph)) {
+      throw new Error(`Native worker coverage could not copy the exact ${name} profile graph`);
+    }
+
+    if (name === "tooling") {
+      for (const file of ["project-worker.js", "project-worker.js.map"]) {
+        copyFileSync(join(bootstrapDirectory, "native-worker-entry", file), join(prepared, file));
+      }
+    }
+
+    return { canonical, prepared, stock, graph, manifest, staged: snapshotNativeStage(prepared) };
+  });
+  const canonicalConfig = resolve(repoPath, "bunfig.toml");
+  const preparedConfig = join(adoption, "bunfig.toml");
+
+  copyFileSync(join(bootstrapDirectory, "native-worker-bunfig.toml"), preparedConfig);
+
+  const config = {
+    canonical: canonicalConfig,
+    prepared: preparedConfig,
+    stock: snapshotNativeStage(canonicalConfig),
+    staged: snapshotNativeStage(preparedConfig),
+  };
+  const actions = [...files, config];
+  const changes: ((typeof actions)[number] & { backup: string; activated: boolean })[] = [];
+  let contained = true;
+  let outcome: { readonly result: number } | { readonly error: unknown };
+
+  writeFileSync(lock, JSON.stringify({ runId: options.runId, pid: process.pid, adoption }), {
+    flag: "wx",
+  });
+
+  try {
+    writeFileSync(
+      join(adoption, "launch.json"),
+      JSON.stringify({
+        runId: options.runId,
+        selection,
+        cwd: repoPath,
+        argv,
+        environmentSha256: createHash("sha256")
+          .update(
+            JSON.stringify(
+              Object.entries(environment).sort(([left], [right]) => left.localeCompare(right)),
+            ),
+          )
+          .digest("hex"),
+        streams: ["inherit", "pipe", "pipe"],
+        packages: files,
+        config,
+      }),
+      { flag: "wx" },
+    );
+
+    for (const [index, action] of actions.entries()) {
+      if (JSON.stringify(snapshotNativeStage(action.canonical)) !== JSON.stringify(action.stock)) {
+        throw new Error(`Native worker coverage stock input changed: ${action.canonical}`);
+      }
+
+      const change = { ...action, backup: join(adoption, `stock-${index}`), activated: false };
+
+      renameSync(change.canonical, change.backup);
+      changes.push(change);
+      renameSync(change.prepared, change.canonical);
+      change.activated = true;
+
+      if (JSON.stringify(snapshotNativeStage(change.canonical)) !== JSON.stringify(change.staged)) {
+        throw new Error(`Native worker coverage adopted stage did not match: ${change.canonical}`);
+      }
+    }
+
+    const child = Bun.spawn(argv, {
+      cwd: repoPath,
+      env: environment,
+      stdin: "inherit",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    contained = false;
+
+    const [exit, stdout, stderr] = await Promise.allSettled([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
+
+    if (stdout.status === "fulfilled" && stdout.value) process.stdout.write(stdout.value);
+    if (stderr.status === "fulfilled" && stderr.value) process.stderr.write(stderr.value);
+
+    writeFileSync(
+      join(adoption, "terminal.json"),
+      JSON.stringify({
+        runId: options.runId,
+        pid: child.pid,
+        exit: exit.status === "fulfilled" ? exit.value : String(exit.reason),
+        signal: child.signalCode,
+        stdout:
+          stdout.status === "fulfilled"
+            ? createHash("sha256").update(stdout.value).digest("hex")
+            : String(stdout.reason),
+        stderr:
+          stderr.status === "fulfilled"
+            ? createHash("sha256").update(stderr.value).digest("hex")
+            : String(stderr.reason),
+      }),
+      { flag: "wx" },
+    );
+
+    const manifest = validateWorkerManifest(
+      JSON.parse(readFileSync(join(options.outputDirectory, "worker-invocations.json"), "utf8")),
+      options.runId,
+      options.population,
+      selection === "elysia",
+    );
+
+    if (
+      exit.status !== "fulfilled" ||
+      manifest.invocations.some(
+        (record) => record.parentPid !== child.pid || !record.terminationObserved,
+      ) ||
+      manifest.supportInvocations?.some(
+        (record) => record.parentPid !== child.pid || !record.terminationObserved,
+      )
+    ) {
+      throw new Error(
+        "Native worker coverage cannot establish retirement in its isolated checkout",
+      );
+    }
+
+    contained = true;
+
+    if (stdout.status !== "fulfilled" || stderr.status !== "fulfilled") {
+      throw new Error("Native worker coverage did not complete its stdout and stderr joins");
+    }
+
+    outcome = { result: exit.value };
+  } catch (error) {
+    outcome = { error };
+  }
+
+  if (contained) {
+    const failures: unknown[] = [];
+
+    for (const change of changes.reverse()) {
+      try {
+        if (change.activated) {
+          if (
+            JSON.stringify(snapshotNativeStage(change.canonical)) !== JSON.stringify(change.staged)
+          ) {
+            throw new Error(
+              `Native worker coverage stage changed before restoration: ${change.canonical}`,
+            );
+          }
+
+          renameSync(change.canonical, change.prepared);
+        }
+
+        renameSync(change.backup, change.canonical);
+
+        if (
+          JSON.stringify(snapshotNativeStage(change.canonical)) !== JSON.stringify(change.stock)
+        ) {
+          throw new Error(
+            `Native worker coverage original input did not restore: ${change.canonical}`,
+          );
+        }
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+
+    if (failures.length) {
+      throw new AggregateError(
+        "error" in outcome ? [outcome.error, ...failures] : failures,
+        "Native worker coverage restoration failed",
+      );
+    }
+
+    unlinkSync(lock);
+
+    writeFileSync(
+      join(adoption, "restored.json"),
+      JSON.stringify({ runId: options.runId, paths: changes.map((change) => change.canonical) }),
+      { flag: "wx" },
+    );
+  }
+
+  if ("error" in outcome) throw outcome.error;
+
+  return outcome.result;
+}
+
 async function main(): Promise<void> {
   let runId: string | undefined;
   let outputDirectory: string | undefined;
@@ -1578,11 +1939,15 @@ async function main(): Promise<void> {
   let supportBound = false;
   let installedCliCaptureValidatedBeforeSnapshot = false;
   let creatorCliCaptureValidatedBeforeSnapshot = false;
+  let preserveNativeBootstrap = false;
 
   try {
     const testPaths = testPathsFromArguments(Bun.argv.slice(2));
     const workerSelection = classifyProjectWorkerOwnerSelection(testPaths);
     const workerMode = workerSelection !== undefined;
+
+    if (workerSelection) requireIsolatedNativeWorkerCheckout(workerSelection);
+
     const installedCliSelectionCount = testPaths.filter(
       (path) => path === installedCliCoverageTest,
     ).length;
@@ -1657,7 +2022,10 @@ async function main(): Promise<void> {
               ],
             }
           : {}),
-        ...(elysiaMode ? { packages: ["tooling", "compiler", "hosting", "elysia"] as const } : {}),
+        ...(workerMode
+          ? { nativeWorkerDefaultProfile: true }
+          : { stockProfileOwner: "installed-cli" as const }),
+        ...(elysiaMode ? { packages: elysiaWorkerCoveragePackages } : {}),
       });
       workerPopulation = workerGraph.sourcePopulation;
       workerTemplatePath = join(workerBuildDirectory, "worker-seed-template.json");
@@ -1685,6 +2053,82 @@ async function main(): Promise<void> {
 
         bootstrapDirectory = workerBootstrap.directory;
         workerPreloadBootstrapPath = workerBootstrap.preloadPath;
+
+        const workerEntryPath = resolve(repoPath, "packages/tooling/dist/project-worker.js");
+        const workerEntry = workerGraph.outputs.find(
+          ({ originalPath }) => originalPath === workerEntryPath,
+        );
+
+        if (
+          workerEntry?.compiledPath !==
+          resolve(workerBuildDirectory, "packages/tooling/dist/project-worker.js")
+        ) {
+          throw new Error("Coverage graph omitted the exact default project worker entry");
+        }
+
+        const directEntryPrefix = Buffer.from(
+          'if (!process.env.HESPERIA_COVERAGE_WORKER_OWNER_ID) throw new Error("Missing project worker coverage owner");\n' +
+            `await import(${JSON.stringify(pathToFileURL(workerPreloadBootstrapPath).href)});\n`,
+        );
+
+        const nativeEntryDirectory = join(bootstrapDirectory, "native-worker-entry");
+
+        mkdirSync(nativeEntryDirectory);
+
+        // Keep the graph output intact so the preload and direct entry share the same authored maps.
+        writeFileSync(
+          join(nativeEntryDirectory, "project-worker.js"),
+          Buffer.concat([directEntryPrefix, readFileSync(workerEntry.compiledPath)]),
+          { flag: "wx" },
+        );
+
+        const entryMap = JSON.parse(readFileSync(`${workerEntry.compiledPath}.map`, "utf8")) as {
+          readonly file?: string;
+          readonly mappings?: string;
+        };
+
+        if (entryMap.file !== "project-worker.js" || typeof entryMap.mappings !== "string") {
+          throw new Error("Native direct worker entry has no composed JavaScript map");
+        }
+
+        const prefixLines = directEntryPrefix.toString("utf8").split("\n").length - 1;
+
+        writeFileSync(
+          join(nativeEntryDirectory, "project-worker.js.map"),
+          JSON.stringify({ ...entryMap, mappings: ";".repeat(prefixLines) + entryMap.mappings }),
+          { flag: "wx" },
+        );
+
+        const parentBootstrapPath = join(bootstrapDirectory, "native-worker-test-owner.ts");
+        const parentBootstrap = [
+          workerPreloadBootstrapPath,
+          resolve(repoPath, defaultBootstrapImport),
+        ]
+          .map((path) => `await import(${JSON.stringify(pathToFileURL(path).href)});\n`)
+          .join("");
+
+        writeFileSync(parentBootstrapPath, parentBootstrap, { flag: "wx" });
+
+        const parentBootstrapSpecifier =
+          "./" + relative(repoPath, parentBootstrapPath).split(sep).join("/");
+        const config = readFileSync(resolve(repoPath, "bunfig.toml"), "utf8");
+        const testHeader = /^\[test\](\r?\n)/u.exec(config)?.[0];
+
+        if (!testHeader) throw new Error("Native worker coverage requires the stock test config");
+
+        const stagedConfig =
+          testHeader +
+          `preload = [${JSON.stringify(parentBootstrapSpecifier)}]${testHeader.slice("[test]".length)}` +
+          config.slice(testHeader.length);
+        const options: unknown = Bun.TOML.parse(stagedConfig);
+
+        if (!isRecord(options) || Object.hasOwn(options, "preload")) {
+          throw new Error("Native worker coverage config may only initialize the test owner");
+        }
+
+        writeFileSync(join(bootstrapDirectory, "native-worker-bunfig.toml"), stagedConfig, {
+          flag: "wx",
+        });
       }
     }
 
@@ -1699,6 +2143,7 @@ async function main(): Promise<void> {
         directory: browserPageBuildDirectory,
         sources: expectedSources,
         packages: ["tooling", "compiler", "hosting", "hesperia"] as const,
+        stockProfileOwner: "browser",
       });
       const browserPopulationSources = browserPageGraph.sourcePopulation.files
         .map((file) => file.source)
@@ -1906,7 +2351,16 @@ async function main(): Promise<void> {
     }
 
     if (workerMode) {
-      childEnvironment.BUN_OPTIONS = `--preload=${workerPreloadBootstrapPath!}`;
+      for (const key of Object.keys(childEnvironment)) {
+        if (
+          ["BUN_OPTIONS", "NODE_OPTIONS", "HESPERIA_COVERAGE_WORKER_OWNER_ID"].includes(
+            key.toUpperCase(),
+          )
+        ) {
+          delete childEnvironment[key];
+        }
+      }
+
       childEnvironment.HESPERIA_COVERAGE_WORKER_CAPTURE = "1";
       childEnvironment.HESPERIA_COVERAGE_WORKER_TEMPLATE = workerTemplatePath!;
       childEnvironment.HESPERIA_COVERAGE_WORKER_OUTPUT_MAP = workerOutputMapPath!;
@@ -2006,22 +2460,45 @@ async function main(): Promise<void> {
         browserPageGraph.sourcePopulation.fingerprint;
     }
 
-    const child = Bun.spawn(
-      [process.execPath, "test", "--preload", testPreloadPath, "--timeout=45000", ...testPaths],
-      {
-        cwd: repoPath,
-        env: childEnvironment,
-        stdin: "inherit",
-        stdout: "inherit",
-        stderr: "inherit",
-      },
-    );
     let exitCode = 1;
 
     try {
-      exitCode = await child.exited;
+      if (workerSelection) {
+        if (!workerBuildDirectory || !bootstrapDirectory || !workerGraph || !workerPopulation) {
+          throw new Error("Native worker coverage stage has no complete graph or test config");
+        }
+
+        preserveNativeBootstrap = true;
+
+        exitCode = await runNativeWorkerCoverage({
+          selection: workerSelection,
+          argv: [process.execPath, "test", "--timeout=45000", ...testPaths],
+          environment: childEnvironment,
+          buildDirectory: workerBuildDirectory,
+          bootstrapDirectory,
+          outputDirectory,
+          runId,
+          outputs: workerGraph.outputs,
+          population: workerPopulation,
+        });
+
+        preserveNativeBootstrap = false;
+      } else {
+        const child = Bun.spawn(
+          [process.execPath, "test", "--preload", testPreloadPath, "--timeout=45000", ...testPaths],
+          {
+            cwd: repoPath,
+            env: childEnvironment,
+            stdin: "inherit",
+            stdout: "inherit",
+            stderr: "inherit",
+          },
+        );
+
+        exitCode = await child.exited;
+      }
     } finally {
-      if (bootstrapDirectory) {
+      if (bootstrapDirectory && !preserveNativeBootstrap) {
         const directory = bootstrapDirectory;
 
         bootstrapDirectory = undefined;
@@ -2147,7 +2624,7 @@ async function main(): Promise<void> {
       }),
     );
   } catch (error) {
-    if (bootstrapDirectory) {
+    if (bootstrapDirectory && !preserveNativeBootstrap) {
       try {
         rmSync(bootstrapDirectory, { recursive: true, force: true });
       } catch {}

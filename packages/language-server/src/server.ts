@@ -87,13 +87,23 @@ function pluginServerProject(
   >();
 
   for (const diagnostic of prepared.diagnostics) {
-    const prior = grouped.get(diagnostic.filename) ?? [];
+    const filename = diagnostic.filename;
+
+    if (filename === undefined) continue;
+
+    const prior = grouped.get(filename) ?? [];
 
     prior.push(diagnostic);
 
-    grouped.set(diagnostic.filename, prior);
+    grouped.set(filename, prior);
   }
 
+  const moduleDiagnostics = new Set(
+    project.diagnostics.modules.flatMap((module) => module.diagnostics),
+  );
+  const projectDiagnostics = project.diagnostics.diagnostics.filter(
+    (diagnostic) => !moduleDiagnostics.has(diagnostic),
+  );
   const modules = [
     ...prepared.modules.map(({ filename }) => ({
       filename,
@@ -108,7 +118,7 @@ function pluginServerProject(
     diagnostics: {
       ...project.diagnostics,
       modules,
-      diagnostics: modules.flatMap((module) => module.diagnostics),
+      diagnostics: [...prepared.diagnostics, ...projectDiagnostics],
     },
 
     hover(filename, offset) {
@@ -565,6 +575,27 @@ export function startLanguageServer(
                 },
               ],
             });
+          }
+
+          const moduleDiagnostics = new Set(
+            outgoingProject.diagnostics.modules.flatMap((module) => module.diagnostics),
+          );
+
+          // Worker diagnostics without a filename still describe the saved source revision.
+          const staleWorkerDiagnostics =
+            fallback && !matchingSources ? new Set(pluginInputs?.diagnostics) : undefined;
+
+          for (const diagnostic of outgoingProject.diagnostics.diagnostics) {
+            if (moduleDiagnostics.has(diagnostic) || staleWorkerDiagnostics?.has(diagnostic))
+              continue;
+
+            if (stopped || requested !== revision || project !== outgoingProject) return;
+
+            const message = `Hesperia project diagnostic ${diagnostic.code}: ${diagnostic.message}`;
+
+            if (diagnostic.severity === "error") connection.console.error(message);
+            else if (diagnostic.severity === "warning") connection.console.warn(message);
+            else connection.console.info(message);
           }
 
           for (const module of outgoingProject.diagnostics.modules) {

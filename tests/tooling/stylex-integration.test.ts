@@ -9,11 +9,13 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { PluginPipeline } from "../../packages/tooling/src/plugin-pipeline.ts";
 import { bundleCssRoots, CssBundleError } from "../../packages/tooling/src/css-bundling.ts";
+import { decodeDevelopmentAuthorityEventTextV5 } from "../../packages/hesperia/src/runtime/update-protocol.ts";
 import { stylex } from "../../packages/stylex/src/index.ts";
 import { checkSources, prepareBuild } from "../../packages/tooling/src/project.ts";
 import { devProject } from "../../packages/tooling/src/server.ts";
@@ -323,8 +325,9 @@ test.each(["static", "dynamic"] as const)(
 
       const diagnostics = await checkSources(files, root, {
         allowUnsafeHTML: false,
-        channelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 64 },
         mountURL: "/",
+        developmentRuntime: "bun",
+        channelDefaults: { sendTimeoutMs: 10000, maxPendingSends: 64 },
         resolutionOverrides: { browser: {} },
         plugins: [stylex()],
       });
@@ -439,7 +442,9 @@ test("a StyleX image-only development edit publishes a CSS revision", async () =
       throw error;
     });
 
-    const events = await fetch(new URL("/_hesperia/events", server.url));
+    const events = await fetch(
+      new URL(`/_hesperia/events?protocol=5&connection=${randomUUID()}`, server.url),
+    );
 
     reader = events.body!.getReader();
 
@@ -462,10 +467,16 @@ test("a StyleX image-only development edit publishes a CSS revision", async () =
       for (const line of payload.split(/\r?\n/u)) {
         if (!line.startsWith("data: ")) continue;
 
-        const message: unknown = JSON.parse(line.slice("data: ".length));
+        const message = decodeDevelopmentAuthorityEventTextV5(line.slice("data: ".length));
 
         if (isStyleRevisionMessage(message)) revision = message;
-        else if (message === "reload")
+        else if (
+          message === "reload" ||
+          (message &&
+            typeof message !== "string" &&
+            "kind" in message &&
+            message.kind === "reload-only")
+        )
           throw new Error("A StyleX image-only edit triggered a full page reload");
       }
 
@@ -524,7 +535,9 @@ test("a StyleX asset also imported as text keeps an executable reload", async ()
 
     server = await devProject(root, { port: 0 });
 
-    const events = await fetch(new URL("/_hesperia/events", server.url));
+    const events = await fetch(
+      new URL(`/_hesperia/events?protocol=5&connection=${randomUUID()}`, server.url),
+    );
 
     reader = events.body!.getReader();
 
@@ -546,9 +559,16 @@ test("a StyleX asset also imported as text keeps an executable reload", async ()
       for (const line of payload.split(/\r?\n/u)) {
         if (!line.startsWith("data: ")) continue;
 
-        const message: unknown = JSON.parse(line.slice("data: ".length));
+        const message = decodeDevelopmentAuthorityEventTextV5(line.slice("data: ".length));
 
-        if (message === "reload") reloaded = true;
+        if (
+          message === "reload" ||
+          (message &&
+            typeof message !== "string" &&
+            "kind" in message &&
+            message.kind === "reload-only")
+        )
+          reloaded = true;
         else if (isStyleRevisionMessage(message))
           throw new Error("A dual-use StyleX asset edit was incorrectly published as CSS-only");
       }
@@ -649,8 +669,9 @@ test.each(["mapped", "unmapped"] as const)(
 
     const diagnostics = await checkSources(new Map([[filename, source]]), root, {
       allowUnsafeHTML: false,
-      channelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 64 },
       mountURL: "/",
+      developmentRuntime: "bun",
+      channelDefaults: { sendTimeoutMs: 10000, maxPendingSends: 64 },
       resolutionOverrides: { browser: {} },
       plugins: [
         {
@@ -722,8 +743,9 @@ test("StyleX attrs work with static and reactive native class and style strings"
     root,
     {
       allowUnsafeHTML: false,
-      channelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 64 },
       mountURL: "/",
+      developmentRuntime: "bun",
+      channelDefaults: { sendTimeoutMs: 10000, maxPendingSends: 64 },
       allowUnsafeEmbed: false,
       resolutionOverrides: { browser: {} },
     },
@@ -746,8 +768,9 @@ test("StyleX attrs work with static and reactive native class and style strings"
     root,
     {
       allowUnsafeHTML: false,
-      channelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 64 },
       mountURL: "/",
+      developmentRuntime: "bun",
+      channelDefaults: { sendTimeoutMs: 10000, maxPendingSends: 64 },
       allowUnsafeEmbed: false,
       resolutionOverrides: { browser: {} },
       plugins: [stylex()],
@@ -786,8 +809,9 @@ export function Card() {
 
   const diagnostics = await checkSources(new Map([[filename, source]]), root, {
     allowUnsafeHTML: false,
-    channelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 64 },
     mountURL: "/",
+    developmentRuntime: "bun",
+    channelDefaults: { sendTimeoutMs: 10000, maxPendingSends: 64 },
     allowUnsafeEmbed: false,
     resolutionOverrides: { browser: {} },
     plugins: [stylex()],

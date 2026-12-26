@@ -1,41 +1,101 @@
 #!/usr/bin/env bun
-import { defineCommand, runCommand } from "citty";
-import { readFileSync } from "node:fs";
-import { createInterface } from "node:readline/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
-  executeCreator,
-  resolveCreator,
-  type CreatorCleanup,
-  type CreatorPlan,
-  type CreatorProgress,
-  type CreatorResult,
-  type HostIntegration,
-} from "./creator.ts";
+  creatorCliHelp,
+  preflightCreatorArguments,
+  type CreatorCliJsonResult,
+  type CreatorCliMainInput,
+} from "./cli-arguments.ts";
 
-const usage =
-  "Usage: bun create hesperia <destination> [--no-install] [--host <elysia|none>] [--json]";
+type JsonRecord = Record<string, unknown>;
 
-function printCreatorHelp(): void {
-  console.log(
-    [
-      usage,
-      "",
-      "Options:",
-      "  --no-install          Skip dependency installation after creating the application",
-      "  --host <elysia|none>  Choose the host integration",
-      "  --json                Emit one final JSON result on stdout",
-      "  -h, --help            Show available options",
-      "  --version             Show the package version",
-    ].join("\n"),
+interface PackageManifest extends JsonRecord {
+  readonly imports?: unknown;
+  readonly name?: unknown;
+  readonly version?: unknown;
+}
+
+interface CreatorMainModule {
+  runCreatorMain(input: CreatorCliMainInput): Promise<CreatorCliJsonResult | void>;
+}
+
+interface PackageMetadata {
+  readonly root: string;
+  readonly manifest: PackageManifest;
+}
+
+interface CreatorMainTargets {
+  readonly development: string;
+  readonly default: string;
+}
+
+function isRecord(value: unknown): value is JsonRecord {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function samePath(left: string, right: string): boolean {
+  const resolvedLeft = resolve(left);
+  const resolvedRight = resolve(right);
+
+  return process.platform === "win32"
+    ? resolvedLeft.toLowerCase() === resolvedRight.toLowerCase()
+    : resolvedLeft === resolvedRight;
+}
+
+function isInside(parent: string, child: string): boolean {
+  const path = relative(resolve(parent), resolve(child));
+
+  return path !== "" && path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path);
+}
+
+function hasUsableTerminal(): boolean {
+  return (
+    process.stdin.isTTY === true &&
+    typeof process.stdin.setRawMode === "function" &&
+    process.stdout.isTTY === true &&
+    process.stdin.destroyed !== true &&
+    process.stdout.destroyed !== true &&
+    process.stdout.writable !== false
   );
 }
 
-function readCreatorVersion(): string {
-  const manifest = JSON.parse(
-    readFileSync(new URL("../package.json", import.meta.url), "utf8"),
-  ) as {
-    version?: unknown;
+function errorMessage(error: unknown): string {
+  if (error instanceof Error && error.message.length > 0) return error.message;
+
+  try {
+    return String(error);
+  } catch {
+    return "An unexpected creator error occurred.";
+  }
+}
+
+function cancellationExitCode(signal: AbortSignal): number {
+  return signal.reason instanceof Error && signal.reason.name === "SIGTERM" ? 143 : 130;
+}
+
+function isCreatorMainModule(value: unknown): value is CreatorMainModule {
+  return isRecord(value) && typeof value.runCreatorMain === "function";
+}
+
+async function readPackageMetadata(): Promise<PackageMetadata> {
+  const manifestPath = await realpath(fileURLToPath(new URL("../package.json", import.meta.url)));
+  const manifestText = await readFile(manifestPath, "utf8");
+  const parsed: unknown = JSON.parse(manifestText);
+
+  if (!isRecord(parsed) || parsed.name !== "create-hesperia") {
+    throw new Error("The create-hesperia package manifest is invalid.");
+  }
+
+  return {
+    root: dirname(manifestPath),
+    manifest: parsed,
   };
+}
+
+async function readPackageVersion(): Promise<string> {
+  const { manifest } = await readPackageMetadata();
 
   if (typeof manifest.version !== "string" || manifest.version.length === 0) {
     throw new Error("Unable to read the create-hesperia package version.");
@@ -44,319 +104,422 @@ function readCreatorVersion(): string {
   return manifest.version;
 }
 
-function validateRawCreatorArguments(args: readonly string[]): void {
-  let destinationSeen = false;
-
-  for (let index = 0; index < args.length; index++) {
-    const argument = args[index]!;
-
-    if (argument === "--no-install" || argument === "--json") continue;
-
-    if (argument === "--host") {
-      const value = args[index + 1];
-
-      if (value === undefined || value.startsWith("-"))
-        throw new Error(`Option --host requires a value: choose "elysia" or "none".\n${usage}`);
-
-      if (value !== "elysia" && value !== "none")
-        throw new Error(
-          `Unknown host integration "${value}". Choose "elysia" or "none".\n${usage}`,
-        );
-
-      index++;
-      continue;
-    }
-
-    if (argument.startsWith("-")) {
-      throw new Error(`Unknown option: ${argument}\n${usage}`);
-    }
-
-    if (destinationSeen) {
-      throw new Error(`Expected one destination.\n${usage}`);
-    }
-
-    if (argument.length === 0) throw new Error(`Destination cannot be empty.\n${usage}`);
-
-    destinationSeen = true;
+async function canonicalPackageTarget(
+  packageRoot: string,
+  distRoot: string,
+  target: string,
+): Promise<string> {
+  if (!target.startsWith("./dist/") || target.includes("*")) {
+    throw new Error(`Creator command route target is outside the admitted dist paths: ${target}`);
   }
-}
 
-async function chooseHostIntegration(signal: AbortSignal): Promise<HostIntegration> {
-  if (signal.aborted) throw new Error("Creation cancelled.");
+  const declaredPath = resolve(packageRoot, target.slice(2));
 
-  if (process.stdin.isTTY !== true || process.stdout.isTTY !== true) return "elysia";
-
-  const prompt = createInterface({ input: process.stdin, output: process.stdout });
-
-  try {
-    while (true) {
-      if (signal.aborted) throw new Error("Creation cancelled.");
-
-      const answer = (
-        await prompt.question(
-          "Choose a host integration:\n  1) Elysia (default)\n  2) No host integration\nHost [1]: ",
-          { signal },
-        )
-      )
-        .trim()
-        .toLowerCase();
-
-      if (answer.length === 0 || answer === "1") return "elysia";
-
-      if (answer === "2") return "none";
-
-      process.stdout.write("Enter 1 or 2.\n");
-    }
-  } finally {
-    prompt.close();
+  if (!isInside(packageRoot, declaredPath)) {
+    throw new Error(`Creator command route target escapes its package: ${target}`);
   }
-}
 
-function printProgress(progress: CreatorProgress): void {
-  if (progress.kind === "created") {
-    console.log(`Created ${progress.packageName} at ${progress.projectRoot}.`);
+  const canonicalPath = await realpath(declaredPath);
+  const information = await stat(canonicalPath);
+
+  if (
+    !isInside(packageRoot, canonicalPath) ||
+    !isInside(distRoot, canonicalPath) ||
+    !information.isFile()
+  ) {
+    throw new Error(`Creator command route target is not a package-owned file: ${target}`);
   }
+
+  return canonicalPath;
 }
 
-function printCleanup(cleanup: CreatorCleanup): void {
-  if (cleanup.status !== "retained") return;
+async function resolveCreatorMainTarget(metadata: PackageMetadata): Promise<string> {
+  const imports = metadata.manifest.imports;
 
-  const location =
-    cleanup.retainedPaths.length > 0 ? cleanup.retainedPaths.join(", ") : "the generated project";
-  const reason = cleanup.reason === undefined ? "" : ` ${cleanup.reason}`;
+  if (!isRecord(imports)) throw new Error("The private Creator command route is not configured.");
 
-  console.error(`Creator output was retained at ${location}.${reason}`);
-}
+  const route = imports["#hesperia-cli-main"];
+  const expectedKeys = ["types", "development", "default"];
 
-interface CreatorJsonResult {
-  readonly schemaVersion: 1;
-  readonly status: "created" | "failed" | "cancelled";
-  readonly projectRoot?: string;
-  readonly packageName?: string;
-  readonly installation?: "installed" | "skipped";
-  readonly message?: string;
-  readonly cleanup?: CreatorCleanup;
-  readonly retirement: "not-started" | "complete" | "incomplete";
-}
+  if (!isRecord(route)) throw new Error("The private Creator command route is not configured.");
 
-function jsonResult(result: CreatorResult, plan: CreatorPlan): CreatorJsonResult {
-  const incompleteSuccess = result.status === "created" && result.retirement !== "complete";
+  const actualKeys = Object.keys(route);
 
-  return {
-    schemaVersion: 1,
-    status: incompleteSuccess ? "failed" : result.status,
-    projectRoot: result.projectRoot,
-    packageName: plan.packageName,
-    ...(result.status === "created" && !incompleteSuccess
-      ? { installation: result.installation }
-      : {}),
-    ...(result.status === "failed"
-      ? { message: result.message }
-      : incompleteSuccess
-        ? { message: "Creation finished, but operation retirement was not confirmed." }
-        : {}),
-    cleanup: result.cleanup,
-    retirement: result.retirement,
-  };
-}
-
-async function writeJsonResult(result: CreatorJsonResult): Promise<void> {
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const onError = (error: Error): void => reject(error);
-
-      process.stdout.on("error", onError);
-
-      try {
-        process.stdout.write(`${JSON.stringify(result)}\n`, (error) => {
-          if (error) {
-            reject(error);
-            return;
-          }
-
-          process.stdout.removeListener("error", onError);
-          resolve();
-        });
-      } catch (error) {
-        reject(error);
-      }
-    });
-  } catch (error) {
-    console.error(
-      `Unable to write the creator JSON result: ${error instanceof Error ? error.message : String(error)}`,
+  if (
+    actualKeys.length !== expectedKeys.length ||
+    actualKeys.some((key, index) => key !== expectedKeys[index]) ||
+    route.types !== "./dist/cli-main.d.ts" ||
+    route.development !== "./dist/development/cli-main.js" ||
+    route.default !== "./dist/cli-main.js"
+  ) {
+    throw new Error(
+      "The private Creator command route does not match the admitted package targets.",
     );
-    process.exitCode = 1;
   }
+
+  const distRoot = await realpath(resolve(metadata.root, "dist"));
+
+  if (!isInside(metadata.root, distRoot) || !(await stat(distRoot)).isDirectory()) {
+    throw new Error("The private Creator command output directory is not package-owned.");
+  }
+
+  const [typesTarget, developmentTarget, defaultTarget] = await Promise.all([
+    canonicalPackageTarget(metadata.root, distRoot, route.types),
+    canonicalPackageTarget(metadata.root, distRoot, route.development),
+    canonicalPackageTarget(metadata.root, distRoot, route.default),
+  ]);
+
+  if (!typesTarget.endsWith(".d.ts")) {
+    throw new Error("The private Creator command type target is not a declaration file.");
+  }
+
+  if (samePath(developmentTarget, defaultTarget)) {
+    throw new Error("The Creator command runtime targets do not identify distinct profiles.");
+  }
+
+  const resolvedSpecifier = import.meta.resolve("#hesperia-cli-main");
+  const resolvedUrl = new URL(resolvedSpecifier);
+
+  if (
+    resolvedUrl.protocol !== "file:" ||
+    resolvedUrl.search.length > 0 ||
+    resolvedUrl.hash.length > 0
+  ) {
+    throw new Error("The private Creator command route did not resolve to a local file.");
+  }
+
+  const resolvedPath = await realpath(fileURLToPath(resolvedUrl));
+
+  if (!isInside(metadata.root, resolvedPath)) {
+    throw new Error("The private Creator command route resolved outside its package.");
+  }
+
+  const targets: CreatorMainTargets = {
+    development: developmentTarget,
+    default: defaultTarget,
+  };
+
+  if (samePath(resolvedPath, targets.development)) return targets.development;
+
+  if (samePath(resolvedPath, targets.default)) return targets.default;
+
+  throw new Error("The resolved Creator command route is not one of its admitted runtime targets.");
 }
 
-async function main(): Promise<void> {
-  const rawArgs = process.argv.slice(2);
-  const jsonMode = rawArgs.includes("--json");
+function installSignalOwner(): {
+  readonly signal: AbortSignal;
+  remove(): void;
+} {
   const controller = new AbortController();
-  let plan: CreatorPlan | undefined;
-  let engineStarted = false;
-  let finalJson: CreatorJsonResult | undefined;
   let receivedSignal: "SIGINT" | "SIGTERM" | undefined;
-  const stop = (signal: "SIGINT" | "SIGTERM"): void => {
-    receivedSignal ??= signal;
 
-    if (!controller.signal.aborted) controller.abort(new Error("Creation cancelled."));
+  const stop = (name: "SIGINT" | "SIGTERM"): void => {
+    if (receivedSignal !== undefined) return;
+
+    receivedSignal = name;
+    const reason = new Error("Creation cancelled.");
+
+    reason.name = name;
+    controller.abort(reason);
   };
+
   const onInterrupt = (): void => stop("SIGINT");
   const onTerminate = (): void => stop("SIGTERM");
 
-  if (jsonMode) {
-    process.on("SIGINT", onInterrupt);
-    process.on("SIGTERM", onTerminate);
-  } else {
+  try {
     process.once("SIGINT", onInterrupt);
     process.once("SIGTERM", onTerminate);
+  } catch (error) {
+    const cleanupErrors: unknown[] = [];
+
+    for (const [name, listener] of [
+      ["SIGTERM", onTerminate],
+      ["SIGINT", onInterrupt],
+    ] as const) {
+      try {
+        process.removeListener(name, listener);
+      } catch (cleanupError) {
+        cleanupErrors.push(cleanupError);
+      }
+    }
+
+    if (cleanupErrors.length > 0) {
+      throw new AggregateError(
+        [error, ...cleanupErrors],
+        "Signal ownership setup failed and partial listener cleanup was incomplete.",
+      );
+    }
+
+    throw error;
   }
 
+  let removed = false;
+
+  return {
+    signal: controller.signal,
+    remove() {
+      if (removed) return;
+
+      removed = true;
+      const cleanupErrors: unknown[] = [];
+
+      for (const [name, listener] of [
+        ["SIGTERM", onTerminate],
+        ["SIGINT", onInterrupt],
+      ] as const) {
+        try {
+          process.removeListener(name, listener);
+        } catch (error) {
+          cleanupErrors.push(error);
+        }
+      }
+
+      if (cleanupErrors.length === 1) throw cleanupErrors[0];
+
+      if (cleanupErrors.length > 1) {
+        throw new AggregateError(cleanupErrors, "Signal listeners could not all be removed.");
+      }
+    },
+  };
+}
+
+async function runAdmittedCreator(
+  input: CreatorCliMainInput,
+): Promise<CreatorCliJsonResult | void> {
+  const metadata = await readPackageMetadata();
+
+  if (input.signal.aborted) throw input.signal.reason ?? new Error("Creation cancelled.");
+
+  const mainTarget = await resolveCreatorMainTarget(metadata);
+
+  if (input.signal.aborted) throw input.signal.reason ?? new Error("Creation cancelled.");
+
+  const mainUrl = pathToFileURL(mainTarget).href;
+  const loaded: unknown = await import(mainUrl);
+
+  if (input.signal.aborted) throw input.signal.reason ?? new Error("Creation cancelled.");
+
+  if (!isCreatorMainModule(loaded)) {
+    throw new Error("The private Creator command module has no runCreatorMain entry point.");
+  }
+
+  const result = await loaded.runCreatorMain(input);
+
+  if (input.json) {
+    if (!isCreatorCliJsonResult(result)) {
+      throw new Error("The Creator command did not return one valid JSON result.");
+    }
+
+    return result;
+  }
+
+  if (result !== undefined) {
+    throw new Error("The Creator command returned a JSON result outside JSON mode.");
+  }
+
+  return undefined;
+}
+
+function isCreatorCliJsonResult(value: unknown): value is CreatorCliJsonResult {
+  if (!isRecord(value)) return false;
+
+  const allowedKeys = new Set([
+    "schemaVersion",
+    "status",
+    "projectRoot",
+    "packageName",
+    "installation",
+    "message",
+    "cleanup",
+    "retirement",
+  ]);
+
+  if (
+    Object.keys(value).some((key) => !allowedKeys.has(key)) ||
+    value.schemaVersion !== 1 ||
+    (value.status !== "created" && value.status !== "failed" && value.status !== "cancelled") ||
+    (value.retirement !== "not-started" &&
+      value.retirement !== "complete" &&
+      value.retirement !== "incomplete")
+  ) {
+    return false;
+  }
+
+  if (
+    (value.projectRoot !== undefined && typeof value.projectRoot !== "string") ||
+    (value.packageName !== undefined && typeof value.packageName !== "string") ||
+    (value.installation !== undefined &&
+      value.installation !== "installed" &&
+      value.installation !== "skipped") ||
+    (value.message !== undefined && typeof value.message !== "string")
+  ) {
+    return false;
+  }
+
+  if (value.cleanup !== undefined) {
+    if (!isRecord(value.cleanup)) return false;
+
+    if (
+      Object.keys(value.cleanup).some(
+        (key) => key !== "status" && key !== "retainedPaths" && key !== "reason",
+      ) ||
+      (value.cleanup.status !== "not-needed" &&
+        value.cleanup.status !== "complete" &&
+        value.cleanup.status !== "retained") ||
+      !Array.isArray(value.cleanup.retainedPaths) ||
+      value.cleanup.retainedPaths.some((path) => typeof path !== "string") ||
+      (value.cleanup.reason !== undefined && typeof value.cleanup.reason !== "string")
+    ) {
+      return false;
+    }
+  }
+
+  return value.status !== "created" || value.retirement === "complete";
+}
+
+function failureResult(status: "failed" | "cancelled", message?: string): CreatorCliJsonResult {
+  return {
+    schemaVersion: 1,
+    status,
+    ...(message === undefined ? {} : { message }),
+    retirement: "not-started",
+  };
+}
+
+async function writeJsonResult(result: CreatorCliJsonResult): Promise<void> {
+  const frame = `${JSON.stringify(result)}\n`;
+
+  await new Promise<void>((resolveWrite, rejectWrite) => {
+    process.stdout.write(frame, (error?: Error | null) => {
+      if (error !== undefined && error !== null) rejectWrite(error);
+      else resolveWrite();
+    });
+  });
+}
+
+async function main(): Promise<void> {
+  const parsed = preflightCreatorArguments(process.argv.slice(2), hasUsableTerminal());
+
+  if (parsed.kind === "help") {
+    console.log(creatorCliHelp);
+    return;
+  }
+
+  if (parsed.kind === "version") {
+    console.log(await readPackageVersion());
+    return;
+  }
+
+  if (parsed.kind === "invalid") {
+    console.error(parsed.message);
+    process.exitCode = 1;
+
+    if (parsed.json) {
+      await writeJsonResult(failureResult("failed", parsed.message));
+    }
+
+    return;
+  }
+
+  let signalOwner: ReturnType<typeof installSignalOwner> | undefined;
+  let jsonResult: CreatorCliJsonResult | undefined;
+  let runError: unknown;
+  let hasRunError = false;
+  let signalCleanupError: unknown;
+
   try {
-    if (rawArgs.length === 1 && (rawArgs[0] === "--help" || rawArgs[0] === "-h")) {
-      printCreatorHelp();
-      return;
-    }
-
-    if (rawArgs.length === 1 && rawArgs[0] === "--version") {
-      console.log(readCreatorVersion());
-      return;
-    }
-
-    validateRawCreatorArguments(rawArgs);
-
-    const command = defineCommand({
-      meta: { name: "create-hesperia", description: "Create a Hesperia application" },
-      args: {
-        destination: {
-          type: "positional",
-          required: false,
-          description: "Application destination",
-        },
-        host: { type: "string", description: "Host integration: elysia or none" },
-        install: {
-          type: "boolean",
-          default: true,
-          description: "Install dependencies after creating the application",
-        },
-        json: { type: "boolean", description: "Emit one final JSON result on stdout" },
-      },
-      run: async ({ args }) => {
-        if (args.destination === undefined) throw new Error(usage);
-
-        const hostIntegration =
-          (args.host as HostIntegration | undefined) ??
-          (jsonMode ? "elysia" : await chooseHostIntegration(controller.signal));
-
-        plan = resolveCreator({
-          destination: args.destination,
-          hostIntegration,
-          install: args.install,
-        });
-        engineStarted = true;
-        const result = await executeCreator(plan, {
-          signal: controller.signal,
-          installerOutput: {
-            stdout: jsonMode ? process.stderr.fd : process.stdout.fd,
-            stderr: process.stderr.fd,
-          },
-          onProgress: jsonMode
-            ? (progress) => {
-                if (progress.kind === "created")
-                  console.error(`Created ${progress.packageName} at ${progress.projectRoot}.`);
-              }
-            : printProgress,
-        });
-
-        if (jsonMode) {
-          finalJson = jsonResult(result, plan);
-
-          if (finalJson.status === "created") {
-            console.error(
-              result.status === "created" && result.installation === "skipped"
-                ? "Dependencies were not installed. Run `bun install`, then `bun run dev`."
-                : "Dependencies installed. Run `bun run dev` to start the application.",
-            );
-          } else if (finalJson.status === "cancelled") {
-            console.error("Creation cancelled.");
-            printCleanup(result.cleanup);
-
-            if (result.status === "cancelled" && result.installer?.pendingResource)
-              console.error(`Bun install may still be active with PID ${result.installer.pid}.`);
-
-            process.exitCode = receivedSignal === "SIGTERM" ? 143 : 130;
-          } else {
-            if (finalJson.message !== undefined) console.error(finalJson.message);
-            printCleanup(result.cleanup);
-            process.exitCode = 1;
-          }
-
-          if (finalJson.retirement === "incomplete")
-            console.error("Creator operation retirement could not be confirmed.");
-
-          return;
-        }
-
-        if (result.status === "created") {
-          if (result.installation === "skipped") {
-            console.log("Dependencies were not installed. Run `bun install`, then `bun run dev`.");
-          } else {
-            console.log("Dependencies installed. Run `bun run dev` to start the application.");
-          }
-
-          return;
-        }
-
-        if (result.status === "cancelled") {
-          console.error("Creation cancelled.");
-          printCleanup(result.cleanup);
-
-          if (result.installer?.pendingResource) {
-            console.error(`Bun install may still be active with PID ${result.installer.pid}.`);
-          }
-
-          process.exitCode = receivedSignal === "SIGTERM" ? 143 : 130;
-          return;
-        }
-
-        console.error(result.message);
-        printCleanup(result.cleanup);
-        process.exitCode = 1;
-      },
+    signalOwner = installSignalOwner();
+    const result = await runAdmittedCreator({
+      rawArgs: parsed.rawArgs,
+      destination: parsed.destination,
+      hostIntegration: parsed.hostIntegration,
+      developmentRuntime: parsed.developmentRuntime,
+      install: parsed.install,
+      json: parsed.json,
+      mode: parsed.mode,
+      interactivePreference: parsed.interactivePreference,
+      signal: signalOwner.signal,
+      stdin: process.stdin,
+      stdout: process.stdout,
     });
 
-    await runCommand(command, { rawArgs });
-  } catch (error) {
-    if (jsonMode && finalJson !== undefined) {
-      process.exitCode = 1;
-    } else if (jsonMode) {
-      const cancelled = controller.signal.aborted;
-      const message = error instanceof Error ? error.message : String(error);
+    if (parsed.json) {
+      if (result === undefined) {
+        throw new Error("The Creator command did not produce a JSON result.");
+      }
 
-      finalJson = {
-        schemaVersion: 1,
-        status: cancelled ? "cancelled" : "failed",
-        ...(plan === undefined
-          ? {}
-          : { projectRoot: plan.projectRoot, packageName: plan.packageName }),
-        ...(cancelled ? {} : { message }),
-        retirement: engineStarted ? "incomplete" : "not-started",
+      jsonResult = result;
+    }
+  } catch (error) {
+    runError = error;
+    hasRunError = true;
+  } finally {
+    try {
+      signalOwner?.remove();
+    } catch (error) {
+      signalCleanupError = error;
+    }
+  }
+
+  if (parsed.json) {
+    if (jsonResult === undefined) {
+      const cancelled =
+        signalOwner !== undefined &&
+        signalOwner.signal.aborted &&
+        hasRunError &&
+        runError === signalOwner.signal.reason;
+      const message = cancelled
+        ? "Creation cancelled."
+        : hasRunError
+          ? errorMessage(runError)
+          : "The Creator command did not produce a JSON result.";
+
+      console.error(message);
+      jsonResult = failureResult(
+        cancelled ? "cancelled" : "failed",
+        cancelled ? undefined : message,
+      );
+    }
+
+    if (signalCleanupError !== undefined) {
+      const cleanupMessage = `Signal listener cleanup failed: ${errorMessage(signalCleanupError)}`;
+
+      console.error(cleanupMessage);
+      jsonResult = {
+        ...jsonResult,
+        status: jsonResult.status === "created" ? "failed" : jsonResult.status,
+        message:
+          jsonResult.message === undefined
+            ? cleanupMessage
+            : `${jsonResult.message} ${cleanupMessage}`,
       };
-      console.error(cancelled ? "Creation cancelled." : message);
-      if (engineStarted) console.error("Creator operation retirement could not be confirmed.");
-      process.exitCode = cancelled ? (receivedSignal === "SIGTERM" ? 143 : 130) : 1;
-    } else if (controller.signal.aborted) {
+    }
+
+    process.exitCode =
+      jsonResult.status === "created"
+        ? 0
+        : jsonResult.status === "cancelled"
+          ? signalOwner === undefined
+            ? 130
+            : cancellationExitCode(signalOwner.signal)
+          : 1;
+    await writeJsonResult(jsonResult);
+    return;
+  }
+
+  if (hasRunError) {
+    if (signalOwner?.signal.aborted && runError === signalOwner.signal.reason) {
       console.error("Creation cancelled.");
-      process.exitCode = receivedSignal === "SIGTERM" ? 143 : 130;
+      process.exitCode = cancellationExitCode(signalOwner.signal);
     } else {
-      console.error(error instanceof Error ? error.message : String(error));
+      console.error(errorMessage(runError));
       process.exitCode = 1;
     }
-  } finally {
-    if (finalJson !== undefined) await writeJsonResult(finalJson);
-    process.removeListener("SIGINT", onInterrupt);
-    process.removeListener("SIGTERM", onTerminate);
+  }
+
+  if (signalCleanupError !== undefined) {
+    console.error(`Signal listener cleanup failed: ${errorMessage(signalCleanupError)}`);
+    process.exitCode = 1;
   }
 }
 

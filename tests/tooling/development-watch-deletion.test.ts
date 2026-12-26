@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { devProject } from "../../packages/tooling/src/server.ts";
@@ -50,7 +51,9 @@ test.each(["source", "project"] as const)(
 
       server = await devProject(root, { port: 0 });
 
-      reader = (await fetch(new URL("/_hesperia/events", server.url))).body!.getReader();
+      reader = (
+        await fetch(new URL(`/_hesperia/events?protocol=5&connection=${randomUUID()}`, server.url))
+      ).body!.getReader();
 
       await reader.read();
 

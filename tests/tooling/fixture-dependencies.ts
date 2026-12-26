@@ -10,6 +10,8 @@ export async function linkFrameworkPackages(
     readonly elysia?: boolean;
     readonly eden?: boolean;
     readonly elysiaAdapter?: boolean;
+    readonly hosting?: boolean;
+    readonly cloudflare?: boolean;
   } = {},
 ): Promise<void> {
   const modules = join(root, "node_modules");
@@ -24,6 +26,11 @@ export async function linkFrameworkPackages(
     ["@hesperia/compiler", join(workspace, "packages/compiler")],
     ["@hesperia/tooling", join(workspace, "packages/tooling")],
   ];
+
+  if (options.hosting) packages.push(["@hesperia/hosting", join(workspace, "packages/hosting")]);
+
+  if (options.cloudflare)
+    packages.push(["@hesperia/hosting-cloudflare", join(workspace, "packages/hosting-cloudflare")]);
 
   if (options.elysia) packages.push(["elysia", join(workspace, "node_modules/elysia")]);
 
@@ -46,6 +53,8 @@ export async function unlinkFrameworkPackages(root: string): Promise<void> {
     "aeolia",
     "@hesperia/compiler",
     "@hesperia/tooling",
+    "@hesperia/hosting",
+    "@hesperia/hosting-cloudflare",
     "@hesperia/elysia",
     "@elysia/eden",
     "elysia",

@@ -9,10 +9,11 @@ For a complete starter application, use
 
 ## Install
 
-Add the prerelease runtime and tools to an application:
+This version requires `aeolia@1.0.0-alpha.2`. Before installing, check that
+`hesperia@alpha` lists that version as a peer dependency.
 
 ```sh
-bun add hesperia@alpha
+bun add hesperia@alpha aeolia@1.0.0-alpha.2
 bun add --dev @hesperia/tooling@alpha typescript@7.0.2
 ```
 
@@ -33,22 +34,27 @@ The CLI runs under Bun. Add these scripts to the application's `package.json`:
 
 Run commands from the application root:
 
-| Command                   | Behavior                                                             |
-| ------------------------- | -------------------------------------------------------------------- |
-| `bun run dev`             | Check, build, serve, and watch the application on port 5173.         |
-| `bun run check`           | Run compiler checks, Oxlint, and Oxfmt, and refresh generated types. |
-| `bun run check --fix`     | Apply formatting and safe lint fixes, then check again.              |
-| `bun run build`           | Write a captured production build under `.hesperia/build`.           |
-| `bun run preview`         | Serve an existing production build on port 4173. Run `build` first.  |
-| `bun run dev --port 3000` | Choose a development port. Preview also accepts `--port`.            |
+| Command                   | Behavior                                                                               |
+| ------------------------- | -------------------------------------------------------------------------------------- |
+| `bun run dev`             | Check, build, serve, and watch the application on port 5173.                           |
+| `bun run check`           | Run compiler checks, the selected linter, and Oxfmt. Oxlint is the default.            |
+| `bun run check --fix`     | Apply formatting and configured lint fixes, then check again.                          |
+| `bun run build`           | Build production output under `.hesperia/build` and print build diagnostics to stderr. |
+| `bun run preview`         | Serve an existing production build on port 4173. Run `build` first.                    |
+| `bun run dev --port 3000` | Choose a development port. Preview also accepts `--port`.                              |
 
-Configure builds in `hesperia.config.ts` or `hesperia.config.json`. A TypeScript
-configuration can import `defineConfig` and configure ordered plugins:
+A production build requires a target in `hesperia.config.ts` or
+`hesperia.config.json`. This TypeScript example builds a static browser app
+mounted at `/dashboard`.
 
 ```ts
 import { defineConfig } from "@hesperia/tooling";
 
-export default defineConfig({ mountURL: "/dashboard", plugins: [] });
+export default defineConfig({
+  mountURL: "/dashboard",
+  target: { version: 1, runtime: "browser", profile: "static" },
+  plugins: [],
+});
 ```
 
 `app.config.ts` configures application startup separately. See the

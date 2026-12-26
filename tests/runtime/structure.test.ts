@@ -27,6 +27,219 @@ function container(): Element {
   return window.document.body as unknown as Element;
 }
 
+type RecreationMountOptions = NonNullable<Parameters<typeof mount>[3]>;
+
+interface RecreationWarningObservation {
+  readonly events: string[];
+  readonly consoleWarnings: unknown[][];
+  readonly warningMessages: string[];
+  readonly warningEvents: unknown[];
+  readonly errors: unknown[];
+  onErrorReads: number;
+  developmentReads: number;
+  warnReads: number;
+  developmentFailure?: { readonly reason: unknown };
+  warnGetterFailure?: { readonly reason: unknown };
+  warnCallbackFailure?: { readonly reason: unknown };
+}
+
+function createRecreationWarningObservation(): RecreationWarningObservation {
+  return {
+    events: [],
+    consoleWarnings: [],
+    warningMessages: [],
+    warningEvents: [],
+    errors: [],
+    onErrorReads: 0,
+    developmentReads: 0,
+    warnReads: 0,
+  };
+}
+
+function recreationWarningOptions(
+  observation: RecreationWarningObservation,
+  development?: { readonly value: boolean | null | undefined },
+): RecreationMountOptions {
+  const options: RecreationMountOptions = {
+    get onError() {
+      observation.events.push("onError:get");
+
+      observation.onErrorReads++;
+
+      return (error: unknown) => {
+        observation.events.push("onError:call");
+
+        observation.errors.push(error);
+      };
+    },
+    get warn() {
+      observation.events.push("warn:get");
+
+      observation.warnReads++;
+
+      if (observation.warnGetterFailure) throw observation.warnGetterFailure.reason;
+
+      return (message: string) => {
+        observation.events.push("warn:callback");
+
+        if (observation.warnCallbackFailure) throw observation.warnCallbackFailure.reason;
+
+        observation.warningMessages.push(message);
+      };
+    },
+  };
+
+  if (development !== undefined) {
+    Object.defineProperty(options, "development", {
+      configurable: true,
+      get() {
+        observation.events.push("development:get");
+
+        observation.developmentReads++;
+
+        if (observation.developmentFailure) throw observation.developmentFailure.reason;
+
+        return development.value;
+      },
+    });
+  }
+
+  return options;
+}
+
+function mountRecreationWarning(
+  options: RecreationMountOptions,
+  observeTarget?: (target: Element) => void,
+): { readonly app: ReturnType<typeof mount>; bodies(): number } {
+  const target = container();
+
+  observeTarget?.(target);
+
+  let tick!: State<number>;
+  let bodies = 0;
+  const Row = defineComponent<{ value: number }>((owner, props) => {
+    bodies++;
+
+    createClient(owner).effect(() => {
+      Object.defineProperty(props, "value", { value: () => -1 });
+
+      tick.update((value) => value + 1);
+    });
+
+    return text(owner, props.value);
+  });
+  const App = defineComponent((owner) => {
+    tick = createClient(owner).state(0);
+
+    return region(owner, "row", () => componentItem(Row, { value: tick() }, "row"));
+  });
+
+  return {
+    app: mount(target, App, {}, options),
+    bodies: () => bodies,
+  };
+}
+
+async function runRecreationWarning(
+  options: RecreationMountOptions,
+  observation: RecreationWarningObservation,
+): Promise<number> {
+  const originalConsoleWarn = Object.getOwnPropertyDescriptor(console, "warn");
+  let mounted: ReturnType<typeof mountRecreationWarning> | undefined;
+  let removeWarningListener: (() => void) | undefined;
+  let bodies = 0;
+
+  try {
+    Object.defineProperty(console, "warn", {
+      configurable: true,
+      writable: true,
+      value: (...values: unknown[]) => {
+        observation.events.push("console.warn");
+
+        observation.consoleWarnings.push(values);
+      },
+    });
+
+    mounted = mountRecreationWarning(options, (target) => {
+      const window = target.ownerDocument.defaultView;
+
+      if (!window) throw new Error("The recreation warning test requires a Window");
+
+      const onWarning = (event: Event): void => {
+        observation.events.push("warning:event");
+
+        observation.warningEvents.push(Reflect.get(event, "detail"));
+      };
+
+      window.addEventListener("hesperia:warning", onWarning);
+
+      removeWarningListener = () => window.removeEventListener("hesperia:warning", onWarning);
+    });
+
+    await mounted.app.settled();
+
+    bodies = mounted.bodies();
+  } finally {
+    try {
+      removeWarningListener?.();
+    } finally {
+      try {
+        mounted?.app.dispose();
+      } finally {
+        if (originalConsoleWarn) Object.defineProperty(console, "warn", originalConsoleWarn);
+        else Reflect.deleteProperty(console, "warn");
+      }
+    }
+  }
+
+  return bodies;
+}
+
+function expectThirdRecreation(observation: RecreationWarningObservation): void {
+  expect(observation.errors).toHaveLength(1);
+
+  const error = observation.errors[0];
+
+  if (!(error instanceof Error)) throw new Error("The third recreation must reach onError");
+
+  expect(error.message).toContain("Third recreation");
+}
+
+function expectSecondRecreationWarning(observation: RecreationWarningObservation): void {
+  expect(observation.consoleWarnings).toHaveLength(1);
+
+  expect(observation.warningMessages).toHaveLength(1);
+
+  expect(observation.warningEvents).toStrictEqual(observation.warningMessages);
+
+  const consoleMessage = observation.consoleWarnings[0]?.[0];
+
+  if (typeof consoleMessage !== "string")
+    throw new Error("console.warn must receive the warning text");
+
+  expect(consoleMessage).toContain("Second recreation");
+
+  const warningMessage = observation.warningMessages[0];
+
+  if (warningMessage === undefined)
+    throw new Error("The warning callback must receive its message");
+
+  expect(warningMessage).toContain("Second recreation");
+
+  const consoleIndex = observation.events.indexOf("console.warn");
+  const getterIndex = observation.events.indexOf("warn:get");
+  const callbackIndex = observation.events.indexOf("warn:callback");
+  const eventIndex = observation.events.indexOf("warning:event");
+
+  expect(consoleIndex).toBeGreaterThanOrEqual(0);
+
+  expect(consoleIndex).toBeLessThan(getterIndex);
+
+  expect(getterIndex).toBeLessThan(callbackIndex);
+
+  expect(callbackIndex).toBeLessThan(eventIndex);
+}
+
 describe("structural ownership and recovery", () => {
   test("a prop named __proto__ is an own reactive slot without changing the props prototype", () => {
     const target = container();
@@ -173,6 +386,184 @@ describe("structural ownership and recovery", () => {
     expect(target.textContent).toBe("3");
 
     app.dispose();
+  });
+
+  for (const failRemoval of [false, true]) {
+    test(`table disposal joins an in-flight row removal (failure=${failRemoval})`, async () => {
+      const target = container();
+      const errors: unknown[] = [];
+      const cleaned: string[] = [];
+      const authoredFailure = new Error("authored cleanup failed");
+      const movementFailure = new Error("row movement failed before detach");
+      const cleanupFailure = new Error("row cleanup failed after detach");
+      let rows!: State<string[]>;
+      const Row = defineComponent<{ id: string }>(
+        (owner, props) => {
+          const id = props.id();
+
+          createClient(owner).cleanup(() => {
+            cleaned.push(id);
+            if (failRemoval && id === "a") throw authoredFailure;
+          });
+          return element(owner, "tr", { id }, [element(owner, "td", {}, [id])]);
+        },
+        { props: { id: { kind: "value", optional: false } } },
+      );
+      const App = defineComponent((owner) => {
+        rows = createClient(owner).state(["a", "b"]);
+        return element(owner, "table", {}, [
+          region(owner, "rows", () => rows().map((id) => componentItem(Row, { id }, "row", id))),
+        ]);
+      });
+      const app = mount(target, App, {}, { onError: (error) => errors.push(error) });
+      let retirement: Promise<void> | undefined;
+      let observation: Promise<unknown> | undefined;
+
+      try {
+        await app.settled();
+
+        const body = target.querySelector("table > tbody");
+        const row = body?.querySelector("tr#a");
+
+        if (!body || !row) throw new Error("Missing the mounted keyed row");
+
+        const original = body.removeChild.bind(body);
+        const descriptor = Object.getOwnPropertyDescriptor(body, "removeChild");
+        const order: string[] = [];
+
+        // Reenter at the same physical call as iframe pagehide, before the browser detaches the row.
+        Object.defineProperty(body, "removeChild", {
+          configurable: true,
+          value(child: Node) {
+            if (child !== row) return original(child);
+
+            if (order.length) {
+              order.push("residual");
+              original(child);
+              throw cleanupFailure;
+            }
+
+            order.push("enter");
+            retirement = app.dispose();
+            observation = retirement.catch((reason: unknown) => reason);
+            order.push("revoked");
+
+            if (failRemoval) throw movementFailure;
+
+            return original(child);
+          },
+        });
+
+        try {
+          rows.set(["b", "a"]);
+          await app.settled();
+        } finally {
+          if (descriptor) Object.defineProperty(body, "removeChild", descriptor);
+          else Reflect.deleteProperty(body, "removeChild");
+        }
+
+        expect(order).toStrictEqual(
+          failRemoval ? ["enter", "revoked", "residual"] : ["enter", "revoked"],
+        );
+        if (!retirement || !observation) throw new Error("Missing reentrant disposal");
+        expect(app.dispose()).toBe(retirement);
+        const outcome = await observation;
+
+        if (failRemoval) {
+          expect(errors).toHaveLength(1);
+          expect(errors[0]).toBe(movementFailure);
+          if (!(outcome instanceof AggregateError)) throw new Error("Missing cleanup failure");
+          expect(outcome.errors).toHaveLength(2);
+          expect(outcome.errors[0]).toBe(authoredFailure);
+          expect(outcome.errors[1]).toBe(cleanupFailure);
+        } else {
+          expect(outcome).toBeUndefined();
+          expect(errors).toStrictEqual([]);
+        }
+
+        expect(row.parentNode).toBeNull();
+        expect(target.querySelector("table")).toBeNull();
+        expect(cleaned.toSorted()).toStrictEqual(["a", "b"]);
+      } finally {
+        if (observation) await observation;
+        else await app.dispose();
+      }
+    });
+  }
+
+  test("new keyed table rows keep their nested ranges through removal and restoration", async () => {
+    const target = container();
+    let rows!: State<string[]>;
+    const errors: unknown[] = [];
+    const cleaned: string[] = [];
+    const Row = defineComponent<{ id: string }>(
+      (owner, props) => {
+        const id = props.id();
+
+        createClient(owner).cleanup(() => {
+          cleaned.push(id);
+        });
+        return element(owner, "tr", {}, [element(owner, "td", {}, [id])]);
+      },
+      { props: { id: { kind: "value", optional: false } } },
+    );
+    const Entry = defineComponent<{ id: string }>(
+      (owner, props) =>
+        region(owner, "nested", () => componentItem(Row, { id: props.id() }, "row")),
+      { props: { id: { kind: "value", optional: false } } },
+    );
+    const App = defineComponent((owner) => {
+      rows = createClient(owner).state(["a"]);
+      return element(owner, "table", {}, [
+        region(owner, "rows", () => rows().map((id) => componentItem(Entry, { id }, "entry", id))),
+      ]);
+    });
+    const app = mount(target, App, {}, { onError: (error) => errors.push(error) });
+    const rendered = () => [...target.querySelectorAll("table > tbody > tr")];
+
+    try {
+      await app.settled();
+
+      const [a] = rendered();
+
+      expect(a?.textContent).toBe("a");
+
+      rows.set(["b", "a"]);
+
+      await app.settled();
+
+      const [b, retained] = rendered();
+
+      expect(errors).toStrictEqual([]);
+      expect(b?.textContent).toBe("b");
+      expect(retained).toBe(a);
+      expect(cleaned).toStrictEqual([]);
+
+      rows.set(["a"]);
+
+      await app.settled();
+
+      expect(b?.isConnected).toBe(false);
+      expect(rendered()[0]).toBe(a);
+      expect(cleaned).toStrictEqual(["b"]);
+
+      rows.set(["a", "b"]);
+
+      await app.settled();
+
+      const restored = rendered();
+
+      expect(errors).toStrictEqual([]);
+      expect(restored.map((row) => row.textContent)).toStrictEqual(["a", "b"]);
+      expect(restored[0]).toBe(a);
+      expect(restored[1]).not.toBe(b);
+      expect(cleaned).toStrictEqual(["b"]);
+    } finally {
+      await app.dispose();
+    }
+
+    expect(cleaned.toSorted()).toStrictEqual(["a", "b", "b"]);
+    expect(errors).toStrictEqual([]);
   });
 
   test("a rejected later list body cleans up earlier staged children without retrying either body", () => {
@@ -411,6 +802,130 @@ describe("structural ownership and recovery", () => {
     app.dispose();
   });
 
+  test("keyed table rows preserve component identity across shared body reorder and empty state", async () => {
+    const target = container();
+    let rows!: State<{ id: string; label: string }[]>;
+    const created: string[] = [];
+    const cleaned: string[] = [];
+    const Row = defineComponent<{ id: string; label: string }>(
+      (owner, props) => {
+        const client = createClient(owner);
+        const local = client.state(0);
+        const id = props.id();
+
+        created.push(id);
+        client.cleanup(() => cleaned.push(id));
+
+        return element(owner, "tr", { id: "keyed-row-" + id }, [
+          element(owner, "td", {}, [
+            element(owner, "button", { "on:click": () => local.update((n) => n + 1) }, [
+              text(owner, () => props.label() + ":" + local()),
+            ]),
+          ]),
+          element(owner, "td", {}, [element(owner, "i")]),
+        ]);
+      },
+      {
+        props: {
+          id: { kind: "value", optional: false },
+          label: { kind: "value", optional: false },
+        },
+      },
+    );
+    const App = defineComponent((owner) => {
+      rows = createClient(owner).state([
+        { id: "a", label: "A" },
+        { id: "b", label: "B" },
+      ]);
+      return element(owner, "table", { id: "keyed-row-table" }, [
+        region(owner, "rows", () => rows().map((row) => componentItem(Row, row, "Row", row.id))),
+      ]);
+    });
+    const app = mount(target, App, {});
+
+    await app.settled();
+
+    const table = target.querySelector<HTMLTableElement>("#keyed-row-table")!;
+    const rowGroup = table.querySelector("tbody")!;
+    const [rowA, rowB] = Array.from(table.querySelectorAll("tr"));
+
+    if (rowA === undefined || rowB === undefined) {
+      throw new Error("The keyed row test requires both initial rows");
+    }
+
+    const htmlNamespace = "http://www.w3.org/1999/xhtml";
+    const directTableRows = (body: Element) => {
+      if (body.namespaceURI !== htmlNamespace || body.localName !== "tbody") {
+        throw new Error("Unexpected table body element");
+      }
+
+      return [...body.children].map((node) => {
+        if (node.namespaceURI !== htmlNamespace || node.localName !== "tr") {
+          throw new Error("Unexpected direct element in table body");
+        }
+
+        return node;
+      });
+    };
+
+    const [buttonA, buttonB] = Array.from(target.querySelectorAll("button"));
+
+    expect(table.querySelectorAll("tbody")).toHaveLength(1);
+    expect(directTableRows(rowGroup)).toStrictEqual([rowA, rowB]);
+
+    buttonA!.click();
+
+    rows.set([
+      { id: "b", label: "Bee" },
+      { id: "a", label: "Aye" },
+    ]);
+
+    expect(Array.from(target.querySelectorAll("button"))).toStrictEqual([buttonB!, buttonA!]);
+    expect(table.querySelectorAll("tbody")).toHaveLength(1);
+    expect(directTableRows(table.querySelector("tbody")!)).toStrictEqual([rowB, rowA]);
+    expect(target.textContent).toBe("Bee:0Aye:1");
+    expect(created).toStrictEqual(["a", "b"]);
+    expect(cleaned).toStrictEqual([]);
+
+    rows.set([{ id: "b", label: "Bee" }]);
+
+    expect(cleaned).toStrictEqual(["a"]);
+    expect(directTableRows(table.querySelector("tbody")!)).toStrictEqual([rowB]);
+
+    rows.set([
+      { id: "b", label: "Bee" },
+      { id: "a", label: "Again" },
+    ]);
+
+    expect(created).toStrictEqual(["a", "b", "a"]);
+    expect(target.textContent).toBe("Bee:0Again:0");
+    expect(table.querySelectorAll("tbody")).toHaveLength(1);
+    const restoredA = table.querySelector<HTMLTableRowElement>("#keyed-row-a")!;
+
+    expect(restoredA).not.toBe(rowA);
+
+    rows.set([]);
+
+    expect(table.querySelectorAll("tbody")).toHaveLength(0);
+    expect(table.querySelectorAll("tr")).toHaveLength(0);
+    expect(cleaned.sort()).toStrictEqual(["a", "a", "b"]);
+
+    rows.set([
+      { id: "a", label: "Final" },
+      { id: "b", label: "Final Bee" },
+    ]);
+    await app.settled();
+
+    expect(table.querySelectorAll("tbody")).toHaveLength(1);
+    expect(target.textContent).toBe("Final:0Final Bee:0");
+    expect(created).toStrictEqual(["a", "b", "a", "a", "b"]);
+
+    await app.settled();
+
+    await app.dispose();
+    expect(cleaned.sort()).toStrictEqual(["a", "a", "a", "b", "b"]);
+  });
+
   test("duplicate and missing keys reject the whole candidate before existing props publish", async () => {
     const target = container();
     const errors: unknown[] = [];
@@ -579,50 +1094,216 @@ describe("structural ownership and recovery", () => {
   });
 
   test("three-render counting survives fresh generations and microtask passes", async () => {
-    const target = container();
-    const errors: unknown[] = [];
-    const warnings: string[] = [];
-    let tick!: State<number>;
-    let bodies = 0;
-    const Row = defineComponent<{ value: number }>((owner, props) => {
-      bodies++;
+    const observation = createRecreationWarningObservation();
+    const options = recreationWarningOptions(observation, { value: true });
 
-      createClient(owner).effect(() => {
-        Object.defineProperty(props, "value", { value: () => -1 });
-
-        tick.update((value) => value + 1);
-      });
-
-      return text(owner, props.value);
-    });
-    const App = defineComponent((owner) => {
-      tick = createClient(owner).state(0);
-      return region(owner, "row", () => componentItem(Row, { value: tick() }, "row"));
-    });
-    const app = mount(
-      target,
-      App,
-      {},
-      {
-        development: true,
-        warn: (warning) => warnings.push(warning),
-        onError: (error) => errors.push(error),
-      },
-    );
-
-    await app.settled();
+    const bodies = await runRecreationWarning(options, observation);
 
     expect(bodies).toBe(3);
 
-    expect(warnings).toHaveLength(1);
+    expectSecondRecreationWarning(observation);
 
-    expect(warnings[0]).toContain("Second recreation");
+    expectThirdRecreation(observation);
+  });
 
-    expect(errors).toHaveLength(1);
+  test("warning selection reads its source once and keeps explicit overrides lazy", async () => {
+    expect(Reflect.has(globalThis, "__HESPERIA_DEV__")).toBe(false);
 
-    expect((errors[0] as Error).message).toContain("Third recreation");
+    const fallbackCases = [
+      { kind: "omitted" as const },
+      { kind: "value" as const, value: undefined },
+      { kind: "value" as const, value: null },
+    ];
 
-    app.dispose();
+    for (const testCase of fallbackCases) {
+      const observation = createRecreationWarningObservation();
+      const options =
+        testCase.kind === "omitted"
+          ? recreationWarningOptions(observation)
+          : recreationWarningOptions(observation, { value: testCase.value });
+
+      const bodies = await runRecreationWarning(options, observation);
+
+      expect(bodies).toBe(3);
+
+      expect(observation.onErrorReads).toBe(1);
+
+      expect(observation.developmentReads).toBe(testCase.kind === "omitted" ? 0 : 1);
+
+      expect(observation.warnReads).toBe(1);
+
+      expect(observation.events[0]).toBe("onError:get");
+
+      if (testCase.kind === "value") {
+        expect(observation.events[1]).toBe("development:get");
+
+        expect(observation.events.indexOf("development:get")).toBeLessThan(
+          observation.events.indexOf("console.warn"),
+        );
+      }
+
+      expectSecondRecreationWarning(observation);
+
+      expectThirdRecreation(observation);
+    }
+
+    for (const enabled of [false, true]) {
+      const observation = createRecreationWarningObservation();
+      const options = recreationWarningOptions(observation, { value: enabled });
+
+      if (!enabled)
+        observation.warnGetterFailure = { reason: new Error("disabled warning access") };
+
+      const bodies = await runRecreationWarning(options, observation);
+
+      expect(bodies).toBe(3);
+
+      expect(observation.developmentReads).toBe(1);
+
+      expect(observation.warnReads).toBe(enabled ? 1 : 0);
+
+      expect(observation.consoleWarnings).toHaveLength(enabled ? 1 : 0);
+
+      expect(observation.warningEvents).toHaveLength(enabled ? 1 : 0);
+
+      expectThirdRecreation(observation);
+
+      if (enabled) {
+        expect(observation.warnReads).toBe(1);
+
+        expectSecondRecreationWarning(observation);
+      }
+    }
+
+    const Minimal = defineComponent(() => []);
+    const originalMarker = Object.getOwnPropertyDescriptor(globalThis, "__HESPERIA_DEV__");
+    let markerReads = 0;
+
+    try {
+      Object.defineProperty(globalThis, "__HESPERIA_DEV__", {
+        configurable: true,
+        get() {
+          markerReads++;
+
+          throw new Error("An explicit development option must not read the build marker");
+        },
+      });
+
+      for (const enabled of [false, true]) {
+        const observation = createRecreationWarningObservation();
+        const options = recreationWarningOptions(observation, { value: enabled });
+
+        observation.warnGetterFailure = {
+          reason: new Error("An unused warning callback must stay lazy"),
+        };
+        const app = mount(container(), Minimal, {}, options);
+
+        try {
+          expect(observation.errors).toStrictEqual([]);
+          expect(observation.developmentReads).toBe(1);
+          expect(observation.warnReads).toBe(0);
+          expect(markerReads).toBe(0);
+        } finally {
+          app.dispose();
+        }
+      }
+    } finally {
+      if (originalMarker) Object.defineProperty(globalThis, "__HESPERIA_DEV__", originalMarker);
+      else Reflect.deleteProperty(globalThis, "__HESPERIA_DEV__");
+    }
+
+    expect(markerReads).toBe(0);
+
+    expect(Reflect.has(globalThis, "__HESPERIA_DEV__")).toBe(false);
+  });
+
+  test("warning option failures preserve their raw cause and suppress later delivery", async () => {
+    const developmentSentinel = Object.freeze({ kind: "development getter" });
+    const developmentObservation = createRecreationWarningObservation();
+
+    developmentObservation.developmentFailure = { reason: developmentSentinel };
+
+    let developmentFailure: { readonly reason: unknown } | undefined;
+
+    try {
+      await runRecreationWarning(
+        recreationWarningOptions(developmentObservation, { value: true }),
+        developmentObservation,
+      );
+    } catch (reason) {
+      developmentFailure = { reason };
+    }
+
+    expect(developmentFailure?.reason).toBe(developmentSentinel);
+
+    expect(developmentObservation.events).toStrictEqual(["onError:get", "development:get"]);
+
+    expect(developmentObservation.warnReads).toBe(0);
+
+    expect(developmentObservation.errors).toStrictEqual([]);
+
+    const warnGetterObservation = createRecreationWarningObservation();
+
+    warnGetterObservation.warnGetterFailure = { reason: undefined };
+
+    await runRecreationWarning(
+      recreationWarningOptions(warnGetterObservation, { value: true }),
+      warnGetterObservation,
+    );
+
+    expect(warnGetterObservation.consoleWarnings).toHaveLength(1);
+
+    expect(warnGetterObservation.warnReads).toBe(1);
+
+    expect(warnGetterObservation.events).toContain("console.warn");
+
+    expect(warnGetterObservation.events).toContain("warn:get");
+
+    expect(warnGetterObservation.events).not.toContain("warn:callback");
+
+    expect(warnGetterObservation.warningEvents).toHaveLength(0);
+
+    expect(warnGetterObservation.errors.length).toBeGreaterThan(0);
+
+    expect(warnGetterObservation.errors[0]).toBeUndefined();
+
+    expect(warnGetterObservation.events.indexOf("console.warn")).toBeLessThan(
+      warnGetterObservation.events.indexOf("warn:get"),
+    );
+
+    expect(warnGetterObservation.events.indexOf("warn:get")).toBeLessThan(
+      warnGetterObservation.events.indexOf("onError:call"),
+    );
+
+    const callbackSentinel = Object.freeze({ kind: "warning callback" });
+    const callbackObservation = createRecreationWarningObservation();
+
+    callbackObservation.warnCallbackFailure = { reason: callbackSentinel };
+
+    await runRecreationWarning(
+      recreationWarningOptions(callbackObservation, { value: true }),
+      callbackObservation,
+    );
+
+    expect(callbackObservation.events.indexOf("console.warn")).toBeLessThan(
+      callbackObservation.events.indexOf("warn:get"),
+    );
+
+    expect(callbackObservation.events.indexOf("warn:get")).toBeLessThan(
+      callbackObservation.events.indexOf("warn:callback"),
+    );
+
+    expect(callbackObservation.events.indexOf("warn:callback")).toBeLessThan(
+      callbackObservation.events.indexOf("onError:call"),
+    );
+
+    expect(callbackObservation.warningMessages).toHaveLength(0);
+
+    expect(callbackObservation.warningEvents).toHaveLength(0);
+
+    expect(callbackObservation.errors.length).toBeGreaterThan(0);
+
+    expect(callbackObservation.errors[0]).toBe(callbackSentinel);
   });
 
   test("required binding replacement publishes only live interfaces and revokes the old method", async () => {

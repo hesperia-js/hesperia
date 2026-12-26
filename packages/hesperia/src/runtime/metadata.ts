@@ -1,26 +1,17 @@
 import { Signal } from "aeolia";
-import { captureActualReactiveCall, createClient } from "../client.ts";
-import type { ActualReactiveConstruction, Derived } from "../client.ts";
+import type {
+  ActualReactiveConstruction,
+  MetadataAttributeRecord,
+  MetadataInput,
+  MetadataValue,
+} from "../client.ts";
 import {
   registerOwnerResourceLifecycle,
   RenderFault,
   reportFault,
   type Owner,
-  type RuntimeContext,
+  type RuntimeServices,
 } from "./owner.ts";
-
-/** @internal One scalar HTML metadata attribute. */
-export type MetadataAttributeValue = string | number | bigint | boolean | null | undefined;
-/** @internal Literal attributes for one managed metadata row. */
-export type MetadataAttributeRecord = Readonly<Record<string, MetadataAttributeValue>>;
-/** @internal One component-owned metadata contribution. */
-export interface MetadataValue {
-  readonly title?: string;
-  readonly meta?: readonly MetadataAttributeRecord[];
-  readonly link?: readonly MetadataAttributeRecord[];
-}
-/** @internal Fixed metadata or its synchronous tracked reader. */
-export type MetadataInput = MetadataValue | (() => MetadataValue);
 
 /** @internal A metadata field selected by the runtime resolver. */
 export type MetadataField = "title" | "meta" | "link";
@@ -31,7 +22,7 @@ export type MetadataAttributePair = readonly [name: string, value: string | null
 /** @internal One actual Owner-owned meta or link row. */
 export interface ResolvedMetadataElement {
   /** Actual Owner whose registration supplied this row. */
-  readonly owner: Owner;
+  readonly owner: Owner<RuntimeServices>;
   /** Stable native claim address derived from compiler occurrence and actual local rank. */
   readonly occurrence: string;
   /** Immutable literal attribute pairs; null removes that named attribute. */
@@ -73,7 +64,7 @@ export interface MetadataSourceCall {
 /** @internal Actual source receipt plus stable Owner-local rank. */
 export interface MetadataRegistration {
   /** Actual Owner that owns the source and its lifetime. */
-  readonly owner: Owner;
+  readonly owner: Owner<RuntimeServices>;
   /** Genuine first-party derived construction receipt issued for this Owner. */
   readonly receipt: ActualReactiveConstruction;
   /** Compiler call-site address used only for stable native nodes. */
@@ -133,8 +124,8 @@ interface MetadataPublicationState {
 }
 
 interface MetadataProjection {
-  readonly scopeOwner: Owner;
-  readonly readVisibleOwners: () => readonly Owner[];
+  readonly scopeOwner: Owner<RuntimeServices>;
+  readonly readVisibleOwners: () => readonly Owner<RuntimeServices>[];
   readonly apply: (metadata: ResolvedMetadata) => void;
   active: boolean;
   running: boolean;
@@ -143,12 +134,12 @@ interface MetadataProjection {
 
 const preparedStates = new WeakMap<PreparedMetadataSource, PreparedMetadataState>();
 const preparedByCompute = new WeakMap<Function, PreparedMetadataState>();
-const registrationsByOwner = new WeakMap<Owner, Set<MetadataRegistrationState>>();
+const registrationsByOwner = new WeakMap<Owner<RuntimeServices>, Set<MetadataRegistrationState>>();
 const registrationsBySource = new WeakMap<object, MetadataRegistrationState>();
-const nextRankByOwner = new WeakMap<Owner, number>();
-const publicationByScope = new WeakMap<Owner, MetadataPublicationState>();
-const projectionsByScope = new WeakMap<Owner, Set<MetadataProjection>>();
-const projectionsByContext = new WeakMap<RuntimeContext, Set<MetadataProjection>>();
+const nextRankByOwner = new WeakMap<Owner<RuntimeServices>, number>();
+const publicationByScope = new WeakMap<Owner<RuntimeServices>, MetadataPublicationState>();
+const projectionsByScope = new WeakMap<Owner<RuntimeServices>, Set<MetadataProjection>>();
+const projectionsByContext = new WeakMap<RuntimeServices, Set<MetadataProjection>>();
 
 const emptyRows: readonly ResolvedMetadataElement[] = Object.freeze([]);
 
@@ -389,7 +380,7 @@ export function prepareMetadataSource(input: MetadataInput): PreparedMetadataSou
  * @throws {RenderFault} If the Owner, receipt, callback, or occurrence is inconsistent.
  */
 export function registerMetadataSource(
-  owner: Owner,
+  owner: Owner<RuntimeServices>,
   receipt: ActualReactiveConstruction,
   prepared: PreparedMetadataSource,
   occurrence = "metadata",
@@ -469,7 +460,10 @@ export function registerMetadataSource(
  * @returns Its Core registration and fixed normalized candidate, or a reader marker.
  * @throws {RenderFault} When source is not the exact active metadata construction for owner.
  */
-export function readMetadataSourceCall(owner: Owner, source: unknown): MetadataSourceCall {
+export function readMetadataSourceCall(
+  owner: Owner<RuntimeServices>,
+  source: unknown,
+): MetadataSourceCall {
   owner.assertActive();
 
   if (typeof source !== "function")
@@ -507,7 +501,7 @@ export function readMetadataSourceCall(owner: Owner, source: unknown): MetadataS
  * @returns Frozen compiler occurrence IDs in actual registration order, with duplicates.
  * @throws {RenderFault} When the Owner is no longer active.
  */
-export function readMetadataRegistrationOrder(owner: Owner): readonly string[] {
+export function readMetadataRegistrationOrder(owner: Owner<RuntimeServices>): readonly string[] {
   owner.assertActive();
 
   return Object.freeze(
@@ -608,15 +602,19 @@ function isRegistrationAvailable(registration: MetadataRegistrationState): boole
   );
 }
 
-function isAncestor(ancestor: Owner, descendant: Owner): boolean {
-  for (let current: Owner | null = descendant; current; current = current.parent) {
+function isAncestor(ancestor: Owner<RuntimeServices>, descendant: Owner<RuntimeServices>): boolean {
+  for (let current: Owner<RuntimeServices> | null = descendant; current; current = current.parent) {
     if (current === ancestor) return true;
   }
 
   return false;
 }
 
-function isEligibleOwner(owner: Owner, scopeOwner: Owner, mode: MetadataProjectionMode): boolean {
+function isEligibleOwner(
+  owner: Owner<RuntimeServices>,
+  scopeOwner: Owner<RuntimeServices>,
+  mode: MetadataProjectionMode,
+): boolean {
   if (owner.context !== scopeOwner.context || !owner.isDispatchEligible()) return false;
 
   if (mode === "server")
@@ -628,13 +626,13 @@ function isEligibleOwner(owner: Owner, scopeOwner: Owner, mode: MetadataProjecti
 }
 
 function visibleOwnersFor(
-  scopeOwner: Owner,
-  actualVisibleOwners: readonly Owner[],
+  scopeOwner: Owner<RuntimeServices>,
+  actualVisibleOwners: readonly Owner<RuntimeServices>[],
   mode: MetadataProjectionMode,
-): readonly Owner[] {
+): readonly Owner<RuntimeServices>[] {
   if (!isEligibleOwner(scopeOwner, scopeOwner, mode)) return [];
 
-  const owners = new Set<Owner>([scopeOwner]);
+  const owners = new Set<Owner<RuntimeServices>>([scopeOwner]);
 
   for (const visibleOwner of actualVisibleOwners) {
     if (visibleOwner.context !== scopeOwner.context || !isAncestor(scopeOwner, visibleOwner))
@@ -643,10 +641,10 @@ function visibleOwnersFor(
         "Visible metadata Owners must belong to the actual projection scope",
       );
 
-    const lineage: Owner[] = [];
+    const lineage: Owner<RuntimeServices>[] = [];
 
     for (
-      let current: Owner | null = visibleOwner;
+      let current: Owner<RuntimeServices> | null = visibleOwner;
       current && isAncestor(scopeOwner, current);
       current = current.parent
     ) {
@@ -730,12 +728,15 @@ function sameRegistrationSet(
   return true;
 }
 
-function conflictOwner(scopeOwner: Owner, contenders: readonly MetadataFieldCandidate[]): Owner {
+function conflictOwner(
+  scopeOwner: Owner<RuntimeServices>,
+  contenders: readonly MetadataFieldCandidate[],
+): Owner<RuntimeServices> {
   const first = contenders[0]?.registration.owner;
 
   if (!first) return scopeOwner;
 
-  for (let current: Owner | null = first; current; current = current.parent) {
+  for (let current: Owner<RuntimeServices> | null = first; current; current = current.parent) {
     if (current.context !== scopeOwner.context) continue;
 
     if (contenders.every((candidate) => isAncestor(current!, candidate.registration.owner)))
@@ -754,8 +755,8 @@ function makeConflictFault(field: MetadataField): RenderFault {
 
 function publicationIsEligible(
   publication: MetadataPublishedField | undefined,
-  visibleOwners: ReadonlySet<Owner>,
-  scopeOwner: Owner,
+  visibleOwners: ReadonlySet<Owner<RuntimeServices>>,
+  scopeOwner: Owner<RuntimeServices>,
   mode: MetadataProjectionMode,
   field: MetadataField,
 ): publication is MetadataPublishedField {
@@ -772,9 +773,9 @@ function publicationIsEligible(
 }
 
 function resolveField(
-  scopeOwner: Owner,
+  scopeOwner: Owner<RuntimeServices>,
   state: MetadataPublicationState,
-  visibleOwners: readonly Owner[],
+  visibleOwners: readonly Owner<RuntimeServices>[],
   field: MetadataField,
   mode: MetadataProjectionMode,
 ): MetadataFieldCandidate | undefined {
@@ -835,8 +836,8 @@ function resolveField(
 }
 
 function resolveOnce(
-  scopeOwner: Owner,
-  visibleOwners: readonly Owner[],
+  scopeOwner: Owner<RuntimeServices>,
+  visibleOwners: readonly Owner<RuntimeServices>[],
   mode: MetadataProjectionMode,
   readSources: boolean,
 ): ResolvedMetadata {
@@ -881,8 +882,8 @@ function resolveOnce(
  * @throws {RenderFault} For an inconsistent Owner set or an unhandled metadata conflict.
  */
 function resolveForOwners(
-  scopeOwner: Owner,
-  actualVisibleOwners: readonly Owner[],
+  scopeOwner: Owner<RuntimeServices>,
+  actualVisibleOwners: readonly Owner<RuntimeServices>[],
   mode: MetadataProjectionMode,
   readSources: boolean,
 ): ResolvedMetadata {
@@ -897,8 +898,8 @@ function resolveForOwners(
 
 /** @internal Resolve current source caches for Host and RouteHost selection. */
 export function resolveMetadataForOwners(
-  scopeOwner: Owner,
-  actualVisibleOwners: readonly Owner[],
+  scopeOwner: Owner<RuntimeServices>,
+  actualVisibleOwners: readonly Owner<RuntimeServices>[],
   mode: MetadataProjectionMode,
 ): ResolvedMetadata {
   return resolveForOwners(scopeOwner, actualVisibleOwners, mode, true);
@@ -906,17 +907,20 @@ export function resolveMetadataForOwners(
 
 /** @internal Seed every eligible source cache before publishing a complete browser selection. */
 function resolvePublishedMetadataForOwners(
-  scopeOwner: Owner,
-  actualVisibleOwners: readonly Owner[],
+  scopeOwner: Owner<RuntimeServices>,
+  actualVisibleOwners: readonly Owner<RuntimeServices>[],
 ): ResolvedMetadata {
   return resolveForOwners(scopeOwner, actualVisibleOwners, "browser", true);
 }
 
-function projectionFor(scopeOwner: Owner): Set<MetadataProjection> | undefined {
+function projectionFor(scopeOwner: Owner<RuntimeServices>): Set<MetadataProjection> | undefined {
   return projectionsByScope.get(scopeOwner);
 }
 
-function sameOwnerSet(left: readonly Owner[], right: readonly Owner[]): boolean {
+function sameOwnerSet(
+  left: readonly Owner<RuntimeServices>[],
+  right: readonly Owner<RuntimeServices>[],
+): boolean {
   if (left.length !== right.length) return false;
 
   const rightSet = new Set(right);
@@ -966,8 +970,8 @@ function runProjection(projection: MetadataProjection): void {
  * @throws {RenderFault} When the scope Owner cannot own a browser document head.
  */
 export function bindMetadataProjection(
-  scopeOwner: Owner,
-  readVisibleOwners: () => readonly Owner[],
+  scopeOwner: Owner<RuntimeServices>,
+  readVisibleOwners: () => readonly Owner<RuntimeServices>[],
   apply: (metadata: ResolvedMetadata) => void,
 ): () => void {
   scopeOwner.assertActive();
@@ -1031,33 +1035,15 @@ export function bindMetadataProjection(
  * @returns Nothing.
  * @throws If the visible-Owner reader or native projection reports an error.
  */
-export function refreshMetadataProjection(scopeOwner: Owner): void {
+export function refreshMetadataProjection(scopeOwner: Owner<RuntimeServices>): void {
   Signal.subtle.untrack(() => {
     for (const projection of projectionFor(scopeOwner) ?? []) runProjection(projection);
   });
 }
 
 /** Apply initial metadata for actual client-side output after its Owners are known. */
-function refreshMetadataProjectionsForContext(context: RuntimeContext): void {
+function refreshMetadataProjectionsForContext(context: RuntimeServices): void {
   Signal.subtle.untrack(() => {
     for (const projection of projectionsByContext.get(context) ?? []) runProjection(projection);
   });
-}
-
-/** @internal Construct and register the actual Owner-bound metadata Derived and effect. */
-export function createMetadataSource(
-  owner: Owner,
-  input: MetadataInput,
-  occurrence: string,
-): Derived<MetadataValue> {
-  owner.assertActive();
-
-  const prepared = prepareMetadataSource(input);
-  const capability = createClient(owner);
-  const captured = captureActualReactiveCall(owner, () => capability.derived(prepared.compute));
-  const registration = registerMetadataSource(owner, captured.receipt, prepared, occurrence);
-
-  capability.effect(() => publishMetadataSource(registration));
-
-  return captured.value;
 }

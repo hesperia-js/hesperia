@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, rmdir, unlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { originalPositionFor, TraceMap, type SourceMapInput } from "@jridgewell/trace-mapping";
+import { prepareBuild as preparePluginBuild } from "@hesperia/tooling";
 import { prepareBuild } from "../../packages/tooling/src/project.ts";
 import { identityMappings, pluginSourceMap } from "./plugin-source-map-fixture.ts";
 
@@ -24,30 +25,23 @@ test("browser bundle maps authored TSX and imported HTML after CRLF and Unicode"
     ["src/App.tsx", source],
     ["src/Panel.html", markup],
     [
+      "src/routes/+route.ts",
+      'import { route } from "hesperia/routing"; export default route({ render: { clientRender: "required", ssr: "forbidden", stream: "forbidden", ssg: "forbidden", hydration: "forbidden" } });',
+    ],
+    [
+      "src/routes/+page.tsx",
+      `import Content from "../App.tsx"; import Panel from "../Panel.html" with { type: "html" }; export default function Page() { return <main><Content /><Panel /></main>; }`,
+    ],
+    [
       "app.tsx",
       'import Content from "./src/App.tsx"; import Panel from "./src/Panel.html" with { type: "html" }; export default function App() { return <html><head></head><body><Content /><Panel /></body></html>; }',
     ],
     [
       "hesperia.config.json",
-      '{"allowUnsafeHTML":true,"target":{"version":1,"runtime":"browser","profile":"static"}}',
-    ],
-    [
-      "src/routes/+route.ts",
-      `import { route } from "hesperia/routing";
-
-export default route({
-  render: {
-    clientRender: "required",
-    ssr: "forbidden",
-    stream: "forbidden",
-    ssg: "forbidden",
-    hydration: "forbidden",
-  },
-});` + "\n",
-    ],
-    [
-      "src/routes/+page.tsx",
-      `import Content from "../App.tsx"; import Panel from "../Panel.html" with { type: "html" }; export default function Page() { return <main><Content /><Panel /></main>; }`,
+      JSON.stringify({
+        allowUnsafeHTML: true,
+        target: { version: 1, runtime: "browser", profile: "static" },
+      }),
     ],
     [
       "tsconfig.json",
@@ -221,7 +215,7 @@ test("final browser maps preserve plugin source identities, source roots, and ca
       `const result=${JSON.stringify(pluginResult)}; const transforms=${JSON.stringify(transforms)}; export default {plugins:[{name:"final-map-identities", importTypes:{mapped(input){return {declaration:{...result.declaration,origin:input.importSpan},browser:{...result.browser,origin:input.importSpan}};}}, transformSource(input){const map=transforms[input.filename]; return map ? {code:input.current,map} : undefined;}}]};`,
     );
 
-    const built = await prepareBuild(root, true);
+    const built = await preparePluginBuild(root, true);
 
     expect(built.diagnostics).toStrictEqual([]);
 

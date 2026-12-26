@@ -3,6 +3,12 @@ import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { randomUUID } from "node:crypto";
+import { prepareBuildLocal } from "../../packages/tooling/src/project.ts";
+import {
+  decodeDevelopmentAuthorityEventTextV5,
+  decodeDevelopmentStyleTransitionV5,
+} from "../../packages/hesperia/src/runtime/update-protocol.ts";
 import { devProject } from "../../packages/tooling/src/server.ts";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
 
@@ -48,10 +54,10 @@ function reconnectFrames(reader: ReadableStreamDefaultReader<Uint8Array>) {
 
         pending = pending.slice(index + 2);
         const lines = new TextDecoder("utf-8", { fatal: true }).decode(bytes).split("\n");
-        const idLine = lines.find((line) => line.startsWith("id: "));
+        const idLine = lines.find((line) => line.startsWith("id:"));
         const dataLine = lines.find((line) => line.startsWith("data: "));
 
-        if (idLine) id = idLine.slice(4);
+        if (idLine) id = idLine.slice(3).trimStart();
         return { bytes, id, message: dataLine ? JSON.parse(dataLine.slice(6)) : undefined };
       }
 
@@ -72,9 +78,17 @@ test(
   "development EventSource reconnect recovers a missed terminal after unrelated route deletion",
   async () => {
     const root = await mkdtemp(join(tmpdir(), "hesperia-dev-reconnect-"));
-    const ready = reconnectDeferred<void>();
-    const removal = reconnectDeferred<string>();
-    const forwarded = reconnectDeferred<string>();
+    const ready = reconnectDeferred<unknown>();
+    const styled = reconnectDeferred<unknown>();
+    const same = reconnectDeferred<unknown>();
+    const routeStyle = reconnectDeferred<unknown>();
+    const removal = reconnectDeferred<unknown>();
+    const forwarded = reconnectDeferred<unknown>();
+    const current = reconnectDeferred<unknown>();
+    const recovered = reconnectDeferred<unknown>();
+    const releaseStyle = reconnectDeferred<void>();
+    const upstreamReaders: ReadableStreamDefaultReader<Uint8Array>[] = [];
+    const control = new AbortController();
     const release = reconnectDeferred<void>();
     const proxyFailure = reconnectDeferred<never>();
     const receipts: unknown[] = [];
@@ -84,7 +98,6 @@ test(
     let child: ReturnType<typeof Bun.spawn> | undefined;
     let observer: ReadableStreamDefaultReader<Uint8Array> | undefined;
     const stream = {
-      upstream: undefined as ReadableStreamDefaultReader<Uint8Array> | undefined,
       pullCount: 0,
       lastFrame: undefined as { id: string; type?: string } | undefined,
       cutHeld: false,
@@ -96,6 +109,7 @@ test(
     let timer: ReturnType<typeof setTimeout> | undefined;
     let phase = "setup";
     let proxyRequests = 0;
+    let failed = false;
     let failure: unknown;
     const cleanupFailures: unknown[] = [];
     const timeout = new Promise<never>((_, reject) => {
@@ -137,19 +151,43 @@ test(
       }
 
       await writeFile(join(routeA, "page.css"), '@import "./removed.css";');
-      await writeFile(join(routeB, "page.css"), ".b { color: rgb(1, 2, 3); }");
+      await writeFile(join(routeB, "page.css"), "#b { color: rgb(1, 2, 3); }");
       const removed = join(routeA, "removed.css");
 
-      await writeFile(removed, ".a { color: rgb(20, 30, 40); }");
-      server = await devProject(root, { port: 0, report: (message) => reports.push(message) });
+      await writeFile(removed, "#a { color: rgb(20, 30, 40); }");
+      server = await devProject(
+        root,
+        { port: 0, report: (message) => reports.push(message) },
+        (project, signal) => prepareBuildLocal(project, true, undefined, signal),
+      );
       const eventUrl = new URL("/_hesperia/events", server.url);
-      const response = await Promise.race([fetch(eventUrl), timeout]);
+      const observation = new URL(eventUrl);
+      const connection = randomUUID();
+
+      observation.searchParams.set("protocol", "5");
+      observation.searchParams.set("connection", connection);
+      const response = await Promise.race([
+        fetch(observation, { signal: control.signal }),
+        timeout,
+      ]);
 
       if (!response.ok || !response.body) throw new Error("Independent SSE subscriber failed");
       observer = response.body.getReader();
       const nextObserver = reconnectFrames(observer);
 
-      expect((await Promise.race([nextObserver(), timeout])).message?.type).toBe("current");
+      expect((await Promise.race([nextObserver(), timeout])).message).toBeUndefined();
+      const initial = (await Promise.race([nextObserver(), timeout])).message;
+      const first = decodeDevelopmentAuthorityEventTextV5(JSON.stringify(initial));
+
+      if (
+        !first ||
+        typeof first === "string" ||
+        !("kind" in first) ||
+        first.kind !== "resynchronize"
+      )
+        throw new Error("Expected the observer's initial publication");
+
+      expect(first.connection).toBe(connection);
 
       proxy = Bun.serve({
         hostname: "127.0.0.1",
@@ -159,17 +197,31 @@ test(
           if (request.method !== "GET" || new URL(request.url).pathname !== eventUrl.pathname)
             return new Response(null, { status: 404 });
 
-          if (++proxyRequests !== 1) {
-            proxyFailure.reject(new Error("Unexpected second request through SSE proxy"));
+          const ordinal = ++proxyRequests;
+          const endpoint = new URL(request.url);
+
+          if (
+            ordinal > 2 ||
+            endpoint.searchParams.get("protocol") !== "5" ||
+            endpoint.searchParams.has("root") ||
+            !endpoint.searchParams.get("connection") ||
+            endpoint.searchParams.get("connection") === connection
+          ) {
+            proxyFailure.reject(new Error("Unexpected development subscription through SSE proxy"));
             return new Response(null, { status: 500 });
           }
 
           try {
-            const response = await fetch(eventUrl);
+            const response = await fetch(new URL(endpoint.pathname + endpoint.search, eventUrl), {
+              signal: control.signal,
+            });
 
             if (!response.ok || !response.body) throw new Error("Proxied SSE subscriber failed");
-            stream.upstream = response.body.getReader();
-            const next = reconnectFrames(stream.upstream);
+            const upstream = response.body.getReader();
+
+            upstreamReaders.push(upstream);
+            let styles = 0;
+            const next = reconnectFrames(upstream);
 
             return new Response(
               new ReadableStream<Uint8Array>({
@@ -184,13 +236,21 @@ test(
                     };
                     controller.enqueue(frame.bytes);
 
-                    if (frame.message?.type === "source-removal") {
+                    if (
+                      ordinal === 1 &&
+                      frame.message?.type === "style-revision" &&
+                      ++styles === 2
+                    ) {
+                      await releaseStyle.promise;
+                      await upstream.cancel();
+                      controller.close();
+                    } else if (ordinal === 2 && frame.message?.type === "source-removal") {
                       stream.cutHeld = true;
-                      forwarded.resolve(frame.id);
+                      forwarded.resolve(frame.message);
                       await release.promise;
                       stream.cutReleased = true;
+                      await upstream.cancel();
                       controller.close();
-                      await stream.upstream?.cancel();
                     }
                   } catch (error) {
                     const errorText = String(error);
@@ -215,7 +275,7 @@ test(
                   }
                 },
                 async cancel() {
-                  await stream.upstream?.cancel();
+                  await upstream.cancel();
                 },
               }),
               {
@@ -253,14 +313,15 @@ test(
           ipc(message: unknown) {
             if (receipts.length < 16) receipts.push(message);
             if (!message || typeof message !== "object") return;
-            const record = message as { type?: string; id?: string };
+            const record = message as { type?: string; publication?: unknown; message?: unknown };
 
-            if (record.type === "ready") ready.resolve();
-
-            if (record.type === "removal" && typeof record.id === "string")
-              removal.resolve(record.id);
-
-            if (record.type === "header-confirmed") phase = "waiting-for-recovery";
+            if (record.type === "ready") ready.resolve(record.publication);
+            if (record.type === "styled") styled.resolve(record.publication);
+            if (record.type === "same-publication") same.resolve(record.publication);
+            if (record.type === "route-style") routeStyle.resolve(record.publication);
+            if (record.type === "removal") removal.resolve(record.message);
+            if (record.type === "current") current.resolve(record.publication);
+            if (record.type === "recovered") recovered.resolve(record.publication);
           },
         },
       );
@@ -275,45 +336,76 @@ test(
         Promise.race([promise, earlyExit, proxyFailure.promise, timeout]);
 
       phase = "waiting-for-browser";
-      await wait(ready.promise);
+      expect(await wait(ready.promise)).toStrictEqual(first.current);
       phase = "preparing-deletion";
-      await writeFile(join(routeA, "page.css"), ".a { color: rgb(50, 60, 70); }");
+      await writeFile(join(routeA, "page.css"), "#a { color: rgb(50, 60, 70); }");
       const styleRevision = await wait(nextObserver());
 
       expect(styleRevision.message?.type).toBe("style-revision");
+      const next = decodeDevelopmentStyleTransitionV5(styleRevision.id, connection);
+
+      if (!next) throw new Error("Missing route stylesheet publication");
+      expect(next.base).toStrictEqual(first.current);
+      expect(await wait(routeStyle.promise)).toStrictEqual(next.candidate);
+
+      phase = "applying-style";
+
+      await writeFile(join(routeB, "page.css"), "#b { color: rgb(10, 20, 30); }");
+      const color = await wait(nextObserver());
+
+      expect(color.message?.type).toBe("style-revision");
+      const updated = decodeDevelopmentStyleTransitionV5(color.id, connection);
+
+      if (!updated) throw new Error("The CSS frame lacks its own transition");
+      expect(updated.base).toStrictEqual(next.candidate);
+      expect(await wait(styled.promise)).toStrictEqual(updated.candidate);
+      phase = "same-publication-reconnect";
+      releaseStyle.resolve();
+      expect(await wait(same.promise)).toStrictEqual(updated.candidate);
+
       phase = "deleting";
       await rm(removed);
-      const [sentId, seenId] = await wait(Promise.all([forwarded.promise, removal.promise]));
-
-      expect(sentId.length).toBeGreaterThan(0);
-      expect(seenId).toBe(sentId);
+      const [sent, seen] = await wait(Promise.all([forwarded.promise, removal.promise]));
       const removedEvent = await wait(nextObserver());
-      const terminal = await wait(nextObserver());
 
-      expect(removedEvent.message?.type).toBe("source-removal");
-      expect(removedEvent.id).toBe(sentId);
-      expect(terminal.message === "reload" || terminal.message?.type === "style-revision").toBe(
-        true,
-      );
-      expect(terminal.id).toBe(sentId);
-      receipts.push({
-        type: "terminal",
-        id: terminal.id,
-        messageType:
-          typeof terminal.message === "string" ? terminal.message : terminal.message?.type,
-      });
-      phase = "waiting-for-reconnect-evidence";
+      expect(removedEvent.id).toBe("");
+      expect(removedEvent.message).toMatchObject({ type: "source-removal", reloadAll: false });
+      expect(removedEvent.message.routeIds).toHaveLength(1);
+      expect(removedEvent.message.routeIds[0]).toContain("a");
+      expect(seen).toStrictEqual(sent);
+      expect(sent).toStrictEqual(removedEvent.message);
+
+      const terminal = await wait(nextObserver());
+      const transition =
+        terminal.message?.type === "style-revision"
+          ? decodeDevelopmentStyleTransitionV5(terminal.id, connection)
+          : decodeDevelopmentAuthorityEventTextV5(JSON.stringify(terminal.message));
+
+      if (!transition || typeof transition === "string" || !("candidate" in transition))
+        throw new Error("Missing the publication after route removal");
+
+      if ("connection" in transition) expect(transition.connection).toBe(connection);
+      expect(transition.base).toStrictEqual(updated.candidate);
+      expect(transition.candidate.sequence).toBe(updated.candidate.sequence + 1);
+
+      phase = "recovering-missed-publication";
       release.resolve();
       const status = await Promise.race([spawned.exited, proxyFailure.promise, timeout]);
-      const [stdout, stderr] = await Promise.all([output, errors]);
+      const [stdout, stderr] = await Promise.race([Promise.all([output, errors]), timeout]);
 
       if (status !== 0) throw new Error("Browser exited " + status + "\n" + stdout + "\n" + stderr);
+      expect(await Promise.race([current.promise, timeout])).toStrictEqual(transition.candidate);
+      expect(await Promise.race([recovered.promise, timeout])).toStrictEqual(transition.candidate);
+      expect(proxyRequests).toBe(2);
+      expect(stream.cutReleased).toBe(true);
       expect(stdout.trim()).toBe("Deletion SSE reconnect recovery verified");
       expect(reports).toStrictEqual([]);
     } catch (error) {
+      failed = true;
       failure = error;
     } finally {
       if (timer) clearTimeout(timer);
+      releaseStyle.resolve();
       stream.cleanupStarted = true;
       release.resolve();
 
@@ -324,15 +416,15 @@ test(
       }
 
       try {
-        const results = await reconnectCleanup(
-          Promise.allSettled([
-            observer?.cancel(),
-            stream.upstream?.cancel(),
-            proxy?.stop(true),
-            child?.exited,
-          ]),
-          "streams and browser",
-        );
+        const closing = Promise.allSettled([
+          observer?.cancel(),
+          ...upstreamReaders.map((reader) => reader.cancel()),
+          proxy?.stop(true),
+          child?.exited,
+        ]);
+
+        control.abort();
+        const results = await reconnectCleanup(closing, "streams and browser");
 
         for (const result of results)
           if (result.status === "rejected") cleanupFailures.push(result.reason);
@@ -349,6 +441,9 @@ test(
       try {
         await reconnectCleanup(
           (async () => {
+            if (cleanupFailures.length)
+              throw new Error("Fixture retained after uncertain retirement");
+
             await unlinkFrameworkPackages(root);
             await rm(root, { recursive: true, force: true });
           })(),
@@ -359,7 +454,7 @@ test(
       }
     }
 
-    if (failure || cleanupFailures.length) {
+    if (failed || cleanupFailures.length) {
       let stdoutText = "";
       let stderr = "";
 
@@ -411,7 +506,7 @@ test(
 
       console.error("[reconnect-control] " + JSON.stringify(diagnostic));
       throw new AggregateError(
-        [failure, ...cleanupFailures].filter((error) => error !== undefined),
+        failed ? [failure, ...cleanupFailures] : cleanupFailures,
         "Reconnect phase " +
           phase +
           "; receipts " +

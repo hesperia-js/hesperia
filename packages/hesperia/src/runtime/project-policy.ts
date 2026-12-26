@@ -1,5 +1,5 @@
-import type { Component } from "./components.ts";
-import { type Owner, RenderFault } from "./owner.ts";
+import type { Component, RuntimeComponent } from "./components.ts";
+import { Owner, RenderFault, type RuntimeServices } from "./owner.ts";
 
 /** Resolved project fallback values for channel declarations. */
 export interface ChannelProjectDefaults {
@@ -26,7 +26,7 @@ const builtinProjectPolicy: CompiledProjectPolicy = Object.freeze({
   channelDefaults: builtinChannelDefaults,
 });
 const definitionPolicies = new WeakMap<Function, CompiledProjectPolicy>();
-const rootPolicies = new WeakMap<Owner, CompiledProjectPolicy>();
+const rootPolicies = new WeakMap<Owner<RuntimeServices>, CompiledProjectPolicy>();
 
 /**
  * @internal Resolve authored channel settings without reading accessor values.
@@ -64,7 +64,15 @@ export function snapshotChannelProjectDefaults(
 export function registerProjectPolicy<P>(
   definition: Component<P>,
   policy: CompiledProjectPolicy,
-): Component<P> {
+): Component<P>;
+export function registerProjectPolicy<P, Output>(
+  definition: RuntimeComponent<P, Output>,
+  policy: CompiledProjectPolicy,
+): RuntimeComponent<P, Output>;
+export function registerProjectPolicy<P, Output>(
+  definition: Component<P> | RuntimeComponent<P, Output>,
+  policy: CompiledProjectPolicy,
+): Component<P> | RuntimeComponent<P, Output> {
   if (typeof definition !== "function")
     throw new RenderFault(
       "project-policy-definition",
@@ -121,7 +129,7 @@ export function projectPolicyForDefinition(
 
 /** @internal Install one complete policy before authored component or scoped work runs. */
 export function installRootProjectPolicy(
-  root: Owner,
+  root: Owner<RuntimeServices>,
   definition: Function | undefined,
   policy?: CompiledProjectPolicy,
 ): void {
@@ -157,7 +165,7 @@ export function installRootProjectPolicy(
 }
 
 /** @internal Read the complete immutable policy from the owner's root, or built-ins. */
-export function projectPolicyFor(owner: Owner): CompiledProjectPolicy {
+export function projectPolicyFor(owner: Owner<RuntimeServices>): CompiledProjectPolicy {
   let root = owner;
 
   while (root.parent) root = root.parent;

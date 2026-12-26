@@ -18,11 +18,19 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
+      "development": {
+        "import": "./dist/development/index.js",
+        "default": "./dist/development/index.js"
+      },
       "import": "./dist/index.js",
       "default": "./dist/index.js"
     },
     "./client": {
       "types": "./dist/client.d.ts",
+      "development": {
+        "import": "./dist/development/client.js",
+        "default": "./dist/development/client.js"
+      },
       "import": "./dist/client.js",
       "default": "./dist/client.js"
     }

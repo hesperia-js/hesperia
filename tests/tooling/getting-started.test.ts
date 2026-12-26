@@ -40,7 +40,7 @@ test("getting-started files build and restore page head content with cached navi
 
     await writeFile(
       join(root, "hesperia.config.json"),
-      JSON.stringify(json.find((value) => "allowUnsafeHTML" in value)),
+      JSON.stringify(json.find((value) => "target" in value)),
     );
 
     try {

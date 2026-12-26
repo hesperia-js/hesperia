@@ -1,85 +1,124 @@
-import { afterPropagation, signal, subscribe } from "aeolia";
+import { afterPropagation, observeQueryCommits, signal, subscribe } from "aeolia";
 import { publishObservedQueryValue } from "aeolia/contract";
-import type { Graph, QueryStore, QueryStoreLifetime, Readable, WritableSignal } from "aeolia";
+import type {
+  Graph,
+  PassiveTransferClaim,
+  QueryCommitSnapshot,
+  QueryStore,
+  QueryStoreLifetime,
+} from "aeolia";
 import type { StandardSchemaV1 } from "@standard-schema/spec";
-import { registerOwnerResourceLifecycle, type Owner } from "../runtime/owner.ts";
-import { validateStandardSchema } from "../validation/standard-schema.ts";
-import { observationReporter, type DataBindingEnvironment } from "./environment.ts";
-import type { MappedObservation, RegisteredNativeQuery } from "./native-observation.ts";
+import { RenderFault, registerOwnerResourceLifecycle, type Owner } from "../runtime/owner.ts";
+import type {
+  MappedObservation,
+  NativeQuerySample,
+  RegisteredNativeQuery,
+} from "./native-observation.ts";
+import { requireOperationValue } from "../validation/operation.ts";
 import type { ObservationIssue } from "./types.ts";
+import {
+  acquirePhysicalNativeWork,
+  completePhysicalNativeWork,
+  failPhysicalNativeWork,
+  nativePromiseBrand,
+  recordPhysicalNativeWorkCleanupFailure,
+  retainPhysicalNativeWork,
+  type PhysicalNativeWork,
+} from "../runtime/retirement.ts";
+
+import { observationReporter, type DataBindingEnvironment } from "./environment.ts";
+import { mergeObservedFields } from "./observation-fields.ts";
+
+export interface ValidatedRawWatchSample {
+  readonly input: unknown;
+  readonly value: unknown;
+  readonly isCurrent: () => boolean;
+}
+
+interface RawWatch {
+  readonly outputRegistration?: RegisteredNativeQuery;
+  readonly validated: ReturnType<typeof signal<ValidatedRawWatchSample | undefined>>;
+  baseRevision?: ReturnType<typeof signal<number>>;
+  readonly registration: RegisteredNativeQuery;
+  readonly environment: Pick<DataBindingEnvironment, "application" | "security">;
+  readonly lifetime: QueryStoreLifetime;
+  readonly issue: ReturnType<typeof signal<ObservationIssue | undefined>>;
+  readonly diagnostic: (cause: unknown) => void;
+  resource?: Resource | undefined;
+}
+const rawWatches = new WeakMap<Graph, WeakMap<object, RawWatch>>();
 
 interface Membership {
   readonly owner: Owner;
   readonly guard: () => void;
-  active: boolean;
+  activity?: MembershipActivity | undefined;
   released: boolean;
 }
 
+interface MembershipActivity {
+  witness?: {
+    readonly activation: Activation;
+    readonly token: object;
+  };
+}
+
 interface NativeObservationOriginal {
-  state: "invoking" | "pending" | "settled" | "unobserved";
-  originalAssigned: boolean;
+  state: "invoking" | "pending" | "settled";
+  // Keep mapper, validator, or stop results alive until their original work settles.
   original?: unknown;
 }
 
 interface Activation {
-  readonly epoch: number;
+  providerBase?: { readonly value: unknown };
+  partialBase?: { readonly value: unknown };
   stopped: boolean;
   stopAssigned: boolean;
   stopCalled: boolean;
   stop?: () => void | Promise<void>;
+  physical?: PhysicalNativeWork;
 }
 
-interface RawObservationPublisher {
-  readonly identity: Readable<unknown>;
-  readonly lifetime: QueryStoreLifetime;
-  readonly application: DataBindingEnvironment["application"];
-  readonly security: DataBindingEnvironment["security"];
-  readonly issue: WritableSignal<ObservationIssue | undefined>;
-  readonly validated: WritableSignal<ValidatedObservation | undefined>;
-  readonly report: (cause: unknown) => void;
+export type QuerySampleState<T = CheckedQuerySample> =
+  | { readonly kind: "waiting" }
+  | { readonly kind: "settled"; readonly sample: T }
+  | { readonly kind: "failed"; readonly cause: unknown }
+  | { readonly kind: "closed" };
+
+export interface CheckedSampleWatch {
+  readonly read: () => QuerySampleState;
+  readonly release: () => void;
+  readonly retired: Promise<void>;
 }
+
+type ReadCheckedSample = (assertMember: () => void) => QuerySampleState;
 
 interface Resource {
+  sharedWriters?: Set<object>;
+  latestWriter?: object;
+  sampleState?: ReturnType<typeof signal<QuerySampleState<ReadCheckedSample>>>;
+  readonly raw: RawWatch;
+  processingDiagnostic?: number;
   readonly graph: Graph;
   readonly store: QueryStore<unknown, unknown>;
   readonly registration: RegisteredNativeQuery;
   readonly input: unknown;
   readonly version: number;
   members: Set<Membership>;
-  readonly raw: RawObservationPublisher;
   stopAuthority?: () => void;
   activation?: Activation;
   terminal: boolean;
   retired: boolean;
   sequence: number;
-  processingDiagnostic?: number;
-  epoch: number;
   readonly originals: Set<NativeObservationOriginal>;
   readonly cleanupFailures: unknown[];
   readonly closeCompletion: Promise<void>;
   readonly resolveClose: () => void;
   readonly rejectClose: (cause: unknown) => void;
+  readonly propagateFailures: boolean;
   closeSettled: boolean;
   retireInProgress: boolean;
 }
 
-/** Keep the issue across Watch restarts within one live query context. @internal */
-export type ObservationIssueTable = WeakMap<
-  Readable<unknown>,
-  {
-    readonly registration: RegisteredNativeQuery;
-    readonly lifetime: QueryStoreLifetime;
-    readonly issue: WritableSignal<ObservationIssue | undefined>;
-  }
->;
-
-interface ValidatedObservation {
-  readonly input: unknown;
-  readonly value: unknown;
-  readonly isCurrent: () => boolean;
-}
-
-const rawResources = new WeakMap<Graph, WeakMap<Readable<unknown>, Resource>>();
 const nativePromiseThen = Promise.prototype.then;
 const nativeApply = Reflect.apply;
 
@@ -89,7 +128,8 @@ function createObservationResource(
   registration: RegisteredNativeQuery,
   input: unknown,
   version: number,
-  raw: RawObservationPublisher,
+  raw: RawWatch,
+  propagateFailures: boolean,
 ): Resource {
   let resolveClose!: () => void;
   let rejectClose!: (cause: unknown) => void;
@@ -111,12 +151,12 @@ function createObservationResource(
     terminal: false,
     retired: false,
     sequence: 0,
-    epoch: 0,
     originals: new Set(),
     cleanupFailures: [],
     closeCompletion,
     resolveClose,
     rejectClose,
+    propagateFailures,
     closeSettled: false,
     retireInProgress: false,
   };
@@ -133,8 +173,9 @@ function finishResourceClose(resource: Resource): void {
 
   resource.closeSettled = true;
 
-  if (resource.cleanupFailures.length === 1) resource.rejectClose(resource.cleanupFailures[0]);
-  else if (resource.cleanupFailures.length > 1)
+  if (resource.propagateFailures && resource.cleanupFailures.length === 1)
+    resource.rejectClose(resource.cleanupFailures[0]);
+  else if (resource.propagateFailures && resource.cleanupFailures.length > 1)
     resource.rejectClose(
       new AggregateError(resource.cleanupFailures, "Native query observation retirement failed"),
     );
@@ -144,7 +185,6 @@ function finishResourceClose(resource: Resource): void {
 function reserveObservationOriginal(resource: Resource): NativeObservationOriginal {
   const original: NativeObservationOriginal = {
     state: "invoking",
-    originalAssigned: false,
   };
 
   resource.originals.add(original);
@@ -156,7 +196,7 @@ function completeObservationOriginal(
   resource: Resource,
   original: NativeObservationOriginal,
 ): void {
-  if (original.state === "settled" || original.state === "unobserved") return;
+  if (original.state === "settled") return;
 
   original.state = "settled";
   resource.originals.delete(original);
@@ -172,44 +212,10 @@ function failObservationOriginal(
 
   original.state = "settled";
 
-  resource.cleanupFailures.push(reason);
+  if (resource.propagateFailures) resource.cleanupFailures.push(reason);
 
   resource.originals.delete(original);
   finishResourceClose(resource);
-}
-
-function failUnobservedOriginal(
-  resource: Resource,
-  original: NativeObservationOriginal,
-  cause: unknown,
-): void {
-  if (original.state === "settled" || original.state === "unobserved") return;
-
-  original.state = "unobserved";
-  const failure = Object.assign(
-    new Error("Native observation retirement is incomplete", { cause }),
-    {
-      incomplete: true,
-      original: original.original,
-    },
-  );
-
-  resource.cleanupFailures.push(failure);
-  resource.originals.delete(original);
-  finishResourceClose(resource);
-}
-
-function observeValidationOriginal(resource: Resource, original: NativeObservationOriginal): void {
-  original.state = "pending";
-
-  try {
-    nativeApply(nativePromiseThen, original.original, [
-      () => completeObservationOriginal(resource, original),
-      () => completeObservationOriginal(resource, original),
-    ]);
-  } catch (cause) {
-    failUnobservedOriginal(resource, original, cause);
-  }
 }
 
 function observeAdoptedOriginal(
@@ -219,7 +225,6 @@ function observeAdoptedOriginal(
   completion: Promise<unknown>,
 ): void {
   original.original = raw;
-  original.originalAssigned = true;
   original.state = "pending";
 
   try {
@@ -240,7 +245,22 @@ function observeStopOriginal(
   raw: unknown,
 ): void {
   original.original = raw;
-  original.originalAssigned = true;
+
+  const promiseBrand = nativePromiseBrand;
+
+  if (promiseBrand !== undefined && !promiseBrand(raw)) {
+    if (resource.propagateFailures)
+      failObservationOriginal(
+        resource,
+        original,
+        new TypeError(
+          "A native query stop must return its actual native Promise or a synchronous value",
+        ),
+      );
+    else completeObservationOriginal(resource, original);
+
+    return;
+  }
 
   original.state = "pending";
 
@@ -248,7 +268,10 @@ function observeStopOriginal(
   try {
     nativeApply(nativePromiseThen, raw, [
       () => completeObservationOriginal(resource, original),
-      (reason: unknown) => failObservationOriginal(resource, original, reason),
+      (reason: unknown) =>
+        resource.propagateFailures
+          ? failObservationOriginal(resource, original, reason)
+          : completeObservationOriginal(resource, original),
     ]);
   } catch (reason) {
     failObservationOriginal(resource, original, reason);
@@ -258,16 +281,14 @@ function observeStopOriginal(
 function issueOf(resource: Resource): ObservationIssue | undefined {
   const { lifetime } = resource.raw;
 
-  return lifetime.active.get() && lifetime.isCurrent() && !resource.retired
-    ? resource.raw.issue.get()
-    : undefined;
+  return lifetime.active.get() && lifetime.isCurrent() ? resource.raw.issue.get() : undefined;
 }
 
 function report(resource: Resource, cause: unknown): void {
   try {
-    resource.raw.report(cause);
+    resource.raw.diagnostic(cause);
   } catch {
-    // A diagnostic failure must not replace the original issue.
+    // Native continuation reporting owns hook failures.
   }
 }
 
@@ -280,7 +301,17 @@ function stopActivation(resource: Resource): void {
   resource.activation = undefined;
   resource.sequence++;
 
-  releaseStop(resource, activation);
+  try {
+    releaseStop(resource, activation);
+  } finally {
+    if (resource.sampleState && !resource.activation && !resource.retired && !resource.terminal) {
+      try {
+        resource.sampleState.set({ kind: "waiting" });
+      } catch (cause) {
+        report(resource, cause);
+      }
+    }
+  }
 }
 
 function releaseStop(resource: Resource, activation: Activation): void {
@@ -293,14 +324,17 @@ function releaseStop(resource: Resource, activation: Activation): void {
     const cleanup = activation.stop?.();
 
     original.original = cleanup;
-    original.originalAssigned = true;
 
     if (cleanup === null || (typeof cleanup !== "object" && typeof cleanup !== "function")) {
+      completePhysicalNativeWork(activation.physical);
       completeObservationOriginal(resource, original);
     } else {
+      retainPhysicalNativeWork(activation.physical, cleanup, (cause) => report(resource, cause));
       observeStopOriginal(resource, original, cleanup);
     }
   } catch (cause) {
+    recordPhysicalNativeWorkCleanupFailure(activation.physical, cause);
+    completePhysicalNativeWork(activation.physical);
     failObservationOriginal(resource, original, cause);
 
     report(resource, cause);
@@ -315,9 +349,7 @@ function retire(resource: Resource): void {
 
   stopActivation(resource);
 
-  const table = rawResources.get(resource.graph);
-
-  if (table?.get(resource.raw.identity) === resource) table.delete(resource.raw.identity);
+  if (resource.raw.resource === resource) resource.raw.resource = undefined;
 
   const stopAuthority = resource.stopAuthority;
 
@@ -327,47 +359,64 @@ function retire(resource: Resource): void {
     stopAuthority?.();
   } catch (cause) {
     report(resource, cause);
-    resource.cleanupFailures.push(cause);
   }
 
   resource.retireInProgress = false;
   finishResourceClose(resource);
+
+  if (resource.sampleState) {
+    try {
+      resource.sampleState.set({ kind: "closed" });
+    } catch (cause) {
+      report(resource, cause);
+    }
+  }
 }
 
 function publisherCurrent(resource: Resource): boolean {
   return resource.raw.lifetime.isCurrent();
 }
 
+function currentActivation(resource: Resource, activation: Activation, sequence: number): boolean {
+  return (
+    !resource.retired &&
+    !resource.terminal &&
+    resource.activation === activation &&
+    !activation.stopped &&
+    sequence === resource.sequence &&
+    resource.version === resource.graph.resetVersion.get() &&
+    publisherCurrent(resource)
+  );
+}
+
+function currentMember(resource: Resource, member: Membership): boolean {
+  return (
+    resource.members.has(member) &&
+    member.activity !== undefined &&
+    !member.released &&
+    member.owner.isCommitted()
+  );
+}
+
 function eligible(resource: Resource, activation: Activation, sequence: number): boolean {
-  if (
-    resource.retired ||
-    resource.terminal ||
-    resource.activation !== activation ||
-    activation.stopped ||
-    sequence !== resource.sequence ||
-    resource.version !== resource.graph.resetVersion.get() ||
-    !publisherCurrent(resource)
-  )
-    return false;
+  if (!currentActivation(resource, activation, sequence)) return false;
 
   for (const member of resource.members) {
-    if (!member.active || member.released || !member.owner.isCommitted()) continue;
+    const activity = member.activity;
+
+    if (!currentMember(resource, member)) continue;
 
     try {
       member.guard();
-
-      return (
-        !resource.retired &&
-        !resource.terminal &&
-        resource.activation === activation &&
-        !activation.stopped &&
-        sequence === resource.sequence &&
-        resource.version === resource.graph.resetVersion.get() &&
-        publisherCurrent(resource)
-      );
     } catch {
+      if (!currentActivation(resource, activation, sequence)) return false;
+
       // Another compatible owner may still authorize this shared activation.
+      continue;
     }
+
+    if (!currentActivation(resource, activation, sequence)) return false;
+    if (member.activity === activity && currentMember(resource, member)) return true;
   }
 
   return false;
@@ -389,8 +438,9 @@ function scheduleRawPublication(
         report(resource, failure);
       }
     });
-  } catch (failure) {
-    report(resource, failure);
+  } catch (deliveryFailure) {
+    // The outer propagation can fail after the batch has already committed.
+    report(resource, deliveryFailure);
   }
 }
 
@@ -400,13 +450,15 @@ function rejectProcessing(
   sequence: number,
   phase: "mapping" | "validation",
   cause: unknown,
+  retry?: () => boolean,
 ): void {
   if (!eligible(resource, activation, sequence)) return;
 
   const issue = Object.freeze({ kind: "processing", phase, cause } as const);
 
   scheduleRawPublication(resource, activation, sequence, () => {
-    if (resource.processingDiagnostic === sequence) return;
+    if (resource.processingDiagnostic === sequence || retry?.()) return;
+
     resource.processingDiagnostic = sequence;
 
     try {
@@ -417,43 +469,161 @@ function rejectProcessing(
   });
 }
 
+// A displayed Store can include predictions. Only the original committed
+// snapshot is eligible to contribute independent fields to a cache write.
+function committedSnapshot(resource: Resource): QueryCommitSnapshot<unknown> | undefined {
+  let observed: QueryCommitSnapshot<unknown> | undefined;
+  const stop = observeQueryCommits(resource.store, (snapshot) => {
+    observed = snapshot;
+  });
+
+  stop();
+
+  return observed;
+}
+
+interface WatchCandidate {
+  readonly base: QueryCommitSnapshot<unknown>;
+  readonly value: unknown;
+}
+
 function validateCandidate(
   resource: Resource,
   activation: Activation,
   sequence: number,
   mapped: MappedObservation,
+  pending?: WatchCandidate,
 ): void {
   if (!eligible(resource, activation, sequence)) return;
-  if (mapped.kind === "incomplete") return;
 
-  const candidate = mapped.value;
-  const schema = resource.registration.profile.output;
-  const publish = (validated?: { readonly value: unknown }): void => {
-    scheduleRawPublication(resource, activation, sequence, () => {
-      const current = () => eligible(resource, activation, sequence);
-      const publication = publishObservedQueryValue(resource.store, candidate, current);
+  if (mapped.kind === "incomplete") {
+    // The first mutation may fill the missing field. Keep the other cache
+    // fields for comparison only, without publishing an incomplete result.
+    if (!activation.providerBase && mapped.partial !== undefined)
+      activation.partialBase = { value: mapped.partial };
 
-      if (!publication || !current() || !publication.isLatestWrite()) return;
+    const revision = resource.raw.baseRevision;
 
-      const { raw } = resource;
-
-      if (validated && publication.isCurrent())
-        raw.validated.set({
-          input: candidate,
-          value: validated.value,
-          isCurrent: publication.isCurrent,
-        });
-
-      if (raw.issue.peek() !== undefined) raw.issue.set(undefined);
-    });
-  };
-
-  if (schema === undefined) {
-    publish();
+    if (revision)
+      scheduleRawPublication(resource, activation, sequence, () =>
+        revision.set(revision.peek() + 1),
+      );
 
     return;
   }
 
+  const previous =
+    activation.providerBase ?? (mapped.confirmedPaths?.length ? activation.partialBase : undefined);
+  const shared = pending !== undefined || !!resource.sharedWriters?.size;
+  const writer = resource.latestWriter;
+  const checked = resource.registration.observation?.watchSamples;
+  const base = pending?.base ?? (checked ? committedSnapshot(resource) : undefined);
+
+  if (checked && !base) return;
+
+  const confirmedValue = () =>
+    previous && base?.hasValue
+      ? mergeObservedFields(
+          previous.value,
+          mapped.value,
+          base.value,
+          "provider",
+          mapped.confirmedPaths,
+        )
+      : mapped.value;
+  const candidate = pending ? pending.value : shared ? confirmedValue() : mapped.value;
+  const sameBase = (): boolean => {
+    if (!shared) return writer === resource.latestWriter;
+    if (!base) return false;
+
+    const live = committedSnapshot(resource);
+
+    return (
+      !!live &&
+      live.hasValue === base.hasValue &&
+      (!live.hasValue || (base.hasValue && Object.is(live.value, base.value)))
+    );
+  };
+  const revalidate = (): void => {
+    if (!base || !eligible(resource, activation, sequence)) return;
+
+    const live = committedSnapshot(resource);
+
+    if (!live) return;
+
+    // A later edit can arrive while the schema is pending. Apply that edit
+    // over the candidate and validate the resulting value before publication.
+    const confirmed = shared ? candidate : confirmedValue();
+    let value = confirmed;
+
+    if (live.hasValue)
+      value = base.hasValue
+        ? mergeObservedFields(base.value, confirmed, live.value, "store")
+        : live.value;
+
+    validateCandidate(resource, activation, sequence, mapped, { base: live, value });
+  };
+  const publish = (value: unknown, validated?: { readonly value: unknown }): void => {
+    if (!eligible(resource, activation, sequence)) return;
+
+    const raw = resource.raw;
+
+    scheduleRawPublication(resource, activation, sequence, () => {
+      // Writes in this after-propagation callback reach observers in the next pass together.
+      const current = (): boolean => eligible(resource, activation, sequence);
+      const publication = publishObservedQueryValue(
+        resource.store,
+        value,
+        () => current() && sameBase(),
+      );
+
+      if (!publication) {
+        if (current() && !sameBase()) revalidate();
+
+        return;
+      }
+
+      if (current() && publication.isLatestWrite()) {
+        if (resource.registration.observation?.watchSamples) {
+          activation.providerBase = { value: mapped.value };
+          delete activation.partialBase;
+        }
+
+        raw.issue.set(undefined);
+
+        if (validated && publication.isCurrent())
+          raw.validated.set({
+            input: value,
+            value: validated.value,
+            isCurrent: publication.isCurrent,
+          });
+
+        const revision = raw.baseRevision;
+
+        if (revision) revision.set(revision.peek() + 1);
+      }
+    });
+  };
+
+  const validateOutput =
+    resource.raw.outputRegistration?.validateOutput ?? resource.registration.validateOutput;
+
+  if (!eligible(resource, activation, sequence)) return;
+
+  if (validateOutput === undefined) {
+    publish(candidate);
+
+    return;
+  }
+
+  const reject = (cause: unknown): void =>
+    rejectProcessing(resource, activation, sequence, "validation", cause, () => {
+      if (sameBase()) return false;
+
+      revalidate();
+
+      return true;
+    });
   const accept = (settled: StandardSchemaV1.Result<unknown>): void => {
     if (!eligible(resource, activation, sequence)) return;
 
@@ -462,40 +632,40 @@ function validateCandidate(
 
       if (!eligible(resource, activation, sequence)) return;
 
-      if (issues === undefined) publish({ value: settled.value });
-      else {
+      if (issues !== undefined) {
         const issue = Object.freeze({ kind: "schema", issues } as const);
 
-        scheduleRawPublication(resource, activation, sequence, () => resource.raw.issue.set(issue));
-      }
+        scheduleRawPublication(resource, activation, sequence, () => {
+          if (sameBase()) resource.raw.issue.set(issue);
+          else revalidate();
+        });
+      } else publish(candidate, { value: settled.value });
     } catch (cause) {
-      rejectProcessing(resource, activation, sequence, "validation", cause);
+      reject(cause);
     }
   };
 
+  const physical = acquirePhysicalNativeWork(resource.graph);
   const original = reserveObservationOriginal(resource);
   let returned: { readonly value: unknown } | undefined;
   let assigned = false;
 
   try {
-    const result = validateStandardSchema(schema, candidate);
+    const result = validateOutput(candidate);
 
     returned = { value: result };
     original.original = result;
-    original.originalAssigned = true;
 
     if (isPromiseLike(result)) {
-      observeValidationOriginal(resource, original);
+      retainPhysicalNativeWork(physical, result);
       const completion = Promise.resolve(result);
-      const processed = completion.then(accept, (cause: unknown) =>
-        rejectProcessing(resource, activation, sequence, "validation", cause),
-      );
+      const processed = completion.then(accept, reject);
       const settled = processed.catch((cause: unknown) => report(resource, cause));
-      const continuation = reserveObservationOriginal(resource);
 
-      observeAdoptedOriginal(resource, continuation, settled, settled);
+      observeAdoptedOriginal(resource, original, result, settled);
       assigned = true;
     } else {
+      completePhysicalNativeWork(physical);
       completeObservationOriginal(resource, original);
       assigned = true;
 
@@ -503,14 +673,16 @@ function validateCandidate(
     }
   } catch (cause) {
     if (!assigned) {
-      if (returned && original.state !== "pending") {
-        failUnobservedOriginal(resource, original, cause);
-      } else if (!returned) {
+      if (returned) {
+        retainPhysicalNativeWork(physical, returned.value);
+        failObservationOriginal(resource, original, cause);
+      } else {
+        completePhysicalNativeWork(physical);
         completeObservationOriginal(resource, original);
       }
     }
 
-    rejectProcessing(resource, activation, sequence, "validation", cause);
+    reject(cause);
   }
 }
 
@@ -521,6 +693,7 @@ function notify(resource: Resource, activation: Activation, event: unknown): voi
 
   if (!eligible(resource, activation, sequence)) return;
 
+  const physical = acquirePhysicalNativeWork(resource.graph);
   const original = reserveObservationOriginal(resource);
   let returned: { readonly value: unknown } | undefined;
   let assigned = false;
@@ -530,7 +703,6 @@ function notify(resource: Resource, activation: Activation, event: unknown): voi
 
     returned = { value: mapped };
     original.original = mapped;
-    original.originalAssigned = true;
     const accept = (candidate: MappedObservation): void => {
       try {
         validateCandidate(resource, activation, sequence, candidate);
@@ -540,6 +712,7 @@ function notify(resource: Resource, activation: Activation, event: unknown): voi
     };
 
     if (isPromiseLike(mapped)) {
+      retainPhysicalNativeWork(physical, mapped);
       const completion = Promise.resolve(mapped);
       const processed = completion.then(accept, (cause: unknown) =>
         rejectProcessing(resource, activation, sequence, "mapping", cause),
@@ -549,6 +722,7 @@ function notify(resource: Resource, activation: Activation, event: unknown): voi
       observeAdoptedOriginal(resource, original, mapped, settled);
       assigned = true;
     } else {
+      completePhysicalNativeWork(physical);
       completeObservationOriginal(resource, original);
       assigned = true;
 
@@ -557,8 +731,10 @@ function notify(resource: Resource, activation: Activation, event: unknown): voi
   } catch (cause) {
     if (!assigned) {
       if (returned) {
-        failUnobservedOriginal(resource, original, cause);
+        retainPhysicalNativeWork(physical, returned.value);
+        failObservationOriginal(resource, original, cause);
       } else {
+        completePhysicalNativeWork(physical);
         completeObservationOriginal(resource, original);
       }
     }
@@ -581,6 +757,13 @@ function terminate(resource: Resource, cause: unknown): void {
   resource.terminal = true;
 
   stopActivation(resource);
+
+  try {
+    resource.sampleState?.set({ kind: "failed", cause });
+  } catch (deliveryFailure) {
+    report(resource, deliveryFailure);
+  }
+
   report(resource, cause);
 }
 
@@ -588,7 +771,6 @@ function activate(resource: Resource): void {
   if (resource.activation || resource.terminal || resource.retired) return;
 
   const activation: Activation = {
-    epoch: ++resource.epoch,
     stopped: false,
     stopAssigned: false,
     stopCalled: false,
@@ -602,24 +784,33 @@ function activate(resource: Resource): void {
     return;
   }
 
+  const physical = acquirePhysicalNativeWork(resource.graph, true);
+
+  activation.physical = physical;
   const startOriginal = reserveObservationOriginal(resource);
 
   try {
-    const stop = resource.registration.observation!.start(resource.input, {
-      notify: (event) => {
-        try {
-          notify(resource, activation, event);
-        } catch (cause) {
-          report(resource, cause);
-        }
-      },
-      terminate: (cause) => {
-        if (resource.activation === activation && !activation.stopped) terminate(resource, cause);
-      },
-    });
+    const observation = resource.registration.observation!;
+    const end = (cause: unknown): void => {
+      if (resource.activation === activation && !activation.stopped) terminate(resource, cause);
+    };
+    const stop = resource.sampleState
+      ? observation.watchSamples!(resource.input, {
+          notify: (read) => refreshCheckedSample(resource, activation, read),
+          terminate: end,
+        })
+      : observation.start(resource.input, {
+          notify: (event) => {
+            try {
+              notify(resource, activation, event);
+            } catch (cause) {
+              report(resource, cause);
+            }
+          },
+          terminate: end,
+        });
 
     startOriginal.original = stop;
-    startOriginal.originalAssigned = true;
 
     if (typeof stop !== "function")
       throw new TypeError("A native query watch must return its stop function");
@@ -630,10 +821,225 @@ function activate(resource: Resource): void {
     releaseStop(resource, activation);
     completeObservationOriginal(resource, startOriginal);
   } catch (cause) {
+    failPhysicalNativeWork(activation.physical, cause);
     failObservationOriginal(resource, startOriginal, cause);
 
     if (resource.activation === activation && !activation.stopped) terminate(resource, cause);
   }
+}
+
+export interface PreparedPassiveQueryObservationPublication {
+  recheck(): void;
+  publish(): void;
+  discard(): void;
+}
+
+export interface PassiveQueryObservationCohort {
+  readonly owner: Owner;
+}
+
+type PassiveObservationCohortState = "open" | "composed" | "published" | "discarded";
+
+interface PassiveObservationCohortRecord {
+  readonly owner: Owner;
+  state: PassiveObservationCohortState;
+  readonly pendingCleanup: Set<() => void>;
+}
+
+const passiveObservationCohortRecords = new WeakMap<
+  PassiveQueryObservationCohort,
+  PassiveObservationCohortRecord
+>();
+
+/** Create one explicit Data observation cohort for one receiver candidate. @internal */
+export function createPassiveQueryObservationCohort(owner: Owner): PassiveQueryObservationCohort {
+  owner.assertActive();
+
+  const cohort: PassiveQueryObservationCohort = Object.freeze({ owner });
+
+  passiveObservationCohortRecords.set(cohort, {
+    owner,
+    state: "open",
+    pendingCleanup: new Set(),
+  });
+
+  return cohort;
+}
+
+/** Check an explicit candidate cohort before creating any native passive claim. @internal */
+export function assertPassiveQueryObservationCohort(
+  cohort: PassiveQueryObservationCohort,
+  owner: Owner,
+): void {
+  owner.assertActive();
+
+  const record = passiveObservationCohortRecords.get(cohort);
+
+  if (record === undefined || record.state !== "open" || record.owner.context !== owner.context)
+    throw new RenderFault(
+      "query-environment-expired",
+      "The passive observation cohort is unavailable to this Data Owner",
+    );
+}
+
+/** Permit final source rechecks before native seal, including after local composition. @internal */
+export function assertPendingRawWatchCohort(
+  cohort: PassiveQueryObservationCohort,
+  owner: Owner,
+): void {
+  const record = passiveObservationCohortRecords.get(cohort);
+
+  if (
+    !record ||
+    record.owner.context !== owner.context ||
+    (record.state !== "open" && record.state !== "composed")
+  )
+    throw new RenderFault("query-environment-expired", "Expected a pending receiver Watch cohort");
+}
+
+type RawWatchNotifications = NonNullable<
+  ReturnType<ReturnType<typeof import("aeolia").prepareRequiredTransferAdoption>["seal"]>
+>["notifications"];
+
+const rawWatchDeliveries = new WeakMap<
+  PassiveQueryObservationCohort,
+  "waiting" | "delivering" | "returned"
+>();
+
+/** Bind the actual sealed adoption's notification object for a cohort that has raw memberships. @internal */
+export function bindRawWatchNotificationDelivery(
+  cohort: PassiveQueryObservationCohort,
+  notifications: RawWatchNotifications,
+): () => void {
+  const record = passiveObservationCohortRecords.get(cohort);
+
+  if (!record || record.state !== "composed" || rawWatchDeliveries.has(cohort))
+    throw new TypeError("Expected one sealed notification delivery for this raw Watch cohort");
+
+  const deliver = notifications.deliver;
+
+  if (typeof deliver !== "function")
+    throw new TypeError("A sealed native notification must have its delivery method");
+
+  rawWatchDeliveries.set(cohort, "waiting");
+  return () => {
+    if (record.state !== "published" || rawWatchDeliveries.get(cohort) !== "waiting")
+      throw new TypeError("Raw Watch notification delivery is out of order");
+
+    rawWatchDeliveries.set(cohort, "delivering");
+
+    try {
+      Reflect.apply(deliver, notifications, []);
+    } finally {
+      // Host attempts activation after a delivery error; each Store still needs its own native delivery.
+      rawWatchDeliveries.set(cohort, "returned");
+    }
+  };
+}
+
+/** Require both local publication and the exit of the exact Host notification call. @internal */
+export function assertRawWatchDeliveryReturned(
+  cohort: PassiveQueryObservationCohort,
+  owner: Owner,
+): void {
+  assertPublishedRawWatchCohort(cohort, owner);
+
+  if (rawWatchDeliveries.get(cohort) !== "returned")
+    throw new RenderFault(
+      "query-environment-expired",
+      "The raw Watch notification delivery has not returned",
+    );
+}
+
+/** Check the Host's local cohort publication before admitting raw Watch activation. @internal */
+export function assertPublishedRawWatchCohort(
+  cohort: PassiveQueryObservationCohort,
+  owner: Owner,
+): void {
+  const record = passiveObservationCohortRecords.get(cohort);
+
+  if (!record || record.owner.context !== owner.context || record.state !== "published")
+    throw new RenderFault(
+      "query-environment-expired",
+      "Expected the published receiver Watch cohort",
+    );
+}
+
+/** Retain actual Data claim cleanup before passive native preparation can call out. @internal */
+export function retainPassiveQueryObservationCleanup(
+  cohort: PassiveQueryObservationCohort,
+  owner: Owner,
+  discard: () => void,
+): void {
+  assertPassiveQueryObservationCohort(cohort, owner);
+
+  const record = passiveObservationCohortRecords.get(cohort)!;
+
+  record.pendingCleanup.add(discard);
+}
+
+/** Discard every pending participant for one failed receiver candidate. @internal */
+export function discardPassiveQueryObservationCohort(cohort: PassiveQueryObservationCohort): void {
+  const record = passiveObservationCohortRecords.get(cohort);
+
+  if (record === undefined)
+    throw new TypeError("Passive observation cleanup requires its actual Data cohort");
+
+  if (record.state === "published" || record.state === "discarded") return;
+
+  record.state = "discarded";
+  const failures: unknown[] = [];
+
+  for (const cleanup of record.pendingCleanup) {
+    try {
+      cleanup();
+    } catch (cause) {
+      failures.push(cause);
+    }
+  }
+
+  record.pendingCleanup.clear();
+
+  if (failures.length === 1) throw failures[0];
+
+  if (failures.length > 1)
+    throw new AggregateError(failures, "Passive observation cohort cleanup failed", {
+      cause: failures[0],
+    });
+}
+
+/** Seal the local cohort before binding or delivering the native adoption notifications. @internal */
+export function composePassiveQueryObservationPublication(
+  cohort: PassiveQueryObservationCohort,
+): PreparedPassiveQueryObservationPublication {
+  const record = passiveObservationCohortRecords.get(cohort);
+
+  if (record === undefined || record.state !== "open")
+    throw new TypeError("Passive observation composition requires one open actual Data cohort");
+
+  record.owner.assertActive();
+  record.state = "composed";
+
+  return Object.freeze({
+    recheck(): void {
+      record.owner.assertActive();
+
+      if (record.state !== "composed")
+        throw new RenderFault(
+          "query-environment-expired",
+          "The composed passive observation publication is no longer pending",
+        );
+    },
+    publish(): void {
+      if (record.state !== "composed") return;
+
+      record.state = "published";
+      record.pendingCleanup.clear();
+    },
+    discard(): void {
+      discardPassiveQueryObservationCohort(cohort);
+    },
+  });
 }
 
 interface PreparedMembershipOperations {
@@ -642,23 +1048,22 @@ interface PreparedMembershipOperations {
   readonly release: () => void;
   readonly resume: () => void;
   setUnregister(unregister: () => void): void;
-  setResource(resource: Resource): void;
 }
 
 function prepareMembershipOperations(
-  resource: Resource,
+  current: Resource,
   owner: Owner,
   guard: () => void,
   signals: readonly AbortSignal[],
+  onRelease?: () => void,
+  membership: Membership = { owner, guard, released: false },
 ): PreparedMembershipOperations {
-  let current = resource;
-  const membership: Membership = { owner, guard, active: false, released: false };
   let unregister: (() => void) | undefined;
 
   const pause = (): void => {
-    membership.active = false;
+    membership.activity = undefined;
 
-    if (![...current.members].some((member) => member.active && !member.released))
+    if (![...current.members].some((member) => member.activity !== undefined && !member.released))
       stopActivation(current);
   };
 
@@ -666,6 +1071,7 @@ function prepareMembershipOperations(
     if (membership.released) return;
 
     membership.released = true;
+    onRelease?.();
     pause();
 
     try {
@@ -695,9 +1101,15 @@ function prepareMembershipOperations(
 
     guard();
 
-    if (!owner.isCommitted()) return;
+    if (
+      membership.released ||
+      current.retired ||
+      !current.members.has(membership) ||
+      !owner.isCommitted()
+    )
+      return;
 
-    membership.active = true;
+    membership.activity ??= {};
     activate(current);
 
     if (membership.released || current.retired) return;
@@ -716,9 +1128,6 @@ function prepareMembershipOperations(
     resume,
     setUnregister(next): void {
       unregister = next;
-    },
-    setResource(next): void {
-      current = next;
     },
   };
 }
@@ -786,125 +1195,584 @@ function installMembership(
     throw new TypeError("The query observation membership ended during acquisition");
 }
 
-/** Attach a registered observation to the actual raw Store returned to an Owner. @internal */
-export function joinRawQueryObservation(
-  owner: Owner,
-  graph: Graph,
-  store: QueryStore<unknown, unknown>,
-  lifetime: QueryStoreLifetime,
-  registration: RegisteredNativeQuery,
-  input: unknown,
-  environment: DataBindingEnvironment,
-  issues: ObservationIssueTable,
-  guard: () => void,
-  signals: readonly AbortSignal[],
-  trackRetirement: (completion: Promise<void>) => void,
-): ObservationMembership {
-  guard();
-
-  if (!registration.observation || store.graph !== graph.id)
-    throw new TypeError("Expected a registered Watch on its own Graph");
-
-  if (!lifetime.isCurrent()) throw new TypeError("The raw Watch Store has retired");
-
-  const identity = graph.at(store.key).value;
-
-  guard();
-  if (!lifetime.isCurrent()) throw new TypeError("The raw Watch Store changed during acquisition");
-  let table = rawResources.get(graph);
-
-  if (table === undefined) {
-    table = new WeakMap();
-    rawResources.set(graph, table);
-  }
-
-  let resource = table.get(identity);
-
-  if (resource && !publisherCurrent(resource)) {
-    retire(resource);
-    guard();
-    if (!lifetime.isCurrent()) throw new TypeError("The raw Watch Store changed during retirement");
-    resource = table.get(identity);
-  }
-
-  if (
-    resource &&
-    (resource.retired ||
-      !publisherCurrent(resource) ||
-      resource.registration !== registration ||
-      resource.raw.issue !== issues.get(identity)?.issue ||
-      resource.raw.application !== environment.application ||
-      resource.raw.security !== environment.security)
-  )
-    throw new TypeError("The raw Store already has an incompatible observation resource");
-
-  if (!resource) {
-    const report = observationReporter(environment.application);
-    const prior = issues.get(identity);
-    const issue =
-      prior?.registration === registration && prior.lifetime.isCurrent()
-        ? prior.issue
-        : signal<ObservationIssue | undefined>(undefined);
-
-    resource = createObservationResource(
-      graph,
-      store,
-      registration,
-      input,
-      graph.resetVersion.peek(),
-      {
-        identity,
-        lifetime,
-        application: environment.application,
-        security: environment.security,
-        issue,
-        validated: signal<ValidatedObservation | undefined>(undefined),
-        report,
-      },
-    );
-    issues.set(identity, { registration, lifetime, issue });
-    table.set(identity, resource);
-  }
-
-  trackRetirement(resource.closeCompletion);
-  return joinObservationResource(resource, owner, guard, signals);
-}
-
-interface ObservationMembership {
-  readonly issue: () => ObservationIssue | undefined;
-  readonly validatedValue: (input: unknown) => ValidatedObservation | undefined;
-  readonly release: () => void;
-}
-
-function joinObservationResource(
-  resource: Resource,
+function joinLiveMembership(
+  current: Resource,
   owner: Owner,
   guard: () => void,
   signals: readonly AbortSignal[],
-): ObservationMembership {
-  const prepared = prepareMembershipOperations(resource, owner, guard, signals);
-  const nextMembers = new Set(resource.members);
+  onRelease?: () => void,
+  membership?: Membership,
+) {
+  const prepared = prepareMembershipOperations(
+    current,
+    owner,
+    guard,
+    signals,
+    onRelease,
+    membership,
+  );
+  const nextMembers = new Set(current.members);
 
   nextMembers.add(prepared.membership);
-  resource.members = nextMembers;
+  current.members = nextMembers;
 
   try {
-    installMembership(resource, prepared, signals);
+    installMembership(current, prepared, signals);
+
     return {
-      issue: () => issueOf(resource),
-      validatedValue(input) {
-        if (prepared.membership.released || resource.retired || !publisherCurrent(resource))
+      issue: () => issueOf(current),
+      release: prepared.release,
+      activeEpoch(): object | undefined {
+        const { membership } = prepared;
+        const { activity } = membership;
+        const activation = current.activation;
+
+        if (
+          activity === undefined ||
+          !currentMember(current, membership) ||
+          current.terminal ||
+          current.retired ||
+          !activation?.stopAssigned ||
+          activation.stopped ||
+          current.version !== current.graph.resetVersion.peek() ||
+          !publisherCurrent(current)
+        )
           return undefined;
 
-        const sample = resource.raw.validated.get();
+        // A sibling can keep the provider active while this member pauses and resumes.
+        if (activity.witness?.activation === activation) return activity.witness.token;
 
-        return sample && Object.is(sample.input, input) && sample.isCurrent() ? sample : undefined;
+        const token = Object.freeze({});
+
+        activity.witness = { activation, token };
+        return token;
       },
-      release: prepared.release,
+      assertCaptureAuthority() {
+        guard();
+
+        if (
+          signals.some((signal) => signal.aborted) ||
+          prepared.membership.released ||
+          !current.members.has(prepared.membership) ||
+          current.retired ||
+          !publisherCurrent(current)
+        )
+          throw new RenderFault(
+            "query-environment-expired",
+            "The raw Watch lost its capture authority",
+          );
+      },
     };
   } catch (cause) {
     prepared.release();
 
     throw cause;
   }
+}
+
+export interface CheckedQuerySample {
+  readonly base: MappedObservation;
+  readonly visible: MappedObservation;
+  readonly completed: MappedObservation;
+  readonly assertCurrent: () => void;
+}
+
+/** Retain the original output attempt even if reading or validation retires the membership. */
+function sampleCheckedQuery(
+  resource: Resource,
+  registration: RegisteredNativeQuery,
+  sample: (check: () => void) => NativeQuerySample,
+  check: () => void,
+): ReadCheckedSample | Promise<ReadCheckedSample> {
+  check();
+  const revisions = resource.raw.baseRevision;
+  const visibleSequence = resource.sequence;
+
+  if (
+    !revisions ||
+    !registration.observation ||
+    resource.raw.registration.observation !== registration.observation
+  )
+    throw new TypeError("The enrolled provider cannot sample this query");
+
+  const physical = acquirePhysicalNativeWork(resource.graph);
+  const original = reserveObservationOriginal(resource);
+  let unclassified: { readonly original: unknown } | undefined;
+  let physicalRetained = false;
+  let retained = false;
+
+  try {
+    const pair = sample(check);
+
+    check();
+    const visible = pair.visible;
+
+    check();
+    const readBase = pair.readBase.bind(pair);
+
+    check();
+    const initialRevision = revisions.peek();
+    const initialBase = readBase(check);
+
+    check();
+    const finish = (completed: MappedObservation): ReadCheckedSample => {
+      check();
+      let cached:
+        | { revision: number; base: MappedObservation }
+        | { revision: number; cause: unknown } = { revision: initialRevision, base: initialBase };
+
+      return (assertMember) => {
+        const revision = revisions.get();
+        const assertCurrent = (): void => {
+          check();
+          assertMember();
+
+          if (
+            resource.terminal ||
+            resource.retired ||
+            resource.sequence !== visibleSequence ||
+            revisions.peek() !== revision
+          )
+            throw new RenderFault("query-environment-expired", "The checked query sample changed");
+        };
+
+        assertCurrent();
+
+        if (cached.revision !== revision) {
+          // A confirmed write can change the base while a later Apollo layer keeps the visible result.
+          const work = acquirePhysicalNativeWork(resource.graph);
+          const reading = reserveObservationOriginal(resource);
+
+          try {
+            const refreshed = readBase(assertCurrent);
+
+            assertCurrent();
+            cached = { revision, base: refreshed };
+          } catch (cause) {
+            assertCurrent();
+            cached = { revision, cause };
+          } finally {
+            completePhysicalNativeWork(work);
+            completeObservationOriginal(resource, reading);
+          }
+        }
+
+        assertCurrent();
+        if ("cause" in cached) return { kind: "failed", cause: cached.cause };
+        return {
+          kind: "settled",
+          sample: Object.freeze({ base: cached.base, visible, completed, assertCurrent }),
+        };
+      };
+    };
+
+    if (visible.kind !== "complete" || !registration.validateOutput) return finish(visible);
+
+    const value = visible.value;
+
+    check();
+    const result = registration.validateOutput(value);
+
+    unclassified = { original: result };
+    original.original = result;
+    const accept = (settled: StandardSchemaV1.Result<unknown>): ReadCheckedSample => {
+      check();
+      return finish({ kind: "complete", value: requireOperationValue(settled) });
+    };
+
+    if (!isPromiseLike(result)) {
+      unclassified = undefined;
+      return accept(result);
+    }
+
+    retainPhysicalNativeWork(physical, result);
+    physicalRetained = true;
+    const completion = nativeApply(nativePromiseThen, Promise.resolve(result), [
+      accept,
+    ]) as Promise<ReadCheckedSample>;
+
+    observeAdoptedOriginal(resource, original, result, completion);
+    unclassified = undefined;
+    retained = true;
+    return completion;
+  } catch (cause) {
+    if (unclassified) {
+      if (!physicalRetained) retainPhysicalNativeWork(physical, unclassified.original);
+      retained = true;
+      observeStopOriginal(resource, original, unclassified.original);
+    }
+
+    throw cause;
+  } finally {
+    if (!retained) {
+      completePhysicalNativeWork(physical);
+      completeObservationOriginal(resource, original);
+    }
+  }
+}
+
+function refreshCheckedSample(
+  resource: Resource,
+  activation: Activation,
+  read: (check: () => void) => NativeQuerySample,
+): void {
+  const state = resource.sampleState!;
+  const sequence = ++resource.sequence;
+  const current = () => eligible(resource, activation, sequence);
+  const check = (): void => {
+    if (!current())
+      throw new RenderFault("query-environment-expired", "The visible sample was superseded");
+  };
+  const publish = (next: QuerySampleState<ReadCheckedSample>): void => {
+    if (!current()) return;
+    const publication = reserveObservationOriginal(resource);
+
+    try {
+      afterPropagation(() => {
+        try {
+          if (current()) state.set(next);
+        } catch (cause) {
+          report(resource, cause);
+        } finally {
+          completeObservationOriginal(resource, publication);
+        }
+      });
+    } catch (cause) {
+      completeObservationOriginal(resource, publication);
+      report(resource, cause);
+    }
+  };
+
+  if (!current()) return;
+  const delivery = reserveObservationOriginal(resource);
+  let deferred = false;
+
+  try {
+    const sample = sampleCheckedQuery(resource, resource.registration, read, check);
+
+    if (isPromiseLike(sample)) {
+      const delivered = Promise.resolve(sample).then(
+        (value) => publish({ kind: "settled", sample: value }),
+        (cause: unknown) => publish({ kind: "failed", cause }),
+      );
+
+      observeAdoptedOriginal(resource, delivery, sample, delivered);
+      deferred = true;
+      publish({ kind: "waiting" });
+    } else publish({ kind: "settled", sample });
+  } catch (cause) {
+    if (current()) publish({ kind: "failed", cause });
+  } finally {
+    if (!deferred) completeObservationOriginal(resource, delivery);
+  }
+}
+
+export interface CheckedSamplePopulation {
+  current?: Resource | undefined;
+}
+
+/** Attach a no-output Watch only to the registered raw Store returned by acquisition or delivery. @internal */
+export function joinRegisteredRawWatch(
+  owner: Owner,
+  graph: Graph,
+  store: QueryStore<unknown, unknown>,
+  lifetime: QueryStoreLifetime,
+  storeIdentity: object,
+  registration: RegisteredNativeQuery,
+  input: unknown,
+  environment: DataBindingEnvironment,
+  guard: () => void,
+  signals: readonly AbortSignal[],
+  track: (original: Promise<void>) => void,
+  failuresOwnedByPhysical: boolean,
+  onRelease?: () => void,
+  membership?: Membership,
+  outputRegistration?: RegisteredNativeQuery,
+) {
+  guard();
+
+  if (
+    outputRegistration &&
+    (outputRegistration.observation !== registration.observation ||
+      outputRegistration.profile.input !== registration.profile.input ||
+      outputRegistration.profile.output === undefined ||
+      !outputRegistration.validateOutput)
+  )
+    throw new TypeError("The raw Watch output must use the matching checked registration");
+
+  if (
+    !registration.observation ||
+    registration.profile.output !== undefined ||
+    store.graph !== graph.id
+  )
+    throw new TypeError("Expected a registered raw Watch on the receiving Graph");
+
+  if (!lifetime.isCurrent())
+    throw new RenderFault("query-reset-expired", "The raw Watch Store was retired");
+
+  let table = rawWatches.get(graph);
+
+  if (!table) {
+    table = new WeakMap();
+    rawWatches.set(graph, table);
+  }
+
+  let raw = table.get(storeIdentity);
+
+  if (raw && !raw.lifetime.isCurrent()) {
+    if (raw.resource) retire(raw.resource);
+    guard();
+
+    if (!lifetime.isCurrent())
+      throw new RenderFault("query-reset-expired", "The raw Watch changed during release");
+
+    raw = table.get(storeIdentity);
+    if (raw && !raw.lifetime.isCurrent()) raw = undefined;
+  }
+
+  if (
+    raw &&
+    (raw.registration !== registration ||
+      raw.outputRegistration !== outputRegistration ||
+      raw.environment.application !== environment.application ||
+      raw.environment.security !== environment.security)
+  ) {
+    if (raw.resource) throw new TypeError("The Store already has an incompatible raw Watch");
+    raw = undefined;
+  }
+
+  if (!raw) {
+    raw = {
+      registration,
+      outputRegistration,
+      validated: signal<ValidatedRawWatchSample | undefined>(undefined),
+      environment: { application: environment.application, security: environment.security },
+      lifetime,
+      issue: signal<ObservationIssue | undefined>(undefined),
+      diagnostic: observationReporter(environment.application),
+    };
+    table.set(storeIdentity, raw);
+  }
+
+  let resource = raw.resource;
+
+  if (!resource) {
+    resource = createObservationResource(
+      graph,
+      store,
+      registration,
+      input,
+      graph.resetVersion.get(),
+      raw,
+      !failuresOwnedByPhysical,
+    );
+    raw.resource = resource;
+  }
+
+  if (resource.retired) throw new TypeError("The raw Watch changed during acquisition");
+
+  track(resource.closeCompletion);
+  const selected = resource;
+  const releases = new Set<() => void>();
+  const forget = () => {
+    try {
+      onRelease?.();
+    } finally {
+      for (const release of Array.from(releases)) {
+        try {
+          release();
+        } catch (cause) {
+          report(selected, cause);
+        }
+      }
+    }
+  };
+  const joined = joinLiveMembership(selected, owner, guard, signals, forget, membership);
+
+  return {
+    ...joined,
+    shareFieldsUntilRetirement(retire: () => void) {
+      const writers = (selected.sharedWriters ??= new Set<object>());
+      const writer = {};
+
+      writers.add(writer);
+      selected.latestWriter = writer;
+
+      return () => {
+        if (!writers.has(writer)) return;
+
+        retire();
+        writers.delete(writer);
+      };
+    },
+    validatedValue(input: unknown): ValidatedRawWatchSample | undefined {
+      joined.assertCaptureAuthority();
+      if (!raw.lifetime.isCurrent() || selected.retired) return undefined;
+      const sample = raw.validated.get();
+
+      return sample && Object.is(sample.input, input) && sample.isCurrent() ? sample : undefined;
+    },
+    watchSamples(
+      full: RegisteredNativeQuery,
+      population: CheckedSamplePopulation,
+      check: () => void,
+    ): CheckedSampleWatch {
+      const verify = (): void => {
+        check();
+        joined.assertCaptureAuthority();
+
+        if (joined.activeEpoch() === undefined)
+          throw new RenderFault(
+            "query-environment-expired",
+            "The scoped query Watch is not active",
+          );
+      };
+
+      verify();
+
+      if (!full.observation?.watchSamples || full.observation !== registration.observation)
+        throw new TypeError("The checked enrollment has no sample Watch");
+
+      selected.raw.baseRevision ??= signal(0);
+      let current = population.current;
+
+      if (!current || current.retired) {
+        current = createObservationResource(
+          graph,
+          store,
+          full,
+          input,
+          graph.resetVersion.peek(),
+          raw,
+          !failuresOwnedByPhysical,
+        );
+        current.sampleState = signal<QuerySampleState<ReadCheckedSample>>({ kind: "waiting" });
+        population.current = current;
+        track(current.closeCompletion);
+      } else if (current.raw !== raw || current.registration !== full) {
+        throw new TypeError("The checked view already observes another query source");
+      }
+
+      const observed = current;
+      let attached: ReturnType<typeof joinLiveMembership> | undefined;
+      let closed = false;
+      const release = () => {
+        closed = true;
+        releases.delete(release);
+        attached?.release();
+      };
+
+      releases.add(release);
+
+      try {
+        attached = joinLiveMembership(observed, owner, verify, signals, () => {
+          closed = true;
+          releases.delete(release);
+        });
+
+        if (closed) {
+          attached.release();
+          throw new RenderFault(
+            "query-environment-expired",
+            "The sample Watch closed during enrollment",
+          );
+        }
+
+        verify();
+        return {
+          read: () => {
+            const state = observed.sampleState!.get();
+
+            if (closed || observed.retired) return { kind: "closed" };
+            if (observed.terminal) return state.kind === "failed" ? state : { kind: "closed" };
+            const activity = attached?.activeEpoch();
+
+            if (activity === undefined) return { kind: "waiting" };
+            const assertMember = (): void => {
+              verify();
+
+              if (closed || attached?.activeEpoch() !== activity)
+                throw new RenderFault(
+                  "query-environment-expired",
+                  "The checked sample reader was retired",
+                );
+            };
+
+            assertMember();
+            return state.kind === "settled" ? state.sample(assertMember) : state;
+          },
+          release,
+          retired: observed.closeCompletion,
+        };
+      } catch (cause) {
+        release();
+        throw cause;
+      }
+    },
+  };
+}
+
+const receiverMembers = new WeakMap<object, Set<Membership>>();
+
+/** Allocate the eventual live membership against the original pending claim without reading its Store. @internal */
+export function prepareDormantRawWatch(
+  owner: Owner,
+  graph: Graph,
+  claim: PassiveTransferClaim<unknown, unknown>,
+  storeIdentity: object,
+  registration: RegisteredNativeQuery,
+  input: unknown,
+  environment: DataBindingEnvironment,
+  guard: () => void,
+  signals: readonly AbortSignal[],
+  track: (completion: Promise<void>) => void,
+  failuresOwnedByPhysical: boolean,
+  onRelease: () => void,
+  outputRegistration?: RegisteredNativeQuery,
+) {
+  const membership: Membership = { owner, guard, released: false };
+  const members = receiverMembers.get(claim) ?? new Set<Membership>();
+
+  members.add(membership);
+  receiverMembers.set(claim, members);
+  let published = false;
+  const forget = (): void => {
+    members.delete(membership);
+    if (members.size === 0 && receiverMembers.get(claim) === members) receiverMembers.delete(claim);
+  };
+
+  return {
+    publish() {
+      if (members.has(membership)) published = true;
+    },
+    attach(lifetime: QueryStoreLifetime) {
+      if (!published || !members.has(membership) || membership.released)
+        throw new RenderFault(
+          "query-environment-expired",
+          "The raw Watch membership is not published",
+        );
+
+      return joinRegisteredRawWatch(
+        owner,
+        graph,
+        claim.store,
+        lifetime,
+        storeIdentity,
+        registration,
+        input,
+        environment,
+        guard,
+        signals,
+        track,
+        failuresOwnedByPhysical,
+        () => {
+          forget();
+          onRelease();
+        },
+        membership,
+        outputRegistration,
+      );
+    },
+    forget,
+  };
 }

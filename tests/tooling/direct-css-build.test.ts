@@ -14,30 +14,18 @@ async function writeBrowserStaticTarget(root: string): Promise<void> {
   );
 }
 
-async function writeStaticProductionProject(root: string): Promise<void> {
-  await mkdir(join(root, "src", "routes"), { recursive: true });
-
+async function writeBrowserStaticRoute(root: string): Promise<void> {
+  await mkdir(join(root, "src/routes"), { recursive: true });
   await writeBrowserStaticTarget(root);
 
   await writeFile(
-    join(root, "src", "routes", "+route.ts"),
-    [
-      'import { route } from "hesperia/routing";',
-      "export default route({ render: {",
-      '  clientRender: "required", ssr: "forbidden", stream: "forbidden",',
-      '  ssg: "forbidden", hydration: "forbidden",',
-      "} });",
-    ].join("\n"),
+    join(root, "src/routes/+route.ts"),
+    'import { route } from "hesperia/routing"; export default route({ render: { clientRender: "required", ssr: "forbidden", stream: "forbidden", ssg: "forbidden", hydration: "forbidden" } });',
   );
 
   await writeFile(
-    join(root, "app.tsx"),
-    "export default function App(props: { children: () => unknown }) { return <html><head></head><body>{props.children()}</body></html>; }",
-  );
-
-  await writeFile(
-    join(root, "src", "routes", "+page.tsx"),
-    'import { Card } from "../Card.tsx"; export default function Page() { return <Card />; }',
+    join(root, "src/routes/+page.tsx"),
+    "export default function Page() { return <main>CSS route</main>; }",
   );
 }
 
@@ -49,7 +37,7 @@ afterEach(async () => {
   }
 });
 
-test("browser/static builds bundle explicit CSS imports and attribute nested failures at the import", async () => {
+test("explicit CSS interpretation builds a non-css file and reports its nested failure at the import", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-explicit-css-"));
 
   roots.push(root);
@@ -67,7 +55,12 @@ test("browser/static builds bundle explicit CSS imports and attribute nested fai
 
   await writeFile(card, source);
 
-  await writeStaticProductionProject(root);
+  await writeFile(
+    join(root, "app.tsx"),
+    'import { Card } from "./src/Card.tsx"; export default function App() { return <html><head></head><body><Card/></body></html>; }',
+  );
+
+  await writeBrowserStaticRoute(root);
 
   const built = await prepareBuild(root);
 
@@ -99,7 +92,6 @@ test("browser/static builds bundle explicit CSS imports and attribute nested fai
   );
 
   await writeFile(style, '@import "./missing.css";');
-
   await writeBrowserStaticTarget(root);
 
   const error = await prepareBuild(root).catch((value: unknown) => value);
@@ -118,7 +110,7 @@ test("browser/static builds bundle explicit CSS imports and attribute nested fai
   );
 });
 
-test("a browser/static production build emits a shared CSS plan and bundled component stylesheet", async () => {
+test("a browser/static application without CSS configuration emits a shared CSS plan and bundled component stylesheet", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-direct-css-"));
 
   roots.push(root);
@@ -134,9 +126,19 @@ test("a browser/static production build emits a shared CSS plan and bundled comp
     'import "./Card.css"; export function Card() { return <div class="card">Card</div>; }',
   );
 
-  await writeStaticProductionProject(root);
+  await writeFile(
+    join(root, "app.tsx"),
+    'import { Card } from "./src/Card.tsx"; export default function App() { return <html><head></head><body><Card/></body></html>; }',
+  );
 
-  const built = await prepareBuild(root);
+  await writeBrowserStaticRoute(root);
+
+  const built = await prepareBuild(root).catch((error: unknown) => {
+    if (error instanceof Error && "diagnostics" in error)
+      throw new Error(JSON.stringify(error.diagnostics));
+
+    throw error;
+  });
   const css = [...built.files].filter(([path]) => path.endsWith(".css"));
 
   expect(css.length).toBe(1);

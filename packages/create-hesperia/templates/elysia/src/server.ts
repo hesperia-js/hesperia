@@ -7,16 +7,12 @@ let nextNoteId = 1;
 export const app = new Elysia()
   .onRequest(({ request }) => handleHesperiaRequest(request))
   .get("/api/notes", () => notes)
-  .post(
-    "/api/notes",
-    ({ body }) => {
-      const note = { id: nextNoteId++, text: body.text };
+  .post("/api/notes", { body: t.Object({ text: t.String({ minLength: 1 }) }) }, ({ body }) => {
+    const note = { id: nextNoteId++, text: body.text };
 
-      notes.push(note);
+    notes.push(note);
 
-      return note;
-    },
-    { body: t.Object({ text: t.String({ minLength: 1 }) }) },
-  );
+    return note;
+  });
 
 export type App = typeof app;

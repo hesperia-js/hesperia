@@ -16,7 +16,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { threadId } from "node:worker_threads";
@@ -47,6 +47,8 @@ import type {
   EditorOwnerStart,
 } from "./coverage-editor-process.ts";
 import {
+  editorLanguageServerCliLoadsFile,
+  editorLanguageServerCliPaths,
   readEditorCoverageSupportConfig,
   writeEditorCoverageSupportConfig,
 } from "./coverage-editor-process.ts";
@@ -55,6 +57,7 @@ const repoPath = resolve(import.meta.dir, "../..");
 const outputRoot = join(repoPath, ".hesperia", "ec");
 const buildRoot = join(repoPath, ".hesperia", "coverage", "editor-builds");
 const extensionSource = "editors/vscode/src/extension.ts";
+const languageServerCliMainSource = "packages/language-server/src/cli-main.ts";
 const expectedChecks = 19;
 const ownerPackages = ["language-server", "tooling", "compiler", "hosting", "hesperia"] as const;
 const ownerStartReceiptKeys = [
@@ -103,6 +106,7 @@ interface CapturedRunContext {
   };
   readonly extensionEntryPath: string;
   readonly configuration: EditorCoverageConfig;
+  readonly cliPlan: ReturnType<typeof prepareLanguageServerCliPlan>;
 }
 
 type NativeKillControl = "kill-extension-host" | "kill-language-server";
@@ -4476,6 +4480,217 @@ function validateWindowsOwnerAdmission(
   }
 }
 
+function prepareLanguageServerCliPlan(config: EditorCoverageConfig, buildDirectory: string) {
+  const packageDirectory = join(config.repoPath, "packages/language-server");
+  const stockDist = join(packageDirectory, "dist");
+  const preparedPackage = join(buildDirectory, "language-server-graph/packages/language-server");
+  const paths = editorLanguageServerCliPaths(config.repoPath);
+  const manifest = readJson(join(packageDirectory, "package.json"));
+  const route =
+    isRecord(manifest) && isRecord(manifest.imports)
+      ? manifest.imports["#hesperia-cli-main"]
+      : null;
+
+  if (
+    !isRecord(manifest) ||
+    manifest.name !== "@hesperia/language-server" ||
+    !isRecord(route) ||
+    JSON.stringify(Object.keys(route)) !== JSON.stringify(["types", "development", "default"]) ||
+    route.types !== "./dist/cli-main.d.ts" ||
+    route.development !== "./dist/development/cli-main.js" ||
+    route.default !== "./dist/cli-main.js"
+  ) {
+    throw new Error("Editor coverage requires the original language-server private CLI route");
+  }
+
+  const declarationHashes = ["cli-main.d.ts", "server.d.ts"].map((name) => {
+    const current = readFileSync(join(stockDist, name));
+    const generated = readFileSync(join(preparedPackage, "declarations", name));
+    const staged = readFileSync(join(preparedPackage, "dist", name));
+
+    if (!current.equals(generated) || !current.equals(staged)) {
+      throw new Error(
+        `Editor language-server declaration does not match its authored build: ${name}`,
+      );
+    }
+
+    return { name, sha256: createHash("sha256").update(current).digest("hex") };
+  });
+
+  const bindLoad = (originalPath: string) => {
+    const expected = join(preparedPackage, "dist", relative(stockDist, originalPath));
+    const matches = config.outputs.filter(
+      (output) => canonicalPath(output.originalPath) === canonicalPath(originalPath),
+    );
+    const output = matches[0];
+
+    if (
+      matches.length !== 1 ||
+      !output ||
+      !isAbsolute(output.originalPath) ||
+      !isAbsolute(output.compiledPath) ||
+      canonicalPath(output.compiledPath) !== canonicalPath(expected) ||
+      canonicalPath(realpathSync(expected)) !== canonicalPath(expected) ||
+      canonicalPath(realpathSync(originalPath)) !== canonicalPath(originalPath)
+    ) {
+      throw new Error(`Editor coverage has no exact profiled mapping for ${originalPath}`);
+    }
+
+    return {
+      originalPath,
+      compiledPath: expected,
+      sha256: createHash("sha256").update(readFileSync(expected)).digest("hex"),
+    };
+  };
+
+  return {
+    entry: bindLoad(paths.entry),
+    profiles: {
+      default: { main: bindLoad(paths.default.main), server: bindLoad(paths.default.server) },
+      development: {
+        main: bindLoad(paths.development.main),
+        server: bindLoad(paths.development.server),
+      },
+    },
+    declarationHashes,
+  };
+}
+
+function languageServerCliInvocations(coverage: Record<string, unknown>): number {
+  const main = sourceCoverage(coverage, languageServerCliMainSource);
+
+  if (!isRecord(main?.fnMap) || !isRecord(main?.f)) return 0;
+
+  const invocations = Object.entries(main.fnMap).filter(
+    ([, entry]) => isRecord(entry) && entry.name === "invokeLanguageServer",
+  );
+  const count = invocations.length === 1 ? main.f[invocations[0]![0]] : undefined;
+
+  return typeof count === "number" && Number.isSafeInteger(count) && count > 0 ? count : 0;
+}
+
+function validateLanguageServerCliLoads(
+  context: CapturedRunContext,
+  outputDirectory: string,
+  start: EditorOwnerStart,
+  coverage: Record<string, unknown>,
+) {
+  const receiptPath = join(outputDirectory, editorLanguageServerCliLoadsFile);
+
+  if (!existsSync(receiptPath)) throw new Error("Missing process-owned language-server CLI loads");
+
+  const bytes = readFileSync(receiptPath);
+  const receipt: unknown = JSON.parse(bytes.toString("utf8"));
+
+  if (!isRecord(receipt)) throw new Error("Malformed process-owned language-server CLI loads");
+
+  requireExactKeys(
+    receipt,
+    [
+      "format",
+      "version",
+      "runId",
+      "populationFingerprint",
+      "ownerId",
+      "pid",
+      "ppid",
+      "startedAt",
+      "loads",
+    ],
+    "Language-server CLI loads",
+  );
+
+  const { entry, profiles, declarationHashes } = context.cliPlan;
+
+  if (
+    receipt.format !== "hesperia-editor-language-server-cli-loads" ||
+    receipt.version !== 1 ||
+    receipt.runId !== start.runId ||
+    receipt.populationFingerprint !== start.populationFingerprint ||
+    receipt.ownerId !== start.ownerId ||
+    receipt.pid !== start.pid ||
+    receipt.ppid !== start.ppid ||
+    receipt.startedAt !== start.startedAt ||
+    !start.argv[1] ||
+    !isAbsolute(start.argv[1]) ||
+    canonicalPath(start.argv[1]) !== canonicalPath(entry.originalPath)
+  ) {
+    throw new Error("Language-server CLI loads do not match the native coverage owner");
+  }
+
+  if (!Array.isArray(receipt.loads))
+    throw new Error("Malformed process-owned language-server CLI loads");
+
+  const expected = new Map(
+    [
+      entry,
+      profiles.default.main,
+      profiles.default.server,
+      profiles.development.main,
+      profiles.development.server,
+    ].map((load) => [canonicalPath(load.originalPath), load] as const),
+  );
+  const seen = new Set<string>();
+
+  for (const load of receipt.loads) {
+    if (!isRecord(load) || typeof load.originalPath !== "string" || !isAbsolute(load.originalPath))
+      throw new Error("Malformed process-owned language-server CLI load");
+
+    requireExactKeys(
+      load,
+      ["originalPath", "compiledPath", "sha256"],
+      "Language-server CLI module load",
+    );
+    const key = canonicalPath(load.originalPath);
+    const mapped = expected.get(key);
+
+    if (
+      !mapped ||
+      seen.has(key) ||
+      typeof load.compiledPath !== "string" ||
+      !isAbsolute(load.compiledPath) ||
+      canonicalPath(load.compiledPath) !== canonicalPath(mapped.compiledPath) ||
+      load.sha256 !== mapped.sha256
+    ) {
+      throw new Error("Language-server CLI load does not match its prepared module");
+    }
+
+    seen.add(key);
+  }
+
+  const selected = (["default", "development"] as const).filter((profile) =>
+    [profiles[profile].main, profiles[profile].server].every((load) =>
+      seen.has(canonicalPath(load.originalPath)),
+    ),
+  );
+  const profile = selected[0];
+
+  if (
+    !profile ||
+    selected.length !== 1 ||
+    seen.size !== 3 ||
+    !seen.has(canonicalPath(entry.originalPath))
+  ) {
+    throw new Error("Language-server CLI loads do not select one matching main and server profile");
+  }
+
+  const invocations = languageServerCliInvocations(coverage);
+
+  if (invocations === 0) {
+    throw new Error("Actual language-server process did not hit authored invokeLanguageServer");
+  }
+
+  return {
+    profile,
+    entryPath: entry.originalPath,
+    mainPath: profiles[profile].main.originalPath,
+    serverPath: profiles[profile].server.originalPath,
+    declarationHashes,
+    invocations,
+    loadsSha256: createHash("sha256").update(bytes).digest("hex"),
+  };
+}
+
 function validateCapturedOwnerEvidence(context: CapturedRunContext, outputDirectory: string) {
   const { runId, population, code } = context;
   const hostOwnerId = `vscode-extension-host-${runId}`;
@@ -4668,6 +4883,12 @@ function validateCapturedOwnerEvidence(context: CapturedRunContext, outputDirect
     }
   }
 
+  const languageServerCli = validateLanguageServerCliLoads(
+    context,
+    outputDirectory,
+    server.start,
+    serverHits,
+  );
   const hostSupportHits = validateOwnerSupportCoverage({
     context,
     outputDirectory,
@@ -4690,6 +4911,7 @@ function validateCapturedOwnerEvidence(context: CapturedRunContext, outputDirect
     native,
     hostHits,
     serverHits,
+    languageServerCli,
     ...(hostSupportHits ? { hostSupportHits } : {}),
     ...(serverSupportHits ? { serverSupportHits } : {}),
   };
@@ -4781,6 +5003,7 @@ async function validateCapturedRun(
     "language-server-start.json",
     "language-server-exit.json",
     "language-server-coverage.json",
+    editorLanguageServerCliLoadsFile,
     "extension-host-deactivate-start.json",
     "extension-host-deactivate.json",
     "language-server-native-exit-ack.json",
@@ -4982,6 +5205,16 @@ async function validateCapturedRun(
     }
   }
 
+  const serverHitArtifact = artifactsByKey.get(`hits:${serverCoverageOwnerId}`);
+
+  if (
+    !serverHitArtifact ||
+    languageServerCliInvocations(serverHitArtifact.coverage) !==
+      evidence.languageServerCli.invocations
+  ) {
+    throw new Error("Language-server CLI invocation hits do not match the admitted artifact");
+  }
+
   const expectedSources = inventoryCoverageSources(repoPath);
   const merged = await mergeCoverageArtifacts({
     repoPath,
@@ -5132,7 +5365,79 @@ async function verifyArtifactRejections(
     sourceDirectory?: string;
     mutate: (directory: string) => void;
     rejection: (message: string) => boolean;
-  }[] = [];
+  }[] = [
+    {
+      name: "missing-language-server-cli-loads",
+      mutate: (directory) => unlinkSync(join(directory, editorLanguageServerCliLoadsFile)),
+      rejection: (message) => message === "Missing process-owned language-server CLI loads",
+    },
+    {
+      name: "crossed-language-server-cli-profile",
+      mutate: (directory) => {
+        const path = join(directory, editorLanguageServerCliLoadsFile);
+        const value = readJson(path);
+        const profile = admittedBaseline.languageServerCli.profile;
+        const otherProfile = profile === "default" ? "development" : "default";
+
+        if (!isRecord(value) || !Array.isArray(value.loads)) {
+          throw new Error("Validated capture has no CLI module loads for controls");
+        }
+
+        const selectedServer = context.cliPlan.profiles[profile].server.originalPath;
+        const index = value.loads.findIndex(
+          (item) =>
+            isRecord(item) &&
+            typeof item.originalPath === "string" &&
+            canonicalPath(item.originalPath) === canonicalPath(selectedServer),
+        );
+
+        if (index < 0)
+          throw new Error("Validated capture has no selected server load for controls");
+
+        value.loads[index] = context.cliPlan.profiles[otherProfile].server;
+        writeFileSync(path, JSON.stringify(value));
+      },
+      rejection: (message) =>
+        message === "Language-server CLI loads do not select one matching main and server profile",
+    },
+    {
+      name: "wrong-language-server-cli-owner",
+      mutate: (directory) => {
+        const path = join(directory, editorLanguageServerCliLoadsFile);
+        const value = readJson(path);
+
+        if (!isRecord(value))
+          throw new Error("Validated capture has no CLI load owner for controls");
+
+        value.pid = admittedBaseline.host.start.pid;
+        writeFileSync(path, JSON.stringify(value));
+      },
+      rejection: (message) =>
+        message === "Language-server CLI loads do not match the native coverage owner",
+    },
+    {
+      name: "missing-authored-language-server-cli-invocation",
+      mutate: (directory) => {
+        const path = join(directory, "language-server-coverage.json");
+        const value = readJson(path);
+        const main =
+          isRecord(value) && isRecord(value.coverage)
+            ? sourceCoverage(value.coverage, languageServerCliMainSource)
+            : undefined;
+
+        if (!main)
+          throw new Error("Validated capture has no authored CLI main coverage for controls");
+
+        for (const [key, entry] of Object.entries(main.fnMap)) {
+          if (entry.name === "invokeLanguageServer") main.f[key] = 0;
+        }
+
+        writeFileSync(path, JSON.stringify(value));
+      },
+      rejection: (message) =>
+        message === "Actual language-server process did not hit authored invokeLanguageServer",
+    },
+  ];
 
   if (process.platform === "linux") {
     const nativePath = join(baselineDirectory, "native-process-observation.json");
@@ -7273,6 +7578,7 @@ async function main(): Promise<void> {
       directory: join(buildDirectory, "language-server-graph"),
       sources: sourcePaths,
       packages: ownerPackages,
+      editorStockProfiles: true,
     });
     const preparedExtension = await prepareCoverageSource(extensionSource, repoPath);
     const population = graph.sourcePopulation;
@@ -7500,6 +7806,14 @@ async function main(): Promise<void> {
     environment.HESPERIA_EDITOR_COVERAGE_OUTPUT_DIR = outputDirectory;
     environment.HESPERIA_EDITOR_COVERAGE_ROLE = "language-server";
     environment.BUN_OPTIONS = `--preload=${serverSupportPreloadPath}`;
+    const context: CapturedRunContext = {
+      runId,
+      population,
+      code,
+      extensionEntryPath: join(distDirectory, "extension.cjs"),
+      configuration: config,
+      cliPlan: prepareLanguageServerCliPlan(config, buildDirectory),
+    };
     const test = runNativeEditorTest({
       code,
       environment,
@@ -7520,17 +7834,7 @@ async function main(): Promise<void> {
       } catch {}
 
       if (verification === "kill-extension-host" || verification === "kill-language-server") {
-        verifyNativeKillRejection(
-          verification,
-          {
-            runId,
-            population,
-            code,
-            extensionEntryPath: join(distDirectory, "extension.cjs"),
-            configuration: config,
-          },
-          outputDirectory,
-        );
+        verifyNativeKillRejection(verification, context, outputDirectory);
       }
 
       throw new Error(
@@ -7542,13 +7846,13 @@ async function main(): Promise<void> {
       throw new Error("Private native kill control unexpectedly accepted the editor capture");
     }
 
-    const context: CapturedRunContext = {
-      runId,
-      population,
-      code,
-      extensionEntryPath: join(distDirectory, "extension.cjs"),
-      configuration: config,
-    };
+    if (
+      JSON.stringify(prepareLanguageServerCliPlan(config, buildDirectory)) !==
+      JSON.stringify(context.cliPlan)
+    ) {
+      throw new Error("Editor language-server CLI or declarations changed during the captured run");
+    }
+
     const evidence = validateCapturedOwnerEvidence(context, outputDirectory);
     const { hostHits, serverHits } = evidence;
     const hostHitArtifact = createCoverageArtifact({
@@ -7704,10 +8008,8 @@ async function main(): Promise<void> {
       await verifyArtifactRejections(context, outputDirectory);
     }
 
-    const { reportValue, host, server, native, merged, lcovPath } = await admitCapturedRun(
-      context,
-      outputDirectory,
-    );
+    const { reportValue, host, server, native, merged, lcovPath, languageServerCli } =
+      await admitCapturedRun(context, outputDirectory);
     const nativeSummary =
       native.platform === "linux"
         ? {
@@ -7747,6 +8049,7 @@ async function main(): Promise<void> {
         hostParentPid: host.start.ppid,
         languageServerPid: server.start.pid,
         languageServerParentPid: server.start.ppid,
+        languageServerCli,
         ...nativeSummary,
         shutdownMethod: "loaded-staged-extension-deactivate",
         processGraph: "extension-host -> Bun language-server",

@@ -1,29 +1,30 @@
 import type { StandardSchemaV1 } from "@standard-schema/spec";
 
-const nativePromiseThen = Promise.prototype.then;
-const nativeApply = Reflect.apply;
+const nativeThen = Promise.prototype.then;
+const apply = Reflect.apply;
 
-/** Retain validation work until the original return is observed. @internal */
 export type ValidationWorkTracker = (completion: Promise<void>) => void;
 
-/** Validate and map one result while retaining the original return separately. @internal */
-export function mapStandardSchema<Input, Output, Mapped>(
-  schema: StandardSchemaV1<Input, Output>,
+type QueryValidation<T> =
+  | { readonly pending: false; readonly result: StandardSchemaV1.Result<T> }
+  | {
+      readonly pending: true;
+      readonly original: Promise<StandardSchemaV1.Result<T>>;
+      readonly chain: Promise<StandardSchemaV1.Result<T>>["then"];
+    };
+
+/** Reserve before calling the schema. A rejected validation is a result, not a cleanup failure. */
+export function observeQueryValidation<T>(
+  schema: StandardSchemaV1<unknown, T>,
   input: unknown,
-  map: (result: StandardSchemaV1.Result<Output>) => Mapped,
-  track?: ValidationWorkTracker,
-): Mapped | PromiseLike<Mapped> {
-  let resolve!: () => void;
-  let reject!: (cause: unknown) => void;
-  const completion = new Promise<void>((success, failure) => {
-    resolve = success;
-    reject = failure;
-  });
+  track: ValidationWorkTracker,
+): QueryValidation<T> {
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
 
-  void completion.catch(() => undefined);
-  track?.(completion);
+  void promise.catch(() => undefined);
+  track(promise);
 
-  let result: StandardSchemaV1.Result<Output> | Promise<StandardSchemaV1.Result<Output>>;
+  let result: StandardSchemaV1.Result<T> | Promise<StandardSchemaV1.Result<T>>;
 
   try {
     result = validateStandardSchema(schema, input);
@@ -33,24 +34,23 @@ export function mapStandardSchema<Input, Output, Mapped>(
     throw cause;
   }
 
-  const original = result;
   const incomplete = (cause: unknown): void => {
     reject(
       Object.assign(
         new Error("Validation observation failed; retirement is incomplete", { cause }),
         {
           incomplete: true,
-          original,
+          original: result,
         },
       ),
     );
   };
-  let then: unknown;
+  let chain: unknown;
 
   try {
-    then =
-      original !== null && (typeof original === "object" || typeof original === "function")
-        ? Reflect.get(original, "then")
+    chain =
+      result !== null && (typeof result === "object" || typeof result === "function")
+        ? Reflect.get(result, "then")
         : undefined;
   } catch (cause) {
     incomplete(cause);
@@ -58,19 +58,28 @@ export function mapStandardSchema<Input, Output, Mapped>(
     throw cause;
   }
 
-  if (typeof then !== "function") {
+  if (typeof chain !== "function") {
     resolve();
 
-    return map(original as StandardSchemaV1.Result<Output>);
+    return { pending: false, result: result as StandardSchemaV1.Result<T> };
   }
 
+  // A provider may override then. Observe the original independently, ignoring
+  // both payloads so retirement cannot assimilate a borrowed value.
+  const settled = () => resolve();
+
   try {
-    nativeApply(nativePromiseThen, original, [resolve, resolve]);
+    apply(nativeThen, result, [settled, settled]);
   } catch (cause) {
+    // Observation can fail even when the captured method can deliver a result.
     incomplete(cause);
   }
 
-  return nativeApply(then, original, [map]) as PromiseLike<Mapped>;
+  return {
+    pending: true,
+    original: result as Promise<StandardSchemaV1.Result<T>>,
+    chain: chain as Promise<StandardSchemaV1.Result<T>>["then"],
+  };
 }
 
 /**

@@ -1,5 +1,5 @@
 import { Signal } from "aeolia";
-import { disposeOwnerSyncPreservingFailure, Owner, RenderFault } from "./owner.ts";
+import { Owner, RenderFault } from "./owner.ts";
 
 interface TrustedTypesFactory {
   isHTML(value: unknown): boolean;
@@ -112,7 +112,7 @@ export function rawHTML(
             owner.context.scheduler.requestEffects();
           }
         } catch (error) {
-          disposeOwnerSyncPreservingFailure(next, error);
+          next.disposeSync(error);
 
           throw error;
         }

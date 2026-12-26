@@ -15,11 +15,13 @@ import {
   DocumentSymbolRequest,
   HoverRequest,
   InitializeRequest,
+  LogMessageNotification,
   PublishDiagnosticsNotification,
   StreamMessageReader,
   StreamMessageWriter,
   type PublishDiagnosticsParams,
 } from "vscode-languageserver/node";
+import { normalizeChannelProjectDefaults } from "hesperia/runtime";
 import type { ProjectCheckingResult } from "@hesperia/compiler/editor";
 import { editorInProjectProcess } from "@hesperia/tooling/project-service";
 import { EditorProject, type Hover } from "../../packages/language-server/src/project.ts";
@@ -1104,7 +1106,7 @@ test("language server does not publish an initial configuration error after shut
   }
 }, 45000);
 
-test("language server skips a worker when its source read was superseded", async () => {
+test("language server skips superseded reads and reports only current project diagnostics", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-language-server-read-race-"));
   const filename = join(root, "app.tsx");
   const uri = pathToFileURL(filename).href;
@@ -1120,10 +1122,19 @@ test("language server skips a worker when its source read was superseded", async
   const releaseFirstRead = deferred<void>();
   let reads = 0;
   let workerStarts = 0;
+  const messages: string[] = [];
+
+  streams.clientConnection.onNotification(LogMessageNotification.type, ({ message }) => {
+    if (message.includes("HES-WORKER") || message.includes("HES-CHECKER")) messages.push(message);
+  });
 
   startLanguageServer(
     streams.serverConnection,
-    async () => fakeProject(resultFor(filename, "HES-TEST", "test")),
+    async () =>
+      fakeProject({
+        ...resultFor(filename, "HES-TEST", "test"),
+        diagnostics: [{ code: "HES-CHECKER", severity: "warning", message: "current checker" }],
+      }),
     async () => {
       reads++;
 
@@ -1137,12 +1148,16 @@ test("language server skips a worker when its source read was superseded", async
     },
     async (projectRoot, sources) => {
       workerStarts++;
+
+      if (workerStarts > 1) throw new Error("Worker configuration unavailable");
+
       return {
         root: projectRoot,
         configuration: {
           allowUnsafeHTML: false,
-          channelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 64 },
+          channelDefaults: normalizeChannelProjectDefaults(),
           mountURL: "/",
+          developmentRuntime: "bun",
           resolutionOverrides: { browser: {} },
         },
         modules: [...sources].map(([name, source]) => ({ filename: name, source })),
@@ -1151,11 +1166,12 @@ test("language server skips a worker when its source read was superseded", async
         browserSources: [],
         generatedImports: [],
         resolutionOverrides: { browser: {} },
-        diagnostics: [],
+        diagnostics: [{ code: "HES-WORKER", severity: "warning", message: "saved worker" }],
         watch: [],
         transformed: [],
         declarationOrigins: [],
         declarationMaps: [],
+        svgFacts: [],
       };
     },
   );
@@ -1193,6 +1209,23 @@ test("language server skips a worker when its source read was superseded", async
     expect(workerStarts).toBe(1);
 
     expect(reads).toBe(2);
+    const worker = "Hesperia project diagnostic HES-WORKER: saved worker";
+    const checker = "Hesperia project diagnostic HES-CHECKER: current checker";
+
+    expect(messages.splice(0)).toStrictEqual([worker, checker]);
+
+    const changeSource = async (version: number, text: string) => {
+      await streams.clientConnection.sendNotification("textDocument/didChange", {
+        textDocument: { uri, version },
+        contentChanges: [{ text }],
+      });
+      await streams.diagnostics(uri, version);
+    };
+
+    await changeSource(2, 'export const marker = "changed";');
+    expect(messages.splice(0)).toStrictEqual([checker]);
+    await changeSource(3, 'export const marker = "new";');
+    expect(messages.splice(0)).toStrictEqual([worker, checker]);
   } finally {
     releaseFirstRead.resolve(undefined);
 

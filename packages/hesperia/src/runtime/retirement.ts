@@ -1,6 +1,8 @@
 import { nativePromiseBrand } from "hesperia/internal/server-intrinsics";
 import type { Graph } from "aeolia";
-import type { Owner, RuntimeContext } from "./owner.ts";
+import type { Owner, RuntimeServices } from "./owner.ts";
+
+export { nativePromiseBrand };
 
 type ConstructionState = "acquired" | "constructing" | "constructed" | "unacknowledged";
 
@@ -52,16 +54,12 @@ interface PhysicalOwnerQueryPreparationRecord {
   completionAssigned: boolean;
   completion?: Promise<unknown>;
   pendingObservers: number;
+  nativeOriginal: boolean;
+  deliveryObservesOriginal: boolean;
   deliveryPending: boolean;
   rejected: boolean;
   failures: unknown[];
   observerInstalling: boolean;
-  singleRegistration?: {
-    completion?: unknown;
-    deliveryStarted: boolean;
-    deliveryFinished: boolean;
-    notificationPending: boolean;
-  };
 }
 
 interface PhysicalModuleImportRecord {
@@ -90,13 +88,13 @@ interface PhysicalProgressiveControllerRecord {
 }
 
 const nativePromiseThen = Promise.prototype.then;
+const enqueueMicrotask = queueMicrotask;
 const NativePromise = Promise;
 const nativeApply = Reflect.apply;
-const nativeDefineProperty = Object.defineProperty;
 
-const contextLifetimes = new WeakMap<RuntimeContext, PhysicalServerLifetime>();
+const contextLifetimes = new WeakMap<RuntimeServices, PhysicalServerLifetime>();
 const physicalOwners = new WeakMap<
-  Owner,
+  Owner<RuntimeServices>,
   {
     readonly lifetime: PhysicalServerLifetime;
     readonly record: PhysicalOwnerRecord;
@@ -137,6 +135,7 @@ type OriginalState =
 interface NativeOriginalRecord {
   readonly scope: PhysicalNativeScope;
   readonly cleanup: boolean;
+  readonly resource?: NativeResourceRecord;
   state: OriginalState;
   original?: Promise<unknown>;
   failure?: { readonly reason: unknown };
@@ -318,6 +317,7 @@ class PhysicalNativeScope {
     const original: NativeOriginalRecord = {
       scope: this,
       cleanup: true,
+      resource: record,
       state: "invoking",
     };
 
@@ -326,11 +326,8 @@ class PhysicalNativeScope {
     this.originals.add(original);
 
     try {
-      observeNativeOriginal(
-        original,
-        record.retire!(),
-        undefined,
-        record.resolveRetirementCompletion,
+      observeNativeOriginal(original, record.retire!(), undefined, () =>
+        record.resolveRetirementCompletion?.(),
       );
     } catch (reason) {
       original.state = "unacknowledged";
@@ -419,7 +416,13 @@ class PhysicalNativeScope {
       failures.push(...(record.cleanupFailures ?? []));
 
       if (record.state === "unacknowledged") failures.push(record.failure?.reason);
-      else if (record.cleanup && record.state === "rejected") failures.push(record.failure?.reason);
+      // Native Graph retirement already carries its child contexts' cleanup failures.
+      else if (
+        record.cleanup &&
+        record.state === "rejected" &&
+        record.resource?.parentGraph?.retirement?.state !== "rejected"
+      )
+        failures.push(record.failure?.reason);
     }
 
     this.settled = true;
@@ -557,7 +560,7 @@ class PhysicalNativeModuleLifetime extends PhysicalNativeScope {
   }
 
   override retireResource(record: NativeResourceRecord, explicitlyClosed = false): void {
-    // An explicitly closed child scope must retire even while its module Graph still serves siblings.
+    // A pool closes its own child after its final lease, even while the module Graph serves siblings.
     if (
       !(explicitlyClosed && record.parentGraph !== undefined) &&
       record.originatingRequest === undefined &&
@@ -1071,6 +1074,19 @@ export function failPhysicalBindingContext(
   record.scope.finishRetirement();
 }
 
+/** @internal Called at actual context closure, never at a temporary shared-lease zero. */
+export function retirePhysicalBindingContext(
+  ticket: PhysicalBindingContextConstruction | undefined,
+): boolean {
+  const record = ticket ? contextConstructions.get(ticket) : undefined;
+
+  if (!record) return false;
+
+  record.scope.retireResource(record, true);
+
+  return true;
+}
+
 /** @internal Preserve adapter cleanup failures reported outside Aeolia's native cleanup calls. */
 export function recordPhysicalBindingContextCleanupFailure(
   ticket: PhysicalBindingContextConstruction | undefined,
@@ -1083,6 +1099,11 @@ export function recordPhysicalBindingContextCleanupFailure(
   (record.cleanupFailures ??= []).push(reason);
 
   record.scope.finishRetirement();
+}
+
+/** @internal Whether the exact Graph owns physical provider accounting. */
+export function hasPhysicalNativeGraph(graph: Graph): boolean {
+  return nativeGraphs.has(graph);
 }
 
 /** @internal Acquire before calling a provider; unregistered browser Graphs gain no native owner. */
@@ -1219,13 +1240,13 @@ function physicalOwnerQueryPreparationRecord(
   return record;
 }
 
-function reservePhysicalOwnerQueryPreparation(
-  owner: Owner,
-  requireNativeBrand: boolean,
+/** @internal Reserve under the actual Owner immediately before input preparation. */
+export function acquirePhysicalOwnerQueryPreparation(
+  owner: Owner<RuntimeServices>,
 ): PhysicalOwnerQueryPreparation | undefined {
   const physical = physicalOwners.get(owner);
 
-  if (!physical || (requireNativeBrand && nativePromiseBrand === undefined)) return undefined;
+  if (!physical || nativePromiseBrand === undefined) return undefined;
 
   if (
     physical.record.closed ||
@@ -1242,6 +1263,8 @@ function reservePhysicalOwnerQueryPreparation(
     originalAssigned: false,
     completionAssigned: false,
     pendingObservers: 0,
+    nativeOriginal: false,
+    deliveryObservesOriginal: false,
     deliveryPending: false,
     rejected: false,
     failures: [],
@@ -1250,30 +1273,6 @@ function reservePhysicalOwnerQueryPreparation(
 
   physical.record.queryPreparations.add(record);
   physicalOwnerQueryPreparations.set(ticket, record);
-
-  return ticket;
-}
-
-/** @internal Reserve under the actual Owner immediately before input preparation. */
-export function acquirePhysicalOwnerQueryPreparation(
-  owner: Owner,
-): PhysicalOwnerQueryPreparation | undefined {
-  return reservePhysicalOwnerQueryPreparation(owner, true);
-}
-
-/** @internal Reserve the single-registration path even when native branding is unavailable. */
-export function acquireSingleRegistrationQueryPreparation(
-  owner: Owner,
-): PhysicalOwnerQueryPreparation | undefined {
-  const ticket = reservePhysicalOwnerQueryPreparation(owner, false);
-  const record = physicalOwnerQueryPreparationRecord(ticket);
-
-  if (record)
-    record.singleRegistration = {
-      deliveryStarted: false,
-      deliveryFinished: false,
-      notificationPending: false,
-    };
 
   return ticket;
 }
@@ -1328,46 +1327,51 @@ function observePhysicalOwnerQueryPreparation(
   }
 }
 
-/** @internal Record the raw return before property access, then its one normalized completion. */
+/** @internal Retain the raw return before reading any authored properties. */
 export function retainPhysicalOwnerQueryPreparation(
   ticket: PhysicalOwnerQueryPreparation | undefined,
   original: unknown,
-  completion?: Promise<unknown>,
 ): void {
   const record = physicalOwnerQueryPreparationRecord(ticket);
 
   if (!record) return;
 
-  if (record.state !== "invoking")
+  if (record.state !== "invoking" || record.originalAssigned)
     throw new TypeError("A native query preparation requires its original invocation");
 
-  if (!record.originalAssigned) {
-    if (completion !== undefined)
-      throw new TypeError("A native query preparation records its raw result first");
+  record.original = original;
+  record.originalAssigned = true;
 
-    record.original = original;
-    record.originalAssigned = true;
-
-    if (nativePromiseBrand === undefined) {
-      record.failures.push(
-        new TypeError("A native query preparation requires its native Promise classifier"),
-      );
-
-      return;
-    }
-
-    try {
-      if (nativePromiseBrand(original)) observePhysicalOwnerQueryPreparation(record, original);
-    } catch (reason) {
-      record.failures.push(reason);
-    }
+  if (nativePromiseBrand === undefined) {
+    record.failures.push(
+      new TypeError("A native query preparation requires its native Promise classifier"),
+    );
 
     return;
   }
 
+  try {
+    record.nativeOriginal = nativePromiseBrand(original);
+  } catch (reason) {
+    record.failures.push(reason);
+  }
+}
+
+/** @internal Register actual Query delivery and keep independent observations for nonstandard returns. */
+export function registerPhysicalOwnerQueryDelivery<Input>(
+  ticket: PhysicalOwnerQueryPreparation,
+  original: unknown,
+  completion: Promise<Input>,
+  accept: (input: Input) => void,
+  fail: (reason: unknown) => void,
+): void {
+  const record = physicalOwnerQueryPreparationRecord(ticket);
+
   if (
+    !record ||
+    record.state !== "invoking" ||
+    !record.originalAssigned ||
     !Object.is(record.original, original) ||
-    completion === undefined ||
     record.completionAssigned
   )
     throw new TypeError("A native query preparation completion must match its original result");
@@ -1375,8 +1379,36 @@ export function retainPhysicalOwnerQueryPreparation(
   record.completionAssigned = true;
   record.completion = completion;
   record.deliveryPending = true;
+  let method: Promise<Input>["then"] | undefined;
 
-  if (completion !== record.original) observePhysicalOwnerQueryPreparation(record, completion);
+  try {
+    method = completion.then;
+  } finally {
+    // An extra intrinsic observer would read the original Promise's constructor
+    // again. Only trust delivery to establish settlement for this exact pair.
+    record.deliveryObservesOriginal =
+      record.nativeOriginal && completion === original && method === nativePromiseThen;
+
+    if (!record.deliveryObservesOriginal) {
+      if (record.nativeOriginal) observePhysicalOwnerQueryPreparation(record, original);
+      if (completion !== original) observePhysicalOwnerQueryPreparation(record, completion);
+    }
+  }
+
+  nativeApply(method, completion, [accept, fail]);
+}
+
+/** @internal Keep a failed registration distinct from a rejected input. */
+export function failPhysicalOwnerQueryDelivery(
+  ticket: PhysicalOwnerQueryPreparation,
+  reason: unknown,
+): void {
+  const record = physicalOwnerQueryPreparationRecord(ticket);
+
+  if (!record || record.state !== "invoking") return;
+
+  if (record.nativeOriginal || record.completionAssigned) record.failures.push(reason);
+  record.deliveryPending = false;
 }
 
 /** @internal Finish synchronous setup without clearing pending native observations. */
@@ -1387,253 +1419,48 @@ export function completePhysicalOwnerQueryPreparation(
 
   if (!record || record.state !== "invoking") return;
 
+  // Classification or normalization can throw before registration.
+  if (!record.completionAssigned && record.nativeOriginal)
+    observePhysicalOwnerQueryPreparation(record, record.original);
+
   record.state = "pending";
 
   finishPhysicalOwnerQueryPreparation(record);
 }
 
-/** @internal Close delivery after its first callback or synchronous registration failure. */
+/** @internal Close delivery after its first callback. */
 export function completePhysicalOwnerQueryPreparationDelivery(
   ticket: PhysicalOwnerQueryPreparation | undefined,
+  rejected: boolean,
 ): void {
   const record = physicalOwnerQueryPreparationRecord(ticket);
 
   if (!record || !record.deliveryPending) return;
 
+  if (record.deliveryObservesOriginal) {
+    record.rejected = rejected;
+
+    // Keep retirement pending through the return from the delivery callback.
+    try {
+      enqueueMicrotask(() => {
+        record.deliveryPending = false;
+        finishPhysicalOwnerQueryPreparation(record);
+      });
+
+      return;
+    } catch (cause) {
+      record.failures.push(cause);
+    }
+  }
+
   record.deliveryPending = false;
 
   finishPhysicalOwnerQueryPreparation(record);
 }
 
-function singleRegistrationQueryPreparation(
-  ticket: PhysicalOwnerQueryPreparation | undefined,
-): PhysicalOwnerQueryPreparationRecord | undefined {
-  const record = physicalOwnerQueryPreparationRecord(ticket);
-
-  if (record && !record.singleRegistration)
-    throw new TypeError("A query preparation requires its single-registration ticket");
-
-  return record;
-}
-
-function unacknowledgedQueryPreparation(
-  record: PhysicalOwnerQueryPreparationRecord,
-  message: string,
-  cause?: unknown,
-): void {
-  record.failures.push(new Error(message, { cause }));
-}
-
-function notifySingleRegistrationQueryPreparation(
-  record: PhysicalOwnerQueryPreparationRecord,
-): void {
-  const single = record.singleRegistration!;
-
-  if (
-    single.notificationPending ||
-    record.state !== "pending" ||
-    record.deliveryPending ||
-    record.observerInstalling
-  )
-    return;
-
-  single.notificationPending = true;
-  record.pendingObservers++;
-
-  try {
-    const signal = new NativePromise<void>((resolve) => resolve());
-
-    nativeDefineProperty(signal, "constructor", { value: undefined });
-    nativeApply(nativePromiseThen, signal, [
-      () => {
-        single.notificationPending = false;
-        record.pendingObservers--;
-
-        try {
-          finishPhysicalOwnerQueryPreparation(record);
-        } catch (reason) {
-          unacknowledgedQueryPreparation(
-            record,
-            "Query preparation retirement notification failed",
-            reason,
-          );
-          record.state = "unacknowledged";
-          record.owner.queryPreparations.add(record);
-
-          try {
-            record.lifetime.finishRetirement();
-          } catch {
-            // Keep the failed record attached when the lifetime cannot be notified.
-          }
-        }
-      },
-    ]);
-  } catch (reason) {
-    unacknowledgedQueryPreparation(
-      record,
-      "Query preparation retirement notification could not be scheduled",
-      reason,
-    );
-  }
-}
-
-/** @internal Retain the raw result by identity without inspecting or observing it. */
-export function recordSingleRegistrationQueryPreparationRaw(
-  ticket: PhysicalOwnerQueryPreparation | undefined,
-  raw: unknown,
-): void {
-  const record = singleRegistrationQueryPreparation(ticket);
-
-  if (!record) return;
-
-  if (record.state !== "invoking" || record.originalAssigned) return;
-
-  record.original = raw;
-  record.originalAssigned = true;
-}
-
-/** @internal Record the completion and exact method obtained for B2's existing registration. */
-export function beginSingleRegistrationQueryPreparation(
-  ticket: PhysicalOwnerQueryPreparation | undefined,
-  completion: unknown,
-  method: unknown,
-): void {
-  const record = singleRegistrationQueryPreparation(ticket);
-
-  if (!record) return;
-
-  if (record.state !== "invoking" || !record.originalAssigned || record.completionAssigned) return;
-
-  record.completionAssigned = true;
-  record.singleRegistration!.completion = completion;
-  record.deliveryPending = true;
-  record.observerInstalling = true;
-
-  if (nativePromiseBrand === undefined)
-    unacknowledgedQueryPreparation(record, "Native Promise branding is unavailable");
-  else {
-    try {
-      if (!nativePromiseBrand(record.original))
-        unacknowledgedQueryPreparation(
-          record,
-          "Query preparation original is not a native Promise",
-        );
-    } catch (reason) {
-      unacknowledgedQueryPreparation(record, "Query preparation original branding failed", reason);
-    }
-  }
-
-  if (record.original !== completion)
-    unacknowledgedQueryPreparation(
-      record,
-      "Query preparation original differs from its completion",
-    );
-
-  if (method !== nativePromiseThen)
-    unacknowledgedQueryPreparation(
-      record,
-      "Query preparation registration is not the native intrinsic",
-    );
-}
-
-/** @internal Record the first actual callback before its existing body runs. */
-export function beginSingleRegistrationQueryPreparationDelivery(
-  ticket: PhysicalOwnerQueryPreparation | undefined,
-  outcome: "fulfilled" | "rejected",
-): boolean {
-  const record = singleRegistrationQueryPreparation(ticket);
-  const single = record?.singleRegistration;
-
-  if (!record || !single || single.deliveryStarted) return false;
-
-  single.deliveryStarted = true;
-  record.rejected = outcome === "rejected";
-
-  return true;
-}
-
-/** @internal Retire the first callback only after its existing body has returned or thrown. */
-export function finishSingleRegistrationQueryPreparationDelivery(
-  ticket: PhysicalOwnerQueryPreparation | undefined,
-  first: boolean,
-): void {
-  if (!first) return;
-
-  const record = singleRegistrationQueryPreparation(ticket);
-  const single = record?.singleRegistration;
-
-  if (!record || !single || !single.deliveryStarted || single.deliveryFinished) return;
-
-  single.deliveryFinished = true;
-  record.deliveryPending = false;
-  notifySingleRegistrationQueryPreparation(record);
-}
-
-/** @internal Finish the actual registration only after its call returns. */
-export function finishSingleRegistrationQueryPreparationRegistration(
-  ticket: PhysicalOwnerQueryPreparation | undefined,
-): void {
-  const record = singleRegistrationQueryPreparation(ticket);
-
-  if (!record || record.state !== "invoking" || !record.completionAssigned) return;
-
-  record.observerInstalling = false;
-  record.state = "pending";
-  notifySingleRegistrationQueryPreparation(record);
-}
-
-/** @internal Preserve setup failure separately from the original authored failure channel. */
-export function failSingleRegistrationQueryPreparation(
-  ticket: PhysicalOwnerQueryPreparation | undefined,
-  reason: unknown,
-): void {
-  const record = singleRegistrationQueryPreparation(ticket);
-  const single = record?.singleRegistration;
-
-  if (!record || !single || record.state !== "invoking") return;
-
-  unacknowledgedQueryPreparation(
-    record,
-    "Query preparation setup did not acknowledge original work",
-    reason,
-  );
-  record.observerInstalling = false;
-  record.deliveryPending = single.deliveryStarted && !single.deliveryFinished;
-  record.state = "pending";
-  notifySingleRegistrationQueryPreparation(record);
-}
-
-/** @internal Finish the existing synchronous path only when the raw result is not a native Promise. */
-export function finishSynchronousQueryPreparation(
-  ticket: PhysicalOwnerQueryPreparation | undefined,
-): void {
-  const record = singleRegistrationQueryPreparation(ticket);
-
-  if (!record || record.state !== "invoking") return;
-
-  if (!record.originalAssigned)
-    unacknowledgedQueryPreparation(record, "Query preparation did not return its original value");
-  else if (nativePromiseBrand === undefined)
-    unacknowledgedQueryPreparation(record, "Native Promise branding is unavailable");
-  else {
-    try {
-      if (nativePromiseBrand(record.original))
-        unacknowledgedQueryPreparation(
-          record,
-          "A native Promise entered synchronous query preparation",
-        );
-    } catch (reason) {
-      unacknowledgedQueryPreparation(record, "Query preparation original branding failed", reason);
-    }
-  }
-
-  record.state = "pending";
-  notifySingleRegistrationQueryPreparation(record);
-}
-
 class PhysicalServerLifetime {
   readonly retired: Promise<void>;
-  owner: Owner | undefined;
+  owner: Owner<RuntimeServices> | undefined;
   private readonly records: PhysicalOwnerRecord[] = [];
   private readonly imports = new Map<Promise<unknown>, PhysicalModuleImportRecord>();
   private readonly nativeRetirement: PhysicalModuleImportRecord | undefined;
@@ -1715,7 +1542,7 @@ class PhysicalServerLifetime {
     this.construction = "constructing";
   }
 
-  bindContext(context: RuntimeContext): void {
+  bindContext(context: RuntimeServices): void {
     if (this.construction !== "constructing" || contextLifetimes.has(context))
       throw new TypeError("A server runtime requires its original construction record");
 
@@ -1735,7 +1562,7 @@ class PhysicalServerLifetime {
     this.finishRetirement();
   }
 
-  acquireOwner(owner: Owner, parent: Owner | null): void {
+  acquireOwner(owner: Owner<RuntimeServices>, parent: Owner<RuntimeServices> | null): void {
     const parentRecord = parent ? physicalOwners.get(parent) : undefined;
 
     if (
@@ -1985,7 +1812,9 @@ class PhysicalServerLifetime {
           );
       }
 
-      for (const slot of record.failures) if (slot.failures) failures.push(...slot.failures);
+      for (const slot of record.failures) {
+        if (slot.failures) failures.push(...slot.failures);
+      }
     }
 
     for (const record of this.imports.values()) {
@@ -2040,23 +1869,23 @@ export function acquirePhysicalServerLifetime(
 
 /** @internal Only the actual constructed Owner can recover its admitted native request lifetime. */
 export function physicalNativeRequestForOwner(
-  owner: Owner,
+  owner: Owner<RuntimeServices>,
 ): PhysicalNativeRequestLifetime | undefined {
   return physicalOwners.get(owner)?.lifetime.nativeRequest;
 }
 
 /** @internal Only the actual constructed Owner can recover its admitted native execution lifetime. */
 export function physicalNativeExecutionForOwner(
-  owner: Owner,
+  owner: Owner<RuntimeServices>,
 ): PhysicalNativeExecutionLifetime | undefined {
   return physicalOwners.get(owner)?.lifetime.nativeExecution;
 }
 
 /** @internal Retain actual server Owners independently of their mutable logical tree. */
 export function acquirePhysicalOwner(
-  owner: Owner,
-  context: RuntimeContext,
-  parent: Owner | null,
+  owner: Owner<RuntimeServices>,
+  context: RuntimeServices,
+  parent: Owner<RuntimeServices> | null,
 ): void {
   contextLifetimes.get(context)?.acquireOwner(owner, parent);
 }
@@ -2081,7 +1910,7 @@ function physicalOwnerTaskRecord(
  * @throws TypeError when a recorded Owner is not live and constructed.
  */
 export function acquirePhysicalOwnerTaskInvocation(
-  owner: Owner,
+  owner: Owner<RuntimeServices>,
 ): PhysicalOwnerTaskInvocation | undefined {
   const physical = physicalOwners.get(owner);
 
@@ -2222,7 +2051,7 @@ function settlePhysicalOwnerTask(
 }
 
 /** @internal Physical admission does not change existing boundary error routing. */
-export function physicalOwnerAdmissionOpen(owner: Owner): boolean {
+export function physicalOwnerAdmissionOpen(owner: Owner<RuntimeServices>): boolean {
   return physicalOwners.get(owner)?.lifetime.isAdmissionOpen() !== false;
 }
 
@@ -2236,7 +2065,7 @@ export function physicalOwnerAdmissionOpen(owner: Owner): boolean {
  * @returns Frozen snapshots for that session, or undefined when this Owner has no physical owner.
  */
 export function readPhysicalServerModuleImports(
-  owner: Owner,
+  owner: Owner<RuntimeServices>,
 ): readonly PhysicalServerModuleImportSnapshot[] | undefined {
   return physicalOwners.get(owner)?.lifetime.readModuleImports();
 }
@@ -2251,12 +2080,15 @@ export function readPhysicalServerModuleImports(
  * @param original The exact Promise returned by that expression.
  * @returns Nothing. The awaiting continuation keeps its original Promise and error channel.
  */
-export function retainPhysicalServerModuleImport(owner: Owner, original: Promise<unknown>): void {
+export function retainPhysicalServerModuleImport(
+  owner: Owner<RuntimeServices>,
+  original: Promise<unknown>,
+): void {
   physicalOwners.get(owner)?.lifetime.retainModuleImport(original);
 }
 
 /** @internal Finish only the synchronous Owner constructor, without acknowledging its work. */
-export function completePhysicalOwnerConstruction(owner: Owner): void {
+export function completePhysicalOwnerConstruction(owner: Owner<RuntimeServices>): void {
   const physical = physicalOwners.get(owner);
 
   if (!physical) return;
@@ -2267,7 +2099,10 @@ export function completePhysicalOwnerConstruction(owner: Owner): void {
 }
 
 /** @internal Preserve a partial Owner even when its constructor never returns. */
-export function failPhysicalOwnerConstruction(owner: Owner, reason: unknown): void {
+export function failPhysicalOwnerConstruction(
+  owner: Owner<RuntimeServices>,
+  reason: unknown,
+): void {
   const physical = physicalOwners.get(owner);
 
   if (!physical) return;
@@ -2284,7 +2119,10 @@ export function failPhysicalOwnerConstruction(owner: Owner, reason: unknown): vo
  * controls this physical join. Failure to observe the Promise is retained as incomplete work.
  * @throws TypeError if a different Owner retirement operation was already bound.
  */
-export function retainPhysicalOwnerRetirement(owner: Owner, original: Promise<void>): void {
+export function retainPhysicalOwnerRetirement(
+  owner: Owner<RuntimeServices>,
+  original: Promise<void>,
+): void {
   const physical = physicalOwners.get(owner);
 
   if (!physical) return;
@@ -2315,7 +2153,7 @@ export function retainPhysicalOwnerRetirement(owner: Owner, original: Promise<vo
 }
 
 /** @internal Fence and retain each actual synchronous cleanup pass before its callouts. */
-export function beginPhysicalOwnerClose(owner: Owner): void {
+export function beginPhysicalOwnerClose(owner: Owner<RuntimeServices>): void {
   const physical = physicalOwners.get(owner);
 
   if (!physical) return;
@@ -2327,7 +2165,10 @@ export function beginPhysicalOwnerClose(owner: Owner): void {
 }
 
 /** @internal Retain each cleanup attempt's original cause, including undefined. */
-export function recordPhysicalOwnerCleanupFailure(owner: Owner, reason: unknown): boolean {
+export function recordPhysicalOwnerCleanupFailure(
+  owner: Owner<RuntimeServices>,
+  reason: unknown,
+): boolean {
   const physical = physicalOwners.get(owner);
 
   if (!physical) return false;
@@ -2337,10 +2178,10 @@ export function recordPhysicalOwnerCleanupFailure(owner: Owner, reason: unknown)
   return true;
 }
 
-/** @internal Reserve the actual cleanup attempt before invoking user code. */
+/** @internal Reserve the callback's position before it can fail or start another retirement. */
 export function reservePhysicalOwnerCleanupFailure(
-  owner: Owner,
-): ((reasons: readonly unknown[]) => void) | undefined {
+  owner: Owner<RuntimeServices>,
+): ((reasons: readonly unknown[], dependency?: Owner<RuntimeServices>) => void) | undefined {
   const physical = physicalOwners.get(owner);
 
   if (!physical) return undefined;
@@ -2349,20 +2190,15 @@ export function reservePhysicalOwnerCleanupFailure(
 
   physical.record.failures.push(slot);
 
-  return (reasons) => {
+  return (reasons, dependency) => {
+    // This session already records its own Owners' failures, including detached children.
+    if (dependency && physicalOwners.get(dependency)?.lifetime === physical.lifetime) return;
     if (!slot.failures) slot.failures = [...reasons];
   };
 }
 
-/** @internal Compare the actual physical session lifetime of two Owners. */
-export function samePhysicalOwnerLifetime(owner: Owner, other: Owner): boolean {
-  const physical = physicalOwners.get(owner);
-
-  return physical !== undefined && physical.lifetime === physicalOwners.get(other)?.lifetime;
-}
-
 /** @internal Finish a logical cleanup pass without treating it as original-work completion. */
-export function finishPhysicalOwnerClose(owner: Owner): void {
+export function finishPhysicalOwnerClose(owner: Owner<RuntimeServices>): void {
   const physical = physicalOwners.get(owner);
 
   if (!physical) return;

@@ -18,63 +18,157 @@ export default defineConfig({
 });
 ```
 
-The defaults are `allowUnsafeHTML: false`, `allowUnsafeEmbed: false`, `mountURL: "/"`, and an empty `resolutionOverrides.browser` map. Unknown settings fail validation. Browser resolution overrides match exact import names and are checked as browser code after replacement. See [getting started](https://github.com/hesperia-js/hesperia/blob/main/docs/getting-started.md) for an override example and [environment values](https://github.com/hesperia-js/hesperia/blob/main/packages/hesperia/docs/env.md) for environment loading and exposure rules.
+The defaults are `allowUnsafeHTML: false`, `allowUnsafeEmbed: false`, `mountURL: "/"`, `developmentRuntime: "bun"`, and an empty `resolutionOverrides.browser` map. Unknown settings fail validation. Browser resolution overrides match exact import names and are checked as browser code after replacement. See [getting started](https://github.com/hesperia-js/hesperia/blob/main/docs/getting-started.md) for an override example and [environment values](https://github.com/hesperia-js/hesperia/blob/main/packages/hesperia/docs/env.md) for environment loading and exposure rules.
 
-## Channel send defaults
+## Development runtime
 
-Use `channels` in either project configuration file to set fallbacks for channel sends:
+`developmentRuntime` declares the runtime that development preparation requests. It accepts `"bun"` or `"deployment"` in TypeScript and JSON configuration. Omission or TypeScript `undefined` resolves to `"bun"`.
+
+The reader validates an own data property without invoking its getter or coercing its value. A runtime declaration alone does not choose or prove a compatible target and profile. Development preparation must resolve those inputs and reject unsupported combinations before host startup. For TypeScript configuration, source capture retains the configuration file bytes; evaluated module bytes and transitive imports remain unobserved.
+
+## Production targets
+
+Declare `target` in `hesperia.config.ts` or `hesperia.config.json` before a new
+production build. For a browser/static build, use
+`{ version: 1, runtime: "browser", profile: "static" }`. The build captures
+filesystem pages, managed assets, and public files. Browser/static preview
+returns a 404 for unmatched document requests.
+
+Use `readBuild` and `createHost` from `@hesperia/hosting` to serve an existing
+legacy browser build record.
+
+## Native Bun/H3 target
+
+Set the H3 target to capture a Bun server application:
 
 ```json
-{
-  "channels": {
-    "sendTimeoutMs": 10000,
-    "maxPendingSends": 64
-  }
-}
+{ "target": { "version": 1, "runtime": "bun", "profile": "h3" } }
 ```
 
-- `sendTimeoutMs` is the overall timeout in milliseconds for an admitted send. It must be finite and positive. A setting on the individual send takes precedence, followed by the channel declaration, then the project fallback.
-- `maxPendingSends` limits unfinished sends per shared channel operation. It must be a positive safe integer. The channel declaration takes precedence over the project fallback.
+The target uses descriptor `hesperia.target/bun-h3/1`, revision 1, and the
+`bun-captured-esm-v1` ABI. It selects the H3 request-time SSR plans. The H3
+profile has no static-provider or SSG capability. On Node, use the existing
+`{ version: 1, runtime: "node", profile: "fetch" }` target with
+`createH3NodeHostServer`. The [native framework guide](../../hosting/docs/native-framework-adapters.md)
+shows both H3 adapters.
 
-Omit either field to use its built-in value shown above. In `hesperia.config.ts`, declare `channels` and its settings as own data properties. Configuration loading rejects accessors without invoking their getters. The check and build commands reject invalid values and unknown fields. The browser build carries the validated pair in its compiled project policy.
+Development uses `developmentRuntime: "bun"`, which is also the default. Tooling
+captures H3 under the selected target's Bun ESM resolver and preserves
+development-output compatibility. The generic Bun development listener remains
+in use. It does not create an H3 app or exercise the H3 middleware request path.
+To run that path, pass an H3 app's `fetch` handler to `createBunHostServer` with
+`createH3BunNativeMiddleware`.
 
-## Production target
+## Channel project defaults
 
-To produce a target-bound browser/static build, declare the target in the project configuration:
-
-```json
-{
-  "target": { "version": 1, "runtime": "browser", "profile": "static" }
-}
-```
-
-The production build captures the scanned page routes, managed assets, and public files for the browser/static host. It requires at least one filesystem page. Preview uses the captured routes to return a 404 for an unmatched document request. Every new production build requires an explicit `target`. Existing legacy browser build records can still be served through `readBuild` and `createHost`; this compatibility does not permit new targetless production builds. Development continues to use the browser development host.
-
-Each Page needs five explicit render constraints inherited from its route declarations. For a browser/static build, a root `src/routes/+route.ts` can supply them:
+Use `channels` to declare project fallbacks for channel sends:
 
 ```ts
-import { route } from "hesperia/routing";
+export default defineConfig({
+  channels: { sendTimeoutMs: 12000, maxPendingSends: 32 },
+});
+```
 
-export default route({
-  render: {
-    clientRender: "required",
-    ssr: "forbidden",
-    stream: "forbidden",
-    ssg: "forbidden",
-    hydration: "forbidden",
+| Setting           | Built-in value       | Accepted values                                             |
+| ----------------- | -------------------- | ----------------------------------------------------------- |
+| `sendTimeoutMs`   | `10000` milliseconds | Finite positive numbers, including fractional milliseconds. |
+| `maxPendingSends` | `64`                 | Positive safe integers.                                     |
+
+Omitting `channels` or either field uses the corresponding built-in value. TypeScript `undefined` has the same effect. Supplied numeric values must satisfy the table. Within `channels`, unknown own string or symbol keys are invalid. The `channels` property and its settings must be own data properties; validation does not invoke getters.
+
+The configuration reader returns a complete, frozen `channelDefaults` pair. It captures those values independently of the authored object and includes built-ins when no project configuration exists. Generated project policy carries the resolved pair to each compiled root. A channel declaration's defaults take precedence over project defaults, and an explicit send timeout takes precedence over the declaration. Standalone operations skip the project layer.
+
+These settings describe the project policy data. They do not select a transport, register a channel or establish deployment support for channel dispatch.
+
+## Invalidation budgets
+
+Use `invalidation` to configure the four project-wide invalidation durations:
+
+```ts
+export default defineConfig({
+  invalidation: {
+    initialDeadlineMs: 30000,
+    recoveryAttemptMs: 30000,
+    recoveryAdmissionRetentionMs: 86400000,
+    latestLookupGraceMs: 3600000,
   },
 });
 ```
 
-Descendant declarations can add constraints. A missing or conflicting field stops production admission. The browser/static target only provides complete client rendering and mounting, so it rejects a policy that requires server rendering, static generation, progressive delivery, or hydration. It also rejects request-time `load` and `headers` declarations.
+| Setting                        | Default in milliseconds | Accepted values                            |
+| ------------------------------ | ----------------------- | ------------------------------------------ |
+| `initialDeadlineMs`            | `30000`                 | Positive safe integers.                    |
+| `recoveryAttemptMs`            | `30000`                 | Positive safe integers.                    |
+| `recoveryAdmissionRetentionMs` | `86400000`              | Positive safe integers.                    |
+| `latestLookupGraceMs`          | `3600000`               | Nonnegative safe integers, including zero. |
 
-For a custom server, load a target-bound build with `readTargetedBuild` and pass the result to `createTargetedHost` from `@hesperia/hosting`. Use the returned browser resource's `host` to handle requests, and close the resource after its response bodies have been consumed or canceled. The older `readBuild` and `createHost` path remains available for legacy build records; it does not accept this target-bound record. The generated Elysia starter now selects `browser/static` for the Hesperia frontend and serves it through the V4 browser resource. Its Elysia routes remain a separate custom API server; this does not declare a native Bun/Elysia production target.
+Omitting `invalidation` or any field uses the corresponding framework default. TypeScript `undefined` has the same effect. Unknown own string or symbol keys reject. The object and its fields must be own data properties; validation does not invoke their getters or coerce values.
 
-Node/fetch, Bun/Elysia, Bun/Hono, and Workerd/module-worker declarations are recognized, but their target profiles are unavailable. Selecting one stops the build; the declaration does not enable server rendering.
+The initial deadline starts at acceptance and covers that attempt's required work. A recovery attempt uses its own shared deadline. Recovery retention starts at the original invalidation's acceptance. Latest-result lookup ends at the later of original retention expiry or the latest settlement plus lookup grace. These settings have no page or call overrides. Reads, replay, joins, and recovery do not reset the original clocks.
+
+Tooling copies and freezes the resolved values before unrelated configuration getters run. Native captures retain the authored overrides, resolved policy, configuration source observation, and the actual JSON preimage used for the build's base identity. TypeScript configuration still has unobserved evaluated module bytes and an uncaptured transitive import graph. Captured policy does not establish provider execution or completion.
+
+## Regeneration settings
+
+Project configuration and a StaticPage route can each supply `regeneration`:
+
+```ts
+export default defineConfig({
+  regeneration: { deadlineMs: 60_000, publicationRetryLimit: 3 },
+});
+```
+
+A StaticPage route can override either field independently:
+
+```ts
+import { route } from "hesperia/routing";
+
+export default route({ regeneration: { publicationRetryLimit: 0 } });
+```
+
+`deadlineMs` must be a positive safe integer in milliseconds. `publicationRetryLimit`
+counts additional publication attempts after the first and must be a nonnegative safe
+integer. Zero disables retries. Each field independently inherits from the page, then
+the project, then the framework. The framework values are 60,000 ms and three additional
+attempts. Omitted fields and TypeScript `undefined` inherit. Unknown fields, symbols,
+accessors, and invalid values reject. The group and its values must be own data properties.
+
+The project and route readers capture authored settings. Resolving and binding them to a
+provider revision, and executing the regeneration path, remain unimplemented.
+
+## Static freshness settings
+
+The project configuration accepts a freshness choice and a stale retention limit. This example uses a one-minute limit:
+
+```ts
+export default defineConfig({
+  freshness: "retain",
+  staleRetentionMs: 60_000,
+});
+```
+
+`freshness` accepts `"revoke"` or `"retain"`. Omission selects `"revoke"`.
+`staleRetentionMs`, when supplied, must be a positive safe integer in milliseconds.
+TypeScript `undefined` has the same effect as omission for either setting.
+There is no default retention duration. A `"retain"` choice requires an applicable
+limit, which can come from the project or the page. You can provide a project limit
+while using the `"revoke"` default; Tooling keeps
+the limit for an operation that explicitly selects retention. Both settings must
+be own data properties. The reader does not invoke their getters or coerce values.
+
+The captured policy is available to the configured native policy path. Capturing
+it does not establish a working invalidation producer or page-level policy
+selection. The group policy contract calls for one freshness mode and a separate
+applicable retention limit for each affected page. Group completion covers selector
+activation and required provider purge; it does not establish that every matching
+page has a retention limit. A matched page without a page or project limit requires
+an actionable setup error, while a valid fresh generation can still succeed.
+Binding those settings to the original operation and delivering that page error are
+not yet implemented.
 
 ## Server data-binding supplier
 
-`serverDataBinding` records the module specifier for a server-only `dataBindingForRequest` supplier:
+`serverDataBinding` selects the server-only module that exports `dataBindingForRequest`:
 
 ```ts
 export default defineConfig({
@@ -82,33 +176,84 @@ export default defineConfig({
 });
 ```
 
-The setting is an optional, nonempty module specifier. Omission or `undefined` selects no supplier. The configuration reader captures an own data property without invoking accessors and does not import the selected module. Empty or whitespace-only strings, embedded null characters, and non-string values are invalid.
+The setting is an optional, nonempty module specifier. Omission or `undefined` selects no supplier. The configuration reader captures an own data property without invoking accessors, preserves its string value and does not import the selected module. Empty or whitespace-only strings, embedded null characters and non-string values are invalid.
 
-The current build does not resolve or run this supplier. A future server producer must resolve the private module, validate its named export, and invoke it for requests. Setting this option does not make server rendering or a production target available.
+The declared server target's producer owns module resolution, private-closure capture and validation of the named export. The specifier and executable supplier stay outside generated browser configuration. A configuration value alone does not implement the request supplier path or make a production target available.
 
-## Application mount and generated assets
+## Static page generation
 
-`mountURL` is the application's path prefix, such as `/dashboard`. It must be a pathname on the serving origin, without a query or fragment. The build saves its canonical value with the browser asset inventory. By default, Hesperia serves its startup wrapper and generated assets under `/_hesperia/` at the root mount and `/dashboard/_hesperia/` at `/dashboard`. Route navigation uses the same mount prefix. See the [routing guide](../../../docs/routing.md) for navigation behavior.
+Set the production target to Bun/Hono:
 
-### Select a deployment's asset base
+```json
+{ "target": { "version": 1, "runtime": "bun", "profile": "hono" } }
+```
 
-For a browser/static production target, pass `generatedAssets.baseURL` to `writeBuild` to publish with a different generated asset base. Use a directory pathname on the application origin or an absolute HTTP(S) directory URL. Publication reuses the compiled modules and emitted assets and generates new startup wiring for the selected base. The application mount, page URLs, and captured public-file URLs keep their own locations.
+An eligible `+route.ts` may declare an async `entries` callback. The finite path documented here covers a page's own callback when no ancestor route declares `entries`. Tooling captures and runs that callback once in the checked static build. Parent and child `entries` callback combinations remain unspecified here. Each callback returns a finite dense array of rows.
 
-Supply `applicationOrigin` if an absolute asset base overlaps an application pathname and the host needs to tell the two origins apart. Use one HTTP(S) origin, such as `https://www.example.test`, including the port if needed. Supply the origin without credentials, path, query, or fragment. Admission rejects an actual generated resource that shares a public file or captured page URL on that origin. A separate asset origin can use the same pathname. A later publication cannot claim a URL still owned by a retained generated asset. Preview refuses an overlapping mount before serving requests. A legacy build has an HTML fallback for its whole mount outside the reserved asset namespace. When a retained URL falls within that fallback, select a disjoint mount or the browser/static target so publication can verify the actual routes.
+Each row has three separate records:
+
+- `params` supplies the concrete path parameters for that route pattern.
+- `search` supplies URL string values for the generated request. Repeated query values use string arrays.
+- `inputs` supplies values that the page receives through the readonly `StaticPage.Props` type.
+
+For example, a route at `src/routes/posts/[slug]/+route.ts` can return:
 
 ```ts
-import { prepareBuild, writeBuild } from "@hesperia/tooling/project-service";
+import { route } from "hesperia/routing";
 
-const build = await prepareBuild(projectRoot);
-await writeBuild(projectRoot, build, {
-  applicationOrigin: "https://www.example.test",
-  generatedAssets: { baseURL: "https://assets.example.test/releases/current/" },
+export default route({
+  render: {
+    clientRender: "forbidden",
+    ssr: "forbidden",
+    stream: "forbidden",
+    ssg: "required",
+    hydration: "forbidden",
+  },
+  entries: async () => [
+    {
+      params: { slug: "welcome" },
+      search: { tab: "intro" },
+      inputs: { locale: "en" },
+    },
+  ],
 });
 ```
 
-The published deployment fixes this binding for the completed capture. Pass the result of `readTargetedBuild` to `createTargetedHost` without an override to use its saved binding. Preview uses its actual loopback origin when it needs an application-origin binding and leaves the saved deployment intact. A custom adapter must arrange delivery at the selected asset origin. [Hosting API](../../hosting/README.md#serve-a-target-bound-capture).
+The page receives path parameters and inputs through `StaticPage.Props`:
 
-### Serve a legacy browser build
+```tsx
+import type { StaticPage } from "hesperia";
+
+export default function Page(
+  props: StaticPage.Props<"/posts/[slug]", { readonly locale: string }>,
+) {
+  return (
+    <main>
+      {props.params.slug}:{props.inputs.locale}
+    </main>
+  );
+}
+```
+
+The `inputs` member is readonly in `StaticPage.Props`. This is a compile-time contract. Tooling carries the admitted input graph into the page and preserves its property descriptors, aliases, prototypes, and extensibility. Tooling does not freeze input records at runtime. Authored frozen or nonextensible roots retain those states.
+
+`StaticPage.Props` has no query accessor. Search values form the generated URL; pass values the page needs through `inputs`. Optional `[[slug]]` parameters can be absent from a row. Rest parameters such as `[...parts]` use string arrays.
+
+Multiple generated variants can share a pathname when their resolved inputs differ. A page's `inputs` declaration selects values from query parameters, request headers, or cookies; its schema, when present, validates and transforms the extracted values before variant selection. Route parameters and resolved inputs identify the selected variant. See [static page props](../../../docs/page-props.md#static-pages).
+
+A declared callback may return `[]`. A bare `async () => []` is valid and preserves unresolved callback search and input dimensions. It produces no page record or static file for its route. `StaticPage.Props` and the callback return type provide separate type evidence. An annotation is not required to accept zero rows. When every selected page route declares `entries` and each callback returns `[]`, the build can retain its private qualification while publishing empty static page and file inventories.
+
+For a page route with no `entries` callback on its route chain, Tooling creates one implicit empty row only when the route has no path parameters and native checking proves its search and input dimensions are closed and empty. An absent callback differs from an explicit callback that returns `[]` and does not by itself prove those dimensions.
+
+Matched `load` callbacks run in root-to-leaf order for each generated instance. They receive the matched parameters and resolved inputs without a Fetch `Request`; successful ordinary results are available through `routeData`. A terminal `Response` retains its status, status text, headers, and body as the generated outcome. Literal route headers apply to generated documents in root-to-leaf order; terminal responses keep their own headers. Hosting merges the request header and cookie input dimensions into document `Vary`. An authored terminal response retains its own `Vary` and cache policy.
+
+The standalone producer currently rejects a configured server Data binding; Data-associated generation and adoption remain to be implemented and qualified. This restriction concerns the Hesperia Data environment, not whether an ordinary loader result came from a database. The captured markup-resource population must be empty. Configured publication and Cloudflare static entries use separate paths.
+
+Tooling returns generated output in a separate `staticFiles` map. Its keys use `pages/<variantId>.html`. Hosting metadata records each route, variant, pathname, file path, and exact body digest; a terminal response also retains its response metadata. `writeBuild` stores the bytes in the capture's static directory, and `@hesperia/hosting` `readTargetedBuild` reads the records and bytes back. A targeted static host selects the generated variant for an incoming request. For a hydrated static page, the generated resume carrier adopts the delivered document without rerunning its loaders.
+
+## Application mount and generated assets
+
+`mountURL` is the application's path prefix, such as `/dashboard`. It must be a pathname on the serving origin, without a query or fragment. The build saves its canonical value with the browser asset inventory. At the root mount, Hesperia serves its startup wrapper and generated assets under `/_hesperia/`; at `/dashboard`, that namespace is `/dashboard/_hesperia/`. Route navigation uses the same mount prefix. See [routing](https://github.com/hesperia-js/hesperia/blob/main/docs/routing.md) for the author-facing navigation behavior.
 
 The `@hesperia/hosting` package exposes `createHost` for a Fetch-based server adapter. Pass the captured build's `hosting` record and `files` map, which must contain exactly the recorded `/assets/...` Blobs. A host selection can place the same captured build at another mount without recompiling it:
 
@@ -132,7 +277,17 @@ const host = await createHost(captured, { mountURL: "/dashboard" });
 
 `readBuild` needs only the build directory. It checks the production record, complete asset inventory, and byte digests, and rejects symlinks in the captured paths. An interrupted read retries only when the published record changed, with at most three attempts. An unchanged missing or modified asset rejects immediately. In-memory hosting does not load filesystem APIs.
 
-Legacy browser publication writes a complete capture, replaces the published record, and retires the prior capture. A failed compilation or capture write leaves the prior published build available. The Fetch host generates the document wrapper for the selected mount. Use a browser/static production target for a persisted deployment selection and a generated `index.html`.
+These `createHost` and `readBuild` APIs describe the legacy captured browser format. Normal production preparation requires an explicit `target`; it does not infer a runtime from the build process. An unavailable target rejects before preparation changes captured output, and preview refuses legacy targetless builds with a rebuild instruction.
+
+Targeted publication validates the prepared control, its canonical control Blob and the complete artifact inventories before writing output. It writes an isolated capture, then atomically replaces `.hesperia/build/hesperia-build.json`. Before replacement, it archives the previous published record beside that record's capture as `hesperia-build.json`. The archive contains the original completed record, with its paths still relative to the build root. A failed write removes only that attempt's owned staging and leaves the previous completed capture readable. A valid archive of a previously published capture can remain after a later replacement fails. A prepared capture that never became the completed record receives no publication receipt.
+
+Production and development writers share exclusive admission through `.hesperia/build/.publication.lock`. A second writer rejects before observing publication history or writing staging. The admitted writer holds that file through replacement and cleanup, then verifies ownership before releasing it. An existing file is never removed based on its age. If a terminated writer leaves the file, confirm that its publication has stopped before removing that admission file and retrying. Development replacement archives the prior targeted production record and preserves published captures. A validated development record receives no publication receipt. Legacy production records that the retained reader cannot preserve block replacement with an explicit error.
+
+Browser preview reads these receipts and checks each retained managed inventory and digest. A fresh preview can serve an older managed URL absent from the current inventory, even after the application sources disappear. Current managed keys, public files, document routing and startup wiring take precedence. Old public files and private server files are not exposed through retained lookup. Conflicting bytes or media types for the same retained URL reject preview. Captures without a publication receipt are ignored. This path does not retire captures or change `createHost`'s single-capture contract.
+
+For an admitted `{ version: 1, runtime: "browser", profile: "static" }` target, the static distribution is the `static` sibling of the completed record's `assetDirectory`: `.hesperia/build/.captures/<capture-id>/static`. It contains `index.html`, `_hesperia/startup.js`, managed assets under `_hesperia/assets/`, and public files at their raw relative paths. It also includes validated managed files from earlier published captures when their keys are absent from the current inventory. Current files, including fixed routing metadata, retain precedence. Managed URL segments are decoded once for this static filesystem layout. The captured `assets` directory retains its literal encoded keys for source-free readback. A public file that collides with a generated destination or makes a file its ancestor rejects before publication.
+
+The static artifact is bound to its saved mount. `_hesperia/assets/static-routing.json` carries that mount, the actual page patterns, exact public URL set and page/missing-path outcomes. A deployment adapter must apply those routing rules: matched pages receive the entry document with status 200; unknown document paths receive it with status 404; missing managed assets receive 404 without an HTML fallback. The physical `index.html` entry does not add an `/index.html` route. A directory and these source contracts do not establish profile availability; preparation and preview still require the owned implementation to be admitted.
 
 Mounts and asset keys use the browser's WHATWG pathname representation. For example, `/@team/:scope+a` stays literal, while spaces, Unicode, and `^` use percent encoding. Mounts cannot contain query or fragment delimiters. Generated asset keys encode filename data such as `#` and `%`: a file named `image%20name.png` has the key `image%2520name.png`. The host looks up these encoded keys exactly, and build files use the same literal keys on disk. It never decodes them a second time. Traversal segments, once-decoded separators, malformed escapes, and control characters remain invalid. The host escapes HTML attributes when placing these URLs in the wrapper.
 
@@ -146,7 +301,7 @@ Put files that the host should serve without importing them in `public/`. The de
 
 `public/assets/logo.bin` is available at `/assets/logo.bin` at the root mount. With `mountURL: "/shop"`, it is available at `/shop/assets/logo.bin`. The host returns captured bytes and the recorded content type for `GET` and `HEAD`. Public paths use URL escaping. For example, `public/café #%.txt` is available at `/caf%C3%A9%20%23%25.txt`. A literal `%20` in a filename becomes `%2520`; the host does not decode the filename twice.
 
-Public paths share the application's mount. Generated browser assets use the reserved `/_hesperia/` namespace by default. A public path that equals a literal static page route, `/_hesperia`, or one of its descendants fails the build before publication. A parameterized, optional, or rest route can match the same public URL without creating a public-file collision. A custom asset base claims its generated files, and publication refuses a generated file that overlaps a public URL on the application origin. After source files change or disappear, `readBuild` loads the captured public bytes from the legacy build directory.
+Public paths share the application's mount. Generated browser assets stay under the managed `/_hesperia/` namespace. A public path that equals a literal static page route, `/_hesperia`, or one of its descendants fails the build before publication. A parameterized, optional, or rest route can match the same URL without creating a collision. After source files change or disappear, `readBuild` loads the captured public bytes from the build directory.
 
 Source links may select files or directories inside the project root, including targets outside `public/`. A linked `public/` directory follows the same rule. Each public URL comes from the link's path under `public/`, so two links to one target retain separate URLs. Broken links, directory cycles, and targets outside the project root fail the build. There is no option to admit an outside target. The build captures the resolved file bytes; later source-link or target changes do not alter that capture. These source rules are separate from `readBuild`, which continues to reject links in captured deployment paths.
 
@@ -154,7 +309,7 @@ Before reading a public file, capture opens its resolved target, checks the open
 
 Every followed link target must stay within the project. For example, `public/report.bin` cannot follow an outside link that points back to an in-project file. Relative targets keep native symlink-relative semantics, including `..`: Windows normalizes relative target components before following intervening links, while Unix follows each component before applying a later `..`. Development tracks contained link hops and target entries as well as directory contents, so target edits, link retargeting, and creation of a missing contained target can trigger recovery. An invalid rebuild keeps serving the last successful capture.
 
-The Fetch host and development server serve these URLs. Public files belong to the current capture. Browser/static preview can still serve retained versioned generated assets at their published URLs after a later build.
+The Fetch host and development server serve these URLs. The host API does not define browser-side navigation to public files, server rendering, or retention of previous published captures.
 
 ## Public values
 

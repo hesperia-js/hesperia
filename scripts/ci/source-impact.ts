@@ -1,6 +1,7 @@
 import { Buffer } from "node:buffer";
 import { readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { posix, resolve } from "node:path";
 import { parseSync } from "oxc-parser";
 
@@ -214,6 +215,8 @@ function readGraph(
 export interface SourceSnapshot {
   /** Tracked paths, including non-source inputs. */
   readonly paths: ReadonlySet<string>;
+  /** Tracked regular files used to prove generated outputs have physical source inputs. */
+  readonly regularPaths: ReadonlySet<string>;
   /** Tracked executable source text keyed by repository-relative path. */
   readonly sourceFiles: ReadonlyMap<string, string>;
   /** Tracked package manifest text. */
@@ -245,6 +248,7 @@ function sourceFilePath(path: string): boolean {
 function parseGitTree(repoPath: string, commit: string): SourceSnapshot {
   const tree = runGitBytes(repoPath, ["ls-tree", "-r", "-z", "--full-tree", commit]);
   const paths = new Set<string>();
+  const regularPaths = new Set<string>();
   const objectByPath = new Map<string, string>();
   let offset = 0;
 
@@ -266,6 +270,8 @@ function parseGitTree(repoPath: string, commit: string): SourceSnapshot {
     if (kind !== "blob" || !objectId || !mode) continue;
 
     paths.add(path);
+
+    if (mode === "100644" || mode === "100755") regularPaths.add(path);
 
     if (sourceFilePath(path) || path.endsWith(".json")) {
       objectByPath.set(path, objectId);
@@ -291,7 +297,7 @@ function parseGitTree(repoPath: string, commit: string): SourceSnapshot {
     }
   }
 
-  return { paths, sourceFiles, packageJsons, jsonFiles, issues: [] };
+  return { paths, regularPaths, sourceFiles, packageJsons, jsonFiles, issues: [] };
 }
 
 function readGitObjects(
@@ -341,12 +347,22 @@ function readGitObjects(
 }
 
 function readWorkspaceSnapshot(repoPath: string): SourceSnapshot {
-  const paths = new Set(
-    runGit(repoPath, ["ls-files", "-z"])
-      .split("\0")
-      .filter(Boolean)
-      .map((path) => normalizeRepoPath(path, "Workspace path")),
-  );
+  const paths = new Set<string>();
+  const regularPaths = new Set<string>();
+
+  for (const entry of runGit(repoPath, ["ls-files", "--stage", "-z"]).split("\0")) {
+    if (!entry) continue;
+    const tab = entry.indexOf("\t");
+
+    if (tab < 0) throw new Error("Git returned a malformed workspace index entry");
+    const [mode, , stage] = entry.slice(0, tab).split(" ");
+    const path = normalizeRepoPath(entry.slice(tab + 1), "Workspace path");
+
+    paths.add(path);
+
+    if (stage === "0" && (mode === "100644" || mode === "100755")) regularPaths.add(path);
+  }
+
   const sourceFiles = new Map<string, string>();
   const issues: string[] = [];
 
@@ -382,7 +398,7 @@ function readWorkspaceSnapshot(repoPath: string): SourceSnapshot {
     }
   }
 
-  return { paths, sourceFiles, packageJsons, jsonFiles, issues };
+  return { paths, regularPaths, sourceFiles, packageJsons, jsonFiles, issues };
 }
 
 interface WorkspacePackageIndex {
@@ -476,6 +492,14 @@ function targetStrings(value: unknown): string[] {
   return [];
 }
 
+function declaresDevelopmentCondition(value: unknown): boolean {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    (Object.hasOwn(value, "development") || Object.values(value).some(declaresDevelopmentCondition))
+  );
+}
+
 function conditionalTargetStrings(value: unknown): string[] | undefined {
   if (typeof value === "string") return [value];
   if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
@@ -503,9 +527,108 @@ function packageSpecifier(packageName: string, exportName: string): string | und
   return `${packageName}/${exportName.slice(2)}`;
 }
 
+function profiledExportSources(
+  raw: Record<string, unknown>,
+  packageRoot: string,
+  foldedPaths: ReadonlyMap<string, readonly string[]>,
+  outputs: ReadonlyMap<string, ReadonlySet<string>>,
+): Set<string> | undefined {
+  const { types, development, ...runtime } = raw;
+  const conditions = Object.keys(raw);
+
+  if (typeof types !== "string" || conditions[0] !== "types" || conditions[1] !== "development") {
+    return undefined;
+  }
+
+  const sources = new Set<string>();
+
+  function trackedCandidates(target: string): readonly string[] {
+    return exportSourceCandidates(packageRoot, target).flatMap(
+      (path) => foldedPaths.get(path.toUpperCase()) ?? [],
+    );
+  }
+
+  function emittedOwner(target: string): string | undefined {
+    const output = packagePath(packageRoot, target);
+
+    if (!output || target !== `./${posix.relative(packageRoot, output)}`) return undefined;
+    const owners = outputs.get(output);
+    const candidates = trackedCandidates(target);
+    const candidate = candidates[0];
+
+    return owners?.size === 1 && candidates.length === 1 && candidate && owners.has(candidate)
+      ? candidate
+      : undefined;
+  }
+
+  function provePair(normal: unknown, projected: unknown): boolean {
+    if (normal === null) return projected === null;
+
+    if (typeof normal === "string") {
+      const developmentTarget = `./dist/development/${normal.slice("./dist/".length)}`;
+
+      if (
+        !normal.startsWith("./dist/") ||
+        normal.startsWith("./dist/development/") ||
+        !normal.endsWith(".js") ||
+        projected !== developmentTarget ||
+        trackedCandidates(developmentTarget).length !== 0
+      ) {
+        return false;
+      }
+
+      const owner = emittedOwner(normal);
+
+      if (!owner) return false;
+      sources.add(owner);
+
+      return true;
+    }
+
+    if (
+      !normal ||
+      typeof normal !== "object" ||
+      Array.isArray(normal) ||
+      !projected ||
+      typeof projected !== "object" ||
+      Array.isArray(projected)
+    ) {
+      return false;
+    }
+
+    const entries = Object.entries(normal);
+    const paired = Object.entries(projected);
+
+    return (
+      entries.length > 0 &&
+      entries.length === paired.length &&
+      entries.every(([key, value], index) => {
+        const match = paired[index];
+
+        return (
+          /^[a-z][\w-]*$/u.test(key) &&
+          key !== "types" &&
+          key !== "development" &&
+          match !== undefined &&
+          match[0] === key &&
+          provePair(value, match[1])
+        );
+      })
+    );
+  }
+
+  const declarationOwner = types.endsWith(".d.ts") && emittedOwner(types);
+
+  return declarationOwner && provePair(runtime, development) && sources.has(declarationOwner)
+    ? sources
+    : undefined;
+}
+
 function workspacePackageIndex(
   packageJsons: ReadonlyMap<string, string>,
   paths: ReadonlySet<string>,
+  profiledOutputs: ReadonlyMap<string, ReadonlySet<string>>,
+  foldedPaths: ReadonlyMap<string, readonly string[]>,
 ): WorkspacePackageIndex {
   const names = new Set<string>();
   const sourceBySpecifier = new Map<string, Set<string>>();
@@ -552,9 +675,33 @@ function workspacePackageIndex(
 
       specifierOwners.add(manifestPath);
       ownersBySpecifier.set(specifier, specifierOwners);
+      const targets = targetStrings(rawTarget);
+      const conditions =
+        typeof rawTarget === "object" && rawTarget !== null && !Array.isArray(rawTarget)
+          ? (rawTarget as Record<string, unknown>)
+          : undefined;
+
+      if (
+        declaresDevelopmentCondition(rawTarget) ||
+        (conditions && targets.some((target) => target.startsWith("./dist/development/")))
+      ) {
+        const proven =
+          conditions &&
+          profiledExportSources(conditions, packageRoot, foldedPaths, profiledOutputs);
+
+        if (proven) {
+          sourceBySpecifier.set(specifier, proven);
+          safeConditionalSpecifiers.add(specifier);
+        } else {
+          incompleteConditionalSpecifiers.add(specifier);
+        }
+
+        continue;
+      }
+
       const sources = sourceBySpecifier.get(specifier) ?? new Set<string>();
 
-      for (const target of targetStrings(rawTarget)) {
+      for (const target of targets) {
         for (const candidate of exportSourceCandidates(packageRoot, target)) {
           if (paths.has(candidate)) sources.add(candidate);
         }
@@ -562,8 +709,8 @@ function workspacePackageIndex(
 
       if (sources.size > 0) sourceBySpecifier.set(specifier, sources);
 
-      if (typeof rawTarget === "object" && rawTarget !== null && !Array.isArray(rawTarget)) {
-        const targets = conditionalTargetStrings(rawTarget);
+      if (conditions) {
+        const targets = conditionalTargetStrings(conditions);
         const complete =
           targets !== undefined &&
           targets.every(
@@ -1046,12 +1193,73 @@ interface BuildConfig {
   readonly compilerOptions: Record<string, unknown>;
   readonly record: Record<string, unknown>;
   readonly hasFiles: boolean;
+  readonly regularInputs: boolean;
+}
+
+const reviewedProfileBuildSources = [
+  ["scripts/build-packages.ts", "bd4ad4dae3cc0eb1ef68d84e284211b4f8f3b254874c022596935c6019f04261"],
+  ["scripts/build-profiles.ts", "9f3db46801e9d87c7b00f601f454eff95a002fc73a817eca89049a9daa821c42"],
+  [
+    "scripts/assertion-specialization.ts",
+    "8f331c93f58a17104890324e3241d4bb129da5f4f9a02ad6801887070e94db12",
+  ],
+  [
+    "scripts/neutral-main-import.ts",
+    "2fc2fe68a0c838d0619ed66282c51d6235be743ad89db5bb261bd1c4e3c9251f",
+  ],
+  [
+    "scripts/staged-private-types.ts",
+    "9e845aa5336519ae10daf909f15975e8577a135865002f9d9200f29648981e22",
+  ],
+  [
+    "packages/create-hesperia/scripts/build-creator.ts",
+    "99f3e80e263106afbb86183380c68d9da826a4b90b9c4015bcdc8599fd794df7",
+  ],
+] as const;
+
+// Read the stock projector from the compared revision. A changed projector needs fresh review.
+function usesReviewedProfileBuild(
+  snapshot: SourceSnapshot,
+  trackedRegular: (path: string) => boolean,
+): boolean {
+  const text = snapshot.packageJsons.get("package.json");
+
+  if (!text || !trackedRegular("package.json")) return false;
+  let manifest: Record<string, unknown>;
+
+  try {
+    manifest = asRecord(JSON.parse(text), "Root package manifest");
+  } catch {
+    return false;
+  }
+
+  const scripts = manifest.scripts as Record<string, unknown> | undefined;
+
+  return (
+    scripts?.build === "bun run scripts/build-packages.ts" &&
+    reviewedProfileBuildSources.every(([path, digest]) => {
+      const content = snapshot.sourceFiles.get(path);
+
+      return (
+        trackedRegular(path) &&
+        content !== undefined &&
+        createHash("sha256").update(content).digest("hex") === digest
+      );
+    })
+  );
 }
 
 // Relative emitted imports require the package's actual tsc build identity.
 // Unsupported configurations remain unresolved rather than guessing from dist paths.
-function emittedSourceIndex(snapshot: SourceSnapshot): ReadonlyMap<string, ReadonlySet<string>> {
+function emittedSourceIndex(
+  snapshot: SourceSnapshot,
+  foldedPaths: ReadonlyMap<string, readonly string[]>,
+) {
   const outputs = new Map<string, Set<string>>();
+  const profiledOutputs = new Map<string, Set<string>>();
+  const trackedRegular = (path: string) =>
+    snapshot.regularPaths.has(path) && foldedPaths.get(path.toUpperCase())?.length === 1;
+  const reviewedProfiles = usesReviewedProfileBuild(snapshot, trackedRegular);
   const readConfig = (path: string, seen: Set<string>): BuildConfig | undefined => {
     if (seen.has(path)) return undefined;
     seen.add(path);
@@ -1069,6 +1277,7 @@ function emittedSourceIndex(snapshot: SourceSnapshot): ReadonlyMap<string, Reado
 
     let inherited: Record<string, unknown> = {};
     let hasFiles = record.files !== undefined;
+    let regularInputs = trackedRegular(path);
 
     if (record.extends !== undefined) {
       if (typeof record.extends !== "string" || !record.extends.startsWith(".")) return undefined;
@@ -1082,6 +1291,7 @@ function emittedSourceIndex(snapshot: SourceSnapshot): ReadonlyMap<string, Reado
       if (!config) return undefined;
       inherited = config.compilerOptions;
       hasFiles ||= config.hasFiles;
+      regularInputs &&= config.regularInputs;
     }
 
     if (
@@ -1091,7 +1301,12 @@ function emittedSourceIndex(snapshot: SourceSnapshot): ReadonlyMap<string, Reado
     )
       return undefined;
 
-    return { record, compilerOptions: { ...inherited, ...record.compilerOptions }, hasFiles };
+    return {
+      record,
+      compilerOptions: { ...inherited, ...record.compilerOptions },
+      hasFiles,
+      regularInputs,
+    };
   };
 
   for (const [manifestPath, content] of snapshot.packageJsons) {
@@ -1154,6 +1369,21 @@ function emittedSourceIndex(snapshot: SourceSnapshot): ReadonlyMap<string, Reado
     )
       continue;
 
+    const profilePackage =
+      reviewedProfiles &&
+      /^packages\/[^/]+$/u.test(directory) &&
+      manifest.name !== "create-hesperia" &&
+      (manifest.private === undefined || manifest.private === false) &&
+      manifest.type === "module" &&
+      trackedRegular(manifestPath) &&
+      command === "bunx --bun --no-install tsc -p tsconfig.build.json" &&
+      config.regularInputs &&
+      options.module === "ESNext" &&
+      options.declaration === true &&
+      options.declarationDir === undefined &&
+      root === `${directory}/src` &&
+      out === `${directory}/dist`;
+
     for (const source of snapshot.sourceFiles.keys()) {
       if (!source.startsWith(`${root}/`) || source.endsWith(".d.ts")) continue;
       const extension = posix.extname(source);
@@ -1175,10 +1405,28 @@ function emittedSourceIndex(snapshot: SourceSnapshot): ReadonlyMap<string, Reado
       sources.add(source);
 
       outputs.set(output, sources);
+
+      if (profilePackage && emitted === ".js" && trackedRegular(source)) {
+        const relativeOutput = posix.relative(out, output);
+        // These launch modules are published only in common dist by the reviewed projector.
+        const commonOnly =
+          (manifest.name === "@hesperia/tooling" &&
+            ["cli.js", "cli-child.js", "cli-startup.js"].includes(relativeOutput)) ||
+          (manifest.name === "@hesperia/language-server" && relativeOutput === "cli.js");
+
+        if (commonOnly || relativeOutput.startsWith("development/")) continue;
+
+        for (const path of [output, `${output.slice(0, -3)}.d.ts`]) {
+          const owners = profiledOutputs.get(path) ?? new Set<string>();
+
+          owners.add(source);
+          profiledOutputs.set(path, owners);
+        }
+      }
     }
   }
 
-  return outputs;
+  return { outputs, profiledOutputs };
 }
 
 function resolveRelativeImport(
@@ -1224,8 +1472,24 @@ function acquireSourceGraph(snapshot: SourceSnapshot, label: string): SourceGrap
   const edges: DependencyEdge[] = [];
   const incompleteDependencies: IncompleteDependency[] = [];
   const opaqueConsumers = new Set<string>();
-  const packages = workspacePackageIndex(snapshot.packageJsons, snapshot.paths);
-  const emittedSources = emittedSourceIndex(snapshot);
+  const foldedPaths = new Map<string, string[]>();
+
+  // Profiled inputs and output candidates must have one owner on case-insensitive hosts.
+  for (const path of snapshot.paths) {
+    const key = path.toUpperCase();
+    const candidates = foldedPaths.get(key) ?? [];
+
+    candidates.push(path);
+    foldedPaths.set(key, candidates);
+  }
+
+  const { outputs: emittedSources, profiledOutputs } = emittedSourceIndex(snapshot, foldedPaths);
+  const packages = workspacePackageIndex(
+    snapshot.packageJsons,
+    snapshot.paths,
+    profiledOutputs,
+    foldedPaths,
+  );
   const issues = [...snapshot.issues, ...packages.issues];
 
   for (const [consumer, source] of snapshot.sourceFiles) {
