@@ -68,6 +68,7 @@ export function createFeed<T, V = T>(
   let projection: Projection<V> | undefined;
   let stopProjection: (() => void) | undefined;
   let projectionClosed = false;
+  let historyRead = false;
   let released = false;
 
   const setSource = (candidate: StreamStore<T>): void => {
@@ -153,18 +154,37 @@ export function createFeed<T, V = T>(
         if (!(Number.isFinite(policy.max) && policy.max >= 1 && Number.isInteger(policy.max)))
           throw new Fault("contract", ["max"]);
 
+        const initial = resumeValue as unknown as T[];
+
         projection = project(source, {
           kind: "reduce",
-          initial: resumeValue as unknown as readonly T[],
-          step: (current: readonly T[], item: T): readonly T[] => {
-            if (current.length >= policy.max) {
-              if ((policy.onOverflow ?? "fail") === "fail")
-                throw new Error("Aeolia projection accumulation exceeded max");
+          initial,
+          step: (current: T[], item: T): T[] => {
+            const active = projection;
+            const full = current.length >= policy.max;
 
-              return [...current.slice(1), item];
+            if (full && (policy.onOverflow ?? "fail") === "fail")
+              throw new Error("Aeolia projection accumulation exceeded max");
+
+            // Policy getters can close, reset or replace the projection during this step.
+            // Never mutate the reset seed or an array that a reader could still hold.
+            if (
+              !historyRead &&
+              current !== initial &&
+              active !== undefined &&
+              active === projection &&
+              active.status.peek() === "open" &&
+              active.value.peek() === current &&
+              projectedValue!.peek() === current
+            ) {
+              if (full) current.shift();
+
+              current.push(item);
+
+              return current;
             }
 
-            return [...current, item];
+            return full ? [...current.slice(1), item] : [...current, item];
           },
         }) as unknown as Projection<V>;
       }
@@ -251,7 +271,12 @@ export function createFeed<T, V = T>(
       return currentSource === undefined ? undefined : currentSource.value.get();
     });
 
-  const projectedRead: Accessor<V> = () => read(() => projectedValue!.get());
+  const projectedRead: Accessor<V> = () =>
+    read(() => {
+      historyRead = true;
+
+      return projectedValue!.get();
+    });
 
   const pending: Accessor<boolean> = () => read(() => sourceCell.get()?.pending.get() ?? false);
 
