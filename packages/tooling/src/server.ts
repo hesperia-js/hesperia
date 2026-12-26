@@ -8,7 +8,7 @@ import {
   type HostingRecordV1,
   type HostSelection,
 } from "@hesperia/hosting";
-import { prepareBuild, type BrowserBuild } from "./project.ts";
+import { prepareBuildLocal, type BrowserBuild } from "./project.ts";
 import { isMissingFile } from "./utils.ts";
 
 /** A local server handle owns its file watchers and connected development clients. */
@@ -76,7 +76,7 @@ export async function devProject(
       ? prepareRevision(root, signal)
       : existsSync(join(root, "hesperia.config.ts"))
         ? (await import("./project-worker-client.ts")).buildInProjectProcess(root, true, signal)
-        : prepareBuild(root, true);
+        : prepareBuildLocal(root, true, signal);
 
   let build: BrowserBuild = await prepare();
   const initialCapture = developmentCapture(build);

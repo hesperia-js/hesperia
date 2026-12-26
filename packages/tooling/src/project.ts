@@ -409,13 +409,25 @@ export async function prepareBuild(root: string, development = false): Promise<B
 }
 
 /** Project-root worker entry; plugin closures never cross this boundary. */
-export async function prepareBuildLocal(root: string, development = false): Promise<BrowserBuild> {
+export async function prepareBuildLocal(
+  root: string,
+  development = false,
+  signal?: AbortSignal,
+): Promise<BrowserBuild> {
+  signal?.throwIfAborted();
+
   root = resolve(root);
 
   if (!development) await cleanUnpublishedCaptures(root);
 
   const configuration = await readConfiguration(root);
+
+  signal?.throwIfAborted();
+
   const authored = await readProject(root);
+
+  signal?.throwIfAborted();
+
   const projectRuntimeModule = `hesperia:compiler-runtime:project:${new Bun.CryptoHasher("sha256")
     .update(root)
     .digest("hex")
@@ -427,6 +439,9 @@ export async function prepareBuildLocal(root: string, development = false): Prom
     development,
     projectRuntimeModule,
   );
+
+  signal?.throwIfAborted();
+
   const sources = configured?.sources ?? authored;
   const resolution =
     configured?.resolution ??
@@ -447,6 +462,9 @@ export async function prepareBuildLocal(root: string, development = false): Prom
   const compilation =
     configured?.compilation ??
     (await projectCompilation(sources, root, configuration, resolution, projectRuntimeModule));
+
+  signal?.throwIfAborted();
+
   const diagnostics = [
     ...runtimeDiagnostics,
     ...(configured?.diagnostics ?? []),
