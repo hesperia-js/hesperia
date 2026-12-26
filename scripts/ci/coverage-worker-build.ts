@@ -429,11 +429,11 @@ export async function buildCoverageWorkerGraph(options: {
     );
 
     const instrumentedDeclarationDirectory = join(buildDirectory, "instrumented-declarations");
+    const strictEmit = packageName !== "hesperia" && packageName !== "language-server";
 
-    if (packageName !== "hesperia" && packageName !== "language-server")
+    if (strictEmit) {
       mkdirSync(instrumentedDeclarationDirectory, { recursive: true });
 
-    if (packageName !== "hesperia" && packageName !== "language-server") {
       const compiler = spawnSync(
         process.execPath,
         [
@@ -444,8 +444,7 @@ export async function buildCoverageWorkerGraph(options: {
           "--pretty",
           "false",
           "--declaration",
-          "--emitDeclarationOnly",
-          "--outDir",
+          "--declarationDir",
           instrumentedDeclarationDirectory,
         ],
         {
@@ -460,7 +459,7 @@ export async function buildCoverageWorkerGraph(options: {
 
       if (compiler.status !== 0) {
         throw new Error(
-          `Coverage worker strict declaration build failed for ${packageName} (exit ${compiler.status}):\n${compiler.stdout}\n${compiler.stderr}`,
+          `Coverage worker strict declaration and JavaScript emit failed for ${packageName} (exit ${compiler.status}):\n${compiler.stdout}\n${compiler.stderr}`,
         );
       }
     }
@@ -501,10 +500,9 @@ export async function buildCoverageWorkerGraph(options: {
 
     const currentDeclarations = filesBelow(currentDist, ".d.ts");
     const emittedDeclarations = filesBelow(declarationDirectory, ".d.ts");
-    const instrumentedDeclarations =
-      packageName === "hesperia" || packageName === "language-server"
-        ? []
-        : filesBelow(instrumentedDeclarationDirectory, ".d.ts");
+    const instrumentedDeclarations = strictEmit
+      ? filesBelow(instrumentedDeclarationDirectory, ".d.ts")
+      : [];
     const relativeCurrent = currentDeclarations.map((path) =>
       relative(currentDist, path).split(sep).join("/"),
     );
@@ -519,14 +517,9 @@ export async function buildCoverageWorkerGraph(options: {
       relativeCurrent.length !== relativeEmitted.length ||
       relativeCurrent.some(
         (path) =>
-          !relativeEmitted.includes(path) ||
-          (packageName !== "hesperia" &&
-            packageName !== "language-server" &&
-            !relativeInstrumented.includes(path)),
+          !relativeEmitted.includes(path) || (strictEmit && !relativeInstrumented.includes(path)),
       ) ||
-      (packageName !== "hesperia" &&
-        packageName !== "language-server" &&
-        relativeCurrent.length !== relativeInstrumented.length)
+      (strictEmit && relativeCurrent.length !== relativeInstrumented.length)
     ) {
       throw new Error(`Coverage worker declaration inventory changed for ${packageName}`);
     }
@@ -541,7 +534,7 @@ export async function buildCoverageWorkerGraph(options: {
         );
       }
 
-      if (packageName !== "hesperia" && packageName !== "language-server") {
+      if (strictEmit) {
         const instrumented = readFileSync(
           join(instrumentedDeclarationDirectory, relativeDeclaration),
           "utf8",
@@ -558,23 +551,25 @@ export async function buildCoverageWorkerGraph(options: {
       }
     }
 
-    const runtimeArgs =
-      packageName === "hesperia" || packageName === "language-server"
-        ? ["x", "tsc", "-p", configPath, "--noCheck", "--pretty", "false"]
-        : ["x", "tsc", "-p", configPath, "--pretty", "false"];
-    const runtimeBuild = spawnSync(process.execPath, runtimeArgs, {
-      cwd: repoPath,
-      encoding: "utf8",
-      maxBuffer: 16 * 1024 * 1024,
-      env: compilerEnvironment,
-    });
-
-    if (runtimeBuild.error) throw runtimeBuild.error;
-
-    if (runtimeBuild.status !== 0) {
-      throw new Error(
-        `Coverage worker ${packageName === "hesperia" || packageName === "language-server" ? "noCheck instrumented JavaScript emit" : "strict instrumented JavaScript emit"} failed for ${packageName} (exit ${runtimeBuild.status}):\n${runtimeBuild.stdout}\n${runtimeBuild.stderr}`,
+    if (!strictEmit) {
+      const runtimeBuild = spawnSync(
+        process.execPath,
+        ["x", "tsc", "-p", configPath, "--noCheck", "--pretty", "false"],
+        {
+          cwd: repoPath,
+          encoding: "utf8",
+          maxBuffer: 16 * 1024 * 1024,
+          env: compilerEnvironment,
+        },
       );
+
+      if (runtimeBuild.error) throw runtimeBuild.error;
+
+      if (runtimeBuild.status !== 0) {
+        throw new Error(
+          `Coverage worker noCheck instrumented JavaScript emit failed for ${packageName} (exit ${runtimeBuild.status}):\n${runtimeBuild.stdout}\n${runtimeBuild.stderr}`,
+        );
+      }
     }
 
     const outputJs = filesBelow(outDirectory, ".js");
