@@ -1474,6 +1474,70 @@ void assertNativeEffectHelperTypes;
   if (testFailed) throw testFailure;
 });
 
+test("Eden path matches keep current parameter values and reject lookalike properties", async () => {
+  const { bindImported, defineComponent } = await import("hesperia/runtime");
+  const { createElysiaHttpApi } = await import("../../packages/elysia/src/http-adapter.ts");
+  const window = new Window({ url: "https://example.test/" });
+  const requests: string[] = [];
+  const api = ({ id }: { id: string }) => ({
+    "~path": "/api/" + id,
+    people: {
+      get: async () => {
+        requests.push(id);
+
+        return { data: id, error: null };
+      },
+    },
+  });
+  const imported = createElysiaHttpApi({ api }, [
+    { method: "GET", path: "/api/:id/people" },
+    { method: "GET", path: "/api/:id/alerts" },
+    { method: "GET", path: "/api/:id/:region?/alerts" },
+  ]);
+  let bound!: typeof imported;
+  const probe = defineComponent<Record<string, never>>((owner) => {
+    bound = bindImported(owner, imported) as typeof imported;
+
+    return "ready";
+  });
+  const mounted = mount(window.document.body as unknown as Element, probe, {});
+
+  try {
+    await mounted.settled();
+
+    const params = { id: "north" };
+    const first = bound.api(params).people.get();
+
+    params.id = "south";
+
+    expect(await first.ready).toBe("north");
+
+    expect(await bound.api(params).people.get().ready).toBe("south");
+
+    expect(await bound.api({ id: "north" }).people.get().ready).toBe("north");
+
+    expect(requests).toStrictEqual(["north", "south"]);
+
+    expect(() => Reflect.apply(bound.api, undefined, [{ region: "east" }])).toThrow(
+      "Eden path parameters do not match a route after /api.",
+    );
+
+    expect(() => Reflect.get(bound.api({ id: "north" }), "alerts").get).toThrow(
+      "Eden route access is ambiguous for GET /api/:id/alerts.",
+    );
+
+    const literal = Reflect.get(bound.api, ":id");
+
+    expect(() => literal.people.get({ id: "north" })).toThrow(
+      "Eden path parameters do not match a route",
+    );
+  } finally {
+    mounted.dispose();
+
+    window.close();
+  }
+});
+
 test("public Elysia configuration rejects Eden-reserved subscribe routes", async () => {
   const cases = [
     {
