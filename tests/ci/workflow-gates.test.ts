@@ -9,20 +9,38 @@ const workflow = Bun.YAML.parse(
   jobs: Record<string, { steps: { name?: string; run?: string; env?: Record<string, string> }[] }>;
 };
 
-function workflowScript(job: string, name: string) {
-  const run = workflow.jobs[job]?.steps.find((step) => step.name === name)?.run;
+function workflowScript(
+  job: string,
+  name: string,
+  env: Record<string, string>,
+  condition?: string,
+) {
+  const steps = workflow.jobs[job]?.steps.filter((step) => step.name === name);
+
+  assert.equal(steps?.length, 1, `Expected one workflow gate: ${name}`);
+
+  const run = steps[0]?.run;
 
   assert.ok(run, `Missing executable workflow gate: ${name}`);
+
+  assert.deepEqual(steps[0], { name, ...(condition ? { if: condition } : {}), env, run });
 
   const match = /^bun -e '\s*([\s\S]*?)\s*'\s*$/.exec(run);
 
   assert.ok(match?.[1], `Expected an inline Bun gate: ${name}`);
 
-  return match[1];
+  return { script: match[1], key: Object.keys(env)[0]! };
 }
 
-const branchScript = workflowScript("checks", "Check repository branch name");
-const resultScript = workflowScript("result", "Require every selected verification job");
+const branchGate = workflowScript(
+  "checks",
+  "Check repository branch name",
+  { HESPERIA_HEAD_BRANCH: "${{ github.event.pull_request.head.ref }}" },
+  "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository",
+);
+const resultGate = workflowScript("result", "Require every selected verification job", {
+  RESULTS: "${{ toJSON(needs) }}",
+});
 const scopeExpression = workflow.jobs.checks!.steps.find(
   (step) => step.name === "Resolve verification scope",
 )!.env!.FULL!;
@@ -104,43 +122,97 @@ describe("verification scope fallback", () => {
   });
 });
 
-function execute(script: string, env: Record<string, string>) {
-  return Bun.spawnSync([process.execPath, "-e", script], {
+type GateCase = { input: string; error: string | null };
+
+async function checkGate({ script, key }: ReturnType<typeof workflowScript>, cases: GateCase[]) {
+  async function execute(input: string) {
+    const child = Bun.spawn([process.execPath, "-e", script], {
+      cwd: root,
+      env: { ...process.env, [key]: input },
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+
+    return { code, stderr };
+  }
+
+  const allowed = cases.find(({ error }) => error === null);
+  const denied = cases.find(({ error }) => error !== null);
+
+  assert.ok(allowed && denied?.error);
+
+  const [accepted, rejected] = await Promise.all([execute(allowed.input), execute(denied.input)]);
+
+  expect(accepted.code, accepted.stderr).toBe(0);
+
+  expect(rejected.code, rejected.stderr).toBe(1);
+
+  expect(rejected.stderr).toContain(denied.error);
+
+  const runner = `
+    const { script, key, inputs } = await Bun.stdin.json();
+    const source = new Blob([script], { type: "text/javascript" });
+    const errors = [];
+
+    for (const input of inputs) {
+      process.env[key] = input;
+      const url = URL.createObjectURL(source);
+
+      try {
+        await import(url);
+        errors.push(null);
+      } catch (error) {
+        if (error.code !== "ERR_ASSERTION") throw error;
+        errors.push(error.message);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }
+
+    console.log(JSON.stringify(errors));
+  `;
+  const rows = [...cases, allowed];
+  const inputs = rows.map(({ input }) => input);
+  const probe = Bun.spawnSync([process.execPath, "-e", runner], {
     cwd: root,
-    env: { ...process.env, ...env },
+    stdin: Buffer.from(JSON.stringify({ script, key, inputs })),
     stdout: "pipe",
     stderr: "pipe",
   });
+
+  expect(probe.exitCode, probe.stderr.toString()).toBe(0);
+
+  const errors = JSON.parse(probe.stdout.toString());
+
+  expect(errors).toHaveLength(rows.length);
+
+  for (const [index, { input, error }] of rows.entries()) {
+    if (error === null) expect(errors[index], input).toBeNull();
+    else expect(errors[index], input).toContain(error);
+  }
 }
 
-const { version } = await Bun.file(new URL("../../package.json", import.meta.url)).json();
+test("repository branch gate checks names and the authored release version", async () => {
+  const { version } = await Bun.file(new URL("../../package.json", import.meta.url)).json();
 
-describe("repository branch gate", () => {
-  test("accepts feature, fix, and the authored release version", () => {
-    for (const branch of [
-      "feature/compiler",
-      "feature/compiler/scopes",
-      "fix/hotfix",
-      `release/${version}`,
-    ]) {
-      expect(execute(branchScript, { HESPERIA_HEAD_BRANCH: branch }).exitCode).toBe(0);
-    }
-  });
-
-  test("rejects wrong prefixes and invalid or mismatched release versions", () => {
-    for (const branch of [
-      "main",
-      "feature/",
-      "fix/",
-      "hotfix/parser",
-      "release/v1.0.0",
-      "release/01.0.0",
-      "release/1.0.0+build",
-      "release/999.0.0",
-    ]) {
-      expect(execute(branchScript, { HESPERIA_HEAD_BRANCH: branch }).exitCode).not.toBe(0);
-    }
-  });
+  await checkGate(branchGate, [
+    ...[`release/${version}`, "feature/compiler", "feature/compiler/scopes", "fix/hotfix"].map(
+      (input) => ({ input, error: null }),
+    ),
+    ...["main", "feature/", "fix/", "hotfix/parser"].map((input) => ({
+      input,
+      error: "Use feature/<name>, fix/<name>, or release/<VERSION> for repository branches",
+    })),
+    ...["v1.0.0", "01.0.0", "1.0.0+build"].map((invalid) => ({
+      input: `release/${invalid}`,
+      error: `Expected a stable, alpha, beta, or rc version without build metadata: ${invalid}`,
+    })),
+    {
+      input: `release/${version === "999.0.0" ? "998.0.0" : "999.0.0"}`,
+      error: "The release branch version must match package.json",
+    },
+  ]);
 });
 
 type Result = "success" | "failure" | "cancelled" | "skipped";
@@ -167,62 +239,55 @@ function verification(full: boolean, integrations: boolean, behavior = true) {
   } as Record<string, { result: Result; outputs?: Record<string, string> }>;
 }
 
-function aggregate(jobs: ReturnType<typeof verification>) {
-  return execute(resultScript, { RESULTS: JSON.stringify(jobs) });
-}
+test("verification result gate checks successful, failed, cancelled and skipped jobs in full and partial runs", async () => {
+  const cases: GateCase[] = [
+    verification(true, true),
+    verification(false, true),
+    verification(false, false),
+    verification(false, false, false),
+  ].map((jobs) => ({ input: JSON.stringify(jobs), error: null }));
 
-describe("verification result gate", () => {
-  test("accepts successful full verification and explicitly excluded partial gates", () => {
-    expect(aggregate(verification(true, true)).exitCode).toBe(0);
+  function reject(
+    jobs: ReturnType<typeof verification>,
+    name: string,
+    result: Exclude<Result, "success">,
+  ) {
+    jobs[name]!.result = result;
 
-    expect(aggregate(verification(false, true)).exitCode).toBe(0);
+    cases.push({
+      input: JSON.stringify(jobs),
+      error: `${name} must succeed when selected; received ${result}`,
+    });
+  }
 
-    expect(aggregate(verification(false, false)).exitCode).toBe(0);
+  for (const name of Object.keys(verification(true, true))) {
+    for (const result of ["failure", "cancelled", "skipped"] as const) {
+      if (name === "source-quality" && result === "skipped") continue;
 
-    expect(aggregate(verification(false, false, false)).exitCode).toBe(0);
-  });
-
-  test("rejects failure, cancellation, and every unexpected skip on full verification", () => {
-    for (const name of Object.keys(verification(true, true))) {
-      for (const result of ["failure", "cancelled", "skipped"] as const) {
-        if (name === "source-quality" && result === "skipped") continue;
-        const jobs = verification(true, true);
-        jobs[name]!.result = result;
-        const probe = aggregate(jobs);
-
-        expect(probe.exitCode).not.toBe(0);
-
-        expect(probe.stderr.toString()).toContain(name);
-      }
+      reject(verification(true, true), name, result);
     }
-  });
+  }
 
-  test("rejects selected partial skips and failures even on excluded gates", () => {
-    for (const name of Object.keys(verification(false, true)).filter(
-      (name) => !["coverage-groups", "coverage-platform", "combined-coverage"].includes(name),
-    )) {
-      const jobs = verification(false, true);
-      jobs[name]!.result = "skipped";
+  for (const name of Object.keys(verification(false, true)).filter(
+    (name) => !["coverage-groups", "coverage-platform", "combined-coverage"].includes(name),
+  )) {
+    reject(verification(false, true), name, "skipped");
+  }
 
-      expect(aggregate(jobs).exitCode).not.toBe(0);
+  for (const name of [
+    "coverage-groups",
+    "coverage-platform",
+    "combined-coverage",
+    "browser",
+    "package",
+    "vscode",
+    "golden-plan",
+    "golden",
+  ]) {
+    for (const result of ["failure", "cancelled"] as const) {
+      reject(verification(false, false), name, result);
     }
+  }
 
-    for (const name of [
-      "coverage-groups",
-      "coverage-platform",
-      "combined-coverage",
-      "browser",
-      "package",
-      "vscode",
-      "golden-plan",
-      "golden",
-    ]) {
-      for (const result of ["failure", "cancelled"] as const) {
-        const jobs = verification(false, false);
-        jobs[name]!.result = result;
-
-        expect(aggregate(jobs).exitCode).not.toBe(0);
-      }
-    }
-  });
+  await checkGate(resultGate, cases);
 });
