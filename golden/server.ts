@@ -50,7 +50,7 @@ function traceStartup(
   event: "begin" | "complete" | "interrupted" | "failed",
   fixture?: string,
 ): void {
-  if (startupTraceOrigin === undefined || startupTraceSequence >= 32) return;
+  if (startupTraceOrigin === undefined || startupTraceSequence >= 48) return;
 
   startupTraceSequence++;
 
@@ -87,6 +87,7 @@ function openDevelopmentListener(): Promise<URL> {
   function stop() {
     if (stopping) return;
     stopping = true;
+    traceStartup("development-stop", "begin");
     if (!reported) ready.reject(startupInterrupted);
     if (!child.stdin.destroyed) child.stdin.end();
   }
@@ -116,6 +117,7 @@ function openDevelopmentListener(): Promise<URL> {
   lines.on("line", (line) => {
     if (!child.pid) return fail();
     if (line === `closed ${child.pid}` && stopping && !closed) {
+      traceStartup("development-closed-marker", "complete");
       closed = true;
       return;
     }
@@ -133,13 +135,22 @@ function openDevelopmentListener(): Promise<URL> {
       return;
     }
 
+    traceStartup("development-port-admitted", "complete");
     ready.resolve(new URL(`http://127.0.0.1:${selectedPort}/`));
   });
   child.once("exit", (code, signal) => {
+    traceStartup(
+      "development-exit",
+      stopping && code === 0 && signal === null ? "complete" : "failed",
+    );
     exited = true;
     if (!stopping || code !== 0 || signal !== null) fail();
   });
   child.once("close", (code, signal) => {
+    traceStartup(
+      "development-pipes-close",
+      stopping && exited && closed && code === 0 && signal === null ? "complete" : "failed",
+    );
     stopDevelopment = undefined;
     if (!stopping || !exited || !closed || code !== 0 || signal !== null) fail();
     joined.resolve();
@@ -155,15 +166,25 @@ function closeFixtureResources(): Promise<void> {
     const failures: unknown[] = [];
 
     try {
-      if (server) await server.stop(false);
+      if (server) {
+        traceStartup("server-stop", "begin");
+        await server.stop(false);
+        traceStartup("server-stop", "complete");
+      }
     } catch (cause) {
+      traceStartup("server-stop", "failed");
       failures.push(cause);
     }
 
+    traceStartup("fixture-resources-close", "begin");
     const results = await Promise.allSettled(
       fixtureResources.map((resource) => Promise.resolve().then(() => resource.close())),
     );
 
+    traceStartup(
+      "fixture-resources-close",
+      results.some((result) => result.status === "rejected") ? "failed" : "complete",
+    );
     for (const result of results) if (result.status === "rejected") failures.push(result.reason);
 
     if (failures.length === 1) throw failures[0];
@@ -212,6 +233,7 @@ function handleShutdownSignal(): void {
 }
 
 function handleOwnerPipeEnd(): void {
+  traceStartup("owner-eof", "complete");
   requestShutdown(true);
 }
 

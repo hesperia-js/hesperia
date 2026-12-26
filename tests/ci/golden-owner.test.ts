@@ -33,7 +33,19 @@ process.stdin.once("end", async () => {
   if (mode === "force") return;
   await listener.stop(true);
   const pid = mode === "wrong-pid" ? process.pid + 1 : process.pid;
-  console.log("[hesperia-golden-owner] production hosts closed pid=" + pid);
+  writeSync(1, "[hesperia-golden-owner] production hosts closed pid=" + pid + "\\n");
+  if (mode === "marked-live") {
+    setInterval(() => {}, 1000);
+  }
+  if (mode === "exited-open") {
+    // Keep the original stderr pipe open past grace, then release it inside the join window.
+    Bun.spawn(["node", "-e", "setTimeout(() => {}, 6500)"], {
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "inherit",
+    }).unref();
+    process.exit(0);
+  }
 });
 process.stdin.resume();
 console.log("[hesperia-golden] Browse fixtures at " + listener.url);
@@ -83,7 +95,7 @@ try {
     else assert.equal(readFileSync("events", "utf8"), "health\\nhealth\\n");
   } else {
     const close = await setup();
-    if (mode === "force") {
+    if (mode === "force" || mode === "marked-live" || mode === "exited-open") {
       let inspected = false;
       const cause = {
         get message() {
@@ -104,12 +116,23 @@ try {
       assert.equal(timeout.message.split("\\n")[0],
         "Golden server did not finish graceful listener and Host cleanup within five seconds. " +
         "Forced process-tree cleanup is a failure.");
-      const exit = process.platform === "win32"
+      const refused = mode === "exited-open";
+      const windows = process.platform === "win32";
+      const forcedExit = windows
         ? cleanup.message.match(/code=-?[0-9]{1,10} signal=null/u)?.[0]
         : "code=null signal=SIGKILL";
+      const exit = refused ? "code=0 signal=null" : forcedExit;
       assert.ok(exit);
       assert.notEqual(exit, "code=24 signal=null");
-      const summary = "forced-join force=attempted " + exit;
+      const pipe = cleanup.message.match(/end=1 finish=1 close=[01] err=0/u)?.[0];
+      assert.ok(pipe);
+      const marker = mode === "force" ? 0 : 1;
+      const before = refused ? "pre=exit code=0" : "pre=pending";
+      const action = refused ? "refused" : "attempted";
+      const forced = windows ? "taskkill:0" : "group:sent";
+      const result = refused ? "refused" : forced;
+      const summary = "forced-join force=" + action + " " + exit + " " + pipe +
+        " marker=" + marker + " " + before + " via=" + result;
       assert.equal(cleanup.message,
         "Golden startup cleanup required force [cleanup=" + summary + "]");
       assert.ok(cleanup.message.length < 200);
@@ -117,7 +140,20 @@ try {
       assert.ok(combined.message.length < 256);
       assert.equal(combined.cause, undefined);
       assert.equal(cleanup.cause, undefined);
-      if (process.platform === "win32") {
+      const widest = "code=-2147483648 signal=null";
+      const setup = refused ? "early-exit " + widest : "deadline-health-unconfirmed";
+      const boundary = summary.replace(exit, widest).replace(before,
+        refused ? "pre=exit code=-2147483648" : before).replace("via=" + result,
+        refused ? "via=refused" : "via=taskkill:-2147483648");
+      assert.ok(cleanup.message.replace(summary, boundary).length < 200);
+      assert.ok(combined.message.replace("setup=unknown", "setup=" + setup)
+        .replace(summary, boundary).length < 256);
+      if (refused) {
+        assert.deepEqual(fallback, {
+          attempted: false,
+          result: "original leader exited before stdio closed; refusing a stale-pid tree kill",
+        });
+      } else if (process.platform === "win32") {
         assert.equal(fallback.attempted, true);
         assert.equal(fallback.command, "taskkill /PID <original pid> /T /F");
         assert.equal(fallback.status, 0);
@@ -142,7 +178,9 @@ try {
 }
 `;
 
-async function checkOwner(mode: "exit" | "clean" | "wrong-health" | "wrong-pid" | "force") {
+async function checkOwner(
+  mode: "exit" | "clean" | "wrong-health" | "wrong-pid" | "force" | "marked-live" | "exited-open",
+) {
   const root = await mkdtemp(join(tmpdir(), "hesperia-golden-owner-"));
   const directory = "playwright-server-owner";
 
@@ -192,4 +230,12 @@ test("Golden teardown rejects a clean exit with another process's closure marker
 
 test("Golden setup preserves an opaque failure and reports forced listener cleanup", async () => {
   await checkOwner("force");
+});
+
+test("Golden still fails forced cleanup when the marked leader remains alive", async () => {
+  await checkOwner("marked-live");
+});
+
+test("Golden refuses a stale leader PID and joins its remaining stderr pipe", async () => {
+  await checkOwner("exited-open");
 });

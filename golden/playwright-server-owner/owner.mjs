@@ -37,6 +37,10 @@ const state = {
   startupFailure: false,
   startupPromise: undefined,
   shutdownMarker: false,
+  requestedShutdown: false,
+  stdinFinished: false,
+  stdinClosed: false,
+  stdinFailed: false,
   serverReadyMarker: false,
   stdoutTail: Buffer.alloc(0),
   stderrTail: Buffer.alloc(0),
@@ -196,6 +200,13 @@ function installOutputReaders(child, expectedOrigin, expectedPid) {
 }
 
 function observeChild(child) {
+  child.stdin.once("finish", () => {
+    state.stdinFinished = true;
+  });
+  child.stdin.once("close", () => {
+    state.stdinClosed = true;
+  });
+
   state.closePromise = new Promise((resolveClose) => {
     child.once("exit", (code, signal) => {
       state.childExit = { code, signal };
@@ -282,6 +293,37 @@ function assertCleanExit(closeResult, phase) {
   );
 }
 
+function shutdownSnapshot(child) {
+  const leader = state.closeResult ? "close" : state.childExit ? "exit" : "pending";
+  const status = state.closeResult ??
+    state.childExit ?? {
+      code: child.exitCode,
+      signal: child.signalCode,
+    };
+  const end = `end=${Number(state.requestedShutdown)} finish=${Number(state.stdinFinished)}`;
+  const pipe = `close=${Number(state.stdinClosed)} err=${Number(state.stdinFailed)}`;
+  const marker = `marker=${Number(state.shutdownMarker)}`;
+  const before = `${end} ${pipe} ${marker} pre=${leader}`;
+
+  if (status.code === null && status.signal === null) return before;
+
+  const observed = exitSummary(status).replace(/^code=null | signal=null$/u, "");
+
+  return `${before} ${observed}`;
+}
+
+function fallbackSummary(fallback) {
+  if (!fallback.attempted) return "refused";
+
+  if (process.platform === "win32") {
+    const status = Number.isSafeInteger(fallback.status) ? fallback.status : "missing";
+
+    return `taskkill:${status}`;
+  }
+
+  return fallback.error === undefined ? "group:sent" : "group:failed";
+}
+
 function forceOriginalChildTree() {
   const child = state.child;
 
@@ -350,7 +392,9 @@ async function performShutdown() {
     return;
   }
 
+  const snapshot = shutdownSnapshot(child);
   const fallback = forceOriginalChildTree();
+  const receipt = `${snapshot} via=${fallbackSummary(fallback)}`;
 
   closeResult = await waitForOriginalClose(forceJoinGraceMs);
   const timeout = diagnostics(
@@ -359,7 +403,7 @@ async function performShutdown() {
   const force = fallback.attempted ? "attempted" : "refused";
 
   if (closeResult) {
-    const summary = `forced-join force=${force} ${exitSummary(closeResult)}`;
+    const summary = `forced-join force=${force} ${exitSummary(closeResult)} ${receipt}`;
     const message = state.startupFailure
       ? "Golden startup cleanup required force"
       : `Golden server exited after forced process-tree cleanup: code=${closeResult.code}, signal=${closeResult.signal}`;
@@ -370,7 +414,7 @@ async function performShutdown() {
     );
   }
 
-  const summary = `unjoined force=${force}`;
+  const summary = `unjoined force=${force} ${receipt}`;
 
   throw annotateFailure(
     new AggregateError(
@@ -421,6 +465,7 @@ async function startOriginalChild() {
   observeChild(child);
 
   child.stdin.on("error", (cause) => {
+    state.stdinFailed = true;
     if (!state.closeResult && !state.cancelled) state.spawnFailure ??= cause;
   });
 
