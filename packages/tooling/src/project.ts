@@ -1145,9 +1145,7 @@ export async function prepareBuildLocal(
         ...(item.authoredFilename
           ? { authoredFilename: recordFilename(root, item.authoredFilename) }
           : {}),
-        digest: resolution.capturedSources.find(
-          (captured) => sourceKey(captured.filename) === sourceKey(item.filename),
-        )?.digest,
+        digest: resolution.getCapturedSource(item.filename)?.digest,
         ...(item.sourceMapDigest ? { sourceMapDigest: item.sourceMapDigest } : {}),
       })),
     },
