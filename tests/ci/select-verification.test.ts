@@ -369,7 +369,15 @@ test.each([
   await withRepo(async (repo) => {
     const workspace = resolve(import.meta.dir, "../..");
     git(repo, "clone", "--quiet", "--shared", "--no-checkout", workspace, ".");
-    git(repo, "checkout", "--quiet", "--detach", git(workspace, "rev-parse", "HEAD"));
+    git(
+      repo,
+      "-c",
+      "checkout.workers=4",
+      "checkout",
+      "--quiet",
+      "--detach",
+      git(workspace, "rev-parse", "HEAD"),
+    );
     const base = git(repo, "rev-parse", "HEAD");
     const source = await readFile(join(repo, entry.path), "utf8");
     await put(
