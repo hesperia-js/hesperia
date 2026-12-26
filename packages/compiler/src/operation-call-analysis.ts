@@ -56,6 +56,7 @@ interface ImportNode extends Node {
  */
 export async function createOperationCallAnalyzer(
   project: Project,
+  suppliedSources: ReadonlyMap<string, string>,
 ): Promise<
   (filename: string, mapOffset: (offset: number) => number) => Promise<OperationCallAnalysis>
 > {
@@ -175,7 +176,11 @@ export async function createOperationCallAnalyzer(
   }
 
   // The optional provider contributes its actual resolved public type, only when loaded.
+  const provider = "@hesperia/elysia/client";
+
   for (const name of sourceNames) {
+    if (suppliedSources.get(name)?.includes(provider) === false) continue;
+
     const source = await project.program.getSourceFile(name);
 
     if (!source) continue;
@@ -185,7 +190,7 @@ export async function createOperationCallAnalyzer(
 
       const specifier = (statement as ImportNode).moduleSpecifier;
 
-      if (specifier?.getText(source).slice(1, -1) !== "@hesperia/elysia/client") continue;
+      if (specifier?.getText(source).slice(1, -1) !== provider) continue;
 
       const module = await project.checker.getSymbolAtLocation(specifier);
       const exported = module

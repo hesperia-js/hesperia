@@ -13,7 +13,7 @@ const REVIEWED_READERS: Readonly<Record<string, string>> = {
   "packages/compiler/src/checking-inputs.ts":
     "70ba076151acbc44b206c6755d7f80c8e372d2e6c947b3375b726894021d1dba",
   "packages/compiler/src/checking.ts":
-    "322d961690a2076d8555480091d460aafc2d3b2a7d0319bf18c068882f7e78ed",
+    "24b7ddbf4d22ce2a5af28bfb42cc2a23de86a9dd9a3e3157a0ed474d99ba90e9",
   "packages/compiler/src/module-resolution.ts":
     "1c7a7d70616640c37e7e70de5772c55f7bf0c1c204923cd07177ed589ffbf065",
   "packages/compiler/src/scanner.ts":

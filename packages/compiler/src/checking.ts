@@ -333,11 +333,17 @@ async function createCheckingSession(
     }
   }
 
+  const suppliedSources = new Map<string, string>();
   const api = new API({
     cwd: root,
     fs: {
       readFile(filename) {
-        return checkingInputs.readFile(filename);
+        const source = checkingInputs.readFile(filename);
+
+        if (typeof source === "string") suppliedSources.set(filename, source);
+        else suppliedSources.delete(filename);
+
+        return source;
       },
 
       fileExists(filename) {
@@ -495,7 +501,7 @@ async function createCheckingSession(
       };
     }
 
-    const analyzeOperationCalls = await createOperationCallAnalyzer(project);
+    const analyzeOperationCalls = await createOperationCallAnalyzer(project, suppliedSources);
 
     for (let index = 0; index < modules.length; index++) {
       const module = modules[index]!;
