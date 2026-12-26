@@ -94,9 +94,27 @@ function sourceKey(path: string, repoPath: string): string | undefined {
   return process.platform === "win32" ? normalized.toLowerCase() : normalized;
 }
 
-function hasExecutableStatements(filename: string, repoPath: string): boolean {
-  const source = readFileSync(join(repoPath, filename), "utf8");
-  return coverageSourceHasExecutableStatements(filename, source);
+interface SourceClassification {
+  readonly source: string;
+  readonly executable: boolean;
+}
+
+function hasExecutableStatements(
+  filename: string,
+  repoPath: string,
+  previous?: Map<string, SourceClassification>,
+): boolean {
+  const path = join(repoPath, filename);
+  const source = readFileSync(path, "utf8");
+  const known = previous?.get(path);
+
+  if (known?.source === source) return known.executable;
+
+  const executable = coverageSourceHasExecutableStatements(filename, source);
+
+  previous?.set(path, { source, executable });
+
+  return executable;
 }
 
 function coveredSources(
@@ -198,11 +216,31 @@ function coveredSources(
   };
 }
 
-export function checkCoverage(options: {
+interface CoverageOptions {
   readonly lcovPath: string;
   readonly repoPath?: string;
   readonly threshold?: number;
-}): CoverageResult {
+}
+
+/** Check one report against the current source inventory and its Istanbul coverage units. */
+export function checkCoverage(options: CoverageOptions): CoverageResult {
+  return checkReport(options);
+}
+
+/**
+ * Check successive reports in one capture. Read each source and LCOV file again on every call.
+ * Only identical source text at the same path can reuse an Istanbul classification.
+ */
+export function createCoverageChecker(): (options: CoverageOptions) => CoverageResult {
+  const previous = new Map<string, SourceClassification>();
+
+  return (options) => checkReport(options, previous);
+}
+
+function checkReport(
+  options: CoverageOptions,
+  previous?: Map<string, SourceClassification>,
+): CoverageResult {
   const repoPath = resolve(options.repoPath ?? process.cwd());
   const threshold = options.threshold ?? 90;
 
@@ -215,7 +253,7 @@ export function checkCoverage(options: {
   const nonExecutableSources: string[] = [];
 
   for (const path of inventoryPaths) {
-    if (hasExecutableStatements(path, repoPath)) executableSources.push(path);
+    if (hasExecutableStatements(path, repoPath, previous)) executableSources.push(path);
     else nonExecutableSources.push(path);
   }
 

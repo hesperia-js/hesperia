@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
-import { checkCoverage } from "../../scripts/ci/check-coverage.ts";
+import { checkCoverage, createCoverageChecker } from "../../scripts/ci/check-coverage.ts";
 
 const defaultSources = ["packages/sample/src/measured.ts"];
 
@@ -132,6 +132,43 @@ test("requires LCOV only for authored TypeScript with Istanbul coverage units", 
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  }
+});
+
+test("successive coverage reports recheck source text, inventory and LCOV counts", async () => {
+  const path = "packages/sample/src/current.ts";
+  const added = "packages/sample/src/added.ts";
+  const lcovPath = ".hesperia/coverage/lcov.info";
+  const root = await createFixture([...defaultSources, path], record(defaultSources[0]!, 10, 10));
+  const check = createCoverageChecker();
+  const options = { repoPath: root, lcovPath };
+
+  try {
+    await writeFile(join(root, path), "export type T = 1;");
+
+    expect(check(options)).toStrictEqual(checkCoverage(options));
+
+    expect(check(options).nonExecutableSources).toStrictEqual([path]);
+
+    await writeFile(join(root, lcovPath), record(defaultSources[0]!, 10, 6));
+
+    expect(check(options).lineHit).toBe(6);
+
+    await writeFile(join(root, path), "export let t = 10;");
+
+    expect(check(options).unmeasuredSources).toStrictEqual([path]);
+
+    await writeFile(join(root, added), "export const t = 1;");
+
+    await rm(join(root, path));
+
+    expect(check(options).unmeasuredSources).toStrictEqual([added]);
+
+    await writeFile(join(root, lcovPath), record(defaultSources[0]!, 10, 11));
+
+    expect(() => check(options)).toThrow("line hits exceed found count");
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
 
