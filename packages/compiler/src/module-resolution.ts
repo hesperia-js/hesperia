@@ -4134,6 +4134,63 @@ function selectBrowserModuleEntry(entry: string): TargetResult {
   return { kind: "target", target, conditionPath: [] };
 }
 
+export function matchesCapturedPackageExport(
+  manifest: CapturedPackageManifest,
+  edge: ModuleResolutionEdge,
+  declaration?: string,
+): boolean {
+  if (
+    edge.outcome !== "resolved" ||
+    edge.provenance.packageManifest !== manifest.filename ||
+    !manifest.exportsPresent ||
+    !manifest.packageName
+  )
+    return false;
+
+  const requested = parsePackageSpecifier(edge.specifier);
+
+  if (
+    requested?.packageName !== manifest.packageName ||
+    requested.subpath !== edge.provenance.packageSubpath
+  )
+    return false;
+
+  const root = dirname(manifest.filename);
+  const conditions = new Set(edge.provenance.conditions);
+  if (conditions.has("types")) return false;
+
+  let fields: unknown;
+
+  try {
+    fields = JSON.parse(manifest.source) as unknown;
+  } catch {
+    return false;
+  }
+
+  if (!fields || typeof fields !== "object" || !("exports" in fields)) return false;
+
+  const runtime = selectExport(fields.exports, requested.subpath, conditions);
+
+  if (
+    runtime.kind !== "target" ||
+    !sameStringArray(runtime.conditionPath, edge.provenance.conditionPath) ||
+    validatePackageTarget(root, runtime.target) !== edge.resolvedFilename
+  )
+    return false;
+
+  if (declaration === undefined) return true;
+
+  conditions.add("types");
+
+  const types = selectExport(fields.exports, requested.subpath, conditions);
+
+  if (types.kind !== "target" || !types.conditionPath.includes("types")) return false;
+
+  const filename = validatePackageTarget(root, types.target);
+
+  return filename !== undefined && pathKey(filename) === pathKey(declaration);
+}
+
 function selectExport(
   exports: unknown,
   subpath: string,

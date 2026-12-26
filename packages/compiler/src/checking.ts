@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import { parseSync } from "oxc-parser";
+import { moduleImportCoverage } from "./native-module-imports.ts";
 import {
   authoredDefaultPagePropsCapture,
   checkingView,
@@ -77,6 +78,7 @@ import { analyzeBrowserCapabilities } from "./capability-analysis.ts";
 import {
   ModuleResolver,
   captureGeneratedDeclarationPaths,
+  matchesCapturedPackageExport,
   copyModuleResolutionEdgeV2,
   sameModuleResolutionEdgeV2,
   type CapturedGeneratedAliasOrigin,
@@ -122,6 +124,8 @@ import {
   nativePopulation,
   type CapturedCheckingModules,
   type CheckedSourceOrigin,
+  managedRouteProjectionOwner,
+  type ManagedRouteProjectionOwner,
 } from "./checking-origin.ts";
 import {
   analyzeRouteLoadInProject,
@@ -440,6 +444,16 @@ interface NativeFactorySessionTyping {
 /** One native-checker query retained for an exact generated call and authored JSX element. */
 export interface CheckedNativeMarkupContextRow {
   readonly projection: NativeMarkupProjection;
+  /** Present only when the live checker confirmed this call's contextual type twice. */
+  readonly contextualQuery?: {
+    readonly projectionIndex: number;
+    readonly helper: {
+      readonly filename: string;
+      readonly sourceDigest: string;
+      readonly declarationSpan: SourceSpan;
+      readonly propsParameterSpan: SourceSpan;
+    };
+  };
   readonly propsType: CheckedTypeEvidence;
 }
 
@@ -548,6 +562,7 @@ function routeReceiptSourceEligible(
 }
 
 interface IssuedBrowserModuleBindingsState {
+  readonly managedRouteTable?: object;
   readonly session: CheckingSession;
   readonly project: Project;
   readonly origin: CheckedSourceOrigin;
@@ -558,6 +573,7 @@ interface IssuedBrowserModuleBindingsState {
   readonly evidence: BrowserModuleBindingsEvidence;
 }
 
+const managedRouteOwners = new WeakMap<BrowserModuleBindingsEvidence, () => boolean>();
 const ordinaryNativeDiscoverySessions = new WeakSet<CheckingSession>();
 const checkedRouteSessions = new WeakMap<CheckingSession, CheckedRouteSessionState>();
 const checkingSessionRouteScans = new WeakMap<CheckingSession, CheckedRouteScan>();
@@ -1675,6 +1691,24 @@ async function captureNativeMarkupContextRows(
     )
       return unproved("unsupported-anchor");
 
+    const propsParameter = helperDeclaration.parameters[2];
+
+    if (!propsParameter || propsParameter.getSourceFile() !== helperSourceFile)
+      return unproved("unsupported-anchor");
+
+    const helper = Object.freeze({
+      filename: normalize(helperSourceFile.fileName),
+      sourceDigest: nativeMarkupSourceDigest(helperSourceFile.text),
+      declarationSpan: Object.freeze({
+        start: helperDeclaration.getStart(helperSourceFile),
+        end: helperDeclaration.getEnd(),
+      }),
+      propsParameterSpan: Object.freeze({
+        start: propsParameter.getStart(helperSourceFile),
+        end: propsParameter.getEnd(),
+      }),
+    });
+
     type MarkupCallMatch = {
       projections: number;
       matches: number;
@@ -1800,7 +1834,15 @@ async function captureNativeMarkupContextRows(
         )
           rootTypes.set(contextualType, propsType);
 
-        rows.push(Object.freeze({ projection, propsType }));
+        rows.push(
+          Object.freeze({
+            projection,
+            ...(contextualType
+              ? { contextualQuery: Object.freeze({ projectionIndex: rows.length, helper }) }
+              : {}),
+            propsType,
+          }),
+        );
       } catch {
         rows.push(
           Object.freeze({
@@ -2079,12 +2121,14 @@ export interface BrowserModuleBindingsCapture {
 
 /** @internal Inputs for the same-session browser binding capture. */
 export interface BrowserModuleBindingsCaptureInput {
+  readonly managedRouteTable?: object;
   /** Exact active browser checking session retained by Tooling. */
   readonly session: CheckingSession;
 }
 
 /** @internal One source identity and module classification from the actual checking Program. */
 export interface BrowserModuleProgramSourceObservation {
+  readonly isDeclarationFile: boolean;
   /** Actual Program SourceFile path. */
   readonly filename: string;
   /** SHA-256 digest of the exact source bytes consumed by the Program. */
@@ -2128,6 +2172,7 @@ export interface BrowserModuleBindingsCompleteness {
   readonly program: "complete-source-inventory";
   readonly roots: "complete-owned-population";
   readonly requestsAndDeclarations: "complete-binding-population";
+  readonly executableModules: "complete-package-closure";
   readonly resolver: "complete-same-session-population";
   readonly queryCapsules: "not-captured";
   readonly routeRoles: "not-captured";
@@ -2149,6 +2194,7 @@ export interface BrowserModuleBindingsEvidence extends Omit<
   readonly preservedOutOfScopeTypingGaps: readonly BrowserModuleOutOfScopeTypingGap[];
   /** Full actual source identity and module classification inventory from the Program. */
   readonly programPopulation: readonly BrowserModuleProgramSourceObservation[];
+  readonly executableModules: readonly BrowserExecutableModule[];
   /** Authenticated association between this session and its complete resolver snapshot. */
   readonly resolverAssociation: BrowserModuleResolverAssociationObservation;
   /** Complete resolver population is required for a complete capture. */
@@ -2214,6 +2260,7 @@ export type BindingRequestKind =
 
 /** @internal AST request, exact resolver outcome, and same-Project declaration handles. */
 export interface ModuleBindingObservation {
+  readonly managedRoute?: ManagedRouteBinding;
   /** Actual importer source file and its Program-consumed source digest. */
   readonly importer: {
     /** Program SourceFile path. */
@@ -3503,6 +3550,21 @@ export async function captureBrowserModuleBindings(
   const issues: BindingReadIssue[] = [];
 
   try {
+    const managedRouteTable = input.managedRouteTable;
+
+    if (managedRouteTable !== undefined) {
+      const owner = managedRouteProjectionOwner(managedRouteTable);
+
+      if (!owner || owner.resolver !== checkedSessionModuleResolver(input.session))
+        return unprovedBrowserModuleBindings([
+          {
+            code: "BROWSER_GRAPH_INCOMPLETE",
+            target: "browser",
+            message: "The generated route table was not issued with this session's resolver.",
+          },
+        ]);
+    }
+
     await finalizeCheckingSessionTypingInputCapture(input.session);
 
     const context = createBindingSessionContext("browser", input.session, issues, true);
@@ -3534,9 +3596,26 @@ export async function captureBrowserModuleBindings(
           "The live resolver conditions do not match the retained checking input conditions.",
       });
 
+    if (managedRouteTable !== undefined) {
+      const owner = managedRouteOwner(context, managedRouteTable);
+
+      if (!owner)
+        return unprovedBrowserModuleBindings([
+          {
+            code: "BROWSER_GRAPH_INCOMPLETE",
+            target: "browser",
+            message:
+              "The generated route table has no current projection for this checking session.",
+          },
+        ]);
+
+      context.managedRoute = owner;
+    }
+
     const initialProgramPopulation = await captureBrowserProgramPopulation(context, issues);
     const roots = browserBindingRootFacts(context, initialProgramPopulation, issues);
-    const observed = await captureBindingTarget(context, roots, [context], issues);
+    const executables = createBrowserExecutableGraph(initialProgramPopulation);
+    const observed = await captureBindingTarget(context, roots, [context], issues, executables);
     const finalProgramPopulation = await captureBrowserProgramPopulation(context, issues);
 
     if (!sameBrowserProgramPopulation(initialProgramPopulation, finalProgramPopulation))
@@ -3621,6 +3700,14 @@ export async function captureBrowserModuleBindings(
       issues,
     );
 
+    if (!managedRouteBindingsIntact(context, managedRouteTable, observed.requests))
+      pushBindingIssue(issues, {
+        code: "BROWSER_GRAPH_INCOMPLETE",
+        target: "browser",
+        message:
+          "The generated route table did not reproduce its complete ordered import population.",
+      });
+
     const finalResult = context.session.result;
 
     if (
@@ -3650,9 +3737,21 @@ export async function captureBrowserModuleBindings(
     const evidence = createBrowserModuleBindingsEvidence(
       observed,
       finalProgramPopulation,
+      Object.freeze([...executables.modules.values()]),
       context.liveTyping.environment.projectInputs.externalResolverProvided,
       context.externalResolverAssociation?.state === "closed",
     );
+    if (context.managedRoute) managedRouteOwners.set(evidence, context.managedRoute.current);
+
+    if (!browserExecutableModulesIntact(evidence, resolver))
+      return unprovedBrowserModuleBindings([
+        {
+          code: "BROWSER_GRAPH_INCOMPLETE",
+          target: "browser",
+          message: "The final browser resolver did not reproduce the executable package graph.",
+        },
+      ]);
+
     const capture = Object.freeze({
       [browserModuleBindingsCaptureBrand]: true as const,
     }) as BrowserModuleBindingsCapture;
@@ -3666,6 +3765,7 @@ export async function captureBrowserModuleBindings(
         resolver,
         environment: context.liveTyping.environment,
         checkingInputs: Object.freeze([...finalResult.checkingInputs]),
+        ...(managedRouteTable ? { managedRouteTable } : {}),
         rootFacts: Object.freeze([...roots]),
         evidence,
       }),
@@ -3765,12 +3865,10 @@ export async function readIssuedBrowserModuleBindings(
 
     if (
       !resolver ||
+      !managedRouteBindingsIntact(context, issued.managedRouteTable, issued.evidence.requests) ||
       !sameResolverObservation(issued.evidence.resolver, resolver) ||
       !sameResolverPathIdentityPopulation(issued.evidence.resolver, resolver) ||
-      !capturedResolverPathIdentitiesIntact(
-        context.resolver,
-        issued.evidence.resolver.pathIdentities,
-      )
+      !browserExecutableModulesIntact(issued.evidence, context.resolver)
     )
       pushBindingIssue(issues, {
         code: "HOST_OBSERVATION_CHANGED",
@@ -7823,6 +7921,7 @@ type HesperiaCheckedQueryOptions = typeof import("aeolia").queryOptions;
 }
 
 interface BindingSessionContext {
+  managedRoute?: ManagedRouteProjectionOwner;
   readonly target: BindingTarget;
   readonly session: CheckingSession | undefined;
   project?: Project;
@@ -7850,6 +7949,7 @@ interface BindingRootOwner {
 }
 
 type BrowserBindingRootSourceFact = CapturedCheckingModules["sourceFacts"][number] & {
+  readonly linkedProgramFilename?: string;
   readonly owner: "checked-module" | "checking-root" | "additional-file" | "compiler-generated";
 };
 
@@ -8058,6 +8158,7 @@ async function captureBindingTarget(
   roots: readonly (CapturedCheckingModules["sourceFacts"][number] | BrowserBindingRootSourceFact)[],
   contexts: readonly BindingSessionContext[],
   issues: BindingReadIssue[],
+  executables?: BrowserExecutableGraph,
 ): Promise<MutableBindingTargetCapture> {
   const capture: MutableBindingTargetCapture = {
     target: context.target,
@@ -8241,7 +8342,14 @@ async function captureBindingTarget(
       )
         continue;
 
-      const selected = await loadResolvedBindingSource(context, observation, contexts, issues);
+      const selected = await loadResolvedBindingSource(
+        context,
+        observation,
+        contexts,
+        issues,
+        executables,
+        initialResolver,
+      );
 
       if (selected) queue.push(selected);
     }
@@ -9664,6 +9772,7 @@ async function captureBrowserProgramPopulation(
       Object.freeze({
         filename: source.fileName,
         sourceDigest,
+        isDeclarationFile: source.isDeclarationFile,
         isDefaultLibrary: metadata.isDefaultLibrary,
         isFromExternalLibrary: metadata.isFromExternalLibrary,
         packageJsonType: metadata.packageJsonType,
@@ -9681,6 +9790,58 @@ async function captureBrowserProgramPopulation(
     });
 
   return Object.freeze(population);
+}
+
+function linkedBrowserDeclaration(
+  context: BindingSessionContext,
+  filename: string,
+  population: readonly BrowserModuleProgramSourceObservation[],
+): BrowserModuleProgramSourceObservation | undefined {
+  const typing = context.liveTyping;
+  const identity = context.resolver?.capturedPathIdentity(filename);
+
+  if (!typing || !identity) return undefined;
+
+  const { environment, currentHost } = typing;
+  const { root, additionalFiles } = environment.projectInputs;
+  const requested = bindingPathKey(filename, root);
+  const canonical = bindingPathKey(identity.canonicalPath, root);
+
+  if (requested === canonical) return undefined;
+
+  const observations = currentHost.observations.filter(
+    (row) => row.operation === "realpath" && bindingPathKey(row.path, root) === requested,
+  );
+
+  if (
+    observations.length === 0 ||
+    observations.some(
+      (row) => typeof row.result !== "string" || bindingPathKey(row.result, root) !== canonical,
+    )
+  )
+    return undefined;
+
+  const matches = (path: string) =>
+    bindingPathKey(path, root) === canonical || sameBindingCapturedPath(context, filename, path);
+
+  if (
+    environment.rootFiles.filter(matches).length !== 1 ||
+    additionalFiles.filter((file) => matches(file.filename)).length !== 1
+  )
+    return undefined;
+
+  const sources = population.filter((file) => matches(file.filename));
+  const actual = sources[0];
+
+  if (
+    sources.length !== 1 ||
+    !actual?.isDeclarationFile ||
+    bindingPathKey(actual.filename, root) !== canonical ||
+    !sameBindingCapturedPath(context, filename, actual.filename)
+  )
+    return undefined;
+
+  return actual;
 }
 
 function browserBindingRootFacts(
@@ -9725,7 +9886,12 @@ function browserBindingRootFacts(
 
     if (!rootKeys.has(key)) return;
 
-    const actual = programByPath.get(key);
+    const direct = programByPath.get(key);
+    const linked =
+      !direct && owner === "additional-file"
+        ? linkedBrowserDeclaration(context, filename, programPopulation)
+        : undefined;
+    const actual = direct ?? linked;
 
     if (
       !actual ||
@@ -9764,7 +9930,16 @@ function browserBindingRootFacts(
       return;
     }
 
-    roots.set(key, Object.freeze({ filename, source, sourceDigest, owner }));
+    roots.set(
+      key,
+      Object.freeze({
+        filename,
+        source,
+        sourceDigest,
+        owner,
+        ...(linked ? { linkedProgramFilename: linked.filename } : {}),
+      }),
+    );
   };
 
   for (const module of origin.population)
@@ -9871,6 +10046,7 @@ function sameBrowserProgramPopulation(
     return (
       previous !== undefined &&
       previous.sourceDigest === source.sourceDigest &&
+      previous.isDeclarationFile === source.isDeclarationFile &&
       previous.isDefaultLibrary === source.isDefaultLibrary &&
       previous.isFromExternalLibrary === source.isFromExternalLibrary &&
       previous.packageJsonType === source.packageJsonType &&
@@ -10073,6 +10249,7 @@ function sameBrowserBindingRootFacts(
       previous !== undefined &&
       previous.source === root.source &&
       previous.sourceDigest === root.sourceDigest &&
+      previous.linkedProgramFilename === root.linkedProgramFilename &&
       previous.owner === root.owner
     );
   });
@@ -10129,6 +10306,7 @@ function closeBrowserExternalResolverAssociation(
 function createBrowserModuleBindingsEvidence(
   capture: MutableBindingTargetCapture,
   programPopulation: readonly BrowserModuleProgramSourceObservation[],
+  executableModules: readonly BrowserExecutableModule[],
   externalResolverProvided: boolean,
   externalOwnershipClosed: boolean,
 ): BrowserModuleBindingsEvidence {
@@ -10166,6 +10344,7 @@ function createBrowserModuleBindingsEvidence(
       program: "complete-source-inventory",
       roots: "complete-owned-population",
       requestsAndDeclarations: "complete-binding-population",
+      executableModules: "complete-package-closure",
       resolver: "complete-same-session-population",
       queryCapsules: "not-captured",
       routeRoles: "not-captured",
@@ -10173,6 +10352,7 @@ function createBrowserModuleBindingsEvidence(
     }),
     preservedOutOfScopeTypingGaps,
     programPopulation: Object.freeze([...programPopulation]),
+    executableModules,
     resolverAssociation,
     resolver: capture.resolver,
   });
@@ -10401,9 +10581,9 @@ function resolveBindingRootOwner(
 
   if (requestedOwner === "additional-file" && additionalMatches.length === 1 && environment) {
     const additionalFile = additionalMatches[0]!;
-    const programFilename = isAbsolute(additionalFile.filename)
-      ? resolve(additionalFile.filename)
-      : resolve(environment.projectInputs.root, additionalFile.filename);
+    const programFilename =
+      ("owner" in root ? root.linkedProgramFilename : undefined) ??
+      resolve(environment.projectInputs.root, additionalFile.filename);
 
     return {
       observation: Object.freeze({
@@ -11530,6 +11710,238 @@ function exportClauseNames(
   );
 }
 
+interface ManagedRouteBinding {
+  readonly filename: string;
+  readonly assetAttemptId: string;
+  readonly siteId: string;
+  readonly programFilename: string;
+  readonly programSourceDigest: string;
+  readonly defaultExport: BindingMemberDeclarationObservation;
+}
+
+function singleRouteSource<T extends { readonly filename: string }>(
+  rows: readonly T[],
+  filename: string,
+): T | undefined {
+  const matches = rows.filter(
+    (row) => normalize(resolve(row.filename)) === normalize(resolve(filename)),
+  );
+
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+function managedRouteOwner(
+  context: BindingSessionContext,
+  projection: object,
+): ManagedRouteProjectionOwner | undefined {
+  const owner = managedRouteProjectionOwner(projection);
+  const environment = context.liveTyping?.environment;
+  const inputs = environment?.projectInputs;
+  const { origin, session, project } = context;
+
+  if (
+    !owner ||
+    !session ||
+    !origin ||
+    !project ||
+    !environment ||
+    !inputs ||
+    !context.browserBindingEvidenceScope ||
+    owner.resolver !== context.resolver ||
+    origin.session !== session ||
+    !origin.isActive() ||
+    origin.project !== project ||
+    !context.resolver ||
+    checkedSessionModuleResolver(session) !== context.resolver ||
+    normalize(resolve(inputs.root)) !== normalize(owner.root)
+  )
+    return undefined;
+
+  const checked = owner.checkingFilename;
+  const source = singleRouteSource(environment.sourceFiles, checked);
+  const root = singleRouteSource(inputs.checkingRoots, checked);
+  const digest = bindingDigest(owner.source);
+
+  if (
+    root?.source !== owner.source ||
+    root.digest !== digest ||
+    source?.source !== owner.source ||
+    source.digest !== digest ||
+    project.rootFiles.filter((path) => normalize(resolve(path)) === normalize(checked)).length !==
+      1 ||
+    [inputs.additionalFiles, origin.population].some((rows) =>
+      rows.some((row) => normalize(resolve(row.filename)) === normalize(checked)),
+    ) ||
+    environment.sourceFiles.some(
+      (row) => normalize(resolve(row.filename)) === normalize(owner.filename),
+    )
+  )
+    return undefined;
+
+  return owner;
+}
+
+function managedRouteTarget(context: BindingSessionContext, filename: string) {
+  const { origin, session } = context;
+  const environment = context.liveTyping?.environment;
+
+  if (!origin || !session || !environment) return undefined;
+
+  const module = singleRouteSource(origin.population, filename);
+  const view = module && session.views.get(module.nativeKey);
+  const source = singleRouteSource(environment.sourceFiles, filename);
+
+  if (
+    !module ||
+    !view ||
+    !source ||
+    source.source !== view.source ||
+    bindingDigest(view.source) !== source.digest ||
+    module.sourceDigest !== bindingDigest(module.source) ||
+    origin.viewEntries.filter(([key, value]) => key === module.nativeKey && value === view)
+      .length !== 1
+  )
+    return undefined;
+
+  return { module, source };
+}
+
+function managedRouteBindingsIntact(
+  context: BindingSessionContext,
+  projection: object | undefined,
+  requests: readonly ModuleBindingObservation[],
+): boolean {
+  const rows = requests.filter((row) => row.managedRoute);
+
+  if (!projection) return rows.length === 0;
+
+  const owner = managedRouteOwner(context, projection);
+
+  if (!owner || owner.sites.length !== rows.length) return false;
+
+  return rows.every((row, index) => {
+    const site = owner.sites[index];
+    const route = row.managedRoute;
+    const target = site && managedRouteTarget(context, site.filename);
+
+    return (
+      !!target &&
+      !!site &&
+      !!route &&
+      route.siteId === site.siteId &&
+      owner.filename === route.filename &&
+      owner.assetAttemptId === route.assetAttemptId &&
+      normalize(resolve(row.importer.filename)) === normalize(owner.checkingFilename) &&
+      row.importer.sourceDigest === bindingDigest(owner.source) &&
+      row.request.specifier === site.specifier &&
+      row.request.checkedSpan.start === site.start &&
+      row.request.checkedSpan.end === site.end &&
+      row.selectedSource?.digest === target.module.sourceDigest &&
+      route.programFilename === target.source.filename &&
+      route.programSourceDigest === target.source.digest
+    );
+  });
+}
+
+async function observeManagedRoute(
+  context: BindingSessionContext,
+  request: ParsedBindingRequest,
+  importer: BindingProgramSource,
+  contexts: readonly BindingSessionContext[],
+  edge: ModuleResolutionEdge | undefined,
+  selected: CapturedModuleSource | undefined,
+  declarations: ModuleBindingObservation["declarations"],
+  issues: BindingReadIssue[],
+): Promise<ManagedRouteBinding | undefined> {
+  const owner = context.managedRoute;
+  const project = context.project;
+  const filename = importer.sourceFile.fileName;
+  const specifier = request.specifier;
+
+  if (
+    !owner ||
+    !project ||
+    !specifier ||
+    !selected ||
+    edge?.outcome !== "resolved" ||
+    request.kind !== "dynamic-import-literal" ||
+    request.typeOnly ||
+    normalize(resolve(filename)) !== normalize(owner.checkingFilename) ||
+    importer.sourceFile.text !== owner.source ||
+    !edge.provenance ||
+    edge.provenance.packageName !== undefined ||
+    edge.provenance.packageManifest !== undefined ||
+    edge.provenance.packageImport !== undefined ||
+    edge.provenance.packageSubpath !== undefined ||
+    !sameStrings(edge.conditionPath ?? [], ["generated-entry", specifier]) ||
+    !sameOptionalStrings(edge.conditionPath, edge.provenance.conditionPath) ||
+    !context.resolver ||
+    !sameStrings(edge.provenance.conditions, context.resolver.activeConditions)
+  )
+    return undefined;
+
+  const site = owner.sites.find((item) => item.specifier === specifier);
+  const target = site && managedRouteTarget(context, site.filename);
+  const declaration = declarations[0];
+
+  if (
+    !site ||
+    !target ||
+    site.start !== request.requestNode.getStart(importer.sourceFile) ||
+    site.end !== request.requestNode.getEnd() ||
+    request.requestNode.getText(importer.sourceFile) !== JSON.stringify(specifier) ||
+    !bindingSameProgramPath(context, site.filename, selected.filename) ||
+    target.module.source !== selected.source ||
+    target.module.sourceDigest !== selected.digest ||
+    declarations.length !== 1 ||
+    !declaration ||
+    declaration.sourceDigest !== target.source.digest ||
+    !bindingSameProgramPath(context, declaration.filename, site.filename)
+  )
+    return undefined;
+
+  const symbol = await queryBindingProject(context, contexts, issues, filename, specifier, () =>
+    project.checker.getSymbolAtLocation(request.specifierNode),
+  );
+
+  if (!symbol.ok || !symbol.value) return undefined;
+
+  const moduleSymbol: NativeSymbol = symbol.value;
+  const member = await queryBindingProject(context, contexts, issues, filename, specifier, () =>
+    project.checker.getMemberInModuleExports(moduleSymbol, "default"),
+  );
+
+  if (!member.ok || member.value?.declarations.length !== 1) return undefined;
+
+  const actual = await observeBindingMemberDeclaration(
+    context,
+    contexts,
+    issues,
+    filename,
+    specifier,
+    member.value.declarations[0]!,
+    "member",
+  );
+  const siteDeclaration = actual.observation;
+
+  if (
+    !actual.complete ||
+    !siteDeclaration ||
+    siteDeclaration.sourceDigest !== target.source.digest ||
+    !bindingSameProgramPath(context, siteDeclaration.filename, site.filename)
+  )
+    return undefined;
+
+  return Object.freeze({
+    filename: owner.filename,
+    assetAttemptId: owner.assetAttemptId,
+    siteId: site.siteId,
+    programFilename: target.source.filename,
+    programSourceDigest: target.source.digest,
+    defaultExport: siteDeclaration,
+  });
+}
+
 async function observeBindingRequest(
   context: BindingSessionContext,
   request: ParsedBindingRequest,
@@ -11572,7 +11984,9 @@ async function observeBindingRequest(
       ...(request.specifier ? { specifier: request.specifier } : {}),
     });
 
-  const runtimeRequest = isRuntimeBindingRequest(request);
+  const declarationOnly =
+    context.browserBindingEvidenceScope && importer.sourceFile.isDeclarationFile === true;
+  const runtimeRequest = !declarationOnly && isRuntimeBindingRequest(request);
   const edge =
     !runtimeRequest || !request.specifier
       ? undefined
@@ -11607,18 +12021,42 @@ async function observeBindingRequest(
     selectedSource.digest === edge.resolvedDigest &&
     bindingDigest(selectedSource.source) === selectedSource.digest;
 
-  const generatedAlias = findBindingGeneratedAliasForRequest(
+  const declarationRead = await readBindingDeclarations(
     context,
-    capture.resolver,
-    importerIdentity,
     request,
-    edge,
-    selectedSource,
+    contexts,
     filename,
-    sourceDigest,
-    capture.generatedAliasAnchors,
     issues,
   );
+  const declarations = declarationRead.declarations;
+  const managedRoute =
+    context.managedRoute && selectedSourceMatchesEdge
+      ? await observeManagedRoute(
+          context,
+          request,
+          importer,
+          contexts,
+          edge,
+          selectedSource,
+          declarations,
+          issues,
+        )
+      : undefined;
+  const generatedAlias =
+    declarationOnly || managedRoute
+      ? undefined
+      : findBindingGeneratedAliasForRequest(
+          context,
+          capture.resolver,
+          importerIdentity,
+          request,
+          edge,
+          selectedSource,
+          filename,
+          sourceDigest,
+          capture.generatedAliasAnchors,
+          issues,
+        );
 
   if (edge?.outcome === "resolved" && !selectedSourceMatchesEdge)
     pushBindingIssue(issues, {
@@ -11630,14 +12068,6 @@ async function observeBindingRequest(
       specifier: request.specifier,
     });
 
-  const declarationRead = await readBindingDeclarations(
-    context,
-    request,
-    contexts,
-    filename,
-    issues,
-  );
-  const declarations = declarationRead.declarations;
   const edgeData = edge ? copyBindingResolutionEdge(edge) : undefined;
   const observation: ModuleBindingObservation = Object.freeze({
     importer: Object.freeze({ filename, sourceDigest }),
@@ -11659,6 +12089,7 @@ async function observeBindingRequest(
         }
       : {}),
     declarations,
+    ...(managedRoute ? { managedRoute } : {}),
     exportedMembers: declarationRead.exportedMembers,
     ...(generatedAlias
       ? {
@@ -11745,7 +12176,8 @@ async function observeBindingRequest(
     edge?.outcome === "resolved" &&
     hasSelectionMetadata &&
     !hasCapturedPackageProvenance &&
-    !generatedAlias
+    !generatedAlias &&
+    !managedRoute
   )
     pushBindingIssue(issues, {
       code: "RESOLUTION_MANIFEST_ASSOCIATION_UNAVAILABLE",
@@ -12695,6 +13127,261 @@ async function observeNativePromiseBrandSignature(
   };
 }
 
+interface BrowserExecutableModule {
+  readonly filename: string;
+  readonly digest: string;
+  readonly requests: readonly {
+    readonly start: number;
+    readonly end: number;
+    readonly textDigest: string;
+    readonly kind: "static" | "re-export";
+    readonly specifier: string;
+    readonly target: string;
+    readonly digest: string;
+  }[];
+}
+
+interface BrowserExecutableGraph {
+  readonly program: readonly BrowserModuleProgramSourceObservation[];
+  readonly programPaths: ReadonlySet<string>;
+  readonly modules: Map<string, BrowserExecutableModule>;
+}
+
+function createBrowserExecutableGraph(
+  program: readonly BrowserModuleProgramSourceObservation[],
+): BrowserExecutableGraph {
+  return {
+    program,
+    programPaths: new Set(program.map((item) => normalize(item.filename))),
+    modules: new Map(),
+  };
+}
+
+function browserExecutableTarget(
+  resolver: CapturedResolverObservation,
+  edge: ModuleResolutionEdge,
+  declaration?: BrowserModuleProgramSourceObservation,
+): CapturedModuleSource | undefined {
+  if (
+    edge.outcome !== "resolved" ||
+    !sameStrings(edge.provenance.conditions, resolver.effectiveConditions) ||
+    !sameStrings(edge.provenance.conditionPath, edge.conditionPath) ||
+    !/\.(?:js|mjs)$/u.test(edge.resolvedFilename) ||
+    /\.d\.\w+$/iu.test(edge.resolvedFilename)
+  )
+    return undefined;
+
+  const filename = edge.resolvedFilename;
+  const identity = capturedPathIdentity(resolver, filename);
+  const sources = resolver.sources.filter(
+    (item) => normalize(item.filename) === normalize(filename),
+  );
+  const selected = sources[0];
+
+  if (
+    identity?.canonicalPath !== filename ||
+    sources.length !== 1 ||
+    selected?.filename !== filename ||
+    selected.digest !== edge.resolvedDigest ||
+    bindingDigest(selected.source) !== selected.digest
+  )
+    return undefined;
+
+  const path = edge.provenance.packageManifest;
+
+  if (!path)
+    return !declaration &&
+      edge.conditionPath.length === 0 &&
+      (edge.specifier.startsWith("./") || edge.specifier.startsWith("../")) &&
+      resolve(dirname(edge.from), edge.specifier) === filename
+      ? selected
+      : undefined;
+
+  const manifests = resolver.manifests.filter(
+    (item) => normalize(item.filename) === normalize(path),
+  );
+  const manifest = manifests[0];
+
+  if (manifests.length !== 1 || manifest?.filename !== path) return undefined;
+
+  if (edge.provenance.packageImport !== undefined)
+    return !declaration && capturedPackageImportMatchesEdge(manifest, edge, selected, resolver)
+      ? selected
+      : undefined;
+
+  if (!capturedManifestMatchesProvenance(manifest, edge.provenance)) return undefined;
+
+  let owner = declaration?.filename;
+
+  if (declaration && normalize(declaration.packageJsonDirectory) !== normalize(dirname(path))) {
+    const alias = capturedPathIdentity(resolver, declaration.filename);
+    const subpath = relative(declaration.packageJsonDirectory, declaration.filename);
+
+    if (
+      !alias ||
+      !subpath ||
+      isAbsolute(subpath) ||
+      subpath.startsWith("..") ||
+      normalize(resolve(dirname(path), subpath)) !== normalize(alias.canonicalPath)
+    )
+      return undefined;
+
+    owner = alias.canonicalPath;
+  }
+
+  if (!matchesCapturedPackageExport(manifest, edge, owner)) return undefined;
+
+  return selected;
+}
+
+function collectBrowserPackageModules(
+  graph: BrowserExecutableGraph,
+  request: ModuleBindingObservation,
+  resolver: CapturedResolverObservation,
+): boolean {
+  const { edge, declarations, selectedSource } = request;
+  const handle = declarations[0];
+
+  if (
+    edge?.outcome !== "resolved" ||
+    !selectedSource ||
+    request.generatedAliasOrigin ||
+    !isRuntimeBindingRequest(request.request) ||
+    request.request.specifier !== edge.specifier ||
+    declarations.length !== 1 ||
+    !handle ||
+    handle.syntaxKind !== SyntaxKind.SourceFile
+  )
+    return false;
+
+  const owners = graph.program.filter(
+    (item) => normalize(item.filename) === normalize(handle.filename),
+  );
+  const owner = owners[0];
+  const importer = capturedPathIdentity(resolver, request.importer.filename);
+  const matches = resolver.edges.filter(
+    (item) => item.from === importer?.canonicalPath && item.specifier === edge.specifier,
+  );
+
+  if (
+    owners.length !== 1 ||
+    !owner?.isDeclarationFile ||
+    owner.sourceDigest !== handle.sourceDigest ||
+    matches.length !== 1 ||
+    !sameModuleResolutionEdgeV2(matches[0]!, edge)
+  )
+    return false;
+
+  const entry = browserExecutableTarget(resolver, edge, owner);
+
+  if (
+    !entry ||
+    selectedSource.filename !== entry.filename ||
+    selectedSource.digest !== entry.digest
+  )
+    return false;
+
+  const pending = [entry];
+
+  while (pending.length) {
+    const source = pending.pop()!;
+    const key = normalize(source.filename);
+
+    if (graph.modules.has(key)) continue;
+
+    if (
+      graph.programPaths.has(key) ||
+      resolver.pathIdentities.some(
+        (identity) =>
+          identity.canonicalPath === source.filename &&
+          graph.programPaths.has(normalize(identity.lexicalPath)),
+      )
+    )
+      return false;
+
+    const coverage = moduleImportCoverage(source.filename, source.source, "browser");
+
+    if (!coverage.complete || coverage.dynamicImports.length) return false;
+
+    const outgoing = resolver.edges.filter((item) => normalize(item.from) === key);
+    const requests: BrowserExecutableModule["requests"][number][] = [];
+    const used = new Set<string>();
+
+    for (const site of coverage.imports) {
+      if (
+        site.typeOnly ||
+        site.kind === "dynamic" ||
+        site.start < 0 ||
+        site.end <= site.start ||
+        site.end > source.source.length
+      )
+        return false;
+
+      const edges = outgoing.filter((item) => item.specifier === site.specifier);
+      const observed = edges[0];
+
+      if (edges.length !== 1 || observed?.from !== source.filename) return false;
+
+      const target = browserExecutableTarget(resolver, observed);
+
+      if (!target) return false;
+
+      pending.push(target);
+      used.add(site.specifier);
+      requests.push(
+        Object.freeze({
+          start: site.start,
+          end: site.end,
+          textDigest: bindingDigest(source.source.slice(site.start, site.end)),
+          kind: site.kind,
+          specifier: site.specifier,
+          target: target.filename,
+          digest: target.digest,
+        }),
+      );
+    }
+
+    if (outgoing.length !== used.size) return false;
+
+    graph.modules.set(
+      key,
+      Object.freeze({
+        filename: source.filename,
+        digest: source.digest,
+        requests: Object.freeze(requests),
+      }),
+    );
+  }
+
+  return true;
+}
+
+export function browserExecutableModulesIntact(
+  evidence: BrowserModuleBindingsEvidence,
+  resolver: ModuleResolver,
+): boolean {
+  if (evidence.requests.some((row) => row.managedRoute) && !managedRouteOwners.get(evidence)?.())
+    return false;
+
+  const graph = createBrowserExecutableGraph(evidence.programPopulation);
+
+  for (const request of evidence.requests) {
+    if (
+      !request.selectedSource ||
+      graph.programPaths.has(normalize(request.selectedSource.filename))
+    )
+      continue;
+
+    if (!collectBrowserPackageModules(graph, request, evidence.resolver)) return false;
+  }
+
+  return (
+    graph.modules.size === evidence.executableModules.length &&
+    isDeepStrictEqual([...graph.modules.values()], evidence.executableModules) &&
+    capturedResolverPathIdentitiesIntact(resolver, evidence.resolver.pathIdentities)
+  );
+}
+
 async function loadResolvedBindingSource(
   context: BindingSessionContext,
   observed: {
@@ -12704,6 +13391,8 @@ async function loadResolvedBindingSource(
   },
   contexts: readonly BindingSessionContext[],
   issues: BindingReadIssue[],
+  executables: BrowserExecutableGraph | undefined,
+  resolver: CapturedResolverObservation | undefined,
 ): Promise<BindingProgramSource | undefined> {
   const edge = observed.observation.edge;
   const selected = observed.selectedSource;
@@ -12724,6 +13413,14 @@ async function loadResolvedBindingSource(
   const sourceFile = query.value;
 
   if (!sourceFile) {
+    if (
+      context.browserBindingEvidenceScope &&
+      executables &&
+      resolver &&
+      collectBrowserPackageModules(executables, observed.observation, resolver)
+    )
+      return undefined;
+
     pushBindingIssue(issues, {
       code: "PROGRAM_SOURCE_MISSING",
       target: context.target,
@@ -12737,7 +13434,8 @@ async function loadResolvedBindingSource(
 
   if (
     !bindingSameProgramPath(context, sourceFile.fileName, edge.resolvedFilename) ||
-    bindingDigest(sourceFile.text) !== selected.digest
+    bindingDigest(sourceFile.text) !==
+      (observed.observation.managedRoute?.programSourceDigest ?? selected.digest)
   ) {
     pushBindingIssue(issues, {
       code: "PROGRAM_SOURCE_MISMATCH",

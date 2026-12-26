@@ -305,6 +305,7 @@ export function createNestFastifyHost(
           () => {
             reply.hijack();
             done();
+            return frameworkClosing ? "close" : undefined;
           },
         );
       };

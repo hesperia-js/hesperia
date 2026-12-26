@@ -1,8 +1,11 @@
 import { relative, resolve } from "node:path";
 import type { RouteManifest, RouteNode, RouteTable } from "hesperia/routing";
-import type { RouteStyleMetadata, RouteViewStyles } from "./route-style-topology.ts";
+import type { RouteStylePlan, RouteViewStyles } from "./route-style-topology.ts";
 import { readPublishedRouteGuardBuildOrigin, type PublishedRouteGuard } from "./route-build.ts";
-import { managedNativeUseSiteIdForSourceSite } from "@hesperia/compiler/tooling";
+import {
+  createManagedRouteTableSource,
+  managedNativeUseSiteIdForSourceSite,
+} from "@hesperia/compiler/tooling";
 
 type RouteLoadProgram = NonNullable<RouteTable["routeLoadPrograms"]>[number];
 
@@ -19,7 +22,7 @@ export interface RouteTableInput {
   /** Original guard objects whose exact outputs supply the generated guard references. */
   readonly guardArtifacts?: ReadonlyMap<string, PublishedRouteGuard>;
   /** Finite private CSS composition IDs for each selectable route view. */
-  readonly styleMetadata?: RouteStyleMetadata;
+  readonly styleMetadata?: RouteStylePlan;
   /** Complete checked Host route-load identity population; no server modules are imported. */
   readonly routeLoadPrograms?: readonly RouteLoadProgram[];
   /** Private module namespace selected for this route table's actual compiler target. */
@@ -111,6 +114,45 @@ const roles = ["page", "layout", "loading", "error", "notFound"] as const;
  * scanner-approved TSX roles, and each loader returns that module's default export when invoked.
  */
 export function createRouteTable(input: RouteTableInput): RouteTableSource {
+  return generateRouteTable(input);
+}
+
+type PreparedManagedRouteTable = NonNullable<ReturnType<typeof createManagedRouteTableSource>> & {
+  readonly emit: (input: RouteTableInput) => RouteTableSource;
+};
+
+export function prepareManagedRouteTable(
+  ...args: Parameters<typeof createManagedRouteTableSource>
+): PreparedManagedRouteTable | undefined {
+  const prepared = createManagedRouteTableSource(...args);
+
+  if (!prepared) return undefined;
+
+  const [projection, attempt] = args;
+  const filename = resolve(projection.root, ".hesperia", "generated", "route-table.js");
+
+  return Object.freeze({
+    ...prepared,
+    emit(input: RouteTableInput): RouteTableSource {
+      if (
+        input.manifest !== projection.manifest ||
+        input.root !== projection.root ||
+        input.outputFilename !== filename ||
+        input.managedDevelopment?.filename !== filename ||
+        input.managedDevelopment.assetAttemptId !== attempt ||
+        input.guardUrls?.size ||
+        input.guardArtifacts?.size ||
+        input.routeLoadPrograms !== undefined ||
+        routeTableReferenceSources.has(prepared.table)
+      )
+        throw new TypeError("The checked route table belongs to a different browser build");
+
+      return generateRouteTable(input, prepared.table);
+    },
+  });
+}
+
+function generateRouteTable(input: RouteTableInput, checked?: RouteTableSource): RouteTableSource {
   const root = resolve(input.root);
 
   if (input.styleMetadata) validateRouteStyleMetadata(input.manifest, input.styleMetadata);
@@ -447,7 +489,20 @@ export function createRouteTable(input: RouteTableInput): RouteTableSource {
       ...(site.callableSpan ? { callableSpan: Object.freeze(site.callableSpan) } : {}),
     });
   });
-  const table = Object.freeze({ code, modules });
+  const entries = [...modules];
+
+  if (
+    checked &&
+    (code !== checked.code ||
+      checked.modules.size !== entries.length ||
+      ![...checked.modules].every(
+        ([specifier, target], index) =>
+          entries[index]?.[0] === specifier && entries[index]?.[1] === target,
+      ))
+  )
+    throw new TypeError("The emitted route table differs from the checked browser module");
+
+  const table = checked ?? Object.freeze({ code, modules });
 
   routeTableReferenceSources.set(table, {
     source: Object.freeze({
@@ -455,7 +510,7 @@ export function createRouteTable(input: RouteTableInput): RouteTableSource {
       sites: Object.freeze(finalSites),
       ...(managedDevelopment ? { managedDevelopment } : {}),
     }),
-    modules: Object.freeze([...modules].map((entry) => Object.freeze(entry))),
+    modules: Object.freeze(entries.map((entry) => Object.freeze(entry))),
   });
 
   return table;
@@ -576,7 +631,7 @@ function validateRouteLoadPrograms(
   );
 }
 
-function validateRouteStyleMetadata(manifest: RouteManifest, metadata: RouteStyleMetadata): void {
+function validateRouteStyleMetadata(manifest: RouteManifest, metadata: RouteStylePlan): void {
   const compositions = new Set<string>();
 
   for (const item of metadata.compositions) {

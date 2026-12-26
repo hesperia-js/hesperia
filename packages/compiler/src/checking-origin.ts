@@ -8,6 +8,37 @@ import type { ModuleAnalysis } from "./compilation.ts";
 import type { CheckingSession, ProjectCheckingResult, VirtualModule } from "./checking.ts";
 import { normalizeFilename } from "./utils.ts";
 
+const managedRouteProjections = new WeakMap<object, ManagedRouteProjectionOwner>();
+
+export interface ManagedRouteImportSite {
+  readonly siteId: string;
+  readonly specifier: string;
+  readonly filename: string;
+  readonly start: number;
+  readonly end: number;
+}
+
+export interface ManagedRouteProjectionOwner {
+  readonly resolver: ModuleResolver;
+  readonly root: string;
+  readonly filename: string;
+  readonly checkingFilename: string;
+  readonly source: string;
+  readonly assetAttemptId: string;
+  readonly sites: readonly ManagedRouteImportSite[];
+  readonly current: () => boolean;
+}
+
+export function issueManagedRouteProjection(key: object, owner: ManagedRouteProjectionOwner): void {
+  managedRouteProjections.set(key, Object.freeze(owner));
+}
+
+export function managedRouteProjectionOwner(key: object): ManagedRouteProjectionOwner | undefined {
+  const owner = managedRouteProjections.get(key);
+
+  return owner?.current() ? owner : undefined;
+}
+
 export interface CapturedCheckingModules {
   readonly modules: readonly VirtualModule[];
   readonly sourceFacts: readonly {

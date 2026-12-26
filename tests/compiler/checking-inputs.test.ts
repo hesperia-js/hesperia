@@ -68,6 +68,7 @@ import {
   registerMappedProjectCompilation,
   requestTypingEvidenceCapture,
   retainBrowserModuleBindings,
+  TypingHostObservationRecorder,
 } from "../../packages/compiler/src/typing-inputs.ts";
 import { normalizeFilename } from "../../packages/compiler/src/utils.ts";
 
@@ -1169,6 +1170,374 @@ test("startup token maps need a unique pair of coordinates across UTF-16 and CRL
   expect(project([[left, [end + 1, 0, 1, end]]])).toBeUndefined();
 });
 
+test("browser bindings keep the linked root when a re-export selects its real declaration", async () => {
+  const workspace = await mkdtemp(join(tmpdir(), "hesperia-linked-"));
+  const root = join(workspace, "app");
+  const physical = join(workspace, "packages", "linked");
+  const alias = join(workspace, "node_modules", "linked");
+  const filename = join(root, "entry.ts");
+  const source = [
+    'import type { Label } from "linked/client";',
+    'import type { Label as Route } from "linked/routing";',
+    "export type Pair = [Label, Route];",
+  ].join("\n");
+  const client = join(alias, "dist/client.d.ts");
+  const route = join(alias, "dist/routing/index.d.ts");
+  const declaration = "export type Label = string; export declare const label: Label;";
+  const additionalFiles = [
+    { filename: client, source: 'export { label, type Label } from "./routing/index.js";' },
+    { filename: route, source: declaration },
+  ];
+
+  try {
+    await mkdir(root);
+    await mkdir(join(physical, "dist/routing"), { recursive: true });
+    await mkdir(join(workspace, "node_modules"));
+    const link = process.platform === "win32" ? "junction" : "dir";
+
+    await symlink(physical, alias, link);
+
+    for (const name of ["hesperia", "aeolia"]) {
+      await symlink(
+        realpathSync(join(import.meta.dir, "../../node_modules", name)),
+        join(workspace, "node_modules", name),
+        link,
+      );
+    }
+
+    await writeFile(
+      join(physical, "package.json"),
+      JSON.stringify({
+        name: "linked",
+        type: "module",
+        version: "1.0.0",
+        exports: {
+          "./client": { types: "./dist/client.d.ts", default: "./dist/client.js" },
+          "./routing": { types: "./dist/routing/index.d.ts", default: "./dist/routing/index.js" },
+        },
+      }),
+    );
+
+    for (const file of additionalFiles) await writeFile(file.filename, file.source);
+
+    const real = realpathSync(route);
+    const open = async (captureRoute: boolean, input = source, executable = false) => {
+      const sources = new Map([[filename, input]]);
+
+      for (const file of additionalFiles) {
+        if (!captureRoute && file.filename === route) continue;
+
+        sources.set(file.filename, file.source);
+        sources.set(realpathSync(file.filename), file.source);
+      }
+
+      const resolution = new ModuleResolver(root, sources, "development");
+
+      if (executable)
+        expect(resolution.resolve(filename, "linked/client")).toMatchObject({
+          kind: "resolved",
+          filename: join(physical, "dist/client.js"),
+        });
+
+      const session = await openCheckingProject(
+        [{ filename, source: input }],
+        requestTypingEvidenceCapture({ root, browserTarget: false, resolution, additionalFiles }),
+      );
+
+      return { session, resolution };
+    };
+    const { session } = await open(true);
+    let issued: BrowserModuleBindingsCapture;
+
+    try {
+      expect(session.result.diagnostics).toStrictEqual([]);
+
+      const project = session.project;
+
+      if (!project) throw new Error("The checker did not open a project");
+
+      const roots = project.rootFiles.map(normalizeFilename);
+      const files = (await project.program.getSourceFileNames()).map(normalizeFilename);
+
+      expect(roots).toContain(normalizeFilename(route));
+      expect(files).not.toContain(normalizeFilename(route));
+      expect(files).toContain(normalizeFilename(real));
+
+      const result = await captureBrowserModuleBindings({ session });
+
+      if (result.kind !== "complete") throw new Error(JSON.stringify(result.issues));
+
+      issued = result.capture;
+
+      const read = await readIssuedBrowserModuleBindings(session, issued);
+
+      if (read.kind !== "complete") throw new Error(JSON.stringify(read.issues));
+
+      const observed = read.evidence.roots.map((row) => normalizeFilename(row.filename));
+      const population = read.evidence.programPopulation.map((row) =>
+        normalizeFilename(row.filename),
+      );
+
+      expect(observed.toSorted()).toEqual(roots.toSorted());
+      expect(population.toSorted()).toEqual(files.toSorted());
+
+      const digest = "sha256-" + createHash("sha256").update(declaration).digest("hex");
+      const rows = read.evidence.roots.filter(
+        (row) => normalizeFilename(row.filename) === normalizeFilename(route),
+      );
+
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        owner: "additional-file",
+        sourceDigest: digest,
+        programSourceDigest: digest,
+      });
+      expect(normalizeFilename(rows[0]!.programFilename!)).toBe(normalizeFilename(real));
+
+      const exports = read.evidence.requests.filter(
+        (row) => row.request.specifier === "./routing/index.js",
+      );
+
+      expect(exports).toHaveLength(1);
+
+      const reexport = exports[0]!;
+
+      expect(normalizeFilename(reexport.importer.filename)).toBe(normalizeFilename(client));
+      expect(reexport.request.typeOnly).toBe(false);
+      expect(reexport.declarations).toHaveLength(1);
+      expect(reexport.declarations[0]!.sourceDigest).toBe(digest);
+      expect(reexport.edge).toBeUndefined();
+      expect(reexport.selectedSource).toBeUndefined();
+      expect(
+        read.evidence.programPopulation.find(
+          (row) => normalizeFilename(row.filename) === normalizeFilename(client),
+        )?.isDeclarationFile,
+      ).toBe(true);
+    } finally {
+      await session.dispose();
+    }
+
+    expect((await readIssuedBrowserModuleBindings(session, issued)).kind).toBe("unproved");
+
+    const { session: missing, resolution } = await open(false);
+
+    try {
+      expect(missing.result.diagnostics).toStrictEqual([]);
+      expect((await readIssuedBrowserModuleBindings(missing, issued)).kind).toBe("unproved");
+
+      const refused = await captureBrowserModuleBindings({ session: missing });
+
+      if (refused.kind !== "unproved") throw new Error("Accepted an uncaptured alias");
+
+      expect(resolution.capturedPathIdentity(route)).toBeUndefined();
+      expect(resolution.capturedPathIdentity(real)).toBeUndefined();
+      expect(refused.issues).toContainEqual(
+        expect.objectContaining({ code: "BROWSER_GRAPH_INCOMPLETE", filename: route }),
+      );
+    } finally {
+      await missing.dispose();
+    }
+
+    await writeFile(join(physical, "dist/client.js"), 'export const label = "runtime";');
+
+    const { session: linked } = await open(
+      true,
+      source + '\nexport { label } from "linked/client";',
+      true,
+    );
+
+    try {
+      expect(linked.result.diagnostics).toStrictEqual([]);
+
+      const observed = await captureBrowserModuleBindings({ session: linked });
+
+      if (observed.kind !== "complete") throw new Error(JSON.stringify(observed.issues));
+
+      const read = await readIssuedBrowserModuleBindings(linked, observed.capture);
+
+      if (read.kind !== "complete") throw new Error(JSON.stringify(read.issues));
+
+      expect(
+        read.evidence.executableModules.map((row) => normalizeFilename(row.filename)),
+      ).toStrictEqual([normalizeFilename(join(physical, "dist/client.js"))]);
+      expect(await retainBrowserModuleBindings(linked, observed.capture)).toBe(true);
+    } finally {
+      await linked.dispose();
+    }
+
+    const { session: runtime } = await open(
+      true,
+      source + '\nexport { label } from "linked/client";',
+    );
+
+    try {
+      expect(runtime.result.diagnostics).toStrictEqual([]);
+
+      const refused = await captureBrowserModuleBindings({ session: runtime });
+
+      if (refused.kind !== "unproved") throw new Error("Accepted a missing runtime edge");
+
+      expect(refused.issues).toContainEqual(
+        expect.objectContaining({
+          code: "RESOLUTION_EDGE_NOT_CAPTURED",
+          specifier: "linked/client",
+        }),
+      );
+    } finally {
+      await runtime.dispose();
+    }
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test("browser bindings retain the selected executable package graph separately from its declarations", async () => {
+  const workspace = await mkdtemp(join(tmpdir(), "hesperia-browser-exports-"));
+  const root = join(workspace, "app");
+  const folder = join(workspace, "node_modules", "selected");
+  const filename = join(root, "entry.ts");
+  const source = 'import { label } from "selected/client"; export const output = label;';
+  const client = join(folder, "client.js");
+  const route = join(folder, "route.js");
+  const declaration = join(folder, "client.d.ts");
+  const reexport = 'export { label } from "./route.js";';
+  const value = 'export const label = "actual";';
+  const open = async (complete: boolean) => {
+    const resolution = new ModuleResolver(root, new Map([[filename, source]]), "development");
+
+    expect(resolution.resolve(filename, "selected/client")).toMatchObject({
+      kind: "resolved",
+      filename: client,
+    });
+
+    if (complete)
+      expect(resolution.resolve(client, "./route.js")).toMatchObject({
+        kind: "resolved",
+        filename: route,
+      });
+
+    const session = await openCheckingProject(
+      [{ filename, source }],
+      requestTypingEvidenceCapture({ root, browserTarget: false, resolution }),
+    );
+
+    return { session, resolution };
+  };
+
+  try {
+    await mkdir(root);
+    await mkdir(folder, { recursive: true });
+
+    for (const name of ["hesperia", "aeolia"]) {
+      await symlink(
+        realpathSync(join(import.meta.dir, "../../node_modules", name)),
+        join(workspace, "node_modules", name),
+        process.platform === "win32" ? "junction" : "dir",
+      );
+    }
+
+    await writeFile(
+      join(folder, "package.json"),
+      JSON.stringify({
+        name: "selected",
+        type: "module",
+        version: "1.0.0",
+        exports: {
+          "./client": {
+            types: "./client.d.ts",
+            development: { import: "./client.js" },
+            default: "./same-bytes.js",
+          },
+        },
+      }),
+    );
+    await writeFile(declaration, "export declare const label: string;");
+    await writeFile(client, reexport);
+    await writeFile(join(folder, "same-bytes.js"), reexport);
+    await writeFile(route, value);
+
+    const { session, resolution } = await open(true);
+
+    try {
+      expect(session.result.diagnostics).toStrictEqual([]);
+
+      const result = await captureBrowserModuleBindings({ session });
+
+      if (result.kind !== "complete") throw new Error(JSON.stringify(result.issues));
+
+      const read = await readIssuedBrowserModuleBindings(session, result.capture);
+
+      if (read.kind !== "complete") throw new Error(JSON.stringify(read.issues));
+
+      const { executableModules, programPopulation } = read.evidence;
+      const files = programPopulation.map((row) => normalizeFilename(row.filename));
+
+      expect(files).toContain(normalizeFilename(declaration));
+      expect(files).not.toContain(normalizeFilename(client));
+      expect(files).not.toContain(normalizeFilename(route));
+      expect(executableModules.map((row) => row.filename)).toStrictEqual([client, route]);
+      expect(executableModules[0]!.requests).toStrictEqual([
+        {
+          kind: "re-export",
+          start: 0,
+          end: reexport.length,
+          textDigest: "sha256-" + createHash("sha256").update(reexport).digest("hex"),
+          specifier: "./route.js",
+          target: route,
+          digest: "sha256-" + createHash("sha256").update(value).digest("hex"),
+        },
+      ]);
+      expect(executableModules[1]!.requests).toStrictEqual([]);
+      expect(await retainBrowserModuleBindings(session, result.capture)).toBe(true);
+      expect(await retainBrowserModuleBindings(session, result.capture)).toBe(false);
+      expect(resolution.resolve(client, "./same-bytes.js").kind).toBe("resolved");
+      expect((await readIssuedBrowserModuleBindings(session, result.capture)).kind).toBe(
+        "unproved",
+      );
+    } finally {
+      await session.dispose();
+    }
+
+    const { session: incomplete, resolution: partial } = await open(false);
+
+    try {
+      expect(incomplete.result.diagnostics).toStrictEqual([]);
+      expect(partial.capturedRequestEdge(client, "./route.js")).toBeUndefined();
+
+      const refused = await captureBrowserModuleBindings({ session: incomplete });
+
+      if (refused.kind !== "unproved") throw new Error("Accepted an incomplete executable graph");
+
+      expect(refused.issues).toContainEqual(
+        expect.objectContaining({ code: "PROGRAM_SOURCE_MISSING", specifier: "selected/client" }),
+      );
+      expect(partial.capturedRequestEdge(client, "./route.js")).toBeUndefined();
+    } finally {
+      await incomplete.dispose();
+    }
+
+    await writeFile(route, value + '\nglobalThis["require"]("./same-bytes.js");');
+
+    const { session: hidden } = await open(true);
+
+    try {
+      expect(hidden.result.diagnostics).toStrictEqual([]);
+
+      const refused = await captureBrowserModuleBindings({ session: hidden });
+
+      if (refused.kind !== "unproved") throw new Error("Accepted an untracked runtime request");
+
+      expect(refused.issues).toContainEqual(
+        expect.objectContaining({ code: "PROGRAM_SOURCE_MISSING", specifier: "selected/client" }),
+      );
+    } finally {
+      await hidden.dispose();
+    }
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
 test("browser bindings retain the checked Page alias instead of the public default", async () => {
   const root = join(import.meta.dir, "../..");
   const filename = join(root, "src/routes/+page.tsx");
@@ -1354,6 +1723,61 @@ test("the original resolver and its fork reject a later alias of the generated J
 test("an earlier alias refuses both generated declarations before either is registered", () =>
   declarationAliasFixture(true));
 
+test("a compatible emission seals matching browser and typing evidence on its mapped output", async () => {
+  const root = join(import.meta.dir, "../..");
+  const filename = join(root, "managed-evidence.tsx");
+  const source = "export function Page() { return <main>Compatible</main>; }";
+  const resolution = new ModuleResolver(root, new Map([[filename, source]]), "development");
+  const session = await openCheckingProject(
+    [{ filename, source }],
+    requestTypingEvidenceCapture({ root, browserTarget: false, resolution }),
+  );
+
+  try {
+    const lookup = await captureBrowserModuleBindings({ session });
+
+    if (lookup.kind !== "complete") throw new Error(JSON.stringify(lookup.issues));
+
+    expect(await retainBrowserModuleBindings(session, lookup.capture)).toBe(true);
+
+    const fork = resolution.forkWithGeneratedSources(new Map(), new Map());
+    const compilation = emitCheckingSession(session, {
+      browserTarget: true,
+      compatible: { identity: "managed-app", revision: "candidate-1" },
+      resolution: fork,
+      assetAttemptId: "11111111-1111-4111-8111-111111111111",
+      deferTypingEvidenceCapture: true,
+      captureDeferredTypingEvidence: true,
+    });
+    const deferred = deferredProjectTypingEvidence(compilation);
+    const mapped = { ...compilation, modules: new Map(compilation.modules) };
+
+    expect(compilation.checking.diagnostics).toStrictEqual([]);
+
+    if (!deferred) throw new Error("Expected deferred compatible emission");
+
+    expect(registerMappedProjectCompilation(compilation, mapped)).toBe(true);
+    expect(finalizeDeferredProjectTypingEvidence(deferred, mapped)).toBe(true);
+
+    const evidence = issuedProjectTypingEvidence(compilation);
+    const analyzed = evidence?.browserModuleBindings?.analyses.find(
+      (row) => row.filename === filename,
+    );
+
+    if (analyzed?.kind !== "analyzed") throw new Error("Lost browser analysis at emission");
+
+    const capsule = evidence?.queryCapsules?.modules.find((row) => row.filename === filename);
+
+    expect(capsule?.analysisFingerprint).toMatch(/^sha256-[0-9a-f]{64}$/u);
+    expect(capsule?.checkedAnalysisFingerprint).toBe(analyzed.fingerprint);
+    expect(capsule?.sourceDigest).toBe(analyzed.sourceDigest);
+    expect(capsule?.queries.map((query) => query.state)).toStrictEqual(["no-parameter"]);
+    expect(issuedProjectTypingEvidence(mapped)).toBe(evidence);
+  } finally {
+    await session.dispose();
+  }
+});
+
 test("the managed raw emission retains only its own generated browser fork", async () => {
   const root = join(import.meta.dir, "../..");
   const filename = join(root, "managed-fork.tsx");
@@ -1371,6 +1795,12 @@ test("the managed raw emission retains only its own generated browser fork", asy
   let compilation: ReturnType<typeof emitCheckingSession>;
 
   try {
+    const lookup = await captureBrowserModuleBindings({ session });
+
+    if (lookup.kind !== "complete") throw new Error(JSON.stringify(lookup.issues));
+
+    expect(await retainBrowserModuleBindings(session, lookup.capture)).toBe(true);
+
     compilation = emitCheckingSession(session, {
       browserTarget: true,
       resolution: fork,
@@ -1399,6 +1829,16 @@ test("the managed raw emission retains only its own generated browser fork", asy
     expect(registerMappedProjectCompilation(compilation, mapped)).toBe(true);
     expect(inspectBrowserCompilationResolution(compilation, fork)).toBe("pending typing seal");
     expect(finalizeDeferredProjectTypingEvidence(deferred, mapped)).toBe(true);
+
+    const evidence = issuedProjectTypingEvidence(compilation);
+    const analyzed = evidence?.browserModuleBindings?.analyses.find(
+      (row) => row.filename === filename && row.kind === "analyzed",
+    );
+
+    if (analyzed?.kind !== "analyzed") throw new Error("Lost browser analysis at emission");
+
+    expect(evidence?.queryCapsules).toBeUndefined();
+    expect(issuedProjectTypingEvidence(mapped)).toBe(evidence);
     expect(readBrowserCompilationResolution(compilation, sibling)).toBeUndefined();
     expect(readBrowserCompilationResolution(mapped, fork)).toBeUndefined();
     expect(readBrowserCompilationResolution({ ...compilation }, fork)).toBeUndefined();
@@ -1682,6 +2122,94 @@ test("paired checking abandons the Program inventory when the other session clos
   }
 });
 
+test("typing host snapshots isolate appended rows and keep late and delegated reads visible", () => {
+  const host = new TypingHostObservationRecorder();
+  const files = ["one.ts"];
+
+  host.record({
+    operation: "getAccessibleEntries",
+    path: "/app",
+    result: { files, directories: [] },
+  });
+
+  const initial = host.snapshot();
+
+  files.push("two.ts");
+  expect(initial.observations[0]?.result).toStrictEqual({ files: ["one.ts"], directories: [] });
+  expect(Object.isFrozen(initial.observations)).toBe(true);
+  expect(Object.isFrozen(initial.observations[0]?.result)).toBe(true);
+  expect(host.snapshot().observations).toBe(initial.observations);
+
+  host.record({ operation: "fileExists", path: "/app/two.ts", result: true });
+
+  const complete = host.snapshot();
+
+  expect(initial.observations).toHaveLength(1);
+  expect(complete.observations).toHaveLength(2);
+  expect(complete.observations[0]).toBe(initial.observations[0]);
+  expect(complete.observations[1]?.result).toBe(true);
+  host.close();
+  expect(host.ownsClosedObservations(complete.observations)).toBe(true);
+  expect(host.ownsClosedObservations(initial.observations)).toBe(false);
+  host.record({ operation: "fileExists", path: "/app/three.ts", result: false });
+  expect(complete.lateObservation).toBe(false);
+  expect(host.snapshot().lateObservation).toBe(true);
+  expect(host.snapshot().observations).toHaveLength(2);
+  expect(host.ownsClosedObservations(complete.observations)).toBe(false);
+
+  const delegated = new TypingHostObservationRecorder();
+  const empty = delegated.snapshot();
+
+  delegated.record({ operation: "readFile", path: "/app/one.ts", result: undefined });
+  delegated.close();
+  expect(empty.delegated).toBe(false);
+  expect(empty.observations).toHaveLength(0);
+  expect(delegated.snapshot().delegated).toBe(true);
+  expect(delegated.ownsClosedObservations(delegated.snapshot().observations)).toBe(false);
+});
+
+test("checking snapshots preserve ordered input ownership across SDK and project reads", () => {
+  const root = join(import.meta.dir, "snapshot-inputs");
+  const first = join(root, "app.tsx");
+  const second = join(root, "node_modules/library/index.d.ts");
+  const snapshot = new CheckingInputSnapshot(new Map());
+
+  snapshot.capture(first, "first");
+
+  const baseline = snapshot.captured;
+
+  expect(Object.isFrozen(baseline)).toBe(true);
+  expect(Object.isFrozen(baseline[0])).toBe(true);
+  expect(snapshot.ownsCaptured(baseline)).toBe(true);
+  expect(snapshot.captured).not.toBe(baseline);
+
+  snapshot.capture(join(root, "node_modules/typescript/lib/lib.d.ts"), "lib");
+  snapshot.capture(join(root, "node_modules/@typescript/typescript-win32-x64/lib.d.ts"), "native");
+  snapshot.capture(first, "replacement");
+
+  expect(snapshot.ownsCaptured(baseline)).toBe(true);
+  expect(snapshot.captured[0]).toBe(baseline[0]);
+  expect(snapshot.readFile(first)).toBe("first");
+
+  snapshot.capture(second, "second");
+
+  const next = snapshot.captured;
+
+  expect(next.map((input) => input.filename)).toStrictEqual([first, second]);
+  expect(next[0]).toBe(baseline[0]);
+  expect(snapshot.ownsCaptured(next)).toBe(true);
+  expect(snapshot.ownsCaptured(baseline)).toBe(false);
+  expect(snapshot.ownsCaptured([...next])).toBe(false);
+  expect(snapshot.ownsCaptured(Object.freeze([...next].reverse()))).toBe(false);
+  expect(snapshot.ownsCaptured(Object.freeze(next.map((row) => ({ ...row }))))).toBe(false);
+
+  const other = new CheckingInputSnapshot(new Map());
+
+  other.capture(first, "first");
+  other.capture(second, "second");
+  expect(other.ownsCaptured(next)).toBe(false);
+});
+
 test("captures a declaration on first existence check and keeps its bytes immutable", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-checking-inputs-"));
   const physicalRoot = join(root, "physical");
@@ -1743,6 +2271,43 @@ test("captures a declaration on first existence check and keeps its bytes immuta
     lateFiles.set(normalizeFilename(aliasedDeclaration), "virtual alias source added later");
 
     expect(lateVirtual.readFile(declaration)).toBe("virtual alias source added later");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("checking keeps a missing leaf while resolving new siblings through a later link", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-checking-inputs-"));
+  const target = join(root, "target");
+  const link = join(root, "later");
+  const first = join(link, "types", "first.d.ts");
+  const second = join(link, "types", "second.d.ts");
+  const physical = join(target, "types", "second.d.ts");
+
+  try {
+    const snapshot = new CheckingInputSnapshot(new Map());
+
+    expect(snapshot.fileExists(first)).toBe(false);
+    await mkdir(join(target, "types"), { recursive: true });
+    await writeFile(join(target, "types", "first.d.ts"), "export type First = 1;");
+    await writeFile(physical, "export type Second = 2;");
+    expect(snapshot.fileExists(physical)).toBe(true);
+    await writeFile(physical, "export type Second = 3;");
+    await symlink(target, link, process.platform === "win32" ? "junction" : "dir");
+
+    expect(snapshot.fileExists(first)).toBe(false);
+    expect(snapshot.readFile(first)).toBeNull();
+    expect(snapshot.fileExists(second)).toBe(true);
+    expect(snapshot.readFile(second)).toBe("export type Second = 2;");
+    expect(snapshot.captured).toHaveLength(1);
+    expect(snapshot.hasConflicts).toBe(false);
+    expect(snapshot.hasIncompleteObservations).toBe(false);
+
+    const fresh = new CheckingInputSnapshot(new Map());
+
+    expect(fresh.fileExists(first)).toBe(true);
+    expect(fresh.readFile(first)).toBe("export type First = 1;");
+    expect(fresh.readFile(second)).toBe("export type Second = 3;");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

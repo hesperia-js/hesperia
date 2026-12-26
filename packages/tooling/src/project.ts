@@ -249,7 +249,11 @@ import {
   routeFilesFromManifest,
   type PublishedRouteGuard,
 } from "./route-build.ts";
-import { createRouteTable, readRouteTableReferenceSource } from "./route-table.ts";
+import {
+  createRouteTable,
+  prepareManagedRouteTable,
+  readRouteTableReferenceSource,
+} from "./route-table.ts";
 import { escapeRegExp, isMissingFile, sourceKey } from "./utils.ts";
 import { writeProjectTypes } from "./page-types.ts";
 import {
@@ -319,7 +323,13 @@ import {
   type StyleLinkMetadata,
   type StyleRevisionPlan,
 } from "./style-plan.ts";
-import { buildRouteStyleMetadata, type RouteStyleMetadata } from "./route-style-topology.ts";
+import {
+  buildRouteStyleMetadata,
+  planRouteStyles,
+  resolveRouteStyles,
+  type RouteStyleMetadata,
+  type RouteStylePlan,
+} from "./route-style-topology.ts";
 import {
   createRouteHeaderArtifacts,
   type RouteHeaderArtifact,
@@ -5456,6 +5466,7 @@ async function prepareBuildLocalAttempt(
     enrollPluginWatch,
     managedBrowserAttempt?.requestId,
     signal,
+    publicWatches.report,
   );
 
   signal?.throwIfAborted();
@@ -5478,13 +5489,7 @@ async function prepareBuildLocalAttempt(
   const generatedRoot = join(root, ".hesperia", "generated");
   const configurationEntrypoint = join(root, "app.config.ts");
   const startupFilename = join(generatedRoot, "startup.js");
-  const routeRoot = resolve(root, "src/routes");
-  const scanManifest = () =>
-    scanRouteFiles(
-      routeRoot,
-      [...sources.keys()].filter((path) => path.startsWith(`${routeRoot}${sep}`)),
-    );
-  const browserManifest = productionTarget ? scanManifest() : undefined;
+  const browserManifest = productionTarget ? scanBrowserManifest(root, sources) : undefined;
   const browserPublicCapture = browserManifest
     ? await capturePublicFiles(root, browserManifest, publicWatches.report)
     : undefined;
@@ -5655,9 +5660,15 @@ async function prepareBuildLocalAttempt(
   if (!diagnostics.some((item) => item.code === "HES-ROUTE-SCAN"))
     await writeProjectTypes(root, sources, configuration);
 
-  const manifest = browserManifest ?? scanManifest();
+  const managedRoutes = configured.managedRoutes;
+
+  if (managedRoutes && "error" in managedRoutes) throw managedRoutes.error;
+
+  const manifest = managedRoutes?.manifest ?? browserManifest ?? scanBrowserManifest(root, sources);
   const publicCapture =
-    browserPublicCapture ?? (await capturePublicFiles(root, manifest, publicWatches.report));
+    managedRoutes?.publicCapture ??
+    browserPublicCapture ??
+    (await capturePublicFiles(root, manifest, publicWatches.report));
   const routeDeclarations = new Set<string>();
   const pendingRoutes = [manifest.root];
 
@@ -5843,10 +5854,13 @@ async function prepareBuildLocalAttempt(
     throw new ProjectError("The browser application requires a root app.tsx shell");
 
   const routeStyleMetadata = configured?.styleTopology
-    ? buildRouteStyleMetadata(root, manifest, configured.styleTopology)
+    ? managedRoutes
+      ? resolveRouteStyles(managedRoutes.styles, configured.styleTopology)
+      : buildRouteStyleMetadata(root, manifest, configured.styleTopology)
     : undefined;
   const routeTableFilename = join(generatedRoot, "route-table.js");
-  const routeTable = createRouteTable({
+  const emitRouteTable = managedRoutes?.prepared?.emit ?? createRouteTable;
+  const routeTable = emitRouteTable({
     manifest,
     root,
     outputFilename: routeTableFilename,
@@ -25868,7 +25882,24 @@ interface WorkerdBundleRegistration {
 
 const workerdBundleRegistrations = new WeakMap<ConfiguredCompilation, WorkerdBundleRegistration>();
 
+interface ManagedBrowserRoutes {
+  readonly manifest: RouteManifest;
+  readonly publicCapture: Awaited<ReturnType<typeof capturePublicFiles>>;
+  readonly styles: RouteStylePlan;
+  readonly prepared: ReturnType<typeof prepareManagedRouteTable>;
+}
+
+function scanBrowserManifest(root: string, sources: ReadonlyMap<string, string>): RouteManifest {
+  const routeRoot = resolve(root, "src/routes");
+
+  return scanRouteFiles(
+    routeRoot,
+    [...sources.keys()].filter((path) => path.startsWith(`${routeRoot}${sep}`)),
+  );
+}
+
 interface ConfiguredCompilation {
+  readonly managedRoutes?: ManagedBrowserRoutes | { readonly error: unknown };
   readonly routeAnalyses: ReadonlyMap<string, RouteAnalysisResult>;
   readonly inputPreparation: ConfiguredCompilationInputsV1;
   readonly pipeline: PluginPipeline;
@@ -27461,6 +27492,7 @@ async function configuredCompilation(
   enrollPluginWatch?: (watch: PluginWatch) => Promise<void>,
   managedAssetAttemptId?: string,
   signal = filesystem?.signal,
+  reportPublicWatch?: Parameters<typeof capturePublicFiles>[2],
 ): Promise<ConfiguredCompilation> {
   const importReader = filesystem?.importReader ?? createImportReader();
   const renderIdentity = filesystem?.renderIdentity;
@@ -28150,7 +28182,66 @@ async function configuredCompilation(
     checkingInputSources.set(input.filename, input.source);
   }
 
-  resolution = resolution.forkWithGeneratedSources(checkingInputSources, new Map());
+  let managedRoutes: ConfiguredCompilation["managedRoutes"];
+
+  if (development && !filesystem && managedAssetAttemptId !== undefined && runtimeModule) {
+    signal?.throwIfAborted();
+
+    let inputs: Omit<ManagedBrowserRoutes, "prepared"> | undefined;
+
+    try {
+      const manifest = scanBrowserManifest(root, sources);
+
+      if (!routeFilesFromManifest(manifest).length && manifest.routes.length) {
+        const publicCapture = await capturePublicFiles(root, manifest, reportPublicWatch);
+
+        inputs = { manifest, publicCapture, styles: planRouteStyles(root, manifest) };
+      }
+    } catch (error) {
+      managedRoutes = { error };
+    }
+
+    signal?.throwIfAborted();
+
+    if (inputs) {
+      const checkedPath = sourceKey(join(root, ".hesperia", "generated", "route-table.ts"));
+      const collision =
+        [...authored.keys(), ...resolverSources.keys(), ...checkingInputSources.keys()].some(
+          (filename) => sourceKey(filename) === checkedPath,
+        ) ||
+        [...checkingRoots, ...retainedAdditionalFiles].some(
+          (file) => sourceKey(file.filename) === checkedPath,
+        );
+      const preparedTable = collision
+        ? undefined
+        : prepareManagedRouteTable(
+            { root, manifest: inputs.manifest, styleMetadata: inputs.styles },
+            managedAssetAttemptId,
+            inputs.publicCapture.records.map((record) => record.urlPath),
+            resolution,
+            checkingInputSources,
+          );
+
+      managedRoutes = { ...inputs, prepared: preparedTable };
+
+      if (preparedTable) {
+        const module = Object.freeze({
+          filename: preparedTable.checkingFilename,
+          source: preparedTable.table.code,
+        });
+
+        checkingRoots.push(module);
+        generatedModules.set(checkedPath, module);
+        checkingInputSources.set(module.filename, module.source);
+      }
+    }
+  }
+
+  const managedTable =
+    managedRoutes && "prepared" in managedRoutes ? managedRoutes.prepared : undefined;
+
+  resolution =
+    managedTable?.resolver ?? resolution.forkWithGeneratedSources(checkingInputSources, new Map());
   const forkCapturedSources = new Map(
     resolution.capturedSources.map((source) => [sourceKey(source.filename), source] as const),
   );
@@ -29267,6 +29358,7 @@ async function configuredCompilation(
 
       const browserBindings = await captureBrowserModuleBindings({
         session: browserCompilationSession,
+        ...(managedTable ? { managedRouteTable: managedTable.table } : {}),
       });
 
       signal?.throwIfAborted();
@@ -30661,6 +30753,7 @@ async function configuredCompilation(
     }
 
     result = {
+      ...(managedRoutes ? { managedRoutes } : {}),
       routeAnalyses,
       inputPreparation,
       pipeline,
