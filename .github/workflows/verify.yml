@@ -386,8 +386,8 @@ jobs:
       - uses: ./.github/actions/setup
       - name: "Admit the four groups and installed editor capture"
         run: "bun run scripts/ci/coverage-owner-launcher.ts scripts/ci/run-final-coverage.ts -- --aggregate .coverage-groups --installed-editor .coverage-installed-editor"
-      - name: "Retain final and original coverage evidence"
-        if: "always()"
+      - name: "Retain original coverage evidence after failed aggregation"
+        if: "failure() || cancelled()"
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: "hesperia-coverage-${{ matrix.platform }}-${{ github.run_attempt }}"
@@ -398,6 +398,19 @@ jobs:
             .hesperia/coverage/runs/
             .hesperia/coverage/browser-css-runs/
             .hesperia/ec/
+          retention-days: 14
+      - name: "Retain portable coverage evidence"
+        if: "success()"
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: "hesperia-coverage-${{ matrix.platform }}-${{ github.run_attempt }}"
+          if-no-files-found: error
+          include-hidden-files: true
+          path: |
+            .hesperia/coverage/final-runs/
+            .hesperia/coverage/runs/*/worker-invocations.json
+            .hesperia/ec/*/editor-capture-summary.json
+            .hesperia/ec/*/native-process-observation.json
           retention-days: 14
   combined-coverage:
     name: "Combined Windows and Linux coverage"
