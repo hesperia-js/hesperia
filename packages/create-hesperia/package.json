@@ -16,6 +16,6 @@
   ],
   "type": "module",
   "scripts": {
-    "build": "bunx tsc -p tsconfig.build.json"
+    "build": "tsc -p tsconfig.build.json"
   }
 }
