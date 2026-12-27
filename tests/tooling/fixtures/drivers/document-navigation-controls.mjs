@@ -54,10 +54,25 @@ assert.ok(address && typeof address === "object");
 
 const origin = `http://127.0.0.1:${address.port}`;
 const failures = [];
+const launches = [chromium, firefox, webkit].map(async (engine) => {
+  try {
+    return { engine, browser: await engine.launch() };
+  } catch (error) {
+    return { error };
+  }
+});
 
 try {
-  for (const engine of [chromium, firefox, webkit]) {
-    const browser = await engine.launch();
+  while (launches.length > 0) {
+    const launch = launches.shift();
+
+    assert.ok(launch);
+
+    const result = await launch;
+
+    if ("error" in result) throw result.error;
+
+    const { engine, browser } = result;
     let completed = 0;
 
     try {
@@ -294,7 +309,10 @@ try {
 } finally {
   server.closeAllConnections();
 
-  await new Promise((resolve) => server.close(() => resolve(undefined)));
+  await Promise.all([
+    new Promise((resolve) => server.close(() => resolve(undefined))),
+    ...launches.map(async (launch) => (await launch).browser?.close()),
+  ]);
 }
 
 assert.deepEqual(failures, []);
