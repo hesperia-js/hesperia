@@ -130,6 +130,14 @@ test("an unchanged unconstrained loader remains selected without a reverse edge"
       "tests/tooling/loader.test.ts",
       "export const load = (name: string) => import(name);",
     );
+    await put(
+      repo,
+      "shared/lazy.ts",
+      'import "./cycle.ts"; export const load = (id: string) => import(id);',
+    );
+    await put(repo, "shared/cycle.ts", 'import "./lazy.ts";');
+    await put(repo, "tests/compiler/consumer.test.ts", 'import "../../shared/cycle.ts";');
+    await put(repo, "tests/runtime/consumer.test.ts", 'import "../../shared/lazy.ts";');
     const base = commit(repo);
     await put(repo, path, "export const value = 2;");
     const result = selectVerification({ repoPath: repo, base, head: commit(repo) });
@@ -138,6 +146,11 @@ test("an unchanged unconstrained loader remains selected without a reverse edge"
     expect(result.roots).toContain("tooling");
     expect(result.roots).toContain("data");
     expect(result.roots).not.toContain("hosting");
+    expect(result.roots).toContain("compiler");
+    expect(result.roots).toContain("runtime");
+    expect(result.reasons).toContain(
+      "opaque consumer shared/lazy.ts can read changed tracked inputs",
+    );
   });
 });
 

@@ -1,6 +1,6 @@
 import { appendFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { readSourceImpact, traceImpacts } from "./source-impact.ts";
+import { readSourceImpact } from "./source-impact.ts";
 
 const ordinaryRoots = [
   "compiler",
@@ -213,10 +213,17 @@ export function selectVerification(options: VerificationOptions): VerificationSe
     // leads back from the changed file; relying on that missing edge would discard the uncertainty.
     for (const path of opaque) {
       let owned = false;
-      for (const affected of traceImpacts(path, impact.graph.reverseDependencies)) {
-        const owner = testOwner(affected.path) ?? productionOwner(affected.path);
+      const consumers = new Set([path]);
+      const reason = `opaque consumer ${path} can read changed tracked inputs`;
+
+      for (const consumer of consumers) {
+        for (const edge of impact.graph.reverseDependencies.get(consumer) ?? [])
+          consumers.add(edge.consumer);
+
+        const owner = testOwner(consumer) ?? productionOwner(consumer);
+
         if (owner) {
-          addOwners(owner, `opaque consumer ${path} can read changed tracked inputs`);
+          addOwners(owner, reason);
           owned = true;
         }
       }
