@@ -172,7 +172,7 @@ jobs:
         run: "node node_modules/playwright/cli.js install chromium firefox webkit"
       - name: "Test compiler"
         if: "needs.checks.outputs.full == 'false' && needs.checks.outputs.compiler == 'true' && matrix.suite != 'tooling'"
-        run: "bun test --timeout=45000 tests/compiler"
+        run: "bun test --timeout=45000 --parallel=2 tests/compiler"
       - name: "Test runtime"
         if: "needs.checks.outputs.full == 'false' && needs.checks.outputs.runtime == 'true' && matrix.suite != 'tooling'"
         run: "bun test --timeout=45000 tests/runtime"
