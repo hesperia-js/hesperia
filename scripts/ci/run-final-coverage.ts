@@ -803,6 +803,48 @@ export function ordinaryCoverageProgress(
 ): (stream: ReadableStream<Uint8Array<ArrayBuffer>>) => ReadableStream<Uint8Array<ArrayBuffer>> {
   const selected = new Set(selectedPaths);
   const ansiSgr = new RegExp(String.raw`\x1b\[[0-9;]*m`, "gu");
+  const cancellationRecord =
+    /^HESPERIA_CREATOR_CANCEL_V1 (readyAttempt=[01] etx=(?:throw|one|absent|short) watchError=[01] deadline=[01] receipt=(?:absent|foreign|match) signal=(?:missing|seen|none) result=[01] failure=[01] cli=(?:absent|130|1|other) out=[01] err=[01] wrapper=(?:rejected|ok|other) terminal=(?:rejected|ok|other) closed=[01] handle=[01] closeError=[01] finish=[01] errors=(?:[0-9]|1[0-9]))$/u;
+  const cancellationTitle =
+    "cancels an explicit Elysia JSON install after the local postinstall starts";
+  const installedMarker = "HESPERIA_CHECK_PHASE_V1 ";
+  const refreshMarker = "HESPERIA_EDITOR_REFRESH_V1 ";
+  const installedTitle =
+    "installed hesperia check preserves sources, fixes configured Oxc issues, and keeps compiler errors";
+  const refreshTitles = [
+    "language server reloads TypeScript configuration without restart",
+    "failed config refresh retires the real worker before closing the transport",
+  ] as const;
+
+  function expectedDiagnostic(file: string | undefined, observed: number): string | undefined {
+    if (file === "tests/tooling/create-hesperia.test.ts" && observed === 8)
+      return cancellationTitle;
+
+    if (file === "tests/package/check-installed.test.ts" && observed === 0) return installedTitle;
+    if (file === "tests/editor/config-refresh.test.ts") return refreshTitles[observed];
+
+    return undefined;
+  }
+
+  function editorStage(name: string, observed: number): boolean {
+    if (observed === 0) {
+      return /^(?:failure|external-close)-(?:initialize|(?:after-)?publication-[1-7]|supersede-marker|shutdown-marker|shutdown)$/u.test(
+        name,
+      );
+    }
+
+    return (
+      observed === 1 &&
+      /^(?:external-close-(?:real-worker-marker|intentional-failure)|failure-real-worker-marker|unexpected-rejection|transport-closed|root-absent|no-retirement-observed|unexpected-error-name)$/u.test(
+        name,
+      )
+    );
+  }
+
+  const commonEditorStage =
+    /^(?:deadline-(?:present|unseen|unknown)|marker-before-start-pair|cleanup-failed|(?:failure|external-close)-setup)$/u;
+  const installedPhase =
+    /^(?:(?:setup|install|fixture|call-[1-5]-(?:attempt|returned)) cleanup=[01]|complete cleanup=0)$/u;
   const creatorReceiptRefusal =
     /^error: Creator CLI coverage failed after natural child exit -?\d{1,10}: Creator CLI child capture receipt is missing, malformed, or stale \(([A-Za-z0-9]+)\)(?: \[stage=([a-z-]{1,24})\])?$/u;
   const creatorCaptureStages = new Set([
@@ -939,11 +981,68 @@ export function ordinaryCoverageProgress(
     let frameGroup = false;
     let routingPhaseIndex: number | undefined;
     let support: Record<string, unknown> | undefined;
+    let creatorCancellation: string | undefined;
+    let installedCheck: string | undefined;
+    const refresh: string[] = [];
+    let editorBound = false;
+    let refused = false;
+    let scopeLost = false;
+
+    function clearStage(): void {
+      creatorCancellation = undefined;
+      installedCheck = undefined;
+      refresh.length = 0;
+      editorBound = false;
+    }
+
+    function stageLine(line: string, displayed: string): void {
+      if (scopeLost || refused || expectedDiagnostic(file, observed) === undefined) return;
+
+      if (line === displayed && size + 1 <= 512) {
+        if (file === "tests/tooling/create-hesperia.test.ts" && !creatorCancellation) {
+          creatorCancellation = cancellationRecord.exec(line)?.[1];
+          if (creatorCancellation !== undefined) return;
+        }
+
+        if (
+          file === "tests/package/check-installed.test.ts" &&
+          !installedCheck &&
+          line.startsWith(installedMarker)
+        ) {
+          const value = line.slice(installedMarker.length);
+
+          if (installedPhase.test(value)) {
+            installedCheck = value;
+            return;
+          }
+        }
+
+        if (
+          file === "tests/editor/config-refresh.test.ts" &&
+          line.startsWith(refreshMarker) &&
+          refresh.length < 6
+        ) {
+          const value = line.slice(refreshMarker.length);
+          const specific = editorStage(value, observed);
+
+          if ((specific || commonEditorStage.test(value)) && !refresh.includes(value)) {
+            editorBound ||= specific;
+            refresh.push(value);
+            return;
+          }
+        }
+      }
+
+      clearStage();
+      refused = true;
+    }
     let supportSeen = false;
     const frames: string[] = [];
     let clipped = false;
 
     function resetEvidence(): void {
+      clearStage();
+      refused = false;
       support = undefined;
       supportSeen = false;
       frames.length = 0;
@@ -965,6 +1064,9 @@ export function ordinaryCoverageProgress(
           file,
           observed,
           last: detail === undefined ? last : undefined,
+          creatorCancellation: phase === "failure" ? creatorCancellation : undefined,
+          installedCheck: phase === "failure" ? installedCheck : undefined,
+          editorRefresh: phase === "failure" && editorBound ? refresh : undefined,
           creatorReceiptField: phase === "creator-refusal" ? detail : undefined,
           creatorCaptureStage: phase === "creator-refusal" ? creatorCaptureStage : undefined,
           routingPhase: phase === "routing-phase" ? detail : undefined,
@@ -994,6 +1096,7 @@ export function ordinaryCoverageProgress(
       const path = group?.[2]?.replaceAll("\\", "/");
 
       if (group && path !== undefined) {
+        scopeLost = false;
         file = selected.has(path) ? path : undefined;
         groupEnd = group[1] === "::group::" ? "::endgroup::" : "##[endgroup]";
         last = undefined;
@@ -1034,12 +1137,22 @@ export function ordinaryCoverageProgress(
 
       const displayed = line.replaceAll(ansiSgr, "");
 
+      if (/^\s*(?:::(?:end)?group::|##\[(?:end)?group\])/iu.test(displayed)) {
+        scopeLost = true;
+        clearStage();
+      }
+
       if (frameGroup && file !== graphQLTestPath && displayed.startsWith(supportMarker)) {
         support =
           !supportSeen && size + 1 <= 512 && line === displayed
             ? supportObservation(line.slice(supportMarker.length))
             : undefined;
         supportSeen = true;
+        return;
+      }
+
+      if (/^\s*HESPERIA_(?:CREATOR_CANCEL|EDITOR_REFRESH|CHECK_PHASE)/u.test(displayed)) {
+        stageLine(line, displayed);
         return;
       }
 
@@ -1062,6 +1175,11 @@ export function ordinaryCoverageProgress(
       const result = /^(\((?:pass|fail|skip|todo)\)|[✓✗»✎]) (.+)$/u.exec(displayed);
 
       if (!result) {
+        if (/^\s*(?:\((?:pass|fail|skip|todo)\)|[✓✗»✎])/u.test(displayed)) {
+          scopeLost = true;
+          clearStage();
+        }
+
         if (frameGroup && /^\s*at /u.test(displayed)) {
           const normalized = displayed.replaceAll("\\", "/");
           const frame =
@@ -1080,8 +1198,11 @@ export function ordinaryCoverageProgress(
         return;
       }
 
+      const title = result[2]!.replace(/ \[\d+(?:\.\d+)?(?:ms|s)\]$/u, "");
+
+      if (title !== expectedDiagnostic(file, observed)) clearStage();
+
       if (support) {
-        const title = result[2]!.replace(/ \[\d+(?:\.\d+)?(?:ms|s)\]$/u, "");
         const expected =
           support.serverBase === "absent"
             ? "a page adopts the existing Support Channel and leaves it live after unmount"
@@ -1120,6 +1241,10 @@ export function ordinaryCoverageProgress(
             } else if (!tooLong) {
               tooLong = true;
               routingPhaseIndex = undefined;
+
+              // The discarded line may have changed the case ordinal or group.
+              scopeLost = true;
+              clearStage();
 
               if (frameGroup) {
                 // A discarded line may end a test. Clear pending observations before continuing.

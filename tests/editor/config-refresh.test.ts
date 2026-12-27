@@ -1,7 +1,7 @@
 import { editorInProjectProcess } from "@hesperia/tooling/project-service";
 import { afterEach, expect, test } from "bun:test";
 import { PassThrough } from "node:stream";
-import { existsSync, watch } from "node:fs";
+import { existsSync, watch, writeSync } from "node:fs";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -36,6 +36,26 @@ function throwRefreshFailures(failures: unknown[], message: string): void {
   if (failures.length > 1) throw new AggregateError(failures, message, { cause: failures[0] });
 }
 
+function observeOrdinaryRefresh(): boolean {
+  return (
+    process.platform === "win32" &&
+    process.env.GITHUB_ACTIONS === "true" &&
+    process.env.HESPERIA_COVERAGE_CONTEXT === "coverage-runner" &&
+    process.env.HESPERIA_COVERAGE_OWNER_ID === "bun-tests" &&
+    process.env.HESPERIA_COVERAGE_WORKER_CAPTURE === undefined
+  );
+}
+
+function reportRefreshState(phase: string): void {
+  if (!observeOrdinaryRefresh()) return;
+
+  try {
+    writeSync(2, `HESPERIA_EDITOR_REFRESH_V1 ${phase}\n`);
+  } catch {
+    return;
+  }
+}
+
 function createRefreshFixture(root: string) {
   const clientToServer = new PassThrough();
   const serverToClient = new PassThrough();
@@ -50,6 +70,8 @@ function createRefreshFixture(root: string) {
   let initialized = false;
   let shutdownTask: Promise<void> | undefined;
   let closeTask: Promise<void> | undefined;
+  let phase = "setup";
+  let running = true;
 
   server.onShutdown = (handler) => {
     shutdownHandler = handler;
@@ -88,6 +110,8 @@ function createRefreshFixture(root: string) {
       let retired = false;
 
       lifetime.abort();
+
+      if (running) reportRefreshState(`external-close-${phase}`);
 
       try {
         if (initialized) await shutdown();
@@ -145,6 +169,13 @@ function createRefreshFixture(root: string) {
     client,
     server,
     signal: lifetime.signal,
+    recordPhase(value: string) {
+      phase = value;
+    },
+    finishCase(failed: boolean) {
+      running = false;
+      if (failed && phase !== "intentional-failure") reportRefreshState(`failure-${phase}`);
+    },
     transportOpen: () => !clientToServer.destroyed && !serverToClient.destroyed,
     initialize,
     shutdown,
@@ -161,13 +192,16 @@ async function withRefreshFixture(
 
   try {
     await run(fixture);
+    fixture.finishCase(false);
   } catch (error) {
     failures.push(error);
+    fixture.finishCase(true);
   }
 
   try {
     await fixture.close();
   } catch (error) {
+    reportRefreshState("cleanup-failed");
     failures.push(error);
   }
 
@@ -182,12 +216,28 @@ async function waitForWorkerStart(
 ): Promise<void> {
   signal.throwIfAborted();
 
+  let seen = false;
   const started = Promise.withResolvers<void>();
   const watcher = watch(root, () => {
-    if (existsSync(marker)) started.resolve(undefined);
+    if (existsSync(marker)) {
+      seen = true;
+      started.resolve(undefined);
+    }
   });
   const timeout = setTimeout(() => {
     started.reject(new Error("Editor worker did not start"));
+    if (!observeOrdinaryRefresh()) return;
+
+    if (seen) {
+      reportRefreshState("marker-before-start-pair");
+      return;
+    }
+
+    try {
+      reportRefreshState(existsSync(marker) ? "deadline-present" : "deadline-unseen");
+    } catch {
+      reportRefreshState("deadline-unknown");
+    }
   }, 10_000);
   const abort = () => started.reject(signal.reason);
 
@@ -203,215 +253,226 @@ async function waitForWorkerStart(
 }
 
 test("language server reloads TypeScript configuration without restart", async () => {
-  await withRefreshFixture(async ({ root, client, server, signal, initialize, shutdown }) => {
-    const events: PublishDiagnosticsParams[] = [];
-    const configErrors: string[] = [];
-    const logs: string[] = [];
+  await withRefreshFixture(
+    async ({ root, client, server, signal, initialize, shutdown, recordPhase }) => {
+      const events: PublishDiagnosticsParams[] = [];
+      const configErrors: string[] = [];
+      const logs: string[] = [];
 
-    client.onNotification("window/logMessage", (event: { message: string }) => {
-      logs.push(event.message);
-    });
-
-    const waiters = new Set<() => void>();
-
-    client.onNotification(PublishDiagnosticsNotification.type, (event) => {
-      events.push(event);
-
-      if (event.uri.endsWith("hesperia.config.ts"))
-        configErrors.push(...event.diagnostics.map((diagnostic) => String(diagnostic.message)));
-
-      for (const notify of waiters) notify();
-    });
-
-    const filename = join(root, "app.tsx");
-    const configFilename = join(root, "hesperia.config.ts");
-    const inputFilename = join(root, "extra.txt");
-    const inputDirectory = join(root, "assets");
-    const paletteFilename = join(root, "palette.dat");
-    const source =
-      'import { LABEL } from "hesperia/config/public"; import palette from "./palette.dat" with { type: "palette" }; export default function App() { return <html><head></head><body>{LABEL}{palette}</body></html>; }';
-
-    const config = (label: string) =>
-      `import { defineConfig } from "@hesperia/tooling"; export default defineConfig({ public: { LABEL: "${label}", SPECIAL: [undefined, Infinity] }, plugins: [{ name: "watch-inputs", importTypes: { palette: async (input) => ({ declaration: { code: "declare const value: string; export default value;", origin: input.importSpan }, browser: { code: "export default " + JSON.stringify(await input.file.blob.text()) + ";", origin: input.importSpan } }) }, transformSource(input) { return { code: input.current, watch: [{ kind: "file", file: ${JSON.stringify(inputFilename)} }, { kind: "directory", dir: ${JSON.stringify(inputDirectory)} }] }; } }] });`;
-
-    await linkFrameworkPackages(root);
-
-    await mkdir(join(root, "src"));
-
-    await mkdir(inputDirectory);
-
-    await writeFile(inputFilename, "first");
-
-    await writeFile(paletteFilename, "red,blue");
-
-    await writeFile(filename, source);
-
-    await writeFile(configFilename, config("first"));
-
-    startLanguageServer(server);
-
-    await initialize();
-
-    const uri = pathToFileURL(filename).href;
-    const configUri = pathToFileURL(configFilename).href;
-
-    function published(count: number, ready: () => boolean = () => true): Promise<void> {
-      return new Promise((accept, reject) => {
-        function retire(): void {
-          clearTimeout(timeout);
-          signal.removeEventListener("abort", closed);
-          waiters.delete(check);
-        }
-
-        function closed(): void {
-          retire();
-          reject(signal.reason);
-        }
-
-        function check(): void {
-          if (events.filter((event) => event.uri === uri).length < count || !ready()) return;
-
-          retire();
-          accept();
-        }
-
-        const timeout = setTimeout(() => {
-          retire();
-          reject(new Error(`No editor revision ${count}: ${logs.join(" | ")}`));
-        }, 10_000);
-
-        if (signal.aborted) {
-          closed();
-          return;
-        }
-
-        signal.addEventListener("abort", closed, { once: true });
-        waiters.add(check);
-        check();
+      client.onNotification("window/logMessage", (event: { message: string }) => {
+        logs.push(event.message);
       });
-    }
 
-    await client.sendNotification("textDocument/didOpen", {
-      textDocument: { uri, languageId: "hesperia-tsx", version: 1, text: source },
-    });
+      const waiters = new Set<() => void>();
 
-    await published(1);
+      client.onNotification(PublishDiagnosticsNotification.type, (event) => {
+        events.push(event);
 
-    const request = {
-      textDocument: { uri },
-      position: { line: 0, character: source.indexOf("LABEL") + 2 },
-    };
-    const first = await client.sendRequest(HoverRequest.type, request);
+        if (event.uri.endsWith("hesperia.config.ts"))
+          configErrors.push(...event.diagnostics.map((diagnostic) => String(diagnostic.message)));
 
-    expect(JSON.stringify(first)).toContain("first");
+        for (const notify of waiters) notify();
+      });
 
-    const paletteHover = await client.sendRequest(HoverRequest.type, {
-      textDocument: { uri },
-      position: { line: 0, character: source.indexOf("palette from") + 2 },
-    });
+      const filename = join(root, "app.tsx");
+      const configFilename = join(root, "hesperia.config.ts");
+      const inputFilename = join(root, "extra.txt");
+      const inputDirectory = join(root, "assets");
+      const paletteFilename = join(root, "palette.dat");
+      const source =
+        'import { LABEL } from "hesperia/config/public"; import palette from "./palette.dat" with { type: "palette" }; export default function App() { return <html><head></head><body>{LABEL}{palette}</body></html>; }';
 
-    expect(JSON.stringify(paletteHover)).toContain("string");
+      const config = (label: string) =>
+        `import { defineConfig } from "@hesperia/tooling"; export default defineConfig({ public: { LABEL: "${label}", SPECIAL: [undefined, Infinity] }, plugins: [{ name: "watch-inputs", importTypes: { palette: async (input) => ({ declaration: { code: "declare const value: string; export default value;", origin: input.importSpan }, browser: { code: "export default " + JSON.stringify(await input.file.blob.text()) + ";", origin: input.importSpan } }) }, transformSource(input) { return { code: input.current, watch: [{ kind: "file", file: ${JSON.stringify(inputFilename)} }, { kind: "directory", dir: ${JSON.stringify(inputDirectory)} }] }; } }] });`;
 
-    await writeFile(configFilename, config("second"));
+      await linkFrameworkPackages(root);
 
-    await client.sendNotification("workspace/didChangeWatchedFiles", {
-      changes: [{ uri: pathToFileURL(configFilename).href, type: 2 }],
-    });
+      await mkdir(join(root, "src"));
 
-    await published(2);
+      await mkdir(inputDirectory);
 
-    const second = await client.sendRequest(HoverRequest.type, request);
+      await writeFile(inputFilename, "first");
 
-    expect(JSON.stringify(second)).toContain("second");
+      await writeFile(paletteFilename, "red,blue");
 
-    expect(JSON.stringify(second)).not.toContain("first");
+      await writeFile(filename, source);
 
-    await writeFile(inputFilename, "second");
+      await writeFile(configFilename, config("first"));
 
-    await published(3);
+      startLanguageServer(server);
 
-    await writeFile(join(inputDirectory, "new.txt"), "created");
+      recordPhase("initialize");
+      await initialize();
 
-    await published(4);
+      const uri = pathToFileURL(filename).href;
+      const configUri = pathToFileURL(configFilename).href;
 
-    const beforeInvalid = events.length;
+      function published(count: number, ready: () => boolean = () => true): Promise<void> {
+        recordPhase(`publication-${count}`);
 
-    await writeFile(configFilename, "export default { public:");
+        return new Promise((accept, reject) => {
+          function retire(): void {
+            clearTimeout(timeout);
+            signal.removeEventListener("abort", closed);
+            waiters.delete(check);
+          }
 
-    await client.sendNotification("workspace/didChangeWatchedFiles", {
-      changes: [{ uri: pathToFileURL(configFilename).href, type: 2 }],
-    });
+          function closed(): void {
+            retire();
+            reject(signal.reason);
+          }
 
-    await published(5, () => {
-      const invalid = events.slice(beforeInvalid);
-      const fallback = invalid.findLastIndex(
-        (event) =>
-          event.uri === configUri &&
-          event.diagnostics.some(
-            (item) =>
-              item.code === "HES-CONFIG" &&
-              typeof item.message === "string" &&
-              item.message.includes("last valid project snapshot"),
-          ),
-      );
+          function check(): void {
+            if (events.filter((event) => event.uri === uri).length < count || !ready()) return;
 
-      return fallback !== -1 && invalid.slice(fallback + 1).some((event) => event.uri === uri);
-    });
+            retire();
+            recordPhase(`after-publication-${count}`);
+            accept();
+          }
 
-    expect(configErrors.some((message) => message.includes("last valid project snapshot"))).toBe(
-      true,
-    );
+          const timeout = setTimeout(() => {
+            retire();
+            reject(new Error(`No editor revision ${count}: ${logs.join(" | ")}`));
+          }, 10_000);
 
-    const beforeRepair = events.length;
+          if (signal.aborted) {
+            closed();
+            return;
+          }
 
-    await writeFile(configFilename, config("third"));
+          signal.addEventListener("abort", closed, { once: true });
+          waiters.add(check);
+          check();
+        });
+      }
 
-    await client.sendNotification("workspace/didChangeWatchedFiles", {
-      changes: [{ uri: pathToFileURL(configFilename).href, type: 2 }],
-    });
+      await client.sendNotification("textDocument/didOpen", {
+        textDocument: { uri, languageId: "hesperia-tsx", version: 1, text: source },
+      });
 
-    await published(6, () => {
-      const repaired = events.slice(beforeRepair);
+      await published(1);
 
-      return (
-        repaired.some((event) => event.uri === uri) &&
-        repaired.filter((event) => event.uri === configUri).at(-1)?.diagnostics.length === 0
-      );
-    });
+      const request = {
+        textDocument: { uri },
+        position: { line: 0, character: source.indexOf("LABEL") + 2 },
+      };
+      const first = await client.sendRequest(HoverRequest.type, request);
 
-    expect(JSON.stringify(await client.sendRequest(HoverRequest.type, request))).toContain("third");
+      expect(JSON.stringify(first)).toContain("first");
 
-    async function startPending(marker: string): Promise<void> {
-      await waitForWorkerStart(root, marker, signal, async () => {
-        await writeFile(
-          configFilename,
-          `import { defineConfig } from "@hesperia/tooling"; setInterval(() => {}, 3_600_000); export default defineConfig({ plugins: [{ name: "pending", importTypes: { palette: (input) => ({ declaration: { code: "declare const value: string; export default value;", origin: input.importSpan }, browser: { code: "export default 'red';", origin: input.importSpan } }) }, async transformSource() { await Bun.write(${JSON.stringify(marker)}, "started"); await new Promise(() => {}); } }] });`,
+      const paletteHover = await client.sendRequest(HoverRequest.type, {
+        textDocument: { uri },
+        position: { line: 0, character: source.indexOf("palette from") + 2 },
+      });
+
+      expect(JSON.stringify(paletteHover)).toContain("string");
+
+      await writeFile(configFilename, config("second"));
+
+      await client.sendNotification("workspace/didChangeWatchedFiles", {
+        changes: [{ uri: pathToFileURL(configFilename).href, type: 2 }],
+      });
+
+      await published(2);
+
+      const second = await client.sendRequest(HoverRequest.type, request);
+
+      expect(JSON.stringify(second)).toContain("second");
+
+      expect(JSON.stringify(second)).not.toContain("first");
+
+      await writeFile(inputFilename, "second");
+
+      await published(3);
+
+      await writeFile(join(inputDirectory, "new.txt"), "created");
+
+      await published(4);
+
+      const beforeInvalid = events.length;
+
+      await writeFile(configFilename, "export default { public:");
+
+      await client.sendNotification("workspace/didChangeWatchedFiles", {
+        changes: [{ uri: pathToFileURL(configFilename).href, type: 2 }],
+      });
+
+      await published(5, () => {
+        const invalid = events.slice(beforeInvalid);
+        const fallback = invalid.findLastIndex(
+          (event) =>
+            event.uri === configUri &&
+            event.diagnostics.some(
+              (item) =>
+                item.code === "HES-CONFIG" &&
+                typeof item.message === "string" &&
+                item.message.includes("last valid project snapshot"),
+            ),
         );
 
-        await client.sendNotification("workspace/didChangeWatchedFiles", {
-          changes: [{ uri: pathToFileURL(configFilename).href, type: 2 }],
-        });
+        return fallback !== -1 && invalid.slice(fallback + 1).some((event) => event.uri === uri);
       });
-    }
 
-    await startPending(join(root, "superseded-worker-started"));
+      expect(configErrors.some((message) => message.includes("last valid project snapshot"))).toBe(
+        true,
+      );
 
-    await writeFile(configFilename, config("fourth"));
+      const beforeRepair = events.length;
 
-    await client.sendNotification("workspace/didChangeWatchedFiles", {
-      changes: [{ uri: pathToFileURL(configFilename).href, type: 2 }],
-    });
+      await writeFile(configFilename, config("third"));
 
-    await published(7);
+      await client.sendNotification("workspace/didChangeWatchedFiles", {
+        changes: [{ uri: pathToFileURL(configFilename).href, type: 2 }],
+      });
 
-    expect(JSON.stringify(await client.sendRequest(HoverRequest.type, request))).toContain(
-      "fourth",
-    );
+      await published(6, () => {
+        const repaired = events.slice(beforeRepair);
 
-    await startPending(join(root, "shutdown-worker-started"));
+        return (
+          repaired.some((event) => event.uri === uri) &&
+          repaired.filter((event) => event.uri === configUri).at(-1)?.diagnostics.length === 0
+        );
+      });
 
-    await shutdown();
-  });
+      expect(JSON.stringify(await client.sendRequest(HoverRequest.type, request))).toContain(
+        "third",
+      );
+
+      async function startPending(marker: string): Promise<void> {
+        await waitForWorkerStart(root, marker, signal, async () => {
+          await writeFile(
+            configFilename,
+            `import { defineConfig } from "@hesperia/tooling"; setInterval(() => {}, 3_600_000); export default defineConfig({ plugins: [{ name: "pending", importTypes: { palette: (input) => ({ declaration: { code: "declare const value: string; export default value;", origin: input.importSpan }, browser: { code: "export default 'red';", origin: input.importSpan } }) }, async transformSource() { await Bun.write(${JSON.stringify(marker)}, "started"); await new Promise(() => {}); } }] });`,
+          );
+
+          await client.sendNotification("workspace/didChangeWatchedFiles", {
+            changes: [{ uri: pathToFileURL(configFilename).href, type: 2 }],
+          });
+        });
+      }
+
+      recordPhase("supersede-marker");
+      await startPending(join(root, "superseded-worker-started"));
+
+      await writeFile(configFilename, config("fourth"));
+
+      await client.sendNotification("workspace/didChangeWatchedFiles", {
+        changes: [{ uri: pathToFileURL(configFilename).href, type: 2 }],
+      });
+
+      await published(7);
+
+      expect(JSON.stringify(await client.sendRequest(HoverRequest.type, request))).toContain(
+        "fourth",
+      );
+
+      recordPhase("shutdown-marker");
+      await startPending(join(root, "shutdown-worker-started"));
+
+      recordPhase("shutdown");
+      await shutdown();
+    },
+  );
 }, 20_000);
 
 test("failed config refresh retires the real worker before closing the transport", async () => {
@@ -457,15 +518,24 @@ test("failed config refresh retires the real worker before closing the transport
             rootPresent: existsSync(root),
           };
 
+          if (!retirement.originalAbort) reportRefreshState("unexpected-rejection");
+          if (!retirement.transportOpen) reportRefreshState("transport-closed");
+          if (!retirement.rootPresent) reportRefreshState("root-absent");
+
           throw error;
         }
       });
 
+      fixture.recordPhase("real-worker-marker");
       await waitForWorkerStart(root, marker, signal, initialize);
+      fixture.recordPhase("intentional-failure");
 
       throw failure;
     }),
   ).rejects.toBe(failure);
+
+  if (!retirement) reportRefreshState("no-retirement-observed");
+  else if (retirement.errorName !== "AbortError") reportRefreshState("unexpected-error-name");
 
   expect(retirement).toMatchObject({
     errorName: "AbortError",

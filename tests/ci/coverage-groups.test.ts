@@ -358,6 +358,9 @@ interface ObservedProgress {
     | "file-end"
     | "creator-refusal"
     | "routing-phase";
+  readonly creatorCancellation?: string;
+  readonly editorRefresh?: readonly string[];
+  readonly installedCheck?: string;
   readonly creatorReceiptField?: string;
   readonly creatorCaptureStage?: string;
   readonly routingPhase?: string;
@@ -579,6 +582,196 @@ test("ordinary progress attaches only a recognized stage to the first Creator ca
       last: "(fail) original failure",
     },
   ]);
+});
+
+test("ordinary progress pairs a bounded Creator cancellation observation with its failure", async () => {
+  const creator = "tests/tooling/create-hesperia.test.ts";
+  const title = "cancels an explicit Elysia JSON install after the local postinstall starts";
+  const fields =
+    "readyAttempt=1 etx=one watchError=0 deadline=0 receipt=match signal=seen result=1 failure=0 " +
+    "cli=1 out=1 err=1 wrapper=ok terminal=ok closed=1 handle=1 closeError=0 finish=1 errors=0";
+  const marker = "HESPERIA_CREATOR_CANCEL_V1 " + fields + "\r\n";
+  const start = "::group::" + creator + ":\n" + "(pass) prior\n".repeat(8);
+  const failure = "(fail) " + title + " [8517.83ms]\n";
+  const encoder = new TextEncoder();
+  const { observe, observations } = collectOrdinaryProgress([creator]);
+  const bytes = encoder.encode(
+    start + marker + failure + "::endgroup::\n" + start + marker + failure + "::endgroup::\n",
+  );
+
+  expect(await readObservedBytes(observe, bytes, 1)).toEqual(bytes);
+  expect(observations().filter((row) => row.ordinaryCoverageProgress === "failure")).toEqual(
+    Array.from({ length: 2 }, () => ({
+      ordinaryCoverageProgress: "failure",
+      file: creator,
+      observed: 9,
+      last: failure.trim(),
+      creatorCancellation: fields,
+    })),
+  );
+
+  for (const body of [
+    start + marker + marker + failure,
+    start + marker.trim() + " secret\n" + failure,
+    start + marker + "x".repeat(1025) + "\n" + failure,
+    start + marker + "(fail) unrelated\n" + failure,
+    start + marker + "::endgroup::\n" + start + failure,
+    start + marker + "(pass) prior\n" + failure,
+    start + failure,
+    start + marker + failure.replace("starts", "starts early"),
+    start + marker + failure.replace("(fail)", "(pass)"),
+    start.replace(creator, ordinaryTestPath) + marker + failure,
+  ]) {
+    const control = collectOrdinaryProgress([creator, ordinaryTestPath]);
+    const input = encoder.encode(body);
+
+    expect(await readObservedBytes(control.observe, input, 17)).toEqual(input);
+    expect(control.observations().some((row) => row.creatorCancellation !== undefined)).toBe(false);
+  }
+
+  for (const width of [0, 8]) {
+    const stale = collectOrdinaryProgress([creator]);
+    const previous = start.slice(0, -"(pass) prior\n".length);
+
+    const header = "::group::" + "x".repeat(1100) + ":\n";
+    const before = encoder.encode(previous + header.slice(0, width));
+    const rest = encoder.encode(header.slice(width) + "(pass) prior\n" + marker + failure);
+    const stream = new ReadableStream<Uint8Array<ArrayBuffer>>({
+      start(controller) {
+        controller.enqueue(before);
+        controller.enqueue(rest);
+        controller.close();
+      },
+    });
+
+    await new Response(stale.observe(stream)).arrayBuffer();
+    expect(stale.observations().some((row) => row.creatorCancellation !== undefined)).toBe(false);
+  }
+
+  const split = collectOrdinaryProgress([creator]);
+
+  await readObservedBytes(split.observe, encoder.encode(start + marker), 5);
+  await readObservedBytes(split.observe, encoder.encode(start + failure), 3);
+
+  expect(split.observations().some((row) => row.creatorCancellation !== undefined)).toBe(false);
+});
+
+const ed = "tests/editor/config-refresh.test.ts";
+const creator = "tests/tooling/create-hesperia.test.ts";
+const installed = "tests/package/check-installed.test.ts";
+const selected = [creator, ed, installed];
+const ct = "cancels an explicit Elysia JSON install after the local postinstall starts";
+const titles = [
+  "language server reloads TypeScript configuration without restart",
+  "failed config refresh retires the real worker before closing the transport",
+];
+const ititle =
+  "installed hesperia check preserves sources, fixes configured Oxc issues, and keeps compiler errors";
+const fakeStage = "never-print-this-freeform-string";
+const fields =
+  "readyAttempt=1 etx=one watchError=0 deadline=0 receipt=match signal=seen result=1 failure=0 cli=1 out=1 err=1 wrapper=ok terminal=ok closed=1 handle=1 closeError=0 finish=1 errors=0";
+const cr = "HESPERIA_CREATOR_CANCEL_V1 " + fields;
+const ef = "HESPERIA_EDITOR_REFRESH_V1 ";
+const ec = "HESPERIA_CHECK_PHASE_V1 ";
+const group = (file: string) => "::group::" + file + ":\r\n";
+const resultLine = (title: string) => "(fail) " + title + " [14.02ms]\r\n";
+const prior = "(pass) setup\r\n";
+const end = "::endgroup::\r\n";
+const one = (path: string, before: number, marker: string, title: string) =>
+  group(path) + prior.repeat(before) + marker + "\r\n" + resultLine(title) + end;
+
+async function caseRecords(text: string, width = 7, paths: readonly string[] = selected) {
+  const controls = collectOrdinaryProgress(paths);
+  const input = new TextEncoder().encode(text);
+
+  expect(await readObservedBytes(controls.observe, input, width)).toEqual(input);
+
+  return controls.observations();
+}
+
+test("ordinary diagnostics attach to the selected failure and preserve the third editor case", async () => {
+  const content =
+    one(creator, 8, cr, ct) +
+    group(ed) +
+    ef +
+    "failure-publication-7\n" +
+    resultLine(titles[0]!) +
+    ef +
+    "deadline-unseen\n" +
+    ef +
+    "failure-real-worker-marker\n" +
+    resultLine(titles[1]!) +
+    ef +
+    "failure-real-worker-marker\n" +
+    resultLine("unrelated control") +
+    end +
+    one(installed, 0, ec + "call-4-attempt cleanup=1", ititle);
+
+  for (const width of [1, 9, 32, 1024]) {
+    const records = await caseRecords(content, width);
+    const failures = records.filter((row) => row.ordinaryCoverageProgress === "failure");
+
+    expect(failures.map((row) => row.observed)).toEqual([9, 1, 2, 3, 1]);
+    expect(failures[0]?.creatorCancellation).toBe(fields);
+    expect(failures[1]?.editorRefresh).toEqual(["failure-publication-7"]);
+    expect(failures[2]?.editorRefresh).toEqual(["deadline-unseen", "failure-real-worker-marker"]);
+    expect(failures[3]?.editorRefresh).toBeUndefined();
+    expect(failures[4]?.installedCheck).toBe("call-4-attempt cleanup=1");
+    expect(
+      records.filter((row) => row.creatorCancellation || row.editorRefresh || row.installedCheck),
+    ).toHaveLength(4);
+  }
+});
+
+test("ordinary diagnostics refuse unsupported and stale observations", async () => {
+  const signal = ec + "fixture cleanup=0\n";
+  const input = group(installed) + signal;
+  const failure = resultLine(ititle);
+
+  for (const body of [
+    input + signal + failure,
+    input + "(fail) \n" + failure,
+    input + "\x1b[31m::endgroup::\x1b[0m\n" + failure,
+    input + "HESPERIA_CHECK_PHASE_V2 setup cleanup=0\n" + failure,
+    input + "HESPERIA_CREATOR_CANCEL\n" + failure,
+    group(creator) + "x".repeat(1025) + "\n" + prior.repeat(8) + cr + "\n" + resultLine(ct),
+    input + ec + "unknown\n" + failure,
+    input + "x".repeat(1025) + "\n" + failure,
+    input + end + group(installed) + failure,
+    input + group(ed) + failure,
+    input + resultLine("other") + failure,
+    input + "(pass) " + ititle + "\n" + failure,
+    input + "(fail) " + ititle + " extra\n",
+    input + "(fail) " + ititle,
+    input + "(fail) wrong\n" + signal + failure,
+    group(installed) + ec + "complete cleanup=1\n" + failure,
+    group(installed) + ec + "call-6-attempt cleanup=1\n" + failure,
+    group(installed) + ec + "setup cleanup=0 " + fakeStage + "\n" + failure,
+    group(ed) + ef + "failure-real-worker-marker\n" + resultLine(titles[0]!),
+    group(ed) + ef + "failure-publication-8\n" + resultLine(titles[0]!),
+    group(ed) + ef + "deadline-present\n" + resultLine(titles[0]!),
+    group(ed) + ef + "failure-shutdown\n" + ef + "failure-shutdown\n" + resultLine(titles[0]!),
+    group(ed) + prior + ef + "failure-shutdown\n" + resultLine(titles[1]!),
+    group(ed) + ef + "failure-shutdown\n" + resultLine(titles[1]!),
+    group(ed) + ec + "setup cleanup=0\n" + resultLine(titles[0]!),
+    group(installed) + cr + "\n" + failure,
+    group(creator) + cr + "\n" + resultLine(ct),
+  ]) {
+    const records = await caseRecords(body, 3);
+
+    expect(
+      records.some((row) => row.creatorCancellation || row.editorRefresh || row.installedCheck),
+    ).toBe(false);
+    expect(JSON.stringify(records)).not.toContain(fakeStage);
+  }
+
+  const split = collectOrdinaryProgress(selected);
+  const encoder = new TextEncoder();
+
+  await readObservedBytes(split.observe, encoder.encode(input), 1);
+  await readObservedBytes(split.observe, encoder.encode(group(installed) + failure + end), 2);
+  expect(split.observations().some((row) => row.installedCheck)).toBe(false);
+  expect(await caseRecords(input + failure, 9, [ed])).toEqual([]);
 });
 
 const routingFlowsTestPath = "tests/tooling/routing-public-flows.test.ts";
