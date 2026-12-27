@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -109,8 +110,9 @@ test("editor setup rejects unsupported versions and unverifiable metadata before
   }
 });
 
-async function downloadEditor(truncatedResponses: number) {
-  const run = action.runs.steps.find((step) => step.id === "windows")?.run;
+async function downloadEditor(truncatedResponses: number, validChecksum = false) {
+  const linux = process.platform === "linux";
+  const run = action.runs.steps.find((step) => step.id === (linux ? "linux" : "windows"))?.run;
 
   assert.ok(run);
 
@@ -142,27 +144,44 @@ async function downloadEditor(truncatedResponses: number) {
     assert.ok(address && typeof address !== "string");
 
     const output = join(scratch, "outputs.txt");
-    const script = join(scratch, "setup.ps1");
+    const script = join(scratch, linux ? "setup.sh" : "setup.ps1");
 
     await writeFile(output, "");
 
-    await writeFile(script, `$ErrorActionPreference = 'Stop'\n${run}`);
+    if (linux) {
+      const start = run.indexOf("code_deb=");
+      const end = run.indexOf('sudo apt-get install --yes "$code_deb"');
 
-    const child = Bun.spawn(["pwsh", "-NoProfile", "-File", script], {
+      assert.ok(start >= 0 && end > start);
+
+      await writeFile(script, run.slice(start, end));
+    } else {
+      await writeFile(script, `$ErrorActionPreference = 'Stop'\n${run}`);
+    }
+
+    const command = linux
+      ? ["bash", "-e", "-o", "pipefail", script]
+      : ["pwsh", "-NoProfile", "-File", script];
+    const child = Bun.spawn(command, {
       env: {
         ...process.env,
         RUNNER_TEMP: scratch,
         GITHUB_OUTPUT: output,
         CODE_VERSION: metadata.productVersion,
         CODE_COMMIT: metadata.version,
-        CODE_SHA256: metadata.sha256hash,
-        CODE_URL: `http://127.0.0.1:${address.port}/editor.zip`,
+        CODE_SHA256: validChecksum
+          ? createHash("sha256").update(payload).digest("hex")
+          : metadata.sha256hash,
+        CODE_URL: `http://127.0.0.1:${address.port}/editor.${linux ? "deb" : "zip"}`,
       },
       stdout: "ignore",
       stderr: "pipe",
     });
     const [exitCode, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
-    const archive = join(scratch, `vscode-${metadata.productVersion}.zip`);
+    const archive = join(
+      scratch,
+      linux ? `code_${metadata.productVersion}_amd64.deb` : `vscode-${metadata.productVersion}.zip`,
+    );
 
     return {
       exitCode,
@@ -238,5 +257,32 @@ test.skipIf(process.platform !== "win32")(
     expect(result.output).toBe("");
 
     expect(result.extracted).toBe(false);
+  },
+);
+
+test.skipIf(process.platform !== "linux")(
+  "Linux editor setup recovers from a truncated package before checking the checksum",
+  async () => {
+    const result = await downloadEditor(1, true);
+
+    expect(result.requests).toBe(2);
+
+    expect(result.exitCode).toBe(0);
+
+    expect(result.archive).toEqual(result.payload);
+  },
+  20000,
+);
+
+test.skipIf(process.platform !== "linux")(
+  "Linux editor setup rejects a complete package with a bad checksum without retrying",
+  async () => {
+    const result = await downloadEditor(0);
+
+    expect(result.requests).toBe(1);
+
+    expect(result.archive).toEqual(result.payload);
+
+    expect(result.exitCode).not.toBe(0);
   },
 );
