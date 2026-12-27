@@ -172,3 +172,45 @@ test("does not claim untyped functions as component prop contracts", async () =>
 
   expect(result.byParameterStart).toStrictEqual({});
 });
+
+test("keeps component contracts tied to each project when file names repeat", async () => {
+  const modules = (field: string) => [
+    {
+      filename: "brand-first.tsx",
+      source:
+        'import type { Component } from "hesperia"; export const First = (props: Component.Props<{ done: () => void }>) => <span />;',
+    },
+    {
+      filename: "brand-next.tsx",
+      source: `import type { Component } from "hesperia";
+declare const local: unique symbol;
+function Foreign(other: { readonly [local]?: { fake: boolean } }) { return null; }
+export function Next(props: Component.Props<{ ${field}: number }>) { return <span />; }`,
+    },
+  ];
+
+  for (const field of ["count", "total"]) {
+    const sources = modules(field);
+    const session = await openCheckingProject(sources);
+
+    try {
+      const results = sources.map(({ filename, source }) => {
+        const analysis = session.analyses.get(filename)!.componentProps!;
+
+        expect(analysis.diagnostics).toStrictEqual([]);
+        expect(Object.keys(analysis.byParameterStart)).toStrictEqual([
+          String(source.indexOf("props:")),
+        ]);
+
+        return Object.values(analysis.byParameterStart)[0]!.props;
+      });
+
+      expect(results).toStrictEqual([
+        { done: { kind: "callback", optional: false } },
+        { [field]: { kind: "value", optional: false } },
+      ]);
+    } finally {
+      await session.dispose();
+    }
+  }
+});
