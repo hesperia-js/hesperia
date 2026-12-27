@@ -1,16 +1,21 @@
 import type { Contract, Graph } from "aeolia";
-import { createContractApi, type HesperiaContractApi } from "./contract.ts";
+import { createContractApi, createContractLookup, type HesperiaContractApi } from "./contract.ts";
 import type { Owner } from "../runtime/owner.ts";
 import { isObjectLike } from "../utils.ts";
 
 interface AdaptedApiRecord {
   readonly graph: Graph;
   readonly contract: Contract;
+  readonly binding?: "lookup";
   readonly project?: (bound: object) => object;
 }
 
 /** The shape of an adapted API before a component owner is known. */
 export type ImportedApi<C extends Contract = Contract> = HesperiaContractApi<C>;
+
+type MemberLookup<C extends Contract> = <K extends keyof HesperiaContractApi<C> & string>(
+  property: K,
+) => HesperiaContractApi<C>[K];
 
 const adaptedApis = new WeakMap<object, AdaptedApiRecord>();
 const adaptedApiGraphs = new WeakMap<object, Graph>();
@@ -33,6 +38,18 @@ const adaptedApiGraphs = new WeakMap<object, Graph>();
  */
 export function markImportedApi<C extends Contract>(graph: Graph<C>, contract: C): ImportedApi<C>;
 
+/**
+ * @internal For providers that own a fixed operation table and read its members by name.
+ * The projector receives a lookup function. Each member is bound to this owner on
+ * first access. Use the ordinary projector for enumeration or eager validation.
+ */
+export function markImportedApi<C extends Contract, Facade extends object>(
+  graph: Graph<C>,
+  contract: C,
+  project: (lookup: MemberLookup<C>) => Facade,
+  binding: "lookup",
+): Facade;
+
 export function markImportedApi<C extends Contract, Facade extends object>(
   graph: Graph<C>,
   contract: C,
@@ -42,16 +59,18 @@ export function markImportedApi<C extends Contract, Facade extends object>(
 export function markImportedApi<C extends Contract, Facade extends object>(
   graph: Graph<C>,
   contract: C,
-  project?: (bound: HesperiaContractApi<C>) => Facade,
+  project?: ((bound: HesperiaContractApi<C>) => Facade) | ((lookup: MemberLookup<C>) => Facade),
+  binding: "lookup" | undefined = undefined,
 ): ImportedApi<C> | Facade {
   const value = Object.freeze(Object.create(null)) as object;
   const record: AdaptedApiRecord = project
     ? {
         graph,
         contract,
-        project: (bound) => project(bound as unknown as HesperiaContractApi<C>),
+        binding,
+        project: (bound) => (project as (input: object) => Facade)(bound),
       }
-    : { graph, contract };
+    : { graph, contract, binding: undefined };
 
   adaptedApis.set(value, Object.freeze(record));
 
@@ -107,7 +126,10 @@ function bindValue(
   if (record !== undefined) {
     owner.assertActive();
 
-    const bound = createContractApi(owner, record.graph, record.contract);
+    const bound =
+      record.binding === "lookup"
+        ? createContractLookup(owner, record.graph, record.contract)
+        : createContractApi(owner, record.graph, record.contract);
 
     adaptedApiGraphs.set(bound as object, record.graph);
 

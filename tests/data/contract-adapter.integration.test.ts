@@ -129,6 +129,67 @@ test("a direct imported API is cached per owner and remains isolated after one o
   graph.dispose();
 });
 
+test("lookup projectors bind only selected members and keep factories local to each owner", () => {
+  const selected: string[] = [];
+  const cell = createStore({ name: "adapter.selected", initial: 1 });
+  const other = createStore({ name: "adapter.other", initial: 2 });
+  const operations = Object.freeze({
+    get cell() {
+      selected.push("cell");
+
+      return cell;
+    },
+
+    get other() {
+      selected.push("other");
+
+      return other;
+    },
+  });
+  const contract = defineContract({ namespace: "adapter-lookup", operations });
+  const graph = createGraph({ contract });
+  const imported = markImportedApi(graph, contract, (lookup) => () => lookup("cell"), "lookup");
+  const first = makeOwner();
+  const second = makeOwner();
+
+  selected.length = 0;
+
+  const selectFirst = bindImported(first, imported) as typeof imported;
+  const selectSecond = bindImported(second, imported) as typeof imported;
+
+  expect(selected).toStrictEqual([]);
+
+  const firstFactory = selectFirst();
+  const secondFactory = selectSecond();
+
+  expect(selectFirst()).toBe(firstFactory);
+
+  expect(secondFactory).not.toBe(firstFactory);
+
+  expect(selected).toStrictEqual(["cell", "cell"]);
+
+  firstFactory().set(7);
+
+  first.dispose();
+
+  expect(() => firstFactory()).toThrow("no longer active");
+
+  expect(secondFactory()()).toBe(7);
+
+  selected.length = 0;
+
+  const ordinary = markImportedApi(graph, contract, (api) => api);
+  const bound = bindImported(second, ordinary) as typeof ordinary;
+
+  expect(selected).toStrictEqual(["cell", "other"]);
+
+  expect(Object.isFrozen(bound)).toBe(true);
+
+  expect(Object.getOwnPropertyDescriptor(bound, "other")?.value).toBe(bound.other);
+
+  graph.dispose();
+});
+
 test("namespace binding adapts frozen reexports without probing ordinary imports", () => {
   const cell = createStore({ name: "adapter.namespace-cell", initial: 3 });
   const contract = defineContract({ namespace: "adapter-namespace", operations: { cell } });
