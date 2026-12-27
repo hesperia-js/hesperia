@@ -71,7 +71,7 @@
     }
   },
   "scripts": {
-    "build": "bunx tsc -p tsconfig.build.json"
+    "build": "tsc -p tsconfig.build.json"
   },
   "peerDependencies": {
     "aeolia": "1.0.0-alpha.1"
