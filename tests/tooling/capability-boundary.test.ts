@@ -6,7 +6,7 @@ import { prepareBuild, ProjectError } from "../../packages/tooling/src/project.t
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
 import { captureRejection } from "./capture-rejection.ts";
 
-test("type-only env usage emits no host code, while a value alias blocks browser preparation", async () => {
+test.concurrent("type-only env usage emits no host code, while a value alias blocks browser preparation", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-env-boundary-"));
 
   try {
@@ -62,7 +62,7 @@ test("type-only env usage emits no host code, while a value alias blocks browser
   }
 });
 
-test("prepareBuild rejects a browser page that reaches node:fs through an imported API", async () => {
+test.concurrent("prepareBuild rejects a browser page that reaches node:fs through an imported API", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-capability-"));
 
   try {
@@ -124,7 +124,7 @@ test("prepareBuild rejects a browser page that reaches node:fs through an import
   }
 });
 
-test("prepareBuild rejects an authored app configuration dependency with a host capability", async () => {
+test.concurrent("prepareBuild rejects an authored app configuration dependency with a host capability", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-generated-capability-"));
 
   try {
