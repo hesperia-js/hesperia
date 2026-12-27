@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -348,6 +348,30 @@ export async function buildCoverageWorkerGraph(options: {
   const sourceOutputs: WorkerCoverageSourceOutput[] = [];
   const compilerEnvironment = coverageCompilerEnvironment();
 
+  function compile(args: string[], operation: string): Promise<void> {
+    return new Promise((resolveBuild, rejectBuild) => {
+      execFile(
+        process.execPath,
+        ["x", "tsc", ...args],
+        {
+          cwd: repoPath,
+          encoding: "utf8",
+          maxBuffer: 16 * 1024 * 1024,
+          env: compilerEnvironment,
+        },
+        (error, stdout, stderr) => {
+          if (!error) {
+            resolveBuild();
+          } else if (typeof error.code === "number") {
+            rejectBuild(new Error(`${operation} (exit ${error.code}):\n${stdout}\n${stderr}`));
+          } else {
+            rejectBuild(error);
+          }
+        },
+      );
+    });
+  }
+
   for (const packageName of packageNames) {
     const packagePath = join(repoPath, "packages", packageName);
     const packageSources = new Set(
@@ -431,71 +455,47 @@ export async function buildCoverageWorkerGraph(options: {
     const instrumentedDeclarationDirectory = join(buildDirectory, "instrumented-declarations");
     const strictEmit = packageName !== "hesperia" && packageName !== "language-server";
 
-    if (strictEmit) {
-      mkdirSync(instrumentedDeclarationDirectory, { recursive: true });
-
-      const compiler = spawnSync(
-        process.execPath,
-        [
-          "x",
-          "tsc",
-          "-p",
-          configPath,
-          "--pretty",
-          "false",
-          "--declaration",
-          "--declarationDir",
-          instrumentedDeclarationDirectory,
-        ],
-        {
-          cwd: repoPath,
-          encoding: "utf8",
-          maxBuffer: 16 * 1024 * 1024,
-          env: compilerEnvironment,
-        },
-      );
-
-      if (compiler.error) throw compiler.error;
-
-      if (compiler.status !== 0) {
-        throw new Error(
-          `Coverage worker strict declaration and JavaScript emit failed for ${packageName} (exit ${compiler.status}):\n${compiler.stdout}\n${compiler.stderr}`,
-        );
-      }
-    }
-
     const currentDist = join(packagePath, "dist");
     const declarationDirectory = join(buildDirectory, "declarations");
-
     mkdirSync(declarationDirectory, { recursive: true });
 
-    const declarationBuild = spawnSync(
-      process.execPath,
-      [
-        "x",
-        "tsc",
-        "-p",
-        join(packagePath, "tsconfig.build.json"),
-        "--pretty",
-        "false",
-        "--emitDeclarationOnly",
-        "--outDir",
-        declarationDirectory,
-      ],
-      {
-        cwd: repoPath,
-        encoding: "utf8",
-        maxBuffer: 16 * 1024 * 1024,
-        env: compilerEnvironment,
-      },
+    const builds: Promise<void>[] = [];
+
+    if (strictEmit) {
+      mkdirSync(instrumentedDeclarationDirectory, { recursive: true });
+      builds.push(
+        compile(
+          [
+            "-p",
+            configPath,
+            "--pretty",
+            "false",
+            "--declaration",
+            "--declarationDir",
+            instrumentedDeclarationDirectory,
+          ],
+          `Coverage worker strict declaration and JavaScript emit failed for ${packageName}`,
+        ),
+      );
+    }
+
+    builds.push(
+      compile(
+        [
+          "-p",
+          join(packagePath, "tsconfig.build.json"),
+          "--pretty",
+          "false",
+          "--emitDeclarationOnly",
+          "--outDir",
+          declarationDirectory,
+        ],
+        `Authored declaration verification failed for ${packageName}`,
+      ),
     );
 
-    if (declarationBuild.error) throw declarationBuild.error;
-
-    if (declarationBuild.status !== 0) {
-      throw new Error(
-        `Authored declaration verification failed for ${packageName} (exit ${declarationBuild.status}):\n${declarationBuild.stdout}\n${declarationBuild.stderr}`,
-      );
+    for (const build of await Promise.allSettled(builds)) {
+      if (build.status === "rejected") throw build.reason;
     }
 
     const currentDeclarations = filesBelow(currentDist, ".d.ts");
