@@ -296,3 +296,45 @@ test("each checking project keeps the dependency bytes captured for its own revi
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("keeps toolchain bytes without publishing them as project dependencies", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-checking-inputs-"));
+  const standard = join(root, "node_modules/typescript/lib/lib.dom.d.ts");
+  const native = join(root, "node_modules/@typescript/typescript-linux-x64/lib/lib.es5.d.ts");
+  const adapter = join(root, "node_modules/typescript-adapter/api.d.ts");
+  const other = join(root, "node_modules/@typescript/helpers/api.d.ts");
+
+  try {
+    await mkdir(join(root, "node_modules/typescript/lib"), { recursive: true });
+
+    await writeFile(standard, "");
+
+    const snapshot = new CheckingInputSnapshot(new Map());
+
+    expect(snapshot.fileExists(standard)).toBe(true);
+
+    snapshot.capture(adapter, "export type A = 1;");
+    snapshot.capture(native, "export type Internal = 2;");
+
+    const first = snapshot.captured;
+
+    await writeFile(standard, "export type Later = 3;");
+
+    snapshot.capture(native, "replacement");
+    snapshot.capture(other, "");
+    snapshot.capture(adapter, "later");
+
+    expect(snapshot.readFile(standard)).toBe("");
+    expect(snapshot.readFile(native)).toBe("export type Internal = 2;");
+    expect(snapshot.readFile(other)).toBe("");
+    expect(first.map((item) => item.filename)).toStrictEqual([adapter]);
+    expect(snapshot.captured.map((item) => [item.filename, item.source])).toStrictEqual([
+      [adapter, "export type A = 1;"],
+      [other, ""],
+    ]);
+    expect(Object.isFrozen(first)).toBe(true);
+    expect(Object.isFrozen(first[0])).toBe(true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

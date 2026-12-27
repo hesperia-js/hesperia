@@ -24,7 +24,8 @@ export class CheckingInputSnapshot {
   readonly #virtualPathByIdentity = new Map<string, string>();
   readonly #indexedVirtualPaths = new Set<string>();
   readonly #identities = new Map<string, string>();
-  readonly #captured = new Map<string, CapturedCheckingInput>();
+  readonly #captured = new Map<string, string>();
+  readonly #inputs: CapturedCheckingInput[] = [];
   readonly #missing = new Set<string>();
   #indexedVirtualSize = 0;
 
@@ -40,7 +41,10 @@ export class CheckingInputSnapshot {
 
     if (this.#captured.has(key) || this.#missing.has(key)) return;
 
-    this.#captured.set(key, Object.freeze({ filename: canonical, source, digest: digest(source) }));
+    this.#captured.set(key, source);
+
+    if (isCheckingInput(canonical))
+      this.#inputs.push(Object.freeze({ filename: canonical, source, digest: digest(source) }));
   }
 
   /** Read one virtual or disk file without allowing a later disk reread. */
@@ -58,7 +62,7 @@ export class CheckingInputSnapshot {
 
     const captured = this.#captured.get(key);
 
-    if (captured) return captured.source;
+    if (captured !== undefined) return captured;
 
     if (this.#missing.has(key)) return null;
 
@@ -105,9 +109,7 @@ export class CheckingInputSnapshot {
 
   /** Project and dependency inputs in first-read order; pinned TypeScript toolchain files are omitted. */
   get captured(): readonly CapturedCheckingInput[] {
-    return Object.freeze(
-      [...this.#captured.values()].filter((input) => isCheckingInput(input.filename)),
-    );
+    return Object.freeze(this.#inputs.slice());
   }
 
   #identity(filename: string): PathIdentity {
