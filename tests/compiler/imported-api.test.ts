@@ -1538,6 +1538,61 @@ test("Eden path matches keep current parameter values and reject lookalike prope
   }
 });
 
+test("fixed Eden paths distinguish separate properties and captures from joined lookalikes", async () => {
+  const { bindImported, defineComponent } = await import("hesperia/runtime");
+  const { createElysiaHttpApi } = await import("../../packages/elysia/src/http-adapter.ts");
+  const window = new Window({ url: "https://example.test/" });
+  const requests: string[] = [];
+  const client = {
+    api: ({ id }: { id: string }) => ({
+      "~path": "/api/" + id,
+      teams: {
+        members: {
+          get: async () => {
+            requests.push(id);
+
+            return { data: id, error: null };
+          },
+        },
+      },
+    }),
+  };
+  const facts = [{ method: "get", path: "//api//:id/teams/members/" }];
+  const imported = createElysiaHttpApi(client, facts);
+
+  facts[0]!.path = "/other";
+
+  let bound!: typeof imported;
+  const probe = defineComponent<Record<string, never>>((owner) => {
+    bound = bindImported(owner, imported) as typeof imported;
+
+    return "ready";
+  });
+  const mounted = mount(window.document.body as unknown as Element, probe, {});
+
+  try {
+    await mounted.settled();
+
+    const north = bound.api({ id: "north" });
+
+    expect(await north.teams.members.get().ready).toBe("north");
+
+    const joined = Reflect.get(north, "teams/members");
+    const literal = Reflect.get(bound.api, ":id");
+
+    expect(() => joined.get({ id: "bad" })).toThrow("Eden path parameters do not match a route");
+    expect(() => literal.teams.members.get({ id: "bad" })).toThrow(
+      "Eden path parameters do not match a route",
+    );
+    expect(await bound.api({ id: "south" }).teams.members.get().ready).toBe("south");
+    expect(requests).toStrictEqual(["north", "south"]);
+  } finally {
+    mounted.dispose();
+
+    window.close();
+  }
+});
+
 test("public Elysia configuration rejects Eden-reserved subscribe routes", async () => {
   const cases = [
     {

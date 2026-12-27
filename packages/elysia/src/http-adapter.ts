@@ -178,6 +178,8 @@ type EmptyToVoid<Value> = keyof Value extends never ? void : Value;
 
 interface FacadeLookup {
   readonly methods: Set<string>;
+  readonly optionalRoutes: RouteEntry[];
+  readonly byRoute: Map<string, RouteEntry>;
   readonly routes: Map<string, RouteEntry>;
   readonly parameters: Map<string, readonly string[]>;
 }
@@ -290,7 +292,7 @@ function checkedRouteEffects(
   routes: readonly RouteEntry[],
   facts: readonly AppEffectFact[],
 ): ReadonlyMap<string, readonly { readonly fact: AppEffectFact; readonly target: RouteEntry }[]> {
-  const byRoute = new Map(routes.map((route) => [routeKey(route.path, route.method), route]));
+  const byRoute = routes[0]?.lookup.byRoute ?? new Map<string, RouteEntry>();
   const effects = new Map<
     string,
     { readonly fact: AppEffectFact; readonly target: RouteEntry }[]
@@ -361,8 +363,13 @@ function selectedEffectInvocation(route: RouteEntry, value: unknown): RouteInvoc
 }
 
 function makeRouteEntries(routeFacts: readonly AppRouteFact[]): readonly RouteEntry[] {
-  const seen = new Set<string>();
-  const lookup: FacadeLookup = { methods: new Set(), routes: new Map(), parameters: new Map() };
+  const lookup: FacadeLookup = {
+    methods: new Set(),
+    optionalRoutes: [],
+    byRoute: new Map(),
+    routes: new Map(),
+    parameters: new Map(),
+  };
 
   return routeFacts.map((fact, index) => {
     const method = fact.method.toUpperCase();
@@ -375,14 +382,18 @@ function makeRouteEntries(routeFacts: readonly AppRouteFact[]): readonly RouteEn
 
     const key = routeKey(path, method);
 
-    if (seen.has(key))
+    if (lookup.byRoute.has(key))
       throw new TypeError(`Duplicate Elysia route metadata for ${method} ${path}.`);
 
-    seen.add(key);
+    const route = Object.freeze({ lookup, method, path, operation: `route${index}` });
+
+    lookup.byRoute.set(key, route);
 
     lookup.methods.add(method);
 
-    return Object.freeze({ lookup, method, path, operation: `route${index}` });
+    if (path.includes("?")) lookup.optionalRoutes.push(route);
+
+    return route;
   });
 }
 
@@ -703,7 +714,20 @@ function findRouteForFacade(
 
   if (known) return known;
 
-  const matches = routes.filter(
+  let candidates = routes;
+
+  // Only optional parameters can change the path's spelling. Keep those
+  // routes for ambiguity checks and validate segment boundaries on exact hits.
+  if (lookup.optionalRoutes.length < routes.length) {
+    const exact = lookup.byRoute.get(routeKey(pathFromSegments(pathSegments), upper));
+
+    candidates =
+      exact && !exact.path.includes("?")
+        ? [exact, ...lookup.optionalRoutes]
+        : lookup.optionalRoutes;
+  }
+
+  const matches = candidates.filter(
     (route) => route.method === upper && routePathMatches(route.path, pathSegments, captures),
   );
 
