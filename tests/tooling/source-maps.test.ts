@@ -6,7 +6,7 @@ import { originalPositionFor, TraceMap, type SourceMapInput } from "@jridgewell/
 import { prepareBuild } from "../../packages/tooling/src/project.ts";
 import { identityMappings, pluginSourceMap } from "./plugin-source-map-fixture.ts";
 
-test("browser bundle maps authored TSX and imported HTML after CRLF and Unicode", async () => {
+test.concurrent("browser bundle maps authored TSX and imported HTML after CRLF and Unicode", async () => {
   const parent = resolve(import.meta.dir, "../../.hesperia");
 
   await mkdir(parent, { recursive: true });
@@ -118,7 +118,7 @@ test("browser bundle maps authored TSX and imported HTML after CRLF and Unicode"
   }
 });
 
-test("final browser maps preserve plugin source identities, source roots, and captured content", async () => {
+test.concurrent("final browser maps preserve plugin source identities, source roots, and captured content", async () => {
   const parent = resolve(import.meta.dir, "../../.hesperia");
 
   await mkdir(parent, { recursive: true });
