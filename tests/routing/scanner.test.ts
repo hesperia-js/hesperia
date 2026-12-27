@@ -202,6 +202,64 @@ test("required rest precedes optional rest and both support static suffixes", as
   ).toStrictEqual({});
 });
 
+test("rest captures backtrack across repeated literals and keep the greediest fallback prefix", () => {
+  const root = resolve("routes");
+  const manifest = scanRouteFiles(root, [
+    resolve(root, "files/[...parts]/edit/[id]/+page.tsx"),
+    resolve(root, "files/[[...parts]]/edit/+not-found.tsx"),
+  ]);
+  const page = matchRoute(manifest, new URL("https://example.test/files/a%2Fb/edit/edit"))!;
+
+  expect(page.params).toStrictEqual({ parts: ["a/b"], id: "edit" });
+
+  expect(Object.isFrozen(page.params.parts)).toBe(true);
+
+  const fallback = matchNotFound(
+    manifest,
+    new URL("https://example.test/files/a%2Fb/edit/edit/extra/tail"),
+  )!;
+
+  expect(fallback.params).toStrictEqual({ parts: ["a/b", "edit"] });
+
+  expect(Object.isFrozen(fallback.params.parts)).toBe(true);
+
+  expect(matchNotFound(manifest, new URL("https://example.test/files/edit"))!.params).toStrictEqual(
+    {},
+  );
+
+  expect(matchNotFound(manifest, new URL("https://example.test/files/archive"))).toBeNull();
+});
+
+test("rest captures reserve the required page suffix across optional segments", () => {
+  const root = resolve("routes");
+  const manifest = scanRouteFiles(root, [
+    resolve(root, "reports/[...parts]/[[period]]/show/[id]/+page.tsx"),
+    resolve(root, "reports/[...parts]/[[period]]/show/[id]/+not-found.tsx"),
+    resolve(root, "logs/[[...parts]]/by/[[day]]/show/[id]/+page.tsx"),
+  ]);
+  const page = new URL("https://example.test/reports/team%2Fone/2026/%73how/42");
+
+  expect(matchRoute(manifest, page)!.params).toStrictEqual({
+    parts: ["team/one", "2026"],
+    id: "42",
+  });
+
+  const extra = new URL(page.href + "/extra");
+
+  expect(matchRoute(manifest, extra)).toBeNull();
+  expect(matchNotFound(manifest, extra)!.params).toStrictEqual({
+    parts: ["team/one", "2026"],
+    id: "42",
+  });
+  expect(matchRoute(manifest, new URL("https://example.test/reports/show/42"))).toBeNull();
+  expect(
+    matchRoute(manifest, new URL("https://example.test/logs/by/show/3"))!.params,
+  ).toStrictEqual({ id: "3" });
+  expect(
+    matchRoute(manifest, new URL("https://example.test/logs/a/by/mon/show/3"))!.params,
+  ).toStrictEqual({ parts: ["a"], day: "mon", id: "3" });
+});
+
 test("repeated parameter names, invalid segments, and paths outside the source root fail closed", async () => {
   const root = await files(["users/[id]/posts/[id]/+page.tsx"]);
 

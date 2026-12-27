@@ -89,8 +89,25 @@ function matchSegments(
 
   if (segment.kind === "rest" || segment.kind === "optional-rest") {
     const allowEmpty = segment.kind === "optional-rest";
+    const next = pattern[pi + 1];
+    let maxEnd = path.length;
 
-    for (let end = path.length; end >= ui + (allowEmpty ? 0 : 1); end--) {
+    // Pages must consume the whole path. Only a fixed-width suffix can be checked from the end.
+    if (!prefix) {
+      for (let index = pattern.length - 1; index > pi; index--) {
+        const suffix = pattern[index]!;
+
+        if (suffix.kind !== "static" && suffix.kind !== "param") break;
+
+        maxEnd--;
+
+        if (maxEnd < ui || (suffix.kind === "static" && suffix.value !== path[maxEnd])) return null;
+      }
+    }
+
+    for (let end = maxEnd; end >= ui + (allowEmpty ? 0 : 1); end--) {
+      if (next?.kind === "static" && next.value !== path[end]) continue;
+
       const captured = path.slice(ui, end);
       const result = matchSegments(
         pattern,
