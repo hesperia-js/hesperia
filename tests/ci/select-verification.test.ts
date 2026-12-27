@@ -16,7 +16,7 @@ async function put(repo: string, path: string, content: string): Promise<void> {
   await writeFile(join(repo, path), content);
 }
 
-function commit(repo: string): string {
+function commitFiles(repo: string): void {
   git(repo, "add", "--all");
   git(
     repo,
@@ -31,6 +31,15 @@ function commit(repo: string): string {
     "-m",
     "fixture revision",
   );
+}
+
+function commitAndSelect(repo: string) {
+  commitFiles(repo);
+  return selectVerification({ repoPath: repo, base: "HEAD^", head: "HEAD" });
+}
+
+function commit(repo: string): string {
+  commitFiles(repo);
   return git(repo, "rev-parse", "HEAD");
 }
 
@@ -60,9 +69,9 @@ test("product impact selects owner and static dependent roots without unrelated 
       'export { value } from "../../packages/hesperia/src/data/feed.ts";',
     );
     await put(repo, "tests/hosting/unrelated.test.ts", "export const unrelated = true;");
-    const base = commit(repo);
+    commitFiles(repo);
     await put(repo, path, "export const value = 2;");
-    const result = selectVerification({ repoPath: repo, base, head: commit(repo) });
+    const result = commitAndSelect(repo);
 
     expect(result.full).toBe(false);
     expect(result.roots).toStrictEqual(["data", "tooling"]);
@@ -110,9 +119,9 @@ test("distributed documentation selects package consumers without coverage", asy
   await withRepo(async (repo) => {
     const path = "packages/tooling/docs/project-configuration.md";
     await put(repo, path, "Before");
-    const base = commit(repo);
+    commitFiles(repo);
     await put(repo, path, "After");
-    const result = selectVerification({ repoPath: repo, base, head: commit(repo) });
+    const result = commitAndSelect(repo);
 
     expect(result.full).toBe(false);
     expect(result.roots).toStrictEqual([]);
@@ -150,9 +159,9 @@ test("unchanged staged fixture inputs retain their compiler consumers on product
       "tests/tooling/fixtures/applications/staged/app.tsx",
       'export { generated } from "./created-by-test.ts";',
     );
-    const base = commit(repo);
+    commitFiles(repo);
     await put(repo, path, "export const value = 2;");
-    const result = selectVerification({ repoPath: repo, base, head: commit(repo) });
+    const result = commitAndSelect(repo);
 
     expect(result.full).toBe(false);
     expect(result.roots).toStrictEqual(["data", "tooling"]);
@@ -168,10 +177,10 @@ test("removed imports and deleted sources retain their base-side test consumers"
       "tests/tooling/removed.test.ts",
       'export { value } from "../../packages/hesperia/src/runtime/removed.ts";',
     );
-    const base = commit(repo);
+    commitFiles(repo);
     await rm(join(repo, path));
     await put(repo, "tests/tooling/removed.test.ts", "export const value = 2;");
-    const result = selectVerification({ repoPath: repo, base, head: commit(repo) });
+    const result = commitAndSelect(repo);
 
     expect(result.full).toBe(false);
     expect(result.roots).toStrictEqual(["runtime", "tooling"]);
@@ -186,9 +195,9 @@ test("removed imports and deleted sources retain their base-side test consumers"
 test("new unimported source files retain their subsystem owner", async () => {
   await withRepo(async (repo) => {
     await put(repo, "README.md", "Fixture");
-    const base = commit(repo);
+    commitFiles(repo);
     await put(repo, "packages/hesperia/src/runtime/new.ts", "export const value = 1;");
-    const result = selectVerification({ repoPath: repo, base, head: commit(repo) });
+    const result = commitAndSelect(repo);
 
     expect(result.full).toBe(false);
     expect(result.roots).toStrictEqual(["runtime"]);
@@ -210,9 +219,9 @@ test.each([
 ])("shared support, policy and unknown changes stay full: %s", async (path) => {
   await withRepo(async (repo) => {
     await put(repo, path, path.endsWith(".json") ? "{}" : "before");
-    const base = commit(repo);
+    commitFiles(repo);
     await put(repo, path, path.endsWith(".json") ? '{"changed":true}' : "after");
-    const result = selectVerification({ repoPath: repo, base, head: commit(repo) });
+    const result = commitAndSelect(repo);
 
     expect(result.full).toBe(true);
     expect(result.roots).toHaveLength(8);
@@ -243,9 +252,9 @@ test.each(['export { value } from "./missing.ts";', "export const = ;"])(
       const path = "packages/hesperia/src/data/feed.ts";
       await put(repo, path, "export const value = 1;");
       await put(repo, "tests/tooling/invalid.test.ts", source);
-      const base = commit(repo);
+      commitFiles(repo);
       await put(repo, path, "export const value = 2;");
-      const result = selectVerification({ repoPath: repo, base, head: commit(repo) });
+      const result = commitAndSelect(repo);
 
       expect(result.full).toBe(true);
       expect(
@@ -265,9 +274,9 @@ test.each([
     const path = "packages/hesperia/src/data/feed.ts";
     await put(repo, path, "export const value = 1;");
     await put(repo, fixture, 'export { value } from "./missing.ts";');
-    const base = commit(repo);
+    commitFiles(repo);
     await put(repo, path, "export const value = 2;");
-    const result = selectVerification({ repoPath: repo, base, head: commit(repo) });
+    const result = commitAndSelect(repo);
 
     expect(result.full).toBe(true);
     expect(
