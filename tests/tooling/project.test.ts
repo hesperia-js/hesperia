@@ -41,6 +41,38 @@ afterEach(async () => {
 });
 
 describe("project commands", () => {
+  test("reads ordered sources across directories before following external imports", async () => {
+    const root = await temporaryProject(false);
+    const sources = Array.from({ length: 20 }, (_, index) => `src/file${index + 10}.ts`);
+
+    await mkdir(join(root, "src/nested"), { recursive: true });
+    await writeFile(join(root, "app.tsx"), 'import "./outside";');
+    await writeFile(join(root, "app.config.ts"), "export default {};");
+    await writeFile(join(root, "outside.ts"), "export const value = 1;");
+    await writeFile(join(root, "src/ignored.css"), "");
+    await writeFile(join(root, "src/nested/child.mts"), "export {};");
+    await writeFile(join(root, "src/trailing.tsx"), 'import "../outside";');
+
+    for (const path of sources) await writeFile(join(root, path), `export default "${path}";`);
+
+    const snapshot = await readProject(root);
+
+    expect([...snapshot.keys()]).toStrictEqual(
+      [
+        "app.tsx",
+        "app.config.ts",
+        ...sources,
+        "src/nested/child.mts",
+        "src/trailing.tsx",
+        "outside.ts",
+      ].map((path) => join(root, path)),
+    );
+
+    for (const path of sources) {
+      expect(snapshot.get(join(root, path))).toBe(`export default "${path}";`);
+    }
+  });
+
   test("checks imported modules outside src in the same source snapshot", async () => {
     const root = await temporaryProject();
 

@@ -138,16 +138,39 @@ export async function readProject(root: string): Promise<ReadonlyMap<string, str
     }
   }
 
+  async function readBatch(paths: string[]): Promise<void> {
+    if (paths.length === 0) return;
+
+    const results = await Promise.allSettled(paths.map((path) => readFile(path, "utf8")));
+
+    for (const [index, result] of results.entries()) {
+      if (result.status === "rejected") throw result.reason;
+
+      files.set(paths[index]!, result.value);
+    }
+
+    paths.length = 0;
+  }
+
   async function visit(directory: string): Promise<void> {
+    const pending: string[] = [];
+
     for (const entry of (await readdir(directory, { withFileTypes: true })).sort((a, b) =>
       a.name.localeCompare(b.name),
     )) {
       const filename = join(directory, entry.name);
 
-      if (entry.isDirectory()) await visit(filename);
-      else if (entry.isFile() && /\.(?:ts|tsx|mts)$/.test(entry.name))
-        files.set(filename, await readFile(filename, "utf8"));
+      if (entry.isDirectory()) {
+        await readBatch(pending);
+        await visit(filename);
+      } else if (entry.isFile() && /\.(?:ts|tsx|mts)$/.test(entry.name)) {
+        pending.push(filename);
+
+        if (pending.length === 16) await readBatch(pending);
+      }
     }
+
+    await readBatch(pending);
   }
 
   await visit(resolve(root, "src"));
