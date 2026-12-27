@@ -205,11 +205,9 @@ test("packed packages serve a custom backend data flow in all three browser engi
       return stdout;
     }
 
-    await runTypeScript("--noEmit", "--project", "tsconfig.consumer.json");
-
     const files = await runTypeScript(
       "--noEmit",
-      "--listFilesOnly",
+      "--listFiles",
       "--project",
       "tsconfig.consumer.json",
     );
