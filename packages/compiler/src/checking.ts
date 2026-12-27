@@ -318,18 +318,18 @@ async function createCheckingSession(
   }
 
   const virtualDirectories = new Set<string>();
+  const checkedDirectories = new Set<string>();
 
   for (const filename of files.keys()) {
     let directory = dirname(filename);
 
-    while (!existsSync(directory) && !virtualDirectories.has(normalize(directory))) {
+    while (!checkedDirectories.has(directory)) {
+      checkedDirectories.add(directory);
+
+      if (existsSync(directory)) break;
+
       virtualDirectories.add(normalize(directory));
-
-      const parent = dirname(directory);
-
-      if (parent === directory) break;
-
-      directory = parent;
+      directory = dirname(directory);
     }
   }
 

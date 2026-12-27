@@ -132,7 +132,12 @@ test("checking respects project aliases, ambient declarations and strictness opt
         source:
           'import { value } from "@app/value"; import type { Component } from "runtime-alias"; const optional: string = null; export const app = <input value={value + appSuffix} />;',
       },
-      { filename: "src/value.ts", source: 'export const value: string = "hello";' },
+      { filename: "src/value.ts", source: 'export { value } from "./virtual/nested/both";' },
+      {
+        filename: "src/virtual/nested/both.ts",
+        source: 'import { text } from "./text"; export const value: string = text;',
+      },
+      { filename: "src/virtual/nested/text.ts", source: 'export const text = "hello";' },
     ],
     {
       additionalFiles: [
