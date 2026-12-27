@@ -77,6 +77,7 @@ runs:
         sudo apt-get install --yes python3 xvfb strace
         code_deb="$RUNNER_TEMP/code_${CODE_VERSION}_amd64.deb"
         curl --fail --silent --show-error --location \
+          --retry 3 --retry-all-errors --remove-on-error \
           --output "$code_deb" \
           "$CODE_URL"
         printf '%s  %s\n' "$CODE_SHA256" "$code_deb" | sha256sum --check
