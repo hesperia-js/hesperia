@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { openCheckingProject } from "../../packages/compiler/src/checking.ts";
+import { analyzeModule } from "../../packages/compiler/src/compilation.ts";
 import { compile } from "../../packages/compiler/src/index.ts";
 
 const eventSourceResolution = {
@@ -117,7 +118,7 @@ export function App() { return <button on:click={[save, alias]} />; }`;
   expect(result.diagnostics.filter((item) => item.code === "HES-EVENT-OPTIONS")).toStrictEqual([]);
 });
 
-test("native loop assignment targets invalidate event options and descriptors", async () => {
+test("native loop assignment targets invalidate event options and descriptors", () => {
   const cases = [
     {
       body: "const options = { once: true }; for (options.once of [false]) {} return <button on:click={[save, options]} />;",
@@ -143,8 +144,9 @@ test("native loop assignment targets invalidate event options and descriptors", 
 
   for (const item of cases) {
     const source = `function save() {} export function App() { ${item.body} }`;
-    const diagnostics = (await compile(source, { filename: "native-event-loop-target.tsx" }))
-      .diagnostics;
+    const { diagnostics } = analyzeModule(source, {
+      filename: "native-event-loop-target.tsx",
+    }).result;
 
     expect(
       diagnostics.some(
@@ -193,7 +195,7 @@ export function App() { return <button on:click={helper(save)} />; }`;
 
 test(
   "event descriptors reject dynamic, spread, unsupported, and mutated option data at authored spans",
-  async () => {
+  () => {
     const cases: readonly {
       readonly source: string;
       readonly spanText: string;
@@ -242,7 +244,9 @@ test(
     ];
 
     for (const item of cases) {
-      const result = await compile(item.source, { filename: "native-event-invalid-options.tsx" });
+      const result = analyzeModule(item.source, {
+        filename: "native-event-invalid-options.tsx",
+      }).result;
       const diagnostics = result.diagnostics.filter(
         (diagnostic) => diagnostic.code === "HES-EVENT-OPTIONS",
       );
@@ -464,7 +468,7 @@ test("recognized descriptor aliases cannot be mutated or hidden in mutable conta
     const source = `import { once } from "hesperia/events";
 function save(event: MouseEvent) { void event.type; }
 export function App() { ${body} }`;
-    const result = await compile(source, { filename: "native-event-alias-escape.tsx" });
+    const result = analyzeModule(source, { filename: "native-event-alias-escape.tsx" }).result;
 
     expect(result.diagnostics.some((diagnostic) => diagnostic.code === "HES-EVENT-OPTIONS")).toBe(
       true,
