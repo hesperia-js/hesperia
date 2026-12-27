@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -14,11 +14,20 @@ import { previewProject } from "../../packages/tooling/src/server.ts";
 import { startProcessDiagnostics } from "./fixtures/drivers/process-diagnostics.mjs";
 import { captureDriverStderr, observePreviewServer } from "./server-diagnostics.ts";
 
-const temporaryRoots: string[] = [];
+async function routeProject(prefix: string) {
+  const parent = resolve(import.meta.dir, "../../.hesperia");
 
-afterEach(async () => {
-  for (const root of temporaryRoots.splice(0)) await rm(root, { recursive: true, force: true });
-});
+  await mkdir(parent, { recursive: true });
+
+  const root = await mkdtemp(join(parent, prefix));
+
+  return {
+    root,
+    async [Symbol.asyncDispose]() {
+      await rm(root, { recursive: true, force: true });
+    },
+  };
+}
 
 function capturedAssetPath(root: string, assetDirectory: string, assetURL: string): string {
   const prefix = "/assets/";
@@ -117,14 +126,9 @@ test("the generated route table preserves scanner ancestry and lazy role default
   expect(source.code).not.toContain("+route.ts");
 });
 
-test("a written route table imports from its record-listed asset capture", async () => {
-  const parent = resolve(import.meta.dir, "../../.hesperia");
-
-  await mkdir(parent, { recursive: true });
-
-  const root = await mkdtemp(join(parent, "route-table-capture-"));
-
-  temporaryRoots.push(root);
+test.concurrent("a written route table imports from its record-listed asset capture", async () => {
+  await using project = await routeProject("route-table-capture-");
+  const { root } = project;
 
   await mkdir(join(root, "src/routes"), { recursive: true });
 
@@ -155,18 +159,13 @@ test("a written route table imports from its record-listed asset capture", async
   expect(module.default).toBeDefined();
 });
 
-test("a real split build leaves the route page cold and mounts it through the built entry runtime", async () => {
+test.concurrent("a real split build leaves the route page cold and mounts it through the built entry runtime", async () => {
   const marker = globalThis as { routePageLoaded?: boolean };
   const previousMarker = marker.routePageLoaded;
 
   try {
-    const parent = resolve(import.meta.dir, "../../.hesperia");
-
-    await mkdir(parent, { recursive: true });
-
-    const root = await mkdtemp(join(parent, "route-table-runtime-"));
-
-    temporaryRoots.push(root);
+    await using project = await routeProject("route-table-runtime-");
+    const { root } = project;
 
     await mkdir(join(root, "src/routes"), { recursive: true });
 
