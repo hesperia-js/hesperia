@@ -1,7 +1,26 @@
 import { expect, test } from "bun:test";
 import { resolve } from "node:path";
-import { checkProjectModules } from "../../packages/compiler/src/checking.ts";
+import { checkProjectModules, type VirtualModule } from "../../packages/compiler/src/checking.ts";
 import { compile } from "../../packages/compiler/src/index.ts";
+
+const examples: VirtualModule[] = [];
+let checked: ReturnType<typeof checkProjectModules> | undefined;
+
+function validNativeType(name: string, filename: string, source: string) {
+  const index = examples.length;
+
+  examples.push({ filename, source });
+
+  test(name, async () => {
+    const { modules } = await (checked ??= checkProjectModules(examples));
+
+    expect(modules.map((item) => item.filename)).toStrictEqual(
+      examples.map((item) => item.filename),
+    );
+
+    expect(modules[index]!.diagnostics).toStrictEqual([]);
+  });
+}
 
 test("native bindings reject a mismatched target and accept the declared native type", async () => {
   const source = `import * as client from "hesperia/client";
@@ -23,17 +42,16 @@ export function App() {
   expect(result.diagnostics[0]?.span?.start).toBe(source.lastIndexOf("bind="));
 });
 
-test("native event callbacks retain event-specific properties and receiver types", async () => {
-  const source = `export function App() {
+validNativeType(
+  "native event callbacks retain event-specific properties and receiver types",
+  "native-events.tsx",
+  `export function App() {
   return <button
     on:click={function (event) { console.log(this.disabled, event.clientX); this.focus(); }}
     on:keydown={(event) => console.log(event.key)}
   />;
-}`;
-  const result = await checkProjectModules([{ filename: "native-events.tsx", source }]);
-
-  expect(result.diagnostics).toStrictEqual([]);
-});
+}`,
+);
 
 test("native event callbacks still reject properties absent from that event", async () => {
   const source = `export function App() {
@@ -68,15 +86,13 @@ test("native event checking validates declared handler types and the target rece
   ).toBe(true);
 });
 
-test("custom native events retain the base Event type", async () => {
-  const source = `export function App() {
+validNativeType(
+  "custom native events retain the base Event type",
+  "custom-event.tsx",
+  `export function App() {
   return <div on:custom={(event) => console.log(event.type)} />;
-}`;
-
-  expect(
-    (await checkProjectModules([{ filename: "custom-event.tsx", source }])).diagnostics,
-  ).toStrictEqual([]);
-});
+}`,
+);
 
 test("explicit component type arguments constrain the caller props", async () => {
   const source = `import { type Component } from "hesperia";
@@ -114,8 +130,10 @@ export function App() { return <Child<Missing> value={1} />; }`;
   ).toBe(true);
 });
 
-test("native binding and receiver types follow SVG, MathML and HTML integration contexts", async () => {
-  const source = `import * as client from "hesperia/client";
+validNativeType(
+  "native binding and receiver types follow SVG, MathML and HTML integration contexts",
+  "native-namespaces.tsx",
+  `import * as client from "hesperia/client";
 export function App() {
   const svgLink = client.bind<SVGAElement>();
   const htmlLink = client.bind<HTMLAnchorElement>();
@@ -127,27 +145,23 @@ export function App() {
     </svg>
     <math><mi bind={math} /><mtext><a bind={mathLink} /></mtext></math>
   </div>;
-}`;
+}`,
+);
 
-  expect(
-    (await checkProjectModules([{ filename: "native-namespaces.tsx", source }])).diagnostics,
-  ).toStrictEqual([]);
-});
-
-test("native markup accepts CSS text and scalar SVG attribute values", async () => {
-  const source = `export function App() {
+validNativeType(
+  "native markup accepts CSS text and scalar SVG attribute values",
+  "native-attribute-values.tsx",
+  `export function App() {
   return <div style="color: red"><svg viewBox="0 0 10 10">
     <a href="#target"><circle r={3} cx="5" cy={5} /></a>
   </svg></div>;
-}`;
+}`,
+);
 
-  expect(
-    (await checkProjectModules([{ filename: "native-attribute-values.tsx", source }])).diagnostics,
-  ).toStrictEqual([]);
-});
-
-test("Blob sources are accepted for HTML src, video poster, and native srcset candidates", async () => {
-  const source = `import * as client from "hesperia/client";
+validNativeType(
+  "Blob sources are accepted for HTML src, video poster, and native srcset candidates",
+  "blob-source-types.tsx",
+  `import * as client from "hesperia/client";
 type Candidate = readonly [Blob | string, \`\u0024{number}w\` | \`\u0024{number}x\`];
 export function App() {
   const photo = new Blob(["photo"]);
@@ -159,12 +173,8 @@ export function App() {
     <picture><source srcset={[[photo, "1x"], ["/large.svg", "2x"]]} /><img src={photo} /></picture>
     <video src={source()} poster={source()} />
   </>;
-}`;
-
-  expect(
-    (await checkProjectModules([{ filename: "blob-source-types.tsx", source }])).diagnostics,
-  ).toStrictEqual([]);
-});
+}`,
+);
 
 test("Blob attribute types do not widen script, foreign, or unrelated attributes", async () => {
   const source = `const blob = new Blob(["photo"]);
