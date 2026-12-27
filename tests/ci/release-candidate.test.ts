@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { archiveIntegrity, readReleaseCandidate } from "../../scripts/ci/release-candidate.ts";
-import { suppliedReleaseArchive } from "../package/release-candidate.ts";
+import { packageArchives, suppliedReleaseArchives } from "../package/release-candidate.ts";
 import { prepareReleaseCandidate } from "../../scripts/ci/prepare-release-candidate.ts";
 import { packedFile, packedManifest } from "../../scripts/ci/release-candidate.ts";
 import { verifyReleaseCandidate } from "../../scripts/ci/verify-release-candidate.ts";
@@ -46,7 +46,14 @@ test("package consumers use the supplied bytes and reject changed, missing, or e
     await writeFile(source, JSON.stringify({ name: "hesperia", version: manifest.version }));
 
     process.env.HESPERIA_RELEASE_CANDIDATE_DIR = directory;
-    const supplied = await suppliedReleaseArchive(join(directory, "source"));
+    const root = join(directory, "source");
+    const supplied = (await suppliedReleaseArchives([root]))?.get(root);
+    const noPacking = async () => {
+      throw new Error("unexpected local repack");
+    };
+    expect((await packageArchives(directory, noPacking, { hesperia: root })).hesperia).toBe(
+      archive.replaceAll("\\", "/"),
+    );
 
     expect(supplied).toBe(archive.replaceAll("\\", "/"));
 
@@ -54,15 +61,23 @@ test("package consumers use the supplied bytes and reject changed, missing, or e
 
     await writeFile(archive, "locally rebuilt bytes");
 
-    await expect(suppliedReleaseArchive(join(directory, "source"))).rejects.toThrow("hash differs");
+    await expect(suppliedReleaseArchives([root])).rejects.toThrow("hash differs");
 
+    await expect(packageArchives(directory, noPacking, { hesperia: root })).rejects.toThrow(
+      "hash differs",
+    );
     await writeFile(archive, bytes);
 
+    const other = join(directory, "other");
+    await mkdir(other);
+    await writeFile(
+      join(other, "package.json"),
+      JSON.stringify({ name: "hesperia", version: "0.0.0" }),
+    );
+    await expect(suppliedReleaseArchives([root, other])).rejects.toThrow("version differs");
     await writeFile(source, JSON.stringify({ name: "missing", version: manifest.version }));
 
-    await expect(suppliedReleaseArchive(join(directory, "source"))).rejects.toThrow(
-      "missing missing",
-    );
+    await expect(suppliedReleaseArchives([root])).rejects.toThrow("missing missing");
 
     manifest.packages[0]!.file = "../hesperia.tgz";
 
@@ -72,7 +87,7 @@ test("package consumers use the supplied bytes and reject changed, missing, or e
 
     delete process.env.HESPERIA_RELEASE_CANDIDATE_DIR;
 
-    expect(await suppliedReleaseArchive(join(directory, "source"))).toBeUndefined();
+    expect(await suppliedReleaseArchives([root])).toBeUndefined();
   } finally {
     if (old === undefined) delete process.env.HESPERIA_RELEASE_CANDIDATE_DIR;
     else process.env.HESPERIA_RELEASE_CANDIDATE_DIR = old;
@@ -240,3 +255,52 @@ test("one real packed workspace candidate retains package documentation and noti
     await rm(workspace, { recursive: true, force: true });
   }
 }, 30_000);
+
+test("local package batches isolate tarballs and drain children before reporting the first failure", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "hesperia-pack-"));
+  const old = process.env.HESPERIA_RELEASE_CANDIDATE_DIR;
+  delete process.env.HESPERIA_RELEASE_CANDIDATE_DIR;
+
+  try {
+    const packages = { a: "one", b: "two", c: "three", d: "four" };
+    const locations = new Set<string>();
+    const completed: string[] = [];
+    const run = async (root: string, ...args: string[]) => {
+      const destination = args[3]!;
+      expect(args).toStrictEqual([
+        "pm",
+        "pack",
+        "--destination",
+        destination,
+        "--ignore-scripts",
+        "--quiet",
+      ]);
+      locations.add(destination);
+      await writeFile(join(destination, "example.tgz"), root);
+      completed.push(root);
+      return "";
+    };
+
+    const archives = await packageArchives(directory, run, packages);
+    expect(locations.size).toBe(4);
+    for (const [key, file] of Object.entries(archives)) {
+      expect(await readFile(file, "utf8")).toBe(packages[key as keyof typeof packages]);
+    }
+    expect(Object.keys(archives)).toStrictEqual(Object.keys(packages));
+    completed.length = 0;
+    await expect(
+      packageArchives(
+        directory,
+        async (root, ...args) => {
+          if (root === "one") throw new Error("first pack failed");
+          return run(root, ...args);
+        },
+        packages,
+      ),
+    ).rejects.toThrow("first pack failed");
+    expect(completed.sort()).toStrictEqual(["three", "two"]);
+  } finally {
+    if (old !== undefined) process.env.HESPERIA_RELEASE_CANDIDATE_DIR = old;
+    await rm(directory, { recursive: true, force: true });
+  }
+});

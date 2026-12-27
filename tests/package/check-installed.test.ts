@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { readPinnedAeoliaVersion } from "./package-manifest.ts";
-import { suppliedReleaseArchive } from "./release-candidate.ts";
+import { packageArchives } from "./release-candidate.ts";
 import { createRequire } from "node:module";
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -66,24 +66,6 @@ async function run(cwd: string, ...args: string[]): Promise<string> {
   return result.stdout;
 }
 
-async function pack(workspace: string, root: string): Promise<string> {
-  const supplied = await suppliedReleaseArchive(root);
-
-  if (supplied) return supplied;
-
-  const before = new Set(await readdir(workspace));
-
-  await run(root, "pm", "pack", "--destination", workspace, "--ignore-scripts", "--quiet");
-
-  const [name] = (await readdir(workspace)).filter(
-    (item) => item.endsWith(".tgz") && !before.has(item),
-  );
-
-  if (!name) throw new Error(`Packing ${root} produced no new tarball`);
-
-  return join(workspace, name).replaceAll("\\", "/");
-}
-
 function digest(source: string): string {
   return new Bun.CryptoHasher("sha256").update(source).digest("hex");
 }
@@ -94,17 +76,17 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
   const application = join(workspace, "external app");
 
   try {
-    const tarballs = {
-      hesperia: await pack(workspace, resolve(packageRoot, "packages/hesperia")),
-      compiler: await pack(workspace, resolve(packageRoot, "packages/compiler")),
-      hosting: await pack(workspace, resolve(packageRoot, "packages/hosting")),
-      languageServer: await pack(workspace, resolve(packageRoot, "packages/language-server")),
-      postcss: await pack(workspace, resolve(packageRoot, "packages/postcss")),
-      stylex: await pack(workspace, resolve(packageRoot, "packages/stylex")),
-      tailwind: await pack(workspace, resolve(packageRoot, "packages/tailwind")),
-      tooling: await pack(workspace, resolve(packageRoot, "packages/tooling")),
-      creator: await pack(workspace, resolve(packageRoot, "packages/create-hesperia")),
-    };
+    const tarballs = await packageArchives(workspace, run, {
+      hesperia: resolve(packageRoot, "packages/hesperia"),
+      compiler: resolve(packageRoot, "packages/compiler"),
+      hosting: resolve(packageRoot, "packages/hosting"),
+      languageServer: resolve(packageRoot, "packages/language-server"),
+      postcss: resolve(packageRoot, "packages/postcss"),
+      stylex: resolve(packageRoot, "packages/stylex"),
+      tailwind: resolve(packageRoot, "packages/tailwind"),
+      tooling: resolve(packageRoot, "packages/tooling"),
+      creator: resolve(packageRoot, "packages/create-hesperia"),
+    });
 
     await mkdir(join(application, "src", "routes"), { recursive: true });
 
@@ -298,12 +280,12 @@ test("isolated tooling consumer resolves runtime imports and public project type
   const application = join(workspace, "consumer app");
 
   try {
-    const tarballs = {
-      hesperia: await pack(workspace, resolve(packageRoot, "packages/hesperia")),
-      compiler: await pack(workspace, resolve(packageRoot, "packages/compiler")),
-      hosting: await pack(workspace, resolve(packageRoot, "packages/hosting")),
-      tooling: await pack(workspace, resolve(packageRoot, "packages/tooling")),
-    };
+    const tarballs = await packageArchives(workspace, run, {
+      hesperia: resolve(packageRoot, "packages/hesperia"),
+      compiler: resolve(packageRoot, "packages/compiler"),
+      hosting: resolve(packageRoot, "packages/hosting"),
+      tooling: resolve(packageRoot, "packages/tooling"),
+    });
 
     await mkdir(join(application, "src", "routes"), { recursive: true });
 

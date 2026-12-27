@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { readPinnedAeoliaVersion, writePackageManifest } from "./package-manifest.ts";
-import { suppliedReleaseArchive } from "./release-candidate.ts";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { packageArchives } from "./release-candidate.ts";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { chromium } from "playwright";
@@ -62,24 +62,6 @@ async function readPackedManifest(tarball: string): Promise<PackedManifest> {
   return JSON.parse(await runTar("-xOf", tarball, "package/package.json")) as PackedManifest;
 }
 
-async function pack(workspace: string, root: string): Promise<string> {
-  const supplied = await suppliedReleaseArchive(root);
-
-  if (supplied) return supplied;
-
-  const before = new Set(await readdir(workspace));
-
-  await run(root, "pm", "pack", "--destination", workspace, "--ignore-scripts", "--quiet");
-
-  const [name] = (await readdir(workspace)).filter(
-    (item) => item.endsWith(".tgz") && !before.has(item),
-  );
-
-  if (!name) throw new Error(`Packing ${root} produced no new tarball`);
-
-  return join(workspace, name).replaceAll("\\", "/");
-}
-
 async function waitForServer(process_: ReturnType<typeof Bun.spawn>): Promise<string> {
   const reader = (process_.stdout as ReadableStream<Uint8Array>).getReader();
 
@@ -132,19 +114,16 @@ test("packed PostCSS, Tailwind, and StyleX work in an installed development and 
   try {
     if (!isInside(tempRoot, workspace)) throw new Error(`Unsafe temp workspace path: ${workspace}`);
 
-    const tarballs = {
-      hesperia: await pack(workspace, resolve(packageRoot, "packages/hesperia")),
-      "@hesperia/compiler": await pack(workspace, resolve(packageRoot, "packages/compiler")),
-      "@hesperia/hosting": await pack(workspace, resolve(packageRoot, "packages/hosting")),
-      "@hesperia/tooling": await pack(workspace, resolve(packageRoot, "packages/tooling")),
-      "@hesperia/language-server": await pack(
-        workspace,
-        resolve(packageRoot, "packages/language-server"),
-      ),
-      "@hesperia/postcss": await pack(workspace, resolve(packageRoot, "packages/postcss")),
-      "@hesperia/tailwind": await pack(workspace, resolve(packageRoot, "packages/tailwind")),
-      "@hesperia/stylex": await pack(workspace, resolve(packageRoot, "packages/stylex")),
-    };
+    const tarballs = await packageArchives(workspace, run, {
+      hesperia: resolve(packageRoot, "packages/hesperia"),
+      "@hesperia/compiler": resolve(packageRoot, "packages/compiler"),
+      "@hesperia/hosting": resolve(packageRoot, "packages/hosting"),
+      "@hesperia/tooling": resolve(packageRoot, "packages/tooling"),
+      "@hesperia/language-server": resolve(packageRoot, "packages/language-server"),
+      "@hesperia/postcss": resolve(packageRoot, "packages/postcss"),
+      "@hesperia/tailwind": resolve(packageRoot, "packages/tailwind"),
+      "@hesperia/stylex": resolve(packageRoot, "packages/stylex"),
+    });
 
     const manifests = {
       postcss: await readPackedManifest(tarballs["@hesperia/postcss"]),
