@@ -184,12 +184,13 @@ function readGraph(
   commit: string,
   side: string,
   path: string,
+  source?: string,
 ): {
   readonly graph: SourceGraph;
   readonly reason?: string;
 } {
   try {
-    const value = readRevisionFile(repoPath, commit, path);
+    const value = source ?? readRevisionFile(repoPath, commit, path);
     return { graph: parseGraph(value, `Dependency graph ${side} (${path})`) };
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
@@ -238,10 +239,15 @@ function sourceFilePath(path: string): boolean {
   return SOURCE_FILE.test(path);
 }
 
-function parseGitTree(repoPath: string, commit: string): SourceSnapshot {
+function parseGitTree(
+  repoPath: string,
+  commit: string,
+  graphPath?: string,
+): { snapshot: SourceSnapshot; graphSource: string | undefined } {
   const tree = runGitBytes(repoPath, ["ls-tree", "-r", "-z", "--full-tree", commit]);
   const paths = new Set<string>();
   const objectByPath = new Map<string, string>();
+  let graphObject: string | undefined;
   let offset = 0;
 
   while (offset < tree.byteLength) {
@@ -249,7 +255,8 @@ function parseGitTree(repoPath: string, commit: string): SourceSnapshot {
 
     if (end < 0) break;
 
-    const record = tree.subarray(offset, end).toString("utf8");
+    const entry = tree.subarray(offset, end);
+    const record = entry.toString("utf8");
     offset = end + 1;
     const tab = record.indexOf("\t");
 
@@ -264,6 +271,10 @@ function parseGitTree(repoPath: string, commit: string): SourceSnapshot {
 
     if (sourceFilePath(path) || path.endsWith(".json")) {
       objectByPath.set(path, objectId);
+
+      if (path === graphPath && entry.subarray(tab + 1).equals(Buffer.from(path))) {
+        graphObject = objectId;
+      }
     }
   }
 
@@ -286,7 +297,10 @@ function parseGitTree(repoPath: string, commit: string): SourceSnapshot {
     }
   }
 
-  return { paths, sourceFiles, packageJsons, jsonFiles, issues: [] };
+  return {
+    snapshot: { paths, sourceFiles, packageJsons, jsonFiles, issues: [] },
+    graphSource: graphObject === undefined ? undefined : contents.get(graphObject),
+  };
 }
 
 function readGitObjects(
@@ -1513,7 +1527,7 @@ export function readSourceImpact(options: {
   const changedPaths = parseNameStatus(
     runGit(repoPath, ["diff", "--name-status", "-z", "--no-renames", base, head, "--"]),
   );
-  const baseSnapshot = parseGitTree(repoPath, base);
+  const { snapshot: baseSnapshot, graphSource } = parseGitTree(repoPath, base, options.graphPath);
   const headSnapshot = readWorkspaceSnapshot(repoPath);
   const baseSource = safeAcquireSourceGraph(() => acquireSourceGraph(baseSnapshot, "base"), "base");
   const headSource = safeAcquireSourceGraph(
@@ -1521,7 +1535,7 @@ export function readSourceImpact(options: {
     "workspace head",
   );
   const baseSupplement = options.graphPath
-    ? readGraph(repoPath, base, "base", options.graphPath)
+    ? readGraph(repoPath, base, "base", options.graphPath, graphSource)
     : undefined;
   const headSupplement = options.graphPath
     ? readGraph(repoPath, head, "head", options.graphPath)
