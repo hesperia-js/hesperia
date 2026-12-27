@@ -142,7 +142,7 @@ jobs:
           include-hidden-files: true
           retention-days: 14
   source-quality:
-    name: "Selected behavior (${{ matrix.platform }})"
+    name: "Selected behavior (${{ matrix.platform }}, ${{ matrix.suite }})"
     needs: checks
     if: "needs.checks.outputs.behavior == 'true' && needs.checks.outputs.full == 'false'"
     runs-on: ${{ matrix.platform }}
@@ -153,6 +153,8 @@ jobs:
         platform:
           - ubuntu-24.04
           - windows-2025
+        suite: >-
+          ${{ fromJSON(needs.checks.outputs.compiler == 'true' && needs.checks.outputs.tooling == 'true' && '["other","tooling"]' || '["all"]') }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -169,34 +171,34 @@ jobs:
         if: "runner.os == 'Windows'"
         run: "node node_modules/playwright/cli.js install chromium firefox webkit"
       - name: "Test compiler"
-        if: "needs.checks.outputs.full == 'false' && needs.checks.outputs.compiler == 'true'"
+        if: "needs.checks.outputs.full == 'false' && needs.checks.outputs.compiler == 'true' && matrix.suite != 'tooling'"
         run: "bun test --timeout=45000 tests/compiler"
       - name: "Test runtime"
-        if: "needs.checks.outputs.full == 'false' && needs.checks.outputs.runtime == 'true'"
+        if: "needs.checks.outputs.full == 'false' && needs.checks.outputs.runtime == 'true' && matrix.suite != 'tooling'"
         run: "bun test --timeout=45000 tests/runtime"
       - name: "Test data"
-        if: "needs.checks.outputs.full == 'false' && needs.checks.outputs.data == 'true'"
+        if: "needs.checks.outputs.full == 'false' && needs.checks.outputs.data == 'true' && matrix.suite != 'tooling'"
         run: "bun test --timeout=45000 tests/data"
       - name: "Test tooling"
-        if: "needs.checks.outputs.full == 'false' && needs.checks.outputs.tooling == 'true'"
+        if: "needs.checks.outputs.full == 'false' && needs.checks.outputs.tooling == 'true' && matrix.suite != 'other'"
         run: "bun test --timeout=45000 tests/tooling"
       - name: "Test routing"
-        if: "needs.checks.outputs.full == 'false' && needs.checks.outputs.routing == 'true'"
+        if: "needs.checks.outputs.full == 'false' && needs.checks.outputs.routing == 'true' && matrix.suite != 'tooling'"
         run: "bun test --timeout=45000 tests/routing"
       - name: "Test editor"
-        if: "needs.checks.outputs.full == 'false' && needs.checks.outputs.editor == 'true'"
+        if: "needs.checks.outputs.full == 'false' && needs.checks.outputs.editor == 'true' && matrix.suite != 'tooling'"
         run: "bun test --timeout=45000 tests/editor"
       - name: "Test hosting"
-        if: "needs.checks.outputs.full == 'false' && needs.checks.outputs.hosting == 'true'"
+        if: "needs.checks.outputs.full == 'false' && needs.checks.outputs.hosting == 'true' && matrix.suite != 'tooling'"
         run: "bun test --timeout=45000 tests/hosting"
       - name: "Test ci"
-        if: "needs.checks.outputs.full == 'false' && needs.checks.outputs.ci == 'true'"
+        if: "needs.checks.outputs.full == 'false' && needs.checks.outputs.ci == 'true' && matrix.suite != 'tooling'"
         run: "bun test --timeout=45000 tests/ci"
       - name: "Retain browser failure diagnostics"
         if: "failure()"
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: "hesperia-browser-diagnostics-${{ matrix.platform }}-${{ github.run_attempt }}"
+          name: "hesperia-browser-diagnostics-${{ matrix.platform }}-${{ matrix.suite }}-${{ github.run_attempt }}"
           if-no-files-found: ignore
           include-hidden-files: true
           path: .hesperia/browser-diagnostics/
