@@ -283,10 +283,15 @@ test("explicit full, empty comparisons, dirty workspaces and invalid revisions s
     await put(repo, "README.md", "Changed");
     const head = commit(repo);
 
+    expect(selectVerification({ repoPath: repo, base, head }).full).toBe(false);
     expect(selectVerification({ repoPath: repo, base, head, full: true }).full).toBe(true);
     expect(selectVerification({ repoPath: repo, base: head, head }).full).toBe(true);
     expect(selectVerification({ repoPath: repo, base: "missing-revision", head }).full).toBe(true);
     await put(repo, "untracked.ts", "export const value = 1;");
+    expect(selectVerification({ repoPath: repo, base, head }).full).toBe(true);
+
+    await rm(join(repo, "untracked.ts"));
+    git(repo, "mv", "README.md", "# branch.head renamed.md");
     expect(selectVerification({ repoPath: repo, base, head }).full).toBe(true);
   });
 });

@@ -1271,7 +1271,17 @@ function mergeGraphInputs(...graphs: readonly SourceGraph[]): SourceGraph {
 
 function workspaceStateReasons(repoPath: string, headCommit: string): string[] {
   const reasons: string[] = [];
-  const workspaceHead = resolveCommit(repoPath, "HEAD");
+  const records = runGit(repoPath, [
+    "status",
+    "--porcelain=v2",
+    "--branch",
+    "--no-ahead-behind",
+    "-z",
+    "--untracked-files=all",
+  ]).split("\0");
+  const prefix = "# branch.oid ";
+  const oid = records.find((record) => record.startsWith(prefix))?.slice(prefix.length);
+  const workspaceHead = oid && oid !== "(initial)" ? oid : resolveCommit(repoPath, "HEAD");
 
   if (workspaceHead !== headCommit) {
     reasons.push(
@@ -1279,10 +1289,7 @@ function workspaceStateReasons(repoPath: string, headCommit: string): string[] {
     );
   }
 
-  if (
-    runGitBytes(repoPath, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]).byteLength >
-    0
-  ) {
+  if (records.some((record) => record.length > 0 && !record.startsWith("# "))) {
     reasons.push(
       "the workspace has uncommitted or untracked files; selection uses the complete golden suite",
     );
