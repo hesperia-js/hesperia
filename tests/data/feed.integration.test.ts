@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, jest, test } from "bun:test";
-import { computed, createGraph, createStream, defineContract, subscribe } from "aeolia";
+import {
+  computed,
+  createGraph,
+  createObserver,
+  createStream,
+  defineContract,
+  Signal,
+  subscribe,
+} from "aeolia";
 import type { Readable, StreamStore } from "aeolia";
 import { testBackend } from "aeolia/testing";
 import { Window } from "happy-dom";
@@ -454,6 +462,135 @@ describe("owner-bound shared feeds", () => {
     expect(snapshot).toStrictEqual([2, 3]);
 
     expect(history.value()).toBe(values[2]!);
+
+    graph.dispose();
+  });
+
+  test("previews stay stable across later bursts and cache restoration", async () => {
+    const backend = testBackend();
+    const graph = streamGraph("previews", backend);
+    const current = makeOwner();
+    current.context.scheduler = new Scheduler(current);
+    const latest = createFeed(current, () => graph.api.stream(undefined) as StreamStore<number>);
+    const history = latest.project({ kind: "accumulate", max: 2, onOverflow: "drop-oldest" });
+    const empty = history.value();
+
+    current.commit();
+
+    const value = computed(() => latest.value());
+
+    for (const item of [1, 2]) backend.emit("previews", item);
+
+    await waitFor(value, (item) => item === 2);
+
+    const first = history.value();
+
+    current.suspend();
+
+    current.resume();
+
+    expect(history.value()).toBe(first);
+
+    for (const item of [3, 4]) backend.emit("previews", item);
+
+    await waitFor(value, (item) => item === 4);
+
+    const second = history.value();
+
+    for (const item of [5, 6]) backend.emit("previews", item);
+
+    await waitFor(value, (item) => item === 6);
+
+    expect(empty).toStrictEqual([]);
+
+    expect(first).toStrictEqual([1, 2]);
+
+    expect(second).toStrictEqual([3, 4]);
+
+    expect(history.value()).toStrictEqual([5, 6]);
+
+    graph.dispose();
+  });
+
+  test("an observer can check each history change without reading the next value", async () => {
+    const backend = testBackend();
+    const graph = streamGraph("preview-observer", backend);
+    const current = makeOwner();
+    const latest = createFeed(current, () => graph.api.stream(undefined) as StreamStore<number>);
+    const history = latest.project({ kind: "accumulate", max: 2, onOverflow: "drop-oldest" });
+    const value = computed(() => latest.value());
+    let notifications = 0;
+    const observer = createObserver({
+      notify() {
+        notifications++;
+      },
+    });
+    const preview = observer.track(() => history.value());
+
+    current.commit();
+
+    for (const item of [1, 2, 3]) {
+      backend.emit("preview-observer", item);
+
+      await waitFor(value, (next) => next === item);
+
+      expect(observer.check()).toBe(true);
+
+      expect(notifications).toBe(item);
+    }
+
+    observer.dispose();
+
+    expect(preview).toStrictEqual([]);
+
+    expect(history.value()).toStrictEqual([2, 3]);
+
+    graph.dispose();
+  });
+
+  test("the signal behind a tracked preview keeps delivering distinct histories", async () => {
+    const backend = testBackend();
+    const graph = streamGraph("tracked-preview", backend);
+    const current = makeOwner();
+    const latest = createFeed(current, () => graph.api.stream(undefined) as StreamStore<number>);
+    const history = latest.project({ kind: "accumulate", max: 2, onOverflow: "drop-oldest" });
+    const preview = new Signal.Computed(() => history.value());
+
+    expect(preview.get()).toStrictEqual([]);
+
+    const [source] = Signal.subtle.introspectSources(preview);
+    const value = computed(() => latest.value());
+
+    current.commit();
+
+    backend.emit("tracked-preview", 1);
+
+    await waitFor(value, (item) => item === 1);
+
+    const first = source!.get();
+
+    backend.emit("tracked-preview", 2);
+
+    await waitFor(value, (item) => item === 2);
+
+    const values: unknown[] = [];
+    const stop = subscribe(source!, (item) => values.push(item));
+
+    for (const item of [2, 3]) backend.emit("tracked-preview", item);
+
+    await waitFor(value, (item) => item === 3);
+
+    stop();
+
+    expect(first).toStrictEqual([1]);
+
+    expect(values).toStrictEqual([
+      [1, 2],
+      [2, 2],
+      [2, 3],
+    ]);
+
+    expect(values[2]).toBe(history.value());
 
     graph.dispose();
   });

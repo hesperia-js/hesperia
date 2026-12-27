@@ -1,4 +1,4 @@
-import { Fault, project, signal, subscribe, type Projection, type Readable } from "aeolia";
+import { Fault, project, Signal, signal, subscribe, type Projection, type Readable } from "aeolia";
 import type { AccumulatePolicy, ReducePolicy, StreamStore, StreamStatus } from "aeolia";
 import { RenderFault, type Owner, reportFault } from "../runtime/owner.ts";
 import { isNonNullObject } from "../utils.ts";
@@ -55,11 +55,17 @@ export function createFeed<T, V = T>(
   });
   const sourceCell = signal<StreamStore<T> | undefined>(undefined, { label: "feed:source" });
   let source: StreamStore<T> | undefined;
+  let snapshots: WeakSet<object> | undefined;
+  let historyTracked = false;
   const projectedValue =
     policy === undefined
       ? undefined
       : signal<V>(policy.kind === "reduce" ? policy.initial : ([] as unknown as V), {
           label: "feed:value",
+          // An observer can check for each change without reading the value again.
+          [Signal.subtle.watched]() {
+            historyTracked = true;
+          },
         });
   const projectionFailure =
     policy === undefined
@@ -68,7 +74,6 @@ export function createFeed<T, V = T>(
   let projection: Projection<V> | undefined;
   let stopProjection: (() => void) | undefined;
   let projectionClosed = false;
-  let historyRead = false;
   let released = false;
 
   const setSource = (candidate: StreamStore<T>): void => {
@@ -169,7 +174,8 @@ export function createFeed<T, V = T>(
             // Policy getters can close, reset or replace the projection during this step.
             // Never mutate the reset seed or an array that a reader could still hold.
             if (
-              !historyRead &&
+              !historyTracked &&
+              !snapshots?.has(current) &&
               current !== initial &&
               active !== undefined &&
               active === projection &&
@@ -273,9 +279,15 @@ export function createFeed<T, V = T>(
 
   const projectedRead: Accessor<V> = () =>
     read(() => {
-      historyRead = true;
+      const value = projectedValue!.get();
 
-      return projectedValue!.get();
+      // Tracked readers can retain the underlying signal through introspectSources.
+      if (!historyTracked) {
+        if (Signal.subtle.currentComputed() !== null) historyTracked = true;
+        else if (isNonNullObject(value)) (snapshots ??= new WeakSet()).add(value);
+      }
+
+      return value;
     });
 
   const pending: Accessor<boolean> = () => read(() => sourceCell.get()?.pending.get() ?? false);
