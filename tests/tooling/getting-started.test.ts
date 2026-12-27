@@ -56,7 +56,7 @@ test("getting-started files build and restore page head content with cached navi
     const script = `
       import assert from "node:assert/strict";
       import { chromium, firefox, webkit } from ${JSON.stringify(pathToFileURL(resolve(import.meta.dir, "../../node_modules/playwright/index.mjs")).href)};
-      for (const engine of [chromium, firefox, webkit]) {
+      async function verify(engine) {
         const browser = await engine.launch();
         try {
           const page = await browser.newPage();
@@ -95,8 +95,13 @@ test("getting-started files build and restore page head content with cached navi
           await page.goto(${JSON.stringify(new URL("/missing", server.url).href)});
           await page.getByRole("heading", { name: "Page not found" }).waitFor();
           assert.deepEqual(errors, []);
-          console.log(engine.name() + " getting started verified");
+          return engine.name() + " getting started verified";
         } finally { await browser.close(); }
+      }
+      const results = await Promise.allSettled([chromium, firefox, webkit].map(verify));
+      for (const result of results) {
+        if (result.status === "rejected") throw result.reason;
+        console.log(result.value);
       }
     `;
     const child = Bun.spawn(["node", "--input-type=module", "--eval", script], {
