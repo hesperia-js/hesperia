@@ -1,24 +1,26 @@
-import { afterEach, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { prepareBuild, ProjectError } from "../../packages/tooling/src/project.ts";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
 
-const roots: string[] = [];
+async function temporaryProject(prefix: string) {
+  const root = await mkdtemp(join(tmpdir(), prefix));
 
-afterEach(async () => {
-  for (const root of roots.splice(0)) {
-    await unlinkFrameworkPackages(root);
+  return {
+    root,
+    async [Symbol.asyncDispose]() {
+      await unlinkFrameworkPackages(root);
 
-    await rm(root, { recursive: true, force: true });
-  }
-});
+      await rm(root, { recursive: true, force: true });
+    },
+  };
+}
 
-test("explicit CSS interpretation builds a non-css file and reports its nested failure at the import", async () => {
-  const root = await mkdtemp(join(tmpdir(), "hesperia-explicit-css-"));
-
-  roots.push(root);
+test.concurrent("explicit CSS interpretation builds a non-css file and reports its nested failure at the import", async () => {
+  await using project = await temporaryProject("hesperia-explicit-css-");
+  const { root } = project;
 
   await linkFrameworkPackages(root);
 
@@ -82,10 +84,9 @@ test("explicit CSS interpretation builds a non-css file and reports its nested f
   );
 });
 
-test("a no-config application emits a shared CSS plan and bundled component stylesheet", async () => {
-  const root = await mkdtemp(join(tmpdir(), "hesperia-direct-css-"));
-
-  roots.push(root);
+test.concurrent("a no-config application emits a shared CSS plan and bundled component stylesheet", async () => {
+  await using project = await temporaryProject("hesperia-direct-css-");
+  const { root } = project;
 
   await linkFrameworkPackages(root);
 
