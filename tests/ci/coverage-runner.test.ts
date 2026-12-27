@@ -1,5 +1,5 @@
-import { afterEach, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
+import { expect, test } from "bun:test";
+import { execFile } from "node:child_process";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -35,18 +35,15 @@ const bootstrapSources = [
   "scripts/ci/coverage-collector.ts",
   "scripts/ci/coverage-inventory.ts",
 ] as const;
-let temporaryRoots: string[] = [];
-let runDirectories: string[] = [];
-
-afterEach(async () => {
-  await Promise.all(
-    runDirectories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })),
-  );
-
-  await Promise.all(
-    temporaryRoots.splice(0).map((directory) => rm(directory, { recursive: true, force: true })),
-  );
-});
+async function createInheritedOutput() {
+  const path = await mkdtemp(join(tmpdir(), "hesperia-coverage-stale-output-"));
+  return {
+    path,
+    async [Symbol.asyncDispose]() {
+      await rm(path, { recursive: true, force: true });
+    },
+  };
+}
 
 function parseSummary(stdout: string, stderr: string): CoverageRunSummary | undefined {
   const lines = `${stdout}\n${stderr}`.split(/\r?\n/u).reverse();
@@ -71,24 +68,40 @@ function parseSummary(stdout: string, stderr: string): CoverageRunSummary | unde
   return undefined;
 }
 
-function runCoverageOwner(
+async function runCoverageOwner(
   ownerPath: string,
   env: Record<string, string | undefined> = {},
-): {
-  readonly status: number | null;
+): Promise<{
+  readonly status: number;
   readonly stdout: string;
   readonly stderr: string;
   readonly summary?: CoverageRunSummary;
-} {
-  const child = spawnSync(process.execPath, [launcherPath, runnerPath, "--", ownerPath], {
-    cwd: repoPath,
-    env: { ...process.env, ...env },
-    encoding: "utf8",
-    maxBuffer: 8 * 1024 * 1024,
-    timeout: 120_000,
+  [Symbol.asyncDispose](): Promise<void>;
+}> {
+  let directory: string | undefined;
+
+  const cleanup = async () => {
+    if (directory) await rm(directory, { recursive: true, force: true });
+  };
+
+  const { error, stdout, stderr } = await new Promise<{
+    error: import("node:child_process").ExecFileException | null;
+    stdout: string;
+    stderr: string;
+  }>((done) => {
+    execFile(
+      process.execPath,
+      [launcherPath, runnerPath, "--", ownerPath],
+      {
+        cwd: repoPath,
+        env: { ...process.env, ...env },
+        encoding: "utf8",
+        maxBuffer: 8 * 1024 * 1024,
+        timeout: 120_000,
+      },
+      (error, stdout, stderr) => done({ error, stdout, stderr }),
+    );
   });
-  const stdout = child.stdout ?? "";
-  const stderr = child.stderr ?? "";
   const summary = parseSummary(stdout, stderr);
 
   if (summary?.outputDirectory) {
@@ -102,13 +115,22 @@ function runCoverageOwner(
       /^[a-f0-9-]{36}$/u.test(relativeOutputDirectory) &&
       resolve(runsRoot, relativeOutputDirectory) === outputDirectory
     ) {
-      runDirectories.push(outputDirectory);
+      directory = outputDirectory;
     }
   }
 
-  if (child.error) throw child.error;
+  if (error && (error.killed || error.signal || typeof error.code !== "number")) {
+    await cleanup();
+    throw error;
+  }
 
-  return { status: child.status, stdout, stderr, ...(summary ? { summary } : {}) };
+  return {
+    status: error ? Number(error.code) : 0,
+    stdout,
+    stderr,
+    ...(summary ? { summary } : {}),
+    [Symbol.asyncDispose]: cleanup,
+  };
 }
 
 function artifactRecords(directory: string): CoverageArtifact[] {
@@ -127,8 +149,8 @@ function lcovCount(record: string, name: "LH" | "FNH"): number {
   return match ? Number(match[1]) : 0;
 }
 
-test("coverage runner separates Creator child fragments from ordinary parent template hits", () => {
-  const result = runCoverageOwner(creatorOwnerPath);
+test("coverage runner separates Creator child fragments from ordinary parent template hits", async () => {
+  await using result = await runCoverageOwner(creatorOwnerPath);
 
   expect(result.status, result.stdout + result.stderr).toBe(0);
 
@@ -213,8 +235,8 @@ test("coverage runner separates Creator child fragments from ordinary parent tem
   expect(lcovCount(creatorRecord!, "LH")).toBeGreaterThan(0);
 }, 150_000);
 
-test("coverage runner captures each compiled project worker process under its own source identity", () => {
-  const result = runCoverageOwner(projectWorkerOwnerPath);
+test("coverage runner captures each compiled project worker process under its own source identity", async () => {
+  await using result = await runCoverageOwner(projectWorkerOwnerPath);
 
   expect(result.status, result.stdout + result.stderr).toBe(0);
 
@@ -387,18 +409,16 @@ test("coverage runner captures each compiled project worker process under its ow
 }, 150_000);
 
 test("a fresh launcher Bun run captures CSS and driver sources into the full current inventory", async () => {
-  const inheritedOutput = await mkdtemp(join(tmpdir(), "hesperia-coverage-stale-output-"));
+  await using inherited = await createInheritedOutput();
 
-  temporaryRoots.push(inheritedOutput);
-
-  const staleMarker = join(inheritedOutput, "previous-run.json");
+  const staleMarker = join(inherited.path, "previous-run.json");
 
   await writeFile(staleMarker, JSON.stringify({ runId: "previous-run" }));
 
   const inheritedRunId = "inherited-stale-run";
-  const result = runCoverageOwner(cssOwnerPath, {
+  await using result = await runCoverageOwner(cssOwnerPath, {
     HESPERIA_COVERAGE_RUN_ID: inheritedRunId,
-    HESPERIA_COVERAGE_OUTPUT_DIR: inheritedOutput,
+    HESPERIA_COVERAGE_OUTPUT_DIR: inherited.path,
   });
 
   expect(result.status, result.stdout + result.stderr).toBe(0);
@@ -424,7 +444,7 @@ test("a fresh launcher Bun run captures CSS and driver sources into the full cur
 
   expect(summary.runId).not.toBe(inheritedRunId);
 
-  expect(resolve(summary.outputDirectory!)).not.toBe(resolve(inheritedOutput));
+  expect(resolve(summary.outputDirectory!)).not.toBe(resolve(inherited.path));
 
   expect(resolve(summary.outputDirectory!).startsWith(runsRoot)).toBe(true);
 
@@ -625,8 +645,10 @@ test("a fresh launcher Bun run captures CSS and driver sources into the full cur
   expect(lcovCount(cssRecord!, "FNH")).toBeGreaterThan(0);
 }, 150_000);
 
-test("a launched Bun run refuses LCOV when bootstrap source hits are missing", () => {
-  const result = runCoverageOwner(join(fixtureRoot, "coverage-owner-bootstrap-missing.test.ts"));
+test.concurrent("a launched Bun run refuses LCOV when bootstrap source hits are missing", async () => {
+  await using result = await runCoverageOwner(
+    join(fixtureRoot, "coverage-owner-bootstrap-missing.test.ts"),
+  );
 
   expect(result.status).not.toBe(0);
 
@@ -639,8 +661,8 @@ test("a launched Bun run refuses LCOV when bootstrap source hits are missing", (
   expect(existsSync(join(result.summary!.outputDirectory!, "lcov.info"))).toBe(false);
 }, 150_000);
 
-test("a failing Bun owner does not produce a merged coverage report", () => {
-  const result = runCoverageOwner(join(fixtureRoot, "coverage-owner-failure.test.ts"));
+test.concurrent("a failing Bun owner does not produce a merged coverage report", async () => {
+  await using result = await runCoverageOwner(join(fixtureRoot, "coverage-owner-failure.test.ts"));
 
   expect(result.status).not.toBe(0);
 
@@ -657,8 +679,10 @@ test("a failing Bun owner does not produce a merged coverage report", () => {
   expect(existsSync(resolve(repoPath, ".hesperia/coverage/bootstrap-builds", runId!))).toBe(false);
 }, 150_000);
 
-test("a passing Bun process that skips finalization is rejected for missing artifacts", () => {
-  const result = runCoverageOwner(join(fixtureRoot, "coverage-owner-no-artifacts.test.ts"));
+test.concurrent("a passing Bun process that skips finalization is rejected for missing artifacts", async () => {
+  await using result = await runCoverageOwner(
+    join(fixtureRoot, "coverage-owner-no-artifacts.test.ts"),
+  );
 
   expect(result.status).not.toBe(0);
 
@@ -669,8 +693,10 @@ test("a passing Bun process that skips finalization is rejected for missing arti
   expect(existsSync(join(result.summary!.outputDirectory!, "lcov.info"))).toBe(false);
 }, 150_000);
 
-test("malformed artifacts from the current Bun owner are rejected", () => {
-  const result = runCoverageOwner(join(fixtureRoot, "coverage-owner-malformed-artifact.test.ts"));
+test.concurrent("malformed artifacts from the current Bun owner are rejected", async () => {
+  await using result = await runCoverageOwner(
+    join(fixtureRoot, "coverage-owner-malformed-artifact.test.ts"),
+  );
 
   expect(result.status).not.toBe(0);
 
@@ -681,8 +707,10 @@ test("malformed artifacts from the current Bun owner are rejected", () => {
   expect(existsSync(join(result.summary!.outputDirectory!, "lcov.info"))).toBe(false);
 }, 150_000);
 
-test("artifacts from another run cannot enter the current Bun owner merge", () => {
-  const result = runCoverageOwner(join(fixtureRoot, "coverage-owner-stale-artifact.test.ts"));
+test.concurrent("artifacts from another run cannot enter the current Bun owner merge", async () => {
+  await using result = await runCoverageOwner(
+    join(fixtureRoot, "coverage-owner-stale-artifact.test.ts"),
+  );
 
   expect(result.status).not.toBe(0);
 
