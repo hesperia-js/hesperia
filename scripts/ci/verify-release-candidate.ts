@@ -3,12 +3,7 @@ import { readFile } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 import { $ } from "bun";
 import { releaseVersion, releaseWorkspace } from "./check-release.ts";
-import {
-  packedFile,
-  packedManifest,
-  readReleaseCandidate,
-  releaseNotices,
-} from "./release-candidate.ts";
+import { packedFile, readReleaseCandidate, releaseNotices } from "./release-candidate.ts";
 
 /** Check the archives, provenance, documentation, notices, exports, and dependency pins. */
 export async function verifyReleaseCandidate(workspaceRoot: string, directory: string) {
@@ -39,7 +34,30 @@ export async function verifyReleaseCandidate(workspaceRoot: string, directory: s
 
   for (const [index, package_] of candidate.packages.entries()) {
     const archive = resolve(directory, package_.file);
-    const manifest = await packedManifest(archive);
+    const paths = (
+      await $`tar -tf ${`./${basename(archive)}`}`.cwd(dirname(archive)).quiet().text()
+    )
+      .trim()
+      .split(/\r?\n/);
+    const files = new Set(paths);
+    const namesToRead = ["package.json", "README.md", ...releaseNotices];
+    const metadata = await new Bun.Archive(await readFile(archive)).files(
+      namesToRead.map((file) => `package/${file}`),
+    );
+
+    async function readMetadata(file: string): Promise<Uint8Array> {
+      const path = `package/${file}`;
+      const entry = metadata.get(path);
+
+      if (!entry || !files.has(path) || files.size !== paths.length)
+        return packedFile(archive, file);
+
+      return new Uint8Array(await entry.arrayBuffer());
+    }
+
+    const manifest = JSON.parse(
+      new TextDecoder().decode(await readMetadata("package.json")),
+    ) as Record<string, unknown>;
 
     assert.ok(
       manifest.name === package_.name &&
@@ -60,7 +78,7 @@ export async function verifyReleaseCandidate(workspaceRoot: string, directory: s
       `Packed repository metadata differs for ${package_.name}`,
     );
 
-    const readme = Buffer.from(await packedFile(archive, "README.md"));
+    const readme = Buffer.from(await readMetadata("README.md"));
 
     assert.ok(
       readme.toString("utf8").trim().length > 0,
@@ -75,7 +93,7 @@ export async function verifyReleaseCandidate(workspaceRoot: string, directory: s
 
     for (const notice of releaseNotices)
       assert.deepEqual(
-        Buffer.from(await packedFile(archive, notice)),
+        Buffer.from(await readMetadata(notice)),
         await readFile(resolve(workspaceRoot, notice)),
         `${package_.name} archive notice differs: ${notice}`,
       );
@@ -105,11 +123,6 @@ export async function verifyReleaseCandidate(workspaceRoot: string, directory: s
       }
     }
 
-    const files = new Set(
-      (await $`tar -tf ${`./${basename(archive)}`}`.cwd(dirname(archive)).quiet().text())
-        .trim()
-        .split(/\r?\n/),
-    );
     const target = release.plan[index]!;
 
     for (const file of [...target.exportTargets, ...target.binTargets])
