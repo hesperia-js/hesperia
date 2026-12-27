@@ -1229,6 +1229,55 @@ test("a partially drained GraphQL backlog keeps later events in order before fai
   expect(await captureFailure(iterator.next())).toBe(failure);
 });
 
+test("pending subscription reads stay ordered across refill and all see the terminal error", async () => {
+  const events = new Subject<ApolloLink.Result>();
+  const client = makeGraphQLClientWithLink(new ApolloLink(() => events));
+  const definition = client.subscription({
+    name: "graphql-pending.events",
+    document: nativeEventsDocument,
+    key: ({ id }) => id,
+  });
+  const iterator = definition
+    .open(
+      { id: "pending" },
+      {
+        abortSignal: new AbortController().signal,
+        graph: "graphql-pending" as OpenOptions["graph"],
+        key: storeKey("graphql-pending"),
+        reportGap: () => undefined,
+      },
+    )
+    [Symbol.asyncIterator]();
+  const read = () =>
+    iterator.next().then((next) => (next.done ? undefined : next.value.data?.events.sequence));
+  const emit = (sequence: number) =>
+    events.next({ data: { events: { sequence, value: "event", broken: null, fatal: "ok" } } });
+  const first = read();
+  const second = read();
+
+  emit(1);
+
+  const third = read();
+
+  emit(2);
+  emit(3);
+
+  expect(await Promise.all([first, second, third])).toStrictEqual([1, 2, 3]);
+
+  const fourth = read();
+  const pending = [captureFailure(read()), captureFailure(read())];
+  const failure = new Error("connection dropped");
+
+  emit(4);
+  events.error(failure);
+
+  expect(await fourth).toBe(4);
+
+  for (const cause of await Promise.all(pending)) expect(cause).toBe(failure);
+
+  expect(await captureFailure(read())).toBe(failure);
+});
+
 test("synchronous configured Apollo links preserve policy envelopes and release on completion", async () => {
   for (const policy of ["none", "all", "ignore"] as const) {
     const callbackOrder: string[] = [];

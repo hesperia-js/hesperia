@@ -34,6 +34,7 @@ type Terminal = { readonly kind: "closed" } | { readonly kind: "failed"; readonl
 type Reader<T> = {
   readonly resolve: (result: IteratorResult<T>) => void;
   readonly reject: (cause: unknown) => void;
+  next: Reader<T> | undefined;
 };
 
 /** @internal Capture Link callbacks before Apollo normalizes or filters them. */
@@ -67,7 +68,8 @@ class SubscriptionOperation<T> implements AsyncIterableIterator<GraphQLResult<T>
 
   #values: (GraphQLResult<T> | undefined)[] = [];
   #head = 0;
-  #readers: Reader<GraphQLResult<T>>[] = [];
+  #firstReader: Reader<GraphQLResult<T>> | undefined;
+  #lastReader: Reader<GraphQLResult<T>> | undefined;
   #terminal: Terminal | undefined;
   #frame: Frame<T> | undefined;
   #subscription: Subscription | undefined;
@@ -150,7 +152,12 @@ class SubscriptionOperation<T> implements AsyncIterableIterator<GraphQLResult<T>
 
   next(): Promise<IteratorResult<GraphQLResult<T>>> {
     return new Promise((resolve, reject) => {
-      this.#readers.push({ resolve, reject });
+      const reader = { resolve, reject, next: undefined };
+
+      if (this.#lastReader) this.#lastReader.next = reader;
+      else this.#firstReader = reader;
+
+      this.#lastReader = reader;
 
       this.flush();
     });
@@ -270,7 +277,7 @@ class SubscriptionOperation<T> implements AsyncIterableIterator<GraphQLResult<T>
   }
 
   private flush(): void {
-    while (this.#readers.length > 0 && this.#values.length > 0) {
+    while (this.#firstReader && this.#values.length > 0) {
       const value = this.#values[this.#head]!;
 
       this.#values[this.#head++] = undefined;
@@ -281,14 +288,27 @@ class SubscriptionOperation<T> implements AsyncIterableIterator<GraphQLResult<T>
         this.#head = 0;
       }
 
-      this.#readers.shift()!.resolve({ done: false, value });
+      const reader = this.#firstReader;
+
+      this.#firstReader = reader.next;
+
+      if (!this.#firstReader) this.#lastReader = undefined;
+
+      reader.resolve({ done: false, value });
     }
 
     if (this.#terminal === undefined || this.#values.length > 0) return;
 
-    for (const reader of this.#readers.splice(0)) {
+    let reader = this.#firstReader;
+
+    this.#firstReader = undefined;
+    this.#lastReader = undefined;
+
+    while (reader) {
       if (this.#terminal.kind === "failed") reader.reject(this.#terminal.cause);
       else reader.resolve({ done: true, value: undefined });
+
+      reader = reader.next;
     }
   }
 
