@@ -1806,7 +1806,9 @@ async function configuredCompilation(
   );
   const declaredIds = new Set(declarations.map((item) => item.declaration.id));
 
-  pinBrowserResolution(sources, root, resolution, declaredIds);
+  const importCache: ImportCache = new Map();
+
+  pinBrowserResolution(sources, root, resolution, declaredIds, importCache);
 
   const session = await openCheckingProject(
     [...sources].map(([filename, source]) => ({ filename, source })),
@@ -1906,7 +1908,7 @@ async function configuredCompilation(
     const finalResolution = resolution.forkWithGeneratedSources(bodySources, generatedImports);
     const missingProjectIds = new Set<string>();
 
-    for (const id of referencedProjectIds(sources, projectBodies, declaredIds)) {
+    for (const id of referencedProjectIds(sources, projectBodies, declaredIds, importCache)) {
       if (projectBodies.some((body) => body.id === id)) continue;
 
       missingProjectIds.add(id);
@@ -1925,6 +1927,7 @@ async function configuredCompilation(
       finalResolution,
       projectBodies,
       missingProjectIds,
+      importCache,
     );
     const entryFilenames = [
       ...[...sources.keys()].filter((filename) => isBrowserProjectEntry(filename, root)),
@@ -2376,6 +2379,7 @@ function referencedProjectIds(
   sources: ReadonlyMap<string, string>,
   bodies: readonly PreparedPluginProjectBody[],
   declarations: ReadonlySet<string>,
+  importCache: ImportCache,
 ): ReadonlySet<string> {
   const referenced = new Set<string>();
 
@@ -2384,7 +2388,7 @@ function referencedProjectIds(
   const modules = [...sources, ...bodies.map((body) => [body.filename, body.source] as const)];
 
   for (const [filename, source] of modules)
-    for (const imported of moduleImports(filename, source))
+    for (const imported of moduleImports(filename, source, importCache))
       if (declarations.has(imported.specifier)) referenced.add(imported.specifier);
 
   return referenced;
@@ -2397,8 +2401,21 @@ interface SourceImport {
   readonly typeOnly: boolean;
 }
 
-function moduleImports(filename: string, source: string): readonly SourceImport[] {
+type ImportCache = Map<
+  string,
+  { readonly source: string; readonly imports: readonly SourceImport[] }
+>;
+
+function moduleImports(
+  filename: string,
+  source: string,
+  cache: ImportCache,
+): readonly SourceImport[] {
   if (/\.d\.\w+$/iu.test(filename)) return [];
+
+  const previous = cache.get(filename);
+
+  if (previous?.source === source) return previous.imports;
 
   let parsed: ReturnType<typeof parseSync>;
 
@@ -2464,6 +2481,7 @@ function moduleImports(filename: string, source: string): readonly SourceImport[
   };
 
   visit(parsed.program.body);
+  cache.set(filename, { source, imports });
 
   return imports;
 }
@@ -2473,6 +2491,7 @@ function pinBrowserResolution(
   root: string,
   resolution: ModuleResolver,
   deferredIds: ReadonlySet<string>,
+  importCache: ImportCache,
 ): void {
   const queue = [...sources.keys()]
     .filter((filename) => isBrowserProjectEntry(filename, root))
@@ -2487,7 +2506,7 @@ function pinBrowserResolution(
 
     seen.add(key);
 
-    for (const imported of moduleImports(module.filename, module.source)) {
+    for (const imported of moduleImports(module.filename, module.source, importCache)) {
       if (imported.typeOnly || deferredIds.has(imported.specifier)) continue;
 
       const selected = resolution.resolve(module.filename, imported.specifier);
@@ -2504,6 +2523,7 @@ function validateBrowserResolution(
   resolution: ModuleResolver,
   bodies: readonly PreparedPluginProjectBody[],
   missingProjectIds: ReadonlySet<string>,
+  importCache: ImportCache,
 ): readonly ProjectDiagnostic[] {
   const captured = new Map(
     resolution.capturedSources.map((item) => [sourceKey(item.filename), item]),
@@ -2534,7 +2554,7 @@ function validateBrowserResolution(
 
     if (!module) continue;
 
-    for (const imported of moduleImports(module.filename, module.source)) {
+    for (const imported of moduleImports(module.filename, module.source, importCache)) {
       if (imported.typeOnly) continue;
 
       if (missingProjectIds.has(imported.specifier)) continue;
