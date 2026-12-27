@@ -318,12 +318,22 @@ jobs:
           ref: ${{ needs.checks.outputs.revision }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: ./.github/actions/setup
       - name: "Download this platform's original groups"
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
           pattern: "hesperia-coverage-group-${{ matrix.platform }}-*-${{ github.run_attempt }}"
           path: .coverage-groups
+      - name: "Reject incomplete coverage downloads before setup"
+        if: "github.run_attempt != '1' || needs.coverage-groups.result != 'success'"
+        shell: bash
+        run: |
+          shopt -s nullglob dotglob
+          bundles=(.coverage-groups/*)
+          if (( ${#bundles[@]} != 4 )); then
+            echo "::error::Expected four coverage bundles for this platform and attempt. Re-run all jobs to regenerate the full set."
+            exit 1
+          fi
+      - uses: ./.github/actions/setup
       - name: "Admit all four groups and capture aggregate support"
         run: "bun run scripts/ci/coverage-owner-launcher.ts scripts/ci/run-final-coverage.ts -- --aggregate .coverage-groups"
       - name: "Retain final and original coverage evidence"
