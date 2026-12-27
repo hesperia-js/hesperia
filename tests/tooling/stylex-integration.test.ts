@@ -381,7 +381,7 @@ test.each(["static", "dynamic"] as const)(
   },
 );
 
-test("a StyleX image-only development edit publishes a CSS revision", async () => {
+test.concurrent("a StyleX image-only development edit publishes a CSS revision", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-stylex-development-"));
 
   const asset = join(root, "src", "cards", "images", "icon.svg");
@@ -499,7 +499,7 @@ test("a StyleX image-only development edit publishes a CSS revision", async () =
   }
 }, 90_000);
 
-test("a StyleX asset also imported as text keeps an executable reload", async () => {
+test.concurrent("a StyleX asset also imported as text keeps an executable reload", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-stylex-dual-use-"));
 
   const asset = join(root, "src", "cards", "images", "icon.svg");
