@@ -107,7 +107,11 @@ test("editor positions round-trip inside authored JSX expressions", async () => 
   const filename = "editor-positions.tsx";
   const source =
     "export function App(){ const field = <input />; return <div title={field.value}>{field.value}</div>; }";
-  const session = await openCheckingProject([{ filename, source }]);
+  const unchanged = 'export const value = "🐈é";\r\n// <span> is inside a comment';
+  const session = await openCheckingProject([
+    { filename, source },
+    { filename: "unchanged.ts", source: unchanged },
+  ]);
 
   try {
     expect(session.result.diagnostics).toStrictEqual([]);
@@ -119,6 +123,18 @@ test("editor positions round-trip inside authored JSX expressions", async () => 
     expect(view.source.slice(generated, generated + 5)).toBe("value");
 
     expect(view.mapOffset(generated)).toBe(position);
+
+    const plain = [...session.views.values()].find((entry) => entry.source === unchanged)!;
+
+    for (let offset = 0; offset <= unchanged.length; offset++) {
+      expect(plain.generatedOffset(offset)).toBe(offset);
+      expect(plain.mapOffset(offset)).toBe(offset);
+    }
+
+    for (const offset of [-1, 1.5, unchanged.length + 1]) {
+      expect(plain.generatedOffset(offset)).toBe(unchanged.length);
+      expect(plain.mapOffset(offset)).toBe(unchanged.length);
+    }
   } finally {
     await session.dispose();
   }

@@ -97,7 +97,11 @@ export function checkingView(
     }
   }
 
+  let hasJsx = false;
+
   walk(root, (item) => {
+    if (item.type === "JSXElement" || item.type === "JSXFragment") hasJsx = true;
+
     if (allowUnsafeHTML || item.type !== "CallExpression") return;
 
     const callee = node(item.callee);
@@ -118,6 +122,18 @@ export function checkingView(
         span: { start: item.start, end: item.end },
       });
   });
+
+  if (!hasJsx && !importRanges.length && !routeTypeRanges.length && !handlerContextRanges.length) {
+    const position = (offset: number) => {
+      if (offset === 0) return 0;
+
+      return Number.isInteger(offset) && offset > 0 && offset < source.length
+        ? offset
+        : source.length;
+    };
+
+    return { source, diagnostics, mapOffset: position, generatedOffset: position };
+  }
 
   const literal = (text: string, anchor: number): Piece => ({
     text,
@@ -431,6 +447,8 @@ function resolveNativeHandlerRanges(
   source: string,
   contexts: readonly NativeEventHandlerContext[],
 ): readonly { start: number; end: number; tag: string; namespace: string; eventName: string }[] {
+  if (contexts.length === 0) return [];
+
   const openings: { readonly tag: string; readonly attributes: readonly Syntax[] }[] = [];
   const allFunctions: Syntax[] = [];
 
