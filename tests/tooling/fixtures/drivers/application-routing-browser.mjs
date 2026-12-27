@@ -378,11 +378,37 @@ for (const engine of [chromium, firefox, webkit]) {
       true,
     );
 
+    const homeClick = await page.evaluateHandle(() => {
+      let delivered = false;
+      const observer = new AbortController();
+
+      window.addEventListener(
+        "click",
+        (event) => {
+          const link = event.composedPath().find((node) => node instanceof HTMLAnchorElement);
+          if (event.isTrusted && link?.getAttribute("href") === "/") delivered = true;
+        },
+        { capture: true, passive: true, signal: observer.signal },
+      );
+
+      return () => {
+        observer.abort();
+        return delivered;
+      };
+    });
+
     diagnostics.mark("root-error-home-click");
 
     await page.getByRole("link", { name: "Home" }).click();
 
     diagnostics.mark("root-error-home-click-completed");
+
+    assert.ok(
+      await homeClick.evaluate((received) => received()),
+      "The Home click did not reach the page after the root error",
+    );
+
+    await homeClick.dispose();
 
     await page.locator("#draft").waitFor();
 
