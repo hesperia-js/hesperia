@@ -193,7 +193,7 @@ async function checkGate({ script, key }: ReturnType<typeof workflowScript>, cas
   }
 }
 
-test("repository branch gate checks names and the authored release version", async () => {
+test.concurrent("repository branch gate checks names and the authored release version", async () => {
   const { version } = await Bun.file(new URL("../../package.json", import.meta.url)).json();
 
   await checkGate(branchGate, [
@@ -239,7 +239,7 @@ function verification(full: boolean, integrations: boolean, behavior = true) {
   } as Record<string, { result: Result; outputs?: Record<string, string> }>;
 }
 
-test("verification result gate checks successful, failed, cancelled and skipped jobs in full and partial runs", async () => {
+test.concurrent("verification result gate checks successful, failed, cancelled and skipped jobs in full and partial runs", async () => {
   const cases: GateCase[] = [
     verification(true, true),
     verification(false, true),
