@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { devProject } from "../../packages/tooling/src/server.ts";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
 
-test.each(["source", "project"] as const)(
+test.concurrent.each(["source", "project"] as const)(
   "%s hook watched-file deletion retains declared ownership",
   async (scope) => {
     const root = await mkdtemp(join(tmpdir(), "hesperia-dev-watch-deletion-"));
