@@ -407,18 +407,17 @@ test("isolated tooling consumer resolves runtime imports and public project type
       join(application, "tsconfig.consumer.json"),
     );
 
-    const runtime = await runResult(application, cli, "check");
-
     const tsc = join(packageRoot, "node_modules", "typescript", "bin", "tsc");
+    const [check, declarations] = await Promise.allSettled([
+      runResult(application, cli, "check"),
+      runResult(application, tsc, "--noEmit", "--project", "tsconfig.consumer.json"),
+    ]);
 
-    const typecheck = await runResult(
-      application,
-      tsc,
-      "--noEmit",
-      "--project",
-      "tsconfig.consumer.json",
-    );
+    if (check.status === "rejected") throw check.reason;
+    if (declarations.status === "rejected") throw declarations.reason;
 
+    const runtime = check.value;
+    const typecheck = declarations.value;
     const failures: string[] = [];
 
     if (runtime.status !== 0)
