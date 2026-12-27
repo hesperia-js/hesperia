@@ -32,7 +32,7 @@ export default function App() { return <html><head></head><body></body></html>; 
   return root;
 }
 
-test("browser builds reject value imports of server-only route declarations", async () => {
+test.concurrent("browser builds reject value imports of server-only route declarations", async () => {
   const root = await project('import route from "./src/routes/+route.ts"; console.log(route);');
 
   try {
@@ -49,7 +49,7 @@ test("browser builds reject value imports of server-only route declarations", as
   }
 });
 
-test("type-only route references do not include server code in browser artifacts", async () => {
+test.concurrent("type-only route references do not include server code in browser artifacts", async () => {
   const root = await project(`
     import type definition from "./src/routes/+route.ts";
     type Configuration = typeof definition;
@@ -78,7 +78,7 @@ test("type-only route references do not include server code in browser artifacts
   }
 });
 
-test("prepareBuild publishes isolated route guards and authored maps", async () => {
+test.concurrent("prepareBuild publishes isolated route guards and authored maps", async () => {
   const root = await project("document.body.setAttribute('data-app', 'app');");
 
   try {
@@ -130,7 +130,7 @@ export default route({ guard, load: () => serverMarker });
   }
 });
 
-test("the emitted check command rejects an unreachable route guard before browser emission", async () => {
+test.concurrent("the emitted check command rejects an unreachable route guard before browser emission", async () => {
   const root = await project('document.body.setAttribute("data-app", "app");');
 
   try {
