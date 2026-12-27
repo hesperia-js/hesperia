@@ -59,7 +59,7 @@ async function initializeRepo(): Promise<string> {
   return repo;
 }
 
-function commit(repo: string, message: string): string {
+function commitFiles(repo: string, message: string): void {
   git(repo, ["add", "--all"]);
 
   git(repo, [
@@ -72,8 +72,16 @@ function commit(repo: string, message: string): string {
     "-m",
     message,
   ]);
+}
 
+function commit(repo: string, message: string): string {
+  commitFiles(repo, message);
   return git(repo, ["rev-parse", "HEAD"]);
+}
+
+function commitAndSelect(repo: string, message: string) {
+  commitFiles(repo, message);
+  return selection(repo, "HEAD^", "HEAD");
 }
 
 function selection(repo: string, base: string, head: string, releaseCandidate = false) {
@@ -146,13 +154,9 @@ test("configuration target domains include case-folded filenames on supported fi
     await writeRepoFile(repo, "other/hesperia.config.ts", "export default {};\n");
     await writeRepoFile(repo, "src/changed.ts", "export const value = 1;\n");
     await writeRepoFile(repo, "src/unrelated.ts", "export const unrelated = true;\n");
-    const base = commit(repo, "case-folded configuration input");
+    commitFiles(repo, "case-folded configuration input");
     await writeRepoFile(repo, "src/changed.ts", "export const value = 2;\n");
-    const result = selection(
-      repo,
-      base,
-      commit(repo, "change mixed-case configuration dependency"),
-    );
+    const result = commitAndSelect(repo, "change mixed-case configuration dependency");
 
     expect(result.fullSuite).toBe(false);
     expect(result.selectedCaseIds).toStrictEqual(["changed-case", "consumer-case", "related-case"]);
@@ -222,11 +226,11 @@ test.each([
 
       await writeRepoFile(repo, "src/other.ts", "export const other = 1;\n");
 
-      const base = commit(repo, "browser consumer of a package build");
+      commitFiles(repo, "browser consumer of a package build");
 
       await writeRepoFile(repo, "packages/demo/src/runtime/dom.ts", "export const value = 2;\n");
 
-      const result = selection(repo, base, commit(repo, "change emitted dependency source"));
+      const result = commitAndSelect(repo, "change emitted dependency source");
 
       expect(result.fullSuite).toBe(variant !== "known build");
 
@@ -337,11 +341,11 @@ export async function load(root: string) { ${body} }\n`,
 
       await writeRepoFile(repo, "src/narrow.ts", "export const value = 1;\n");
 
-      const base = commit(repo, "configuration loader and independent source");
+      commitFiles(repo, "configuration loader and independent source");
 
       await writeRepoFile(repo, "src/narrow.ts", "export const value = 2;\n");
 
-      const result = selection(repo, base, commit(repo, "change independent source"));
+      const result = commitAndSelect(repo, "change independent source");
 
       expect(result.fullSuite).toBe(full);
 
@@ -394,14 +398,14 @@ test.each(["deleted base configuration", "unresolved configuration import"] as c
 
       await writeRepoFile(repo, "src/unrelated.ts", "export const unrelated = 1;\n");
 
-      const base = commit(repo, "configuration inputs");
+      commitFiles(repo, "configuration inputs");
 
       if (variant === "deleted base configuration")
         await removeRepoFile(repo, "app/hesperia.config.ts");
 
       await writeRepoFile(repo, "src/dependency.ts", "export const value = 2;\n");
 
-      const result = selection(repo, base, commit(repo, "change configuration dependency"));
+      const result = commitAndSelect(repo, "change configuration dependency");
 
       expect(result.fullSuite).toBe(variant === "unresolved configuration import");
 
@@ -687,7 +691,7 @@ test("acquires a newly changed source import from the head workspace", async () 
 
     await writeRepoFile(repo, "src/unrelated.ts", "export const unrelated = true;\n");
 
-    const base = commit(repo, "base imports old module");
+    commitFiles(repo, "base imports old module");
 
     await writeRepoFile(repo, "src/new-dependency.ts", "export const newValue = 2;\n");
 
@@ -697,8 +701,7 @@ test("acquires a newly changed source import from the head workspace", async () 
       "import { newValue } from './new-dependency.js';\nexport { newValue };\n",
     );
 
-    const head = commit(repo, "head imports new module");
-    const result = selection(repo, base, head);
+    const result = commitAndSelect(repo, "head imports new module");
 
     expect(result.fallbackReasons).toEqual([]);
 
@@ -745,7 +748,7 @@ test("falls back when a workspace-style import has no known graph edge", async (
 
     await writeRepoFile(repo, "src/unrelated.ts", "export const unrelated = true;\n");
 
-    const base = commit(repo, "base with workspace import");
+    commitFiles(repo, "base with workspace import");
 
     await writeRepoFile(
       repo,
@@ -753,8 +756,7 @@ test("falls back when a workspace-style import has no known graph edge", async (
       "import { runtime } from '@hesperia/runtime';\nexport const current = runtime;\n",
     );
 
-    const head = commit(repo, "change source with unknown workspace edge");
-    const result = selection(repo, base, head);
+    const result = commitAndSelect(repo, "change source with unknown workspace edge");
 
     expect(result.fullSuite).toBe(true);
 
@@ -813,12 +815,11 @@ test("resolves a nested package import from its own manifest", async () => {
 
     await writeRepoFile(repo, "src/unrelated.ts", "export const unrelated = true;\n");
 
-    const base = commit(repo, "base with nested workspace package");
+    commitFiles(repo, "base with nested workspace package");
 
     await writeRepoFile(repo, "packages/hesperia/src/index.ts", "export const count = 2;\n");
 
-    const head = commit(repo, "change nested workspace package source");
-    const result = selection(repo, base, head);
+    const result = commitAndSelect(repo, "change nested workspace package source");
 
     expect(result.fullSuite).toBe(false);
 
@@ -880,7 +881,7 @@ test("retains the base workspace import edge when a package is renamed", async (
 
     await writeRepoFile(repo, "src/unrelated.ts", "export const unrelated = true;\n");
 
-    const base = commit(repo, "base with hesperia workspace package");
+    commitFiles(repo, "base with hesperia workspace package");
 
     await removeRepoFile(repo, "packages/hesperia/package.json");
 
@@ -899,8 +900,7 @@ test("retains the base workspace import edge when a package is renamed", async (
       'import { count } from "@fixture/runtime"; export const display = count;\n',
     );
 
-    const head = commit(repo, "rename workspace package and import");
-    const result = selection(repo, base, head);
+    const result = commitAndSelect(repo, "rename workspace package and import");
 
     expect(result.fullSuite).toBe(true);
 
@@ -967,12 +967,11 @@ test("falls back when duplicate workspace exports map one import to multiple sou
       'import { value } from "@fixture/shared"; export { value };\n',
     );
 
-    const base = commit(repo, "base with duplicate workspace package names");
+    commitFiles(repo, "base with duplicate workspace package names");
 
     await writeRepoFile(repo, "packages/one/src/index.ts", "export const value = 2;\n");
 
-    const head = commit(repo, "change ambiguous workspace source");
-    const result = selection(repo, base, head);
+    const result = commitAndSelect(repo, "change ambiguous workspace source");
 
     expect(result.fullSuite).toBe(true);
 
@@ -1008,12 +1007,11 @@ test("falls back when a tracked workspace package manifest cannot be parsed", as
 
     await writeRepoFile(repo, "src/changed.ts", "export const changed = 1;\n");
 
-    const base = commit(repo, "base with malformed nested manifest");
+    commitFiles(repo, "base with malformed nested manifest");
 
     await writeRepoFile(repo, "src/changed.ts", "export const changed = 2;\n");
 
-    const head = commit(repo, "change known source with malformed manifest present");
-    const result = selection(repo, base, head);
+    const result = commitAndSelect(repo, "change known source with malformed manifest present");
 
     expect(result.fullSuite).toBe(true);
 
@@ -1053,7 +1051,7 @@ test("falls back when import() or require() has a non-literal dependency", async
 
     await writeRepoFile(repo, "src/unrelated.ts", "export const unrelated = true;\n");
 
-    const base = commit(repo, "base with dynamic dependency expressions");
+    commitFiles(repo, "base with dynamic dependency expressions");
 
     await writeRepoFile(
       repo,
@@ -1061,8 +1059,7 @@ test("falls back when import() or require() has a non-literal dependency", async
       "export async function load(specifier: string) { const value = await import(specifier); return [value, require(specifier)]; }\n",
     );
 
-    const head = commit(repo, "change dynamic dependency source");
-    const result = selection(repo, base, head);
+    const result = commitAndSelect(repo, "change dynamic dependency source");
 
     expect(result.fullSuite).toBe(true);
 
@@ -1108,12 +1105,11 @@ test("ignores incomplete imports outside catalog and affected paths", async () =
       "const moduleUrl = URL.createObjectURL(new Blob());\nawait import(moduleUrl);\n",
     );
 
-    const base = commit(repo, "base with unrelated dynamic test import");
+    commitFiles(repo, "base with unrelated dynamic test import");
 
     await writeRepoFile(repo, "src/changed.ts", "export const changed = 2;\n");
 
-    const head = commit(repo, "change catalog-mapped source");
-    const result = selection(repo, base, head);
+    const result = commitAndSelect(repo, "change catalog-mapped source");
 
     expect(result.fullSuite).toBe(false);
 
@@ -1153,7 +1149,7 @@ test("retains a deleted source's base-only dependency edge", async () => {
 
     await writeRepoFile(repo, "src/other.ts", "export const stable = true;\n");
 
-    const base = commit(repo, "base with legacy edge");
+    commitFiles(repo, "base with legacy edge");
 
     await removeRepoFile(repo, "src/legacy.ts");
 
@@ -1161,8 +1157,7 @@ test("retains a deleted source's base-only dependency edge", async () => {
 
     await writeJson(repo, GRAPH_PATH, { version: 1, nodes: [], dependencies: [] });
 
-    const head = commit(repo, "remove legacy edge and source");
-    const result = selection(repo, base, head);
+    const result = commitAndSelect(repo, "remove legacy edge and source");
 
     expect(result.fullSuite).toBe(false);
 
@@ -1197,7 +1192,7 @@ test("falls back to every case for an unknown changed path", async () => {
 
     await writeRepoFile(repo, "src/changed.ts", "export const changed = 1;\n");
 
-    const base = commit(repo, "base");
+    commitFiles(repo, "base");
 
     await writeRepoFile(
       repo,
@@ -1205,8 +1200,7 @@ test("falls back to every case for an unknown changed path", async () => {
       "No catalog or graph entry describes this path.\n",
     );
 
-    const head = commit(repo, "add unknown path");
-    const result = selection(repo, base, head);
+    const result = commitAndSelect(repo, "add unknown path");
 
     expect(result.fullSuite).toBe(true);
 
@@ -1235,12 +1229,11 @@ test("falls back when the golden catalog changes even if no case maps to it", as
 
     await writeRepoFile(repo, "src/changed.ts", "export const changed = 1;\n");
 
-    const base = commit(repo, "base");
+    commitFiles(repo, "base");
 
     await writeRepoFile(repo, CATALOG_PATH, `${JSON.stringify(standardCatalog, null, 2)}\n\n`);
 
-    const catalogHead = commit(repo, "edit catalog");
-    const catalogResult = selection(repo, base, catalogHead);
+    const catalogResult = commitAndSelect(repo, "edit catalog");
 
     expect(catalogResult.fullSuite).toBe(true);
 
@@ -1262,12 +1255,11 @@ test("falls back when the selector implementation changes even if no case maps t
 
     await writeRepoFile(repo, "src/changed.ts", "export const changed = 1;\n");
 
-    const base = commit(repo, "base");
+    commitFiles(repo, "base");
 
     await writeRepoFile(repo, "scripts/ci/select-golden.ts", "// fixture selector edit\n");
 
-    const head = commit(repo, "edit selector");
-    const result = selection(repo, base, head);
+    const result = commitAndSelect(repo, "edit selector");
 
     expect(result.fullSuite).toBe(true);
 
@@ -1316,7 +1308,7 @@ test("falls back when a graph-only change maps to no cases", async () => {
 
     await writeRepoFile(repo, "src/changed.ts", "export const changed = 1;\n");
 
-    const base = commit(repo, "base");
+    commitFiles(repo, "base");
 
     await writeJson(repo, GRAPH_PATH, {
       version: 1,
@@ -1324,8 +1316,7 @@ test("falls back when a graph-only change maps to no cases", async () => {
       dependencies: [],
     });
 
-    const head = commit(repo, "change graph input only");
-    const result = selection(repo, base, head);
+    const result = commitAndSelect(repo, "change graph input only");
 
     expect(result.fullSuite).toBe(true);
 
@@ -1364,14 +1355,13 @@ test("falls back when the base dependency graph is unavailable", async () => {
 
     await writeRepoFile(repo, "src/changed.ts", "export const changed = 1;\n");
 
-    const base = commit(repo, "base without graph");
+    commitFiles(repo, "base without graph");
 
     await writeJson(repo, GRAPH_PATH, { version: 1, nodes: ["src/changed.ts"], dependencies: [] });
 
     await writeRepoFile(repo, "src/changed.ts", "export const changed = 2;\n");
 
-    const head = commit(repo, "add graph and change source");
-    const result = selection(repo, base, head);
+    const result = commitAndSelect(repo, "add graph and change source");
 
     expect(result.fullSuite).toBe(true);
 
