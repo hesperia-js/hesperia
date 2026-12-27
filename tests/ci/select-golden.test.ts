@@ -536,7 +536,7 @@ test(
     try {
       await writeJson(repo, CATALOG_PATH, standardCatalog);
 
-      await writeJson(repo, GRAPH_PATH, {
+      const graph = {
         version: 1,
         nodes: [
           "src/changed.ts",
@@ -548,6 +548,14 @@ test(
         dependencies: [
           { consumer: "src/middle.ts", dependency: "src/changed.ts" },
           { consumer: "src/consumer.ts", dependency: "src/middle.ts" },
+        ],
+      };
+
+      await writeJson(repo, GRAPH_PATH, {
+        ...graph,
+        dependencies: [
+          ...graph.dependencies,
+          { consumer: "src/related.ts", dependency: "src/changed.ts" },
         ],
       });
 
@@ -562,6 +570,8 @@ test(
       await writeRepoFile(repo, "src/unrelated.ts", "export const unrelated = true;\n");
 
       const base = commit(repo, "base");
+
+      await writeJson(repo, GRAPH_PATH, graph);
 
       await writeRepoFile(repo, "src/changed.ts", "export const changed = 2;\n");
 
@@ -581,6 +591,13 @@ test(
         changedPath: "src/changed.ts",
         dependencyChain: ["src/changed.ts", "src/middle.ts", "src/consumer.ts"],
         revisions: ["base", "head"],
+      });
+
+      expect(result.affectedPaths).toContainEqual({
+        path: "src/related.ts",
+        changedPath: "src/changed.ts",
+        dependencyChain: ["src/changed.ts", "src/related.ts"],
+        revisions: ["base"],
       });
 
       expect(
@@ -1363,9 +1380,17 @@ test("falls back when the base dependency graph is unavailable", async () => {
 
     await writeRepoFile(repo, "src/changed.ts", "export const changed = 1;\n");
 
+    const graph = { version: 1, nodes: ["src/changed.ts"], dependencies: [] };
+
+    if (process.platform !== "win32") {
+      const literalBackslashPath = GRAPH_PATH.replace("/", "\\");
+
+      await writeJson(repo, literalBackslashPath, graph);
+    }
+
     const base = commit(repo, "base without graph");
 
-    await writeJson(repo, GRAPH_PATH, { version: 1, nodes: ["src/changed.ts"], dependencies: [] });
+    await writeJson(repo, GRAPH_PATH, graph);
 
     await writeRepoFile(repo, "src/changed.ts", "export const changed = 2;\n");
 
