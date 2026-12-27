@@ -487,21 +487,24 @@ export default defineConfig({
       const script = `
         import assert from "node:assert/strict";
         import { chromium, firefox, webkit } from ${JSON.stringify(pathToFileURL(resolve(import.meta.dir, "../../node_modules/playwright/index.mjs")).href)};
-        const opened = [];
-        try {
-          for (const engine of [chromium, firefox, webkit]) {
-            const browser = await engine.launch();
-            opened.push(browser);
+        async function verify(engine) {
+          const browser = await engine.launch();
+          try {
             const page = await browser.newPage();
             const errors = [];
             page.on("pageerror", error => errors.push(error.message));
             await page.goto(${JSON.stringify(server.url.href)});
             await page.waitForFunction(() => document.querySelector("#label")?.textContent === "replacement");
             assert.deepEqual(errors, []);
-            console.log(engine.name() + " browser override executed");
+            return engine.name() + " browser override executed";
+          } finally {
+            await browser.close();
           }
-        } finally {
-          await Promise.all(opened.map(browser => browser.close()));
+        }
+        const results = await Promise.allSettled([chromium, firefox, webkit].map(verify));
+        for (const result of results) {
+          if (result.status === "rejected") throw result.reason;
+          console.log(result.value);
         }
       `;
       const child = Bun.spawn(["node", "--input-type=module", "--eval", script], {

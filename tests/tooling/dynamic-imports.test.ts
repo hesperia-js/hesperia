@@ -168,7 +168,7 @@ test("browser builds preserve finite imports and component-owned dynamic import 
     server = await previewProject(root, 0);
     const script = `import assert from "node:assert/strict";
       import { chromium, firefox, webkit } from ${JSON.stringify(pathToFileURL(resolve(import.meta.dir, "../../node_modules/playwright/index.mjs")).href)};
-      for (const engine of [chromium, firefox, webkit]) {
+      async function verify(engine) {
         const browser = await engine.launch();
         try {
           const page = await browser.newPage();
@@ -269,8 +269,13 @@ test("browser builds preserve finite imports and component-owned dynamic import 
           });
           assert.deepEqual(values, ["first", "second", true]);
           assert.deepEqual(await page.evaluate(() => [globalThis.dynamicLoaded_first, globalThis.dynamicLoaded_second]), [true, true]);
-          console.log(engine.name());
+          return engine.name();
         } finally { await browser.close(); }
+      }
+      const results = await Promise.allSettled([chromium, firefox, webkit].map(verify));
+      for (const result of results) {
+        if (result.status === "rejected") throw result.reason;
+        console.log(result.value);
       }`;
     const child = Bun.spawn(["node", "--input-type=module", "--eval", script], {
       stdout: "pipe",
