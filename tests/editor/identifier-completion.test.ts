@@ -49,23 +49,26 @@ export function App({ argument }: { argument: string }) {
 });
 
 test("bare completion follows scope through shadowing and unfinished component expressions", async () => {
-  for (const marked of [
+  const completions = [
     "export function App(){ const document = 1; const local = 2; return <main>{|}</main>; }",
     "export function App(){ const globalThis = 1; const local = 2; return <main>{  |  }</main>; }",
     "export function App(){ const local = 2; loc|",
-  ]) {
-    const project = await EditorProject.create([
-      { filename: "completion.tsx", source: marked.replace("|", "") },
-    ]);
+  ].map((marked, index) => ({
+    filename: `completion-${index}.tsx`,
+    source: marked.replace("|", ""),
+    offset: marked.indexOf("|"),
+  }));
+  const project = await EditorProject.create(completions);
 
-    try {
-      const items = await project.completions("completion.tsx", marked.indexOf("|"));
+  try {
+    for (const { filename, offset } of completions) {
+      const items = await project.completions(filename, offset);
 
       expect(items.filter((item) => item.label === "local")).toHaveLength(1);
 
       expect(items.filter((item) => item.label === "document")).toHaveLength(1);
-    } finally {
-      await project.dispose();
     }
+  } finally {
+    await project.dispose();
   }
 });
