@@ -5,6 +5,7 @@ import {
   createQuery,
   defineContract,
   type Contract,
+  type Graph,
   type MutationDefinition,
   type MutationOptions,
   type OperationDefinition,
@@ -206,6 +207,17 @@ interface QueryVariantRegistry {
   nextId: bigint;
 }
 
+function markRouteApi<Facade extends object>(
+  graph: Graph,
+  contract: Contract,
+  project: (bound: object) => Facade,
+): Facade {
+  // Only the provider's fixed route table is safe to bind one member at a time.
+  Object.freeze(contract.operations);
+
+  return markImportedApi(graph, contract, project, "lookup");
+}
+
 /**
  * Adapt a real Eden Treaty client and its checker-produced Elysia route facts
  * into owner-bound Hesperia query and mutation handles.
@@ -272,7 +284,11 @@ export function createElysiaHttpApi<Client extends object>(
     operations,
   });
   const graph = createGraph({ contract });
-  return markImportedApi(
+
+  // Small tables are cheaper to bind in one pass than through per-member lookups.
+  const mark = routes.length < 16 ? markImportedApi : markRouteApi;
+
+  return mark(
     graph,
     contract,
     (bound) => createRouteFacade(bound, routes, [], []) as unknown as ElysiaHttpApi<Client>,
@@ -853,7 +869,9 @@ function makeRouteMember(
   route: RouteEntry,
   captures: readonly PathCapture[],
 ): unknown {
-  const factory = Reflect.get(bound, route.operation);
+  // Eager bindings and earlier runtimes supply the complete operation object.
+  const factory =
+    typeof bound === "function" ? bound(route.operation) : Reflect.get(bound, route.operation);
 
   if (typeof factory !== "function")
     throw new TypeError("Hesperia route operation is unavailable.");

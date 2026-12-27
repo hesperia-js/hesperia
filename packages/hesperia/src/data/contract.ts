@@ -105,25 +105,54 @@ export function createContractApi<C extends Contract>(
   return buildTree(owner, graph, rawApi, contract.operations) as HesperiaContractApi<C>;
 }
 
+/** @internal Bind a provider's private operation table one requested member at a time. */
+export function createContractLookup(
+  owner: Owner,
+  graph: Graph,
+  contract: Contract,
+): (property: string) => unknown {
+  owner.assertActive();
+
+  const bind = createMemberBinder(owner, graph, graph.api);
+  const { operations } = contract;
+  const members: Record<string, unknown> = Object.create(null);
+
+  return (property) => {
+    if (!Object.hasOwn(operations, property)) return undefined;
+
+    return (members[property] ??= bind(property, operations[property]!));
+  };
+}
+
 function buildTree(
   owner: Owner,
   graph: Graph,
   rawApi: unknown,
   declarations: OperationTree,
 ): unknown {
+  const bind = createMemberBinder(owner, graph, rawApi);
+  const result: Record<string, unknown> = {};
+
+  for (const [property, declaration] of Object.entries(declarations))
+    result[property] = bind(property, declaration);
+
+  return Object.freeze(result);
+}
+
+// Extracted factories must not retain the other factories bound for this owner.
+function createMemberBinder(owner: Owner, graph: Graph, rawApi: unknown) {
   if (rawApi === null || typeof rawApi !== "object")
     throw new TypeError("Aeolia graph API must be an object");
 
   const source = rawApi as Record<string, unknown>;
-  const result: Record<string, unknown> = {};
 
-  for (const [property, declaration] of Object.entries(declarations)) {
+  return (property: string, declaration: OperationTree[string]): unknown => {
     const member = source[property];
 
     if (isStoreDefinition(declaration)) {
       if (typeof member !== "function") throw malformedMember(property);
 
-      result[property] = () => {
+      return () => {
         owner.assertActive();
 
         return createCellView(owner, member() as Store<unknown>);
@@ -131,7 +160,7 @@ function buildTree(
     } else if (isQueryDefinition(declaration)) {
       if (typeof member !== "function") throw malformedMember(property);
 
-      result[property] = (...args: [input?: unknown, options?: StoreOptions<unknown>]) => {
+      return (...args: [input?: unknown, options?: StoreOptions<unknown>]) => {
         owner.assertActive();
 
         const queryMember = member as (
@@ -145,7 +174,7 @@ function buildTree(
     } else if (isMutationDefinition(declaration)) {
       if (typeof member !== "function") throw malformedMember(property);
 
-      result[property] = () => {
+      return () => {
         type Invocation = {
           readonly input: unknown;
           readonly options?: MutationOptions;
@@ -309,7 +338,7 @@ function buildTree(
     } else if (isStreamDefinition(declaration)) {
       if (typeof member !== "function") throw malformedMember(property);
 
-      result[property] = (input: unknown, options?: ValueOptions<unknown>) =>
+      return (input: unknown, options?: ValueOptions<unknown>) =>
         createFeed(
           owner,
           () => member(input, options) as StreamStore<unknown>,
@@ -317,13 +346,11 @@ function buildTree(
           graph.resetVersion,
         );
     } else if (isOperationTree(declaration)) {
-      result[property] = buildTree(owner, graph, member, declaration);
+      return buildTree(owner, graph, member, declaration);
     } else {
       throw malformedMember(property);
     }
-  }
-
-  return Object.freeze(result);
+  };
 }
 
 function createCellView<T>(owner: Owner, store: Store<T>): Cell<T> {
