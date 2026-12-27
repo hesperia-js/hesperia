@@ -976,3 +976,30 @@ test("Bun test host instruments eligible imports without instrumenting the test 
 
   expect(output).toContain("coverage test host ok");
 });
+
+test("coverage preparation retains input order and rejects the earliest source error", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-coverage-order-"));
+
+  roots.push(root);
+
+  const sources = Array.from({ length: 129 }, (_, index) => `unit-${128 - index}.ts`);
+
+  for (const source of sources) {
+    await writeFile(join(root, source), "export const answer = 42;");
+  }
+
+  const seeded = await seedCoverageSources(sources, root);
+
+  expect(seeded.prepared.map((source) => source.relativePath)).toEqual(sources);
+
+  for (const source of seeded.prepared) {
+    expect(seeded.coverage[source.path]).toBe(source.seed);
+  }
+
+  const missing = ["first.ts", "later.ts"];
+
+  await expect(seedCoverageSources([...missing, ...sources], root)).rejects.toMatchObject({
+    code: "ENOENT",
+    path: join(root, missing[0]!),
+  });
+});

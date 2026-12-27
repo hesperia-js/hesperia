@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { availableParallelism } from "node:os";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
 import { plugin } from "bun";
 import { coverageSourceFiles } from "./coverage-inventory.ts";
 
@@ -785,10 +787,7 @@ function mergeCoverageFragment(
   return merged;
 }
 
-export async function seedCoverageSources(
-  sources: readonly string[],
-  repoPath: string,
-): Promise<SeededCoverageSources> {
+async function prepareBatch(sources: readonly string[], repoPath: string) {
   const prepared: PreparedCoverageSource[] = [];
   const errors: unknown[] = [];
   let nextIndex = 0;
@@ -811,9 +810,78 @@ export async function seedCoverageSources(
 
   await Promise.all(Array.from({ length: workerCount }, () => prepareNext()));
 
-  const firstError = errors.find((error) => error !== undefined);
+  return { prepared, errors };
+}
 
-  if (firstError !== undefined) throw firstError;
+type PreparationBatch = Awaited<ReturnType<typeof prepareBatch>>;
+
+const preparationTask = "hesperia:prepare-coverage-sources";
+
+if (parentPort && workerData?.task === preparationTask) {
+  const { sources, repoPath } = workerData as { sources: string[]; repoPath: string };
+  const port = parentPort;
+
+  void prepareBatch(sources, repoPath).then((batch) => {
+    const details = batch.errors.map((error) =>
+      error instanceof Error ? { ...error } : undefined,
+    );
+
+    port.postMessage({ ...batch, details });
+  });
+}
+
+function prepareOffThread(sources: readonly string[], repoPath: string): Promise<PreparationBatch> {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(import.meta.path, {
+      workerData: { task: preparationTask, sources, repoPath },
+    });
+    let result: PreparationBatch | undefined;
+
+    worker.once("message", (batch: PreparationBatch & { details: readonly unknown[] }) => {
+      batch.errors.forEach((error, i) => {
+        if (error instanceof Error) Object.assign(error, batch.details[i]);
+      });
+
+      result = batch;
+    });
+    worker.once("error", reject);
+    worker.once("exit", (status) => {
+      if (status === 0 && result) resolve(result);
+      else reject(new Error(`Coverage preparation exited without a result (status ${status})`));
+    });
+  });
+}
+
+export async function seedCoverageSources(
+  sources: readonly string[],
+  repoPath: string,
+): Promise<SeededCoverageSources> {
+  const batches =
+    isMainThread &&
+    process.platform === "linux" &&
+    sources.length >= 128 &&
+    availableParallelism() > 1
+      ? await Promise.all([
+          prepareOffThread(
+            sources.filter((_, index) => index % 2 === 0),
+            repoPath,
+          ),
+          prepareBatch(
+            sources.filter((_, index) => index % 2 !== 0),
+            repoPath,
+          ),
+        ])
+      : [await prepareBatch(sources, repoPath)];
+
+  const prepared = sources.map((_, index) => {
+    const batch = batches[index % batches.length]!;
+    const position = Math.floor(index / batches.length);
+    const error = batch.errors[position];
+
+    if (error !== undefined) throw error;
+
+    return batch.prepared[position]!;
+  });
 
   const coverage: Record<string, CoverageFile> = {};
   const populationFiles: CoveragePopulationFile[] = [];
