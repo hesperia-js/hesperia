@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, jest, test } from "bun:test";
-import { computed, createGraph, createStream, defineContract, subscribe } from "aeolia";
+import {
+  computed,
+  createGraph,
+  createObserver,
+  createStream,
+  defineContract,
+  Signal,
+  subscribe,
+} from "aeolia";
 import type { Readable, StreamStore } from "aeolia";
 import { testBackend } from "aeolia/testing";
 import { Window } from "happy-dom";
@@ -395,6 +403,287 @@ describe("owner-bound shared feeds", () => {
 
     graph.dispose();
   });
+
+  test("a delayed history read captures a stable window before live delivery", async () => {
+    const backend = testBackend();
+    const graph = streamGraph("delayed-history", backend);
+    const current = makeOwner();
+    const latest = createFeed(current, () => graph.api.stream(undefined) as StreamStore<number>);
+    const history = latest.project({ kind: "accumulate", max: 2, onOverflow: "drop-oldest" });
+    const failed = latest.project({ kind: "accumulate", max: 2 });
+
+    current.commit();
+
+    const received = waitFor(
+      computed(() => latest.value()),
+      (value) => value === 3,
+    );
+
+    for (const item of [1, 2, 3]) backend.emit("delayed-history", item);
+
+    await received;
+
+    const snapshot = history.value();
+
+    expect(snapshot).toStrictEqual([2, 3]);
+
+    expect(history.value()).toBe(snapshot);
+
+    expect(failed.status()).toBe("failed");
+
+    expect(failed.value()).toStrictEqual([1, 2]);
+
+    const values: (readonly number[])[] = [];
+    const stop = subscribe(
+      computed(() => history.value()),
+      (value) => values.push(value),
+    );
+    const closed = waitFor(
+      computed(() => history.status()),
+      (status) => status === "closed",
+    );
+
+    backend.emit("delayed-history", 3);
+
+    backend.emit("delayed-history", 4);
+
+    backend.end("delayed-history");
+
+    await closed;
+
+    stop();
+
+    expect(values).toStrictEqual([
+      [2, 3],
+      [3, 3],
+      [3, 4],
+    ]);
+
+    expect(snapshot).toStrictEqual([2, 3]);
+
+    expect(history.value()).toBe(values[2]!);
+
+    graph.dispose();
+  });
+
+  test("previews stay stable across later bursts and cache restoration", async () => {
+    const backend = testBackend();
+    const graph = streamGraph("previews", backend);
+    const current = makeOwner();
+    current.context.scheduler = new Scheduler(current);
+    const latest = createFeed(current, () => graph.api.stream(undefined) as StreamStore<number>);
+    const history = latest.project({ kind: "accumulate", max: 2, onOverflow: "drop-oldest" });
+    const empty = history.value();
+
+    current.commit();
+
+    const value = computed(() => latest.value());
+
+    for (const item of [1, 2]) backend.emit("previews", item);
+
+    await waitFor(value, (item) => item === 2);
+
+    const first = history.value();
+
+    current.suspend();
+
+    current.resume();
+
+    expect(history.value()).toBe(first);
+
+    for (const item of [3, 4]) backend.emit("previews", item);
+
+    await waitFor(value, (item) => item === 4);
+
+    const second = history.value();
+
+    for (const item of [5, 6]) backend.emit("previews", item);
+
+    await waitFor(value, (item) => item === 6);
+
+    expect(empty).toStrictEqual([]);
+
+    expect(first).toStrictEqual([1, 2]);
+
+    expect(second).toStrictEqual([3, 4]);
+
+    expect(history.value()).toStrictEqual([5, 6]);
+
+    graph.dispose();
+  });
+
+  test("an observer can check each history change without reading the next value", async () => {
+    const backend = testBackend();
+    const graph = streamGraph("preview-observer", backend);
+    const current = makeOwner();
+    const latest = createFeed(current, () => graph.api.stream(undefined) as StreamStore<number>);
+    const history = latest.project({ kind: "accumulate", max: 2, onOverflow: "drop-oldest" });
+    const value = computed(() => latest.value());
+    let notifications = 0;
+    const observer = createObserver({
+      notify() {
+        notifications++;
+      },
+    });
+    const preview = observer.track(() => history.value());
+
+    current.commit();
+
+    for (const item of [1, 2, 3]) {
+      backend.emit("preview-observer", item);
+
+      await waitFor(value, (next) => next === item);
+
+      expect(observer.check()).toBe(true);
+
+      expect(notifications).toBe(item);
+    }
+
+    observer.dispose();
+
+    expect(preview).toStrictEqual([]);
+
+    expect(history.value()).toStrictEqual([2, 3]);
+
+    graph.dispose();
+  });
+
+  test("the signal behind a tracked preview keeps delivering distinct histories", async () => {
+    const backend = testBackend();
+    const graph = streamGraph("tracked-preview", backend);
+    const current = makeOwner();
+    const latest = createFeed(current, () => graph.api.stream(undefined) as StreamStore<number>);
+    const history = latest.project({ kind: "accumulate", max: 2, onOverflow: "drop-oldest" });
+    const preview = new Signal.Computed(() => history.value());
+
+    expect(preview.get()).toStrictEqual([]);
+
+    const [source] = Signal.subtle.introspectSources(preview);
+    const value = computed(() => latest.value());
+
+    current.commit();
+
+    backend.emit("tracked-preview", 1);
+
+    await waitFor(value, (item) => item === 1);
+
+    const first = source!.get();
+
+    backend.emit("tracked-preview", 2);
+
+    await waitFor(value, (item) => item === 2);
+
+    const values: unknown[] = [];
+    const stop = subscribe(source!, (item) => values.push(item));
+
+    for (const item of [2, 3]) backend.emit("tracked-preview", item);
+
+    await waitFor(value, (item) => item === 3);
+
+    stop();
+
+    expect(first).toStrictEqual([1]);
+
+    expect(values).toStrictEqual([
+      [1, 2],
+      [2, 2],
+      [2, 3],
+    ]);
+
+    expect(values[2]).toBe(history.value());
+
+    graph.dispose();
+  });
+
+  test("reset restores the original seed after an unread accumulation", async () => {
+    const backend = testBackend();
+    const graph = streamGraph("unread-reset", backend);
+    const current = makeOwner();
+    const latest = createFeed(current, () => graph.api.stream(undefined) as StreamStore<number>);
+    const history = latest.project({ kind: "accumulate", max: 2, onOverflow: "drop-oldest" });
+
+    current.commit();
+
+    const received = waitFor(
+      computed(() => latest.value()),
+      (value) => value === 2,
+    );
+
+    backend.emit("unread-reset", 1);
+
+    backend.emit("unread-reset", 2);
+
+    await received;
+
+    await graph.reset();
+
+    expect(history.value()).toStrictEqual([]);
+
+    graph.dispose();
+  });
+
+  for (const action of ["suspend", "resume", "dispose", "gap"] as const) {
+    test(`a policy getter cannot append a discarded event during ${action}`, async () => {
+      const backend = testBackend();
+      const graph = streamGraph("policy-change", backend);
+      const current = makeOwner();
+      current.context.scheduler = new Scheduler(current);
+      const latest = createFeed(current, () => graph.api.stream(undefined) as StreamStore<number>);
+      let armed = false;
+      const interrupted = Promise.withResolvers<void>();
+
+      const history = latest.project({
+        kind: "accumulate",
+        get max() {
+          if (armed && action === "suspend") {
+            current.suspend();
+
+            interrupted.resolve();
+          }
+
+          return 2;
+        },
+        get onOverflow() {
+          if (action === "resume") {
+            current.suspend();
+
+            current.resume();
+          } else if (action === "dispose") {
+            graph.dispose();
+          } else if (action === "gap") {
+            backend.gap("policy-change");
+          }
+
+          interrupted.resolve();
+
+          return "drop-oldest" as const;
+        },
+      });
+
+      current.commit();
+
+      const ready = waitFor(
+        computed(() => latest.value()),
+        (value) => value === 2,
+      );
+
+      backend.emit("policy-change", 1);
+
+      backend.emit("policy-change", 2);
+
+      await ready;
+
+      armed = true;
+
+      backend.emit("policy-change", 3);
+
+      await interrupted.promise;
+
+      expect(history.value()).toStrictEqual([1, 2]);
+
+      graph.dispose();
+    });
+  }
 
   test("an invalid accumulation bound fails the projected view at activation", () => {
     let reported: unknown;
