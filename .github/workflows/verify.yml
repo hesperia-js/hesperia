@@ -333,6 +333,12 @@ jobs:
             echo "::error::Expected four coverage bundles for this platform and attempt. Re-run all jobs to regenerate the full set."
             exit 1
           fi
+          for bundle in "${bundles[@]}"; do
+            if [[ ! -f "$bundle/coverage-group.json" ]]; then
+              echo "::error::Missing coverage-group.json in a downloaded group. Check the failed group logs before re-running all jobs."
+              exit 1
+            fi
+          done
       - uses: ./.github/actions/setup
       - name: "Admit all four groups and capture aggregate support"
         run: "bun run scripts/ci/coverage-owner-launcher.ts scripts/ci/run-final-coverage.ts -- --aggregate .coverage-groups"
