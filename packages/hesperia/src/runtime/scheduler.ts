@@ -15,6 +15,7 @@ import {
 
 interface Work {
   readonly owner: Owner;
+  effectIndex: number;
   observer: Observer | undefined;
   readonly run: () => unknown;
   initial: boolean;
@@ -72,6 +73,8 @@ export class Scheduler {
   effect(owner: Owner, run: Effect): void {
     const task = this.createWork(owner, run);
     const effects = this.effects.get(owner) ?? [];
+
+    task.effectIndex = effects.length;
 
     effects.push(task);
 
@@ -309,6 +312,7 @@ export class Scheduler {
 
     const work: Work = {
       owner,
+      effectIndex: -1,
       run,
       observer: undefined,
       initial: true,
@@ -443,15 +447,32 @@ export class Scheduler {
 
       this.flushDom(true);
 
-      const ordered: Work[] = [];
+      // A small batch can use one owner's append-only registration order.
+      // Keep the tree walk for larger batches and across different owners.
+      const ordered = this.pendingEffects.size <= 32 ? [...this.pendingEffects] : [];
+      const first = ordered[0];
+      const registered = first && this.effects.get(first.owner);
 
-      this.visit(this.root, (owner) => {
-        if (!owner.isCommitted()) return;
+      if (first && registered && ordered.every((task) => registered[task.effectIndex] === task)) {
+        let owner: Owner | null = first.owner;
 
-        for (const task of this.effects.get(owner) ?? []) {
-          if (this.pendingEffects.has(task)) ordered.push(task);
+        while (owner && owner !== this.root && owner.parent?.children.includes(owner)) {
+          owner = owner.parent;
         }
-      });
+
+        if (owner !== this.root) ordered.length = 0;
+        else if (ordered.length > 1) ordered.sort((a, b) => a.effectIndex - b.effectIndex);
+      } else if (this.pendingEffects.size) {
+        ordered.length = 0;
+
+        this.visit(this.root, (owner) => {
+          if (!owner.isCommitted()) return;
+
+          for (const task of this.effects.get(owner) ?? []) {
+            if (this.pendingEffects.has(task)) ordered.push(task);
+          }
+        });
+      }
 
       for (const task of ordered) {
         if (!task.owner.isCommitted()) continue;
