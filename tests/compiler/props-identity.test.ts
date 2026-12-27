@@ -1,6 +1,14 @@
 import { expect, test } from "bun:test";
 import { compile } from "../../packages/compiler/src/index.ts";
 
+async function compileTogether<const T extends readonly ReturnType<typeof compile>[]>(
+  ...compilations: T
+) {
+  await Promise.allSettled(compilations);
+
+  return Promise.all(compilations);
+}
+
 test("canonical prop contracts survive type import aliases and affect semantic identity", async () => {
   const source = (name: string, optional: boolean) => `
     import { type Component as ${name} } from "hesperia";
@@ -9,8 +17,10 @@ test("canonical prop contracts survive type import aliases and affect semantic i
     }
   `;
 
-  const direct = await compile(source("Component", true), { filename: "props-direct.tsx" });
-  const alias = await compile(source("C", true), { filename: "props-alias.tsx" });
+  const [direct, alias] = await compileTogether(
+    compile(source("Component", true), { filename: "props-direct.tsx" }),
+    compile(source("C", true), { filename: "props-alias.tsx" }),
+  );
   const required = await compile(source("C", false), { filename: "props-required.tsx" });
 
   for (const result of [direct, alias, required]) expect(result.diagnostics).toStrictEqual([]);
@@ -42,8 +52,10 @@ test.each(["span", "diagnostics", "__proto__"])(
     }
   `;
 
-    const optional = await compile(source(true), { filename: "named-prop.tsx" });
-    const required = await compile(source(false), { filename: "named-prop.tsx" });
+    const [optional, required] = await compileTogether(
+      compile(source(true), { filename: "named-prop.tsx" }),
+      compile(source(false), { filename: "named-prop.tsx" }),
+    );
 
     expect(optional.diagnostics).toStrictEqual([]);
 
@@ -64,8 +76,10 @@ test("named function-expression self references use resolved identity in semanti
     };
   `;
 
-  const branch = await compile(source("Branch"), { filename: "named-self.tsx" });
-  const node = await compile(source("Node"), { filename: "named-self.tsx" });
+  const [branch, node] = await compileTogether(
+    compile(source("Branch"), { filename: "named-self.tsx" }),
+    compile(source("Node"), { filename: "named-self.tsx" }),
+  );
 
   expect(branch.diagnostics).toStrictEqual([]);
 
@@ -83,13 +97,15 @@ test("function-expression prop schemas are order-independent semantic dictionari
     };
   `;
 
-  const first = await compile(
-    source('"span"?: () => string; "diagnostics": () => string; "__proto__": () => string;'),
-    { filename: "function-prop-order.tsx" },
-  );
-  const second = await compile(
-    source('"__proto__": () => string; "span"?: () => string; "diagnostics": () => string;'),
-    { filename: "function-prop-order.tsx" },
+  const [first, second] = await compileTogether(
+    compile(
+      source('"span"?: () => string; "diagnostics": () => string; "__proto__": () => string;'),
+      { filename: "function-prop-order.tsx" },
+    ),
+    compile(
+      source('"__proto__": () => string; "span"?: () => string; "diagnostics": () => string;'),
+      { filename: "function-prop-order.tsx" },
+    ),
   );
 
   expect(first.diagnostics).toStrictEqual([]);
@@ -109,8 +125,10 @@ test.each(["span", "diagnostics", "__proto__"])(
     };
   `;
 
-    const optional = await compile(source("Component", true), { filename: "function-prop.tsx" });
-    const alias = await compile(source("C", true), { filename: "function-prop.tsx" });
+    const [optional, alias] = await compileTogether(
+      compile(source("Component", true), { filename: "function-prop.tsx" }),
+      compile(source("C", true), { filename: "function-prop.tsx" }),
+    );
     const required = await compile(source("C", false), { filename: "function-prop.tsx" });
 
     for (const result of [optional, alias, required]) expect(result.diagnostics).toStrictEqual([]);
