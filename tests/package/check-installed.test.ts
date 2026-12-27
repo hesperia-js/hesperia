@@ -10,6 +10,7 @@ import {
   type CommandResult,
 } from "./installed-check-fixture.ts";
 import { createRequire } from "node:module";
+import { writeSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -46,6 +47,9 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
 
   const application = join(workspace, "external app");
 
+  let phase = "setup";
+  let cleaned = false;
+
   try {
     const dependencies = await resolveInstalledCheckDependencies(workspace);
 
@@ -67,7 +71,9 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
       )}\n`,
     );
 
+    phase = "install";
     await run(application, "install", "--ignore-scripts");
+    phase = "fixture";
 
     const cli = join(application, "node_modules", "@hesperia", "tooling", "dist", "cli.js");
 
@@ -164,7 +170,10 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
       'console.log("HESPERIA_D310_STDOUT_CONTROL");\nexport default [{ ignores: ["**/*.ts", "**/*.tsx"] }, { files: ["src/native-lint.js"], rules: { "object-shorthand": "error", curly: "error", "no-debugger": "warn" } }];\n',
     );
 
+    phase = "call-1-attempt";
     const check = await runInstalledCliResult(application, cli, "check");
+
+    phase = "call-1-returned";
 
     const checkText = `${check.stdout}\n${check.stderr}`;
 
@@ -186,7 +195,10 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
       `${await readFile(join(application, "api.ts"), "utf8")}export const invalid: string = 1;\n`,
     );
 
+    phase = "call-2-attempt";
     const fixedWithCompilerError = await runInstalledCliResult(application, cli, "check", "--fix");
+
+    phase = "call-2-returned";
 
     const fixedText = `${fixedWithCompilerError.stdout}\n${fixedWithCompilerError.stderr}`;
 
@@ -251,7 +263,10 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
 
     await writeFile(api, `${checkedApi}export const invalidNative: string = 1;\n`);
 
+    phase = "call-3-attempt";
     const nativeCheck = await runInstalledCliResult(application, cli, "check");
+
+    phase = "call-3-returned";
 
     expect(nativeCheck.status).toBe(1);
 
@@ -274,7 +289,10 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
 
     await writeFile(api, checkedApi);
 
+    phase = "call-4-attempt";
     const nativeFix = await runInstalledCliResult(application, cli, "check", "--fix");
+
+    phase = "call-4-returned";
 
     if (nativeFix.status !== 0)
       throw new Error(
@@ -328,7 +346,10 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
 
     await writeFile(join(application, ".oxfmtrc.json"), "{ invalid configuration\n");
 
+    phase = "call-5-attempt";
     const toolFailure = await runInstalledCliResult(application, cli, "check", "--fix");
+
+    phase = "call-5-returned";
 
     const toolFailureText = `${toolFailure.stdout}\n${toolFailure.stderr}`;
 
@@ -345,8 +366,27 @@ test("installed hesperia check preserves sources, fixes configured Oxc issues, a
     expect(toolFailureText).toContain("@hesperia-installed-check/missing-eslint-plugin");
 
     expect(await readFile(lintSource, "utf8")).toBe(fixedNativeSource);
+    phase = "complete";
   } finally {
-    await rm(workspace, { recursive: true, force: true });
+    try {
+      await rm(workspace, { recursive: true, force: true });
+      cleaned = true;
+    } finally {
+      if (
+        (phase !== "complete" || !cleaned) &&
+        process.platform === "win32" &&
+        process.env.GITHUB_ACTIONS === "true" &&
+        process.env.HESPERIA_COVERAGE_CONTEXT === "coverage-runner" &&
+        process.env.HESPERIA_COVERAGE_OWNER_ID === "bun-tests" &&
+        process.env.HESPERIA_COVERAGE_WORKER_CAPTURE === undefined
+      ) {
+        try {
+          writeSync(2, `HESPERIA_CHECK_PHASE_V1 ${phase} cleanup=${Number(cleaned)}\n`);
+        } catch {
+          // Preserve the original test or cleanup error if the observer is unavailable.
+        }
+      }
+    }
   }
 });
 
