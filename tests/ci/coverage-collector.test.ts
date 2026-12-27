@@ -338,6 +338,15 @@ test("direct TS collection preserves behavior and merges canonical hits with off
     population: seeded.population,
     coverage: seeded.coverage,
   });
+
+  expect(seedArtifact.ownerFiles).toStrictEqual(seeded.ownerFiles);
+
+  for (const owner of seedArtifact.ownerFiles) {
+    const member = seeded.population.files.find((file) => file.source === owner.sources[0]);
+
+    expect(member?.canonicalUnitsSha256).toBe(owner.unitLayoutSha256);
+  }
+
   let legacyArtifactError: unknown;
 
   try {
@@ -365,6 +374,28 @@ test("direct TS collection preserves behavior and merges canonical hits with off
       [helperPath!]: childResult.helperCoverage,
     },
   });
+
+  expect(hitArtifact.ownerFiles).toStrictEqual([
+    usedPrepared.ownerFile,
+    seeded.prepared.find((item) => item.path === helperPath)!.ownerFile,
+  ]);
+
+  const changedOwner = {
+    ...hitArtifact,
+    ownerFiles: [
+      { ...hitArtifact.ownerFiles[0]!, unitLayoutSha256: "0".repeat(64) },
+      ...hitArtifact.ownerFiles.slice(1),
+    ],
+  };
+
+  await expect(
+    mergeCoverageArtifacts({
+      repoPath: root,
+      expectedSources: sourcePaths,
+      seeds: [seedArtifact],
+      fragments: [changedOwner],
+    }),
+  ).rejects.toThrow("Coverage owner transform identity does not match");
 
   const merged = await mergeCoverageArtifacts({
     repoPath: root,
