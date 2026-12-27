@@ -15,12 +15,16 @@ if (!Number.isInteger(port) || port < 1 || port > 65535) {
   throw new Error("HESPERIA_GOLDEN_PORT must be an integer between 1 and 65535");
 }
 
-const componentCssBuild = await prepareBuild(resolve(import.meta.dir, "fixtures/component-css"));
-const checklistBuild = await prepareBuild(resolve(import.meta.dir, "fixtures/checklist"));
-const publicValuesBuild = await prepareBuild(resolve(import.meta.dir, "fixtures/public-values"));
 const optionalStylingRoot = resolve(import.meta.dir, "fixtures/optional-styling");
-const optionalStylingDevelopmentBuild = await prepareBuild(optionalStylingRoot, true);
-const optionalStylingProductionBuild = await prepareBuild(optionalStylingRoot, false);
+const [componentCssBuild, optionalStylingDevelopmentBuild] = await Promise.all([
+  prepareBuild(resolve(import.meta.dir, "fixtures/component-css")),
+  prepareBuild(optionalStylingRoot, true),
+]);
+const [checklistBuild, optionalStylingProductionBuild] = await Promise.all([
+  prepareBuild(resolve(import.meta.dir, "fixtures/checklist")),
+  prepareBuild(optionalStylingRoot, false),
+]);
+const publicValuesBuild = await prepareBuild(resolve(import.meta.dir, "fixtures/public-values"));
 const optionalStylingDevelopmentHost = await createHost(
   captureHostingBuild(optionalStylingDevelopmentBuild),
   { mountURL: "/optional-styling/development" },
