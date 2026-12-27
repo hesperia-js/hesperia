@@ -182,7 +182,7 @@ async function downloadEditor(truncatedResponses: number) {
   }
 }
 
-test.skipIf(process.platform !== "win32")(
+test.concurrent.skipIf(process.platform !== "win32")(
   "Windows editor setup retries a truncated archive before enforcing its checksum",
   async () => {
     const result = await downloadEditor(1);
@@ -202,7 +202,7 @@ test.skipIf(process.platform !== "win32")(
   20000,
 );
 
-test.skipIf(process.platform !== "win32")(
+test.concurrent.skipIf(process.platform !== "win32")(
   "Windows editor setup stops after bounded download failures before verifying an archive",
   async () => {
     const result = await downloadEditor(Infinity);
@@ -224,7 +224,7 @@ test.skipIf(process.platform !== "win32")(
   20000,
 );
 
-test.skipIf(process.platform !== "win32")(
+test.concurrent.skipIf(process.platform !== "win32")(
   "Windows editor setup rejects a complete archive with a mismatched checksum without retrying",
   async () => {
     const result = await downloadEditor(0);
