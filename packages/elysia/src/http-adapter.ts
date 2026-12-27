@@ -176,7 +176,16 @@ export type ElysiaHttpApi<Client> = Client extends (...args: infer Args) => infe
 
 type EmptyToVoid<Value> = keyof Value extends never ? void : Value;
 
+interface FacadeLookup {
+  readonly methods: Set<string>;
+  readonly optionalRoutes: RouteEntry[];
+  readonly byRoute: Map<string, RouteEntry>;
+  readonly routes: Map<string, RouteEntry>;
+  readonly parameters: Map<string, readonly string[]>;
+}
+
 interface RouteEntry extends AppRouteFact {
+  readonly lookup: FacadeLookup;
   readonly operation: string;
 }
 
@@ -283,7 +292,7 @@ function checkedRouteEffects(
   routes: readonly RouteEntry[],
   facts: readonly AppEffectFact[],
 ): ReadonlyMap<string, readonly { readonly fact: AppEffectFact; readonly target: RouteEntry }[]> {
-  const byRoute = new Map(routes.map((route) => [routeKey(route.path, route.method), route]));
+  const byRoute = routes[0]?.lookup.byRoute ?? new Map<string, RouteEntry>();
   const effects = new Map<
     string,
     { readonly fact: AppEffectFact; readonly target: RouteEntry }[]
@@ -354,7 +363,14 @@ function selectedEffectInvocation(route: RouteEntry, value: unknown): RouteInvoc
 }
 
 function makeRouteEntries(routeFacts: readonly AppRouteFact[]): readonly RouteEntry[] {
-  const seen = new Set<string>();
+  const lookup: FacadeLookup = {
+    methods: new Set(),
+    optionalRoutes: [],
+    byRoute: new Map(),
+    routes: new Map(),
+    parameters: new Map(),
+  };
+
   return routeFacts.map((fact, index) => {
     const method = fact.method.toUpperCase();
     const path = normalizeRoutePath(fact.path);
@@ -366,12 +382,18 @@ function makeRouteEntries(routeFacts: readonly AppRouteFact[]): readonly RouteEn
 
     const key = routeKey(path, method);
 
-    if (seen.has(key))
+    if (lookup.byRoute.has(key))
       throw new TypeError(`Duplicate Elysia route metadata for ${method} ${path}.`);
 
-    seen.add(key);
+    const route = Object.freeze({ lookup, method, path, operation: `route${index}` });
 
-    return Object.freeze({ method, path, operation: `route${index}` });
+    lookup.byRoute.set(key, route);
+
+    lookup.methods.add(method);
+
+    if (path.includes("?")) lookup.optionalRoutes.push(route);
+
+    return route;
   });
 }
 
@@ -660,21 +682,61 @@ function createRouteFacade(
   });
 }
 
+// Only successful matches are remembered. Literal ":id" properties differ from
+// parameter calls, and each call must supply its own values.
+function facadeKey(
+  path: readonly string[],
+  captures: readonly PathCapture[],
+  selector: string | readonly string[],
+): string {
+  return JSON.stringify([path, captures.map(({ pathIndex, name }) => [pathIndex, name]), selector]);
+}
+
+function rememberMatch<T>(matches: Map<string, T>, key: string, value: T): void {
+  if (matches.size >= 64) matches.clear();
+
+  matches.set(key, value);
+}
+
 function findRouteForFacade(
   routes: readonly RouteEntry[],
   pathSegments: readonly string[],
   method: string,
   captures: readonly PathCapture[],
 ): RouteEntry | undefined {
-  const matches = routes.filter(
-    (route) =>
-      route.method === method.toUpperCase() && routePathMatches(route.path, pathSegments, captures),
+  const lookup = routes[0]?.lookup;
+  const upper = method.toUpperCase();
+
+  if (!lookup?.methods.has(upper)) return undefined;
+
+  const key = facadeKey(pathSegments, captures, upper);
+  const known = lookup.routes.get(key);
+
+  if (known) return known;
+
+  let candidates = routes;
+
+  // Only optional parameters can change the path's spelling. Keep those
+  // routes for ambiguity checks and validate segment boundaries on exact hits.
+  if (lookup.optionalRoutes.length < routes.length) {
+    const exact = lookup.byRoute.get(routeKey(pathFromSegments(pathSegments), upper));
+
+    candidates =
+      exact && !exact.path.includes("?")
+        ? [exact, ...lookup.optionalRoutes]
+        : lookup.optionalRoutes;
+  }
+
+  const matches = candidates.filter(
+    (route) => route.method === upper && routePathMatches(route.path, pathSegments, captures),
   );
 
   if (matches.length > 1)
     throw new TypeError(
       `Eden route access is ambiguous for ${method.toUpperCase()} ${pathFromSegments(pathSegments)}.`,
     );
+
+  if (matches[0]) rememberMatch(lookup.routes, key, matches[0]);
 
   return matches[0];
 }
@@ -702,6 +764,17 @@ function nextDynamicCaptures(
   provided: Readonly<Record<string, string | number>>,
   routes: readonly RouteEntry[],
 ): readonly PathCapture[] {
+  const lookup = routes[0]?.lookup;
+  const key = facadeKey(current, captures, Object.keys(provided));
+  const names = lookup?.parameters.get(key);
+
+  if (names)
+    return names.map((name, offset) => ({
+      pathIndex: current.length + offset,
+      name,
+      value: provided[name]!,
+    }));
+
   const candidates: PathCapture[][] = [];
 
   for (const route of routes) {
@@ -762,7 +835,16 @@ function nextDynamicCaptures(
       `Eden path parameter position is ambiguous after ${pathFromSegments(current)}.`,
     );
 
-  return byShape.values().next().value ?? [];
+  const result = byShape.values().next().value ?? [];
+
+  if (lookup)
+    rememberMatch(
+      lookup.parameters,
+      key,
+      result.map(({ name }) => name),
+    );
+
+  return result;
 }
 
 function routePathPrefixPosition(
