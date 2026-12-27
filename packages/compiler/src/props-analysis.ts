@@ -50,6 +50,8 @@ interface ImportTypeNode extends Node {
   readonly qualifier?: Node;
 }
 
+const brandsByProject = new WeakMap<Project, Awaited<ReturnType<typeof findTrustedBrands>>>();
+
 /**
  * Recover runtime prop contracts from the native TypeScript checker.
  *
@@ -341,6 +343,10 @@ async function findTrustedBrands(project: Project): Promise<{
 }> {
   const component = new Set<number>();
   const pageProps = new Set<number>();
+  const known = brandsByProject.get(project);
+
+  if (known) return known;
+
   const virtualSource = (await project.program.getSourceFileNames()).find((filename) =>
     filename.replaceAll("\\", "/").endsWith("/.hesperia/jsx.d.ts"),
   );
@@ -382,7 +388,11 @@ async function findTrustedBrands(project: Project): Promise<{
     await addBrandSymbols(project, await project.checker.getAliasedSymbol(exported), target);
   }
 
-  return { component, pageProps };
+  const result = { component, pageProps };
+
+  brandsByProject.set(project, result);
+
+  return result;
 }
 
 async function addBrandSymbols(
