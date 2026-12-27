@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import { readPinnedAeoliaVersion } from "./package-manifest.ts";
-import { suppliedReleaseArchive } from "./release-candidate.ts";
+import { packageArchives } from "./release-candidate.ts";
 import { chromium } from "playwright";
 import { createRequire } from "node:module";
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
@@ -30,24 +30,6 @@ async function run(cwd: string, ...args: string[]): Promise<string> {
     throw new Error(args.join(" ") + " failed (" + status + ")\n" + stdout + "\n" + stderr);
 
   return stdout;
-}
-
-async function pack(workspace: string, root: string): Promise<string> {
-  const supplied = await suppliedReleaseArchive(root);
-
-  if (supplied) return supplied;
-
-  const before = new Set(await readdir(workspace));
-
-  await run(root, "pm", "pack", "--destination", workspace, "--ignore-scripts", "--quiet");
-
-  const [name] = (await readdir(workspace)).filter(
-    (item) => item.endsWith(".tgz") && !before.has(item),
-  );
-
-  if (!name) throw new Error("Packing " + root + " produced no new tarball");
-
-  return join(workspace, name).replaceAll("\\", "/");
 }
 
 async function waitForOutput(
@@ -100,12 +82,12 @@ test("packed tooling and hosting serve one built route at root and a nested moun
   let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
 
   try {
-    const tarballs = {
-      hesperia: await pack(workspace, resolve(packageRoot, "packages/hesperia")),
-      compiler: await pack(workspace, resolve(packageRoot, "packages/compiler")),
-      hosting: await pack(workspace, resolve(packageRoot, "packages/hosting")),
-      tooling: await pack(workspace, resolve(packageRoot, "packages/tooling")),
-    };
+    const tarballs = await packageArchives(workspace, run, {
+      hesperia: resolve(packageRoot, "packages/hesperia"),
+      compiler: resolve(packageRoot, "packages/compiler"),
+      hosting: resolve(packageRoot, "packages/hosting"),
+      tooling: resolve(packageRoot, "packages/tooling"),
+    });
 
     await mkdir(application, { recursive: true });
 

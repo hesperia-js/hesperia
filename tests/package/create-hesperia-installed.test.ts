@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import { readPinnedAeoliaVersion, writePackageManifest } from "./package-manifest.ts";
-import { suppliedReleaseArchive } from "./release-candidate.ts";
+import { packageArchives } from "./release-candidate.ts";
 import { chromium } from "playwright";
 import { createRequire } from "node:module";
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -118,38 +118,6 @@ async function runInteractiveCreator(
 
     if (child.terminal && !child.terminal.closed) child.terminal.close();
   }
-}
-
-async function pack(
-  workspace: string,
-  packageDirectory: string,
-  builtFile: string,
-): Promise<string> {
-  const supplied = await suppliedReleaseArchive(packageDirectory);
-
-  if (supplied) return supplied;
-
-  await stat(join(packageDirectory, builtFile));
-
-  const before = new Set(await readdir(workspace));
-
-  await run(
-    packageDirectory,
-    "pm",
-    "pack",
-    "--destination",
-    workspace,
-    "--ignore-scripts",
-    "--quiet",
-  );
-
-  const [filename] = (await readdir(workspace)).filter(
-    (entry) => entry.endsWith(".tgz") && !before.has(entry),
-  );
-
-  if (!filename) throw new Error(`Packing ${packageDirectory} produced no tarball`);
-
-  return join(workspace, filename).replaceAll("\\", "/");
 }
 
 interface IntegratedServer {
@@ -284,27 +252,21 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
   try {
     await mkdir(driver);
 
-    const tarballs = {
-      hesperia: await pack(workspace, resolve(packageRoot, "packages/hesperia"), "dist/index.js"),
-      compiler: await pack(workspace, resolve(packageRoot, "packages/compiler"), "dist/index.js"),
-      elysia: await pack(workspace, resolve(packageRoot, "packages/elysia"), "dist/index.js"),
-      hosting: await pack(workspace, resolve(packageRoot, "packages/hosting"), "dist/index.js"),
-      tooling: await pack(
-        workspace,
-        resolve(packageRoot, "packages/tooling"),
-        "dist/project-service.js",
-      ),
-      languageServer: await pack(
-        workspace,
-        resolve(packageRoot, "packages/language-server"),
-        "dist/cli.js",
-      ),
-      creator: await pack(
-        workspace,
-        resolve(packageRoot, "packages/create-hesperia"),
-        "dist/cli.js",
-      ),
-    };
+    const tarballs = await packageArchives(workspace, run, {
+      hesperia: { root: resolve(packageRoot, "packages/hesperia"), builtFile: "dist/index.js" },
+      compiler: { root: resolve(packageRoot, "packages/compiler"), builtFile: "dist/index.js" },
+      elysia: { root: resolve(packageRoot, "packages/elysia"), builtFile: "dist/index.js" },
+      hosting: { root: resolve(packageRoot, "packages/hosting"), builtFile: "dist/index.js" },
+      tooling: {
+        root: resolve(packageRoot, "packages/tooling"),
+        builtFile: "dist/project-service.js",
+      },
+      languageServer: {
+        root: resolve(packageRoot, "packages/language-server"),
+        builtFile: "dist/cli.js",
+      },
+      creator: { root: resolve(packageRoot, "packages/create-hesperia"), builtFile: "dist/cli.js" },
+    });
 
     const overrides = {
       aeolia: await readPinnedAeoliaVersion(packageRoot),

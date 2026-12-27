@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { readPinnedAeoliaVersion, writePackageManifest } from "./package-manifest.ts";
-import { suppliedReleaseArchive } from "./release-candidate.ts";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { packageArchives } from "./release-candidate.ts";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -35,31 +35,13 @@ test("packed packages serve a custom backend data flow in all three browser engi
   let preview: ReturnType<typeof Bun.spawn> | undefined;
 
   try {
-    async function pack(root: string): Promise<string> {
-      const supplied = await suppliedReleaseArchive(root);
-
-      if (supplied) return supplied;
-
-      const before = new Set(await readdir(workspace));
-
-      await run(root, "pm", "pack", "--destination", workspace, "--ignore-scripts", "--quiet");
-
-      const [name] = (await readdir(workspace)).filter(
-        (item) => item.endsWith(".tgz") && !before.has(item),
-      );
-
-      if (!name) throw new Error(`Packing ${root} produced no new tarball`);
-
-      return join(workspace, name).replaceAll("\\", "/");
-    }
-
-    const tarballs = {
-      hesperia: await pack(resolve(packageRoot, "packages/hesperia")),
-      "@hesperia/compiler": await pack(resolve(packageRoot, "packages/compiler")),
-      "@hesperia/hosting": await pack(resolve(packageRoot, "packages/hosting")),
-      "@hesperia/tooling": await pack(resolve(packageRoot, "packages/tooling")),
-      "@hesperia/language-server": await pack(resolve(packageRoot, "packages/language-server")),
-    };
+    const tarballs = await packageArchives(workspace, run, {
+      hesperia: resolve(packageRoot, "packages/hesperia"),
+      "@hesperia/compiler": resolve(packageRoot, "packages/compiler"),
+      "@hesperia/hosting": resolve(packageRoot, "packages/hosting"),
+      "@hesperia/tooling": resolve(packageRoot, "packages/tooling"),
+      "@hesperia/language-server": resolve(packageRoot, "packages/language-server"),
+    });
 
     await run(
       packageRoot,
