@@ -35,7 +35,7 @@ const REVIEWED_READERS: Readonly<Record<string, string>> = {
   "packages/tooling/src/project-worker-client.ts":
     "8886e4daee86bdf8543f62c8d900e24f7fc17824b9ff1d7be335b6f86dbcbe7c",
   "packages/tooling/src/project.ts":
-    "ce1da85ca6124b82b4aabf9fb86b3b93206100fa66ad3ee33af1733cc9d739da",
+    "2844e2264bfec4edff6d751451006953d4bab9309d4a62abfc229749f4f93578",
 };
 
 // Server entrypoints and project roots are finite. Each domain owns every case in
