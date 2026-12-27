@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { resolve } from "node:path";
 import { checkProjectModules } from "../../packages/compiler/src/checking.ts";
 import { compile } from "../../packages/compiler/src/index.ts";
+import { compileProjectModules } from "../../packages/compiler/src/tooling.ts";
 
 test("native bindings reject a mismatched target and accept the declared native type", async () => {
   const source = `import * as client from "hesperia/client";
@@ -242,23 +243,28 @@ test(
 
     expect(examples).toHaveLength(6);
 
-    for (const [index, example] of examples.entries()) {
-      const documentShell = index === 4;
-      const filename = documentShell ? "app.tsx" : `native-guide-${index}.tsx`;
-      const source = example[1]!;
+    const modules = examples.map((example, index) => ({
+      filename: index === 4 ? "app.tsx" : `native-guide-${index}.tsx`,
+      source: example[1]!,
+    }));
+    const filenames = modules.map((item) => item.filename);
+    const project = await compileProjectModules(modules, {
+      documentShell: true,
+      resolutionOverrides: {
+        browser: { "hesperia/events": "./packages/hesperia/src/events.ts" },
+      },
+    });
 
-      expect(
-        (
-          await checkProjectModules([{ filename, source }], {
-            documentShell,
-            resolutionOverrides: {
-              browser: { "hesperia/events": "./packages/hesperia/src/events.ts" },
-            },
-          })
-        ).diagnostics,
-      ).toStrictEqual([]);
+    expect(project.checking.diagnostics).toStrictEqual([]);
 
-      const result = await compile(source, { filename, documentShell });
+    expect(project.checking.modules.map((item) => item.filename)).toStrictEqual(filenames);
+
+    expect([...project.modules.keys()]).toStrictEqual(filenames);
+
+    for (const item of project.checking.modules) {
+      expect(item.diagnostics).toStrictEqual([]);
+
+      const result = project.modules.get(item.filename)!;
 
       expect(result.diagnostics).toStrictEqual([]);
 
