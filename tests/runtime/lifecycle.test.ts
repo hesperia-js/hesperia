@@ -425,6 +425,64 @@ describe("browser component lifetimes", () => {
     expect(() => saved()).toThrow("destroyed");
   });
 
+  test("a batch runs in registration order and defers work created during the pass", async () => {
+    const events: string[] = [];
+    let first!: State<number>;
+    let last!: State<number>;
+    let root!: Owner;
+    const App = defineComponent((owner) => {
+      root = owner;
+      const client = createClient(owner);
+      first = client.state(0);
+      last = client.state(0);
+
+      client.effect(() => {
+        const value = first();
+
+        events.push(`first ${value}`);
+
+        if (value) {
+          client.effect(() => {
+            events.push("late");
+          });
+        }
+
+        return () => events.push(`cleanup ${value}`);
+      });
+
+      client.effect(() => {
+        events.push("steady");
+      });
+
+      client.effect(() => {
+        events.push(`last ${last()}`);
+      });
+
+      return null;
+    });
+    const app = mount(container(), App, {});
+
+    try {
+      await app.settled();
+
+      expect(events).toStrictEqual(["first 0", "steady", "last 0"]);
+
+      events.length = 0;
+
+      root.publicationChecks.add(() => events.push("check"));
+
+      last.set(1);
+
+      first.set(1);
+
+      await app.settled();
+
+      expect(events).toStrictEqual(["cleanup 0", "first 1", "last 1", "check", "late", "check"]);
+    } finally {
+      app.dispose();
+    }
+  });
+
   test("a scheduler never runs a lone effect on a different root sharing its context", async () => {
     const events: unknown[] = [];
     let root!: Owner;
