@@ -4,7 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { PluginPipeline } from "../../packages/tooling/src/plugin-pipeline.ts";
-import { checkProject, checkSources, prepareBuild } from "../../packages/tooling/src/project.ts";
+import {
+  checkProject,
+  checkSources,
+  prepareBuild,
+  type ProjectDiagnostic,
+} from "../../packages/tooling/src/project.ts";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
 
 const roots: string[] = [];
@@ -246,6 +251,20 @@ test("untyped SVG is source text while explicit image/svg+xml is a Blob", async 
   expect(prepared.projections[1]?.result.declaration.code).toContain("value: Blob");
 });
 
+function withinUse(item: ProjectDiagnostic, filename: string, source: string, use: string) {
+  const start = source.indexOf(use);
+
+  return (
+    start >= 0 &&
+    start === source.lastIndexOf(use) &&
+    item.filename === filename &&
+    item.span !== undefined &&
+    item.span.start >= start &&
+    item.span.start < item.span.end &&
+    item.span.end <= start + use.length
+  );
+}
+
 test(
   "HTML and SVG imports lower through the checked component projection only when enabled",
   async () => {
@@ -295,16 +314,19 @@ export default function App() { return <html><head /><body><main><Panel title="c
 
     const source = await Bun.file(filename).text();
 
-    for (const badUse of [
+    const badUses = [
       '<Fragment title="blocked" />',
       '<Fragment children="blocked" />',
       "<Fragment bind={{}} />",
-    ]) {
-      await writeFile(filename, source.replace("<Fragment />", badUse));
+    ];
+    const invalidSource = source.replace("<Fragment />", badUses.join(""));
 
-      const invalidProps = await checkProject(root);
+    await writeFile(filename, invalidSource);
 
-      expect(invalidProps.some((item) => item.severity === "error")).toBe(true);
+    const invalidProps = (await checkProject(root)).filter((item) => item.severity === "error");
+
+    for (const use of badUses) {
+      expect(invalidProps.some((item) => withinUse(item, filename, invalidSource, use))).toBe(true);
     }
 
     await writeFile(filename, source);
@@ -312,7 +334,7 @@ export default function App() { return <html><head /><body><main><Panel title="c
   { timeout: 30_000 },
 );
 
-test.each([
+const sourcePropCases = [
   { name: "URL strings", extended: false, rejected: "" },
   { name: "Blob and structured srcset", extended: true, rejected: "" },
   { name: "script Blob rejection", extended: false, rejected: "<Script src={blob} />" },
@@ -321,58 +343,68 @@ test.each([
   { name: "native iframe Blob rejection", extended: false, rejected: "<iframe src={blob} />" },
   { name: "native embed Blob rejection", extended: false, rejected: "<embed src={blob} />" },
   { name: "native object Blob rejection", extended: false, rejected: "<object data={blob} />" },
-])(
+];
+const rejectedUses = sourcePropCases.map((entry) => entry.rejected).filter(Boolean);
+let rejectedProps: ReturnType<typeof checkSourceProps> | undefined;
+
+async function checkSourceProps(extended: boolean, rejected: string) {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-markup-source-props-"));
+
+  roots.push(root);
+
+  await cp(join(import.meta.dir, "fixtures/applications/imported-source-props"), root, {
+    recursive: true,
+  });
+
+  await mkdir(join(root, "src"));
+
+  await linkFrameworkPackages(root);
+
+  const filename = join(root, "app.tsx");
+  const authored = await readFile(filename, "utf8");
+  const strings = authored
+    .replaceAll("src={blob}", 'src="/image.png"')
+    .replaceAll("poster={blob}", 'poster="/poster.png"')
+    .replaceAll("srcset={sourceSet}", 'srcset="/image.png 480w, /large.png 960w"');
+  const source = extended ? authored : strings.replace("{/* rejected */}", rejected);
+
+  await writeFile(filename, source);
+
+  const errors = (await checkProject(root)).filter((item) => item.severity === "error");
+
+  return { filename, source, errors };
+}
+
+test.each(sourcePropCases)(
   "imported HTML root source props: $name",
   async (entry) => {
-    const root = await mkdtemp(join(tmpdir(), "hesperia-markup-source-props-"));
-
-    roots.push(root);
-
-    await cp(join(import.meta.dir, "fixtures/applications/imported-source-props"), root, {
-      recursive: true,
-    });
-
-    await mkdir(join(root, "src"));
-
-    await linkFrameworkPackages(root);
-
-    const filename = join(root, "app.tsx");
-    const authored = await readFile(filename, "utf8");
-    const strings = authored
-      .replaceAll("src={blob}", 'src="/image.png"')
-      .replaceAll("poster={blob}", 'poster="/poster.png"')
-      .replaceAll("srcset={sourceSet}", 'srcset="/image.png 480w, /large.png 960w"');
-    const source = entry.extended ? authored : strings.replace("{/* rejected */}", entry.rejected);
-
-    await writeFile(filename, source);
-
-    const errors = (await checkProject(root)).filter((item) => item.severity === "error");
-
     if (entry.rejected === "") {
+      const { errors } = await checkSourceProps(entry.extended, "");
+
       expect(errors).toStrictEqual([]);
-    } else {
-      const start = source.indexOf(entry.rejected);
 
-      const primary = errors.filter((item) => item.code !== "HES-CAPABILITY-UNRESOLVED");
-
-      expect(primary.length).toBeGreaterThan(0);
-
-      expect(
-        primary.every(
-          (item) =>
-            item.span !== undefined &&
-            item.span.start >= start &&
-            item.span.end <= start + entry.rejected.length,
-        ),
-      ).toBe(true);
-
-      if (
-        entry.rejected.startsWith("<iframe") ||
-        entry.rejected.startsWith("<embed") ||
-        entry.rejected.startsWith("<object")
-      )
-        expect(primary.some((item) => item.code === "HES-EMBED")).toBe(true);
+      return;
     }
+
+    const { filename, source, errors } = await (rejectedProps ??= checkSourceProps(
+      false,
+      rejectedUses.join(""),
+    ));
+    const primary = errors.filter((item) => item.code !== "HES-CAPABILITY-UNRESOLVED");
+    const own = primary.filter((item) => withinUse(item, filename, source, entry.rejected));
+
+    expect(own.length).toBeGreaterThan(0);
+
+    expect(
+      primary.every((item) => rejectedUses.some((use) => withinUse(item, filename, source, use))),
+    ).toBe(true);
+
+    if (
+      entry.rejected.startsWith("<iframe") ||
+      entry.rejected.startsWith("<embed") ||
+      entry.rejected.startsWith("<object")
+    )
+      expect(own.some((item) => item.code === "HES-EMBED")).toBe(true);
   },
   { timeout: 30_000 },
 );
