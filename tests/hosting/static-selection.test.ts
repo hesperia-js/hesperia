@@ -134,6 +134,14 @@ test("selects the matched page's resolved inputs and restores its detached row",
   expect(first.row.inputs.locale).toBe("pt");
   expect(first.carrier.version).toBe(2);
   expect(first.carrier.scope.partition).toStrictEqual({ partitionId: "selection-partition" });
+  expect(Object.isFrozen(scope)).toBe(false);
+  expect(Object.isFrozen(scope.configuration)).toBe(false);
+  expect(Object.isFrozen(scope.partition)).toBe(false);
+  expect(Object.isFrozen(first.carrier.scope)).toBe(true);
+  expect(Object.isFrozen(first.carrier.scope.partition)).toBe(true);
+  if (first.carrier.scope.kind !== "configured") throw new Error("Expected a configured selection");
+  expect(Object.isFrozen(first.carrier.scope.configuration)).toBe(true);
+
   const configuredIdentityText = canonicalStaticVariantIdentityTextV3({
     route: {
       routeId: first.route.id,
@@ -149,7 +157,11 @@ test("selects the matched page's resolved inputs and restores its detached row",
     params: first.row.params,
     inputs: first.row.inputs,
     renderTarget,
-    scope,
+    scope: Object.freeze({
+      ...scope,
+      configuration: Object.freeze({ ...scope.configuration }),
+      partition: Object.freeze({ ...scope.partition }),
+    }),
   });
 
   expect(first.carrier.variantId).toBe(
@@ -221,6 +233,11 @@ test("selects the matched page's resolved inputs and restores its detached row",
 
   expect(standalone.carrier.version).toBe(1);
   expect(standalone.carrier.scope).toStrictEqual(standaloneScope);
+  expect(Object.isFrozen(standaloneScope)).toBe(false);
+  expect(Object.isFrozen(standaloneScope.partition)).toBe(false);
+  expect(Object.isFrozen(standalone.carrier.scope)).toBe(true);
+  expect(Object.isFrozen(standalone.carrier.scope.partition)).toBe(true);
+
   const standaloneIdentityText = canonicalStaticVariantIdentityTextV2({
     route: {
       routeId: standalone.route.id,
@@ -236,7 +253,10 @@ test("selects the matched page's resolved inputs and restores its detached row",
     params: standalone.row.params,
     inputs: standalone.row.inputs,
     renderTarget,
-    scope: standaloneScope,
+    scope: Object.freeze({
+      ...standaloneScope,
+      partition: Object.freeze({ ...standaloneScope.partition }),
+    }),
   });
 
   expect(standalone.carrier.variantId).toBe(
