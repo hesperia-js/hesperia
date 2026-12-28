@@ -1539,14 +1539,14 @@ test("public Elysia configuration rejects Eden-reserved subscribe routes", async
     {
       name: "normal HTTP GET /subscribe",
       route: '.get("/subscribe", () => ({ accepted: true }))',
-      diagnostic: "HTTP GET route /subscribe cannot be adapted through @elysia/eden",
+      routeLabel: "HTTP GET route /subscribe",
       cause:
         'Treaty\'s checked client types reserve the "subscribe" property for WebSocket transport',
     },
     {
       name: "custom HTTP SUBSCRIBE",
       route: '.route("SUBSCRIBE", "/http-subscribe", () => ({ accepted: true }))',
-      diagnostic: "HTTP SUBSCRIBE route /http-subscribe cannot be adapted through @elysia/eden",
+      routeLabel: "HTTP SUBSCRIBE route /http-subscribe",
       cause: 'Treaty reserves ".subscribe()" for WebSocket transport',
     },
   ] as const;
@@ -1586,33 +1586,43 @@ export default function App() {
 `,
     );
 
+    const routes = cases.map((scenario) => scenario.route).join("");
+
+    await writeFile(
+      join(sourceDirectory, "server.ts"),
+      `import { Elysia } from "elysia";\nexport const app = new Elysia()${routes};\n`,
+    );
+
+    let refusal: unknown;
+
+    try {
+      await buildInProjectProcess(root, false);
+    } catch (error) {
+      refusal = error;
+    }
+
+    expect(refusal).toBeInstanceOf(ProjectError);
+
+    const errors = (refusal as ProjectError).diagnostics.filter(
+      (diagnostic) => diagnostic.severity === "error",
+    );
+
+    expect(errors).toHaveLength(cases.length);
+
     for (const scenario of cases) {
-      await writeFile(
-        join(sourceDirectory, "server.ts"),
-        `import { Elysia } from "elysia";\nexport const app = new Elysia()${scenario.route};\n`,
+      const matches = errors.filter(({ message }) => message.startsWith(scenario.routeLabel));
+
+      expect(matches, scenario.name).toHaveLength(1);
+
+      const message = matches[0]?.message;
+
+      expect(message, scenario.name).toContain(
+        `${scenario.routeLabel} cannot be adapted through @elysia/eden`,
       );
 
-      let refusal: unknown;
+      expect(message, scenario.name).toContain(scenario.cause);
 
-      try {
-        await buildInProjectProcess(root, false);
-      } catch (error) {
-        refusal = error;
-      }
-
-      expect(refusal, scenario.name).toBeInstanceOf(ProjectError);
-
-      const errors = (refusal as ProjectError).diagnostics.filter(
-        (diagnostic) => diagnostic.severity === "error",
-      );
-
-      expect(errors, scenario.name).toHaveLength(1);
-
-      expect(errors[0]?.message, scenario.name).toContain(scenario.diagnostic);
-
-      expect(errors[0]?.message, scenario.name).toContain(scenario.cause);
-
-      expect(errors[0]?.message, scenario.name).toContain("work in progress");
+      expect(message, scenario.name).toContain("work in progress");
     }
   } finally {
     await unlinkFrameworkPackages(root);
