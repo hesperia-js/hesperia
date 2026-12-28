@@ -238,12 +238,17 @@ function sha256(bytes: Uint8Array | string): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-function relativeCliImports(bytes: Buffer): readonly string[] {
+function relativeCliImports(bytes: Buffer, command: "check" | "build"): readonly string[] {
   const source = bytes.toString("utf8").replace(/^#![^\r\n]*/u, "");
   const imports = new Bun.Transpiler({ loader: "js" }).scanImports(source);
 
   return imports
-    .filter((item) => item.kind === "import-statement" && /^\.\.?\//u.test(item.path))
+    .filter(({ kind, path }) => {
+      if (kind === "import-statement") return /^\.\.?\//u.test(path);
+      if (kind !== "dynamic-import") return false;
+
+      return path === "./project.js" || (command === "check" && path === "./check.js");
+    })
     .map((item) => item.path);
 }
 
@@ -653,7 +658,7 @@ export async function runInstalledCli(input: InstalledCliAdapterInput): Promise<
     entryPath,
     entryRealPath,
     entrySha256,
-    relativeImports: relativeCliImports(installedEntryBytes),
+    relativeImports: relativeCliImports(installedEntryBytes, "check"),
     graphEntryPath: workerInputs.graphEntryPath,
     graphEntrySha256: workerInputs.graphEntrySha256,
     runtimeHash: workerInputs.runtimeHash,
@@ -732,7 +737,7 @@ export async function runConfiguredPluginBuildCli(
     entryPath,
     entryRealPath,
     entrySha256,
-    relativeImports: relativeCliImports(entryBytes),
+    relativeImports: relativeCliImports(entryBytes, "build"),
     graphEntryPath: workerInputs.graphEntryPath,
     graphEntrySha256: workerInputs.graphEntrySha256,
     runtimeHash: workerInputs.runtimeHash,
