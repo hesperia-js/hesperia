@@ -97,7 +97,10 @@ interface Resource {
   sharedWriters?: Set<object>;
   latestWriter?: object;
   sampleState?: ReturnType<typeof signal<QuerySampleState<ReadCheckedSample>>>;
-  pendingSample?: { readonly sequence: number; readonly read: ReadCheckedSample };
+  pendingSample?: {
+    readonly sequence: number;
+    readonly state: QuerySampleState<ReadCheckedSample>;
+  };
   readonly raw: RawWatch;
   processingDiagnostic?: number;
   readonly graph: Graph;
@@ -1441,12 +1444,14 @@ function refreshCheckedSample(
   const publish = (next: QuerySampleState<ReadCheckedSample>): void => {
     if (!current()) return;
     const publication = reserveObservationOriginal(resource);
+    const pending = { sequence, state: next };
     const clear = () => {
-      if (resource.pendingSample?.sequence === sequence) delete resource.pendingSample;
+      if (resource.pendingSample === pending) delete resource.pendingSample;
     };
 
-    if (next.kind === "settled" && !deferred)
-      resource.pendingSample = { sequence, read: next.sample };
+    // A dependent can run before afterPropagation publishes this state.
+    // The old reader belongs to a superseded sequence even while validation waits.
+    resource.pendingSample = pending;
 
     try {
       afterPropagation(() => {
@@ -1724,11 +1729,9 @@ export function joinRegisteredRawWatch(
 
             assertMember();
             const pending = observed.pendingSample;
+            const current = pending?.sequence === observed.sequence ? pending.state : state;
 
-            if (pending && pending.sequence === observed.sequence)
-              return pending.read(assertMember);
-
-            return state.kind === "settled" ? state.sample(assertMember) : state;
+            return current.kind === "settled" ? current.sample(assertMember) : current;
           },
           release,
           retired: observed.closeCompletion,

@@ -6193,6 +6193,9 @@ test.each([
   "uncached unrelated edit",
   "uncached intervening edit",
   "overlap",
+  "held validation",
+  "superseded validation",
+  "rejected validation",
   "equivalent",
   "omitted",
   "partial",
@@ -6407,14 +6410,48 @@ test.each([
       if (equal && responses.length === 1 && a === heldBase) equivalent.resolve(b);
       return equal;
     };
+    const superseded = mode === "superseded validation";
+    const rejected = mode === "rejected validation";
+    const held = mode === "held validation" || superseded;
+    const checked = held || rejected;
+    const issues = [{ message: "Rejected the predicted revision" }];
+    const displayed: (Read["state"] | undefined)[] = [];
+    let resumed = 0;
+    let delayed = 0;
+    const started = Promise.withResolvers<Read["state"]>();
+    const release = Promise.withResolvers<void>();
+    const output: StandardSchemaV1<GraphQLResult<Read>, GraphQLResult<Read>> = {
+      "~standard": {
+        version: 1,
+        vendor: "graphql-confirmation",
+        validate(input) {
+          const value = input as GraphQLResult<Read>;
+          const item = value.data?.state;
+
+          if (item?.shade !== "red" || item.revision !== -1) return { value };
+
+          if (rejected) return { issues };
+
+          delayed++;
+          started.resolve(item);
+
+          return release.promise.then(() => {
+            resumed++;
+            return { value };
+          });
+        },
+      },
+    };
     const state = client.query({
       name: "graphql.normalized.state",
+      ...(checked ? { validation: { output } } : {}),
       document: query,
       key: () => "normalized-state",
       ...(mode === "equivalent" ? { equals: sameResult } : {}),
     });
     const partial = mode === "partial" || mode === "list overlap";
-    const overlap = edit || mode === "overlap" || mode === "equivalent" || omitted || partial;
+    const overlap =
+      edit || checked || mode === "overlap" || mode === "equivalent" || omitted || partial;
     const siblingInput = { id: "revision-overlap", supply: false };
     const predict = (current: Read, change: Input): Read => ({
       ...current,
@@ -6688,6 +6725,12 @@ test.each([
         expect(view.value()?.data?.state).toStrictEqual(both);
         expect((await bounded(view.ready))?.data?.state).toStrictEqual(seed.state);
 
+        if (checked) {
+          subscriptions.push(
+            subscribe(computed(view.value), (value) => displayed.push(value?.data?.state)),
+          );
+        }
+
         heldBase = currentCommit();
         sampleConfirmation = () => {
           atConfirmation = {
@@ -6704,15 +6747,21 @@ test.each([
         }
 
         await controlRequest(fixture, "release?gate=" + input.id, "POST");
-        await bounded(confirming.promise);
+
+        const validating = held ? await bounded(started.promise) : undefined;
+
+        if (!held) await bounded(confirming.promise);
+
         expect(responses).toStrictEqual([{ writeAtGate: expectedWrite }]);
-        expect(confirmations).toBe(1);
+
+        if (!held) expect(confirmations).toBe(1);
+
         expect(observedBase).toEqual(["red"]);
         expect(cache.readQuery({ query, variables, optimistic: false })?.state).toStrictEqual(
           seed.state,
         );
-        // The first callback is still pending. Only the fields in the response
-        // can leave its prediction, even while a later edit hides the revision.
+        // Only supplied fields can leave the first prediction while the
+        // second writer still hides the revision.
         const first = {
           ...seed.state,
           shade: omitted ? "blue" : "red",
@@ -6720,12 +6769,29 @@ test.each([
         };
         const remaining = { ...first, revision: -1 };
 
+        if (held) {
+          expect(validating).toStrictEqual(remaining);
+          expect(view.pending()).toBe(true);
+          expect(view.status()).toBe("validating");
+          expect(view.value()).toBeUndefined();
+          expect(displayed[0]).toStrictEqual(both);
+          expect(displayed.at(-1)).toBeUndefined();
+          expect(resumed).toBe(0);
+
+          if (!superseded) release.resolve();
+        } else if (rejected) {
+          expect(view.value()).toBeUndefined();
+          expect(view.status()).toBe("failed");
+          expect(view.error()).toMatchObject({ name: "OperationValidationError", issues });
+        } else {
+          expect(atConfirmation).toStrictEqual({
+            cache: remaining,
+            store: remaining,
+            mounted: remaining,
+          });
+        }
+
         expect(display()).toStrictEqual(remaining);
-        expect(atConfirmation).toStrictEqual({
-          cache: remaining,
-          store: remaining,
-          mounted: remaining,
-        });
 
         if (mode === "equivalent") {
           const equalBase = await bounded(equivalent.promise);
@@ -6736,7 +6802,7 @@ test.each([
           expect(equalBase.data?.state).toStrictEqual(seed.state);
           expect(equalBase.data?.gate).toBe(seed.gate);
           expect(currentCommit()).toBe(heldBase);
-        } else {
+        } else if (!superseded && !rejected) {
           await bounded(
             observed(
               () => view.value()?.data?.state,
@@ -6748,7 +6814,10 @@ test.each([
         expect(committedState()).toStrictEqual(seed.state);
         expect(committed).not.toContain("blue");
         expect((await bounded(view.ready))?.data?.state).toStrictEqual(seed.state);
-        expect(view.value()?.data?.state).toStrictEqual(remaining);
+
+        if (superseded || rejected) expect(view.value()).toBeUndefined();
+        else expect(view.value()?.data?.state).toStrictEqual(remaining);
+
         expect(raw.value.get()?.data?.state).toStrictEqual(remaining);
         expect(done).toBe(false);
         expect(
@@ -6769,6 +6838,17 @@ test.each([
         expect(raw.value.get()?.data?.state).toStrictEqual(first);
         expect(view.value()?.data?.state).toStrictEqual(first);
         expect(done).toBe(false);
+
+        if (superseded) {
+          expect(resumed).toBe(0);
+          release.resolve();
+        }
+
+        if (held) {
+          await bounded(confirming.promise);
+          expect(confirmations).toBe(1);
+        }
+
         await controlRequest(fixture, "release?gate=" + siblingInput.id, "POST");
         await waitForGate(fixture, siblingInput.id, "lateCompletion");
 
@@ -6895,6 +6975,15 @@ test.each([
         expect(committedState()).toStrictEqual(refreshed);
         expect(raw.value.get()?.data?.state).toStrictEqual(refreshed);
         expect(view.value()?.data?.state).toStrictEqual(refreshed);
+
+        if (held) {
+          expect(delayed).toBeGreaterThan(0);
+          expect(resumed).toBe(delayed);
+        }
+
+        if (superseded || rejected) expect(displayed).not.toContainEqual(remaining);
+        else if (held) expect(displayed).toContainEqual(remaining);
+
         return;
       }
 
@@ -6979,6 +7068,7 @@ test.each([
     }
 
     if (failures.length) {
+      release.resolve();
       complete.resolve();
       siblingAbort.abort();
       controller.abort();
