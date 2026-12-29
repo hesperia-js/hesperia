@@ -8,6 +8,7 @@ import {
   dynamic,
   element,
   mount,
+  nativeLayoutRangeFor,
   text,
   type Rendered,
 } from "../../packages/hesperia/src/runtime/dom.ts";
@@ -180,24 +181,67 @@ test("reactive children preserve native siblings and scalar text across nested a
   const document = window.document as unknown as Document;
   let content!: State<Rendered>;
   let input!: HTMLInputElement;
+  let replacement!: HTMLInputElement;
+  let outlet!: DocumentFragment;
+  const before = document.createComment("before");
+  const after = document.createComment("after");
+  let releases = 0;
   const faults: unknown[] = [];
   const App = defineComponent((owner) => {
     input = element(owner, "input", { value: "local" });
+    replacement = element(owner, "input", { value: "replacement" });
+
+    owner.onCleanup(() => {
+      releases++;
+    });
+
     content = createClient(owner).state<Rendered>([input, ["first", null, false]]);
-    return element(owner, "section", {}, [child(owner, content)]);
+    outlet = child(owner, content);
+
+    return element(owner, "section", {}, [before, outlet, after]);
   });
+  let delivered = 0;
+  const observer = new window.MutationObserver((records) => {
+    delivered += records.length;
+  });
+  const childListChanges = () => {
+    const count = delivered + observer.takeRecords().length;
+
+    delivered = 0;
+
+    return count;
+  };
   const application = mount(document.body, App, {}, { onError: (error) => faults.push(error) });
 
   try {
     expect(faults).toStrictEqual([]);
 
     const section = document.querySelector("section")!;
-    const scalar = [...section.childNodes].find((node) => node.nodeType === 3)!;
+    const range = nativeLayoutRangeFor(outlet)!;
+    const scalar = input.nextSibling!;
+    const start = input.previousSibling!;
+    const end = scalar.nextSibling!;
+    const revision = range.revision;
+
+    expect(start.previousSibling).toBe(before);
+    expect(end.nextSibling).toBe(after);
+    expect(scalar.nodeType).toBe(3);
+    expect(start.nodeType).toBe(8);
+    expect(end.nodeType).toBe(8);
 
     input.focus();
 
+    expect(document.activeElement).toBe(input);
+    observer.observe(window.document.body, { childList: true, subtree: true });
     content.set([input, ["second", undefined]]);
 
+    expect(childListChanges()).toBe(0);
+    expect(input.isConnected).toBe(true);
+    expect(range.revision).toBe(revision + 1);
+    expect(range.parts[0]).toBe(input);
+    expect(range.parts[1]).toBe(scalar);
+
+    expect(scalar.textContent).toBe("second");
     expect(section.textContent).toBe("second");
 
     expect(document.querySelector("input")).toBe(input);
@@ -205,22 +249,230 @@ test("reactive children preserve native siblings and scalar text across nested a
     expect(document.activeElement).toBe(input);
 
     expect([...section.childNodes].find((node) => node.nodeType === 3)).toBe(scalar);
+    expect(input.nextSibling).toBe(scalar);
+    expect(start.nextSibling).toBe(input);
+    expect(scalar.nextSibling).toBe(end);
 
     content.set(["third", input]);
 
     expect(section.textContent).toBe("third");
+    expect(start.nextSibling?.textContent).toBe("third");
+    expect(input.previousSibling).toBe(start.nextSibling);
+    expect(input.nextSibling).toBe(end);
+    expect(range.revision).toBe(revision + 2);
+    expect(range.parts[0]).toBe(start.nextSibling);
+    expect(range.parts[1]).toBe(input);
+    expect(childListChanges()).toBeGreaterThan(0);
 
     expect(document.querySelector("input")).toBe(input);
+
+    content.set(["third", replacement]);
+
+    expect(input.isConnected).toBe(false);
+    expect(replacement.isConnected).toBe(true);
+    expect(document.querySelector("input")).toBe(replacement);
+    expect(replacement.previousSibling).toBe(start.nextSibling);
+    expect(replacement.nextSibling).toBe(end);
+    expect(range.revision).toBe(revision + 3);
+    expect(range.parts[0]).toBe(start.nextSibling);
+    expect(range.parts[1]).toBe(replacement);
+    expect(childListChanges()).toBeGreaterThan(0);
 
     content.set([]);
 
     expect(section.textContent).toBe("");
+    expect(range.revision).toBe(revision + 4);
+    expect(range.parts).toHaveLength(0);
+    expect(childListChanges()).toBeGreaterThan(0);
+    expect(start.previousSibling).toBe(before);
+    expect(end.nextSibling).toBe(after);
+    expect(start.nextSibling).toBe(end);
+    expect(replacement.isConnected).toBe(false);
+    expect(faults).toStrictEqual([]);
+    expect(releases).toBe(0);
 
     expect(document.querySelector("input")).toBeNull();
-  } finally {
-    application.dispose();
 
-    await window.happyDOM.close();
+    content.set([input, "restored"]);
+    input.focus();
+    expect(childListChanges()).toBeGreaterThan(0);
+
+    const cyclic: Rendered[] = [];
+
+    cyclic.push(cyclic);
+    content.set([input, "unpublished", cyclic]);
+
+    expect(faults).toHaveLength(1);
+    expect(faults[0]).toMatchObject({ kind: "render-value" });
+    expect(childListChanges()).toBe(0);
+    expect(document.activeElement).toBe(input);
+    expect(section.textContent).toBe("restored");
+    expect(range.revision).toBe(revision + 5);
+    expect(range.parts[0]).toBe(input);
+    expect(range.parts[1]).toBe(input.nextSibling);
+    expect(start.nextSibling).toBe(input);
+    expect(input.nextSibling?.nextSibling).toBe(end);
+  } finally {
+    observer.disconnect();
+
+    try {
+      await application.dispose();
+      expect(releases).toBe(1);
+      expect(nativeLayoutRangeFor(outlet)).toBeUndefined();
+      expect(document.querySelector("section")).toBeNull();
+    } finally {
+      await window.happyDOM.close();
+    }
+  }
+});
+
+test("a retained child validates nested range markers before publishing its revision", async () => {
+  const window = new Window();
+  const document = window.document as unknown as Document;
+  const faults: unknown[] = [];
+  let content!: State<Rendered>;
+  let nested!: DocumentFragment;
+  let container!: DocumentFragment;
+  let wrapper!: HTMLElement;
+  const App = defineComponent((owner) => {
+    nested = child(owner, () => "nested");
+    wrapper = element(owner, "div", {}, [nested]);
+    content = createClient(owner).state<Rendered>([wrapper, "first"]);
+    container = child(owner, content);
+
+    return container;
+  });
+  const application = mount(document.body, App, {}, { onError: (error) => faults.push(error) });
+
+  try {
+    const outer = nativeLayoutRangeFor(container)!;
+    const inner = nativeLayoutRangeFor(nested)!;
+    const end = inner.segments[0]!.end;
+    const initialRevision = outer.revision;
+    const innerRevision = inner.revision;
+
+    content.set([wrapper, "second"]);
+
+    expect(outer.revision).toBe(initialRevision + 1);
+    expect(inner.revision).toBe(innerRevision);
+    expect(wrapper.nextSibling?.textContent).toBe("second");
+    expect(wrapper.textContent).toBe("nested");
+
+    expect(faults).toStrictEqual([]);
+    expect(end.parentNode).toBe(wrapper);
+    expect(wrapper.isConnected).toBe(true);
+    wrapper.removeChild(end);
+
+    try {
+      content.set([wrapper, ["second", false]]);
+
+      expect(faults).toHaveLength(1);
+      expect(faults[0]).toMatchObject({ kind: "native-range" });
+      expect(outer.revision).toBe(initialRevision + 1);
+      expect(inner.revision).toBe(innerRevision);
+      expect(wrapper.nextSibling?.textContent).toBe("second");
+      expect(outer.parts[0]).toBe(wrapper);
+      expect(wrapper.isConnected).toBe(true);
+    } finally {
+      wrapper.appendChild(end);
+    }
+  } finally {
+    try {
+      await application.dispose();
+    } finally {
+      await window.happyDOM.close();
+    }
+  }
+});
+
+test("a child update stops if its Owner retires while reading or checking siblings", async () => {
+  for (const phase of ["read", "sibling"]) {
+    const window = new Window();
+    const document = window.document as unknown as Document;
+    const faults: unknown[] = [];
+    let armed = false;
+    let content!: State<Rendered>;
+    let outlet!: DocumentFragment;
+    let input!: HTMLInputElement;
+    let retirement: Promise<void> | undefined;
+    let retiredReads = 0;
+    const App = defineComponent((owner) => {
+      input = element(owner, "input");
+      content = createClient(owner).state<Rendered>([input]);
+      outlet = child(owner, () => {
+        const next = content();
+
+        if (armed && phase === "read") retire();
+
+        return next;
+      });
+
+      return outlet;
+    });
+    const application = mount(document.body, App, {}, { onError: (error) => faults.push(error) });
+
+    function retire(): void {
+      retirement ??= application.dispose();
+    }
+
+    try {
+      const range = nativeLayoutRangeFor(outlet)!;
+      const initial = range.revision;
+
+      content.set([input, false]);
+
+      expect(range.revision).toBe(initial + 1);
+      expect(faults).toStrictEqual([]);
+      expect(input.isConnected).toBe(true);
+      armed = true;
+
+      if (phase === "sibling") {
+        Object.defineProperty(input, "nextSibling", {
+          configurable: true,
+          get() {
+            Reflect.deleteProperty(input, "nextSibling");
+
+            const end = input.nextSibling;
+
+            retire();
+
+            const descendants = input.childNodes;
+
+            Object.defineProperty(input, "childNodes", {
+              configurable: true,
+              get() {
+                retiredReads++;
+
+                return descendants;
+              },
+            });
+
+            return end;
+          },
+        });
+      }
+
+      content.set([[input]]);
+
+      expect(retirement).toBeDefined();
+      expect(retiredReads).toBe(0);
+      expect(faults).toHaveLength(1);
+      expect(faults[0]).toMatchObject({ kind: "disposed" });
+      expect(range.revision).toBe(initial + 1);
+      expect(nativeLayoutRangeFor(outlet)).toBeUndefined();
+      expect(input.isConnected).toBe(false);
+    } finally {
+      if (phase === "sibling") {
+        Reflect.deleteProperty(input, "nextSibling");
+        Reflect.deleteProperty(input, "childNodes");
+      }
+
+      try {
+        await (retirement ?? application.dispose());
+      } finally {
+        await window.happyDOM.close();
+      }
+    }
   }
 });
 

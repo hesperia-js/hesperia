@@ -2454,11 +2454,73 @@ export interface ChildHost<Handle extends object> {
   park(part: ChildPart<Handle>, nodes: readonly Handle[]): void;
 }
 
+function retainedDocumentChildNodes(
+  range: NativeDOMRange,
+  parts: readonly ChildPart<Node>[],
+): Node[] | undefined {
+  if (
+    parts.length === 0 ||
+    parts.length !== range.parts.length ||
+    range.segments.length !== 1 ||
+    nativeLayoutRangesBySource.get(range.source) !== range ||
+    nativeLayoutRangesByOutput.get(range.output) !== range ||
+    nativeTableLayoutsByRange.get(range)?.size ||
+    nativeRangeMoveFrames.has(range)
+  )
+    return undefined;
+
+  const segment = range.segments[0]!;
+
+  if (segment.start.parentNode !== segment.parent || segment.end.parentNode !== segment.parent)
+    return undefined;
+
+  const nodes: Node[] = [];
+  let cursor = segment.start.nextSibling;
+
+  for (const [index, part] of parts.entries()) {
+    if (
+      !cursor ||
+      cursor === segment.end ||
+      part.range ||
+      part.segments ||
+      part.nodes.length !== 1 ||
+      part.nodes[0] !== cursor ||
+      range.parts[index] !== cursor
+    )
+      return undefined;
+
+    nodes.push(cursor);
+    cursor = cursor.nextSibling;
+  }
+
+  return cursor === segment.end ? nodes : undefined;
+}
+
 function publishDocumentChildRange(
   owner: Owner,
   range: NativeDOMRange,
   parts: readonly ChildPart<Node>[],
 ): void {
+  const retained = owner === range.owner && retainedDocumentChildNodes(range, parts);
+
+  if (retained) {
+    range.owner.assertActive();
+
+    const scheduler = owner.context.scheduler;
+    const mutation = { owner, range };
+
+    beginNativeMutation(scheduler, mutation);
+
+    try {
+      rebaseMovedRangeAssociations(retained);
+      replaceNativeLayoutRange(range, range.output, retained, range.revision + 1, range.segments);
+    } finally {
+      finishNativeMutation(scheduler, mutation);
+    }
+
+    return;
+  }
+
   const prepared = ownerCreationDocument(owner).createDocumentFragment();
   const layoutParts: Rendered[] = [];
 
