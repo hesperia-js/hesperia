@@ -56,6 +56,7 @@ import {
 } from "../tooling/fixtures/workerd-preview-journey.ts";
 import { verifyInstalledWorkerdPreview } from "./fixtures/workerd-installed-preview.mjs";
 import { verifyInstalledQueryResult } from "./fixtures/query-result-browser.ts";
+import { verifyInstalledChannelResume } from "./fixtures/channel-resume-browser.ts";
 import { browserLaunchOptions } from "../support/browser-launch.mjs";
 import { chromium, type Browser } from "playwright";
 import { verifyInstalledWindowsWorkerdPreview } from "./fixtures/workerd-installed-windows-preview.mjs";
@@ -73,6 +74,7 @@ const bunHonoDrivers = {
   page: "bun-hono-page-route-data.mjs",
   mixed: "bun-hono-mixed-route-data.mjs",
   query: "bun-hono-query-result.mjs",
+  channel: "bun-hono-channel-resume.mjs",
 } as const;
 
 const applicationDirectories: string[] = [];
@@ -106,6 +108,7 @@ type WindowsCarrierArchive = {
 
 let windowsCarrierArchives: readonly WindowsCarrierArchive[] | undefined;
 let windowsAeoliaArchive: WindowsCarrierArchive | undefined;
+let windowsGrpcArchive: WindowsCarrierArchive | undefined;
 
 let installedModuleRoot: string | undefined;
 
@@ -6550,6 +6553,7 @@ async function createInstalledWorkspace(setup: {
     const tarballs = {
       hesperia: await pack(workspace, resolve(packageRoot, "packages/hesperia"), setup),
       compiler: await pack(workspace, resolve(packageRoot, "packages/compiler"), setup),
+      grpc: await pack(workspace, resolve(packageRoot, "packages/grpc"), setup),
       hosting: await pack(workspace, resolve(packageRoot, "packages/hosting"), setup),
       tooling: await pack(workspace, resolve(packageRoot, "packages/tooling"), setup),
     };
@@ -6569,6 +6573,16 @@ async function createInstalledWorkspace(setup: {
               })),
             ),
           )
+        : undefined;
+    const grpcArchive =
+      process.platform === "win32"
+        ? {
+            packagePath: "@hesperia/grpc",
+            archive: tarballs.grpc,
+            sha256: await guardedOperation(setup, async () =>
+              sha256(await readFile(tarballs.grpc)),
+            ),
+          }
         : undefined;
     const aeolia = await readAeoliaInstallSpec();
     const reviewed = await guardedOperation(setup, async () =>
@@ -6596,6 +6610,9 @@ async function createInstalledWorkspace(setup: {
             aeolia: aeolia.dependency,
             hesperia: tarballs.hesperia,
             "@hesperia/compiler": tarballs.compiler,
+            "@hesperia/grpc": tarballs.grpc,
+            "@connectrpc/connect": "2.2.0",
+            "@bufbuild/protobuf": "2.16.0",
             "@hesperia/hosting": tarballs.hosting,
             "@hesperia/tooling": tarballs.tooling,
             express: expressVersions.express,
@@ -6614,6 +6631,7 @@ async function createInstalledWorkspace(setup: {
             aeolia: reviewed.replaceAll("\\", "/"),
             hesperia: tarballs.hesperia,
             "@hesperia/compiler": tarballs.compiler,
+            "@hesperia/grpc": tarballs.grpc,
             "@hesperia/hosting": tarballs.hosting,
             "@hesperia/tooling": tarballs.tooling,
             ...expressVersions,
@@ -6720,10 +6738,12 @@ async function createInstalledWorkspace(setup: {
 
     windowsCarrierArchives = carrierArchives;
     windowsAeoliaArchive = aeoliaArchive;
+    windowsGrpcArchive = grpcArchive;
     return workspace;
   } catch (cause) {
     windowsCarrierArchives = undefined;
     windowsAeoliaArchive = undefined;
+    windowsGrpcArchive = undefined;
     installedWorkspace = undefined;
     installedModuleRoot = undefined;
     await rm(workspace, { recursive: true, force: true });
@@ -9468,15 +9488,50 @@ if (!anyAdmissionRequested) {
   );
 }
 
-async function runInstalledQueryResult(observed: boolean) {
+async function runInstalledDataResume(mode: boolean | "channel") {
+  const observed = mode === true;
+  const channel = mode === "channel";
   const deadlineAt = Date.now() + 200_000;
   const workspace = await getInstalledWorkspace();
+
+  if (channel && process.platform === "win32") {
+    if (!windowsGrpcArchive)
+      throw new Error("The installed Channel control requires its original gRPC archive pin");
+
+    const setup = createSetupGuard(200_000, undefined, deadlineAt);
+    const scratch = await guardedOperation(setup, async () => {
+      const directory = await mkdtemp(join(workspace, "channel-grpc-proof-"));
+
+      retainedWindowsCarrierApplications.add(directory);
+      return directory;
+    });
+
+    await stageDistinctWindowsCarrierPackage(
+      workspace,
+      realpathSync.native(scratch),
+      windowsGrpcArchive,
+      setup,
+    );
+    await guardedOperation(setup, () => rm(scratch, { recursive: true, force: true }));
+    retainedWindowsCarrierApplications.delete(scratch);
+  }
+
   const application = join(
     workspace,
-    observed ? "external Native observed Query app" : "external Native Query result app",
+    channel
+      ? "external Native Channel resume app"
+      : observed
+        ? "external Native observed Query app"
+        : "external Native Query result app",
   );
-  const fixture = join(import.meta.dir, "fixtures", "applications", "query-result");
-  const driver = join(application, bunHonoDrivers.query);
+  const fixture = join(
+    import.meta.dir,
+    "fixtures",
+    "applications",
+    channel ? "channel-resume" : "query-result",
+  );
+  const driverName = channel ? bunHonoDrivers.channel : bunHonoDrivers.query;
+  const driver = join(application, driverName);
 
   applicationDirectories.push(application);
   await createTestDirectory(join(application, "src", "routes"));
@@ -9507,7 +9562,7 @@ async function runInstalledQueryResult(observed: boolean) {
       join(fixture, "observed-query.tsx"),
       join(application, "observed-query.tsx"),
     );
-  } else {
+  } else if (!channel) {
     const local = join("src", "routes", "local-only");
 
     await createTestDirectory(join(application, local));
@@ -9515,7 +9570,23 @@ async function runInstalledQueryResult(observed: boolean) {
     await copyTestFile(join(fixture, local, "+page.tsx"), join(application, local, "+page.tsx"));
   }
 
-  await copyTestFile(join(workspace, bunHonoDrivers.query), driver);
+  if (channel) {
+    await copyTestFile(join(fixture, "service-all_pb.ts"), join(application, "service-all_pb.ts"));
+    const persistent = join(application, "src", "routes", "persistent");
+
+    await createTestDirectory(join(persistent, "next"));
+
+    for (const file of [
+      "src/routes/persistent/+layout.tsx",
+      "src/routes/persistent/panel.tsx",
+      "src/routes/persistent/+page.tsx",
+      "src/routes/persistent/next/+page.tsx",
+    ]) {
+      await copyTestFile(join(fixture, file), join(application, file));
+    }
+  }
+
+  await copyTestFile(join(workspace, driverName), driver);
   await assertNoLocalNodeModules(application);
 
   const listener = Bun.spawn([process.execPath, driver, application], {
@@ -9531,7 +9602,9 @@ async function runInstalledQueryResult(observed: boolean) {
   void stdout.text.catch(() => undefined);
   void stderr.text.catch(() => undefined);
 
-  const readiness = /^\{"kind":"q15-listener","origin":"(http:\/\/127\.0\.0\.1:\d+)"\}\r?$/mu;
+  const readiness = channel
+    ? /^\{"kind":"channel-resume-listener","origin":"(http:\/\/127\.0\.0\.1:\d+)"\}\r?$/mu
+    : /^\{"kind":"q15-listener","origin":"(http:\/\/127\.0\.0\.1:\d+)"\}\r?$/mu;
   const failures: unknown[] = [];
   let browser: Browser | undefined;
   let verification: Promise<void> | undefined;
@@ -9553,7 +9626,9 @@ async function runInstalledQueryResult(observed: boolean) {
       ...browserLaunchOptions("chromium"),
       timeout: Math.max(1, Math.min(20_000, deadlineAt - Date.now())),
     });
-    verification = verifyInstalledQueryResult(browser, origin, observed);
+    verification = channel
+      ? verifyInstalledChannelResume(browser, origin)
+      : verifyInstalledQueryResult(browser, origin, observed);
     await waitForGuardedPromise(
       verification,
       createSetupGuard(60_000, undefined, deadlineAt),
@@ -9654,13 +9729,28 @@ async function runInstalledQueryResult(observed: boolean) {
 
 if (!anyAdmissionRequested) {
   test(
+    "packed Bun Hono resumes a scoped Channel through its mounted Page",
+    () => runInstalledDataResume("channel"),
+    240_000,
+  );
+  test("packed Aeolia transfers scoped values and joins the original iterator", async () => {
+    const workspace = await getInstalledWorkspace();
+    const driver = join(workspace, "channel-scoped-transfer.mjs");
+
+    await copyTestFile(join(import.meta.dir, "fixtures", "channel-scoped-transfer.mjs"), driver);
+    const result = await runCommand([process.execPath, driver], workspace, commandTimeoutMs);
+
+    expect(result.stdout.trim()).toBe("packed-channel-scoped-transfer: passed");
+  }, 120_000);
+
+  test(
     "packed Bun Hono restores a checked Query result and preserves a browser commit",
-    () => runInstalledQueryResult(false),
+    () => runInstalledDataResume(false),
     240_000,
   );
   test(
     "packed Bun Hono resumes an observed Query and publishes its checked raw Watch",
-    () => runInstalledQueryResult(true),
+    () => runInstalledDataResume(true),
     240_000,
   );
 }
