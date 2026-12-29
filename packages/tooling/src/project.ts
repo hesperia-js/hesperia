@@ -7844,6 +7844,20 @@ function cloudflareStaticProviderRouteTarget(
   });
 }
 
+type InstalledWorkerdCheckPhase =
+  | `${"inputs" | "original" | "browser" | "root" | "bindings" | "project"}-${"entered" | "returned"}`
+  | "rebuild";
+
+function reportInstalledWorkerdCheck(phase: InstalledWorkerdCheckPhase): void {
+  try {
+    console.error(
+      `HESPERIA_WORKERD_CHECK_R40_V1 ${phase} ${process.pid} ${Math.trunc(performance.now())}`,
+    );
+  } catch {
+    // Observation cannot change compilation or the original failure.
+  }
+}
+
 function reportInstalledWorkerdPreparePhase(
   phase:
     | "discovery-entered"
@@ -7910,7 +7924,7 @@ async function prepareServerBuildLocal(
       "The invalidation policy has no exact configuration capture for this root",
     );
 
-  const reportPreparePhase =
+  const localJSON =
     process.env.HESPERIA_INSTALLED_WORKERD_BUILD_TRACE === "r40-v1" &&
     !development &&
     adapter === undefined &&
@@ -7919,18 +7933,38 @@ async function prepareServerBuildLocal(
     configurationCapture.kind === "json" &&
     configurationCapture.filename === join(root, "hesperia.config.json") &&
     configurationCapture.candidates.some(
+      ({ filename, status }) =>
+        filename === join(root, "hesperia.config.ts") && status === "missing",
+    );
+  const reportPreparePhase =
+    localJSON &&
+    configurationCapture.candidates.some(
       ({ filename, status, realpath }) =>
         filename === configurationCapture.filename &&
         status === "file" &&
         realpath !== undefined &&
         sourceKey(realpath) === sourceKey(filename),
-    ) &&
-    configurationCapture.candidates.some(
-      ({ filename, status }) =>
-        filename === join(root, "hesperia.config.ts") && status === "missing",
     )
       ? reportInstalledWorkerdPreparePhase
       : undefined;
+
+  if (
+    reportPreparePhase ||
+    (localJSON &&
+      configurationCapture.candidates.some(
+        ({ filename, status }) => filename === configurationCapture.filename && status === "file",
+      ))
+  ) {
+    try {
+      const selection = reportPreparePhase ? "matched" : "unproved";
+
+      console.error(
+        `HESPERIA_WORKERD_SELECT_R40_V1 ${selection} ${process.pid} ${Math.trunc(performance.now())}`,
+      );
+    } catch {
+      // Physical-path evidence cannot change the existing eligibility decision.
+    }
+  }
 
   const invalidationPolicyResolution = Object.freeze({
     ...configurationCapture.invalidationPolicy,
@@ -10175,6 +10209,7 @@ async function prepareServerBuildLocal(
         renderIdentity,
         ...(adapter ? { routeRole: "request" as const } : {}),
         finalPopulation,
+        ...(reportPreparePhase ? { installedWorkerdCheck: reportInstalledWorkerdCheck } : {}),
         ...(development || resumeExpectation
           ? { preparedInputs: configured.inputPreparation }
           : {}),
@@ -27474,6 +27509,7 @@ async function configuredCompilation(
     readonly finalPopulation?: FilesystemGeneratedPopulation;
     readonly staticEntriesPreRows?: readonly FilesystemStaticEntriesPreRowInput[];
     readonly preparedInputs?: ConfiguredCompilationInputsV1;
+    readonly installedWorkerdCheck?: typeof reportInstalledWorkerdCheck;
     readonly serverDescriptorModulesByView?: FilesystemGeneratedPopulation["serverDescriptorModulesByView"];
     readonly enrollPluginWatch?: (watch: PluginWatch) => Promise<void>;
   },
@@ -27490,6 +27526,7 @@ async function configuredCompilation(
       ? finalPopulation
       : undefined;
   const workerdFinalPopulation = workerdPopulation !== undefined;
+  const reportCheck = filesystem?.installedWorkerdCheck;
   let nativeConstructorConditions: readonly string[] | undefined;
 
   if (filesystem && !renderIdentity?.trim())
@@ -27539,11 +27576,13 @@ async function configuredCompilation(
         /\.(?:ts|tsx|mts)$/iu.test(filename) && !projectSourceKeys.has(sourceKey(filename)),
     ),
   );
+  reportCheck?.("inputs-entered");
   const declarations = preparedInputs?.declarations ?? pipeline.collectProjectDeclarations(root);
   const prepared =
     preparedInputs?.prepared ?? (await pipeline.prepareImports(browserAuthored, root));
   const transformed =
     preparedInputs?.transformed ?? (await pipeline.transformSources(prepared.sources, root));
+  reportCheck?.("inputs-returned");
 
   if (
     finalPopulation &&
@@ -28114,6 +28153,7 @@ async function configuredCompilation(
     );
 
   signal?.throwIfAborted();
+  reportCheck?.("original-entered");
   const originalChecking = await checkProjectModules(
     [...prepared.sources].map(([filename, source]) => ({ filename, source: source.current })),
     requestCheckingCancellation(
@@ -28133,7 +28173,7 @@ async function configuredCompilation(
       signal,
     ),
   );
-
+  reportCheck?.("original-returned");
   signal?.throwIfAborted();
   const currentOriginalTypeDiagnostics = originalChecking.modules.flatMap((module) =>
     module.diagnostics
@@ -28527,7 +28567,9 @@ async function configuredCompilation(
 
     if (browserCheckingOptions) {
       if (hasFilesystemGuards) requestCheckedRouteGuardAnalyses(browserCheckingOptions);
+      reportCheck?.("browser-entered");
       browserSession = await openCheckingProject(checkingModules, browserCheckingOptions);
+      reportCheck?.("browser-returned");
       ownedSessions.push(browserSession);
       signal?.throwIfAborted();
     }
@@ -28555,6 +28597,7 @@ async function configuredCompilation(
         throw new ProjectError("The configured native Page has no discovery continuation");
 
       const open = configuredNativeReservation.arm(checkingModules, selectedPageDispatch);
+      reportCheck?.("root-entered");
       rootSession = await open(checkingModules, checkingOptions);
     } else {
       if (configuredNativeReservation)
@@ -28563,8 +28606,10 @@ async function configuredCompilation(
           filesystemPrimary?.diagnostics ?? [],
         );
 
+      reportCheck?.("root-entered");
       rootSession = await openCheckingProject(checkingModules, checkingOptions);
     }
+    reportCheck?.("root-returned");
     ownedSessions.push(rootSession);
     signal?.throwIfAborted();
 
@@ -28997,9 +29042,11 @@ async function configuredCompilation(
         filesystemPrimary !== undefined &&
         filesystemPrimary.staticPlans.length === 0 &&
         filesystemPrimary.requestStaticSelections.length === 0;
+      reportCheck?.("bindings-entered");
       const bindingRead = ordinaryRequest
         ? await captureWorkerdBindingScope(bindingInput)
         : await readBrowserNativeModuleBindings(bindingInput);
+      reportCheck?.("bindings-returned");
       const mapCheckingDiagnostics = (
         checkingSession: CheckingSession,
       ): readonly ProjectDiagnostic[] =>
@@ -29156,6 +29203,7 @@ async function configuredCompilation(
 
     const checkingSources = projectCheckingSources(transformed, projectSourceSnapshots);
     signal?.throwIfAborted();
+    reportCheck?.("project-entered");
     const projectBodies = await pipeline.analyzeProject(
       () =>
         createProjectHookLease(root, pluginSession, checkingSources, () =>
@@ -29170,6 +29218,7 @@ async function configuredCompilation(
       root,
     );
 
+    reportCheck?.("project-returned");
     signal?.throwIfAborted();
 
     if (finalPopulation) {
@@ -30977,6 +31026,7 @@ async function configuredCompilation(
     if (!filesystem)
       throw new ProjectError("A resolver population rebuild has no owning filesystem compilation");
 
+    reportCheck?.("rebuild");
     return configuredCompilation(authored, root, configuration, development, runtimeModule, {
       ...filesystem,
       ...(signal ? { signal } : {}),
