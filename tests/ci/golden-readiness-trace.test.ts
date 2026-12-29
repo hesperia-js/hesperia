@@ -6,6 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 
+import { openDevelopmentListener } from "../../golden/development-listener-owner";
+
 const wrapper = new URL("../../golden/optional-styling-development.ts", import.meta.url);
 
 async function exercise(
@@ -316,3 +318,236 @@ test("an unfinished close cannot emit the closed marker before release", async (
     ...processCleanup,
   ]);
 }, 15_000);
+
+// These controls run the actual owner join around the actual development child.
+// Only devProject is replaced with a deterministic listener.
+async function ownedDevelopment(mode: "normal" | "terminate" | "held-pipe") {
+  const root = await mkdtemp(join(tmpdir(), "golden-owner-"));
+  const golden = join(root, "golden");
+  const tooling = join(root, "node_modules", "@hesperia", "tooling");
+  const bundle = join(root, "packages", "tooling", "dist", "development");
+  let releaseHold: (() => void) | undefined;
+  let child: ReturnType<typeof spawn> | undefined;
+  let retired: Promise<void> | undefined;
+  let joined = false;
+  let reportedFailure = 0;
+  const events: string[] = [];
+  const output: string[] = [];
+  const registration = Promise.withResolvers<{ stop(): void; close(): Promise<void> }>();
+  const spawned = Promise.withResolvers<ReturnType<typeof spawn>>();
+  const startupInterrupted = new Error("Owner interrupted");
+  let original: unknown;
+  let failed = false;
+  const deadline = Promise.withResolvers<never>();
+
+  void deadline.promise.catch(() => {});
+  let operationTimer: ReturnType<typeof setTimeout> | undefined;
+  const within = <T>(promise: Promise<T>) => Promise.race([promise, deadline.promise]);
+
+  try {
+    await Promise.all([golden, tooling, bundle].map((p) => mkdir(p, { recursive: true })));
+    await writeFile(join(golden, "optional-styling-development.ts"), await readFile(wrapper));
+    await writeFile(
+      join(tooling, "package.json"),
+      JSON.stringify({
+        name: "@hesperia/tooling",
+        type: "module",
+        exports: { "./project-service": "./project-service.js" },
+      }),
+    );
+    await writeFile(
+      join(tooling, "project-service.js"),
+      "export class ProjectError extends Error {}\n",
+    );
+
+    await writeFile(
+      join(bundle, "server.js"),
+      [
+        "export async function devProject() {",
+        "  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('fixture') });",
+        "  return { url: new URL(server.url), close: async () => { await server.stop(true); } };",
+        "}",
+      ].join("\n"),
+    );
+
+    operationTimer = setTimeout(() => deadline.reject(new Error("Owned fixture deadline")), 10000);
+    const ready = openDevelopmentListener({
+      spawnChild: () => {
+        const proc = spawn(
+          process.execPath,
+          ["--conditions=development", join(golden, "optional-styling-development.ts")],
+          {
+            cwd: golden,
+            env: {
+              ...process.env,
+              HESPERIA_GOLDEN_OWNER_PIPE: "1",
+              HESPERIA_GOLDEN_STARTUP_TRACE: "0",
+            },
+            stdio: ["pipe", "pipe", "inherit"],
+          },
+        );
+
+        child = proc;
+        spawned.resolve(proc);
+        proc.stdout.setEncoding("utf8");
+        proc.stdout.on("data", (chunk: string) => output.push(chunk));
+        retired = new Promise<void>((resolve) => proc.once("close", () => resolve()));
+        return proc;
+      },
+      startupInterrupted,
+      traceStartup: (phase, event) => events.push(phase + ":" + event),
+      register: (stop, resource) => registration.resolve({ stop, close: () => resource.close() }),
+      onReportedFailure: () => reportedFailure++,
+      onJoined: () => {
+        joined = true;
+      },
+    });
+
+    const url = await within(ready);
+    const owner = await within(registration.promise);
+    const proc = await within(spawned.promise);
+
+    expect(url.hostname).toBe("127.0.0.1");
+    const response = await within(fetch(url, { signal: AbortSignal.timeout(2000) }));
+
+    expect(response.status).toBe(200);
+    expect(await within(response.text())).toBe("fixture");
+
+    if (mode === "terminate") {
+      const exited = new Promise<[number | null, NodeJS.Signals | null]>((resolve) => {
+        proc.once("exit", (code, signal) => resolve([code, signal]));
+      });
+
+      expect(proc.kill("SIGKILL")).toBe(true);
+      const [code, signal] = await within(exited);
+
+      expect(code === 0 && signal === null).toBe(false);
+      await within(retired!);
+      await expect(within(owner.close())).rejects.toThrow("Golden development listener failed");
+      expect(reportedFailure).toBeGreaterThan(0);
+      expect(output.join("")).not.toContain("closed " + proc.pid);
+      expect(events).toContain("development-exit:failed");
+      expect(events).toContain("development-pipes-close:failed");
+    } else {
+      const exited = new Promise<[number | null, NodeJS.Signals | null]>((resolve) => {
+        proc.once("exit", (code, signal) => resolve([code, signal]));
+      });
+      let buffered: Promise<void> | undefined;
+
+      if (mode === "held-pipe") {
+        const stream = proc.stdout;
+
+        if (!stream) throw new Error("Missing owned stdout");
+        const hold = () => {};
+
+        stream.on("readable", hold);
+        buffered = new Promise<void>((resolve) => stream.once("readable", resolve));
+        let holding = true;
+
+        releaseHold = () => {
+          if (!holding) return;
+          holding = false;
+          stream.off("readable", hold);
+          stream.resume();
+        };
+      }
+
+      let closeSettled = false;
+      const closing = owner.close().then(() => {
+        closeSettled = true;
+      });
+
+      void closing.catch(() => {});
+
+      if (mode === "held-pipe") {
+        const [code, signal] = await within(exited);
+
+        expect([code, signal]).toEqual([0, null]);
+        expect(joined).toBe(false);
+        expect(closeSettled).toBe(false);
+        expect(events).toContain("development-exit:complete");
+        await within(buffered!);
+        expect(proc.stdout!.readableLength).toBeGreaterThan(0);
+        releaseHold!();
+      }
+
+      await within(closing);
+      await within(retired!);
+      const [code, signal] = await within(exited);
+
+      expect([code, signal]).toEqual([0, null]);
+      expect(output.join("").split(/\r?\n/).filter(Boolean)).toEqual([
+        "listening " + proc.pid + " " + url.port,
+        "closed " + proc.pid,
+      ]);
+      expect(events).toContain("development-port-admitted:complete");
+      expect(events).toContain("development-closed-marker:complete");
+      expect(events).toContain("development-exit:complete");
+      expect(events).toContain("development-pipes-close:complete");
+      expect(reportedFailure).toBe(0);
+      expect(joined).toBe(true);
+    }
+  } catch (cause) {
+    failed = true;
+    original = cause;
+  }
+
+  clearTimeout(operationTimer);
+
+  try {
+    const cleanupErrors: unknown[] = [];
+
+    try {
+      releaseHold?.();
+    } catch (cause) {
+      cleanupErrors.push(cause);
+    }
+
+    try {
+      if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    } catch (cause) {
+      cleanupErrors.push(cause);
+    }
+
+    try {
+      if (retired) await bounded(retired, 5000);
+    } catch (cause) {
+      cleanupErrors.push(cause);
+      throw new AggregateError(cleanupErrors, "Owned child did not retire");
+    }
+
+    await rm(root, { recursive: true, force: true });
+    if (cleanupErrors.length) throw new AggregateError(cleanupErrors, "Owned child cleanup failed");
+  } catch (cleanupError) {
+    if (failed) throw new AggregateError([original, cleanupError], "Owned fixture cleanup failed");
+    throw cleanupError;
+  }
+
+  if (failed) throw original;
+}
+
+async function bounded<T>(promise: Promise<T>, milliseconds: number): Promise<T> {
+  const deadline = Promise.withResolvers<never>();
+  const timer = setTimeout(
+    () => deadline.reject(new Error("Owned fixture deadline")),
+    milliseconds,
+  );
+
+  try {
+    return await Promise.race([promise, deadline.promise]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+test("development owner joins the actual child after owner EOF", async () => {
+  await ownedDevelopment("normal");
+}, 40000);
+
+test("development owner refuses externally terminated child", async () => {
+  await ownedDevelopment("terminate");
+}, 40000);
+
+test("development owner waits for buffered stdout after child exit", async () => {
+  await ownedDevelopment("held-pipe");
+}, 40000);
