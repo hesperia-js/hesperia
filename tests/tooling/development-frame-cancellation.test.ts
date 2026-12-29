@@ -3,6 +3,19 @@ import { join } from "node:path";
 
 test.each([
   ["complete", "a complete browser frame serves the development document"],
+  ["chunk-complete", "a complete body chunk transfer serves the development document"],
+  ["chunk-cancel", "owner cancellation after the body header preserves the exact reason"],
+  ["chunk-disconnect", "peer disconnect during a body chunk remains visible after owner abort"],
+  ["chunk-wrong", "a body chunk with the wrong request identity is rejected"],
+  ["chunk-null", "a null body chunk is rejected by the frame decoder"],
+  [
+    "browser-preparation-cancel",
+    "owner cancellation retires the exact worker during browser preparation",
+  ],
+  [
+    "browser-peer-disconnect",
+    "peer disconnect during browser preparation remains visible after owner abort",
+  ],
   ["cancel", "owner cancellation between the frame and body preserves the exact reason"],
   ["watch-cancel", "owner cancellation after an acknowledged watch preserves the exact reason"],
   ["malformed", "a wrong body after an acknowledged watch survives owner cancellation"],

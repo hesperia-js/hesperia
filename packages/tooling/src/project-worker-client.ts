@@ -1106,11 +1106,33 @@ export async function writeDevelopmentWorkerIpcFrame(
 
 const receivedProductionBuildBlobs = new WeakSet<Blob>();
 
+class MissingDevelopmentBodyChunk extends TypeError {
+  constructor(
+    readonly requestId: string,
+    readonly frameId: number,
+    readonly bodyId: number,
+    readonly sequence: number,
+    readonly read: Promise<unknown | undefined>,
+  ) {
+    super("development IPC body chunk must be a record");
+  }
+}
+
 class IncompleteProductionWorkerResponse extends TypeError {
   constructor() {
     super("Production project worker disconnected before its response was complete");
   }
 }
+
+/** @internal Observe the identity of a pending development body chunk read. */
+type DevelopmentWorkerBodyChunkPending = Readonly<{
+  requestId: string;
+  frameId: number;
+  bodyId: number;
+  sequence: number;
+}>;
+
+type DevelopmentWorkerBodyChunkObserver = (read: DevelopmentWorkerBodyChunkPending) => void;
 
 /** @internal Receive one bounded frame and seal its exact rows before resolving any references. */
 export async function readDevelopmentWorkerIpcFrame(
@@ -1122,6 +1144,7 @@ export async function readDevelopmentWorkerIpcFrame(
   direction: DevelopmentTransportDirection,
   bodyTable?: DevelopmentWorkerIpcBodyTable,
   productionBuild = false,
+  onBodyChunkPending?: DevelopmentWorkerBodyChunkObserver,
 ): Promise<unknown | undefined> {
   if (productionBuild && (!spool || bodyTable || direction !== "worker" || expectedFrameId !== 0))
     throw new TypeError("Production build response requires its original parent-owned spool");
@@ -1307,7 +1330,25 @@ export async function readDevelopmentWorkerIpcFrame(
     let sequence = 0;
 
     while (read < byteLength) {
-      const chunkValue = await receive();
+      const chunkRead = receive();
+      if (
+        onBodyChunkPending &&
+        direction === "worker" &&
+        !productionBuild &&
+        Bun.peek.status(chunkRead) === "pending"
+      )
+        onBodyChunkPending(
+          Object.freeze({ requestId, frameId: expectedFrameId, bodyId: expectedBodyId, sequence }),
+        );
+      const chunkValue = await chunkRead;
+      if (chunkValue === undefined)
+        throw new MissingDevelopmentBodyChunk(
+          requestId,
+          expectedFrameId,
+          expectedBodyId,
+          sequence,
+          chunkRead,
+        );
       const chunkFields = workerFrameFields(
         chunkValue,
         ["kind", "requestId", "frameId", "bodyId", "sequence", "bytes"],
@@ -5650,6 +5691,7 @@ export async function runDevelopmentProjectWorker(
   prepareManagedBrowser?: (
     input: DevelopmentBrowserPreparedInputV1,
   ) => Promise<DevelopmentBrowserPreparedOutputV1>,
+  onBodyChunkPending?: DevelopmentWorkerBodyChunkObserver,
 ): Promise<DevelopmentProjectWorkerResultV1> {
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(requestId))
     throw new TypeError("Development project worker requires its exact request identity");
@@ -5701,8 +5743,11 @@ export async function runDevelopmentProjectWorker(
   const retirementFailures: unknown[] = [];
   let inputEnded = false;
   let cancelSent = false;
+  let ownerKillRequested = false;
   let cancelledAfterWatches: number | undefined;
   let cancelledBeforeFirstBody: number | undefined;
+  let lastWorkerReceive: Promise<unknown | undefined> | undefined;
+  let cancelledChunkRead: Promise<unknown | undefined> | undefined;
   let acknowledgedWatches = 0;
   let cancelTask: Promise<void> | undefined;
   let managedBrowserFinalizationPending = false;
@@ -5844,24 +5889,37 @@ export async function runDevelopmentProjectWorker(
     if (cancelSent) return;
     cancelSent = true;
     const error = signal?.reason ?? new Error("Development project worker operation was cancelled");
+    const ownerAbort =
+      signal?.aborted === true &&
+      !childExited &&
+      !child.killed &&
+      child.exitCode === null &&
+      child.signalCode === null;
     transportAbortController.abort(error);
     try {
-      const ownerAbort =
-        signal?.aborted === true &&
-        !childExited &&
-        !child.killed &&
-        child.exitCode === null &&
-        child.signalCode === null;
       const betweenFrames = ownerAbort && ipc.frameStateAfter(acknowledgedWatches) === "pending";
       const firstBodyPending =
         ownerAbort &&
         nextWorkerFrameId === acknowledgedWatches &&
         ipc.frameStateAfter(acknowledgedWatches + 1) === "pending";
 
+      const canAttributeKill =
+        ownerAbort &&
+        !childExited &&
+        !child.killed &&
+        child.exitCode === null &&
+        child.signalCode === null &&
+        ipc.isOpen();
+      const pendingChunkRead =
+        canAttributeKill && lastWorkerReceive && Bun.peek.status(lastWorkerReceive) === "pending"
+          ? lastWorkerReceive
+          : undefined;
       child.kill();
+      ownerKillRequested = canAttributeKill && child.killed;
 
       if (betweenFrames) cancelledAfterWatches = acknowledgedWatches;
       if (firstBodyPending) cancelledBeforeFirstBody = acknowledgedWatches + 1;
+      if (pendingChunkRead) cancelledChunkRead = pendingChunkRead;
     } catch (killError) {
       retirementFailures.push(killError);
     }
@@ -5878,19 +5936,41 @@ export async function runDevelopmentProjectWorker(
     cancel();
   };
 
+  const receiveWorkerFrame = (): Promise<unknown | undefined> => {
+    const read = ipc.receiveFrame();
+    lastWorkerReceive = read;
+    return read;
+  };
+
   async function readWorkerTransportFrame(): Promise<unknown | undefined> {
     const task = readDevelopmentWorkerIpcFrame(
       requestId,
       nextWorkerFrameId,
-      ipc.receiveFrame,
+      receiveWorkerFrame,
       ipc.send,
       spool,
       "worker",
       bodyTable,
+      false,
+      onBodyChunkPending,
     );
     activeWorkerFrameReads.add(task);
     try {
       return await task;
+    } catch (error) {
+      if (
+        error instanceof MissingDevelopmentBodyChunk &&
+        error.requestId === requestId &&
+        error.frameId === nextWorkerFrameId &&
+        error.read === cancelledChunkRead &&
+        signal?.aborted &&
+        ipc.frameStateAfter(error.frameId + 1) === "closed"
+      ) {
+        await exit;
+        if (ownerKillRequested && child.killed && child.signalCode === "SIGTERM")
+          throw signal.reason;
+      }
+      throw error;
     } finally {
       activeWorkerFrameReads.delete(task);
     }
@@ -6065,7 +6145,11 @@ export async function runDevelopmentProjectWorker(
 
     for (const outcome of settled) if (outcome.status === "rejected") failures.push(outcome.reason);
 
-    if (settled[0]?.status === "fulfilled" && settled[0].value !== 0)
+    if (
+      settled[0]?.status === "fulfilled" &&
+      settled[0].value !== 0 &&
+      !(ownerKillRequested && child.killed && child.signalCode === "SIGTERM")
+    )
       failures.push(
         new Error(`Development project worker exited ${settled[0].value} after cancellation`),
       );

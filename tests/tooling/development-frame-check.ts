@@ -14,6 +14,9 @@ const { devProject }: typeof import("../../packages/tooling/dist/server.js") = a
 );
 const mode = process.argv[2];
 const watched = mode === "watch-cancel" || mode === "malformed";
+const complete = mode === "complete" || mode === "chunk-complete";
+const chunkCase = mode?.startsWith("chunk-") === true;
+const browserCase = mode === "browser-preparation-cancel" || mode === "browser-peer-disconnect";
 const root = await mkdtemp(join(tmpdir(), "hesperia-development-frame-"));
 const requestId = randomUUID();
 const controller = new AbortController();
@@ -22,6 +25,32 @@ const events: string[] = [];
 const spawn = Bun.spawn;
 let worker: Bun.Subprocess | undefined;
 let held = false;
+let pendingObserved = false;
+let heldChunk:
+  | {
+      message: Record<string, unknown>;
+      sender: Bun.Subprocess;
+      ipc: (message: object, sender: Bun.Subprocess) => void;
+    }
+  | undefined;
+
+function interruptChunk() {
+  if (!pendingObserved || !heldChunk) return;
+
+  const { message, sender, ipc } = heldChunk;
+
+  heldChunk = undefined;
+
+  if (mode === "chunk-disconnect") {
+    sender.disconnect();
+  } else if (mode === "chunk-wrong") {
+    ipc({ ...message, requestId: String(message.requestId) + "-wrong" }, sender);
+    events.push("wrong-chunk");
+  } else {
+    assert.equal(mode, "chunk-cancel");
+    abortOwner();
+  }
+}
 
 function abortOwner() {
   events.push("abort");
@@ -58,11 +87,41 @@ function interceptSpawn(...args: unknown[]) {
       ) {
         assert.equal(sender, worker);
 
-        if (mode !== "complete") assert.equal(message.requestId, requestId);
+        if (!complete) assert.equal(message.requestId, requestId);
 
         assert.equal(message.frameId, watched ? 1 : 0);
         ipc(message, sender);
         events.push("header");
+        return;
+      }
+
+      if (
+        chunkCase &&
+        message.kind === "development-worker-wire-body-chunk-v1" &&
+        events.at(-1) === "body"
+      ) {
+        assert.equal(sender, worker);
+        if (!complete) assert.equal(message.requestId, requestId);
+        assert.equal(message.frameId, watched ? 1 : 0);
+        assert.equal(message.bodyId, 0);
+        assert.equal(message.sequence, 0);
+        assert.ok(message.bytes instanceof Uint8Array);
+        assert.ok(message.bytes.byteLength > 0);
+        assert.equal(sender.exitCode, null);
+        assert.equal(sender.signalCode, null);
+        assert.equal(controller.signal.aborted, false);
+        events.push("chunk");
+
+        if (mode === "chunk-complete") return ipc(message, sender);
+
+        // The receiver and sender may reach this boundary in either order.
+        held = true;
+        heldChunk = {
+          message,
+          sender,
+          ipc: (value, child) => Reflect.apply(ipc, undefined, [value, child]),
+        };
+        interruptChunk();
         return;
       }
 
@@ -72,7 +131,7 @@ function interceptSpawn(...args: unknown[]) {
       assert.equal(sender, worker);
       assert.equal(message.frameId, watched ? 1 : 0);
 
-      if (mode !== "complete") assert.equal(message.requestId, requestId);
+      if (!complete) assert.equal(message.requestId, requestId);
 
       assert.equal(message.bodyId, 0);
       assert.equal(sender.exitCode, null);
@@ -80,7 +139,7 @@ function interceptSpawn(...args: unknown[]) {
       assert.equal(controller.signal.aborted, false);
       events.push("body");
 
-      if (mode === "complete") return ipc(message, sender);
+      if (complete || chunkCase || browserCase) return ipc(message, sender);
 
       // Hold the body and any already-buffered chunks. The worker needs an ACK to advance.
       held = true;
@@ -106,7 +165,11 @@ function interceptSpawn(...args: unknown[]) {
       Reflect.apply(onDisconnect, this, values);
       events.push("disconnect");
 
-      if (mode === "disconnect") {
+      if (
+        mode === "disconnect" ||
+        mode === "chunk-disconnect" ||
+        mode === "browser-peer-disconnect"
+      ) {
         assert.ok(worker);
         assert.equal(worker.exitCode, null);
         assert.equal(worker.signalCode, null);
@@ -121,7 +184,7 @@ function interceptSpawn(...args: unknown[]) {
 }
 
 async function checkTransfer() {
-  if (mode === "complete") {
+  if (complete) {
     const server = await devProject(root, { port: 0 });
 
     try {
@@ -149,7 +212,10 @@ async function checkTransfer() {
       await server.close();
     }
 
-    assert.deepEqual(events.slice(0, 2), ["header", "body"]);
+    assert.deepEqual(
+      events.slice(0, chunkCase ? 3 : 2),
+      chunkCase ? ["header", "body", "chunk"] : ["header", "body"],
+    );
     assert.equal(controller.signal.aborted, false);
     return;
   }
@@ -166,11 +232,48 @@ async function checkTransfer() {
         assert.equal(watch.kind, "file");
         events.push("watch");
       },
+      undefined,
+      (read) => {
+        if (!chunkCase || complete) return;
+        assert.deepEqual(read, { requestId, frameId: 0, bodyId: 0, sequence: 0 });
+        assert.ok(events.includes("body"));
+        assert.equal(pendingObserved, false);
+        pendingObserved = true;
+        interruptChunk();
+      },
     )
     .then(
       () => undefined,
       (error: unknown) => error,
     );
+
+  if (mode === "chunk-cancel") {
+    assert.deepEqual(events, ["header", "body", "chunk", "abort", "disconnect"]);
+    assert.equal(controller.signal.reason, reason);
+    assert.equal(failure, reason);
+    return;
+  }
+
+  if (mode === "chunk-disconnect") {
+    assert.deepEqual(events, ["header", "body", "chunk", "disconnect", "abort"]);
+    assert.equal(controller.signal.reason, reason);
+    assert.ok(failure instanceof AggregateError);
+    assert.equal(failure.errors[0], reason);
+    assert.ok(failure.errors[1] instanceof TypeError);
+    assert.equal(failure.errors[1].message, "development IPC body chunk must be a record");
+    return;
+  }
+
+  if (mode === "chunk-wrong") {
+    assert.deepEqual(events, ["header", "body", "chunk", "wrong-chunk", "disconnect"]);
+    assert.equal(controller.signal.aborted, false);
+    assert.ok(failure instanceof TypeError);
+    assert.equal(
+      failure.message,
+      "Development IPC body chunk crossed its sealed row or exceeded its bound",
+    );
+    return;
+  }
 
   if (mode === "exit") {
     assert.deepEqual(events, ["header", "body", "disconnect"]);
@@ -214,6 +317,130 @@ async function checkTransfer() {
   assert.equal(failure.errors[1].message, "development IPC body header must be a record");
 }
 
+async function checkBrowserPreparationCancel() {
+  let release: (() => void) | undefined;
+  let prepared = false;
+
+  try {
+    const failure = await client
+      .runDevelopmentProjectWorker(
+        root,
+        requestId,
+        async () => {
+          throw new Error("Unexpected SSR preparation");
+        },
+        controller.signal,
+        undefined,
+        (input) => {
+          assert.ok(worker);
+          if (input.attempt.kind !== "worker") throw new Error("Expected worker attempt");
+          assert.equal(input.attempt.child, worker);
+          assert.equal(worker.exitCode, null);
+          assert.equal(worker.signalCode, null);
+          assert.equal(prepared, false);
+          prepared = true;
+          events.push("browser-prepared");
+          const waiting = new Promise<never>((_resolve, reject) => {
+            const onAbort = () => reject(reason);
+
+            controller.signal.addEventListener("abort", onAbort, { once: true });
+            release = () => {
+              controller.signal.removeEventListener("abort", onAbort);
+              reject(reason);
+            };
+          });
+
+          if (mode === "browser-peer-disconnect") worker.disconnect();
+          else queueMicrotask(abortOwner);
+
+          return waiting;
+        },
+      )
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+
+    assert.equal(prepared, true);
+
+    if (mode === "browser-peer-disconnect") {
+      assert.deepEqual(events.slice(-2), ["disconnect", "abort"]);
+      assert.ok(failure instanceof AggregateError);
+      assert.equal(failure.errors[0], reason);
+      const retirement = failure.errors[1];
+
+      assert.ok(retirement instanceof AggregateError);
+      assert.equal(
+        retirement.message,
+        "Development project worker cancellation and retirement failed",
+      );
+      assert.ok(worker);
+      const exit = await worker.exited;
+
+      assert.notEqual(exit, 0);
+      assert.ok(
+        retirement.errors.some(
+          (error: unknown) =>
+            error instanceof Error &&
+            error.message === `Development project worker exited ${exit} after cancellation`,
+        ),
+      );
+    } else {
+      assert.equal(failure, reason);
+    }
+
+    assert.ok(worker);
+    await worker.exited;
+    assert.equal(worker.signalCode, "SIGTERM");
+    assert.ok(events.includes("disconnect"));
+  } finally {
+    release?.();
+  }
+}
+
+async function checkNullChunk() {
+  // The IPC queue may reject null before the frame decoder receives it.
+  const sha256 = "0".repeat(64);
+  const messages: unknown[] = [
+    {
+      kind: "development-worker-wire-begin-v1",
+      requestId,
+      frameId: 0,
+      bodyCount: 1,
+      metadataByteLength: 0,
+      metadataSha256: sha256,
+    },
+    {
+      kind: "development-worker-wire-body-begin-v1",
+      requestId,
+      frameId: 0,
+      bodyId: 0,
+      encoding: "bytes",
+      byteLength: 1,
+      sha256,
+    },
+    null,
+  ];
+  const sent: unknown[] = [];
+
+  await assert.rejects(
+    client.readDevelopmentWorkerIpcFrame(
+      requestId,
+      0,
+      async () => {
+        assert.ok(messages.length);
+        return messages.shift();
+      },
+      (message) => sent.push(message),
+      undefined,
+      "worker",
+    ),
+    { name: "TypeError", message: "development IPC body chunk must be a record" },
+  );
+  assert.equal(messages.length, 0);
+  assert.equal(sent.length, 0);
+}
+
 async function checkWorker() {
   await linkFrameworkPackages(root, { hosting: true });
   await mkdir(join(root, "src/routes"), { recursive: true });
@@ -240,20 +467,34 @@ async function checkWorker() {
     });`,
   );
 
-  await checkTransfer();
+  if (mode === "browser-preparation-cancel" || mode === "browser-peer-disconnect")
+    await checkBrowserPreparationCancel();
+  else await checkTransfer();
 
   assert.ok(worker);
-  assert.equal(events.at(-1), mode === "disconnect" ? "abort" : "disconnect");
+  assert.equal(
+    events.at(-1),
+    mode === "disconnect" || mode === "chunk-disconnect" || mode === "browser-peer-disconnect"
+      ? "abort"
+      : "disconnect",
+  );
   assert.ok(worker.exitCode !== null || worker.signalCode !== null);
 
-  if (mode === "cancel" || mode === "watch-cancel" || mode === "disconnect")
+  if (
+    mode === "cancel" ||
+    mode === "watch-cancel" ||
+    mode === "disconnect" ||
+    mode === "chunk-cancel" ||
+    mode === "chunk-disconnect"
+  )
     assert.equal(worker.signalCode, "SIGTERM");
 }
 
 try {
   Object.assign(Bun, { spawn: interceptSpawn });
 
-  await checkWorker();
+  if (mode === "chunk-null") await checkNullChunk();
+  else await checkWorker();
 } finally {
   Object.assign(Bun, { spawn });
   controller.abort(reason);
