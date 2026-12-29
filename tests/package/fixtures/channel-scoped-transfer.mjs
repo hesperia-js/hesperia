@@ -212,9 +212,16 @@ async function verifyScopedTransfer() {
         assert.equal(emptyClaims[1].store.available.get(), false);
         assert.equal(emptyClaims[1].store.value.get(), undefined);
         assert.equal(emptyResult.get(), "present:9|absent|present:undefined");
+        const accepted = decoded.filter((value) => value?.kind === "value" && value.value === 9);
+        const expected = Object.freeze(
+          Object.assign(Object.create(null), { kind: "value", value: 9 }),
+        );
+
+        assert.deepEqual(accepted, [expected]);
+        assert.equal(Object.isFrozen(accepted[0]), true);
         assert.deepEqual(
-          decoded.filter((value) => value?.kind === "value" && value.value === 9),
-          [{ kind: "value", value: 9 }],
+          Object.getOwnPropertyDescriptors(accepted[0]),
+          Object.getOwnPropertyDescriptors(expected),
         );
         assert.ok(
           decoded.some((value) => value?.kind === "undefined"),

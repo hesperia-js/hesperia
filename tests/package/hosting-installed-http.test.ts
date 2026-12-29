@@ -9506,7 +9506,12 @@ async function runInstalledDataResume(mode: boolean | "channel") {
       return directory;
     });
 
-    await stageDistinctWindowsCarrierPackage(workspace, scratch, windowsGrpcArchive, setup);
+    await stageDistinctWindowsCarrierPackage(
+      workspace,
+      realpathSync.native(scratch),
+      windowsGrpcArchive,
+      setup,
+    );
     await guardedOperation(setup, () => rm(scratch, { recursive: true, force: true }));
     retainedWindowsCarrierApplications.delete(scratch);
   }
