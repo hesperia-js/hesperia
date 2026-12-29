@@ -1596,6 +1596,107 @@ test.each([
   expect(diagnostic.message).toContain(guidance);
 });
 
+const namespaceNormalization = [
+  'import * as graphql from "./graphql.js";',
+  'export var normalize = typeof graphql.stripIgnoredCharacters === "function"',
+  "    ? graphql.stripIgnoredCharacters",
+  "    : collapseWhitespace;",
+  "export function collapseWhitespace(source) { return source.replace(/[\\s,]+/g, ' ').trim(); }",
+].join("\n");
+
+function throughNormalization(
+  normalize: string,
+  graphql = "export function stripIgnoredCharacters(source) { return source.trim(); }",
+  schema = "export function findSchemaChanges(a, b) { return a.constructor !== b.constructor; }",
+) {
+  return throughExports({
+    "barrel.ts":
+      'import { normalize } from "./normalize.js"; export const value = normalize("query { hello }");',
+    "normalize.js": normalize,
+    "left.js": "export const stripIgnoredCharacters = () => 1;",
+    "right.js": "export const stripIgnoredCharacters = () => 2;",
+    "graphql.js": graphql + '\nexport { findSchemaChanges } from "./schema.js";',
+    "schema.js": schema,
+  });
+}
+
+test("namespace normalization retains the selected callable and reexport evaluation", () => {
+  expect(throughNormalization(namespaceNormalization)).toStrictEqual([]);
+
+  expect(
+    throughNormalization(
+      namespaceNormalization,
+      "export function stripIgnoredCharacters() { return process.env.SECRET; }",
+    ),
+  ).toContainEqual(expect.objectContaining({ code: "HES-CAPABILITY", filename: "graphql.js" }));
+
+  expect(
+    throughNormalization(
+      namespaceNormalization,
+      undefined,
+      "export function findSchemaChanges() {} process.env.SECRET;",
+    ),
+  ).toContainEqual(expect.objectContaining({ code: "HES-CAPABILITY", filename: "schema.js" }));
+});
+
+test.each(["", 'export * from "./left.js"; export * from "./right.js";'])(
+  "missing or ambiguous namespace members keep conservative traversal: %s",
+  (exportsSource) => {
+    const diagnostics = throughNormalization(namespaceNormalization, exportsSource);
+
+    expect(diagnostics).toContainEqual(
+      expect.objectContaining({ code: "HES-CAPABILITY-DYNAMIC", filename: "schema.js" }),
+    );
+    expect(diagnostics.some((item) => item.code === "HES-CAPABILITY-RESOLVE")).toBe(false);
+  },
+);
+
+test.each([
+  "graphql",
+  "graphql.stripIgnoredCharacters()",
+  "graphql.stripIgnoredCharacters?.()",
+  "new graphql.stripIgnoredCharacters()",
+  "graphql?.stripIgnoredCharacters",
+  'graphql["stripIgnoredCharacters"]',
+  "graphql[globalThis.name]",
+  "Object.keys(graphql)",
+  "{ ...graphql }",
+  "true ? graphql.findSchemaChanges : undefined",
+  "typeof graphql.findSchemaChanges",
+  "`nested: ${`inner: ${graphql}`}`",
+])("namespace use remains checked alongside precise reads: %s", (use) => {
+  const escape = `export const retained = ${use};`;
+
+  for (const source of [
+    escape + "\n" + namespaceNormalization,
+    namespaceNormalization + "\n" + escape,
+  ]) {
+    const diagnostics = throughNormalization(source);
+
+    expect(diagnostics).toContainEqual(
+      expect.objectContaining({ code: "HES-CAPABILITY-DYNAMIC", filename: "schema.js" }),
+    );
+  }
+});
+
+test("namespace receiver calls and local getters retain their effects", () => {
+  expect(
+    throughNormalization(
+      namespaceNormalization + "\ngraphql.stripIgnoredCharacters();",
+      "export function stripIgnoredCharacters() { return this.findSchemaChanges; }",
+    ),
+  ).toContainEqual(
+    expect.objectContaining({ code: "HES-CAPABILITY-DYNAMIC", filename: "schema.js" }),
+  );
+
+  expect(
+    throughNormalization(
+      namespaceNormalization +
+        "\n{ const graphql = { get stripIgnoredCharacters() { return process.env.SECRET; } }; typeof graphql.stripIgnoredCharacters; }",
+    ),
+  ).toContainEqual(expect.objectContaining({ code: "HES-CAPABILITY", filename: "normalize.js" }));
+});
+
 test("a reexported namespace cannot hide a host-backed member", () => {
   const modules = {
     "barrel.ts": 'export * as value from "./operations.ts";',

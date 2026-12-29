@@ -199,7 +199,12 @@ async function packPackage(
 
 async function packedTextFile(
   archive: string,
-  file: "package.json" | "dist/index.js" | "dist/index.d.ts" | "dist/client.d.ts",
+  file:
+    | "package.json"
+    | "dist/index.js"
+    | "dist/index.d.ts"
+    | "dist/client.d.ts"
+    | "dist/browser-build.d.ts",
   deadlineAt: number,
 ): Promise<string> {
   const result = await runCommand(
@@ -259,7 +264,7 @@ async function checkInstalledGraphQLTypes(
   const modules = await realpath(join(application, "node_modules"));
   const declarations: Record<string, string> = {};
 
-  for (const file of ["dist/index.d.ts", "dist/client.d.ts"] as const) {
+  for (const file of ["dist/index.d.ts", "dist/client.d.ts", "dist/browser-build.d.ts"] as const) {
     const installedPath = join(application, "node_modules/@hesperia/graphql", file);
     const path = await realpath(installedPath);
 
@@ -802,6 +807,11 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
 
     await writePackageManifest(appManifestPath, applicationManifest);
     await copyFile(sourceConsumer, join(application, "graphql-runtime.mjs"));
+    await writeFile(
+      join(application, "hesperia.config.ts"),
+      'import { graphqlBrowser } from "@hesperia/graphql/browser-build";\n' +
+        "export default { plugins: [graphqlBrowser()] };\n",
+    );
     evidence.phase = "manifest-written";
 
     if (evidenceRoot) await copyFile(appManifestPath, join(evidenceRoot, "package.json"));
