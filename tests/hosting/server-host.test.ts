@@ -3135,12 +3135,24 @@ describe("createTargetedHost browser resource", () => {
         expect(resource.host.mount.pathname).toBe(expected.mountPathname);
         expect(resource.host.generatedAssets).toEqual(expected.binding);
 
-        wrapper = resource.host.handle(request(`${expected.mountPathname}/_hesperia/startup.js`));
+        const startup = `${expected.binding.root.pathname}startup.js`;
+
+        wrapper = resource.host.handle(request(startup));
 
         expect(wrapper?.status).toBe(200);
         expect(await wrapper?.text()).toContain(
           `await start(${JSON.stringify(expected.mountPathname)}, ${JSON.stringify(expected.binding)});`,
         );
+
+        const alias = `${expected.mountPathname}/_hesperia/startup.js`;
+
+        if (alias !== startup) {
+          const reserved = resource.host.handle(request(alias));
+
+          if (reserved?.body) await reserved.body.cancel();
+
+          expect(reserved?.status).toBe(404);
+        }
       } finally {
         if (wrapper?.body && !wrapper.bodyUsed) await wrapper.body.cancel();
 

@@ -511,9 +511,11 @@ describe("createHost", () => {
       credentials: "include",
     });
 
-    const response = host.handle(request("/caf%C3%A9/_hesperia/assets/nested/start.js"));
+    const response = host.handle(request("/generated/selected/assets/nested/start.js"));
 
+    expect(response?.status).toBe(200);
     expect(await response?.text()).toBe(originalSource);
+    expect(host.handle(request("/caf%C3%A9/_hesperia/assets/nested/start.js"))?.status).toBe(404);
   });
 
   test("canonicalizes a raw Unicode override before saving it on the host", async () => {
