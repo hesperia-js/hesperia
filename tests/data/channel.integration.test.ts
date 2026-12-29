@@ -785,6 +785,105 @@ test("retiring dormant demand cannot wake a replacement at the same key", async 
   }
 }, 45_000);
 
+test("a suspended Channel view misses deliveries while its sibling remains live", async () => {
+  const fixture = createChannelSiblingFixture(undefined, true);
+
+  try {
+    const parked = fixture.prepareView("parked", "shared");
+    const sibling = fixture.prepareView("sibling", "shared");
+
+    fixture.root.commit();
+    await parked.view.send("before suspension");
+    await fixture.started;
+    expect(fixture.writes).toEqual(["before suspension"]);
+    expect(parked.bodyRuns).toBe(1);
+    expect(sibling.bodyRuns).toBe(1);
+
+    let parkedReductions = 0;
+    let siblingReductions = 0;
+    const parkedProjection = parked.view.project({
+      kind: "reduce",
+      initial: [] as string[],
+      step(previous, value) {
+        parkedReductions++;
+        return [...previous, value];
+      },
+    });
+    const siblingProjection = sibling.view.project({
+      kind: "reduce",
+      initial: [] as string[],
+      step(previous, value) {
+        siblingReductions++;
+        return [...previous, value];
+      },
+    });
+    let terminalSettled = false;
+    const terminal = sibling.view.then(
+      (value) => {
+        terminalSettled = true;
+
+        return { kind: "fulfilled", value };
+      },
+      (cause: unknown) => {
+        terminalSettled = true;
+
+        return { kind: "rejected", cause };
+      },
+    );
+
+    fixture.receive.resolve("first");
+    await fixture.delivered[0].promise;
+    expect(parkedProjection.value()).toEqual(["first"]);
+    expect(siblingProjection.value()).toEqual(["first"]);
+
+    parked.owner.suspend();
+    await sibling.view.send("during suspension");
+    expect(() => parked.view.send("blocked")).toThrow(
+      "The channel owner is not eligible to dispatch",
+    );
+    expect(() => parked.view.finish()).toThrow("The channel owner is not eligible to dispatch");
+    expect(fixture.writes).toEqual(["before suspension", "during suspension"]);
+    expect(fixture.finishCount).toBe(0);
+
+    fixture.receiveMore[0].resolve("middle");
+    await fixture.delivered[1].promise;
+    expect(parkedProjection.value()).toEqual(["first"]);
+    expect(siblingProjection.value()).toEqual(["first", "middle"]);
+    expect(terminalSettled).toBe(false);
+
+    parked.owner.resume();
+    fixture.receiveMore[1].resolve("last");
+    await fixture.delivered[2].promise;
+    expect(parkedProjection.value()).toEqual(["first", "last"]);
+    expect(siblingProjection.value()).toEqual(["first", "middle", "last"]);
+    expect(parkedReductions).toBe(2);
+    expect(siblingReductions).toBe(3);
+    expect(parked.bodyRuns).toBe(1);
+    expect(sibling.bodyRuns).toBe(1);
+    expect(fixture.startCount).toBe(1);
+    await parked.view.send("after resumption");
+    parked.view.close();
+    await sibling.view.send("after sibling close");
+    expect(fixture.writes).toEqual([
+      "before suspension",
+      "during suspension",
+      "after resumption",
+      "after sibling close",
+    ]);
+    await sibling.view.finish();
+    expect(fixture.finishCount).toBe(1);
+    expect(() => sibling.view.send("after finish")).toThrow();
+    await expect(sibling.view.waitForCapacity()).rejects.toThrow();
+    expect(fixture.writes).toHaveLength(4);
+    expect(terminalSettled).toBe(false);
+    sibling.view.close();
+    await fixture.root.dispose();
+    expect(await terminal).toEqual({ kind: "fulfilled", value: "closed" });
+  } finally {
+    await fixture.retire();
+  }
+}, 45_000);
+
 test("a caller can abort or close during the first send option capture", async () => {
   const attempts: string[] = [];
   const fixture = createChannelSiblingFixture((opening) => {
@@ -1162,9 +1261,22 @@ test("two Channel bindings and a raw Store keep independent values at the same k
     throw new AggregateError(failures, "Channel delivery and retirement failed");
 }, 45_000);
 
-function createSiblingChannel(name: string, beforeCall?: (opening: string) => void) {
+function createSiblingChannel(
+  name: string,
+  beforeCall?: (opening: string) => void,
+  multiple = false,
+) {
   const started = Promise.withResolvers<void>();
   const receive = Promise.withResolvers<string | undefined>();
+  const receiveMore = [
+    Promise.withResolvers<string | undefined>(),
+    Promise.withResolvers<string | undefined>(),
+  ] as const;
+  const delivered = [
+    Promise.withResolvers<void>(),
+    Promise.withResolvers<void>(),
+    Promise.withResolvers<void>(),
+  ] as const;
   const stop = Promise.withResolvers<void>();
   const released = Promise.withResolvers<void>();
   const terminal = Promise.withResolvers<NativeGrpcSuccess<string>>();
@@ -1190,7 +1302,22 @@ function createSiblingChannel(name: string, beforeCall?: (opening: string) => vo
             try {
               const value = await receive.promise;
 
-              if (value !== undefined) yield value;
+              if (value !== undefined) {
+                yield value;
+                delivered[0].resolve();
+              }
+
+              if (multiple) {
+                for (const [index, next] of receiveMore.entries()) {
+                  const value = await next.promise;
+
+                  if (value === undefined) return;
+                  yield value;
+
+                  if (index === 0) delivered[1].resolve();
+                  else delivered[2].resolve();
+                }
+              }
 
               await stop.promise;
             } finally {
@@ -1220,6 +1347,7 @@ function createSiblingChannel(name: string, beforeCall?: (opening: string) => vo
         cancel() {
           terminal.resolve({ result: "closed" });
           receive.resolve(undefined);
+          for (const next of receiveMore) next.resolve(undefined);
           stop.resolve();
 
           if (!receiving) released.resolve();
@@ -1232,6 +1360,8 @@ function createSiblingChannel(name: string, beforeCall?: (opening: string) => vo
     channel,
     started: started.promise,
     receive,
+    receiveMore,
+    delivered,
     writes,
     get keyCount() {
       return keyCount;
@@ -1245,10 +1375,10 @@ function createSiblingChannel(name: string, beforeCall?: (opening: string) => vo
   };
 }
 
-function createChannelSiblingFixture(beforeCall?: (opening: string) => void) {
+function createChannelSiblingFixture(beforeCall?: (opening: string) => void, multiple = false) {
   const window = new Window({ url: "https://channel-sibling.test/" });
   const runtime = createRuntimeRoot(window.document.body as unknown as Element);
-  const source = createSiblingChannel("channel-sibling", beforeCall);
+  const source = createSiblingChannel("channel-sibling", beforeCall, multiple);
   const { channel } = source;
   const contract = defineContract({
     namespace: "channel-sibling",
@@ -1285,6 +1415,8 @@ function createChannelSiblingFixture(beforeCall?: (opening: string) => void) {
     root: runtime.owner,
     started: source.started,
     receive: source.receive,
+    receiveMore: source.receiveMore,
+    delivered: source.delivered,
     get keyCount() {
       return source.keyCount;
     },
@@ -1298,7 +1430,9 @@ function createChannelSiblingFixture(beforeCall?: (opening: string) => void) {
     prepareView(identity: string, savedInput?: string) {
       const owner = new Owner(runtime.owner.context, runtime.owner, identity);
       const views: ReturnType<typeof open>[] = [];
+      let bodyRuns = 0;
       const Body = defineComponent<object>((componentOwner) => {
+        bodyRuns++;
         views.push(open(componentOwner, savedInput));
 
         return null;
@@ -1310,7 +1444,13 @@ function createChannelSiblingFixture(beforeCall?: (opening: string) => void) {
 
       if (!view) throw new Error("The component body did not acquire its Channel view");
 
-      return { owner, view };
+      return {
+        owner,
+        view,
+        get bodyRuns() {
+          return bodyRuns;
+        },
+      };
     },
     async retire() {
       try {
