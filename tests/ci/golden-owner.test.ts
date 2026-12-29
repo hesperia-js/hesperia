@@ -38,12 +38,7 @@ process.stdin.once("end", async () => {
     setInterval(() => {}, 1000);
   }
   if (mode === "exited-open") {
-    // Keep the original stderr pipe open past grace, then release it inside the join window.
-    Bun.spawn(["node", "-e", "setTimeout(() => {}, 6500)"], {
-      stdin: "ignore",
-      stdout: "ignore",
-      stderr: "inherit",
-    }).unref();
+    writeSync(2, "pending stderr");
     process.exit(0);
   }
 });
@@ -53,6 +48,7 @@ setTimeout(() => process.exit(24), 15_000).unref();
 `;
 
 const check = `import assert from "node:assert/strict";
+import { channel } from "node:diagnostics_channel";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:net";
@@ -94,7 +90,32 @@ try {
     if (mode === "exit") assert.match(cleanup.message, /PRIVATE_CHILD_TAIL/u);
     else assert.equal(readFileSync("events", "utf8"), "health\\nhealth\\n");
   } else {
-    const close = await setup();
+    const launches = channel("child_process");
+    const children = [];
+    const record = ({ process }) => children.push(process);
+    const events = [];
+    if (mode === "exited-open") launches.subscribe(record);
+    const close = await setup().finally(() => {
+      if (mode === "exited-open") launches.unsubscribe(record);
+    });
+    if (mode === "exited-open") {
+      assert.equal(children.length, 1);
+      const [leader] = children;
+      const stream = leader.stderr;
+      // Keep the original pipe unread across leader exit, without relying on inheritance.
+      const hold = () => {};
+      stream.on("readable", hold);
+      let output = "";
+      stream.on("data", chunk => { output += chunk; });
+      leader.once("exit", () => events.push("exit"));
+      leader.once("close", () => events.push("close"));
+      setTimeout(() => {
+        events.push("release");
+        stream.off("readable", hold);
+        stream.resume();
+      }, 6500);
+      stream.once("end", () => events.push(output));
+    }
     if (mode === "force" || mode === "marked-live" || mode === "exited-open") {
       let inspected = false;
       const cause = {
@@ -149,6 +170,7 @@ try {
       assert.ok(combined.message.replace("setup=unknown", "setup=" + setup)
         .replace(summary, boundary).length < 256);
       if (refused) {
+        assert.deepEqual(events, ["exit", "release", "pending stderr", "close"]);
         assert.deepEqual(fallback, {
           attempted: false,
           result: "original leader exited before stdio closed; refusing a stale-pid tree kill",

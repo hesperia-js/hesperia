@@ -125,10 +125,26 @@ async function checkTransfer() {
     const server = await devProject(root, { port: 0 });
 
     try {
-      const response = await fetch(server.url);
+      const response = await fetch(server.url, { headers: { accept: "text/html" } });
 
       assert.equal(response.status, 200);
-      assert.match(await response.text(), /<title>Development browser<\/title>/u);
+      assert.match(response.headers.get("content-type") ?? "", /^text\/html\b/iu);
+
+      const shell = await response.text();
+
+      assert.ok(shell.includes('name="hesperia-development-publication"'));
+      assert.ok(shell.includes('<script type="module" src="/_hesperia/client.js"></script>'));
+      assert.ok(shell.includes('src="/_hesperia/startup.js"'));
+
+      const startup = await fetch(new URL("/_hesperia/startup.js", server.url));
+
+      assert.equal(startup.status, 200);
+      assert.ok((await startup.text()).includes('await start("/",'));
+
+      const ordinary = await fetch(server.url);
+
+      assert.equal(ordinary.status, 404);
+      assert.equal(await ordinary.text(), "");
     } finally {
       await server.close();
     }
