@@ -1977,6 +1977,7 @@ test("published GraphQL client profiles retain document diagnostics and source m
     {
       message: "HES-DEV-GRAPHQL-QUERY-DOCUMENT: expected a non-null object or function",
       operation: "const result = createQuery",
+      representation: "const representation = Object.freeze({ document, context });",
     },
     {
       message: "HES-DEV-GRAPHQL-MUTATION-DOCUMENT: expected a non-null object or function",
@@ -2112,6 +2113,8 @@ test("published GraphQL client profiles retain document diagnostics and source m
     });
   };
 
+  const policy = "const policy = checkPolicy(errorPolicy);";
+
   for (const owner of owners) {
     const sourceMessageOffset = source.indexOf(owner.message);
     const sourceThrowOffset = source.lastIndexOf("throw new TypeError(", sourceMessageOffset);
@@ -2119,10 +2122,7 @@ test("published GraphQL client profiles retain document diagnostics and source m
       'if (typeof __HESPERIA_DEV__ !== "undefined" && __HESPERIA_DEV__)',
       sourceThrowOffset,
     );
-    const sourcePolicyOffset = source.lastIndexOf(
-      "const policy = checkPolicy(errorPolicy);",
-      sourceGuardOffset,
-    );
+    const sourcePolicyOffset = source.lastIndexOf(policy, sourceGuardOffset);
     const sourceOperationOffset = source.indexOf(
       owner.operation,
       sourceMessageOffset + owner.message.length,
@@ -2184,18 +2184,37 @@ test("published GraphQL client profiles retain document diagnostics and source m
     expect(assertionOff.javascript).not.toContain(owner.message);
 
     const assertionOffOperationOffset = assertionOff.javascript.indexOf(owner.operation);
-    const assertionOffSemicolonOffset = assertionOff.javascript.lastIndexOf(
-      ";",
-      assertionOffOperationOffset,
-    );
+    const policyOffset = assertionOff.javascript.lastIndexOf(policy, assertionOffOperationOffset);
+    const afterPolicy = policyOffset + policy.length;
+    const assertionOffSemicolonOffset = assertionOff.javascript.indexOf(";", afterPolicy);
+    const representation = "representation" in owner ? owner.representation : "";
 
     expect(assertionOffOperationOffset).toBeGreaterThanOrEqual(0);
-    expect(assertionOffSemicolonOffset).toBeGreaterThanOrEqual(0);
+    assertMapsToSource(assertionOff, policyOffset, sourcePolicyOffset);
+    expect(assertionOffSemicolonOffset).toBeLessThan(assertionOffOperationOffset);
+    expect(assertionOffSemicolonOffset).toBeGreaterThanOrEqual(afterPolicy);
+    expect(assertionOff.javascript.slice(afterPolicy, assertionOffSemicolonOffset).trim()).toBe("");
     expect(
       assertionOff.javascript
         .slice(assertionOffSemicolonOffset + 1, assertionOffOperationOffset)
         .trim(),
-    ).toBe("");
+    ).toBe(representation);
+
+    if (representation) {
+      const sourceOffset = source.indexOf(representation, sourceMessageOffset);
+      const end = representation.length - 1;
+
+      expect(sourceOffset).toBeGreaterThan(sourceThrowOffset);
+      expect(sourceOffset + end).toBeLessThan(sourceOperationOffset);
+
+      for (const profile of [development, assertionOff]) {
+        const offset = profile.javascript.indexOf(representation);
+
+        assertMapsToSource(profile, offset, sourceOffset);
+        assertMapsToSource(profile, offset + end, sourceOffset + end);
+      }
+    }
+
     assertMapsToSource(assertionOff, assertionOffOperationOffset, sourceOperationOffset);
 
     const assertionOffSeam = sourcePosition(assertionOff.javascript, assertionOffSemicolonOffset);
