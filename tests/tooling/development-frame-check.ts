@@ -14,8 +14,24 @@ const { devProject }: typeof import("../../packages/tooling/dist/server.js") = a
 );
 const mode = process.argv[2];
 const watched = mode === "watch-cancel" || mode === "malformed";
-const complete = mode === "complete" || mode === "chunk-complete";
+const complete = mode === "complete" || mode === "chunk-complete" || mode === "seal-complete";
 const chunkCase = mode?.startsWith("chunk-") === true;
+const sealCase = mode?.startsWith("seal-") === true;
+let sealObserved = false;
+let heldSeal: Bun.Subprocess | undefined;
+
+function interruptSeal() {
+  if (!sealObserved || !heldSeal) return;
+  const sender = heldSeal;
+
+  heldSeal = undefined;
+
+  if (mode === "seal-disconnect") sender.disconnect();
+  else {
+    assert.equal(mode, "seal-cancel");
+    abortOwner();
+  }
+}
 const browserCase = mode === "browser-preparation-cancel" || mode === "browser-peer-disconnect";
 const root = await mkdtemp(join(tmpdir(), "hesperia-development-frame-"));
 const requestId = randomUUID();
@@ -95,6 +111,20 @@ function interceptSpawn(...args: unknown[]) {
         return;
       }
 
+      if (sealCase && message.kind === "development-worker-wire-metadata-seal-v1") {
+        assert.equal(sender, worker);
+        if (!complete) assert.equal(message.requestId, requestId);
+        assert.equal(message.frameId, 0);
+        assert.equal(sender.exitCode, null);
+        assert.equal(sender.signalCode, null);
+        events.push("seal");
+        if (complete) return ipc(message, sender);
+        held = true;
+        heldSeal = sender;
+        interruptSeal();
+        return;
+      }
+
       if (
         chunkCase &&
         message.kind === "development-worker-wire-body-chunk-v1" &&
@@ -139,7 +169,7 @@ function interceptSpawn(...args: unknown[]) {
       assert.equal(controller.signal.aborted, false);
       events.push("body");
 
-      if (complete || chunkCase || browserCase) return ipc(message, sender);
+      if (complete || chunkCase || sealCase || browserCase) return ipc(message, sender);
 
       // Hold the body and any already-buffered chunks. The worker needs an ACK to advance.
       held = true;
@@ -168,6 +198,7 @@ function interceptSpawn(...args: unknown[]) {
       if (
         mode === "disconnect" ||
         mode === "chunk-disconnect" ||
+        mode === "seal-disconnect" ||
         mode === "browser-peer-disconnect"
       ) {
         assert.ok(worker);
@@ -212,6 +243,7 @@ async function checkTransfer() {
       await server.close();
     }
 
+    if (mode === "seal-complete") assert.ok(events.includes("seal"));
     assert.deepEqual(
       events.slice(0, chunkCase ? 3 : 2),
       chunkCase ? ["header", "body", "chunk"] : ["header", "body"],
@@ -241,11 +273,45 @@ async function checkTransfer() {
         pendingObserved = true;
         interruptChunk();
       },
+      (read) => {
+        if (!sealCase || complete) return;
+        assert.deepEqual(read, { requestId, frameId: 0 });
+        assert.ok(events.includes("body"));
+        assert.equal(sealObserved, false);
+        sealObserved = true;
+        interruptSeal();
+      },
     )
     .then(
       () => undefined,
       (error: unknown) => error,
     );
+
+  if (mode === "seal-cancel" || mode === "seal-disconnect") {
+    assert.equal(sealObserved, true);
+    assert.equal(controller.signal.reason, reason);
+    assert.deepEqual(
+      events,
+      mode === "seal-cancel"
+        ? ["header", "body", "seal", "abort", "disconnect"]
+        : ["header", "body", "seal", "disconnect", "abort"],
+    );
+
+    if (mode === "seal-cancel") assert.equal(failure, reason);
+    else {
+      assert.ok(failure instanceof AggregateError);
+      assert.equal(failure.errors[0], reason);
+      assert.ok(failure.errors[1] instanceof TypeError);
+      assert.equal(failure.errors[1].message, "development IPC metadata seal must be a record");
+      assert.ok(worker);
+      const exit = await worker.exited;
+
+      assert.notEqual(exit, 0);
+      assert.equal(worker.signalCode, "SIGTERM");
+    }
+
+    return;
+  }
 
   if (mode === "chunk-cancel") {
     assert.deepEqual(events, ["header", "body", "chunk", "abort", "disconnect"]);
@@ -398,6 +464,96 @@ async function checkBrowserPreparationCancel() {
   }
 }
 
+async function checkMalformedSeal() {
+  const frame = { kind: "fixture", value: 7 };
+  const messages: unknown[] = [];
+  const expectedAcks: unknown[] = [];
+
+  await client.writeDevelopmentWorkerIpcFrame(
+    requestId,
+    0,
+    frame,
+    (message) => {
+      assert.ok(typeof message === "object" && message !== null && "kind" in message);
+      const record = message as Record<string, unknown>;
+      const kind = record.kind;
+
+      if (kind === "development-worker-wire-metadata-chunk-v1")
+        expectedAcks.push({
+          kind: "development-worker-wire-ack-v1",
+          requestId,
+          frameId: 0,
+          phase: "metadata-chunk",
+          bodyId: -1,
+          sequence: record.sequence,
+        });
+      else if (kind === "development-worker-wire-metadata-seal-v1")
+        expectedAcks.push({
+          kind: "development-worker-wire-ack-v1",
+          requestId,
+          frameId: 0,
+          phase: "metadata-seal",
+          bodyId: -1,
+          sequence: -1,
+        });
+      else if (kind === "development-worker-wire-frame-end-v1")
+        expectedAcks.push({
+          kind: "development-worker-wire-ack-v1",
+          requestId,
+          frameId: 0,
+          phase: "frame-end",
+          bodyId: -1,
+          sequence: -1,
+        });
+
+      if (kind === "development-worker-wire-metadata-seal-v1") {
+        if (mode === "seal-null") messages.push(null);
+        else if (mode === "seal-identity")
+          messages.push({ ...record, requestId: requestId + "-wrong" });
+        else if (mode === "seal-size")
+          messages.push({ ...record, byteLength: Number(record.byteLength) + 1 });
+        else if (mode === "seal-digest") messages.push({ ...record, sha256: "0".repeat(64) });
+        else messages.push(message);
+      } else messages.push(message);
+    },
+    async () => {
+      assert.ok(expectedAcks.length);
+      return expectedAcks.shift();
+    },
+  );
+  assert.equal(expectedAcks.length, 0);
+  const acks: unknown[] = [];
+
+  await assert.rejects(
+    client.readDevelopmentWorkerIpcFrame(
+      requestId,
+      0,
+      async () => {
+        assert.ok(messages.length);
+        return messages.shift();
+      },
+      (message) => acks.push(message),
+      undefined,
+      "worker",
+    ),
+    {
+      name: "TypeError",
+      message:
+        mode === "seal-null"
+          ? "development IPC metadata seal must be a record"
+          : "Development IPC metadata failed its exact length or digest seal",
+    },
+  );
+  assert.ok(acks.length > 0);
+
+  for (const ack of acks) {
+    assert.ok(typeof ack === "object" && ack !== null && "phase" in ack);
+    assert.equal(ack.phase, "metadata-chunk");
+  }
+
+  assert.equal(messages.length, 1);
+}
+
 async function checkNullChunk() {
   // The IPC queue may reject null before the frame decoder receives it.
   const sha256 = "0".repeat(64);
@@ -474,7 +630,10 @@ async function checkWorker() {
   assert.ok(worker);
   assert.equal(
     events.at(-1),
-    mode === "disconnect" || mode === "chunk-disconnect" || mode === "browser-peer-disconnect"
+    mode === "disconnect" ||
+      mode === "chunk-disconnect" ||
+      mode === "seal-disconnect" ||
+      mode === "browser-peer-disconnect"
       ? "abort"
       : "disconnect",
   );
@@ -485,7 +644,9 @@ async function checkWorker() {
     mode === "watch-cancel" ||
     mode === "disconnect" ||
     mode === "chunk-cancel" ||
-    mode === "chunk-disconnect"
+    mode === "chunk-disconnect" ||
+    mode === "seal-cancel" ||
+    mode === "seal-disconnect"
   )
     assert.equal(worker.signalCode, "SIGTERM");
 }
@@ -493,7 +654,14 @@ async function checkWorker() {
 try {
   Object.assign(Bun, { spawn: interceptSpawn });
 
-  if (mode === "chunk-null") await checkNullChunk();
+  if (
+    mode === "seal-null" ||
+    mode === "seal-identity" ||
+    mode === "seal-size" ||
+    mode === "seal-digest"
+  )
+    await checkMalformedSeal();
+  else if (mode === "chunk-null") await checkNullChunk();
   else await checkWorker();
 } finally {
   Object.assign(Bun, { spawn });

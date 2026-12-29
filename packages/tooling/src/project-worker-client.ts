@@ -1118,6 +1118,16 @@ class MissingDevelopmentBodyChunk extends TypeError {
   }
 }
 
+class MissingDevelopmentMetadataSeal extends TypeError {
+  constructor(
+    readonly requestId: string,
+    readonly frameId: number,
+    readonly read: Promise<unknown | undefined>,
+  ) {
+    super("development IPC metadata seal must be a record");
+  }
+}
+
 class IncompleteProductionWorkerResponse extends TypeError {
   constructor() {
     super("Production project worker disconnected before its response was complete");
@@ -1134,6 +1144,13 @@ type DevelopmentWorkerBodyChunkPending = Readonly<{
 
 type DevelopmentWorkerBodyChunkObserver = (read: DevelopmentWorkerBodyChunkPending) => void;
 
+type DevelopmentWorkerMetadataSealObserver = (
+  read: Readonly<{
+    requestId: string;
+    frameId: number;
+  }>,
+) => void;
+
 /** @internal Receive one bounded frame and seal its exact rows before resolving any references. */
 export async function readDevelopmentWorkerIpcFrame(
   requestId: string,
@@ -1145,6 +1162,7 @@ export async function readDevelopmentWorkerIpcFrame(
   bodyTable?: DevelopmentWorkerIpcBodyTable,
   productionBuild = false,
   onBodyChunkPending?: DevelopmentWorkerBodyChunkObserver,
+  onMetadataSealPending?: DevelopmentWorkerMetadataSealObserver,
 ): Promise<unknown | undefined> {
   if (productionBuild && (!spool || bodyTable || direction !== "worker" || expectedFrameId !== 0))
     throw new TypeError("Production build response requires its original parent-owned spool");
@@ -1471,7 +1489,17 @@ export async function readDevelopmentWorkerIpcFrame(
   }
 
   const metadataActualDigest = metadataHasher.digest("hex");
-  const metadataSealValue = await receive();
+  const metadataSealRead = receive();
+  if (
+    onMetadataSealPending &&
+    direction === "worker" &&
+    !productionBuild &&
+    Bun.peek.status(metadataSealRead) === "pending"
+  )
+    onMetadataSealPending(Object.freeze({ requestId, frameId: expectedFrameId }));
+  const metadataSealValue = await metadataSealRead;
+  if (metadataSealValue === undefined)
+    throw new MissingDevelopmentMetadataSeal(requestId, expectedFrameId, metadataSealRead);
   const metadataSeal = workerFrameFields(
     metadataSealValue,
     ["kind", "requestId", "frameId", "byteLength", "sha256"],
@@ -5692,6 +5720,7 @@ export async function runDevelopmentProjectWorker(
     input: DevelopmentBrowserPreparedInputV1,
   ) => Promise<DevelopmentBrowserPreparedOutputV1>,
   onBodyChunkPending?: DevelopmentWorkerBodyChunkObserver,
+  onMetadataSealPending?: DevelopmentWorkerMetadataSealObserver,
 ): Promise<DevelopmentProjectWorkerResultV1> {
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(requestId))
     throw new TypeError("Development project worker requires its exact request identity");
@@ -5953,13 +5982,15 @@ export async function runDevelopmentProjectWorker(
       bodyTable,
       false,
       onBodyChunkPending,
+      onMetadataSealPending,
     );
     activeWorkerFrameReads.add(task);
     try {
       return await task;
     } catch (error) {
       if (
-        error instanceof MissingDevelopmentBodyChunk &&
+        (error instanceof MissingDevelopmentBodyChunk ||
+          error instanceof MissingDevelopmentMetadataSeal) &&
         error.requestId === requestId &&
         error.frameId === nextWorkerFrameId &&
         error.read === cancelledChunkRead &&
