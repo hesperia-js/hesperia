@@ -411,34 +411,38 @@ function validateExecutionOptions(
 
   if (requestedOutput !== undefined) {
     assertRecord(requestedOutput, "Installer output");
-    const outputKind = requestedOutput.kind;
 
-    if (outputKind === "descriptors") {
-      const { stdout, stderr } = requestedOutput;
+    switch (requestedOutput.kind) {
+      case "descriptors": {
+        const { stdout, stderr } = requestedOutput;
 
-      if (
-        typeof stdout !== "number" ||
-        !Number.isSafeInteger(stdout) ||
-        stdout < 0 ||
-        typeof stderr !== "number" ||
-        !Number.isSafeInteger(stderr) ||
-        stderr < 0
-      ) {
-        throw new TypeError("Installer output descriptors must be nonnegative safe integers.");
+        if (
+          typeof stdout !== "number" ||
+          !Number.isSafeInteger(stdout) ||
+          stdout < 0 ||
+          typeof stderr !== "number" ||
+          !Number.isSafeInteger(stderr) ||
+          stderr < 0
+        ) {
+          throw new TypeError("Installer output descriptors must be nonnegative safe integers.");
+        }
+
+        installerOutputMode = Object.freeze({ kind: "descriptors", stdout, stderr });
+        break;
       }
+      case "capture": {
+        const requestedOnChunk = requestedOutput.onChunk;
 
-      installerOutputMode = Object.freeze({ kind: "descriptors", stdout, stderr });
-    } else if (outputKind === "capture") {
-      const requestedOnChunk = requestedOutput.onChunk;
+        if (typeof requestedOnChunk !== "function") {
+          throw new TypeError("Captured installer output requires a synchronous observer.");
+        }
 
-      if (typeof requestedOnChunk !== "function") {
-        throw new TypeError("Captured installer output requires a synchronous observer.");
+        installerOutputMode = Object.freeze({ kind: "capture" });
+        onChunk = requestedOnChunk;
+        break;
       }
-
-      installerOutputMode = Object.freeze({ kind: "capture" });
-      onChunk = requestedOnChunk;
-    } else {
-      throw new TypeError('Installer output kind must be "descriptors" or "capture".');
+      default:
+        throw new TypeError('Installer output kind must be "descriptors" or "capture".');
     }
   }
 

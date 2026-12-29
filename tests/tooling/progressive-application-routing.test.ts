@@ -83,7 +83,7 @@ const applicationFixture = join(
   "fixtures/applications/progressive-application-routing",
 );
 const applicationFiles = [
-  "hesperia.config.json",
+  "hesperia.config.ts",
   "tsconfig.json",
   "app.tsx",
   "api.ts",

@@ -837,6 +837,18 @@ export function ordinaryCoverageProgress(
     "hitArtifactPath",
     "hitArtifactSha256",
   ]);
+  const graphQLTestPath = "tests/data/graphql.integration.test.ts";
+  const graphQLFilename = resolve(repoPath, graphQLTestPath).replaceAll("\\", "/");
+
+  function graphQLFrame(line: string): string | undefined {
+    const match = /^\s*at [^()]+ \((.+):([1-9]\d{0,8}):[1-9]\d{0,8}\)\s*$/u.exec(line);
+
+    if (!match || match[1] !== graphQLFilename) return undefined;
+
+    // A stored Error can point to its construction site, even when thrown later.
+    return `graphql.integration.test.ts:${match[2]}`;
+  }
+
   const supportMarker = "HESPERIA_SUPPORT_RESUME_V1 ";
   const routingMarker = "HESPERIA_ROUTING_PUBLIC_FLOWS_V1 ";
   const routingTestPath = "tests/tooling/routing-public-flows.test.ts";
@@ -959,8 +971,9 @@ export function ordinaryCoverageProgress(
           ...(phase === "failure" && frameGroup && support ? { support } : {}),
           ...(phase === "failure" &&
           frameGroup &&
-          last?.includes("ordinary generated ") &&
-          (last.includes("Query") || last.includes("Feed"))
+          (file === graphQLTestPath ||
+            (last?.includes("ordinary generated ") &&
+              (last.includes("Query") || last.includes("Feed"))))
             ? { frames, clipped }
             : {}),
         })
@@ -985,7 +998,8 @@ export function ordinaryCoverageProgress(
         groupEnd = group[1] === "::group::" ? "::endgroup::" : "##[endgroup]";
         last = undefined;
         observed = 0;
-        frameGroup = file === "tests/compiler/conditional-capture.test.ts";
+        frameGroup =
+          file === "tests/compiler/conditional-capture.test.ts" || file === graphQLTestPath;
         routingPhaseIndex = file === routingTestPath ? -1 : undefined;
         resetEvidence();
         report("file");
@@ -1020,7 +1034,7 @@ export function ordinaryCoverageProgress(
 
       const displayed = line.replaceAll(ansiSgr, "");
 
-      if (frameGroup && displayed.startsWith(supportMarker)) {
+      if (frameGroup && file !== graphQLTestPath && displayed.startsWith(supportMarker)) {
         support =
           !supportSeen && size + 1 <= 512 && line === displayed
             ? supportObservation(line.slice(supportMarker.length))
@@ -1049,10 +1063,13 @@ export function ordinaryCoverageProgress(
 
       if (!result) {
         if (frameGroup && /^\s*at /u.test(displayed)) {
+          const normalized = displayed.replaceAll("\\", "/");
           const frame =
-            /(?:^|\/)((?:runtime\/(?:host|resume|async|components|structure|progressive-server)\.js|data\/(?:query|query-result|feed)\.js|server-render\.ts|conditional-capture\.test\.ts|app\.tsx\.mjs):\d{1,9}:\d{1,9})\)?\s*$/u.exec(
-              displayed.replaceAll("\\", "/"),
-            )?.[1];
+            file === graphQLTestPath
+              ? graphQLFrame(normalized)
+              : /(?:^|\/)((?:runtime\/(?:host|resume|async|components|structure|progressive-server)\.js|data\/(?:query|query-result|feed)\.js|server-render\.ts|conditional-capture\.test\.ts|app\.tsx\.mjs):\d{1,9}:\d{1,9})\)?\s*$/u.exec(
+                  normalized,
+                )?.[1];
 
           if (frame && !frames.includes(frame)) {
             if (frames.length < 6) frames.push(frame);

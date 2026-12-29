@@ -14,6 +14,11 @@ import {
 } from "./coverage-collector.ts";
 import type { WorkerCoverageOutput, WorkerCoverageSourceOutput } from "./coverage-worker-build.ts";
 import {
+  consumeProductionProtocolControl,
+  type ProductionProtocolReceipt,
+  type ProductionProtocolMode,
+} from "./fixtures/coverage-worker-protocol-controls.ts";
+import {
   bindProjectWorkerTiming,
   type ProjectWorkerTiming,
 } from "../../tests/tooling/fixtures/project-worker-timing.ts";
@@ -70,6 +75,7 @@ interface WorkerInvocationReceipt {
   abortErrorObserved: boolean;
   abortErrorName?: string;
   packageCaptureReceipt?: WorkerPackageCaptureReference;
+  readonly expectedProductionExit?: 23;
 }
 
 interface SupportInvocationReceipt {
@@ -96,6 +102,7 @@ interface WorkerInvocationManifest {
   readonly populationFingerprint: string;
   readonly invocations: readonly WorkerInvocationReceipt[];
   readonly supportInvocations: readonly SupportInvocationReceipt[];
+  readonly productionProtocolFixtures: readonly ProductionProtocolReceipt[];
   readonly uncorrelatedAbortErrors: number;
   readonly untrackedSpawnCount: number;
   readonly writeError?: string;
@@ -696,7 +703,48 @@ async function installParentCapture(config: WorkerCaptureConfig): Promise<void> 
   };
 
   const originalSpawn = Bun.spawn;
+  const seenProtocolControls = new Set<ProductionProtocolMode | "early-exit">();
+  const productionProtocolFixtures: ProductionProtocolReceipt[] = [];
+
   const wrappedSpawn = ((command: SpawnCommand, options?: SpawnOptions): SpawnProcess => {
+    let expectedProductionExit: 23 | undefined;
+
+    if (Array.isArray(command)) {
+      const control = consumeProductionProtocolControl(command, options, workerEntry.originalPath);
+
+      if (control === "invalid" || (control && seenProtocolControls.has(control))) {
+        untrackedSpawnCount++;
+        throw new Error("Invalid registered production protocol test launch");
+      }
+
+      if (control) {
+        seenProtocolControls.add(control);
+
+        if (control !== "early-exit") {
+          const child = originalSpawn(command, options);
+          const record: ProductionProtocolReceipt = {
+            mode: control,
+            parentPid: process.pid,
+            childPid: child.pid,
+            terminationObserved: false,
+          };
+
+          productionProtocolFixtures.push(record);
+          terminationPromises.push(
+            child.exited.then((exitCode) => {
+              record.exitCode = exitCode;
+              record.terminationObserved = true;
+              return exitCode;
+            }),
+          );
+
+          return child;
+        }
+      }
+
+      expectedProductionExit = control === "early-exit" ? 23 : undefined;
+    }
+
     const matchingOutput = argumentList(command).find((argument) => {
       if (!argument) return false;
 
@@ -763,6 +811,7 @@ async function installParentCapture(config: WorkerCaptureConfig): Promise<void> 
       preTerminationKillCount: 0,
       postTerminationKillCount: 0,
       abortErrorObserved: false,
+      ...(expectedProductionExit === undefined ? {} : { expectedProductionExit }),
     };
 
     invocations.push(record);
@@ -841,6 +890,7 @@ async function installParentCapture(config: WorkerCaptureConfig): Promise<void> 
       populationFingerprint: config.template.sourcePopulation.fingerprint,
       invocations,
       supportInvocations,
+      productionProtocolFixtures,
       uncorrelatedAbortErrors,
       untrackedSpawnCount,
     };

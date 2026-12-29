@@ -484,17 +484,32 @@ export function Counter() {
   });
 
   test("composes static, conditional, opaque, and async rows with a shared initializer", async () => {
-    const source = [
-      'import { AsyncBoundary } from "hesperia";',
-      "function OpaqueRow(){ return <tr><td>opaque</td></tr>; }",
-      'export default function App(){ const visible = true; const rows = [{id: "a",label: "A",details: ["1"]},{id: "b",label: "B",details: ["2"]}]; const renderedRows = rows.map((row) => <tr key={row.id}><td>{row.label}</td></tr>); const asynchronousRows = rows.map((row) => <AsyncBoundary fallback={<tr><td colSpan={2}>loading {row.label}</td></tr>}><tr><td>{row.label}</td>{row.details.map((detail) => <td>{detail}</td>)}</tr></AsyncBoundary>); if (visible) return <table>',
-      "<caption>Rows</caption><tr><td>before</td></tr>",
-      "{visible ? <tr><td>conditional</td></tr> : null}",
-      "{renderedRows}",
-      "{asynchronousRows}",
-      "<OpaqueRow /><tr><td>after</td></tr></table>;",
-      "return <table><tbody>{renderedRows}{asynchronousRows}</tbody></table>; }",
-    ].join("");
+    const sharedRows = "{renderedRows}{asynchronousRows}";
+    const details = "<td>{row.details.map((detail) => <span key={detail}>{detail}</span>)}</td>";
+    const fixture = (children: string, row: string) =>
+      [
+        'import { AsyncBoundary } from "hesperia";',
+        "function OpaqueRow(){ return <tr><td>opaque</td></tr>; }",
+        "function RowGroup(props){ return <>{props.children()}</>; }",
+        "export default function App(){",
+        "  const visible = true;",
+        '  const rows = [{id: "a",label: "A",details: ["1"]},{id: "b",label: "B",details: ["2"]}];',
+        "  const renderedRows = rows.map((row) => <tr key={row.id}><td>{row.label}</td></tr>);",
+        "  const asynchronousRows = rows.map((row) => <AsyncBoundary key={row.id}",
+        "    fallback={<tr><td colSpan={2}>loading {row.label}</td></tr>}>",
+        row,
+        "  </AsyncBoundary>);",
+        "  if (visible) return <table>",
+        "    <caption>Rows</caption><tr><td>before</td></tr>",
+        "    {visible ? <tr><td>conditional</td></tr> : null}",
+        children,
+        "    <OpaqueRow /><tr><td>after</td></tr></table>;",
+        `  return <table><tbody>${children}</tbody></table>;`,
+        "}",
+      ].join("\n");
+    const projected = `<RowGroup>${sharedRows}</RowGroup>`;
+    const validRow = `<tr><td>{row.label}</td>${details}</tr>`;
+    const source = fixture(projected, validRow);
     const result = await compile(source, { filename: "mixed-table-rows.tsx" });
 
     expect(result.diagnostics).toEqual([]);
@@ -505,6 +520,42 @@ export function Counter() {
     });
 
     expect(resumable.diagnostics).toEqual([]);
+    expect(resumable.code).not.toBe("");
+
+    const invalidRow =
+      "<tr><td>{row.label}</td>{row.details.map((detail) => <td key={detail}>{detail}</td>)}</tr>";
+    const cellList = fixture(projected, invalidRow);
+    const invalidCells = await compile(cellList, { filename: "mapped-table-cells.tsx" });
+    const rowStart = cellList.indexOf(invalidRow);
+
+    expect(invalidCells.code).toBe("");
+    expect(invalidCells.diagnostics).toContainEqual(
+      expect.objectContaining({
+        code: "HES-HTML-CONTEXT",
+        severity: "error",
+        span: { start: rowStart, end: rowStart + invalidRow.length },
+      }),
+    );
+
+    const direct = fixture(sharedRows, validRow);
+    const rejected = await compile(direct, { filename: "direct-table-rows.tsx" });
+
+    expect(rejected.code).toBe("");
+    expect(rejected.diagnostics).toHaveLength(2);
+
+    for (const tag of ["table", "tbody"]) {
+      const start = direct.indexOf(`<${tag}>`);
+      const closing = `</${tag}>`;
+      const end = direct.indexOf(closing) + closing.length;
+
+      expect(rejected.diagnostics).toContainEqual(
+        expect.objectContaining({
+          code: "HES-HTML-CONTEXT",
+          severity: "error",
+          span: { start, end },
+        }),
+      );
+    }
 
     const generated = await importGenerated<{ default: Component<Record<string, never>> }>(
       result.code,
@@ -574,15 +625,15 @@ export function Counter() {
       });
   });
 
-  test("reuses a structural site when component children are reread", async () => {
+  test("retains projected table rows when a nested child updates", async () => {
     const source = [
       'import * as client from "hesperia/client";',
       "export let opaqueConstructions = 0;",
       "function OpaqueRow(){ opaqueConstructions += 1; return <tr><td>opaque</td></tr>; }",
-      "function Slot(props){ return <section>{props.children}</section>; }",
+      "function Slot(props){ return <section>{props.children()}</section>; }",
       'export default function App(){ const version = client.state("before"); const rows = [{id: "a",label: "A"}]; return <div><button on:click={() => version.set("after")}>update</button><Slot><p>{version()}</p><table><tr><td>before</td></tr>{rows.map((row) => <tr key={row.id}><td>{row.label}</td></tr>)}<OpaqueRow /><tr><td>after</td></tr></table></Slot></div>; }',
     ].join("");
-    const result = await compile(source, { filename: "repeated-structural-site.tsx" });
+    const result = await compile(source, { filename: "projected-table-rows.tsx" });
 
     expect(result.diagnostics).toEqual([]);
 
@@ -590,65 +641,92 @@ export function Counter() {
       default: Component<Record<string, never>>;
       opaqueConstructions: number;
     }>(result.code);
-    const window = new Window();
-    let application: ReturnType<typeof mount> | undefined;
-    const cleanupFailures: unknown[] = [];
-    let hasPrimaryFailure = false;
-    let primaryFailure: unknown;
 
-    try {
-      const target = window.document.createElement("div");
-      const mountedApplication = mount(target as unknown as Element, generated.default, {});
+    await withMountedApp(generated.default, async (target, application) => {
+      await application.settled();
+      const original = Array.from(target.querySelectorAll("table tr"));
 
-      application = mountedApplication;
-      await mountedApplication.settled();
-      const originalRows = Array.from(target.querySelectorAll("table tr"));
-
+      expect(target.querySelector("section > p")?.textContent).toBe("before");
+      expect(original).toHaveLength(4);
       expect(generated.opaqueConstructions).toBe(1);
 
       target.querySelector("button")!.click();
-      await mountedApplication.settled();
-
+      await application.settled();
       const rows = Array.from(target.querySelectorAll("table tr"));
 
       expect(target.querySelector("section > p")?.textContent).toBe("after");
       expect(rows).toHaveLength(4);
+      expect(rows.every((row, index) => row === original[index])).toBe(true);
+      expect(generated.opaqueConstructions).toBe(1);
+    });
+  });
+
+  test("reuses a structural site when component children are reread", async () => {
+    const source = [
+      'import * as client from "hesperia/client";',
+      "export let opaqueConstructions = 0;",
+      "function OpaqueRow(){ opaqueConstructions += 1; return <tr><td>opaque</td></tr>; }",
+      "export let lastChildRead;",
+      "function Slot(props){",
+      "  function readChildren(){",
+      "    const children = props.children();",
+      "    lastChildRead = props.version();",
+      "    return children;",
+      "  }",
+      "  return <section><p>{props.version()}</p>{readChildren()}</section>;",
+      "}",
+      "export default function App(){",
+      '  const version = client.state("before");',
+      '  const tables = [{id: "main", rows: [{id: "a", label: "A"}]}];',
+      '  return <div><button on:click={() => version.set("after")}>update</button>',
+      "    <Slot version={version()}>",
+      "      {tables.map((table) => <table key={table.id}>",
+      "        <tr><td>before</td></tr>",
+      "        {table.rows.map((row) => <tr key={row.id}><td>{row.label}</td></tr>)}",
+      "        <OpaqueRow />",
+      "        <tr><td>after</td></tr>",
+      "      </table>)}",
+      "    </Slot>",
+      "  </div>;",
+      "}",
+    ].join("\n");
+    const result = await compile(source, {
+      filename: "repeated-structural-site.tsx",
+      renderTarget: "resume",
+    });
+
+    expect(result.diagnostics).toEqual([]);
+
+    const generated = await importGenerated<{
+      default: Component<Record<string, never>>;
+      opaqueConstructions: number;
+      lastChildRead: string;
+    }>(result.code);
+
+    await withMountedApp(generated.default, async (target, application) => {
+      await application.settled();
+      const originalRows = Array.from(target.querySelectorAll("table tr"));
+
+      expect(generated.lastChildRead).toBe("before");
+      expect(target.querySelector("section > p")?.textContent).toBe("before");
+      expect(originalRows.map((row) => row.textContent)).toEqual([
+        "before",
+        "A",
+        "opaque",
+        "after",
+      ]);
+      expect(generated.opaqueConstructions).toBe(1);
+
+      target.querySelector("button")!.click();
+      await application.settled();
+      const rows = Array.from(target.querySelectorAll("table tr"));
+
+      expect(generated.lastChildRead).toBe("after");
+      expect(target.querySelector("section > p")?.textContent).toBe("after");
+      expect(rows).toHaveLength(4);
       expect(rows.every((row, index) => row === originalRows[index])).toBe(true);
       expect(generated.opaqueConstructions).toBe(1);
-    } catch (failure) {
-      hasPrimaryFailure = true;
-      primaryFailure = failure;
-    } finally {
-      try {
-        if (application) await application.dispose();
-      } catch (failure) {
-        cleanupFailures.push(failure);
-      }
-
-      try {
-        await window.happyDOM.close();
-      } catch (failure) {
-        cleanupFailures.push(failure);
-      }
-    }
-
-    if (hasPrimaryFailure) {
-      if (cleanupFailures.length > 0)
-        throw new AggregateError(
-          [primaryFailure, ...cleanupFailures],
-          "repeated structural site compiler test assertions and cleanup failed",
-          { cause: primaryFailure },
-        );
-
-      throw primaryFailure;
-    }
-
-    if (cleanupFailures.length > 0)
-      throw new AggregateError(
-        cleanupFailures,
-        "repeated structural site compiler test cleanup failed",
-        { cause: cleanupFailures[0] },
-      );
+    });
   });
 
   test("uses only component-owned local table projections to select table context", async () => {
@@ -1957,6 +2035,28 @@ export function App() {
     expect(result.code).toContain('"Count: "');
   });
 
+  test("ignores JSX boundary indentation while keeping spaces beside inline children", async () => {
+    const result = await compile(
+      [
+        "export default function App() {",
+        "  const count = 1;",
+        "  return <main>",
+        "    <button>  ",
+        "      First",
+        "    </button>",
+        "    <span>Count: {count} items</span>",
+        "  </main>;",
+        "}",
+      ].join("\r\n"),
+      { filename: "fragment-spacing.tsx" },
+    );
+
+    expect(result.diagnostics).toEqual([]);
+    expect(result.code).toContain('"First"');
+    expect(result.code).toContain('"Count: "');
+    expect(result.code).toContain('" items"');
+  });
+
   test("lowers component conditionals through a stable structural region slot", async () => {
     const result = await compile(
       'import * as client from "hesperia/client"; function A(){ return <i />; } function B(){ return <b />; } export default function App(){ const show = client.state(true); return <main>{show() ? <A /> : <B />}</main>; }',
@@ -2308,15 +2408,21 @@ export default function App(){ return <svg><foreignObject><div>{client.unsafeHTM
     );
   });
 
-  test("refuses unkeyed JSX callback output until keyed list lowering is available", async () => {
-    const result = await compile(
-      "export default function App(){ const rows = [1, 2]; return <ul>{rows.map((row) => <li>{row}</li>)}</ul>; }",
-      { filename: "list.tsx" },
-    );
+  test("rejects unkeyed JSX at the list item returned by the callback", async () => {
+    const item = "<li>{row}</li>";
+    const source = `export default function App(){ const rows = [1, 2]; return <ul>{rows.map((row) => ${item})}</ul>; }`;
+    const result = await compile(source, { filename: "list.tsx" });
+    const start = source.indexOf(item);
+    const span = { start, end: start + item.length };
 
     expect(result.code).toBe("");
 
-    expect(result.diagnostics.some((item) => item.code === "HES-LIST")).toBe(true);
+    expect(result.diagnostics).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ code: "HES-KEY", severity: "error", span }),
+        expect.objectContaining({ code: "HES-LIST", severity: "error", span }),
+      ]),
+    );
   });
 
   test("lowers async component bodies into the explicit owner-bound driver", async () => {

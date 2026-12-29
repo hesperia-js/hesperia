@@ -319,6 +319,17 @@ export function createPreparedQueryResult<T, P>(
 
     selected = { input, epoch, lease, observed, result, execution };
 
+    if (
+      owner.context.target !== "server" &&
+      !visible &&
+      !last &&
+      observed === undefined &&
+      execution === undefined &&
+      result.kind === "value"
+    ) {
+      visible = { ...selected, state: signal<State>(result) };
+    }
+
     return result;
   }
 

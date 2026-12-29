@@ -174,6 +174,8 @@ test("packed packages serve a custom backend data flow in all three browser engi
     await run(application, "install", "--ignore-scripts");
     await verifyPreviewInstall(application);
 
+    expect(() => Bun.resolveSync("@hesperia/graphql", application)).toThrow();
+
     expect(await run(application, "run", "check")).toContain("Hesperia checking passed");
 
     const require = createRequire(manifestPath);

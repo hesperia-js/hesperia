@@ -45,6 +45,22 @@ const state = {
   shutdownFailureReported: false,
 };
 
+const failureSummaries = new WeakMap();
+
+function annotateFailure(error, summary) {
+  failureSummaries.set(error, summary);
+
+  return error;
+}
+
+function exitSummary({ code, signal }) {
+  const exitCode = Number.isSafeInteger(code) ? code : "null";
+  const exitSignal =
+    typeof signal === "string" && /^SIG[A-Z0-9]{1,16}$/u.test(signal) ? signal : "null";
+
+  return `code=${exitCode} signal=${exitSignal}`;
+}
+
 function rememberOutput(current, chunk) {
   const combined = Buffer.concat([current, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
 
@@ -76,7 +92,8 @@ function diagnostics(message, cause) {
 }
 
 function checkCancelled() {
-  if (state.cancelled) throw diagnostics("Golden server startup was interrupted");
+  if (state.cancelled)
+    throw annotateFailure(diagnostics("Golden server startup was interrupted"), "interrupted");
 }
 
 function routeReadyMarker(line, expectedOrigin) {
@@ -256,9 +273,12 @@ function assertCleanExit(closeResult, phase) {
   )
     return;
 
-  throw diagnostics(
-    `Golden server exited unsuccessfully during ${phase}: code=${closeResult?.code ?? "missing"}, signal=${closeResult?.signal ?? "missing"}`,
-    state.spawnFailure,
+  throw annotateFailure(
+    diagnostics(
+      `Golden server exited unsuccessfully during ${phase}: code=${closeResult?.code ?? "missing"}, signal=${closeResult?.signal ?? "missing"}`,
+      state.spawnFailure,
+    ),
+    `unclean-exit ${exitSummary(closeResult)}`,
   );
 }
 
@@ -336,26 +356,34 @@ async function performShutdown() {
   const timeout = diagnostics(
     "Golden server did not finish graceful listener and Host cleanup within five seconds. Forced process-tree cleanup is a failure.",
   );
+  const force = fallback.attempted ? "attempted" : "refused";
 
   if (closeResult) {
-    if (state.startupFailure)
-      throw new AggregateError([timeout, fallback], "Golden startup cleanup required force");
+    const summary = `forced-join force=${force} ${exitSummary(closeResult)}`;
+    const message = state.startupFailure
+      ? "Golden startup cleanup required force"
+      : `Golden server exited after forced process-tree cleanup: code=${closeResult.code}, signal=${closeResult.signal}`;
 
-    throw new AggregateError(
-      [timeout, fallback],
-      `Golden server exited after forced process-tree cleanup: code=${closeResult.code}, signal=${closeResult.signal}`,
+    throw annotateFailure(
+      new AggregateError([timeout, fallback], `${message} [cleanup=${summary}]`),
+      summary,
     );
   }
 
-  throw new AggregateError(
-    [
-      timeout,
-      fallback,
-      diagnostics(
-        "The original Golden process and its stdio streams did not close after forced cleanup",
-      ),
-    ],
-    "Golden shutdown failed to retire the original process",
+  const summary = `unjoined force=${force}`;
+
+  throw annotateFailure(
+    new AggregateError(
+      [
+        timeout,
+        fallback,
+        diagnostics(
+          "The original Golden process and its stdio streams did not close after forced cleanup",
+        ),
+      ],
+      `Golden shutdown failed to retire the original process [cleanup=${summary}]`,
+    ),
+    summary,
   );
 }
 
@@ -399,23 +427,32 @@ async function startOriginalChild() {
   const output = installOutputReaders(child, address.baseURL.origin, child.pid);
   const deadline = Date.now() + readinessTimeoutMs;
   let pause = 100;
+  let healthProbed = false;
 
   try {
     while (Date.now() < deadline) {
       checkCancelled();
 
       if (state.spawnFailure)
-        throw diagnostics("Could not start the Golden server", state.spawnFailure);
+        throw annotateFailure(
+          diagnostics("Could not start the Golden server", state.spawnFailure),
+          "process-or-stream-error",
+        );
 
       if (state.childExit)
-        throw diagnostics(
-          `Golden server exited before readiness: code=${state.childExit.code}, signal=${state.childExit.signal}`,
-          state.spawnFailure,
+        throw annotateFailure(
+          diagnostics(
+            `Golden server exited before readiness: code=${state.childExit.code}, signal=${state.childExit.signal}`,
+            state.spawnFailure,
+          ),
+          `early-exit ${exitSummary(state.childExit)}`,
         );
 
       const remaining = deadline - Date.now();
 
       if (remaining <= 0) break;
+
+      if (state.serverReadyMarker) healthProbed = true;
 
       if (state.serverReadyMarker && (await healthIsReady(address, Math.min(1000, remaining)))) {
         if (Date.now() > deadline) break;
@@ -423,7 +460,10 @@ async function startOriginalChild() {
         checkCancelled();
 
         if (state.childExit)
-          throw diagnostics("Golden server exited after reporting readiness", state.spawnFailure);
+          throw annotateFailure(
+            diagnostics("Golden server exited after reporting readiness", state.spawnFailure),
+            `early-exit ${exitSummary(state.childExit)}`,
+          );
 
         return;
       }
@@ -444,8 +484,13 @@ async function startOriginalChild() {
       pause = Math.min(pause * 2, 1000);
     }
 
-    throw diagnostics(
-      `Golden server did not report its own live health endpoint within ${readinessTimeoutMs} ms`,
+    const phase = healthProbed ? "deadline-health-unconfirmed" : "deadline-before-probe";
+
+    throw annotateFailure(
+      diagnostics(
+        `Golden server did not report its own live health endpoint within ${readinessTimeoutMs} ms [setup=${phase}]`,
+      ),
+      phase,
     );
   } catch (cause) {
     state.startupFailure = true;
@@ -479,9 +524,12 @@ export function failGoldenSetup(cause) {
       if (state.shutdownFailureReported) throw cause;
 
       state.shutdownFailureReported = true;
+      const setup = failureSummaries.get(cause) ?? "unknown";
+      const cleanup = failureSummaries.get(cleanupError) ?? "unknown";
+
       throw new AggregateError(
         [cause, cleanupError],
-        "Golden global setup failed and its server did not retire cleanly",
+        `Golden global setup failed and its server did not retire cleanly [setup=${setup}; cleanup=${cleanup}]`,
       );
     },
   );

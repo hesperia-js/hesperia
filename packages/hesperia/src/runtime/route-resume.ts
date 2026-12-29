@@ -399,6 +399,7 @@ export interface RouteResumeDecodeAuthority {
   readonly query: RouteQueryAuthority;
   readonly validateComposition: (
     root: RouteResumeGraphRootV1,
+    owners: ReadonlyMap<string, Owner>,
     visibility?: ProgressiveRouteVisibility,
   ) => void;
   /** Selected complete-carrier error views whose exact native ranges are restored below. */
@@ -1122,7 +1123,7 @@ export async function prepareProgressiveRouteResumeTree(
       (index) => rawShell.readDefinition(index),
       rawShell.objectEnd,
     );
-    const envelope = wire.field(frame.graphDelta.root, "root");
+    const envelope = frame.graphDelta.root;
 
     if (
       wire.keys(envelope).slice().sort().join("\u0000") !==
@@ -1281,6 +1282,7 @@ export async function prepareProgressiveRouteResumeTree(
           return claimedRangeOutput(range.start, range.end, range.segments);
         },
         structuralSources: () => root?.structuralSources ?? [],
+        componentOutputs: () => root?.componentOutputs,
         restoreStructuralInstance(owner, descriptor, inputs, output) {
           if (!root || !mappings || !descriptor.definition || !inputs || typeof inputs !== "object")
             return routeFault("A shell structural item has no actual mapping context");
@@ -1332,7 +1334,7 @@ export async function prepareProgressiveRouteResumeTree(
 
           owners = claimOwners;
           addExistingRouteOwners(authority.root, claimOwners, authority.existingOwners ?? []);
-          const envelope = wire.field(frame.graphDelta.root, "root");
+          const envelope = frame.graphDelta.root;
           const rootToken = wire.field(envelope, "root");
           const sourceNative = readProgressiveNativeLayoutMetadata(wire, rootToken);
 
@@ -1606,7 +1608,7 @@ export async function prepareProgressiveRouteResumeTree(
             frame.errorBoundaries,
             { visibleOutletIds, boundaryHosts: frame.boundaryHosts },
           );
-          authority.validateComposition(decodedRoot, {
+          authority.validateComposition(decodedRoot, claimOwners, {
             visibleOutletIds,
             boundaryHosts: frame.boundaryHosts,
           });
@@ -2079,7 +2081,7 @@ export function progressiveRouteQueryOwner(frame: ProgressiveShellFrameV2): stri
     return routeFault("A progressive query authority has no initial route graph");
 
   const wire = progressiveWireMetadata(frame.graphDelta.objects, frame.graphDelta.root);
-  const envelope = wire.field(frame.graphDelta.root, "root");
+  const envelope = frame.graphDelta.root;
   const rootToken = wire.field(envelope, "root");
   const root = readProgressiveRouteRoot(wire, rootToken);
 
@@ -2662,7 +2664,7 @@ function readProgressiveRouteRoot(
     return decoded as Record<string, unknown>;
   };
   const decodeParams = (value: unknown): RouteParams => {
-    const fields = readRecord(value);
+    const fields = object(value);
     const params: Record<string, string | readonly string[]> = Object.create(null) as Record<
       string,
       string | readonly string[]
@@ -2982,7 +2984,7 @@ function assertProgressiveTerminalWireEnvelope(
   if (!delta || !wire || delta.objectStart + delta.objects.length !== objectCount)
     return routeFault("A progressive terminal raw graph candidate is not contiguous");
 
-  const envelope = wire.field(delta.root, "root");
+  const envelope = delta.root;
   const expectedBoundary = frame.errorView?.boundary ?? frame.boundary;
 
   if (frame.outcome === "failed" && !frame.errorView) {
@@ -3699,7 +3701,7 @@ function createPreparedProgressiveRouteResume(input: {
 
             wireChanges = prepareProgressiveWireAuthorityChanges({
               wire,
-              envelope: wire.field((frame.errorView?.graphDelta ?? frame.graphDelta)!.root, "root"),
+              envelope: (frame.errorView?.graphDelta ?? frame.graphDelta)!.root,
               frame,
               rootOwnerId: candidateInput.root.application.ownerId,
               ownerParents: wireOwnerParents,
@@ -4115,7 +4117,7 @@ function createPreparedProgressiveRouteResume(input: {
                 preparedRaw.objectEnd,
               )
             : progressiveArenaWireMetadata(candidateInput.graphArena);
-          const envelope = wire.field(delta.root, "root");
+          const envelope = delta.root;
 
           if (
             wire.keys(envelope).slice().sort().join("\u0000") !==
@@ -4337,7 +4339,7 @@ function createPreparedProgressiveRouteResume(input: {
                 preparedRaw.objectEnd,
               )
             : progressiveArenaWireMetadata(candidateInput.graphArena);
-          const envelope = wire.field(delta.root, "root");
+          const envelope = delta.root;
           const kind = wire.field(envelope, "kind");
 
           if (kind !== (errorView ? "progressive-error-view" : "progressive-boundary-output"))
@@ -7866,7 +7868,7 @@ export function decodeRouteResumeGraph(
     mappings.validate(owner, definition, input.id);
   }
 
-  authority.validateComposition(root);
+  authority.validateComposition(root, authority.owners);
 
   if (!defer) {
     mappings.finalize();

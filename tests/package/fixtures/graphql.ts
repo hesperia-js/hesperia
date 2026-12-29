@@ -5,6 +5,11 @@ import type { TypedDocumentNode } from "@apollo/client";
 import type { HttpLink } from "@apollo/client/link/http";
 import { parse } from "graphql";
 import {
+  graphqlBrowser,
+  type GraphQLBrowserBuild,
+  type GraphQLBrowserDependencyInput,
+} from "@hesperia/graphql/browser-build";
+import {
   GraphQLNativeOptimismCache,
   createGraphQLNativeOptimismApolloDriver,
   createGraphQLNativeOptimismDirectCacheDriver,
@@ -39,6 +44,14 @@ import type {
   QueryProgressStatus,
   QueryProgressView,
 } from "hesperia/aeolia";
+
+export async function browserSources(application: string): Promise<ReadonlyMap<string, string>> {
+  const selection: GraphQLBrowserBuild = graphqlBrowser();
+  const inputs: readonly GraphQLBrowserDependencyInput[] =
+    await selection.prepareBrowserInputs(application);
+
+  return new Map(inputs.map(({ filename, browser }) => [filename, browser] as const));
+}
 
 type EchoVariables = { readonly value: string };
 

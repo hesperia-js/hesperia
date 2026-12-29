@@ -618,11 +618,11 @@ type RetainSample = (window: ChannelSampleWindow) => () => boolean;
 
 // This helper must not close over the render frame. Even an excluded nested
 // Observer can keep its own immutable dependency until it retracks or retires.
-function witnessChannelAccess(window: ChannelSampleWindow): void {
+function witnessScalarAccess(window: ChannelSampleWindow): void {
   let first = true;
   let accepted = false;
   const marker = new Signal.State(false, {
-    label: "Channel scalar access",
+    label: "Claimed scalar access",
     [Signal.subtle.watched]() {
       if (!first) return;
       first = false;
@@ -644,6 +644,7 @@ interface RenderExecution {
   readonly owner: Owner<RuntimeServices>;
   readonly scheduled: boolean;
   readonly retainSample?: RetainSample;
+  queryRead?: () => void;
   channelRead?: (target: object, claimedStore: object) => void;
 }
 
@@ -664,19 +665,32 @@ export function recordPageChannelValueRead(
     frame.channelRead(target, claimedStore);
 }
 
+/** @internal Witness the successful read of a published, resumed Query accessor. */
+export function recordResumedQueryRead(owner: Owner): void {
+  const frame = renderOwners.at(-1);
+
+  if (
+    frame?.owner === owner &&
+    frame.queryRead &&
+    !isExecutingCleanup() &&
+    Signal.subtle.currentComputed() === null
+  )
+    frame.queryRead();
+}
+
 /** @internal Track one synchronous child expression without changing its observer or rereading it. */
-export function readPageChannelChild(
+export function readClaimedScalarChild(
   owner: Owner,
   read: () => unknown,
-  matches: (target: object, claimedStore: object) => boolean,
+  matches: "query" | ((target: object, claimedStore: object) => boolean),
   retain: (current: () => boolean | undefined) => void,
 ): unknown {
   const frame = renderOwners.at(-1);
 
   if (frame?.owner !== owner || !frame.retainSample) return read();
 
-  if (frame.channelRead)
-    throw new RenderFault("resume-claim", "A Channel scalar reused its active render frame");
+  if (frame.channelRead || frame.queryRead)
+    throw new RenderFault("resume-claim", "A claimed scalar reused its active render frame");
 
   const window: ChannelSampleWindow = {
     attaching: false,
@@ -687,11 +701,16 @@ export function readPageChannelChild(
   const valid = frame.retainSample(window);
   let observed = false;
 
-  frame.channelRead = (target, store) => {
-    if (!matches(target, store)) return;
-    witnessChannelAccess(window);
+  const witness = () => {
+    witnessScalarAccess(window);
     observed = true;
   };
+
+  if (matches === "query") frame.queryRead = witness;
+  else
+    frame.channelRead = (target, store) => {
+      if (matches(target, store)) witness();
+    };
 
   try {
     const value = read();
@@ -707,6 +726,7 @@ export function readPageChannelChild(
     return value;
   } finally {
     delete frame.channelRead;
+    delete frame.queryRead;
   }
 }
 

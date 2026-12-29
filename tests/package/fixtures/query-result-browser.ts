@@ -457,6 +457,9 @@ export async function verifyInstalledQueryResult(
       }, entry);
       entryState = "resolved";
 
+      if (item.mode === "cold" || watchCase)
+        assert.deepEqual(rootEvents, ["q15-root-1-attached"], item.mode + ": lost first root");
+
       if (watchCase) {
         // Observe both original nodes before a fresh ready read or different raw write.
         const handlerPrefix = "Q15_WATCH_REPEAT_HANDLER ";
@@ -479,6 +482,18 @@ export async function verifyInstalledQueryResult(
         page.on("console", observeRepeat);
 
         try {
+          assert.equal(
+            await node.evaluate((element) => element === document.getElementById("q15-retained")),
+            true,
+            item.mode + ": retained server node replaced before the first Watch repeat",
+          );
+          assert.equal(
+            await derived.evaluate(
+              (element) => element !== null && element === document.getElementById("q15-derived"),
+            ),
+            true,
+            item.mode + ": derived server node replaced before the first Watch repeat",
+          );
           await page.locator("#q15-watch-repeat").click({ timeout: 15_000 });
           stage = "predicate";
           await page.waitForFunction(({ watchRepeat }) => watchRepeat(), server, {
@@ -545,6 +560,13 @@ export async function verifyInstalledQueryResult(
         );
       }
 
+      const initial = await page.evaluate(() => ({
+        value: document.querySelector("#q15-observation")?.textContent,
+        replays: performance.getEntriesByName("q15-initializer-replay", "mark").length,
+      }));
+
+      assert.equal(initial.value, "server initialized", item.mode + ": lost server State");
+      assert.equal(initial.replays, 0, item.mode + ": initializer replayed before inspection");
       const beforeClick = cold ? await cold.evaluate((sample) => sample()) : undefined;
 
       await page.locator("#q15-inspect").click({ timeout: 15_000 });
@@ -553,6 +575,11 @@ export async function verifyInstalledQueryResult(
         null,
         { timeout: 12_000 },
       );
+      const replays = await page.evaluate(
+        () => performance.getEntriesByName("q15-initializer-replay", "mark").length,
+      );
+
+      assert.equal(replays, 0, item.mode + ": State initializer replayed during inspection");
       const browserReceipt = await page.locator("#q15-observation").textContent();
 
       assert.ok(browserReceipt, item.mode + ": browser receipt is missing");

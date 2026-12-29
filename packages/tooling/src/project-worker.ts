@@ -33,6 +33,7 @@ import {
   decodeDevelopmentBrowserFinalizeFrame,
   developmentBrowserPreparedFrameDigest,
   encodePreparedBuild,
+  encodeProductionBuildForIpc,
   readDevelopmentWorkerIpcFrame,
   writeDevelopmentWorkerIpcFrame,
   type EncodedWorkerBuildResult,
@@ -81,6 +82,8 @@ let status = 0;
 let selectedWorkerUrl: string | undefined;
 let framedRequestId: string | undefined;
 let developmentIpcMode = false;
+let productionIpcMode = false;
+let productionBodies: ReadonlyMap<Blob, string> | undefined;
 const developmentMessages: Record<DevelopmentWorkerIpcMessageLane, unknown[]> = {
   frame: [],
   acknowledgement: [],
@@ -238,16 +241,23 @@ async function awaitDevelopmentSsrHandoff(requestId: string): Promise<void> {
   await writeWorkerFrame({ kind: "handoff-ack", requestId, mode: kind });
 }
 
-async function writeWorkerFrame(value: unknown): Promise<void> {
-  if (developmentIpcMode) {
+async function writeWorkerFrame(
+  value: unknown,
+  productionFrameBodies?: ReadonlyMap<Blob, string>,
+): Promise<void> {
+  if (developmentIpcMode || productionFrameBodies) {
     if (
       typeof process.send !== "function" ||
       framedRequestId === undefined ||
-      !developmentBodyTable
+      (!productionFrameBodies && !developmentBodyTable)
     )
-      throw new Error("Development project worker has no parent IPC channel");
+      throw new Error(
+        productionFrameBodies
+          ? "Production project worker has no owned IPC channel"
+          : "Development project worker has no parent IPC channel",
+      );
 
-    const frameId = nextDevelopmentWorkerFrameId++;
+    const frameId = productionFrameBodies ? 0 : nextDevelopmentWorkerFrameId++;
 
     await writeDevelopmentWorkerIpcFrame(
       framedRequestId,
@@ -260,7 +270,8 @@ async function writeWorkerFrame(value: unknown): Promise<void> {
       readDevelopmentAcknowledgement,
       undefined,
       "worker",
-      developmentBodyTable,
+      productionFrameBodies ? undefined : developmentBodyTable,
+      productionFrameBodies,
     );
     return;
   }
@@ -481,9 +492,14 @@ try {
 
   const request = JSON.parse(requestLine) as Request;
 
-  if (request.kind === "development") enableDevelopmentIpc();
+  productionIpcMode = request.kind === "build" && request.development === false;
 
-  if (request.kind === "development" && typeof request.requestId === "string")
+  if (request.kind === "development" || productionIpcMode) enableDevelopmentIpc();
+
+  if (
+    (request.kind === "development" || (request.kind === "build" && productionIpcMode)) &&
+    typeof request.requestId === "string"
+  )
     framedRequestId = request.requestId;
 
   selectedWorkerUrl = await verifySelectedWorkerProfile(request);
@@ -526,11 +542,18 @@ try {
 
     const build = await prepareBuildLocal(root, request.development, adapter);
 
-    response = {
-      ok: true,
-      workerUrl: selectedWorkerUrl,
-      value: await encodePreparedBuild(build, request.development, request.requestId),
-    };
+    if (productionIpcMode) {
+      const encoded = await encodeProductionBuildForIpc(build, request.requestId);
+
+      productionBodies = encoded.bodies;
+      response = { ok: true, workerUrl: selectedWorkerUrl, value: encoded.value };
+    } else {
+      response = {
+        ok: true,
+        workerUrl: selectedWorkerUrl,
+        value: await encodePreparedBuild(build, request.development, request.requestId),
+      };
+    }
   } else if (request.kind === "development") {
     if (
       typeof request.requestId !== "string" ||
@@ -719,7 +742,7 @@ try {
   const diagnostics = details.diagnostics;
   const watch = value.name === "ProjectError" ? details.watch : undefined;
 
-  if (framedRequestId !== undefined) {
+  if (framedRequestId !== undefined && !productionIpcMode) {
     response = {
       kind: "failed",
       requestId: framedRequestId,
@@ -759,10 +782,20 @@ try {
   status = 1;
 }
 
-await new Promise<void>((done, fail) => {
-  process.stdout.once("error", fail);
+if (productionIpcMode) {
+  await writeWorkerFrame(response, productionBodies ?? new Map<Blob, string>());
+  input.close();
 
-  process.stdout.end(`${PREFIX}${JSON.stringify(response)}\n`, done);
-});
+  await new Promise<void>((done, fail) => {
+    process.stdout.once("error", fail);
+    process.stdout.end(done);
+  });
+} else {
+  await new Promise<void>((done, fail) => {
+    process.stdout.once("error", fail);
+
+    process.stdout.end(`${PREFIX}${JSON.stringify(response)}\n`, done);
+  });
+}
 
 process.exit(status);

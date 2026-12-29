@@ -17,7 +17,11 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseSync } from "oxc-parser";
-import { buildCoverageWorkerGraph, elysiaWorkerCoveragePackages } from "./coverage-worker-build.ts";
+import {
+  buildCoverageWorkerGraph,
+  buildCreatorCoverageModules,
+  elysiaWorkerCoveragePackages,
+} from "./coverage-worker-build.ts";
 import {
   bindCoverageOwnerRun,
   classifyProjectWorkerOwnerSelection,
@@ -41,7 +45,15 @@ import {
   type CoverageFile,
   type CoveragePopulation,
   type PreparedCoverageSource,
+  type SourceMapData,
 } from "./coverage-collector.ts";
+
+import {
+  productionProtocolModes,
+  productionProtocolTestPath,
+  type ProductionProtocolMode,
+  type ProductionProtocolReceipt,
+} from "./fixtures/coverage-worker-protocol-controls.ts";
 
 const repoPath = resolve(import.meta.dir, "../..");
 const outputRoot = resolve(repoPath, ".hesperia/coverage/runs");
@@ -93,6 +105,7 @@ interface WorkerInvocationReceipt {
   readonly abortErrorObserved: boolean;
   readonly abortErrorName?: string;
   readonly packageCaptureReceipt?: { readonly fileName: string; readonly sha256: string };
+  readonly expectedProductionExit?: 23;
 }
 
 interface SupportInvocationReceipt {
@@ -119,6 +132,7 @@ interface WorkerInvocationManifest {
   readonly populationFingerprint: string;
   readonly invocations: readonly WorkerInvocationReceipt[];
   readonly supportInvocations?: readonly SupportInvocationReceipt[];
+  readonly productionProtocolFixtures: readonly ProductionProtocolReceipt[];
   readonly uncorrelatedAbortErrors: number;
   readonly untrackedSpawnCount: number;
   readonly writeError?: string;
@@ -239,6 +253,46 @@ function escapeRegularExpression(value: string): string {
     .join("");
 }
 
+function creatorModulePreload(modules: ReturnType<typeof buildCreatorCoverageModules>): string {
+  const filter = `^(?:${modules.map(({ stock }) => escapeRegularExpression(stock)).join("|")})$`;
+
+  return `
+import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
+const keyOf = path => process.platform === "win32" ? resolve(path).toLowerCase() : resolve(path);
+const modules = new Map(${JSON.stringify(modules)}.map(m => [keyOf(m.stock), m]));
+const checked = (path, hash) => {
+  const bytes = readFileSync(path);
+  if (keyOf(realpathSync(path)) !== keyOf(path) || createHash("sha256").update(bytes).digest("hex") !== hash)
+    throw new Error("Creator coverage module identity changed: " + path);
+  return bytes.toString("utf8");
+};
+const loaded = new Set();
+let profile;
+Bun.plugin({
+  name: "hesperia-creator-emitted-coverage",
+  setup(build) {
+    build.onLoad({ filter: new RegExp(${JSON.stringify(filter)}, process.platform === "win32" ? "iu" : "u") }, ({ path }) => {
+      const key = keyOf(path);
+      const item = modules.get(key);
+      if (!item || loaded.has(key)) throw new Error("Unknown or duplicate Creator module: " + path);
+      loaded.add(key);
+      const stock = checked(path, item.stockHash);
+      checked(path + ".map", item.stockMapHash);
+      if (!item.measured) {
+        if (profile) throw new Error("Multiple Creator command targets");
+        profile = item.profile;
+        return { loader: "js", contents: stock };
+      }
+      if (item.profile !== profile) throw new Error("Creator coverage module outside selected profile: " + path);
+      checked(item.measured + ".map", item.measuredMapHash);
+      return { loader: "js", contents: checked(item.measured, item.measuredHash) };
+    });
+  },
+});
+`;
+}
+
 function createBootstrapPreload(
   runId: string,
   preparedSources: readonly PreparedCoverageSource[],
@@ -247,6 +301,7 @@ function createBootstrapPreload(
     | typeof workerPreloadSource
     | typeof installedCliChildSource = defaultBootstrapImport,
   childProfile: "installed-cli" | "creator-cli" | "configured-plugin-build" = "installed-cli",
+  creatorMaps?: ReadonlyMap<string, SourceMapData>,
 ): BootstrapPreload {
   const runDirectory = resolve(repoPath, ".hesperia/coverage/bootstrap-builds", runId);
   const directory =
@@ -293,17 +348,31 @@ function createBootstrapPreload(
     throw new Error("Coverage bootstrap preparation does not match its known import target");
   }
 
-  const bindings = expectedSources.map((source) => {
-    const item = preparedByRelativePath.get(source);
+  const creator = childProfile === "creator-cli";
 
-    if (!item) throw new Error(`Coverage bootstrap preparation omitted ${source}`);
+  if (creator && !creatorMaps) throw new Error("Missing Creator coverage source maps");
 
-    const preparedPath = join(preparedDirectory, basename(item.path));
+  const creatorPreload =
+    creator && creatorMaps
+      ? creatorModulePreload(
+          buildCreatorCoverageModules(repoPath, directory, preparedByRelativePath, creatorMaps),
+        )
+      : "";
+  const bindings = expectedSources
+    .filter(
+      (source) => !creator || source === installedCliChildSource || source === creatorCliSources[0],
+    )
+    .map((source) => {
+      const item = preparedByRelativePath.get(source);
 
-    writeFileSync(preparedPath, item.instrumentedCode, { flag: "wx" });
+      if (!item) throw new Error(`Coverage bootstrap preparation omitted ${source}`);
 
-    return [item.path, preparedPath] as const;
-  });
+      const preparedPath = join(preparedDirectory, basename(item.path));
+
+      writeFileSync(preparedPath, item.instrumentedCode, { flag: "wx" });
+
+      return [item.path, preparedPath] as const;
+    });
   const pathsPattern = `^(?:${bindings.map(([source]) => escapeRegularExpression(source)).join("|")})$`;
   const preloadPath = join(directory, "bootstrap-preload.ts");
   const preloadSource = `
@@ -336,6 +405,7 @@ Bun.plugin({
   },
 });
 
+${creatorPreload}
 await import(pathToFileURL(${JSON.stringify(resolve(repoPath, importAfterSetup))}).href);
 `;
 
@@ -793,6 +863,7 @@ function validateWorkerManifest(
     value.populationFingerprint !== population.fingerprint ||
     !Array.isArray(value.invocations) ||
     (value.supportInvocations !== undefined && !Array.isArray(value.supportInvocations)) ||
+    !Array.isArray(value.productionProtocolFixtures) ||
     !Number.isSafeInteger(value.uncorrelatedAbortErrors) ||
     value.uncorrelatedAbortErrors !== 0 ||
     !Number.isSafeInteger(value.untrackedSpawnCount) ||
@@ -803,6 +874,7 @@ function validateWorkerManifest(
   }
 
   const seen = new Set<string>();
+  let expectedProductionExitSeen = false;
   const invocations = value.invocations.map((item) => {
     if (
       !isRecord(item) ||
@@ -852,7 +924,21 @@ function validateWorkerManifest(
       throw new Error(`Project worker cancellation is not correlated for ${item.ownerId}`);
     }
 
-    if (item.exitCode !== 0 && item.exitCode !== 1 && !item.abortErrorObserved) {
+    if (item.expectedProductionExit !== undefined) {
+      if (
+        expectedProductionExitSeen ||
+        item.expectedProductionExit !== 23 ||
+        item.exitCode !== 23 ||
+        item.preTerminationKillCount !== 0 ||
+        item.postTerminationKillCount !== 0 ||
+        item.abortErrorObserved ||
+        item.abortErrorName !== undefined
+      ) {
+        throw new Error(`Invalid production worker early-exit receipt for ${item.ownerId}`);
+      }
+
+      expectedProductionExitSeen = true;
+    } else if (item.exitCode !== 0 && item.exitCode !== 1 && !item.abortErrorObserved) {
       throw new Error(`Project worker exited unexpectedly for ${item.ownerId}: ${item.exitCode}`);
     }
 
@@ -944,10 +1030,43 @@ function validateWorkerManifest(
     throw new Error("TypeScript API support receipt does not match the selected coverage owner");
   }
 
+  const observedModes = new Set<ProductionProtocolMode>();
+  const productionProtocolFixtures = value.productionProtocolFixtures.map((item) => {
+    const mode =
+      isRecord(item) && productionProtocolModes.find((candidate) => candidate === item.mode);
+
+    if (
+      !isRecord(item) ||
+      !mode ||
+      observedModes.has(mode) ||
+      item.parentPid !== invocations[0]!.parentPid ||
+      typeof item.childPid !== "number" ||
+      !Number.isSafeInteger(item.childPid) ||
+      item.childPid <= 0 ||
+      item.childPid === item.parentPid ||
+      typeof item.exitCode !== "number" ||
+      !Number.isSafeInteger(item.exitCode) ||
+      item.terminationObserved !== true
+    ) {
+      throw new Error("Invalid production protocol fixture retirement receipt");
+    }
+
+    observedModes.add(mode);
+
+    return {
+      mode,
+      parentPid: invocations[0]!.parentPid,
+      childPid: item.childPid,
+      exitCode: item.exitCode,
+      terminationObserved: true,
+    };
+  });
+
   return {
     ...(value as unknown as WorkerInvocationManifest),
     invocations,
     supportInvocations,
+    productionProtocolFixtures,
   };
 }
 
@@ -1850,6 +1969,9 @@ async function runNativeWorkerCoverage(options: {
       ) ||
       manifest.supportInvocations?.some(
         (record) => record.parentPid !== child.pid || !record.terminationObserved,
+      ) ||
+      manifest.productionProtocolFixtures.some(
+        (record) => record.parentPid !== child.pid || !record.terminationObserved,
       )
     ) {
       throw new Error(
@@ -1861,6 +1983,22 @@ async function runNativeWorkerCoverage(options: {
 
     if (stdout.status !== "fulfilled" || stderr.status !== "fulfilled") {
       throw new Error("Native worker coverage did not complete its stdout and stderr joins");
+    }
+
+    const protocolPath = canonicalPath(resolve(repoPath, productionProtocolTestPath));
+    const protocolSelected = argv
+      .slice(3)
+      .some((path) => canonicalPath(resolve(repoPath, path)) === protocolPath);
+    const protocolFixtures = manifest.productionProtocolFixtures.length;
+    const earlyExit = manifest.invocations.some((record) => record.expectedProductionExit === 23);
+
+    if (
+      (!protocolSelected && (protocolFixtures !== 0 || earlyExit)) ||
+      (protocolSelected &&
+        exit.value === 0 &&
+        (protocolFixtures !== productionProtocolModes.length || !earlyExit))
+    ) {
+      throw new Error("Production protocol receipts do not match the selected coverage owner");
     }
 
     outcome = { result: exit.value };
@@ -2233,14 +2371,25 @@ async function main(): Promise<void> {
       let creatorCanonicalSeedCoverage = workerGraph?.canonicalSeedCoverage;
       let creatorPreparedSources: PreparedCoverageSource[];
       let creatorHelperSource = installedCliHelperSource;
+      const creatorMaps = new Map<string, SourceMapData>();
 
       if (creatorPopulation && creatorCanonicalSeedCoverage) {
         creatorPreparedSources = await Promise.all(
-          creatorCliSources.map((source) => prepareCoverageSource(source, repoPath)),
+          creatorCliSources.map((source) =>
+            prepareCoverageSource(source, repoPath, (map) => {
+              creatorMaps.set(source, map);
+            }),
+          ),
         );
         creatorHelperSource ??= await prepareCoverageSource(installedCliChildSource, repoPath);
       } else {
-        const seeded = await seedCoverageSources(expectedSources, repoPath);
+        const seeded = await seedCoverageSources(
+          expectedSources,
+          repoPath,
+          new Set(creatorCliSources),
+        );
+
+        for (const [path, map] of seeded.cookedSourceMaps ?? []) creatorMaps.set(path, map);
 
         creatorPopulation = seeded.population;
         creatorCanonicalSeedCoverage = seeded.coverage;
@@ -2288,6 +2437,7 @@ async function main(): Promise<void> {
         preparedCaptureSources,
         installedCliChildSource,
         "creator-cli",
+        creatorMaps,
       );
 
       creatorCliChildPreloadPath = creatorBootstrap.preloadPath;

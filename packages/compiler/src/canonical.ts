@@ -4643,8 +4643,8 @@ function jsxAttributeName(input: AstNode | null): string | null {
 }
 
 function cleanJsxText(raw: string): string {
-  const leading = /^[ \t]+(?=[^\r\n])/.test(raw);
-  const trailing = /[^\r\n][ \t]+$/.test(raw);
+  const leading = /^[ \t]+[^ \t\r\n]/.test(raw);
+  const trailing = /[^ \t\r\n][ \t]+$/.test(raw);
   const value = raw
     .split(/\r\n|\n|\r/)
     .map((line) => line.trim())

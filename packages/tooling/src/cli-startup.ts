@@ -912,6 +912,10 @@ function createDevelopmentWorkerMessageQueue(capacity: number): DevelopmentWorke
 
 /** @internal Private message path retained with one exact Bun development-worker child. */
 export interface DevelopmentProjectWorkerIpcV1 {
+  /** Observe the exact child and channel before requesting termination. */
+  isOpen(): boolean;
+  /** Classify a refusal minted by this channel before an actual send. */
+  isClosedSendRefusal(error: unknown): boolean;
   /** Send one structured-clone message to this exact Bun child. */
   send(message: unknown): void;
   /** Receive the next validated non-ACK transport frame from this exact channel. */
@@ -1158,10 +1162,21 @@ export async function createProjectWorkerLauncher(
         },
       ) as ReturnType<typeof spawnFixedProjectWorker>;
 
+      const isOpen = () => !channelClosed && child!.exitCode === null && child!.signalCode === null;
+      const closedSendRefusals = new WeakSet<Error>();
+
       const ipc: DevelopmentProjectWorkerIpcV1 = Object.freeze({
+        isOpen,
+        isClosedSendRefusal(error: unknown) {
+          return error instanceof Error && closedSendRefusals.has(error);
+        },
         send(message: unknown) {
-          if (channelClosed || child!.exitCode !== null || child!.signalCode !== null)
-            throw new Error("Development worker IPC channel is closed");
+          if (!isOpen()) {
+            const error = new Error("Development worker IPC channel is closed");
+
+            closedSendRefusals.add(error);
+            throw error;
+          }
 
           validateDevelopmentWorkerIpcMessage(message);
 

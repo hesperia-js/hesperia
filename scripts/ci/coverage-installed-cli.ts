@@ -43,6 +43,7 @@ interface CreatorCliAdapterInput {
   readonly args: readonly string[];
   readonly preload?: string;
   readonly env: Record<string, string | undefined>;
+  readonly stdin?: "inherit";
 }
 
 interface CreatorCaptureProfileSource {
@@ -271,11 +272,12 @@ const creatorCliSources = [
 
 export const creatorCliCaptureCounts = {
   preflight: 12,
-  // Windows runs the cancellation control under the existing independent ConPTY wrapper.
-  admitted: process.platform === "win32" ? 6 : 7,
+  admitted: 7,
 } as const;
+// The independent ConPTY wrapper contributes one admitted child from its own process.
+const creatorWrapperInvocations = process.platform === "win32" ? 1 : 0;
 const creatorParentInvocationLimit =
-  creatorCliCaptureCounts.preflight + creatorCliCaptureCounts.admitted;
+  creatorCliCaptureCounts.preflight + creatorCliCaptureCounts.admitted - creatorWrapperInvocations;
 let creatorParentInvocationCount = 0;
 const configuredPluginBuildChildMarker = "HESPERIA_COVERAGE_CONFIGURED_PLUGIN_BUILD_CHILD";
 const configuredPluginBuildChildConfig = "HESPERIA_COVERAGE_CONFIGURED_PLUGIN_BUILD_CONFIG";
@@ -1217,6 +1219,14 @@ function validateCreatorChildReceipt(
   }
 }
 
+export function creatorCliStdio(input: Pick<CreatorCliAdapterInput, "stdin">) {
+  return {
+    ...(input.stdin === "inherit" ? { stdin: input.stdin } : {}),
+    stdout: "pipe",
+    stderr: "pipe",
+  } as const;
+}
+
 export async function runCreatorCli(input: CreatorCliAdapterInput): Promise<{
   readonly exitCode: number;
   readonly stdout: string;
@@ -1308,8 +1318,7 @@ export async function runCreatorCli(input: CreatorCliAdapterInput): Promise<{
     const child = Bun.spawn(spawnArgs, {
       cwd: expectedCwd,
       env: childEnvironment,
-      stdout: "pipe",
-      stderr: "pipe",
+      ...creatorCliStdio(input),
     });
     const streamsPromise = Promise.allSettled([
       new Response(child.stdout).text(),
