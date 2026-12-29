@@ -17,7 +17,11 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseSync } from "oxc-parser";
-import { buildCoverageWorkerGraph, elysiaWorkerCoveragePackages } from "./coverage-worker-build.ts";
+import {
+  buildCoverageWorkerGraph,
+  buildCreatorCoverageModules,
+  elysiaWorkerCoveragePackages,
+} from "./coverage-worker-build.ts";
 import {
   bindCoverageOwnerRun,
   classifyProjectWorkerOwnerSelection,
@@ -41,6 +45,7 @@ import {
   type CoverageFile,
   type CoveragePopulation,
   type PreparedCoverageSource,
+  type SourceMapData,
 } from "./coverage-collector.ts";
 
 const repoPath = resolve(import.meta.dir, "../..");
@@ -239,6 +244,46 @@ function escapeRegularExpression(value: string): string {
     .join("");
 }
 
+function creatorModulePreload(modules: ReturnType<typeof buildCreatorCoverageModules>): string {
+  const filter = `^(?:${modules.map(({ stock }) => escapeRegularExpression(stock)).join("|")})$`;
+
+  return `
+import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
+const keyOf = path => process.platform === "win32" ? resolve(path).toLowerCase() : resolve(path);
+const modules = new Map(${JSON.stringify(modules)}.map(m => [keyOf(m.stock), m]));
+const checked = (path, hash) => {
+  const bytes = readFileSync(path);
+  if (keyOf(realpathSync(path)) !== keyOf(path) || createHash("sha256").update(bytes).digest("hex") !== hash)
+    throw new Error("Creator coverage module identity changed: " + path);
+  return bytes.toString("utf8");
+};
+const loaded = new Set();
+let profile;
+Bun.plugin({
+  name: "hesperia-creator-emitted-coverage",
+  setup(build) {
+    build.onLoad({ filter: new RegExp(${JSON.stringify(filter)}, process.platform === "win32" ? "iu" : "u") }, ({ path }) => {
+      const key = keyOf(path);
+      const item = modules.get(key);
+      if (!item || loaded.has(key)) throw new Error("Unknown or duplicate Creator module: " + path);
+      loaded.add(key);
+      const stock = checked(path, item.stockHash);
+      checked(path + ".map", item.stockMapHash);
+      if (!item.measured) {
+        if (profile) throw new Error("Multiple Creator command targets");
+        profile = item.profile;
+        return { loader: "js", contents: stock };
+      }
+      if (item.profile !== profile) throw new Error("Creator coverage module outside selected profile: " + path);
+      checked(item.measured + ".map", item.measuredMapHash);
+      return { loader: "js", contents: checked(item.measured, item.measuredHash) };
+    });
+  },
+});
+`;
+}
+
 function createBootstrapPreload(
   runId: string,
   preparedSources: readonly PreparedCoverageSource[],
@@ -247,6 +292,7 @@ function createBootstrapPreload(
     | typeof workerPreloadSource
     | typeof installedCliChildSource = defaultBootstrapImport,
   childProfile: "installed-cli" | "creator-cli" | "configured-plugin-build" = "installed-cli",
+  creatorMaps?: ReadonlyMap<string, SourceMapData>,
 ): BootstrapPreload {
   const runDirectory = resolve(repoPath, ".hesperia/coverage/bootstrap-builds", runId);
   const directory =
@@ -293,17 +339,31 @@ function createBootstrapPreload(
     throw new Error("Coverage bootstrap preparation does not match its known import target");
   }
 
-  const bindings = expectedSources.map((source) => {
-    const item = preparedByRelativePath.get(source);
+  const creator = childProfile === "creator-cli";
 
-    if (!item) throw new Error(`Coverage bootstrap preparation omitted ${source}`);
+  if (creator && !creatorMaps) throw new Error("Missing Creator coverage source maps");
 
-    const preparedPath = join(preparedDirectory, basename(item.path));
+  const creatorPreload =
+    creator && creatorMaps
+      ? creatorModulePreload(
+          buildCreatorCoverageModules(repoPath, directory, preparedByRelativePath, creatorMaps),
+        )
+      : "";
+  const bindings = expectedSources
+    .filter(
+      (source) => !creator || source === installedCliChildSource || source === creatorCliSources[0],
+    )
+    .map((source) => {
+      const item = preparedByRelativePath.get(source);
 
-    writeFileSync(preparedPath, item.instrumentedCode, { flag: "wx" });
+      if (!item) throw new Error(`Coverage bootstrap preparation omitted ${source}`);
 
-    return [item.path, preparedPath] as const;
-  });
+      const preparedPath = join(preparedDirectory, basename(item.path));
+
+      writeFileSync(preparedPath, item.instrumentedCode, { flag: "wx" });
+
+      return [item.path, preparedPath] as const;
+    });
   const pathsPattern = `^(?:${bindings.map(([source]) => escapeRegularExpression(source)).join("|")})$`;
   const preloadPath = join(directory, "bootstrap-preload.ts");
   const preloadSource = `
@@ -336,6 +396,7 @@ Bun.plugin({
   },
 });
 
+${creatorPreload}
 await import(pathToFileURL(${JSON.stringify(resolve(repoPath, importAfterSetup))}).href);
 `;
 
@@ -2233,14 +2294,25 @@ async function main(): Promise<void> {
       let creatorCanonicalSeedCoverage = workerGraph?.canonicalSeedCoverage;
       let creatorPreparedSources: PreparedCoverageSource[];
       let creatorHelperSource = installedCliHelperSource;
+      const creatorMaps = new Map<string, SourceMapData>();
 
       if (creatorPopulation && creatorCanonicalSeedCoverage) {
         creatorPreparedSources = await Promise.all(
-          creatorCliSources.map((source) => prepareCoverageSource(source, repoPath)),
+          creatorCliSources.map((source) =>
+            prepareCoverageSource(source, repoPath, (map) => {
+              creatorMaps.set(source, map);
+            }),
+          ),
         );
         creatorHelperSource ??= await prepareCoverageSource(installedCliChildSource, repoPath);
       } else {
-        const seeded = await seedCoverageSources(expectedSources, repoPath);
+        const seeded = await seedCoverageSources(
+          expectedSources,
+          repoPath,
+          new Set(creatorCliSources),
+        );
+
+        for (const [path, map] of seeded.cookedSourceMaps ?? []) creatorMaps.set(path, map);
 
         creatorPopulation = seeded.population;
         creatorCanonicalSeedCoverage = seeded.coverage;
@@ -2288,6 +2360,7 @@ async function main(): Promise<void> {
         preparedCaptureSources,
         installedCliChildSource,
         "creator-cli",
+        creatorMaps,
       );
 
       creatorCliChildPreloadPath = creatorBootstrap.preloadPath;

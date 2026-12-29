@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   copyFileSync,
   existsSync,
@@ -328,6 +329,201 @@ function composeCoverageRuntimeMap(
   }
 
   return composed;
+}
+
+interface CreatorModule {
+  readonly profile: "production" | "development";
+  readonly stock: string;
+  readonly stockHash: string;
+  readonly stockMapHash: string;
+  readonly measured?: string;
+  readonly measuredHash?: string;
+  readonly measuredMapHash?: string;
+}
+
+export function buildCreatorCoverageModules(
+  root: string,
+  directory: string,
+  prepared: ReadonlyMap<string, PreparedCoverageSource>,
+  cookedMaps: ReadonlyMap<string, SourceMapData>,
+): CreatorModule[] {
+  const packageRoot = join(root, "packages/create-hesperia");
+  const source = join(packageRoot, "src");
+  const dist = join(packageRoot, "dist");
+  const input = join(directory, "input");
+  const output = join(directory, "emit");
+  const projected = join(directory, "profiles");
+  const names = ["creator", "templates/elysia", "templates/frontend"];
+  const sources = names.map((name) => {
+    const item = prepared.get("packages/create-hesperia/src/" + name + ".ts");
+    const path = join(source, name + ".ts");
+    const authored = readFileSync(path, "utf8");
+
+    if (!item || item.path !== path || item.sourceMap.sourcesContent?.[0] !== authored) {
+      throw new Error("Creator coverage source differs from the prepared input: " + path);
+    }
+
+    return { name, item, authored };
+  });
+  const files: string[] = [];
+
+  for (const kind of ["stock", "measured"]) {
+    const stage = join(input, kind);
+
+    mkdirSync(join(stage, "templates"), { recursive: true });
+    copyFileSync(join(source, "installer.ts"), join(stage, "installer.ts"));
+
+    for (const { name, item, authored } of sources) {
+      const path = join(stage, name + ".ts");
+
+      writeFileSync(path, kind === "stock" ? authored : item.instrumentedCode, { flag: "wx" });
+      files.push(path);
+    }
+  }
+
+  const config = join(directory, "tsconfig.creator.json");
+
+  writeFileSync(
+    config,
+    JSON.stringify({
+      extends: join(packageRoot, "tsconfig.build.json"),
+      files,
+      include: [],
+      compilerOptions: {
+        rootDir: input,
+        outDir: output,
+        paths: { "#hesperia-package-resources": [join(dist, "package-resources.d.ts")] },
+        sourceMap: true,
+        inlineSources: true,
+      },
+    }),
+    { flag: "wx" },
+  );
+
+  const build = spawnSync(
+    process.execPath,
+    [
+      "--no-install",
+      "run",
+      join(root, "node_modules/typescript/bin/tsc"),
+      "-p",
+      config,
+      "--pretty",
+      "false",
+    ],
+    { cwd: root, stdio: "inherit", env: coverageCompilerEnvironment() },
+  );
+
+  if (build.error) throw build.error;
+  if (build.status !== 0) throw new Error("Creator coverage TypeScript emit failed");
+
+  const modules: CreatorModule[] = [];
+  const profiles = ["production", "development"] as const;
+  const hash = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
+  const bind = (profile: CreatorModule["profile"], stock: string) => {
+    for (const path of [stock, stock + ".map"]) {
+      if (canonicalPath(realpathSync(path)) !== canonicalPath(path)) {
+        throw new Error("Unexpected Creator module target: " + path);
+      }
+    }
+
+    return { profile, stock, stockHash: hash(stock), stockMapHash: hash(stock + ".map") };
+  };
+
+  for (const profile of profiles) {
+    const main = join(dist, profile === "development" ? "development" : "", "cli-main.js");
+
+    modules.push(bind(profile, main));
+  }
+
+  for (const { name, item, authored } of sources) {
+    const relativePath = name + ".js";
+    const authoredUrl = pathToFileURL(item.path).href;
+    const project = (kind: "stock" | "measured") => {
+      const originalPath = join(output, kind, relativePath);
+      const expectedPath = join(input, kind, name + ".ts");
+      const bytes = readFileSync(originalPath);
+      const map = readPairedRuntimeMap(originalPath, bytes.toString("utf8"));
+      const trace = new TraceMap(map, pathToFileURL(originalPath + ".map").href);
+      const expected = kind === "stock" ? authored : item.instrumentedCode;
+
+      if (
+        canonicalPath(fileURLToPath(trace.resolvedSources[0]!)) !== canonicalPath(expectedPath) ||
+        trace.sourcesContent?.[0] !== expected ||
+        readFileSync(expectedPath, "utf8") !== expected
+      ) {
+        throw new Error("Creator emit lost its TypeScript input: " + originalPath);
+      }
+
+      const sourceMap =
+        kind === "stock"
+          ? { ...map, sources: [authoredUrl], sourceRoot: undefined }
+          : composeCoverageRuntimeMap(
+              item,
+              map,
+              cookedMaps.get(item.relativePath),
+              pathToFileURL(expectedPath).href,
+              authoredUrl,
+              authored,
+              originalPath,
+            );
+
+      return projectProfileJavaScript({
+        packageName: "create-hesperia",
+        relativePath,
+        originalPath,
+        outputRoot: kind === "stock" ? dist : projected,
+        normalJavaScriptBytes: bytes,
+        sourceMap: { ...sourceMap, file: basename(originalPath) },
+      });
+    };
+    const original = project("stock");
+    const measured = project("measured");
+
+    for (const profile of profiles) {
+      const expected = original[profile];
+      const preparedOutput = measured[profile];
+
+      if (!expected || !preparedOutput) throw new Error("Missing Creator output profile");
+
+      const path = join(dist, profile === "production" ? "" : "development", relativePath);
+      const target = join(projected, relative(dist, path));
+      const code = readFileSync(path, "utf8");
+      const map = readPairedRuntimeMap(path, code);
+      const measuredTrace = new TraceMap(preparedOutput.map, pathToFileURL(target + ".map").href);
+
+      if (
+        expected.path !== path ||
+        preparedOutput.path !== target ||
+        code !== expected.code ||
+        map.mappings !== expected.map.mappings ||
+        JSON.stringify(map.names) !== JSON.stringify(expected.map.names) ||
+        new TraceMap(map, pathToFileURL(path + ".map").href).resolvedSources[0] !== authoredUrl ||
+        map.sourcesContent?.[0] !== authored ||
+        measuredTrace.resolvedSources.length !== 1 ||
+        measuredTrace.resolvedSources[0] !== authoredUrl ||
+        measuredTrace.sourcesContent?.[0] !== authored ||
+        moduleSpecifierGraph(path, code, true) !==
+          moduleSpecifierGraph(target, preparedOutput.code, true)
+      ) {
+        throw new Error(
+          "Creator coverage output differs from stock provenance or dependencies: " + path,
+        );
+      }
+
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, preparedOutput.code, { flag: "wx" });
+      writeFileSync(target + ".map", JSON.stringify(preparedOutput.map), { flag: "wx" });
+      modules.push({
+        ...bind(profile, path),
+        measured: target,
+        measuredHash: hash(target),
+        measuredMapHash: hash(target + ".map"),
+      });
+    }
+  }
+
+  return modules;
 }
 
 function stageStockCoverageProfiles(options: {
