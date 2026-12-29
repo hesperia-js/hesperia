@@ -1,9 +1,42 @@
 import type { Cache, InMemoryCache, OperationVariables, TypedDocumentNode } from "@apollo/client";
 import type { NativeQueryObservation } from "hesperia/runtime";
 
-import { observeConfirmations, type CacheNotice } from "./confirmed-fields.ts";
+import {
+  observeConfirmations,
+  type CacheNotice,
+  type QueryConfirmation,
+} from "./confirmed-fields.ts";
+
+interface DisplayReader {
+  readonly cache: InMemoryCache;
+  readonly input: unknown;
+  readonly refresh: () => void;
+}
+
+const displays = new WeakMap<object, Set<DisplayReader>>();
+
+export function prepareConfirmedDisplay(
+  cache: InMemoryCache,
+  confirmation: QueryConfirmation,
+): void {
+  const readers = displays.get(confirmation.representation);
+
+  if (!readers) return;
+
+  const cohort = [...readers];
+
+  for (const reader of cohort) {
+    if (
+      reader.cache === cache &&
+      Object.is(reader.input, confirmation.input) &&
+      readers.has(reader)
+    )
+      reader.refresh();
+  }
+}
 
 interface CacheObservationOwner {
+  readonly prepareDisplay: boolean;
   readonly stopped: () => boolean;
   readonly terminations: Set<() => void>;
 }
@@ -118,30 +151,60 @@ export function createCacheObservation<TData, TVariables extends OperationVariab
         throw cause;
       }
     },
-    watchSamples: (variables, receiver) =>
-      watch(variables, true, {
-        notify: (event) =>
-          receiver.notify((check) => {
-            check();
-            if (owner.stopped()) throw new Error("The GraphQL client has been stopped");
-            const visible = map(event);
+    watchSamples(variables, receiver) {
+      const deliver = (read: () => Cache.DiffResult<TData>) =>
+        receiver.notify((check) => {
+          check();
+          if (owner.stopped()) throw new Error("The GraphQL client has been stopped");
+          const visible = map(read());
 
-            check();
-            return Object.freeze({
-              visible,
-              readBase(assertCurrent: () => void) {
-                assertCurrent();
-                if (owner.stopped()) throw new Error("The GraphQL client has been stopped");
-                const base = map(
-                  cache.diff<TData>({ query: document, variables, optimistic: false }),
-                );
+          check();
+          return Object.freeze({
+            visible,
+            readBase(assertCurrent: () => void) {
+              assertCurrent();
+              if (owner.stopped()) throw new Error("The GraphQL client has been stopped");
+              const base = map(
+                cache.diff<TData>({ query: document, variables, optimistic: false }),
+              );
 
-                assertCurrent();
-                return base;
-              },
-            });
-          }),
-        terminate: (cause) => receiver.terminate(cause),
-      }),
+              assertCurrent();
+              return base;
+            },
+          });
+        });
+      let active = true;
+      const reader: DisplayReader = {
+        cache,
+        input: variables,
+        refresh() {
+          if (!active || owner.stopped()) return;
+          deliver(() => cache.diff<TData>({ query: document, variables, optimistic: true }));
+        },
+      };
+      const release = () => {
+        active = false;
+        displays.get(representation)?.delete(reader);
+      };
+      const detach = watch(variables, true, {
+        notify: (event) => deliver(() => event),
+        terminate(cause) {
+          release();
+          receiver.terminate(cause);
+        },
+      });
+
+      if (active && owner.prepareDisplay) {
+        let readers = displays.get(representation);
+
+        if (!readers) displays.set(representation, (readers = new Set()));
+        readers.add(reader);
+      }
+
+      return () => {
+        release();
+        detach();
+      };
+    },
   };
 }

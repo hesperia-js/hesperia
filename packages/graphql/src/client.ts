@@ -670,6 +670,7 @@ export function createGraphQLClient(
     if (cache !== undefined) {
       const representation = Object.freeze({ document, context });
       const observation = createCacheObservation(cache, document, native, representation, {
+        prepareDisplay: validation === undefined,
         stopped: () => stopped,
         terminations,
       });
