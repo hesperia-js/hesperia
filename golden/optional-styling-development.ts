@@ -2,20 +2,60 @@ import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
+const traceEnabled =
+  process.env.HESPERIA_GOLDEN_OWNER_PIPE === "1" &&
+  (process.env.HESPERIA_GOLDEN_STARTUP_TRACE === "1" ||
+    (process.env.HESPERIA_GOLDEN_STARTUP_TRACE === undefined &&
+      process.env.GITHUB_ACTIONS === "true" &&
+      Boolean(process.env.GOLDEN_PROJECT)));
+const traceOrigin = traceEnabled ? performance.now() : undefined;
+let traceCount = 0;
+
+function trace(phase: string, event: "begin" | "complete" | "failed" | "interrupted"): void {
+  if (traceOrigin === undefined || traceCount >= 16) return;
+
+  traceCount++;
+
+  try {
+    console.error(
+      `[hesperia-golden-development-trace] ${JSON.stringify({
+        pid: process.pid,
+        sequence: traceCount,
+        elapsedMs: Math.round(performance.now() - traceOrigin),
+        phase,
+        event,
+      })}`,
+    );
+  } catch {
+    // Preserve the original setup or retirement result.
+  }
+}
+
 const shutdown = Promise.withResolvers<void>();
 let stopping = false;
 
-function stop() {
+function stop(cause: "owner-eof" | "sigint" | "sigterm"): void {
+  if (stopping) return;
   stopping = true;
+  trace(cause, "begin");
   shutdown.resolve();
 }
 
-process.stdin.once("end", stop);
+function onInterrupt(): void {
+  stop("sigint");
+}
+
+function onTerminate(): void {
+  stop("sigterm");
+}
+
+process.stdin.once("end", () => stop("owner-eof"));
 process.stdin.resume();
-process.on("SIGINT", stop);
-process.on("SIGTERM", stop);
+process.on("SIGINT", onInterrupt);
+process.on("SIGTERM", onTerminate);
 
 try {
+  trace("module-import", "begin");
   const entry = resolve(import.meta.dir, "../packages/tooling/dist/development/server.js");
   const { devProject }: typeof import("../packages/tooling/dist/server.js") = await import(
     pathToFileURL(entry).href
@@ -23,8 +63,13 @@ try {
 
   const { ProjectError } = await import("@hesperia/tooling/project-service");
 
+  trace("module-import", "complete");
+
   if (!stopping) {
     const root = resolve(import.meta.dir, "fixtures/optional-styling");
+
+    trace("dev-project", "begin");
+
     const listener = await devProject(root, { port: 0 }).catch((cause: unknown) => {
       if (cause instanceof ProjectError && process.env.HESPERIA_GOLDEN_OWNER_PIPE === "1") {
         try {
@@ -44,8 +89,11 @@ try {
         }
       }
 
+      trace("dev-project", "failed");
       throw cause;
     });
+
+    trace("dev-project", "complete");
 
     try {
       const { url } = listener;
@@ -56,13 +104,23 @@ try {
       if (!stopping) console.log(`listening ${process.pid} ${url.port}`);
       await shutdown.promise;
     } finally {
-      await listener.close();
+      let closed = false;
+
+      trace("listener-close", "begin");
+
+      try {
+        await listener.close();
+        closed = true;
+      } finally {
+        trace("listener-close", closed ? "complete" : "failed");
+      }
     }
   }
 
   console.log(`closed ${process.pid}`);
+  trace("closed-marker", "complete");
 } finally {
-  process.off("SIGINT", stop);
-  process.off("SIGTERM", stop);
+  process.off("SIGINT", onInterrupt);
+  process.off("SIGTERM", onTerminate);
   process.stdin.destroy();
 }
