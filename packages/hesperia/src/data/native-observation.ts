@@ -47,6 +47,8 @@ export type MappedObservation =
       readonly value: unknown;
       /** Paths explicitly confirmed in this result. Omit for ordinary cache changes. */
       readonly confirmedPaths?: readonly (readonly string[])[];
+      /** An intervening edit may replace this active request's value while the request settles. */
+      readonly supersedesExecution?: object;
     }
   | {
       readonly kind: "incomplete";

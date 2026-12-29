@@ -6187,6 +6187,11 @@ test.each([
   "supplied",
   "copied",
   "first complete",
+  "intervening edit",
+  "modified entity",
+  "unrelated edit",
+  "uncached unrelated edit",
+  "uncached intervening edit",
   "overlap",
   "equivalent",
   "omitted",
@@ -6253,6 +6258,11 @@ test.each([
     `) as TypedDocumentNode<Write, Input>;
     const fixture = await startFixture();
     const custom = mode === "custom list";
+    const unrelatedEdit = mode === "unrelated edit" || mode === "uncached unrelated edit";
+    const otherQuery = parse("query Unrelated { otherRevision }") as TypedDocumentNode<
+      { otherRevision: number },
+      EmptyVariables
+    >;
     const cache = new GraphQLNativeOptimismCache(
       custom
         ? {
@@ -6276,11 +6286,23 @@ test.each([
               },
             },
           }
-        : undefined,
+        : mode === "uncached unrelated edit" || mode === "uncached intervening edit"
+          ? { resultCaching: false }
+          : undefined,
+    );
+    const edit =
+      mode === "intervening edit" ||
+      mode === "uncached intervening edit" ||
+      mode === "modified entity" ||
+      unrelatedEdit;
+    const http = new HttpLink({ uri: fixture.graphqlUrl });
+    const replies: ApolloLink.Result[] = [];
+    const capture = new ApolloLink((operation, forward) =>
+      forward(operation).pipe(tap((result) => replies.push(result))),
     );
     const client = createGraphQLClient({
-      link: new HttpLink({ uri: fixture.graphqlUrl }),
-      nativeCache: { cache },
+      link: edit ? ApolloLink.from([capture, http]) : http,
+      nativeCache: edit ? { cache, fetchPolicy: "network-only" } : { cache },
     });
     const responses: unknown[] = [];
     const transforms: string[] = [];
@@ -6313,6 +6335,19 @@ test.each([
     clients.push(client, actualClient);
 
     const variables = { gateId: "refresh-" + mode };
+    let onCache: (() => void) | undefined;
+
+    if (edit) {
+      subscriptions.push(
+        cache.watch<Read, typeof variables>({
+          query,
+          variables,
+          optimistic: true,
+          callback: () => onCache?.(),
+        }),
+      );
+    }
+
     const anonymous = mode === "no entity";
     const omitted = mode === "omitted" || anonymous;
     const split = mode === "split aliases";
@@ -6379,7 +6414,7 @@ test.each([
       ...(mode === "equivalent" ? { equals: sameResult } : {}),
     });
     const partial = mode === "partial" || mode === "list overlap";
-    const overlap = mode === "overlap" || mode === "equivalent" || omitted || partial;
+    const overlap = edit || mode === "overlap" || mode === "equivalent" || omitted || partial;
     const siblingInput = { id: "revision-overlap", supply: false };
     const predict = (current: Read, change: Input): Read => ({
       ...current,
@@ -6736,8 +6771,68 @@ test.each([
         expect(done).toBe(false);
         await controlRequest(fixture, "release?gate=" + siblingInput.id, "POST");
         await waitForGate(fixture, siblingInput.id, "lateCompletion");
+
+        const samples: { source: string; revisions: (number | undefined)[] }[] = [];
+        const sample = (source: string) => {
+          samples.push({
+            source,
+            revisions: [
+              raw.value.get()?.data?.state.revision,
+              view.value()?.data?.state.revision,
+              display()?.revision,
+            ],
+          });
+        };
+        let editAt = -1;
+
+        if (edit) {
+          onCache = () => sample("cache");
+
+          subscriptions.push(
+            subscribe(raw.value, (value) => {
+              if (value?.data?.state.revision !== 2 || editAt >= 0) {
+                if (editAt >= 0) sample("store");
+
+                return;
+              }
+
+              editAt = samples.length;
+
+              sample("refresh");
+
+              const data = cache.readQuery({ query, variables, optimistic: false });
+
+              if (!data) throw new Error("Expected the refreshed Apollo base");
+
+              if (mode === "modified entity") {
+                const changed = cache.modify({
+                  id: entity,
+                  fields: { revision: () => 102 },
+                });
+
+                if (!changed) throw new Error("Expected the normalized revision to change");
+              } else if (unrelatedEdit) {
+                cache.writeQuery({
+                  query: otherQuery,
+                  data: { otherRevision: 102 },
+                });
+              } else {
+                cache.writeQuery({
+                  query,
+                  variables,
+                  data: { ...data, state: { ...data.state, revision: 102 } },
+                });
+              }
+
+              sample("returned");
+            }),
+          );
+        }
+
         complete.resolve();
         await waitForGate(fixture, variables.gateId, "started", 2);
+        const ready = edit ? view.ready : undefined;
+
         await controlRequest(fixture, "release?gate=" + variables.gateId, "POST");
 
         for (const outcome of await bounded(settled))
@@ -6754,6 +6849,48 @@ test.each([
 
         expect(server.writes).toContain(input.id);
         expect(server.revision).toBeGreaterThan(0);
+
+        if (edit) {
+          const revision = unrelatedEdit ? 2 : 102;
+          const latest = { ...refreshed, revision };
+
+          expect(server.revision).toBe(2);
+          expect(replies).toHaveLength(2);
+          expect(replies[1]).toMatchObject({
+            data: { state: refreshed },
+            extensions: { fixture: { instanceId: fixture.instanceId } },
+          });
+          expect(editAt).toBeGreaterThanOrEqual(0);
+          expect(samples[editAt]).toStrictEqual({ source: "refresh", revisions: [2, 2, 2] });
+
+          const after = samples.slice(editAt + 1);
+
+          expect(after.some(({ source }) => source === "returned")).toBe(true);
+          expect(after.some(({ source }) => source === "store")).toBe(true);
+
+          if (!unrelatedEdit) expect(after[0]?.source).toBe("cache");
+
+          for (const { revisions } of after)
+            expect(revisions).toStrictEqual([revision, revision, revision]);
+
+          if (!ready) throw new Error("Expected the pending Query readiness");
+
+          expect((await bounded(ready))?.data?.state).toStrictEqual(latest);
+          expect(display()).toStrictEqual(latest);
+          expect(committedState()).toStrictEqual(latest);
+          expect(raw.value.get()?.data?.state).toStrictEqual(latest);
+          expect(view.value()?.data?.state).toStrictEqual(latest);
+
+          if (unrelatedEdit) {
+            expect(cache.readQuery({ query: otherQuery })).toStrictEqual({ otherRevision: 102 });
+            expect(currentCommit().extensions).toStrictEqual({
+              fixture: { instanceId: fixture.instanceId },
+            });
+          }
+
+          return;
+        }
+
         expect((await bounded(view.ready))?.data?.state).toStrictEqual(refreshed);
         expect(committedState()).toStrictEqual(refreshed);
         expect(raw.value.get()?.data?.state).toStrictEqual(refreshed);
