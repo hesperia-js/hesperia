@@ -3082,15 +3082,20 @@ test("mutable default page aliases do not prove static loader inputs", async () 
     expect(stableModule?.diagnostics.filter((item) => item.severity === "error")).toStrictEqual([]);
     expect(mutableModule?.diagnostics.some((item) => item.severity === "error")).toBe(true);
 
-    await expect(
-      analyzeCheckedStaticPageDimensions(session, stablePageFilename),
-    ).resolves.toMatchObject({ kind: "proved", routeId: stablePattern, parameters: ["id"] });
-    await expect(
-      analyzeCheckedStaticPageDimensions(session, listedPageFilename),
-    ).resolves.toMatchObject({ kind: "proved", routeId: listedPattern, parameters: ["id"] });
+    const stable = await analyzeCheckedStaticPageDimensions(session, stablePageFilename);
+
+    expect(stable).toMatchObject({ kind: "proved", routeId: stablePattern, parameters: ["id"] });
+
+    const listed = await analyzeCheckedStaticPageDimensions(session, listedPageFilename);
+
+    expect(listed).toMatchObject({ kind: "proved", routeId: listedPattern, parameters: ["id"] });
   } finally {
     await session.dispose();
   }
+
+  const disposed = await analyzeCheckedStaticPageDimensions(session, stablePageFilename);
+
+  expect(disposed.kind).toBe("unproved");
 });
 test("checking respects project aliases, ambient declarations and strictness options", async () => {
   const result = await checkProjectModules(
