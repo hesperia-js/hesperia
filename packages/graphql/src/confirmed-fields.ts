@@ -18,6 +18,7 @@ export interface QueryConfirmation {
 
 export interface CacheNotice<T> {
   readonly diff: Cache.DiffResult<T>;
+  readonly supersedesExecution?: object;
   readonly supplied: readonly Path[];
 }
 

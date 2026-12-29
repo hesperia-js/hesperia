@@ -30,6 +30,7 @@ import type { GraphQLResult } from "./types.ts";
 import type { GraphQLProgress } from "./types.ts";
 import { executeIncrementalQuery } from "./incremental.ts";
 import { createCacheObservation } from "./native-observation.ts";
+import { trackRefresh } from "./query-publication.ts";
 import {
   nativeOptimismKey,
   registerGraphQLAdapterMutation,
@@ -445,6 +446,7 @@ export function createGraphQLClient(
     abortSignal: AbortSignal,
     policy: ErrorPolicy,
     reportProgress?: (value: GraphQLProgress<TData>) => void,
+    refresh?: { readonly representation: object; readonly execution: object },
   ): Promise<GraphQLResult<TData>> {
     if (stopped) throw new Error("The GraphQL client has been stopped");
 
@@ -457,6 +459,17 @@ export function createGraphQLClient(
       queryDeduplication: false,
       fetchOptions: { ...context.fetchOptions, signal: abortSignal },
     };
+
+    const release =
+      refresh && cache && nativeQueryFetchPolicy !== "no-cache" && !incrementalEnabled
+        ? trackRefresh(cache, {
+            ...refresh,
+            document,
+            input: variables,
+            signal: abortSignal,
+            capture,
+          })
+        : undefined;
 
     try {
       if (kind === "query" && incrementalEnabled) {
@@ -574,6 +587,7 @@ export function createGraphQLClient(
 
       throw cause;
     } finally {
+      release?.();
       capture.dispose();
     }
   }
@@ -660,15 +674,23 @@ export function createGraphQLClient(
       }
     }
 
+    const representation = Object.freeze({ document, context });
     const result = createQuery<TVariables, GraphQLResult<TData>, TKey, GraphQLProgress<TData>>({
       ...nativeDefinition,
       ...(cache === undefined ? {} : { key: nativeOptimismKey(nativeDefinition.key) }),
-      fetch: (variables: TVariables, { abortSignal, reportProgress }) =>
-        request("query", document, variables, abortSignal, policy, reportProgress),
+      fetch: (variables: TVariables, { abortSignal, reportProgress, execution }) =>
+        request(
+          "query",
+          document,
+          variables,
+          abortSignal,
+          policy,
+          reportProgress,
+          execution && validation === undefined ? { representation, execution } : undefined,
+        ),
     });
 
     if (cache !== undefined) {
-      const representation = Object.freeze({ document, context });
       const observation = createCacheObservation(cache, document, native, representation, {
         prepareDisplay: validation === undefined,
         stopped: () => stopped,

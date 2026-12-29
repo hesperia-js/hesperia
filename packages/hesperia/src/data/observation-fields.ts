@@ -19,7 +19,7 @@ function observedFields(value: unknown): Record<string, PropertyDescriptor> | un
   return fields;
 }
 
-function sameObservedField(a: unknown, b: unknown, path: Set<object>): boolean {
+export function sameObservedField(a: unknown, b: unknown, path = new Set<object>()): boolean {
   if (Object.is(a, b)) return true;
 
   if (!a || !b || typeof a !== "object" || typeof b !== "object" || path.has(a)) return false;

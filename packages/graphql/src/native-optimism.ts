@@ -25,7 +25,8 @@ import {
   type IgnoreModifier,
 } from "@apollo/client/cache";
 import type { DeepPartial } from "@apollo/client/utilities";
-import { prepareConfirmedDisplay } from "./native-observation.ts";
+import { prepareConfirmedDisplay, prepareRefresh } from "./native-observation.ts";
+import { matchRefresh, type QueryRefresh } from "./query-publication.ts";
 import type { GraphQLResult } from "./types.ts";
 import { affects, createGraph, createMutation, queryStoreLifetime } from "aeolia";
 import { predictionEditReceipt, prepareMutationPrediction } from "aeolia/contract";
@@ -165,6 +166,7 @@ interface ReplaySlot {
 }
 
 interface ConfirmationBatch {
+  refresh?: QueryRefresh;
   write?: Pick<Cache.WriteOptions<unknown, OperationVariables>, "query" | "variables" | "result">;
   ambiguous?: boolean;
   writing?: boolean;
@@ -187,6 +189,7 @@ type IncrementalDiff = Record<
 >;
 
 interface LayerPopulation {
+  publishing?: QueryRefresh;
   next?: LayerReceipt;
   recording?: { readonly update: object; readonly id: string; readonly receipt: LayerReceipt };
   updateDepth: number;
@@ -452,6 +455,20 @@ export class GraphQLNativeOptimismCache extends InMemoryCache {
   ) {
     const population = layerPopulations.get(this);
     const batch = population?.batch;
+
+    if (
+      batch &&
+      population?.updateDepth === 1 &&
+      !population.removing &&
+      options.dataId === "ROOT_QUERY"
+    ) {
+      const result = super.write(options);
+      const refresh = matchRefresh(this, options);
+
+      if (refresh) batch.refresh = refresh;
+
+      return result;
+    }
 
     if (
       !batch?.root ||
@@ -781,6 +798,11 @@ export class GraphQLNativeOptimismCache extends InMemoryCache {
 
     const batch = population.batch;
 
+    // A Store subscriber can edit a normalized entity before the network
+    // write reaches Apollo's first watch. Read that edit before notifying.
+    if (population.publishing && !population.updateDepth)
+      prepareRefresh(this, population.publishing, true);
+
     if (batch?.ready && !population.updateDepth) {
       batch.ready = false;
       const before = batch.beforeBroadcast;
@@ -795,6 +817,20 @@ export class GraphQLNativeOptimismCache extends InMemoryCache {
         delete batch.write;
         delete batch.directFields;
         delete batch.confirmation;
+
+        if (batch.refresh && !confirmed && !batch.ambiguous && !population.publishing) {
+          const refresh = batch.refresh;
+
+          delete batch.refresh;
+
+          try {
+            batchSignals(() => {
+              if (prepareRefresh(this, refresh)) population.publishing = refresh;
+            });
+          } finally {
+            delete population.publishing;
+          }
+        }
 
         return broadcastConfirmation(this, confirmed, () => super.broadcastWatches(options));
       };

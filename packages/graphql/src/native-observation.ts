@@ -6,6 +6,30 @@ import {
   type CacheNotice,
   type QueryConfirmation,
 } from "./confirmed-fields.ts";
+import type { QueryRefresh } from "./query-publication.ts";
+
+interface BaseReader {
+  readonly input: unknown;
+  readonly publish: (refresh: QueryRefresh, correction: boolean) => boolean;
+}
+
+const bases = new WeakMap<object, Set<BaseReader>>();
+
+export function prepareRefresh(cache: InMemoryCache, refresh: QueryRefresh, correction = false) {
+  const entries = bases.get(refresh.representation);
+
+  if (!entries || !refresh.current()) return false;
+
+  const matches = [...entries].filter((reader) => Object.is(reader.input, refresh.input));
+
+  const [reader] = matches;
+
+  if (matches.length !== 1 || !reader?.publish(refresh, correction)) return false;
+
+  prepareConfirmedDisplay(cache, refresh);
+
+  return true;
+}
 
 interface DisplayReader {
   readonly cache: InMemoryCache;
@@ -17,7 +41,7 @@ const displays = new WeakMap<object, Set<DisplayReader>>();
 
 export function prepareConfirmedDisplay(
   cache: InMemoryCache,
-  confirmation: QueryConfirmation,
+  confirmation: Pick<QueryConfirmation, "representation" | "input">,
 ): void {
   const readers = displays.get(confirmation.representation);
 
@@ -119,6 +143,9 @@ export function createCacheObservation<TData, TVariables extends OperationVariab
 
       if (mapped.kind === "incomplete") return { ...mapped, partial: { data: event.diff.result } };
 
+      if (event.supersedesExecution)
+        return { ...mapped, supersedesExecution: event.supersedesExecution };
+
       return event.supplied.length ? { ...mapped, confirmedPaths: event.supplied } : mapped;
     },
     start(variables, receiver) {
@@ -130,10 +157,56 @@ export function createCacheObservation<TData, TVariables extends OperationVariab
         (notice) => receiver.notify(notice),
       );
 
+      let readers = bases.get(representation);
+
+      if (!readers) bases.set(representation, (readers = new Set()));
+
+      let previous: Cache.DiffResult<TData> | undefined;
+      let prepared: Cache.DiffResult<TData> | undefined;
+      const reader: BaseReader = {
+        input: variables,
+        publish(refresh, correction) {
+          const prior = previous;
+
+          if (owner.stopped() || !prior?.complete) return false;
+
+          const diff = cache.diff<TData>({ query: document, variables, optimistic: false });
+
+          if (
+            !diff.complete ||
+            previous !== prior ||
+            diff.result === prior.result ||
+            !readers.has(reader) ||
+            !refresh.current()
+          )
+            return false;
+
+          previous = diff;
+          prepared = diff;
+
+          receiver.notify({
+            diff,
+            supplied: [],
+            ...(correction ? { supersedesExecution: refresh.execution } : {}),
+          });
+
+          return true;
+        },
+      };
+
       try {
         const stop = watch(variables, false, {
-          notify: primary.receive,
+          notify(event) {
+            const alreadySent =
+              prepared?.complete && event.complete && prepared.result === event.result;
+
+            previous = event;
+            prepared = undefined;
+
+            if (!alreadySent) primary.receive(event);
+          },
           terminate(cause) {
+            readers.delete(reader);
             primary.stop();
             receiver.terminate(cause);
           },
@@ -141,7 +214,10 @@ export function createCacheObservation<TData, TVariables extends OperationVariab
 
         primary.installed();
 
+        if (owner.prepareDisplay && !owner.stopped()) readers.add(reader);
+
         return () => {
+          readers.delete(reader);
           primary.stop();
           stop();
         };

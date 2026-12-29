@@ -28,7 +28,7 @@ import {
 } from "../runtime/retirement.ts";
 
 import { observationReporter, type DataBindingEnvironment } from "./environment.ts";
-import { mergeObservedFields } from "./observation-fields.ts";
+import { mergeObservedFields, sameObservedField } from "./observation-fields.ts";
 
 export interface ValidatedRawWatchSample {
   readonly input: unknown;
@@ -517,6 +517,10 @@ function validateCandidate(
 
   const previous =
     activation.providerBase ?? (mapped.confirmedPaths?.length ? activation.partialBase : undefined);
+
+  if (mapped.supersedesExecution && previous && sameObservedField(previous.value, mapped.value))
+    return;
+
   const shared = pending !== undefined || !!resource.sharedWriters?.size;
   const writer = resource.latestWriter;
   const checked = resource.registration.observation?.watchSamples;
@@ -578,6 +582,7 @@ function validateCandidate(
         resource.store,
         value,
         () => current() && sameBase(),
+        mapped.supersedesExecution,
       );
 
       if (!publication) {
@@ -607,7 +612,9 @@ function validateCandidate(
       }
     };
     const schedule =
-      !deferred && checked && resource.sharedWriters?.size ? batch : afterPropagation;
+      !deferred && checked && (resource.sharedWriters?.size || mapped.supersedesExecution)
+        ? batch
+        : afterPropagation;
 
     scheduleRawPublication(resource, activation, sequence, write, schedule);
   };
