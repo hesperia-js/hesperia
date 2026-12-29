@@ -3,6 +3,26 @@ import { join } from "node:path";
 
 test.each([
   ["complete", "a complete browser frame serves the development document"],
+  ["seal-complete", "a complete transfer seals its metadata and serves the document"],
+  ["seal-cancel", "owner cancellation while the metadata seal is pending"],
+  ["seal-disconnect", "peer disconnect during the metadata seal survives owner abort"],
+  ["seal-null", "null metadata seal is rejected without acknowledgment"],
+  ["seal-identity", "wrong metadata seal identity is rejected without acknowledgment"],
+  ["seal-size", "wrong metadata seal size is rejected without acknowledgment"],
+  ["seal-digest", "wrong metadata seal digest is rejected without acknowledgment"],
+  ["chunk-complete", "a complete body chunk transfer serves the development document"],
+  ["chunk-cancel", "owner cancellation after the body header preserves the exact reason"],
+  ["chunk-disconnect", "peer disconnect during a body chunk remains visible after owner abort"],
+  ["chunk-wrong", "a body chunk with the wrong request identity is rejected"],
+  ["chunk-null", "a null body chunk is rejected by the frame decoder"],
+  [
+    "browser-preparation-cancel",
+    "owner cancellation retires the exact worker during browser preparation",
+  ],
+  [
+    "browser-peer-disconnect",
+    "peer disconnect during browser preparation remains visible after owner abort",
+  ],
   ["cancel", "owner cancellation between the frame and body preserves the exact reason"],
   ["watch-cancel", "owner cancellation after an acknowledged watch preserves the exact reason"],
   ["malformed", "a wrong body after an acknowledged watch survives owner cancellation"],
