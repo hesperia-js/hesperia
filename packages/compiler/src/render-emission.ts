@@ -631,7 +631,21 @@ function freezeRenderPlan(plan: CompiledRenderPlan): CompiledRenderPlan {
               Object.freeze({
                 ...continuation,
                 captures: Object.freeze(
-                  continuation.captures.map((capture) => Object.freeze({ ...capture })),
+                  continuation.captures.map((capture) =>
+                    Object.freeze({
+                      ...capture,
+                      ...(capture.renderedArrayAlias
+                        ? {
+                            renderedArrayAlias: Object.freeze({
+                              ...capture.renderedArrayAlias,
+                              elementOccurrences: Object.freeze([
+                                ...capture.renderedArrayAlias.elementOccurrences,
+                              ]),
+                            }),
+                          }
+                        : {}),
+                    }),
+                  ),
                 ),
                 sourceUses: Object.freeze(continuation.sourceUses.map(freezeSourceUse)),
                 unresolvedOperations: Object.freeze(
