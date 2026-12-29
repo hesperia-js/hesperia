@@ -220,7 +220,23 @@ export default async function ObservedQuery() {
       <output id="q20-equal">{equalReceipt()}</output>
       <button
         id="q20-paired-start"
-        on:click={async () => pairedReceipt.set(await startPair(view, api.message("q15")))}
+        on:click={async () => {
+          try {
+            console.debug('Q20_PAIR_STAGE {"stage":"sibling-starting"}');
+          } catch {
+            // A diagnostic must not change Query behavior.
+          }
+
+          const sibling = api.message("q15");
+
+          try {
+            console.debug('Q20_PAIR_STAGE {"stage":"sibling-returned"}');
+          } catch {
+            // A diagnostic must not change Query behavior.
+          }
+
+          pairedReceipt.set(await startPair(view, sibling));
+        }}
       >
         Refresh the saved Watch after reset
       </button>

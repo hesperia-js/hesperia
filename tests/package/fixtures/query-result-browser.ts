@@ -874,6 +874,9 @@ export async function verifyInstalledQueryResult(
 async function verifySavedQueryControls(browser: Browser, origin: string): Promise<void> {
   const context = await browser.newContext({ serviceWorkers: "block" });
   const errors: Error[] = [];
+  const pairStages: string[] = [];
+  const consoleErrors: string[] = [];
+  const firstPageError = Promise.withResolvers<Error>();
   let page: Page | undefined;
   let pairStarted = false;
   let pairReleased = false;
@@ -881,7 +884,19 @@ async function verifySavedQueryControls(browser: Browser, origin: string): Promi
 
   try {
     page = await context.newPage();
-    page.on("pageerror", (error) => errors.push(error));
+    page.on("pageerror", (error) => {
+      errors.push(error);
+      firstPageError.resolve(error);
+    });
+    page.on("console", (message) => {
+      const text = message.text();
+
+      if (text.startsWith("Q20_PAIR_STAGE ") && pairStages.length < 12)
+        pairStages.push(text.slice(0, 300));
+
+      if (message.type() === "error" && consoleErrors.length < 6)
+        consoleErrors.push(text.slice(0, 300));
+    });
     const response = await page.goto(new URL("/", origin).href, {
       waitUntil: "domcontentloaded",
       timeout: 15_000,
@@ -906,11 +921,16 @@ async function verifySavedQueryControls(browser: Browser, origin: string): Promi
     });
 
     await page.locator("#q20-equal-refresh").click({ timeout: 15_000 });
-    await page.waitForFunction(
-      () => document.querySelector("#q20-equal")?.textContent?.startsWith("{") === true,
-      null,
-      { timeout: 12_000 },
-    );
+    await Promise.race([
+      page.waitForFunction(
+        () => document.querySelector("#q20-equal")?.textContent?.startsWith("{") === true,
+        null,
+        { timeout: 12_000 },
+      ),
+      firstPageError.promise.then((error) => {
+        throw error;
+      }),
+    ]);
     const equal = JSON.parse((await page.locator("#q20-equal").textContent()) ?? "null");
 
     assert.ok(equal, "Missing equal-refresh receipt");
@@ -925,48 +945,74 @@ async function verifySavedQueryControls(browser: Browser, origin: string): Promi
 
     await page.locator("#q20-paired-start").click({ timeout: 15_000 });
     pairStarted = true;
-    await page.waitForFunction(
-      () => {
-        const text = document.querySelector("#q20-paired")?.textContent;
+    await Promise.race([
+      page.waitForFunction(
+        () => {
+          const text = document.querySelector("#q20-paired")?.textContent;
 
-        return text?.startsWith("{") === true && JSON.parse(text).phase === "first";
-      },
-      null,
-      { timeout: 12_000 },
-    );
+          return text?.startsWith("{") === true && JSON.parse(text).phase === "first";
+        },
+        null,
+        { timeout: 12_000 },
+      ),
+      firstPageError.promise.then((error) => {
+        throw error;
+      }),
+    ]);
     const first = JSON.parse((await page.locator("#q20-paired").textContent()) ?? "null");
 
     assert.equal(first.calls, 1, "The first saved Watch must start its own request");
+    assert.ok(Number.isInteger(first.callsBeforeReset) && first.callsBeforeReset >= 0);
+    assert.ok(Number.isInteger(first.callsDuringReset) && first.callsDuringReset >= 0);
 
     await page.locator("#q20-paired-sibling").click({ timeout: 15_000 });
-    await page.waitForFunction(
-      () => {
-        const text = document.querySelector("#q20-paired")?.textContent;
+    await Promise.race([
+      page.waitForFunction(
+        () => {
+          const text = document.querySelector("#q20-paired")?.textContent;
 
-        return text?.startsWith("{") === true && JSON.parse(text).phase === "second";
-      },
-      null,
-      { timeout: 12_000 },
-    );
+          return text?.startsWith("{") === true && JSON.parse(text).phase === "second";
+        },
+        null,
+        { timeout: 12_000 },
+      ),
+      firstPageError.promise.then((error) => {
+        throw error;
+      }),
+    ]);
     const second = JSON.parse((await page.locator("#q20-paired").textContent()) ?? "null");
 
     assert.equal(second.calls, 2, "The sibling must start a separate request");
+    assert.equal(second.callsBeforeReset, first.callsBeforeReset);
+    assert.equal(second.callsDuringReset, first.callsDuringReset);
     assert.equal(second.second, "fulfilled", "The sibling request must complete");
     assert.equal(second.firstSettled, false, "The first request must still await its own response");
 
     await page.locator("#q20-paired-release").click({ timeout: 15_000 });
     pairReleased = true;
-    await page.waitForFunction(
-      () => {
-        const text = document.querySelector("#q20-paired")?.textContent;
+    await Promise.race([
+      page.waitForFunction(
+        () => {
+          const text = document.querySelector("#q20-paired")?.textContent;
 
-        return text?.startsWith("{") === true && JSON.parse(text).phase === "released";
-      },
-      null,
-      { timeout: 12_000 },
-    );
+          return text?.startsWith("{") === true && JSON.parse(text).phase === "released";
+        },
+        null,
+        { timeout: 12_000 },
+      ),
+      firstPageError.promise.then((error) => {
+        throw error;
+      }),
+    ]);
     const released = JSON.parse((await page.locator("#q20-paired").textContent()) ?? "null");
 
+    assert.equal(released.callsBeforeReset, first.callsBeforeReset);
+    assert.equal(released.callsDuringReset, first.callsDuringReset);
+    assert.equal(
+      released.firstSettledBeforeRelease,
+      false,
+      "The first request must await its own response",
+    );
     assert.equal(
       released.first,
       "fulfilled",
@@ -976,6 +1022,24 @@ async function verifySavedQueryControls(browser: Browser, origin: string): Promi
     assert.deepEqual(errors, []);
   } catch (cause) {
     failures.push(cause);
+
+    try {
+      console.error(
+        "Q20_PAIR_FAILURE",
+        JSON.stringify({
+          pairStages,
+          consoleErrors,
+          pageClosed: page?.isClosed() ?? null,
+          path: page?.url() ?? null,
+          errors: errors.map((error) => ({
+            name: error.name,
+            message: error.message.slice(0, 300),
+          })),
+        }),
+      );
+    } catch {
+      // Preserve the original failure if diagnostics cannot be reported.
+    }
   }
 
   if (pairStarted && !pairReleased && page && !page.isClosed()) {

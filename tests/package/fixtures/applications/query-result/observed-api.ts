@@ -319,6 +319,8 @@ type PairedRefresh = {
   readonly first: ProviderGate;
   readonly second: ProviderGate;
   readonly sibling: MessageView;
+  readonly callsBeforeReset: number;
+  readonly callsDuringReset: number;
   readonly callsBefore: number;
   firstSettled: boolean;
   firstOutcome?: Promise<RefreshOutcome>;
@@ -344,26 +346,91 @@ function requireSuccess(result: RefreshOutcome): void {
   if (result.status === "rejected") throw result.reason;
 }
 
+function pairStage(stage: string): void {
+  try {
+    console.debug(
+      "Q20_PAIR_STAGE " +
+        JSON.stringify({
+          stage,
+          calls: providerCalls.count,
+          starts: watchState.starts,
+          stops: watchState.stops,
+        }),
+    );
+  } catch {
+    // A diagnostic must not change Query behavior.
+  }
+}
+
+async function waitForProviderStart(
+  gate: ProviderGate,
+  outcome: Promise<RefreshOutcome>,
+): Promise<void> {
+  const result = await Promise.race([
+    gate.started.promise.then(() => ({ kind: "started" as const })),
+    outcome.then((value) => ({ kind: "outcome" as const, value })),
+  ]);
+
+  if (result.kind === "outcome") {
+    requireSuccess(result.value);
+    throw new Error("The refresh completed before its controlled provider started");
+  }
+}
+
 export async function startPair(view: MessageView, sibling: MessageView): Promise<string> {
+  pairStage("entered");
+
   if (pair || controlledProviders || heldRefresh || heldValidation)
     throw new Error("Query work already pending");
 
-  await Promise.all([view.ready, sibling.ready]);
-  const callsBefore = providerCalls.count;
+  const viewReady = view.ready;
+
+  void viewReady.then(
+    () => pairStage("view-ready"),
+    () => pairStage("view-ready-rejected"),
+  );
+  const siblingReady = sibling.ready;
+
+  void siblingReady.then(
+    () => pairStage("sibling-ready"),
+    () => pairStage("sibling-ready-rejected"),
+  );
+  await Promise.all([viewReady, siblingReady]);
+  pairStage("ready");
+  const callsBeforeReset = providerCalls.count;
   const first = providerGate();
   const second = providerGate();
 
+  pairStage("reset-started");
   await graph.reset();
+  pairStage("reset-completed");
 
-  const state: PairedRefresh = { first, second, sibling, callsBefore, firstSettled: false };
+  const callsBefore = providerCalls.count;
+  const callsDuringReset = callsBefore - callsBeforeReset;
+  const state: PairedRefresh = {
+    first,
+    second,
+    sibling,
+    callsBeforeReset,
+    callsDuringReset,
+    callsBefore,
+    firstSettled: false,
+  };
 
   pair = state;
   controlledProviders = [first, second];
   state.firstOutcome = observeRefresh(view.revalidate(), () => {
     state.firstSettled = true;
   });
-  await first.started.promise;
-  return JSON.stringify({ phase: "first", calls: providerCalls.count - callsBefore });
+  pairStage("request-returned");
+  await waitForProviderStart(first, state.firstOutcome);
+  pairStage("provider-started");
+  return JSON.stringify({
+    phase: "first",
+    callsBeforeReset,
+    callsDuringReset,
+    calls: providerCalls.count - callsBefore,
+  });
 }
 
 export async function startSibling(): Promise<string> {
@@ -372,14 +439,19 @@ export async function startSibling(): Promise<string> {
   if (!state?.firstOutcome || state.secondOutcome) throw new Error("Missing first refresh");
 
   state.secondOutcome = observeRefresh(state.sibling.revalidate());
-  await state.second.started.promise;
+  pairStage("sibling-request-returned");
+  await waitForProviderStart(state.second, state.secondOutcome);
+  pairStage("sibling-provider-started");
   state.second.result.resolve({ value: "second-response" });
   requireSuccess(await state.secondOutcome);
 
   // Yield one task so any incorrectly shared completion can settle.
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  if (state.firstSettled) requireSuccess(await state.firstOutcome);
   return JSON.stringify({
     phase: "second",
+    callsBeforeReset: state.callsBeforeReset,
+    callsDuringReset: state.callsDuringReset,
     firstSettled: state.firstSettled,
     second: "fulfilled",
     calls: providerCalls.count - state.callsBefore,
@@ -393,12 +465,17 @@ export async function releasePair(): Promise<string> {
 
   try {
     state.second.result.resolve({ value: "second-response" });
+    const firstSettledBeforeRelease = state.firstSettled;
+
     state.first.result.resolve({ value: "first-response" });
     if (state.firstOutcome) requireSuccess(await state.firstOutcome);
     if (state.secondOutcome) requireSuccess(await state.secondOutcome);
     if (!state.firstOutcome || !state.secondOutcome) return JSON.stringify({ phase: "cleaned" });
     return JSON.stringify({
       phase: "released",
+      callsBeforeReset: state.callsBeforeReset,
+      callsDuringReset: state.callsDuringReset,
+      firstSettledBeforeRelease,
       first: "fulfilled",
       calls: providerCalls.count - state.callsBefore,
     });
