@@ -2557,7 +2557,13 @@ async function resolveInstalledSpecifier(
         : undefined;
     const aeoliaAlias =
       alternate &&
-      (specifier === "aeolia" || specifier === "aeolia/contract") &&
+      (specifier === "aeolia" ||
+        specifier === "aeolia/contract" ||
+        (specifier === "aeolia/reactive" &&
+          (pathIdentity(importer) ===
+            pathIdentity(join(importerPackage.root, "dist/data/observation.js")) ||
+            pathIdentity(importer) ===
+              pathIdentity(join(importerPackage.root, "dist/development/data/observation.js"))))) &&
       ordinaryRuntime?.packageRecord === importerPackage
         ? proveWindowsDependencyAlias(
             graph,

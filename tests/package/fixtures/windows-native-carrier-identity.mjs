@@ -917,6 +917,37 @@ async function observeAeolia(evidence, sdk, same, evidenceDigest) {
 
   const issuerManifest = carrierEdge.result.provenance.packageManifest;
   const targetManifest = edge.result.provenance.packageManifest;
+
+  if (same) {
+    const request = "aeolia/reactive";
+    const captured = join(dirname(issuerManifest), "dist/data/observation.js");
+    const installed = join(dirname(sdk.owner.manifest), "dist/data/observation.js");
+    const reactive = graph.edges.filter(
+      ({ observed }) =>
+        observed.specifier === request && pathKey(observed.from) === pathKey(captured),
+    );
+
+    assert.equal(reactive.length, 1);
+
+    const [entry] = reactive;
+
+    assert.ok(entry);
+    assert.equal(entry.observed.outcome, "resolved");
+    assert.equal(entry.result.kind, "resolved");
+    assert.notEqual(pathKey(entry.observed.from), pathKey(installed));
+    assert.deepEqual(await physicalFile(entry.observed.from), await physicalFile(installed));
+
+    const selected = await physicalFile(import.meta.resolveSync(request, installed));
+
+    assert.deepEqual(await physicalFile(entry.observed.resolvedFilename), selected);
+    assert.deepEqual(await physicalFile(entry.result.filename), selected);
+    assert.equal(entry.result.provenance.packageName, "aeolia");
+    assert.equal(entry.result.provenance.packageSubpath, "./reactive");
+    assert.deepEqual(entry.result.provenance.conditionPath, ["./reactive", "import"]);
+    assert.equal(entry.result.provenance.packageImport, undefined);
+    assert.deepEqual(await physicalFile(entry.result.provenance.packageManifest), sdk.sdkFiles[1]);
+  }
+
   const [issuerRoot, issuerPackage, issuer, capturedRoot, capturedManifest, capturedTarget] =
     await Promise.all([
       physicalFile(dirname(issuerManifest), true),
