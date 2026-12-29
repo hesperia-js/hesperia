@@ -8,6 +8,10 @@ import {
   publishWatch,
   repeatWatch,
   schemaCalls,
+  equalRefresh,
+  releasePair,
+  startPair,
+  startSibling,
   startRefresh,
   startValidation,
   watchState,
@@ -26,6 +30,7 @@ export default async function ObservedQuery() {
   const view = api.message("q15");
   const projected = await view;
   const live = client.derived(() => view.value());
+  const saved = client.derived(() => view.value());
   const observation = client.state(initialObservation());
   const origin = JSON.stringify({
     providerCalls: providerCalls.count,
@@ -33,6 +38,8 @@ export default async function ObservedQuery() {
   });
   const watchReceipt = client.state("not observed");
   const refreshReceipt = client.state("idle");
+  const pairedReceipt = client.state("idle");
+  const equalReceipt = client.state("idle");
 
   return (
     <section>
@@ -200,6 +207,31 @@ export default async function ObservedQuery() {
         Hold validation after a raw write
       </button>
       <output id="q20-refresh">{refreshReceipt()}</output>
+      <button
+        id="q20-equal-refresh"
+        on:click={async () => {
+          equalReceipt.set(await equalRefresh(view, saved));
+        }}
+      >
+        Refresh the equal raw value
+      </button>
+      <output id="q20-equal">{equalReceipt()}</output>
+      <button
+        id="q20-paired-start"
+        on:click={async () => pairedReceipt.set(await startPair(view, api.message("q15")))}
+      >
+        Refresh the saved Watch after reset
+      </button>
+      <button
+        id="q20-paired-sibling"
+        on:click={async () => pairedReceipt.set(await startSibling())}
+      >
+        Complete the sibling refresh
+      </button>
+      <button id="q20-paired-release" on:click={async () => pairedReceipt.set(await releasePair())}>
+        Complete the original refresh
+      </button>
+      <output id="q20-paired">{pairedReceipt()}</output>
     </section>
   );
 }

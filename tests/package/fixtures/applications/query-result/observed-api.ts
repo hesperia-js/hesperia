@@ -28,6 +28,19 @@ export function releaseWatchStop(): void {
 }
 
 let repeated: Message | undefined;
+let equalMarker: Message | undefined;
+let equalValidations = 0;
+
+type ProviderGate = {
+  readonly started: PromiseWithResolvers<void>;
+  readonly result: PromiseWithResolvers<Message>;
+};
+
+let controlledProviders: ProviderGate[] | undefined;
+
+function providerGate(): ProviderGate {
+  return { started: Promise.withResolvers<void>(), result: Promise.withResolvers<Message>() };
+}
 
 export function repeatWatch(value: Message | undefined): void {
   if (value?.value !== "server-A" || providerCalls.count !== 0 || schemaCalls.count !== 0)
@@ -50,6 +63,15 @@ const definition = createQuery<string, Message | undefined, string>({
   equals: (left, right) => left?.value === right?.value,
   async fetch(_input, { abortSignal }) {
     providerCalls.count++;
+
+    if (controlledProviders) {
+      const gate = controlledProviders.shift();
+
+      if (!gate) throw new Error("Unexpected additional provider request");
+      gate.started.resolve();
+
+      return gate.result.promise;
+    }
 
     if (heldRefresh) {
       heldRefresh.signal = abortSignal;
@@ -93,6 +115,11 @@ const message = registerNativeQueryObservation(definition, {
             heldValidation.validations++;
             heldValidation.started.resolve();
             return heldValidation.result.promise;
+          }
+
+          if (equalMarker !== undefined && value === equalMarker) {
+            equalValidations++;
+            return { value: "equal-refreshed:" + equalMarker.value };
           }
 
           if (value === undefined) return { value: "projected:undefined" };
@@ -280,4 +307,149 @@ export async function releasePending(): Promise<string> {
   if (heldRefresh?.finish) return heldRefresh.finish();
   heldRefresh?.provider.resolve({ value: "cleanup" });
   return "idle";
+}
+
+type MessageView = ReturnType<typeof api.message>;
+
+type RefreshOutcome =
+  | { readonly status: "fulfilled" }
+  | { readonly status: "rejected"; readonly reason: unknown };
+
+type PairedRefresh = {
+  readonly first: ProviderGate;
+  readonly second: ProviderGate;
+  readonly sibling: MessageView;
+  readonly callsBefore: number;
+  firstSettled: boolean;
+  firstOutcome?: Promise<RefreshOutcome>;
+  secondOutcome?: Promise<RefreshOutcome>;
+};
+
+let pair: PairedRefresh | undefined;
+
+function observeRefresh(request: Promise<void>, settled?: () => void): Promise<RefreshOutcome> {
+  return request.then(
+    () => {
+      settled?.();
+      return { status: "fulfilled" };
+    },
+    (reason: unknown) => {
+      settled?.();
+      return { status: "rejected", reason };
+    },
+  );
+}
+
+function requireSuccess(result: RefreshOutcome): void {
+  if (result.status === "rejected") throw result.reason;
+}
+
+export async function startPair(view: MessageView, sibling: MessageView): Promise<string> {
+  if (pair || controlledProviders || heldRefresh || heldValidation)
+    throw new Error("Query work already pending");
+
+  await Promise.all([view.ready, sibling.ready]);
+  const callsBefore = providerCalls.count;
+  const first = providerGate();
+  const second = providerGate();
+
+  await graph.reset();
+
+  const state: PairedRefresh = { first, second, sibling, callsBefore, firstSettled: false };
+
+  pair = state;
+  controlledProviders = [first, second];
+  state.firstOutcome = observeRefresh(view.revalidate(), () => {
+    state.firstSettled = true;
+  });
+  await first.started.promise;
+  return JSON.stringify({ phase: "first", calls: providerCalls.count - callsBefore });
+}
+
+export async function startSibling(): Promise<string> {
+  const state = pair;
+
+  if (!state?.firstOutcome || state.secondOutcome) throw new Error("Missing first refresh");
+
+  state.secondOutcome = observeRefresh(state.sibling.revalidate());
+  await state.second.started.promise;
+  state.second.result.resolve({ value: "second-response" });
+  requireSuccess(await state.secondOutcome);
+
+  // Yield one task so any incorrectly shared completion can settle.
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  return JSON.stringify({
+    phase: "second",
+    firstSettled: state.firstSettled,
+    second: "fulfilled",
+    calls: providerCalls.count - state.callsBefore,
+  });
+}
+
+export async function releasePair(): Promise<string> {
+  const state = pair;
+
+  if (!state) throw new Error("Missing paired refresh");
+
+  try {
+    state.second.result.resolve({ value: "second-response" });
+    state.first.result.resolve({ value: "first-response" });
+    if (state.firstOutcome) requireSuccess(await state.firstOutcome);
+    if (state.secondOutcome) requireSuccess(await state.secondOutcome);
+    if (!state.firstOutcome || !state.secondOutcome) return JSON.stringify({ phase: "cleaned" });
+    return JSON.stringify({
+      phase: "released",
+      first: "fulfilled",
+      calls: providerCalls.count - state.callsBefore,
+    });
+  } finally {
+    controlledProviders = undefined;
+    pair = undefined;
+  }
+}
+
+export async function equalRefresh(view: MessageView, readDerived: () => unknown): Promise<string> {
+  if (pair || controlledProviders || heldRefresh || heldValidation)
+    throw new Error("Query work already pending");
+
+  await view.ready;
+  const source = view.source;
+  const marker = source?.value.peek();
+
+  if (!source || !marker) throw new Error("Missing committed raw Query value");
+
+  // Warm the saved accessor before the equal raw result is refreshed.
+  readDerived();
+  const starts = watchState.starts;
+  const stops = watchState.stops;
+  const gate = providerGate();
+
+  equalMarker = marker;
+  equalValidations = 0;
+  controlledProviders = [gate];
+
+  try {
+    const request = observeRefresh(view.revalidate());
+
+    await gate.started.promise;
+    gate.result.resolve(marker);
+    requireSuccess(await request);
+
+    // Read the saved derived accessor first, then the direct public view.
+    const derived = readDerived();
+    const direct = view.value();
+
+    return JSON.stringify({
+      direct,
+      derived,
+      validations: equalValidations,
+      sameRaw: source.value.peek() === marker,
+      starts: watchState.starts - starts,
+      stops: watchState.stops - stops,
+    });
+  } finally {
+    gate.result.resolve(marker);
+    controlledProviders = undefined;
+    equalMarker = undefined;
+  }
 }
