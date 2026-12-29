@@ -12,73 +12,106 @@ const [root, ...extra] = process.argv.slice(2);
 if (!root || !isAbsolute(root) || extra.length)
   throw new TypeError("Expected one absolute app root");
 
-const prepared = await prepareBuild(root).catch((cause) => {
-  if (
-    cause instanceof Error &&
-    cause.message === "Hesperia checking failed" &&
-    Array.isArray(cause.diagnostics)
-  ) {
+/**
+ * @param {unknown} value
+ * @param {string} key
+ * @returns {unknown}
+ */
+function ownDiagnosticField(value, key) {
+  if (typeof value !== "object" || value === null) return undefined;
+
+  const descriptor = Object.getOwnPropertyDescriptor(value, key);
+
+  return descriptor && Object.hasOwn(descriptor, "value") ? descriptor.value : undefined;
+}
+
+const prepared = await prepareBuild(root).catch(
+  /** @param {unknown} cause */
+  (cause) => {
     try {
-      const files = new Set([
-        "app.tsx",
-        "app.config.ts",
-        "api.ts",
-        "service-all_pb.ts",
-        "server-data-binding.ts",
-        "src/routes/+loading.tsx",
-        "src/routes/+page.tsx",
-        "src/routes/+route.ts",
-        "src/routes/persistent/+layout.tsx",
-        "src/routes/persistent/+page.tsx",
-        "src/routes/persistent/next/+page.tsx",
-        "src/routes/persistent/panel.tsx",
-      ]);
-      const codes = new Set(["HES-TS-PROJECT", "EXPORTED_MEMBER_TYPE_UNAVAILABLE"]);
-      const diagnostics = cause.diagnostics.slice(0, 16).map((item, index) => {
-        const candidate =
-          typeof item?.filename === "string" && item.filename.length <= 2048
-            ? relative(root, resolve(root, item.filename)).split(sep).join("/")
-            : "";
-        const file = files.has(candidate) ? candidate : "other";
-        const start = item?.span?.start;
-        const end = item?.span?.end;
-        const code = item?.code;
-        const knownCode =
-          codes.has(code) ||
-          (typeof code === "string" && /^TS[0-9]{1,6}$/.exec(code)?.[0] === code);
+      if (
+        cause instanceof Error &&
+        ownDiagnosticField(cause, "message") === "Hesperia checking failed"
+      ) {
+        const raw = ownDiagnosticField(cause, "diagnostics");
 
-        const positioned =
-          file !== "other" &&
-          Number.isSafeInteger(start) &&
-          Number.isSafeInteger(end) &&
-          start >= 0 &&
-          end >= start &&
-          end <= 10_000_000;
+        if (Array.isArray(raw)) {
+          const length = ownDiagnosticField(raw, "length");
 
-        return {
-          index,
-          file,
-          code: knownCode ? code : "other",
-          severity:
-            item?.severity === "error" || item?.severity === "warning" || item?.severity === "info"
-              ? item.severity
-              : "other",
-          span: positioned ? { start, end } : undefined,
-        };
-      });
+          if (typeof length === "number" && Number.isSafeInteger(length) && length >= 0) {
+            const files = new Set([
+              "app.tsx",
+              "app.config.ts",
+              "api.ts",
+              "service-all_pb.ts",
+              "server-data-binding.ts",
+              "src/routes/+loading.tsx",
+              "src/routes/+page.tsx",
+              "src/routes/+route.ts",
+              "src/routes/persistent/+layout.tsx",
+              "src/routes/persistent/+page.tsx",
+              "src/routes/persistent/next/+page.tsx",
+              "src/routes/persistent/panel.tsx",
+            ]);
+            const codes = new Set(["HES-TS-PROJECT", "EXPORTED_MEMBER_TYPE_UNAVAILABLE"]);
+            /** @type {Array<{index: number, file: string, code: string, severity: string, span?: {start: number, end: number}}>} */
+            const diagnostics = [];
 
-      const serialized = JSON.stringify(diagnostics);
-      const report =
-        serialized.length > 2900 ? serialized.slice(0, 2900) + "... [truncated]" : serialized;
+            for (let index = 0; index < Math.min(length, 16); index++) {
+              const item = ownDiagnosticField(raw, String(index));
+              const filename = ownDiagnosticField(item, "filename");
+              const candidate =
+                typeof filename === "string" && filename.length <= 2048
+                  ? relative(root, resolve(root, filename)).split(sep).join("/")
+                  : "";
+              const file = files.has(candidate) ? candidate : "other";
+              const span = ownDiagnosticField(item, "span");
+              const start = ownDiagnosticField(span, "start");
+              const end = ownDiagnosticField(span, "end");
+              const code = ownDiagnosticField(item, "code");
+              const severity = ownDiagnosticField(item, "severity");
+              const safeCode =
+                typeof code === "string" &&
+                (codes.has(code) || /^TS[0-9]{1,6}$/.exec(code)?.[0] === code)
+                  ? code
+                  : "other";
+              const positioned =
+                file !== "other" &&
+                typeof start === "number" &&
+                typeof end === "number" &&
+                Number.isSafeInteger(start) &&
+                Number.isSafeInteger(end) &&
+                start >= 0 &&
+                end >= start &&
+                end <= 10_000_000;
 
-      process.stderr.write("Channel checking diagnostics " + report + "\n");
+              diagnostics.push({
+                index,
+                file,
+                code: safeCode,
+                severity:
+                  severity === "error" || severity === "warning" || severity === "info"
+                    ? severity
+                    : "other",
+                span: positioned ? { start, end } : undefined,
+              });
+            }
+
+            const serialized = JSON.stringify(diagnostics);
+            const report =
+              serialized.length > 2900 ? serialized.slice(0, 2900) + "... [truncated]" : serialized;
+
+            process.stderr.write("Channel checking diagnostics " + report + "\n");
+          }
+        }
+      }
     } catch {
       // Preserve the original checking failure if reporting fails.
     }
-  }
 
-  throw cause;
-});
+    throw cause;
+  },
+);
 
 const directory = await writeBuild(root, prepared);
 const capture = await readTargetedBuild(directory);
