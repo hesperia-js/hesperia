@@ -1490,14 +1490,16 @@ async function checkInstalledSynchronousOptimism() {
     /** @type {Array<{ name: string | undefined, data: unknown }>} */
     const replies = [];
     let refreshReceived = false;
+    let nativeOrdinal = 0;
+    /** @type {PromiseWithResolvers<boolean>} */
+    const forwardRefresh = Promise.withResolvers();
+    /** @type {{ query?: { origin: "hesperia", ordinal: number, data: unknown }, returned?: boolean }} */
+    const receipts = {};
     const audit = new ApolloLink((operation, forward) => {
       if (!forward) throw new Error("Missing HTTP link");
       return forward(operation).pipe(
         rxjs.tap((result) => {
           replies.push({ name: operation.operationName, data: structuredClone(result.data) });
-
-          if (edit && observeRefresh && operation.operationName === "InstalledCurrentColor")
-            refreshReceived = true;
         }),
       );
     });
@@ -1505,8 +1507,39 @@ async function checkInstalledSynchronousOptimism() {
       audit,
       new HttpLink({ uri: graphqlUrl, headers: { "x-fixture-session": session } }),
     ]);
+    const nativeRequests = new ApolloLink((operation, forward) => {
+      if (!forward) throw new Error("Missing native HTTP link");
+
+      if (
+        operation.operationName !== "InstalledCurrentColor" ||
+        operation.variables.gateId !== variables.gateId ||
+        Object.keys(operation.variables).length !== 1
+      )
+        return forward(operation);
+
+      const ordinal = ++nativeOrdinal;
+      const response =
+        edit && ordinal === 2
+          ? rxjs
+              .from(forwardRefresh.promise)
+              .pipe(rxjs.mergeMap((allowed) => (allowed ? forward(operation) : rxjs.EMPTY)))
+          : forward(operation);
+
+      return response.pipe(
+        rxjs.tap((result) => {
+          if (edit && ordinal === 2) {
+            refreshReceived = true;
+            receipts.query = { origin: "hesperia", ordinal, data: structuredClone(result.data) };
+          }
+        }),
+      );
+    });
     const client = createGraphQLClient({
-      link,
+      link: ApolloLink.from([
+        nativeRequests,
+        audit,
+        new HttpLink({ uri: graphqlUrl, headers: { "x-fixture-session": session } }),
+      ]),
       nativeCache: { cache, ...(edit ? { fetchPolicy: "network-only" } : {}) },
     });
     const actualClient = new ApolloClient({ cache, link, queryDeduplication: false });
@@ -1836,6 +1869,7 @@ async function checkInstalledSynchronousOptimism() {
         });
         editBoundary = "accepted";
         sample("returned");
+        receipts.returned = true;
       });
       armed = true;
       await release(aId);
@@ -1879,9 +1913,29 @@ async function checkInstalledSynchronousOptimism() {
         assert.deepEqual(raw.value.get()?.data?.state, { ...seed.state, shade: "red" });
         assert.deepEqual(view.value()?.data?.state, { ...seed.state, shade: "red" });
       }
+
+      if (edit) {
+        const stateUrl = new URL(controlUrl + "/state");
+
+        stateUrl.searchParams.set("session", session);
+        const response = await fetch(stateUrl);
+
+        assert.equal(response.status, 200);
+        const server = /** @type {{ revision: number, writes: string[] }} */ (
+          await response.json()
+        );
+
+        assert.equal(server.revision, 2);
+        assert.deepEqual(server.writes, [aId, bId]);
+        forwardRefresh.resolve(true);
+      }
+
       finish.resolve();
       await waitGate(variables.gateId, "started", 2);
       observeRefresh = true;
+      const ready = edit ? view.ready : undefined;
+
+      void ready?.catch(() => undefined);
       await release(variables.gateId);
       const outcomes = await aJoined;
 
@@ -1892,13 +1946,21 @@ async function checkInstalledSynchronousOptimism() {
 
       if (edit) {
         const expected = { ...seed.state, revision: 102 };
-        const refreshed = replies.filter((r) => r.name === "InstalledCurrentColor");
 
+        if (!ready) throw new Error("Missing pending installed Query readiness");
+        const readyResult = await ready;
+        const receipt = receipts.query;
+
+        assert.ok(receipt);
+        assert.equal(receipt.origin, "hesperia");
+        assert.equal(receipt.ordinal, 2);
         const response = /** @type {{ state?: { revision: number } } | null | undefined} */ (
-          refreshed.at(-1)?.data
+          receipt.data
         );
 
         assert.equal(response?.state?.revision, 2);
+        assert.equal(receipts.returned, true);
+        assert.deepEqual(readyResult?.data?.state, expected);
         assert.equal(edited, true);
         assert.deepEqual(samples.find((s) => s.source === "refresh")?.revisions, [2, 2, 2]);
         assert.ok(samples.some((s) => s.source === "store"));
@@ -1970,6 +2032,7 @@ async function checkInstalledSynchronousOptimism() {
       armed = false;
       abortA.abort();
       abortB.abort();
+      forwardRefresh.resolve(false);
       finish.resolve();
 
       for (const id of [aId, bId, variables.gateId]) {
