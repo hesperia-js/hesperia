@@ -889,6 +889,11 @@ async function verifySavedQueryControls(browser: Browser, origin: string): Promi
 
     assert.ok(response, "Missing saved Query document");
     assert.equal(response.status(), 200);
+    assert.equal(
+      await page.locator("#q20-saved-initial").textContent(),
+      "projected:server-A",
+      "The saved Derived must have an initial server value",
+    );
     await page.evaluate(async () => {
       const entries = document.querySelectorAll(
         'script[type="module"][data-hesperia-resume-entry][src]',
@@ -909,6 +914,8 @@ async function verifySavedQueryControls(browser: Browser, origin: string): Promi
     const equal = JSON.parse((await page.locator("#q20-equal").textContent()) ?? "null");
 
     assert.ok(equal, "Missing equal-refresh receipt");
+    assert.equal(equal.derived, "equal-refreshed:server-A");
+    assert.equal(equal.derivedValidations, 1, "The saved read must run the current validation");
     assert.equal(equal.direct, "equal-refreshed:server-A");
     assert.equal(equal.derived, equal.direct, "Saved Derived disagrees with the direct read");
     assert.equal(equal.validations, 1, "The current validation must run exactly once");

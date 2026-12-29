@@ -31,6 +31,7 @@ export default async function ObservedQuery() {
   const projected = await view;
   const live = client.derived(() => view.value());
   const saved = client.derived(() => view.value());
+  const savedInitial = saved();
   const observation = client.state(initialObservation());
   const origin = JSON.stringify({
     providerCalls: providerCalls.count,
@@ -46,6 +47,7 @@ export default async function ObservedQuery() {
       <output id="q15-origin">{origin}</output>
       <output id="q15-retained">{projected()}</output>
       <output id="q15-derived">{live()}</output>
+      <output id="q20-saved-initial">{savedInitial}</output>
       <button
         id="q15-watch-repeat"
         on:click={() => {

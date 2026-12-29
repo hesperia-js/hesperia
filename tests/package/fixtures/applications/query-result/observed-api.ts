@@ -437,11 +437,13 @@ export async function equalRefresh(view: MessageView, readDerived: () => unknown
 
     // Read the saved derived accessor first, then the direct public view.
     const derived = readDerived();
+    const derivedValidations = equalValidations;
     const direct = view.value();
 
     return JSON.stringify({
       direct,
       derived,
+      derivedValidations,
       validations: equalValidations,
       sameRaw: source.value.peek() === marker,
       starts: watchState.starts - starts,
