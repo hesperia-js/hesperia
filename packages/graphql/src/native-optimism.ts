@@ -108,7 +108,7 @@ type LayerReceipt = {
   readonly failed: (cause: unknown) => void;
 };
 
-function directPrediction<Input, Value>(
+function orderedPrediction<Input, Value>(
   effect: Affected<GraphQLNativeOptimismCarrier>,
   predict: (current: Value | undefined, input: Input) => Value,
   input: Input,
@@ -2836,10 +2836,12 @@ export function createGraphQLNativeOptimismWriter<
             try {
               const member = carrierMember as (...args: unknown[]) => Promise<Result>;
 
-              if (orderedCache && capturedDriver?.mode === "direct-cache" && rawOptimistic) {
-                const prediction = directPrediction(carrierEffect, rawOptimistic, operation.input);
+              if (usesCache && rawOptimistic) {
+                const prediction = orderedPrediction(carrierEffect, rawOptimistic, operation.input);
 
-                operation.confirmPrediction = prediction.confirm;
+                if (capturedDriver?.mode === "direct-cache")
+                  operation.confirmPrediction = prediction.confirm;
+
                 raw = prediction.issue<Result>(
                   (carrier, options) => Reflect.apply(member, graph.api, [carrier, options]),
                   rawCarrier,
