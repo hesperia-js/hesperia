@@ -93,9 +93,8 @@ export function moduleImportCoverage(
       nativeESM &&
       node.type === "Identifier" &&
       (node.name === "require" ||
-        node.name === "eval" ||
-        node.name === "Function" ||
-        (nativeESM === "browser" && node.name === "exports"))
+        (nativeESM === "browser" &&
+          (node.name === "exports" || node.name === "eval" || node.name === "Function")))
     )
       complete = false;
 
@@ -133,7 +132,11 @@ export function moduleImportCoverage(
         complete = false;
 
       if (
-        (objectName === "global" || objectName === "globalThis") &&
+        (objectName === "global" ||
+          objectName === "globalThis" ||
+          objectName === "self" ||
+          objectName === "window" ||
+          objectName === "module") &&
         (propertyName === "eval" || propertyName === "Function")
       )
         complete = false;

@@ -1,3 +1,4 @@
+import { watchRefresh } from "./private-query-readers.ts";
 import {
   captureReactiveConstruction,
   computed,
@@ -21,6 +22,7 @@ import type {
 import {
   currentRenderOwner,
   isExecutingCleanup,
+  recordResumedQueryRead,
   registerOwnerResourceLifecycle,
   RenderFault,
   type Owner,
@@ -82,6 +84,7 @@ export interface ActualQueryCallFacts {
 interface PreparedQueryWaitReadPort<T> {
   readonly source: object;
   readonly projected: boolean;
+  readonly passive: boolean;
   readValue(): T | undefined;
   readStatus(): StoreStatus;
   readRawStatus(): StoreStatus;
@@ -104,6 +107,7 @@ export interface PreparedCommittedQueryWait<T, P = never> {
     result?: PreparedQueryResult<T>,
     passiveSource?: boolean,
   ): void;
+  prepareAdoption(store: object, value: unknown): (() => void) | undefined;
   wait(onAccessor?: (accessor: Accessor<T>) => void): Promise<Accessor<T>>;
 }
 
@@ -311,6 +315,13 @@ interface ActualQueryPreparationRecord extends Omit<
 const actualQueryPreparations = new WeakMap<object, ActualQueryPreparationRecord>();
 const actualQueryAwaitAliases = new WeakMap<object, ActualQueryAwaitAlias>();
 const actualQueryResumeAwaitAliases = new WeakMap<object, ActualQueryAwaitAlias>();
+const resumedQueryOwners = new WeakSet<Owner>();
+
+/** @internal Select only Owners issued an actual awaited Query alias. */
+export function hasResumedQueryCalls(owner: Owner): boolean {
+  return resumedQueryOwners.has(owner);
+}
+
 const actualQueryPreparationsBySource = new WeakMap<object, ActualQueryPreparationRecord[]>();
 const actualQuerySourceRechecks = new WeakMap<ActualQueryPreparationRecord, () => void>();
 
@@ -595,10 +606,38 @@ export function prepareResumeQueryAccessor(
 
   actualQueryPreparations.set(accessorKey, record);
   actualQueryResumeAwaitAliases.set(accessorKey, alias);
+  resumedQueryOwners.add(consumerOwner);
 
   if (record.acquiredSource !== undefined) record.acquiredSource.bindAwaiter(waiter);
 
   return waiter.accessor;
+}
+
+export function prepareTransferredQueryAwaiters(
+  view: object,
+  store: object,
+  value: unknown,
+): readonly (() => void)[] {
+  const record = actualQueryPreparations.get(view);
+
+  if (
+    record?.view !== view ||
+    record.sourceRole !== "raw" ||
+    record.acquiredSource?.store !== store ||
+    record.passivePreparation?.claim.store !== store ||
+    record.acquiredSource.result
+  )
+    return [];
+
+  const ready: (() => void)[] = [];
+
+  for (const entry of record.resumeAwaiters.values()) {
+    const settle = entry.waiter.prepareAdoption(store, value);
+
+    if (settle) ready.push(settle);
+  }
+
+  return ready;
 }
 
 function actualQueryPreparationSnapshot(
@@ -2131,13 +2170,14 @@ export function createQueryView<T, P = never>(
     return run();
   };
 
+  const liveStore = () => watchRefresh.get(recover)?.current() ?? store;
   const value: Accessor<T | undefined> = () => read("value", () => store.value.get());
 
-  const pending: Accessor<boolean> = () => read("metadata", () => store.pending.get());
+  const pending: Accessor<boolean> = () => read("metadata", () => liveStore().pending.get());
 
-  const error: Accessor<unknown> = () => read("metadata", () => store.error.get());
+  const error: Accessor<unknown> = () => read("metadata", () => liveStore().error.get());
 
-  const status: Accessor<StoreStatus> = () => read("metadata", () => store.status.get());
+  const status: Accessor<StoreStatus> = () => read("metadata", () => liveStore().status.get());
 
   const project = ((policy?: AccumulatePolicy | ReducePolicy<P, any>) => {
     owner.assertActive();
@@ -2188,7 +2228,14 @@ export function createQueryView<T, P = never>(
       owner.assertActive();
       source?.assertCurrent?.();
 
-      return store.revalidate(options);
+      const refresh = watchRefresh.get(recover);
+
+      if (!refresh) return store.revalidate(options);
+
+      if (refresh.owner !== owner || refresh.graph !== graph || refresh.store !== store)
+        throw new TypeError("An explicit Watch refresh lost its original caller");
+
+      return refresh.run(options);
     },
     project,
 
@@ -2296,7 +2343,12 @@ export function prepareActualQueryWait<T, P = never>(
 
     if (currentPort.admitValueRead() && !currentPort.projected) return currentPort.readValue() as T;
 
-    const currentVersion = graph.resetVersion.get();
+    const serverStatus =
+      owner.context.target === "server" && !currentPort.projected
+        ? currentPort.readStatus()
+        : undefined;
+    const currentVersion =
+      serverStatus === "ready" ? graph.resetVersion.peek() : graph.resetVersion.get();
 
     if (currentVersion !== accessorVersion) {
       accessorVersion = currentVersion;
@@ -2304,7 +2356,7 @@ export function prepareActualQueryWait<T, P = never>(
       hasFreshCommittedValue = false;
     }
 
-    const currentStatus = currentPort.readStatus();
+    const currentStatus = serverStatus ?? currentPort.readStatus();
     const rawValue = currentPort.projected ? undefined : currentPort.readValue();
 
     if (currentVersion !== resetVersion && !hasFreshCommittedValue) {
@@ -2325,6 +2377,15 @@ export function prepareActualQueryWait<T, P = never>(
       return hasCachedValue ? cachedValue : readValue();
 
     const currentValue = readValue();
+
+    if (
+      resumedAccessor &&
+      currentPort.projected &&
+      currentPort.passive &&
+      actualQueryResumeAwaitAliases.get(accessor)?.owner === owner &&
+      actualQueryPreparations.get(accessor)?.acquiredSource?.store === currentPort.source
+    )
+      recordResumedQueryRead(owner);
 
     cachedValue = currentValue;
     hasCachedValue = true;
@@ -2516,11 +2577,15 @@ export function prepareActualQueryWait<T, P = never>(
       return;
     }
 
+    const watch = watchRefresh.get(sourceRecover);
+    const currentStore = () => watch?.current() ?? sourceStore;
     const status =
       result === undefined
-        ? sourceStore.status
+        ? watch
+          ? computed(() => currentStore().status.get())
+          : sourceStore.status
         : computed<StoreStatus>(() => {
-            const raw = sourceStore.status.get();
+            const raw = currentStore().status.get();
 
             if (raw === "failed" || raw === "empty" || raw === "fetching") return raw;
 
@@ -2535,6 +2600,7 @@ export function prepareActualQueryWait<T, P = never>(
     port = {
       source: sourceStore,
       projected: result !== undefined,
+      passive: passiveSource,
       readValue: () => {
         if (!result) return sourceStore.value.get();
 
@@ -2548,14 +2614,14 @@ export function prepareActualQueryWait<T, P = never>(
         return projected.value;
       },
       readStatus: () => status.get(),
-      readRawStatus: () => sourceStore.status.get(),
-      readPending: () => sourceStore.pending.get(),
+      readRawStatus: () => currentStore().status.get(),
+      readPending: () => currentStore().pending.get(),
       readError: () => {
-        if (!result || sourceStore.status.get() === "failed") return sourceStore.error.get();
+        if (!result || currentStore().status.get() === "failed") return currentStore().error.get();
 
         const projected = result.read();
 
-        return projected.kind === "failed" ? projected.reason : sourceStore.error.get();
+        return projected.kind === "failed" ? projected.reason : currentStore().error.get();
       },
       subscribeStatus: (observer) => subscribe(status, observer),
       admitValueRead: () => admitQueryRead(owner, graph, sourceStore, "value"),
@@ -2566,7 +2632,7 @@ export function prepareActualQueryWait<T, P = never>(
           resumedAccessor &&
           passiveSource &&
           result !== undefined &&
-          sourceStore.status.get() === "ready"
+          currentStore().status.get() === "ready"
         )
           return;
 
@@ -2587,7 +2653,40 @@ export function prepareActualQueryWait<T, P = never>(
     return start();
   };
 
-  return Object.freeze({ accessor, bind, wait });
+  const prepareAdoption = (store: object, value: unknown): (() => void) | undefined => {
+    if (
+      started ||
+      settled ||
+      observer !== undefined ||
+      !resumedAccessor ||
+      !port?.passive ||
+      port.projected ||
+      port.source !== store
+    )
+      return;
+
+    assertAuthority();
+    owner.assertActive();
+
+    if (port.readStatus() !== "ready" || port.readPending()) return;
+
+    const current = port.readValue();
+
+    if (!Object.is(current, value)) return;
+
+    const version = graph.resetVersion.peek();
+
+    return () => {
+      resetVersion = version;
+      accessorVersion = version;
+      cachedValue = current as T;
+      hasCachedValue = true;
+      started = true;
+      resolveWithAccessor();
+    };
+  };
+
+  return Object.freeze({ accessor, bind, wait, prepareAdoption });
 }
 
 function startRefresh<T, P = never>(owner: Owner, store: QueryStore<T, P>): void {

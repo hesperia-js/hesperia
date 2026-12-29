@@ -77,7 +77,7 @@ function LoadingB() {
 async function RequiredTransferContent() {
   const missingMessage = optionalRequiredMessage();
   let skippedInputs = 0;
-  const skippedQuery = await missingMessage?.(
+  const optionalCaller = missingMessage?.(
     (skippedInputs++,
     client.state("skipped input", {
       get equals(): never {
@@ -86,6 +86,7 @@ async function RequiredTransferContent() {
     }),
     "must-not-request"),
   );
+  const skippedQuery = optionalCaller === undefined ? undefined : await optionalCaller;
   const defaultCaller = requiredApi.message("required-transfer");
   const zeroCaller = requiredApi.message("required-transfer", { revalidateAfterMs: 0 });
   const fractionalCaller = requiredApi.message("required-transfer", { revalidateAfterMs: 0.5 });

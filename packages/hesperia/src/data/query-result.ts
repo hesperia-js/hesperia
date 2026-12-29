@@ -7,6 +7,8 @@ import {
   subscribe,
 } from "aeolia";
 import type { Graph, QueryStore, QueryStoreLifetime, ReactiveConstruction, Readable } from "aeolia";
+import { querySuccessToken, trackQuerySuccess } from "aeolia/contract";
+import { sampleCaller } from "./private-query-readers.ts";
 import type { StandardSchemaV1 } from "@standard-schema/spec";
 import { RenderFault, reportFault, type Owner } from "../runtime/owner.ts";
 import { requireOperationValue } from "../validation/operation.ts";
@@ -87,13 +89,19 @@ export function createPreparedQueryResult<T, P>(
     readonly epoch: number;
     readonly lease: QueryStoreLifetime;
     readonly execution: object | undefined;
+    readonly success: object | undefined;
     readonly state: Readable<State>;
     readonly observed: Observed;
   };
   let visible: Sample | undefined;
   let last: Sample | undefined;
 
-  function validate(input: unknown, epoch: number, lease: QueryStoreLifetime): Readable<State> {
+  function validate(
+    input: unknown,
+    epoch: number,
+    lease: QueryStoreLifetime,
+    success: object | undefined,
+  ): Readable<State> {
     const assertActive = (): void => {
       const aborted = owner.signal.aborted
         ? owner.signal
@@ -106,9 +114,15 @@ export function createPreparedQueryResult<T, P>(
       if (epoch !== graph.resetVersion.peek() || readLifetime() !== lease || !lease.isCurrent())
         throw new RenderFault("query-reset-expired", "Query validation was superseded");
     };
+    const assertSample = (): void => {
+      assertActive();
+
+      if (success !== currentSuccess())
+        throw new RenderFault("query-reset-expired", "A newer result superseded this validation");
+    };
 
     try {
-      assertActive();
+      assertSample();
       let delivery: Promise<void> | undefined;
       const validation = observeQueryValidation(schema, input, (original) =>
         retain(retireValidation(original, () => delivery)),
@@ -117,7 +131,7 @@ export function createPreparedQueryResult<T, P>(
       if (!validation.pending) {
         return signal<State>({
           kind: "value",
-          value: requireOperationValue(validation.result, assertActive),
+          value: requireOperationValue(validation.result, assertSample),
         });
       }
 
@@ -132,6 +146,7 @@ export function createPreparedQueryResult<T, P>(
       });
 
       const state = signal<State>(validating);
+      let attemptedDelivery = false;
       const publish = (next: State): void => {
         try {
           assertActive();
@@ -139,15 +154,23 @@ export function createPreparedQueryResult<T, P>(
           return;
         }
 
-        state.set(next);
+        const selectedState = success === currentSuccess() ? next : empty;
+
+        attemptedDelivery = true;
+        state.set(selectedState);
       };
 
       delivery = completion
         .then(
-          (value) => publish({ kind: "value", value: requireOperationValue(value, assertActive) }),
+          (value) => publish({ kind: "value", value: requireOperationValue(value, assertSample) }),
           (reason: unknown) => publish({ kind: "failed", reason }),
         )
         .catch((reason: unknown) => {
+          if (attemptedDelivery && state.peek() !== validating) {
+            reportFault(owner, reason);
+            return;
+          }
+
           try {
             publish({ kind: "failed", reason });
           } catch (failure) {
@@ -160,6 +183,10 @@ export function createPreparedQueryResult<T, P>(
       return signal<State>({ kind: "failed", reason });
     }
   }
+
+  const caller = sampleCaller.get(readLifetime);
+  const currentSuccess = (): object | undefined =>
+    caller ? querySuccessToken(caller()) : undefined;
 
   function currentExecution(): object | undefined {
     const snapshot = store.progress.peek();
@@ -177,11 +204,13 @@ export function createPreparedQueryResult<T, P>(
     observed: Observed,
     execution: object | undefined = currentExecution(),
   ): Sample {
+    const success = currentSuccess();
     const matches = (item: Sample | undefined): item is Sample =>
       item !== undefined &&
       item.epoch === epoch &&
       item.lease === lease &&
       item.observed === observed &&
+      item.success === success &&
       (execution === undefined || item.execution === execution) &&
       Object.is(item.input, input);
 
@@ -189,8 +218,8 @@ export function createPreparedQueryResult<T, P>(
     if (matches(last)) return last;
     const state = observed
       ? signal<State>({ kind: "value", value: observed.value })
-      : validate(input, epoch, lease);
-    const next = { input, epoch, lease, observed, state, execution };
+      : validate(input, epoch, lease, success);
+    const next = { input, epoch, lease, observed, state, execution, success };
 
     last = next;
     return next;
@@ -257,6 +286,7 @@ export function createPreparedQueryResult<T, P>(
         readonly epoch: number;
         readonly lease: QueryStoreLifetime;
         readonly execution: object | undefined;
+        readonly success: object | undefined;
         readonly result: State;
         readonly observed: Observed;
       }
@@ -278,6 +308,9 @@ export function createPreparedQueryResult<T, P>(
     if (!lease.isCurrent())
       throw new RenderFault("query-reset-expired", "The acquired Query Store was retired");
 
+    if (caller && owner.context.target !== "server") trackQuerySuccess(caller());
+    const success = currentSuccess();
+
     // A Watch can publish a new checked sample without changing the raw signal.
     // Track that publication for live readers, outside the two-facet transfer source.
     const observed =
@@ -288,11 +321,16 @@ export function createPreparedQueryResult<T, P>(
 
     // The transfer Computed can depend only on native availability and value.
     // Observe refresh identity on the live view outside that Computed.
-    if (owner.context.target !== "server") store.progress.get();
+    if (owner.context.target !== "server") {
+      if (caller) caller().status.get();
+      else store.progress.get();
+    }
+
     const execution = currentExecution();
 
     if (
       visible?.observed !== observed ||
+      visible?.success !== success ||
       (visible && execution !== undefined && visible.execution !== execution)
     ) {
       // Equal raw writes leave the previous Computed warm. A new checked sample
@@ -312,12 +350,24 @@ export function createPreparedQueryResult<T, P>(
       !lease.isCurrent() ||
       !store.available.peek() ||
       !Object.is(input, store.value.peek()) ||
+      success !== currentSuccess() ||
       (execution !== undefined && execution !== currentExecution()) ||
       (observedValue && Signal.subtle.untrack(() => observedValue(input)) !== observed)
     )
       throw new RenderFault("query-reset-expired", "The Query result changed during its read");
 
-    selected = { input, epoch, lease, observed, result, execution };
+    selected = { input, epoch, lease, observed, result, execution, success };
+
+    if (
+      owner.context.target !== "server" &&
+      !visible &&
+      !last &&
+      observed === undefined &&
+      execution === undefined &&
+      result.kind === "value"
+    ) {
+      visible = { ...selected, state: signal<State>(result) };
+    }
 
     return result;
   }
@@ -331,6 +381,7 @@ export function createPreparedQueryResult<T, P>(
       selected.execution !== currentExecution() ||
       selected.lease !== readLifetime() ||
       !selected.lease.isCurrent() ||
+      selected.success !== currentSuccess() ||
       !store.available.peek() ||
       !Object.is(selected.input, store.value.peek()) ||
       selected.observed !== observedValue?.(selected.input)
@@ -380,7 +431,11 @@ export function createPreparedQueryResult<T, P>(
       return { state: { kind: "failed" as const, reason: unavailable }, hasProgress: false };
     }
 
-    if (terminal?.completion !== completion || terminal.sample.lease !== lease) {
+    if (
+      terminal?.completion !== completion ||
+      terminal.sample.lease !== lease ||
+      terminal.sample.success !== currentSuccess()
+    ) {
       const next = sample(
         completion.value,
         graph.resetVersion.get(),
@@ -390,7 +445,11 @@ export function createPreparedQueryResult<T, P>(
       );
 
       // A synchronous schema may start a new execution.
-      if (!lease.isCurrent() || completedResult() !== completion)
+      if (
+        !lease.isCurrent() ||
+        completedResult() !== completion ||
+        next.success !== currentSuccess()
+      )
         return store.progress.peek().status === "complete" ? interrupted : undefined;
 
       terminal = { completion, sample: next };
@@ -494,7 +553,7 @@ export function createPreparedQueryResult<T, P>(
             let revision = 0;
 
             enroll(
-              observeQueryCommits(store, (snapshot) => {
+              observeQueryCommits(store, function select(snapshot): void {
                 const selected = ++revision;
 
                 if (!snapshot.hasValue) return;
@@ -511,8 +570,10 @@ export function createPreparedQueryResult<T, P>(
                       );
 
                     if (stopValue) {
-                      stopSafely(stopValue);
+                      const retire = stopValue;
+
                       stopValue = undefined;
+                      stopSafely(retire);
                     }
 
                     const live = (): boolean =>
@@ -522,14 +583,15 @@ export function createPreparedQueryResult<T, P>(
                       lease.isCurrent();
 
                     if (!live()) return;
-                    const pending = sample(
-                      snapshot.value,
-                      epoch,
-                      lease,
-                      observedValue?.(snapshot.value),
-                    );
-                    // A Watch can finish the same committed input while the caller's
-                    // validation is pending. Never restart validation in this observer.
+
+                    const checked = observedValue?.(snapshot.value);
+
+                    if (!live()) return;
+
+                    const pending = sample(snapshot.value, epoch, lease, checked);
+
+                    if (!live()) return;
+
                     const selectedState = observedValue
                       ? computed<State>(() => {
                           if (!live()) return empty;
@@ -541,15 +603,25 @@ export function createPreparedQueryResult<T, P>(
                         })
                       : pending.state;
                     const stop = subscribe(selectedState, (value) => {
-                      if (!live() || (value.kind !== "value" && value.kind !== "failed")) return;
+                      if (!live() || value.kind === "validating") return;
 
                       queueMicrotask(() => {
                         if (!live()) return;
 
                         try {
+                          if (pending.success !== currentSuccess()) {
+                            select(snapshot);
+                            return;
+                          }
+
                           const result = selectedState.peek();
 
                           if (!live()) return;
+
+                          if (pending.success !== currentSuccess()) {
+                            select(snapshot);
+                            return;
+                          }
 
                           if (result.kind === "value") finish(() => resolve(result.value));
                           else if (result.kind === "failed") fail(result.reason);
@@ -559,10 +631,10 @@ export function createPreparedQueryResult<T, P>(
                       });
                     });
 
-                    if (done) stopSafely(stop);
+                    if (done || selected !== revision) stopSafely(stop);
                     else stopValue = stop;
                   } catch (reason) {
-                    fail(reason);
+                    if (!done && selected === revision) fail(reason);
                   }
                 });
               }),

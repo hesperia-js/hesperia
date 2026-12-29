@@ -282,17 +282,44 @@ async function exerciseInstalledChannel(peerPath: string, pendingCalls: Promise<
   const issues: unknown[] = [];
   const failures: unknown[] = [];
   let iteratorReturns = 0;
+
   // Connect 2.2.0 leaves return() off its outer iterator. Retain the actual response source.
-  const heldSources = new WeakMap<Headers, AsyncIterable<unknown>>();
+  type HeldSource = {
+    readonly signal: AbortSignal;
+    original?: AsyncIterator<unknown>;
+    reads: number;
+  };
+  const heldSources = new WeakMap<Headers, HeldSource>();
   const retainHeldSource: Interceptor = (next) => async (request) => {
     if (!request.stream || request.header.get("x-fixture-case") !== "held") return next(request);
 
     const response = await next(request);
 
     assert.ok(response.stream);
-    heldSources.set(response.header, response.message);
 
-    return response;
+    const held: HeldSource = { signal: request.signal, reads: 0 };
+
+    heldSources.set(response.header, held);
+
+    return {
+      ...response,
+      message: {
+        [Symbol.asyncIterator]() {
+          assert.equal(held.original, undefined);
+          const original = response.message[Symbol.asyncIterator]();
+
+          held.original = original;
+
+          return {
+            next() {
+              held.reads++;
+
+              return original.next();
+            },
+          };
+        },
+      },
+    };
   };
   const observeResponse = (connect: Transport): Transport => ({
     unary: (...args) => connect.unary(...args),
@@ -301,7 +328,7 @@ async function exerciseInstalledChannel(peerPath: string, pendingCalls: Promise<
 
       if (new Headers(args[3]).get("x-fixture-case") !== "held") return response;
 
-      const source = heldSources.get(response.header) as typeof response.message | undefined;
+      const source = heldSources.get(response.header);
 
       assert.ok(source, "The held call must match its intercepted Connect response");
       heldSources.delete(response.header);
@@ -310,11 +337,14 @@ async function exerciseInstalledChannel(peerPath: string, pendingCalls: Promise<
         ...response,
         message: {
           [Symbol.asyncIterator]() {
-            const original = source[Symbol.asyncIterator]();
+            const outer = response.message[Symbol.asyncIterator]();
+            const original = source.original as typeof outer | undefined;
+
+            assert.ok(original, "Connect must use the intercepted response iterator");
 
             return {
               async next() {
-                const result = await original.next();
+                const result = await outer.next();
 
                 if (!result.done) {
                   receivedHeldResponse.resolve(undefined);
@@ -330,7 +360,13 @@ async function exerciseInstalledChannel(peerPath: string, pendingCalls: Promise<
                 iteratorReturns++;
 
                 const result = await close.call(original);
+                const signal = args[1];
 
+                assert.ok(signal?.aborted);
+                assert.ok(source.signal.aborted);
+                assert.equal(source.signal.reason, signal.reason);
+                await assert.rejects(outer.next(), (cause) => cause === source.signal.reason);
+                assert.equal(source.reads, 1);
                 originalIteratorReturned.resolve(undefined);
                 await allowIteratorCompletion.promise;
 

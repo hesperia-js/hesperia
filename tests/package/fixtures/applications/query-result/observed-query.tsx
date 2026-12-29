@@ -13,11 +13,20 @@ import {
   watchState,
 } from "./api";
 
+function initialObservation(): string {
+  if (typeof window !== "undefined") {
+    window.performance.mark("q15-initializer-replay");
+    return "client initialized";
+  }
+
+  return "server initialized";
+}
+
 export default async function ObservedQuery() {
   const view = api.message("q15");
   const projected = await view;
   const live = client.derived(() => view.value());
-  const observation = client.state("not observed");
+  const observation = client.state(initialObservation());
   const origin = JSON.stringify({
     providerCalls: providerCalls.count,
     schemaCalls: schemaCalls.count,
@@ -46,6 +55,12 @@ export default async function ObservedQuery() {
           let failure: unknown;
 
           try {
+            if (before.providerCalls !== 0 || before.schemaCalls !== 0)
+              throw new Error("The browser fetched or validated before the first Watch repeat");
+
+            if (before.starts !== 1 || before.stops !== 0 || !before.receiver)
+              throw new Error("Expected one active Watch receiver before the first repeat");
+
             const source = view.source;
 
             if (!source) throw new Error("Missing adopted Query source");

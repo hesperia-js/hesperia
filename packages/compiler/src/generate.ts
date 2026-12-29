@@ -223,8 +223,10 @@ interface GeneratedOptions {
     readonly { readonly captureId: string; readonly aliasName: string }[]
   >;
   readonly resumePreparedCaptureBindings?: ReadonlyMap<string, RenderCapture>;
+  readonly renderedArrayDefinitions?: ReadonlyMap<object, string>;
   readonly resumeDefinitionAliases?: ReadonlyMap<object, string>;
   readonly bindingCells?: ReadonlyMap<string, string>;
+  readonly metadataAwaitedReaders?: ReadonlyMap<string, string>;
   readonly clientCapabilityName?: string;
   readonly asyncBody?: boolean;
   readonly nativeFactories?: Map<string, GeneratedNode>;
@@ -1039,6 +1041,27 @@ export function prepareGeneratedModule(
     options.renderTarget === "resume" && options.renderAnalysis
       ? moduleResumeDefinitions(module, options.renderAnalysis, usedResumeNames)
       : [];
+  const renderedArrayDefinitions = new Map<object, string>();
+  const arrayComponents = new Set(
+    [...(options.renderAnalysis?.components.values() ?? [])].filter((component) =>
+      component.continuations.some((item) => item.captures.some((c) => c.renderedArrayAlias)),
+    ),
+  );
+
+  if (options.renderAnalysis && arrayComponents.size) {
+    const definitions =
+      options.renderTarget === "resume"
+        ? resumeDefinitions
+        : moduleResumeDefinitions(module, options.renderAnalysis, new Set(usedResumeNames));
+
+    for (const { component } of definitions)
+      if (arrayComponents.has(component))
+        renderedArrayDefinitions.set(
+          component.source,
+          uniqueName("__hesperiaArrayDefinition", usedResumeNames),
+        );
+  }
+
   const definitionsExport =
     options.renderTarget === "resume" && options.renderAnalysis
       ? uniqueName("__hesperiaResumeDefinitions", usedResumeNames)
@@ -1168,6 +1191,7 @@ export function prepareGeneratedModule(
     ...(resumeFunctionCacheKeyName === undefined ? {} : { resumeFunctionCacheKeyName }),
     ...(resumeSourceBranchWeakMapName === undefined ? {} : { resumeSourceBranchWeakMapName }),
     resumeDefinitionAliases,
+    renderedArrayDefinitions,
     ...(nativeGraphBridgeName === undefined ? {} : { nativeGraphBridgeName }),
   };
   const compatibleNames = new Map<object, string>();
@@ -1488,6 +1512,8 @@ export function prepareGeneratedModule(
     resumeDefinitionAliases.set(declaration, declaration.name);
     defaultDefinitionAliases.push(declaration.name);
   }
+
+  for (const name of renderedArrayDefinitions.values()) defaultDefinitionAliases.push(name);
 
   if (defaultDefinitionAliases.length)
     body.push({
@@ -3288,7 +3314,7 @@ function generateFunction(
       : factoryBody,
     ...loc(statement.span, options.source),
   };
-  const definition = projectPolicyDefinition(
+  const registered = projectPolicyDefinition(
     call(
       runtime,
       "defineComponent",
@@ -3306,6 +3332,11 @@ function generateFunction(
     options,
     statement.span,
   );
+
+  const arrayDefinition = options.renderedArrayDefinitions?.get(statement);
+  const definition = arrayDefinition
+    ? assignResumeDefinition(arrayDefinition, registered, statement.span, options)
+    : registered;
 
   recordNativeUseCallable(
     bodyOptions,
@@ -5481,6 +5512,7 @@ function metadataCallFactoryBody(
   ];
   const bridgeAliases = new Map(options.bindingAliases ?? []);
   const bridgeCells = new Map(options.bindingCells ?? []);
+  const metadataAwaitedReaders = new Map(options.metadataAwaitedReaders ?? []);
   const bindingEntryName = uniqueName("__metadataBinding", names);
   const bindingValueName = uniqueName("__metadataBindingValue", names);
   const bindingRows = member(row, "bindings", span, options.source);
@@ -5771,7 +5803,17 @@ function metadataCallFactoryBody(
 
     if (!entry) throw new TypeError("A metadata binding capture was not validated");
     const aliasName = uniqueName("__metadataCapture_" + capture.name, names);
-    const captureId = member(entry, "captureId", span, options.source);
+    const awaited = capture.sourceUseAlias === "awaited" && !capture.mutable;
+    let captureId = member(entry, "captureId", span, options.source);
+
+    if (awaited) {
+      const idName = uniqueName("__metadataAwaitedId", names);
+
+      statements.push(constant(idName, captureId, options));
+      captureId = identifier(idName, span, options.source);
+      metadataAwaitedReaders.set(capture.id, aliasName);
+    }
+
     const sourceSlot = member(entry, "sourceSlot", span, options.source);
     const sourceProjection = member(entry, "sourceProjection", span, options.source);
     const hasSourceSlot = hasOwnSourceSlot(entry);
@@ -6339,7 +6381,7 @@ function metadataCallFactoryBody(
         {
           type: "VariableDeclarator",
           id: identifier(aliasName, span, options.source),
-          init: restored,
+          init: awaited ? arrow([], restored, span, options.source) : restored,
         },
       ],
       ...loc(span, options.source),
@@ -6371,6 +6413,7 @@ function metadataCallFactoryBody(
       ...options,
       bindingAliases: bridgeAliases,
       bindingCells: bridgeCells,
+      metadataAwaitedReaders,
       resumeDeferredCallback: true,
       resumeRecordName: options.resumeRecordName,
     };
@@ -6404,6 +6447,7 @@ function metadataCallFactoryBody(
     ...options,
     bindingAliases: bridgeAliases,
     bindingCells: bridgeCells,
+    metadataAwaitedReaders,
     resumeDeferredCallback: true,
   };
   const fixedInput = call(
@@ -11639,7 +11683,14 @@ function generateExpression(
           ? options.bindingAliases?.get(expression.referenceId)
           : undefined;
 
-        if (bindingAlias) return identifier(bindingAlias, expression.span, options.source);
+        if (bindingAlias) {
+          const alias = identifier(bindingAlias, expression.span, options.source);
+
+          return expression.referenceId &&
+            options.metadataAwaitedReaders?.get(expression.referenceId) === bindingAlias
+            ? invoke(alias, [], expression.span, options.source)
+            : alias;
+        }
 
         const preparedCapture = expression.referenceId
           ? options.resumePreparedCaptureBindings?.get(expression.referenceId)
@@ -13645,7 +13696,7 @@ function generateComponentExpression(
       : factoryBody,
     ...loc(value.span, options.source),
   };
-  const definition = projectPolicyDefinition(
+  const registered = projectPolicyDefinition(
     call(
       optionsRuntime(options),
       "defineComponent",
@@ -13663,6 +13714,11 @@ function generateComponentExpression(
     options,
     value.span,
   );
+
+  const arrayDefinition = options.renderedArrayDefinitions?.get(value);
+  const definition = arrayDefinition
+    ? assignResumeDefinition(arrayDefinition, registered, value.span, options)
+    : registered;
 
   recordNativeUseCallable(
     bodyOptions,
@@ -13952,6 +14008,132 @@ function componentOptions(
   }
 
   if (options.renderTarget && options.renderComponent) {
+    if (async) {
+      const fragments: GeneratedNode[] = [];
+
+      for (const continuation of options.renderComponent.continuations) {
+        const output = continuation.value;
+
+        if (
+          continuation.kind !== "render" ||
+          !output ||
+          !isCanonicalChild(output) ||
+          output.kind !== "fragment" ||
+          !output.children.length ||
+          !output.children.every((item) => item.kind === "element" && item.namespace === "html")
+        )
+          continue;
+
+        const occurrences = output.children.map((item) => item.occurrence);
+
+        if (new Set(occurrences).size !== occurrences.length) continue;
+
+        fragments.push(
+          object(
+            [
+              property(
+                "continuationId",
+                literal(continuation.id, span, options.source),
+                span,
+                options.source,
+              ),
+              property(
+                "fragmentOccurrence",
+                literal(output.occurrence, span, options.source),
+                span,
+                options.source,
+              ),
+              property(
+                "elementOccurrences",
+                array(
+                  occurrences.map((id) => literal(id, span, options.source)),
+                  span,
+                  options.source,
+                ),
+                span,
+                options.source,
+              ),
+            ],
+            span,
+            options.source,
+          ),
+        );
+      }
+
+      if (fragments.length)
+        entries.push(
+          property(
+            "asyncSlotFragments",
+            array(fragments, span, options.source),
+            span,
+            options.source,
+          ),
+        );
+    }
+
+    const aliases = options.renderComponent.continuations.flatMap((continuation) =>
+      continuation.captures.flatMap((capture) =>
+        capture.renderedArrayAlias
+          ? [{ continuation, capture, alias: capture.renderedArrayAlias }]
+          : [],
+      ),
+    );
+
+    if (aliases.length)
+      entries.push(
+        property(
+          "renderedArrayAliases",
+          array(
+            aliases.map(({ continuation, capture, alias }) =>
+              object(
+                [
+                  property(
+                    "continuationId",
+                    literal(continuation.id, span, options.source),
+                    span,
+                    options.source,
+                  ),
+                  property(
+                    "captureId",
+                    literal(capture.id, span, options.source),
+                    span,
+                    options.source,
+                  ),
+                  property(
+                    "bindingId",
+                    literal(alias.bindingId, span, options.source),
+                    span,
+                    options.source,
+                  ),
+                  property(
+                    "fragmentOccurrence",
+                    literal(alias.fragmentOccurrence, span, options.source),
+                    span,
+                    options.source,
+                  ),
+                  property(
+                    "elementOccurrences",
+                    array(
+                      alias.elementOccurrences.map((id) => literal(id, span, options.source)),
+                      span,
+                      options.source,
+                    ),
+                    span,
+                    options.source,
+                  ),
+                ],
+                span,
+                options.source,
+              ),
+            ),
+            span,
+            options.source,
+          ),
+          span,
+          options.source,
+        ),
+      );
+
     entries.push(
       property(
         "id",
@@ -15587,6 +15769,93 @@ function generateResumePreparation(
     right: member(preparedRecord, "id", span, options.source),
     ...loc(span, options.source),
   };
+  const orderedName = uniqueName("__orderedRoute", names);
+  const deferredName = uniqueName("__routeStates", names);
+  const orderedRoute = identifier(orderedName, span, options.source);
+  const deferred = identifier(deferredName, span, options.source);
+  const capture = identifier(uniqueName("__routeOrder", names), span, options.source);
+  const orderMarker = call(
+    member(preparedRecord, "captures", span, options.source),
+    "some",
+    [
+      arrow(
+        [capture],
+        {
+          type: "BinaryExpression",
+          operator: "===",
+          left: member(capture, "id", span, options.source),
+          right: literal("hesperia:route-source-order", span, options.source),
+          ...loc(span, options.source),
+        },
+        span,
+        options.source,
+      ),
+    ],
+    span,
+    options.source,
+  );
+  const routeActive: GeneratedNode = {
+    type: "BinaryExpression",
+    operator: "===",
+    left: call(optionsRuntime(options), "resumeSourceCandidateKind", [owner], span, options.source),
+    right: literal("route", span, options.source),
+    ...loc(span, options.source),
+  };
+  const step = (expression: GeneratedNode): GeneratedNode => ({
+    type: "ExpressionStatement",
+    expression,
+    ...loc(span, options.source),
+  });
+  const block = (body: GeneratedNode[]): GeneratedNode => ({
+    type: "BlockStatement",
+    body,
+    ...loc(span, options.source),
+  });
+  const when = (
+    test: GeneratedNode,
+    yes: GeneratedNode[],
+    no?: GeneratedNode[],
+  ): GeneratedNode => ({
+    type: "IfStatement",
+    test,
+    consequent: block(yes),
+    alternate: no ? block(no) : null,
+    ...loc(span, options.source),
+  });
+  const stateFactoryStep = (id: string, fallback: GeneratedNode[]): GeneratedNode => {
+    const key = literal(id, span, options.source);
+
+    return when(
+      routeActive,
+      [
+        when(not(call(deferred, "has", [key], span, options.source)), [
+          throwTypeError("A selected route State has no checked call"),
+        ]),
+        step(invoke(call(deferred, "get", [key], span, options.source), [], span, options.source)),
+        step(call(deferred, "delete", [key], span, options.source)),
+      ],
+      fallback,
+    );
+  };
+  const prepareState = (id: string, body: GeneratedNode[]): GeneratedNode[] => {
+    const key = literal(id, span, options.source);
+    const name = uniqueName("__prepareRouteState", names);
+    const perform = identifier(name, span, options.source);
+
+    return [
+      constant(name, arrow([], block(body), span, options.source), options),
+      when(
+        orderedRoute,
+        [
+          when(call(deferred, "has", [key], span, options.source), [
+            throwTypeError("A scheduled route State call is repeated"),
+          ]),
+          step(call(deferred, "set", [key, perform], span, options.source)),
+        ],
+        [step(invoke(perform, [], span, options.source))],
+      ),
+    ];
+  };
   const cases = component.continuations
     .filter((continuation) => continuation.sourceFactories.length > 0)
     .map((continuation) => {
@@ -15827,6 +16096,8 @@ function generateResumePreparation(
         }
       }
 
+      const groups: { start: number; body: GeneratedNode[] }[] = [];
+
       for (const factory of preparationRoots) {
         const factoryStatements: GeneratedNode[] = [];
         const groupUseIds = resumeSourceFactoryGroupIds(factory, continuation);
@@ -15907,7 +16178,10 @@ function generateResumePreparation(
               },
               alternate: {
                 type: "BlockStatement",
-                body: sourceReplayBody,
+                body:
+                  factory.use.kind === "state"
+                    ? [stateFactoryStep(factory.use.id, sourceReplayBody)]
+                    : sourceReplayBody,
                 ...loc(factory.expression.span, options.source),
               },
               ...loc(factory.expression.span, options.source),
@@ -16011,7 +16285,31 @@ function generateResumePreparation(
           });
         }
 
-        statements.push(...factoryStatements);
+        groups.push({ start: factory.expression.span.start, body: factoryStatements });
+      }
+
+      if (groups.some((group, index) => index > 0 && group.start < groups[index - 1]!.start)) {
+        const steps = groups.map((group) => {
+          const name = uniqueName("__prepareRouteStep", names);
+
+          statements.push(
+            constant(name, arrow([], block(group.body), span, options.source), options),
+          );
+          return {
+            start: group.start,
+            run: step(invoke(identifier(name, span, options.source), [], span, options.source)),
+          };
+        });
+
+        statements.push(
+          when(
+            orderedRoute,
+            [...steps].sort((a, b) => a.start - b.start).map((group) => group.run),
+            steps.map((group) => group.run),
+          ),
+        );
+      } else {
+        for (const group of groups) statements.push(...group.body);
       }
 
       return {
@@ -17453,6 +17751,156 @@ function generateResumePreparation(
       ...loc(span, options.source),
     },
   ];
+  const scheduledContinuations = component.continuations.flatMap((continuation) => {
+    const roots = [...resumeSourceFactoryPreparationRoots(continuation)].sort(
+      (a, b) => a.expression.span.start - b.expression.span.start,
+    );
+
+    if (
+      !roots.some((factory) => factory.use.kind === "state") ||
+      !roots.some((factory) => factory.use.kind === "query" || factory.use.kind === "derived")
+    )
+      return [];
+
+    const selectedName = uniqueName("__activeRouteUses", names);
+    const pendingName = uniqueName("__hasPrecedingSource", names);
+    const requiredName = uniqueName("__needsRouteOrder", names);
+    const inputName = uniqueName("__recordedRouteOrder", names);
+    const selected = identifier(selectedName, span, options.source);
+    const input = identifier(inputName, span, options.source);
+    const pending = identifier(pendingName, span, options.source);
+    const required = identifier(requiredName, span, options.source);
+    const key = identifier(uniqueName("__checkedUseId", names), span, options.source);
+    const index = identifier(uniqueName("__checkedUseIndex", names), span, options.source);
+    const yes = literal(true, span, options.source);
+    const no = literal(false, span, options.source);
+    const setup: GeneratedNode[] = [
+      constant(selectedName, array([], span, options.source), options),
+      {
+        type: "VariableDeclaration",
+        kind: "let",
+        declarations: [pending, required].map((id) => ({
+          type: "VariableDeclarator",
+          id,
+          init: no,
+          ...loc(span, options.source),
+        })),
+        ...loc(span, options.source),
+      },
+    ];
+
+    for (const factory of roots) {
+      const branch = call(
+        optionsRuntime(options),
+        "readResumeCapture",
+        [
+          owner,
+          preparedRecord,
+          literal(
+            resumeSourceBranchCaptureId(continuation.id, factory.use.id),
+            span,
+            options.source,
+          ),
+        ],
+        span,
+        options.source,
+      );
+      const use = resumeSourceUseObject(
+        factory.use,
+        span,
+        options.source,
+        options.resumeSourceUseNames,
+      );
+
+      setup.push(
+        when(binary("!==", branch, no), [
+          step(
+            call(selected, "push", [member(use, "id", span, options.source)], span, options.source),
+          ),
+          factory.use.kind === "state"
+            ? when(pending, [assignment(required, yes)])
+            : assignment(pending, yes),
+        ]),
+      );
+    }
+
+    setup.push(
+      when(binary("!==", orderedRoute, required), [
+        throwTypeError("A route source order is missing or unexpected"),
+      ]),
+      when(required, [
+        constant(
+          inputName,
+          call(
+            optionsRuntime(options),
+            "readResumeCapture",
+            [owner, preparedRecord, literal("hesperia:route-source-order", span, options.source)],
+            span,
+            options.source,
+          ),
+          options,
+        ),
+        when(
+          or([
+            binary(
+              "!==",
+              member(input, "length", span, options.source),
+              member(selected, "length", span, options.source),
+            ),
+            call(
+              selected,
+              "some",
+              [
+                arrow(
+                  [key, index],
+                  binary("!==", key, {
+                    type: "MemberExpression",
+                    computed: true,
+                    object: input,
+                    property: index,
+                    optional: false,
+                    ...loc(span, options.source),
+                  }),
+                  span,
+                  options.source,
+                ),
+              ],
+              span,
+              options.source,
+            ),
+          ]),
+          [throwTypeError("A route source order disagrees with its checked continuation")],
+        ),
+      ]),
+    );
+
+    return [
+      {
+        type: "SwitchCase",
+        test: literal(continuation.id, span, options.source),
+        consequent: [block(setup), { type: "BreakStatement", ...loc(span, options.source) }],
+        ...loc(span, options.source),
+      },
+    ];
+  });
+  const routePreflight = when(routeActive, [
+    {
+      type: "SwitchStatement",
+      discriminant,
+      cases: [
+        ...scheduledContinuations,
+        {
+          type: "SwitchCase",
+          test: null,
+          consequent: [
+            when(orderedRoute, [throwTypeError("A route order has no mixed continuation")]),
+          ],
+          ...loc(span, options.source),
+        },
+      ],
+      ...loc(span, options.source),
+    },
+  ]);
   const sourceCallFactoryCases: GeneratedNode[] = [
     ...safeStateFactories.map((factory) => {
       const factorySpan = factory.expression.span;
@@ -17502,15 +17950,18 @@ function generateResumePreparation(
             alternate: null,
             ...loc(factorySpan, options.source),
           },
-          ...preparedStateResumeSourceCall(
-            factory,
-            eventRow,
-            owner,
-            sources,
-            client.name,
-            sourceCallRepeatedUseIds,
-            prepareOptions,
-            names,
+          ...prepareState(
+            factory.use.id,
+            preparedStateResumeSourceCall(
+              factory,
+              eventRow,
+              owner,
+              sources,
+              client.name,
+              sourceCallRepeatedUseIds,
+              prepareOptions,
+              names,
+            ),
           ),
           { type: "BreakStatement", ...loc(factorySpan, options.source) },
         ],
@@ -18476,6 +18927,9 @@ function generateResumePreparation(
         ...metadataCallValidation,
         ...sourceCallValidation,
         ...sourceEventsValidation,
+        constant(orderedName, orderMarker, options),
+        constant(deferredName, newMap(), options),
+        routePreflight,
         sourceEventsLoop,
         {
           type: "IfStatement",
@@ -18514,6 +18968,9 @@ function generateResumePreparation(
           cases: [...cases, { type: "SwitchCase", test: null, consequent: [] }],
           ...loc(span, options.source),
         },
+        when(member(deferred, "size", span, options.source), [
+          throwTypeError("A checked route State was never selected"),
+        ]),
       ],
       ...loc(span, options.source),
     },
@@ -19178,15 +19635,7 @@ function resumeContinuation(
   const statements: GeneratedNode[] = continuation.captures.map((capture) => {
     let initializer: GeneratedNode;
 
-    if (capture.sourceUseAlias === "awaited" && capture.sourceUseId) {
-      initializer = call(
-        optionsRuntime(options),
-        "readResumeCapture",
-        [runtimeOwner(options, span), record, literal(capture.id, span, options.source)],
-        span,
-        options.source,
-      );
-    } else if (metadataBridgeBinding(options.renderComponent, capture.id)) {
+    if (metadataBridgeBinding(options.renderComponent, capture.id)) {
       initializer = capture.mutable
         ? call(
             optionsRuntime(options),
@@ -19212,6 +19661,14 @@ function resumeContinuation(
             span,
             options.source,
           );
+    } else if (capture.sourceUseAlias === "awaited" && capture.sourceUseId) {
+      initializer = call(
+        optionsRuntime(options),
+        "readResumeCapture",
+        [runtimeOwner(options, span), record, literal(capture.id, span, options.source)],
+        span,
+        options.source,
+      );
     } else if (capture.sourceUseId && options.resumePreparedSourcesName) {
       initializer = resumeSourceCacheGetExpression(
         capture.sourceUseId,
@@ -19323,6 +19780,86 @@ function resumeContinuation(
           : { id: identifier(aliases.get(reconstruction.binding.id)!, span, options.source) }),
       });
     } else if (reconstruction.expression) {
+      const aliasCaptures = continuation.captures.filter(
+        (capture) => capture.renderedArrayAlias?.bindingId === reconstruction.binding.id,
+      );
+
+      if (aliasCaptures.length > 1)
+        throw new TypeError("A rendered array has ambiguous captured aliases");
+
+      const aliasCapture = aliasCaptures[0];
+      const aliasFact = aliasCapture?.renderedArrayAlias;
+
+      if (aliasCapture && aliasFact) {
+        const fragment = reconstruction.expression;
+        const capturedName = aliases.get(aliasCapture.id);
+        const definitionName = options.renderComponent
+          ? options.renderedArrayDefinitions?.get(options.renderComponent.source)
+          : undefined;
+
+        if (
+          aliasCapture.kind !== "value" ||
+          aliasCapture.mutable ||
+          aliasCapture.sourceUseId ||
+          reconstruction.sourceUseId ||
+          metadataBridgeBinding(options.renderComponent, aliasCapture.id) ||
+          !capturedName ||
+          !definitionName ||
+          !isCanonicalChild(fragment) ||
+          fragment.kind !== "fragment" ||
+          fragment.occurrence !== aliasFact.fragmentOccurrence ||
+          fragment.children.length !== aliasFact.elementOccurrences.length ||
+          fragment.children.some(
+            (child, index) =>
+              child.kind !== "element" ||
+              child.namespace !== "html" ||
+              child.occurrence !== aliasFact.elementOccurrences[index] ||
+              child.attributes.some((attribute) => attribute.kind !== "static") ||
+              child.children.some((item) => item.kind !== "text"),
+          )
+        )
+          throw new TypeError("A rendered array lost its compiler-owned alias relation");
+
+        const reconstructedName = uniqueName("__claimed_" + reconstruction.binding.name, names);
+
+        statements.push(
+          constant(
+            reconstructedName,
+            generateChild(fragment, continuationOptions, runtimeOwner(options, span)),
+            continuationOptions,
+          ),
+        );
+        statements.push(
+          constant(
+            aliases.get(reconstruction.binding.id)!,
+            call(
+              optionsRuntime(options),
+              "rejoinCapturedRenderedArray",
+              [
+                runtimeOwner(options, span),
+                record,
+                literal(continuation.id, span, options.source),
+                literal(aliasCapture.id, span, options.source),
+                identifier(definitionName, span, options.source),
+                identifier(capturedName, span, options.source),
+                identifier(reconstructedName, span, options.source),
+                array(
+                  aliasFact.elementOccurrences.map((occurrence) =>
+                    literal(occurrence, span, options.source),
+                  ),
+                  span,
+                  options.source,
+                ),
+              ],
+              span,
+              options.source,
+            ),
+            continuationOptions,
+          ),
+        );
+        continue;
+      }
+
       statements.push({
         type: "VariableDeclaration",
         kind: "const",

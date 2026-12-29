@@ -6411,6 +6411,8 @@ test.each([
     const complete = Promise.withResolvers<void>();
     let selectedWatch: object | undefined;
     let confirmations = 0;
+    let sampleConfirmation: (() => void) | undefined;
+    let atConfirmation: unknown;
     const driver = overlap
       ? createGraphQLNativeOptimismDirectCacheDriver({
           source,
@@ -6427,6 +6429,7 @@ test.each([
             refetchQueries: ["CurrentColor"],
             onQueryUpdated(watch) {
               if (watch !== selectedWatch) return false;
+              sampleConfirmation?.();
               confirmations++;
               confirming.resolve();
               return complete.promise;
@@ -6651,6 +6654,13 @@ test.each([
         expect((await bounded(view.ready))?.data?.state).toStrictEqual(seed.state);
 
         heldBase = currentCommit();
+        sampleConfirmation = () => {
+          atConfirmation = {
+            cache: display(),
+            store: raw.value.get()?.data?.state,
+            mounted: view.value()?.data?.state,
+          };
+        };
 
         if (mode === "equivalent") {
           expect(heldBase.errors).toBeUndefined();
@@ -6676,6 +6686,11 @@ test.each([
         const remaining = { ...first, revision: -1 };
 
         expect(display()).toStrictEqual(remaining);
+        expect(atConfirmation).toStrictEqual({
+          cache: remaining,
+          store: remaining,
+          mounted: remaining,
+        });
 
         if (mode === "equivalent") {
           const equalBase = await bounded(equivalent.promise);

@@ -19382,7 +19382,7 @@ function workerdModuleImportReferences(
   filename: string,
   source: string,
 ): readonly WorkerdImportReference[] {
-  if (!moduleImportCoverage(filename, source, true).complete)
+  if (!moduleImportCoverage(filename, source, "workerd").complete)
     throw new ProjectError(
       `The Workerd ESM module has unsupported or uncovered syntax: ${filename}`,
     );
@@ -31491,7 +31491,7 @@ function createImportReader() {
 function moduleImportCoverage(
   filename: string,
   source: string,
-  nativeESM = false,
+  nativeESM: boolean | "workerd" = false,
   allowNonliteralDynamic = false,
 ): ModuleImportCoverage {
   if (/\.d\.\w+$/iu.test(filename)) return { imports: [], dynamicImports: [], complete: true };
@@ -31556,7 +31556,8 @@ function moduleImportCoverage(
     if (
       nativeESM &&
       node.type === "Identifier" &&
-      (node.name === "require" || node.name === "eval" || node.name === "Function")
+      (node.name === "require" ||
+        (nativeESM === "workerd" && (node.name === "eval" || node.name === "Function")))
     )
       complete = false;
 
@@ -31578,7 +31579,11 @@ function moduleImportCoverage(
       const propertyName = property?.name ?? property?.value;
 
       if (
-        (objectName === "global" || objectName === "globalThis") &&
+        (objectName === "global" ||
+          objectName === "globalThis" ||
+          objectName === "self" ||
+          objectName === "window" ||
+          objectName === "module") &&
         (propertyName === "eval" || propertyName === "Function")
       )
         complete = false;

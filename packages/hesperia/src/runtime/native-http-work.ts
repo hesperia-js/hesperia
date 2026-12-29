@@ -210,7 +210,6 @@ export interface NativeExecutionProducerUseV1 {
 interface NativeExecutionProducerRecord {
   readonly execution: object;
   readonly lifetime: PhysicalNativeExecutionLifetime;
-  readonly observeFailedPhysicalRetirement: boolean;
   originals?: NativeExecutionProducerOriginalsV1;
   state:
     | "reserved"
@@ -5343,7 +5342,6 @@ export class NativeHttpWorkLedger {
   beginExecutionProducer(
     execution: object,
     lifetime: PhysicalNativeExecutionLifetime,
-    observeFailedPhysicalRetirement: boolean,
   ): NativeExecutionProducerUseV1 {
     if (this.closing) throw new TypeError("The native module parent is closing");
 
@@ -5353,7 +5351,6 @@ export class NativeHttpWorkLedger {
     const record: NativeExecutionProducerRecord = {
       execution,
       lifetime,
-      observeFailedPhysicalRetirement,
       state: "reserved",
       physicalState: "pending",
       completeRequested: false,
@@ -5614,7 +5611,6 @@ export class NativeHttpWorkLedger {
 
     record.state = "invocation-failed";
     record.failure = { reason };
-    if (!record.observeFailedPhysicalRetirement) return undefined;
 
     try {
       nativeReflectApply(nativePromiseThen, record.lifetime.retired, [

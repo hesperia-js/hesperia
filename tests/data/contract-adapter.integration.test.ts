@@ -47,6 +47,7 @@ import {
   readRawQueryWatchParticipations,
 } from "../../packages/hesperia/src/data/query-binding.ts";
 import {
+  createQueryView,
   prepareAdoptedQueryOutcome,
   prepareQueryResumeSource,
   readActualQueryPreparation,
@@ -55,6 +56,7 @@ import {
   createClient,
   readActualReactiveConstruction,
 } from "../../packages/hesperia/src/client.ts";
+import { acquireServerRenderSessionLifetime } from "../../packages/hesperia/src/runtime/host.ts";
 import { Owner, type RuntimeContext } from "../../packages/hesperia/src/runtime/owner.ts";
 import {
   defineComponent,
@@ -2744,6 +2746,148 @@ test("registered async schemas retain borrowed thenable input and gate query com
   }
 });
 
+test("awaited Query transfer keeps reset tracking local to the live view", async () => {
+  const lifetime = acquireServerRenderSessionLifetime();
+  const window = new Window({ url: "https://query.test/" });
+  const client = createRuntimeRoot(window.document.body as unknown as Element);
+  const query = createQuery({
+    name: "transfer.awaited",
+    key: (id: string) => "transfer/" + id,
+    fetch: async (id: string) => "value:" + id,
+  });
+  const contract = defineContract({ namespace: "transfer-test", operations: { query } });
+  const graph = createGraph({ contract });
+
+  try {
+    const { owner } = lifetime.create("transfer-test");
+    const store = graph.api.query("one");
+    const recover = () => {
+      throw new Error("Unexpected recovery");
+    };
+    const read = await createQueryView(owner, graph, store, recover);
+    const derived = computed(() => read());
+
+    expect(derived.get()).toBe("value:one");
+
+    if (!(derived instanceof Signal.Computed)) throw new Error("Expected a Derived source");
+
+    const sources = Signal.subtle.introspectSources(derived);
+
+    expect(sources).toContain(store.value);
+    expect(sources).toContain(store.status);
+    expect(sources).not.toContain(graph.resetVersion);
+    client.owner.commit();
+
+    const liveStore = graph.api.query("two");
+    const liveRead = await createQueryView(client.owner, graph, liveStore, recover);
+    const live = computed(() => liveRead());
+
+    expect(live.get()).toBe("value:two");
+
+    if (!(live instanceof Signal.Computed)) throw new Error("Expected a live Derived source");
+
+    expect(Signal.subtle.introspectSources(live)).toContain(graph.resetVersion);
+
+    const plan = prepareRequiredTransferCapture({
+      graphs: [graph],
+      roots: [{ source: derived, construction: captureReactiveConstruction(derived) }],
+      codec: {
+        encodeValue(value) {
+          if (typeof value !== "string") throw new TypeError("Unexpected transfer value");
+
+          return value;
+        },
+        encodeFailure() {
+          throw new TypeError("Unexpected failure");
+        },
+        decodeValue: (value) => value,
+        decodeFailure: (value) => value,
+      },
+    });
+
+    try {
+      expect(plan.sources.some((row) => row.store === store)).toBe(true);
+
+      const standalone = plan.sources.filter((row) => !row.store);
+
+      expect(standalone).toHaveLength(1);
+      expect(standalone[0]?.readable).toBe(derived);
+      await graph.reset();
+      expect(plan.seal()).toBeUndefined();
+      expect(read).toThrow("no fresh committed value");
+      expect(() => derived.get()).toThrow("no fresh committed value");
+      expect(liveRead).toThrow("no fresh committed value");
+      expect(() => live.get()).toThrow("no fresh committed value");
+    } finally {
+      plan.discard();
+    }
+  } finally {
+    try {
+      await lifetime.retire();
+    } finally {
+      try {
+        await client.owner.dispose();
+      } finally {
+        graph.dispose();
+        window.close();
+      }
+    }
+  }
+});
+
+test("awaited Query transfer drops a saved undefined fallback on a failed reset", async () => {
+  const lifetime = acquireServerRenderSessionLifetime();
+  const before = new Error("prior failure");
+  const after = new Error("new failure");
+  let failure: Error | undefined;
+  const query = createQuery({
+    name: "transfer.failure",
+    key: (id: string) => "failure/" + id,
+    fetch: async () => {
+      if (failure) throw failure;
+
+      return undefined;
+    },
+  });
+  const contract = defineContract({ namespace: "transfer-failure", operations: { query } });
+  const graph = createGraph({ contract });
+
+  try {
+    const { owner } = lifetime.create("transfer-failure");
+    const store = graph.api.query("one");
+    const read = await createQueryView(owner, graph, store, () => {
+      throw new Error("Unexpected recovery");
+    });
+    const saved = computed(() => read());
+
+    expect(saved.get()).toBeUndefined();
+    expect(store.available.peek()).toBe(true);
+    failure = before;
+    await store.revalidate().catch(() => undefined);
+    expect(store.status.peek()).toBe("failed");
+    expect(store.error.peek()).toBe(before);
+    expect(saved.get()).toBeUndefined();
+
+    const prior = store.value.peek();
+
+    await graph.reset();
+    failure = after;
+    await store.revalidate().catch(() => undefined);
+    expect(store.status.peek()).toBe("failed");
+    expect(store.value.peek()).toBe(prior);
+    expect(store.available.peek()).toBe(false);
+    expect(store.error.peek()).toBe(after);
+    expect(() => saved.get()).toThrow(after);
+    expect(read).toThrow(after);
+  } finally {
+    try {
+      await lifetime.retire();
+    } finally {
+      graph.dispose();
+    }
+  }
+});
+
 test("Query result transfer checks the original caller when a sibling opts out", async () => {
   const window = new Window({ url: "https://query.test/" });
   const { owner } = createRuntimeRoot(window.document.body as unknown as Element);
@@ -4532,6 +4676,10 @@ test("an adapted positioned feed stays dormant and opens its actual source on co
   const input = { room: "adapter-positioned" };
   const caller = new AbortController();
   const options = { abortSignal: caller.signal };
+  const first = Promise.withResolvers<void>();
+  const firstRead = Promise.withResolvers<void>();
+  const advance = Promise.withResolvers<void>();
+  const advanced = Promise.withResolvers<void>();
   let releaseSource!: () => void;
   const held = new Promise<void>((resolve) => {
     releaseSource = resolve;
@@ -4550,8 +4698,16 @@ test("an adapted positioned feed stays dormant and opens its actual source on co
 
         return {
           async *[Symbol.asyncIterator]() {
+            await first.promise;
             yield { position: 1, value: value.room };
+            firstRead.resolve();
+            await advance.promise;
 
+            for (let position = 2; position <= 5; position++) {
+              yield { position, value: value.room + position };
+            }
+
+            advanced.resolve();
             await held;
           },
         };
@@ -4572,6 +4728,7 @@ test("an adapted positioned feed stays dormant and opens its actual source on co
   try {
     const feed = createContractApi(owner, graph, contract).positioned(input, options);
     const history = feed.project({ kind: "accumulate", max: 4 });
+    const rolling = feed.project({ kind: "accumulate", max: 4, onOverflow: "drop-oldest" });
 
     expect(opens).toBe(0);
     expect(feed.status()).toBe("empty");
@@ -4585,14 +4742,54 @@ test("an adapted positioned feed stays dormant and opens its actual source on co
 
     const actualStore = graph.api.positioned(input, options);
 
-    expect(feed.source).toBe(actualStore);
-    expect(history.source).toBe(actualStore);
-    expect(opens).toBe(1);
+    for (const store of [feed.source, history.source, rolling.source]) {
+      expect(store.graph).toBe(actualStore.graph);
+      expect(store.key).toBe(actualStore.key);
+      expect(Object.is(store.value, actualStore.value)).toBe(true);
+      expect(Object.is(store.available, actualStore.available)).toBe(true);
+      expect(Object.is(store.status, actualStore.status)).toBe(true);
+      expect(Object.is(store.error, actualStore.error)).toBe(true);
+      expect(store.pending.get()).toBe(actualStore.pending.get());
+    }
 
-    caller.abort();
+    expect(actualStore.available.get()).toBe(false);
+    expect(actualStore.pending.get()).toBe(true);
+    expect(feed.source.pending.get()).toBe(true);
+    expect(history.source.pending.get()).toBe(true);
+    expect(openedSignal?.aborted).toBe(false);
+    expect(rolling.pending()).toBe(true);
+    first.resolve();
+    await firstRead.promise;
+    expect(actualStore.available.get()).toBe(true);
+    expect(actualStore.pending.get()).toBe(false);
+    expect(feed.value()).toBe(input.room);
+    expect(history.value()).toStrictEqual([input.room]);
+    expect(rolling.value()).toStrictEqual([input.room]);
+    expect(rolling.pending()).toBe(false);
+    expect(feed.source.pending.get()).toBe(false);
+    expect(history.source.pending.get()).toBe(false);
+    advance.resolve();
+    await advanced.promise;
+    expect(feed.value()).toBe(input.room + 5);
+    expect(actualStore.value.get()).toBe(input.room + 5);
+    expect(feed.status()).toBe("live");
+    expect(history.status()).toBe("failed");
+    expect(history.error()).toBeInstanceOf(Error);
+    expect(history.value()).toStrictEqual([input.room, ...[2, 3, 4].map((n) => input.room + n)]);
+    expect(rolling.status()).toBe("live");
+    expect(rolling.error()).toBeUndefined();
+    expect(rolling.value()).toStrictEqual([2, 3, 4, 5].map((n) => input.room + n));
+    expect(opens).toBe(1);
+    expect(openedSignal?.aborted).toBe(false);
+    const reason = new Error("Positioned caller closed");
+
+    caller.abort(reason);
 
     expect(openedSignal?.aborted).toBe(true);
+    expect(openedSignal?.reason).toBe(reason);
   } finally {
+    first.resolve();
+    advance.resolve();
     releaseSource();
     await owner.dispose();
     graph.dispose();
@@ -5425,6 +5622,7 @@ test("untracked Graph root close waits each actual observation original", async 
   const verifyHeldOriginal = async (
     held: "map" | "schema" | "stop" | "context",
     failStop: boolean,
+    retireGraph: boolean,
   ): Promise<void> => {
     const window = new Window({ url: "https://untracked-root-close.test/" });
     const runtime = createRuntimeRoot(window.document.body as unknown as Element);
@@ -5440,6 +5638,8 @@ test("untracked Graph root close waits each actual observation original", async 
     let querySignal: AbortSignal | undefined;
     let stopSubscription: (() => void) | undefined;
     let closeSettled = false;
+    let aborts = 0;
+    let stops = 0;
 
     const output: StandardSchemaV1<string, string> = {
       "~standard": {
@@ -5461,6 +5661,9 @@ test("untracked Graph root close waits each actual observation original", async 
           "untracked-root-close/" + held + "/" + String(failStop) + "/" + input,
         fetch: (_input: string, { abortSignal }) => {
           querySignal = abortSignal;
+          abortSignal.addEventListener("abort", () => {
+            aborts++;
+          });
           fetchStarted.resolve();
 
           return heldFetch.promise;
@@ -5484,6 +5687,7 @@ test("untracked Graph root close waits each actual observation original", async 
           receiver.notify("schema-original");
 
           return () => {
+            stops++;
             stopStarted.resolve();
 
             return held === "stop" || failStop ? stopOriginal.promise : undefined;
@@ -5524,7 +5728,18 @@ test("untracked Graph root close waits each actual observation original", async 
       const stop = stopSubscription;
 
       stopSubscription = undefined;
+      expect(querySignal?.aborted).toBe(false);
       stop?.();
+      expect(querySignal?.aborted).toBe(false);
+
+      const callers = [observedReady, observedStore.ready, observedStore.ready];
+      const waits = Promise.allSettled(callers);
+      const nextTurn = () =>
+        new Promise<"pending">((resolve) => setImmediate(() => resolve("pending")));
+
+      expect(await Promise.race([...callers, nextTurn()])).toBe("pending");
+      expect(aborts).toBe(0);
+      expect(stops).toBe(0);
       const close = runtime.owner.dispose();
 
       void close.then(
@@ -5536,8 +5751,25 @@ test("untracked Graph root close waits each actual observation original", async 
         },
       );
 
-      expect(querySignal?.aborted).toBe(true);
+      expect(querySignal?.aborted).toBe(false);
       await stopStarted.promise;
+      expect(querySignal?.aborted).toBe(false);
+
+      expect(stops).toBe(1);
+      expect(await Promise.race([waits, nextTurn()])).toMatchObject([
+        { status: "rejected", reason: { name: "AbortError" } },
+        { status: "rejected", reason: { name: "AbortError" } },
+        { status: "rejected", reason: { name: "AbortError" } },
+      ]);
+      expect(aborts).toBe(0);
+      expect(querySignal?.aborted).toBe(false);
+      expect(closeSettled).toBe(false);
+      const retirement = retireGraph ? graph.retire() : undefined;
+
+      expect(querySignal?.aborted).toBe(retireGraph);
+      expect(aborts).toBe(retireGraph ? 1 : 0);
+
+      if (retirement) expect(await Promise.race([retirement, nextTurn()])).toBe("pending");
 
       if (failStop) {
         stopOriginal.reject(undefined);
@@ -5577,6 +5809,15 @@ test("untracked Graph root close waits each actual observation original", async 
             expect(outcome.reason.errors).toStrictEqual([undefined]);
         }
       } else expect(outcome.kind).toBe("fulfilled");
+
+      if (retirement) await retirement;
+      else {
+        expect(querySignal?.aborted).toBe(false);
+        expect(aborts).toBe(0);
+        await graph.retire();
+      }
+
+      expect(stops).toBe(1);
     } finally {
       heldFetch.resolve("released during untracked root cleanup");
       mapOriginal.resolve({ kind: "complete", value: "released during cleanup" });
@@ -5605,8 +5846,10 @@ test("untracked Graph root close waits each actual observation original", async 
     { held: "stop", failStop: false },
     { held: "schema", failStop: true },
     { held: "context", failStop: true },
-  ] as const)
-    await verifyHeldOriginal(scenario.held, scenario.failStop);
+  ] as const) {
+    await verifyHeldOriginal(scenario.held, scenario.failStop, false);
+    await verifyHeldOriginal(scenario.held, scenario.failStop, true);
+  }
 }, 45_000);
 
 test("closing one raw Query view rejects only its waits and the last root joins the provider", async () => {

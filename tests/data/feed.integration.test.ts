@@ -242,7 +242,14 @@ describe("owner-bound shared feeds", () => {
 
     expect(backend.calls).toHaveLength(1);
 
-    expect(first.source).toBe(history.source);
+    expect(first.source.graph).toBe(history.source.graph);
+    expect(first.source.key).toBe(history.source.key);
+    expect(Object.is(first.source.value, history.source.value)).toBe(true);
+    expect(Object.is(first.source.available, history.source.available)).toBe(true);
+    expect(Object.is(first.source.status, history.source.status)).toBe(true);
+    expect(Object.is(first.source.error, history.source.error)).toBe(true);
+    expect(first.pending()).toBe(true);
+    expect(history.pending()).toBe(true);
 
     backend.emit("shared", 1);
 
@@ -253,6 +260,9 @@ describe("owner-bound shared feeds", () => {
     expect(first.value()).toBe(1);
 
     expect(history.value()).toStrictEqual([1, 1]);
+    expect(first.pending()).toBe(false);
+    expect(history.pending()).toBe(false);
+    expect(backend.calls).toHaveLength(1);
 
     expect(first.status()).toBe("live");
 

@@ -2060,7 +2060,6 @@ async function bootstrapProgressiveFilesystemResume(
       runtime.owner.onRelease(() => lease.release());
     }
 
-    let owners: ReadonlyMap<string, Owner> = new Map();
     const routeModules = [...matched.layouts, matched.page];
     const restoreFilesystemBoundary = (
       claim: AsyncBoundaryClaimV1,
@@ -2205,10 +2204,9 @@ async function bootstrapProgressiveFilesystemResume(
                 read: stage.inputs.queryParams,
               },
               onOwners(current) {
-                owners = current;
                 stage!.retainOwners([...current.values()]);
               },
-              validateComposition(graph, visibility) {
+              validateComposition(graph, owners, visibility) {
                 validateProgressiveComposition(graph, input.plan, owners, visibility);
               },
               restoreFilesystemBoundary,
@@ -3101,8 +3099,6 @@ async function startFilesystemResume(
       runtime.owner.onRelease(() => lease.release());
     }
 
-    let owners: ReadonlyMap<string, Owner> = new Map();
-
     restored = await prepareRouteResumeTree(window.document.documentElement, carrier, {
       responseIdentity: carrier.responseIdentity,
       buildIdentity: input.plan.buildIdentity,
@@ -3146,11 +3142,9 @@ async function startFilesystemResume(
         read: stage.inputs.queryParams,
       },
       onOwners: (current) => {
-        owners = current;
-
         stage!.retainOwners([...current.values()]);
       },
-      validateComposition: (graph) =>
+      validateComposition: (graph, owners) =>
         validateComposition(
           graph,
           input.plan,

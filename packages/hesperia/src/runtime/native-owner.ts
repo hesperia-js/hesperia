@@ -2628,18 +2628,12 @@ class NativeModuleParent {
       producerRecord.admission = "closed";
       this.executionFrames.delete(execution);
 
-      if (record.executionKind === "static-build" || record.executionKind === "static-render") {
-        record.nativeUse.failInvocation(reason);
-        record.settlementState = "rejected";
-        this.retireFailedExecutionStart(record, reason);
-      } else {
-        try {
-          this.failExecutionProducerStart(record, reason);
-        } catch (cleanupFailure) {
-          this.record.cleanupFailures.push(cleanupFailure);
-          record.observerFailure ??= { reason: cleanupFailure };
-          record.state = "unacknowledged";
-        }
+      try {
+        this.failExecutionProducerStart(record, reason);
+      } catch (cleanupFailure) {
+        this.record.cleanupFailures.push(cleanupFailure);
+        record.observerFailure ??= { reason: cleanupFailure };
+        record.state = "unacknowledged";
       }
 
       throw reason;
@@ -3367,11 +3361,7 @@ class NativeModuleParent {
     let nonRenderBound = false;
 
     try {
-      nativeUse = this.httpWork.beginExecutionProducer(
-        execution,
-        nativeLifetime,
-        executionKind !== "static-build" && executionKind !== "static-render",
-      );
+      nativeUse = this.httpWork.beginExecutionProducer(execution, nativeLifetime);
 
       if (
         executionKind !== "static-build" &&
@@ -3442,10 +3432,12 @@ class NativeModuleParent {
 
       if (nativeUse) {
         try {
-          nativeUse.failInvocation(reason);
+          const failure = nativeUse.failInvocation(reason);
+
+          if (failure) this.record.cleanupFailures.push(failure.reason);
           nativeUse.complete();
-        } catch {
-          // Preserve the original issuance failure.
+        } catch (cleanupFailure) {
+          this.record.cleanupFailures.push(cleanupFailure);
         }
       }
 
@@ -7543,6 +7535,31 @@ interface CheckedSourceCallRecord {
 }
 
 const checkedSourceCalls = new WeakMap<Owner<RuntimeServices>, Set<CheckedSourceCallRecord>>();
+
+export function prepareCheckedRouteOrder(
+  owner: Owner<RuntimeServices>,
+  expected: readonly CheckedResumeSourceUse[],
+): () => void {
+  const start = checkedSourceCalls.get(owner)?.size ?? 0;
+
+  return () => {
+    const calls = [...(checkedSourceCalls.get(owner) ?? [])].slice(start);
+
+    if (
+      calls.length !== expected.length ||
+      calls.some(
+        (call, index) =>
+          call.owner !== owner ||
+          call.use !== expected[index] ||
+          call.state !== "returned" ||
+          call.failure ||
+          !call.receipt ||
+          call.declaration !== checkedSourceDeclaration(owner, call.use),
+      )
+    )
+      throw new TypeError("A route did not construct its checked sources in order");
+  };
+}
 
 function checkedSourceDeclaration(
   owner: Owner<RuntimeServices>,
