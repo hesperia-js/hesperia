@@ -4,6 +4,12 @@ type RequestRecord = { readonly name: string; readonly data: unknown };
 
 const waiters: { readonly name: string; readonly resolve: (record: RequestRecord) => void }[] = [];
 
+const countWaiters: {
+  readonly name: string;
+  readonly count: number;
+  readonly resolve: (records: readonly RequestRecord[]) => void;
+}[] = [];
+
 export const requests: RequestRecord[] = [];
 
 function capture(name: string, data: unknown): void {
@@ -20,6 +26,20 @@ function capture(name: string, data: unknown): void {
 
     waiter.resolve(record);
   }
+
+  for (let index = countWaiters.length - 1; index >= 0; index--) {
+    const waiter = countWaiters[index]!;
+
+    if (waiter.name !== name) continue;
+
+    const matching = requests.filter((entry) => entry.name === name);
+
+    if (matching.length < waiter.count) continue;
+
+    countWaiters.splice(index, 1);
+
+    waiter.resolve(matching);
+  }
 }
 
 export function waitForRequest(name: string): Promise<RequestRecord> {
@@ -28,6 +48,17 @@ export function waitForRequest(name: string): Promise<RequestRecord> {
   if (existing) return Promise.resolve(existing);
 
   return new Promise((resolve) => waiters.push({ name, resolve }));
+}
+
+export function waitForRequestCount(
+  name: string,
+  count: number,
+): Promise<readonly RequestRecord[]> {
+  const existing = requests.filter((record) => record.name === name);
+
+  if (existing.length >= count) return Promise.resolve(existing);
+
+  return new Promise((resolve) => countWaiters.push({ name, count, resolve }));
 }
 
 let beginPending!: () => void;
@@ -69,6 +100,16 @@ function privateHandler() {
 }
 
 export const app = new Elysia({ systemRouter: false })
+  .get("/constructor", () => {
+    capture("prototype-route", { value: "constructor" });
+
+    return { value: "constructor" };
+  })
+  .get("/hasOwnProperty", () => {
+    capture("prototype-has-own", { value: "hasOwnProperty" });
+
+    return { value: "hasOwnProperty" };
+  })
   .get(
     "/users/:id",
     ({ params, query, headers }) => {

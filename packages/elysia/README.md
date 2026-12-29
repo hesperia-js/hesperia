@@ -54,6 +54,11 @@ import type { App } from "./server.ts";
 export const api = withAeolia(treaty<App>(globalThis.location.origin));
 ```
 
+Pass browser-safe Standard Schema values to `withAeolia` to transform route
+requests before Eden encodes them and successful route data before Aeolia
+receives it. The [validation guide](https://github.com/hesperia-js/hesperia/blob/main/packages/elysia/docs/elysia.md#validate-route-data)
+covers route defaults, dynamic path groups, and per-call replacements.
+
 Acquire a query inside a component that owns its lifetime:
 
 ```tsx

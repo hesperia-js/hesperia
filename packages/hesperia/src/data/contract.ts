@@ -155,24 +155,53 @@ export function createContractApi<C extends Contract>(
 }
 
 type InputProjection = (input: unknown) => unknown;
-type OperationBindings = Map<string, (mapInput: InputProjection) => unknown>;
+type CallProjection = {
+  readonly projectCall: (
+    input: unknown,
+    options: unknown,
+    assertCurrent: () => void,
+  ) => {
+    readonly input: unknown;
+    readonly options: unknown;
+  };
+};
+type OperationProjection = InputProjection | CallProjection;
+type OperationBindings = Map<string, (projection: OperationProjection) => unknown>;
 type QueryArguments = [input?: unknown, options?: StoreOptions<unknown>];
 
-export type BindOperation = (operation: string, mapInput: InputProjection) => unknown;
+export type BindOperation = (operation: string, projection: OperationProjection) => unknown;
 
 /** Bind a provider's route projection to members captured on this Owner's API. @internal */
-export function createProviderBinding(owner: Owner, graph: Graph, contract: Contract) {
+export function createProviderBinding(
+  owner: Owner,
+  graph: Graph,
+  contract: Contract,
+  policies?: OperationPolicies,
+) {
   owner.assertActive();
   const operations: OperationBindings = new Map();
-  const bound = buildTree(owner, graph, graph.api, contract.operations, undefined, operations);
-  const bindOperation: BindOperation = (name, mapInput) => {
+  const bound = buildTree(owner, graph, graph.api, contract.operations, policies, operations);
+  const bindOperation: BindOperation = (name, projection) => {
     owner.assertActive();
     const bind = operations.get(name);
+    const projectCall =
+      typeof projection !== "function" && isNonArrayObject(projection)
+        ? projection.projectCall
+        : undefined;
 
-    if (!bind || typeof mapInput !== "function")
+    owner.assertActive();
+
+    if (!bind || (typeof projection !== "function" && typeof projectCall !== "function"))
       throw new TypeError("Expected an ordinary bound query or mutation and an input projection");
 
-    return bind(mapInput);
+    return bind(
+      typeof projection === "function"
+        ? projection
+        : {
+            projectCall: (input, options, assertCurrent) =>
+              Reflect.apply(projectCall!, projection, [input, options, assertCurrent]),
+          },
+    );
   };
 
   return { bound, bindOperation };
@@ -206,7 +235,7 @@ function buildTree(
     } else if (isQueryDefinition(declaration)) {
       if (typeof member !== "function") throw malformedMember(property);
 
-      const query = (args: QueryArguments, mapInput?: InputProjection) => {
+      const query = (args: QueryArguments, projection?: OperationProjection) => {
         owner.assertActive();
 
         const queryMember = member as (
@@ -216,7 +245,7 @@ function buildTree(
         const registration = nativeQueryRegistration(declaration);
 
         if (registration) {
-          if (mapInput) throw new TypeError("Registered queries require their authored input");
+          if (projection) throw new TypeError("Registered queries require their authored input");
           const environment = currentDataBindingEnvironment(owner.context);
 
           return createRegisteredRawQuery(
@@ -231,11 +260,19 @@ function buildTree(
 
         const policy = policies?.get(declaration);
 
-        if (mapInput) {
+        if (projection && !policy) {
           const assertPreparing = queryInputGuard(owner, graph);
           const call = normalizeOperationArguments("query", args[0], args[1], assertPreparing);
-          const options = call.options as StoreOptions<unknown> | undefined;
-          const input = mapInput(call.input);
+          const projected =
+            typeof projection === "function"
+              ? { input: projection(call.input), options: call.options }
+              : projection.projectCall(call.input, call.options, assertPreparing);
+
+          assertPreparing();
+          const options = projected.options as StoreOptions<unknown> | undefined;
+
+          assertPreparing();
+          const input = projected.input;
 
           assertPreparing();
           const acquire = (assertCurrent: () => void) =>
@@ -250,8 +287,33 @@ function buildTree(
 
         if (policy) {
           const assertPreparing = queryInputGuard(owner, graph);
+          let assertProjection = assertPreparing;
+          const withProjectionAuthority = <T>(check: () => void, run: () => T): T => {
+            const previous = assertProjection;
+
+            assertProjection = check;
+
+            try {
+              return run();
+            } finally {
+              assertProjection = previous;
+            }
+          };
           const call = normalizeOperationArguments("query", args[0], args[1], assertPreparing);
-          const options = call.options as StoreOptions<unknown> | undefined;
+          const projected =
+            projection === undefined
+              ? { input: call.input, options: call.options }
+              : typeof projection === "function"
+                ? { input: projection(call.input), options: call.options }
+                : projection.projectCall(call.input, call.options, () => assertProjection());
+
+          assertPreparing();
+          const options = projected.options as StoreOptions<unknown> | undefined;
+
+          assertPreparing();
+          const input = projected.input;
+
+          assertPreparing();
           const callerSignal = options?.abortSignal;
 
           assertPreparing();
@@ -259,25 +321,33 @@ function buildTree(
           return createPreparedQueryView(
             owner,
             graph,
-            (track) => policy.prepare(call.input, track),
+            (track) => policy.prepare(input, track),
             (input, _receipt, progressCohort, acquisitionCurrent) => {
               const preparedArgs: [input: unknown, options: StoreOptions<unknown> | undefined] = [
                 input,
                 options,
               ];
-              const store = progressCohort.length
-                ? callQueryWithProgress(
-                    queryMember,
-                    preparedArgs,
-                    progressCohort,
-                    acquisitionCurrent,
-                  )
-                : queryMember(...preparedArgs);
+              const store = withProjectionAuthority(acquisitionCurrent, () =>
+                progressCohort.length || (projection && typeof projection !== "function")
+                  ? callQueryWithProgress(
+                      queryMember,
+                      preparedArgs,
+                      progressCohort,
+                      acquisitionCurrent,
+                    )
+                  : queryMember(...preparedArgs),
+              );
 
               return {
                 store,
                 recover: () => {
-                  queryMember(...preparedArgs);
+                  if (projection && typeof projection !== "function") {
+                    const assertRecovery = queryInputGuard(owner, graph);
+
+                    withProjectionAuthority(assertRecovery, () =>
+                      callQueryWithProgress(queryMember, preparedArgs, [], assertRecovery),
+                    );
+                  } else queryMember(...preparedArgs);
                 },
               };
             },
@@ -297,16 +367,16 @@ function buildTree(
       if (operations && !nativeQueryRegistration(declaration))
         operations.set(
           property,
-          (mapInput) =>
+          (projection) =>
             (...args: QueryArguments) =>
-              query(args, mapInput),
+              query(args, projection),
         );
     } else if (isMutationDefinition(declaration)) {
       if (typeof member !== "function") throw malformedMember(property);
 
       const policy = policies?.get(declaration);
 
-      const mutation = (mapInput?: InputProjection) => {
+      const mutation = (projection?: OperationProjection) => {
         type Invocation = {
           readonly args: [input?: unknown, options?: MutationOptions];
           readonly record: MutationInvocation;
@@ -349,7 +419,7 @@ function buildTree(
                 invocation.args[1],
                 assertAttempt,
               );
-              const options = call.options as MutationOptions | undefined;
+              let options = call.options as MutationOptions | undefined;
               const callerSignal = isNonArrayObject(options) ? options.abortSignal : undefined;
 
               assertAttempt();
@@ -378,7 +448,9 @@ function buildTree(
                     ? { optimistic: options?.optimistic, abortSignal: linked.signal }
                     : options;
 
-                assertAttempt();
+                if (projection && typeof projection !== "function") assertCurrent();
+                else assertAttempt();
+
                 const operation = (
                   member as (value: unknown, callOptions: unknown) => Promise<unknown>
                 )(input, operationOptions);
@@ -390,17 +462,39 @@ function buildTree(
               };
 
               try {
+                let projected: { readonly input: unknown; readonly options: unknown } | undefined;
+                let projectedInput: unknown;
+
+                if (projection && typeof projection !== "function") {
+                  assertCurrent();
+                  projected = projection.projectCall(call.input, call.options, assertCurrent);
+                  assertCurrent();
+                  options = projected.options as MutationOptions | undefined;
+                  assertCurrent();
+                  projectedInput = projected.input;
+                  assertCurrent();
+                }
+
                 if (policy === undefined) {
-                  if (!mapInput) return dispatch(call.input).finally(linked.stop);
+                  if (!projection) return dispatch(call.input).finally(linked.stop);
                   assertAttempt();
-                  const input = mapInput(call.input);
+                  const input =
+                    typeof projection === "function" ? projection(call.input) : projectedInput;
 
                   assertAttempt();
                   return dispatch(input).finally(linked.stop);
                 }
 
                 assertCurrent();
-                const prepared = policy.prepare(call.input, (completion) =>
+                const input =
+                  typeof projection === "function"
+                    ? projection(call.input)
+                    : projected
+                      ? projectedInput
+                      : call.input;
+
+                assertCurrent();
+                const prepared = policy.prepare(input, (completion) =>
                   owner.onRelease(() => completion),
                 );
                 const dispatchPrepared = (input: unknown): Promise<unknown> => {
@@ -536,7 +630,7 @@ function buildTree(
       };
 
       result[property] = () => mutation();
-      operations?.set(property, (mapInput) => () => mutation(mapInput));
+      operations?.set(property, (projection) => () => mutation(projection));
     } else if (isStreamDefinition(declaration)) {
       if (typeof member !== "function") throw malformedMember(property);
 

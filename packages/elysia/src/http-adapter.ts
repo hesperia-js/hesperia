@@ -12,16 +12,37 @@ import {
   type StoreOptions,
 } from "aeolia";
 import type { ImportedApi } from "hesperia/aeolia";
-import { markImportedApi } from "hesperia/runtime";
+import {
+  createNativeOperationPolicy,
+  markImportedApi,
+  type NativeCallSelection,
+  type NativeOperationCompletion,
+  type NativeOperationPolicy,
+  type OperationSchemaSelection,
+  type ValidationQueryView,
+} from "hesperia/runtime";
 import { isNonArrayObject, isNonNullObject } from "./utils.ts";
 import type { AppRouteFact } from "./route-facts.ts";
 import type { AppEffectFact, EffectRequest } from "./effect-facts.ts";
 
-type BindOperation = (operation: string, mapInput: (input: unknown) => unknown) => unknown;
+type BindOperation = (
+  operation: string,
+  projection:
+    | ((input: unknown) => unknown)
+    | {
+        readonly projectCall: (
+          input: unknown,
+          options: unknown,
+          assertCurrent: () => void,
+        ) => { readonly input: unknown; readonly options: unknown };
+      },
+) => unknown;
 
 interface RouteInvocation {
   readonly params: readonly PathCapture[];
   readonly request: unknown;
+  readonly schemas?: OperationSchemaSelection;
+  readonly completion?: NativeOperationCompletion;
 }
 
 interface RequestOptions {
@@ -29,6 +50,16 @@ interface RequestOptions {
   readonly headers?: unknown;
   readonly fetch?: { readonly signal: AbortSignal };
 }
+
+interface CapturedCallOptions {
+  readonly schemas: OperationSchemaSelection;
+  readonly options: unknown;
+}
+
+const emptySchemaSelection: OperationSchemaSelection = Object.freeze({
+  input: undefined,
+  output: undefined,
+});
 
 type RequestFields<Options> = Options extends object
   ? {
@@ -176,11 +207,273 @@ export type ElysiaHttpApi<Client> = Client extends (...args: infer Args) => infe
   ? ((...args: Args) => RouteFacade<Result>) & RootRouteProperties<Client>
   : RootRouteProperties<Client>;
 
+type RuntimeSchema = NonNullable<OperationSchemaSelection["input"]>;
+type InputSchemaFor<Input> = RuntimeSchema & {
+  readonly "~standard": {
+    readonly types?: { readonly input: unknown; readonly output: Input } | undefined;
+  };
+};
+
+type OperationValidation<Input> = {
+  readonly input?: InputSchemaFor<Input> | undefined;
+  readonly output?: RuntimeSchema | undefined;
+};
+
+type DefaultAt<Defaults, Key extends PropertyKey> = Defaults extends object
+  ? Key extends keyof Defaults
+    ? Defaults[Key]
+    : undefined
+  : undefined;
+
+type EffectiveSchema<
+  Defaults,
+  Override,
+  Key extends "input" | "output",
+> = Override extends undefined
+  ? DefaultAt<Defaults, Key>
+  : Key extends keyof Override
+    ?
+        | Exclude<Override[Key], undefined>
+        | (undefined extends Override[Key] ? DefaultAt<Defaults, Key> : never)
+    : DefaultAt<Defaults, Key>;
+
+type SchemaInput<Schema, Fallback> = Schema extends RuntimeSchema
+  ? NonNullable<Schema["~standard"]["types"]>["input"]
+  : Fallback;
+
+type SchemaOutput<Schema, Fallback> = Schema extends RuntimeSchema
+  ? NonNullable<Schema["~standard"]["types"]>["output"]
+  : Fallback;
+
+type ValidatedInput<Name extends string, Method, Defaults, Override> = SchemaInput<
+  EffectiveSchema<Defaults, Override, "input">,
+  RequestInput<Name, Method>
+>;
+
+type ValidatedOutput<Method, Defaults, Override> = SchemaOutput<
+  EffectiveSchema<Defaults, Override, "output">,
+  MethodData<Method>
+>;
+
+type ExactSelection<Selection> = Selection extends undefined
+  ? undefined
+  : Selection & { readonly [Key in Exclude<keyof Selection, "input" | "output">]: never };
+
+type ExactValidationTree<Shape, Value> = Shape extends RuntimeSchema | undefined
+  ? Value extends Shape
+    ? Value
+    : never
+  : Value extends (...args: any[]) => unknown
+    ? never
+    : Value extends object
+      ? {
+          readonly [Key in keyof Value]: Key extends keyof Shape
+            ? ExactValidationTree<Shape[Key], Value[Key]>
+            : never;
+        }
+      : never;
+
+type ValidationRouteProperties<Value> = {
+  readonly [Key in keyof RouteProperties<Value>]?: Key extends keyof Value
+    ? IsTreatyMethod<Value[Key]> extends true
+      ? Key extends string
+        ? OperationValidation<RequestInput<Key, Value[Key]>>
+        : never
+      : ValidationRouteTree<Value[Key]>
+    : never;
+};
+
+type ValidationRouteTree<Value> = ValidationRouteProperties<Value> &
+  (Value extends (...args: any[]) => infer Result
+    ? Result extends { readonly "~path": string }
+      ? { readonly [pathParameters]?: ValidationRouteTree<Result> }
+      : {}
+    : {});
+
+/** Schema defaults following native Treaty properties and callable path builders. */
+export type ElysiaValidationTree<Client> = Omit<
+  ValidationRouteTree<Client>,
+  "then" | "catch" | "finally"
+>;
+
+/** Explicit schema opt-in; an empty tree enables per-call replacement alone. */
+export interface ElysiaValidationOptions<Client, Defaults extends object> {
+  /** Known route defaults whose transformed inputs fit the native request type. */
+  readonly validation: Defaults & ExactValidationTree<ElysiaValidationTree<Client>, Defaults>;
+}
+
+type ValidationQueryMethod<Name extends string, Method, Defaults> = <
+  const Override extends OperationValidation<RequestInput<Name, Method>> | undefined = undefined,
+>(
+  ...args: [
+    ...RequestArguments<ValidatedInput<Name, Method, Defaults, Override>>,
+    options?: StoreOptions<ValidatedOutput<Method, Defaults, Override>> & {
+      readonly validation?: ExactSelection<Override>;
+    },
+  ]
+) => ValidationQueryView<ValidatedOutput<Method, Defaults, Override>>;
+
+type ValidationMutationMethod<Name extends string, Method, Defaults> = () => Omit<
+  MutationTask<RequestInput<Name, Method>, unknown>,
+  "run"
+> & {
+  readonly run: <
+    const Override extends OperationValidation<RequestInput<Name, Method>> | undefined = undefined,
+  >(
+    ...args: [
+      ...RequestArguments<ValidatedInput<Name, Method, Defaults, Override>>,
+      options?: MutationOptions & { readonly validation?: ExactSelection<Override> },
+    ]
+  ) => ReturnType<MutationTask<unknown, ValidatedOutput<Method, Defaults, Override>>["run"]>;
+};
+
+type NativeRouteSchema = {
+  readonly body: unknown;
+  readonly params: unknown;
+  readonly query: unknown;
+  readonly headers: unknown;
+  readonly response: unknown;
+};
+
+type DeclaredRoute<Routes, Segments extends readonly string[] = readonly []> = Routes extends object
+  ? {
+      [Key in keyof Routes & string]: Routes[Key] extends NativeRouteSchema
+        ? { readonly segments: Segments; readonly method: Uppercase<Key> }
+        : DeclaredRoute<Routes[Key], readonly [...Segments, Key]>;
+    }[keyof Routes & string]
+  : never;
+
+type RouteAliases<
+  Segments extends readonly string[],
+  Prefix extends readonly PropertyKey[] = readonly [],
+  InParameterGroup extends boolean = false,
+> = Segments extends readonly [infer First extends string, ...infer Rest extends string[]]
+  ? First extends `:${string}?`
+    ?
+        | RouteAliases<Rest, Prefix, InParameterGroup>
+        | RouteAliases<
+            Rest,
+            InParameterGroup extends true ? Prefix : readonly [...Prefix, typeof pathParameters],
+            true
+          >
+    : First extends `:${string}`
+      ? RouteAliases<
+          Rest,
+          InParameterGroup extends true ? Prefix : readonly [...Prefix, typeof pathParameters],
+          true
+        >
+      : RouteAliases<Rest, readonly [...Prefix, First], false>
+  : Prefix;
+
+type DefaultsAtPath<Defaults, Path extends readonly PropertyKey[]> = Path extends readonly [
+  infer First extends PropertyKey,
+  ...infer Rest extends PropertyKey[],
+]
+  ? DefaultsAtPath<DefaultAt<Defaults, First>, Rest>
+  : Defaults;
+
+type DefaultsAtAliases<Defaults, Alias, Name extends string> = Alias extends readonly PropertyKey[]
+  ? DefaultAt<DefaultsAtPath<Defaults, Alias>, Name>
+  : never;
+
+type PresentDefaults<Selections> = [Exclude<Selections, undefined>] extends [never]
+  ? undefined
+  : Exclude<Selections, undefined>;
+
+type DefaultsForDeclaredRoute<
+  Route,
+  Defaults,
+  Path extends readonly PropertyKey[],
+  Name extends string,
+> = Route extends {
+  readonly segments: infer Segments extends readonly string[];
+  readonly method: Uppercase<Name>;
+}
+  ? Path extends RouteAliases<Segments>
+    ? PresentDefaults<DefaultsAtAliases<Defaults, RouteAliases<Segments>, Name>>
+    : never
+  : never;
+
+type DefaultsForCall<
+  Routes,
+  Defaults,
+  Path extends readonly PropertyKey[],
+  Name extends string,
+> = keyof Defaults extends never
+  ? undefined
+  : DefaultsForDeclaredRoute<DeclaredRoute<Routes>, Defaults, Path, Name>;
+
+type ConfiguredRouteProperties<Value, Defaults, Routes, Path extends readonly PropertyKey[]> = {
+  readonly [Key in keyof RouteProperties<Value>]: Key extends keyof Value
+    ? IsTreatyMethod<Value[Key]> extends true
+      ? Key extends string
+        ? Key extends "get" | "head"
+          ? ValidationQueryMethod<Key, Value[Key], DefaultsForCall<Routes, Defaults, Path, Key>>
+          : ValidationMutationMethod<Key, Value[Key], DefaultsForCall<Routes, Defaults, Path, Key>>
+        : never
+      : ValidationRouteFacade<Value[Key], Defaults, Routes, readonly [...Path, Key]>
+    : never;
+};
+
+type ValidationRouteFacade<
+  Value,
+  Defaults,
+  Routes,
+  Path extends readonly PropertyKey[],
+> = Value extends (...args: infer Args) => infer Result
+  ? Result extends { readonly "~path": string }
+    ? ((
+        ...args: Args
+      ) => ValidationRouteFacade<
+        Result,
+        Defaults,
+        Routes,
+        readonly [...Path, typeof pathParameters]
+      >) &
+        ConfiguredRouteProperties<Value, Defaults, Routes, Path>
+    : ConfiguredRouteProperties<Value, Defaults, Routes, Path>
+  : ConfiguredRouteProperties<Value, Defaults, Routes, Path>;
+
+/** Treaty-shaped schema calls retaining native path captures and per-run result types. */
+export type ElysiaValidationApi<Client, Defaults, Routes = never> = Client extends (
+  ...args: infer Args
+) => infer Result
+  ? ((
+      ...args: Args
+    ) => ValidationRouteFacade<Result, Defaults, Routes, readonly [typeof pathParameters]>) &
+      Omit<
+        ConfiguredRouteProperties<Client, Defaults, Routes, readonly []>,
+        "then" | "catch" | "finally"
+      >
+  : Omit<
+      ConfiguredRouteProperties<Client, Defaults, Routes, readonly []>,
+      "then" | "catch" | "finally"
+    >;
+
 type EmptyToVoid<Value> = keyof Value extends never ? void : Value;
 
 interface RouteEntry extends AppRouteFact {
   readonly operation: string;
 }
+
+type FiniteDefinition = Extract<OperationDefinition, { readonly kind: "query" | "mutation" }>;
+
+type ValidationPathSegment = string | typeof pathParameters;
+
+interface ValidationRouteNode {
+  readonly children: Set<ValidationPathSegment>;
+  readonly methods: Map<string, RouteEntry[]>;
+}
+
+interface ValidationPathPosition {
+  readonly index: number;
+  readonly inParameterGroup: boolean;
+}
+
+/** Apply defaults after one native builder captures a group of path parameters. */
+export const pathParameters: unique symbol = Symbol(
+  "hesperia.elysia.pathParameters",
+) as typeof pathParameters;
 
 interface PathCapture {
   readonly pathIndex: number;
@@ -204,8 +497,10 @@ interface QueryVariantRegistration {
 interface QueryVariantRegistry {
   readonly byRoute: Map<string, Set<WeakRef<QueryRequestVariant>>>;
   readonly byInvocation: WeakMap<RouteInvocation, Map<string, QueryRequestVariant>>;
+  readonly profileIdentities: WeakMap<object, number>;
   readonly finalizer: FinalizationRegistry<QueryVariantRegistration>;
   nextId: bigint;
+  nextProfileId: number;
 }
 
 /**
@@ -221,6 +516,8 @@ interface QueryVariantRegistry {
  * configured Elysia project plugin.
  * @param effectFacts - Checked selector declarations published by that plugin.
  *   Their targets refer to the same query definitions used by route calls.
+ * @param options - Optional route schema defaults. A supplied validation tree
+ *   must match the checked route facts before the graph is created.
  * @returns A Treaty-shaped facade whose query and mutation handles belong to
  * the consuming component owner after compilation.
  * @throws {TypeError} If route metadata contains duplicate routes or an HTTP
@@ -231,12 +528,25 @@ export function createElysiaHttpApi<Client extends object>(
   client: Client,
   routeFacts: readonly AppRouteFact[],
   effectFacts: readonly AppEffectFact[] = [],
+  options?: { readonly validation: unknown },
 ): ElysiaHttpApi<Client> {
   const routes = makeRouteEntries(routeFacts);
   const effects = checkedRouteEffects(routes, effectFacts);
   const variants = createQueryVariantRegistry();
+  const validationEnabled = options !== undefined;
+
+  if (validationEnabled && !isNonArrayObject(options))
+    throw new TypeError("Elysia adapter options must be an object.");
+
+  const validationDefaults =
+    options === undefined
+      ? undefined
+      : captureRouteValidationDefaults(routes, Reflect.get(options, "validation"));
   const operations: Record<string, OperationDefinition> = Object.create(null);
   const queries = new Map<string, QueryDefinition<RouteInvocation, unknown, string>>();
+  const operationPolicies = validationEnabled
+    ? new Map<FiniteDefinition, NativeOperationPolicy>()
+    : undefined;
 
   for (const route of routes) {
     if (!isReadMethod(route.method)) continue;
@@ -245,18 +555,29 @@ export function createElysiaHttpApi<Client extends object>(
       name: `elysia.${route.method.toLowerCase()}.${route.path}`,
       key: (input) => queryKey(route, input, variants),
       fetch: (input, { abortSignal }) =>
-        requestEden(client, route, input, abortSignal, internQueryVariant(route, input, variants)),
+        completeNativeCall(
+          input,
+          requestEden(
+            client,
+            route,
+            input,
+            abortSignal,
+            internQueryVariant(route, input, variants),
+          ),
+        ),
     });
 
     queries.set(route.operation, definition);
 
     operations[route.operation] = definition;
+
+    operationPolicies?.set(definition, createNativeOperationPolicy(readRouteCall));
   }
 
   for (const route of routes) {
     if (isReadMethod(route.method)) continue;
 
-    operations[route.operation] = createMutation<RouteInvocation, unknown>({
+    const definition = createMutation<RouteInvocation, unknown>({
       name: `elysia.${route.method.toLowerCase()}.${route.path}`,
       affects: (effects.get(route.operation) ?? []).map(({ fact, target }) =>
         affects(queries.get(target.operation)!, {
@@ -265,8 +586,13 @@ export function createElysiaHttpApi<Client extends object>(
             selectedEffectInvocation(target, fact.select(effectRequest(input))),
         }),
       ),
-      run: (input, { abortSignal }) => requestEden(client, route, input, abortSignal),
+      run: (input, { abortSignal }) =>
+        completeNativeCall(input, requestEden(client, route, input, abortSignal)),
     });
+
+    operations[route.operation] = definition;
+
+    operationPolicies?.set(definition, createNativeOperationPolicy(readRouteCall));
   }
 
   const contract = defineContract({
@@ -274,13 +600,20 @@ export function createElysiaHttpApi<Client extends object>(
     operations,
   });
   const graph = createGraph({ contract });
+  const project = (bound: object, bindOperation: BindOperation) =>
+    createRouteFacade(
+      bound,
+      bindOperation,
+      routes,
+      validationDefaults,
+      validationEnabled,
+      [],
+      [],
+    ) as unknown as ElysiaHttpApi<Client>;
 
-  return markImportedApi(
-    graph,
-    contract,
-    (bound, bindOperation) =>
-      createRouteFacade(bound, bindOperation, routes, [], []) as unknown as ElysiaHttpApi<Client>,
-  );
+  return operationPolicies === undefined
+    ? markImportedApi(graph, contract, project)
+    : markImportedApi(graph, contract, project, operationPolicies);
 }
 
 function checkedRouteEffects(
@@ -391,6 +724,315 @@ function normalizeRoutePath(path: string): string {
   return segments.length === 0 ? "/" : `/${segments.join("/")}`;
 }
 
+function validationPathPositions(
+  segments: readonly string[],
+  prefix: readonly ValidationPathSegment[],
+): readonly ValidationPathPosition[] {
+  const expand = (initial: readonly ValidationPathPosition[]): ValidationPathPosition[] => {
+    const positions = new Map<string, ValidationPathPosition>();
+    const pending = [...initial];
+
+    while (pending.length > 0) {
+      const position = pending.pop()!;
+      const key = `${position.index}:${position.inParameterGroup ? 1 : 0}`;
+
+      if (positions.has(key)) continue;
+
+      positions.set(key, position);
+
+      const segment = segments[position.index];
+
+      if (segment?.startsWith(":")) {
+        if (segment.endsWith("?")) pending.push({ ...position, index: position.index + 1 });
+
+        if (position.inParameterGroup)
+          pending.push({ index: position.index + 1, inParameterGroup: true });
+      }
+    }
+
+    return [...positions.values()];
+  };
+
+  let positions = expand([{ index: 0, inParameterGroup: false }]);
+
+  for (const part of prefix) {
+    const next: ValidationPathPosition[] = [];
+
+    for (const position of positions) {
+      const segment = segments[position.index];
+
+      if (segment === undefined) continue;
+
+      if (segment.startsWith(":")) {
+        if (!position.inParameterGroup && part === pathParameters)
+          next.push({ index: position.index + 1, inParameterGroup: true });
+      } else if (part === segment) {
+        next.push({ index: position.index + 1, inParameterGroup: false });
+      }
+    }
+
+    positions = expand(next);
+  }
+
+  return positions;
+}
+
+function createValidationRouteNode(
+  routes: readonly RouteEntry[],
+  prefix: readonly ValidationPathSegment[],
+): ValidationRouteNode {
+  const node: ValidationRouteNode = { children: new Set(), methods: new Map() };
+
+  for (const route of routes) {
+    const segments = route.path.split("/").filter(Boolean);
+
+    for (const position of validationPathPositions(segments, prefix)) {
+      const segment = segments[position.index];
+
+      if (segment === undefined) {
+        const method = routeMethodProperty(route.method);
+        const entries = node.methods.get(method) ?? [];
+
+        if (!entries.includes(route)) entries.push(route);
+
+        node.methods.set(method, entries);
+      } else if (!segment.startsWith(":")) {
+        node.children.add(segment);
+      } else if (!position.inParameterGroup) {
+        node.children.add(pathParameters);
+      }
+    }
+  }
+
+  return node;
+}
+
+function routeMethodProperty(method: string): string {
+  return treatyLowercaseMethods.has(method) ? method.toLowerCase() : method;
+}
+
+function captureRouteValidationDefaults(
+  routes: readonly RouteEntry[],
+  value: unknown,
+): ReadonlyMap<string, OperationSchemaSelection> {
+  if (!isNonArrayObject(value))
+    throw new TypeError("Elysia validation defaults must be a route tree object.");
+
+  const defaults = new Map<string, OperationSchemaSelection>();
+
+  const visit = (tree: object, prefix: readonly ValidationPathSegment[]): void => {
+    const node = createValidationRouteNode(routes, prefix);
+    const properties = new Set(Reflect.ownKeys(tree));
+
+    for (const property of [...node.children, ...node.methods.keys()]) {
+      if (hasConfiguredProperty(tree, property)) properties.add(property);
+    }
+
+    for (const property of properties) {
+      if (typeof property === "symbol" && property !== pathParameters)
+        throw new TypeError("Elysia validation defaults only support the pathParameters symbol.");
+
+      const methodRoutes = typeof property === "string" ? node.methods.get(property) : undefined;
+      const child = node.children.has(property as ValidationPathSegment);
+
+      if (methodRoutes && child)
+        throw new TypeError(
+          `Elysia validation defaults are ambiguous at ${String(property)}; a route method and path segment share that key.`,
+        );
+
+      if (methodRoutes) {
+        const selection = readValidationSelection(Reflect.get(tree, property));
+
+        for (const route of methodRoutes) {
+          const previous = defaults.get(route.operation);
+
+          if (previous && !sameSchemaSelection(previous, selection))
+            throw new TypeError(
+              `Elysia route ${route.method} ${route.path} has conflicting validation defaults.`,
+            );
+
+          defaults.set(route.operation, selection);
+        }
+
+        continue;
+      }
+
+      if (child) {
+        const subtree = Reflect.get(tree, property);
+
+        if (!isNonArrayObject(subtree))
+          throw new TypeError(
+            `Elysia validation route segment ${String(property)} must be an object.`,
+          );
+
+        visit(subtree, [...prefix, property as ValidationPathSegment]);
+        continue;
+      }
+
+      throw new TypeError(
+        `Elysia validation defaults do not match a configured route at ${String(property)}.`,
+      );
+    }
+  };
+
+  visit(value, []);
+
+  return defaults;
+}
+
+function hasConfiguredProperty(value: object, property: PropertyKey): boolean {
+  let current: object | null = value;
+
+  while (current !== null && current !== Object.prototype) {
+    if (Object.hasOwn(current, property)) return true;
+
+    current = Object.getPrototypeOf(current) as object | null;
+  }
+
+  return false;
+}
+
+function readValidationSelection(
+  value: unknown,
+  assertCurrent: () => void = () => {},
+): OperationSchemaSelection {
+  if (!isNonArrayObject(value))
+    throw new TypeError("Elysia validation route defaults must be an input/output object.");
+
+  const properties = Reflect.ownKeys(value);
+
+  assertCurrent();
+
+  for (const property of properties) {
+    if (property !== "input" && property !== "output")
+      throw new TypeError(
+        "Elysia validation route defaults only support input and output schemas.",
+      );
+  }
+
+  const input = Reflect.get(value, "input");
+
+  assertCurrent();
+  const output = Reflect.get(value, "output");
+
+  assertCurrent();
+  return Object.freeze({ input, output }) as OperationSchemaSelection;
+}
+
+function sameSchemaSelection(
+  left: OperationSchemaSelection,
+  right: OperationSchemaSelection,
+): boolean {
+  return left.input === right.input && left.output === right.output;
+}
+
+function captureCallOptions(
+  defaults: OperationSchemaSelection | undefined,
+  options: unknown,
+  assertCurrent: () => void,
+): CapturedCallOptions {
+  const base = defaults ?? emptySchemaSelection;
+
+  if (!isNonArrayObject(options)) return { schemas: base, options };
+
+  const descriptor = Reflect.getOwnPropertyDescriptor(options, "validation");
+
+  assertCurrent();
+  const hasValidation = descriptor !== undefined || Reflect.has(options, "validation");
+
+  assertCurrent();
+
+  if (!hasValidation) return { schemas: base, options };
+
+  const value = Reflect.get(options, "validation");
+
+  assertCurrent();
+  const overrides = value === undefined ? undefined : readValidationSelection(value, assertCurrent);
+
+  return {
+    schemas: Object.freeze({
+      input: overrides?.input !== undefined ? overrides.input : base.input,
+      output: overrides?.output !== undefined ? overrides.output : base.output,
+    }),
+    options: copyOptionsWithoutValidation(options, assertCurrent),
+  };
+}
+
+function copyOptionsWithoutValidation(options: object, assertCurrent: () => void): object {
+  const prototype = Object.getPrototypeOf(options);
+
+  assertCurrent();
+  const copy = Object.create(prototype) as object;
+  const properties = Reflect.ownKeys(options);
+
+  assertCurrent();
+
+  for (const property of properties) {
+    if (property === "validation") continue;
+
+    const descriptor = Reflect.getOwnPropertyDescriptor(options, property);
+
+    assertCurrent();
+    if (!descriptor) continue;
+
+    if (!("value" in descriptor)) {
+      const getter = descriptor.get;
+      const setter = descriptor.set;
+
+      Object.defineProperty(copy, property, {
+        ...descriptor,
+        get: getter
+          ? function (this: unknown) {
+              const value = Reflect.apply(getter, options, []);
+
+              assertCurrent();
+              return value;
+            }
+          : undefined,
+        set: setter
+          ? function (this: unknown, value: unknown) {
+              const result = Reflect.apply(setter, options, [value]);
+
+              assertCurrent();
+              return result;
+            }
+          : undefined,
+      });
+      continue;
+    }
+
+    Object.defineProperty(copy, property, descriptor);
+  }
+
+  const hasValidation = Reflect.has(copy, "validation");
+
+  assertCurrent();
+
+  if (hasValidation)
+    Object.defineProperty(copy, "validation", {
+      configurable: true,
+      enumerable: false,
+      value: undefined,
+      writable: true,
+    });
+
+  const extensible = Object.isExtensible(options);
+
+  assertCurrent();
+  if (!extensible) Object.preventExtensions(copy);
+
+  return new Proxy(copy, {
+    get(_target, property) {
+      if (property === "validation") return undefined;
+
+      const value = Reflect.get(options, property, options);
+
+      assertCurrent();
+      return value;
+    },
+  });
+}
+
 function isReadMethod(method: string): boolean {
   return method === "GET" || method === "HEAD";
 }
@@ -420,8 +1062,10 @@ function createQueryVariantRegistry(): QueryVariantRegistry {
   return {
     byRoute,
     byInvocation: new WeakMap(),
+    profileIdentities: new WeakMap(),
     finalizer,
     nextId: 0n,
+    nextProfileId: 0,
   };
 }
 
@@ -449,8 +1093,14 @@ function internQueryVariant(
   const params = snapshotPathParams(input.params);
   const query = snapshotQuery(readProperty(request, "query"));
   const headers = snapshotExplicitHeaders(readProperty(request, "headers"));
+  const requestIdentity = JSON.stringify([params.signature, query.signature, headers.signature]);
+  const profileIdentity = input.completion
+    ? identityFor(input.completion.profile, registry)
+    : undefined;
   const equalitySnapshot = requireSnapshotSignature(
-    JSON.stringify([params.signature, query.signature, headers.signature]),
+    profileIdentity === undefined
+      ? requestIdentity
+      : JSON.stringify([requestIdentity, "validation-profile", profileIdentity]),
   );
   let routeVariants = registry.byRoute.get(route.operation);
 
@@ -498,6 +1148,20 @@ function internQueryVariant(
   rememberInvocationVariant(registry, input, route.operation, variant);
 
   return variant;
+}
+
+function identityFor(identity: object, registry: QueryVariantRegistry): number {
+  const retained = registry.profileIdentities.get(identity);
+
+  if (retained !== undefined) return retained;
+
+  registry.nextProfileId++;
+
+  const assigned = registry.nextProfileId;
+
+  registry.profileIdentities.set(identity, assigned);
+
+  return assigned;
 }
 
 interface RequestValueSnapshot {
@@ -641,6 +1305,8 @@ function createRouteFacade(
   bound: object,
   bindOperation: BindOperation,
   routes: readonly RouteEntry[],
+  validationDefaults: ReadonlyMap<string, OperationSchemaSelection> | undefined,
+  validationEnabled: boolean,
   pathSegments: readonly string[],
   captures: readonly PathCapture[],
 ): object {
@@ -653,9 +1319,25 @@ function createRouteFacade(
 
       const route = findRouteForFacade(routes, pathSegments, property, captures);
 
-      if (route) return makeRouteMember(bound, bindOperation, route, captures);
+      if (route)
+        return makeRouteMember(
+          bound,
+          bindOperation,
+          route,
+          captures,
+          validationDefaults?.get(route.operation),
+          validationEnabled,
+        );
 
-      return createRouteFacade(bound, bindOperation, routes, [...pathSegments, property], captures);
+      return createRouteFacade(
+        bound,
+        bindOperation,
+        routes,
+        validationDefaults,
+        validationEnabled,
+        [...pathSegments, property],
+        captures,
+      );
     },
 
     apply(_target, _thisArgument, args) {
@@ -666,6 +1348,8 @@ function createRouteFacade(
         bound,
         bindOperation,
         routes,
+        validationDefaults,
+        validationEnabled,
         [...pathSegments, ...additions.map(({ name }) => `:${name}`)],
         [...captures, ...additions],
       );
@@ -867,11 +1551,28 @@ function makeRouteMember(
   bindOperation: BindOperation,
   route: RouteEntry,
   captures: readonly PathCapture[],
+  defaults: OperationSchemaSelection | undefined,
+  validationEnabled: boolean,
 ): unknown {
-  const factory = bindOperation(route.operation, (input): RouteInvocation => ({
-    params: captures,
-    request: normalizeRequest(input),
-  }));
+  const projection = validationEnabled
+    ? {
+        projectCall(input: unknown, options: unknown, assertCurrent: () => void) {
+          const captured = captureCallOptions(defaults, options, assertCurrent);
+          const schemas = captured.schemas;
+          const hasValidation = schemas.input !== undefined || schemas.output !== undefined;
+
+          return {
+            input: {
+              params: captures,
+              request: hasValidation ? input : normalizeRequest(input),
+              schemas,
+            } satisfies RouteInvocation,
+            options: captured.options,
+          };
+        },
+      }
+    : (input: unknown): RouteInvocation => ({ params: captures, request: normalizeRequest(input) });
+  const factory = bindOperation(route.operation, projection);
 
   if (typeof factory !== "function")
     throw new TypeError("Hesperia route operation is unavailable.");
@@ -906,6 +1607,38 @@ function makeRouteMember(
 
 function normalizeRequest(request: unknown): unknown {
   return request === undefined ? {} : request;
+}
+
+function readRouteCall(rawEnvelope: unknown): NativeCallSelection {
+  if (!isNonArrayObject(rawEnvelope))
+    throw new TypeError("Elysia native operation received an invalid invocation envelope.");
+
+  const params = Reflect.get(rawEnvelope, "params");
+  const request = Reflect.get(rawEnvelope, "request");
+  const schemas = Reflect.get(rawEnvelope, "schemas");
+
+  if (!Array.isArray(params) || !isNonArrayObject(schemas))
+    throw new TypeError("Elysia native operation received an invalid invocation envelope.");
+
+  const selection = schemas as OperationSchemaSelection;
+
+  return {
+    input: request,
+    schemas: selection,
+    replace: (input, completion) =>
+      ({
+        params: params as readonly PathCapture[],
+        request: normalizeRequest(input),
+        schemas: selection,
+        completion,
+      }) satisfies RouteInvocation,
+  };
+}
+
+function completeNativeCall(input: RouteInvocation, request: Promise<unknown>): Promise<unknown> {
+  const complete = input.completion?.complete;
+
+  return complete === undefined ? request : request.then((value) => complete(value));
 }
 
 async function requestEden<Client extends object>(

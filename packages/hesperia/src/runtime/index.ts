@@ -29,6 +29,7 @@ export { forwardComponentProp } from "./components.ts";
 export type { ComponentItem, RegionValue, NativeFactory, NativeScope } from "./structure.ts";
 export { createClient } from "../client.ts";
 export { bindImported, markImportedApi } from "../data/api.ts";
+export type { ValidationQueryView } from "../data/types.ts";
 export { registerModuleImport } from "../data/protocol.ts";
 export {
   nativeQueryRegistration,

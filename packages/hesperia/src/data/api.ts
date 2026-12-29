@@ -55,7 +55,7 @@ export function markImportedApi<C extends Contract, Facade extends object>(
 export function markImportedApi<C extends Contract, Facade extends object>(
   graph: Graph<C>,
   contract: C,
-  project: (bound: HesperiaContractApi<C, true>) => Facade,
+  project: (bound: HesperiaContractApi<C, true>, bindOperation: BindOperation) => Facade,
   policies: OperationPolicies,
 ): Facade;
 
@@ -181,10 +181,9 @@ function bindValue(
   if (record !== undefined) {
     owner.assertActive();
 
-    const provider =
-      record.project && record.policies === undefined
-        ? createProviderBinding(owner, record.graph, record.contract)
-        : undefined;
+    const provider = record.project
+      ? createProviderBinding(owner, record.graph, record.contract, record.policies)
+      : undefined;
     const bound =
       provider?.bound ?? createContractApi(owner, record.graph, record.contract, record.policies);
 
