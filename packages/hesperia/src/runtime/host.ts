@@ -1565,9 +1565,24 @@ export function prepareFilesystemResumeCapture(
     ([owner]) => inventory.ownerIds.has(owner.identity) && !ownerIsUnselectedContent(owner),
   );
   const selectedComponentRecords = selectedComponents.map(([, record]) => record);
-  const components = selectedComponentRecords.map((record) =>
-    snapshotComponent(record, inventory.ownerIds, inventory.nativeRangeKeys),
+  const slots = bufferedSlotOutputs(
+    state,
+    inventory.componentSlots,
+    new Set(selectedComponents.map(([owner]) => owner)),
   );
+  const components = selectedComponentRecords.map((record) => {
+    const snapshot = snapshotComponent(record, inventory.ownerIds, inventory.nativeRangeKeys);
+    const ranges = slots.ranges.get(record.owner);
+
+    if (!ranges) return snapshot;
+
+    const nativeRanges = [...(snapshot.nativeRanges ?? []), ...ranges];
+
+    if (new Set(nativeRanges.map((range) => range.key)).size !== nativeRanges.length)
+      throw new RenderFault("resume-route", "A buffered slot has a duplicate native key");
+
+    return { ...snapshot, nativeRanges: Object.freeze(nativeRanges) };
+  });
   const componentOutputs = selectedComponents.map(([owner, record]) => {
     const settled = readServerComponentResult(owner);
 
@@ -1577,7 +1592,7 @@ export function prepareFilesystemResumeCapture(
     return Object.freeze({
       ownerId: owner.identity,
       componentId: record.componentId,
-      output: settled.output,
+      output: slots.project(settled.output),
     });
   });
   const captured = createFilesystemResumeRoot(
@@ -3181,6 +3196,7 @@ interface ServerStructuralRegionSource {
 }
 
 const serverRenderReferences = new WeakMap<object, ServerRenderReference>();
+const componentSlotRegions = new WeakMap<object, Owner>();
 const serverStructuralRegions = new WeakMap<object, ServerStructuralRegionSource>();
 const serverLogicalRangeReferences = new WeakMap<object, ServerNode>();
 
@@ -3206,6 +3222,7 @@ export function recordRenderedComponentSlot(
       "A component slot requires its actual native region envelope",
     );
 
+  componentSlotRegions.set(envelope, structural.owner);
   serverRenderReferences.set(envelope, {
     kind: "component",
     owner,
@@ -3524,6 +3541,7 @@ interface ServerOutputInventory {
   readonly keyedRangeKeys: ReadonlySet<string>;
   readonly ownerIds: ReadonlySet<string>;
   readonly nativeRangeKeys: ReadonlySet<string>;
+  readonly componentSlots: ReadonlySet<object>;
 }
 
 function inspectServerOutput(
@@ -3605,6 +3623,7 @@ function walkServerOutput(
   const keyedRangeKeys = new Set<string>();
   const ownerIds = new Set<string>();
   const nativeRangeKeys = new Set<string>();
+  const componentSlots = new Set<object>();
   const seen = new WeakSet<object>();
   const pending: unknown[] = [output];
 
@@ -3791,6 +3810,8 @@ function walkServerOutput(
           "A component slot lost its native child envelope",
         );
 
+      if (reference.slot.startsWith("component:")) componentSlots.add(node);
+
       for (const instance of reference.instances) includeOwner(instance);
 
       pending.push(reference.output);
@@ -3840,7 +3861,14 @@ function walkServerOutput(
     for (const child of node.children) pending.push(child);
   }
 
-  return { boundaryKeys, errorBoundaryKeys, keyedRangeKeys, ownerIds, nativeRangeKeys };
+  return {
+    boundaryKeys,
+    errorBoundaryKeys,
+    keyedRangeKeys,
+    ownerIds,
+    nativeRangeKeys,
+    componentSlots,
+  };
 }
 
 function serverOwnersByIdentity(root: Owner): Map<string, Owner> {
@@ -4455,6 +4483,173 @@ export function completeServerStructuralOutput(
 
   state.validated = true;
   serverStructuralOutputProjections.delete(projection);
+
+  const session = findServerStructuralOutputSession(projection.source);
+
+  if (
+    session &&
+    !session.progressiveEnabled &&
+    session.rootOutputSet &&
+    Object.is(session.rootOutput, projection.source)
+  )
+    bufferedLayouts.set(session, state);
+}
+
+// Only the complete document that Hosting parsed can supply slot ranges for capture.
+const bufferedLayouts = new WeakMap<ServerSessionState, ServerStructuralOutputProjectionState>();
+
+function bufferedSlotOutputs(
+  session: ServerSessionState,
+  slots: ReadonlySet<object>,
+  selected: ReadonlySet<Owner>,
+) {
+  const layout = bufferedLayouts.get(session);
+  const ranges = new Map<string, NativeLayoutRangeResumeRecord[]>();
+  const views = new Map<object, Rendered>();
+  const segments = new Map(layout?.expectedSegments.map((entry) => [entry.key, entry]));
+
+  for (const source of slots) {
+    const slot = serverRenderReferences.get(source);
+    const pending = layout?.segmentsByRange.get(source);
+
+    if (!layout?.validated || !pending || slot?.kind !== "component")
+      throw new RenderFault("resume-route", "A buffered slot has no selected parsed output");
+
+    const item = slot.instances[0];
+    const region = item?.parent;
+    const parent = nearestCapturedStructuralSourceOwner(session, slot.owner);
+    const part = pending[0];
+    const outer = part?.envelope;
+    const projected = outer && serverRenderReferences.get(outer);
+
+    if (
+      !item ||
+      componentSlotRegions.get(source) !== region ||
+      !region ||
+      !parent ||
+      !("type" in source) ||
+      source.type !== "child" ||
+      !("children" in source) ||
+      !Array.isArray(source.children) ||
+      source.children.length !== 1 ||
+      !Object.is(source.children[0], slot.output) ||
+      !selected.has(parent) ||
+      !selected.has(item) ||
+      slot.instances.length !== 1 ||
+      region.parent !== slot.owner ||
+      region.context !== session.owner.context ||
+      region.identity !== slot.owner.identity + "/" + slot.slot ||
+      !part ||
+      pending.length !== 1 ||
+      part.source !== source ||
+      part.ordinal !== 0 ||
+      !outer ||
+      outer.type !== "child" ||
+      outer === source ||
+      outer.key !== resumeNodeKey(region, slot.slot) ||
+      part.logicalKey !== outer.key ||
+      projected?.kind !== "component" ||
+      projected.owner !== slot.owner ||
+      projected.slot !== slot.slot ||
+      projected.instances !== slot.instances
+    )
+      throw new RenderFault("resume-route", "A buffered slot has no exact parsed region");
+
+    slot.owner.assertActive();
+    region.assertActive();
+
+    const settled = readServerComponentResult(item);
+    const segment = segments.get(outer.key);
+
+    if (!settled || !segment || segment.ordinal !== 0)
+      throw new RenderFault("resume-route", "A buffered slot lost its selected output");
+
+    if (settled.asynchronous) {
+      const inner = slot.output;
+      const reference =
+        typeof inner === "object" && inner !== null ? serverRenderReferences.get(inner) : undefined;
+
+      const physical =
+        typeof inner === "object" && inner !== null ? layout.segmentsByRange.get(inner) : undefined;
+
+      if (
+        reference?.kind !== "native" ||
+        reference.owner !== item ||
+        physical?.length !== 1 ||
+        outer.children.length !== 1 ||
+        outer.children[0] !== physical[0]?.envelope ||
+        physical[0]?.envelope.key !== reference.key ||
+        reference.nativeKind !== "child" ||
+        reference.key !== resumeNodeKey(item, "region-output") ||
+        !inner ||
+        typeof inner !== "object" ||
+        !("type" in inner) ||
+        inner.type !== "child" ||
+        inner.children.length !== 1 ||
+        !Object.is(inner.children[0], settled.output)
+      )
+        throw new RenderFault("resume-route", "A buffered async slot lost its settled child");
+    } else if (!Object.is(slot.output, settled.output))
+      throw new RenderFault("resume-route", "A buffered slot lost its synchronous result");
+
+    const owned = ranges.get(parent.identity) ?? [];
+
+    owned.push(
+      Object.freeze({
+        ownerId: region.identity,
+        parentOwnerId: slot.owner.identity,
+        ancestry: actualOwnerAncestry(slot.owner),
+        key: outer.key,
+        segments: Object.freeze([segment]),
+      }),
+    );
+    ranges.set(parent.identity, owned);
+
+    // Only the component-output view gets the parsed envelope. A lexical capture of
+    // the original JSX value keeps the ordinary render-reference and its child.
+    views.set(source, recordNativeOutput(region, outer));
+  }
+
+  const visiting = new Set<object>();
+  const project = (value: Rendered): Rendered => {
+    if (!slots.size || value === null || typeof value !== "object") return value;
+    if (views.has(value)) return views.get(value);
+    if (!Array.isArray(value)) return value;
+
+    if (visiting.has(value))
+      throw new RenderFault("resume-route", "A buffered slot output contains a cycle");
+
+    visiting.add(value);
+
+    const items: Rendered[] = [];
+    let changed = false;
+
+    items.length = value.length;
+
+    for (let i = 0; i < value.length; i++) {
+      const field = Object.getOwnPropertyDescriptor(value, String(i));
+
+      if (!field) continue;
+
+      if (!("value" in field))
+        throw new RenderFault("resume-route", "A buffered slot array requires data elements");
+
+      const item = project(field.value);
+
+      items[i] = item;
+      if (!Object.is(item, field.value)) changed = true;
+    }
+
+    visiting.delete(value);
+
+    const result = changed ? items : value;
+
+    views.set(value, result);
+
+    return result;
+  };
+
+  return { ranges, project };
 }
 
 function serverOutputNodesByKey(output: Rendered): Map<string, ServerNode> {
@@ -15607,6 +15802,7 @@ function createOwnedServerRenderSession(
 
     state.structuralRegions.clear();
     state.nativeRanges.clear();
+    bufferedLayouts.delete(state);
 
     serverSessions.delete(context);
   });
