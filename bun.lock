@@ -306,7 +306,7 @@
     },
   },
   "overrides": {
-    "aeolia": "file:./.hesperia/aeolia-e321d1e0/aeolia.tgz",
+    "aeolia": "file:./.hesperia/aeolia-5ef4ad6f/aeolia.tgz",
   },
   "packages": {
     "@alloc/quick-lru": ["@alloc/quick-lru@5.3.0", "", {}, "sha512-U4+70Pc5ZS9osnCBCE5Jha/ciHM+Yp+CNMNC/7HvYbNRk1Ldd+f7qO65W5qfhu/TCv+/ozljlXXe9Nj8419DMA=="],
@@ -851,7 +851,7 @@
 
     "acorn-jsx": ["acorn-jsx@5.3.2", "", { "peerDependencies": { "acorn": "^6.0.0 || ^7.0.0 || ^8.0.0" } }, "sha512-rq9s+JNhf0IChjtDXxllJ7g41oZk5SlXtp0LHwyA5cejwn7vKmKp4pPri6YEePv2PU65sAsegbXtIinmDFDXgQ=="],
 
-    "aeolia": ["aeolia@./.hesperia/aeolia-e321d1e0/aeolia.tgz", { "peerDependencies": { "@types/bun": "^1.4", "typescript": ">=6.0.0" }, "optionalPeers": ["@types/bun", "typescript"] }, "sha512-rZK5kFvX6ZtPShky5n/8TmDE5ixP3fFTvcxdPxjscjTaAHhh5I3h+IniTszOXTxMc4WiQgoo3nNEdgnKTO7c+g=="],
+    "aeolia": ["aeolia@./.hesperia/aeolia-5ef4ad6f/aeolia.tgz", { "peerDependencies": { "@types/bun": "^1.4", "typescript": ">=6.0.0" }, "optionalPeers": ["@types/bun", "typescript"] }, "sha512-AzrgWr+RJ3Fb1/FQW3qiF79/n5N5IMkju+EnzFNV3Ue4w/8K1XmXVg9LzmetWx4MEfaxol+IaLpK3wmnixtAtg=="],
 
     "agent-base": ["agent-base@7.1.4", "", {}, "sha512-MnA+YT8fwfJPgBx3m60MNqakm30XOkyIoH1y6huTQvC0PwZG7ki8NacLBcrPbNoo8vEZy7Jpuk7+jMO+CUovTQ=="],
 
