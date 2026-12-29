@@ -103,6 +103,26 @@ to reduce contention between browser processes. Linux CI and local runs use thre
 workers. Separate matrix jobs still run in parallel, with the same test selection,
 assertions, timeouts, and retry policy.
 
+On partial runs, Bun splits the selected tooling tests into five jobs per OS,
+compiler tests into two, and CI tests into two. One more job runs any remaining
+selected roots and, when tooling is selected, the public source swaps and Saxe
+capture. Tooling and the remaining roots keep Playwright, the selected Chrome
+build, and browser diagnostics. Compiler and CI shards run without downloading
+browsers. The golden inventory tests in CI list cases without launching an
+engine. A new browser launch in either root needs the corresponding setup.
+
+Each selected CI shard prepares an isolated worker checkout at the verified
+revision. When setup reports a path, the shard retains its worker diagnostics,
+invocation records and native adoption evidence even if a later step fails.
+The artifact name includes the platform, shard index and run attempt.
+
+[File timings](../.github/test-timings.json) are rounded milliseconds from the
+passing tests in [Windows job 153175441642](https://github.com/hesperia-js/hesperia/actions/runs/49724305751/job/153175441642).
+Bun discovers the files in each selected root and uses these weights to balance
+them. New files run even without a timing entry. To refresh the weights, run
+`bun test --timeout=45000 tests/compiler tests/tooling tests/ci --timings=.github/test-timings.json --update-timings`
+on a provisioned runner without `--shard`.
+
 The [verification selector](../scripts/ci/select-verification.ts) reads the compared
 source revisions and selects ordinary test roots from their owners and consumers.
 It retains dependencies from both revisions, so deleted files and removed imports
@@ -205,6 +225,12 @@ and `editors/vscode/src/` tree, plus direct-child `.ts` and `.tsx` files in
 dependencies, and temporary modules are excluded. The check fails if any
 executable source has no coverage records or either floor is below 90%.
 Sources with no executable statements are reported separately.
+
+Full CI and selected tooling verification measure the checked SVG import
+path. The five supported Saxe modules must reach at least 70% line coverage.
+The report also lists the sixth vendored module. After the frozen install and
+build, run `bun run scripts/ci/check-saxe-integration-coverage.ts --capture`
+to reproduce this check. The combined Windows and Linux gate runs separately.
 
 For a bounded local in-process report, run `bun run test:coverage` followed by
 `bun run scripts/ci/check-coverage.ts`. Those commands do not include browser
