@@ -1,5 +1,7 @@
 import { preparePassiveTransferClaim, queryStoreLifetime, signal } from "aeolia";
 import { prepareQueryProviderCall } from "aeolia/contract";
+import { refreshPreparedQuery } from "aeolia/contract";
+import { sampleCaller, watchRefresh, type ExplicitRefresh } from "./private-query-readers.ts";
 import type {
   PassiveTransferClaim,
   Graph,
@@ -77,11 +79,13 @@ interface IssuedPreparedQueryInputRecord {
       check: () => void,
       expectedIdentity?: object,
       progress?: readonly QueryProgressCohortEntry<unknown, unknown>[],
+      force?: ExplicitRefresh,
     ): {
       store: QueryStore<unknown, unknown>;
       lifetime: QueryStoreLifetime;
       storeIdentity: object;
       close: () => void;
+      refresh?: Promise<void>;
     };
     prepareClaim(
       pool: RegisteredRawPool,
@@ -186,7 +190,7 @@ export function acceptActualProfileInput(
 
   const raw: IssuedPreparedQueryInputRecord["raw"] = Object.freeze({
     member,
-    acquire(pool, check, expectedIdentity, progress = []) {
+    acquire(pool, check, expectedIdentity, progress = [], force) {
       check();
       let storeIdentity: object | undefined;
       const provider = prepareQueryProviderCall(
@@ -206,7 +210,10 @@ export function acceptActualProfileInput(
 
       try {
         check();
-        const store = provider.acquire();
+        const acquired = force
+          ? refreshPreparedQuery(provider, force.options)
+          : { store: provider.acquire(), promise: undefined };
+        const { store } = acquired;
 
         check();
 
@@ -218,7 +225,13 @@ export function acceptActualProfileInput(
         if (store.graph !== graph.id || !lifetime.isCurrent())
           throw new RenderFault("query-reset-expired", "The acquired raw query was retired");
 
-        return { store, lifetime, storeIdentity, close };
+        return {
+          store,
+          lifetime,
+          storeIdentity,
+          close,
+          ...(acquired.promise === undefined ? {} : { refresh: acquired.promise }),
+        };
       } catch (cause) {
         discardAfterClaimFailure(close, cause);
       }
@@ -1190,6 +1203,8 @@ export function prepareRegisteredRawQuery(
   const store = original?.claim.store ?? live!.store;
   const admittedIdentity = original?.claim.storeIdentity ?? live!.storeIdentity;
   let lifetime = live?.lifetime;
+  let activeCaller = store;
+  const watchChange = rawWatch ? signal(0) : undefined;
   let completion: ReturnType<typeof pool.trackCompletion> | undefined;
 
   let stopped = false;
@@ -1360,7 +1375,7 @@ export function prepareRegisteredRawQuery(
       if (issueWatch && issueWatch.peek() !== observation) issueWatch.set(observation);
     }
   };
-  const recover = (): void => {
+  const acquireAgain = (force?: ExplicitRefresh): Promise<void> | undefined => {
     assertReadable();
     const attempt = {};
     const version = graph.resetVersion.peek();
@@ -1371,16 +1386,17 @@ export function prepareRegisteredRawQuery(
       assertReadable();
       currentPool.assertCurrent();
 
-      if (currentRecovery !== attempt)
+      if (currentRecovery !== attempt || graph.resetVersion.peek() !== version)
         throw new RenderFault("query-reset-expired", "A newer recovery superseded this Query call");
     };
     const acquire = (): {
       store: QueryStore<unknown, unknown>;
       lifetime: QueryStoreLifetime;
       close: () => void;
+      refresh?: Promise<void>;
     } => {
-      if (original === undefined || version !== originalVersion)
-        return raw.acquire(currentPool, check, admittedIdentity);
+      if (force || original === undefined || version !== originalVersion)
+        return raw.acquire(currentPool, check, admittedIdentity, [], force);
 
       const provider = preparePassiveQueryRecovery(
         original,
@@ -1436,6 +1452,7 @@ export function prepareRegisteredRawQuery(
 
     const priorCompletion = completion;
 
+    activeCaller = recovered.store;
     lifetime = recovered.lifetime;
     priorRecovery = recovered.close;
 
@@ -1453,6 +1470,18 @@ export function prepareRegisteredRawQuery(
         closePriorRecovery(old);
       }
     }
+
+    if (force) check();
+
+    if (watchChange) {
+      watchChange.set(watchChange.peek() + 1);
+      check();
+    }
+
+    return recovered.refresh;
+  };
+  const recover = (): void => {
+    acquireAgain();
   };
   const discard = (): void => {
     if (published || discarded) return;
@@ -1561,6 +1590,8 @@ export function prepareRegisteredRawQuery(
     discardAfterClaimFailure(stopped && !owner.signal.aborted ? releaseSources : release, cause);
   }
 
+  if (schema) sampleCaller.set(readLifetime, () => activeCaller);
+
   const result =
     schema &&
     createPreparedQueryResult(
@@ -1578,6 +1609,33 @@ export function prepareRegisteredRawQuery(
       () => completion?.read(),
       rawWatch ? (input) => observation?.validatedValue(input) : undefined,
     );
+
+  if (rawWatch) {
+    watchRefresh.set(recover, {
+      owner,
+      graph,
+      store,
+      current() {
+        watchChange?.get();
+        return activeCaller;
+      },
+      run(operation) {
+        assertReadable();
+
+        if (released || !watchLifetime)
+          throw new RenderFault("query-reset-expired", "The Watch has no delivered caller");
+
+        if (readLifetime().isCurrent()) return activeCaller.revalidate(operation);
+
+        const refresh = acquireAgain({ options: operation });
+
+        if (refresh === undefined)
+          throw new TypeError("An explicit Watch refresh lost its own request");
+
+        return refresh;
+      },
+    });
+  }
 
   return {
     store,

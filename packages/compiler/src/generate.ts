@@ -225,6 +225,7 @@ interface GeneratedOptions {
   readonly resumePreparedCaptureBindings?: ReadonlyMap<string, RenderCapture>;
   readonly resumeDefinitionAliases?: ReadonlyMap<object, string>;
   readonly bindingCells?: ReadonlyMap<string, string>;
+  readonly metadataAwaitedReaders?: ReadonlyMap<string, string>;
   readonly clientCapabilityName?: string;
   readonly asyncBody?: boolean;
   readonly nativeFactories?: Map<string, GeneratedNode>;
@@ -5481,6 +5482,7 @@ function metadataCallFactoryBody(
   ];
   const bridgeAliases = new Map(options.bindingAliases ?? []);
   const bridgeCells = new Map(options.bindingCells ?? []);
+  const metadataAwaitedReaders = new Map(options.metadataAwaitedReaders ?? []);
   const bindingEntryName = uniqueName("__metadataBinding", names);
   const bindingValueName = uniqueName("__metadataBindingValue", names);
   const bindingRows = member(row, "bindings", span, options.source);
@@ -5771,7 +5773,17 @@ function metadataCallFactoryBody(
 
     if (!entry) throw new TypeError("A metadata binding capture was not validated");
     const aliasName = uniqueName("__metadataCapture_" + capture.name, names);
-    const captureId = member(entry, "captureId", span, options.source);
+    const awaited = capture.sourceUseAlias === "awaited" && !capture.mutable;
+    let captureId = member(entry, "captureId", span, options.source);
+
+    if (awaited) {
+      const idName = uniqueName("__metadataAwaitedId", names);
+
+      statements.push(constant(idName, captureId, options));
+      captureId = identifier(idName, span, options.source);
+      metadataAwaitedReaders.set(capture.id, aliasName);
+    }
+
     const sourceSlot = member(entry, "sourceSlot", span, options.source);
     const sourceProjection = member(entry, "sourceProjection", span, options.source);
     const hasSourceSlot = hasOwnSourceSlot(entry);
@@ -6339,7 +6351,7 @@ function metadataCallFactoryBody(
         {
           type: "VariableDeclarator",
           id: identifier(aliasName, span, options.source),
-          init: restored,
+          init: awaited ? arrow([], restored, span, options.source) : restored,
         },
       ],
       ...loc(span, options.source),
@@ -6371,6 +6383,7 @@ function metadataCallFactoryBody(
       ...options,
       bindingAliases: bridgeAliases,
       bindingCells: bridgeCells,
+      metadataAwaitedReaders,
       resumeDeferredCallback: true,
       resumeRecordName: options.resumeRecordName,
     };
@@ -6404,6 +6417,7 @@ function metadataCallFactoryBody(
     ...options,
     bindingAliases: bridgeAliases,
     bindingCells: bridgeCells,
+    metadataAwaitedReaders,
     resumeDeferredCallback: true,
   };
   const fixedInput = call(
@@ -11639,7 +11653,14 @@ function generateExpression(
           ? options.bindingAliases?.get(expression.referenceId)
           : undefined;
 
-        if (bindingAlias) return identifier(bindingAlias, expression.span, options.source);
+        if (bindingAlias) {
+          const alias = identifier(bindingAlias, expression.span, options.source);
+
+          return expression.referenceId &&
+            options.metadataAwaitedReaders?.get(expression.referenceId) === bindingAlias
+            ? invoke(alias, [], expression.span, options.source)
+            : alias;
+        }
 
         const preparedCapture = expression.referenceId
           ? options.resumePreparedCaptureBindings?.get(expression.referenceId)
@@ -19178,15 +19199,7 @@ function resumeContinuation(
   const statements: GeneratedNode[] = continuation.captures.map((capture) => {
     let initializer: GeneratedNode;
 
-    if (capture.sourceUseAlias === "awaited" && capture.sourceUseId) {
-      initializer = call(
-        optionsRuntime(options),
-        "readResumeCapture",
-        [runtimeOwner(options, span), record, literal(capture.id, span, options.source)],
-        span,
-        options.source,
-      );
-    } else if (metadataBridgeBinding(options.renderComponent, capture.id)) {
+    if (metadataBridgeBinding(options.renderComponent, capture.id)) {
       initializer = capture.mutable
         ? call(
             optionsRuntime(options),
@@ -19212,6 +19225,14 @@ function resumeContinuation(
             span,
             options.source,
           );
+    } else if (capture.sourceUseAlias === "awaited" && capture.sourceUseId) {
+      initializer = call(
+        optionsRuntime(options),
+        "readResumeCapture",
+        [runtimeOwner(options, span), record, literal(capture.id, span, options.source)],
+        span,
+        options.source,
+      );
     } else if (capture.sourceUseId && options.resumePreparedSourcesName) {
       initializer = resumeSourceCacheGetExpression(
         capture.sourceUseId,

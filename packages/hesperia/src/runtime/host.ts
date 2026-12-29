@@ -180,6 +180,7 @@ import {
   prepareAdoptedQueryOutcome,
   prepareQueryResumeSource,
   prepareResumeQueryAccessor,
+  prepareTransferredQueryAwaiters,
   type ActualQueryPreparationSnapshot,
   type PreparedQueryResumeSource,
 } from "../data/query.ts";
@@ -5726,6 +5727,7 @@ function normalizeAwaitedQueryCapture(
   consumer: Owner,
   original: ResumeCapture,
   value: unknown,
+  route: boolean,
   id = original.id,
   bridge?: { readonly token: object; readonly mutable: boolean },
 ): ResumeCapture {
@@ -5734,7 +5736,7 @@ function normalizeAwaitedQueryCapture(
     id,
     ...(original.bindingId ? { bindingId: original.bindingId } : {}),
     kind: "value",
-    value: undefined,
+    value: route ? actual.accessor : undefined,
     sourceUseId: original.sourceUseId,
     sourceComponentId: original.sourceComponentId,
     sourceUseAlias: "awaited",
@@ -5780,6 +5782,7 @@ export function prepareResumeAwaitedQueryAliases(
   candidate: import("./resume.ts").ResumePreparationCandidate,
   records: readonly ComponentResumeRecord[],
   responseIdentity: string,
+  route: boolean,
 ): void {
   candidate.assertCurrent();
 
@@ -5876,16 +5879,15 @@ export function prepareResumeAwaitedQueryAliases(
         consumerOwnerId,
         sourceAliasId,
       ]);
+      const routeAccessor = route
+        ? materializePreparedResumeOperand(readOwnResumeField(rawCapture, "value").value)
+        : undefined;
       let prepared = aliases.get(key);
 
       if (!prepared) {
-        const accessor = prepareResumeQueryAccessor(
-          sourceOwner,
-          query.view,
-          consumer,
-          key,
-          sourceAliasId,
-        );
+        const accessor = route
+          ? routeAccessor
+          : prepareResumeQueryAccessor(sourceOwner, query.view, consumer, key, sourceAliasId);
         const accessorQuery = readActualQueryPreparationInContext(consumer.context, accessor);
         const alias = accessorQuery?.awaitAlias;
 
@@ -5919,6 +5921,7 @@ export function prepareResumeAwaitedQueryAliases(
       } else if (
         prepared.source !== source ||
         prepared.consumer !== consumer ||
+        (route && prepared.accessor !== routeAccessor) ||
         prepared.alias.id !== sourceAliasId ||
         prepared.alias.owner !== consumer ||
         prepared.accessor !== prepared.alias.accessor
@@ -10598,6 +10601,8 @@ async function prepareRequiredTransferResumeAdoptionCore(
   if (expectedCandidateKind === "ordinary" && !ordinaryCandidate)
     throw new RenderFault("resume-source", "Ordinary adoption has no exact source candidate");
 
+  const incomingQueries = new Map<object, unknown>();
+  const transferredQueries: { view: object; store: object }[] = [];
   const candidateQueryWitnessesUsed = new Set<CandidateQueryCapabilityWitness>();
   const candidateFeedWitnessesUsed = new Set<CandidateFeedCapabilityWitness>();
   const candidateFeedProjectionWitnessesUsed = new Set<CandidateFeedProjectionCapabilityWitness>();
@@ -11313,6 +11318,10 @@ async function prepareRequiredTransferResumeAdoptionCore(
         capturedQueries.add(query.view);
         rechecks.push(passive.recheck);
         publications.push(passive.publish);
+
+        if (ordinaryCandidate && query.store && !query.result)
+          transferredQueries.push({ view: query.view, store: query.store });
+
         if (passive.activate) activations.push(passive.activate);
         discards.push(passive.discard);
       }
@@ -11805,6 +11814,8 @@ async function prepareRequiredTransferResumeAdoptionCore(
       decodeValue: (value, witness) => {
         const decoded = decode(value);
 
+        if (ordinaryCandidate && witness.store) incomingQueries.set(witness.store, decoded);
+
         if (capturedResultSlots.has(witness.slot)) {
           if (decoded === null || typeof decoded !== "object" || Array.isArray(decoded))
             throw new RenderFault("resume-source", "A Query result has no terminal state");
@@ -11939,6 +11950,14 @@ async function prepareRequiredTransferResumeAdoptionCore(
       },
       publishLocal() {
         for (let index = 0; index < publications.length; index++) publications[index]!();
+
+        const ready: (() => void)[] = [];
+
+        for (const { view, store } of transferredQueries)
+          if (incomingQueries.has(store))
+            ready.push(...prepareTransferredQueryAwaiters(view, store, incomingQueries.get(store)));
+
+        for (const settle of ready) settle();
       },
       activate() {
         const failures: unknown[] = [];
@@ -16262,6 +16281,28 @@ function createComponentRecordSnapshotter(
   >();
   let nextBridgeId = 0;
 
+  const sameMetadataValue = (existing: ResumeCapture, captured: ResumeCapture): boolean => {
+    if (Object.is(existing.value, captured.value)) return true;
+
+    if (
+      route ||
+      existing.kind !== "props" ||
+      !existing.mappedProps ||
+      captured.kind !== "value" ||
+      existing.sourceUseAlias !== undefined ||
+      captured.sourceUseAlias !== undefined
+    )
+      return false;
+
+    const value = captured.value;
+
+    if ((typeof value !== "object" || value === null) && typeof value !== "function") return false;
+
+    const transferred = props.get(value);
+
+    return transferred?.mapped === true && Object.is(existing.value, transferred.value);
+  };
+
   const normalizeChannelCapture = (
     captureOwner: Owner,
     capture: ResumeCapture,
@@ -16511,8 +16552,8 @@ function createComponentRecordSnapshotter(
 
         const value = staged ? staged.value : bridge.read();
 
-        if (!route && original.sourceUseAlias === "awaited")
-          return normalizeAwaitedQueryCapture(bridge.owner, original, value, identity.id, {
+        if (original.sourceUseAlias === "awaited")
+          return normalizeAwaitedQueryCapture(bridge.owner, original, value, route, identity.id, {
             token: bridge.token,
             mutable: bridge.write !== undefined,
           });
@@ -16608,8 +16649,8 @@ function createComponentRecordSnapshotter(
         };
       }
 
-      if (!route && capture.sourceUseAlias === "awaited")
-        return normalizeAwaitedQueryCapture(captureOwner, capture, capture.value);
+      if (capture.sourceUseAlias === "awaited")
+        return normalizeAwaitedQueryCapture(captureOwner, capture, capture.value, route);
 
       if (capture.sourceUseAlias === "channel")
         return normalizeChannelCapture(
@@ -17057,7 +17098,7 @@ function createComponentRecordSnapshotter(
                 sourceBackedFeedCaptures.get(existing) !== capturedFeedSource ||
                 capturedChannels.get(existing) !== channelSource ||
                 !sameAwaitedQueryCapture(existing, captured) ||
-                !Object.is(existing.value, captured.value))
+                !sameMetadataValue(existing, captured))
             )
               throw new RenderFault(
                 "metadata-source",
@@ -19449,9 +19490,13 @@ function buildOrdinaryResumeCapture(
     },
     () => {},
   );
+  const asyncBoundaries = state.rootOutputSet
+    ? reachableServerProgressiveAsyncBoundaries(session.owner, state.rootOutput)
+    : [];
   const snapshot: ServerResumeRecord = {
     version: 1,
     identity: session.identity,
+    ...(asyncBoundaries.length ? { asyncBoundaries } : {}),
     graph: {
       version: 1,
       root: prepared.delta.root,

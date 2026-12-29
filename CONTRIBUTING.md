@@ -40,10 +40,10 @@ merge.
 
 This draft uses the [Aeolia Git preview](docs/ci.md#aeolia-preview) while
 `1.0.0-alpha.2` is under review. In a fresh checkout, use the GitHub CLI
-to download the reviewed SDK before the first frozen install.
+to download the pinned SDK before the first frozen install.
 
 ```sh
-gh run download 49167817961 --repo hesperia-js/aeolia --name aeolia-package --dir .hesperia/aeolia-e84b2e32
+gh run download 52414562034 --repo hesperia-js/aeolia --name aeolia-package --dir .hesperia/aeolia-db57079c
 bun --no-install scripts/ci/aeolia-preview.ts
 ```
 

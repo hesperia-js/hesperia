@@ -27,6 +27,8 @@ import {
 import type { DeepPartial } from "@apollo/client/utilities";
 import type { GraphQLResult } from "./types.ts";
 import { affects, createGraph, createMutation, queryStoreLifetime } from "aeolia";
+import { predictionEditReceipt, prepareMutationPrediction } from "aeolia/contract";
+import { batch as batchSignals } from "aeolia/reactive";
 import type {
   Affected,
   CallContext,
@@ -105,10 +107,43 @@ type LayerReceipt = {
   readonly failed: (cause: unknown) => void;
 };
 
+function directPrediction<Input, Value>(
+  effect: Affected<GraphQLNativeOptimismCarrier>,
+  predict: (current: Value | undefined, input: Input) => Value,
+  input: Input,
+) {
+  const graph = prepareMutationPrediction<GraphQLNativeOptimismCarrier, Value>(
+    effect,
+    "[]",
+    (current, facts) => {
+      if (facts === "null") return current as Value;
+
+      const prediction = predict(current, input);
+      const paths = JSON.parse(facts) as DirectCoverage["paths"];
+
+      return paths.length
+        ? replayDirectResult(current, prediction, { fields: new Map(), paths })
+        : prediction;
+    },
+  );
+
+  return {
+    issue: graph.issue,
+    confirm(coverage?: DirectCoverage) {
+      const receipt = predictionEditReceipt();
+      const status = graph.replace(0n, JSON.stringify(coverage?.paths ?? null), receipt);
+
+      if (status !== "installed" || !receipt.installed)
+        throw new TypeError("The confirmed prediction no longer owns its Query layer");
+    },
+  };
+}
+
 interface WriterLayer {
   readonly cache: InMemoryCache;
   readonly id: string;
   recorded: boolean;
+  readonly confirmPrediction?: (coverage?: DirectCoverage) => void;
   confirmed?: boolean;
   covered?: DirectCoverage;
   release?: () => void;
@@ -590,6 +625,7 @@ export class GraphQLNativeOptimismCache extends InMemoryCache {
           this.#replayWithoutRemoval(population);
 
           direct.confirmed = true;
+          direct.confirmPrediction?.();
           batch.finished = direct.release;
         }
 
@@ -608,6 +644,7 @@ export class GraphQLNativeOptimismCache extends InMemoryCache {
           throw cause;
         }
 
+        direct.confirmPrediction?.(direct.covered);
         return;
       }
 
@@ -617,7 +654,10 @@ export class GraphQLNativeOptimismCache extends InMemoryCache {
       for (const target of findRemoval(population, id).reverse())
         removeSlot(population, target, rebase, (key) => super.removeOptimistic(key));
 
-      if (direct) direct.confirmed = true;
+      if (direct) {
+        direct.confirmed = true;
+        direct.confirmPrediction?.();
+      }
 
       batch.finished = () => {
         entry.receipt?.confirmAbsent();
@@ -741,16 +781,20 @@ export class GraphQLNativeOptimismCache extends InMemoryCache {
       const before = batch.beforeBroadcast;
 
       delete batch.beforeBroadcast;
-      before?.();
+      const publish = () => {
+        before?.();
 
-      const confirmed =
-        batch.ambiguous || !batch.confirmation?.fields.size ? undefined : batch.confirmation;
+        const confirmed =
+          batch.ambiguous || !batch.confirmation?.fields.size ? undefined : batch.confirmation;
 
-      delete batch.write;
-      delete batch.directFields;
-      delete batch.confirmation;
+        delete batch.write;
+        delete batch.directFields;
+        delete batch.confirmation;
 
-      return broadcastConfirmation(this, confirmed, () => super.broadcastWatches(options));
+        return broadcastConfirmation(this, confirmed, () => super.broadcastWatches(options));
+      };
+
+      return batch.direct?.confirmPrediction ? batchSignals(publish) : publish();
     }
 
     broadcastConfirmation(this, undefined, () => super.broadcastWatches(options));
@@ -1388,6 +1432,7 @@ interface CarrierOperation<Input, Result> {
   retirement: ReturnType<typeof createDeferred<void>> | undefined;
   retirementFailure: { readonly cause: unknown } | undefined;
   optimisticLayer?: WriterLayer;
+  confirmPrediction?: (coverage?: DirectCoverage) => void;
   raw?: Promise<Result>;
   releaseProjection?: () => void;
   retireTransfer?: () => void;
@@ -2295,6 +2340,7 @@ export function createGraphQLNativeOptimismWriter<
       const layer: WriterLayer = {
         cache,
         id: nativeOptimismId(writerId!, ++nextOperation),
+        ...(operation.confirmPrediction ? { confirmPrediction: operation.confirmPrediction } : {}),
         recorded: false,
       };
 
@@ -2783,11 +2829,25 @@ export function createGraphQLNativeOptimismWriter<
             let raw: Promise<Result>;
 
             try {
-              raw = Reflect.apply(
-                carrierMember as (...args: unknown[]) => Promise<Result>,
-                graph.api,
-                mutationOptions === undefined ? [rawCarrier] : [rawCarrier, mutationOptions],
-              );
+              const member = carrierMember as (...args: unknown[]) => Promise<Result>;
+
+              if (orderedCache && capturedDriver?.mode === "direct-cache" && rawOptimistic) {
+                const prediction = directPrediction(carrierEffect, rawOptimistic, operation.input);
+
+                operation.confirmPrediction = prediction.confirm;
+                raw = prediction.issue<Result>(
+                  (carrier, options) => Reflect.apply(member, graph.api, [carrier, options]),
+                  rawCarrier,
+                  abortSignal,
+                );
+              } else {
+                raw = Reflect.apply(
+                  member,
+                  graph.api,
+                  mutationOptions === undefined ? [rawCarrier] : [rawCarrier, mutationOptions],
+                );
+              }
+
               operation.raw = raw;
               observeNativeHandle(operation, raw);
               void raw.catch((cause: unknown) => rejectBeforeDispatch(operation, cause));

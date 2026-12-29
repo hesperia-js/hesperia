@@ -747,11 +747,15 @@ test("native observation close waits for each held original after independent pr
       stopStoreSubscription?.();
       stopStoreSubscription = undefined;
 
+      expect(querySignal?.aborted).toBe(false);
+
       const ownerRetirement = runtime.owner.dispose();
 
       void ownerRetirement.then(undefined, () => undefined);
 
-      expect(querySignal?.aborted).toBe(true);
+      expect(querySignal?.aborted).toBe(false);
+      await expect(observedReady).rejects.toMatchObject({ name: "AbortError" });
+      expect(querySignal?.aborted).toBe(false);
       expect(observedStopCalls).toBe(1);
       expect(synchronousStopCalls).toBe(1);
 
@@ -772,6 +776,7 @@ test("native observation close waits for each held original after independent pr
 
       bridge.nativeRuntime.beginClose();
       graphRetirement = graph.retire();
+      expect(querySignal?.aborted).toBe(true);
       void graphRetirement.then(undefined, () => undefined);
 
       heldFetch.resolve("late query completion after unsubscribe");
@@ -1073,10 +1078,14 @@ test("requestless server root joins an untracked Graph and its actual context or
 
     const view = createContractApi(session.owner, graph, contract).query("held");
 
-    void view.ready.catch(() => undefined);
+    const savedReady = view.ready;
+
+    void savedReady.catch(() => undefined);
 
     session.owner.commit();
     await fetchStarted.promise;
+
+    expect(querySignal?.aborted).toBe(false);
 
     const retirement = lifetime.retire();
 
@@ -1089,7 +1098,9 @@ test("requestless server root joins an untracked Graph and its actual context or
       },
     );
 
-    expect(querySignal?.aborted).toBe(true);
+    expect(querySignal?.aborted).toBe(false);
+    await expect(savedReady).rejects.toMatchObject({ name: "AbortError" });
+    expect(querySignal?.aborted).toBe(false);
     await stopStarted.promise;
 
     stopOriginal.reject(undefined);
@@ -1126,6 +1137,7 @@ test("requestless server root joins an untracked Graph and its actual context or
     }
 
     expect(sessionRetired).toBe(false);
+    expect(querySignal?.aborted).toBe(false);
 
     heldFetch.resolve("requestless raw query completed after owner revoke");
 
@@ -1348,10 +1360,8 @@ test("a Host request joins its exact Data context and native module drain", asyn
     if (queryReadyOutcome.kind !== "rejected")
       throw new Error("Explicit Host Owner disposal must cancel the request query");
 
-    expect(queryReadyOutcome.reason).toMatchObject({
-      kind: "disposed",
-      involved: ["native-host-context-owner/held"],
-    });
+    expect(queryReadyOutcome.reason).toBeInstanceOf(DOMException);
+    expect(queryReadyOutcome.reason).toMatchObject({ name: "AbortError" });
 
     heldFetch.resolve("completed Host request query original");
     await heldFetch.promise;
@@ -1808,6 +1818,22 @@ test("native static execution cancels its local Graph, retains held originals, a
     expect(nativeProfileFetchInputs).toStrictEqual(["parent-profile"]);
     expect(noBackendFetchStarted).toBe(false);
     expect(noBackendObservationStarted).toBe(false);
+
+    const failedExecution = bridge.nativeRuntime.beginStaticBuildExecution(entry);
+    const startFailure = new Error("Static producer rejected before returning its operation");
+    let observedFailure: unknown;
+
+    bridge.nativeRuntime.acquireExecutionServerRenderSessionLifetime(failedExecution);
+
+    try {
+      bridge.nativeRuntime.runServerExecution(failedExecution, () => {
+        throw startFailure;
+      });
+    } catch (reason) {
+      observedFailure = reason;
+    }
+
+    expect(observedFailure).toBe(startFailure);
 
     const response = use.createBodylessResponse();
 

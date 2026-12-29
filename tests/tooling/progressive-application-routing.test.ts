@@ -4268,7 +4268,7 @@ test("progressive required transfer refuses an eval-produced function with only 
       .replace(
         caller,
         [
-          '  const transferKey = props.invalidTransfer ? "required-transfer-invalid" : "required-transfer";',
+          '  const transferKey = props.invalidTransfer() ? "required-transfer-invalid" : "required-transfer";',
           "  const defaultCaller = requiredApi.message(transferKey);",
         ].join("\n"),
       )
@@ -4286,7 +4286,7 @@ test("progressive required transfer refuses an eval-produced function with only 
           "  const shared = {",
           '    marker: "required-shared",',
           "    undefinedMember: undefined,",
-          "    d308Value: props.invalidTransfer ? d308InvalidValue : d308Value,",
+          "    d308Value: props.invalidTransfer() ? d308InvalidValue : d308Value,",
           "  };",
         ].join("\n"),
       )
@@ -4338,7 +4338,12 @@ test("progressive required transfer refuses an eval-produced function with only 
     const decoder = new TextDecoder();
 
     api.holdNext("a", "required-transfer", "server");
-    const safeDocument = fetch(new URL("/shared?phase=required-transfer", nativeServer.server.url));
+    const safeDocument = fetch(
+      new URL("/shared?phase=required-transfer", nativeServer.server.url),
+      {
+        headers: { accept: "text/html" },
+      },
+    );
     const safeQuery = await withFailureDeadline(
       api.waitForRequest("a", "required-transfer", "server"),
       "The safe required-transfer content did not reach its actual server query",
@@ -4385,6 +4390,7 @@ test("progressive required transfer refuses an eval-produced function with only 
     api.holdNext("a", "required-transfer-invalid", "server");
     const pendingDocument = fetch(
       new URL("/shared?phase=required-transfer-invalid", nativeServer.server.url),
+      { headers: { accept: "text/html" } },
     );
     const query = await withFailureDeadline(
       api.waitForRequest("a", "required-transfer-invalid", "server"),

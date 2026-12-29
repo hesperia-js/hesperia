@@ -1448,7 +1448,7 @@ test("ordinary generated metadata adopts an awaited Query without replaying it",
     if (queryRows.length === 0)
       throw new Error("The Native capture has no row for the checked awaited Query use");
 
-    const decodedRecords = decodeResumeGraph(snapshot.graph);
+    const decodedRecords = inspectCaptureRecords(snapshot);
 
     if (!Array.isArray(decodedRecords))
       throw new Error("The response graph did not decode to actual component records");
@@ -1593,6 +1593,53 @@ test("ordinary generated metadata adopts an awaited Query without replaying it",
         message: "A bound Native Store cannot be adopted",
       },
     ];
+
+    const hosts = Object.getOwnPropertyDescriptor(snapshot, "asyncBoundaries")?.value;
+
+    if (!Array.isArray(hosts) || hosts.length !== 1 || hosts[0].selected !== "content")
+      throw new Error("The awaited Query needs one captured content branch");
+
+    let hostReads = 0;
+    const accessorHost = Object.defineProperty({ ...snapshot }, "asyncBoundaries", {
+      get() {
+        hostReads++;
+        return hosts;
+      },
+    });
+    const wrongBranch = {
+      ...snapshot,
+      asyncBoundaries: [{ ...hosts[0], selected: "loading" }],
+    };
+
+    for (const { record, message } of [
+      { record: accessorHost, message: "An ordinary async host list must be own data" },
+      {
+        record: wrongBranch,
+        message: "An ordinary component belongs to an unselected async branch",
+      },
+    ]) {
+      const refusedWindow = new Window();
+
+      windows.push(refusedWindow);
+      refusedWindow.document.write(rendered.html);
+      const refusedRoot = refusedWindow.document.documentElement;
+
+      if (!refusedRoot) throw new Error("The refused host document has no HTML root");
+
+      await expect(
+        resumeServerTree(refusedRoot as unknown as Element, record, descriptors, {
+          dataBinding: dataBinding(),
+        }).then((application) => {
+          applications.push(application);
+          return application;
+        }),
+      ).rejects.toThrow(message);
+      expect(hostReads).toBe(0);
+      expect(queryOperandReads).toBe(queryOperandReadsAtCapture);
+      expect(receiverQueryApi.queryOperandInputs).toStrictEqual(operandInputsAtCapture);
+      expect(receiverQueryApi.queryKeyInputs).toStrictEqual(keyInputsAtCapture);
+      expect(receiverQueryApi.queryFetchInputs).toStrictEqual(fetchInputsAtCapture);
+    }
 
     for (const { transfer, message } of refusals) {
       const refusedWindow = new Window();
@@ -2683,10 +2730,10 @@ test("ordinary generated Query rejects a retained argument mutated away from its
   expect(result.serverPage.metadataInputs[0]?.input).toBe(result.authoredInput);
   expect(result.receiverPage.metadataInputs).toStrictEqual([]);
   expect(result.queryRows.length).toBeGreaterThan(0);
-  expect(result.resumeError).toBeInstanceOf(Error);
-  expect(ordinaryStructuredErrorMessages(result.resumeError)).toContain(
-    "Required source descriptor does not match its native claim",
-  );
+  expect(result.resumeError).toBeInstanceOf(TypeError);
+  expect(ordinaryStructuredErrorMessages(result.resumeError)).toStrictEqual([
+    "Required Store slot has no genuine matching claim",
+  ]);
 });
 
 test("ordinary generated Query replays positional options without reevaluating the operand", async () => {

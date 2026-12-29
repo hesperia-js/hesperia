@@ -338,6 +338,8 @@ function sourceUseObservations(value: unknown): readonly SourceUseObservation[] 
         (kind.value !== "state" &&
           kind.value !== "derived" &&
           kind.value !== "query" &&
+          kind.value !== "feed" &&
+          kind.value !== "channel" &&
           kind.value !== "graph") ||
         (component.present && component.value !== undefined && typeof component.value !== "string")
       )

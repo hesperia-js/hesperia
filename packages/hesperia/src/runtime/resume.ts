@@ -35,6 +35,7 @@ import {
   prepareOrdinaryRequiredResumeAdoption,
   prepareOrdinaryRequiredResumeAdoptionAsync,
   prepareResumeAwaitedQueryAliases,
+  readResumeCapture,
   prepareResumeSourcePopulationCheck,
   prepareCandidateLogicalCellPublication,
   assertPreparedSourceCapturesBound,
@@ -2114,6 +2115,49 @@ export function prepareResumeTreeWithSourceGate(
   return prepared instanceof Promise ? prepared : Promise.resolve(prepared);
 }
 
+function ordinaryAsyncHosts(snapshot: object): readonly AsyncBoundaryHostRecordV1[] | undefined {
+  const field = Object.getOwnPropertyDescriptor(snapshot, "asyncBoundaries");
+
+  if (!field) return undefined;
+  if (!("value" in field)) return claimFault("An ordinary async host list must be own data");
+
+  const rows = progressiveRawSequence(field.value);
+
+  if (!rows.length) return claimFault("An ordinary async host list cannot be empty");
+
+  return rows.map((value) => {
+    const row = progressiveRawExactRecord(value, [
+      "boundary",
+      "parentOwnerId",
+      "loadingOwnerId",
+      "contentOwnerId",
+      "selected",
+    ]);
+    const boundary = progressiveRawExactRecord(row.boundary, ["ownerId", "slot", "key"]);
+    const { ownerId, slot, key } = boundary;
+    const { parentOwnerId, loadingOwnerId, contentOwnerId, selected } = row;
+
+    if (
+      typeof ownerId !== "string" ||
+      typeof slot !== "string" ||
+      typeof key !== "string" ||
+      typeof parentOwnerId !== "string" ||
+      typeof loadingOwnerId !== "string" ||
+      typeof contentOwnerId !== "string" ||
+      (selected !== "loading" && selected !== "content")
+    )
+      return claimFault("An ordinary async host has invalid identities or selection");
+
+    return {
+      boundary: { ownerId, slot, key },
+      parentOwnerId,
+      loadingOwnerId,
+      contentOwnerId,
+      selected,
+    };
+  });
+}
+
 function prepareResumeTreeCore(
   target: Element,
   snapshot: Pick<ServerResumeRecord, "version" | "identity"> & { readonly graph: unknown },
@@ -2125,6 +2169,7 @@ function prepareResumeTreeCore(
   if (snapshot.version !== 1 || typeof snapshot.identity !== "string" || !snapshot.identity)
     return claimFault("Invalid server response identity");
 
+  const ordinaryHosts = route ? undefined : ordinaryAsyncHosts(snapshot);
   let ordinaryTransfer: unknown;
   let ordinaryDecode: ((value: unknown) => unknown) | undefined;
 
@@ -2138,6 +2183,9 @@ function prepareResumeTreeCore(
       ordinaryTransfer = field.value;
     }
   }
+
+  if (ordinaryHosts && ordinaryTransfer === undefined)
+    return claimFault("An ordinary async host requires a Native image");
 
   const definitions = new Map<string, ComponentResumeDescriptor>();
 
@@ -2197,7 +2245,7 @@ function prepareResumeTreeCore(
   let claim = indexClaim(
     target,
     route?.progressive === true,
-    route?.asyncBoundaries !== undefined,
+    route?.asyncBoundaries !== undefined || ordinaryHosts !== undefined,
     route?.errorBoundaries !== undefined,
     basis?.claim,
   );
@@ -3018,6 +3066,20 @@ function prepareResumeTreeCore(
       const descriptor = supplied ?? definitions.get(component.componentId);
 
       if (!descriptor) return claimFault("A required component resume descriptor is missing");
+
+      if (
+        !route &&
+        ordinaryAsyncPlan &&
+        !ordinaryPublished &&
+        projectedOutputs.has(identity) &&
+        component.captures.some((capture) => capture.sourceUseAlias === "awaited")
+      ) {
+        for (const capture of component.captures)
+          if (capture.sourceUseAlias === "awaited") readResumeCapture(owner, component, capture.id);
+
+        return projectedOutputs.get(identity);
+      }
+
       resuming.add(identity);
       let actualOutput: Rendered;
 
@@ -3381,6 +3443,24 @@ function prepareResumeTreeCore(
 
       if (route?.asyncBoundaries !== undefined)
         registerCapturedAsyncBoundaries(route.asyncBoundaries);
+      else if (ordinaryHosts) {
+        registerCapturedAsyncBoundaries(ordinaryHosts);
+
+        for (const { entry } of claim.asyncBoundaries.values()) {
+          const hidden = entry.selected === "content" ? entry.loadingOwner : entry.contentOwner;
+
+          for (const component of records) {
+            let cursor: Owner | null | undefined = owners.get(component.owner);
+
+            while (cursor) {
+              if (cursor === hidden)
+                return claimFault("An ordinary component belongs to an unselected async branch");
+
+              cursor = cursor.parent;
+            }
+          }
+        }
+      }
 
       if (route?.errorBoundaries !== undefined)
         registerCapturedErrorBoundaries(route.errorBoundaries);
@@ -3474,7 +3554,7 @@ function prepareResumeTreeCore(
       }
 
       const finishPreparation = (): void => {
-        prepareResumeAwaitedQueryAliases(sourceCandidate, records, snapshot.identity);
+        prepareResumeAwaitedQueryAliases(sourceCandidate, records, snapshot.identity, !!route);
         if (route || ordinaryTransfer !== undefined) assertPreparedSourceCapturesBound(owners);
         route?.afterPrepare?.();
         if (route?.structuralSources) registerStructuralSources(route.structuralSources());

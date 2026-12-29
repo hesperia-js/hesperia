@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { analyzeBrowserCapabilities } from "../../packages/compiler/src/capability-analysis.ts";
+import { moduleImportCoverage } from "../../packages/compiler/src/native-module-imports.ts";
 
 function check(source: string) {
   return analyzeBrowserCapabilities(
@@ -89,4 +90,48 @@ test("explicit generated entries receive capability checks and missing sources f
   expect(
     analyzeBrowserCapabilities([], ".", undefined, ["missing-runtime.js"]).map((item) => item.code),
   ).toStrictEqual(["HES-CAPABILITY-RESOLVE"]);
+});
+
+test("native request imports leave ordinary execution to lint and retain the exact edges", () => {
+  const source = [
+    'import { value } from "./value.js";',
+    'export const direct = eval("1");',
+    'export const fromCall = Function("return 1")();',
+    'export const constructed = new Function("return 2")();',
+    "export const alias = eval;",
+    'export const timer = setTimeout("tick()", 1);',
+    'export const lazy = () => import("./lazy.js");',
+  ].join("\n");
+  const result = moduleImportCoverage("server.js", source, true);
+
+  expect(result.complete).toBe(true);
+  expect(result.imports.map(({ kind, specifier }) => [kind, specifier])).toStrictEqual([
+    ["static", "./value.js"],
+    ["dynamic", "./lazy.js"],
+  ]);
+  expect(result.dynamicImports).toStrictEqual(["./lazy.js"]);
+});
+
+test.each(['eval("1");', 'Function("return 1")();', 'new Function("return 1")();'])(
+  "browser support modules retain their stricter admission for %s",
+  (source) => {
+    expect(moduleImportCoverage("support.js", source, true).complete).toBe(true);
+    expect(moduleImportCoverage("support.js", source, "browser").complete).toBe(false);
+  },
+);
+
+test.each([
+  "import(target);",
+  'require("./hidden.js");',
+  'module.require("./hidden.js");',
+  "module.exports = 1;",
+  'globalThis.eval("1");',
+  'global["Function"]("return 1");',
+  'window.Function("return 1");',
+  'self.eval("1");',
+  "export const broken = ;",
+])("ordinary execution cannot admit an uncovered operation in %s", (operation) => {
+  const source = 'export const value = eval("1");\n' + operation;
+
+  expect(moduleImportCoverage("server.js", source, true).complete).toBe(false);
 });
