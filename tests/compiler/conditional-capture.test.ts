@@ -1465,19 +1465,69 @@ test("ordinary generated metadata adopts an awaited Query without replaying it",
         record !== null &&
         (record as DecodedComponentRecord).componentId === appPlan.id,
     );
-    const awaitedCapture = appRecords
-      .flatMap((record) => record.captures ?? [])
-      .find(
-        (capture): capture is DecodedCapture =>
-          typeof capture === "object" &&
-          capture !== null &&
-          (capture as DecodedCapture).sourceUseAlias === "awaited" &&
-          (capture as DecodedCapture).sourceUseId === queryUse.id &&
-          (capture as DecodedCapture).sourceComponentId === appPlan.id,
-      );
+    const appCaptures = appRecords.flatMap((record) => record.captures ?? []);
+    const awaitedCaptures = appCaptures.filter(
+      (capture): capture is DecodedCapture =>
+        typeof capture === "object" &&
+        capture !== null &&
+        (capture as DecodedCapture).sourceUseAlias === "awaited" &&
+        (capture as DecodedCapture).sourceUseId === queryUse.id &&
+        (capture as DecodedCapture).sourceComponentId === appPlan.id,
+    );
+
+    expect(awaitedCaptures.length).toBe(1);
+    const [awaitedCapture] = awaitedCaptures;
 
     if (!awaitedCapture)
       throw new Error("The actual App capture omitted its awaited Query alias coordinates");
+
+    if (
+      typeof awaitedCapture.id !== "string" ||
+      !awaitedCapture.id ||
+      typeof awaitedCapture.bindingId !== "string" ||
+      !awaitedCapture.bindingId
+    )
+      throw new Error("The awaited Query has no lexical capture and binding identity");
+
+    const consumerRecords = appRecords.filter(
+      (record) => record.owner === awaitedCapture.sourceConsumerOwnerId,
+    );
+
+    expect(consumerRecords.length).toBe(1);
+
+    const consumerCaptures = consumerRecords[0]?.captures ?? [];
+
+    expect(consumerCaptures.includes(awaitedCapture)).toBe(true);
+
+    const queryBindings: DecodedCapture[] = [];
+
+    for (const capture of consumerCaptures) {
+      if (
+        typeof capture !== "object" ||
+        capture === null ||
+        (capture as DecodedCapture).id !== "hesperia:metadata-calls"
+      )
+        continue;
+
+      const calls = (capture as DecodedCapture).value;
+
+      if (!Array.isArray(calls)) throw new Error("The App metadata calls have no rows");
+
+      for (const call of calls as DecodedCapture[]) {
+        if (!Array.isArray(call.bindings)) throw new Error("A metadata call has no bindings");
+
+        for (const binding of call.bindings as DecodedCapture[])
+          if (
+            binding.bindingId === awaitedCapture.bindingId ||
+            binding.captureId === awaitedCapture.id
+          )
+            queryBindings.push(binding);
+      }
+    }
+
+    expect(queryBindings.length).toBe(1);
+    expect(queryBindings[0]?.bindingId === awaitedCapture.bindingId).toBe(true);
+    expect(queryBindings[0]?.captureId === awaitedCapture.id).toBe(true);
 
     expect(awaitedCapture.value).toBeUndefined();
     expect(awaitedCapture.sourceUseId).toBe(queryUse.id);
@@ -1553,7 +1603,30 @@ test("ordinary generated metadata adopts an awaited Query without replaying it",
     if (!rawCaller || typeof rawStoreSlot !== "string")
       throw new Error("The genuine Query image has no caller for the orphan Watch control");
 
+    const shellPlan = page.renderPlan.components.find((component) => component.name === "Shell");
+
+    if (!shellPlan) throw new Error("The checked page omitted its Shell component");
+
+    const shellOwner = decodedRecords.find(
+      (record): record is DecodedComponentRecord =>
+        typeof record === "object" &&
+        record !== null &&
+        (record as DecodedComponentRecord).componentId === shellPlan.id,
+    )?.owner;
+
+    if (typeof shellOwner !== "string" || !shellOwner || shellOwner === rawCaller.ownerId)
+      throw new Error("The Query refusal needs a distinct document Shell Owner");
+
     const refusals = [
+      {
+        transfer: {
+          ...requiredTransfer,
+          queries: requiredTransfer.queries.map((row) =>
+            row === rawCaller ? { ...row, ownerId: shellOwner } : row,
+          ),
+        },
+        message: "An ordinary Query row lost its exact checked image identity",
+      },
       {
         transfer: {
           ...requiredTransfer,
@@ -2054,6 +2127,7 @@ type OrdinaryStructuredQueryApiModule = {
   readonly queryKeySnapshots: { id: string; label: string }[];
   readonly queryOperandInputs: OrdinaryStructuredQueryInput[];
   readonly queryOptionsReads?: number;
+  readonly outsideReads?: number;
   readonly queryFetchInputs: (OrdinaryStructuredQueryInput | undefined)[];
   readonly queryFetchSnapshots: { id: string; label: string }[];
   readonly queryFetchStarted: Promise<void>;
@@ -2109,6 +2183,7 @@ function ordinaryStructuredErrorMessages(error: unknown, kind?: string): string[
 async function runOrdinaryStructuredQueryScenario(
   mutateBeforeCapture: boolean,
   options?: { form: "positional" } | { form: "branded"; onCaptureFailure(cause: unknown): void },
+  onUnownedCaptureFailure?: (cause: unknown) => void,
 ) {
   const optionsForm = options?.form;
   const nonce = randomUUID();
@@ -2116,6 +2191,18 @@ async function runOrdinaryStructuredQueryScenario(
   const pageFilename = "app.tsx";
   const renderIdentity = "ordinary-structured-query-" + nonce;
   const apiSource = [
+    ...(onUnownedCaptureFailure
+      ? [
+          'import { signal } from "aeolia";',
+          'const outside = signal("foreign");',
+          "export let outsideReads = 0;",
+          "export function readOutside() {",
+          "  const value = outside.get();",
+          "  outsideReads++;",
+          "  return value;",
+          "}",
+        ]
+      : []),
     'import { createGraph, createQuery, defineContract } from "aeolia";',
     'import { withAeolia } from "hesperia/aeolia";',
     ...(optionsForm === undefined
@@ -2192,6 +2279,7 @@ async function runOrdinaryStructuredQueryScenario(
   const source = [
     'import * as client from "hesperia/client";',
     "import { api, " + operand + ' } from "./' + apiFilename + '";',
+    ...(onUnownedCaptureFailure ? ['import { readOutside } from "./' + apiFilename + '";'] : []),
     ...(optionsForm === "branded" ? ['import { queryOptions } from "hesperia/aeolia";'] : []),
     'import { AsyncBoundary } from "hesperia";',
     'import type { Component } from "hesperia";',
@@ -2211,6 +2299,7 @@ async function runOrdinaryStructuredQueryScenario(
     ...(optionsForm === undefined ? [] : ["  completedQuery = message().message;"]),
     "  client.metadata(() => {",
     "    metadataInputs.push({ input, alias: inputAlias, nested: nestedAlias });",
+    ...(onUnownedCaptureFailure ? ["    readOutside();"] : []),
     '    metadataEvents.push("metadata:" + revision());',
     "    return {",
     '      title: "Query " + message().message + " " + inputAlias.id + " " + revision(),',
@@ -2394,6 +2483,22 @@ async function runOrdinaryStructuredQueryScenario(
 
     serverApi.releaseQueryFetch();
     fetchReleased = true;
+
+    if (onUnownedCaptureFailure) {
+      await renderPromise.catch((reason: unknown) => {
+        expect(serverApi.outsideReads).toBeGreaterThan(0);
+        expect(serverApi.queryFetchInputs.length).toBe(1);
+        expect(generatedResume.componentRuns).toBe(0);
+        expect(receiverApi.outsideReads).toBe(0);
+        expect(receiverApi.queryFetchInputs.length).toBe(0);
+        onUnownedCaptureFailure(reason);
+
+        throw reason;
+      });
+
+      throw new Error("The unowned signal unexpectedly produced a resume image");
+    }
+
     const rendered =
       options?.form === "branded"
         ? await renderPromise.catch((reason: unknown) => {
@@ -2619,6 +2724,29 @@ async function runOrdinaryStructuredQueryScenario(
       await rm(directory, { recursive: true, force: true });
   }
 }
+
+test("ordinary generated Query metadata refuses a signal without an issued source", async () => {
+  const failures: unknown[] = [];
+  let refusal: unknown;
+
+  try {
+    await runOrdinaryStructuredQueryScenario(false, undefined, (error) => failures.push(error));
+  } catch (error) {
+    refusal = error;
+  }
+
+  expect(failures.length).toBe(1);
+  expect(refusal === failures[0]).toBe(true);
+
+  const messages = ordinaryStructuredErrorMessages(refusal, "resume-source");
+
+  const receiptFault =
+    "A reached native source has no actual first-party constructor or Data receipt";
+
+  expect(
+    messages.some((message) => message === receiptFault || message === receiptFault + " (state)"),
+  ).toBe(true);
+});
 
 test("ordinary generated Query preserves shared structured argument aliases in one arena", async () => {
   const result = await runOrdinaryStructuredQueryScenario(false);

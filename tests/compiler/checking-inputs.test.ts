@@ -7,8 +7,8 @@ import {
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileNameToDocumentURI } from "typescript/unstable/async";
 import {
@@ -1171,7 +1171,7 @@ test("startup token maps need a unique pair of coordinates across UTF-16 and CRL
 });
 
 test("browser bindings keep the linked root when a re-export selects its real declaration", async () => {
-  const workspace = await mkdtemp(join(tmpdir(), "hesperia-linked-"));
+  const workspace = await mkdtemp(join(realpathSync.native(tmpdir()), "hesperia-linked-"));
   const root = join(workspace, "app");
   const physical = join(workspace, "packages", "linked");
   const alias = join(workspace, "node_modules", "linked");
@@ -1220,15 +1220,22 @@ test("browser bindings keep the linked root when a re-export selects its real de
 
     for (const file of additionalFiles) await writeFile(file.filename, file.source);
 
-    const real = realpathSync(route);
+    const real = realpathSync.native(route);
+
+    expect(normalizeFilename(real)).toBe(
+      normalizeFilename(join(physical, "dist/routing/index.d.ts")),
+    );
+
+    const other = join(workspace, "other", "linked", "dist", "routing", "index.d.ts");
+
     const open = async (captureRoute: boolean, input = source, executable = false) => {
       const sources = new Map([[filename, input]]);
 
       for (const file of additionalFiles) {
-        if (!captureRoute && file.filename === route) continue;
+        const owner = !captureRoute && file.filename === route ? other : file.filename;
 
-        sources.set(file.filename, file.source);
-        sources.set(realpathSync(file.filename), file.source);
+        sources.set(owner, file.source);
+        sources.set(realpathSync(owner), file.source);
       }
 
       const resolution = new ModuleResolver(root, sources, "development");
@@ -1301,29 +1308,47 @@ test("browser bindings keep the linked root when a re-export selects its real de
       expect(exports).toHaveLength(1);
 
       const reexport = exports[0]!;
+      const clientRoot = read.evidence.roots.find(
+        (row) => normalizeFilename(row.filename) === normalizeFilename(client),
+      );
 
-      expect(normalizeFilename(reexport.importer.filename)).toBe(normalizeFilename(client));
+      expect(clientRoot?.owner).toBe("additional-file");
+
+      const checkedClient = normalizeFilename(clientRoot!.programFilename!);
+      const realClient = normalizeFilename(realpathSync.native(client));
+      const importer = read.evidence.programPopulation.find(
+        (row) => normalizeFilename(row.filename) === checkedClient,
+      );
+
+      expect(realClient).toBe(normalizeFilename(join(physical, "dist/client.d.ts")));
+      expect([normalizeFilename(client), realClient]).toContain(checkedClient);
+      expect(importer?.isDeclarationFile).toBe(true);
+      expect(normalizeFilename(reexport.importer.filename)).toBe(checkedClient);
       expect(reexport.request.typeOnly).toBe(false);
       expect(reexport.declarations).toHaveLength(1);
       expect(reexport.declarations[0]!.sourceDigest).toBe(digest);
       expect(reexport.edge).toBeUndefined();
       expect(reexport.selectedSource).toBeUndefined();
-      expect(
-        read.evidence.programPopulation.find(
-          (row) => normalizeFilename(row.filename) === normalizeFilename(client),
-        )?.isDeclarationFile,
-      ).toBe(true);
     } finally {
       await session.dispose();
     }
 
     expect((await readIssuedBrowserModuleBindings(session, issued)).kind).toBe("unproved");
 
+    await mkdir(dirname(other), { recursive: true });
+    await writeFile(other, declaration);
+
     const { session: missing, resolution } = await open(false);
 
     try {
       expect(missing.result.diagnostics).toStrictEqual([]);
       expect((await readIssuedBrowserModuleBindings(missing, issued)).kind).toBe("unproved");
+
+      const otherPath = normalizeFilename(realpathSync.native(other));
+      const captured = resolution.capturedPathIdentity(other);
+
+      expect(otherPath).not.toBe(normalizeFilename(real));
+      expect(captured && normalizeFilename(captured.canonicalPath)).toBe(otherPath);
 
       const refused = await captureBrowserModuleBindings({ session: missing });
 
@@ -1392,7 +1417,7 @@ test("browser bindings keep the linked root when a re-export selects its real de
 });
 
 test("browser bindings retain the selected executable package graph separately from its declarations", async () => {
-  const workspace = await mkdtemp(join(tmpdir(), "hesperia-browser-exports-"));
+  const workspace = await mkdtemp(join(realpathSync.native(tmpdir()), "hesperia-browser-exports-"));
   const root = join(workspace, "app");
   const folder = join(workspace, "node_modules", "selected");
   const filename = join(root, "entry.ts");
@@ -1451,7 +1476,10 @@ test("browser bindings retain the selected executable package graph separately f
         },
       }),
     );
-    await writeFile(declaration, "export declare const label: string;");
+
+    const types = "export declare const label: string;";
+
+    await writeFile(declaration, types);
     await writeFile(client, reexport);
     await writeFile(join(folder, "same-bytes.js"), reexport);
     await writeFile(route, value);
@@ -1460,6 +1488,16 @@ test("browser bindings retain the selected executable package graph separately f
 
     try {
       expect(session.result.diagnostics).toStrictEqual([]);
+
+      const project = session.project;
+
+      if (!project) throw new Error("The checker did not open a project");
+
+      const checked = (await project.program.getSourceFileNames()).map(normalizeFilename);
+
+      expect(checked).toContain(normalizeFilename(declaration));
+      expect(checked).not.toContain(normalizeFilename(client));
+      expect(checked).not.toContain(normalizeFilename(route));
 
       const result = await captureBrowserModuleBindings({ session });
 
@@ -1532,6 +1570,63 @@ test("browser bindings retain the selected executable package graph separately f
       );
     } finally {
       await hidden.dispose();
+    }
+
+    await writeFile(route, value);
+
+    const otherFolder = join(root, "other/node_modules/selected");
+    const other = join(otherFolder, "client.d.ts");
+
+    await mkdir(otherFolder, { recursive: true });
+    await writeFile(
+      join(otherFolder, "package.json"),
+      await readFile(join(folder, "package.json")),
+    );
+    await writeFile(other, types);
+    await writeFile(
+      join(root, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: {
+          target: "ESNext",
+          module: "ESNext",
+          moduleResolution: "Bundler",
+          types: [],
+          skipLibCheck: true,
+          paths: { "selected/client": ["./other/node_modules/selected/client.d.ts"] },
+        },
+      }),
+    );
+
+    const { session: wrong } = await open(true);
+
+    try {
+      expect(wrong.result.diagnostics).toStrictEqual([]);
+
+      const project = wrong.project;
+
+      if (!project) throw new Error("The checker did not open a project");
+
+      const checked = (await project.program.getSourceFileNames()).map(normalizeFilename);
+
+      expect(checked).toContain(normalizeFilename(other));
+      expect(checked).not.toContain(normalizeFilename(declaration));
+      expect(normalizeFilename(realpathSync.native(other))).not.toBe(
+        normalizeFilename(realpathSync.native(declaration)),
+      );
+
+      const refused = await captureBrowserModuleBindings({ session: wrong });
+
+      if (refused.kind !== "unproved") throw new Error("Accepted another package's declaration");
+
+      expect(refused.issues).toContainEqual(
+        expect.objectContaining({
+          code: "PROGRAM_SOURCE_MISSING",
+          filename: client,
+          specifier: "selected/client",
+        }),
+      );
+    } finally {
+      await wrong.dispose();
     }
   } finally {
     await rm(workspace, { recursive: true, force: true });

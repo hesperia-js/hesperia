@@ -4364,6 +4364,13 @@ async function routeLoaderDirectCastsAdmitted(
           node: cast,
         };
 
+      if (
+        routeLoadIsConstAssertion(cast, value.sourceFile) &&
+        isArrayLiteralExpression(castExpression) &&
+        castExpression.elements.length === 0
+      )
+        continue;
+
       const originalExpression = unwrapRouteExpression(castExpression);
       const sourceType = await query(() => project.checker.getTypeAtLocation(originalExpression));
       const assertedType = await query(() => project.checker.getTypeAtLocation(cast));
