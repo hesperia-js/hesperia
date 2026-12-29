@@ -1,10 +1,11 @@
+import type { Component } from "hesperia";
 import * as client from "hesperia/client";
 import { api, messageFor, receipt } from "../../api";
 
-function Panel(props: { name: string }) {
+function Panel(props: Component.Props<{ name: string }>) {
   const view = api.chat(undefined);
   const outcome = client.state("idle");
-  const name = props.name;
+  const name = props.name();
 
   return (
     <section id={"channel-" + name}>

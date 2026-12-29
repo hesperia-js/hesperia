@@ -340,6 +340,7 @@ async function verifySiblingFailure() {
       );
     const sourceValue = summarize([source.store, secondSource.store]);
 
+    assert.equal(sourceValue.get(), "present:9|present:10");
     capture = prepareRequiredTransferCapture({
       graphs: [sender],
       roots: [{ source: sourceValue, construction: captureReactiveConstruction(sourceValue) }],
