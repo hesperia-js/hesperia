@@ -61,23 +61,23 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sdk=10712be683a0ca8691e64c57efd2c8374d53ad2c
+          sdk=e321d1e05bb63273f3a5a790266d7279b023cc99
           dir="$(mktemp -d "$RUNNER_TEMP/aeolia.XXXXXXXX")"
           git init --quiet "$dir"
           cd "$dir"
           git fetch --depth=1 --no-tags https://github.com/hesperia-js/aeolia.git "$sdk"
           git checkout --quiet --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$sdk"
-          test "$(git rev-parse HEAD^{tree})" = b1f30976b5b66943e1972c295dce5d5d5c964e8e
+          test "$(git rev-parse HEAD^{tree})" = 16717408b1bd9eaceeff83ecfcfe215cab807a31
           bun install --frozen-lockfile
           bun run build
           archive="$RUNNER_TEMP/aeolia.tgz"
           bun pm pack --filename "$archive"
-          echo "5540dd662bf19bfe25144deb03e3f244aa7addf1750b80dade7beacc8ef63d6b  $archive" | sha256sum --check
+          echo "f1e7e019f6ce18d0eb111a5060014c299cc0a048822344f773ae93450acccbf3  $archive" | sha256sum --check
       - name: Share the verified Aeolia preview
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: aeolia-preview-10712be6
+          name: aeolia-preview-e321d1e0
           path: ${{ runner.temp }}/aeolia.tgz
           if-no-files-found: error
           overwrite: true
