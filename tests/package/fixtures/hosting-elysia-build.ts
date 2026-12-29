@@ -10,52 +10,80 @@ if (delivery !== "complete" && delivery !== "progressive")
 
 if (Bun.version !== "1.4.4") throw new TypeError("Expected Bun 1.4.4, found " + Bun.version);
 
-process.stderr.write(`Elysia ${delivery}: prepareBuild started\n`);
-const prepared = await prepareBuild(applicationRoot);
+function observeProducer() {
+  try {
+    const key = Symbol.for("hesperia.tooling.server-build.v1");
 
-process.stderr.write(`Elysia ${delivery}: prepareBuild finished\n`);
+    if (Object.hasOwn(process, key)) return;
 
-if (
-  prepared.buildKind !== "production-server-v3" ||
-  prepared.control.kind !== "server" ||
-  prepared.control.productionTarget.descriptorIdentity !== "hesperia.target/bun-elysia/1" ||
-  prepared.control.productionTarget.declaration.runtime !== "bun" ||
-  prepared.control.productionTarget.declaration.profile !== "elysia"
-)
-  throw new TypeError("The installed producer did not create a Bun/Elysia server build");
+    Object.defineProperty(process, key, { value: delivery, configurable: true });
 
-const target = prepared.control.productionTarget.declaration;
-const nativePolicy = resolveNativeTargetPolicy(target);
+    return () => {
+      try {
+        Reflect.deleteProperty(process, key);
+      } catch {
+        // Preserve the producer result during diagnostic cleanup.
+      }
+    };
+  } catch {
+    return;
+  }
+}
 
-if (
-  nativePolicy.binding.descriptorIdentity !== "hesperia.target/bun-elysia/1" ||
-  nativePolicy.moduleABI !== "bun-captured-esm-v1"
-)
-  throw new TypeError("The Bun/Elysia target did not resolve its owned native module ABI");
+const stopObserving = observeProducer();
 
-const hasSelectedPage = prepared.hosting.serverPages.some(
-  (page) =>
-    page.projection.producer === "ssr" &&
-    page.projection.activation === "hydrate" &&
-    page.projection.delivery === delivery &&
-    page.projection.hydrationMismatch === "client-remount",
-);
+try {
+  process.stderr.write(`Elysia ${delivery}: prepareBuild started\n`);
+  const prepared = await prepareBuild(applicationRoot);
 
-if (!hasSelectedPage)
-  throw new TypeError("The Bun/Elysia build has no SSR hydration page for the requested delivery");
+  process.stderr.write(`Elysia ${delivery}: prepareBuild finished\n`);
 
-process.stderr.write(`Elysia ${delivery}: writeBuild started\n`);
-const buildDirectory = await writeBuild(applicationRoot, prepared);
+  if (
+    prepared.buildKind !== "production-server-v3" ||
+    prepared.control.kind !== "server" ||
+    prepared.control.productionTarget.descriptorIdentity !== "hesperia.target/bun-elysia/1" ||
+    prepared.control.productionTarget.declaration.runtime !== "bun" ||
+    prepared.control.productionTarget.declaration.profile !== "elysia"
+  )
+    throw new TypeError("The installed producer did not create a Bun/Elysia server build");
 
-process.stderr.write(`Elysia ${delivery}: writeBuild finished\n`);
+  const target = prepared.control.productionTarget.declaration;
+  const nativePolicy = resolveNativeTargetPolicy(target);
 
-process.stdout.write(
-  JSON.stringify({
-    buildDirectory,
-    descriptorIdentity: prepared.control.productionTarget.descriptorIdentity,
-    target,
-    moduleABI: nativePolicy.moduleABI,
-    pageCount: prepared.hosting.serverPages.length,
-    delivery,
-  }) + "\n",
-);
+  if (
+    nativePolicy.binding.descriptorIdentity !== "hesperia.target/bun-elysia/1" ||
+    nativePolicy.moduleABI !== "bun-captured-esm-v1"
+  )
+    throw new TypeError("The Bun/Elysia target did not resolve its owned native module ABI");
+
+  const hasSelectedPage = prepared.hosting.serverPages.some(
+    (page) =>
+      page.projection.producer === "ssr" &&
+      page.projection.activation === "hydrate" &&
+      page.projection.delivery === delivery &&
+      page.projection.hydrationMismatch === "client-remount",
+  );
+
+  if (!hasSelectedPage)
+    throw new TypeError(
+      "The Bun/Elysia build has no SSR hydration page for the requested delivery",
+    );
+
+  process.stderr.write(`Elysia ${delivery}: writeBuild started\n`);
+  const buildDirectory = await writeBuild(applicationRoot, prepared);
+
+  process.stderr.write(`Elysia ${delivery}: writeBuild finished\n`);
+
+  process.stdout.write(
+    JSON.stringify({
+      buildDirectory,
+      descriptorIdentity: prepared.control.productionTarget.descriptorIdentity,
+      target,
+      moduleABI: nativePolicy.moduleABI,
+      pageCount: prepared.hosting.serverPages.length,
+      delivery,
+    }) + "\n",
+  );
+} finally {
+  stopObserving?.();
+}
