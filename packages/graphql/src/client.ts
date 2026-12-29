@@ -1,7 +1,9 @@
 import { ApolloClient, InMemoryCache } from "@apollo/client";
+import { GraphQL17Alpha9Handler } from "@apollo/client/incremental";
 import type {
   DefaultContext,
   ErrorPolicy,
+  FetchPolicy,
   OperationVariables,
   TypedDocumentNode,
 } from "@apollo/client";
@@ -16,17 +18,26 @@ import type {
   QueryDefinition,
   StreamDefinition,
 } from "aeolia";
+import { registerNativeQueryObservation, registerNativeQueryProfile } from "hesperia/runtime";
+import type { NativeQueryDefinition, NativeQuerySchemas } from "hesperia/runtime";
 import {
+  createGraphQLCacheMissError,
   createGraphQLResultError,
   createResponseCaptureLink,
   isGraphQLExecutionResult,
 } from "./response.ts";
-import type { GraphQLResult } from "./types.ts";
+import type { GraphQLProgress, GraphQLResult } from "./types.ts";
+import { executeIncrementalQuery } from "./incremental.ts";
+import { createCacheObservation } from "./native-observation.ts";
 import { createSubscriptionLink, openGraphQLSubscription } from "./subscription.ts";
 
 /** Configuration for a GraphQL operation-definition factory. */
 export interface GraphQLClientOptions {
-  /** Native Apollo transport chain. This factory does not change the supplied link. */
+  /**
+   * Native Apollo transport chain. For incremental queries, Hesperia owns each
+   * ObservableQuery it creates. The supplied link must not refetch, reobserve,
+   * reset or stop those instances. Links may forward and transform responses.
+   */
   readonly link: ApolloLink;
   /**
    * Native context for this factory's security and representation scope.
@@ -41,6 +52,30 @@ export interface GraphQLClientOptions {
   readonly mutationErrorPolicy?: ErrorPolicy;
   /** Default native subscription error policy. Defaults to `none`. */
   readonly subscriptionErrorPolicy?: ErrorPolicy;
+  /**
+   * Use this caller-owned cache for observations of committed query results.
+   * Incremental requests require the effective fetch policy to be no-cache.
+   */
+  readonly nativeCache?: GraphQLNativeCacheOptions;
+  /** Opt into Apollo's GraphQL 17 incremental response profile. */
+  readonly experimentalIncremental?: GraphQLIncrementalOptions;
+}
+
+/** The experimental multipart response profile used by this factory. */
+export interface GraphQLIncrementalOptions {
+  /** GraphQL 17's `pending`/`incremental`/`completed` response format. */
+  readonly profile: "graphql17-v0.2";
+}
+
+/** Explicit native cache selection for this factory's fixed context. */
+export interface GraphQLNativeCacheOptions {
+  /** Caller-owned Apollo cache for base-layer observations and native query policies. */
+  readonly cache: InMemoryCache;
+  /**
+   * Finite Apollo query policy: cache-first, cache-only, network-only or no-cache.
+   * Incremental queries require no-cache. Defaults to no-cache.
+   */
+  readonly fetchPolicy?: FetchPolicy;
 }
 
 /**
@@ -55,11 +90,34 @@ export type GraphQLQueryOptions<
   TData,
   TVariables extends OperationVariables,
   TKey extends string = string,
-> = Omit<CreateQueryInput<TVariables, GraphQLResult<TData>, TKey>, "fetch"> & {
+  Progress = never,
+> = Omit<CreateQueryInput<TVariables, GraphQLResult<TData>, TKey, Progress>, "fetch"> & {
   /** Typed native query document. Variables are borrowed under ordinary query rules. */
   readonly document: TypedDocumentNode<TData, TVariables>;
   /** Explicit native error policy for this declaration, overriding the factory default. */
   readonly errorPolicy?: ErrorPolicy;
+};
+
+/**
+ * Schemas retained for Hesperia's query projection. A complete Watch event
+ * supplies a fresh data-only envelope to the same output schema used for fetches.
+ * Native Store options continue to apply to raw GraphQL envelopes.
+ */
+export type GraphQLProfileQueryOptions<
+  TData,
+  TVariables extends OperationVariables,
+  TKey extends string = string,
+  Raw = TVariables,
+  Completed = GraphQLResult<TData>,
+  Progress = never,
+> = GraphQLQueryOptions<TData, TVariables, TKey, Progress> & {
+  /** Exact input/output schema instances retained by the query profile. */
+  readonly validation: NativeQuerySchemas<
+    NoInfer<TVariables>,
+    NoInfer<GraphQLResult<TData>>,
+    Raw,
+    Completed
+  >;
 };
 
 /**
@@ -97,14 +155,119 @@ export type GraphQLSubscriptionOptions<
   readonly errorPolicy?: ErrorPolicy;
 };
 
+type GraphQLProgressFor<TData, Incremental extends boolean> = [Incremental] extends [true]
+  ? GraphQLProgress<TData>
+  : never;
+
+type GraphQLObservedMode<NativeCache extends boolean> = NativeCache extends true
+  ? "observed"
+  : "input";
+
+type GraphQLQueryDefinition<
+  TData,
+  TVariables extends OperationVariables,
+  TKey extends string,
+  NativeCache extends boolean,
+  Progress,
+> = NativeCache extends true
+  ? NativeQueryDefinition<
+      TVariables,
+      GraphQLResult<TData>,
+      TKey,
+      TVariables,
+      GraphQLResult<TData>,
+      Progress,
+      "observed"
+    >
+  : QueryDefinition<TVariables, GraphQLResult<TData>, TKey, Progress>;
+
 /**
- * Builds ordinary Aeolia definitions over one owned, uncached native client.
+ * Builds Aeolia definitions over one owned native client.
  * Declaring an operation performs no request. Put definitions in a public
  * Aeolia contract/graph and adapt that same pair with `hesperia/aeolia`.
+ * @typeParam Incremental - Whether this factory enables incremental progress.
+ * @typeParam NativeCache - Whether plain query definitions include a cache Watch.
  */
-export interface GraphQLClient {
+export interface GraphQLClient<
+  Incremental extends boolean = false,
+  NativeCache extends boolean = false,
+> {
+  /** The Store keeps the envelope while the owner-bound view exposes validated output. */
+  query<
+    TData,
+    TVariables extends OperationVariables,
+    TKey extends string,
+    Raw = TVariables,
+    Completed = GraphQLResult<TData>,
+  >(
+    options: GraphQLProfileQueryOptions<
+      TData,
+      TVariables,
+      TKey,
+      Raw,
+      Completed,
+      GraphQLProgressFor<TData, Incremental>
+    > & {
+      readonly validation: {
+        readonly output: NonNullable<
+          NativeQuerySchemas<TVariables, GraphQLResult<TData>, Raw, Completed>["output"]
+        >;
+      };
+    },
+  ): NativeQueryDefinition<
+    TVariables,
+    GraphQLResult<TData>,
+    TKey,
+    Raw,
+    Completed,
+    GraphQLProgressFor<TData, Incremental>,
+    "derived"
+  >;
+  /** An input schema does not change the raw result domain. */
+  query<TData, TVariables extends OperationVariables, TKey extends string, Raw = TVariables>(
+    options: GraphQLProfileQueryOptions<
+      TData,
+      TVariables,
+      TKey,
+      Raw,
+      GraphQLResult<TData>,
+      GraphQLProgressFor<TData, Incremental>
+    > & { readonly validation: { readonly output?: undefined } },
+  ): NativeQueryDefinition<
+    TVariables,
+    GraphQLResult<TData>,
+    TKey,
+    Raw,
+    GraphQLResult<TData>,
+    GraphQLProgressFor<TData, Incremental>,
+    GraphQLObservedMode<NativeCache>
+  >;
+  query<
+    TData,
+    TVariables extends OperationVariables,
+    TKey extends string,
+    Raw = TVariables,
+    Completed = GraphQLResult<TData>,
+  >(
+    options: GraphQLProfileQueryOptions<
+      TData,
+      TVariables,
+      TKey,
+      Raw,
+      Completed,
+      GraphQLProgressFor<TData, Incremental>
+    >,
+  ): NativeQueryDefinition<
+    TVariables,
+    GraphQLResult<TData>,
+    TKey,
+    Raw,
+    Completed,
+    GraphQLProgressFor<TData, Incremental>,
+    GraphQLObservedMode<NativeCache> | "derived"
+  >;
   /**
-   * Declare a finite query whose value is the available execution envelope.
+   * Declare a query whose value is the available execution envelope.
    * Field errors resolve by default; errors before execution reject. Explicit
    * native error policies retain their meanings. Transport/decode/cancellation
    * failures remain failures and do not commit a new query value.
@@ -112,8 +275,14 @@ export interface GraphQLClient {
    * @returns A dormant public Aeolia query definition.
    */
   query<TData, TVariables extends OperationVariables, TKey extends string>(
-    options: GraphQLQueryOptions<TData, TVariables, TKey>,
-  ): QueryDefinition<TVariables, GraphQLResult<TData>, TKey>;
+    options: GraphQLQueryOptions<TData, TVariables, TKey, GraphQLProgressFor<TData, Incremental>>,
+  ): GraphQLQueryDefinition<
+    TData,
+    TVariables,
+    TKey,
+    NativeCache,
+    GraphQLProgressFor<TData, Incremental>
+  >;
   /**
    * Declare a finite mutation. Execution errors reject by default, preserving
    * the available envelope on an ordinary Error and the native error as cause.
@@ -140,7 +309,7 @@ export interface GraphQLClient {
     options: GraphQLSubscriptionOptions<TData, TVariables, TKey>,
   ): StreamDefinition<TVariables, GraphQLResult<TData>, TKey>;
   /**
-   * Stop the owned Apollo client after its graphs have been disposed.
+   * Stop the owned Apollo client and active Watches after disposing its graphs.
    * Repeated calls are harmless. Later definition callbacks reject without
    * starting native work. This is not proof of remote rollback or cancellation.
    */
@@ -150,28 +319,68 @@ export interface GraphQLClient {
 /**
  * Create typed GraphQL definitions using an adapter-owned Apollo Client.
  *
- * Aeolia owns result caching, predictions and declared mutation effects. Native
- * calls use no-cache and independent request dispatch; the supplied link and
- * context are never installed into or copied from an opaque existing client.
+ * Aeolia owns Query Stores and declared mutation effects. Apollo queries use
+ * the selected cache policy and default to no-cache. Mutations use no-cache.
+ * The supplied link and context are never copied from an opaque existing client.
  * The response link retains successful query extensions before native result
  * transformation. Different authority contexts require correctly scoped graphs.
  *
  * @param options - Native link, explicit fixed context and error-policy defaults.
  * @returns A dormant definition factory. Dispose its graphs before calling `stop`.
- * @throws A TypeError for an unsupported error policy.
+ * @throws A TypeError for an unsupported error policy or incremental profile.
  */
-export function createGraphQLClient(options: GraphQLClientOptions): GraphQLClient {
+export function createGraphQLClient(
+  options: GraphQLClientOptions & {
+    readonly nativeCache: GraphQLNativeCacheOptions;
+    readonly experimentalIncremental: GraphQLIncrementalOptions;
+  },
+): GraphQLClient<true, true>;
+export function createGraphQLClient(
+  options: GraphQLClientOptions & {
+    readonly nativeCache: GraphQLNativeCacheOptions;
+    readonly experimentalIncremental?: undefined;
+  },
+): GraphQLClient<false, true>;
+export function createGraphQLClient(
+  options: GraphQLClientOptions & {
+    readonly nativeCache?: undefined;
+    readonly experimentalIncremental: GraphQLIncrementalOptions;
+  },
+): GraphQLClient<true, false>;
+export function createGraphQLClient(
+  options: GraphQLClientOptions & {
+    readonly nativeCache?: undefined;
+    readonly experimentalIncremental?: undefined;
+  },
+): GraphQLClient<false, false>;
+export function createGraphQLClient(options: GraphQLClientOptions): GraphQLClient<boolean, boolean>;
+export function createGraphQLClient(
+  options: GraphQLClientOptions,
+): GraphQLClient<boolean, boolean> {
   const captureLink = createResponseCaptureLink();
   const context = { ...options.context };
   const queryPolicy = checkPolicy(options.queryErrorPolicy ?? "all");
   const mutationPolicy = checkPolicy(options.mutationErrorPolicy ?? "none");
   const subscriptionPolicy = checkPolicy(options.subscriptionErrorPolicy ?? "none");
+  const cache = options.nativeCache?.cache;
+  const configuredFetchPolicy = options.nativeCache?.fetchPolicy;
+  const nativeQueryFetchPolicy = checkFetchPolicy(
+    configuredFetchPolicy === undefined ? "no-cache" : configuredFetchPolicy,
+  );
+  const incrementalEnabled = checkIncrementalProfile(options.experimentalIncremental) !== undefined;
+
+  if (incrementalEnabled && nativeQueryFetchPolicy !== "no-cache")
+    throw new TypeError(
+      "Incremental GraphQL queries require nativeCache.fetchPolicy to be no-cache",
+    );
+
   const terminations = new Set<() => void>();
   const native = new ApolloClient({
     link: ApolloLink.from([captureLink.link, createSubscriptionLink(), options.link]),
-    cache: new InMemoryCache(),
+    cache: cache ?? new InMemoryCache(),
     queryDeduplication: false,
     devtools: { enabled: false },
+    ...(incrementalEnabled ? { incrementalHandler: new GraphQL17Alpha9Handler() } : {}),
   });
   let stopped = false;
 
@@ -181,12 +390,13 @@ export function createGraphQLClient(options: GraphQLClientOptions): GraphQLClien
     variables: TVariables,
     abortSignal: AbortSignal,
     policy: ErrorPolicy,
+    reportProgress?: (value: GraphQLProgress<TData>) => void,
   ): Promise<GraphQLResult<TData>> {
     if (stopped) throw new Error("The GraphQL client has been stopped");
 
     abortSignal.throwIfAborted();
 
-    const capture = captureLink.createCapture<TData>();
+    const capture = captureLink.createCapture<TData>(context);
     const requestContext: DefaultContext = {
       ...context,
       ...capture.context,
@@ -195,13 +405,30 @@ export function createGraphQLClient(options: GraphQLClientOptions): GraphQLClien
     };
 
     try {
+      if (kind === "query" && incrementalEnabled) {
+        if (!reportProgress)
+          throw new Error("Incremental GraphQL queries require an Aeolia progress reporter");
+
+        return await executeIncrementalQuery({
+          client: native,
+          document,
+          variables,
+          context: requestContext,
+          abortSignal,
+          errorPolicy: policy,
+          capture,
+          fetchPolicy: "no-cache",
+          reportProgress,
+        });
+      }
+
       const result =
         kind === "query"
           ? await native.query<TData, TVariables>({
               query: document,
               variables,
               context: requestContext,
-              fetchPolicy: "no-cache",
+              fetchPolicy: nativeQueryFetchPolicy,
               errorPolicy: policy,
             })
           : await native.mutate<TData, TVariables>({
@@ -214,9 +441,55 @@ export function createGraphQLClient(options: GraphQLClientOptions): GraphQLClien
 
       abortSignal.throwIfAborted();
 
+      const linkState = capture.getLinkState();
+
+      if (kind === "query" && linkState.status === "error") {
+        if (policy === "ignore")
+          throw createGraphQLResultError(
+            "The GraphQL request did not produce an execution result",
+            undefined,
+            linkState.error,
+          );
+
+        throw linkState.error;
+      }
+
       if (result.error && !CombinedGraphQLErrors.is(result.error)) throw result.error;
 
       const captured = capture.getResult();
+
+      if (kind === "query" && linkState.invocationCount > 1)
+        throw createGraphQLResultError(
+          "The GraphQL query reused its Link capture",
+          undefined,
+          result.error,
+        );
+
+      if (kind === "query" && captured !== undefined && linkState.status !== "complete")
+        throw createGraphQLResultError(
+          "The GraphQL response stream did not complete",
+          applyPolicy(captured, policy),
+          result.error,
+        );
+
+      if (
+        kind === "query" &&
+        captured === undefined &&
+        linkState.status === "not-started" &&
+        !result.error
+      ) {
+        if (nativeQueryFetchPolicy === "cache-only" && result.data === undefined) {
+          throw createGraphQLCacheMissError();
+        }
+
+        if (
+          (nativeQueryFetchPolicy === "cache-first" || nativeQueryFetchPolicy === "cache-only") &&
+          result.data !== undefined
+        ) {
+          return { data: result.data };
+        }
+      }
+
       const envelope = captured && applyPolicy(captured, policy);
 
       if (!envelope || !isGraphQLExecutionResult(envelope)) {
@@ -247,18 +520,42 @@ export function createGraphQLClient(options: GraphQLClientOptions): GraphQLClien
     }
   }
 
-  const client: GraphQLClient = {
-    query(input) {
-      const { document, errorPolicy = queryPolicy, ...definition } = input;
+  const client = {
+    query<
+      TData,
+      TVariables extends OperationVariables,
+      TKey extends string,
+      Raw = TVariables,
+      Completed = GraphQLResult<TData>,
+    >(
+      input: GraphQLQueryOptions<TData, TVariables, TKey, GraphQLProgress<TData>> & {
+        readonly validation?: NativeQuerySchemas<TVariables, GraphQLResult<TData>, Raw, Completed>;
+      },
+    ) {
+      const { document, errorPolicy = queryPolicy, validation, ...definition } = input;
       const policy = checkPolicy(errorPolicy);
 
-      return createQuery({
+      const query = createQuery<TVariables, GraphQLResult<TData>, TKey, GraphQLProgress<TData>>({
         ...definition,
-        fetch: (variables, { abortSignal }) =>
-          request("query", document, variables, abortSignal, policy),
+        fetch: (variables, { abortSignal, reportProgress }) =>
+          request("query", document, variables, abortSignal, policy, reportProgress),
       });
+
+      if (cache !== undefined) {
+        const representation = Object.freeze({ document, context });
+        const observation = createCacheObservation(cache, document, native, representation, {
+          stopped: () => stopped,
+          terminations,
+        });
+
+        return registerNativeQueryObservation(query, { ...observation, schemas: validation });
+      }
+
+      return validation === undefined ? query : registerNativeQueryProfile(query, validation);
     },
-    mutation(input) {
+    mutation<TData, TVariables extends OperationVariables>(
+      input: GraphQLMutationOptions<TData, TVariables>,
+    ) {
       const { document, errorPolicy = mutationPolicy, ...definition } = input;
       const policy = checkPolicy(errorPolicy);
 
@@ -320,7 +617,33 @@ export function createGraphQLClient(options: GraphQLClientOptions): GraphQLClien
     },
   };
 
-  return client;
+  return client as unknown as GraphQLClient<boolean, boolean>;
+}
+
+function checkIncrementalProfile(
+  options: GraphQLIncrementalOptions | undefined,
+): GraphQLIncrementalOptions["profile"] | undefined {
+  if (options === undefined) return undefined;
+  const profile =
+    options !== null && typeof options === "object" ? Reflect.get(options, "profile") : undefined;
+
+  if (profile !== "graphql17-v0.2")
+    throw new TypeError(`Unsupported GraphQL incremental profile: ${String(profile)}`);
+
+  return profile;
+}
+
+function checkFetchPolicy(policy: unknown): FetchPolicy {
+  if (
+    policy !== "cache-first" &&
+    policy !== "cache-only" &&
+    policy !== "network-only" &&
+    policy !== "no-cache"
+  ) {
+    throw new TypeError("Unsupported GraphQL native cache fetch policy: " + String(policy));
+  }
+
+  return policy;
 }
 
 function checkPolicy(policy: ErrorPolicy): ErrorPolicy {
@@ -342,4 +665,4 @@ function applyPolicy<TData>(
   return available;
 }
 
-export type { GraphQLResult, GraphQLResultError } from "./types.ts";
+export type { GraphQLProgress, GraphQLResult, GraphQLResultError } from "./types.ts";
