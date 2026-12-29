@@ -4,10 +4,12 @@ import {
   api,
   graph,
   moduleIdentity,
+  pairApi,
   providerCalls,
   publishWatch,
   repeatWatch,
   schemaCalls,
+  snapshotOriginalWatch,
   equalRefresh,
   releasePair,
   startPair,
@@ -227,7 +229,9 @@ export default async function ObservedQuery() {
             // A diagnostic must not change Query behavior.
           }
 
-          const sibling = api.message("q15");
+          const original = snapshotOriginalWatch();
+          const pairedView = pairApi.message("q15");
+          const sibling = pairApi.message("q15");
 
           try {
             console.debug('Q20_PAIR_STAGE {"stage":"sibling-returned"}');
@@ -235,7 +239,7 @@ export default async function ObservedQuery() {
             // A diagnostic must not change Query behavior.
           }
 
-          pairedReceipt.set(await startPair(view, sibling));
+          pairedReceipt.set(await startPair(pairedView, sibling, original));
         }}
       >
         Refresh the saved Watch after reset

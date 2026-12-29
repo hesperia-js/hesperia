@@ -880,6 +880,8 @@ async function verifySavedQueryControls(browser: Browser, origin: string): Promi
   let page: Page | undefined;
   let pairStarted = false;
   let pairReleased = false;
+  let queryRemoved = false;
+  let watchStopReleased = false;
   const failures: unknown[] = [];
 
   try {
@@ -962,6 +964,11 @@ async function verifySavedQueryControls(browser: Browser, origin: string): Promi
     const first = JSON.parse((await page.locator("#q20-paired").textContent()) ?? "null");
 
     assert.equal(first.calls, 1, "The first saved Watch must start its own request");
+    assert.equal(first.watchActiveBeforeReset, true, "The paired Watch must start before reset");
+    assert.equal(first.watchActiveAfterRecovery, true, "The paired Watch must recover after reset");
+    assert.equal(first.originalUnchanged, true, "The original Watch must remain independent");
+    assert.equal(first.distinctCallers, true, "The paired callers must be distinct");
+    assert.equal(first.sharedSource, true, "The paired callers must share the same Query source");
     assert.ok(Number.isInteger(first.callsBeforeReset) && first.callsBeforeReset >= 0);
     assert.ok(Number.isInteger(first.callsDuringReset) && first.callsDuringReset >= 0);
 
@@ -983,6 +990,9 @@ async function verifySavedQueryControls(browser: Browser, origin: string): Promi
     const second = JSON.parse((await page.locator("#q20-paired").textContent()) ?? "null");
 
     assert.equal(second.calls, 2, "The sibling must start a separate request");
+    assert.equal(second.firstPendingAtSecondStart, true, "The first request must still be pending");
+    assert.equal(second.secondPendingAtStart, true, "The sibling must await its own response");
+    assert.equal(second.originalUnchanged, true, "The original Watch must remain independent");
     assert.equal(second.callsBeforeReset, first.callsBeforeReset);
     assert.equal(second.callsDuringReset, first.callsDuringReset);
     assert.equal(second.second, "fulfilled", "The sibling request must complete");
@@ -1008,6 +1018,7 @@ async function verifySavedQueryControls(browser: Browser, origin: string): Promi
 
     assert.equal(released.callsBeforeReset, first.callsBeforeReset);
     assert.equal(released.callsDuringReset, first.callsDuringReset);
+    assert.equal(released.originalUnchanged, true, "The original Watch must remain independent");
     assert.equal(
       released.firstSettledBeforeRelease,
       false,
@@ -1019,6 +1030,56 @@ async function verifySavedQueryControls(browser: Browser, origin: string): Promi
       "The first request must complete on its own response",
     );
     assert.equal(released.calls, 2, "Completing the first request must not start another");
+
+    await page.locator("#q15-remove-query").click({ timeout: 15_000 });
+    queryRemoved = true;
+    await Promise.race([
+      page.waitForFunction(
+        () => {
+          const text = document.querySelector("#q15-watch-stop")?.textContent;
+
+          return text?.startsWith("{") === true && JSON.parse(text).phase === "pending";
+        },
+        null,
+        { timeout: 12_000 },
+      ),
+      firstPageError.promise.then((error) => {
+        throw error;
+      }),
+    ]);
+    assert.equal(await page.locator("#q15-retained").count(), 0);
+    await page.locator("#q20-release").click({ timeout: 15_000 });
+    await Promise.race([
+      page.waitForFunction(
+        () => document.querySelector("#q20-survivor")?.textContent?.startsWith("{") === true,
+        null,
+        { timeout: 12_000 },
+      ),
+      firstPageError.promise.then((error) => {
+        throw error;
+      }),
+    ]);
+    const retired = JSON.parse((await page.locator("#q20-survivor").textContent()) ?? "null");
+
+    assert.equal(retired.kind, "disposed", "The retired saved view must refuse revalidation");
+    assert.equal(retired.callsUnchanged, true, "The retired view must not dispatch a provider");
+    assert.equal(retired.watchStopped, true, "The paired Watch must stop with its Owner");
+    await page.locator("#q15-release-watch-stop").click({ timeout: 15_000 });
+    watchStopReleased = true;
+    await Promise.race([
+      page.waitForFunction(
+        () => {
+          const text = document.querySelector("#q15-watch-stop")?.textContent;
+
+          return text?.startsWith("{") === true && JSON.parse(text).phase === "settled";
+        },
+        null,
+        { timeout: 12_000 },
+      ),
+      firstPageError.promise.then((error) => {
+        throw error;
+      }),
+    ]);
     assert.deepEqual(errors, []);
   } catch (cause) {
     failures.push(cause);
@@ -1045,6 +1106,14 @@ async function verifySavedQueryControls(browser: Browser, origin: string): Promi
   if (pairStarted && !pairReleased && page && !page.isClosed()) {
     try {
       await page.locator("#q20-paired-release").click({ timeout: 2_000 });
+    } catch (cleanup) {
+      failures.push(cleanup);
+    }
+  }
+
+  if (queryRemoved && !watchStopReleased && page && !page.isClosed()) {
+    try {
+      await page.locator("#q15-release-watch-stop").click({ timeout: 2_000 });
     } catch (cleanup) {
       failures.push(cleanup);
     }

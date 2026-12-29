@@ -292,6 +292,35 @@ export function closingReadiness(): Promise<string> {
 }
 
 export async function releasePending(): Promise<string> {
+  if (retainedPairView) {
+    const view = retainedPairView;
+    const before = pairCalls.count;
+
+    try {
+      const unexpected = view.revalidate();
+
+      void unexpected.catch(() => undefined);
+      throw new Error("The retired paired Query accepted revalidation");
+    } catch (cause) {
+      if (
+        !(cause instanceof Error) ||
+        cause.name !== "RenderFault" ||
+        !("kind" in cause) ||
+        cause.kind !== "disposed"
+      )
+        throw cause;
+    }
+
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    if (pairCalls.count !== before || pairWatch.receivers.size !== 0)
+      throw new Error("The retired paired Query dispatched or retained its Watch");
+
+    retainedPairView = undefined;
+
+    return JSON.stringify({ kind: "disposed", callsUnchanged: true, watchStopped: true });
+  }
+
   if (heldValidation) {
     heldValidation.released = true;
     heldValidation.result.resolve({ value: "projected:validation-held" });
@@ -309,20 +338,119 @@ export async function releasePending(): Promise<string> {
   return "idle";
 }
 
+const pairWatch = {
+  starts: 0,
+  stops: 0,
+  receivers: new Set<NativeObservationReceiver<Message | undefined>>(),
+};
+const pairCalls = { count: 0 };
+let pairProviders: ProviderGate[] | undefined;
+let retainedPairView: ReturnType<typeof pairApi.message> | undefined;
+
+const pairDefinition = createQuery<string, Message | undefined, string>({
+  name: "q20.paired.message",
+  key: (input) => input,
+  equals: (left, right) => left?.value === right?.value,
+  async fetch() {
+    pairCalls.count++;
+
+    if (!pairProviders) return { value: "server-A" };
+
+    const gate = pairProviders.shift();
+
+    if (!gate) throw new Error("Unexpected additional paired provider request");
+
+    gate.started.resolve();
+
+    return gate.result.promise;
+  },
+});
+
+const pairMessage = registerNativeQueryObservation(pairDefinition, {
+  provider: pairWatch,
+  representation: moduleIdentity,
+  map: (value: Message | undefined) => ({ kind: "complete", value }),
+  start(_input, receiver) {
+    pairWatch.starts++;
+    pairWatch.receivers.add(receiver);
+
+    return () => {
+      pairWatch.stops++;
+      pairWatch.receivers.delete(receiver);
+    };
+  },
+  schemas: {
+    output: {
+      "~standard": {
+        version: 1,
+        vendor: "q20-paired",
+        validate(value: unknown) {
+          if (value === undefined) return { value: "projected:undefined" };
+
+          if (
+            typeof value !== "object" ||
+            value === null ||
+            !("value" in value) ||
+            typeof value.value !== "string"
+          )
+            return { issues: [{ message: "Expected a message or undefined" }] };
+
+          return { value: "projected:" + value.value };
+        },
+      },
+    },
+  },
+});
+
+const pairContract = defineContract({
+  namespace: "q20-paired",
+  operations: { message: pairMessage },
+});
+const pairGraph = createGraph({ contract: pairContract });
+
+export const pairApi = withAeolia(pairGraph, pairContract);
+
+export function snapshotOriginalWatch() {
+  const receiver = watchState.receiver;
+
+  if (!receiver) throw new Error("The original Query Watch is not active");
+
+  return {
+    receiver,
+    starts: watchState.starts,
+    stops: watchState.stops,
+    calls: providerCalls.count,
+  };
+}
+
+function assertOriginalWatch(original: ReturnType<typeof snapshotOriginalWatch>): void {
+  if (
+    watchState.receiver !== original.receiver ||
+    watchState.starts !== original.starts ||
+    watchState.stops !== original.stops ||
+    providerCalls.count !== original.calls
+  )
+    throw new Error("The paired Query changed the original Watch");
+}
+
 type MessageView = ReturnType<typeof api.message>;
+type PairView = ReturnType<typeof pairApi.message>;
 
 type RefreshOutcome =
   | { readonly status: "fulfilled" }
   | { readonly status: "rejected"; readonly reason: unknown };
 
 type PairedRefresh = {
+  readonly view: PairView;
+  readonly sibling: PairView;
+  readonly original: ReturnType<typeof snapshotOriginalWatch>;
   readonly first: ProviderGate;
   readonly second: ProviderGate;
-  readonly sibling: MessageView;
   readonly callsBeforeReset: number;
   readonly callsDuringReset: number;
   readonly callsBefore: number;
   firstSettled: boolean;
+  secondSettled: boolean;
   firstOutcome?: Promise<RefreshOutcome>;
   secondOutcome?: Promise<RefreshOutcome>;
 };
@@ -352,9 +480,9 @@ function pairStage(stage: string): void {
       "Q20_PAIR_STAGE " +
         JSON.stringify({
           stage,
-          calls: providerCalls.count,
-          starts: watchState.starts,
-          stops: watchState.stops,
+          calls: pairCalls.count,
+          starts: pairWatch.starts,
+          stops: pairWatch.stops,
         }),
     );
   } catch {
@@ -377,10 +505,14 @@ async function waitForProviderStart(
   }
 }
 
-export async function startPair(view: MessageView, sibling: MessageView): Promise<string> {
+export async function startPair(
+  view: PairView,
+  sibling: PairView,
+  original: ReturnType<typeof snapshotOriginalWatch>,
+): Promise<string> {
   pairStage("entered");
 
-  if (pair || controlledProviders || heldRefresh || heldValidation)
+  if (pair || pairProviders || controlledProviders || heldRefresh || heldValidation)
     throw new Error("Query work already pending");
 
   const viewReady = view.ready;
@@ -397,39 +529,70 @@ export async function startPair(view: MessageView, sibling: MessageView): Promis
   );
   await Promise.all([viewReady, siblingReady]);
   pairStage("ready");
-  const callsBeforeReset = providerCalls.count;
+  assertOriginalWatch(original);
+
+  const watchActiveBeforeReset = pairWatch.receivers.size > 0;
+  const distinctCallers = view !== sibling;
+  const firstSource = view.source;
+  const secondSource = sibling.source;
+  const sharedSource =
+    !!firstSource &&
+    !!secondSource &&
+    firstSource.graph === secondSource.graph &&
+    firstSource.key === secondSource.key &&
+    firstSource.value === secondSource.value;
+
+  if (!watchActiveBeforeReset || !distinctCallers || !sharedSource)
+    throw new Error("The paired callers did not share an active independent Query");
+
+  const callsBeforeReset = pairCalls.count;
   const first = providerGate();
   const second = providerGate();
 
   pairStage("reset-started");
-  await graph.reset();
+  await pairGraph.reset();
   pairStage("reset-completed");
+  assertOriginalWatch(original);
 
-  const callsBefore = providerCalls.count;
+  const callsBefore = pairCalls.count;
   const callsDuringReset = callsBefore - callsBeforeReset;
   const state: PairedRefresh = {
+    view,
+    sibling,
+    original,
     first,
     second,
-    sibling,
     callsBeforeReset,
     callsDuringReset,
     callsBefore,
     firstSettled: false,
+    secondSettled: false,
   };
 
   pair = state;
-  controlledProviders = [first, second];
+  pairProviders = [first, second];
   state.firstOutcome = observeRefresh(view.revalidate(), () => {
     state.firstSettled = true;
   });
   pairStage("request-returned");
   await waitForProviderStart(first, state.firstOutcome);
   pairStage("provider-started");
+  assertOriginalWatch(original);
+
+  const watchActiveAfterRecovery = pairWatch.receivers.size > 0;
+
+  if (!watchActiveAfterRecovery) throw new Error("The recovered paired Watch is not active");
+
   return JSON.stringify({
     phase: "first",
+    watchActiveBeforeReset,
+    watchActiveAfterRecovery,
+    originalUnchanged: true,
+    distinctCallers,
+    sharedSource,
     callsBeforeReset,
     callsDuringReset,
-    calls: providerCalls.count - callsBefore,
+    calls: pairCalls.count - callsBefore,
   });
 }
 
@@ -438,23 +601,48 @@ export async function startSibling(): Promise<string> {
 
   if (!state?.firstOutcome || state.secondOutcome) throw new Error("Missing first refresh");
 
-  state.secondOutcome = observeRefresh(state.sibling.revalidate());
+  state.secondOutcome = observeRefresh(state.sibling.revalidate(), () => {
+    state.secondSettled = true;
+  });
   pairStage("sibling-request-returned");
-  await waitForProviderStart(state.second, state.secondOutcome);
+  await Promise.race([
+    waitForProviderStart(state.second, state.secondOutcome),
+    state.firstOutcome.then((result) => {
+      requireSuccess(result);
+      throw new Error("The first refresh settled before the sibling provider started");
+    }),
+  ]);
   pairStage("sibling-provider-started");
+
+  const firstPendingAtSecondStart = !state.firstSettled;
+  const secondPendingAtStart = !state.secondSettled;
+
+  assertOriginalWatch(state.original);
   state.second.result.resolve({ value: "second-response" });
-  requireSuccess(await state.secondOutcome);
+  await Promise.race([
+    state.secondOutcome.then(requireSuccess),
+    state.firstOutcome.then((result) => {
+      requireSuccess(result);
+      throw new Error("The first refresh settled before the sibling completed");
+    }),
+  ]);
 
   // Yield one task so any incorrectly shared completion can settle.
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
   if (state.firstSettled) requireSuccess(await state.firstOutcome);
+
+  assertOriginalWatch(state.original);
   return JSON.stringify({
     phase: "second",
+    firstPendingAtSecondStart,
+    secondPendingAtStart,
+    originalUnchanged: true,
     callsBeforeReset: state.callsBeforeReset,
     callsDuringReset: state.callsDuringReset,
     firstSettled: state.firstSettled,
     second: "fulfilled",
-    calls: providerCalls.count - state.callsBefore,
+    calls: pairCalls.count - state.callsBefore,
   });
 }
 
@@ -465,22 +653,28 @@ export async function releasePair(): Promise<string> {
 
   try {
     state.second.result.resolve({ value: "second-response" });
+
     const firstSettledBeforeRelease = state.firstSettled;
 
     state.first.result.resolve({ value: "first-response" });
     if (state.firstOutcome) requireSuccess(await state.firstOutcome);
     if (state.secondOutcome) requireSuccess(await state.secondOutcome);
     if (!state.firstOutcome || !state.secondOutcome) return JSON.stringify({ phase: "cleaned" });
+
+    assertOriginalWatch(state.original);
+    retainedPairView = state.view;
+
     return JSON.stringify({
       phase: "released",
+      originalUnchanged: true,
       callsBeforeReset: state.callsBeforeReset,
       callsDuringReset: state.callsDuringReset,
       firstSettledBeforeRelease,
       first: "fulfilled",
-      calls: providerCalls.count - state.callsBefore,
+      calls: pairCalls.count - state.callsBefore,
     });
   } finally {
-    controlledProviders = undefined;
+    pairProviders = undefined;
     pair = undefined;
   }
 }
