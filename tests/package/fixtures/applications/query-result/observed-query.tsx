@@ -4,10 +4,16 @@ import {
   api,
   graph,
   moduleIdentity,
+  pairApi,
   providerCalls,
   publishWatch,
   repeatWatch,
   schemaCalls,
+  snapshotOriginalWatch,
+  equalRefresh,
+  releasePair,
+  startPair,
+  startSibling,
   startRefresh,
   startValidation,
   watchState,
@@ -26,6 +32,8 @@ export default async function ObservedQuery() {
   const view = api.message("q15");
   const projected = await view;
   const live = client.derived(() => view.value());
+  const saved = client.derived(() => view.value());
+  const savedInitial = saved();
   const observation = client.state(initialObservation());
   const origin = JSON.stringify({
     providerCalls: providerCalls.count,
@@ -33,12 +41,15 @@ export default async function ObservedQuery() {
   });
   const watchReceipt = client.state("not observed");
   const refreshReceipt = client.state("idle");
+  const pairedReceipt = client.state("idle");
+  const equalReceipt = client.state("idle");
 
   return (
     <section>
       <output id="q15-origin">{origin}</output>
       <output id="q15-retained">{projected()}</output>
       <output id="q15-derived">{live()}</output>
+      <output id="q20-saved-initial">{savedInitial}</output>
       <button
         id="q15-watch-repeat"
         on:click={() => {
@@ -200,6 +211,49 @@ export default async function ObservedQuery() {
         Hold validation after a raw write
       </button>
       <output id="q20-refresh">{refreshReceipt()}</output>
+      <button
+        id="q20-equal-refresh"
+        on:click={async () => {
+          equalReceipt.set(await equalRefresh(view, saved));
+        }}
+      >
+        Refresh the equal raw value
+      </button>
+      <output id="q20-equal">{equalReceipt()}</output>
+      <button
+        id="q20-paired-start"
+        on:click={async () => {
+          try {
+            console.debug('Q20_PAIR_STAGE {"stage":"sibling-starting"}');
+          } catch {
+            // A diagnostic must not change Query behavior.
+          }
+
+          const original = snapshotOriginalWatch();
+          const pairedView = pairApi.message("q15");
+          const sibling = pairApi.message("q15");
+
+          try {
+            console.debug('Q20_PAIR_STAGE {"stage":"sibling-returned"}');
+          } catch {
+            // A diagnostic must not change Query behavior.
+          }
+
+          pairedReceipt.set(await startPair(pairedView, sibling, original));
+        }}
+      >
+        Refresh the saved Watch after reset
+      </button>
+      <button
+        id="q20-paired-sibling"
+        on:click={async () => pairedReceipt.set(await startSibling())}
+      >
+        Complete the sibling refresh
+      </button>
+      <button id="q20-paired-release" on:click={async () => pairedReceipt.set(await releasePair())}>
+        Complete the original refresh
+      </button>
+      <output id="q20-paired">{pairedReceipt()}</output>
     </section>
   );
 }

@@ -865,4 +865,270 @@ export async function verifyInstalledQueryResult(
 
     if (failures.length === 1) throw failures[0];
   }
+
+  if (watchCase) await verifySavedQueryControls(browser, origin);
+}
+
+// Use a fresh document because resetting the graph would invalidate the earlier
+// resumed Query and its independently checked cleanup.
+async function verifySavedQueryControls(browser: Browser, origin: string): Promise<void> {
+  const context = await browser.newContext({ serviceWorkers: "block" });
+  const errors: Error[] = [];
+  const pairStages: string[] = [];
+  const consoleErrors: string[] = [];
+  const firstPageError = Promise.withResolvers<Error>();
+  let page: Page | undefined;
+  let pairStarted = false;
+  let pairReleased = false;
+  let queryRemoved = false;
+  let watchStopReleased = false;
+  const failures: unknown[] = [];
+
+  try {
+    page = await context.newPage();
+    page.on("pageerror", (error) => {
+      errors.push(error);
+      firstPageError.resolve(error);
+    });
+    page.on("console", (message) => {
+      const text = message.text();
+
+      if (text.startsWith("Q20_PAIR_STAGE ") && pairStages.length < 12)
+        pairStages.push(text.slice(0, 300));
+
+      if (message.type() === "error" && consoleErrors.length < 6)
+        consoleErrors.push(text.slice(0, 300));
+    });
+    const response = await page.goto(new URL("/", origin).href, {
+      waitUntil: "domcontentloaded",
+      timeout: 15_000,
+    });
+
+    assert.ok(response, "Missing saved Query document");
+    assert.equal(response.status(), 200);
+    assert.equal(
+      await page.locator("#q20-saved-initial").textContent(),
+      "projected:server-A",
+      "The saved Derived must have an initial server value",
+    );
+    await page.evaluate(async () => {
+      const entries = document.querySelectorAll(
+        'script[type="module"][data-hesperia-resume-entry][src]',
+      );
+
+      if (entries.length !== 1 || !(entries[0] instanceof HTMLScriptElement))
+        throw new Error("Expected one actual managed resume entry");
+
+      await import(entries[0].src);
+    });
+
+    await page.locator("#q20-equal-refresh").click({ timeout: 15_000 });
+    await Promise.race([
+      page.waitForFunction(
+        () => document.querySelector("#q20-equal")?.textContent?.startsWith("{") === true,
+        null,
+        { timeout: 12_000 },
+      ),
+      firstPageError.promise.then((error) => {
+        throw error;
+      }),
+    ]);
+    const equal = JSON.parse((await page.locator("#q20-equal").textContent()) ?? "null");
+
+    assert.ok(equal, "Missing equal-refresh receipt");
+    assert.equal(equal.derived, "equal-refreshed:server-A");
+    assert.equal(equal.derivedValidations, 1, "The saved read must run the current validation");
+    assert.equal(equal.direct, "equal-refreshed:server-A");
+    assert.equal(equal.derived, equal.direct, "Saved Derived disagrees with the direct read");
+    assert.equal(equal.validations, 1, "The current validation must run exactly once");
+    assert.equal(equal.sameRaw, true, "The raw result must remain equal by identity");
+    assert.equal(equal.starts, 0, "The saved Derived must not start an additional Watch");
+    assert.equal(equal.stops, 0, "The saved Derived must not stop the active Watch");
+
+    await page.locator("#q20-paired-start").click({ timeout: 15_000 });
+    pairStarted = true;
+    await Promise.race([
+      page.waitForFunction(
+        () => {
+          const text = document.querySelector("#q20-paired")?.textContent;
+
+          return text?.startsWith("{") === true && JSON.parse(text).phase === "first";
+        },
+        null,
+        { timeout: 12_000 },
+      ),
+      firstPageError.promise.then((error) => {
+        throw error;
+      }),
+    ]);
+    const first = JSON.parse((await page.locator("#q20-paired").textContent()) ?? "null");
+
+    assert.equal(first.calls, 1, "The first saved Watch must start its own request");
+    assert.equal(first.watchActiveBeforeReset, true, "The paired Watch must start before reset");
+    assert.equal(first.watchActiveAfterRecovery, true, "The paired Watch must recover after reset");
+    assert.equal(first.originalUnchanged, true, "The original Watch must remain independent");
+    assert.equal(first.distinctCallers, true, "The paired callers must be distinct");
+    assert.equal(first.sharedSource, true, "The paired callers must share the same Query source");
+    assert.ok(Number.isInteger(first.callsBeforeReset) && first.callsBeforeReset >= 0);
+    assert.ok(Number.isInteger(first.callsDuringReset) && first.callsDuringReset >= 0);
+
+    await page.locator("#q20-paired-sibling").click({ timeout: 15_000 });
+    await Promise.race([
+      page.waitForFunction(
+        () => {
+          const text = document.querySelector("#q20-paired")?.textContent;
+
+          return text?.startsWith("{") === true && JSON.parse(text).phase === "second";
+        },
+        null,
+        { timeout: 12_000 },
+      ),
+      firstPageError.promise.then((error) => {
+        throw error;
+      }),
+    ]);
+    const second = JSON.parse((await page.locator("#q20-paired").textContent()) ?? "null");
+
+    assert.equal(second.calls, 2, "The sibling must start a separate request");
+    assert.equal(second.firstPendingAtSecondStart, true, "The first request must still be pending");
+    assert.equal(second.secondPendingAtStart, true, "The sibling must await its own response");
+    assert.equal(second.originalUnchanged, true, "The original Watch must remain independent");
+    assert.equal(second.callsBeforeReset, first.callsBeforeReset);
+    assert.equal(second.callsDuringReset, first.callsDuringReset);
+    assert.equal(second.second, "fulfilled", "The sibling request must complete");
+    assert.equal(second.firstSettled, false, "The first request must still await its own response");
+
+    await page.locator("#q20-paired-release").click({ timeout: 15_000 });
+    pairReleased = true;
+    await Promise.race([
+      page.waitForFunction(
+        () => {
+          const text = document.querySelector("#q20-paired")?.textContent;
+
+          return text?.startsWith("{") === true && JSON.parse(text).phase === "released";
+        },
+        null,
+        { timeout: 12_000 },
+      ),
+      firstPageError.promise.then((error) => {
+        throw error;
+      }),
+    ]);
+    const released = JSON.parse((await page.locator("#q20-paired").textContent()) ?? "null");
+
+    assert.equal(released.callsBeforeReset, first.callsBeforeReset);
+    assert.equal(released.callsDuringReset, first.callsDuringReset);
+    assert.equal(released.originalUnchanged, true, "The original Watch must remain independent");
+    assert.equal(
+      released.firstSettledBeforeRelease,
+      false,
+      "The first request must await its own response",
+    );
+    assert.equal(
+      released.first,
+      "fulfilled",
+      "The first request must complete on its own response",
+    );
+    assert.equal(released.calls, 2, "Completing the first request must not start another");
+
+    await page.locator("#q15-remove-query").click({ timeout: 15_000 });
+    queryRemoved = true;
+    await Promise.race([
+      page.waitForFunction(
+        () => {
+          const text = document.querySelector("#q15-watch-stop")?.textContent;
+
+          return text?.startsWith("{") === true && JSON.parse(text).phase === "pending";
+        },
+        null,
+        { timeout: 12_000 },
+      ),
+      firstPageError.promise.then((error) => {
+        throw error;
+      }),
+    ]);
+    assert.equal(await page.locator("#q15-retained").count(), 0);
+    await page.locator("#q20-release").click({ timeout: 15_000 });
+    await Promise.race([
+      page.waitForFunction(
+        () => document.querySelector("#q20-survivor")?.textContent?.startsWith("{") === true,
+        null,
+        { timeout: 12_000 },
+      ),
+      firstPageError.promise.then((error) => {
+        throw error;
+      }),
+    ]);
+    const retired = JSON.parse((await page.locator("#q20-survivor").textContent()) ?? "null");
+
+    assert.equal(retired.kind, "disposed", "The retired saved view must refuse revalidation");
+    assert.equal(retired.callsUnchanged, true, "The retired view must not dispatch a provider");
+    assert.equal(retired.watchStopped, true, "The paired Watch must stop with its Owner");
+    await page.locator("#q15-release-watch-stop").click({ timeout: 15_000 });
+    watchStopReleased = true;
+    await Promise.race([
+      page.waitForFunction(
+        () => {
+          const text = document.querySelector("#q15-watch-stop")?.textContent;
+
+          return text?.startsWith("{") === true && JSON.parse(text).phase === "settled";
+        },
+        null,
+        { timeout: 12_000 },
+      ),
+      firstPageError.promise.then((error) => {
+        throw error;
+      }),
+    ]);
+    assert.deepEqual(errors, []);
+  } catch (cause) {
+    failures.push(cause);
+
+    try {
+      console.error(
+        "Q20_PAIR_FAILURE",
+        JSON.stringify({
+          pairStages,
+          consoleErrors,
+          pageClosed: page?.isClosed() ?? null,
+          path: page?.url() ?? null,
+          errors: errors.map((error) => ({
+            name: error.name,
+            message: error.message.slice(0, 300),
+          })),
+        }),
+      );
+    } catch {
+      // Preserve the original failure if diagnostics cannot be reported.
+    }
+  }
+
+  if (pairStarted && !pairReleased && page && !page.isClosed()) {
+    try {
+      await page.locator("#q20-paired-release").click({ timeout: 2_000 });
+    } catch (cleanup) {
+      failures.push(cleanup);
+    }
+  }
+
+  if (queryRemoved && !watchStopReleased && page && !page.isClosed()) {
+    try {
+      await page.locator("#q15-release-watch-stop").click({ timeout: 2_000 });
+    } catch (cleanup) {
+      failures.push(cleanup);
+    }
+  }
+
+  try {
+    await context.close();
+  } catch (cleanup) {
+    failures.push(cleanup);
+  }
+
+  if (failures.length > 1)
+    throw new AggregateError(failures, "Saved Query controls and browser cleanup failed", {
+      cause: failures[0],
+    });
+
+  if (failures.length === 1) throw failures[0];
 }
