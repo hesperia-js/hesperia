@@ -43,7 +43,7 @@ This draft uses the [Aeolia Git preview](docs/ci.md#aeolia-preview) while
 to download the pinned SDK before the first frozen install.
 
 ```sh
-gh run download 52444765721 --repo hesperia-js/aeolia --name aeolia-package --dir .hesperia/aeolia-4d9a7df7
+gh run download 52470511827 --repo hesperia-js/aeolia --name aeolia-package --dir .hesperia/aeolia-10712be6
 bun --no-install scripts/ci/aeolia-preview.ts
 ```
 
