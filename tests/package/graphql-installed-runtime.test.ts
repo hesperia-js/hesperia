@@ -940,6 +940,18 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
           readonly received: readonly string[];
         };
       };
+      readonly synchronousOptimism: {
+        readonly paired: {
+          readonly firstCallbackAgrees: boolean;
+          readonly siblingRetired: boolean;
+          readonly lateResultIgnored: boolean;
+        };
+        readonly reentrant: {
+          readonly serverRevision: number;
+          readonly latestRevision: number;
+          readonly synchronous: boolean;
+        };
+      };
       readonly nativeCacheRawContract: {
         readonly rawEnvelope: boolean;
         readonly rawUnchangedBeforeMount: boolean;
@@ -1087,6 +1099,10 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
       nativeDocumentRejected: true,
       nativeDocumentErrorName: "Invariant Violation",
       nativeLinkCalls: 0,
+    });
+    expect(receipt.synchronousOptimism).toEqual({
+      paired: { firstCallbackAgrees: true, siblingRetired: true, lateResultIgnored: true },
+      reentrant: { serverRevision: 2, latestRevision: 102, synchronous: true },
     });
     expect(receipt.nativeCacheRawContract.rawEnvelope).toBe(true);
     expect(receipt.nativeCacheRawContract.rawUnchangedBeforeMount).toBe(true);

@@ -1466,6 +1466,553 @@ async function checkBorrowedQueryRetirement() {
   return observation;
 }
 
+async function checkInstalledSynchronousOptimism() {
+  /** @typedef {{ __typename: "MutationState", id: string, shade: string, revision: number }} ColorState */
+  /** @typedef {{ state: ColorState, gate: string }} ColorData */
+  const query =
+    /** @type {import("@apollo/client").TypedDocumentNode<{ state: { __typename: "MutationState", id: string, shade: string, revision: number }, gate: string }, { gateId: string }>} */ (
+      parse(
+        "query InstalledCurrentColor($gateId: ID!) { state { __typename id shade: color revision } gate(id: $gateId) }",
+      )
+    );
+  const mutation =
+    /** @type {import("@apollo/client").TypedDocumentNode<{ writeAtGate: { __typename: "MutationState", id: string, paint: string } }, { id: string }>} */ (
+      parse(
+        "mutation InstalledConfirmColor($id: ID!) { writeAtGate(id: $id) { __typename id paint: color } }",
+      )
+    );
+
+  /** @param {boolean} edit */
+  async function run(edit) {
+    const session = edit ? "installed-sync-edit" : "installed-sync-pair";
+    const variables = { gateId: "installed-sync-refresh" };
+    const cache = new graphqlRoot.GraphQLNativeOptimismCache();
+    /** @type {Array<{ name: string | undefined, data: unknown }>} */
+    const replies = [];
+    let refreshReceived = false;
+    const audit = new ApolloLink((operation, forward) => {
+      if (!forward) throw new Error("Missing HTTP link");
+      return forward(operation).pipe(
+        rxjs.tap((result) => {
+          replies.push({ name: operation.operationName, data: structuredClone(result.data) });
+
+          if (edit && observeRefresh && operation.operationName === "InstalledCurrentColor")
+            refreshReceived = true;
+        }),
+      );
+    });
+    const link = ApolloLink.from([
+      audit,
+      new HttpLink({ uri: graphqlUrl, headers: { "x-fixture-session": session } }),
+    ]);
+    const client = createGraphQLClient({
+      link,
+      nativeCache: { cache, ...(edit ? { fetchPolicy: "network-only" } : {}) },
+    });
+    const actualClient = new ApolloClient({ cache, link, queryDeduplication: false });
+    const select = () => variables;
+    /** @param {{ data: ColorData }} current @param {{ id: string }} input */
+    const predict = (current, input) => ({
+      ...current,
+      data: {
+        ...current.data,
+        state: {
+          ...current.data.state,
+          ...(input.id.endsWith("-a") ? { shade: "blue" } : { revision: -1 }),
+        },
+      },
+    });
+    const readRaw = () => binding.view?.source?.value.get();
+    /** @param {import("@hesperia/graphql").GraphQLResult<ColorData> | undefined} current @param {{ id: string }} input */
+    const rawOptimistic = (current, input) => {
+      if (!current?.data) throw new Error("Missing committed installed Query");
+      return predict(/** @type {{ data: ColorData }} */ (current), input);
+    };
+    const state = client.query({
+      name: "installed-sync-color.state",
+      document: query,
+      key: () => "installed-sync-color",
+    });
+    const source = client.mutation({
+      name: "installed-sync-color.write",
+      document: mutation,
+      affects: [affects(state, { select, on: "revalidate", optimistic: rawOptimistic })],
+    });
+    const finish = Promise.withResolvers();
+    const confirming = Promise.withResolvers();
+    /** @type {object | undefined} */
+    let selectedWatch;
+    let atConfirmation;
+    /** @type {{ view?: ReturnType<typeof imported.state> }} */
+    const binding = {};
+    const display = () => cache.readQuery({ query, variables, optimistic: true })?.state;
+    /** @type {Array<{ source: string, boundary: string, revisions: Array<number | undefined> }>} */
+    const samples = [];
+    /** @type {Array<{ boundary: string, payload: unknown, revisions: Array<number | undefined> }>} */
+    const mountedSamples = [];
+    let observeRefresh = false;
+    let editBoundary = "before";
+    /** @type {Array<{ source: string, cache: unknown, raw: unknown, mounted: unknown }>} */
+    const outward = [];
+    /** @type {Array<{ phase: string, payload: unknown, current: Array<number | undefined> }>} */
+    const watchNotifications = [];
+    let armed = false;
+    /** @param {string} source */
+    const observeDelivery = (source) => {
+      if (armed)
+        outward.push({
+          source,
+          cache: structuredClone(display()),
+          raw: structuredClone(readRaw()?.data?.state),
+          mounted: structuredClone(binding.view?.value()?.data?.state),
+        });
+    };
+    /** @param {string} source */
+    const sample = (source) => {
+      samples.push({
+        source,
+        boundary: editBoundary,
+        revisions: [
+          readRaw()?.data?.state.revision,
+          binding.view?.value()?.data?.state.revision,
+          display()?.revision,
+        ],
+      });
+    };
+    const driver = graphqlRoot.createGraphQLNativeOptimismDirectCacheDriver({
+      cache,
+      source,
+      client: actualClient,
+      optimistic(target, input) {
+        const prior = target.readQuery({ query, variables, optimistic: true });
+
+        if (!prior) throw new Error("Missing normalized installed Query");
+        target.writeQuery({ query, variables, data: predict({ data: prior }, input).data });
+      },
+      options: {
+        refetchQueries: ["InstalledCurrentColor"],
+        onQueryUpdated(watch) {
+          if (watch !== selectedWatch) return false;
+          observeDelivery("onQueryUpdated");
+          atConfirmation = {
+            cache: display(),
+            raw: readRaw()?.data?.state,
+            mounted: binding.view?.value()?.data?.state,
+          };
+          confirming.resolve();
+          return finish.promise;
+        },
+      },
+    });
+    const writer = graphqlRoot.createGraphQLNativeOptimismWriter({
+      cache,
+      source,
+      driver,
+      effect: { query: state, select, rawOptimistic },
+    });
+    const contract = defineContract({
+      namespace: "installed-sync-color",
+      operations: { state, source, carrier: writer.definition },
+    });
+    const graph = graphqlRoot.createGraphQLNativeOptimismGraph({ contract });
+    const imported = withAeolia(graph, contract);
+    const window = new Window({ url: "https://installed-sync-color.test/" });
+    /** @type {import("hesperia/runtime").Owner | undefined} */
+    let owner;
+    /** @type {import("hesperia/runtime").MountedApplication | undefined} */
+    let application;
+    let watching;
+    /** @type {(() => void) | undefined} */
+    let stopRaw;
+    /** @type {(() => void) | undefined} */
+    let stopBound;
+    /** @type {(() => void) | undefined} */
+    let stopCache;
+    /** @type {(() => void) | undefined} */
+    let stopOther;
+    const abortA = new AbortController();
+    const abortB = new AbortController();
+    const joins = [];
+    const failures = [];
+    let observed;
+    let edited = false;
+    const aId = edit ? "installed-color-edit-a" : "installed-color-pair-a";
+    const bId = "installed-color-pair-b";
+    /** @param {string} id @param {string} phase @param {number} [count] */
+    const waitGate = async (id, phase, count = 1) => {
+      const url = new URL(controlUrl + "/wait");
+
+      for (const [key, value] of Object.entries({ gate: id, phase, count: String(count), session }))
+        url.searchParams.set(key, value);
+
+      const response = await fetch(url);
+
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    /** @param {string} id @param {boolean} [cleanup] */
+    const release = async (id, cleanup = false) => {
+      const url = new URL(controlUrl + "/release");
+
+      url.searchParams.set("gate", id);
+      url.searchParams.set("session", session);
+      const response = await fetch(url, { method: "POST" });
+
+      if (!cleanup) assert.equal(response.status, 200);
+    };
+
+    try {
+      const Consumer = defineComponent((consumer) => {
+        owner = consumer;
+        const api = /** @type {typeof imported} */ (bindImported(consumer, imported));
+
+        binding.view = api.state(variables);
+        return text(consumer, () => {
+          const value = binding.view?.value()?.data?.state;
+
+          return value ? value.shade + "/" + value.revision : "pending";
+        });
+      });
+
+      application = mount(
+        /** @type {Element} */ (/** @type {unknown} */ (window.document.body)),
+        Consumer,
+        {},
+        {
+          dataBinding: { application: createDataApplication(), security: () => ({ kind: "none" }) },
+        },
+      );
+      const view = binding.view;
+
+      if (!owner || !view) throw new Error("Missing mounted installed Query");
+      await waitGate(variables.gateId, "started");
+      await release(variables.gateId);
+      const seed = (await view.ready)?.data;
+      const raw = view.source;
+
+      if (!raw) throw new Error("Missing mounted installed Query source");
+      if (!seed) throw new Error("Missing installed seed");
+      const committed = () => {
+        let value;
+        const stop = aeolia.observeQueryCommits(raw, (snapshot) => {
+          if (snapshot.hasValue) value = snapshot.value.data?.state;
+        });
+
+        stop();
+        return value;
+      };
+
+      assert.equal(seed.state.shade, "red");
+      cache.writeQuery({ query, variables, data: seed });
+      const enrollment = await graphqlRoot.enrollGraphQLNativeOptimismQuery(
+        graph,
+        owner,
+        contract,
+        "state",
+        cache,
+        raw,
+      );
+      const registered = writer.register(
+        graph,
+        owner,
+        contract,
+        {
+          source: "source",
+          carrier: "carrier",
+          query: "state",
+        },
+        enrollment,
+      );
+
+      watching = actualClient.watchQuery({ query, variables, fetchPolicy: "cache-first" });
+      selectedWatch = watching;
+      const watchingReady = Promise.withResolvers();
+      const subscription = watching.subscribe({
+        next(result) {
+          observeDelivery("watchNext");
+
+          if (armed || (edit && observeRefresh))
+            watchNotifications.push({
+              phase: armed ? "confirmation" : !refreshReceived ? "awaiting" : editBoundary,
+              payload: structuredClone(result.data?.state),
+              current: [
+                readRaw()?.data?.state.revision,
+                view?.value()?.data?.state.revision,
+                display()?.revision,
+              ],
+            });
+
+          if (result.data?.state?.shade === "red") watchingReady.resolve();
+        },
+        error: watchingReady.reject,
+      });
+
+      stopOther = () => subscription.unsubscribe();
+      await watchingReady.promise;
+      stopCache = cache.watch({
+        query,
+        variables,
+        optimistic: true,
+        callback() {
+          observeDelivery("cache");
+          if (edited) sample("cache");
+        },
+      });
+      const a = (await registered.prepare({ id: aId }, { abortSignal: abortA.signal })).start();
+      /** @param {typeof a} operation */
+      const observe = (operation) =>
+        Promise.allSettled([
+          operation.actual,
+          operation.result,
+          operation.raw,
+          operation.retirement,
+        ]);
+
+      assert.ok(a.actual);
+      assert.ok(a.retirement);
+      const aJoined = observe(a);
+
+      joins.push(aJoined);
+      await waitGate(aId, "started");
+      assert.deepEqual(display(), { ...seed.state, shade: "blue" });
+      let b;
+      let bJoined;
+
+      {
+        b = (await registered.prepare({ id: bId }, { abortSignal: abortB.signal })).start();
+        assert.ok(b.actual);
+        assert.ok(b.retirement);
+        assert.notEqual(a.actual, b.actual);
+        bJoined = observe(b);
+        joins.push(bJoined);
+        await waitGate(bId, "started");
+        const both = { ...seed.state, shade: "blue", revision: -1 };
+
+        assert.deepEqual(display(), both);
+        assert.deepEqual(raw.value.get()?.data?.state, both);
+        assert.deepEqual(view.value()?.data?.state, both);
+      }
+      /** @type {Array<ColorState | undefined>} */
+      const rawNotifications = [];
+
+      stopBound = subscribe(computed(view.value), (value) => {
+        observeDelivery("mounted");
+
+        if (edit && observeRefresh)
+          mountedSamples.push({
+            boundary: !refreshReceived ? "awaiting" : editBoundary,
+            payload: structuredClone(value?.data?.state),
+            revisions: [
+              view.value()?.data?.state.revision,
+              readRaw()?.data?.state.revision,
+              display()?.revision,
+            ],
+          });
+      });
+      stopRaw = subscribe(raw.value, (envelope) => {
+        observeDelivery("raw");
+
+        if (!edit) {
+          rawNotifications.push(envelope?.data?.state);
+          return;
+        }
+
+        if (edited) {
+          sample("store");
+          return;
+        }
+
+        if (envelope?.data?.state.revision !== 2) return;
+        edited = true;
+        sample("refresh");
+        editBoundary = "editing";
+        const data = cache.readQuery({ query, variables, optimistic: false });
+
+        if (!data) throw new Error("Missing refreshed Apollo base");
+        cache.writeQuery({
+          query,
+          variables,
+          data: { ...data, state: { ...data.state, revision: 102 } },
+        });
+        editBoundary = "accepted";
+        sample("returned");
+      });
+      armed = true;
+      await release(aId);
+      await confirming.promise;
+      const expectedWrite = { __typename: "MutationState", id: seed.state.id, paint: "red" };
+
+      assert.deepEqual(
+        replies.filter((r) => r.name === "InstalledConfirmColor").map((r) => r.data),
+        [{ writeAtGate: expectedWrite }],
+      );
+      const remaining = { ...seed.state, shade: "red", revision: -1 };
+
+      {
+        assert.deepEqual(atConfirmation, { cache: remaining, raw: remaining, mounted: remaining });
+        assert.deepEqual(committed(), seed.state);
+        assert.ok(outward.length > 0);
+        assert.ok(outward.some((event) => event.source === "onQueryUpdated"));
+
+        for (const event of outward)
+          assert.deepEqual(
+            { cache: event.cache, raw: event.raw, mounted: event.mounted },
+            { cache: remaining, raw: remaining, mounted: remaining },
+          );
+
+        armed = false;
+        abortB.abort(new DOMException("Discard pending revision", "AbortError"));
+        assert.ok(bJoined);
+        const outcomes = await bJoined;
+
+        assert.deepEqual(
+          outcomes.map((outcome) => outcome.status),
+          ["rejected", "rejected", "rejected", "fulfilled"],
+        );
+        await waitGate(bId, "aborted");
+        assert.deepEqual(display(), { ...seed.state, shade: "red" });
+        assert.deepEqual(raw.value.get()?.data?.state, { ...seed.state, shade: "red" });
+        assert.deepEqual(view.value()?.data?.state, { ...seed.state, shade: "red" });
+        await release(bId);
+        await waitGate(bId, "lateCompletion");
+        assert.deepEqual(display(), { ...seed.state, shade: "red" });
+        assert.deepEqual(raw.value.get()?.data?.state, { ...seed.state, shade: "red" });
+        assert.deepEqual(view.value()?.data?.state, { ...seed.state, shade: "red" });
+      }
+      finish.resolve();
+      await waitGate(variables.gateId, "started", 2);
+      observeRefresh = true;
+      await release(variables.gateId);
+      const outcomes = await aJoined;
+
+      assert.deepEqual(
+        outcomes.map((outcome) => outcome.status),
+        ["fulfilled", "fulfilled", "fulfilled", "fulfilled"],
+      );
+
+      if (edit) {
+        const expected = { ...seed.state, revision: 102 };
+        const refreshed = replies.filter((r) => r.name === "InstalledCurrentColor");
+
+        const response = /** @type {{ state?: { revision: number } } | null | undefined} */ (
+          refreshed.at(-1)?.data
+        );
+
+        assert.equal(response?.state?.revision, 2);
+        assert.equal(edited, true);
+        assert.deepEqual(samples.find((s) => s.source === "refresh")?.revisions, [2, 2, 2]);
+        assert.ok(samples.some((s) => s.source === "store"));
+        assert.ok(samples.some((s) => s.source === "returned" && s.boundary === "accepted"));
+
+        for (const item of samples.slice(samples.findIndex((s) => s.source === "refresh") + 1)) {
+          if (item.boundary === "editing") continue;
+          assert.equal(item.boundary, "accepted");
+          assert.deepEqual(item.revisions, [102, 102, 102]);
+        }
+
+        assert.deepEqual(committed(), expected);
+        assert.deepEqual(raw.value.get()?.data?.state, expected);
+        assert.deepEqual(view.value()?.data?.state, expected);
+        assert.deepEqual((await view.ready)?.data?.state, expected);
+        assert.deepEqual(cache.readQuery({ query, variables, optimistic: false })?.state, expected);
+        observeRefresh = false;
+
+        // Apollo may deliver a queued payload after the current reads have advanced.
+        for (const { phase, current } of watchNotifications) {
+          if (phase === "confirmation" || phase === "editing") continue;
+
+          if (phase === "before") {
+            assert.ok(
+              current.every((revision) => revision === seed.state.revision) ||
+                current.every((revision) => revision === 2),
+            );
+          } else {
+            /** @type {number} */
+            const revision = phase === "awaiting" ? seed.state.revision : 102;
+
+            assert.deepEqual(current, [revision, revision, revision]);
+          }
+        }
+
+        for (const { boundary, revisions } of mountedSamples) {
+          if (boundary === "editing") continue;
+
+          if (boundary === "before") {
+            assert.ok(
+              revisions.every((revision) => revision === seed.state.revision) ||
+                revisions.every((revision) => revision === 2),
+            );
+          } else {
+            /** @type {number} */
+            const expectedRevision = boundary === "awaiting" ? seed.state.revision : 102;
+
+            assert.deepEqual(revisions, [expectedRevision, expectedRevision, expectedRevision]);
+          }
+        }
+      } else {
+        assert.deepEqual(
+          display(),
+          cache.readQuery({ query, variables, optimistic: false })?.state,
+        );
+        assert.deepEqual(raw.value.get()?.data?.state, display());
+        assert.deepEqual(view.value()?.data?.state, display());
+        assert.ok(
+          rawNotifications.every((value) => value?.shade !== "blue" || value.revision === -1),
+        );
+      }
+
+      observed = edit
+        ? { serverRevision: 2, latestRevision: 102, synchronous: true }
+        : { firstCallbackAgrees: true, siblingRetired: true, lateResultIgnored: true };
+    } catch (cause) {
+      failures.push(cause);
+    } finally {
+      armed = false;
+      abortA.abort();
+      abortB.abort();
+      finish.resolve();
+
+      for (const id of [aId, bId, variables.gateId]) {
+        try {
+          await release(id, true);
+        } catch (cause) {
+          failures.push(cause);
+        }
+      }
+
+      await Promise.all(joins);
+
+      for (const close of [
+        () => stopRaw?.(),
+        () => stopBound?.(),
+        () => stopCache?.(),
+        () => stopOther?.(),
+        () => application?.dispose(),
+        () => graph.retire(),
+        () => client.stop(),
+        () => actualClient.stop(),
+        () => window.happyDOM.close(),
+      ]) {
+        try {
+          await close();
+        } catch (cause) {
+          failures.push(cause);
+        }
+      }
+    }
+
+    if (failures.length === 1) throw failures[0];
+
+    if (failures.length)
+      throw new AggregateError(failures, "Installed synchronous optimism failed");
+
+    assert.ok(observed);
+    return observed;
+  }
+
+  return { paired: await run(false), reentrant: await run(true) };
+}
+
 async function checkNativeOptimismContract() {
   let mutationRequests = 0;
   let predictionCalls = 0;
@@ -2489,6 +3036,7 @@ try {
   const nativeCacheRawContract = await checkNativeCacheContract();
   const borrowedQueryRetirement = await checkBorrowedQueryRetirement();
   const nativeOptimism = await checkNativeOptimismContract();
+  const synchronousOptimism = await checkInstalledSynchronousOptimism();
   const nativeSubscription = await checkNativeSubscriptionContract();
   const incremental = await checkInstalledIncrementalQuery();
 
@@ -2508,6 +3056,7 @@ try {
     nativeCacheRawContract,
     borrowedQueryRetirement,
     nativeOptimism,
+    synchronousOptimism,
     nativeSubscription,
     incremental,
     partial: {
