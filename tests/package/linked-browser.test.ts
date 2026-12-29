@@ -3,8 +3,17 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { chromium, firefox, webkit } from "playwright";
+
+const chromeExecutablePath = process.env.HESPERIA_CHROME_EXECUTABLE_PATH;
+
+if (
+  chromeExecutablePath !== undefined &&
+  (!chromeExecutablePath || !isAbsolute(chromeExecutablePath))
+) {
+  throw new Error("HESPERIA_CHROME_EXECUTABLE_PATH must be an absolute path");
+}
 
 const packageRoot = resolve(import.meta.dir, "../..");
 

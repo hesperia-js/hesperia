@@ -22,11 +22,11 @@ test("generated shell startup waits for installed-head CSS and releases failed s
     const files = new Map(
       built.hosting.assets.map((asset) => [asset.path, built.files.get(asset.path)!]),
     );
-    const host = await createHost(
+    const hostInput =
       "publicFiles" in built
         ? { hosting: built.hosting, files, publicFiles: built.publicFiles }
-        : { hosting: built.hosting, files },
-    );
+        : { hosting: built.hosting, files };
+    const host = await createHost(hostInput);
 
     server = Bun.serve({
       hostname: "127.0.0.1",

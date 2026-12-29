@@ -2,50 +2,81 @@ import type { StandardSchemaV1 } from "@standard-schema/spec";
 
 type RuntimeSchema = StandardSchemaV1<unknown, unknown>;
 
-/** Exact schema identities retained for one native query or operation. @internal */
 export interface ValidationProfile {
   readonly input: RuntimeSchema | undefined;
   readonly output: RuntimeSchema | undefined;
 }
 
-const pairs = new WeakMap<RuntimeSchema, WeakMap<RuntimeSchema, ValidationProfile>>();
-const inputs = new WeakMap<RuntimeSchema, ValidationProfile>();
-const outputs = new WeakMap<RuntimeSchema, ValidationProfile>();
-const empty: ValidationProfile = Object.freeze({ input: undefined, output: undefined });
+const profilesByInputAndOutput = new WeakMap<
+  RuntimeSchema,
+  WeakMap<RuntimeSchema, ValidationProfile>
+>();
+const profilesByInputWithoutOutput = new WeakMap<RuntimeSchema, ValidationProfile>();
+const profilesByOutputWithoutInput = new WeakMap<RuntimeSchema, ValidationProfile>();
+const profileWithoutSchemas: ValidationProfile = Object.freeze({
+  input: undefined,
+  output: undefined,
+});
 
-/** Retain one stable profile identity for the exact schema references. @internal */
+/**
+ * Intern an immutable record for one exact input/output schema-instance pair.
+ *
+ * Schema references use object identity, and absence is part of the pair. The
+ * weak cache does not own schema lifetimes. Each returned record retains the
+ * selected references without executing or freezing them. Its object identity
+ * is local to this module instance and is not a public, portable, or serialized
+ * profile identifier.
+ *
+ * @param input - The selected input schema instance, if any.
+ * @param output - The selected output schema instance, if any.
+ * @returns The immutable pair record for these exact schema references.
+ */
 export function internValidationProfile(
   input: RuntimeSchema | undefined,
   output: RuntimeSchema | undefined,
 ): ValidationProfile {
-  if (input === undefined && output === undefined) return empty;
-
   if (input !== undefined && output !== undefined) {
-    let byOutput = pairs.get(input);
+    let profilesByOutput = profilesByInputAndOutput.get(input);
 
-    if (!byOutput) {
-      byOutput = new WeakMap();
-      pairs.set(input, byOutput);
+    if (profilesByOutput === undefined) {
+      profilesByOutput = new WeakMap();
+      profilesByInputAndOutput.set(input, profilesByOutput);
     }
 
-    const existing = byOutput.get(output);
+    const existing = profilesByOutput.get(output);
 
-    if (existing) return existing;
+    if (existing !== undefined) return existing;
 
     const profile = Object.freeze({ input, output });
 
-    byOutput.set(output, profile);
+    profilesByOutput.set(output, profile);
+
     return profile;
   }
 
-  const schema = input ?? output!;
-  const table = input === undefined ? outputs : inputs;
-  const existing = table.get(schema);
+  if (input !== undefined) {
+    const existing = profilesByInputWithoutOutput.get(input);
 
-  if (existing) return existing;
+    if (existing !== undefined) return existing;
 
-  const profile = Object.freeze({ input, output });
+    const profile = Object.freeze({ input, output: undefined });
 
-  table.set(schema, profile);
-  return profile;
+    profilesByInputWithoutOutput.set(input, profile);
+
+    return profile;
+  }
+
+  if (output !== undefined) {
+    const existing = profilesByOutputWithoutInput.get(output);
+
+    if (existing !== undefined) return existing;
+
+    const profile = Object.freeze({ input: undefined, output });
+
+    profilesByOutputWithoutInput.set(output, profile);
+
+    return profile;
+  }
+
+  return profileWithoutSchemas;
 }

@@ -149,16 +149,6 @@ application removes the installed shell and revokes its component lifetimes.
 Document mounts use the same binding, effect, async-boundary, and application
 data rules as element mounts.
 
-Call `application.dispose()` to revoke the mounted application and remove its
-nodes immediately. Await the returned promise to join cleanup. If a
-`client.cleanup` callback starts asynchronous work, return its native promise
-from the callback so disposal can wait for it. Cleanup failures reject the
-disposal promise with an `AggregateError`.
-
-Use `application.disposeSync()` when the owner should report cleanup failures
-through its error handler. A later `dispose()` still joins the pending cleanup.
-Use `application.settled()` to wait for startup, rendering, and scheduled effects.
-
 Native handles can be passed to browser constructors. For example, `FormData`
 reads the form's current controls when the user submits it:
 
@@ -197,6 +187,52 @@ such as `r={3}` and `viewBox="0 0 10 10"` are supplied as attribute values; the
 browser exposes the corresponding native objects when you read the element.
 CSS in a `style` attribute is a string.
 
+`className` writes the `class` attribute, including on SVG elements. On HTML
+`label` and `output` elements, `htmlFor` writes `for`. `aria-*` attributes retain string values:
+`aria-expanded={false}` produces `aria-expanded="false"`, and `true` produces
+`"true"`. A `null` or `undefined` ARIA value removes the attribute. HTML boolean
+attributes such as `disabled` retain their presence-or-absence behavior.
+
+`textContent` writes the native property. Hesperia applies an element's props
+before appending its authored children, so an initial `textContent="prefix"`
+followed by a child containing `"child"` produces `"prefixchild"`. A later
+reactive `textContent` write replaces the current children. Removing those DOM
+nodes does not by itself destroy their component lifetimes or recreate their
+rendered ranges. Required and optional bindings retain their detachment rules.
+Use the component's normal lifetime to release its resources.
+
+A `<template>` creates a native `HTMLTemplateElement`. Hesperia creates literal
+children in the template's actual content document, including nested templates
+and content created when an async component resumes. Reactive updates keep the
+existing template nodes.
+
+An HTML template can contain a sequence of literal `<tr>` rows separated by
+whitespace. The rows belong directly to that template's `content` fragment.
+For a nested template, read the inner template's `content` to access its
+rows. Mixing those direct rows with other elements is unsupported.
+
+Appending an authored node that already exists to `template.content` uses native
+DOM adoption. The browser moves that same node, and Hesperia keeps its event
+handlers and component lifetime. Native `cloneNode(true)` and
+`document.importNode()` copy the DOM structure, but they do not copy Hesperia event
+handlers, bindings, or component lifetimes. A
+`script[type="application/json"]` inside template content remains JSON data.
+Hesperia does not synthesize script activation; native DOM operations determine
+script behavior.
+
+Bindings in template content use the same lifecycle as bindings elsewhere.
+Required bindings must stay attached while their template is under the rendered
+root. Moving a bound node elsewhere inside that root keeps the binding. Removing
+the node or its containing template follows the normal detachment behavior.
+Optional bindings publish absence and report the existing removal fault.
+
+Server rendering has a representation limit for nonempty `template.textContent`.
+The native property creates ordinary child nodes on the template element, while
+HTML parsing places template children in `template.content`. Hesperia rejects
+this exact nonempty server-render case. Empty and null template content remain
+supported. This is a serialization limit, not a security exclusion. Browser
+operations retain native behavior.
+
 HTML `src` attributes accept a native `Blob` as well as a URL string on any HTML
 element except `script`; executable elements remain string-only. A video `poster`
 accepts the same values. For responsive images, `srcset`
@@ -220,12 +256,64 @@ created browser DOM is outside this JSX policy.
 See the [Embed guide](embed.md) for sandbox permissions, iframe events, Blob
 sources, and sizing behavior.
 
-The compiler accepts a restricted set of HTML compositions. Paragraphs with
-text and phrasing children are supported when the browser parser preserves the
-authored tree, including `<strong>`, `<br />`, and `<img />`. It reports an
-error when it cannot establish the native tree, including direct block content
-inside a paragraph and dynamic MathML
-`annotation-xml` encodings with children whose namespace depends on that encoding.
-These compiler diagnostics also appear in `hesperia check` and the Hesperia editor
-extension, with locations in the authored source, including unsaved editor changes.
-Full HTML parsing support is outside the current compiler profile.
+HTML `title`, `style`, `textarea`, and inert
+`<script type="application/json">` elements accept scalar text and reactive scalar
+expressions. Their text uses the parent element for response resumption, so
+rendering markers do not become part of the text. HTML `title` and `style` belong
+in the document head. An SVG `title` remains an SVG element and follows the
+ordinary foreign-content path.
+
+Textarea children provide its native default text. Editing the control changes
+its live value. A later default-text update follows the browser's dirty-value
+behavior and does not replace a user's live edit. This does not make a separate
+JSX `value` property serializable as an ordinary textarea attribute. Server
+materialization of distinct default and live values remains a current gap.
+
+Rows authored directly inside a table render inside a `tbody`. Adjacent rows
+share that group even when a component, conditional, or keyed list supplies them.
+A component boundary does not create a separate `tbody`. Direct `col` output uses
+the corresponding `colgroup` placement, and explicit row or column groups keep
+their authored positions. Empty output can later produce rows or columns in the
+same logical position. Keyed updates retain compatible component instances and
+their native nodes while the table placement changes.
+
+Server rendering uses the same table placement before serializing HTML. Response
+resumption claims the existing groups, rows, and range markers. It preserves
+native node identity and edits made before the generated entry runs; it does not
+reconstruct the visible table by rerunning its component body. A logical child
+range can span multiple physical groups, so removal and boundary replacement
+cover every segment of that range.
+
+A table child still has to fit its native table context. The compiler diagnoses
+known invalid literal output. When a component or another opaque value supplies
+invalid output, rendering faults before publishing the new table placement.
+Use ordinary elements outside the table for content that the HTML parser would
+move out of that context.
+
+Paragraphs with text and phrasing children preserve their native tree, including
+`<strong>`, `<br />`, and `<img />`. Invalid block content inside a paragraph
+remains a diagnostic.
+
+Literal JSX whitespace follows the normal JSX normalization rules. To preserve
+exact whitespace, use a scalar string expression, such as
+`<textarea>{"\nfirst"}</textarea>`.
+
+Server output must survive HTML parsing with the same text, namespaces, and
+addressable nodes. Raw script and style text cannot use HTML character references
+to escape an embedded closing tag without changing the text. Hesperia reports
+output that cannot make that round trip; it does not silently rewrite the
+authored JSON, CSS, or script. Native DOM methods remain available through native
+element handles.
+
+The table placement and structural-region resumption implementation still needs
+integrated compiler, runtime, and browser qualification, including nested template
+adoption and allocation after claim. These source contracts do not establish
+that qualification.
+
+Current integration gaps include nonempty `template.textContent` serialization,
+script data blocks with types other than static `application/json`, executable
+JSX script behavior, and separate server-rendered control state. Dynamic MathML
+`annotation-xml` encodings also remain unsupported when a child's namespace
+depends on that encoding. These are framework gaps, not additional security
+exclusions. Compiler diagnostics appear in `hesperia check` and the editor with
+authored source locations, including unsaved changes.

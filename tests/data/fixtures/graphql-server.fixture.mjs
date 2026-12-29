@@ -10,7 +10,6 @@ import {
   validate,
   visit,
 } from "graphql";
-
 import { useServer } from "graphql-ws/use/ws";
 import { createYoga } from "graphql-yoga";
 import { WebSocketServer } from "ws";
@@ -39,6 +38,7 @@ let graphqlWsUrl = "";
 function createSession() {
   return {
     state: { revision: 0, writes: [] },
+    failNextState: false,
     resolverCalls: { echo: 0, contextEcho: 0, state: 0, incrementalBoard: 0 },
     incrementalTransport: { started: 0, terminalFrames: 0, finished: 0, closedEarly: 0 },
     gates: new Map(),
@@ -74,6 +74,9 @@ const schema = buildSchema(`
   }
 
   type MutationState {
+    id: ID!
+    related(ids: [ID!]!): [MutationState!]!
+    color: String!
     revision: Int!
     writes: [String!]!
   }
@@ -108,6 +111,7 @@ const schema = buildSchema(`
   type Mutation {
     writeThenFail(value: String!): MutationReceipt
     waitAtGate(id: ID!): String!
+    writeAtGate(id: ID!): MutationState!
   }
 
   type NativeEvent {
@@ -344,10 +348,10 @@ async function* subscriptionEvents(session, subscription, incarnation) {
     notifySubscription(session, subscription, incarnation);
   }
 }
-function gatePhaseReached(gate, phase) {
+function gatePhaseReached(gate, phase, count = 1) {
   switch (phase) {
     case "started":
-      return gate.started > 0;
+      return gate.started >= count;
     case "aborted":
       return gate.aborted > 0;
     case "completed":
@@ -359,8 +363,8 @@ function gatePhaseReached(gate, phase) {
   }
 }
 
-function waitForGate(gate, phase, signal) {
-  if (gatePhaseReached(gate, phase)) return Promise.resolve(gateSnapshot(gate));
+function waitForGate(gate, phase, signal, count = 1) {
+  if (gatePhaseReached(gate, phase, count)) return Promise.resolve(gateSnapshot(gate));
 
   return new Promise((resolve, reject) => {
     const cleanup = () => {
@@ -370,7 +374,7 @@ function waitForGate(gate, phase, signal) {
     };
 
     const check = () => {
-      if (!gatePhaseReached(gate, phase)) return;
+      if (!gatePhaseReached(gate, phase, count)) return;
 
       cleanup();
       resolve(gateSnapshot(gate));
@@ -430,6 +434,11 @@ queryFields.rootFailure.resolve = () => {
 queryFields.state.resolve = (_root, _args, context) => {
   context.session.resolverCalls.state += 1;
 
+  if (context.session.failNextState) {
+    context.session.failNextState = false;
+    throw new Error("fixture state request failure");
+  }
+
   return {
     revision: context.session.state.revision,
     writes: [...context.session.state.writes],
@@ -447,6 +456,10 @@ const gateResolver = async (_root, { id }, context) => {
   if (gate.release) throw new Error(`fixture gate ${id} already has a pending resolver`);
 
   context.fixtureOwnedGates?.add(id);
+
+  const pending = Promise.withResolvers();
+
+  gate.release = pending.resolve;
   gate.started += 1;
   notifyGate(gate);
 
@@ -461,13 +474,16 @@ const gateResolver = async (_root, { id }, context) => {
 
   // Keep the resolver held after client cancellation so a test can observe a late completion.
   try {
-    const value = await new Promise((resolve) => {
-      gate.release = resolve;
-    });
+    const value = await pending.promise;
 
     gate.completed += 1;
+
     if (signal.aborted) gate.lateCompletions += 1;
+
     notifyGate(gate);
+
+    if (value instanceof Error) throw value;
+
     return value;
   } finally {
     signal.removeEventListener("abort", observeAbort);
@@ -498,10 +514,17 @@ incrementalQueryFields.incrementalFailureItems.resolve = () =>
     yield "initial failure item";
     throw new Error("fixture incremental stream failure");
   })();
+
 const incrementalItemFields = incrementalSchema.getType("IncrementalItem").getFields();
 
 incrementalItemFields.details.resolve = (item, _args, context) =>
   item.gateId === undefined ? item.details : gateResolver(item, { id: item.gateId }, context);
+
+const stateFields = schema.getType("MutationState").getFields();
+
+stateFields.id.resolve = (state) => state.id ?? instanceId;
+stateFields.related.resolve = (state, { ids }) => ids.map((id) => ({ ...state, id }));
+stateFields.color.resolve = () => "red";
 
 const mutationFields = schema.getMutationType().getFields();
 
@@ -512,6 +535,16 @@ mutationFields.writeThenFail.resolve = (_root, { value }, context) => {
   return { value };
 };
 mutationFields.waitAtGate.resolve = gateResolver;
+mutationFields.writeAtGate.resolve = async (_root, { id }, context) => {
+  await gateResolver(_root, { id }, context);
+  context.session.state.revision += 1;
+  context.session.state.writes.push(id);
+
+  return {
+    revision: context.session.state.revision,
+    writes: [...context.session.state.writes],
+  };
+};
 
 const receiptFields = schema.getType("MutationReceipt").getFields();
 
@@ -612,7 +645,11 @@ function writeIncrementalPart(response, boundary, value) {
 }
 
 async function handleIncrementalRequest(request, response, url) {
-  if (request.method !== "POST" || url.pathname !== "/graphql-incremental") return false;
+  if (
+    request.method !== "POST" ||
+    !["/graphql-incremental", "/graphql-incremental-truncated"].includes(url.pathname)
+  )
+    return false;
 
   const controller = new AbortController();
   const body = await readJsonRequest(request);
@@ -643,9 +680,8 @@ async function handleIncrementalRequest(request, response, url) {
     finished: Promise.withResolvers(),
   };
   const onResponseClose = () => {
-    if (response.writableFinished) return;
+    if (response.writableEnded) return;
 
-    session.incrementalTransport.closedEarly += 1;
     controller.abort(new DOMException("Fixture response closed", "AbortError"));
     releaseIncrementalGates(operation);
   };
@@ -666,9 +702,14 @@ async function handleIncrementalRequest(request, response, url) {
   }
 
   incrementalRequests.add(operation);
-  session.incrementalTransport.started += 1;
+  const transport = session.incrementalTransport;
+
+  transport.started += 1;
   response.once("finish", () => {
-    session.incrementalTransport.finished += 1;
+    transport.finished += 1;
+  });
+  response.once("close", () => {
+    if (!response.writableFinished) transport.closedEarly += 1;
   });
   response.once("close", onResponseClose);
 
@@ -706,6 +747,43 @@ async function handleIncrementalRequest(request, response, url) {
       withIncrementalFixtureExtension(result.initialResult, "initial"),
     );
 
+    if (url.pathname === "/graphql-incremental-truncated") {
+      let gate = session.gates.get("incremental-streamed-details");
+
+      if (!gate) {
+        gate = createGate("incremental-streamed-details");
+        session.gates.set(gate.id, gate);
+      }
+
+      const advanceToGate = (async () => {
+        while (!gatePhaseReached(gate, "started")) {
+          const next = await result.subsequentResults.next();
+
+          if (next.done) return false;
+        }
+
+        return true;
+      })();
+      const gateStarted = await Promise.race([
+        advanceToGate,
+        waitForGate(gate, "started", controller.signal).then(() => true),
+      ]);
+
+      if (!gateStarted)
+        throw new Error(
+          "Incremental execution completed before the streamed resolver gate started",
+        );
+
+      response.end(`--${boundary}--\r\n`);
+      controller.abort(
+        new DOMException("Fixture ended before incremental completion", "AbortError"),
+      );
+      releaseIncrementalGates(operation);
+      await advanceToGate.catch(() => undefined);
+
+      return true;
+    }
+
     while (true) {
       const next = await result.subsequentResults.next();
 
@@ -717,7 +795,7 @@ async function handleIncrementalRequest(request, response, url) {
         boundary,
         withIncrementalFixtureExtension(next.value, "subsequent"),
       );
-      if (next.value.hasNext === false) session.incrementalTransport.terminalFrames += 1;
+      if (next.value.hasNext === false) transport.terminalFrames += 1;
     }
 
     if (!response.destroyed && !response.writableEnded) response.end(`--${boundary}--\r\n`);
@@ -727,6 +805,7 @@ async function handleIncrementalRequest(request, response, url) {
     if (!response.writableEnded && !controller.signal.aborted)
       controller.abort(new DOMException("Fixture incremental request finished", "AbortError"));
 
+    response.removeListener("close", onResponseClose);
     releaseIncrementalGates(operation);
 
     try {
@@ -771,6 +850,13 @@ async function handleControlRequest(request, response, url) {
     return true;
   }
 
+  if (request.method === "POST" && url.pathname === "/__fixture/fail-next-state") {
+    session.failNextState = true;
+    sendJson(response, 200, { armed: true, instanceId });
+
+    return true;
+  }
+
   if (request.method === "POST" && url.pathname === "/__fixture/reset") {
     if ([...session.gates.values()].some((gate) => gate.release)) {
       sendJson(response, 409, { error: "cannot reset while a resolver gate is pending" });
@@ -783,6 +869,7 @@ async function handleControlRequest(request, response, url) {
     session.resolverCalls.echo = 0;
     session.resolverCalls.contextEcho = 0;
     session.resolverCalls.state = 0;
+    session.failNextState = false;
     session.resolverCalls.incrementalBoard = 0;
     session.incrementalTransport = { started: 0, terminalFrames: 0, finished: 0, closedEarly: 0 };
     session.gates.clear();
@@ -816,7 +903,11 @@ async function handleControlRequest(request, response, url) {
     });
 
     try {
-      sendJson(response, 200, await waitForGate(gate, phase, controller.signal));
+      const count = Number(url.searchParams.get("count") ?? "1");
+
+      if (!Number.isSafeInteger(count) || count < 1) throw new Error("Invalid gate count");
+
+      sendJson(response, 200, await waitForGate(gate, phase, controller.signal, count));
     } catch (error) {
       if (!response.destroyed)
         sendJson(response, 408, { error: error instanceof Error ? error.message : String(error) });
@@ -1027,7 +1118,12 @@ async function handleControlRequest(request, response, url) {
   if (request.method === "POST" && url.pathname === "/__fixture/release") {
     const id = readGateId(url);
 
-    if (!resolveGate(session.gates, id, `released:${id}`)) {
+    const value =
+      url.searchParams.get("outcome") === "fail"
+        ? new Error("fixture released query failure")
+        : `released:${id}`;
+
+    if (!resolveGate(session.gates, id, value)) {
       sendJson(response, 409, { error: `gate ${id || "<empty>"} is not pending` });
 
       return true;

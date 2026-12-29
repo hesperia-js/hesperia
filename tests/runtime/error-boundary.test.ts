@@ -33,8 +33,30 @@ test("body and cleanup failures create at most one local error view and forward 
   const target = container();
   const bodyFailure = new Error("body failed");
   const cleanupFailure = new Error("cleanup failed");
+  const observationFailure = new Error("cleanup observation failed");
   const unhandled: unknown[] = [];
   const events: string[] = [];
+  let finishCleanup!: (reason: unknown) => void;
+  let cleanupStarted!: () => void;
+  let releaseUnobservedCleanup!: () => void;
+  let unobservedCleanupStarted!: () => void;
+  let unobservedCleanupFinished!: () => void;
+  let errorEffectStarted!: () => void;
+  const cleanupRunning = new Promise<void>((resolve) => {
+    cleanupStarted = resolve;
+  });
+  const unobservedCleanupRunning = new Promise<void>((resolve) => {
+    unobservedCleanupStarted = resolve;
+  });
+  const unobservedCleanupFinishedPromise = new Promise<void>((resolve) => {
+    unobservedCleanupFinished = resolve;
+  });
+  const unobservedCleanupGate = new Promise<void>((resolve) => {
+    releaseUnobservedCleanup = resolve;
+  });
+  const errorEffectInstalled = new Promise<void>((resolve) => {
+    errorEffectStarted = resolve;
+  });
   const App = defineComponent((owner) =>
     errorBoundary(
       owner,
@@ -46,13 +68,36 @@ test("body and cleanup failures create at most one local error view and forward 
 
         createClient(viewOwner).effect(() => {
           events.push(`error effect:${node.isConnected}`);
+          errorEffectStarted();
         });
 
         return node;
       },
       (contentOwner) => {
         createClient(contentOwner).cleanup(() => {
-          throw cleanupFailure;
+          events.push("unobserved cleanup");
+          unobservedCleanupStarted();
+          const cleanup = (async () => {
+            await unobservedCleanupGate;
+            unobservedCleanupFinished();
+          })();
+
+          Object.defineProperty(cleanup, "constructor", {
+            get() {
+              throw observationFailure;
+            },
+          });
+
+          return cleanup;
+        });
+
+        createClient(contentOwner).cleanup(() => {
+          events.push("content cleanup");
+          cleanupStarted();
+
+          return new Promise<void>((_resolve, reject) => {
+            finishCleanup = reject;
+          });
         });
 
         throw bodyFailure;
@@ -61,17 +106,44 @@ test("body and cleanup failures create at most one local error view and forward 
   );
   const app = mount(target, App, {}, { onError: (error) => unhandled.push(error) });
 
+  await cleanupRunning;
+  await unobservedCleanupRunning;
+
+  expect(events).toStrictEqual(["content cleanup", "unobserved cleanup"]);
+
+  expect(target.querySelector("span")).toBeNull();
+
+  releaseUnobservedCleanup();
+  await unobservedCleanupFinishedPromise;
+
+  expect(target.querySelector("span")).toBeNull();
+
+  finishCleanup(cleanupFailure);
+
+  await errorEffectInstalled;
   await app.settled();
 
-  expect(events).toStrictEqual(["error body", "error effect:true"]);
+  expect(events).toStrictEqual([
+    "content cleanup",
+    "unobserved cleanup",
+    "error body",
+    "error effect:true",
+  ]);
 
   expect(target.textContent).toBe(String(bodyFailure));
 
-  expect(unhandled).toHaveLength(1);
+  expect(unhandled).toHaveLength(2);
 
   expect(unhandled[0]).toBeInstanceOf(AggregateError);
+  expect((unhandled[0] as AggregateError).errors).toHaveLength(1);
+  expect((unhandled[0] as AggregateError).errors[0]).toMatchObject({
+    kind: "cleanup-observation",
+    incomplete: true,
+    cause: observationFailure,
+  });
 
-  expect((unhandled[0] as AggregateError).errors).toStrictEqual([cleanupFailure]);
+  expect(unhandled[1]).toBeInstanceOf(AggregateError);
+  expect((unhandled[1] as AggregateError).errors).toStrictEqual([cleanupFailure]);
 
   app.dispose();
 });
@@ -144,6 +216,15 @@ test("a body fault cleans its partial content before constructing the error view
   const failure = new Error("body failed");
   const events: string[] = [];
   let readError!: () => unknown;
+  let finishCleanup!: () => void;
+  let cleanupStarted!: () => void;
+  let errorEffectStarted!: () => void;
+  const cleanupRunning = new Promise<void>((resolve) => {
+    cleanupStarted = resolve;
+  });
+  const errorEffectInstalled = new Promise<void>((resolve) => {
+    errorEffectStarted = resolve;
+  });
   const App = defineComponent((owner) =>
     errorBoundary(
       owner,
@@ -155,12 +236,20 @@ test("a body fault cleans its partial content before constructing the error view
 
         createClient(viewOwner).effect(() => {
           events.push(`error effect:${target.textContent}`);
+          errorEffectStarted();
         });
 
         return element(viewOwner, "p", {}, [text(viewOwner, () => (error() as Error).message)]);
       },
       (contentOwner) => {
-        createClient(contentOwner).cleanup(() => events.push("content cleanup"));
+        createClient(contentOwner).cleanup(() => {
+          events.push("content cleanup");
+          cleanupStarted();
+
+          return new Promise<void>((resolve) => {
+            finishCleanup = resolve;
+          });
+        });
 
         createClient(contentOwner).effect(() => {
           events.push("forbidden content effect");
@@ -174,6 +263,15 @@ test("a body fault cleans its partial content before constructing the error view
   );
   const app = mount(target, App, {});
 
+  await cleanupRunning;
+
+  expect(events).toStrictEqual(["content cleanup"]);
+
+  expect(target.querySelector("p")).toBeNull();
+
+  finishCleanup();
+
+  await errorEffectInstalled;
   await app.settled();
 
   expect(events).toStrictEqual(["content cleanup", "error body", "error effect:body failed"]);

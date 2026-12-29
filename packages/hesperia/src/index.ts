@@ -15,15 +15,17 @@ export { createDataApplication, createDataSecurityPartition } from "./data/envir
 export type {
   DataApplication,
   DataBindingBootstrap,
+  DataBindingForRequestResult,
   DataBindingRootControl,
   DataSecurity,
   DataSecurityPartition,
+  StaticCacheAssociation,
+  StaticCacheScope,
 } from "./data/environment.ts";
-export type { Page } from "./runtime/page.ts";
+export type { Page, StaticPage } from "./runtime/page.ts";
 export { RenderFault } from "./runtime/owner.ts";
 export { AsyncBoundary } from "./runtime/async.ts";
 export type { AsyncBoundaryProps } from "./runtime/async.ts";
-
 export type {
   ChannelCarrier,
   ChannelDeclaration,

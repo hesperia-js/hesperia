@@ -1,0 +1,520 @@
+import { readFile, writeFile } from "node:fs/promises";
+import { readFileSync, watch, writeFileSync } from "node:fs";
+import { isAbsolute, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { inspect } from "node:util";
+
+interface CreatorCommandResult {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+interface CreatorAdapter {
+  runCreatorCli(input: {
+    readonly cwd: string;
+    readonly execPath: string;
+    readonly entryPath: string;
+    readonly args: readonly string[];
+    readonly preload?: string;
+    readonly env: Record<string, string | undefined>;
+    readonly stdin?: "inherit";
+  }): Promise<CreatorCommandResult>;
+}
+
+interface CreatorConptyConfig {
+  readonly cwd: string;
+  readonly entryPath: string;
+  readonly args: readonly string[];
+  readonly preload?: string;
+  readonly adapterPath?: string;
+  readonly receiptPath: string;
+}
+
+interface CreatorConptyReceipt {
+  readonly wrapperPid: number;
+  readonly wrapperSignals: number;
+  readonly result?: CreatorCommandResult;
+  readonly failure?: string;
+}
+
+export interface CreatorConptyTransport {
+  readonly etxAttempted: boolean;
+  readonly etxWriteBytes?: number;
+  readonly etxWriteError?: string;
+  readonly readyWatchError?: string;
+  readonly readyWatchTimedOut: boolean;
+  readonly wrapperPid: number;
+  readonly wrapperSignals: number;
+  readonly wrapperExitCode: number;
+  readonly terminalExitCode: number;
+  readonly terminalExitSignal: string | null;
+  readonly terminalClosed: boolean;
+  readonly terminalHandleClosed: boolean;
+  readonly terminalOutput: string;
+  readonly terminalCloseError?: string;
+}
+
+export interface CreatorConptyResult extends CreatorCommandResult {
+  readonly transport: CreatorConptyTransport;
+}
+
+function errorText(error: unknown): string {
+  try {
+    return error instanceof Error ? error.message : String(error);
+  } catch {
+    return "An unprintable Creator wrapper error occurred.";
+  }
+}
+
+function serializeCause(error: unknown): string {
+  try {
+    return inspect(error, {
+      depth: null,
+      colors: false,
+      customInspect: false,
+      maxArrayLength: null,
+      maxStringLength: null,
+    });
+  } catch {
+    return errorText(error);
+  }
+}
+
+interface CapturedStream {
+  readonly text: string;
+  readonly eof: boolean;
+  readonly readerReleased: boolean;
+}
+
+async function readCapturedStream(stream: ReadableStream<Uint8Array>): Promise<CapturedStream> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let eof = false;
+  let readFailed = false;
+  let readFailure: unknown;
+  let releaseFailed = false;
+  let releaseFailure: unknown;
+
+  try {
+    for (;;) {
+      const next = await reader.read();
+
+      if (next.done) {
+        eof = true;
+        break;
+      }
+
+      chunks.push(next.value);
+    }
+  } catch (error) {
+    readFailed = true;
+    readFailure = error;
+  }
+
+  try {
+    reader.releaseLock();
+  } catch (error) {
+    releaseFailed = true;
+    releaseFailure = error;
+  }
+
+  if (readFailed || releaseFailed) {
+    const failures: unknown[] = [];
+
+    if (readFailed) failures.push(readFailure);
+
+    if (releaseFailed) failures.push(releaseFailure);
+
+    throw new AggregateError(
+      failures,
+      "Creator output reader failed while reading or releasing its lock.",
+    );
+  }
+
+  const bytes = new Uint8Array(chunks.reduce((size, chunk) => size + chunk.byteLength, 0));
+  let offset = 0;
+
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  return { text: new TextDecoder().decode(bytes), eof, readerReleased: true };
+}
+
+async function runCreatorDirectly(
+  config: CreatorConptyConfig,
+  env: Record<string, string | undefined>,
+): Promise<CreatorCommandResult> {
+  if (!isAbsolute(config.entryPath)) {
+    throw new Error("Creator wrapper requires an absolute CLI entry path.");
+  }
+
+  const command = [process.execPath];
+
+  if (config.preload) command.push("--preload", config.preload);
+
+  command.push(config.entryPath, ...config.args);
+
+  const child = Bun.spawn(command, {
+    cwd: config.cwd,
+    env,
+    stdin: "inherit",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const stdoutTask = readCapturedStream(child.stdout);
+  const stderrTask = readCapturedStream(child.stderr);
+  const settled = await Promise.allSettled([child.exited, stdoutTask, stderrTask]);
+  const [exit, stdout, stderr] = settled;
+
+  if (exit.status === "rejected" || stdout.status === "rejected" || stderr.status === "rejected") {
+    const failures = settled
+      .filter((result) => result.status === "rejected")
+      .map((result) => result.reason);
+
+    throw new AggregateError(
+      failures,
+      "Creator child exit and both output readers did not settle.",
+    );
+  }
+
+  if (
+    !stdout.value.eof ||
+    !stdout.value.readerReleased ||
+    !stderr.value.eof ||
+    !stderr.value.readerReleased
+  ) {
+    throw new Error("Creator output readers did not reach EOF and release their locks.");
+  }
+
+  if (child.signalCode !== null) {
+    throw new Error(
+      `Creator CLI child was terminated by signal ${child.signalCode}; natural exit code was ${exit.value}`,
+    );
+  }
+
+  return {
+    exitCode: exit.value,
+    stdout: stdout.value.text,
+    stderr: stderr.value.text,
+  };
+}
+
+async function runCreatorWrapper(configPath: string): Promise<void> {
+  const config = JSON.parse(await readFile(configPath, "utf8")) as CreatorConptyConfig;
+  let wrapperSignals = 0;
+  const onInterrupt = () => {
+    wrapperSignals += 1;
+  };
+
+  process.on("SIGINT", onInterrupt);
+  let result: CreatorCommandResult | undefined;
+  let failure: string | undefined;
+
+  const env = { ...process.env };
+
+  delete env.HESPERIA_CREATOR_CONPTY_BUN_OPTIONS;
+  delete env.HESPERIA_CREATOR_CONPTY_NODE_OPTIONS;
+
+  if (process.env.HESPERIA_CREATOR_CONPTY_BUN_OPTIONS !== undefined) {
+    env.BUN_OPTIONS = process.env.HESPERIA_CREATOR_CONPTY_BUN_OPTIONS;
+  }
+
+  if (process.env.HESPERIA_CREATOR_CONPTY_NODE_OPTIONS !== undefined) {
+    env.NODE_OPTIONS = process.env.HESPERIA_CREATOR_CONPTY_NODE_OPTIONS;
+  }
+
+  try {
+    if (config.adapterPath) {
+      const adapter = (await import(pathToFileURL(config.adapterPath).href)) as CreatorAdapter;
+
+      result = await adapter.runCreatorCli({
+        cwd: config.cwd,
+        execPath: process.execPath,
+        entryPath: config.entryPath,
+        args: config.args,
+        ...(config.preload === undefined ? {} : { preload: config.preload }),
+        env,
+        stdin: "inherit",
+      });
+    } else {
+      result = await runCreatorDirectly(config, env);
+    }
+  } catch (error) {
+    failure = serializeCause(error);
+  }
+
+  process.removeListener("SIGINT", onInterrupt);
+
+  if (result === undefined && failure === undefined) {
+    failure = "Creator wrapper completed without an original CLI result.";
+  }
+
+  const receipt: CreatorConptyReceipt = {
+    wrapperPid: process.pid,
+    wrapperSignals,
+    ...(result === undefined ? { failure } : { result }),
+  };
+
+  writeFileSync(config.receiptPath, `${JSON.stringify(receipt)}\n`, { flag: "wx" });
+
+  if (failure !== undefined) {
+    process.stderr.write(failure + "\n");
+    process.exitCode = 1;
+  } else {
+    process.stdout.write("CREATOR_CONPTY_WRAPPER_FINISHED\n");
+  }
+}
+
+export async function runCreatorWithConpty(input: {
+  readonly cwd: string;
+  readonly entryPath: string;
+  readonly args: readonly string[];
+  readonly preload?: string;
+  readonly env: Record<string, string | undefined>;
+  readonly readyPath: string;
+}): Promise<CreatorConptyResult> {
+  const configPath = resolve(input.cwd, "creator-conpty-config.json");
+  const receiptPath = resolve(input.cwd, "creator-conpty-receipt.json");
+  const adapterPath = input.env.HESPERIA_CREATOR_CLI_CAPTURE_ADAPTER || undefined;
+  const bunOptions = input.env.BUN_OPTIONS;
+  const nodeOptions = input.env.NODE_OPTIONS;
+  const wrapperEnv: Record<string, string | undefined> = { ...input.env };
+
+  delete wrapperEnv.BUN_OPTIONS;
+  delete wrapperEnv.NODE_OPTIONS;
+  delete wrapperEnv.HESPERIA_CREATOR_CONPTY_BUN_OPTIONS;
+  delete wrapperEnv.HESPERIA_CREATOR_CONPTY_NODE_OPTIONS;
+
+  if (bunOptions !== undefined) wrapperEnv.HESPERIA_CREATOR_CONPTY_BUN_OPTIONS = bunOptions;
+  if (nodeOptions !== undefined) wrapperEnv.HESPERIA_CREATOR_CONPTY_NODE_OPTIONS = nodeOptions;
+
+  const config: CreatorConptyConfig = {
+    cwd: input.cwd,
+    entryPath: input.entryPath,
+    args: input.args,
+    ...(input.preload === undefined ? {} : { preload: input.preload }),
+    ...(adapterPath === undefined ? {} : { adapterPath: resolve(adapterPath) }),
+    receiptPath,
+  };
+
+  await writeFile(configPath, `${JSON.stringify(config)}\n`, { flag: "wx" });
+
+  let etxAttempted = false;
+  let etxWriteBytes: number | undefined;
+  let etxWriteError: string | undefined;
+  let etxWriteCause: unknown;
+  let readyWatchError: string | undefined;
+  let readyWatchCause: unknown;
+  let readyWatchTimedOut = false;
+  let terminalClosed = false;
+  let terminalOutput = "";
+  let wrapperTerminal: Bun.Terminal | undefined;
+  let readyDeadline: ReturnType<typeof setTimeout>;
+  const terminalDecoder = new TextDecoder();
+  let resolveTerminal!: (value: { code: number; signal: string | null }) => void;
+  const terminalDone = new Promise<{ code: number; signal: string | null }>((resolveDone) => {
+    resolveTerminal = resolveDone;
+  });
+  const signalCreator = () => {
+    if (etxAttempted) return;
+
+    if (wrapperTerminal === undefined) return;
+
+    try {
+      if (readFileSync(input.readyPath, "utf8") !== "ready") return;
+    } catch {
+      return;
+    }
+
+    etxAttempted = true;
+    watcher.close();
+    clearTimeout(readyDeadline);
+
+    try {
+      etxWriteBytes = wrapperTerminal.write(Uint8Array.of(0x03));
+    } catch (error) {
+      etxWriteCause = error;
+      etxWriteError = errorText(error);
+    }
+  };
+  const watcher = watch(input.cwd, signalCreator);
+
+  watcher.on("error", (error) => {
+    readyWatchCause = error;
+    readyWatchError = errorText(error);
+    watcher.close();
+  });
+  readyDeadline = setTimeout(() => {
+    readyWatchTimedOut = true;
+    watcher.close();
+  }, 12_000);
+  readyDeadline.unref();
+
+  const helperPath = fileURLToPath(import.meta.url);
+  let wrapperProcess: Bun.Subprocess<"ignore", "pipe", "inherit">;
+
+  try {
+    wrapperProcess = Bun.spawn(
+      [process.execPath, "--no-env-file", "--no-install", helperPath, "wrapper", configPath],
+      {
+        cwd: input.cwd,
+        env: wrapperEnv,
+        terminal: {
+          cols: 100,
+          rows: 30,
+          data(_terminal, bytes) {
+            terminalOutput = (
+              terminalOutput + terminalDecoder.decode(bytes, { stream: true })
+            ).slice(-65_536);
+          },
+          exit(_terminal, code, signal) {
+            terminalOutput = (terminalOutput + terminalDecoder.decode()).slice(-65_536);
+            terminalClosed = true;
+            resolveTerminal({ code, signal });
+          },
+        },
+      },
+    );
+  } catch (error) {
+    clearTimeout(readyDeadline);
+    watcher.close();
+
+    throw error;
+  }
+
+  wrapperTerminal = wrapperProcess.terminal;
+  signalCreator();
+  const [wrapperExit, terminalExit] = await Promise.allSettled([
+    wrapperProcess.exited,
+    terminalDone,
+  ]);
+
+  clearTimeout(readyDeadline);
+  watcher.close();
+
+  let terminalCloseError: string | undefined;
+  let terminalCloseCause: unknown;
+
+  try {
+    if (wrapperProcess.terminal && !wrapperProcess.terminal.closed) {
+      wrapperProcess.terminal.close();
+    }
+  } catch (error) {
+    terminalCloseCause = error;
+    terminalCloseError = errorText(error);
+  }
+
+  const terminalHandleClosed = wrapperProcess.terminal?.closed ?? false;
+  let receipt: CreatorConptyReceipt | undefined;
+  let receiptError: unknown;
+
+  try {
+    receipt = JSON.parse(await readFile(receiptPath, "utf8")) as CreatorConptyReceipt;
+  } catch (error) {
+    receiptError = error;
+  }
+
+  const transport = {
+    etxAttempted,
+    ...(etxWriteBytes === undefined ? {} : { etxWriteBytes }),
+    ...(etxWriteError === undefined ? {} : { etxWriteError }),
+    ...(readyWatchError === undefined ? {} : { readyWatchError }),
+    readyWatchTimedOut,
+    wrapperPid: receipt?.wrapperPid ?? wrapperProcess.pid,
+    wrapperSignals: receipt?.wrapperSignals ?? 0,
+    wrapperExitCode: wrapperExit.status === "fulfilled" ? wrapperExit.value : Number.NaN,
+    terminalExitCode: terminalExit.status === "fulfilled" ? terminalExit.value.code : Number.NaN,
+    terminalExitSignal: terminalExit.status === "fulfilled" ? terminalExit.value.signal : null,
+    terminalClosed,
+    terminalHandleClosed,
+    terminalOutput,
+    ...(terminalCloseError === undefined ? {} : { terminalCloseError }),
+  };
+  const transportFailures: unknown[] = [];
+
+  if (etxWriteError !== undefined) transportFailures.push(etxWriteCause);
+  if (readyWatchError !== undefined) transportFailures.push(readyWatchCause);
+  if (terminalCloseError !== undefined) transportFailures.push(terminalCloseCause);
+
+  if (wrapperExit.status === "rejected") {
+    transportFailures.push(wrapperExit.reason);
+  } else if (wrapperExit.value !== 0) {
+    transportFailures.push(new Error(`Creator ConPTY wrapper exited with ${wrapperExit.value}.`));
+  }
+
+  if (terminalExit.status === "rejected") {
+    transportFailures.push(terminalExit.reason);
+  } else if (terminalExit.value.code !== 0 || terminalExit.value.signal !== null) {
+    transportFailures.push(
+      new Error(
+        `Creator ConPTY terminal closed with code ${terminalExit.value.code} and signal ${String(terminalExit.value.signal)}.`,
+      ),
+    );
+  }
+
+  if (!terminalClosed || !terminalHandleClosed || terminalCloseError !== undefined) {
+    transportFailures.push(
+      new Error("Creator ConPTY terminal callback or handle did not close cleanly."),
+    );
+  }
+
+  if (receiptError !== undefined) transportFailures.push(receiptError);
+
+  if (receipt?.failure !== undefined) {
+    transportFailures.push(new Error(`Creator ConPTY wrapper failed: ${receipt.failure}`));
+  }
+
+  if (receipt === undefined || receipt.result === undefined) {
+    transportFailures.push(
+      new Error("Creator ConPTY wrapper exited without the original CLI result."),
+    );
+  }
+
+  if (receipt !== undefined && receipt.wrapperPid !== wrapperProcess.pid) {
+    transportFailures.push(
+      new Error("Creator ConPTY receipt did not identify its original wrapper process."),
+    );
+  }
+
+  if (!etxAttempted || etxWriteBytes !== 1 || etxWriteError !== undefined) {
+    transportFailures.push(new Error("Creator ConPTY did not accept one controller ETX byte."));
+  }
+
+  if (readyWatchError !== undefined || readyWatchTimedOut) {
+    transportFailures.push(
+      new Error("Creator ConPTY ready-file observation did not complete cleanly."),
+    );
+  }
+
+  if ((receipt?.wrapperSignals ?? 0) < 1) {
+    transportFailures.push(new Error("Creator ConPTY wrapper did not observe Ctrl+C."));
+  }
+
+  if (transportFailures.length > 0) {
+    throw new Error(
+      `Creator ConPTY transport did not settle cleanly: ${JSON.stringify(transport)}`,
+      { cause: new AggregateError(transportFailures, "Creator ConPTY transport evidence failed.") },
+    );
+  }
+
+  if (receipt?.result === undefined) {
+    throw new Error(
+      `Creator ConPTY result is missing after transport settlement: ${JSON.stringify(transport)}`,
+    );
+  }
+
+  return { ...receipt.result, transport };
+}
+
+const helperPath = fileURLToPath(import.meta.url);
+
+if (process.argv[1] && resolve(process.argv[1]) === helperPath && process.argv[2] === "wrapper") {
+  const configPath = process.argv[3];
+
+  if (!configPath) throw new Error("Creator ConPTY wrapper configuration path is missing.");
+
+  await runCreatorWrapper(configPath);
+}

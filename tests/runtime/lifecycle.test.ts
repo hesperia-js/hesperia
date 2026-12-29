@@ -8,6 +8,21 @@ import {
 } from "../../packages/hesperia/src/index.ts";
 import { createClient, type State } from "../../packages/hesperia/src/client.ts";
 import { bootstrapDataBindingRoot } from "../../packages/hesperia/src/data/environment.ts";
+import { invokeDevelopmentOwnerFunction } from "../../packages/hesperia/src/runtime/components.ts";
+import {
+  createDevelopmentControlSession,
+  endDevelopmentControlSession,
+} from "../../packages/hesperia/src/runtime/development-control.ts";
+import {
+  beginDevelopmentMemberAcquisition,
+  completeDevelopmentSynchronousWork,
+  createDevelopmentRetentionRoot,
+  failDevelopmentSynchronousWork,
+  isDevelopmentOwnerSourceSuppressed,
+  recordDevelopmentRootMounted,
+  type DevelopmentMemberRetention,
+  type DevelopmentRetentionRoot,
+} from "../../packages/hesperia/src/runtime/development-retention.ts";
 import {
   child,
   component,
@@ -19,6 +34,11 @@ import {
   text,
 } from "../../packages/hesperia/src/runtime/dom.ts";
 import {
+  createOwnerStagingFactory,
+  installTemplateCreationDocument,
+  readOwnerCleanupDisposition,
+  registerOwnerDisposalPromiseAlias,
+  registerDevelopmentRootOwner,
   registerOwnerResourceLifecycle,
   type Owner,
 } from "../../packages/hesperia/src/runtime/owner.ts";
@@ -38,13 +58,14 @@ function container(): Element {
 }
 
 describe("browser component lifetimes", () => {
-  test("stops remaining commit callbacks after a component is disposed", () => {
+  test("stops remaining commit callbacks after a component is disposed", async () => {
     const target = container();
     const calls: string[] = [];
+    let retiring: Promise<void> | undefined;
     const Child = defineComponent((owner) => {
       owner.onCommit(() => {
         calls.push("dispose");
-        owner.dispose();
+        retiring = owner.dispose();
       });
 
       owner.onCommit(() => calls.push("late"));
@@ -57,8 +78,9 @@ describe("browser component lifetimes", () => {
     try {
       expect(calls).toStrictEqual(["dispose"]);
       expect(target.querySelector("span")).toBeNull();
+      await retiring;
     } finally {
-      app.dispose();
+      await app.dispose();
     }
   });
 
@@ -106,6 +128,101 @@ describe("browser component lifetimes", () => {
       expect(resumed).toStrictEqual(["first", "second", "second"]);
     } finally {
       app.dispose();
+    }
+  });
+
+  test("a staged descendant retains its template document through owner reparent", async () => {
+    const target = container();
+    const destinationTarget = container();
+    const destinationDocument = destinationTarget.ownerDocument;
+    let root!: Owner;
+    const App = defineComponent((owner) => {
+      root = owner;
+
+      return null;
+    });
+    const app = mount(target, App, {});
+    let disposal: Promise<void> | undefined;
+
+    try {
+      const stage = createOwnerStagingFactory(root);
+      const sourceOwner = stage(root, "staged-template-source");
+      const retainedOwner = stage(sourceOwner, "retained-template-descendant");
+      const sourceTemplate = element(sourceOwner, "template") as HTMLTemplateElement;
+      const destinationOwner = stage(root, "different-template-destination");
+      const destinationTemplate = destinationDocument.createElement("template");
+
+      target.appendChild(sourceTemplate);
+      destinationTarget.appendChild(destinationTemplate);
+
+      installTemplateCreationDocument(sourceOwner, sourceTemplate);
+      installTemplateCreationDocument(destinationOwner, destinationTemplate);
+
+      const sourceContent = sourceTemplate.content;
+      const destinationContent = destinationTemplate.content;
+
+      expect(sourceOwner.state).toBe("building");
+      expect(retainedOwner.state).toBe("building");
+      expect(destinationOwner.state).toBe("building");
+      expect(sourceOwner.context).toBe(root.context);
+      expect(retainedOwner.context).toBe(root.context);
+      expect(destinationOwner.context).toBe(root.context);
+
+      sourceOwner.commit();
+      destinationOwner.commit();
+
+      expect(sourceOwner.state).toBe("mounted");
+      expect(retainedOwner.state).toBe("mounted");
+      expect(destinationOwner.state).toBe("mounted");
+      expect(sourceOwner.children).toContain(retainedOwner);
+      expect(retainedOwner.parent).toBe(sourceOwner);
+      expect(sourceContent.ownerDocument).not.toBe(destinationContent.ownerDocument);
+
+      retainedOwner.suspend();
+
+      expect(retainedOwner.state).toBe("suspended");
+
+      retainedOwner.reparent(destinationOwner);
+
+      expect(retainedOwner.parent).toBe(destinationOwner);
+      expect(sourceOwner.children).not.toContain(retainedOwner);
+      expect(destinationOwner.children).toContain(retainedOwner);
+
+      retainedOwner.resume();
+
+      expect(retainedOwner.state).toBe("mounted");
+
+      const created = element(retainedOwner, "span");
+
+      expect(created.ownerDocument).toBe(sourceContent.ownerDocument);
+      expect(created.ownerDocument).not.toBe(destinationContent.ownerDocument);
+
+      sourceContent.appendChild(created);
+
+      expect(sourceContent.firstChild).toBe(created);
+
+      disposal = app.dispose();
+      await disposal;
+
+      expect(sourceContent.childNodes.length).toBe(0);
+      expect(target.childNodes.length).toBe(0);
+    } catch (failure) {
+      if (disposal !== undefined) throw failure;
+
+      try {
+        disposal = app.dispose();
+        await disposal;
+      } catch (cleanupFailure) {
+        throw new AggregateError(
+          [failure, cleanupFailure],
+          "Owner reparent test and cleanup failed",
+          {
+            cause: failure,
+          },
+        );
+      }
+
+      throw failure;
     }
   });
 
@@ -484,115 +601,6 @@ describe("browser component lifetimes", () => {
     expect(() => mount(container(), Invalid, {})).toThrow("component body");
   });
 
-  test("cleanup runs parent first, in reverse order, and continues after failures", async () => {
-    const order: string[] = [];
-    const errors: unknown[] = [];
-    const Child = defineComponent((owner) => {
-      const client = createClient(owner);
-
-      client.cleanup(() => {
-        order.push("child");
-      });
-
-      return element(owner, "span");
-    });
-    const App = defineComponent((owner) => {
-      const client = createClient(owner);
-
-      client.cleanup(() => {
-        order.push("parent first");
-      });
-
-      client.cleanup(() => {
-        order.push("parent last");
-
-        throw new Error("cleanup failure");
-      });
-
-      return component(owner, Child, {});
-    });
-    const app = mount(container(), App, {}, { onError: (error) => errors.push(error) });
-
-    await app.settled();
-
-    app.disposeSync();
-
-    app.disposeSync();
-
-    expect(order).toStrictEqual(["parent last", "parent first", "child"]);
-
-    expect(errors).toHaveLength(1);
-
-    expect(errors[0]).toBeInstanceOf(AggregateError);
-  });
-
-  test("cleanup cannot write raw Aeolia signals", async () => {
-    const errors: unknown[] = [];
-    const raw = new Signal.State(0);
-    const App = defineComponent((owner) => {
-      createClient(owner).cleanup(() => {
-        raw.set(1);
-      });
-
-      return element(owner, "span");
-    });
-    const app = mount(container(), App, {}, { onError: (error) => errors.push(error) });
-
-    await app.settled();
-
-    app.disposeSync();
-
-    expect(raw.get()).toBe(0);
-
-    expect(errors).toHaveLength(1);
-  });
-
-  test("disposal revokes immediately and joins cleanup before reporting its original failure", async () => {
-    const target = container();
-    const errors: unknown[] = [];
-    const failure = new Error("cleanup failed");
-    let release!: () => void;
-    const pending = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    let state!: State<number>;
-    const App = defineComponent((owner) => {
-      const client = createClient(owner);
-
-      state = client.state(0);
-      client.cleanup(() => pending);
-      client.cleanup(() => {
-        throw failure;
-      });
-      return element(owner, "span");
-    });
-    const app = mount(target, App, {}, { onError: (error) => errors.push(error) });
-
-    await app.settled();
-
-    const disposal = app.dispose();
-    const result = disposal.then(
-      () => undefined,
-      (error: unknown) => error,
-    );
-
-    try {
-      expect(app.dispose()).toBe(disposal);
-      expect(target.childNodes.length).toBe(0);
-      expect(() => state.set(1)).toThrow();
-      expect(await Promise.race([result, Promise.resolve("pending")])).toBe("pending");
-      expect(errors).toStrictEqual([]);
-    } finally {
-      release();
-    }
-
-    const error = await result;
-
-    expect(error).toBeInstanceOf(AggregateError);
-    expect((error as AggregateError).errors).toStrictEqual([failure]);
-    expect(errors).toStrictEqual([]);
-  });
-
   test("root disposal fences a pending security replacement and detaches authentication", async () => {
     const target = container();
     const partition = createDataSecurityPartition();
@@ -655,6 +663,263 @@ describe("browser component lifetimes", () => {
     }
   });
 
+  test("a root disposed inside authentication attachment drains the late returned detach", async () => {
+    const runtime = createRuntimeRoot(container());
+    const failure = new Error("detach failed");
+    let detachCalls = 0;
+    let setupFailure: unknown;
+    let original: Promise<void> | undefined;
+
+    try {
+      bootstrapDataBindingRoot(runtime.owner, {
+        application: createDataApplication(),
+        security: () => ({ kind: "none" }),
+        attach() {
+          runtime.owner.disposeSync();
+          original = runtime.owner.dispose();
+
+          void original.catch(() => undefined);
+
+          return () => {
+            detachCalls++;
+            runtime.owner.disposeSync();
+            throw failure;
+          };
+        },
+      });
+    } catch (cause) {
+      setupFailure = cause;
+    }
+
+    expect(detachCalls).toBe(1);
+    expect(setupFailure).toBeInstanceOf(AggregateError);
+    expect((setupFailure as AggregateError).errors).toContain(failure);
+
+    if (!original) throw new Error("Authentication did not dispose its root during attachment");
+
+    expect(runtime.owner.dispose()).toBe(original);
+
+    const retirement = await runtime.owner.dispose().then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+    expect(retirement).toBeInstanceOf(AggregateError);
+    expect((retirement as AggregateError).errors).toHaveLength(1);
+    expect((retirement as AggregateError).errors[0]).toBe(failure);
+    expect(detachCalls).toBe(1);
+  });
+
+  test("cleanup runs parent first, in reverse order, and continues after failures", async () => {
+    const order: string[] = [];
+    const errors: unknown[] = [];
+    const parentTailFailure = Object.freeze({ message: "parent cleanup tail failed" });
+    const childTailFailure = Object.freeze({ message: "child cleanup tail failed" });
+    let releaseParentTail!: () => void;
+    let releaseChildTail!: () => void;
+    let childRetirement!: Promise<void>;
+    let childOwner!: Owner;
+    const parentTailGate = new Promise<void>((resolve) => {
+      releaseParentTail = resolve;
+    });
+    const childTailGate = new Promise<void>((resolve) => {
+      releaseChildTail = resolve;
+    });
+    const Child = defineComponent((owner) => {
+      childOwner = owner;
+      const client = createClient(owner);
+
+      client.cleanup(async () => {
+        order.push("child");
+        await childTailGate;
+
+        throw childTailFailure;
+      });
+
+      return element(owner, "span");
+    });
+    const App = defineComponent((owner) => {
+      const client = createClient(owner);
+
+      client.cleanup(async () => {
+        order.push("parent first");
+        await parentTailGate;
+
+        throw parentTailFailure;
+      });
+
+      client.cleanup(() => {
+        order.push("parent last");
+        childRetirement = childOwner.dispose();
+
+        throw new Error("cleanup failure");
+      });
+
+      return component(owner, Child, {});
+    });
+    const app = mount(container(), App, {}, { onError: (error) => errors.push(error) });
+
+    await app.settled();
+
+    const retirement = app.dispose();
+
+    expect(app.dispose()).toBe(retirement);
+
+    let finished = false;
+
+    void retirement.then(
+      () => {
+        finished = true;
+      },
+      () => {
+        finished = true;
+      },
+    );
+    releaseChildTail();
+
+    await expect(childRetirement).rejects.toMatchObject({ errors: [childTailFailure] });
+    await Promise.resolve();
+
+    expect(finished).toBe(false);
+
+    releaseParentTail();
+
+    await expect(retirement).rejects.toMatchObject({
+      errors: [
+        expect.objectContaining({ message: "cleanup failure" }),
+        childTailFailure,
+        parentTailFailure,
+      ],
+    });
+
+    expect(order).toStrictEqual(["parent last", "child", "parent first"]);
+
+    expect(errors).toStrictEqual([]);
+  });
+
+  test("cleanup revokes immediately and joins genuine cleanup Promises in invocation order", async () => {
+    const target = container();
+    const shared = new Signal.State(0);
+    const order: string[] = [];
+    let owner!: Owner;
+    let state!: State<number>;
+    let ownerWriteFailure: unknown;
+    let reentrantRetirement: Promise<void> | undefined;
+    let disposeApplication!: () => Promise<void>;
+    let releaseCleanup!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseCleanup = resolve;
+    });
+    const App = defineComponent((current) => {
+      owner = current;
+      const client = createClient(current);
+
+      state = client.state(0);
+      client.cleanup(async () => {
+        order.push("async cleanup");
+        reentrantRetirement = disposeApplication();
+        await gate;
+        shared.set(1);
+
+        try {
+          state.set(1);
+        } catch (error) {
+          ownerWriteFailure = error;
+        }
+      });
+      client.cleanup(() => {
+        order.push("second cleanup");
+      });
+
+      return text(current, state);
+    });
+    const app = mount(target, App, {});
+
+    disposeApplication = () => app.dispose();
+
+    await app.settled();
+
+    expect(readOwnerCleanupDisposition(owner)).toStrictEqual({ state: "not-started" });
+
+    expect(() => readOwnerCleanupDisposition({} as Owner)).toThrow(TypeError);
+
+    const retirement = app.dispose();
+
+    expect(reentrantRetirement).toBe(retirement);
+    expect(readOwnerCleanupDisposition(owner)).toStrictEqual({ state: "pending" });
+    expect(owner.state).toBe("destroyed");
+    expect(target.textContent).toBe("");
+    expect(order).toStrictEqual(["second cleanup", "async cleanup"]);
+
+    let finished = false;
+
+    void retirement.then(
+      () => {
+        finished = true;
+      },
+      () => {
+        finished = true;
+      },
+    );
+    await app.settled();
+
+    expect(finished).toBe(false);
+
+    releaseCleanup();
+    await retirement;
+
+    expect(readOwnerCleanupDisposition(owner)).toStrictEqual({ state: "settled" });
+
+    expect(shared.get()).toBe(1);
+    expect(ownerWriteFailure).toMatchObject({ kind: "disposed" });
+  });
+
+  test("disposal revokes immediately and joins cleanup before reporting its original failure", async () => {
+    const target = container();
+    const errors: unknown[] = [];
+    const failure = new Error("cleanup failed");
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let state!: State<number>;
+    const App = defineComponent((owner) => {
+      const client = createClient(owner);
+
+      state = client.state(0);
+      client.cleanup(() => pending);
+      client.cleanup(() => {
+        throw failure;
+      });
+      return element(owner, "span");
+    });
+    const app = mount(target, App, {}, { onError: (error) => errors.push(error) });
+
+    await app.settled();
+
+    const disposal = app.dispose();
+    const result = disposal.then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+    try {
+      expect(app.dispose()).toBe(disposal);
+      expect(target.childNodes.length).toBe(0);
+      expect(() => state.set(1)).toThrow();
+      expect(await Promise.race([result, Promise.resolve("pending")])).toBe("pending");
+      expect(errors).toStrictEqual([]);
+    } finally {
+      release();
+    }
+
+    const error = await result;
+
+    expect(error).toBeInstanceOf(AggregateError);
+    expect((error as AggregateError).errors).toStrictEqual([failure]);
+    expect(errors).toStrictEqual([]);
+  });
+
   test("cleanup observation does not assimilate an arbitrary thenable", async () => {
     let reads = 0;
     // The rejected cleanup object deliberately exposes a thenable getter.
@@ -683,116 +948,284 @@ describe("browser component lifetimes", () => {
     expect(failure.cause).toBeInstanceOf(TypeError);
   });
 
-  test("cleanup cannot wait for its own mounted application disposal", async () => {
-    let app!: ReturnType<typeof mount>;
-    const App = defineComponent((owner) => {
-      createClient(owner).cleanup(() => app.dispose());
-      return null;
-    });
-
-    app = mount(container(), App, {});
-
-    const result = await app.dispose().then(
-      () => undefined,
-      (error: unknown) => error,
-    );
-
-    expect(result).toBeInstanceOf(AggregateError);
-    expect((result as AggregateError).errors[0]).toMatchObject({
-      kind: "cleanup-retirement-cycle",
-      incomplete: true,
-    });
-  });
-
-  test("sync-first disposal reports failures once and a later dispose joins cleanup", async () => {
-    const target = container();
+  test("sync-first disposal reports async cleanup once and later joins the same outcome", async () => {
     const errors: unknown[] = [];
-    const syncFailure = new Error("synchronous cleanup");
-    const asyncFailure = new Error("asynchronous cleanup");
-    const calls: string[] = [];
-    let rejectCleanup!: (reason: unknown) => void;
-    const pending = new Promise<void>((_resolve, reject) => {
-      rejectCleanup = reject;
-    });
-    let state!: State<number>;
-    const App = defineComponent((owner) => {
-      const client = createClient(owner);
+    const asynchronousFailure = Object.freeze({ message: "asynchronous cleanup failed" });
+    const synchronousFailure = Object.freeze({ message: "synchronous cleanup failed" });
+    let owner!: Owner;
+    const App = defineComponent((current) => {
+      owner = current;
+      const client = createClient(current);
 
-      state = client.state(0);
       client.cleanup(() => {
-        calls.push("async");
-        return pending;
+        throw synchronousFailure;
       });
-      client.cleanup(() => {
-        calls.push("sync");
-        throw syncFailure;
-      });
-      return element(owner, "span");
+      client.cleanup(() => Promise.reject(asynchronousFailure));
+
+      return text(current, () => "ready");
     });
-    const app = mount(target, App, {}, { onError: (error) => errors.push(error) });
+    const app = mount(container(), App, {}, { onError: (error) => errors.push(error) });
 
     await app.settled();
 
+    expect(readOwnerCleanupDisposition(owner)).toStrictEqual({ state: "not-started" });
+
     app.disposeSync();
 
-    expect(target.childNodes.length).toBe(0);
-    expect(() => state.set(1)).toThrow();
-    expect(calls).toStrictEqual(["sync", "async"]);
     expect(errors).toHaveLength(1);
-    expect((errors[0] as AggregateError).errors).toStrictEqual([syncFailure]);
+    expect((errors[0] as AggregateError).errors).toStrictEqual([synchronousFailure]);
 
-    const joined = app.dispose();
-    const outcome = joined.then(
-      () => undefined,
-      (error: unknown) => error,
-    );
+    const retirement = app.dispose();
 
-    expect(app.dispose()).toBe(joined);
-    rejectCleanup(asyncFailure);
+    expect(app.dispose()).toBe(retirement);
+    await expect(retirement).rejects.toMatchObject({
+      errors: [asynchronousFailure, synchronousFailure],
+    });
 
-    const failure = await outcome;
+    expect(readOwnerCleanupDisposition(owner)).toStrictEqual({ state: "settled" });
 
-    expect(failure).toBeInstanceOf(AggregateError);
-    expect((failure as AggregateError).errors).toStrictEqual([syncFailure, asyncFailure]);
-    expect(calls).toStrictEqual(["sync", "async"]);
     expect(errors).toHaveLength(2);
-    expect((errors[1] as AggregateError).errors).toStrictEqual([asyncFailure]);
+    expect((errors[1] as AggregateError).errors).toStrictEqual([asynchronousFailure]);
   });
 
-  test("a root disposed inside authentication attachment drains the late returned detach", async () => {
-    const runtime = createRuntimeRoot(container());
-    const failure = new Error("detach failed");
-    let detachCalls = 0;
-    let setupFailure: unknown;
+  test("cleanup retirement cycles reject as incomplete without waiting on themselves", async () => {
+    let rootOwner!: Owner;
+    let childOwner!: Owner;
+    let disposeApplication!: () => Promise<void>;
+    let settleWrapperDisposal!: () => void;
+    const wrapperDisposal = new Promise<void>((resolve) => {
+      settleWrapperDisposal = resolve;
+    });
+    const Child = defineComponent((owner) => {
+      childOwner = owner;
+      createClient(owner).cleanup(() => disposeApplication());
 
-    try {
-      bootstrapDataBindingRoot(runtime.owner, {
-        application: createDataApplication(),
-        security: () => ({ kind: "none" }),
-        attach() {
-          runtime.owner.disposeSync();
+      return text(owner, () => "child");
+    });
+    const App = defineComponent((owner) => {
+      rootOwner = owner;
+      const client = createClient(owner);
 
-          return () => {
-            detachCalls++;
-            throw failure;
-          };
-        },
+      client.cleanup(() => wrapperDisposal);
+      client.cleanup(() => {
+        childOwner.dispose();
       });
-    } catch (cause) {
-      setupFailure = cause;
-    }
+      client.cleanup(() => disposeApplication());
 
-    expect(detachCalls).toBe(1);
-    expect(setupFailure).toBeInstanceOf(AggregateError);
-    expect((setupFailure as AggregateError).errors).toContain(failure);
+      return component(owner, Child, {});
+    });
+    const app = mount(container(), App, {});
 
-    const retirement = await runtime.owner.dispose().then(
+    disposeApplication = () => app.dispose();
+    registerOwnerDisposalPromiseAlias(rootOwner, wrapperDisposal);
+
+    await app.settled();
+
+    const retirement = app.dispose();
+
+    settleWrapperDisposal();
+
+    const outcome = await retirement.then(
       () => undefined,
       (error: unknown) => error,
     );
 
-    expect(retirement).toBeInstanceOf(AggregateError);
-    expect((retirement as AggregateError).errors).toContain(failure);
+    expect(outcome).toBeInstanceOf(AggregateError);
+    const failures = (outcome as AggregateError).errors;
+
+    expect(failures).toHaveLength(3);
+    expect(
+      failures.every(
+        (error) =>
+          error &&
+          typeof error === "object" &&
+          "kind" in error &&
+          error.kind === "cleanup-retirement-cycle" &&
+          "incomplete" in error &&
+          error.incomplete === true,
+      ),
+    ).toBe(true);
+  });
+
+  test("cleanup cannot write raw Aeolia signals", async () => {
+    const errors: unknown[] = [];
+    const raw = new Signal.State(0);
+    const App = defineComponent((owner) => {
+      createClient(owner).cleanup(() => {
+        raw.set(1);
+      });
+
+      return element(owner, "span");
+    });
+    const app = mount(container(), App, {}, { onError: (error) => errors.push(error) });
+
+    await app.settled();
+
+    await expect(app.dispose()).rejects.toThrow();
+
+    expect(raw.get()).toBe(0);
+
+    expect(errors).toStrictEqual([]);
+  });
+
+  test("source-less DOM callbacks suppress member work and retain one cleanup", async () => {
+    const window = new Window({ url: "https://runtime-lifecycle.test/" });
+    const runtimeWindow = window as unknown as Parameters<
+      typeof createDevelopmentControlSession
+    >[0];
+    const rootId = "runtime-lifecycle-suppression";
+    const initialAssetAttemptId = "11111111-1111-4111-8111-111111111111";
+    const initialPublication = Object.freeze({
+      epoch: "runtime-lifecycle",
+      sequence: 1,
+      buildIdentity: "sha256-" + "0".repeat(64),
+    });
+    let control: ReturnType<typeof createDevelopmentControlSession> | undefined;
+    let app: ReturnType<typeof mount> | undefined;
+    let disposal: Promise<void> | undefined;
+
+    try {
+      control = createDevelopmentControlSession(
+        runtimeWindow,
+        rootId,
+        new URL("/_hesperia/control", runtimeWindow.location.href),
+      );
+      const retentionRoot: DevelopmentRetentionRoot = createDevelopmentRetentionRoot(
+        runtimeWindow.document,
+        control,
+        { root: rootId, initialAssetAttemptId, initialPublication, nativeImportSites: [] },
+      );
+      const membership = Object.freeze({
+        kind: "initial" as const,
+        installedPublication: initialPublication,
+        assetAttemptId: initialAssetAttemptId,
+      });
+      let owner!: Owner;
+      let member!: DevelopmentMemberRetention;
+      let workCalls = 0;
+      let workCallsAtRefusal = -1;
+      let cleanupCalls = 0;
+      let suppressedInHandler = false;
+      let workRefusal: unknown;
+
+      const work = () => {
+        workCalls += 1;
+      };
+      const runWork = () => {
+        const acquisition = beginDevelopmentMemberAcquisition(
+          member,
+          initialAssetAttemptId,
+          "work",
+          work,
+        );
+
+        try {
+          work();
+        } catch (cause) {
+          failDevelopmentSynchronousWork(acquisition, cause);
+          throw cause;
+        }
+
+        completeDevelopmentSynchronousWork(acquisition);
+      };
+      const App = defineComponent((actualOwner) => {
+        owner = actualOwner;
+        member = registerDevelopmentRootOwner(actualOwner, retentionRoot, membership);
+        const client = createClient(actualOwner);
+
+        return element(actualOwner, "button", {
+          "on:click": () => {
+            suppressedInHandler = isDevelopmentOwnerSourceSuppressed(actualOwner);
+
+            try {
+              runWork();
+            } catch (cause) {
+              workRefusal = cause;
+            }
+
+            workCallsAtRefusal = workCalls;
+            client.cleanup(() => {
+              cleanupCalls += 1;
+            });
+          },
+        });
+      });
+
+      app = mount(runtimeWindow.document.body, App, {});
+      expect(
+        recordDevelopmentRootMounted(retentionRoot, initialPublication, initialAssetAttemptId),
+      ).toBeDefined();
+      await app.settled();
+
+      runWork();
+
+      expect(workCalls).toBe(1);
+
+      runtimeWindow.document.querySelector("button")!.click();
+
+      expect(suppressedInHandler).toBe(true);
+      expect(workRefusal).toBeInstanceOf(TypeError);
+      expect((workRefusal as Error).message).toContain("source-less callback scope");
+      expect(workCallsAtRefusal).toBe(1);
+      expect(workCalls).toBe(1);
+      expect(cleanupCalls).toBe(0);
+      expect(isDevelopmentOwnerSourceSuppressed(owner)).toBe(false);
+
+      runWork();
+
+      expect(workCalls).toBe(2);
+
+      const sentinel = new Error("callback sentinel");
+      let suppressedBeforeThrow = false;
+      let bridgeFailure: unknown;
+
+      try {
+        invokeDevelopmentOwnerFunction(
+          owner,
+          () => {
+            suppressedBeforeThrow = isDevelopmentOwnerSourceSuppressed(owner);
+            throw sentinel;
+          },
+          undefined,
+          [],
+        );
+      } catch (cause) {
+        bridgeFailure = cause;
+      }
+
+      expect(suppressedBeforeThrow).toBe(true);
+      expect(bridgeFailure).toBe(sentinel);
+      expect(isDevelopmentOwnerSourceSuppressed(owner)).toBe(false);
+
+      runWork();
+
+      expect(workCalls).toBe(3);
+
+      disposal = app.dispose();
+      expect(app.dispose()).toBe(disposal);
+      await disposal;
+
+      expect(cleanupCalls).toBe(1);
+    } finally {
+      try {
+        if (app) {
+          disposal ??= app.dispose();
+          await disposal.catch(() => undefined);
+        }
+      } finally {
+        try {
+          if (control) {
+            const ended = endDevelopmentControlSession(control, new Error("test cleanup"));
+
+            await Promise.all(ended.operations);
+            expect(ended.pagehideOutcome).toStrictEqual({ state: "removed" });
+            expect(ended.abortFailures).toStrictEqual([]);
+          }
+        } finally {
+          window.close();
+        }
+      }
+    }
   });
 
   test("invalidating an effect after its turn defers its second run until the next DOM/effect pass", async () => {
@@ -853,10 +1286,14 @@ describe("browser component lifetimes", () => {
 
     await app.settled();
 
-    app.dispose();
+    const retirement = app.dispose();
 
     expect(events).toStrictEqual(["mounted"]);
 
     expect(childOwner.state).toBe("destroyed");
+
+    await retirement;
+
+    expect(readOwnerCleanupDisposition(childOwner)).toStrictEqual({ state: "settled" });
   });
 });

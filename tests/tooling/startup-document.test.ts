@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
+import { resolveGeneratedAssets } from "../../packages/hosting/src/internal/index.ts";
 import { browserStartupHtml, browserStartupSource } from "../../packages/tooling/src/startup.ts";
+import { normalizeChannelProjectDefaults, type ResolvedGeneratedAssets } from "hesperia/runtime";
 
 function startupEntry(document: string): string {
   const specifier = document.match(/import \{ start \} from ("[^"]+");/u)?.[1];
@@ -24,7 +26,8 @@ test("emitted startup document resolves its entry from the selected mount at dee
   ];
 
   for (const { mountPath, documentPath, expectedPath } of cases) {
-    const html = browserStartupHtml("/assets/main-example.js", mountPath);
+    const generatedAssets: ResolvedGeneratedAssets = resolveGeneratedAssets(mountPath);
+    const html = browserStartupHtml("/assets/main-example.js", mountPath, generatedAssets);
     const resolvedEntry = new URL(
       startupEntry(html),
       new URL(documentPath, "https://example.test"),
@@ -32,14 +35,17 @@ test("emitted startup document resolves its entry from the selected mount at dee
 
     expect(resolvedEntry.pathname).toBe(expectedPath);
 
-    expect(html).toContain(`await start(${JSON.stringify(mountPath)})`);
+    expect(html).toContain(
+      `await start(${JSON.stringify(mountPath)}, ${JSON.stringify(generatedAssets)})`,
+    );
   }
 });
 
 test("compiled startup remains import-safe and takes the host-selected mount", () => {
-  const source = browserStartupSource(true, { sendTimeoutMs: 1_250, maxPendingSends: 8 });
+  const channelDefaults = normalizeChannelProjectDefaults();
+  const source = browserStartupSource(true, channelDefaults);
   const startDeclaration = source.indexOf(
-    "export async function start(mountPath: string, generatedAssets?: ResolvedGeneratedAssets, modulePreloads?: Readonly<Record<string, readonly string[]>>)",
+    "export async function start(mountPath: string, generatedAssets: ResolvedGeneratedAssets)",
   );
   const bootstrapCall = source.indexOf("await bootstrapApplication(window");
 
@@ -48,7 +54,7 @@ test("compiled startup remains import-safe and takes the host-selected mount", (
   expect(bootstrapCall).toBeGreaterThan(startDeclaration);
 
   expect(source).toContain(
-    '}, { mountPath, generatedAssets, modulePreloads, channelDefaults: {"sendTimeoutMs":1250,"maxPendingSends":8}, publicFiles: [] });',
+    `}, { mountPath, channelDefaults: ${JSON.stringify(channelDefaults)}, generatedAssets });`,
   );
 
   expect(source).not.toContain("/dashboard");

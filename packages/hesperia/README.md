@@ -5,12 +5,12 @@ code that creates and updates native DOM objects. Aeolia supplies signals and
 dependency tracking. A component normally runs its body once; reads in rendered
 content connect that content to later updates.
 
-Hesperia is in alpha. APIs may change, and the current implementation targets
-browser rendering.
+Hesperia is in alpha. APIs may change. The example below uses browser rendering.
 
 ## Install
 
-Add the runtime and its Aeolia peer dependency to your application:
+This version requires `aeolia@1.0.0-alpha.2`. Before installing, check that
+`hesperia@alpha` lists that version as a peer dependency.
 
 ```sh
 bun add hesperia@alpha aeolia@1.0.0-alpha.2

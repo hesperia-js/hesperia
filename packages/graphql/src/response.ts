@@ -369,6 +369,7 @@ export function createGraphQLResultError<TData = unknown>(
   return error;
 }
 
+/** @internal */
 export function createGraphQLCacheMissError(): GraphQLResultError {
   const error = createGraphQLResultError(
     "The Apollo cache does not contain a complete result for fetchPolicy cache-only",

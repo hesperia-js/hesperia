@@ -1,6 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import { installHistoryCloneAdapter } from "./history-platform.ts";
+import { createClient } from "../../packages/hesperia/src/client.ts";
+import {
+  createRouteHost,
+  type RouteHostModule,
+} from "../../packages/hesperia/src/routing/route-host.ts";
 import {
   Router,
   redirect,
@@ -11,7 +16,24 @@ import {
 } from "../../packages/hesperia/src/routing/index.ts";
 import { Owner, type RuntimeContext } from "../../packages/hesperia/src/runtime/owner.ts";
 import { Scheduler } from "../../packages/hesperia/src/runtime/scheduler.ts";
-import { text } from "../../packages/hesperia/src/runtime/dom.ts";
+import { createRuntimeRoot, element, text } from "../../packages/hesperia/src/runtime/dom.ts";
+import { defineComponent, type Component } from "../../packages/hesperia/src/runtime/components.ts";
+import {
+  routeLoadValuesForInputs,
+  type PreparedRouteLoadDataV1,
+  type RouteLoadFetchResultV1,
+} from "../../packages/hesperia/src/runtime/route-data.ts";
+
+function requireRouteDataObject(value: unknown): object {
+  if (typeof value !== "object" || value === null)
+    throw new TypeError("The plain routeData input must be an object");
+
+  return value;
+}
+
+function isRouteDataReader(value: unknown): value is () => unknown {
+  return typeof value === "function";
+}
 
 const windows: Window[] = [];
 
@@ -124,6 +146,133 @@ function page(
   }
 
   return prepared;
+}
+
+type RouteDataPageProps = {
+  label: string;
+  routeData: Record<string, () => unknown>;
+};
+
+type RouteDataPageObservation = {
+  label: string;
+  node: HTMLElement;
+  data: object;
+  reader: (() => unknown) | undefined;
+  read(): string;
+};
+
+function routeDataHostFixture(
+  window: globalThis.Window,
+  onEffect?: (label: string, value: string) => void,
+) {
+  const runtime = createRuntimeRoot(window.document.body as unknown as Element, {
+    development: false,
+  });
+
+  runtime.owner.commit();
+
+  const host = createRouteHost(runtime, window.document.body as unknown as Node);
+  const pageBodies = new Map<string, number>();
+  const observations: RouteDataPageObservation[] = [];
+  const effects: string[] = [];
+
+  const Page = defineComponent<RouteDataPageProps>(
+    (owner, props) => {
+      const label = props.label();
+      const routeData = requireRouteDataObject(props.routeData);
+
+      pageBodies.set(label, (pageBodies.get(label) ?? 0) + 1);
+      const client = createClient(owner);
+      const clicks = client.state(0);
+      const reader: unknown = Reflect.get(routeData, label);
+
+      if (reader !== undefined && !isRouteDataReader(reader))
+        throw new TypeError("The routeData entry must be a reader");
+
+      const read = () => {
+        const value = reader?.();
+
+        if (
+          typeof value !== "object" ||
+          value === null ||
+          !("label" in value) ||
+          typeof value.label !== "string"
+        )
+          return "none";
+
+        return value.label;
+      };
+      const main = element(owner, "main", { id: "route-data-page" }, [
+        text(owner, () => props.label() + ":" + read()),
+        element(
+          owner,
+          "button",
+          {
+            id: "route-data-state",
+            "on:click": () => clicks.update((value) => value + 1),
+          },
+          [text(owner, clicks)],
+        ),
+      ]);
+
+      const pageWindow = window.document.defaultView;
+
+      if (pageWindow === null) throw new Error("The route-data page document has no window");
+
+      if (!(main instanceof pageWindow.HTMLElement))
+        throw new Error("The route-data page did not create an HTML element");
+
+      observations.push({
+        label,
+        node: main,
+        data: routeData,
+        reader,
+        read,
+      });
+
+      client.effect(() => {
+        const value = read();
+        const currentLabel = props.label();
+
+        effects.push(currentLabel + ":" + value);
+        onEffect?.(currentLabel, value);
+      });
+
+      return main;
+    },
+    {
+      props: {
+        label: { kind: "value", optional: false },
+        routeData: { kind: "plain", optional: false },
+      },
+    },
+  );
+  const modules = new Map<string, RouteHostModule>();
+
+  const moduleFor = (path: string): RouteHostModule => {
+    let module = modules.get(path);
+
+    if (!module) {
+      module = {
+        node: { id: path },
+        definition: Page as Component<unknown>,
+        props: () => ({ label: path }),
+      };
+      modules.set(path, module);
+    }
+
+    return module;
+  };
+
+  const prepare = (path: string, inputs: RouteInputs): PreparedRoute =>
+    host.prepare({
+      layouts: [],
+      page: moduleFor(path),
+      inputs,
+      selectedPageRouteNodeId: path,
+    });
+
+  return { runtime, host, prepare, pageBodies, observations, effects };
 }
 
 function presentationPage(
@@ -490,6 +639,678 @@ test("query-only navigation retains the page while changed parameters remount", 
   expect(window.document.querySelector("main")).not.toBe(node);
 
   expect(() => inputs[0]!.queryParams()).toThrow("disposed route");
+
+  router.dispose();
+});
+
+test("keeps stale data when a newer navigation wins after redirected preparation starts", async () => {
+  const { window, events } = browser();
+  const latePrepared = deferred<PreparedRouteLoadDataV1>();
+  const latePrepareStarted = deferred<void>();
+  const lateRefreshReleased = deferred<void>();
+  const fetches: string[] = [];
+  let refreshSignal: AbortSignal | undefined;
+  let redirectedFetchSignal: AbortSignal | undefined;
+  let currentData: string | undefined;
+  let finalCandidateResolves = 0;
+  let finalTargetGuardCalls = 0;
+  let finalPrepares = 0;
+  let publications = 0;
+
+  const data = (target: URL, value: string): PreparedRouteLoadDataV1 => ({
+    finalUrl: target.href,
+    view: "page",
+    routeId: target.pathname,
+    params: { id: target.pathname.slice(1) },
+    querySearch: target.search,
+    status: 200,
+    values: [{ producingRouteId: target.pathname, value }],
+  });
+  const routeLoadFor = (url: URL) => {
+    if (url.pathname !== "/1" && url.pathname !== "/2") return undefined;
+
+    const routeId = url.pathname;
+
+    return {
+      view: "page" as const,
+      routeId,
+      actionRouteIds: [routeId],
+      fetch(target: URL, signal: AbortSignal, assertCurrent: () => void) {
+        assertCurrent();
+        fetches.push(target.href);
+
+        if (url.pathname === "/1" && target.search === "?tab=next") refreshSignal = signal;
+        if (url.pathname === "/2") redirectedFetchSignal = signal;
+
+        return Promise.resolve({
+          requestedUrl: target.href,
+          finalUrl:
+            url.pathname === "/1" && target.search === "?tab=next"
+              ? "https://example.test/1?tab=redirect"
+              : target.href,
+          httpStatus: 200,
+          payload: target.search === "?tab=initial" ? "initial" : "late",
+        });
+      },
+      async prepare(result: RouteLoadFetchResultV1, target: URL) {
+        if (target.pathname === "/2" && target.search === "?tab=redirected") {
+          finalPrepares++;
+          latePrepareStarted.resolve(undefined);
+          return latePrepared.promise;
+        }
+
+        return data(target, result.payload as string);
+      },
+    };
+  };
+  const router = new Router({
+    window,
+    resolve(url) {
+      if (url.pathname === "/2" && url.search === "?tab=redirected") finalCandidateResolves++;
+
+      const routeLoad = routeLoadFor(url);
+
+      return {
+        params: { id: url.pathname.slice(1) },
+        guards: [
+          ({ queryParams }) => {
+            if (url.pathname === "/1" && queryParams.get("tab") === "redirect") {
+              finalTargetGuardCalls++;
+              return redirect("/2?tab=redirected");
+            }
+
+            return queryParams.get("tab") !== "denied";
+          },
+        ],
+        ...(routeLoad ? { routeLoad } : {}),
+        release() {
+          if (url.pathname === "/2" && url.search === "?tab=redirected")
+            lateRefreshReleased.resolve(undefined);
+        },
+        prepare(inputs: RouteInputs) {
+          const values = routeLoadValuesForInputs(inputs);
+
+          if (values.length) currentData = values[0]!.value as string;
+
+          const prepared = page(window, inputs, url.pathname, events);
+
+          return {
+            ...prepared,
+            prepareRouteData(
+              nextValues: readonly { readonly producingRouteId: string; readonly value: unknown }[],
+            ) {
+              return {
+                recheck() {},
+                publish() {
+                  currentData = nextValues[0]!.value as string;
+                  publications++;
+                },
+                discard() {},
+              };
+            },
+          };
+        },
+      };
+    },
+  });
+
+  await router.navigate("/1?tab=initial", { history: "replace" });
+  expect(currentData).toBe("initial");
+  expect(fetches).toHaveLength(1);
+
+  router.updateQuery("tab", "manual", { history: "replace" });
+  expect(fetches).toHaveLength(1);
+
+  const denied = await router.navigate("/1?tab=denied", { history: "push" });
+
+  expect(denied.status).toBe("denied");
+  expect(fetches).toHaveLength(1);
+
+  const committed = await router.navigate("/1?tab=next", { history: "push" });
+
+  expect(committed.status).toBe("committed");
+  expect(currentData).toBe("initial");
+  expect(fetches).toHaveLength(2);
+  await latePrepareStarted.promise;
+  expect(fetches).toHaveLength(3);
+  expect(fetches[2]).toBe("https://example.test/2?tab=redirected");
+
+  expect((await router.navigate("/3", { history: "push" })).status).toBe("committed");
+  expect(router.url).toBe("https://example.test/3");
+  expect(window.document.querySelector("main")?.textContent).toBe("/3:none");
+  expect(refreshSignal?.aborted).toBe(true);
+  expect(redirectedFetchSignal).toBe(refreshSignal);
+  expect(redirectedFetchSignal?.aborted).toBe(true);
+  latePrepared.resolve(data(new URL("https://example.test/2?tab=redirected"), "late"));
+  await lateRefreshReleased.promise;
+
+  expect(currentData).toBe("initial");
+  expect(finalCandidateResolves).toBe(1);
+  expect(finalTargetGuardCalls).toBe(1);
+  expect(finalPrepares).toBe(1);
+  expect(publications).toBe(0);
+
+  router.dispose();
+});
+
+test("background final guard redirects retain redirect cycle protection", async () => {
+  const { window, events } = browser();
+  const fetches: string[] = [];
+  const reported = deferred<unknown>();
+  let currentData: string | undefined;
+  let publications = 0;
+  let prepares = 0;
+
+  const routeLoad: NonNullable<RouteCandidate["routeLoad"]> = {
+    view: "page",
+    routeId: "/1",
+    actionRouteIds: ["/1"],
+    fetch(target, _signal, assertCurrent) {
+      assertCurrent();
+      fetches.push(target.href);
+
+      return Promise.resolve({
+        requestedUrl: target.href,
+        finalUrl:
+          target.search === "?tab=next" ? "https://example.test/1?tab=redirect" : target.href,
+        httpStatus: 200,
+        payload: target.search === "?tab=initial" ? "initial" : "stale",
+      });
+    },
+    async prepare(result: RouteLoadFetchResultV1, target: URL) {
+      prepares++;
+
+      return {
+        finalUrl: target.href,
+        view: "page",
+        routeId: "/1",
+        params: { id: "1" },
+        querySearch: target.search,
+        status: 200,
+        values: [{ producingRouteId: "/1", value: result.payload }],
+      };
+    },
+  };
+  const router = new Router({
+    window,
+    onError(error) {
+      reported.resolve(error);
+    },
+    resolve(url) {
+      return {
+        params: { id: "1" },
+        guards: [
+          ({ queryParams }) =>
+            queryParams.get("tab") === "redirect" ? redirect("/1?tab=next") : true,
+        ],
+        routeLoad,
+        prepare(inputs: RouteInputs) {
+          const values = routeLoadValuesForInputs(inputs);
+
+          if (values.length) currentData = values[0]!.value as string;
+
+          const prepared = page(window, inputs, url.pathname, events);
+
+          return {
+            ...prepared,
+            prepareRouteData(
+              nextValues: readonly { readonly producingRouteId: string; readonly value: unknown }[],
+            ) {
+              return {
+                recheck() {},
+                publish() {
+                  currentData = nextValues[0]!.value as string;
+                  publications++;
+                },
+                discard() {},
+              };
+            },
+          };
+        },
+      };
+    },
+  });
+
+  await router.navigate("/1?tab=initial", { history: "replace" });
+  router.updateQuery("tab", "manual", { history: "replace" });
+  expect((await router.navigate("/1?tab=next", { history: "push" })).status).toBe("committed");
+
+  const error = await reported.promise;
+
+  expect(error).toMatchObject({ kind: "navigation-redirect-cycle" });
+  expect(fetches).toStrictEqual([
+    "https://example.test/1?tab=initial",
+    "https://example.test/1?tab=next",
+  ]);
+  expect(prepares).toBe(1);
+  expect(currentData).toBe("initial");
+  expect(publications).toBe(0);
+
+  router.dispose();
+});
+
+test("fetches a final guard redirect target once under the same navigation", async () => {
+  const { window, events } = browser();
+  const fetches: string[] = [];
+  const preparedValues: string[] = [];
+  let finalGuardCalls = 0;
+  let originalSignal: AbortSignal | undefined;
+  let destinationSignal: AbortSignal | undefined;
+
+  const routeLoadFor = (url: URL): NonNullable<RouteCandidate["routeLoad"]> => ({
+    view: "page",
+    routeId: url.pathname,
+    actionRouteIds: [url.pathname],
+    fetch(target, signal, assertCurrent) {
+      assertCurrent();
+
+      if (target.pathname === "/source") originalSignal = signal;
+      if (target.pathname === "/destination") destinationSignal = signal;
+      fetches.push(target.href);
+
+      return Promise.resolve({
+        requestedUrl: target.href,
+        finalUrl:
+          target.pathname === "/source"
+            ? "https://example.test/http-final?tab=redirect"
+            : target.href,
+        httpStatus: 200,
+        payload: target.pathname,
+      });
+    },
+    async prepare(result, target) {
+      return {
+        finalUrl: target.href,
+        view: "page",
+        routeId: url.pathname,
+        params: {},
+        querySearch: target.search,
+        status: 200,
+        values: [{ producingRouteId: url.pathname, value: result.payload }],
+      };
+    },
+  });
+
+  const router = new Router({
+    window,
+    resolve(url) {
+      const routeLoad = routeLoadFor(url);
+
+      return {
+        params: {},
+        guards: [
+          () => {
+            if (url.pathname === "/http-final") {
+              finalGuardCalls++;
+              return redirect("/destination?tab=final");
+            }
+
+            return true;
+          },
+        ],
+        routeLoad,
+        prepare(inputs: RouteInputs) {
+          const values = routeLoadValuesForInputs(inputs);
+
+          if (values.length) preparedValues.push(values[0]!.value as string);
+
+          return page(window, inputs, url.pathname, events);
+        },
+      };
+    },
+  });
+
+  const historyLength = window.history.length;
+  const result = await router.navigate("/source?tab=start", { history: "replace" });
+
+  expect(result.status).toBe("committed");
+  expect(router.url).toBe("https://example.test/destination?tab=final");
+  expect(fetches).toStrictEqual([
+    "https://example.test/source?tab=start",
+    "https://example.test/destination?tab=final",
+  ]);
+  expect(finalGuardCalls).toBe(1);
+  expect(destinationSignal).toBe(originalSignal);
+  expect(window.history.length).toBe(historyLength);
+  expect(preparedValues).toStrictEqual(["/destination"]);
+  expect(window.document.querySelector("main")?.textContent).toBe("/destination:final");
+
+  router.dispose();
+});
+
+test("foreground same-URI guard fragments reuse the inspected response URL", async () => {
+  const { window, events } = browser();
+  const fetches: string[] = [];
+  const prepareTargets: string[] = [];
+  const guardUrls: string[] = [];
+
+  const routeLoadFor = (url: URL): NonNullable<RouteCandidate["routeLoad"]> => ({
+    view: "page",
+    routeId: url.pathname,
+    actionRouteIds: [url.pathname],
+    fetch(target, _signal, assertCurrent) {
+      assertCurrent();
+      fetches.push(target.href);
+
+      return Promise.resolve({
+        requestedUrl: target.href,
+        finalUrl:
+          target.pathname === "/source"
+            ? "https://example.test/http-final?tab=redirect"
+            : target.href,
+        httpStatus: 200,
+        payload: "final-value",
+      });
+    },
+    async prepare(result, target) {
+      prepareTargets.push(target.href);
+      expect(target.href).toBe(result.finalUrl);
+
+      return {
+        finalUrl: target.href,
+        view: "page",
+        routeId: url.pathname,
+        params: {},
+        querySearch: target.search,
+        status: 200,
+        values: [{ producingRouteId: url.pathname, value: result.payload }],
+      };
+    },
+  });
+
+  const router = new Router({
+    window,
+    resolve(url) {
+      return {
+        params: {},
+        guards: [
+          ({ url: guardedUrl }) => {
+            guardUrls.push(guardedUrl.href);
+
+            if (guardedUrl.pathname === "/http-final" && guardedUrl.hash === "")
+              return redirect("/http-final?tab=redirect#known");
+
+            return true;
+          },
+        ],
+        routeLoad: routeLoadFor(url),
+        prepare(inputs: RouteInputs): PreparedRoute {
+          const prepared = page(window, inputs, url.pathname, events);
+          const fragment = window.document.createElement("a");
+
+          fragment.id = "known";
+          fragment.tabIndex = -1;
+          const focus = fragment.focus.bind(fragment);
+
+          fragment.focus = (options?: FocusOptions) => {
+            events.push("fragment-focus");
+            focus(options);
+          };
+          fragment.scrollIntoView = () => {
+            events.push("fragment-scroll");
+          };
+          prepared.owners[0]!.nodes.add(fragment);
+          const install = prepared.install.bind(prepared);
+
+          return {
+            ...prepared,
+            install(options) {
+              install(options);
+              window.document.body.append(fragment);
+            },
+          };
+        },
+      };
+    },
+  });
+
+  const result = await router.navigate("/source?tab=start", { history: "replace" });
+
+  expect(result.status).toBe("committed");
+  expect(router.url).toBe("https://example.test/http-final?tab=redirect#known");
+  expect(fetches).toStrictEqual(["https://example.test/source?tab=start"]);
+  expect(prepareTargets).toStrictEqual(["https://example.test/http-final?tab=redirect"]);
+  expect(guardUrls).toStrictEqual([
+    "https://example.test/source?tab=start",
+    "https://example.test/http-final?tab=redirect",
+    "https://example.test/http-final?tab=redirect#known",
+  ]);
+  expect(events).toContain("fragment-focus");
+  expect(events).toContain("fragment-scroll");
+  expect(window.document.activeElement?.id).toBe("known");
+
+  router.dispose();
+});
+
+test.each(["push", "replace", "none"] as const)(
+  "background same-URI guard fragments preserve %s history intent",
+  async (history) => {
+    const { window, events } = browser();
+    const routeHost = routeDataHostFixture(window);
+    const fetches: string[] = [];
+    const prepareTargets: string[] = [];
+    const guardUrls: string[] = [];
+    const finalCandidateReleased = deferred<void>();
+    let finalCandidateCreated = false;
+    const routeLoad: NonNullable<RouteCandidate["routeLoad"]> = {
+      view: "page",
+      routeId: "/1",
+      actionRouteIds: ["/1"],
+      fetch(target, _signal, assertCurrent) {
+        assertCurrent();
+        fetches.push(target.href);
+
+        return Promise.resolve({
+          requestedUrl: target.href,
+          finalUrl:
+            target.search === "?tab=next" ? "https://example.test/1?tab=redirect" : target.href,
+          httpStatus: 200,
+          payload: { label: target.search === "?tab=initial" ? "initial" : "refreshed" },
+        });
+      },
+      async prepare(result, target) {
+        prepareTargets.push(target.href);
+        expect(target.href).toBe(result.finalUrl);
+
+        return {
+          finalUrl: target.href,
+          view: "page",
+          routeId: "/1",
+          params: { id: "1" },
+          querySearch: target.search,
+          status: 200,
+          values: [{ producingRouteId: "/1", value: result.payload }],
+        };
+      },
+    };
+    const router = new Router({
+      window,
+      resolve(url) {
+        const finalCandidate = url.search === "?tab=redirect" && url.hash === "";
+
+        if (finalCandidate) finalCandidateCreated = true;
+
+        return {
+          params: { id: "1" },
+          guards: [
+            ({ url: guardedUrl }) => {
+              guardUrls.push(guardedUrl.href);
+
+              if (guardedUrl.search === "?tab=redirect" && guardedUrl.hash === "")
+                return redirect("/1?tab=redirect#known");
+
+              return true;
+            },
+          ],
+          routeLoad,
+          release() {
+            if (finalCandidate) finalCandidateReleased.resolve(undefined);
+          },
+          prepare(inputs: RouteInputs): PreparedRoute {
+            const prepared = routeHost.prepare("/1", inputs);
+            const fragment = window.document.createElement("a");
+
+            fragment.id = "known";
+            fragment.tabIndex = -1;
+            const focus = fragment.focus.bind(fragment);
+
+            fragment.focus = (options?: FocusOptions) => {
+              events.push("fragment-focus");
+              focus(options);
+            };
+            fragment.scrollIntoView = () => {
+              events.push("fragment-scroll");
+            };
+            prepared.owners[0]!.nodes.add(fragment);
+            const install = prepared.install.bind(prepared);
+
+            prepared.install = (options) => {
+              install(options);
+              window.document.body.append(fragment);
+            };
+
+            return prepared;
+          },
+        };
+      },
+    });
+    let primaryError: { readonly value: unknown } | undefined;
+
+    try {
+      expect((await router.navigate("/1?tab=initial", { history: "replace" })).status).toBe(
+        "committed",
+      );
+      await routeHost.runtime.context.scheduler.settled();
+
+      const currentPage = routeHost.observations.find((item) => item.label === "/1")!;
+      const beforeUpdate = window.history.length;
+      const physicalUrlBeforeRefresh = window.location.href;
+
+      expect((await router.navigate("/1?tab=next", { history })).status).toBe("committed");
+
+      const afterUpdate = window.history.length;
+
+      events.length = 0;
+      await finalCandidateReleased.promise;
+      await routeHost.runtime.context.scheduler.settled();
+
+      expect(router.url).toBe("https://example.test/1?tab=redirect#known");
+      expect(window.location.href).toBe(history === "none" ? physicalUrlBeforeRefresh : router.url);
+      expect(window.history.length).toBe(afterUpdate);
+      expect(afterUpdate).toBe(beforeUpdate + (history === "push" ? 1 : 0));
+      expect(fetches).toStrictEqual([
+        "https://example.test/1?tab=initial",
+        "https://example.test/1?tab=next",
+      ]);
+      expect(prepareTargets).toStrictEqual([
+        "https://example.test/1?tab=initial",
+        "https://example.test/1?tab=redirect",
+      ]);
+      expect(guardUrls).toStrictEqual([
+        "https://example.test/1?tab=initial",
+        "https://example.test/1?tab=next",
+        "https://example.test/1?tab=redirect",
+        "https://example.test/1?tab=redirect#known",
+      ]);
+      expect(currentPage.read()).toBe("refreshed");
+      expect(Reflect.get(currentPage.data, "/1")).toBe(currentPage.reader);
+      expect(window.document.querySelector("#route-data-page")).toBe(currentPage.node);
+      expect(routeHost.pageBodies.get("/1")).toBe(1);
+      expect(routeHost.effects.filter((effect) => effect === "/1:refreshed")).toHaveLength(1);
+      expect(events).toContain("fragment-focus");
+      expect(events).toContain("fragment-scroll");
+      expect(window.document.activeElement?.id).toBe("known");
+    } catch (error) {
+      primaryError = { value: error };
+      throw error;
+    } finally {
+      const cleanupErrors: unknown[] = [];
+
+      try {
+        router.dispose();
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+
+      if (finalCandidateCreated) await finalCandidateReleased.promise;
+
+      try {
+        routeHost.host.dispose();
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+
+      if (cleanupErrors.length) {
+        // oxlint-disable-next-line no-unsafe-finally -- After route work and owners settle, the aggregate retains the primary value even when it is falsy.
+        throw new AggregateError(
+          primaryError ? [primaryError.value, ...cleanupErrors] : cleanupErrors,
+          "Navigation test cleanup failed",
+        );
+      }
+    }
+  },
+);
+
+test("post-Fetch guard redirects keep the existing navigation cycle limit", async () => {
+  const { window, events } = browser();
+  const fetches: string[] = [];
+  let loaderPrepares = 0;
+  let pagePrepares = 0;
+
+  const routeLoadFor = (url: URL): NonNullable<RouteCandidate["routeLoad"]> => ({
+    view: "page",
+    routeId: url.pathname,
+    actionRouteIds: [url.pathname],
+    fetch(target, _signal, assertCurrent) {
+      assertCurrent();
+      fetches.push(target.href);
+
+      return Promise.resolve({
+        requestedUrl: target.href,
+        finalUrl: "https://example.test/http-final",
+        httpStatus: 200,
+        payload: "unused",
+      });
+    },
+    async prepare(result, target) {
+      loaderPrepares++;
+
+      return {
+        finalUrl: target.href,
+        view: "page",
+        routeId: url.pathname,
+        params: {},
+        querySearch: target.search,
+        status: 200,
+        values: [{ producingRouteId: url.pathname, value: result.payload }],
+      };
+    },
+  });
+
+  const router = new Router({
+    window,
+    resolve(url) {
+      return {
+        params: {},
+        guards: [() => (url.pathname === "/http-final" ? redirect("/start") : true)],
+        routeLoad: routeLoadFor(url),
+        prepare(inputs: RouteInputs) {
+          pagePrepares++;
+
+          return page(window, inputs, url.pathname, events);
+        },
+      };
+    },
+  });
+
+  await expect(router.navigate("/start", { history: "push" })).rejects.toMatchObject({
+    kind: "navigation-redirect-cycle",
+  });
+
+  expect(fetches).toStrictEqual(["https://example.test/start"]);
+  expect(loaderPrepares).toBe(0);
+  expect(pagePrepares).toBe(0);
+  expect(window.location.pathname).toBe("/");
 
   router.dispose();
 });
@@ -1873,6 +2694,1326 @@ test("superseding a loading composition keeps the outgoing page cacheable", asyn
   expect(events).toContain("install:fast");
 
   router.dispose();
+});
+
+test("history:none query continuation restores and updates the retained RouteHost Page under the original refresh", async () => {
+  const { window, events } = browser();
+  const routeHost = routeDataHostFixture(window);
+
+  type RefreshGate = {
+    oEntered: ReturnType<typeof deferred<void>>;
+    oResponse: ReturnType<typeof deferred<RouteLoadFetchResultV1>>;
+    cEntered: ReturnType<typeof deferred<void>>;
+    cResponse: ReturnType<typeof deferred<RouteLoadFetchResultV1>>;
+    cReturned: ReturnType<typeof deferred<void>>;
+    oReturned: ReturnType<typeof deferred<void>>;
+    oStarted: boolean;
+    oSettled: boolean;
+    cStarted: boolean;
+    cSettled: boolean;
+    oSignal?: AbortSignal;
+    cSignal?: AbortSignal;
+  };
+  const makeRefreshGate = (): RefreshGate => ({
+    oEntered: deferred<void>(),
+    oResponse: deferred<RouteLoadFetchResultV1>(),
+    cEntered: deferred<void>(),
+    cResponse: deferred<RouteLoadFetchResultV1>(),
+    cReturned: deferred<void>(),
+    oReturned: deferred<void>(),
+    oStarted: false,
+    oSettled: false,
+    cStarted: false,
+    cSettled: false,
+  });
+  const refreshes: [ReturnType<typeof makeRefreshGate>, ReturnType<typeof makeRefreshGate>] = [
+    makeRefreshGate(),
+    makeRefreshGate(),
+  ];
+  const cCandidateReleases: { count: number; released: ReturnType<typeof deferred<void>> }[] = [];
+  const requests: { path: string; url: string; signal: AbortSignal; candidate: number }[] = [];
+  const preparedValues: { path: string; label: string }[] = [];
+  const candidateInputs: { path: string; inputs: RouteInputs }[] = [];
+  const loadingPrepared: string[] = [];
+  const router = new Router({
+    window,
+    pageCacheSize: 3,
+    resolve(url) {
+      const path = url.pathname;
+      const candidateIndex = path === "/c" ? cCandidateReleases.length : -1;
+      const releaseWatch =
+        candidateIndex >= 0 ? { count: 0, released: deferred<void>() } : undefined;
+
+      if (releaseWatch) cCandidateReleases.push(releaseWatch);
+
+      const routeLoad =
+        path === "/c" || path === "/o"
+          ? {
+              view: "page" as const,
+              routeId: path,
+              actionRouteIds: [path],
+              fetch(target: URL, signal: AbortSignal, assertCurrent: () => void) {
+                assertCurrent();
+                requests.push({ path, url: target.href, signal, candidate: candidateIndex });
+
+                const tab = target.searchParams.get("tab");
+
+                if (path === "/o" && tab === "ready")
+                  return Promise.resolve({
+                    requestedUrl: target.href,
+                    finalUrl: "https://example.test/c?tab=back",
+                    httpStatus: 200,
+                    payload: { label: "ready" },
+                  });
+
+                if (path === "/o" && (tab === "next" || tab === "next2")) {
+                  const gate = refreshes[tab === "next" ? 0 : 1];
+
+                  gate.oSignal = signal;
+                  gate.oStarted = true;
+                  gate.oEntered.resolve(undefined);
+                  return gate.oResponse.promise.then((result) => {
+                    gate.oReturned.resolve(undefined);
+                    return result;
+                  });
+                }
+
+                if (path === "/c" && candidateIndex === 1) {
+                  const gate = refreshes[0]!;
+
+                  gate.cSignal = signal;
+                  gate.cStarted = true;
+                  gate.cEntered.resolve(undefined);
+                  return gate.cResponse.promise.then((result) => {
+                    gate.cReturned.resolve(undefined);
+                    return result;
+                  });
+                }
+
+                if (path === "/c" && candidateIndex === 3) {
+                  const gate = refreshes[1]!;
+
+                  gate.cSignal = signal;
+                  gate.cStarted = true;
+                  gate.cEntered.resolve(undefined);
+                  return gate.cResponse.promise.then((result) => {
+                    gate.cReturned.resolve(undefined);
+                    return result;
+                  });
+                }
+
+                const label = path === "/c" ? "stale" : tab === "source2" ? "source2" : "source";
+
+                return Promise.resolve({
+                  requestedUrl: target.href,
+                  finalUrl: target.href,
+                  httpStatus: 200,
+                  payload: { label },
+                });
+              },
+              async prepare(
+                result: RouteLoadFetchResultV1,
+                target: URL,
+              ): Promise<PreparedRouteLoadDataV1> {
+                const label = (result.payload as { label: string }).label;
+
+                preparedValues.push({ path, label });
+                return {
+                  finalUrl: target.href,
+                  view: "page",
+                  routeId: path,
+                  params: { path },
+                  querySearch: target.search,
+                  status: 200,
+                  values: [{ producingRouteId: path, value: { label } }],
+                };
+              },
+            }
+          : undefined;
+
+      return {
+        params: { path },
+        ...(path === "/o-final" ? { guards: [() => redirect("/c?tab=back")] } : {}),
+        ...(routeLoad ? { routeLoad } : {}),
+        ...(path === "/c" && candidateIndex > 0
+          ? {
+              prepareLoading(inputs: RouteInputs) {
+                loadingPrepared.push(path);
+                return page(window, inputs, "loading:" + path, events, true);
+              },
+            }
+          : {}),
+        prepare(inputs: RouteInputs) {
+          candidateInputs.push({ path, inputs });
+          return routeHost.prepare(path, inputs);
+        },
+        release() {
+          if (releaseWatch) {
+            releaseWatch.count++;
+            releaseWatch.released.resolve(undefined);
+          }
+        },
+      };
+    },
+  });
+
+  const cUrl = "https://example.test/c?tab=back";
+  const oUrl = "https://example.test/o?tab=source";
+  const resolveO = (index: number, result: RouteLoadFetchResultV1): void => {
+    const gate = refreshes[index]!;
+
+    if (gate.oSettled) return;
+    gate.oSettled = true;
+    gate.oResponse.resolve(result);
+  };
+  const resolveC = (index: number, result: RouteLoadFetchResultV1): void => {
+    const gate = refreshes[index]!;
+
+    if (gate.cSettled) return;
+    gate.cSettled = true;
+    gate.cResponse.resolve(result);
+  };
+  let primaryError: { readonly value: unknown } | undefined;
+
+  try {
+    await router.navigate(cUrl, { history: "replace" });
+    await routeHost.runtime.context.scheduler.settled();
+
+    const cachedPage = routeHost.observations.find((item) => item.label === "/c")!;
+    const cachedButton = window.document.querySelector<HTMLButtonElement>("button")!;
+
+    cachedButton.click();
+    await routeHost.runtime.context.scheduler.settled();
+    expect(cachedButton.textContent).toBe("1");
+    expect(cachedPage.read()).toBe("stale");
+
+    await router.navigate(oUrl, { history: "push" });
+    const historyLength = window.history.length;
+    const firstOInputs = candidateInputs.find((item) => item.path === "/o")!.inputs;
+
+    window.history.back();
+
+    expect(window.location.href).toBe(cUrl);
+    expect(router.url).toBe(oUrl);
+    expect(window.history.length).toBe(historyLength);
+
+    await router.navigate("/o?tab=next", { history: "none" });
+    await refreshes[0]!.oEntered.promise;
+
+    expect(window.location.href).toBe(cUrl);
+    expect(router.url).toBe("https://example.test/o?tab=next");
+    expect(window.history.length).toBe(historyLength);
+
+    resolveO(0, {
+      requestedUrl: "https://example.test/o?tab=next",
+      finalUrl: "https://example.test/o-final?tab=via-http",
+      httpStatus: 200,
+      payload: { label: "unused" },
+    });
+    await refreshes[0]!.cEntered.promise;
+
+    expect(window.location.href).toBe(cUrl);
+    expect(router.url).toBe(cUrl);
+    expect(window.document.querySelector("main")).toBe(cachedPage.node);
+    expect(window.document.querySelector("main")?.textContent).toContain("/c:stale");
+    expect(cachedPage.read()).toBe("stale");
+    expect(Reflect.get(cachedPage.data, "/c")).toBe(cachedPage.reader);
+    expect(cachedButton.textContent).toBe("1");
+    expect(routeHost.pageBodies.get("/c")).toBe(1);
+    expect(loadingPrepared).toStrictEqual([]);
+    expect(firstOInputs.signal.aborted).toBe(true);
+    expect(refreshes[0]!.oSignal).toBe(refreshes[0]!.cSignal);
+    expect(refreshes[0]!.oSignal?.aborted).toBe(false);
+    expect(window.history.length).toBe(historyLength);
+    expect(
+      requests.map((request) => new URL(request.url).pathname + new URL(request.url).search),
+    ).toStrictEqual(["/c?tab=back", "/o?tab=source", "/o?tab=next", "/c?tab=back"]);
+
+    resolveC(0, {
+      requestedUrl: cUrl,
+      finalUrl: cUrl,
+      httpStatus: 200,
+      payload: { label: "fresh" },
+    });
+    await cCandidateReleases[1]!.released.promise;
+    await routeHost.runtime.context.scheduler.settled();
+
+    expect(cCandidateReleases[1]!.count).toBe(1);
+    expect(refreshes[0]!.cSignal?.aborted).toBe(false);
+    expect(window.document.querySelector("main")).toBe(cachedPage.node);
+    expect(Reflect.get(cachedPage.data, "/c")).toBe(cachedPage.reader);
+    expect(cachedPage.read()).toBe("fresh");
+    expect(window.document.querySelector("main")?.textContent).toContain("/c:fresh");
+    expect(cachedButton.textContent).toBe("1");
+    expect(routeHost.pageBodies.get("/c")).toBe(1);
+    expect(routeHost.effects.filter((effect) => effect === "/c:fresh")).toHaveLength(1);
+    expect(preparedValues).toContainEqual({ path: "/c", label: "fresh" });
+    expect(loadingPrepared).toStrictEqual([]);
+    expect(window.history.length).toBe(historyLength);
+
+    await router.navigate("/o?tab=source-ready", { history: "push" });
+    const readyHistoryLength = window.history.length;
+    const readyOInputsList = candidateInputs.filter((item) => item.path === "/o");
+    const readyOInputs = readyOInputsList[readyOInputsList.length - 1]!.inputs;
+    const cFetchCountBeforeReady = requests.filter((request) => request.path === "/c").length;
+
+    window.history.back();
+
+    expect(window.location.href).toBe(cUrl);
+    expect(router.url).toBe("https://example.test/o?tab=source-ready");
+
+    await router.navigate("/o?tab=ready", { history: "none" });
+    await cCandidateReleases[2]!.released.promise;
+    await routeHost.runtime.context.scheduler.settled();
+
+    expect(window.location.href).toBe(cUrl);
+    expect(router.url).toBe(cUrl);
+    expect(window.history.length).toBe(readyHistoryLength);
+    expect(requests.filter((request) => request.path === "/c")).toHaveLength(
+      cFetchCountBeforeReady,
+    );
+    expect(window.document.querySelector("main")).toBe(cachedPage.node);
+    expect(cachedPage.read()).toBe("ready");
+    expect(window.document.querySelector("main")?.textContent).toContain("/c:ready");
+    expect(Reflect.get(cachedPage.data, "/c")).toBe(cachedPage.reader);
+    expect(cachedButton.textContent).toBe("1");
+    expect(routeHost.pageBodies.get("/c")).toBe(1);
+    expect(routeHost.effects.filter((effect) => effect === "/c:ready")).toHaveLength(1);
+    expect(readyOInputs.signal.aborted).toBe(true);
+    expect(cCandidateReleases[2]!.count).toBe(1);
+    expect(loadingPrepared).toStrictEqual([]);
+
+    await router.navigate("/o?tab=source2", { history: "push" });
+    const secondHistoryLength = window.history.length;
+    const secondOInputsList = candidateInputs.filter((item) => item.path === "/o");
+    const secondOInputs = secondOInputsList[secondOInputsList.length - 1]!.inputs;
+
+    window.history.back();
+
+    expect(window.location.href).toBe(cUrl);
+    expect(router.url).toBe("https://example.test/o?tab=source2");
+    expect(window.history.length).toBe(secondHistoryLength);
+
+    await router.navigate("/o?tab=next2", { history: "none" });
+    await refreshes[1]!.oEntered.promise;
+    resolveO(1, {
+      requestedUrl: "https://example.test/o?tab=next2",
+      finalUrl: "https://example.test/o-final?tab=via-http",
+      httpStatus: 200,
+      payload: { label: "unused" },
+    });
+    await refreshes[1]!.cEntered.promise;
+
+    expect(window.location.href).toBe(cUrl);
+    expect(router.url).toBe(cUrl);
+    expect(window.document.querySelector("main")).toBe(cachedPage.node);
+    expect(cachedPage.read()).toBe("ready");
+    expect(window.document.querySelector("main")?.textContent).toContain("/c:ready");
+    expect(secondOInputs.signal.aborted).toBe(true);
+    expect(refreshes[1]!.oSignal).toBe(refreshes[1]!.cSignal);
+    expect(refreshes[1]!.oSignal?.aborted).toBe(false);
+    expect(loadingPrepared).toStrictEqual([]);
+
+    const preparedCountBeforeSupersession = preparedValues.length;
+
+    expect((await router.navigate("/d?tab=winner", { history: "push" })).status).toBe("committed");
+
+    expect(refreshes[1]!.cSignal?.aborted).toBe(true);
+    expect(window.document.querySelector("main")?.textContent).toContain("/d:none");
+
+    resolveC(1, {
+      requestedUrl: cUrl,
+      finalUrl: cUrl,
+      httpStatus: 200,
+      payload: { label: "late" },
+    });
+    await Promise.all([refreshes[1]!.cReturned.promise, cCandidateReleases[3]!.released.promise]);
+    await routeHost.runtime.context.scheduler.settled();
+
+    expect(cCandidateReleases[3]!.count).toBe(1);
+    expect(preparedValues).toHaveLength(preparedCountBeforeSupersession);
+    expect(cachedPage.read()).toBe("ready");
+    expect(routeHost.effects).not.toContain("/c:late");
+    expect(routeHost.pageBodies.get("/c")).toBe(1);
+    expect(window.document.querySelector("main")?.textContent).toContain("/d:none");
+  } catch (error) {
+    primaryError = { value: error };
+    throw error;
+  } finally {
+    const cleanupErrors: unknown[] = [];
+
+    try {
+      router.dispose();
+    } catch (error) {
+      cleanupErrors.push(error);
+    }
+
+    resolveO(0, {
+      requestedUrl: "https://example.test/o?tab=next",
+      finalUrl: "https://example.test/o-final?tab=via-http",
+      httpStatus: 200,
+      payload: { label: "late" },
+    });
+    resolveO(1, {
+      requestedUrl: "https://example.test/o?tab=next2",
+      finalUrl: "https://example.test/o-final?tab=via-http",
+      httpStatus: 200,
+      payload: { label: "late" },
+    });
+    resolveC(0, {
+      requestedUrl: cUrl,
+      finalUrl: cUrl,
+      httpStatus: 200,
+      payload: { label: "late" },
+    });
+    resolveC(1, {
+      requestedUrl: cUrl,
+      finalUrl: cUrl,
+      httpStatus: 200,
+      payload: { label: "late" },
+    });
+
+    const joins: Promise<unknown>[] = [];
+
+    for (const gate of refreshes) {
+      if (gate.oStarted) joins.push(gate.oReturned.promise);
+      if (gate.cStarted) joins.push(gate.cReturned.promise);
+    }
+
+    for (const candidate of cCandidateReleases.slice(1)) joins.push(candidate.released.promise);
+    await Promise.allSettled(joins);
+
+    try {
+      routeHost.host.dispose();
+    } catch (error) {
+      cleanupErrors.push(error);
+    }
+
+    if (cleanupErrors.length) {
+      // oxlint-disable-next-line no-unsafe-finally -- After route work and owners settle, the aggregate retains the primary value even when it is falsy.
+      throw new AggregateError(
+        primaryError ? [primaryError.value, ...cleanupErrors] : cleanupErrors,
+        "Navigation test cleanup failed",
+      );
+    }
+  }
+});
+
+test("a superseding route discards late Loading and Fetch candidates for an ineligible cached Page", async () => {
+  const { window, events } = browser();
+  const routeHost = routeDataHostFixture(window);
+  const oFetchEntered = deferred<void>();
+  const oFetchResult = deferred<RouteLoadFetchResultV1>();
+  const cFetchEntered = deferred<void>();
+  const cFetchResult = deferred<RouteLoadFetchResultV1>();
+  const cFetchReturned = deferred<void>();
+  const oFetchReturned = deferred<void>();
+  const loadingEntered = deferred<void>();
+  const loadingResult = deferred<PreparedRoute>();
+  const cCandidateReleased = deferred<void>();
+  const requests: { path: string; url: string; signal: AbortSignal }[] = [];
+  const preparedValues: string[] = [];
+  const candidateInputs: { path: string; inputs: RouteInputs }[] = [];
+  let lateLoading: PreparedRoute | undefined;
+  let oFetchStarted = false;
+  let oFetchSettled = false;
+  let cFetchStarted = false;
+  let cFetchSettled = false;
+  let loadingStarted = false;
+  let loadingSettled = false;
+  let cCandidateCreated = false;
+  let primaryError: { readonly value: unknown } | undefined;
+  let cReleaseCount = 0;
+  let loadingDisposeCount = 0;
+  let enableCLoader = false;
+  let refreshSignal: AbortSignal | undefined;
+  let cSignal: AbortSignal | undefined;
+  const router = new Router({
+    window,
+    pageCacheSize: 2,
+    resolve(url) {
+      const path = url.pathname;
+      const hasCLoader = path === "/c" && enableCLoader;
+
+      if (hasCLoader) cCandidateCreated = true;
+      const routeLoad =
+        path === "/o" || hasCLoader
+          ? {
+              view: "page" as const,
+              routeId: path,
+              actionRouteIds: [path],
+              fetch(target: URL, signal: AbortSignal, assertCurrent: () => void) {
+                assertCurrent();
+                requests.push({ path, url: target.href, signal });
+
+                if (path === "/o" && target.searchParams.get("tab") === "next") {
+                  refreshSignal = signal;
+                  oFetchStarted = true;
+                  oFetchEntered.resolve(undefined);
+                  return oFetchResult.promise.then((result) => {
+                    oFetchReturned.resolve(undefined);
+                    return result;
+                  });
+                }
+
+                if (path === "/c") {
+                  cSignal = signal;
+                  cFetchStarted = true;
+                  cFetchEntered.resolve(undefined);
+                  return cFetchResult.promise.then((result) => {
+                    cFetchReturned.resolve(undefined);
+                    return result;
+                  });
+                }
+
+                return Promise.resolve({
+                  requestedUrl: target.href,
+                  finalUrl:
+                    path === "/o" && target.searchParams.get("tab") === "next"
+                      ? "https://example.test/o-final?tab=via-http"
+                      : target.href,
+                  httpStatus: 200,
+                  payload: { label: "source" },
+                });
+              },
+              async prepare(
+                result: RouteLoadFetchResultV1,
+                target: URL,
+              ): Promise<PreparedRouteLoadDataV1> {
+                const label = (result.payload as { label: string }).label;
+
+                preparedValues.push(label);
+                return {
+                  finalUrl: target.href,
+                  view: "page",
+                  routeId: path,
+                  params: { path },
+                  querySearch: target.search,
+                  status: 200,
+                  values: [{ producingRouteId: path, value: { label } }],
+                };
+              },
+            }
+          : undefined;
+
+      return {
+        params: { path },
+        ...(path === "/o-final" ? { guards: [() => redirect("/c?tab=back")] } : {}),
+        ...(routeLoad ? { routeLoad } : {}),
+        ...(hasCLoader
+          ? {
+              prepareLoading(inputs: RouteInputs) {
+                lateLoading = page(window, inputs, "late-loading", events, true);
+                const disposeLoading = lateLoading.dispose.bind(lateLoading);
+
+                Object.assign(lateLoading, {
+                  dispose(reason?: unknown) {
+                    loadingDisposeCount++;
+                    disposeLoading(reason);
+                  },
+                });
+                loadingStarted = true;
+                loadingEntered.resolve(undefined);
+                return loadingResult.promise;
+              },
+            }
+          : {}),
+        prepare(inputs: RouteInputs) {
+          candidateInputs.push({ path, inputs });
+          return routeHost.prepare(path, inputs);
+        },
+        release() {
+          if (hasCLoader) {
+            cReleaseCount++;
+            cCandidateReleased.resolve(undefined);
+          }
+        },
+      };
+    },
+  });
+
+  const cUrl = "https://example.test/c?tab=back";
+  const oUrl = "https://example.test/o?tab=source";
+  const resolveLateLoading = (): void => {
+    if (!loadingStarted || loadingSettled) return;
+    loadingSettled = true;
+    loadingResult.resolve(lateLoading!);
+  };
+
+  try {
+    await router.navigate(cUrl, { history: "replace" });
+    await routeHost.runtime.context.scheduler.settled();
+    expect(routeHost.observations.find((item) => item.label === "/c")!.read()).toBe("none");
+
+    await router.navigate(oUrl, { history: "push" });
+    const oInputs = candidateInputs.find((item) => item.path === "/o")!.inputs;
+
+    window.history.back();
+
+    expect(window.location.href).toBe(cUrl);
+    expect(router.url).toBe(oUrl);
+
+    enableCLoader = true;
+    await router.navigate("/o?tab=next", { history: "none" });
+    await oFetchEntered.promise;
+    oFetchSettled = true;
+    oFetchResult.resolve({
+      requestedUrl: "https://example.test/o?tab=next",
+      finalUrl: "https://example.test/o-final?tab=via-http",
+      httpStatus: 200,
+      payload: { label: "redirected" },
+    });
+
+    await Promise.all([cFetchEntered.promise, loadingEntered.promise]);
+
+    expect(window.location.href).toBe(cUrl);
+    expect(router.url).toBe("https://example.test/o?tab=next");
+    expect(
+      requests.map((request) => new URL(request.url).pathname + new URL(request.url).search),
+    ).toStrictEqual(["/o?tab=source", "/o?tab=next", "/c?tab=back"]);
+    expect(refreshSignal).toBe(cSignal);
+    expect(refreshSignal?.aborted).toBe(false);
+    expect(oInputs.signal.aborted).toBe(false);
+    expect(window.document.querySelector("main")?.textContent).toContain("/o:source");
+
+    expect((await router.navigate("/d?tab=winner", { history: "push" })).status).toBe("committed");
+
+    expect(refreshSignal?.aborted).toBe(true);
+    expect(oInputs.signal.aborted).toBe(true);
+    expect(window.document.querySelector("main")?.textContent).toContain("/d:none");
+
+    cFetchSettled = true;
+    cFetchResult.resolve({
+      requestedUrl: cUrl,
+      finalUrl: cUrl,
+      httpStatus: 200,
+      payload: { label: "late" },
+    });
+    resolveLateLoading();
+
+    await Promise.all([cFetchReturned.promise, cCandidateReleased.promise, loadingResult.promise]);
+    await routeHost.runtime.context.scheduler.settled();
+
+    expect(cReleaseCount).toBe(1);
+    expect(loadingDisposeCount).toBe(1);
+    expect(preparedValues).toStrictEqual(["source"]);
+    expect(window.document.querySelector("main")?.textContent).toContain("/d:none");
+    expect(router.url).toBe("https://example.test/d?tab=winner");
+  } catch (error) {
+    primaryError = { value: error };
+    throw error;
+  } finally {
+    const cleanupErrors: unknown[] = [];
+
+    try {
+      router.dispose();
+    } catch (error) {
+      cleanupErrors.push(error);
+    }
+
+    if (oFetchStarted && !oFetchSettled) {
+      oFetchSettled = true;
+      oFetchResult.resolve({
+        requestedUrl: "https://example.test/o?tab=next",
+        finalUrl: "https://example.test/o-final?tab=via-http",
+        httpStatus: 200,
+        payload: { label: "late" },
+      });
+    }
+
+    if (cFetchStarted && !cFetchSettled) {
+      cFetchSettled = true;
+      cFetchResult.resolve({
+        requestedUrl: cUrl,
+        finalUrl: cUrl,
+        httpStatus: 200,
+        payload: { label: "late" },
+      });
+    }
+
+    resolveLateLoading();
+
+    const joins: Promise<unknown>[] = [];
+
+    if (oFetchStarted) joins.push(oFetchReturned.promise);
+    if (cFetchStarted) joins.push(cFetchReturned.promise);
+    if (loadingStarted) joins.push(loadingResult.promise);
+    if (cCandidateCreated) joins.push(cCandidateReleased.promise);
+    await Promise.allSettled(joins);
+
+    try {
+      routeHost.host.dispose();
+    } catch (error) {
+      cleanupErrors.push(error);
+    }
+
+    if (cleanupErrors.length) {
+      // oxlint-disable-next-line no-unsafe-finally -- After route work and owners settle, the aggregate retains the primary value even when it is falsy.
+      throw new AggregateError(
+        primaryError ? [primaryError.value, ...cleanupErrors] : cleanupErrors,
+        "Navigation test cleanup failed",
+      );
+    }
+  }
+});
+
+test("a same-URL cached history restore revalidates once when it has no prepared continuation body", async () => {
+  const { window } = browser();
+  const freshVisible = deferred<void>();
+  const routeHost = routeDataHostFixture(window, (label, value) => {
+    if (label === "/c" && value === "fresh") freshVisible.resolve(undefined);
+  });
+  const cFetchEntered = deferred<void>();
+  const cFetchResult = deferred<RouteLoadFetchResultV1>();
+  const cFetchReturned = deferred<void>();
+  const requests: string[] = [];
+  let cFetchCount = 0;
+  let cFetchStarted = false;
+  let cFetchSettled = false;
+  let primaryError: { readonly value: unknown } | undefined;
+  let refreshSignal: AbortSignal | undefined;
+  const router = new Router({
+    window,
+    pageCacheSize: 2,
+    resolve(url) {
+      const path = url.pathname;
+
+      return {
+        params: { path },
+        ...(path === "/c"
+          ? {
+              routeLoad: {
+                view: "page" as const,
+                routeId: path,
+                actionRouteIds: [path],
+                fetch(target: URL, signal: AbortSignal, assertCurrent: () => void) {
+                  assertCurrent();
+                  requests.push(target.href);
+                  cFetchCount++;
+
+                  if (cFetchCount === 2) {
+                    refreshSignal = signal;
+                    cFetchStarted = true;
+                    cFetchEntered.resolve(undefined);
+                    return cFetchResult.promise.then((result) => {
+                      cFetchReturned.resolve(undefined);
+                      return result;
+                    });
+                  }
+
+                  return Promise.resolve({
+                    requestedUrl: target.href,
+                    finalUrl: target.href,
+                    httpStatus: 200,
+                    payload: { label: "stale" },
+                  });
+                },
+                async prepare(
+                  result: RouteLoadFetchResultV1,
+                  target: URL,
+                ): Promise<PreparedRouteLoadDataV1> {
+                  const label = (result.payload as { label: string }).label;
+
+                  return {
+                    finalUrl: target.href,
+                    view: "page",
+                    routeId: path,
+                    params: { path },
+                    querySearch: target.search,
+                    status: 200,
+                    values: [{ producingRouteId: path, value: { label } }],
+                  };
+                },
+              },
+            }
+          : {}),
+        prepare(inputs: RouteInputs) {
+          return routeHost.prepare(path, inputs);
+        },
+      };
+    },
+  });
+
+  const cUrl = "https://example.test/c?tab=back";
+
+  try {
+    await router.navigate(cUrl, { history: "replace" });
+    await routeHost.runtime.context.scheduler.settled();
+
+    const cachedPage = routeHost.observations.find((item) => item.label === "/c")!;
+
+    await router.navigate("/o?tab=source", { history: "push" });
+    const historyLength = window.history.length;
+
+    window.history.back();
+
+    expect(window.location.href).toBe(cUrl);
+    expect(router.url).toBe("https://example.test/o?tab=source");
+
+    await router.navigate(cUrl, { history: "none" });
+    await cFetchEntered.promise;
+
+    expect(router.url).toBe(cUrl);
+    expect(window.location.href).toBe(cUrl);
+    expect(window.history.length).toBe(historyLength);
+    expect(cFetchCount).toBe(2);
+    expect(requests).toStrictEqual([cUrl, cUrl]);
+    expect(refreshSignal?.aborted).toBe(false);
+    expect(window.document.querySelector("main")).toBe(cachedPage.node);
+    expect(cachedPage.read()).toBe("stale");
+    expect(Reflect.get(cachedPage.data, "/c")).toBe(cachedPage.reader);
+    expect(routeHost.pageBodies.get("/c")).toBe(1);
+
+    cFetchSettled = true;
+    cFetchResult.resolve({
+      requestedUrl: cUrl,
+      finalUrl: cUrl,
+      httpStatus: 200,
+      payload: { label: "fresh" },
+    });
+    await cFetchReturned.promise;
+    await freshVisible.promise;
+    await routeHost.runtime.context.scheduler.settled();
+
+    expect(cFetchCount).toBe(2);
+    expect(window.document.querySelector("main")).toBe(cachedPage.node);
+    expect(Reflect.get(cachedPage.data, "/c")).toBe(cachedPage.reader);
+    expect(cachedPage.read()).toBe("fresh");
+    expect(routeHost.effects.filter((effect) => effect === "/c:fresh")).toHaveLength(1);
+    expect(routeHost.pageBodies.get("/c")).toBe(1);
+  } catch (error) {
+    primaryError = { value: error };
+    throw error;
+  } finally {
+    const cleanupErrors: unknown[] = [];
+
+    try {
+      router.dispose();
+    } catch (error) {
+      cleanupErrors.push(error);
+    }
+
+    if (cFetchStarted && !cFetchSettled) {
+      cFetchSettled = true;
+      cFetchResult.resolve({
+        requestedUrl: cUrl,
+        finalUrl: cUrl,
+        httpStatus: 200,
+        payload: { label: "late" },
+      });
+    }
+
+    if (cFetchStarted) await cFetchReturned.promise;
+
+    try {
+      routeHost.host.dispose();
+    } catch (error) {
+      cleanupErrors.push(error);
+    }
+
+    if (cleanupErrors.length) {
+      // oxlint-disable-next-line no-unsafe-finally -- After route work and owners settle, the aggregate retains the primary value even when it is falsy.
+      throw new AggregateError(
+        primaryError ? [primaryError.value, ...cleanupErrors] : cleanupErrors,
+        "Navigation test cleanup failed",
+      );
+    }
+  }
+});
+
+test("a failed retained-data stage restores the outgoing route and leaves the cached Page retryable", async () => {
+  const { window } = browser();
+  const errorReported = deferred<void>();
+  const retryVisible = deferred<void>();
+  const routeHost = routeDataHostFixture(window, (label, value) => {
+    if (label === "/c" && value === "retry") retryVisible.resolve(undefined);
+  });
+  const candidateReleases: { count: number; released: ReturnType<typeof deferred<void>> }[] = [];
+  const requests: string[] = [];
+  const candidateInputs: { path: string; inputs: RouteInputs }[] = [];
+  let cCandidates = 0;
+  let cFetchCount = 0;
+  let cachedPrepared: PreparedRoute | undefined;
+  let stageCalls = 0;
+  let stageDiscards = 0;
+  let reportedError: unknown;
+  let restoreStage: (() => void) | undefined;
+  let primaryError: { readonly value: unknown } | undefined;
+  const stageFailure = new Error("route-data stage failed");
+  const router = new Router({
+    window,
+    pageCacheSize: 2,
+    onError(error) {
+      reportedError = error;
+      errorReported.resolve(undefined);
+    },
+    resolve(url) {
+      const path = url.pathname;
+      const cIndex = path === "/c" ? cCandidates++ : -1;
+      const releaseWatch = cIndex >= 0 ? { count: 0, released: deferred<void>() } : undefined;
+
+      if (releaseWatch) candidateReleases.push(releaseWatch);
+
+      const routeLoad =
+        path === "/c" || path === "/o"
+          ? {
+              view: "page" as const,
+              routeId: path,
+              actionRouteIds: [path],
+              fetch(target: URL, _signal: AbortSignal, assertCurrent: () => void) {
+                assertCurrent();
+                requests.push(target.href);
+                const tab = target.searchParams.get("tab");
+
+                if (path === "/o" && (tab === "next" || tab === "retry"))
+                  return Promise.resolve({
+                    requestedUrl: target.href,
+                    finalUrl: "https://example.test/c?tab=back",
+                    httpStatus: 200,
+                    payload: { label: tab === "next" ? "stage-failure" : "retry" },
+                  });
+
+                if (path === "/c") {
+                  cFetchCount++;
+                  return Promise.resolve({
+                    requestedUrl: target.href,
+                    finalUrl: target.href,
+                    httpStatus: 200,
+                    payload: { label: "stale" },
+                  });
+                }
+
+                return Promise.resolve({
+                  requestedUrl: target.href,
+                  finalUrl: target.href,
+                  httpStatus: 200,
+                  payload: { label: "source" },
+                });
+              },
+              async prepare(
+                result: RouteLoadFetchResultV1,
+                target: URL,
+              ): Promise<PreparedRouteLoadDataV1> {
+                const label = (result.payload as { label: string }).label;
+
+                return {
+                  finalUrl: target.href,
+                  view: "page",
+                  routeId: path,
+                  params: { path },
+                  querySearch: target.search,
+                  status: 200,
+                  values: [{ producingRouteId: path, value: { label } }],
+                };
+              },
+            }
+          : undefined;
+
+      return {
+        params: { path },
+        ...(routeLoad ? { routeLoad } : {}),
+        prepare(inputs: RouteInputs) {
+          candidateInputs.push({ path, inputs });
+          const prepared = routeHost.prepare(path, inputs);
+
+          if (path === "/c" && cIndex === 0) cachedPrepared = prepared;
+
+          return prepared;
+        },
+        release() {
+          if (releaseWatch) {
+            releaseWatch.count++;
+            releaseWatch.released.resolve(undefined);
+          }
+        },
+      };
+    },
+  });
+
+  const cUrl = "https://example.test/c?tab=back";
+
+  try {
+    await router.navigate(cUrl, { history: "replace" });
+    await routeHost.runtime.context.scheduler.settled();
+
+    const cachedPage = routeHost.observations.find((item) => item.label === "/c")!;
+    const originalPrepareRouteData = cachedPrepared!.prepareRouteData!;
+
+    cachedPrepared!.prepareRouteData = (values) => {
+      stageCalls++;
+      const stage = originalPrepareRouteData.call(cachedPrepared, values);
+
+      return {
+        recheck() {
+          throw stageFailure;
+        },
+        publish() {
+          stage.publish();
+        },
+        discard() {
+          stageDiscards++;
+          stage.discard();
+        },
+      };
+    };
+    restoreStage = () => {
+      cachedPrepared!.prepareRouteData = originalPrepareRouteData;
+    };
+
+    await router.navigate("/o?tab=source", { history: "push" });
+    const oPage = routeHost.observations.find((item) => item.label === "/o")!;
+    const oInputs = candidateInputs.find((item) => item.path === "/o")!.inputs;
+    const historyLength = window.history.length;
+
+    window.history.back();
+
+    expect(window.location.href).toBe(cUrl);
+    expect(router.url).toBe("https://example.test/o?tab=source");
+
+    await router.navigate("/o?tab=next", { history: "none" });
+    await candidateReleases[1]!.released.promise;
+    await errorReported.promise;
+    await routeHost.runtime.context.scheduler.settled();
+
+    expect(reportedError).toBe(stageFailure);
+    expect(stageCalls).toBe(1);
+    expect(stageDiscards).toBe(1);
+    expect(window.location.href).toBe(cUrl);
+    expect(router.url).toBe("https://example.test/o?tab=next");
+    expect(window.document.querySelector("main")).toBe(oPage.node);
+    expect(oInputs.signal.aborted).toBe(false);
+    expect(cachedPage.read()).toBe("stale");
+    expect(window.history.length).toBe(historyLength);
+    expect(requests).toStrictEqual([
+      cUrl,
+      "https://example.test/o?tab=source",
+      "https://example.test/o?tab=next",
+    ]);
+    expect(cFetchCount).toBe(1);
+
+    restoreStage();
+    restoreStage = undefined;
+
+    await router.navigate("/o?tab=retry", { history: "none" });
+    await candidateReleases[2]!.released.promise;
+    await retryVisible.promise;
+    await routeHost.runtime.context.scheduler.settled();
+
+    expect(window.location.href).toBe(cUrl);
+    expect(router.url).toBe(cUrl);
+    expect(window.document.querySelector("main")).toBe(cachedPage.node);
+    expect(cachedPage.read()).toBe("retry");
+    expect(routeHost.pageBodies.get("/c")).toBe(1);
+    expect(routeHost.effects.filter((effect) => effect === "/c:retry")).toHaveLength(1);
+    expect(candidateReleases[1]!.count).toBe(1);
+    expect(candidateReleases[2]!.count).toBe(1);
+    expect(cFetchCount).toBe(1);
+    expect(window.history.length).toBe(historyLength);
+  } catch (error) {
+    primaryError = { value: error };
+    throw error;
+  } finally {
+    const cleanupErrors: unknown[] = [];
+
+    try {
+      restoreStage?.();
+    } catch (error) {
+      cleanupErrors.push(error);
+    }
+
+    try {
+      router.dispose();
+    } catch (error) {
+      cleanupErrors.push(error);
+    }
+
+    await Promise.allSettled(
+      candidateReleases.slice(1).map((candidate) => candidate.released.promise),
+    );
+
+    try {
+      routeHost.host.dispose();
+    } catch (error) {
+      cleanupErrors.push(error);
+    }
+
+    if (cleanupErrors.length) {
+      // oxlint-disable-next-line no-unsafe-finally -- After route work and owners settle, the aggregate retains the primary value even when it is falsy.
+      throw new AggregateError(
+        primaryError ? [primaryError.value, ...cleanupErrors] : cleanupErrors,
+        "Navigation test cleanup failed",
+      );
+    }
+  }
+});
+
+test("500, 404, and incompatible prepared bodies bypass retained success publication", async () => {
+  const cases: {
+    readonly name: string;
+    readonly responseStatus: 200 | 404 | 500;
+    readonly routeView: "page" | "not-found";
+    readonly bodyStatus: 200 | 404 | 500;
+    readonly bodyView: "page" | "not-found";
+    readonly params: Readonly<Record<string, string>>;
+    readonly failed: boolean;
+    readonly nextValue: string;
+  }[] = [
+    {
+      name: "500",
+      responseStatus: 500,
+      routeView: "page",
+      bodyStatus: 500,
+      bodyView: "page",
+      params: { path: "/c" },
+      failed: true,
+      nextValue: "none",
+    },
+    {
+      name: "404",
+      responseStatus: 404,
+      routeView: "not-found",
+      bodyStatus: 404,
+      bodyView: "not-found",
+      params: { path: "/c" },
+      failed: false,
+      nextValue: "none",
+    },
+    {
+      name: "incompatible",
+      responseStatus: 200,
+      routeView: "page",
+      bodyStatus: 200,
+      bodyView: "page",
+      params: { path: "/other" },
+      failed: false,
+      nextValue: "incompatible",
+    },
+  ];
+
+  for (const scenario of cases) {
+    const { window } = browser();
+    const routeHost = routeDataHostFixture(window);
+    const candidateReleases: { count: number; released: ReturnType<typeof deferred<void>> }[] = [];
+    const requests: string[] = [];
+    const preparedBodies: { path: string; status: number }[] = [];
+    const preparedCandidates: string[] = [];
+    let cCandidates = 0;
+    let primaryError: { readonly value: unknown } | undefined;
+    const router = new Router({
+      window,
+      pageCacheSize: 2,
+      resolve(url) {
+        const path = url.pathname;
+        const cIndex = path === "/c" ? cCandidates++ : -1;
+        const releaseWatch = cIndex >= 0 ? { count: 0, released: deferred<void>() } : undefined;
+
+        if (releaseWatch) candidateReleases.push(releaseWatch);
+
+        const routeLoad =
+          path === "/c" || path === "/o"
+            ? {
+                view: path === "/c" && cIndex > 0 ? scenario.routeView : ("page" as const),
+                routeId: path,
+                actionRouteIds: [path],
+                fetch(target: URL, _signal: AbortSignal, assertCurrent: () => void) {
+                  assertCurrent();
+                  requests.push(target.href);
+
+                  if (path === "/o" && target.searchParams.get("tab") === "next")
+                    return Promise.resolve({
+                      requestedUrl: target.href,
+                      finalUrl: "https://example.test/c?tab=back",
+                      httpStatus: scenario.responseStatus,
+                      payload: { label: scenario.name },
+                    });
+
+                  return Promise.resolve({
+                    requestedUrl: target.href,
+                    finalUrl: target.href,
+                    httpStatus: 200,
+                    payload: { label: path === "/c" ? "stale" : "source" },
+                  });
+                },
+                async prepare(
+                  result: RouteLoadFetchResultV1,
+                  target: URL,
+                ): Promise<PreparedRouteLoadDataV1> {
+                  const label = (result.payload as { label: string }).label;
+                  const continuationBody = path === "/c" && label === scenario.name;
+                  const status = continuationBody ? scenario.bodyStatus : 200;
+                  const view = continuationBody ? scenario.bodyView : "page";
+                  const params = continuationBody ? scenario.params : { path };
+
+                  preparedBodies.push({ path, status });
+                  return {
+                    finalUrl: target.href,
+                    view,
+                    routeId: path,
+                    params,
+                    querySearch: target.search,
+                    status,
+                    values:
+                      scenario.name === "incompatible" && continuationBody
+                        ? [{ producingRouteId: path, value: { label: scenario.nextValue } }]
+                        : status === 200
+                          ? [{ producingRouteId: path, value: { label } }]
+                          : [],
+                    ...(scenario.failed && continuationBody
+                      ? {
+                          failure: {
+                            producingRouteId: path,
+                            error: new Error("loader failed"),
+                          },
+                        }
+                      : {}),
+                  };
+                },
+              }
+            : undefined;
+
+        return {
+          params: { path },
+          ...(routeLoad ? { routeLoad } : {}),
+          prepare(inputs: RouteInputs) {
+            preparedCandidates.push(path);
+            return routeHost.prepare(path, inputs);
+          },
+          release() {
+            if (releaseWatch) {
+              releaseWatch.count++;
+              releaseWatch.released.resolve(undefined);
+            }
+          },
+        };
+      },
+    });
+
+    const cUrl = "https://example.test/c?tab=back";
+
+    try {
+      await router.navigate(cUrl, { history: "replace" });
+      await routeHost.runtime.context.scheduler.settled();
+
+      const cachedPage = routeHost.observations.find((item) => item.label === "/c")!;
+
+      await router.navigate("/o?tab=source", { history: "push" });
+      const historyLength = window.history.length;
+
+      window.history.back();
+
+      expect(window.location.href).toBe(cUrl);
+      expect(router.url).toBe("https://example.test/o?tab=source");
+
+      await router.navigate("/o?tab=next", { history: "none" });
+      await candidateReleases[1]!.released.promise;
+      await routeHost.runtime.context.scheduler.settled();
+
+      const pages = routeHost.observations.filter((item) => item.label === "/c");
+      const preparedPage = pages[pages.length - 1]!;
+
+      expect(requests).toStrictEqual([
+        cUrl,
+        "https://example.test/o?tab=source",
+        "https://example.test/o?tab=next",
+      ]);
+      expect(preparedBodies).toStrictEqual([
+        { path: "/c", status: 200 },
+        { path: "/o", status: 200 },
+        { path: "/c", status: scenario.bodyStatus },
+      ]);
+      expect(preparedCandidates.filter((path) => path === "/c")).toHaveLength(2);
+      expect(candidateReleases[1]!.count).toBe(1);
+      expect(pages).toHaveLength(2);
+      expect(preparedPage.read()).toBe(scenario.nextValue);
+      expect(cachedPage.read()).toBe("stale");
+      expect(Reflect.get(cachedPage.data, "/c")).toBe(cachedPage.reader);
+      expect(routeHost.pageBodies.get("/c")).toBe(2);
+      expect(window.document.querySelector("main")?.textContent).toContain(
+        "/c:" + scenario.nextValue,
+      );
+      expect(window.history.length).toBe(historyLength);
+      expect(router.url).toBe(cUrl);
+    } catch (error) {
+      primaryError = { value: error };
+      throw error;
+    } finally {
+      const cleanupErrors: unknown[] = [];
+
+      try {
+        router.dispose();
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+
+      await Promise.allSettled(
+        candidateReleases.slice(1).map((candidate) => candidate.released.promise),
+      );
+
+      try {
+        routeHost.host.dispose();
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+
+      if (cleanupErrors.length) {
+        // oxlint-disable-next-line no-unsafe-finally -- After route work and owners settle, the aggregate retains the primary value even when it is falsy.
+        throw new AggregateError(
+          primaryError ? [primaryError.value, ...cleanupErrors] : cleanupErrors,
+          "Navigation test cleanup failed",
+        );
+      }
+    }
+  }
+});
+
+test("navigation rejects with undefined after outgoing cleanup fails", async () => {
+  const { window } = browser();
+  const installed: string[] = [];
+  const disposed: string[] = [];
+  let failOutgoing = false;
+  const router = new Router({
+    window,
+    pageCacheSize: 0,
+    resolve: (url) => ({
+      params: {},
+      prepare() {
+        const path = url.pathname;
+
+        return {
+          owners: [],
+          install() {
+            installed.push(path);
+          },
+          dispose() {
+            disposed.push(path);
+
+            if (path === "/first" && failOutgoing) throw undefined;
+          },
+        };
+      },
+    }),
+  });
+
+  try {
+    expect((await router.navigate("/first", { history: "replace" })).status).toBe("committed");
+    failOutgoing = true;
+
+    const outcome = await router.navigate("/second", { history: "push" }).then(
+      (value) => ({ status: "fulfilled" as const, value }),
+      (reason) => ({ status: "rejected" as const, reason }),
+    );
+
+    expect(outcome).toStrictEqual({ status: "rejected", reason: undefined });
+    expect(router.url).toBe("https://example.test/second");
+    expect(window.location.pathname).toBe("/second");
+    expect(installed).toStrictEqual(["/first", "/second"]);
+    expect(disposed).toStrictEqual(["/first"]);
+  } finally {
+    failOutgoing = false;
+    router.dispose();
+  }
+
+  expect(disposed).toStrictEqual(["/first", "/second"]);
 });
 
 test("router disposal releases cached and active owners after either cleanup throws", async () => {

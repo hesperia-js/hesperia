@@ -1,4 +1,5 @@
 import type { PreparedRoute } from "./navigation.ts";
+import { writeDocumentTitle } from "../runtime/dom.ts";
 
 interface Interaction {
   readonly focus: number;
@@ -19,8 +20,9 @@ export class RoutePresentation {
   private scrollEpoch = 0;
   private lastScrollPosition: readonly [number, number];
   private lastFocused: Element | null = null;
-  private readonly announce: (message: string) => void;
-  private readonly announcementRegion: HTMLElement | undefined;
+  private announce: (message: string) => void;
+  private announcementRegion: HTMLElement | undefined;
+  private activated = false;
   private readonly temporary = new Set<() => void>();
   private readonly focusChanged = () => {
     this.focusEpoch++;
@@ -46,16 +48,28 @@ export class RoutePresentation {
 
   constructor(
     private readonly window: Window,
-    announce?: (message: string) => void,
+    private readonly announcementSink?: (message: string) => void,
+    deferActivation = false,
   ) {
     this.previousScrollRestoration = window.history.scrollRestoration;
     this.lastScrollPosition = [window.scrollX, window.scrollY];
+    this.announce = announcementSink ?? (() => undefined);
+
+    if (!deferActivation) this.activate();
+  }
+
+  /** @internal Delay connected presentation changes until an adopted route activates. */
+  activate(): void {
+    if (this.activated) return;
+
+    this.activated = true;
+    const window = this.window;
+
     // This owner restores saved positions. Browser restoration would race it
     // and report a native scroll as newer interaction during route preparation.
     window.history.scrollRestoration = "manual";
 
-    if (announce) this.announce = announce;
-    else {
+    if (!this.announcementSink) {
       const region = window.document.createElement("div");
 
       region.setAttribute("role", "status");
@@ -117,7 +131,7 @@ export class RoutePresentation {
           this.lastFocused.closest("[hidden], [inert], [disabled]") !== null));
     const moveScroll = interaction.scroll === this.scrollEpoch;
 
-    if (route.title !== undefined) document.title = route.title;
+    writeDocumentTitle(document, route.title);
 
     if (route.language !== undefined) document.documentElement.lang = route.language;
 
@@ -211,6 +225,10 @@ export class RoutePresentation {
   }
 
   dispose(): void {
+    if (!this.activated) return;
+
+    this.activated = false;
+
     if (this.window.history.scrollRestoration === "manual")
       this.window.history.scrollRestoration = this.previousScrollRestoration;
 

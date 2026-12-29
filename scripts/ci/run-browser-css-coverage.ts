@@ -513,7 +513,7 @@ function readBrowserRunArtifacts(options: {
       }
 
       const expectedStylePath = canonicalPath(
-        realpathSync(resolve(repoPath, "packages/hesperia/dist/runtime/style.js")),
+        realpathSync(resolve(repoPath, "packages/hesperia/dist/development/runtime/style.js")),
       );
 
       if (!buildPaths.some((record) => canonicalPath(record.realPath) === expectedStylePath)) {
@@ -762,6 +762,7 @@ async function main(): Promise<void> {
       directory: buildDirectory,
       sources: expectedSources,
       packages: packageSelection,
+      stockProfileOwner: "browser",
       additionalSeededSources: [browserPreloadSource],
       exposePreparedSourcePaths: preparedToolingSourcePaths,
     });
@@ -856,6 +857,7 @@ async function main(): Promise<void> {
     Object.assign(childEnvironment, {
       HESPERIA_BROWSER_PORT: String(port),
       HESPERIA_BROWSER_COVERAGE_RUN_ID: runId,
+      HESPERIA_BROWSER_COVERAGE_PRELOAD: browserPreloadBootstrapPath,
       HESPERIA_BROWSER_COVERAGE_POPULATION: graph.sourcePopulation.fingerprint,
       HESPERIA_BROWSER_COVERAGE_OUTPUT_DIR: outputDirectory,
       HESPERIA_BROWSER_COVERAGE_TEMPLATE: templatePath,

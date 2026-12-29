@@ -131,6 +131,28 @@ Creating or calling the utility inside a component does not establish that
 connection automatically. Existing owner-bound Hesperia resources still reject
 work after their owner ends; the scheduler cannot keep them alive.
 
+`client.cleanup` may return a Promise for asynchronous finalization. Owner
+disposal revokes the component immediately and joins that Promise after invoking
+the cleanup callbacks in their existing order. The Promise does not extend the
+component's write capability across an `await`; pass an explicit signal to work
+that needs cancellation and finish shared or external writes under their own
+authority. Disposal cancels queued render and effect work without a final flush;
+effect cleanup remains a separate lifecycle. `undefined`, `null`, and other
+primitive returns are ignored. For
+object and function returns, Hesperia installs its native Promise observer
+without reading a `then` property. If that observer cannot attach, disposal
+records the cause as incomplete because the work may still be running, then
+continues invoking the remaining cleanup callbacks.
+
+The first disposal call selects failure reporting. A join-first `dispose()`
+surfaces failures through its returned Promise without sending those same
+failures through the Owner error route. A `disposeSync()` entry reports
+synchronous failures immediately and observed asynchronous failures
+once when they settle, and a synchronous reporter exception still escapes.
+Later calls join the same operation and cannot change that choice. The
+application `settled()` method continues to wait for render-and-effect work, not
+cleanup; see the [page lifecycle contract](../../../docs/page-lifecycle.md).
+
 Handle the returned promises, including cancellation and callback failures.
 Flushing is an execution request, not a promise to wait for all running work.
 There is no automatic form submission, task invocation, retry, query

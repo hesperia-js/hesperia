@@ -351,6 +351,41 @@ test("selected behavior schedules every shard and one job for supporting checks 
   );
 });
 
+test("each selected CI shard prepares and retains its own worker checkout", () => {
+  const steps = workflow.jobs["source-quality"]!.steps as {
+    id?: string;
+    if?: string;
+    run?: string;
+    env?: Record<string, string>;
+    with?: { name?: string; path?: string };
+  }[];
+  const prepare = steps.findIndex((step) => step.id === "worker-checkout");
+  const run = steps.findIndex((step) => step.run?.includes(" tests/ci --shard="));
+  const retain = steps.findIndex((step) =>
+    step.with?.name?.startsWith("hesperia-native-worker-focused-selected-"),
+  );
+
+  expect(prepare).toBeGreaterThanOrEqual(0);
+  expect(run).toBeGreaterThan(prepare);
+  expect(retain).toBeGreaterThan(run);
+  expect(steps[prepare]!.run).toBe("bun run scripts/ci/prepare-native-worker-checkout.ts");
+
+  for (const index of [prepare, run]) {
+    expect(steps[index]!.if).toBe("matrix.batch.suite == 'ci'");
+    expect(steps[index]!.env?.HESPERIA_CI_COVERAGE_REVISION).toBe(
+      "${{ needs.checks.outputs.revision }}",
+    );
+  }
+
+  expect(steps[retain]!.if).toBe("always() && steps.worker-checkout.outputs.path != ''");
+  expect(steps[retain]!.with?.name).toBe(
+    "hesperia-native-worker-focused-selected-${{ matrix.platform }}-${{ matrix.batch.index }}-${{ github.run_attempt }}",
+  );
+  expect(steps[retain]!.with?.path).toContain("${{ steps.worker-checkout.outputs.path }}");
+  expect(steps[retain]!.with?.path).toContain("worker-invocations.json");
+  expect(steps[retain]!.with?.path).toContain("native-adoption/*.json");
+});
+
 test("selected tooling verification runs the Saxe gate and retains its evidence", () => {
   const steps = workflow.jobs["source-quality"]!.steps as {
     name?: string;

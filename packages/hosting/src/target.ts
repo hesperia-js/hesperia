@@ -8,13 +8,16 @@ interface TargetDeclaration<Runtime extends string, Profile extends string> {
   readonly profile: Profile;
 }
 
-/** The five supported declaration shapes; recognition does not imply implementation availability. */
+/**
+ * The six supported declaration shapes. Recognition does not imply implementation availability.
+ */
 export type ProductionTargetV1 =
   | TargetDeclaration<"browser", "static">
   | TargetDeclaration<"node", "fetch">
   | TargetDeclaration<"workerd", "module-worker">
   | TargetDeclaration<"bun", "elysia">
-  | TargetDeclaration<"bun", "hono">;
+  | TargetDeclaration<"bun", "hono">
+  | TargetDeclaration<"bun", "h3">;
 
 /** A source-free binding between one declaration and its exact owned descriptor. */
 interface CapturedTarget<Declaration extends ProductionTargetV1, Identity extends string> {
@@ -37,7 +40,8 @@ export type CapturedProductionTargetV1 =
       "hesperia.target/workerd-module-worker/1"
     >
   | CapturedTarget<TargetDeclaration<"bun", "elysia">, "hesperia.target/bun-elysia/1">
-  | CapturedTarget<TargetDeclaration<"bun", "hono">, "hesperia.target/bun-hono/1">;
+  | CapturedTarget<TargetDeclaration<"bun", "hono">, "hesperia.target/bun-hono/1">
+  | CapturedTarget<TargetDeclaration<"bun", "h3">, "hesperia.target/bun-h3/1">;
 
 /** The backend-free static-directory binding. */
 export type BrowserStaticBinding = Extract<
@@ -84,6 +88,13 @@ export type OwnedProductionTargetV1 =
       Extract<
         CapturedProductionTargetV1,
         { readonly descriptorIdentity: "hesperia.target/bun-hono/1" }
+      >,
+      "bun-captured-esm-v1"
+    >
+  | OwnedTarget<
+      Extract<
+        CapturedProductionTargetV1,
+        { readonly descriptorIdentity: "hesperia.target/bun-h3/1" }
       >,
       "bun-captured-esm-v1"
     >;
@@ -171,8 +182,11 @@ export function snapshotOwnedProductionTarget(value: unknown): OwnedProductionTa
   if (runtime === "bun" && profile === "hono")
     return ownedTarget("bun", "hono", "hesperia.target/bun-hono/1", "bun-captured-esm-v1");
 
+  if (runtime === "bun" && profile === "h3")
+    return ownedTarget("bun", "h3", "hesperia.target/bun-h3/1", "bun-captured-esm-v1");
+
   throw new TypeError(
-    "Unsupported production target; select browser/static, node/fetch, workerd/module-worker, bun/elysia or bun/hono",
+    "Unsupported production target; select browser/static, node/fetch, workerd/module-worker, bun/elysia, bun/hono or bun/h3",
   );
 }
 

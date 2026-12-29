@@ -1,7 +1,7 @@
-import type { PageProps } from "hesperia/runtime";
+import type { Page } from "hesperia";
 import { rawApi } from "../../../../api";
 
-export default function Todo(props: PageProps<{}, { id: string }>) {
+export default function Todo(props: Page.Props<"/todos/[id]">) {
   const { value: todo, pending, status } = rawApi.todos.get(props.params.id);
 
   return (

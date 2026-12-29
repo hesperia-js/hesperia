@@ -6,8 +6,6 @@ Hesperia compiles component source into code that creates and updates native DOM
 
 The compiler first removes TypeScript syntax while retaining JSX. It then records the meaning of the remaining expressions, bindings, and statements before generating JavaScript. Source locations are kept separately so diagnostics and source maps can point back to the authored TypeScript. Unsupported executable syntax is an error; the compiler does not copy it through unchecked.
 
-For a bare import such as `import { parse } from "some-package"`, a browser build can use the package's `module` field when `package.json` omits `exports`. The entry must resolve to an existing ES module file inside the package, even through links. A CommonJS entry ending in `.cjs` or a type declaration cannot supply the browser code. Browser capability checks still apply. An explicit `exports` field takes precedence, including blocked entries. This fallback never selects `main` or resolves package subpaths. The first lookup fixes the selected file or its failure for that resolver and its generated forks. A fresh resolver sees files added or moved during the build.
-
 Browser package resolution follows the active `browser`, `import`, build-mode, and `default` conditions. A project may replace one exact import name for browser builds in `hesperia.config.json`:
 
 ```json
@@ -22,21 +20,21 @@ Browser package resolution follows the active `browser`, `import`, build-mode, a
 }
 ```
 
+For a bare import such as `import { parse } from "some-package"`, a browser build can use the package's `module` field when `package.json` omits `exports`. The entry must resolve to an existing ES module file inside the package, even through links. A CommonJS entry ending in `.cjs` or a type declaration cannot supply the browser code. Browser capability checks still apply. An explicit `exports` field takes precedence, including blocked entries. This fallback never selects `main` or resolves package subpaths. The first lookup fixes the selected file or its failure for that resolver and its generated forks. A fresh resolver sees files added or moved during the build.
+
 Keys are complete import names. A key for `some-package` does not match `some-package/optional`, and relative keys are matched with the same exact rule. Relative targets, including `../` targets, are resolved from the project configuration root; a bare target is resolved as a package using the same browser conditions. The selected module is captured once and then reused by TypeScript checking, capability analysis, route extraction, and the browser bundle. The replacement is checked as a new browser dependency, so importing a host capability through it still fails. The build record lists the exact overrides, selected source digests, and resolution edges.
+
+Package `imports` maps also resolve exact private names such as `#runtime`. The compiler walks from the importing file to its nearest captured `package.json`, applies the first matching condition in the manifest's object order, and always allows `default`. A selected private target must be a package-contained `.js`, `.mjs`, or `.cjs` file. Patterns, arrays, external targets, malformed maps, and missing selected targets are refused; a missing selected target does not fall through to another condition. An exact browser override for a private name keeps its existing precedence and is recorded as an override, not as an `imports`-map decision.
 
 TypeScript declarations and configuration files read during checking are also captured. The build record lists their content digests, so it identifies the types used for that build. Development mode watches those dependencies: an invalid declaration edit reports an error and keeps the last successful build; a valid repair publishes the new build and reloads the application. TypeScript's own pinned toolchain files are excluded from the project input list.
 
 Compiler integrations can read `result.checkingInputs` from `checkProjectModules`. Each entry contains its absolute `filename`, captured `source` text, and SHA-256 `digest`. Entries follow first-read order and retain the snapshot's bytes after files change on disk. Configure replacement imports through `resolutionOverrides`; the `resolution` and `runtimeModule` options are internal tooling connections.
 
-The compiler recognizes `AsyncBoundary` by its import from `hesperia`. You can rename it with `import { AsyncBoundary as Boundary } from "hesperia"` or use `<Hesperia.AsyncBoundary>` after `import * as Hesperia from "hesperia"`. Both forms require a JSX `fallback`. A local component with the same name keeps its own props, even when it shadows an import.
-
 Conventional page, layout, loading, error, and not-found files identify their default export as a component even when it returns `null` or always throws. A separate function declaration, an arrow, a function expression, or a local alias can supply that export. An unrelated helper in the same file remains an ordinary function. Declaring component props through `Component.Props` also identifies a component without requiring a JSX return.
 
 Ordinary helpers support native `for`, `for...of`, `for...in`, `while`, and `do...while`, including labeled `break` and `continue`. Initializers, conditions, updates, and destructuring defaults keep JavaScript's evaluation order. A `let` binding in a loop has a separate value for each iteration's closures; `var` retains its function-scoped binding.
 
-Ordinary helpers can also be native generator functions. Calling a generator creates a paused iterator; its body does not run until `next()` advances it. `yield` pauses with one value and receives the next value passed to `next`, while `yield*` delegates to another iterable and preserves its completion value. Async generators use the same native rules with promises from `next()`. Generator functions remain ordinary helpers even when their body returns JSX; they are not component factories. The render compiler still rejects generator methods in classes.
-
-Browser capability analysis can inspect class generator methods in imported dependencies. For a retained class, it checks parameter defaults and the operands of `yield` and `yield*` for host access. If the compiler cannot analyze a dependency, `HES-CAPABILITY-UNRESOLVED` includes the import path and the first compiler error. When a source location is available, the diagnostic points to the original dependency source.
+Ordinary helpers can also be native generator functions. Calling a generator creates a paused iterator; its body does not run until `next()` advances it. `yield` pauses with one value and receives the next value passed to `next`, while `yield*` delegates to another iterable and preserves its completion value. Async generators use the same native rules with promises from `next()`. Generator functions remain ordinary helpers even when their body returns JSX; they are not component factories. Generator methods in classes remain outside this compiler profile.
 
 ```ts
 export function total(values: readonly number[]) {
@@ -94,9 +92,9 @@ Classes retain native inheritance, private names, fields, methods, and static bl
 
 Assignments, including compound and logical assignments, and spreads in arrays, function arguments, or constructor arguments preserve native evaluation order. Array holes remain holes; spreading an iterable uses its iterator. Regular expression and bigint literals produce native JavaScript values. Destructuring assignment and writes that replace an extracted keyed-list parameter are not implemented. Updating a property of the referenced object is distinct from replacing that parameter.
 
-For browser dependencies, the compiler can follow computed keys in an object binding with an initializer. The key must resolve to a local constant or a named import initialized by `Symbol.for("literal")`. The check includes nested property reads and defaults. It still rejects computed parameter bindings.
+Browser analysis can inspect additional syntax in dependencies that ship their own JavaScript. It follows generator methods through their parameters and yield operands. For an object declaration with a computed key, it checks the source object, nested properties and defaults. The key must resolve to a constant initialized by `Symbol.for("literal")`, either locally or through a named import. Computed parameter bindings remain unsupported.
 
-The browser checker accepts empty statements such as a semicolon after a declaration. It also follows standalone destructuring assignments to existing variables. It accepts shorthand object properties and simple array targets paired with an array literal of the same length. Nested targets, assignment defaults, holes and spreads remain unsupported.
+The browser checker accepts empty statements such as a semicolon after a declaration. For standalone destructuring assignments, browser analysis follows shorthand object properties into existing variables. It also follows a list of variable targets paired with an array literal of the same length. Holes, spreads, nested targets and assignment defaults remain unsupported. These analysis rules leave the syntax available to render code generation unchanged.
 
 Comma expressions in ordinary JavaScript evaluate each operand from left to right and return the last value. For example, `(record(), value)` calls `record` before returning `value`. Earlier operands keep their side effects and signal reads. A call such as `(0, object.method)()` also keeps JavaScript's behavior: it calls the method without binding `this` to `object`.
 
@@ -124,12 +122,6 @@ arbitrary Promises valid component waits. See [asset imports](https://github.com
 and stored-Promise examples.
 
 Extracted route guards can also import finite TypeScript targets lazily. The compiler includes those modules and their dependencies in the emitted graph, including module initialization, side-effect imports, and dependencies reached through `yield` or `yield*`. They still execute at the native import timing, and shared dependencies initialize once. Browser capability checking applies to that emitted graph before publication.
-
-## Route tag projection
-
-`analyzeRouteModule` reports `tagProjection` for a statically inspected route declaration. It returns `none` when the route has no `tags` field, `literal` for an array of nonempty string literals, and `unproved` for a tag declaration it cannot establish as literal. Literal values retain their exact spelling and first-seen order; duplicate values are removed. The result and its tag array are readonly.
-
-This projection does not publish tags or run a static loader. Static generation, dynamic loader tags, and provider invalidation require separate integration.
 
 ## Static SVG facts
 

@@ -54,6 +54,7 @@ interface TypeQueryNode extends Node {
 
 interface TypeReferenceNode extends Node {
   readonly typeName: Node;
+  readonly typeArguments?: readonly Node[];
 }
 
 interface CallExpressionNode extends Node {
@@ -123,6 +124,7 @@ interface StreamingResponseFact extends AppRouteFact {
 
 interface RouteResponseIdentity {
   readonly symbolId: number;
+  readonly webSocketSymbolId: number | undefined;
   readonly objectBranchKeys: ReadonlySet<string>;
   readonly streamTypes: NativeStreamTypeIdentities;
 }
@@ -1139,6 +1141,12 @@ async function propertyElysiaRouteKind(
     }
   }
 
+  if (
+    routeResponse.webSocketSymbolId !== undefined &&
+    (await type.getAliasSymbol())?.id === routeResponse.webSocketSymbolId
+  )
+    kinds.add("websocket");
+
   if (kinds.size === 0 && (await hasElysiaResponseBranch(input, type, routeResponse)))
     kinds.add("http");
 
@@ -1240,23 +1248,16 @@ async function findElysiaRouteResponseIdentity(
 
   if (symbol) {
     const routeResponseSymbols = new Map<number, Symbol>();
+    const appDeclarations: Node[] = [];
 
     for (const handle of symbol.declarations) {
       const declaration = await input.types.resolveDeclaration(handle);
 
       if (!declaration) continue;
 
-      const references: TypeReferenceNode[] = [];
+      appDeclarations.push(declaration);
 
-      const visit = (node: Node): void => {
-        if (node.kind === SyntaxKind.TypeReference) references.push(node as TypeReferenceNode);
-
-        node.forEachChild(visit);
-      };
-
-      visit(declaration);
-
-      for (const reference of references) {
+      for (const reference of typeReferences(declaration)) {
         if (identifierText(reference.typeName) !== "CreateEdenResponse") continue;
 
         const referenced = await checker.getSymbolAtLocation(reference.typeName);
@@ -1267,14 +1268,49 @@ async function findElysiaRouteResponseIdentity(
       }
     }
 
+    if (routeResponseSymbols.size === 0) {
+      for (const declaration of appDeclarations) {
+        for (const responseSymbol of await indirectElysiaRouteResponses(
+          input,
+          symbol,
+          declaration,
+          "http",
+        ))
+          routeResponseSymbols.set(responseSymbol.id, responseSymbol);
+      }
+    }
+
     if (routeResponseSymbols.size === 1) {
       const [symbolId, routeResponseSymbol] = routeResponseSymbols.entries().next().value!;
       const streamTypes = await nativeStreamTypeIdentities(input, routeResponseSymbol);
 
       if (!streamTypes) return undefined;
 
+      const webSocketSymbolIds = new Set<number>();
+
+      for (const declaration of appDeclarations) {
+        for (const response of await indirectElysiaRouteResponses(
+          input,
+          symbol,
+          declaration,
+          "websocket",
+        )) {
+          if (
+            response.declarations.some((handle) =>
+              routeResponseSymbol.declarations.some((provider) =>
+                samePath(provider.path, handle.path),
+              ),
+            )
+          )
+            webSocketSymbolIds.add(response.id);
+        }
+      }
+
+      if (webSocketSymbolIds.size > 1) return undefined;
+
       return {
         symbolId,
+        webSocketSymbolId: webSocketSymbolIds.values().next().value,
         objectBranchKeys: await routeResponseObjectBranchKeys(input, routeResponseSymbol),
         streamTypes,
       };
@@ -1310,13 +1346,114 @@ async function findElysiaRouteResponseIdentity(
 
   if (relatedStreamTypes.size !== 1) return undefined;
 
+  const relatedWebSocketIds = new Set(
+    relatedIdentities.map(({ webSocketSymbolId }) => webSocketSymbolId),
+  );
+
+  if (relatedWebSocketIds.size !== 1) return undefined;
+
   return {
     symbolId,
+    webSocketSymbolId: relatedWebSocketIds.values().next().value,
     objectBranchKeys: new Set(
       relatedIdentities.flatMap((identity) => [...identity.objectBranchKeys]),
     ),
     streamTypes: relatedIdentities[0]!.streamTypes,
   };
+}
+
+async function indirectElysiaRouteResponses(
+  input: PluginProjectInput,
+  appSymbol: Symbol,
+  appDeclaration: Node,
+  kind: "http" | "websocket",
+): Promise<readonly Symbol[]> {
+  const checker = input.types.checker;
+  const responses = new Map<number, Symbol>();
+  const [addRouteName, composeRouteName, responseName] =
+    kind === "http"
+      ? (["AddRoute", "ComposeRoute", "CreateEdenResponse"] as const)
+      : (["AddWSRoute", "ComposeWSRoute", "CreateWSEdenResponse"] as const);
+
+  for (const addRoute of await referencedTypeAliases(input, appDeclaration, addRouteName)) {
+    for (const addRouteHandle of addRoute.declarations) {
+      const addRouteDeclaration = await input.types.resolveDeclaration(addRouteHandle);
+
+      if (!addRouteDeclaration || addRouteDeclaration.kind !== SyntaxKind.TypeAliasDeclaration)
+        continue;
+
+      const result = (addRouteDeclaration as TypeAliasNode).type;
+
+      if (!result || result.kind !== SyntaxKind.TypeReference) continue;
+
+      const reference = result as TypeReferenceNode;
+      const referenced = await checker.getSymbolAtLocation(reference.typeName);
+      const target = referenced ? await resolveAliases(checker, referenced) : undefined;
+      // Elysia 2.0.0-rc.1 places its route map in the sixth Elysia type argument.
+      const routes = reference.typeArguments?.[5];
+
+      if (target?.id !== appSymbol.id || !routes) continue;
+
+      const owner = addRouteDeclaration.getSourceFile().fileName;
+
+      for (const composeRoute of await referencedTypeAliases(input, routes, composeRouteName)) {
+        for (const composeHandle of composeRoute.declarations) {
+          const composeDeclaration = await input.types.resolveDeclaration(composeHandle);
+
+          if (
+            !composeDeclaration ||
+            composeDeclaration.kind !== SyntaxKind.TypeAliasDeclaration ||
+            !samePath(composeDeclaration.getSourceFile().fileName, owner)
+          )
+            continue;
+
+          for (const response of await referencedTypeAliases(
+            input,
+            composeDeclaration,
+            responseName,
+          )) {
+            if (response.declarations.some((handle) => samePath(handle.path, owner)))
+              responses.set(response.id, response);
+          }
+        }
+      }
+    }
+  }
+
+  return [...responses.values()];
+}
+
+function typeReferences(declaration: Node): TypeReferenceNode[] {
+  const references: TypeReferenceNode[] = [];
+
+  const visit = (node: Node): void => {
+    if (node.kind === SyntaxKind.TypeReference) references.push(node as TypeReferenceNode);
+
+    node.forEachChild(visit);
+  };
+
+  visit(declaration);
+
+  return references;
+}
+
+async function referencedTypeAliases(
+  input: PluginProjectInput,
+  declaration: Node,
+  name: string,
+): Promise<readonly Symbol[]> {
+  const symbols = new Map<number, Symbol>();
+
+  for (const reference of typeReferences(declaration)) {
+    if (identifierText(reference.typeName) !== name) continue;
+
+    const referenced = await input.types.checker.getSymbolAtLocation(reference.typeName);
+    const target = referenced ? await resolveAliases(input.types.checker, referenced) : undefined;
+
+    if (target && (target.flags & SymbolFlags.TypeAlias) !== 0) symbols.set(target.id, target);
+  }
+
+  return [...symbols.values()];
 }
 
 async function nativeStreamTypeIdentities(

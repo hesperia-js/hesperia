@@ -1,9 +1,16 @@
 import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import {
+  existsSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import {
   inventoryCoverageSources,
   type CoverageArtifact,
@@ -72,6 +79,28 @@ function parseSummary(stdout: string, stderr: string): CoverageRunSummary | unde
   return undefined;
 }
 
+function focusedWorkerCheckout(): string {
+  const selected = process.env.HESPERIA_NATIVE_WORKER_COVERAGE_ROOT;
+
+  if (!selected) throw new Error("Focused worker coverage requires its isolated hosted checkout");
+
+  const root = realpathSync(selected);
+  const receipt = JSON.parse(
+    readFileSync(join(root, ".hesperia/native-worker-checkout.json"), "utf8"),
+  ) as { readonly revision?: string; readonly ordinary?: string; readonly stage?: string };
+
+  if (
+    receipt.stage !== root ||
+    receipt.ordinary !== realpathSync(repoPath) ||
+    !receipt.revision ||
+    receipt.revision !== process.env.HESPERIA_CI_COVERAGE_REVISION
+  ) {
+    throw new Error("Focused worker coverage checkout does not match the current hosted revision");
+  }
+
+  return root;
+}
+
 function runCoverageOwner(
   ownerPath: string,
   env: Record<string, string | undefined> = {},
@@ -82,28 +111,76 @@ function runCoverageOwner(
   readonly stderr: string;
   readonly summary?: CoverageRunSummary;
 } {
-  const child = spawnSync(process.execPath, [launcherPath, runnerPath, "--", ownerPath], {
-    cwd: repoPath,
+  const focused = ownerPath === projectWorkerOwnerPath;
+  const root = focused ? focusedWorkerCheckout() : repoPath;
+  const argv = [
+    resolve(root, relative(repoPath, launcherPath)),
+    resolve(root, relative(repoPath, runnerPath)),
+    "--",
+    resolve(root, relative(repoPath, ownerPath)),
+  ];
+  const focusedStarted = focused ? performance.now() : undefined;
+  const child = spawnSync(process.execPath, argv, {
+    cwd: root,
     env: { ...process.env, ...env },
     encoding: "utf8",
     maxBuffer: 8 * 1024 * 1024,
     timeout,
   });
+  const focusedMs =
+    focusedStarted === undefined ? undefined : Math.round(performance.now() - focusedStarted);
   const stdout = child.stdout ?? "";
   const stderr = child.stderr ?? "";
   const summary = parseSummary(stdout, stderr);
 
+  if (focusedMs !== undefined) {
+    writeFileSync(join(root, ".hesperia/native-worker-driver.stdout.log"), stdout, { flag: "wx" });
+    writeFileSync(join(root, ".hesperia/native-worker-driver.stderr.log"), stderr, { flag: "wx" });
+
+    const errorCode = child.error && "code" in child.error ? child.error.code : undefined;
+
+    try {
+      writeSync(
+        2,
+        `Project worker focused driver timing ${JSON.stringify({
+          parentPid: process.pid,
+          wrapperPid: child.pid,
+          elapsedMs: focusedMs,
+          status: child.status,
+          signal: child.signal,
+          error:
+            errorCode === "ETIMEDOUT" || errorCode === "ENOBUFS"
+              ? errorCode
+              : child.error
+                ? "other"
+                : null,
+          stdoutBytes: Buffer.byteLength(stdout),
+          stderrBytes: Buffer.byteLength(stderr),
+        })}\n`,
+      );
+    } catch {
+      // Diagnostics must not replace the original focused driver outcome.
+    }
+  }
+
   if (summary?.outputDirectory) {
     const outputDirectory = resolve(summary.outputDirectory);
-    const relativeOutputDirectory = relative(runsRoot, outputDirectory);
-
-    if (
-      relativeOutputDirectory !== "" &&
-      !isAbsolute(relativeOutputDirectory) &&
-      !relativeOutputDirectory.startsWith("..") &&
+    const coverageRuns = focused ? resolve(root, ".hesperia/coverage/runs") : runsRoot;
+    const relativeOutputDirectory = relative(coverageRuns, outputDirectory);
+    const valid =
       /^[a-f0-9-]{36}$/u.test(relativeOutputDirectory) &&
-      resolve(runsRoot, relativeOutputDirectory) === outputDirectory
-    ) {
+      resolve(coverageRuns, relativeOutputDirectory) === outputDirectory;
+
+    if (focused) {
+      if (
+        !valid ||
+        realpathSync(outputDirectory) !== outputDirectory ||
+        (summary.lcovPath !== undefined &&
+          resolve(summary.lcovPath) !== join(outputDirectory, "lcov.info"))
+      ) {
+        throw new Error("Focused worker coverage returned receipts outside its isolated checkout");
+      }
+    } else if (valid) {
       runDirectories.push(outputDirectory);
     }
   }
@@ -255,16 +332,16 @@ test("coverage runner captures each compiled project worker process under its ow
 
   expect(receipt.untrackedSpawnCount).toBe(0);
 
-  expect(receipt.invocations).toHaveLength(12);
+  expect(receipt.invocations).toHaveLength(15);
 
-  expect(receipt.invocations.filter((item) => item.exitCode === 0)).toHaveLength(8);
+  expect(receipt.invocations.filter((item) => item.exitCode === 0)).toHaveLength(9);
 
   expect(
     receipt.invocations.filter(
       (item) =>
         item.exitCode === 1 && !item.abortErrorObserved && item.preTerminationKillCount === 0,
     ),
-  ).toHaveLength(3);
+  ).toHaveLength(5);
 
   const abortedInvocations = receipt.invocations.filter((item) => item.abortErrorObserved);
 

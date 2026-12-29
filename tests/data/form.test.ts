@@ -12,10 +12,38 @@ interface Deferred<T> {
 const windows: Window[] = [];
 const owners: Owner[] = [];
 
-afterEach(() => {
-  for (const owner of owners.splice(0)) owner.dispose();
+afterEach(async () => {
+  const failures: unknown[] = [];
+  const disposals: Promise<void>[] = [];
 
-  for (const window of windows.splice(0)) window.close();
+  for (const owner of owners.splice(0)) {
+    try {
+      disposals.push(owner.dispose());
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+
+  for (const result of await Promise.allSettled(disposals)) {
+    if (result.status === "rejected") failures.push(result.reason);
+  }
+
+  const closures: Promise<void>[] = [];
+
+  for (const window of windows.splice(0)) {
+    try {
+      closures.push(window.happyDOM.close());
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+
+  for (const result of await Promise.allSettled(closures)) {
+    if (result.status === "rejected") failures.push(result.reason);
+  }
+
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) throw new AggregateError(failures, "Form test cleanup failed");
 });
 
 function deferred<T>(): Deferred<T> {

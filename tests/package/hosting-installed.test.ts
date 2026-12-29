@@ -427,11 +427,79 @@ test("packed hosting serves legacy mounts and renders a browser/static capture i
       await page.close();
     }
 
+    const recordPath = join(application, ".hesperia", "build", "hesperia-build.json");
+    const legacyRecord = await readFile(recordPath);
+
     preview = Bun.spawn(previewCommand, previewOptions);
 
-    const previewURL = await readPreviewURL(preview);
+    await expect(readPreviewURL(preview)).rejects.toThrow(
+      "missing-production-target: This legacy targetless build requires an explicit production target and a rebuild before preview.",
+    );
+    expect(await preview.exited).toBe(1);
+    preview = undefined;
 
-    const previewDocument = await fetch(new URL("/dashboard/early", previewURL), {
+    expect(await readFile(recordPath)).toEqual(legacyRecord);
+
+    await writeFile(
+      join(application, "src/routes/+route.ts"),
+      `import { route } from "hesperia/routing";
+const guard = () => true;
+export default route({ guard, render: {
+  clientRender: "required", ssr: "forbidden", stream: "forbidden",
+  ssg: "forbidden", hydration: "forbidden",
+} });`,
+    );
+
+    await expect(run(application, cli, "build")).rejects.toThrow(migrationError);
+
+    expect(await readFile(recordPath)).toEqual(legacyRecord);
+
+    await writeFile(
+      join(application, "hesperia.config.json"),
+      JSON.stringify({
+        mountURL: "/dashboard",
+        target: { version: 1, runtime: "browser", profile: "static" },
+      }),
+    );
+
+    await expect(run(application, cli, "build")).rejects.toThrow(
+      "failed (1)\n\nThe legacy production record cannot be retained by this publication format; replacement was refused",
+    );
+
+    expect(await readFile(recordPath)).toEqual(legacyRecord);
+
+    const { assetDirectory } = JSON.parse(legacyRecord.toString("utf8")) as {
+      readonly assetDirectory: string;
+    };
+    const legacyAssets = join(buildDirectory, assetDirectory);
+
+    for (const asset of serving.hosting.assets) {
+      const bytes = await readFile(join(legacyAssets, asset.path.slice("/assets/".length)));
+
+      expect(sha256(bytes)).toBe(asset.sha256);
+    }
+
+    const targeted = join(application, "targeted");
+
+    await mkdir(targeted);
+
+    for (const path of ["app.tsx", "app.css", "hesperia.config.json", "package.json"]) {
+      await copyFile(join(application, path), join(targeted, path));
+    }
+
+    await cp(join(application, "src"), join(targeted, "src"), { recursive: true });
+    await run(targeted, cli, "build");
+
+    await copyFile(
+      join(hostingFixtures, "read-targeted-build.ts"),
+      join(targeted, "read-targeted-build.ts"),
+    );
+    await run(targeted, "read-targeted-build.ts");
+
+    preview = Bun.spawn(previewCommand, { ...previewOptions, cwd: targeted });
+
+    const targetedURL = await readPreviewURL(preview);
+    const previewDocument = await fetch(new URL("/dashboard/early", targetedURL), {
       headers: { accept: "text/html" },
     });
 
@@ -444,7 +512,7 @@ test("packed hosting serves legacy mounts and renders a browser/static capture i
     for (const path of ["/hesperia-build.json", "/src/routes/+route.ts", "/package.json"]) {
       expect(
         (
-          await fetch(new URL(path, previewURL), {
+          await fetch(new URL(path, targetedURL), {
             headers: { accept: "application/json" },
           })
         ).status,
@@ -459,53 +527,13 @@ test("packed hosting serves legacy mounts and renders a browser/static capture i
     ]) {
       expect(
         (
-          await fetch(new URL(path, previewURL), {
+          await fetch(new URL(path, targetedURL), {
             headers: { accept: "application/json" },
           })
         ).status,
       ).toBe(404);
     }
 
-    preview.kill();
-    await preview.exited;
-    preview = undefined;
-
-    await writeFile(
-      join(application, "src/routes/+route.ts"),
-      `import { route } from "hesperia/routing";
-const guard = () => true;
-export default route({ guard, render: {
-  clientRender: "required", ssr: "forbidden", stream: "forbidden",
-  ssg: "forbidden", hydration: "forbidden",
-} });`,
-    );
-
-    const recordPath = join(application, ".hesperia", "build", "hesperia-build.json");
-    const legacyRecord = await readFile(recordPath);
-
-    await expect(run(application, cli, "build")).rejects.toThrow(migrationError);
-
-    expect(await readFile(recordPath)).toEqual(legacyRecord);
-
-    await writeFile(
-      join(application, "hesperia.config.json"),
-      JSON.stringify({
-        mountURL: "/dashboard",
-        target: { version: 1, runtime: "browser", profile: "static" },
-      }),
-    );
-
-    await run(application, cli, "build");
-
-    await copyFile(
-      join(hostingFixtures, "read-targeted-build.ts"),
-      join(application, "read-targeted-build.ts"),
-    );
-    await run(application, "read-targeted-build.ts");
-
-    preview = Bun.spawn(previewCommand, previewOptions);
-
-    const targetedURL = await readPreviewURL(preview);
     const missing = await fetch(new URL("/dashboard/missing-targeted-route", targetedURL), {
       headers: { accept: "text/html" },
     });

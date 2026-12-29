@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 if (process.versions.node !== "22.23.2")
   throw new Error(`Expected Node 22.23.2; received ${process.versions.node}`);
 
+const developmentDocumentAssertions = process.argv[2] === "--development-document-assertions";
 const [
   graphqlUrl,
   controlUrl,
@@ -14,7 +15,7 @@ const [
   checkoutRoot,
   expectedInstanceId,
   expectedVersionsJson,
-] = process.argv.slice(2);
+] = process.argv.slice(developmentDocumentAssertions ? 3 : 2);
 
 if (
   !graphqlUrl ||
@@ -30,15 +31,22 @@ if (
 
 if (!isAbsolute(checkoutRoot)) throw new Error("Expected an absolute source checkout root");
 
+const subscriptionUrl = graphqlWsUrl;
+
+/** @typedef {{ board: { __typename?: "Board", id: string, detail: string } }} IncrementalData */
 /** @typedef {{ entry: string, root: string, version: string }} InstalledPackage */
 /** @typedef {{ instanceId: string, revision: number, writes: string[], resolverCalls: { state: number } }} FixtureState */
+/** @typedef {{ writeAtGate: { revision: number, writes: string[] } }} NativeOptimismWriteData */
+/** @typedef {import("@hesperia/graphql").GraphQLResult<StateData>} NativeOptimismStateEnvelope */
+/** @typedef {{ revision: number, writes: string[] }} NativeOptimismState */
+/** @typedef {{ id: string }} NativeOptimismWriteVariables */
+/** @typedef {import("@apollo/client").TypedDocumentNode<NativeOptimismWriteData, NativeOptimismWriteVariables>} NativeOptimismWriteDocument */
 /** @typedef {{ partial: { ok: string, broken: string | null } }} PartialData */
 /** @typedef {{ state: { revision: number, writes: string[] } }} StateData */
 /** @typedef {{ writeThenFail: { value: string, failure: string | null } | null }} FailedWriteData */
 /** @typedef {{ value: string }} FailedWriteVariables */
 /** @typedef {{ events: { sequence: number, value: string, broken: string | null, fatal: string } | null }} NativeEventData */
 /** @typedef {{ id: string }} NativeEventVariables */
-/** @typedef {{ board: { __typename?: "Board", id: string, detail: string } }} IncrementalData */
 /** @typedef {{ id: string, started: number, finally: number, emitted: number, protocolComplete: number, clientComplete: number, socketClose: number, active: boolean }} SubscriptionSnapshot */
 /** @typedef {import("@hesperia/graphql").GraphQLResult<NativeEventData>} NativeEventEnvelope */
 /** @typedef {import("hesperia/aeolia").Feed<NativeEventEnvelope>} NativeEventFeed */
@@ -128,6 +136,16 @@ async function resolveInstalledPackage(packageName, specifier = packageName) {
 /** @type {Record<string, InstalledPackage>} */
 const entrypoints = {};
 
+/** @param {string} name */
+function installedEntry(name) {
+  const entry = entrypoints[name];
+
+  if (!entry || !Object.hasOwn(entrypoints, name))
+    throw new Error("Missing installed package entry for " + name);
+
+  return entry;
+}
+
 for (const packageName of Object.keys(expectedVersions))
   entrypoints[packageName] = await resolveInstalledPackage(packageName);
 
@@ -136,6 +154,7 @@ Object.assign(entrypoints, {
     "@hesperia/graphql",
     "@hesperia/graphql/client",
   ),
+  "@apollo/client/link": await resolveInstalledPackage("@apollo/client", "@apollo/client/link"),
   "@apollo/client/link/http": await resolveInstalledPackage(
     "@apollo/client",
     "@apollo/client/link/http",
@@ -152,49 +171,60 @@ Object.assign(entrypoints, {
   rxjs: await resolveInstalledPackage("rxjs"),
 });
 
-assert.equal(entrypoints["@hesperia/graphql"].root, entrypoints["@hesperia/graphql/client"].root);
 assert.equal(
-  entrypoints["@apollo/client/link/http"].root,
-  entrypoints["@apollo/client/errors"].root,
+  installedEntry("@hesperia/graphql").root,
+  installedEntry("@hesperia/graphql/client").root,
 );
 assert.equal(
-  entrypoints["@apollo/client/link/http"].root,
-  entrypoints["@apollo/client/link/subscriptions"].root,
+  installedEntry("@apollo/client/link").root,
+  installedEntry("@apollo/client/link/http").root,
 );
-assert.equal(entrypoints["@hesperia/graphql"].version, expectedVersions["@hesperia/graphql"]);
-assert.equal(entrypoints["hesperia/runtime"].root, entrypoints.hesperia.root);
-assert.equal(entrypoints["hesperia/aeolia"].root, entrypoints.hesperia.root);
+assert.equal(
+  installedEntry("@apollo/client/link/http").root,
+  installedEntry("@apollo/client/errors").root,
+);
+assert.equal(
+  installedEntry("@apollo/client/link/http").root,
+  installedEntry("@apollo/client/link/subscriptions").root,
+);
+assert.equal(installedEntry("@hesperia/graphql").version, expectedVersions["@hesperia/graphql"]);
+assert.equal(installedEntry("hesperia/runtime").root, installedEntry("hesperia").root);
+assert.equal(installedEntry("hesperia/aeolia").root, installedEntry("hesperia").root);
 
 const [
   graphqlRoot,
   graphqlClient,
+  apolloLink,
   http,
   subscriptions,
   apolloErrors,
-  apollo,
-  hesperia,
   graphqlLanguage,
   aeolia,
+  apollo,
+  hesperia,
   hesperiaRuntime,
   hesperiaAeolia,
   happyDom,
   graphqlWs,
   ws,
+  rxjs,
 ] = await Promise.all([
   import("@hesperia/graphql"),
   import("@hesperia/graphql/client"),
+  import("@apollo/client/link"),
   import("@apollo/client/link/http"),
   import("@apollo/client/link/subscriptions"),
   import("@apollo/client/errors"),
-  import("@apollo/client"),
-  import("hesperia"),
   import("graphql"),
   import("aeolia"),
+  import("@apollo/client"),
+  import("hesperia"),
   import("hesperia/runtime"),
   import("hesperia/aeolia"),
   import("happy-dom"),
   import("graphql-ws"),
   import("ws"),
+  import("rxjs"),
 ]);
 
 assert.equal(graphqlRoot.createGraphQLClient, graphqlClient.createGraphQLClient);
@@ -202,23 +232,315 @@ assert.equal(graphqlRoot.createGraphQLClient, graphqlClient.createGraphQLClient)
 const installedVersions = Object.fromEntries(
   Object.keys(expectedVersions).map((packageName) => [
     packageName,
-    entrypoints[packageName].version,
+    installedEntry(packageName).version,
   ]),
 );
 
 assert.deepEqual(installedVersions, expectedVersions);
 
+const developmentCondition = process.execArgv.includes("--conditions=development");
+
+assert.equal(
+  developmentCondition,
+  developmentDocumentAssertions,
+  "Node conditions must match the selected installed consumer run",
+);
+
+const expectedGraphQLEntries = developmentDocumentAssertions
+  ? {
+      package: join("dist", "development", "index.js"),
+      client: join("dist", "development", "client.js"),
+    }
+  : {
+      package: join("dist", "index.js"),
+      client: join("dist", "client.js"),
+    };
+
+assert.equal(
+  relative(installedEntry("@hesperia/graphql").root, installedEntry("@hesperia/graphql").entry),
+  expectedGraphQLEntries.package,
+);
+assert.equal(
+  relative(
+    installedEntry("@hesperia/graphql/client").root,
+    installedEntry("@hesperia/graphql/client").entry,
+  ),
+  expectedGraphQLEntries.client,
+);
+
 const { createGraphQLClient } = graphqlClient;
+const { ApolloLink } = apolloLink;
 const { HttpLink } = http;
 const { GraphQLWsLink } = subscriptions;
 const { CombinedGraphQLErrors } = apolloErrors;
 const { parse } = graphqlLanguage;
-const { affects, createGraph, createQuery, defineContract, subscribe } = aeolia;
+const { affects, computed, createGraph, createQuery, defineContract, subscribe } = aeolia;
+const { ApolloClient, InMemoryCache } = apollo;
+const { createDataApplication } = hesperia;
 const { mount, defineComponent, bindImported, registerNativeQueryProfile, text } = hesperiaRuntime;
 const { withAeolia } = hesperiaAeolia;
 const { Window } = happyDom;
 const { createClient } = graphqlWs;
 const WebSocket = ws.default;
+const { Observable } = rxjs;
+
+async function checkInstalledDocumentAssertions() {
+  let nativeLinkCalls = 0;
+  const assertionClient = createGraphQLClient({
+    link: new ApolloLink(() => {
+      nativeLinkCalls += 1;
+
+      return new Observable((observer) => observer.complete());
+    }),
+    nativeCache: undefined,
+  });
+  /** @typedef {"query" | "mutation" | "subscription"} DeclarationOperation */
+  /** @type {Record<DeclarationOperation, string>} */
+  const assertionMessages = {
+    query: "HES-DEV-GRAPHQL-QUERY-DOCUMENT: expected a non-null object or function",
+    mutation: "HES-DEV-GRAPHQL-MUTATION-DOCUMENT: expected a non-null object or function",
+    subscription: "HES-DEV-GRAPHQL-SUBSCRIPTION-DOCUMENT: expected a non-null object or function",
+  };
+  /** @type {DeclarationOperation[]} */
+  const operations = ["query", "mutation", "subscription"];
+  /** @type {Array<{ label: string, hasDocument: boolean, document?: unknown }>} */
+  const documentCases = [
+    { label: "missing", hasDocument: false },
+    { label: "null", hasDocument: true, document: null },
+    { label: "primitive", hasDocument: true, document: 1 },
+  ];
+
+  /**
+   * @param {DeclarationOperation} operation
+   * @param {string} name
+   * @param {unknown} document
+   * @param {boolean} [hasDocument]
+   * @returns {Record<string, unknown>}
+   */
+  function declarationInput(operation, name, document, hasDocument = true) {
+    return {
+      name,
+      ...(operation === "mutation" ? { affects: [] } : { key: () => name }),
+      ...(hasDocument ? { document } : {}),
+    };
+  }
+
+  /** @param {DeclarationOperation} operation @param {unknown} input */
+  function declare(operation, input) {
+    if (operation === "query")
+      return Reflect.apply(assertionClient.query, assertionClient, [input]);
+
+    if (operation === "mutation")
+      return Reflect.apply(assertionClient.mutation, assertionClient, [input]);
+
+    return Reflect.apply(assertionClient.subscription, assertionClient, [input]);
+  }
+
+  let rejectedDeclarations = 0;
+  let returnedDeclarations = 0;
+  let rejectedGetterDeclarations = 0;
+  let returnedGetterDeclarations = 0;
+  let objectFunctionCategoriesAccepted = false;
+
+  try {
+    for (const operation of operations) {
+      for (const testCase of documentCases) {
+        const name = `installed-runtime.assertion-${operation}-${testCase.label}`;
+        const invoke = () =>
+          declare(
+            operation,
+            declarationInput(operation, name, testCase.document, testCase.hasDocument),
+          );
+
+        if (developmentDocumentAssertions) {
+          assert.throws(invoke, {
+            name: "TypeError",
+            message: assertionMessages[operation],
+          });
+          rejectedDeclarations += 1;
+        } else {
+          assert.ok(invoke());
+          returnedDeclarations += 1;
+        }
+      }
+
+      const invalidPolicyInput = declarationInput(
+        operation,
+        `installed-runtime.assertion-${operation}-policy-precedence`,
+        null,
+      );
+
+      invalidPolicyInput.errorPolicy = "unsupported";
+      assert.throws(() => declare(operation, invalidPolicyInput), {
+        name: "TypeError",
+        message: "Unsupported GraphQL error policy: unsupported",
+      });
+    }
+
+    const documentGetterReads = { query: 0, mutation: 0, subscription: 0 };
+
+    for (const operation of operations) {
+      const getterDocumentInput = declarationInput(
+        operation,
+        `installed-runtime.assertion-${operation}-document-getter`,
+        null,
+        false,
+      );
+
+      Object.defineProperty(getterDocumentInput, "document", {
+        get() {
+          documentGetterReads[operation] += 1;
+
+          return null;
+        },
+      });
+
+      if (developmentDocumentAssertions) {
+        assert.throws(() => declare(operation, getterDocumentInput), {
+          name: "TypeError",
+          message: assertionMessages[operation],
+        });
+        rejectedGetterDeclarations += 1;
+      } else {
+        assert.ok(declare(operation, getterDocumentInput));
+        returnedGetterDeclarations += 1;
+      }
+    }
+
+    let categoryFieldReads = 0;
+    let functionDocumentCalls = 0;
+    const rejectDocumentFieldRead = () => {
+      categoryFieldReads += 1;
+      throw new Error("The declaration guard must not inspect document fields");
+    };
+    const objectDocument = new Proxy(
+      {},
+      {
+        get: rejectDocumentFieldRead,
+        ownKeys: rejectDocumentFieldRead,
+      },
+    );
+    const functionDocument = new Proxy(
+      function document() {
+        functionDocumentCalls += 1;
+        throw new Error("The declaration guard must not invoke the document");
+      },
+      {
+        get: rejectDocumentFieldRead,
+        ownKeys: rejectDocumentFieldRead,
+      },
+    );
+
+    for (const operation of operations) {
+      assert.ok(
+        declare(
+          operation,
+          declarationInput(
+            operation,
+            `installed-runtime.assertion-${operation}-object-category`,
+            objectDocument,
+          ),
+        ),
+      );
+      assert.ok(
+        declare(
+          operation,
+          declarationInput(
+            operation,
+            `installed-runtime.assertion-${operation}-function-category`,
+            functionDocument,
+          ),
+        ),
+      );
+    }
+
+    assert.equal(categoryFieldReads, 0);
+    assert.equal(functionDocumentCalls, 0);
+    objectFunctionCategoriesAccepted = true;
+
+    /**
+     * @param {unknown} value
+     * @returns {value is import("aeolia").QueryDefinition<unknown, unknown, string>}
+     */
+    function isQueryDefinition(value) {
+      return value !== null && typeof value === "object" && Reflect.get(value, "kind") === "query";
+    }
+
+    const nativeInvalidDefinition = Reflect.apply(assertionClient.query, assertionClient, [
+      declarationInput("query", "installed-runtime.assertion-native-document-control", {}),
+    ]);
+
+    if (!isQueryDefinition(nativeInvalidDefinition))
+      throw new TypeError("The GraphQL query factory returned a non-query definition");
+
+    const nativeInvalidGraph = createGraph({
+      contract: defineContract({
+        namespace: "installed-runtime.assertion-native-document-control",
+        operations: { invalid: nativeInvalidDefinition },
+      }),
+    });
+    let nativeValidationError;
+
+    try {
+      await nativeInvalidGraph.api.invalid({}).ready;
+    } catch (error) {
+      nativeValidationError = error;
+    } finally {
+      nativeInvalidGraph.dispose();
+    }
+
+    assert(nativeValidationError instanceof Error);
+    assert.equal(nativeValidationError.name, "Invariant Violation");
+    assert.equal(nativeLinkCalls, 0);
+
+    return {
+      condition: developmentDocumentAssertions ? "development" : "default",
+      factoryIdentity: true,
+      declarationCases: operations.length * documentCases.length,
+      rejectedDeclarations,
+      returnedDeclarations,
+      policyPrecedence: true,
+      policyPrecedenceCases: operations.length,
+      documentGetterReads,
+      rejectedGetterDeclarations,
+      returnedGetterDeclarations,
+      categoryFieldReads,
+      functionDocumentCalls,
+      objectFunctionCategoriesAccepted,
+      nativeDocumentRejected: true,
+      nativeDocumentErrorName: nativeValidationError.name,
+      nativeLinkCalls,
+    };
+  } finally {
+    assertionClient.stop();
+  }
+}
+
+const documentAssertionReceipt = await checkInstalledDocumentAssertions();
+
+if (developmentDocumentAssertions) {
+  const developmentReceipt = {
+    nodeVersion: process.versions.node,
+    condition: "development",
+    entrypoints: Object.fromEntries(
+      Object.entries(entrypoints).map(([name, value]) => [name, value.entry]),
+    ),
+    installedVersions,
+    factoryIdentity: true,
+    documentAssertions: documentAssertionReceipt,
+  };
+  /** @type {Promise<void>} */
+  const outputFlushed = new Promise((resolveOutput, rejectOutput) => {
+    process.stdout.write(`${JSON.stringify(developmentReceipt)}\n`, (error) => {
+      if (error) rejectOutput(error);
+      else resolveOutput();
+    });
+  });
+
+  await outputFlushed;
+
+  process.exit(0);
+}
 
 /** @param {unknown} error @returns {error is FailedWriteError} */
 function isFailedWriteError(error) {
@@ -237,10 +559,29 @@ const partial = graphql.query({
 const stateDocument = /** @type {StateDocument} */ (
   parse(`query InstalledState { state { revision writes } }`)
 );
+/** @type {number} */
+let stateKeyCalls = 0;
+/** @type {number | undefined} */
+let resetOnStateKeyCall;
+/** @type {Promise<unknown> | undefined} */
+let partialReset;
+/** @type {(() => Promise<unknown>) | undefined} */
+let resetGraph;
 const state = graphql.query({
   name: "installed-runtime.state",
   document: stateDocument,
-  key: () => "state",
+  key: () => {
+    stateKeyCalls++;
+
+    if (resetOnStateKeyCall === stateKeyCalls) {
+      resetOnStateKeyCall = undefined;
+      if (resetGraph === undefined) throw new Error("The installed graph reset was not captured");
+      partialReset = resetGraph();
+      void partialReset.catch(() => undefined);
+    }
+
+    return "state";
+  },
 });
 const failedWriteDocument = /** @type {FailedWriteDocument} */ (
   parse(`
@@ -282,6 +623,8 @@ const contract = defineContract({
   operations: { partial, state, failedWrite },
 });
 const graph = createGraph({ contract });
+
+resetGraph = () => graph.reset();
 const partialStore = graph.api.partial({}, {});
 const stateStore = graph.api.state({}, {});
 /** @type {(() => void) | undefined} */
@@ -344,821 +687,6 @@ function readFixtureInstanceId(extensions) {
 /** @type {Record<string, unknown> | undefined} */
 let report;
 
-async function checkNativeCacheContract() {
-  const cache = new apollo.InMemoryCache();
-  const originalWatch = cache.watch;
-  /** @type {{ query: unknown, optimistic?: boolean, immediate?: boolean }[]} */
-  const registrations = [];
-  let requests = 0;
-  let incomplete = 0;
-  let callbackCount = 0;
-  let disposalCount = 0;
-
-  cache.watch = function (options) {
-    registrations.push({
-      query: options.query,
-      optimistic: options.optimistic,
-      immediate: options.immediate,
-    });
-    const callback = options.callback;
-    const dispose = Reflect.apply(originalWatch, this, [
-      {
-        ...options,
-        callback(...args) {
-          callbackCount++;
-
-          if (args[0]?.complete === false) incomplete++;
-          return Reflect.apply(callback, this, args);
-        },
-      },
-    ]);
-
-    return () => {
-      disposalCount++;
-      return dispose();
-    };
-  };
-  const client = createGraphQLClient({
-    link: new HttpLink({
-      uri: graphqlUrl,
-      fetch: new Proxy(globalThis.fetch, {
-        apply(target, receiver, args) {
-          requests++;
-          return Reflect.apply(target, receiver, args);
-        },
-      }),
-    }),
-    nativeCache: { cache },
-  });
-  const rejected = new Error("Cache validator rejected the current result");
-  const obsolete = new Error("Cache validator rejected the superseded result");
-  /** @type {PromiseWithResolvers<never>} */
-  const pending = Promise.withResolvers();
-  let started = false;
-  const query = client.query({
-    name: "installed-runtime.cache-registration",
-    document: partialDocument,
-    key: () => "cached-partial",
-    validation: {
-      output: {
-        "~standard": {
-          version: 1,
-          vendor: "installed-consumer",
-          validate(value) {
-            if (
-              typeof value === "object" &&
-              value !== null &&
-              "data" in value &&
-              typeof value.data === "object" &&
-              value.data !== null &&
-              "partial" in value.data &&
-              typeof value.data.partial === "object" &&
-              value.data.partial !== null &&
-              "ok" in value.data.partial &&
-              typeof value.data.partial.ok === "string"
-            ) {
-              if (value.data.partial.ok === "pending") {
-                started = true;
-                return pending.promise;
-              }
-
-              if (value.data.partial.ok === "rejected") return Promise.reject(rejected);
-
-              return { value: `bound:${value.data.partial.ok}` };
-            }
-
-            return { issues: [{ message: "Expected partial.ok" }] };
-          },
-        },
-      },
-    },
-  });
-  const contract = defineContract({ namespace: "installed-cache", operations: { query } });
-  const graph = createGraph({ contract });
-  const imported = withAeolia(graph, contract);
-  const window = new Window({ url: "https://installed-graphql.test/" });
-  const siblingWindow = new Window({ url: "https://installed-graphql.test/" });
-  /** @type {import("hesperia").DataBindingBootstrap} */
-  const dataBinding = {
-    application: hesperia.createDataApplication(),
-    security: () => ({ kind: "none" }),
-  };
-  /** @param {import("happy-dom").Window} target */
-  const mountConsumer = (target) => {
-    /** @type {{ view?: ReturnType<typeof imported.query> }} */
-    const mounted = {};
-    const Consumer = defineComponent((owner) => {
-      const api = /** @type {typeof imported} */ (bindImported(owner, imported));
-      const view = api.query({});
-
-      mounted.view = view;
-      return text(owner, () => view.value() ?? "pending");
-    });
-    const application = mount(
-      /** @type {Element} */ (/** @type {unknown} */ (target.document.body)),
-      Consumer,
-      {},
-      { dataBinding },
-    );
-
-    return { application, view: mounted.view };
-  };
-  /** @type {ReturnType<typeof mountConsumer> | undefined} */
-  let first;
-  /** @type {ReturnType<typeof mountConsumer> | undefined} */
-  let sibling;
-  /** @type {unknown[]} */
-  const failures = [];
-  let receipt;
-  /** @param {() => boolean} predicate @param {string} label */
-  const awaitCondition = async (predicate, label) => {
-    const deadline = Date.now() + 5_000;
-
-    while (!predicate()) {
-      if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${label}`);
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-  };
-
-  try {
-    first = mountConsumer(window);
-    const view = first.view;
-
-    if (!view) throw new Error("The installed Hesperia component did not bind its query");
-
-    assert.equal(await view.ready, "bound:partial-ok");
-    sibling = mountConsumer(siblingWindow);
-    const survivor = sibling.view;
-
-    if (!survivor) throw new Error("The second root did not bind the shared query");
-
-    assert.equal(await survivor.ready, "bound:partial-ok");
-    await Promise.all([first.application.settled(), sibling.application.settled()]);
-    assert.equal(requests, 1);
-    assert.equal(registrations.length, 1);
-    assert.equal(registrations[0].query, partialDocument);
-    assert.equal(registrations[0].optimistic, false);
-    assert.equal(registrations[0].immediate, true);
-    const raw = view.source;
-
-    if (!raw) throw new Error("The installed Hesperia query has no raw source");
-    assert.equal(graph.at(raw.key).value, raw.value);
-    assert.equal(survivor.source?.value, raw.value);
-    const original = raw.value.get();
-
-    assert.ok(original?.data);
-    assert.equal(original.data.partial.ok, "partial-ok");
-    assert.ok(original.errors?.length);
-    assert.equal(view.error(), undefined);
-    const previousError = console.error;
-    /** @type {unknown[]} */
-    const diagnostics = [];
-
-    try {
-      console.error = (...args) => {
-        if (args.length === 1 && (args[0] === rejected || args[0] === obsolete)) {
-          diagnostics.push(args[0]);
-          return;
-        }
-
-        Reflect.apply(previousError, console, args);
-      };
-      cache.writeQuery({
-        query: partialDocument,
-        variables: {},
-        data: { partial: { ok: "pending", broken: null } },
-      });
-      await awaitCondition(() => started, "pending cache validation");
-      cache.writeQuery({
-        query: partialDocument,
-        variables: {},
-        data: { partial: { ok: "rejected", broken: null } },
-      });
-      await awaitCondition(() => view.observationIssue()?.kind === "processing", "cache rejection");
-      const processing = view.observationIssue();
-
-      assert.ok(processing?.kind === "processing");
-      assert.equal(processing.phase, "validation");
-      assert.equal(processing.cause, rejected);
-      assert.equal(survivor.observationIssue(), processing);
-      pending.reject(obsolete);
-      started = false;
-      await pending.promise.catch(() => undefined);
-      await Promise.all([first.application.settled(), sibling.application.settled()]);
-      assert.equal(view.observationIssue(), processing);
-      assert.equal(survivor.observationIssue(), processing);
-      assert.equal(diagnostics.length, 1);
-      assert.equal(diagnostics[0], rejected);
-      assert.equal(raw.value.get(), original);
-      assert.equal(view.value(), "bound:partial-ok");
-      assert.equal(survivor.value(), "bound:partial-ok");
-      assert.equal(view.error(), undefined);
-      assert.equal(survivor.error(), undefined);
-      assert.equal(window.document.body.textContent, "bound:partial-ok");
-      assert.equal(siblingWindow.document.body.textContent, "bound:partial-ok");
-    } finally {
-      console.error = previousError;
-      if (started) pending.reject(obsolete);
-    }
-
-    cache.writeQuery({
-      query: partialDocument,
-      variables: {},
-      // @ts-expect-error Deliberately violate the query document to exercise cache validation.
-      data: { partial: { ok: 123, broken: null } },
-    });
-    await awaitCondition(() => view.observationIssue()?.kind === "schema", "invalid cache issue");
-    assert.equal(raw.value.get(), original);
-    assert.equal(view.value(), "bound:partial-ok");
-    assert.equal(view.error(), undefined);
-    assert.equal(window.document.body.textContent, "bound:partial-ok");
-    const issue = view.observationIssue();
-
-    assert.equal(issue?.kind, "schema");
-    assert.equal(survivor.observationIssue(), issue);
-    assert.equal(siblingWindow.document.body.textContent, "bound:partial-ok");
-    await first.application.dispose();
-    first = undefined;
-    assert.equal(disposalCount, 0);
-    const beforeEviction = incomplete;
-
-    assert.equal(cache.evict({ id: "ROOT_QUERY", fieldName: "partial" }), true);
-    await awaitCondition(() => incomplete > beforeEviction, "incomplete diff after root disposal");
-    await sibling.application.settled();
-    assert.equal(survivor.observationIssue(), issue);
-    assert.equal(raw.value.get(), original);
-    assert.equal(survivor.value(), "bound:partial-ok");
-    assert.equal(survivor.error(), undefined);
-    assert.equal(siblingWindow.document.body.textContent, "bound:partial-ok");
-    cache.writeQuery({
-      query: partialDocument,
-      variables: {},
-      data: { partial: { ok: "external-cache", broken: null } },
-    });
-    await awaitCondition(() => survivor.value() === "bound:external-cache", "valid cache value");
-    await sibling.application.settled();
-    const committed = raw.value.get();
-
-    assert.ok(committed?.data);
-    assert.equal(committed.data.partial.ok, "external-cache");
-    assert.equal(Object.hasOwn(committed, "errors"), false);
-    assert.equal(Object.hasOwn(committed, "extensions"), false);
-    assert.equal(await survivor.ready, "bound:external-cache");
-    assert.equal(survivor.observationIssue(), undefined);
-    assert.equal(survivor.error(), undefined);
-    assert.equal(siblingWindow.document.body.textContent, "bound:external-cache");
-    await sibling.application.dispose();
-    sibling = undefined;
-    assert.equal(disposalCount, 1);
-    const callbacksAtClose = callbackCount;
-
-    cache.writeQuery({
-      query: partialDocument,
-      variables: {},
-      data: { partial: { ok: "after-close", broken: null } },
-    });
-    await Promise.resolve();
-    assert.equal(callbackCount, callbacksAtClose);
-    assert.equal(raw.value.get(), committed);
-    receipt = {
-      sharedRaw: true,
-      sharedIssue: true,
-      validationDiagnostics: diagnostics.length,
-      incompleteAfterFirstClose: incomplete > beforeEviction,
-      requests,
-      invalidRetained: true,
-      recoveredRaw: committed.data.partial.ok,
-      recoveredView: "bound:external-cache",
-      watchRegistrations: registrations.length,
-      watchDisposals: disposalCount,
-      postCloseCallbacks: callbackCount - callbacksAtClose,
-      ownerClosed: true,
-      postCloseRetained: true,
-    };
-  } catch (cause) {
-    failures.push(cause);
-  }
-
-  for (const close of [
-    () => first?.application.dispose(),
-    () => sibling?.application.dispose(),
-    () => graph.dispose(),
-    () => client.stop(),
-    () => siblingWindow.close(),
-    () => window.close(),
-  ]) {
-    try {
-      await close();
-    } catch (cause) {
-      failures.push(cause);
-    }
-  }
-
-  if (failures.length === 1) throw failures[0];
-  if (failures.length > 1) throw new AggregateError(failures, "Installed cache check failed");
-
-  assert.ok(receipt);
-  return receipt;
-}
-
-async function checkBorrowedQueryRetirement() {
-  const window = new Window({ url: "https://installed-borrowed-query.test/" });
-  const heldContainer = window.document.createElement("div");
-  const siblingContainer = window.document.createElement("div");
-
-  window.document.body.append(heldContainer, siblingContainer);
-
-  /** @type {PromiseWithResolvers<string>} */
-  const original = Promise.withResolvers();
-  /** @type {PromiseWithResolvers<AbortSignal>} */
-  const originalStarted = Promise.withResolvers();
-  /** @type {PromiseWithResolvers<string>} */
-  const siblingResult = Promise.withResolvers();
-  /** @type {PromiseWithResolvers<void>} */
-  const siblingStarted = Promise.withResolvers();
-  /** @type {string[]} */
-  const calls = [];
-  const definition = createQuery({
-    name: "installed-borrowed-query",
-    key: (/** @type {string} */ input) => "installed-borrowed-query/" + input,
-    fetch(input, { abortSignal }) {
-      calls.push(input);
-
-      if (input === "held") {
-        originalStarted.resolve(abortSignal);
-
-        return original.promise;
-      }
-
-      if (input === "sibling") {
-        siblingStarted.resolve();
-
-        return siblingResult.promise;
-      }
-
-      return Promise.resolve("value:" + input);
-    },
-  });
-  const query = registerNativeQueryProfile(definition, {
-    output: {
-      "~standard": {
-        version: 1,
-        vendor: "installed-borrowed-query",
-        validate: (/** @type {unknown} */ value) =>
-          typeof value === "string" ? { value } : { issues: [{ message: "Expected text" }] },
-      },
-    },
-  });
-  const contract = defineContract({
-    namespace: "installed-borrowed-query",
-    operations: { query },
-  });
-  const graph = createGraph({ contract });
-  const imported = withAeolia(graph, contract);
-
-  /**
-   * @typedef {{
-   *   api?: typeof imported,
-   *   view?: ReturnType<typeof imported.query>
-   * }} QueryBinding
-   */
-
-  /** @type {QueryBinding} */
-  const firstBinding = {};
-  /** @type {QueryBinding} */
-  const siblingBinding = {};
-  /** @type {import("hesperia/runtime").MountedApplication | undefined} */
-  let first;
-  /** @type {import("hesperia/runtime").MountedApplication | undefined} */
-  let sibling;
-  /** @type {unknown[]} */
-  const failures = [];
-  let observation;
-
-  /**
-   * @param {Element} container
-   * @param {string} input
-   * @param {QueryBinding} binding
-   * @param {AbortSignal} [abortSignal]
-   */
-  function mountQuery(container, input, binding, abortSignal) {
-    const Consumer = defineComponent((owner) => {
-      const api = /** @type {typeof imported} */ (bindImported(owner, imported));
-      const view = abortSignal ? api.query(input, { abortSignal }) : api.query(input);
-
-      binding.api = api;
-      binding.view = view;
-
-      return text(owner, () => view.value() ?? "pending");
-    });
-
-    return mount(
-      container,
-      Consumer,
-      {},
-      {
-        dataBinding: {
-          application: hesperia.createDataApplication(),
-          security: () => ({ kind: "none" }),
-        },
-      },
-    );
-  }
-
-  try {
-    const caller = new AbortController();
-
-    first = mountQuery(
-      /** @type {Element} */ (/** @type {unknown} */ (heldContainer)),
-      "held",
-      firstBinding,
-      caller.signal,
-    );
-
-    const held = firstBinding.view;
-
-    if (!held) throw new Error("The installed first component did not acquire its Query");
-
-    assert.equal(held.graph, graph.id);
-
-    const readiness = held.ready.then(
-      () => ({ status: "fulfilled", name: undefined }),
-      (/** @type {unknown} */ reason) => ({
-        status: "rejected",
-        name: reason instanceof Error ? reason.name : undefined,
-      }),
-    );
-    const originalSignal = await originalStarted.promise;
-
-    sibling = mountQuery(
-      /** @type {Element} */ (/** @type {unknown} */ (siblingContainer)),
-      "sibling",
-      siblingBinding,
-    );
-
-    const live = siblingBinding.view;
-    const siblingApi = siblingBinding.api;
-
-    if (!live || !siblingApi)
-      throw new Error("The installed sibling component did not bind its Query");
-
-    assert.equal(live.graph, graph.id);
-
-    const siblingReady = live.ready;
-
-    void siblingReady.catch(() => undefined);
-    await siblingStarted.promise;
-
-    const nextTurn = () => new Promise((resolve) => setImmediate(() => resolve(undefined)));
-
-    assert.equal(await Promise.race([readiness, nextTurn()]), undefined);
-    const close = first.dispose(new Error("Close the installed Query view"));
-    let closeSettled = false;
-
-    void close.then(
-      () => {
-        closeSettled = true;
-      },
-      () => {
-        closeSettled = true;
-      },
-    );
-
-    const outcome = await Promise.race([readiness, nextTurn()]);
-
-    assert.ok(outcome);
-    assert.equal(outcome.status, "rejected");
-    assert.equal(outcome.name, "AbortError");
-    assert.equal(closeSettled, false);
-    const abortedAtViewClose = originalSignal.aborted;
-
-    assert.equal(abortedAtViewClose, false);
-    const reason = new Error("Cancel the installed caller's original request");
-
-    caller.abort(reason);
-    assert.equal(originalSignal.aborted, true);
-    assert.equal(originalSignal.reason, reason);
-
-    siblingResult.resolve("value:sibling");
-
-    const whileHeld = await siblingReady;
-
-    assert.equal(whileHeld, "value:sibling");
-    await sibling.settled();
-
-    const renderedSibling = siblingContainer.textContent;
-    const closeSettledBeforeRelease = closeSettled;
-
-    assert.equal(renderedSibling, "value:sibling");
-    assert.equal(closeSettledBeforeRelease, false);
-    assert.deepEqual(calls, ["held", "sibling"]);
-
-    original.resolve("original provider finished");
-    await close;
-
-    const callerOutcome = outcome.status;
-    const afterClose = await siblingApi.query("after-close").ready;
-
-    assert.equal(callerOutcome, "rejected");
-    assert.equal(afterClose, "value:after-close");
-    assert.deepEqual(calls, ["held", "sibling", "after-close"]);
-
-    observation = {
-      callerOutcome,
-      callerError: outcome.name,
-      abortedAtViewClose,
-      providerAborted: originalSignal.aborted,
-      providerReasonPreserved: originalSignal.reason === reason,
-      closeSettledBeforeRelease,
-      whileHeld,
-      renderedSibling,
-      afterClose,
-      calls,
-    };
-  } catch (cause) {
-    failures.push(cause);
-  }
-
-  original.resolve("released during cleanup");
-  siblingResult.resolve("released during cleanup");
-
-  const disposal = await Promise.allSettled([
-    Promise.resolve().then(() => first?.dispose()),
-    Promise.resolve().then(() => sibling?.dispose()),
-  ]);
-
-  for (const result of disposal) {
-    if (result.status === "rejected") failures.push(result.reason);
-  }
-
-  try {
-    await graph.retire();
-  } catch (cause) {
-    failures.push(cause);
-  }
-
-  try {
-    await window.happyDOM.close();
-  } catch (cause) {
-    failures.push(cause);
-  }
-
-  if (failures.length === 1) throw failures[0];
-
-  if (failures.length > 1)
-    throw new AggregateError(failures, "The installed borrowed Query or its cleanup failed");
-
-  assert.ok(observation);
-  return observation;
-}
-
-async function checkNativeSubscriptionContract() {
-  const session = "installed-graphql-subscription";
-  const noneId = "installed-error-policy-none";
-  const allId = "installed-error-policy-all";
-  const cancelId = "installed-operation-cancel";
-  const nativeWsClient = createClient({
-    url: graphqlWsUrl,
-    webSocketImpl: WebSocket,
-    connectionParams: () => ({ session }),
-    lazy: false,
-  });
-  /** @type {import("@hesperia/graphql/client").GraphQLClient | undefined} */
-  let subscriptionClient = createGraphQLClient({
-    link: new GraphQLWsLink(nativeWsClient),
-  });
-  const events = subscriptionClient.subscription({
-    name: "installed-runtime.native-events",
-    document: nativeEventDocument,
-    key: ({ id }) => `native-events/${id}`,
-  });
-  const allEvents = subscriptionClient.subscription({
-    name: "installed-runtime.native-events-all",
-    document: nativeEventDocument,
-    key: ({ id }) => `native-events-all/${id}`,
-    errorPolicy: "all",
-  });
-  const contract = defineContract({
-    namespace: "installed-runtime-subscriptions",
-    operations: { events, allEvents },
-  });
-  /** @type {import("aeolia").Graph<typeof contract> | undefined} */
-  let graph = createGraph({ contract });
-  const imported = withAeolia(graph, contract);
-  const window = new Window({ url: "https://installed-subscriptions.test/" });
-  /** @type {{ none?: import("hesperia/aeolia").Feed<import("@hesperia/graphql").GraphQLResult<NativeEventData>>, all?: import("hesperia/aeolia").Feed<import("@hesperia/graphql").GraphQLResult<NativeEventData>>, cancel?: import("hesperia/aeolia").Feed<import("@hesperia/graphql").GraphQLResult<NativeEventData>> }} */
-  const bindings = {};
-  /** @type {import("hesperia/runtime").MountedApplication | undefined} */
-  let application;
-  let socketDisposed = false;
-
-  try {
-    const Consumer = defineComponent((owner) => {
-      const api = /** @type {typeof imported} */ (bindImported(owner, imported));
-      const none = api.events({ id: noneId });
-      const all = api.allEvents({ id: allId });
-      const cancel = api.events({ id: cancelId });
-
-      Object.assign(bindings, { none, all, cancel });
-
-      return text(owner, () => {
-        none.status();
-        cancel.status();
-
-        return all.value()?.data?.events?.value ?? "pending";
-      });
-    });
-
-    application = mount(
-      /** @type {Element} */ (/** @type {unknown} */ (window.document.body)),
-      Consumer,
-      {},
-    );
-
-    const noneFeed = bindings.none;
-    const allFeed = bindings.all;
-
-    if (!noneFeed || !allFeed || !bindings.cancel)
-      throw new Error("The installed Hesperia component did not bind its subscription feeds");
-
-    /**
-     * @param {NativeEventFeed} feed
-     * @param {NativeEventEnvelopePredicate} matches
-     * @param {string} description
-     * @returns {Promise<NativeEventEnvelope>}
-     */
-    const waitForEnvelope = (feed, matches, description) => {
-      const source = feed.source;
-
-      if (!source) throw new Error("The installed Hesperia subscription has no acquired source");
-
-      return new Promise((resolve, reject) => {
-        /** @type {() => void} */
-        let stop = () => undefined;
-        let settled = false;
-        const timeout = setTimeout(() => {
-          if (settled) return;
-
-          settled = true;
-          stop();
-          reject(new Error(`Subscription ${description} was not observed`));
-        }, 6_000);
-
-        try {
-          stop = subscribe(source.value, (envelope) => {
-            if (settled || !envelope || !matches(envelope)) return;
-
-            settled = true;
-            clearTimeout(timeout);
-            stop();
-            resolve(envelope);
-          });
-
-          if (settled) stop();
-        } catch (error) {
-          settled = true;
-          clearTimeout(timeout);
-          stop();
-          reject(error);
-        }
-      });
-    };
-
-    const [noneStarted, allStarted, cancelStarted] = await Promise.all([
-      waitForSubscription(session, noneId, "started"),
-      waitForSubscription(session, allId, "started"),
-      waitForSubscription(session, cancelId, "started"),
-    ]);
-
-    assert.equal(noneStarted.active, true);
-    assert.equal(allStarted.active, true);
-    assert.equal(cancelStarted.active, true);
-
-    const noneEvent = waitForEnvelope(
-      noneFeed,
-      (envelope) => envelope?.errors?.[0]?.message === "fixture subscription field failure",
-      "error-policy-none event envelope",
-    );
-    const allEvent = waitForEnvelope(
-      allFeed,
-      (envelope) => envelope?.data?.events?.sequence === 2,
-      "error-policy-all event envelope",
-    );
-
-    await requestSubscriptionControl("subscription-event", session, noneId, {
-      method: "POST",
-      body: { sequence: 1, value: "installed-none-event", broken: true },
-    });
-    await requestSubscriptionControl("subscription-event", session, allId, {
-      method: "POST",
-      body: { sequence: 2, value: "installed-all-event", broken: true },
-    });
-
-    const [noneEnvelope, allEnvelope] = await Promise.all([noneEvent, allEvent]);
-    const noneError = noneEnvelope.errors?.[0];
-    const allError = allEnvelope.errors?.[0];
-    const noneExtensionInstanceId = readFixtureInstanceId(noneEnvelope.extensions);
-    const allExtensionInstanceId = readFixtureInstanceId(allEnvelope.extensions);
-
-    assert.equal(Object.hasOwn(noneEnvelope, "data"), false);
-    assert.equal(noneError?.message, "fixture subscription field failure");
-    assert.equal(noneExtensionInstanceId, expectedInstanceId);
-    assert.equal(allEnvelope.data?.events?.sequence, 2);
-    assert.equal(allEnvelope.data?.events?.value, "installed-all-event");
-    assert.equal(allEnvelope.data?.events?.broken, null);
-    assert.equal(allEnvelope.data?.events?.fatal, "ok");
-    assert.equal(allError?.message, "fixture subscription field failure");
-    assert.deepEqual(allError?.path, ["events", "broken"]);
-    assert.equal(allExtensionInstanceId, expectedInstanceId);
-
-    await application.settled();
-
-    assert.equal(window.document.body.textContent, "installed-all-event");
-
-    await requestSubscriptionControl("subscription-finish", session, noneId, { method: "POST" });
-    await requestSubscriptionControl("subscription-finish", session, allId, { method: "POST" });
-    const [noneComplete, allComplete] = await Promise.all([
-      waitForSubscription(session, noneId, "protocolComplete"),
-      waitForSubscription(session, allId, "protocolComplete"),
-    ]);
-    const [noneFinished, allFinished] = await Promise.all([
-      waitForSubscription(session, noneId, "finally"),
-      waitForSubscription(session, allId, "finally"),
-    ]);
-
-    assert.equal(noneComplete.protocolComplete, 1);
-    assert.equal(allComplete.protocolComplete, 1);
-    assert.equal(noneFinished.emitted, 1);
-    assert.equal(allFinished.emitted, 1);
-    assert.equal(noneFinished.active, false);
-    assert.equal(allFinished.active, false);
-
-    application.dispose();
-    application = undefined;
-    graph.dispose();
-    graph = undefined;
-    subscriptionClient.stop();
-    subscriptionClient = undefined;
-
-    const clientComplete = await waitForSubscription(session, cancelId, "clientComplete");
-
-    assert.equal(clientComplete.clientComplete, 1);
-    assert.equal(clientComplete.socketClose, 0);
-
-    await requestSubscriptionControl("subscription-cancel", session, cancelId, {
-      method: "POST",
-    });
-    const cancelled = await waitForSubscription(session, cancelId, "finally");
-
-    assert.equal(cancelled.clientComplete, 1);
-    assert.equal(cancelled.emitted, 0);
-    assert.equal(cancelled.protocolComplete, 0);
-    assert.equal(cancelled.socketClose, 0);
-    assert.equal(cancelled.active, false);
-
-    await nativeWsClient.dispose();
-    socketDisposed = true;
-    const socketClosed = await waitForSubscription(session, cancelId, "socketClose");
-
-    assert.equal(socketClosed.socketClose, 1);
-
-    return {
-      none: {
-        dataOmitted: !Object.hasOwn(noneEnvelope, "data"),
-        errorMessage: noneError?.message,
-        extensionInstanceId: noneExtensionInstanceId,
-        emitted: noneFinished.emitted,
-        protocolComplete: noneFinished.protocolComplete,
-        generatorFinally: noneFinished.finally,
-      },
-      all: {
-        sequence: allEnvelope.data?.events?.sequence,
-        value: allEnvelope.data?.events?.value,
-        broken: allEnvelope.data?.events?.broken,
-        errorMessage: allError?.message,
-        errorPath: allError?.path,
-        extensionInstanceId: allExtensionInstanceId,
-        emitted: allFinished.emitted,
-        protocolComplete: allFinished.protocolComplete,
-        generatorFinally: allFinished.finally,
-      },
-      cancellation: {
-        clientComplete: cancelled.clientComplete,
-        emitted: cancelled.emitted,
-        generatorFinally: cancelled.finally,
-        socketCloseBeforeCallerDisposal: cancelled.socketClose,
-        socketCloseAfterCallerDisposal: socketClosed.socketClose,
-      },
-    };
-  } finally {
-    application?.dispose();
-    graph?.dispose();
-    subscriptionClient?.stop();
-    if (!socketDisposed) await nativeWsClient.dispose();
-    window.close();
-  }
-}
-
 async function checkInstalledIncrementalQuery() {
   const {
     buildSchema,
@@ -1204,7 +732,11 @@ async function checkInstalledIncrementalQuery() {
     queryCalls += 1;
     return { id: initial };
   };
-  board.getFields().detail.resolve = async () => {
+
+  const detailField = board.getFields().detail;
+
+  if (!detailField) throw new Error("Missing the deferred Board.detail field");
+  detailField.resolve = async () => {
     deferredCalls += 1;
     await gate;
     return detail;
@@ -1402,6 +934,1346 @@ async function checkInstalledIncrementalQuery() {
   }
 }
 
+async function checkNativeCacheContract() {
+  const cache = new InMemoryCache();
+  const nativeCacheClient = createGraphQLClient({
+    link: new HttpLink({ uri: graphqlUrl }),
+    nativeCache: { cache },
+  });
+  const query = nativeCacheClient.query({
+    name: "installed-runtime.cache-registration",
+    document: partialDocument,
+    key: () => "cached-partial",
+    validation: {
+      output: {
+        "~standard": {
+          version: 1,
+          vendor: "installed-consumer",
+          validate(value) {
+            const data =
+              typeof value === "object" && value !== null ? Reflect.get(value, "data") : undefined;
+            const partial =
+              typeof data === "object" && data !== null ? Reflect.get(data, "partial") : undefined;
+            const ok =
+              typeof partial === "object" && partial !== null
+                ? Reflect.get(partial, "ok")
+                : undefined;
+
+            return typeof ok === "string"
+              ? { value: `bound:${ok}` }
+              : { issues: [{ message: "Expected partial.ok" }] };
+          },
+        },
+      },
+    },
+  });
+  const contract = defineContract({ namespace: "installed-cache", operations: { query } });
+  const graph = createGraph({ contract });
+  const imported = withAeolia(graph, contract);
+  const window = new Window({ url: "https://installed-graphql.test/" });
+  /** @type {{ view?: ReturnType<typeof imported.query> }} */
+  const binding = {};
+  /** @type {import("hesperia/runtime").MountedApplication | undefined} */
+  let application;
+  /** @type {(() => void) | undefined} */
+  let stopRawObservation;
+
+  try {
+    const raw = graph.api.query({});
+    const envelope = await raw.ready;
+
+    assert.equal(envelope.data?.partial.ok, "partial-ok");
+    assert.equal(envelope.errors?.[0]?.message, "fixture partial field failure");
+    cache.writeQuery({
+      query: partialDocument,
+      variables: {},
+      data: { partial: { ok: "external-cache", broken: null } },
+    });
+    const rawUnchangedBeforeMount = raw.value.get() === envelope;
+
+    assert.equal(rawUnchangedBeforeMount, true);
+
+    const diff = cache.diff({ query: partialDocument, variables: {}, optimistic: false });
+    const cacheData = diff.result?.partial?.ok;
+
+    assert.equal(diff.complete, true);
+    assert.equal(cacheData, "external-cache");
+
+    const Consumer = defineComponent((owner) => {
+      const api = /** @type {typeof imported} */ (bindImported(owner, imported));
+      const view = api.query({});
+
+      binding.view = view;
+
+      return text(owner, () => view.value() ?? "pending");
+    });
+
+    application = mount(
+      /** @type {Element} */ (/** @type {unknown} */ (window.document.body)),
+      Consumer,
+      {},
+      { dataBinding: { application: createDataApplication(), security: () => ({ kind: "none" }) } },
+    );
+
+    const view = binding.view;
+
+    if (!view) throw new Error("The installed Hesperia component did not bind its query");
+
+    const source = view.source;
+
+    if (!source) throw new Error("The installed Hesperia query has no acquired source");
+
+    assert.equal(source.value, raw.value);
+
+    /** @type {PromiseWithResolvers<import("@hesperia/graphql").GraphQLResult<PartialData>>} */
+    const initialCacheValue = Promise.withResolvers();
+    /** @type {PromiseWithResolvers<import("@hesperia/graphql").GraphQLResult<PartialData>>} */
+    const externalValue = Promise.withResolvers();
+
+    stopRawObservation = subscribe(source.value, (value) => {
+      if (value?.data?.partial.ok === "external-cache") initialCacheValue.resolve(value);
+      if (value?.data?.partial.ok === "external-bound-cache") externalValue.resolve(value);
+    });
+
+    const initialPublished = await initialCacheValue.promise;
+
+    assert.equal(raw.value.get(), initialPublished);
+    assert.equal(await view.ready, "bound:external-cache");
+
+    cache.writeQuery({
+      query: partialDocument,
+      variables: {},
+      data: { partial: { ok: "external-bound-cache", broken: null } },
+    });
+
+    const published = await externalValue.promise;
+
+    await application.settled();
+
+    const activeRawUpdated = raw.value.get() === published && published !== envelope;
+
+    assert.equal(activeRawUpdated, true);
+    assert.equal(view.source, source);
+    assert.equal(source.value.get(), published);
+    assert.equal(await source.ready, published);
+    assert.equal(published.errors, undefined);
+    assert.equal(await view.ready, "bound:external-bound-cache");
+    assert.equal(view.value(), "bound:external-bound-cache");
+    assert.equal(view.observationIssue(), undefined);
+    assert.equal(window.document.body.textContent, "bound:external-bound-cache");
+
+    return {
+      rawEnvelope: true,
+      rawUnchangedBeforeMount,
+      activeRawUpdated,
+      cacheData,
+      boundValue: view.value(),
+      renderedValue: window.document.body.textContent,
+    };
+  } finally {
+    stopRawObservation?.();
+    application?.dispose();
+    graph.dispose();
+    nativeCacheClient.stop();
+    window.close();
+  }
+}
+
+async function checkBorrowedQueryRetirement() {
+  const window = new Window({ url: "https://installed-borrowed-query.test/" });
+  const heldContainer = window.document.createElement("div");
+  const siblingContainer = window.document.createElement("div");
+
+  window.document.body.append(heldContainer, siblingContainer);
+
+  /** @type {PromiseWithResolvers<string>} */
+  const original = Promise.withResolvers();
+  /** @type {PromiseWithResolvers<AbortSignal>} */
+  const originalStarted = Promise.withResolvers();
+  /** @type {PromiseWithResolvers<string>} */
+  const siblingResult = Promise.withResolvers();
+  /** @type {PromiseWithResolvers<void>} */
+  const siblingStarted = Promise.withResolvers();
+  /** @type {string[]} */
+  const calls = [];
+  const definition = createQuery({
+    name: "installed-borrowed-query",
+    key: (/** @type {string} */ input) => "installed-borrowed-query/" + input,
+    fetch(input, { abortSignal }) {
+      calls.push(input);
+
+      if (input === "held") {
+        originalStarted.resolve(abortSignal);
+
+        return original.promise;
+      }
+
+      if (input === "sibling") {
+        siblingStarted.resolve();
+
+        return siblingResult.promise;
+      }
+
+      return Promise.resolve("value:" + input);
+    },
+  });
+  const query = registerNativeQueryProfile(definition, {
+    output: {
+      "~standard": {
+        version: 1,
+        vendor: "installed-borrowed-query",
+        validate: (/** @type {unknown} */ value) =>
+          typeof value === "string" ? { value } : { issues: [{ message: "Expected text" }] },
+      },
+    },
+  });
+  const contract = defineContract({
+    namespace: "installed-borrowed-query",
+    operations: { query },
+  });
+  const graph = createGraph({ contract });
+  const imported = withAeolia(graph, contract);
+
+  /**
+   * @typedef {{
+   *   api?: typeof imported,
+   *   view?: ReturnType<typeof imported.query>
+   * }} QueryBinding
+   */
+
+  /** @type {QueryBinding} */
+  const firstBinding = {};
+  /** @type {QueryBinding} */
+  const siblingBinding = {};
+  /** @type {import("hesperia/runtime").MountedApplication | undefined} */
+  let first;
+  /** @type {import("hesperia/runtime").MountedApplication | undefined} */
+  let sibling;
+  /** @type {unknown[]} */
+  const failures = [];
+  let observation;
+
+  /**
+   * @param {Element} container
+   * @param {string} input
+   * @param {QueryBinding} binding
+   * @param {AbortSignal} [abortSignal]
+   */
+  function mountQuery(container, input, binding, abortSignal) {
+    const Consumer = defineComponent((owner) => {
+      const api = /** @type {typeof imported} */ (bindImported(owner, imported));
+      const view = abortSignal ? api.query(input, { abortSignal }) : api.query(input);
+
+      binding.api = api;
+      binding.view = view;
+
+      return text(owner, () => view.value() ?? "pending");
+    });
+
+    return mount(
+      container,
+      Consumer,
+      {},
+      {
+        dataBinding: { application: createDataApplication(), security: () => ({ kind: "none" }) },
+      },
+    );
+  }
+
+  try {
+    const caller = new AbortController();
+
+    first = mountQuery(
+      /** @type {Element} */ (/** @type {unknown} */ (heldContainer)),
+      "held",
+      firstBinding,
+      caller.signal,
+    );
+
+    const held = firstBinding.view;
+
+    if (!held) throw new Error("The installed first component did not acquire its Query");
+
+    assert.equal(held.graph, graph.id);
+
+    const readiness = held.ready.then(
+      () => ({ status: "fulfilled", name: undefined }),
+      (/** @type {unknown} */ reason) => ({
+        status: "rejected",
+        name: reason instanceof Error ? reason.name : undefined,
+      }),
+    );
+    const originalSignal = await originalStarted.promise;
+
+    sibling = mountQuery(
+      /** @type {Element} */ (/** @type {unknown} */ (siblingContainer)),
+      "sibling",
+      siblingBinding,
+    );
+
+    const live = siblingBinding.view;
+    const siblingApi = siblingBinding.api;
+
+    if (!live || !siblingApi)
+      throw new Error("The installed sibling component did not bind its Query");
+
+    assert.equal(live.graph, graph.id);
+
+    const siblingReady = live.ready;
+
+    void siblingReady.catch(() => undefined);
+    await siblingStarted.promise;
+
+    const nextTurn = () => new Promise((resolve) => setImmediate(() => resolve(undefined)));
+
+    assert.equal(await Promise.race([readiness, nextTurn()]), undefined);
+    const close = first.dispose(new Error("Close the installed Query view"));
+    let closeSettled = false;
+
+    void close.then(
+      () => {
+        closeSettled = true;
+      },
+      () => {
+        closeSettled = true;
+      },
+    );
+
+    const outcome = await Promise.race([readiness, nextTurn()]);
+
+    assert.ok(outcome);
+    assert.equal(outcome.status, "rejected");
+    assert.equal(outcome.name, "AbortError");
+    assert.equal(closeSettled, false);
+    const abortedAtViewClose = originalSignal.aborted;
+
+    assert.equal(abortedAtViewClose, false);
+    const reason = new Error("Cancel the installed caller's original request");
+
+    caller.abort(reason);
+    assert.equal(originalSignal.aborted, true);
+    assert.equal(originalSignal.reason, reason);
+
+    siblingResult.resolve("value:sibling");
+
+    const whileHeld = await siblingReady;
+
+    assert.equal(whileHeld, "value:sibling");
+    await sibling.settled();
+
+    const renderedSibling = siblingContainer.textContent;
+    const closeSettledBeforeRelease = closeSettled;
+
+    assert.equal(renderedSibling, "value:sibling");
+    assert.equal(closeSettledBeforeRelease, false);
+    assert.deepEqual(calls, ["held", "sibling"]);
+
+    original.resolve("original provider finished");
+    await close;
+
+    const callerOutcome = outcome.status;
+    const afterClose = await siblingApi.query("after-close").ready;
+
+    assert.equal(callerOutcome, "rejected");
+    assert.equal(afterClose, "value:after-close");
+    assert.deepEqual(calls, ["held", "sibling", "after-close"]);
+
+    observation = {
+      callerOutcome,
+      callerError: outcome.name,
+      abortedAtViewClose,
+      providerAborted: originalSignal.aborted,
+      providerReasonPreserved: originalSignal.reason === reason,
+      closeSettledBeforeRelease,
+      whileHeld,
+      renderedSibling,
+      afterClose,
+      calls,
+    };
+  } catch (cause) {
+    failures.push(cause);
+  }
+
+  original.resolve("released during cleanup");
+  siblingResult.resolve("released during cleanup");
+
+  const disposal = await Promise.allSettled([
+    Promise.resolve().then(() => first?.dispose()),
+    Promise.resolve().then(() => sibling?.dispose()),
+  ]);
+
+  for (const result of disposal) {
+    if (result.status === "rejected") failures.push(result.reason);
+  }
+
+  try {
+    await graph.retire();
+  } catch (cause) {
+    failures.push(cause);
+  }
+
+  try {
+    await window.happyDOM.close();
+  } catch (cause) {
+    failures.push(cause);
+  }
+
+  if (failures.length === 1) throw failures[0];
+
+  if (failures.length > 1)
+    throw new AggregateError(failures, "The installed borrowed Query or its cleanup failed");
+
+  assert.ok(observation);
+  return observation;
+}
+
+async function checkNativeOptimismContract() {
+  let mutationRequests = 0;
+  let predictionCalls = 0;
+  let optimisticLayers = 0;
+
+  class ConsumerCache extends graphqlRoot.GraphQLNativeOptimismCache {
+    /**
+     * @param {Parameters<import("@apollo/client").InMemoryCache["recordOptimisticTransaction"]>[0]} update
+     * @param {string} id
+     */
+    recordOptimisticTransaction(update, id) {
+      optimisticLayers++;
+      super.recordOptimisticTransaction(update, id);
+    }
+  }
+
+  const cache = new ConsumerCache();
+  let stateRequests = 0;
+  let stateResponses = 0;
+  let stateCompletions = 0;
+  let stateFailures = 0;
+  let requestThreshold = Number.MAX_SAFE_INTEGER;
+  let responseThreshold = Number.MAX_SAFE_INTEGER;
+  let completionThreshold = Number.MAX_SAFE_INTEGER;
+  let failureThreshold = Number.MAX_SAFE_INTEGER;
+  /** @type {PromiseWithResolvers<void> | undefined} */
+  let requestWaiter;
+  /** @type {PromiseWithResolvers<void> | undefined} */
+  let responseWaiter;
+  /** @type {PromiseWithResolvers<void> | undefined} */
+  let completionWaiter;
+  const stateAudit = new ApolloLink((operation, forward) => {
+    if (!forward) throw new Error("The native optimism link chain did not provide its next link");
+    if (operation.operationName === "InstalledNativeOptimismWrite") mutationRequests++;
+
+    if (operation.operationName !== "InstalledNativeOptimismState") return forward(operation);
+
+    stateRequests += 1;
+    if (stateRequests >= requestThreshold) requestWaiter?.resolve();
+
+    return new Observable((observer) => {
+      const subscription = forward(operation).subscribe({
+        next(value) {
+          stateResponses += 1;
+          if (stateResponses >= responseThreshold) responseWaiter?.resolve();
+          observer.next(value);
+        },
+        error(error) {
+          stateFailures += 1;
+
+          if (stateFailures >= failureThreshold) {
+            responseWaiter?.resolve();
+            completionWaiter?.resolve();
+          }
+
+          observer.error(error);
+        },
+        complete() {
+          stateCompletions += 1;
+          if (stateCompletions >= completionThreshold) completionWaiter?.resolve();
+          observer.complete();
+        },
+      });
+
+      return () => subscription.unsubscribe();
+    });
+  });
+  const nativeCacheClient = createGraphQLClient({
+    link: ApolloLink.from([stateAudit, new HttpLink({ uri: graphqlUrl })]),
+    nativeCache: { cache },
+  });
+  const apolloClient = new ApolloClient({
+    cache,
+    link: ApolloLink.from([stateAudit, new HttpLink({ uri: graphqlUrl })]),
+    queryDeduplication: false,
+  });
+  const stateDocument = /** @type {StateDocument} */ (
+    parse("query InstalledNativeOptimismState { state { revision writes } }")
+  );
+  const writeDocument = /** @type {NativeOptimismWriteDocument} */ (
+    parse(
+      "mutation InstalledNativeOptimismWrite($id: ID!) { writeAtGate(id: $id) { revision writes } }",
+    )
+  );
+  const serverBefore = await readFixtureState();
+  const operationId = "installed-native-optimism";
+  const expectedState = {
+    revision: serverBefore.revision + 1,
+    writes: [...serverBefore.writes, operationId],
+  };
+  /** @type {import("hesperia/runtime").NativeQuerySchemas<Record<string, never>, NativeOptimismStateEnvelope, Record<string, never>, StateData["state"]>["output"]} */
+  const output = {
+    "~standard": {
+      version: 1,
+      vendor: "installed-native-optimism-consumer",
+      /** @param {unknown} value */
+      validate(value) {
+        const data =
+          typeof value === "object" && value !== null ? Reflect.get(value, "data") : undefined;
+        const state =
+          typeof data === "object" && data !== null ? Reflect.get(data, "state") : undefined;
+
+        if (typeof state !== "object" || state === null)
+          return { issues: [{ message: "Expected an installed state result" }] };
+
+        const revision = Reflect.get(state, "revision");
+        const writesValue = Reflect.get(state, "writes");
+
+        if (!Number.isSafeInteger(revision) || !Array.isArray(writesValue))
+          return { issues: [{ message: "Expected an installed state revision and write list" }] };
+        /** @type {string[]} */
+
+        const writes = [];
+
+        for (const item of writesValue) {
+          if (typeof item !== "string")
+            return { issues: [{ message: "Expected installed state write identifiers" }] };
+
+          writes.push(item);
+        }
+
+        return { value: { revision, writes } };
+      },
+    },
+  };
+  let resetAtAdmission = false;
+  let admissionReset;
+  const query = nativeCacheClient.query({
+    name: "installed-runtime.native-optimism.state",
+    document: stateDocument,
+    key: () => {
+      if (resetAtAdmission) {
+        resetAtAdmission = false;
+        admissionReset = graph.reset();
+        void admissionReset.catch(() => undefined);
+      }
+
+      return "installed-native-optimism/state";
+    },
+    revalidateAfterMs: 60_000,
+    validation: { output },
+  });
+  const select = () => ({});
+  const source = nativeCacheClient.mutation({
+    name: "installed-runtime.native-optimism.write-at-gate",
+    document: writeDocument,
+    errorPolicy: "none",
+    affects: [affects(query, { select, on: "revalidate" })],
+  });
+  /** @type {NonNullable<import("@apollo/client").ApolloClient.MutateOptions<NativeOptimismWriteData, NativeOptimismWriteVariables>["update"]>} */
+  const update = (target, result, options) => {
+    const variables = options.variables;
+
+    if (!variables || typeof variables.id !== "string")
+      throw new TypeError("The installed Apollo mutation lost its actual variables");
+
+    const state = result.data?.writeAtGate;
+
+    if (!state) return;
+
+    target.writeQuery({ query: stateDocument, variables: {}, data: { state } });
+  };
+  const options = {
+    optimisticResponse: () => {
+      predictionCalls++;
+      return { writeAtGate: expectedState };
+    },
+    update,
+  };
+  const driver = graphqlRoot.createGraphQLNativeOptimismApolloDriver({
+    source,
+    cache,
+    client: apolloClient,
+    options,
+  });
+  const writer = graphqlRoot.createGraphQLNativeOptimismWriter({
+    cache,
+    source,
+    effect: { query, select },
+    driver,
+  });
+  const contract = defineContract({
+    namespace: "installed-runtime-native-optimism",
+    operations: { state: query, write: source, carrier: writer.definition },
+  });
+  const graph = graphqlRoot.createGraphQLNativeOptimismGraph({ contract });
+  const imported = withAeolia(graph, contract);
+  const window = new Window({ url: "https://installed-native-optimism.test/" });
+  /** @type {{ view?: ReturnType<typeof imported.state> }} */
+  const binding = {};
+  /** @type {import("hesperia/runtime").Owner | undefined} */
+  let owner;
+  /** @type {import("hesperia/runtime").MountedApplication | undefined} */
+  let application;
+  /** @type {Array<{ phase: "seed" | "change", view: "raw" | "bound", writes: string[] | undefined, actualState: "not-started" | "pending" | "fulfilled" | "rejected", baseWrites: string[] }>} */
+  const transitions = [];
+  /** @type {Array<{ actualState: "not-started" | "pending" | "fulfilled" | "rejected", baseWrites: string[] }>} */
+  const basePublications = [];
+  /** @type {{ value: "not-started" | "pending" | "fulfilled" | "rejected" }} */
+  const actualStateCell = { value: "not-started" };
+  /** @returns {"not-started" | "pending" | "fulfilled" | "rejected"} */
+  const readActualState = () => actualStateCell.value;
+  /**
+   * @template Value
+   * @param {Promise<Value>} promise
+   * @returns {Promise<
+   *   | { status: "fulfilled", value: Value }
+   *   | { status: "rejected", reason: unknown }
+   * >}
+   */
+  const observeOutcome = (promise) =>
+    promise.then(
+      (value) => ({ status: /** @type {"fulfilled"} */ ("fulfilled"), value }),
+      (reason) => ({ status: /** @type {"rejected"} */ ("rejected"), reason }),
+    );
+  const baseState = () => {
+    const diff = cache.diff({ query: stateDocument, variables: {}, optimistic: false });
+
+    return diff.complete ? diff.result.state : undefined;
+  };
+  /** @param {"seed" | "change"} phase @param {"raw" | "bound"} view @param {NativeOptimismState | undefined} state */
+  const record = (phase, view, state) => {
+    transitions.push({
+      phase,
+      view,
+      writes: state === undefined ? undefined : [...state.writes],
+      actualState: readActualState(),
+      baseWrites: [...(baseState()?.writes ?? [])],
+    });
+  };
+  /** @type {(() => void) | undefined} */
+  let stopRaw;
+  /** @type {(() => void) | undefined} */
+  let stopBound;
+  /** @type {(() => void) | undefined} */
+  let stopBaseWatch;
+  /** @type {unknown[]} */
+  const failures = [];
+  let observed;
+
+  try {
+    const Consumer = defineComponent((consumer) => {
+      owner = consumer;
+      const api = /** @type {typeof imported} */ (bindImported(consumer, imported));
+      const view = api.state({});
+
+      binding.view = view;
+
+      return text(consumer, () => view.value()?.writes.join(",") ?? "pending");
+    });
+
+    application = mount(
+      /** @type {Element} */ (/** @type {unknown} */ (window.document.body)),
+      Consumer,
+      {},
+      { dataBinding: { application: createDataApplication(), security: () => ({ kind: "none" }) } },
+    );
+    const view = binding.view;
+
+    if (!owner || !view)
+      throw new Error("The installed native optimism owner did not bind its query");
+
+    await view.ready;
+    const boundStore = view.source;
+
+    if (!boundStore) throw new Error("The installed native optimism view has no bound store");
+    const rawStore = graph.api.state({});
+
+    assert.equal(rawStore.value, boundStore.value);
+    await Promise.all([rawStore.ready, view.ready]);
+    const initialEnvelope = rawStore.value.get();
+    const initialState = initialEnvelope?.data?.state;
+
+    if (!initialState) throw new Error("The installed raw query returned no state");
+    assert.equal(initialState.revision, serverBefore.revision);
+    assert.deepEqual(initialState.writes, serverBefore.writes);
+    const initialBound = view.value();
+
+    if (!initialBound) throw new Error("The installed bound query returned no initial state");
+    assert.equal(initialBound.revision, initialState.revision);
+    assert.deepEqual(initialBound.writes, initialState.writes);
+
+    const enrollment = await graphqlRoot.enrollGraphQLNativeOptimismQuery(
+      graph,
+      owner,
+      contract,
+      "state",
+      cache,
+      boundStore,
+    );
+
+    cache.writeQuery({ query: stateDocument, variables: {}, data: { state: initialState } });
+    record("seed", "raw", initialState);
+    record("seed", "bound", view.value());
+    stopBaseWatch = cache.watch({
+      query: stateDocument,
+      variables: {},
+      optimistic: false,
+      immediate: false,
+      callback(diff) {
+        if (!diff.complete) return;
+        const state = diff.result.state;
+
+        if (!state) return;
+        basePublications.push({ actualState: readActualState(), baseWrites: [...state.writes] });
+      },
+    });
+    stopRaw = subscribe(rawStore.value, (envelope) =>
+      record("change", "raw", envelope?.data?.state),
+    );
+    stopBound = subscribe(computed(view.value), (state) => record("change", "bound", state));
+    await application.settled();
+
+    let competingCalls = 0;
+    const competingEffect = {
+      query,
+      select,
+      boundOptimistic() {
+        competingCalls++;
+        return expectedState;
+      },
+    };
+    const invalidEffect = {
+      name: "TypeError",
+      message: "Native optimism must preserve the exact original query effect",
+    };
+
+    assert.throws(
+      () =>
+        graphqlRoot.createGraphQLNativeOptimismWriter({
+          cache,
+          source,
+          driver,
+          effect: competingEffect,
+        }),
+      invalidEffect,
+    );
+
+    // Use the same function on both sides so only Apollo's single-prediction rule can reject it.
+    const predict = () => {
+      competingCalls++;
+      return { data: { state: expectedState } };
+    };
+    const predictedSource = nativeCacheClient.mutation({
+      name: "installed-runtime.native-optimism.duplicate-prediction",
+      document: writeDocument,
+      errorPolicy: "none",
+      affects: [affects(query, { select, on: "revalidate", optimistic: predict })],
+    });
+    const predictedDriver = graphqlRoot.createGraphQLNativeOptimismApolloDriver({
+      source: predictedSource,
+      cache,
+      client: apolloClient,
+      options,
+    });
+
+    assert.throws(
+      () =>
+        graphqlRoot.createGraphQLNativeOptimismWriter({
+          cache,
+          source: predictedSource,
+          driver: predictedDriver,
+          effect: { query, select, rawOptimistic: predict },
+        }),
+      invalidEffect,
+    );
+
+    const beforeDispatch = { competingCalls, predictionCalls, mutationRequests, optimisticLayers };
+
+    assert.deepEqual(beforeDispatch, {
+      competingCalls: 0,
+      predictionCalls: 0,
+      mutationRequests: 0,
+      optimisticLayers: 0,
+    });
+
+    const registered = writer.register(
+      graph,
+      owner,
+      contract,
+      { source: "write", carrier: "carrier", query: "state" },
+      enrollment,
+    );
+    const prepared = await registered.prepare({ id: operationId });
+    const operationView = prepared.operation;
+
+    void operationView.result;
+    const operationRequestsBeforeRead = stateRequests;
+
+    if (operationView.raw !== undefined || "bound" in operationView)
+      throw new Error("The installed prepared operation exposed an unissued member promise");
+
+    if (stateRequests !== operationRequestsBeforeRead)
+      throw new Error("Reading the installed operation view started query work");
+
+    // One real raw Query is revalidated; retain the actual request counts.
+    const expectedRefreshCount = 1;
+    const requestThresholdBefore = stateRequests;
+    const responseThresholdBefore = stateResponses;
+    const completionThresholdBefore = stateCompletions;
+    const failureThresholdBefore = stateFailures;
+
+    requestThreshold = requestThresholdBefore + expectedRefreshCount;
+    responseThreshold = responseThresholdBefore + expectedRefreshCount;
+    completionThreshold = completionThresholdBefore + expectedRefreshCount;
+    failureThreshold = failureThresholdBefore + 1;
+    requestWaiter = Promise.withResolvers();
+    responseWaiter = Promise.withResolvers();
+    completionWaiter = Promise.withResolvers();
+
+    const execution = prepared.start();
+
+    if (
+      operationView.result !== execution.result ||
+      operationView.raw !== execution.raw ||
+      "bound" in execution ||
+      operationView.actual !== execution.actual ||
+      operationView.retirement !== execution.retirement ||
+      operationView.protocolFailure !== execution.protocolFailure ||
+      operationView.retirementFailure !== execution.retirementFailure
+    )
+      throw new Error("The installed operation view changed an original execution handle");
+
+    const actual = execution.actual;
+    const resultOutcomePromise = observeOutcome(execution.result);
+    const rawOutcomePromise = observeOutcome(execution.raw);
+
+    if (!actual)
+      throw new Error("The installed native operation did not expose its actual promise");
+
+    const actualPromise = actual instanceof Promise;
+
+    if (!actualPromise)
+      throw new Error("The installed native operation did not expose a genuine promise");
+
+    actualStateCell.value = "pending";
+    const actualOutcomePromise = actual.then(
+      (value) => {
+        actualStateCell.value = "fulfilled";
+        return { status: /** @type {"fulfilled"} */ ("fulfilled"), value };
+      },
+      (reason) => {
+        actualStateCell.value = "rejected";
+        return { status: /** @type {"rejected"} */ ("rejected"), reason };
+      },
+    );
+    const retirement = execution.retirement;
+    const retirementOutcomePromise =
+      retirement === undefined ? undefined : observeOutcome(retirement);
+    const requestReached = requestWaiter;
+    const responseReached = responseWaiter;
+    const completionReached = completionWaiter;
+
+    if (!requestReached || !responseReached || !completionReached)
+      throw new Error("The installed native query did not retain its request waiters");
+
+    const gateWaitUrl = new URL(controlUrl + "/wait");
+
+    gateWaitUrl.searchParams.set("gate", operationId);
+    gateWaitUrl.searchParams.set("phase", "started");
+    const gateWait = await fetch(gateWaitUrl, { signal: AbortSignal.timeout(5_000) });
+
+    assert.equal(gateWait.status, 200);
+    const gateStarted = await gateWait.json();
+    const heldCacheDiff = cache.diff({ query: stateDocument, variables: {}, optimistic: true });
+    const heldPhase = {
+      cache: heldCacheDiff.complete ? heldCacheDiff.result.state : undefined,
+      raw: rawStore.value.get()?.data?.state,
+      bound: view.value(),
+      committedReady: await view.ready,
+      rendered: window.document.body.textContent,
+      actualState: readActualState(),
+    };
+
+    const released = await fetch(controlUrl + "/release?gate=" + encodeURIComponent(operationId), {
+      method: "POST",
+      signal: AbortSignal.timeout(5_000),
+    });
+
+    assert.equal(released.status, 200);
+    const gateCompleted = await fetch(
+      new URL(controlUrl + "/wait?gate=" + encodeURIComponent(operationId) + "&phase=completed"),
+      { signal: AbortSignal.timeout(5_000) },
+    );
+
+    assert.equal(gateCompleted.status, 200);
+    const completed = await gateCompleted.json();
+
+    const [actualOutcome, resultOutcome, rawOutcome] = await Promise.all([
+      actualOutcomePromise,
+      resultOutcomePromise,
+      rawOutcomePromise,
+    ]);
+
+    if (actualOutcome.status !== "fulfilled") throw actualOutcome.reason;
+    if (resultOutcome.status !== "fulfilled") throw resultOutcome.reason;
+    if (rawOutcome.status !== "fulfilled") throw rawOutcome.reason;
+    await Promise.all([requestReached.promise, responseReached.promise, completionReached.promise]);
+    const retirementOutcome =
+      retirementOutcomePromise === undefined
+        ? "not-owned"
+        : (await retirementOutcomePromise).status;
+    const nativeProtocolFailure = execution.protocolFailure;
+    const nativeRetirementFailure = execution.retirementFailure;
+    const result = resultOutcome.value;
+    const rawResult = rawOutcome.value;
+    const actualResult = actualOutcome.value;
+    const refreshRequests = stateRequests - requestThresholdBefore;
+    const refreshResponses = stateResponses - responseThresholdBefore;
+    const refreshCompletions = stateCompletions - completionThresholdBefore;
+    const refreshFailures = stateFailures - failureThresholdBefore;
+    const rawCommitted = await rawStore.ready;
+    const boundCommitted = await view.ready;
+
+    await application.settled();
+    const serverAfter = await readFixtureState();
+    const pendingBaseWrites = basePublications.filter(
+      ({ actualState: state, baseWrites }) =>
+        state === "pending" && baseWrites.includes(operationId),
+    );
+    /** @param {"raw" | "bound"} view */
+    const contributionsFor = (view) =>
+      transitions
+        .filter(
+          (transition) =>
+            transition.phase === "change" &&
+            transition.view === view &&
+            transition.actualState === "pending" &&
+            transition.baseWrites.includes(operationId),
+        )
+        .map((transition) => transition.writes?.filter((id) => id === operationId).length ?? 0);
+
+    const rawContributions = contributionsFor("raw");
+    const boundContributions = contributionsFor("bound");
+    /** @param {NativeOptimismState | undefined} actual @param {NativeOptimismState} expected */
+    const matchesState = (actual, expected) =>
+      actual?.revision === expected.revision &&
+      JSON.stringify(actual?.writes) === JSON.stringify(expected.writes);
+    const mutationResultsMatch = [actualResult, result, rawResult].every((mutationResult) =>
+      matchesState(mutationResult.data?.writeAtGate, expectedState),
+    );
+    const heldProjectionCorrect =
+      matchesState(heldPhase.cache, expectedState) &&
+      matchesState(heldPhase.raw, initialState) &&
+      matchesState(heldPhase.bound, expectedState) &&
+      matchesState(heldPhase.committedReady, initialState) &&
+      heldPhase.rendered === expectedState.writes.join(",") &&
+      heldPhase.actualState === "pending";
+    const rawSingleContribution =
+      rawContributions.length > 0 && rawContributions.every((count) => count === 1);
+    const boundSingleContribution =
+      boundContributions.length > 0 && boundContributions.every((count) => count === 1);
+
+    assert.equal(gateStarted.started, 1);
+    assert.equal(completed.completed, 1);
+    assert.equal(actualPromise, true);
+    assert.equal(readActualState(), "fulfilled");
+    assert.equal(nativeProtocolFailure, undefined);
+    assert.equal(retirementOutcome, "fulfilled");
+    assert.equal(nativeRetirementFailure, undefined);
+    assert.equal(mutationResultsMatch, true);
+    assert.equal(refreshRequests, expectedRefreshCount);
+    assert.equal(refreshResponses, expectedRefreshCount);
+    assert.equal(refreshCompletions, expectedRefreshCount);
+    assert.equal(refreshFailures, 0);
+    assert.equal(result.data?.writeAtGate !== undefined, true);
+    assert.equal(pendingBaseWrites.length, 1);
+    assert.equal(pendingBaseWrites[0]?.actualState, "pending");
+    assert.equal(heldProjectionCorrect, true);
+    assert.equal(rawSingleContribution, true);
+    assert.equal(boundSingleContribution, true);
+    assert.equal(matchesState(rawCommitted.data?.state, expectedState), true);
+    assert.equal(matchesState(boundCommitted, expectedState), true);
+    assert.equal(serverAfter.instanceId, serverBefore.instanceId);
+    assert.equal(serverAfter.revision, expectedState.revision);
+    assert.deepEqual(serverAfter.writes, expectedState.writes);
+    assert.equal(serverAfter.resolverCalls.state - serverBefore.resolverCalls.state, stateRequests);
+
+    const partialPrepared = await registered.prepare({ id: operationId + "-partial-start" });
+    const partialOperation = partialPrepared.operation;
+    const partialResultOutcomePromise = observeOutcome(partialOperation.result);
+
+    resetAtAdmission = true;
+    let partialStartFailure;
+
+    try {
+      partialPrepared.start();
+    } catch (cause) {
+      partialStartFailure = cause;
+    }
+
+    if (resetAtAdmission || admissionReset === undefined)
+      throw new Error("The actual enrolled Query key did not trigger the admission reset");
+
+    if (!partialStartFailure)
+      throw new Error("Admission after the actual Graph reset did not fail");
+
+    if ("bound" in partialOperation || partialOperation.actual !== undefined)
+      throw new Error("The failed admission manufactured an operation handle");
+
+    const partialResultOutcome = await partialResultOutcomePromise;
+
+    if (
+      partialResultOutcome.status !== "rejected" ||
+      partialResultOutcome.reason !== partialStartFailure
+    )
+      throw new Error("The failed admission changed the original result failure");
+
+    if (partialOperation.raw !== undefined) {
+      const partialRawOutcome = await observeOutcome(partialOperation.raw);
+
+      if (
+        partialRawOutcome.status !== "rejected" ||
+        partialRawOutcome.reason !== partialStartFailure
+      )
+        throw new Error("The issued raw operation changed the original admission failure");
+    }
+
+    if (partialOperation.retirement !== undefined) await partialOperation.retirement;
+    await admissionReset;
+    const partialStart = {
+      startThrew: true,
+      resetTriggered: true,
+      boundAbsent: !("bound" in partialOperation),
+      actualAbsent: partialOperation.actual === undefined,
+      resultRejected: partialResultOutcome.status === "rejected",
+    };
+
+    const afterAdmissionReset = {
+      competingCalls,
+      predictionCalls,
+      mutationRequests,
+      optimisticLayers,
+    };
+
+    assert.deepEqual(afterAdmissionReset, {
+      competingCalls: 0,
+      predictionCalls: 1,
+      mutationRequests: 1,
+      optimisticLayers: 1,
+    });
+
+    observed = {
+      gateStarted: gateStarted.started,
+      gateCompleted: completed.completed,
+      beforeDispatch,
+      afterAdmissionReset,
+      partialStart,
+      actualPromise,
+      actualOutcome: actualOutcome.status,
+      resultOutcome: resultOutcome.status,
+      rawOutcome: rawOutcome.status,
+      actualConfirmed: readActualState() === "fulfilled",
+      actualPendingAtBaseWrite: pendingBaseWrites[0]?.actualState === "pending",
+      heldProjectionCorrect,
+      rawSingleContribution,
+      boundSingleContribution,
+      mutationResultsMatch,
+      protocolFailure: nativeProtocolFailure !== undefined,
+      retirementOutcome,
+      retirementFailure: nativeRetirementFailure !== undefined,
+      refreshRequests,
+      refreshResponses,
+      refreshCompletions,
+      refreshFailures,
+      rawReady: matchesState(rawCommitted.data?.state, expectedState),
+      boundReady: matchesState(boundCommitted, expectedState),
+      finalState: expectedState,
+    };
+  } catch (cause) {
+    failures.push(cause);
+  }
+
+  for (const close of [
+    () => stopRaw?.(),
+    () => stopBound?.(),
+    () => stopBaseWatch?.(),
+    () => application?.dispose(),
+    () => graph.retire(),
+    () => nativeCacheClient.stop(),
+    () => apolloClient.stop(),
+    () => window.happyDOM.close(),
+  ]) {
+    try {
+      await close();
+    } catch (cause) {
+      failures.push(cause);
+    }
+  }
+
+  if (failures.length === 1) throw failures[0];
+
+  if (failures.length)
+    throw new AggregateError(failures, "Installed Apollo operation or cleanup failed");
+
+  assert.ok(observed);
+  return observed;
+}
+
+async function checkNativeSubscriptionContract() {
+  const session = "installed-graphql-subscription";
+  const noneId = "installed-error-policy-none";
+  const allId = "installed-error-policy-all";
+  const cancelId = "installed-operation-cancel";
+  const nativeWsClient = createClient({
+    url: subscriptionUrl,
+    webSocketImpl: WebSocket,
+    connectionParams: () => ({ session }),
+    lazy: false,
+  });
+  /** @type {import("@hesperia/graphql/client").GraphQLClient | undefined} */
+  let subscriptionClient = createGraphQLClient({
+    link: new GraphQLWsLink(nativeWsClient),
+  });
+  const events = subscriptionClient.subscription({
+    name: "installed-runtime.native-events",
+    document: nativeEventDocument,
+    key: ({ id }) => `native-events/${id}`,
+  });
+  const allEvents = subscriptionClient.subscription({
+    name: "installed-runtime.native-events-all",
+    document: nativeEventDocument,
+    key: ({ id }) => `native-events-all/${id}`,
+    errorPolicy: "all",
+  });
+  const contract = defineContract({
+    namespace: "installed-runtime-subscriptions",
+    operations: { events, allEvents },
+  });
+  /** @type {import("aeolia").Graph<typeof contract> | undefined} */
+  let graph = createGraph({ contract });
+  const imported = withAeolia(graph, contract);
+  const window = new Window({ url: "https://installed-subscriptions.test/" });
+  /** @type {{ none?: import("hesperia/aeolia").Feed<import("@hesperia/graphql").GraphQLResult<NativeEventData>>, all?: import("hesperia/aeolia").Feed<import("@hesperia/graphql").GraphQLResult<NativeEventData>>, cancel?: import("hesperia/aeolia").Feed<import("@hesperia/graphql").GraphQLResult<NativeEventData>> }} */
+  const bindings = {};
+  /** @type {import("hesperia/runtime").MountedApplication | undefined} */
+  let application;
+  let socketDisposed = false;
+
+  try {
+    const Consumer = defineComponent((owner) => {
+      const api = /** @type {typeof imported} */ (bindImported(owner, imported));
+      const none = api.events({ id: noneId });
+      const all = api.allEvents({ id: allId });
+      const cancel = api.events({ id: cancelId });
+
+      Object.assign(bindings, { none, all, cancel });
+
+      return text(owner, () => {
+        none.status();
+        cancel.status();
+
+        return all.value()?.data?.events?.value ?? "pending";
+      });
+    });
+
+    application = mount(
+      /** @type {Element} */ (/** @type {unknown} */ (window.document.body)),
+      Consumer,
+      {},
+      { dataBinding: { application: createDataApplication(), security: () => ({ kind: "none" }) } },
+    );
+
+    const noneFeed = bindings.none;
+    const allFeed = bindings.all;
+
+    if (!noneFeed || !allFeed || !bindings.cancel)
+      throw new Error("The installed Hesperia component did not bind its subscription feeds");
+
+    /**
+     * @param {NativeEventFeed} feed
+     * @param {NativeEventEnvelopePredicate} matches
+     * @param {string} description
+     * @returns {Promise<NativeEventEnvelope>}
+     */
+    const waitForEnvelope = (feed, matches, description) => {
+      const source = feed.source;
+
+      if (!source) throw new Error("The installed Hesperia subscription has no acquired source");
+
+      return new Promise((resolve, reject) => {
+        /** @type {() => void} */
+        let stop = () => undefined;
+        let settled = false;
+        const timeout = setTimeout(() => {
+          if (settled) return;
+
+          settled = true;
+          stop();
+          reject(new Error(`Subscription ${description} was not observed`));
+        }, 6_000);
+
+        try {
+          stop = subscribe(source.value, (envelope) => {
+            if (settled || !envelope || !matches(envelope)) return;
+
+            settled = true;
+            clearTimeout(timeout);
+            stop();
+            resolve(envelope);
+          });
+
+          if (settled) stop();
+        } catch (error) {
+          settled = true;
+          clearTimeout(timeout);
+          stop();
+          reject(error);
+        }
+      });
+    };
+
+    const [noneStarted, allStarted, cancelStarted] = await Promise.all([
+      waitForSubscription(session, noneId, "started"),
+      waitForSubscription(session, allId, "started"),
+      waitForSubscription(session, cancelId, "started"),
+    ]);
+
+    assert.equal(noneStarted.active, true);
+    assert.equal(allStarted.active, true);
+    assert.equal(cancelStarted.active, true);
+
+    const noneEvent = waitForEnvelope(
+      noneFeed,
+      (envelope) => envelope?.errors?.[0]?.message === "fixture subscription field failure",
+      "error-policy-none event envelope",
+    );
+    const allEvent = waitForEnvelope(
+      allFeed,
+      (envelope) => envelope?.data?.events?.sequence === 2,
+      "error-policy-all event envelope",
+    );
+
+    await requestSubscriptionControl("subscription-event", session, noneId, {
+      method: "POST",
+      body: { sequence: 1, value: "installed-none-event", broken: true },
+    });
+    await requestSubscriptionControl("subscription-event", session, allId, {
+      method: "POST",
+      body: { sequence: 2, value: "installed-all-event", broken: true },
+    });
+
+    const [noneEnvelope, allEnvelope] = await Promise.all([noneEvent, allEvent]);
+    const noneError = noneEnvelope.errors?.[0];
+    const allError = allEnvelope.errors?.[0];
+    const noneExtensionInstanceId = readFixtureInstanceId(noneEnvelope.extensions);
+    const allExtensionInstanceId = readFixtureInstanceId(allEnvelope.extensions);
+
+    assert.equal(Object.hasOwn(noneEnvelope, "data"), false);
+    assert.equal(noneError?.message, "fixture subscription field failure");
+    assert.equal(noneExtensionInstanceId, expectedInstanceId);
+    assert.equal(allEnvelope.data?.events?.sequence, 2);
+    assert.equal(allEnvelope.data?.events?.value, "installed-all-event");
+    assert.equal(allEnvelope.data?.events?.broken, null);
+    assert.equal(allEnvelope.data?.events?.fatal, "ok");
+    assert.equal(allError?.message, "fixture subscription field failure");
+    assert.deepEqual(allError?.path, ["events", "broken"]);
+    assert.equal(allExtensionInstanceId, expectedInstanceId);
+
+    await application.settled();
+
+    assert.equal(window.document.body.textContent, "installed-all-event");
+
+    await requestSubscriptionControl("subscription-finish", session, noneId, { method: "POST" });
+    await requestSubscriptionControl("subscription-finish", session, allId, { method: "POST" });
+    const [noneComplete, allComplete] = await Promise.all([
+      waitForSubscription(session, noneId, "protocolComplete"),
+      waitForSubscription(session, allId, "protocolComplete"),
+    ]);
+    const [noneFinished, allFinished] = await Promise.all([
+      waitForSubscription(session, noneId, "finally"),
+      waitForSubscription(session, allId, "finally"),
+    ]);
+
+    assert.equal(noneComplete.protocolComplete, 1);
+    assert.equal(allComplete.protocolComplete, 1);
+    assert.equal(noneFinished.emitted, 1);
+    assert.equal(allFinished.emitted, 1);
+    assert.equal(noneFinished.active, false);
+    assert.equal(allFinished.active, false);
+
+    application.dispose();
+    application = undefined;
+    graph.dispose();
+    graph = undefined;
+    subscriptionClient.stop();
+    subscriptionClient = undefined;
+
+    const clientComplete = await waitForSubscription(session, cancelId, "clientComplete");
+
+    assert.equal(clientComplete.clientComplete, 1);
+    assert.equal(clientComplete.socketClose, 0);
+
+    await requestSubscriptionControl("subscription-cancel", session, cancelId, {
+      method: "POST",
+    });
+    const cancelled = await waitForSubscription(session, cancelId, "finally");
+
+    assert.equal(cancelled.clientComplete, 1);
+    assert.equal(cancelled.emitted, 0);
+    assert.equal(cancelled.protocolComplete, 0);
+    assert.equal(cancelled.socketClose, 0);
+    assert.equal(cancelled.active, false);
+
+    await nativeWsClient.dispose();
+    socketDisposed = true;
+    const socketClosed = await waitForSubscription(session, cancelId, "socketClose");
+
+    assert.equal(socketClosed.socketClose, 1);
+
+    return {
+      none: {
+        dataOmitted: !Object.hasOwn(noneEnvelope, "data"),
+        errorMessage: noneError?.message,
+        extensionInstanceId: noneExtensionInstanceId,
+        emitted: noneFinished.emitted,
+        protocolComplete: noneFinished.protocolComplete,
+        generatorFinally: noneFinished.finally,
+      },
+      all: {
+        sequence: allEnvelope.data?.events?.sequence,
+        value: allEnvelope.data?.events?.value,
+        broken: allEnvelope.data?.events?.broken,
+        errorMessage: allError?.message,
+        errorPath: allError?.path,
+        extensionInstanceId: allExtensionInstanceId,
+        emitted: allFinished.emitted,
+        protocolComplete: allFinished.protocolComplete,
+        generatorFinally: allFinished.finally,
+      },
+      cancellation: {
+        clientComplete: cancelled.clientComplete,
+        emitted: cancelled.emitted,
+        generatorFinally: cancelled.finally,
+        socketCloseBeforeCallerDisposal: cancelled.socketClose,
+        socketCloseAfterCallerDisposal: socketClosed.socketClose,
+      },
+    };
+  } finally {
+    application?.dispose();
+    graph?.dispose();
+    subscriptionClient?.stop();
+    if (!socketDisposed) await nativeWsClient.dispose();
+    window.close();
+  }
+}
+
 try {
   stopStateObservation = subscribe(stateStore.value, () => undefined);
 
@@ -1475,8 +2347,9 @@ try {
   assert.equal(serverAfter.revision, 1);
   assert.deepEqual(serverAfter.writes, ["installed-failed-write"]);
   assert.equal(serverAfter.resolverCalls.state, 1);
-  const nativeCache = await checkNativeCacheContract();
+  const nativeCacheRawContract = await checkNativeCacheContract();
   const borrowedQueryRetirement = await checkBorrowedQueryRetirement();
+  const nativeOptimism = await checkNativeOptimismContract();
   const nativeSubscription = await checkNativeSubscriptionContract();
   const incremental = await checkInstalledIncrementalQuery();
 
@@ -1488,13 +2361,15 @@ try {
     ),
     installedVersions,
     hesperiaRoots: {
-      package: entrypoints.hesperia.root,
-      runtime: entrypoints["hesperia/runtime"].root,
-      aeolia: entrypoints["hesperia/aeolia"].root,
+      package: installedEntry("hesperia").root,
+      runtime: installedEntry("hesperia/runtime").root,
+      aeolia: installedEntry("hesperia/aeolia").root,
     },
-    nativeSubscription,
-    nativeCache,
+    documentAssertions: documentAssertionReceipt,
+    nativeCacheRawContract,
     borrowedQueryRetirement,
+    nativeOptimism,
+    nativeSubscription,
     incremental,
     partial: {
       ok: partialData.ok,

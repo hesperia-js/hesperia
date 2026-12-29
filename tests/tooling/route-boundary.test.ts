@@ -1,8 +1,17 @@
 import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
-import { prepareBuild } from "../../packages/tooling/src/project.ts";
+import { tmpdir } from "node:os";
+import { join, posix, resolve } from "node:path";
+import {
+  createTargetedHost,
+  readTargetedBuild,
+  type CapturedServerBuild,
+} from "../../packages/hosting/src/index.ts";
+import type { BrowserRouteGuardCaptureV1 } from "../../packages/hosting/src/native-closure-output.ts";
+import { readCanonicalClosureEvidence } from "../../packages/hosting/src/native-closure-projection.ts";
+import { prepareBuild, writeBuild } from "../../packages/tooling/src/project.ts";
 import { captureRejection } from "./capture-rejection.ts";
+import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
 
 async function projectRoot(): Promise<string> {
   const parent = resolve(import.meta.dir, "../../.hesperia");
@@ -74,13 +83,11 @@ export default route({
   );
 }
 
-test("browser builds reject value imports of server-only route declarations", async () => {
+test("browser development builds reject value imports of server-only route declarations", async () => {
   const root = await project('import route from "./src/routes/+route.ts"; console.log(route);');
 
   try {
-    await writeBrowserStaticTarget(root);
-
-    expect(await captureRejection(prepareBuild(root))).toMatchObject({
+    expect(await captureRejection(prepareBuild(root, true))).toMatchObject({
       diagnostics: expect.arrayContaining([
         expect.objectContaining({
           code: "HES-ROUTE-SERVER",
@@ -88,6 +95,87 @@ test("browser builds reject value imports of server-only route declarations", as
         }),
       ]),
     });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("browser development artifacts exclude server code reached by type-only route references", async () => {
+  const root = await project(`
+    import type definition from "./src/routes/+route.ts";
+    type Configuration = typeof definition;
+    const field: keyof Configuration = "guard";
+    document.body.setAttribute("data-field", field);
+  `);
+
+  try {
+    const result = await prepareBuild(root, true);
+
+    expect(result.diagnostics).toStrictEqual([]);
+
+    const scripts = await Promise.all(
+      [...result.files]
+        .filter(([filename]) => filename.endsWith(".js"))
+        .map(([, blob]) => blob.text()),
+    );
+
+    expect(scripts).not.toHaveLength(0);
+
+    expect(scripts.join("\n")).not.toContain("server-loader-marker");
+
+    expect(scripts.join("\n")).not.toContain("server-route-side-effect");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("browser development builds preserve isolated route guards and authored maps", async () => {
+  const root = await project("document.body.setAttribute('data-app', 'app');");
+
+  try {
+    await writeFile(
+      join(root, "src/routes/+route.ts"),
+      `import { redirect, route } from "hesperia/routing";
+const serverMarker = "SERVER_ROUTE_LOAD";
+const guard = () => redirect("/login");
+export default route({ guard, load: () => serverMarker });
+`,
+    );
+
+    const built = await prepareBuild(root, true);
+
+    expect(built.diagnostics).toStrictEqual([]);
+
+    const record = JSON.parse(await built.files.get("/hesperia-build.json")!.text());
+    const outputUrl = record.routeGuards["src/routes/+route.ts"] as string;
+
+    expect(outputUrl).toMatch(/^\/assets\/routes\/guard-.*\.js$/);
+
+    const guardCode = await built.files.get(outputUrl)!.text();
+    const guardMap = JSON.parse(await built.files.get(`${outputUrl}.map`)!.text());
+
+    expect(guardCode).toContain(`//# sourceMappingURL=${outputUrl.split("/").at(-1)}.map`);
+
+    expect(guardCode).not.toContain("SERVER_ROUTE_LOAD");
+
+    expect(JSON.stringify(guardMap)).not.toContain("SERVER_ROUTE_LOAD");
+
+    expect(guardMap.sourcesContent).toBeUndefined();
+
+    const browserCode = (
+      await Promise.all(
+        [...built.files].filter(([path]) => path.endsWith(".js")).map(([, blob]) => blob.text()),
+      )
+    ).join("\n");
+
+    expect(browserCode).toContain('import("./routes/guard-');
+
+    expect(browserCode).not.toContain('import("/assets/routes/guard-');
+
+    const encoded = Buffer.from(guardCode).toString("base64");
+    const module = await import(`data:text/javascript;base64,${encoded}`);
+
+    expect(module.default()).toStrictEqual({ redirect: "/login" });
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -111,6 +199,10 @@ export default function Page() {
     const result = await prepareBuild(root);
 
     expect(result.diagnostics).toStrictEqual([]);
+    expect(result.control.kind).toBe("browser");
+    expect(result.control.productionTarget.descriptorIdentity).toBe(
+      "hesperia.target/browser-static/1",
+    );
 
     const scripts = await Promise.all(
       [...result.files]
@@ -142,6 +234,10 @@ test("prepareBuild publishes isolated route guards and authored maps", async () 
     const built = await prepareBuild(root);
 
     expect(built.diagnostics).toStrictEqual([]);
+    expect(built.control.kind).toBe("browser");
+    expect(built.control.productionTarget.descriptorIdentity).toBe(
+      "hesperia.target/browser-static/1",
+    );
 
     const record = JSON.parse(await built.files.get("/hesperia-build.json")!.text());
     const outputUrl = record.routeGuards["src/routes/+route.ts"] as string;
@@ -165,9 +261,13 @@ test("prepareBuild publishes isolated route guards and authored maps", async () 
       )
     ).join("\n");
 
-    expect(browserCode).toContain('import("./routes/guard-');
+    const relativeGuard = "./routes/" + posix.basename(outputUrl);
+
+    expect(browserCode).toContain("import(" + JSON.stringify(relativeGuard) + ")");
 
     expect(browserCode).not.toContain('import("/assets/routes/guard-');
+
+    expect(browserCode).not.toContain(serverRouteMarker);
 
     const encoded = Buffer.from(guardCode).toString("base64");
     const module = await import(`data:text/javascript;base64,${encoded}`);
@@ -178,7 +278,13 @@ test("prepareBuild publishes isolated route guards and authored maps", async () 
   }
 });
 
-test("the emitted check command rejects an unreachable route guard before browser emission", async () => {
+test("the emitted check command rejects an unreachable route guard before browser development emission", () =>
+  checkUnreachableGuard("development"));
+
+test("the emitted check command rejects an unreachable route guard before browser emission", () =>
+  checkUnreachableGuard("production"));
+
+async function checkUnreachableGuard(mode: "development" | "production") {
   const root = await project('document.body.setAttribute("data-app", "app");');
 
   try {
@@ -187,7 +293,7 @@ test("the emitted check command rejects an unreachable route guard before browse
       'import { route } from "hesperia/routing"; export default route({ guard: () => true });',
     );
 
-    await writeBrowserStaticTarget(root);
+    if (mode === "production") await writeBrowserStaticTarget(root);
 
     const child = Bun.spawn(
       [process.execPath, resolve(import.meta.dir, "../../packages/tooling/dist/cli.js"), "check"],
@@ -205,7 +311,7 @@ test("the emitted check command rejects an unreachable route guard before browse
 
     expect(stdout + stderr).toContain("+route.ts");
 
-    expect(await captureRejection(prepareBuild(root))).toMatchObject({
+    expect(await captureRejection(prepareBuild(root, mode === "development"))).toMatchObject({
       diagnostics: expect.arrayContaining([
         expect.objectContaining({
           code: "HES-ROUTE-GUARD",
@@ -213,6 +319,294 @@ test("the emitted check command rejects an unreachable route guard before browse
         }),
       ]),
     });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+async function withNativeProductionRouteBoundary(
+  routeBody: string,
+  shellSource: string,
+  expectedLoaderValue: string,
+  assertCapture: (capture: CapturedServerBuild) => Promise<void>,
+): Promise<void> {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-native-route-boundary-"));
+
+  try {
+    await linkFrameworkPackages(root, { hosting: true });
+    await mkdir(join(root, "src/routes"), { recursive: true });
+
+    await writeFile(
+      join(root, "hesperia.config.json"),
+      JSON.stringify({ target: { version: 1, runtime: "bun", profile: "hono" } }),
+    );
+
+    await writeFile(join(root, "app.tsx"), shellSource);
+
+    await writeFile(
+      join(root, "src/routes/+page.tsx"),
+      `import type { Page as HesperiaPage } from "hesperia";
+
+export default function Page(props: HesperiaPage.Props) {
+  const loaderValue: string = props.routeData["/"]();
+
+  return <main><output id="route-boundary-loader">{loaderValue}</output></main>;
+}
+`,
+    );
+
+    await writeFile(
+      join(root, "src/routes/+route.ts"),
+      `${routeBody}
+  render: {
+    clientRender: "required",
+    ssr: "required",
+    stream: "forbidden",
+    ssg: "forbidden",
+    hydration: "required",
+  },
+});
+`,
+    );
+
+    let output: string;
+
+    {
+      const prepared = await prepareBuild(root);
+
+      expect(prepared.diagnostics).toStrictEqual([]);
+
+      if (prepared.buildKind !== "production-server-v3" || prepared.control.kind !== "server")
+        throw new Error("The explicit Bun/Hono target did not prepare a server build");
+
+      output = await writeBuild(root, prepared);
+    }
+
+    const captured = await readTargetedBuild(output);
+
+    if (
+      !("deployment" in captured) ||
+      captured.version !== 4 ||
+      captured.control.kind !== "server" ||
+      !("serverFiles" in captured.inventory)
+    )
+      throw new Error("The route-boundary fixture did not publish a V4 native server capture");
+
+    expect(captured.control.productionTarget.descriptorIdentity).toBe("hesperia.target/bun-hono/1");
+    expect(captured.inventory.hosting.routeLoadPrograms).toStrictEqual([
+      { view: "page", routeId: "/", actionRouteIds: ["/"] },
+    ]);
+    expect(captured.inventory.hosting.serverPages).toMatchObject([
+      {
+        routeId: "/",
+        projection: { producer: "ssr", delivery: "complete", activation: "hydrate" },
+      },
+    ]);
+
+    await assertCapture(captured.inventory);
+
+    const resource = await createTargetedHost(captured);
+
+    try {
+      if (resource.kind !== "server") throw new Error("The capture did not admit a server Host");
+
+      const response = await resource.host.handle(
+        new Request("http://localhost/", {
+          headers: { accept: "text/html" },
+          signal: AbortSignal.timeout(10_000),
+        }),
+      );
+
+      if (!response) throw new Error("The server Host did not handle the captured Page");
+
+      const html = await response.text();
+
+      expect(response.status).toBe(200);
+
+      let outputCount = 0;
+      let renderedValue = "";
+
+      await new HTMLRewriter()
+        .on("output#route-boundary-loader", {
+          element() {
+            outputCount += 1;
+          },
+          text(chunk) {
+            renderedValue += chunk.text;
+          },
+        })
+        .transform(new Response(html))
+        .text();
+
+      expect(outputCount).toBe(1);
+      expect(renderedValue).toBe(expectedLoaderValue);
+    } finally {
+      await resource.close();
+    }
+  } finally {
+    await unlinkFrameworkPackages(root);
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+test("native production browser artifacts exclude server code reached by type-only route references", async () => {
+  await withNativeProductionRouteBoundary(
+    `import { route } from "hesperia/routing";
+console.log("server-route-side-effect");
+const guard = () => true;
+export default route({
+  guard,
+  load: () => "server-loader-marker",`,
+    `import type { Component, Rendered } from "hesperia";
+import type definition from "./src/routes/+route.ts";
+type Configuration = typeof definition;
+const field: keyof Configuration = "guard";
+
+export default function App(props: Component.Props<{ children: Rendered }>) {
+  return <html><head></head><body data-field={field}>{props.children()}</body></html>;
+}
+`,
+    "server-loader-marker",
+    async (capture) => {
+      const scripts = await Promise.all(
+        [...capture.files]
+          .filter(([filename]) => /\.m?js$/u.test(filename))
+          .map(([, file]) => file.text()),
+      );
+
+      expect(scripts).not.toHaveLength(0);
+      expect(scripts.join("\n")).not.toContain("server-loader-marker");
+      expect(scripts.join("\n")).not.toContain("server-route-side-effect");
+    },
+  );
+}, 240_000);
+
+test("native production publishes an isolated route guard and authored map", async () => {
+  await withNativeProductionRouteBoundary(
+    `import { redirect, route } from "hesperia/routing";
+const serverMarker = "SERVER_ROUTE_LOAD";
+const guard = () => redirect("/login");
+export default route({
+  guard,
+  load: () => serverMarker,`,
+    `import type { Component, Rendered } from "hesperia";
+
+export default function App(props: Component.Props<{ children: Rendered }>) {
+  return <html><head></head><body data-app="app">{props.children()}</body></html>;
+}
+`,
+    "SERVER_ROUTE_LOAD",
+    async (capture) => {
+      const evidence = capture.serverFiles.get("closure-evidence.json");
+
+      if (!evidence) throw new Error("The published native build has no closure evidence");
+
+      const closure = readCanonicalClosureEvidence(
+        new Uint8Array(await evidence.arrayBuffer()),
+        "The native route-boundary closure evidence is not canonical",
+      ) as {
+        readonly outputCapture?: {
+          readonly browser?: {
+            readonly bundle?: { readonly routeGuards?: readonly BrowserRouteGuardCaptureV1[] };
+          };
+        };
+      } | null;
+      const guards = closure?.outputCapture?.browser?.bundle?.routeGuards;
+      const guard = guards?.[0];
+
+      if (guards?.length !== 1 || !guard || guard.routeFilename !== "src/routes/+route.ts")
+        throw new Error("The captured browser guard does not select the original root declaration");
+
+      const outputUrl = guard.entryOutput;
+      const entry = capture.files.get(outputUrl);
+      const map = capture.files.get(guard.map.path);
+
+      if (!entry || !map)
+        throw new Error("The guard entry or its map is absent from browser assets");
+
+      expect(outputUrl).toMatch(/^\/assets\/routes\/guard-.*\.js$/u);
+      expect(guard.map.path).toBe(outputUrl + ".map");
+      expect(guard.routeNodeIds).toStrictEqual(["/"]);
+
+      const guardCode = await entry.text();
+      const mapSource = await map.text();
+      const guardMap = JSON.parse(mapSource);
+      const mapReference = `//# sourceMappingURL=${posix.basename(guard.map.path)}`;
+
+      expect(guardCode).toBe(`${guard.rawEntry}\n${mapReference}\n`);
+      expect(mapSource).toBe(guard.map.source);
+      expect(guardCode).not.toContain("SERVER_ROUTE_LOAD");
+      expect(mapSource).not.toContain("SERVER_ROUTE_LOAD");
+      expect(guardMap.sourcesContent).toBeUndefined();
+
+      const browserCode = (
+        await Promise.all(
+          [...capture.files]
+            .filter(([filename]) => /\.m?js$/u.test(filename))
+            .map(([, file]) => file.text()),
+        )
+      ).join("\n");
+      const relativeGuard = "./routes/" + posix.basename(outputUrl);
+
+      expect(browserCode).toContain(`import(${JSON.stringify(relativeGuard)})`);
+      expect(browserCode).not.toContain('import("/assets/routes/guard-');
+      expect(browserCode).not.toContain("SERVER_ROUTE_LOAD");
+
+      const encoded = Buffer.from(guardCode).toString("base64");
+      const module = await import(`data:text/javascript;base64,${encoded}#native-route-boundary`);
+
+      expect(module.default()).toStrictEqual({ redirect: "/login" });
+    },
+  );
+}, 240_000);
+
+test("production browser/static value imports reach the route-server refusal after route admission", async () => {
+  const main = 'import route from "./src/routes/+route.ts"; console.log(route);';
+  const root = await project(main);
+
+  try {
+    await writeBrowserStaticTarget(root);
+
+    await writeFile(
+      join(root, "app.tsx"),
+      `${main}\nexport default function App(props: { children: () => unknown }) {\n  return <html><head></head><body>{props.children()}</body></html>;\n}
+`,
+    );
+
+    await writeFile(
+      join(root, "src/routes/+page.tsx"),
+      "export default function Home() { return <main>Public file host</main>; }\n",
+    );
+
+    await writeFile(
+      join(root, "src/routes/+route.ts"),
+      `import { route } from "hesperia/routing";
+console.log("SERVER_ROUTE_MARKER");
+const guard = () => true;
+export default route({
+  guard,
+  render: { clientRender: "required", ssr: "forbidden", stream: "forbidden", ssg: "forbidden", hydration: "forbidden" },
+});
+`,
+    );
+
+    const rejection = await captureRejection(prepareBuild(root));
+
+    expect(rejection).toMatchObject({
+      diagnostics: expect.arrayContaining([
+        expect.objectContaining({
+          code: "HES-ROUTE-SERVER",
+          filename: join(root, "src/routes/+route.ts"),
+        }),
+      ]),
+    });
+
+    const codes = (
+      rejection as { readonly diagnostics: readonly { readonly code: string }[] }
+    ).diagnostics.map(({ code }) => code);
+
+    expect(codes).not.toContain("HES-ROUTE-PLAN");
+    expect(codes).not.toContain("HES-STATIC-REQUEST");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

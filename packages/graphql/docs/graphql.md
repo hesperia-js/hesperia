@@ -6,12 +6,29 @@ not dispatch a request. Put those definitions in a contract, create a graph
 with `createGraph({ contract })`, and adapt that same graph/contract pair with
 `withAeolia` from `hesperia/aeolia`.
 
+The factory infers both capabilities from its options. If you annotate a client,
+the first type argument selects incremental progress and the second selects
+the native cache. Both default to `false`. For example, `GraphQLClient<true>`
+supports incremental progress and `GraphQLClient<false, true>` uses the native
+cache with ordinary query results.
+
 ## Native transport and context
 
 Pass the native Apollo link chain explicitly. A response-capture link runs ahead
-of that chain to retain successful query extensions before Apollo transforms
-the result. This factory does not modify an existing Apollo Client or infer its
-defaults, authentication configuration or error policy.
+of that chain to retain query extensions before Apollo transforms the result.
+This factory does not modify an existing Apollo Client or infer its defaults,
+authentication configuration or error policy.
+
+Hesperia owns each ObservableQuery it creates for an incremental query. Apollo
+exposes active queries to links through `operation.client.getObservableQueries()`.
+A supplied link may forward requests, transform responses and write the supplied
+cache. It must not refetch, reobserve, reset or stop a Hesperia-owned query.
+The outer capture Link masks its private Symbol value before forwarding and
+restores any caller value under that Symbol. A query fails if its actual
+capture re-enters the outer Link. This detects capture reuse, not every form of
+Link interference. The marker is private to the adapter but may be visible among
+operation context keys; if the caller had no value under it, Apollo's merge-only
+context setter can leave the key present with `undefined`.
 
 The optional `context` supplies the factory's fixed native security and
 representation scope. Include headers and other native options explicitly.
@@ -25,38 +42,49 @@ within that context. Inputs with the same key share Aeolia value, errors,
 requests, freshness and predictions. This adapter preserves ordinary borrowing:
 keep reusable query variables stable while the graph can use them for refresh.
 
-GraphQL requests disable Apollo query deduplication. The Graph's operation
-signal supplies the native HTTP fetch signal. A signal in the configured native
-context cannot replace that operation authority.
+For queries, optional `nativeCache.fetchPolicy` selects the factory-wide Apollo
+fetch policy. It accepts `cache-first`, `cache-only`, `network-only`, and
+`no-cache`. Omission defaults to `no-cache`, including when `nativeCache` is
+omitted; query definitions cannot override it. The factory creates its own
+Apollo Client and disables Apollo query deduplication. Without `nativeCache`,
+that client gets a private cache that is not a query-result owner. With
+`nativeCache: { cache }`, it uses that exact caller-owned `InMemoryCache` for
+native cache observations and query policy.
 
-## Watching a native cache
+Finite-only clients accept all four policies. A complete `cache-first` or
+`cache-only` hit returns a fresh result with `data` only; errors and extensions
+are unavailable without response frames. A `cache-first` miss uses the link. A
+`cache-only` miss raises a `GraphQLResultError` whose stable `name` is
+`GraphQLCacheMissError`, without dispatching a request. `network-only` writes
+network results to the supplied cache; `no-cache` does not.
 
-To observe a caller-owned Apollo `InMemoryCache`, pass
-`nativeCache: { cache }` to `createGraphQLClient`. Native queries default to
-`no-cache`. A client can select `cache-first`, `cache-only`, or `network-only`
-through `nativeCache.fetchPolicy`. A complete cache hit returns a data-only
-envelope. A `cache-only` miss rejects with `GraphQLCacheMissError`. Experimental
-incremental clients require the effective policy to be `no-cache`.
+Incremental clients require the effective query policy to be `no-cache`.
+Creating one with `cache-first`, `cache-only`, or `network-only` throws a
+`TypeError` before Apollo Client construction. A supplied cache still supports
+separate Hesperia base-cache observations.
 
-A query declared with `validation.output` applies the same schema to request
-envelopes and complete base-cache notifications. Cache notifications supply a
-fresh `{ data }` envelope. The raw Query Store remains available through
-`view.source`, while `view.value()` and `view.ready` expose the validated result.
-An invalid cache notification retains the previous value and sets
-`view.observationIssue()`. The next accepted Watch publication clears the
-issue. Incomplete cache notifications never publish a value.
+The graph's operation signal supplies the native HTTP fetch signal. A signal in
+the configured native context cannot replace that operation authority.
 
-If the output validator rejects, the current issue has kind `processing`,
-phase `validation` and the original cause. The application reports that
-cause once. A rejection from a superseded cache update cannot replace
-the current issue or the last valid result.
+## Query results and errors
 
-When two compatible mounted roots share the same query and validation
-profile, they also share the Watch and its issue. Closing one root leaves
-the other subscribed. Evicting a field from the cache can make a result
-incomplete. The remaining view keeps its last valid result and issue until
-a complete update passes validation. Closing the last root removes the
-Watch.
+The query definition returns `GraphQLResult<TData>`, with available `data`,
+`errors` and `extensions`. Execution can produce partial data with field errors,
+or `data: null`. The default query policy is Apollo's `all`, so those execution
+results resolve as one ordinary query value. Request errors without an execution
+data field reject. Transport, response decoding and cancellation failures remain
+failures under the applicable native policy and graph lifecycle.
+
+Set `queryErrorPolicy` on the factory or `errorPolicy` on a query declaration to
+choose an explicit native policy. `none` rejects GraphQL errors; `all` preserves
+them with the available data; `ignore` omits deliberately ignored errors. An
+ignored-error policy does not turn a missing execution result into valid data.
+The adapter does not reconstruct information discarded by the native transport.
+
+When a rejection has a captured GraphQL envelope, an ordinary Error carries it
+in the optional `result` property. Its native failure is retained as `cause`.
+This does not introduce another Aeolia status. Failed refresh follows the
+existing query behavior, including retention of a previously committed value.
 
 ## Incremental query progress
 
@@ -258,29 +286,183 @@ authentication, reconnect configuration and `socket.dispose()`. A factory does
 not dispose a socket supplied through an Apollo link.
 
 Subscription calls use `fetchPolicy: "no-cache"` and independent operation
-dispatch. Incoming subscriptions use the
+dispatch. The optional `nativeCache` profile applies to queries; it does not
+write subscription events into Apollo's cache. Incoming subscriptions use the
 ordinary receive-only StreamDefinition/Feed API, including its existing latest,
 accumulation and reduction views.
 
-## Query results and errors
+## Native cache observations
 
-The query definition returns `GraphQLResult<TData>`, with available `data`,
-`errors` and `extensions`. Execution can produce partial data with field errors,
-or `data: null`. The default query policy is Apollo's `all`, so those execution
-results resolve as one ordinary query value. Request errors without an execution
-data field reject. Transport, response decoding and cancellation failures remain
-failures under the applicable native policy and graph lifecycle.
+Pass an `InMemoryCache` when you want a Hesperia query view to observe complete
+base-cache results. Apollo's optimistic layers are excluded. A native cache
+write can update the same Aeolia query value without changing a finite request
+policy. An incremental client can use this observation with the default no-cache
+policy, but cannot use cache-backed request policies:
 
-Set `queryErrorPolicy` on the factory or `errorPolicy` on a query declaration to
-choose an explicit native policy. `none` rejects GraphQL errors; `all` preserves
-them with the available data; `ignore` omits deliberately ignored errors. An
-ignored-error policy does not turn a missing execution result into valid data.
-The adapter does not reconstruct information discarded by the native transport.
+```tsx
+import { gql, HttpLink, InMemoryCache } from "@apollo/client";
+import type { TypedDocumentNode } from "@apollo/client";
+import { createGraphQLClient } from "@hesperia/graphql/client";
+import { createGraph, defineContract } from "aeolia";
+import type { StandardSchemaV1 } from "@standard-schema/spec";
+import type { GraphQLResult } from "@hesperia/graphql/client";
+import { createDataApplication, mount } from "hesperia";
+import { withAeolia } from "hesperia/aeolia";
 
-When a rejection has a captured GraphQL envelope, an ordinary Error carries it
-in the optional `result` property. Its native failure is retained as `cause`.
-This does not introduce another Aeolia status. Failed refresh follows the
-existing query behavior, including retention of a previously committed value.
+const greetingDocument = gql`
+  query Greeting($name: String!) {
+    greeting(name: $name)
+  }
+` as TypedDocumentNode<{ greeting: string }, { name: string }>;
+
+const cache = new InMemoryCache();
+const graphql = createGraphQLClient({
+  link: new HttpLink({ uri: "/graphql" }),
+  nativeCache: { cache, fetchPolicy: "cache-first" },
+});
+
+type GreetingData = { greeting: string };
+
+const greetingInput: StandardSchemaV1<{ fullName: string }, { name: string }> = {
+  "~standard": {
+    version: 1,
+    vendor: "example",
+    validate(value) {
+      if (
+        typeof value !== "object" ||
+        value === null ||
+        !("fullName" in value) ||
+        typeof value.fullName !== "string"
+      )
+        return { issues: [{ message: "Expected a fullName" }] };
+
+      return { value: { name: value.fullName.trim() } };
+    },
+  },
+};
+
+const greetingOutput: StandardSchemaV1<GraphQLResult<GreetingData>, string> = {
+  "~standard": {
+    version: 1,
+    vendor: "example",
+    validate(value) {
+      if (
+        typeof value !== "object" ||
+        value === null ||
+        !("data" in value) ||
+        value.data === null ||
+        typeof value.data !== "object" ||
+        !("greeting" in value.data) ||
+        typeof value.data.greeting !== "string"
+      )
+        return { issues: [{ message: "Expected greeting data" }] };
+
+      return { value: value.data.greeting };
+    },
+  },
+};
+
+const greeting = graphql.query({
+  name: "greeting",
+  document: greetingDocument,
+  key: ({ name }) => name,
+  validation: { input: greetingInput, output: greetingOutput },
+});
+const contract = defineContract({ namespace: "example", operations: { greeting } });
+const graph = createGraph({ contract });
+const api = withAeolia(graph, contract);
+
+function Greeting() {
+  const greeting = api.greeting({ fullName: "Ada" });
+
+  return <p>{greeting.value() ?? "Loading…"}</p>;
+}
+
+const application = createDataApplication();
+mount(
+  document.querySelector("#app")!,
+  Greeting,
+  {},
+  {
+    dataBinding: {
+      application,
+      security: () => ({ kind: "none" }),
+    },
+  },
+);
+
+cache.writeQuery({
+  query: greetingDocument,
+  variables: { name: "Ada" },
+  data: { greeting: "Hello, Ada" },
+});
+```
+
+The `security` callback above selects the public data scope. Choose a genuine
+security partition for private data. Keep the cache and the factory's fixed
+context within the same authority scope. This factory cannot infer or retarget
+an opaque existing Apollo Client.
+
+Cache observation remains dormant until a real Hesperia root commits an
+owner that uses the query. Finite requests retain the ordinary query acquisition
+lifecycle. The root must have an explicit `dataBinding`
+descriptor, as in the `mount` example. Reuse one `DataApplication` identity
+across compatible roots.
+
+Compatible Hesperia owners share one base-cache watch for a query. A raw
+Aeolia caller and a Hesperia view can have distinct caller handles while
+sharing the same keyed value. Before a Hesperia owner commits, a cache write
+alone leaves the raw caller's value unchanged. Once the watch is active, a
+complete result that passes validation updates that shared value.
+
+The watch reads with `optimistic: false`. Each complete cache result supplies
+a fresh `{ data }` envelope. It carries no `errors` or `extensions`. Their
+absence says nothing about whether the last execution had errors.
+
+Parking or detaching an owner removes that owner's observation eligibility.
+Hesperia stops the shared watch and revokes its pending processing when its last
+committed owner releases it. A compatible live owner keeps the watch and shared
+issue. These transitions do not abort unrelated finite requests.
+
+An incomplete cache diff advances the observation sequence but never publishes
+a query value or clears an observation issue. It does not make the query ready.
+It is not execution progress without an actual association to that execution.
+Writing a cache value does not finish a pending request, clear a request error
+or change the last fetch time. If the first value arrives from the cache
+during an initial fetch, the status changes from `fetching` to `revalidating`.
+The request stays pending and its original promise still determines when
+`ready` settles.
+
+The Hesperia view exposes a reactive `observationIssue()` that reports a
+schema issue or a processing fault. A schema issue retains the last query value
+and its structured issues. A mapper or validator that throws or rejects produces
+a processing fault with the original cause and diagnostics. The next eligible
+cache result that validates clears the issue. A successful finite request alone
+leaves it in place. Reset, context replacement, collection, and graph disposal
+invalidate old observation leases and issues.
+
+When a query uses `validation`, its optional `input` schema receives the
+authored view input and can transform it into native variables before key
+acquisition. Its optional `output` schema receives a full finite execution
+envelope or the fresh data-only envelope from a complete cache result. The
+profile keeps the exact Standard Schema instances.
+Schemas can also be supplied without `nativeCache`; that declaration validates
+finite completions through the same validation profile and creates no cache watch.
+
+The graph's native Aeolia definition keeps the document's native variables and
+`GraphQLResult<TData>` envelope. Compiled `withAeolia` views infer the authored
+input and transformed output types. An output schema does not receive a value it
+has already transformed. The profile preserves the ordinary native query
+definition and adds the type witness used by the compiled Hesperia facade. Add
+`@standard-schema/spec` as a direct dependency when importing its type.
+
+Pass `initial` and `equals` options for the raw `GraphQLResult<TData>` envelope
+on both the Aeolia member and the adapted Query. A view with an output schema
+exposes the raw caller through `view.source`. Read the validated result from
+`view.value()` or await `view.ready`. For example, a schema can turn
+`{ data: { count: 3 } }` into `3`. The Store retains the envelope, and the
+view has no `set` or `update` method. A completed value of `undefined` is a
+valid result.
 
 ## Mutation effects and optimistic state
 
@@ -303,6 +485,225 @@ are omitted. Native optimistic responses, cache update callbacks and automatic
 refetches are not configured by this factory. Aeolia remains the prediction and
 declared-effect owner.
 
+## Linking an external native mutation
+
+Experimental: connected optimistic publication and reconciliation have not
+been qualified at an emitted or installed package boundary. A source-level
+declaration is not runtime proof.
+
+The ordinary GraphQL factory does not infer optimistic effects from Apollo cache
+writes. To connect an external write to an existing Aeolia effect, declare its
+original `graphql.mutation()` with the ordinary `affects` entry. Create a
+`createGraphQLNativeOptimismWriter` for that exact factory mutation and query.
+The writer requires the actual first-party definitions. A custom query or a
+structurally similar definition cannot substitute. The current writer supports
+one complete original query-effect position. Include every cooperating writer's
+carrier `definition`, the source mutation, and the query in the same contract
+before calling `createGraphQLNativeOptimismGraph`. The constructor associates
+the graph with those exact members for registration. If one source mutation has
+multiple writers, give each carrier a distinct `name` because the contract
+requires unique operation names.
+
+After a real mounted owner has committed and its query view has acquired the
+store, await `enrollGraphQLNativeOptimismQuery`. Pass the issued graph, owner,
+original contract, query key, exact cache supplied as `nativeCache.cache` to
+`createGraphQLClient`, and the acquired store exposed by `view.source`. This
+enrolls the first-party query's base-cache observation for the exact raw graph
+API store and the acquired completed-value query profile. Base-cache
+publications can update those views, but they do not complete mutation work or
+retire predictions. Register each declared writer against this enrollment
+before preparing work.
+
+For registered Apollo optimism, create a `GraphQLNativeOptimismCache` and
+give that same instance to your existing Apollo client and Hesperia.
+
+```ts
+import { ApolloClient } from "@apollo/client";
+import { createGraphQLClient, GraphQLNativeOptimismCache } from "@hesperia/graphql";
+
+const cache = new GraphQLNativeOptimismCache();
+const apollo = new ApolloClient({ cache, link });
+const graphql = createGraphQLClient({ link, nativeCache: { cache } });
+```
+
+The app passes its own Apollo Link as `link`. This cache tracks the layer
+created by the registered Apollo mutation. For a shared Query, the adapter
+replays its raw prediction over the preceding cache layers. A direct-cache
+transaction supplies its own layer. Each writer retains the original
+mutation result. The view validates the visible cache data while `.ready`
+continues to read the committed response. A callback that replaces the
+whole result can overwrite earlier edits. For an append, read the current
+optimistic data before adding the new entry.
+
+On this opt-in cache, an adapter or direct-cache writer owns its layer ID
+while the layer is present. A second transaction cannot use that ID until
+you remove the first layer. If you then reuse the ID, the first writer's
+cleanup leaves the new layer in place. Removing a prediction does not settle
+the original mutation or end its transfer exclusion.
+
+Suppose three pending operations append A, B and C to a list in that order.
+When the server confirms B, the cache applies the confirmation and replays
+the remaining updates over it. The visible order becomes B, A, C. If A then
+fails, B and C remain. For relative edits, read the current value inside the
+cache update each time it runs. Apollo retains the optimistic response it
+created at the start of the mutation.
+
+Apollo may request removal again after an asynchronous callback rejects.
+The opt-in cache reserves Apollo's generated layer name until the original
+mutation settles. A layer the application created between two pending writes
+keeps its public name and its place in the sequence. Run `reset` or `restore`
+outside cache transactions. Replacing the cache clears its previous layers.
+
+On normalized records, a mutation can confirm a field even if Apollo already
+holds the same value. Suppose the cache has red and a local edit changes the
+color to blue. A response that supplies red confirms red. If the response
+omits color and the callback copies the cached red, the local blue survives.
+A callback that changes the color to green commits green. Hesperia uses the
+Query's response names, including aliases, when it validates the result.
+Other pending predictions continue over that committed value.
+
+A mutation can also return a list of normalized records. If the Query
+reads a single card, only a returned record for that card can confirm its
+color. The adapter follows Apollo's references in an ordinary list write.
+It skips this inference for custom merges, streamed fields and competing
+response aliases that write the same list. This rule does not match individual
+items inside a list returned by the Query.
+
+For a direct-cache writer, a partial normalized response can leave some of
+the same edit pending. Suppose the edit predicts a color and a revision.
+If the server confirms only the color, the revision remains visible while
+the mutation waits for the application callback. A later revision prediction
+takes precedence. Discarding that later edit reveals the earlier revision.
+The committed Query and its readiness exclude both predictions.
+
+When Apollo skips or removes its prediction, that operation stops supplying
+the displayed value. If no other prediction is active, the view can show a
+new local edit while Apollo waits for an `onQueryUpdated` promise. The local
+edit leaves Apollo's cache unchanged.
+
+If Apollo selects an ID that the application already uses, the cache rejects
+the incoming transaction before dispatch. The application keeps its layer.
+The rejected operation reports the conflict through its mutation and cleanup
+promises. Once its calls settle, page transfer can proceed without waiting
+for the application to remove its own layer.
+
+Ordinary GraphQL queries can keep their existing cache.
+
+Without a captured driver, the writer uses the source mutation's original
+`run` callback and its existing `no-cache` fetch policy. To run a cache-writing
+operation through Apollo, use a captured driver.
+`createGraphQLNativeOptimismApolloDriver` captures a real Apollo Client
+mutation on the same cache, including its `optimisticResponse` and cache
+callbacks. `createGraphQLNativeOptimismDirectCacheDriver` uses the public
+`recordOptimisticTransaction()` API with a unique opaque layer ID. It pairs that
+owned layer with a real Apollo mutation on the same cache for confirmation. The
+direct transaction owns its layer. The driver rejects an explicit
+`optimisticResponse` in its options. For confirmation it uses Apollo's
+`IGNORE` sentinel to skip any client default prediction, including one
+configured after driver creation. Other mutations on the same client keep
+their defaults.
+
+The writer effect retains the query and selector. The carrier preserves the
+source effect's freshness policy. Apollo mode uses the cache publication
+as its prediction. Omit `rawOptimistic` and the source effect's `optimistic`
+callback. Adapter and direct-cache modes may include
+`rawOptimistic`, which returns the original `GraphQLResult` envelope.
+No mode accepts a separate completed-value prediction. The writer and driver
+mode are fixed when created. When you supply `driver` or `inputSchema`, set
+each as an own data property. The writer rejects inherited values and accessors.
+Prediction callbacks and the direct cache transaction can run again when
+predictions fold or Apollo replays cache layers. Keep these callbacks pure and
+replayable. Perform network work only in the selected driver's actual
+operation.
+
+Without `inputSchema`, pass the source mutation's native input. With
+`inputSchema`, `prepare()` validates authored input and transforms it once to
+the source mutation's input. `prepare(input, { abortSignal })` also captures an
+optional caller signal before dispatch. Preparation returns directly when schema
+validation is synchronous and returns a promise when it is asynchronous. Await
+either form before calling `start()`.
+
+```ts
+const prepared = await registered.prepare(input);
+const execution = prepared.start();
+const [mutation, cleanup] = await Promise.allSettled([execution.result, execution.retirement]);
+```
+
+`start()` synchronously checks the captured owner and context, graph generation,
+and enrolled query input. A stale owner, context, graph, or query input can
+make it throw before it returns an execution. Call it once. `start()` invokes
+the raw graph carrier member for the prepared operation. The selected driver
+starts the mutation. Await `result` for its outcome and `retirement` for cleanup.
+
+This workflow starts newly registered work. It does not adopt an Apollo
+optimistic operation that was already active before registration. Such adoption
+requires a verified original operation identity, a real completion signal, and
+complete coverage of affected query targets. Until all three facts are
+established, leave existing operations outside the integration.
+
+`prepared.operation` is a read-only live view available before `start()`.
+Its `result` is the shared operation result returned by a successful execution.
+`raw` stays `undefined` until its graph carrier returns. `actual` and
+`retirement` stay `undefined` until dispatch and startup respectively.
+Reading the view starts no work. If `start()` throws after a carrier or driver promise
+exists, the view still exposes every exact handle that exists and the thrown cause is unchanged.
+
+`start()` publishes native protection for the exact query target before it
+calls the graph carrier or actual driver. A new Graph created from the same first-party query
+registration can continue that protection while matching work remains active.
+A new query call can continue it under a current Data binding with the same
+application, security scope, profile, provider, and key. Another key remains
+independent. A matching key with incompatible security or profile lineage is
+refused before the new query member is acquired.
+
+A settled carrier result, Owner disposal, or graph reset does not by itself
+retire the operation's target coverage. The adapter retains the operation under its
+exact registered query until the original driver promise is terminal, any
+owned Apollo or direct-cache layer has finished cleanup, and native retirement is
+accepted. Unknown cleanup keeps the operation held. A watcher can throw after
+Apollo installs a layer. In that case the original error stays on the rejected
+cleanup promise. If the cache later removes that same layer, a new transfer
+can proceed once the remaining work settles. Removing a layer inside a cache
+update cannot establish this because Apollo restores the previous cache view
+when the update returns. This path remains experimental and unqualified at the
+emitted and installed package boundaries.
+
+A receiver query with a registered provider watch stages its genuine
+native ObservationLease and Hesperia Resource membership with the required
+Store adoption. Claims in one candidate share the pending lease when they use
+the same graph, native Store identity, and registration; another candidate
+prepares an independent pending lease. Preparation creates no watcher and calls
+no provider code.
+The fixed publication installs native observation metadata and the Data
+Resource/membership before post-cut Owner lifecycle activation can start the
+registered provider. An existing Resource is reused only with the exact native
+lease authenticated by its actual passive claim, so its publisher and watch
+remain shared.
+
+The required native image has no payload for private observation issue values.
+If a non-undefined issue cannot be proven compatible with an actual receiver
+lease, the complete required plan is refused before publication. This staged
+source path remains unqualified until the existing Hesperia GraphQL and
+installed-package checks pass.
+
+Aeolia's original query effect owns native prediction settlement. A later
+genuine query issue must capture a succeeded prediction. The query's current
+accepted success must land before Aeolia retires that prediction. A cache
+publication cannot provide that query success.
+
+An execution exposes its raw graph carrier promise, the original driver
+promise as `actual`, and the shared `result` promise. Drivers must return the
+genuine Promise from the native operation; arbitrary thenables are unsupported.
+`actual` contains that original Promise after it has been accepted and can
+remain absent after dispatch if return-value or completion observation fails.
+`protocolFailure` carries the cause without claiming that the external work
+finished. The shared `result` remains pending while confirmation is unknown.
+Owner or context loss does not establish actual completion or physical
+retirement. No effect mode has a separate completed-value prediction. For
+Apollo and direct-cache drivers, `retirement` and `retirementFailure` describe cleanup of
+its owned cache layer separately from the actual mutation result. Layer cleanup
+does not prove that a remote resolver or backend write stopped.
+
 ## Ownership and shutdown
 
 Public `withAeolia` supplies Hesperia's ordinary QueryView and dormant mutation
@@ -313,8 +714,9 @@ again before returning a result. Canceling local authority does not prove a
 remote resolver or an already-applied backend write stopped.
 
 Dispose every graph using the factory before calling `graphql.stop()`. That
-method stops its owned Apollo Client, is idempotent, and prevents later callbacks
-from starting native work. It does not dispose graphs on the caller's behalf.
+method stops its owned Apollo Client and native cache watches, is idempotent,
+and prevents later callbacks from starting native work. The caller still owns
+the supplied cache. `stop()` does not dispose graphs on the caller's behalf.
 
 ## Typed declarations and native compatibility
 
@@ -323,8 +725,19 @@ compatible native generator. Query keys, mutation inputs, effect selectors and
 predictions retain those variable/result types. For an operation with no
 variables, use the document's empty variable object with its normal definition.
 
-This entry handles finite operations with the selected Apollo 4.3.5,
-GraphQL 17.0.2 and RxJS 7.8.2 profile. A native link is still responsible for
-wire encoding, headers and reaching the corresponding server schema. Document
-types cannot verify a deployed endpoint. Additional validation is not enabled
-by discovering a GraphQL schema.
+When development assertions are enabled, each operation declaration throws a
+`TypeError` synchronously for a missing, null, or primitive document value
+before creating the definition. This check only distinguishes input categories.
+Non-null objects and functions pass unchanged to Apollo, which remains
+responsible for AST and operation validation. Passing the category check does
+not establish that the value is a valid document or a successful operation.
+The check does not validate a missing options object.
+
+This entry handles finite operations by default with the selected Apollo 4.3.5,
+GraphQL 17.0.2 and RxJS 7.8.2 profile. The separately opted-in experimental
+incremental query path targets `graphql17-v0.2` and remains awaiting
+qualification. A native link is still responsible for wire encoding, headers
+and reaching the corresponding server schema. Document types cannot verify a
+deployed endpoint. To validate authored inputs or transformed results, pass
+explicit Standard Schema instances through the query's `validation` option;
+discovering a GraphQL schema does not enable validation.

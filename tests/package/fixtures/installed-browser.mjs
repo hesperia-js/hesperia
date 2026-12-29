@@ -2,7 +2,7 @@ import { browserLaunchOptions } from "../../support/browser-launch.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { realpathSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** @typedef {import("playwright").BrowserType} BrowserType */
@@ -11,9 +11,21 @@ const [playwrightUrl, applicationUrl] = process.argv.slice(2);
 if (!playwrightUrl || !applicationUrl)
   throw new Error("Expected Playwright module URL and application URL");
 
+const schedulingNodePath = process.env.HESPERIA_SCHEDULING_NODE_22_23_2_EXE;
+const chromeExecutablePath = process.env.HESPERIA_CHROME_EXECUTABLE_PATH;
+
+if (!schedulingNodePath || !isAbsolute(schedulingNodePath))
+  throw new Error("HESPERIA_SCHEDULING_NODE_22_23_2_EXE must be an absolute path");
+
+if (
+  chromeExecutablePath !== undefined &&
+  (!chromeExecutablePath || !isAbsolute(chromeExecutablePath))
+)
+  throw new Error("HESPERIA_CHROME_EXECUTABLE_PATH must be a nonempty absolute path");
+
 const schedulingNodeProof = JSON.parse(
   execFileSync(
-    process.execPath,
+    schedulingNodePath,
     [
       "--input-type=module",
       "--eval",
@@ -262,6 +274,28 @@ for (const [name, engine] of Object.entries(engines)) {
 
     assert.deepEqual(errors, []);
 
+    await page.goto(applicationUrl + "form");
+
+    const nameInput = page.locator("#form-name");
+
+    await nameInput.fill(" aDa ");
+    await page.locator("#validate-form").click();
+    await page.waitForFunction(
+      () => document.querySelector("#form-status")?.textContent === "success",
+    );
+
+    assert.equal(await page.locator("#form-result").textContent(), "Hello, ADA");
+
+    await page.locator("#reset-form-validation").click();
+    await page.waitForFunction(
+      () =>
+        document.querySelector("#form-status")?.textContent === "idle" &&
+        document.querySelector("#form-result")?.textContent === "",
+    );
+
+    assert.equal(await nameInput.inputValue(), " aDa ");
+    assert.deepEqual(errors, []);
+
     const schedulingTarget = new URL("deep/link", new URL("scheduling", applicationUrl));
 
     await page.goto(applicationUrl + "scheduling");
@@ -296,28 +330,10 @@ for (const [name, engine] of Object.entries(engines)) {
 
     await Promise.all([page.waitForURL(schedulingTarget.href), leaveScheduling]);
     await page.locator("#count").waitFor();
-    assert.deepEqual(errors, []);
-
-    await page.goto(applicationUrl + "form");
-
-    const nameInput = page.locator("#form-name");
-
-    await nameInput.fill(" aDa ");
-    await page.locator("#validate-form").click();
     await page.waitForFunction(
-      () => document.querySelector("#form-status")?.textContent === "success",
+      () => document.documentElement.dataset.installedSchedulingCleanup === "true",
     );
 
-    assert.equal(await page.locator("#form-result").textContent(), "Hello, ADA");
-
-    await page.locator("#reset-form-validation").click();
-    await page.waitForFunction(
-      () =>
-        document.querySelector("#form-status")?.textContent === "idle" &&
-        document.querySelector("#form-result")?.textContent === "",
-    );
-
-    assert.equal(await nameInput.inputValue(), " aDa ");
     assert.deepEqual(errors, []);
 
     results.push(name);

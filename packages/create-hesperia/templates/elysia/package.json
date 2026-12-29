@@ -10,11 +10,11 @@
     "check": "hesperia check"
   },
   "dependencies": {
-    "@elysia/eden": "1.4.10",
+    "@elysia/eden": "2.0.0-rc.1",
     "@hesperia/elysia": "1.0.0-alpha.3",
     "@hesperia/hosting": "1.0.0-alpha.3",
     "aeolia": "1.0.0-alpha.2",
-    "elysia": "1.4.30",
+    "elysia": "2.0.0-rc.1",
     "hesperia": "1.0.0-alpha.3"
   },
   "devDependencies": {

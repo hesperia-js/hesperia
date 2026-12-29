@@ -2,7 +2,21 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { analyzeBrowserCapabilities, compile } from "../../packages/compiler/src/index.ts";
-import { analyzeModule } from "../../packages/compiler/src/tooling.ts";
+import { readFinalManagedFunctionCreations } from "../../packages/compiler/src/capability-analysis.ts";
+import { compatibleStateSiteCapture } from "../../packages/compiler/src/compatible-state-sites.ts";
+import { ModuleResolver } from "../../packages/compiler/src/module-resolution.ts";
+import {
+  openCheckingProject,
+  analyzeModule,
+  emitAnalysis,
+  readEmittedAnalysisReferenceSource,
+  readEmittedManagedFunctionCreationReferences,
+  readFinalManagedImportExpressionSites,
+  readFinalManagedNativeUseFactoryScope,
+  readFinalManagedNativeUseReservations,
+  readFinalManagedQualifiedNativeUseCalls,
+  requestTypingEvidenceCapture,
+} from "../../packages/compiler/src/tooling.ts";
 
 test.each([
   "switch (process.env.KEY) { default: break; } export const value = 1;",
@@ -48,6 +62,56 @@ test("generated startup makes app.config.ts a browser entry even without a shell
 
   expect(diagnostics[0]!.filename).toBe("app.config.ts");
 });
+
+test.each([
+  { source: "export function read() { return process.cwd(); }", code: "HES-CAPABILITY" },
+  { source: "export function read(", code: "HES-CAPABILITY-UNRESOLVED" },
+])(
+  "explicit browser roots analyze their imports without reading disconnected sources: $code",
+  ({ source, code }) => {
+    const root = resolve(".");
+    const startup = {
+      filename: "fixture/startup.ts",
+      source: 'import { read } from "./used.ts"; export const value = read();',
+    };
+    const used = {
+      filename: "fixture/used.ts",
+      source,
+    };
+    const unrelatedSource = "export {";
+    let unrelatedReads = 0;
+    const unrelated = {
+      filename: "fixture/unrelated.ts",
+      get source() {
+        unrelatedReads += 1;
+        return unrelatedSource;
+      },
+    };
+    const resolver = new ModuleResolver(
+      root,
+      new Map([
+        [startup.filename, startup.source],
+        [used.filename, used.source],
+        [unrelated.filename, unrelatedSource],
+      ]),
+      "development",
+    );
+
+    const diagnostics = analyzeBrowserCapabilities([startup, used, unrelated], root, resolver, [
+      "./fixture/startup.ts",
+      "fixture/missing.ts",
+    ]);
+
+    expect(diagnostics[0]).toMatchObject({
+      code: "HES-CAPABILITY-RESOLVE",
+      filename: "fixture/missing.ts",
+    });
+    expect(diagnostics).toContainEqual(expect.objectContaining({ code, filename: used.filename }));
+    expect(unrelatedReads).toBe(0);
+    expect(analyzeBrowserCapabilities([startup, used, unrelated], root, resolver, [])).toEqual([]);
+    expect(unrelatedReads).toBe(0);
+  },
+);
 
 test("an unclassified import reports the first compiler error at its authored location", () => {
   const source =
@@ -1629,3 +1693,701 @@ test("a rendered list's destructuring default retains its host dependency", () =
 
   expect(diagnostics[0]).toMatchObject({ code: "HES-CAPABILITY", filename: "list.tsx" });
 });
+
+test("compatible emission preserves distinct checked state types after JSX", async () => {
+  const filename = resolve("managed-exported-state.tsx");
+  const source = `import { state } from "hesperia/client";
+export default function Page() {
+  const marker = <i />;
+  const count = state(123);
+  const label = state("ready");
+  return <div tabIndex={count()} title={label()} />;
+}`;
+  const session = await openCheckingProject(
+    [{ filename, source }],
+    requestTypingEvidenceCapture({ browserTarget: true }),
+  );
+
+  try {
+    expect(session.result.diagnostics).toStrictEqual([]);
+
+    const analysis = session.analyses.get(filename);
+
+    if (!analysis) throw new Error("The state fixture has no original checked analysis");
+
+    const result = emitAnalysis(analysis, {
+      filename,
+      browserTarget: true,
+      assetAttemptId: "11111111-1111-4111-8111-111111111111",
+      compatible: { identity: "exported-state-test", revision: "candidate-1" },
+    });
+
+    expect(result.diagnostics).toStrictEqual([]);
+    const factory = readEmittedAnalysisReferenceSource(analysis, result)?.useShape;
+
+    expect(factory?.actualFactory).toBeDefined();
+    expect(factory?.factoryBoundary?.actualFactory).toBe(factory?.actualFactory);
+
+    const capture = compatibleStateSiteCapture(result);
+
+    expect(capture?.links).toHaveLength(2);
+    expect(analysis.mapOffset).toBeDefined();
+
+    const typesByStart = new Map(
+      capture!.links.map((link) => [analysis.mapOffset!(link.callAnchor!.start), link.valueType]),
+    );
+
+    expect(typesByStart.size).toBe(2);
+    expect(typesByStart.get(source.indexOf("state(123)"))).toMatchObject({
+      kind: "structural",
+      shape: { kind: "primitive", name: "number" },
+    });
+    expect(typesByStart.get(source.indexOf('state("ready")'))).toMatchObject({
+      kind: "structural",
+      shape: { kind: "primitive", name: "string" },
+    });
+    expect(result.compatible?.facts.evaluationSafe).toBe(true);
+    expect(result.compatible?.factoryCode).toBeDefined();
+
+    const page = result.ir.body.find((node) => node.kind === "export")?.declaration;
+
+    if (page?.kind !== "function") throw new Error("The state fixture did not emit its Page");
+
+    const bindings = page.body.body
+      .flatMap((node) => (node.kind === "variable" ? node.declarations : []))
+      .filter((binding) => capture!.links.some((link) => link.call === binding.initializer));
+    const [first, second] = bindings;
+
+    if (bindings.length !== 2 || !first?.initializer || !second?.initializer)
+      throw new Error("The state fixture did not emit both bound calls");
+
+    const firstCall = first.initializer;
+    const secondCall = second.initializer;
+
+    try {
+      Object.defineProperty(first, "initializer", { value: secondCall });
+      Object.defineProperty(second, "initializer", { value: firstCall });
+
+      expect(compatibleStateSiteCapture(result)).toBeUndefined();
+    } finally {
+      Object.defineProperty(first, "initializer", { value: firstCall });
+      Object.defineProperty(second, "initializer", { value: secondCall });
+    }
+
+    expect(compatibleStateSiteCapture(result)).toBe(capture);
+  } finally {
+    await session.dispose();
+  }
+}, 180_000);
+
+test("managed app factories retain the exact ordered callable sites in their emitted manifest", async () => {
+  const root = resolve(import.meta.dir, "../tooling/fixtures/applications/development-browser");
+  const filename = join(root, "app.tsx");
+  const source = await Bun.file(filename).text();
+  const session = await openCheckingProject(
+    [{ filename, source }],
+    requestTypingEvidenceCapture({ root, browserTarget: true, documentShell: true }),
+  );
+
+  try {
+    expect(session.result.diagnostics).toStrictEqual([]);
+
+    const analysis = session.analyses.get(filename);
+
+    if (!analysis) throw new Error("The managed app has no original checked analysis");
+
+    const assetAttemptId = "11111111-1111-4111-8111-111111111111";
+    const result = emitAnalysis(analysis, {
+      filename,
+      documentShell: true,
+      browserTarget: true,
+      assetAttemptId,
+      compatible: { identity: "managed-app", revision: "candidate-1" },
+    });
+
+    expect(result.diagnostics).toStrictEqual([]);
+
+    const evidence = readEmittedManagedFunctionCreationReferences(analysis, result, assetAttemptId);
+
+    expect(evidence?.kind).toBe("complete");
+
+    if (evidence?.kind !== "complete") throw new Error("Missing managed app creation evidence");
+
+    const { factoryCode, functionCreations, functionCreationManifests } = evidence;
+
+    if (!result.compatible) throw new Error("Missing compatible factory output");
+
+    expect(factoryCode).toBe(result.compatible.factoryCode);
+    expect(functionCreationManifests).toHaveLength(1);
+    expect(functionCreations).toHaveLength(2);
+
+    const manifest = functionCreationManifests[0]!;
+    const ids = functionCreations.map((site) => site.siteId);
+    const bytes = Buffer.from(factoryCode);
+    const read = (span: { start: number; end: number }) =>
+      JSON.parse(bytes.subarray(span.start, span.end).toString("utf8"));
+    const parse = (text: string) =>
+      readFinalManagedFunctionCreations(
+        filename,
+        text,
+        evidence.factoryName,
+        evidence.factoryPortName,
+        functionCreations,
+        functionCreationManifests,
+      );
+
+    expect(new Set(ids).size).toBe(2);
+    expect(manifest.siteIds).toStrictEqual(ids);
+    expect(manifest.emittedSiteIdTokenSpans.map(read)).toStrictEqual(ids);
+    expect(functionCreations.map((site) => read(site.emittedSiteIdTokenSpan))).toStrictEqual(ids);
+    expect(parse(factoryCode)?.creations.map((site) => site.siteId)).toStrictEqual(ids);
+
+    const { start, end } = manifest.siteIdsSpan;
+    const replaceManifest = (replacement: string) =>
+      bytes.subarray(0, start).toString("utf8") +
+      replacement +
+      bytes.subarray(end).toString("utf8");
+
+    for (const invalid of [
+      JSON.stringify(ids.slice(1)),
+      JSON.stringify([...ids].reverse()),
+      JSON.stringify([ids[0], ids[0]]),
+      JSON.stringify([0, ids[1]]),
+      "[..." + JSON.stringify(ids) + "]",
+      "[" + JSON.stringify(ids[0]) + ' + "",' + JSON.stringify(ids[1]) + "]",
+    ]) {
+      const altered = replaceManifest(invalid);
+
+      expect(altered).not.toBe(factoryCode);
+      expect(parse(altered)).toBeUndefined();
+    }
+
+    const property = functionCreations[0]!.functionName;
+    const member = "[" + JSON.stringify(property) + "]";
+    const changedMember = factoryCode.replace(member, '["another"]');
+
+    expect(changedMember).not.toBe(factoryCode);
+    expect(parse(changedMember)).toBeUndefined();
+  } finally {
+    await session.dispose();
+  }
+}, 180_000);
+
+test("managed emission with unproved state facts exposes no factory use shape", async () => {
+  const filename = resolve("managed-unproved-state.tsx");
+  const source = `import { state } from "hesperia/client";
+declare class Opaque {
+  private readonly member: number;
+}
+export default function Page() {
+  const value = state<Opaque | undefined>(undefined);
+  return <div title={value() === undefined ? "empty" : "set"} />;
+}`;
+  const session = await openCheckingProject(
+    [{ filename, source }],
+    requestTypingEvidenceCapture({ browserTarget: true }),
+  );
+
+  try {
+    expect(session.result.diagnostics).toStrictEqual([]);
+
+    const analysis = session.analyses.get(filename);
+
+    if (!analysis) throw new Error("The unproved state fixture has no original checked analysis");
+
+    const assetAttemptId = "11111111-1111-4111-8111-111111111111";
+    const result = emitAnalysis(analysis, {
+      filename,
+      browserTarget: true,
+      assetAttemptId,
+      compatible: { identity: "unproved-state-test", revision: "candidate-1" },
+    });
+
+    expect(result.diagnostics).toStrictEqual([]);
+    expect(result.compatible?.factoryCode).toBeDefined();
+    expect(result.compatible?.facts.evaluationSafe).toBe(false);
+    const reference = readEmittedAnalysisReferenceSource(analysis, result);
+
+    expect(reference?.actualCompileResult).toBe(result);
+    expect(reference?.useShape).toBeUndefined();
+    expect(
+      readEmittedManagedFunctionCreationReferences(analysis, result, assetAttemptId),
+    ).toMatchObject({
+      kind: "unproved",
+    });
+  } finally {
+    await session.dispose();
+  }
+}, 180_000);
+
+test("compatible state evidence uses actual client import receivers", async () => {
+  const filename = resolve("managed-state-receivers.tsx");
+  const source = `import * as framework from "hesperia/client";
+import { client as authoredClient } from "hesperia";
+
+export default function Page(receiver: typeof framework) {
+  const alias = framework;
+  const count = alias.state(123);
+  const label = authoredClient.state("ready");
+  receiver.state(false);
+  return <div tabIndex={count()} title={label()} />;
+}`;
+  const session = await openCheckingProject(
+    [{ filename, source }],
+    requestTypingEvidenceCapture({ browserTarget: true }),
+  );
+
+  try {
+    expect(session.result.diagnostics).toStrictEqual([]);
+
+    const analysis = session.analyses.get(filename);
+
+    if (!analysis?.mapOffset) throw new Error("The state fixture has no original checked analysis");
+
+    const mapOffset = analysis.mapOffset;
+    const result = emitAnalysis(analysis, {
+      filename,
+      browserTarget: true,
+      assetAttemptId: "11111111-1111-4111-8111-111111111111",
+      compatible: { identity: "state-receiver-test", revision: "candidate-1" },
+    });
+
+    expect(result.diagnostics).toStrictEqual([]);
+    expect(result.compatible?.factoryCode).toBeDefined();
+
+    const capture = compatibleStateSiteCapture(result);
+
+    expect(capture?.stateValuesComplete).toBe(true);
+    expect(capture?.links).toHaveLength(2);
+
+    const typesByStart = new Map(
+      capture!.links.map((link) => [mapOffset(link.callAnchor!.start), link.valueType]),
+    );
+
+    expect(typesByStart.get(source.indexOf("alias.state(123)"))).toMatchObject({
+      kind: "structural",
+      shape: { kind: "primitive", name: "number" },
+    });
+    expect(typesByStart.get(source.indexOf('authoredClient.state("ready")'))).toMatchObject({
+      kind: "structural",
+      shape: { kind: "primitive", name: "string" },
+    });
+  } finally {
+    await session.dispose();
+  }
+}, 180_000);
+
+test("ordinary callbacks retain creation evidence while native import callers require an identity", async () => {
+  const root = resolve(import.meta.dir, "../tooling/fixtures/applications/development-browser");
+  const part = "export const part = 1;";
+  const load = 'async function loadPart() { return await import("./part.ts"); }';
+  const pages = {
+    counter: `import * as client from "hesperia/client";
+export default function Page() {
+  const count = client.state(0);
+  return <button on:click={() => count.update(value => value + 1)}>{count()}</button>;
+}`,
+    effect: `import * as client from "hesperia/client";
+export default function Page() {
+  const log = client.state("");
+  client.effect(() => {
+    log.update(value => value + "setup");
+    return () => log.update(value => value + "cleanup");
+  });
+  return <output>{log()}</output>;
+}`,
+    namedEffect: `import * as client from "hesperia/client";
+export default function Page() {
+  client.effect(function listen() {});
+  return <main />;
+}`,
+    retained: `import * as client from "hesperia/client";
+export default function Page() {
+  const count = client.state(0);
+  function retainedIncrement() {
+    [0].join();
+    function localSentinel() {}
+    count.update(value => value + 5);
+  }
+  const retainedHandler = retainedIncrement;
+  return <button on:click={retainedHandler}>{count()}</button>;
+}`,
+    sibling: `${load}
+export default function Page() { return <button on:click={() => 1}>Click</button>; }`,
+    direct:
+      'export default function Page() { return <button on:click={() => import("./part.ts")}>Click</button>; }',
+    indirect: `${load}
+export default function Page() { return <button on:click={() => loadPart()}>Click</button>; }`,
+  };
+  const modules = Object.entries(pages).map(([name, source]) => ({
+    name,
+    filename: join(root, `callback-${name}.tsx`),
+    source,
+  }));
+  const session = await openCheckingProject(
+    [
+      ...modules.map(({ filename, source }) => ({ filename, source })),
+      { filename: join(root, "part.ts"), source: part },
+    ],
+    requestTypingEvidenceCapture({ root, browserTarget: true }),
+  );
+
+  try {
+    expect(session.result.diagnostics).toStrictEqual([]);
+
+    const dependencies = { "./part.ts": new Bun.CryptoHasher("sha256").update(part).digest("hex") };
+
+    for (const { filename, name } of modules) {
+      const analysis = session.analyses.get(filename);
+
+      if (!analysis) throw new Error(`Missing checked callback fixture ${name}`);
+
+      const assetAttemptId = crypto.randomUUID();
+      const result = emitAnalysis(analysis, {
+        filename,
+        browserTarget: true,
+        assetAttemptId,
+        compatible: { identity: name, revision: "callback", dependencies },
+      });
+      const reference = readEmittedAnalysisReferenceSource(analysis, result);
+      const shape = reference?.useShape;
+      const evidence = readEmittedManagedFunctionCreationReferences(
+        analysis,
+        result,
+        assetAttemptId,
+      );
+
+      expect(result.diagnostics).toStrictEqual([]);
+      expect(result.compatible?.facts.evaluationSafe).toBe(true);
+
+      if (name === "direct" || name === "indirect") {
+        expect(shape?.complete).toBe(false);
+        expect(shape?.unprovedReasons).toContain(
+          "A native-use callable has no immutable generated function identity.",
+        );
+        expect(evidence?.kind).toBe("unproved");
+        continue;
+      }
+
+      expect(shape?.complete).toBe(true);
+      expect(shape?.nativeSites).toHaveLength(name === "sibling" ? 1 : 0);
+      expect(evidence?.kind).toBe("complete");
+
+      if (evidence?.kind !== "complete")
+        throw new Error(`Missing emitted callback evidence for ${name}`);
+
+      const final = readFinalManagedFunctionCreations(
+        filename,
+        evidence.factoryCode,
+        evidence.factoryName,
+        evidence.factoryPortName,
+        evidence.functionCreations,
+        evidence.functionCreationManifests,
+      );
+      const ids = evidence.functionCreations.map((site) => site.siteId);
+
+      if (name === "counter") {
+        const callbacks = evidence.functionCreations.filter(
+          (site) => site.role === "component-inline",
+        );
+        const sources = callbacks.map(({ sourceSpan }) =>
+          reference?.normalizedSource.slice(sourceSpan.start, sourceSpan.end),
+        );
+
+        expect(sources).toContain("() => count.update((value) => value + 1)");
+        expect(sources).toContain("(value) => value + 1");
+        expect(new Set(callbacks.map((site) => site.siteId)).size).toBe(callbacks.length);
+        expect(new Set(callbacks.map((site) => site.componentPreservation)).size).toBe(1);
+      }
+
+      if (name === "effect" || name === "namedEffect") {
+        const callback = name === "effect" ? "() => {" : "function listen()";
+        const roles = evidence.functionCreations
+          .filter(({ sourceSpan }) =>
+            reference?.normalizedSource
+              .slice(sourceSpan.start, sourceSpan.end)
+              .startsWith(callback),
+          )
+          .map((site) => site.role);
+
+        expect(roles.toSorted()).toStrictEqual(["component-inline", "rebind-result"]);
+        expect(new Set(ids).size).toBe(ids.length);
+
+        if (name === "effect") {
+          for (const prefix of [
+            "() => log.update",
+            '(value) => value + "setup"',
+            '(value) => value + "cleanup"',
+          ]) {
+            const nested = evidence.functionCreations.filter(({ sourceSpan }) =>
+              reference?.normalizedSource
+                .slice(sourceSpan.start, sourceSpan.end)
+                .startsWith(prefix),
+            );
+
+            expect(nested.map((site) => site.role).toSorted()).toStrictEqual([
+              "component-inline",
+              "rebind-result",
+            ]);
+          }
+        }
+      }
+
+      if (name === "retained") {
+        const helper = evidence.functionCreations.find((site) => site.role === "compatible-helper");
+        const nested = evidence.functionCreations.find(
+          (site) => site.placement === "post-declaration" && site.ownerKind === "owner-local",
+        );
+
+        if (!helper || !nested) throw new Error("Missing regenerated helper or local declaration");
+
+        const bytes = Buffer.from(evidence.factoryCode);
+        const start = helper.emittedFunctionSpan.start;
+        const end = nested.emittedOperationSpan.start;
+        const prefix = bytes.subarray(start, end).toString();
+        const owner = prefix
+          .slice(prefix.indexOf("{") + 1)
+          .trim()
+          .replace(/;$/u, "");
+        const parse = (text: string) =>
+          readFinalManagedFunctionCreations(
+            filename,
+            text,
+            evidence.factoryName,
+            evidence.factoryPortName,
+            evidence.functionCreations,
+            evidence.functionCreationManifests,
+          );
+
+        expect(owner).toContain("const " + nested.ownerName);
+        expect(owner).toContain("/owner");
+        expect(parse(evidence.factoryCode)?.creations.map((site) => site.siteId)).toStrictEqual(
+          ids,
+        );
+
+        const capture = bytes.subarray(end, nested.emittedOperationSpan.end).toString();
+
+        for (const replacement of [
+          owner.replace("/owner", "/other"),
+          owner.replace("read()", "read(1)"),
+          owner.replace("const ", "let "),
+          owner + ", extra = 0",
+          owner + "; sideEffect()",
+        ]) {
+          const changed = evidence.factoryCode.replace(owner, replacement);
+
+          expect(changed).not.toBe(evidence.factoryCode);
+          expect(parse(changed)).toBeUndefined();
+        }
+
+        const moved =
+          bytes.subarray(0, start).toString() +
+          prefix.slice(0, prefix.indexOf("{") + 1) +
+          capture +
+          ";" +
+          owner +
+          ";" +
+          bytes.subarray(nested.emittedOperationSpan.end).toString();
+
+        expect(parse(moved)).toBeUndefined();
+      }
+
+      expect(ids.length).toBeGreaterThan(0);
+      expect(final?.creations.map((site) => site.siteId)).toStrictEqual(ids);
+      expect(final?.manifests.flatMap((manifest) => manifest.siteIds)).toStrictEqual(ids);
+    }
+  } finally {
+    await session.dispose();
+  }
+}, 180_000);
+
+test("compatible emission binds an async native import child edge to the production use readers", async () => {
+  const filename = resolve("managed-native-use-page.tsx");
+  const source = `async function loadPart() {
+    return await import("./part.ts");
+  }
+  async function usePart(Reflect: unknown) {
+    return await loadPart();
+  }
+  export default function Page() { return <div />; }`;
+  const options = {
+    filename,
+    browserTarget: true,
+    assetAttemptId: "11111111-1111-4111-8111-111111111111",
+    compatible: { identity: "native-use-test", revision: "candidate-1" },
+  } as const;
+  const session = await openCheckingProject(
+    [
+      { filename, source },
+      { filename: resolve("part.ts"), source: "export const part = 1;" },
+    ],
+    requestTypingEvidenceCapture({ browserTarget: true }),
+  );
+
+  try {
+    expect(session.result.diagnostics).toStrictEqual([]);
+    const analysis = session.analyses.get(filename);
+
+    if (!analysis) throw new Error("The native-use fixture has no original checked analysis");
+
+    const result = emitAnalysis(analysis, options);
+    const captured = readEmittedAnalysisReferenceSource(analysis, result);
+    const factoryCode = result.compatible?.factoryCode;
+    const shape = captured?.useShape;
+
+    expect(result.diagnostics).toStrictEqual([]);
+    expect(factoryCode).toBeDefined();
+    expect(captured).toBeDefined();
+    expect(shape?.complete).toBe(true);
+    expect(shape?.factoryBoundary).toBeDefined();
+    expect(shape?.nativeSites).toHaveLength(1);
+    expect(shape?.qualifiedCalls).toHaveLength(1);
+
+    const boundary = shape!.factoryBoundary!;
+    const scope = readFinalManagedNativeUseFactoryScope(
+      filename,
+      factoryCode!,
+      boundary.factoryName,
+      boundary.portName,
+      boundary.spanName,
+    );
+    const reservations = readFinalManagedNativeUseReservations(filename, factoryCode!);
+    const imports = readFinalManagedImportExpressionSites(filename, factoryCode!);
+    const qualifiedCallInputs = shape!.qualifiedCalls.map((edge) => ({
+      edgeId: edge.edgeId,
+      portName: edge.portName,
+      parentSpanName: edge.parentSpanName,
+      callerName: shape!.callableEntries.find(
+        (callable) => callable.actualSource === edge.actualCaller,
+      )!.name,
+      calleeName: shape!.callableEntries.find(
+        (callable) => callable.actualSource === edge.actualCallee,
+      )!.name,
+    }));
+    const qualifiedCalls = readFinalManagedQualifiedNativeUseCalls(
+      filename,
+      factoryCode!,
+      qualifiedCallInputs,
+    );
+
+    expect(scope).toBeDefined();
+    expect(reservations).toHaveLength(1);
+    expect(reservations![0]!.siteId).toBe(shape!.nativeSites[0]!.siteId);
+    expect(
+      imports?.filter(
+        (site) =>
+          site.byteSpan.start === reservations![0]!.importSpan.start &&
+          site.byteSpan.end === reservations![0]!.importSpan.end,
+      ),
+    ).toHaveLength(1);
+    expect(qualifiedCalls).toHaveLength(1);
+
+    const tampered = factoryCode!.replace(
+      `${boundary.portName}.observe`,
+      `${boundary.portName}.observed`,
+    );
+
+    expect(tampered).not.toBe(factoryCode);
+    expect(readFinalManagedNativeUseReservations(filename, tampered)).toBeUndefined();
+    const invocation = qualifiedCalls![0]!.invocationSpan;
+    const factoryBytes = new TextEncoder().encode(factoryCode!);
+    const invocationStart = new TextDecoder().decode(
+      factoryBytes.subarray(0, invocation.start),
+    ).length;
+    const invocationEnd = new TextDecoder().decode(factoryBytes.subarray(0, invocation.end)).length;
+    const tamperedReflectInvocation = `${factoryCode!.slice(0, invocationStart)}Reflect.apply(() => undefined, void 0, [])${factoryCode!.slice(invocationEnd)}`;
+
+    expect(tamperedReflectInvocation).not.toBe(factoryCode);
+    expect(
+      readFinalManagedQualifiedNativeUseCalls(
+        filename,
+        tamperedReflectInvocation,
+        qualifiedCallInputs,
+      ),
+    ).toBeUndefined();
+
+    const qualifiedCall = qualifiedCalls![0]!;
+    const byteOffsetToCharacter = (offset: number): number =>
+      new TextDecoder("utf-8", { fatal: true }).decode(factoryBytes.subarray(0, offset)).length;
+    const wrapperStart = byteOffsetToCharacter(qualifiedCall.wrapperSpan.start);
+    const wrapperEnd = byteOffsetToCharacter(qualifiedCall.wrapperSpan.end);
+    const markerEnd = byteOffsetToCharacter(qualifiedCall.markerSpan.end);
+    const markerWithExtraDeclarator = `${factoryCode!.slice(0, markerEnd)}, __markerSideEffect = sideEffect()${factoryCode!.slice(markerEnd)}`;
+
+    expect(markerWithExtraDeclarator).not.toBe(factoryCode);
+    expect(
+      readFinalManagedQualifiedNativeUseCalls(
+        filename,
+        markerWithExtraDeclarator,
+        qualifiedCallInputs,
+      ),
+    ).toBeUndefined();
+
+    const wrapperText = factoryCode!.slice(wrapperStart, wrapperEnd);
+    const markerTerminator = wrapperText.indexOf(";", markerEnd - wrapperStart);
+    const declarations = [...wrapperText.matchAll(/\bconst\b/gu)].map((match) => match.index!);
+    const pendingStart = declarations[1] ?? -1;
+    const pendingTerminator = wrapperText.indexOf(";", pendingStart);
+
+    expect(markerTerminator).toBeGreaterThanOrEqual(0);
+    expect(pendingStart).toBeGreaterThan(markerTerminator);
+    expect(pendingTerminator).toBeGreaterThan(pendingStart);
+    const pendingInsert = wrapperStart + pendingTerminator;
+    const pendingWithExtraDeclarator = `${factoryCode!.slice(0, pendingInsert)}, __pendingSideEffect = sideEffect()${factoryCode!.slice(pendingInsert)}`;
+
+    expect(pendingWithExtraDeclarator).not.toBe(factoryCode);
+    expect(
+      readFinalManagedQualifiedNativeUseCalls(
+        filename,
+        pendingWithExtraDeclarator,
+        qualifiedCallInputs,
+      ),
+    ).toBeUndefined();
+  } finally {
+    await session.dispose();
+  }
+}, 180_000);
+
+test("qualified child use is incomplete when callee parameters can run authored code before body entry", async () => {
+  const filename = resolve("managed-native-use-effectful-parameter.tsx");
+  const source = `async function loadPart({ x }: { x: unknown }) {
+    return await import("./part.ts");
+  }
+  async function usePart(value: { x: unknown }) {
+    return await loadPart(value);
+  }
+  export default function Page() { return <div />; }`;
+  const options = {
+    filename,
+    browserTarget: true,
+    assetAttemptId: "11111111-1111-4111-8111-111111111111",
+    compatible: { identity: "native-use-test", revision: "effectful-parameter" },
+  } as const;
+  const session = await openCheckingProject(
+    [
+      { filename, source },
+      { filename: resolve("part.ts"), source: "export const part = 1;" },
+    ],
+    requestTypingEvidenceCapture({ browserTarget: true }),
+  );
+
+  try {
+    expect(session.result.diagnostics).toStrictEqual([]);
+    const analysis = session.analyses.get(filename);
+
+    if (!analysis) throw new Error("The native-use fixture has no original checked analysis");
+
+    const result = emitAnalysis(analysis, options);
+    const captured = readEmittedAnalysisReferenceSource(analysis, result);
+
+    expect(result.diagnostics).toStrictEqual([]);
+    expect(result.compatible?.factoryCode).toBeDefined();
+    expect(captured).toBeDefined();
+    expect(captured?.useShape?.complete).toBe(false);
+    expect(captured?.useShape?.unprovedReasons).toContain(
+      "A native-use callable has parameter initialization that may run authored code before body entry.",
+    );
+  } finally {
+    await session.dispose();
+  }
+}, 180_000);

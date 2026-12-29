@@ -4,7 +4,6 @@ import type {
   CanonicalCapture,
   CanonicalChild,
   CanonicalComponentProp,
-  CompilerDiagnostic,
   CanonicalClassElement,
   CanonicalExpression,
   CanonicalForLeft,
@@ -30,13 +29,7 @@ export interface CapabilityBindingKey {
 
 export type CapabilityBindingKeys = Map<SourceSpan, CapabilityBindingKey>;
 
-interface ComponentResolution {
-  readonly boundaries: Map<string, "named" | "namespace">;
-  readonly diagnostics: CompilerDiagnostic[];
-}
-
 interface Scope {
-  readonly components?: ComponentResolution;
   readonly capabilityKeys?: CapabilityBindingKeys;
   readonly parent?: Scope;
   readonly path: string;
@@ -44,6 +37,7 @@ interface Scope {
   readonly labels: Map<string, string>;
   readonly privateNames: Map<string, string>;
   readonly listParameterBindings: ReadonlySet<string>;
+  readonly listParameterOrigins: ReadonlyMap<string, SourceSpan>;
   readonly functionBoundary: boolean;
   next: number;
 }
@@ -53,22 +47,19 @@ export function resolveCanonicalModule(module: CanonicalModule): CanonicalModule
   return resolveModuleBindings(module);
 }
 
-/** @internal Resolve authored JSX and record browser capability keys during the binding pass. */
+/** @internal Record lexical keys for browser analysis during the ordinary binding pass. */
 export function resolveModuleBindings(
   module: CanonicalModule,
   capabilityKeys?: CapabilityBindingKeys,
-  componentDiagnostics?: CompilerDiagnostic[],
 ): CanonicalModule {
   const scope: Scope = {
     capabilityKeys,
-    components: componentDiagnostics
-      ? { boundaries: new Map(), diagnostics: componentDiagnostics }
-      : undefined,
     path: "m",
     bindings: new Map(),
     labels: new Map(),
     privateNames: new Map(),
     listParameterBindings: new Set(),
+    listParameterOrigins: new Map(),
     functionBoundary: true,
     next: 0,
   };
@@ -88,17 +79,9 @@ function predeclare(statement: CanonicalStatement, scope: Scope): void {
 
     for (const declaration of statement.declarations)
       predeclarePattern(declaration.pattern, declarationScope);
-  } else if (statement.kind === "import") {
-    for (const specifier of statement.specifiers) {
-      const id = bind(scope, specifier.local);
-
-      if (statement.source !== "hesperia" || !scope.components) continue;
-
-      if (specifier.kind === "named" && specifier.imported === "AsyncBoundary")
-        scope.components.boundaries.set(id, "named");
-      else if (specifier.kind === "namespace") scope.components.boundaries.set(id, "namespace");
-    }
-  } else if (statement.kind === "export") predeclare(statement.declaration, scope);
+  } else if (statement.kind === "import")
+    for (const specifier of statement.specifiers) bind(scope, specifier.local);
+  else if (statement.kind === "export") predeclare(statement.declaration, scope);
 }
 
 function bind(scope: Scope, name: string): string {
@@ -353,8 +336,8 @@ function childScope(parent: Scope, suffix: string, functionBoundary = false): Sc
     labels: functionBoundary ? new Map() : parent.labels,
     privateNames: parent.privateNames,
     listParameterBindings: parent.listParameterBindings,
+    listParameterOrigins: parent.listParameterOrigins,
     capabilityKeys: parent.capabilityKeys,
-    components: parent.components,
     functionBoundary,
     next: 0,
   };
@@ -714,33 +697,12 @@ function resolveChild(child: CanonicalChild, scope: Scope): CanonicalChild {
     case "dynamic-child":
       return { ...child, expression: resolveExpression(child.expression, scope) };
     case "component":
-    case "await-child": {
-      const reference = resolveExpression(child.reference, scope);
-      const components = scope.components;
-      const boundary = components && isAsyncBoundary(reference, components.boundaries);
-      const props = child.props.map((item): CanonicalComponentProp => {
-        const prop = resolveProp(item, scope);
-
-        if (prop.kind !== "rendered") return prop;
-
-        if (boundary && prop.name === "fallback")
-          return { kind: "fallback", child: prop.child, span: prop.span };
-
-        components?.diagnostics.push(renderedPropDiagnostic(prop));
-
-        return prop;
-      });
-
-      if (boundary && !props.some((prop) => prop.kind === "fallback"))
-        components.diagnostics.push({
-          code: "HES-ASYNC-BOUNDARY",
-          severity: "error",
-          message: "AsyncBoundary requires a JSX fallback prop.",
-          span: child.span,
-        });
-
-      return { ...child, reference, props };
-    }
+    case "await-child":
+      return {
+        ...child,
+        reference: resolveExpression(child.reference, scope),
+        props: child.props.map((item) => resolveProp(item, scope)),
+      };
     case "raw-html":
       return {
         ...child,
@@ -761,7 +723,11 @@ function resolveChild(child: CanonicalChild, scope: Scope): CanonicalChild {
 
       return {
         ...resolved,
-        captures: collectCaptures(resolved, scope.listParameterBindings),
+        captures: collectCaptures(
+          resolved,
+          scope.listParameterBindings,
+          scope.listParameterOrigins,
+        ),
       };
     }
     case "list": {
@@ -770,11 +736,16 @@ function resolveChild(child: CanonicalChild, scope: Scope): CanonicalChild {
       predeclarePattern(child.parameter, inner);
 
       const parameter = resolvePattern(child.parameter, inner, false);
+      const listParameterOrigins = new Map(scope.listParameterOrigins);
+
+      for (const [bindingId, span] of patternBindingSpans(parameter))
+        listParameterOrigins.set(bindingId, span);
+
       const listParameterBindings = new Set([
         ...scope.listParameterBindings,
         ...patternBindingIds(parameter),
       ]);
-      const listScope: Scope = { ...inner, listParameterBindings };
+      const listScope: Scope = { ...inner, listParameterBindings, listParameterOrigins };
       const body = resolveChild(child.body, listScope);
 
       return {
@@ -783,38 +754,10 @@ function resolveChild(child: CanonicalChild, scope: Scope): CanonicalChild {
         parameter,
         body,
         key: resolveExpression(child.key, listScope),
-        captures: collectCaptures(body, listParameterBindings, [parameter]),
+        captures: collectCaptures(body, listParameterBindings, listParameterOrigins, [parameter]),
       };
     }
   }
-}
-
-function isAsyncBoundary(
-  reference: CanonicalExpression,
-  imports: ReadonlyMap<string, "named" | "namespace">,
-): boolean {
-  if (reference.kind === "identifier") return imports.get(reference.referenceId ?? "") === "named";
-
-  return (
-    reference.kind === "member" &&
-    !reference.computed &&
-    !reference.optional &&
-    reference.property.kind === "identifier" &&
-    reference.property.name === "AsyncBoundary" &&
-    reference.object.kind === "identifier" &&
-    imports.get(reference.object.referenceId ?? "") === "namespace"
-  );
-}
-
-function renderedPropDiagnostic(
-  prop: Extract<CanonicalComponentProp, { kind: "rendered" }>,
-): CompilerDiagnostic {
-  return {
-    code: "HES-EXPRESSION",
-    severity: "error",
-    message: "A JSX-valued component prop requires a checked ordinary Component.Props contract.",
-    span: prop.span,
-  };
 }
 
 function resolveProp(prop: CanonicalComponentProp, scope: Scope): CanonicalComponentProp {
@@ -1027,9 +970,28 @@ function patternBindingIds(pattern: CanonicalPattern): string[] {
     .concat(pattern.rest ? patternBindingIds(pattern.rest) : []);
 }
 
+function patternBindingSpans(
+  pattern: CanonicalPattern,
+): readonly (readonly [string, SourceSpan])[] {
+  if (pattern.kind === "identifier")
+    return pattern.bindingId ? [[pattern.bindingId, pattern.span]] : [];
+
+  if (pattern.kind === "rest") return patternBindingSpans(pattern.argument);
+
+  if (pattern.kind === "default") return patternBindingSpans(pattern.left);
+
+  if (pattern.kind === "array")
+    return pattern.elements.flatMap((item) => (item ? patternBindingSpans(item) : []));
+
+  return pattern.properties
+    .flatMap((item) => patternBindingSpans(item.value))
+    .concat(pattern.rest ? patternBindingSpans(pattern.rest) : []);
+}
+
 function collectCaptures(
   child: CanonicalChild,
   listParameterBindings: ReadonlySet<string>,
+  listParameterOrigins: ReadonlyMap<string, SourceSpan>,
   patterns: readonly CanonicalPattern[] = [],
 ): readonly CanonicalCapture[] {
   const captures = new Map<string, CanonicalCapture>();
@@ -1037,7 +999,11 @@ function collectCaptures(
   const add = (bindingId: string | undefined, name: string): void => {
     if (!bindingId || !listParameterBindings.has(bindingId)) return;
 
-    if (!captures.has(bindingId)) captures.set(bindingId, { bindingId, name });
+    const bindingSpan = listParameterOrigins.get(bindingId);
+
+    if (!bindingSpan) throw new TypeError(`List capture has no declaration span: ${bindingId}`);
+
+    if (!captures.has(bindingId)) captures.set(bindingId, { bindingId, name, bindingSpan });
   };
 
   const expression = (value: CanonicalExpression): void => {

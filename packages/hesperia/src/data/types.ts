@@ -12,20 +12,20 @@ import type { Owner } from "../runtime/owner.ts";
 import type { StandardSchemaV1 } from "@standard-schema/spec";
 import type { QueryProgressProject } from "./query-progress.ts";
 
-/** Latest eligible observation issue, independent of a finite request failure. */
+/** Latest eligible cache validation issue, independent of finite request failure. */
 export type ObservationIssue =
   | {
-      /** The output schema returned its original issues. */
+      /** The output schema returned issues rather than a value. */
       readonly kind: "schema";
-      /** The original issues and their provider-supplied paths. */
+      /** Original provider issues, without an accumulated history. */
       readonly issues: readonly StandardSchemaV1.Issue[];
     }
   | {
-      /** Mapping or validation threw or rejected. */
+      /** Mapping or validation threw or rejected instead of returning issues. */
       readonly kind: "processing";
-      /** The stage that failed. */
+      /** The stage that produced the original cause. */
       readonly phase: "mapping" | "validation";
-      /** The original thrown or rejected reason. */
+      /** Original reason, including a thrown undefined. */
       readonly cause: unknown;
     };
 
@@ -106,7 +106,7 @@ export type InferredTask<
 
 /** A live query view whose reads and await are owned by one component. */
 interface QueryViewCore<T, P> {
-  /** Shared observation issue; a valid observation clears it. */
+  /** Shared query/profile issue; only valid observation publication clears it. */
   readonly observationIssue: Accessor<ObservationIssue | undefined>;
   /** The underlying store key. */
   readonly key: QueryStore<T, P>["key"];
@@ -126,7 +126,11 @@ interface QueryViewCore<T, P> {
   readonly error: Accessor<unknown>;
   /** Current query caller status. */
   readonly status: Accessor<StoreStatus>;
-  /** The original Aeolia readiness promise, with its semantics unchanged. */
+  /**
+   * Wait for this caller's committed value. Closing a scoped view rejects its
+   * pending waits with `AbortError`. Other callers can keep waiting on the same
+   * Store. Provider cleanup can continue after this promise settles.
+   */
   readonly ready: QueryStore<T, P>["ready"];
   /** The underlying Aeolia query store, for explicit interoperability. */
   readonly source: QueryStore<T, P>;
@@ -162,23 +166,45 @@ interface QueryViewCore<T, P> {
   ) => PromiseLike<TResult1 | TResult2>;
 }
 
-/** A query exposes progress projections when its native progress type is present. */
+/**
+ * A query view with progress methods only when its progress type is non-never.
+ *
+ * @typeParam T - Complete committed query value.
+ * @typeParam P - Raw progress value reported by the same query execution.
+ */
 export type QueryView<T, P = never> = QueryViewCore<T, P> &
   ([P] extends [never] ? {} : { readonly project: QueryProgressProject<P> });
 
-/** A query that may still be validating input before acquiring its native store. */
+/**
+ * A configured query that may be validating input before a store exists.
+ *
+ * @typeParam T - Complete committed query value.
+ * @typeParam P - Raw progress value reported by the same query execution.
+ */
 export type ValidationQueryView<T, P = never> = Omit<
   QueryView<T, P>,
   "key" | "source" | "status" | "ready"
 > & {
-  /** The real query key once the native caller exists; absent before then or after preparation fails. */
+  /** The real query key after input validation and acquisition succeed. */
   readonly key: QueryStore<T, P>["key"] | undefined;
-  /** The real native caller's store once issued; absent before then or after preparation fails. */
+  /** The real acquired store; absent while input is validating or has failed. */
   readonly source: QueryStore<T, P> | undefined;
-  /** Input validation is Hesperia-owned; acquired states retain native statuses. */
+  /** Input preparation is Hesperia-owned; acquired states remain Aeolia states. */
   readonly status: Accessor<StoreStatus | "validating">;
-  /** Acquisition followed by the acquired store's native readiness. */
+  /**
+   * Wait for acquisition and any required output validation. Closing a scoped
+   * view rejects its pending waits with `AbortError`, even during validation.
+   */
   readonly ready: QueryStore<T, P>["ready"];
+};
+
+/** The validated result is read-only. The underlying Store retains the provider's raw value. */
+export type DerivedQueryView<Raw, Completed, P = never> = Omit<
+  ValidationQueryView<Completed, P>,
+  "source" | "set" | "update" | "revalidate"
+> & {
+  readonly source: QueryStore<Raw, P> | undefined;
+  readonly revalidate: QueryStore<Raw, P>["revalidate"];
 };
 
 /** A callable owner-bound view over a declared writable Aeolia store. */

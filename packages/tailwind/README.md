@@ -15,13 +15,16 @@ application:
 bun add --dev @hesperia/tailwind@alpha tailwindcss@4.3.3 postcss@8.5.28
 ```
 
-Register `tailwind()` in `hesperia.config.ts`:
+Register `tailwind()` in `hesperia.config.ts`. This example uses the browser
+starter. If you already have a production target, keep it and add the plugin
+to your existing list.
 
 ```ts
 import { tailwind } from "@hesperia/tailwind";
 import { defineConfig } from "@hesperia/tooling";
 
 export default defineConfig({
+  target: { version: 1, runtime: "browser", profile: "static" },
   plugins: [tailwind({ base: "." })],
 });
 ```

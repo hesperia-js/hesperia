@@ -28,7 +28,11 @@ export function Screen() {
 
   expect(result.code).toContain('"on:error"');
 
-  expect(result.code).toContain('"on:load": (event) => event.preventDefault()');
+  expect(result.code).toContain(
+    '"on:load": (event) => {\n\t\t\treturn event.preventDefault();\n\t\t}',
+  );
 
-  expect(result.code).toContain('"on:error": (event) => event.preventDefault()');
+  expect(result.code).toContain(
+    '"on:error": (event) => {\n\t\t\treturn event.preventDefault();\n\t\t}',
+  );
 });

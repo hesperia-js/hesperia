@@ -36,25 +36,30 @@ for (const engine of [chromium, firefox, webkit]) {
 
       await page.route("**/_hesperia/startup.js", async (route) => {
         const response = await route.fetch();
-        const html = await response.text();
-        const calls = [...html.matchAll(/^await (start\(.*\));$/gmu)];
-        const startup = calls[0];
+        const source = await response.text();
+        const invocations = [...source.matchAll(/^await start\((.*)\);$/gmu)];
 
-        if (calls.length !== 1 || !startup?.[1]) {
-          await route.abort();
-
-          throw new Error("The emitted startup wrapper must contain one awaited start call");
-        }
-
-        const body = html.replace(
-          startup[0],
-          `window.fixtureStartup = "pending"; ${startup[1]}.then(() => window.fixtureStartup = "ready", error => { window.fixtureStartup = "failed"; window.fixtureError = String(error); });`,
+        assert.equal(
+          invocations.length,
+          1,
+          "The actual generated wrapper starts the application once",
         );
+
+        const invocation = invocations[0];
+
+        assert.ok(invocation);
+
+        const argumentsSource = invocation[1];
+
+        assert.ok(typeof argumentsSource === "string" && argumentsSource.length > 0);
 
         await route.fulfill({
           response,
-          body,
-          headers: { ...response.headers(), "content-length": String(Buffer.byteLength(body)) },
+          body: source.replace(
+            invocation[0],
+            () =>
+              `window.fixtureStartup = "pending"; start(${argumentsSource}).then(() => window.fixtureStartup = "ready", error => { window.fixtureStartup = "failed"; window.fixtureError = String(error); });`,
+          ),
         });
       });
 

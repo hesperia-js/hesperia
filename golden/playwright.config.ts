@@ -1,8 +1,16 @@
+import { isAbsolute } from "node:path";
 import { defineConfig, devices } from "@playwright/test";
 import { browserLaunchOptions } from "../tests/support/browser-launch.mjs";
 import { goldenBaseURL } from "./playwright-server-owner/owner.mjs";
 
 const baseURL = goldenBaseURL();
+const chromeExecutablePath = process.env.HESPERIA_CHROME_EXECUTABLE_PATH;
+
+if (
+  chromeExecutablePath !== undefined &&
+  (!chromeExecutablePath || !isAbsolute(chromeExecutablePath))
+)
+  throw new Error("HESPERIA_CHROME_EXECUTABLE_PATH must be a nonempty absolute path");
 
 export default defineConfig({
   testDir: "./tests",

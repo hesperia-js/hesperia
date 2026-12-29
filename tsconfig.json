@@ -23,6 +23,7 @@
     "editors/vscode/**/*.ts"
   ],
   "exclude": [
+    "packages/hosting-cloudflare",
     "node_modules",
     "**/dist",
     "build",

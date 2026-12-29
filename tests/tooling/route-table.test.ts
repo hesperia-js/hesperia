@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { ModuleResolver as BrowserResolver } from "@hesperia/compiler/tooling";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -7,7 +8,27 @@ import {
   type RouteManifest,
   type RouteNode,
 } from "../../packages/hesperia/src/routing/manifest.ts";
-import { createRouteTable } from "../../packages/tooling/src/route-table.ts";
+import {
+  createRouteTable,
+  prepareManagedRouteTable,
+  readRouteTableReferenceSource,
+} from "../../packages/tooling/src/route-table.ts";
+import {
+  checkedManagedRouteTableProjection,
+  createManagedRouteTableSource,
+} from "../../packages/compiler/src/compatible-plan.ts";
+import {
+  captureBrowserModuleBindings,
+  openCheckingProject,
+  readIssuedBrowserModuleBindings,
+} from "../../packages/compiler/src/checking.ts";
+import { ModuleResolver } from "../../packages/compiler/src/module-resolution.ts";
+import { scanRouteFiles } from "../../packages/compiler/src/scanner.ts";
+import {
+  requestTypingEvidenceCapture,
+  retainBrowserModuleBindings,
+} from "../../packages/compiler/src/typing-inputs.ts";
+import { planRouteStyles } from "../../packages/tooling/src/route-style-topology.ts";
 import type { RouteTable } from "../../packages/hesperia/src/routing/route-table.ts";
 import type { PersistedTargetedDeploymentV4 } from "../../packages/hosting/src/build-control.ts";
 import { readTargetedBuild } from "../../packages/hosting/src/index.ts";
@@ -34,6 +55,332 @@ function capturedAssetPath(root: string, assetDirectory: string, assetURL: strin
     ...assetURL.slice(prefix.length).split("/"),
   );
 }
+
+test("managed route projections authenticate the final browser table before bundling", async () => {
+  const parent = resolve(import.meta.dir, "../../.hesperia");
+
+  await mkdir(parent, { recursive: true });
+
+  const root = await mkdtemp(join(parent, "managed-route-emit-"));
+
+  temporaryRoots.push(root);
+
+  const directory = join(root, "src/routes");
+  const page = join(directory, "+page.tsx");
+  const source = "export default function Page(){return <main>Cart</main>}";
+
+  await mkdir(directory, { recursive: true });
+  await writeFile(page, source);
+
+  const manifest = scanRouteFiles(directory, [page]);
+  const styleMetadata = planRouteStyles(root, manifest);
+  const outputFilename = join(root, ".hesperia/generated/route-table.js");
+  const assetAttemptId = "0315fa09-6337-4415-9f5e-072a7667d235";
+  const input = {
+    root,
+    manifest,
+    styleMetadata,
+    outputFilename,
+    publicFilePaths: ["/cart-icon.svg"],
+    managedDevelopment: { filename: outputFilename, assetAttemptId },
+  };
+  const prepare = () =>
+    prepareManagedRouteTable(
+      { root, manifest, styleMetadata },
+      assetAttemptId,
+      input.publicFilePaths,
+      new BrowserResolver(root, new Map([[page, source]]), "development"),
+      new Map(),
+    );
+  const original = prepare();
+  const next = prepare();
+
+  if (!original || !next) throw new Error("Missing browser route preparation");
+
+  expect(readRouteTableReferenceSource(original.table)).toBeUndefined();
+
+  const emitted = original.emit(input);
+
+  expect(emitted).toBe(original.table);
+  expect(readRouteTableReferenceSource(emitted)).toStrictEqual(
+    readRouteTableReferenceSource(createRouteTable(input)),
+  );
+  expect(readRouteTableReferenceSource(emitted)?.sites.map((site) => site.role)).toStrictEqual([
+    "route-filename",
+    "route-import",
+  ]);
+  expect(() => original.emit(input)).toThrow("different browser build");
+  expect(() => next.emit({ ...input, manifest: { ...manifest } })).toThrow(
+    "different browser build",
+  );
+  expect(() => next.emit({ ...input, publicFilePaths: ["/new.svg"] })).toThrow(
+    "differs from the checked",
+  );
+  expect(readRouteTableReferenceSource(next.table)).toBeUndefined();
+  expect(next.emit(input)).toBe(next.table);
+});
+
+test("managed route projections authenticate the exact checking root and private imports", async () => {
+  const parent = resolve(import.meta.dir, "../../.hesperia");
+
+  await mkdir(parent, { recursive: true });
+
+  const root = await mkdtemp(join(parent, "managed-route-check-"));
+
+  temporaryRoots.push(root);
+
+  const directory = join(root, "src/routes");
+  const page = join(directory, "nested/+page.tsx");
+  const loading = join(directory, "+loading.tsx");
+  const modules = [
+    { filename: page, source: "export default function Page(){return <main>Orders</main>}" },
+    { filename: loading, source: "export default function Loading(){return <span>Loading</span>}" },
+  ];
+
+  await mkdir(join(directory, "nested"), { recursive: true });
+
+  for (const item of modules) await writeFile(item.filename, item.source);
+
+  const manifest = scanRouteFiles(directory, [loading, page]);
+  const styleMetadata = planRouteStyles(root, manifest);
+  const attempt = "0315fa09-6337-4415-9f5e-072a7667d235";
+  const filename = join(root, ".hesperia/generated/route-table.js");
+  const table = createRouteTable({
+    root,
+    manifest,
+    styleMetadata,
+    outputFilename: filename,
+    managedDevelopment: { filename, assetAttemptId: attempt },
+  });
+  const reference = readRouteTableReferenceSource(table);
+  const resolver = new ModuleResolver(
+    root,
+    new Map(modules.map((item) => [item.filename, item.source])),
+    "development",
+  );
+  const setup = () =>
+    createManagedRouteTableSource(
+      { root, manifest, styleMetadata },
+      attempt,
+      [],
+      resolver,
+      new Map(),
+    );
+  const generated = setup();
+  const other = setup();
+
+  if (!reference || !generated || !other) throw new Error("Missing managed route-table owner");
+
+  expect(generated.table.code).toBe(reference.source);
+  expect([...generated.table.modules]).toStrictEqual([...table.modules]);
+  expect(other.table.code).toBe(generated.table.code);
+  expect(other.resolver).not.toBe(generated.resolver);
+
+  const session = await openCheckingProject(
+    modules,
+    requestTypingEvidenceCapture({
+      root,
+      browserTarget: false,
+      resolution: generated.resolver,
+      checkingRoots: [{ filename: generated.checkingFilename, source: generated.table.code }],
+    }),
+  );
+
+  try {
+    expect(session.result.diagnostics).toStrictEqual([]);
+
+    const capture = (managedRouteTable: object) =>
+      captureBrowserModuleBindings({ session, managedRouteTable });
+    const issued = await capture(generated.table);
+
+    if (issued.kind !== "complete") throw new Error(JSON.stringify(issued.issues));
+
+    const read = () => readIssuedBrowserModuleBindings(session, issued.capture);
+    const result = await read();
+
+    if (result.kind !== "complete") throw new Error(JSON.stringify(result.issues));
+
+    const rows = result.evidence.requests.filter((row) => row.managedRoute);
+    const sites = reference.sites.filter((site) => site.role === "route-import");
+
+    expect(rows).toHaveLength(2);
+    expect(rows.map((row) => row.managedRoute?.siteId)).toStrictEqual(
+      sites.map((site) => site.siteId),
+    );
+    expect(rows.map((row) => row.request.checkedSpan)).toStrictEqual(
+      sites.map((site) => site.span),
+    );
+
+    for (const row of rows) {
+      expect(row.selectedSource?.digest).toBe(
+        row.edge?.outcome === "resolved" ? row.edge.resolvedDigest : undefined,
+      );
+      expect(row.managedRoute?.programSourceDigest).toBe(
+        row.managedRoute?.defaultExport.sourceDigest,
+      );
+      expect(row.managedRoute?.programSourceDigest).not.toBe(row.selectedSource?.digest);
+    }
+
+    expect(await retainBrowserModuleBindings(session, issued.capture)).toBe(true);
+    expect((await capture({ ...generated.table })).kind).toBe("unproved");
+    expect((await capture(other.table)).kind).toBe("unproved");
+    expect((await capture(table)).kind).toBe("unproved");
+    expect((await read()).kind).toBe("complete");
+
+    const pairs = [...generated.table.modules];
+    const changed = generated.table.modules;
+
+    if (!(changed instanceof Map)) throw new Error("Expected a route module map");
+
+    changed.set(pairs[0]![0], pairs[1]![1]);
+    expect((await read()).kind).toBe("unproved");
+    changed.set(pairs[0]![0], pairs[0]![1]);
+    expect((await read()).kind).toBe("complete");
+
+    const specifier = pairs[0]![0];
+
+    expect(generated.resolver.resolve(generated.checkingFilename, specifier).kind).toBe("resolved");
+    expect(generated.resolver.resolve(page, specifier).kind).not.toBe("resolved");
+    expect((await read()).kind).toBe("unproved");
+  } finally {
+    await session.dispose();
+  }
+}, 45_000);
+
+test("managed route projections authenticate source, import sites and ordered modules", () => {
+  const root = resolve("/project/src");
+  const filename = join(root, ".hesperia/generated/route-table.js");
+  const assetAttemptId = "0315fa09-6337-4415-9f5e-072a7667d235";
+  const child: RouteNode = {
+    id: "/\u{1f30d}",
+    pattern: "/\u{1f30d}",
+    segments: [{ kind: "static", value: "\u{1f30d}" }],
+    files: { page: join(root, "routes/\u{1f30d}/+page.tsx") },
+    children: [],
+  };
+  const rootNode: RouteNode = {
+    id: "/",
+    pattern: "/",
+    segments: [],
+    files: { loading: join(root, "routes/+loading.tsx") },
+    children: [child],
+  };
+  const manifest: RouteManifest = { root: rootNode, routes: [child] };
+  const publicFilePaths = ["/b", "/a", "/b"];
+  const table = createRouteTable({
+    manifest,
+    root,
+    outputFilename: filename,
+    publicFilePaths,
+    managedDevelopment: { filename, assetAttemptId },
+  });
+  const reference = readRouteTableReferenceSource(table);
+
+  if (!reference) throw new Error("No retained managed route table");
+
+  const routeTable = { filename, source: reference.source, modules: table.modules };
+  const input = {
+    root,
+    manifest,
+    routeTable,
+    styleMetadata: { compositions: [], views: new Map() },
+  };
+  const check = (selected = routeTable, attempt = assetAttemptId, paths = publicFilePaths) =>
+    checkedManagedRouteTableProjection({ ...input, routeTable: selected }, attempt, paths, []);
+
+  expect(check()).toStrictEqual({ source: table.code, modules: [...table.modules] });
+  expect(check(routeTable, assetAttemptId, ["/a", "/b"])).toBeDefined();
+
+  const imports = reference.sites.filter((site) => site.role === "route-import");
+
+  expect(imports).toHaveLength(2);
+
+  for (const site of imports) {
+    if (!site.siteId || !site.importSpan) throw new Error("Missing managed import site");
+
+    expect(table.code.slice(site.importSpan.start, site.importSpan.end)).toBe(
+      `import(${JSON.stringify(site.decodedValue)})`,
+    );
+    expect(
+      check({ ...routeTable, source: table.code.replace(site.siteId, "0".repeat(64)) }),
+    ).toBeUndefined();
+  }
+
+  expect(check({ ...routeTable, filename: filename + ".other" })).toBeUndefined();
+  expect(check(routeTable, "0315fa09-6337-4415-9f5e-072a7667d236")).toBeUndefined();
+  expect(check(routeTable, assetAttemptId, ["/a"])).toBeUndefined();
+  expect(
+    check({ ...routeTable, source: table.code.replace("routeUsePort.enter", "other.enter") }),
+  ).toBeUndefined();
+  expect(check({ ...routeTable, modules: new Map([...table.modules].reverse()) })).toBeUndefined();
+  expect(
+    check({ ...routeTable, source: createRouteTable({ manifest, root, publicFilePaths }).code }),
+  ).toBeUndefined();
+  expect(readRouteTableReferenceSource({ ...table })).toBeUndefined();
+});
+
+test("managed route projections authenticate guard loaders against the selected route build", () => {
+  const root = resolve("/project/src");
+  const filename = join(root, ".hesperia/generated/route-table.js");
+  const assetAttemptId = "0315fa09-6337-4415-9f5e-072a7667d235";
+  const routeFilename = join(root, "routes/orders/+route.ts");
+  const outputUrl = "/assets/guards/orders.js";
+  const guard = { routeFilename, outputUrl };
+  const page: RouteNode = {
+    id: "/orders",
+    pattern: "/orders",
+    segments: [{ kind: "static", value: "orders" }],
+    files: { page: join(root, "routes/orders/+page.tsx"), route: routeFilename },
+    children: [],
+  };
+  const manifest: RouteManifest = {
+    root: {
+      id: "/",
+      pattern: "/",
+      segments: [],
+      files: { loading: join(root, "routes/+loading.tsx") },
+      children: [page],
+    },
+    routes: [page],
+  };
+  const input = {
+    root,
+    manifest,
+    outputFilename: filename,
+    managedDevelopment: { filename, assetAttemptId },
+  };
+  const table = createRouteTable({ ...input, guardUrls: new Map([[routeFilename, outputUrl]]) });
+  const plain = createRouteTable(input);
+  const check = (guards: (typeof guard)[], source = table.code, attempt = assetAttemptId) =>
+    checkedManagedRouteTableProjection(
+      {
+        root,
+        manifest,
+        styleMetadata: { compositions: [], views: new Map() },
+        routeTable: { filename, modules: table.modules, source },
+      },
+      attempt,
+      [],
+      guards,
+    );
+
+  expect(check([guard])).toStrictEqual({ source: table.code, modules: [...table.modules] });
+  expect(table.code).toContain('import("./guards/orders.js")');
+  expect(check([], plain.code)).toBeDefined();
+  expect(check([])).toBeUndefined();
+  expect(check([guard], plain.code)).toBeUndefined();
+  expect(check([guard, guard])).toBeUndefined();
+  expect(check([guard, { ...guard, routeFilename: join(root, "other.ts") }])).toBeUndefined();
+  expect(check([{ ...guard, outputUrl: "/assets/guards/other.js" }])).toBeUndefined();
+  expect(check([{ ...guard, outputUrl: "/assets/guards/../orders.js" }])).toBeUndefined();
+  expect(
+    check(
+      [guard],
+      table.code.replace("return original;", "return original.then(module=>module.default);"),
+    ),
+  ).toBeUndefined();
+  expect(check([guard], table.code, "0315fa09-6337-4415-9f5e-072a7667d236")).toBeUndefined();
+});
 
 test("the generated route table preserves scanner ancestry and lazy role defaults", async () => {
   const root = "/project/src";
@@ -159,6 +506,16 @@ export default route({
   await writeFile(
     join(root, "src/routes/+page.tsx"),
     "export default function Page() { return <main>Captured route table</main>; }",
+  );
+
+  await writeFile(
+    join(root, "hesperia.config.json"),
+    JSON.stringify({ target: { version: 1, runtime: "browser", profile: "static" } }),
+  );
+
+  await writeFile(
+    join(root, "src/routes/+route.ts"),
+    'import { route } from "hesperia/routing"; export default route({ render: { clientRender: "required", ssr: "forbidden", stream: "forbidden", ssg: "forbidden", hydration: "forbidden" } });',
   );
 
   const build = await prepareBuild(root);
@@ -338,7 +695,7 @@ export default route({
         `import { start } from ${JSON.stringify(`./assets/${mainUrl.slice("/assets/".length)}`)}`,
       );
 
-      expect(wrapper).toContain('await start("/dashboard",');
+      expect(wrapper).toContain('await start("/dashboard")');
 
       diagnostics.mark("driver-spawn-start");
 

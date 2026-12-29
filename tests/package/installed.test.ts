@@ -129,17 +129,6 @@ test("packed packages serve a custom backend data flow in all three browser engi
       ),
     );
 
-    const schedulingRoute = join(application, "src/routes/scheduling");
-
-    await mkdir(schedulingRoute, { recursive: true });
-    await writeFile(
-      join(schedulingRoute, "+page.tsx"),
-      await readFile(
-        new URL("./fixtures/installed-app/src/routes/scheduling/+page.tsx", import.meta.url),
-        "utf8",
-      ),
-    );
-
     const formRoute = join(application, "src/routes/form");
 
     await mkdir(formRoute, { recursive: true });
@@ -148,6 +137,17 @@ test("packed packages serve a custom backend data flow in all three browser engi
       join(formRoute, "+page.tsx"),
       await readFile(
         new URL("./fixtures/installed-app/src/routes/form/+page.tsx", import.meta.url),
+        "utf8",
+      ),
+    );
+
+    const schedulingRoute = join(application, "src/routes/scheduling");
+
+    await mkdir(schedulingRoute, { recursive: true });
+    await writeFile(
+      join(schedulingRoute, "+page.tsx"),
+      await readFile(
+        new URL("./fixtures/installed-app/src/routes/scheduling/+page.tsx", import.meta.url),
         "utf8",
       ),
     );
@@ -396,11 +396,14 @@ test("packed packages serve a custom backend data flow in all three browser engi
       join(packageRoot, "node_modules/playwright/index.mjs"),
     ).href;
 
-    const browserProcess = Bun.spawn(["node", browserRunner, playwrightUrl, url], {
-      cwd: application,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
+    const browserProcess = Bun.spawn(
+      [process.execPath, "--no-env-file", "--no-install", browserRunner, playwrightUrl, url],
+      {
+        cwd: application,
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
 
     const [browserStatus, browserOutput, browserErrors] = await Promise.all([
       browserProcess.exited,

@@ -26,7 +26,18 @@ import type {
 import { isCanonicalChild } from "./ir.ts";
 import { childNamespace, namespaceForTag, type NamespaceContext } from "./namespace.ts";
 import { resolveModuleBindings, type CapabilityBindingKeys } from "./resolve.ts";
-import { isConventionalComponentFilename } from "./component-analysis.ts";
+import {
+  collectAsyncBoundaryBindings,
+  isAsyncBoundaryReference,
+} from "./async-boundary-identity.ts";
+import {
+  componentFactoryExpression,
+  isConventionalComponentFilename,
+  isComponentBody,
+  localNativeTableChildrenProjections,
+  localSingleUseRenderedChildBindings,
+  type LocalNativeTableChildrenProjection,
+} from "./component-analysis.ts";
 import { analyzeNativeEventOptions } from "./event-options.ts";
 
 type AstNode = { readonly type: string; readonly [key: string]: unknown };
@@ -34,6 +45,20 @@ type AstNode = { readonly type: string; readonly [key: string]: unknown };
 interface MarkerImports {
   readonly unsafeFunctions: ReadonlySet<string>;
   readonly clientNamespaces: ReadonlySet<string>;
+  readonly asyncBoundaryNames: ReadonlySet<string>;
+  readonly asyncBoundaryNamespaces: ReadonlySet<string>;
+  /** Private parse data keyed by prop spans, which the resolver preserves. */
+  readonly pendingAsyncBoundaryFallbacks: WeakMap<
+    SourceSpan,
+    {
+      readonly candidateDiagnostics: readonly CompilerDiagnostic[];
+      readonly ordinaryDiagnostics: readonly CompilerDiagnostic[];
+      readonly hasCandidateChild: boolean;
+      readonly hasOrdinaryExpression: boolean;
+    }
+  >;
+  readonly pendingAsyncBoundaryDiagnostics: WeakMap<SourceSpan, CompilerDiagnostic>;
+  readonly componentParentNamespaces: Map<string, NamespaceContext>;
   readonly documentShell: boolean;
   readonly capabilityKeys?: CapabilityBindingKeys;
   readonly terminalCli?: boolean;
@@ -72,7 +97,7 @@ function exportName(value: unknown): string | null {
 export interface CanonicalizeOptions {
   /** Permit the explicitly validated root document shell shape. */
   readonly documentShell?: boolean;
-  /** @internal Inspect executable dependencies without emitting a render module. */
+  /** @internal Traverse executable source without generating a render module. */
   readonly capabilityKeys?: CapabilityBindingKeys;
   /** @internal Select the fixed creator terminal schema before canonical lowering. */
   readonly terminalCli?: boolean;
@@ -87,8 +112,8 @@ export function canonicalize(
   const diagnostics: CompilerDiagnostic[] = [];
   const markers = {
     ...markerImports(program),
-    documentShell: options.documentShell === true,
     capabilityKeys: options.capabilityKeys,
+    documentShell: options.documentShell === true,
     terminalCli: options.terminalCli === true,
   };
   const body = list(program.body)
@@ -100,9 +125,12 @@ export function canonicalize(
   const resolved = resolveModuleBindings(
     { version: 1, filename, body: marked, diagnostics },
     markers.capabilityKeys,
-    diagnostics,
   );
-  const validated = markers.documentShell ? validateDocumentShell(resolved) : resolved;
+  const finalized = finalizeAsyncBoundaryComponents(resolved, markers);
+  const projected = markers.terminalCli
+    ? finalized
+    : validateLocalNativeTableProjections(finalized, markers.componentParentNamespaces);
+  const validated = markers.documentShell ? validateDocumentShell(projected) : projected;
   const assigned = assignOccurrences(validated);
   const nativeEvents = markers.terminalCli
     ? { diagnostics: [] }
@@ -111,6 +139,586 @@ export function canonicalize(
   return {
     ...assigned,
     diagnostics: [...assigned.diagnostics, ...nativeEvents.diagnostics],
+  };
+}
+
+function sourceSpanKey(span: SourceSpan): string {
+  return `${span.start}:${span.end}`;
+}
+
+function sourceSpanNode(span: SourceSpan): AstNode {
+  return { type: "CanonicalTableContext", start: span.start, end: span.end };
+}
+
+function resolveSingleUseRenderedChild(
+  child: CanonicalChild,
+  bindings: ReadonlyMap<string, CanonicalChild>,
+  resolving = new Set<string>(),
+): CanonicalChild {
+  if (child.kind === "dynamic-child" && child.expression.kind === "identifier") {
+    const bindingId = child.expression.referenceId;
+    const initializer = bindingId === undefined ? undefined : bindings.get(bindingId);
+
+    if (bindingId !== undefined && initializer && !resolving.has(bindingId)) {
+      resolving.add(bindingId);
+      const resolved = resolveSingleUseRenderedChild(initializer, bindings, resolving);
+
+      resolving.delete(bindingId);
+
+      return resolved;
+    }
+  }
+
+  if (child.kind === "fragment")
+    return {
+      ...child,
+      children: child.children.map((item) =>
+        resolveSingleUseRenderedChild(item, bindings, resolving),
+      ),
+    };
+
+  if (child.kind === "conditional")
+    return {
+      ...child,
+      consequent: child.consequent
+        ? resolveSingleUseRenderedChild(child.consequent, bindings, resolving)
+        : null,
+      alternate: child.alternate
+        ? resolveSingleUseRenderedChild(child.alternate, bindings, resolving)
+        : null,
+    };
+
+  if (child.kind === "list")
+    return { ...child, body: resolveSingleUseRenderedChild(child.body, bindings, resolving) };
+
+  if (child.kind === "element")
+    return {
+      ...child,
+      children: child.children.map((item) =>
+        resolveSingleUseRenderedChild(item, bindings, resolving),
+      ),
+    };
+
+  return child;
+}
+
+interface CanonicalWalkContext {
+  readonly insideComponentProps: boolean;
+  readonly insideCallback: boolean;
+  readonly componentBindings: ReadonlySet<string>;
+  readonly parent?: Record<string, unknown>;
+  readonly parentKey?: string;
+  readonly grandparent?: Record<string, unknown>;
+  readonly grandparentKey?: string;
+}
+
+function resolvedRenderComponentBindings(module: CanonicalModule): ReadonlySet<string> {
+  const references = new Map<
+    string,
+    { componentUse: boolean; defaultExportUse: boolean; otherUse: boolean }
+  >();
+  const emptyContext: CanonicalWalkContext = {
+    insideComponentProps: false,
+    insideCallback: false,
+    componentBindings: new Set(),
+  };
+
+  walkCanonicalValue(
+    module.body,
+    (record, _insideComponentProps, _insideCallback, context) => {
+      if (record.kind !== "identifier" || typeof record.referenceId !== "string") return;
+
+      const parent = context.parent;
+      const isComponentUse =
+        (parent?.kind === "component" || parent?.kind === "await-child") &&
+        context.parentKey === "reference" &&
+        parent.reference === record;
+      const isDefaultExportUse =
+        parent?.kind === "expression" &&
+        context.parentKey === "expression" &&
+        context.grandparent?.kind === "export" &&
+        context.grandparentKey === "declaration" &&
+        context.grandparent.exportKind === "default";
+      const uses = references.get(record.referenceId) ?? {
+        componentUse: false,
+        defaultExportUse: false,
+        otherUse: false,
+      };
+
+      uses.componentUse ||= isComponentUse;
+      uses.defaultExportUse ||= isDefaultExportUse;
+      uses.otherUse ||= !isComponentUse && !isDefaultExportUse;
+      references.set(record.referenceId, uses);
+    },
+    emptyContext,
+  );
+
+  const componentBindings = new Set<string>();
+
+  walkCanonicalValue(
+    module.body,
+    (record, _insideComponentProps, _insideCallback, context) => {
+      if (record.kind === "function" && typeof record.bindingId === "string") {
+        const uses = references.get(record.bindingId);
+        const isDefaultExportDeclaration =
+          context.parent?.kind === "export" &&
+          context.parentKey === "declaration" &&
+          context.parent.exportKind === "default";
+
+        if (
+          record.generator !== true &&
+          uses?.otherUse !== true &&
+          (record.component === true ||
+            record.props !== undefined ||
+            ((isDefaultExportDeclaration || uses?.componentUse === true) &&
+              typeof record.body === "object" &&
+              record.body !== null &&
+              (record.body as Record<string, unknown>).kind === "block" &&
+              isComponentBody(record.body as CanonicalStatementBlock)))
+        )
+          componentBindings.add(record.bindingId);
+      }
+
+      if (record.kind !== "variable" || record.declarationKind !== "const") return;
+
+      const declarations = record.declarations;
+
+      if (!Array.isArray(declarations)) return;
+
+      for (const raw of declarations) {
+        if (typeof raw !== "object" || raw === null) continue;
+
+        const declaration = raw as Record<string, unknown>;
+        const pattern = declaration.pattern;
+        const initializer = declaration.initializer;
+
+        if (
+          typeof pattern !== "object" ||
+          pattern === null ||
+          (pattern as Record<string, unknown>).kind !== "identifier" ||
+          typeof (pattern as Record<string, unknown>).bindingId !== "string" ||
+          typeof initializer !== "object" ||
+          initializer === null ||
+          isCanonicalChild(initializer as CanonicalChild)
+        )
+          continue;
+
+        const bindingId = (pattern as Record<string, unknown>).bindingId as string;
+        const factory = componentFactoryExpression(initializer as CanonicalExpression);
+        const uses = references.get(bindingId);
+
+        if (
+          factory &&
+          uses?.otherUse !== true &&
+          (factory.component === true ||
+            factory.props !== undefined ||
+            uses?.componentUse === true ||
+            uses?.defaultExportUse === true)
+        )
+          componentBindings.add(bindingId);
+      }
+    },
+    emptyContext,
+  );
+
+  return componentBindings;
+}
+
+function isResolvedComponentFunction(
+  record: Record<string, unknown>,
+  context: CanonicalWalkContext,
+): boolean {
+  if (record.kind === "function")
+    return typeof record.bindingId === "string" && context.componentBindings.has(record.bindingId);
+
+  if (
+    (record.kind === "arrow" || record.kind === "function-expression") &&
+    context.parentKey === "initializer" &&
+    context.parent
+  ) {
+    const pattern = context.parent.pattern;
+
+    const bindingId =
+      typeof pattern === "object" &&
+      pattern !== null &&
+      (pattern as Record<string, unknown>).kind === "identifier" &&
+      typeof (pattern as Record<string, unknown>).bindingId === "string" &&
+      ((pattern as Record<string, unknown>).bindingId as string);
+
+    if (typeof bindingId === "string") return context.componentBindings.has(bindingId);
+  }
+
+  const isDefaultExportExpression =
+    context.parent?.kind === "expression" &&
+    context.parentKey === "expression" &&
+    context.grandparent?.kind === "export" &&
+    context.grandparentKey === "declaration" &&
+    context.grandparent.exportKind === "default";
+
+  return (
+    isDefaultExportExpression &&
+    (record.component === true ||
+      record.props !== undefined ||
+      componentFactoryExpression(record as CanonicalExpression) !== undefined)
+  );
+}
+
+function walkCanonicalValue(
+  value: unknown,
+  visit: (
+    record: Record<string, unknown>,
+    insideComponentProps: boolean,
+    insideCallback: boolean,
+    context: CanonicalWalkContext,
+  ) => void,
+  context: CanonicalWalkContext,
+  seen = new WeakMap<object, Set<number>>(),
+): void {
+  if (Array.isArray(value)) {
+    for (const item of value) walkCanonicalValue(item, visit, context, seen);
+
+    return;
+  }
+
+  if (typeof value !== "object" || value === null) return;
+
+  const contextId =
+    Number(context.insideComponentProps) |
+    (Number(context.insideCallback) << 1) |
+    (Number(context.parentKey === "initializer") << 2) |
+    (Number(
+      (context.parent?.kind === "component" || context.parent?.kind === "await-child") &&
+        context.parentKey === "reference",
+    ) <<
+      3) |
+    (Number(
+      context.parent?.kind === "expression" &&
+        context.parentKey === "expression" &&
+        context.grandparent?.kind === "export" &&
+        context.grandparentKey === "declaration" &&
+        context.grandparent.exportKind === "default",
+    ) <<
+      4);
+  const contexts = seen.get(value) ?? new Set<number>();
+
+  if (contexts.has(contextId)) return;
+
+  contexts.add(contextId);
+  seen.set(value, contexts);
+
+  const record = value as Record<string, unknown>;
+
+  visit(record, context.insideComponentProps, context.insideCallback, context);
+  const callback =
+    context.insideCallback ||
+    ((record.kind === "function" ||
+      record.kind === "arrow" ||
+      record.kind === "function-expression") &&
+      !isResolvedComponentFunction(record, context));
+
+  for (const [key, child] of Object.entries(record))
+    walkCanonicalValue(
+      child,
+      visit,
+      {
+        insideComponentProps:
+          context.insideComponentProps || (record.kind === "component" && key === "props"),
+        insideCallback: callback,
+        componentBindings: context.componentBindings,
+        grandparent: context.parent,
+        grandparentKey: context.parentKey,
+        parent: record,
+        parentKey: key,
+      },
+      seen,
+    );
+}
+
+function validateProjectedTableChildPositions(
+  children: readonly CanonicalChild[],
+  diagnostics: CompilerDiagnostic[],
+  revalidatedSpans: Set<string>,
+  renderedChildBindings: ReadonlyMap<string, CanonicalChild>,
+): void {
+  const tableContext: NamespaceContext = { namespace: "html", tag: "table" };
+
+  for (const child of children) {
+    if (child.kind === "fragment") {
+      validateProjectedTableChildPositions(
+        child.children,
+        diagnostics,
+        revalidatedSpans,
+        renderedChildBindings,
+      );
+
+      continue;
+    }
+
+    if (child.kind === "conditional") {
+      if (child.consequent)
+        validateProjectedTableChildPositions(
+          [child.consequent],
+          diagnostics,
+          revalidatedSpans,
+          renderedChildBindings,
+        );
+
+      if (child.alternate)
+        validateProjectedTableChildPositions(
+          [child.alternate],
+          diagnostics,
+          revalidatedSpans,
+          renderedChildBindings,
+        );
+
+      continue;
+    }
+
+    if (child.kind === "list") {
+      validateProjectedTableChildPositions(
+        [child.body],
+        diagnostics,
+        revalidatedSpans,
+        renderedChildBindings,
+      );
+
+      continue;
+    }
+
+    if (child.kind === "element") {
+      if (child.namespace !== "html" || !isTableStructureTag(child.tag.toLowerCase())) continue;
+
+      revalidatedSpans.add(sourceSpanKey(child.span));
+      validateParserShape(
+        child.tag,
+        sourceSpanNode(child.span),
+        diagnostics,
+        child.children,
+        child.contentMode,
+        child.impliedTbodyRanges,
+        tableContext,
+        namespaceForTag(tableContext, child.tag),
+      );
+
+      continue;
+    }
+
+    if (child.kind !== "component") continue;
+
+    for (const prop of child.props) {
+      if (prop.kind !== "fallback") continue;
+
+      validateProjectedTableSequence(
+        [prop.child],
+        prop.span,
+        diagnostics,
+        revalidatedSpans,
+        renderedChildBindings,
+      );
+    }
+  }
+}
+
+function validateProjectedTableSequence(
+  children: readonly CanonicalChild[],
+  span: SourceSpan,
+  diagnostics: CompilerDiagnostic[],
+  revalidatedSpans: Set<string>,
+  renderedChildBindings: ReadonlyMap<string, CanonicalChild>,
+): void {
+  const resolvedChildren = children.map((child) =>
+    resolveSingleUseRenderedChild(child, renderedChildBindings),
+  );
+  const lowered = lowerStaticTableRows(resolvedChildren);
+
+  validateParserShape(
+    "table",
+    sourceSpanNode(span),
+    diagnostics,
+    lowered.children,
+    undefined,
+    lowered.impliedTbodyRanges,
+    { namespace: "html" },
+    { namespace: "html", tag: "table" },
+  );
+
+  validateProjectedTableChildPositions(
+    lowered.children,
+    diagnostics,
+    revalidatedSpans,
+    renderedChildBindings,
+  );
+}
+
+function validateLocalNativeTableProjections(
+  module: CanonicalModule,
+  componentParentNamespaces: ReadonlyMap<string, NamespaceContext>,
+): CanonicalModule {
+  const projections = localNativeTableChildrenProjections(module);
+
+  if (projections.size === 0) return module;
+
+  const callSiteContexts = new Map<
+    string,
+    { readonly componentBindingId: string; readonly isQualified: boolean }
+  >();
+  const walkContext: CanonicalWalkContext = {
+    insideComponentProps: false,
+    insideCallback: false,
+    componentBindings: resolvedRenderComponentBindings(module),
+  };
+
+  walkCanonicalValue(
+    module.body,
+    (record, insideComponentProps, insideCallback) => {
+      if (record.kind !== "component") return;
+
+      const reference = record.reference;
+
+      if (typeof reference !== "object" || reference === null) return;
+
+      const referenceRecord = reference as Record<string, unknown>;
+
+      if (
+        referenceRecord.kind !== "identifier" ||
+        typeof referenceRecord.referenceId !== "string" ||
+        !projections.has(referenceRecord.referenceId)
+      )
+        return;
+
+      const componentSpan = record.span;
+
+      if (
+        typeof componentSpan !== "object" ||
+        componentSpan === null ||
+        typeof (componentSpan as Record<string, unknown>).start !== "number" ||
+        typeof (componentSpan as Record<string, unknown>).end !== "number"
+      )
+        return;
+
+      const span = componentSpan as SourceSpan;
+      const parentNamespace = componentParentNamespaces.get(sourceSpanKey(span));
+
+      callSiteContexts.set(sourceSpanKey(span), {
+        componentBindingId: referenceRecord.referenceId,
+        isQualified:
+          !insideComponentProps &&
+          !insideCallback &&
+          parentNamespace?.tag !== undefined &&
+          isValidTableStructurePosition("table", parentNamespace),
+      });
+    },
+    walkContext,
+  );
+
+  const activeProjections = new Map<string, LocalNativeTableChildrenProjection>();
+
+  for (const [bindingId, projection] of projections) {
+    if (
+      projection.callSiteSpans.length > 0 &&
+      projection.callSiteSpans.every(
+        (span) => callSiteContexts.get(sourceSpanKey(span))?.isQualified === true,
+      )
+    )
+      activeProjections.set(bindingId, projection);
+  }
+
+  if (activeProjections.size === 0) return module;
+
+  const revalidatedSpans = new Set<string>();
+  const projectionDiagnostics: CompilerDiagnostic[] = [];
+  const renderedChildBindings = localSingleUseRenderedChildBindings(module);
+
+  for (const projection of activeProjections.values()) {
+    revalidatedSpans.add(sourceSpanKey(projection.table.span));
+    validateParserShape(
+      "table",
+      sourceSpanNode(projection.table.span),
+      projectionDiagnostics,
+      projection.table.children,
+      projection.table.contentMode,
+      projection.table.impliedTbodyRanges,
+      { namespace: "html" },
+      { namespace: "html", tag: "table" },
+      false,
+      projection.projectedChildrenSpan,
+    );
+  }
+
+  walkCanonicalValue(
+    module.body,
+    (record, insideComponentProps, insideCallback) => {
+      if (insideComponentProps || insideCallback) return;
+      if (record.kind !== "component") return;
+
+      const reference = record.reference;
+
+      if (typeof reference !== "object" || reference === null) return;
+
+      const referenceRecord = reference as Record<string, unknown>;
+
+      if (referenceRecord.kind !== "identifier" || typeof referenceRecord.referenceId !== "string")
+        return;
+
+      if (!activeProjections.has(referenceRecord.referenceId)) return;
+
+      const componentSpan = record.span;
+
+      if (
+        typeof componentSpan !== "object" ||
+        componentSpan === null ||
+        typeof (componentSpan as Record<string, unknown>).start !== "number" ||
+        typeof (componentSpan as Record<string, unknown>).end !== "number"
+      )
+        return;
+
+      const sourceSpan = componentSpan as SourceSpan;
+      const parentNamespace = componentParentNamespaces.get(sourceSpanKey(sourceSpan));
+
+      if (!parentNamespace || !isValidTableStructurePosition("table", parentNamespace)) {
+        projectionDiagnostics.push({
+          code: "HES-HTML-CONTEXT",
+          severity: "error",
+          message:
+            "<table> is rejected because HTML parser insertion rules are not modeled by this direct-DOM profile.",
+          span: sourceSpan,
+        });
+
+        return;
+      }
+
+      if (!Array.isArray(record.props)) return;
+
+      const childrenProp = record.props.find(
+        (prop) =>
+          typeof prop === "object" &&
+          prop !== null &&
+          (prop as Record<string, unknown>).kind === "children",
+      ) as Extract<CanonicalComponentProp, { kind: "children" }> | undefined;
+
+      if (childrenProp)
+        validateProjectedTableSequence(
+          childrenProp.children,
+          childrenProp.span,
+          projectionDiagnostics,
+          revalidatedSpans,
+          renderedChildBindings,
+        );
+    },
+    walkContext,
+  );
+
+  return {
+    ...module,
+    diagnostics: [
+      ...module.diagnostics.filter(
+        (item) =>
+          item.code !== "HES-HTML-CONTEXT" ||
+          !item.span ||
+          !revalidatedSpans.has(sourceSpanKey(item.span)),
+      ),
+      ...projectionDiagnostics,
+    ],
   };
 }
 
@@ -888,9 +1496,22 @@ function assignChild(child: CanonicalChild, path: string): CanonicalChild {
   }
 }
 
+function isAsyncBoundaryCandidate(name: string, markers: MarkerImports): boolean {
+  // This spelling prefilter retains parse data; the final classifier uses resolved import IDs.
+  if (markers.asyncBoundaryNames.has(name)) return true;
+
+  for (const namespace of markers.asyncBoundaryNamespaces) {
+    if (name === `${namespace}.AsyncBoundary`) return true;
+  }
+
+  return false;
+}
+
 function markerImports(program: Program): MarkerImports {
   const unsafeFunctions = new Set<string>();
   const clientNamespaces = new Set<string>();
+  const asyncBoundaryNames = new Set<string>();
+  const asyncBoundaryNamespaces = new Set<string>();
 
   for (const raw of list((program as unknown as AstNode).body)) {
     const item = node(raw);
@@ -920,10 +1541,130 @@ function markerImports(program: Program): MarkerImports {
         clientNamespaces.add(local);
 
       if (imported === "unsafeHTML") unsafeFunctions.add(local);
+
+      if (source === "hesperia" && imported === "AsyncBoundary") asyncBoundaryNames.add(local);
+
+      if (source === "hesperia" && specifier?.type === "ImportNamespaceSpecifier")
+        asyncBoundaryNamespaces.add(local);
     }
   }
 
-  return { unsafeFunctions, clientNamespaces, documentShell: false };
+  return {
+    unsafeFunctions,
+    clientNamespaces,
+    asyncBoundaryNames,
+    asyncBoundaryNamespaces,
+    pendingAsyncBoundaryFallbacks: new WeakMap(),
+    pendingAsyncBoundaryDiagnostics: new WeakMap(),
+    componentParentNamespaces: new Map(),
+    documentShell: false,
+  };
+}
+
+function finalizeAsyncBoundaryComponents(
+  module: CanonicalModule,
+  markers: MarkerImports,
+): CanonicalModule {
+  const bindings = collectAsyncBoundaryBindings(module);
+  const diagnostics: CompilerDiagnostic[] = [];
+  const removedDiagnostics = new Set<CompilerDiagnostic>();
+
+  const visit = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(visit);
+
+    if (typeof value !== "object" || value === null) return value;
+
+    const record = value as Record<string, unknown>;
+
+    if (
+      record.kind === "component" &&
+      Array.isArray(record.props) &&
+      typeof record.reference === "object" &&
+      record.reference !== null &&
+      typeof record.span === "object" &&
+      record.span !== null
+    ) {
+      const intrinsic = isAsyncBoundaryReference(record.reference, bindings);
+      const props: CanonicalComponentProp[] = [];
+
+      for (const rawProp of record.props) {
+        if (typeof rawProp !== "object" || rawProp === null) continue;
+
+        const prop = rawProp as Record<string, unknown>;
+        const propSpan = prop.span;
+        const pending =
+          typeof propSpan === "object" && propSpan !== null
+            ? markers.pendingAsyncBoundaryFallbacks.get(propSpan as SourceSpan)
+            : undefined;
+
+        if (!pending) {
+          props.push(visit(rawProp) as CanonicalComponentProp);
+
+          continue;
+        }
+
+        if (intrinsic) {
+          if (prop.kind === "fallback") {
+            diagnostics.push(...pending.candidateDiagnostics);
+
+            props.push(visit(rawProp) as CanonicalComponentProp);
+          } else if (!pending.hasCandidateChild) {
+            diagnostics.push(...pending.candidateDiagnostics);
+          }
+
+          continue;
+        }
+
+        if (prop.kind === "rendered") {
+          diagnostics.push(
+            renderedPropDiagnostic(
+              rawProp as Extract<CanonicalComponentProp, { kind: "rendered" }>,
+            ),
+          );
+          props.push(visit(rawProp) as CanonicalComponentProp);
+        } else if (prop.kind === "value" && !pending.hasCandidateChild) {
+          diagnostics.push(...pending.ordinaryDiagnostics);
+
+          if (pending.hasOrdinaryExpression) props.push(visit(rawProp) as CanonicalComponentProp);
+        }
+      }
+
+      const componentSpan = record.span as SourceSpan;
+      const pendingDiagnostic = markers.pendingAsyncBoundaryDiagnostics.get(componentSpan);
+
+      if (intrinsic && !props.some((prop) => prop.kind === "fallback") && !pendingDiagnostic) {
+        diagnostics.push({
+          code: "HES-ASYNC-BOUNDARY",
+          severity: "error",
+          message: "AsyncBoundary requires a JSX fallback prop.",
+          span: componentSpan,
+        });
+      }
+
+      if (!intrinsic && pendingDiagnostic) removedDiagnostics.add(pendingDiagnostic);
+
+      return {
+        ...record,
+        reference: visit(record.reference),
+        props,
+      };
+    }
+
+    const mapped: Record<string, unknown> = {};
+
+    for (const [key, nested] of Object.entries(record)) mapped[key] = visit(nested);
+
+    return mapped;
+  };
+
+  return {
+    ...module,
+    body: visit(module.body) as readonly CanonicalStatement[],
+    diagnostics: [
+      ...module.diagnostics.filter((item) => !removedDiagnostics.has(item)),
+      ...diagnostics,
+    ],
+  };
 }
 
 function diagnostic(
@@ -942,10 +1683,10 @@ function statement(
 ): CanonicalStatement | null {
   if (!input) return null;
 
-  if (markers.capabilityKeys && input.type === "EmptyStatement")
-    return { kind: "block", body: [], span: span(input) };
-
   switch (input.type) {
+    case "EmptyStatement":
+      return { kind: "block", body: [], span: span(input) };
+
     case "ImportDeclaration": {
       const source = node(input.source);
       const sourceText = source && stringValue(source.value);
@@ -1663,7 +2404,7 @@ function classElements(
         return null;
       }
 
-      // Capability analysis visits each parameter and yield without printing the method.
+      // Capability analysis walks the parameters and every yield operand without printing the method.
       if (value.generator === true && !markers.capabilityKeys) {
         diagnostic(
           diagnostics,
@@ -3034,10 +3775,10 @@ function jsxElement(
     return null;
   }
 
-  const nameNode = node(opening.name);
-  const name = jsxName(nameNode);
+  const openingName = node(opening.name);
+  const name = jsxName(openingName);
 
-  if (!name) {
+  if (!name || !openingName) {
     diagnostic(diagnostics, "HES-JSX-NAME", "JSX element name is not supported.", input);
 
     return null;
@@ -3077,9 +3818,13 @@ function jsxElement(
     if (!(/^[A-Z]/.test(name) || name.includes(".")) && attrName === "key") continue;
 
     const value = node(attr.value);
+    const isAsyncFallback =
+      isAsyncBoundaryCandidate(name, markers) &&
+      attrName === "fallback" &&
+      value?.type === "JSXExpressionContainer";
     const componentTag = /^[A-Z]/.test(name) || name.includes(".");
     const incoming =
-      value?.type === "JSXExpressionContainer"
+      value?.type === "JSXExpressionContainer" && !isAsyncFallback
         ? componentTag
           ? expressionOrChild(node(value.expression), diagnostics, markers, parentNamespace)
           : expressionOf(node(value.expression), diagnostics, markers)
@@ -3088,6 +3833,49 @@ function jsxElement(
     const expression = incoming !== null && !isCanonicalChild(incoming) ? incoming : null;
 
     if (componentTag) {
+      if (isAsyncFallback && value?.type === "JSXExpressionContainer") {
+        const fallbackDiagnostics: CompilerDiagnostic[] = [];
+        const ordinaryDiagnostics: CompilerDiagnostic[] = [];
+        const fallback = expressionOrChild(
+          node(value.expression),
+          fallbackDiagnostics,
+          markers,
+          parentNamespace,
+        );
+        const ordinaryExpression = expressionOf(
+          node(value.expression),
+          ordinaryDiagnostics,
+          markers,
+        );
+        const fallbackSpan = span(attr);
+
+        markers.pendingAsyncBoundaryFallbacks.set(fallbackSpan, {
+          candidateDiagnostics: fallbackDiagnostics,
+          ordinaryDiagnostics,
+          hasCandidateChild: fallback !== null && isCanonicalChild(fallback),
+          hasOrdinaryExpression: ordinaryExpression !== null,
+        });
+
+        // Preserve both interpretations in source order until resolved bindings select one.
+        if (fallback !== null && isCanonicalChild(fallback)) {
+          props.push({ kind: "fallback", child: fallback, span: fallbackSpan });
+          props.push({ kind: "rendered", name: attrName, child: fallback, span: fallbackSpan });
+        }
+
+        props.push({
+          kind: "value",
+          name: attrName,
+          expression: ordinaryExpression ?? { kind: "undefined", span: fallbackSpan },
+          lazy:
+            ordinaryExpression !== null &&
+            !isLiteral(ordinaryExpression) &&
+            ordinaryExpression.kind !== "arrow",
+          span: fallbackSpan,
+        });
+
+        continue;
+      }
+
       if (value === null || value === undefined)
         props.push({
           kind: "value",
@@ -3109,9 +3897,17 @@ function jsxElement(
           lazy: false,
           span: span(attr),
         });
-      else if (rendered)
-        props.push({ kind: "rendered", name: attrName, child: rendered, span: span(attr) });
-      else if (expression)
+      else if (rendered) {
+        const prop = {
+          kind: "rendered" as const,
+          name: attrName,
+          child: rendered,
+          span: span(attr),
+        };
+
+        props.push(prop);
+        diagnostics.push(renderedPropDiagnostic(prop));
+      } else if (expression)
         props.push({
           kind: "value",
           name: attrName,
@@ -3180,38 +3976,90 @@ function jsxElement(
   const elementContext =
     typeof encoding === "string" ? { ...namespaceContext, encoding } : namespaceContext;
   const elementChildrenNamespace = childNamespace(elementContext);
-  const children = jsxChildren(
+
+  // HTML starts a template containing literal rows in table-body mode.
+  // A different sibling can change the insertion mode before a later row.
+  const templateRows =
+    name === "template" &&
+    elementContext.namespace === "html" &&
+    list(input.children).every((raw) => {
+      const child = node(raw);
+
+      if (child?.type === "JSXText")
+        return typeof child.value === "string" && isHtmlWhitespace(child.value);
+
+      if (child?.type !== "JSXElement") return false;
+      const opening = node(child.openingElement);
+
+      return jsxName(node(opening?.name)) === "tr";
+    });
+
+  const authoredChildren = jsxChildren(
     input,
     diagnostics,
     markers,
-    /^[A-Z]/.test(name) || name.includes(".") ? parentNamespace : elementChildrenNamespace,
+    /^[A-Z]/.test(name) || name.includes(".")
+      ? parentNamespace
+      : templateRows
+        ? { ...elementChildrenNamespace, templateRows: true }
+        : elementChildrenNamespace,
   );
+  const tableLowering =
+    !/^[A-Z]/.test(name) &&
+    !name.includes(".") &&
+    elementContext.namespace === "html" &&
+    name.toLowerCase() === "table"
+      ? lowerStaticTableRows(authoredChildren)
+      : undefined;
+  const children = tableLowering?.children ?? authoredChildren;
+  const impliedTbodyRanges = tableLowering?.impliedTbodyRanges;
 
   if (/^[A-Z]/.test(name) || name.includes(".")) {
+    const componentSpan = span(input);
+
+    if (
+      isAsyncBoundaryCandidate(name, markers) &&
+      !props.some((prop) => prop.kind === "fallback")
+    ) {
+      const pendingDiagnostic: CompilerDiagnostic = {
+        code: "HES-ASYNC-BOUNDARY",
+        severity: "error",
+        message: "AsyncBoundary requires a JSX fallback prop.",
+        span: componentSpan,
+      };
+
+      markers.pendingAsyncBoundaryDiagnostics.set(componentSpan, pendingDiagnostic);
+      diagnostics.push(pendingDiagnostic);
+    }
+
     if (children.length) props.push({ kind: "children", children, span: span(input) });
+
+    markers.componentParentNamespaces.set(sourceSpanKey(componentSpan), parentNamespace);
 
     return {
       kind: "component",
       occurrence: "",
-      reference: jsxReference(name, nameNode ?? input),
+      reference: jsxReference(openingName),
       props,
-      span: span(input),
+      span: componentSpan,
     };
   }
 
-  const scalarText =
-    elementContext.namespace === "html" &&
-    name.toLowerCase() === "textarea" &&
-    children.every(isScalarTextChild);
+  const contentMode = isScalarTextElement(name.toLowerCase(), elementContext, attributes, children)
+    ? "scalar-text"
+    : undefined;
 
   if (!markers.terminalCli)
     validateParserShape(
       name,
       input,
       diagnostics,
+      children,
+      contentMode,
+      impliedTbodyRanges,
+      parentNamespace,
       elementContext,
       markers.documentShell,
-      scalarText,
     );
 
   if (!markers.terminalCli && ["iframe", "embed", "object"].includes(name.toLowerCase()))
@@ -3227,13 +4075,25 @@ function jsxElement(
     occurrence: "",
     tag: name,
     namespace: elementContext.namespace,
-    ...(scalarText ? { contentMode: "scalar" as const } : {}),
+    ...(contentMode ? { contentMode } : {}),
+    ...(impliedTbodyRanges?.length ? { impliedTbodyRanges } : {}),
     attributes,
     children,
     span: span(input),
   };
 
   return element;
+}
+
+function renderedPropDiagnostic(
+  prop: Extract<CanonicalComponentProp, { kind: "rendered" }>,
+): CompilerDiagnostic {
+  return {
+    code: "HES-EXPRESSION",
+    severity: "error",
+    message: "A JSX-valued component prop requires a checked ordinary Component.Props contract.",
+    span: prop.span,
+  };
 }
 
 function annotationChildHasUnknownNamespace(raw: unknown): boolean {
@@ -3266,7 +4126,8 @@ function jsxChildren(
     }
 
     if (child.type === "JSXText") {
-      const value = typeof child.value === "string" ? cleanJsxText(child.value) : "";
+      const rawText = typeof child.value === "string" ? child.value : "";
+      const value = cleanJsxText(rawText);
 
       return value ? [{ kind: "text", occurrence: "", value, span: span(child) }] : [];
     }
@@ -3294,34 +4155,55 @@ function jsxChildren(
   });
 }
 
-function isScalarTextChild(child: CanonicalChild): boolean {
-  if (child.kind === "text" || child.kind === "dynamic-child") return true;
-
-  return child.kind === "fragment" && child.children.every(isScalarTextChild);
-}
-
 function validateParserShape(
   name: string,
   input: AstNode,
   diagnostics: CompilerDiagnostic[],
-  context: NamespaceContext,
+  children: readonly CanonicalChild[],
+  contentMode: CanonicalElement["contentMode"],
+  impliedTbodyRanges: CanonicalElement["impliedTbodyRanges"],
+  parentNamespace: NamespaceContext,
+  namespace: NamespaceContext,
   documentShell = false,
-  scalarText = false,
+  projectedChildrenSpan?: SourceSpan,
 ): void {
+  const normalized = name.toLowerCase();
+
+  if (isTableStructureTag(normalized)) {
+    if (namespace.namespace !== "html") return;
+
+    if (
+      !isValidTableStructurePosition(normalized, parentNamespace) ||
+      !isValidTableStructureChildren(
+        normalized,
+        children,
+        impliedTbodyRanges,
+        projectedChildrenSpan,
+      )
+    )
+      diagnostic(
+        diagnostics,
+        "HES-HTML-CONTEXT",
+        `<${name}> is rejected because HTML parser insertion rules are not modeled by this direct-DOM profile.`,
+        input,
+      );
+
+    return;
+  }
+
   // parse5 is used only as a browser-tree oracle during lowering. The emitted
   // program still creates native nodes directly and never embeds this string.
   const fragment = parseFragment(`<${name}></${name}>`);
-  const normalized = name.toLowerCase();
   const shellIntrinsic =
-    context.namespace === "html" &&
-    ["html", "head", "body", "meta", "title", "link"].includes(normalized);
-  const svgTitle = context.namespace === "svg" && normalized === "title";
-  const paragraphSafe = normalized !== "p" || parserShapeMatches(name, input);
+    namespace.namespace === "html" &&
+    new Set(["html", "head", "body", "meta", "title", "link"]).has(normalized);
+  const paragraphSafe =
+    namespace.namespace !== "html" || normalized !== "p" || parserShapeMatches(name, input);
 
   if (
     (!documentShell || !shellIntrinsic) &&
     ((!parserVoidElements.has(normalized) && fragment.childNodes.length !== 1) ||
-      (!scalarText && !svgTitle && parserSensitive(name)) ||
+      parserSensitive(name, namespace, contentMode) ||
       !paragraphSafe)
   ) {
     diagnostic(
@@ -3570,25 +4452,31 @@ function validateDocumentShell(module: CanonicalModule): CanonicalModule {
   if (heads.length === 1) validateDocumentHead(heads[0]!, add);
 
   for (const [element, parent] of parents) {
-    if (element.namespace !== "html") continue;
-
     const tag = element.tag.toLowerCase();
 
-    if (tag === "html" && element !== root)
+    if (element.namespace === "html" && tag === "html" && element !== root)
       add(
         "HES-DOCUMENT-SHELL",
         "Nested or duplicate <html> elements are not allowed in document-shell mode.",
         element.span,
       );
 
-    if ((tag === "head" || tag === "body") && !directChildren.includes(element))
+    if (
+      element.namespace === "html" &&
+      (tag === "head" || tag === "body") &&
+      !directChildren.includes(element)
+    )
       add(
         "HES-DOCUMENT-SHELL",
         `<${tag}> must be a direct child of the root <html> element.`,
         element.span,
       );
 
-    if (["meta", "title", "link"].includes(tag) && parent !== heads[0])
+    if (
+      element.namespace === "html" &&
+      ["meta", "title", "link"].includes(tag) &&
+      parent !== heads[0]
+    )
       add(
         "HES-DOCUMENT-SHELL",
         `<${tag}> is only allowed as a direct child of <head>.`,
@@ -3640,7 +4528,7 @@ function validateDocumentHead(
     if (!isElement(child)) {
       add(
         "HES-DOCUMENT-SHELL",
-        "The document <head> may contain only <meta>, <title>, and <link> elements.",
+        "The document <head> may contain only <meta>, <title>, <link>, <style>, and inert JSON script elements.",
         child.span,
       );
 
@@ -3649,10 +4537,14 @@ function validateDocumentHead(
 
     const tag = child.tag.toLowerCase();
 
-    if (child.namespace !== "html" || !["meta", "title", "link"].includes(tag))
+    if (
+      child.namespace !== "html" ||
+      (!["meta", "title", "link", "style"].includes(tag) &&
+        !(tag === "script" && isInertJsonScript(child.attributes)))
+    )
       add(
         "HES-DOCUMENT-SHELL",
-        `Unsupported <${child.tag}> in document <head>; use <meta>, <title>, or <link>.`,
+        `Unsupported <${child.tag}> in document <head>; use <meta>, <title>, <link>, <style>, or an inert JSON script.`,
         child.span,
       );
 
@@ -3663,16 +4555,8 @@ function validateDocumentHead(
         child.span,
       );
 
-    if (
-      child.namespace === "html" &&
-      tag === "title" &&
-      child.children.some((nested) => nested.kind !== "text" && nested.kind !== "dynamic-child")
-    )
-      add(
-        "HES-DOCUMENT-SHELL",
-        "Document <title> content must be text or a scalar dynamic expression.",
-        child.span,
-      );
+    if (child.namespace === "html" && tag === "title" && child.contentMode !== "scalar-text")
+      add("HES-DOCUMENT-SHELL", "Document <title> content must be scalar text.", child.span);
   }
 }
 
@@ -3697,21 +4581,33 @@ function withShellDiagnostics(
     : module;
 }
 
-function jsxReference(name: string, input: AstNode): CanonicalExpression {
-  const parts = name.split(".");
-  let result: CanonicalExpression = { kind: "identifier", name: parts[0]!, span: span(input) };
+function jsxReference(input: AstNode): CanonicalExpression {
+  if (input.type === "JSXIdentifier" && typeof input.name === "string")
+    return { kind: "identifier", name: input.name, span: span(input) };
 
-  for (const property of parts.slice(1))
-    result = {
-      kind: "member",
-      object: result,
-      property: { kind: "identifier", name: property, span: span(input) },
-      computed: false,
-      optional: false,
-      span: span(input),
-    };
+  if (input.type === "JSXMemberExpression") {
+    const object = node(input.object);
+    const property = node(input.property);
 
-  return result;
+    if (object && property) {
+      const resolvedObject = jsxReference(object);
+      const resolvedProperty = jsxReference(property);
+
+      if (resolvedProperty.kind !== "identifier")
+        throw new TypeError("A JSX member name has a non-identifier property.");
+
+      return {
+        kind: "member",
+        object: resolvedObject,
+        property: resolvedProperty,
+        computed: false,
+        optional: false,
+        span: span(input),
+      };
+    }
+  }
+
+  throw new TypeError("A validated JSX component name has no canonical reference.");
 }
 
 function jsxName(input: AstNode | null): string | null {
@@ -3777,16 +4673,345 @@ function propertyName(name: string): boolean {
   ]).has(name);
 }
 
-function parserSensitive(name: string): boolean {
+function parserSensitive(
+  name: string,
+  namespace: NamespaceContext,
+  contentMode: CanonicalElement["contentMode"],
+): boolean {
+  const normalized = name.toLowerCase();
+
+  if (normalized === "title" && namespace.namespace !== "html") return false;
+
+  if (normalized === "template" && namespace.namespace === "html") return false;
+
+  if (contentMode === "scalar-text") return false;
+
+  return new Set(["template", "textarea", "title", "script", "style"]).has(normalized);
+}
+
+function isTableStructureTag(name: string): boolean {
   return new Set([
     "table",
+    "caption",
+    "colgroup",
+    "thead",
+    "tbody",
+    "tfoot",
     "tr",
     "td",
     "th",
-    "template",
-    "textarea",
-    "title",
-    "script",
-    "style",
-  ]).has(name.toLowerCase());
+    "col",
+  ]).has(name);
+}
+
+function isValidTableStructurePosition(name: string, parent: NamespaceContext): boolean {
+  if (parent.namespace !== "html" && parent.integration === undefined) return false;
+
+  const parentTag = parent.tag?.toLowerCase();
+
+  // The caller owns validation when a component output enters an opaque table position.
+  if (parentTag === undefined) return true;
+
+  if (name === "table") {
+    const invalidParents = new Set([
+      "head",
+      "html",
+      "select",
+      "option",
+      "optgroup",
+      "table",
+      "thead",
+      "tbody",
+      "tfoot",
+      "tr",
+      "caption",
+      "colgroup",
+    ]);
+
+    return !invalidParents.has(parentTag ?? "");
+  }
+
+  if (["caption", "colgroup", "thead", "tbody", "tfoot"].includes(name))
+    return parentTag === "table";
+
+  if (name === "tr")
+    return (
+      (parentTag === "template" && parent.namespace === "html" && parent.templateRows === true) ||
+      new Set(["table", "thead", "tbody", "tfoot"]).has(parentTag ?? "")
+    );
+
+  if (name === "td" || name === "th") return parentTag === "tr";
+
+  return name === "col" && parentTag === "colgroup";
+}
+
+function isHtmlWhitespace(value: string): boolean {
+  return /^[\t\n\f\r ]*$/.test(value);
+}
+
+function isTableOpaqueOutput(child: CanonicalChild): boolean {
+  return child.kind === "component" || child.kind === "await-child";
+}
+
+function isTableAuxiliaryElement(child: CanonicalChild): boolean {
+  if (child.kind !== "element" || child.namespace !== "html") return false;
+  const name = child.tag.toLowerCase();
+
+  if (name === "template") return true;
+  if (name === "style") return child.contentMode === "scalar-text";
+  return (
+    name === "script" && child.contentMode === "scalar-text" && isInertJsonScript(child.attributes)
+  );
+}
+
+function isTableRowPositionOutput(
+  child: CanonicalChild,
+  projectedChildrenSpan?: SourceSpan,
+): boolean {
+  if (
+    child.kind === "dynamic-child" &&
+    projectedChildrenSpan !== undefined &&
+    sourceSpanKey(child.span) === sourceSpanKey(projectedChildrenSpan)
+  )
+    return true;
+
+  if (child.kind === "text") return isHtmlWhitespace(child.value);
+  if (isTableAuxiliaryElement(child) || isTableOpaqueOutput(child)) return true;
+
+  if (child.kind === "element")
+    return child.namespace === "html" && child.tag.toLowerCase() === "tr";
+
+  if (child.kind === "fragment")
+    return child.children.every(
+      (item) =>
+        isHtmlWhitespaceChild(item) || isTableRowPositionOutput(item, projectedChildrenSpan),
+    );
+
+  if (child.kind === "conditional")
+    return (
+      (child.consequent === null ||
+        isTableRowPositionOutput(child.consequent, projectedChildrenSpan)) &&
+      (child.alternate === null || isTableRowPositionOutput(child.alternate, projectedChildrenSpan))
+    );
+
+  if (child.kind === "list") return isTableRowPositionOutput(child.body, projectedChildrenSpan);
+  return false;
+}
+
+function isTableColumnOutput(child: CanonicalChild): boolean {
+  if (isTableAuxiliaryElement(child)) return true;
+  if (child.kind === "text") return isHtmlWhitespace(child.value);
+  if (isTableOpaqueOutput(child)) return true;
+
+  if (child.kind === "element")
+    return child.namespace === "html" && child.tag.toLowerCase() === "col";
+
+  if (child.kind === "fragment")
+    return child.children.every((item) => isHtmlWhitespaceChild(item) || isTableColumnOutput(item));
+
+  return false;
+}
+
+function isTableCellOutput(child: CanonicalChild): boolean {
+  if (isTableAuxiliaryElement(child)) return true;
+  if (child.kind === "text") return isHtmlWhitespace(child.value);
+  if (isTableOpaqueOutput(child)) return true;
+
+  if (child.kind === "element")
+    return child.namespace === "html" && new Set(["td", "th"]).has(child.tag.toLowerCase());
+
+  return false;
+}
+
+function isValidTableStructureChildren(
+  name: string,
+  children: readonly CanonicalChild[],
+  impliedTbodyRanges: CanonicalElement["impliedTbodyRanges"],
+  projectedChildrenSpan?: SourceSpan,
+): boolean {
+  const isWhitespace = (child: CanonicalChild): boolean =>
+    child.kind === "text" && isHtmlWhitespace(child.value);
+
+  if (name === "td" || name === "th" || name === "caption") return true;
+
+  if (name === "col") return children.length === 0;
+
+  if (name === "table") {
+    const ranges = impliedTbodyRanges ?? [];
+    const expectedRanges = staticTableRowRanges(children);
+
+    if (
+      ranges.length !== expectedRanges.length ||
+      ranges.some(
+        (range, index) =>
+          range.start !== expectedRanges[index]?.start || range.end !== expectedRanges[index]?.end,
+      )
+    )
+      return false;
+
+    let phase = 0;
+    let hasCaption = false;
+    let hasHead = false;
+    let hasFoot = false;
+    let rangeIndex = 0;
+
+    for (let index = 0; index < children.length;) {
+      const range = ranges[rangeIndex];
+
+      if (range?.start === index) {
+        if (phase > 3) return false;
+
+        phase = 3;
+        rangeIndex++;
+        index = range.end;
+
+        continue;
+      }
+
+      const child = children[index]!;
+
+      if (isWhitespace(child)) {
+        index++;
+
+        continue;
+      }
+
+      if (isTableAuxiliaryElement(child)) {
+        index++;
+
+        continue;
+      }
+
+      if (isTableRowPositionOutput(child, projectedChildrenSpan)) {
+        if (phase > 3) return false;
+
+        phase = 3;
+        index++;
+
+        continue;
+      }
+
+      if (child.kind !== "element" || child.namespace !== "html") return false;
+
+      const tag = child.tag.toLowerCase();
+
+      if (tag === "caption") {
+        if (phase > 0 || hasCaption) return false;
+
+        hasCaption = true;
+        phase = 1;
+      } else if (tag === "colgroup") {
+        if (phase > 1) return false;
+
+        phase = 1;
+      } else if (tag === "thead") {
+        if (phase > 2 || hasHead) return false;
+
+        hasHead = true;
+        phase = 2;
+      } else if (tag === "tbody") {
+        if (phase > 3) return false;
+
+        phase = 3;
+      } else if (tag === "tfoot") {
+        if (phase > 3 || hasFoot) return false;
+
+        hasFoot = true;
+        phase = 4;
+      } else return false;
+
+      index++;
+    }
+
+    return rangeIndex === ranges.length;
+  }
+
+  if (name === "colgroup") return children.every(isTableColumnOutput);
+
+  if (name === "tr") return children.every(isTableCellOutput);
+
+  return children.every(
+    (child) => isWhitespace(child) || isTableRowPositionOutput(child, projectedChildrenSpan),
+  );
+}
+
+function flattenTableFragments(children: readonly CanonicalChild[]): CanonicalChild[] {
+  return children.flatMap((child) =>
+    child.kind === "fragment" ? flattenTableFragments(child.children) : [child],
+  );
+}
+
+function staticTableRowRanges(
+  children: readonly CanonicalChild[],
+): readonly { readonly start: number; readonly end: number }[] {
+  const ranges: { start: number; end: number }[] = [];
+  let runStart: number | undefined;
+
+  const flush = (end: number): void => {
+    if (runStart === undefined) return;
+
+    ranges.push({ start: runStart, end });
+    runStart = undefined;
+  };
+
+  // HTML parsing keeps leading table whitespace at table level and row-run whitespace inside tbody.
+  for (let index = 0; index < children.length; index++) {
+    const child = children[index]!;
+    const isRow =
+      child.kind === "element" && child.namespace === "html" && child.tag.toLowerCase() === "tr";
+
+    if (isRow) {
+      runStart ??= index;
+    } else if (runStart !== undefined && isHtmlWhitespaceChild(child)) {
+      continue;
+    } else flush(index);
+  }
+
+  flush(children.length);
+  return ranges;
+}
+
+function isHtmlWhitespaceChild(child: CanonicalChild): boolean {
+  return child.kind === "text" && isHtmlWhitespace(child.value);
+}
+
+function lowerStaticTableRows(children: readonly CanonicalChild[]): {
+  readonly children: readonly CanonicalChild[];
+  readonly impliedTbodyRanges: readonly { readonly start: number; readonly end: number }[];
+} {
+  const flattened = flattenTableFragments(children);
+
+  return { children: flattened, impliedTbodyRanges: staticTableRowRanges(flattened) };
+}
+
+function isScalarTextElement(
+  name: string,
+  namespace: NamespaceContext,
+  attributes: readonly CanonicalAttribute[],
+  children: readonly CanonicalChild[],
+): boolean {
+  if (namespace.namespace !== "html" || !["title", "style", "script", "textarea"].includes(name))
+    return false;
+
+  if (name === "script" && !isInertJsonScript(attributes)) return false;
+
+  return children.every(isScalarContentChild);
+}
+
+function isInertJsonScript(attributes: readonly CanonicalAttribute[]): boolean {
+  const types = attributes.filter((attribute) => attribute.name.toLowerCase() === "type");
+  const type = types[0];
+
+  return (
+    types.length === 1 &&
+    type?.kind === "static" &&
+    typeof type.value === "string" &&
+    type.value.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "").toLowerCase() === "application/json"
+  );
+}
+
+function isScalarContentChild(child: CanonicalChild): boolean {
+  if (child.kind === "text" || child.kind === "dynamic-child") return true;
+
+  return child.kind === "fragment" && child.children.every(isScalarContentChild);
 }

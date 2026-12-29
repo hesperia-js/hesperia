@@ -1,4 +1,5 @@
-import type { Owner } from "../runtime/owner.ts";
+import { currentRenderOwner, type Owner } from "../runtime/owner.ts";
+import { retainPhysicalServerModuleImport } from "../runtime/retirement.ts";
 import { isObjectLike } from "../utils.ts";
 
 export type FrameworkAwaitKind = "task" | "query" | "render";
@@ -16,15 +17,20 @@ const registrations = new WeakMap<object, AwaitRegistration>();
 const freshQueries = new WeakMap<Owner, WeakSet<object>>();
 
 /**
- * Record compiler-generated dynamic import provenance without assigning an owner.
+ * Record compiler-generated import provenance and retain actual server import work.
  *
  * @typeParam T - The original native or lowered import Promise type.
  * @param value - The Promise returned by the generated dynamic import expression.
- * @returns The same Promise, without adding handlers or changing its settlement.
+ * @returns The same Promise, without changing its settlement. A current server render retains
+ * the original import independently of the awaiting Owner's cancellation.
  * Each awaiting component owns its continuation; disposing one does not cancel
  * the import or another component waiting for the same Promise.
  */
 export function registerModuleImport<T extends Promise<unknown>>(value: T): T {
+  const owner = currentRenderOwner();
+
+  if (owner) retainPhysicalServerModuleImport(owner, value);
+
   registrations.set(value, { kind: "import" });
 
   return value;

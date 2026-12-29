@@ -25,6 +25,9 @@ export interface HistoryTracker {
   /** Read the metadata and author state of the current physical entry. */
   read(url?: string, state?: unknown): HistoryEntry | undefined;
 
+  /** Commit deferred startup metadata after the initial route has validated and published. */
+  commitInitial(): HistoryEntry | undefined;
+
   /** Prepare metadata for a write without changing the browser history. */
   create(url: string, state: unknown, disposition: HistoryDisposition): HistoryEntry | undefined;
 
@@ -308,7 +311,10 @@ function installStateProjection(window: Window): () => unknown {
  * enumerated and unwrapped safely during tracker release. Native write patches
  * still end with their final tracker lease.
  */
-export function installHistoryTracking(window: Window): HistoryTracker {
+export function installHistoryTracking(
+  window: Window,
+  options: { readonly deferInitialWrite?: boolean } = {},
+): HistoryTracker {
   installStateProjection(window);
 
   let record = windows.get(window);
@@ -319,7 +325,8 @@ export function installHistoryTracking(window: Window): HistoryTracker {
     windows.set(window, record);
   }
 
-  const tracker = record.tracker ?? new SharedHistoryTracker(window, record);
+  const tracker =
+    record.tracker ?? new SharedHistoryTracker(window, record, options.deferInitialWrite);
 
   record.tracker = tracker;
   return tracker.lease();
@@ -353,11 +360,13 @@ class SharedHistoryTracker {
 
   #nextEntryId = 0;
 
+  #deferredInitial: HistoryEntry | undefined;
+
   readonly #nativeWriteObservers = new Set<
     (entry: HistoryEntry, disposition: "push" | "replace") => void
   >();
 
-  constructor(window: Window, record: WindowRecord) {
+  constructor(window: Window, record: WindowRecord, deferInitialWrite = false) {
     this.#window = window;
     this.#history = window.history;
     this.#record = record;
@@ -394,13 +403,14 @@ class SharedHistoryTracker {
         navigationState: undefined,
       };
 
-      // Stamp the physical entry before application startup. This preserves
-      // an arbitrary initial author state while giving later pushes a base.
-      Reflect.apply(this.#replaceState, this.#history, [
-        envelope(baseline, this.#window.location.origin, this.#window.location.href),
-        "",
-        this.#window.location.href,
-      ]);
+      if (deferInitialWrite) this.#deferredInitial = baseline;
+      else {
+        Reflect.apply(this.#replaceState, this.#history, [
+          envelope(baseline, this.#window.location.origin, this.#window.location.href),
+          "",
+          this.#window.location.href,
+        ]);
+      }
 
       this.#nextEntryId = 1;
     }
@@ -498,6 +508,7 @@ class SharedHistoryTracker {
 
     return {
       read: (url, state) => this.read(url, state),
+      commitInitial: () => this.commitInitial(),
       create: (url, state, disposition) => this.create(url, state, disposition),
       apply: (entry, disposition, navigationState) =>
         this.apply(entry, disposition, navigationState),
@@ -516,6 +527,20 @@ class SharedHistoryTracker {
 
   read(url = this.#window.location.href, state = this.#getNativeState()): HistoryEntry | undefined {
     return this.#read(url, state);
+  }
+
+  commitInitial(): HistoryEntry | undefined {
+    const current = this.#read();
+
+    if (!this.#deferredInitial) return current;
+
+    if (!current || current.url !== this.#window.location.href)
+      throw new RenderFault(
+        "route-adoption-history",
+        "The deferred physical entry changed before activation",
+      );
+
+    return this.apply(current, "replace");
   }
 
   observeNativeWrites(
@@ -658,7 +683,14 @@ class SharedHistoryTracker {
     url = this.#window.location.href,
     physicalState = this.#getNativeState(),
   ): HistoryEntry | undefined {
-    return readEnvelope(physicalState, url, this.#window.location.origin);
+    const actual = readEnvelope(physicalState, url, this.#window.location.origin);
+
+    if (actual) return actual;
+
+    if (this.#deferredInitial?.url === url && url === this.#window.location.href)
+      return { ...this.#deferredInitial, state: physicalState };
+
+    return undefined;
   }
 
   #candidate(
@@ -690,6 +722,8 @@ class SharedHistoryTracker {
     let actual = readEnvelope(physical, currentUrl, this.#window.location.origin, false);
 
     if (!actual) return;
+
+    this.#deferredInitial = undefined;
 
     if (
       isNonNullObject(physical) &&

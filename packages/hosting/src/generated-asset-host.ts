@@ -1,3 +1,11 @@
+import {
+  BROWSER_MODULE_PRELOADS_ASSET,
+  readBrowserModulePreloads,
+} from "./browser-module-preloads.ts";
+import {
+  BROWSER_STATIC_ROUTING_ASSET,
+  readVerifiedBrowserStaticRouting,
+} from "./static-routing.ts";
 import type { ResolvedGeneratedAssets } from "hesperia/runtime";
 import {
   captureInput,
@@ -10,18 +18,10 @@ import {
   validateTargetedDeploymentCapturedBuild,
 } from "./captured-build.ts";
 import { createBrowserArtifacts } from "./browser-artifacts.ts";
-import {
-  BROWSER_MODULE_PRELOADS_ASSET,
-  readBrowserModulePreloads,
-} from "./browser-module-preloads.ts";
 import { resolveGeneratedAssets } from "./generated-assets.ts";
 import type { CapturedBuild, CapturedServerBuild, HostSelection } from "./index.ts";
 import { snapshotHostSelection } from "./host-selection.ts";
 import { assertGeneratedAssetPublication } from "./generated-asset-publication.ts";
-import {
-  BROWSER_STATIC_ROUTING_ASSET,
-  readVerifiedBrowserStaticRouting,
-} from "./static-routing.ts";
 import type { TargetedDeploymentCapturedBuildV4 } from "./build-control.ts";
 import { resolveCapturedDeployment } from "./captured-deployment.ts";
 
@@ -79,10 +79,11 @@ export async function createGeneratedAssetHost(
       : undefined;
   const snapshot =
     serverSnapshot?.browserInput ?? captureInput(inventory as CapturedBuild, selected);
-  const selectedMountPathname = resolveMountPath(snapshot);
-  const mountPathname = deployment?.mountPathname ?? selectedMountPathname;
+  const capturedMountPathname = resolveMountPath(snapshot);
+  const mountPathname = deployment?.mountPathname ?? capturedMountPathname;
   const generatedAssets =
-    deployment?.generatedAssets ?? resolveGeneratedAssets(mountPathname, selected?.generatedAssets);
+    deployment?.generatedAssets ??
+    resolveGeneratedAssets(mountPathname, snapshot.generatedAssetSelection);
   const validation = serverSnapshot
     ? Promise.all([
         validateAssets(snapshot),
@@ -117,15 +118,19 @@ export async function createGeneratedAssetHost(
 
   if (!startup) throw new TypeError("startupAsset is missing from the captured asset inventory");
 
-  const modulePreloads = await readBrowserModulePreloads(
-    assets.get(BROWSER_MODULE_PRELOADS_ASSET)?.blob,
-    startupAsset,
-    assets,
-  );
-  const { startupWrapper } = createBrowserArtifacts(
+  const modulePreloads = serverSnapshot
+    ? undefined
+    : await readBrowserModulePreloads(
+        assets.get(BROWSER_MODULE_PRELOADS_ASSET)?.blob,
+        startupAsset,
+        assets,
+      );
+  const { startupWrapper, startupURL } = createBrowserArtifacts(
     mountPathname,
     startupAsset,
     generatedAssets,
+    undefined,
+    undefined,
     modulePreloads,
   );
   const generatedRoot = generatedAssets.root;
@@ -133,7 +138,10 @@ export async function createGeneratedAssetHost(
     generatedRoot.kind === "path" ? generatedRoot.pathname : new URL(generatedRoot.href).pathname;
   const generatedRootOrigin =
     generatedRoot.kind === "url" ? new URL(generatedRoot.href).origin : undefined;
-  const startupPathname = `${generatedRootPathname}startup.js`;
+  const startupPathname =
+    generatedRoot.kind === "path"
+      ? new URL(startupURL, "http://localhost").pathname
+      : new URL(startupURL).pathname;
   const managedAssetPrefix = `${generatedRootPathname}assets/`;
 
   return Object.freeze({
@@ -142,8 +150,9 @@ export async function createGeneratedAssetHost(
     handle(request: Request): Response | undefined {
       const requestURL = new URL(request.url);
 
-      if (generatedRootOrigin !== undefined && requestURL.origin !== generatedRootOrigin)
-        return undefined;
+      const origin = generatedRootOrigin ?? applicationOrigin;
+
+      if (origin !== undefined && requestURL.origin !== origin) return undefined;
 
       const pathname = requestURL.pathname;
       let blob: Blob;

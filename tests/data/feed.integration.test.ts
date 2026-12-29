@@ -242,6 +242,8 @@ describe("owner-bound shared feeds", () => {
 
     expect(backend.calls).toHaveLength(1);
 
+    expect(first.source).toBe(history.source);
+
     backend.emit("shared", 1);
 
     backend.emit("shared", 1);

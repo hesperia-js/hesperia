@@ -82,13 +82,17 @@ stylesheet statically from the dynamically loaded component instead.
 
 The compiler consumes import attributes before producing browser modules. Each import view shares the captured file bytes within one project revision, even when the same file is imported as both text and JSON.
 
-HTML and SVG component imports use a distinct import type:
+HTML and SVG component imports use explicit import types:
 
 ```tsx
 import Panel from "./panel.html" with { type: "html" };
 import Icon from "./icon.svg" with { type: "svg" };
 ```
 
-Hesperia parses and checks these files before compiling them as components. It rejects executable scripts, inline event handlers, embedded documents, unsafe URLs, and malformed SVG. These checked imports do not require `allowUnsafeHTML`. Importing `.html` or `.svg` without a component type returns source text.
-
-Raw markup insertion through `unsafeHTML(...)` remains separate and requires `allowUnsafeHTML: true` in the project configuration.
+Hesperia parses and checks each file before exposing it as a component. Checked
+imports do not require `allowUnsafeHTML`; executable scripts, inline event
+handlers, executable URLs, malformed SVG or XML, and embedded documents in HTML
+components remain errors regardless of that setting. Importing `.html` or
+`.svg` without a component type returns source text. Raw insertion through
+`unsafeHTML(...)` remains separate and requires `allowUnsafeHTML: true` in the
+project configuration.

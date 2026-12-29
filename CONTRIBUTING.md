@@ -47,8 +47,6 @@ gh run download 49167817961 --repo hesperia-js/aeolia --name aeolia-package --di
 bun --no-install scripts/ci/aeolia-preview.ts
 ```
 
-Use Bun to install dependencies and run the development tools:
-
 ```sh
 bun install --frozen-lockfile
 bun run build
@@ -66,10 +64,9 @@ golden, and editor test suites.
 Use `bun run fmt -- <paths>` to format the files you change. Keep unrelated
 work intact, including files in the neighboring Aeolia repository.
 
-The workspace requires the exact Aeolia version in `devDependencies.aeolia`.
 You can build Hesperia without a separate Aeolia checkout. CI always builds,
 typechecks, lints, and checks formatting. Ordinary pull requests can select test
-suites; release pull requests and full runs retain all platform and coverage gates.
+suites. Release pull requests and full runs retain all platform and coverage gates.
 
 ## Where code belongs
 

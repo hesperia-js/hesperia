@@ -4,9 +4,15 @@ import type { RouteManifest, RouteNode } from "../../packages/hesperia/src/routi
 import type { StyleTopology } from "../../packages/tooling/src/style-topology.ts";
 import {
   buildRouteStyleMetadata,
+  planRouteStyles,
+  resolveRouteStyles,
   type RouteViewStyles,
 } from "../../packages/tooling/src/route-style-topology.ts";
-import { createRouteTable } from "../../packages/tooling/src/route-table.ts";
+import { checkedManagedRouteTableProjection } from "../../packages/compiler/src/compatible-plan.ts";
+import {
+  createRouteTable,
+  readRouteTableReferenceSource,
+} from "../../packages/tooling/src/route-table.ts";
 
 const root = join(process.cwd(), ".hesperia", "route-style-test");
 
@@ -108,6 +114,80 @@ test("page and not-found modes get complete ordered shell, layout, loading and e
     "root-layout",
     "child-error",
   ]);
+});
+
+test("managed route loaders keep their exact sites when the stylesheet closures arrive", () => {
+  const { manifest, topology } = fixture();
+  const plan = planRouteStyles(root, manifest);
+  const filename = join(root, ".hesperia", "generated", "route-table.js");
+  const assetAttemptId = "0315fa09-6337-4415-9f5e-072a7667d236";
+  const paths = ["/readme.txt"];
+  const input = {
+    manifest,
+    root,
+    outputFilename: filename,
+    publicFilePaths: paths,
+    managedDevelopment: { filename, assetAttemptId },
+  };
+  const early = createRouteTable({ ...input, styleMetadata: plan });
+  const original = readRouteTableReferenceSource(early);
+  const imports = original?.sites.filter((site) => site.role === "route-import");
+
+  expect(imports).toHaveLength(7);
+
+  const resolved = resolveRouteStyles(plan, topology);
+  const changed = resolveRouteStyles(plan, {
+    ...topology,
+    entries: topology.entries.map((entry) =>
+      entry.entryId === "app.tsx" ? { ...entry, closure: ["new-shell"] } : entry,
+    ),
+  });
+
+  expect(resolved.compositions[0]?.styles).toStrictEqual([
+    "shell",
+    "shared",
+    "root-layout",
+    "child-layout",
+    "page",
+  ]);
+
+  expect(changed.compositions[0]?.styles).toStrictEqual([
+    "new-shell",
+    "root-layout",
+    "shared",
+    "child-layout",
+    "page",
+  ]);
+
+  for (const styleMetadata of [resolved, changed]) {
+    const emitted = createRouteTable({ ...input, styleMetadata });
+
+    expect(emitted.code).toBe(early.code);
+
+    expect([...emitted.modules]).toStrictEqual([...early.modules]);
+
+    expect(readRouteTableReferenceSource(emitted)?.sites).toStrictEqual(original?.sites);
+
+    expect(
+      checkedManagedRouteTableProjection(
+        {
+          root,
+          manifest,
+          styleMetadata,
+          routeTable: { filename, modules: early.modules, source: early.code },
+        },
+        assetAttemptId,
+        paths,
+        [],
+      ),
+    ).toStrictEqual({ source: early.code, modules: [...early.modules] });
+  }
+
+  expect(readRouteTableReferenceSource(early)).toBe(original);
+
+  expect(() =>
+    resolveRouteStyles(plan, { ...topology, entries: [...topology.entries, topology.entries[0]!] }),
+  ).toThrow("Duplicate stylesheet entry app.tsx");
 });
 
 test("an empty loading area still has a shell and surviving layout composition", () => {

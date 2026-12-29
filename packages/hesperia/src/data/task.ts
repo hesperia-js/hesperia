@@ -1,6 +1,14 @@
 import { computed, signal } from "aeolia";
 import { RenderFault, type Owner, reportFault } from "../runtime/owner.ts";
 import { registerFrameworkAwaitable } from "./protocol.ts";
+import {
+  acquirePhysicalOwnerTaskInvocation,
+  completePhysicalOwnerTaskInvocation,
+  failPhysicalOwnerTaskObservation,
+  retainPhysicalOwnerTaskCompletion,
+  retainPhysicalOwnerTaskOriginal,
+  type PhysicalOwnerTaskInvocation,
+} from "../runtime/retirement.ts";
 import type {
   Accessor,
   InferredTask,
@@ -236,6 +244,9 @@ export function createTaskController<Input, Output, Prepared = Input>(
     if (current !== invocation || controller.signal.aborted || disposed) return handle;
 
     let operation: ReturnType<TaskFactory<Prepared, Output>>;
+    let physicalTask: PhysicalOwnerTaskInvocation | undefined;
+    let physicalTaskOriginalRetained = false;
+    let physicalTaskCompletionRetained = false;
 
     try {
       operation = factory({ signal: controller.signal });
@@ -245,9 +256,17 @@ export function createTaskController<Input, Output, Prepared = Input>(
 
       if (current !== invocation || controller.signal.aborted || disposed) return handle;
 
+      physicalTask = acquirePhysicalOwnerTaskInvocation(owner);
       const outcome = operation(prepared);
 
-      Promise.resolve(outcome).then(
+      retainPhysicalOwnerTaskOriginal(physicalTask, outcome);
+      physicalTaskOriginalRetained = true;
+      const completion = Promise.resolve(outcome);
+
+      retainPhysicalOwnerTaskCompletion(physicalTask, outcome, completion);
+      physicalTaskCompletionRetained = true;
+
+      completion.then(
         (value) => {
           if (settled) return;
 
@@ -310,6 +329,10 @@ export function createTaskController<Input, Output, Prepared = Input>(
         },
       );
     } catch (error) {
+      if (physicalTaskOriginalRetained && !physicalTaskCompletionRetained)
+        failPhysicalOwnerTaskObservation(physicalTask, error);
+      else if (!physicalTaskOriginalRetained) completePhysicalOwnerTaskInvocation(physicalTask);
+
       rejectSynchronousFailure(error);
     }
 

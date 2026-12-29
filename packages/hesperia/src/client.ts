@@ -9,13 +9,18 @@ import {
 } from "aeolia";
 import type { StandardSchemaV1 } from "@standard-schema/spec";
 import { createBinding, type Binding } from "./runtime/binding.ts";
-import { Owner, RenderFault } from "./runtime/owner.ts";
+import { Owner, RenderFault, type RuntimeServices } from "./runtime/owner.ts";
 import type { Rendered } from "./runtime/dom.ts";
 import { createTask } from "./data/task.ts";
 import type { InferredTask, Task, TaskContext, TaskFactory, TaskInvocation } from "./data/types.ts";
 import { createForm } from "./validation/form.ts";
 import type { Form, FormOptions } from "./validation/form.ts";
 import * as eventHelpers from "./events.ts";
+import {
+  prepareMetadataSource,
+  publishMetadataSource,
+  registerMetadataSource,
+} from "./runtime/metadata.ts";
 
 declare const __HESPERIA_DEV__: boolean;
 
@@ -25,6 +30,35 @@ const nativeArgumentApply = Reflect.apply;
 /** Native event listener helpers available from the `hesperia/client` namespace. */
 export { eventHelpers as events };
 
+/**
+ * Scalar values use native HTML conversion: true becomes an empty value; null, undefined, and
+ * false remove an attribute except that aria-* false becomes the string "false". Other values
+ * are converted with String.
+ */
+export type MetadataAttributeValue = string | number | bigint | boolean | null | undefined;
+
+/**
+ * Literal attributes for one managed meta or link element. Names are not interpreted as
+ * framework props such as key, bind, or on:*; data-hesperia-key is reserved for native claims.
+ */
+export type MetadataAttributeRecord = Readonly<Record<string, MetadataAttributeValue>>;
+
+/** One component-owned metadata contribution. */
+export interface MetadataValue {
+  /** Replace the inherited document title. */
+  readonly title?: string;
+  /** Replace the inherited managed meta elements; an empty array clears them. */
+  readonly meta?: readonly MetadataAttributeRecord[];
+  /** Replace the inherited managed link elements; an empty array clears them. */
+  readonly link?: readonly MetadataAttributeRecord[];
+}
+
+/**
+ * Fixed metadata or a synchronous tracked reader returning one complete contribution. Async
+ * callbacks and malformed candidates are reported through the existing Owner error path.
+ */
+export type MetadataInput = MetadataValue | (() => MetadataValue);
+
 /** Callable read that participates in Aeolia tracking when a context is active. */
 export interface Accessor<T> {
   /** Return the current value. */
@@ -33,7 +67,7 @@ export interface Accessor<T> {
 
 /** Component-owned writable state backed by one Aeolia signal. */
 export interface State<T> extends Accessor<T> {
-  /** Publish a value synchronously; dependent DOM updates finish before return. */
+  /** Publish synchronously; the active host applies dependent updates before return. */
   set(value: T): void;
 
   /** Compute a value from the current state and publish it synchronously. */
@@ -49,28 +83,25 @@ export interface Derived<T> extends Accessor<T> {
   readonly source: Computed<T>;
 }
 
-/** Callback invoked after DOM installation; a returned cleanup precedes its next run. */
+/** Callback invoked after the active host installs the component; cleanup precedes its next run. */
 export type Effect = () => void | (() => void);
 
-/** Author operations bound to one explicit component lifetime. */
-export interface Client {
-  /** Composable native listener options shared with the `hesperia/events` module. */
-  readonly events: typeof eventHelpers;
-
+/** @internal Host-independent operations bound to one shared component lifetime. */
+export interface RuntimeClient {
   /** Create local state; writes after teardown starts are rejected. */
   state<T>(initial: T, options?: SignalOptions<T>): State<T>;
 
   /** Create a lazy synchronous derivation using Aeolia dependency tracking. */
   derived<T>(compute: () => T, options?: SignalOptions<T>): Derived<T>;
 
-  /** Register an ordered, auto-tracked post-DOM effect. */
+  /** Register an ordered, auto-tracked effect that runs after the active host installs the component. */
   effect(run: Effect): void;
 
   /**
    * Register untracked cleanup before descendant destruction. Primitive returns
-   * are ignored. Object and function returns are observed as native Promises
-   * without thenable assimilation and may make retirement incomplete. Revocation
-   * remains synchronous; owner-bound writes are unavailable after an await.
+   * are ignored; object and function returns use native Promise observation without
+   * thenable assimilation and can make retirement incomplete. Revocation remains
+   * synchronous and owner-bound writes remain unavailable after an await.
    */
   cleanup(run: () => unknown): void;
 
@@ -79,6 +110,12 @@ export interface Client {
 
   /** Create an absence-permitting binding and emit a development warning. */
   unsafeBind<T>(): Binding<T | undefined>;
+}
+
+/** Author operations bound to one explicit component lifetime. */
+export interface Client extends RuntimeClient {
+  /** Composable native listener options shared with the `hesperia/events` module. */
+  readonly events: typeof eventHelpers;
 
   /** Create an owner-bound task controller; each run creates fresh work. */
   task<Args extends Parameters<Operation>, Output, Operation extends TaskInvocation<never, Output>>(
@@ -87,6 +124,21 @@ export interface Client {
 
   /** Create a task with explicitly selected input and output types. */
   task<Input = void, Output = unknown>(factory: TaskFactory<Input, Output>): Task<Input, Output>;
+
+  /**
+   * Register metadata owned by this component. Omitted fields inherit through actual Owner
+   * ancestry; a supplied meta or link array replaces that managed array, including when empty.
+   * Row order and duplicates are preserved. A synchronous callback is evaluated through one
+   * owner-bound derived source and the existing effect lifecycle. Later registrations in this
+   * component override only fields they supply. Unrelated active contributors to the same field
+   * report through their shared Owner error scope. Each complete candidate is validated before
+   * publication; a failed evaluation retains this registration's last valid contribution while
+   * its actual Owner and view remain eligible.
+   *
+   * @param input A fixed contribution or synchronous reactive reader.
+   * @returns Nothing. The component Owner retains the contribution.
+   */
+  metadata(input: MetadataInput): void;
 
   /**
    * Create a dormant Standard Schema validator bound to this component's lifetime.
@@ -111,7 +163,7 @@ export interface Client {
 
 /** @internal The actual first-party call retained before its accessor is exposed. */
 export interface ActualReactiveConstruction {
-  readonly owner: Owner;
+  readonly owner: Owner<RuntimeServices>;
   readonly kind: "state" | "derived";
   readonly construction: ReactiveConstruction<unknown>;
   readonly source: WritableSignal<unknown> | Computed<unknown>;
@@ -125,12 +177,18 @@ export interface ActualReactiveConstruction {
 }
 
 const reactiveConstructions = new WeakMap<object, ActualReactiveConstruction>();
-const reactiveConstructionLedgers = new WeakMap<Owner, ActualReactiveConstruction[]>();
-const activeReactiveCalls = new WeakMap<Owner, Set<ActualReactiveConstruction>[]>();
+const reactiveConstructionLedgers = new WeakMap<
+  Owner<RuntimeServices>,
+  ActualReactiveConstruction[]
+>();
+const activeReactiveCalls = new WeakMap<
+  Owner<RuntimeServices>,
+  Set<ActualReactiveConstruction>[]
+>();
 
 /** @internal Capture an actual new first-party constructor result during this exact call. */
 export function captureActualReactiveCall<T>(
-  owner: Owner,
+  owner: Owner<RuntimeServices>,
   construct: () => T,
 ): { readonly value: T; readonly receipt: ActualReactiveConstruction } {
   owner.assertActive();
@@ -161,7 +219,7 @@ export function captureActualReactiveCall<T>(
 
 /** @internal Read only a receipt issued by the actual client constructor for this Owner. */
 export function readActualReactiveConstruction(
-  owner: Owner,
+  owner: Owner<RuntimeServices>,
   value: unknown,
 ): ActualReactiveConstruction | undefined {
   if ((typeof value !== "object" || value === null) && typeof value !== "function") return;
@@ -179,7 +237,7 @@ export function readActualReactiveConstruction(
  * @throws {RenderFault} If the Owner is no longer active or a retained receipt is inconsistent.
  */
 export function readActualReactiveConstructionLedger(
-  owner: Owner,
+  owner: Owner<RuntimeServices>,
 ): readonly ActualReactiveConstruction[] {
   owner.assertActive();
 
@@ -202,7 +260,7 @@ export function readActualReactiveConstructionLedger(
 }
 
 function retainReactiveConstruction(
-  owner: Owner,
+  owner: Owner<RuntimeServices>,
   accessor: object,
   kind: ActualReactiveConstruction["kind"],
   construction: ReactiveConstruction<unknown>,
@@ -236,7 +294,7 @@ function retainReactiveConstruction(
   for (const scope of activeReactiveCalls.get(owner) ?? []) scope.add(receipt);
 }
 
-function ensureReactiveConstructionLedger(owner: Owner): void {
+function ensureReactiveConstructionLedger(owner: Owner<RuntimeServices>): void {
   if (reactiveConstructionLedgers.has(owner)) return;
 
   const ledger: ActualReactiveConstruction[] = [];
@@ -248,11 +306,9 @@ function ensureReactiveConstructionLedger(owner: Owner): void {
   reactiveConstructionLedgers.set(owner, ledger);
 }
 
-/** Construct the capability retained by generated component code across continuations. */
-export function createClient(owner: Owner): Client {
-  const capability: Client = {
-    events: eventHelpers,
-
+/** @internal Construct shared state, tracking, effects and binding capabilities once. */
+export function createRuntimeClient(owner: Owner<RuntimeServices>): RuntimeClient {
+  const capability: RuntimeClient = {
     state<T>(initial: T, options?: SignalOptions<T>): State<T> {
       owner.assertActive();
 
@@ -302,14 +358,14 @@ export function createClient(owner: Owner): Client {
     derived<T>(compute: () => T, options?: SignalOptions<T>): Derived<T> {
       owner.assertActive();
 
+      const optionsSupplied = arguments.length > 1;
+      const actualArguments = nativeArgumentApply(nativeArgumentSlice, arguments, []) as unknown[];
+
       if (typeof __HESPERIA_DEV__ !== "undefined" && __HESPERIA_DEV__) {
         if (typeof compute !== "function") {
           throw new TypeError("HES-DEV-CLIENT-DERIVED: derived() expects compute to be a function");
         }
       }
-
-      const optionsSupplied = arguments.length > 1;
-      const actualArguments = nativeArgumentApply(nativeArgumentSlice, arguments, []) as unknown[];
 
       ensureReactiveConstructionLedger(owner);
       const source = optionsSupplied ? computed(compute, options) : computed(compute);
@@ -362,6 +418,45 @@ export function createClient(owner: Owner): Client {
     unsafeBind<T>() {
       return createBinding<T>(owner, true);
     },
+  };
+
+  return capability;
+}
+
+/**
+ * @internal Construct one real Owner-bound metadata source and its ordinary browser effect.
+ * The occurrence is compiler-generated and only keys native metadata nodes.
+ * @param owner Actual component Owner for the derived source and effect.
+ * @param input Fixed metadata or a synchronous reader.
+ * @param occurrence Stable compiler call-site address for native metadata nodes.
+ * @returns The exact owner-bound derived accessor created for this declaration.
+ */
+export function createMetadataSource(
+  owner: Owner<RuntimeServices>,
+  input: MetadataInput,
+  occurrence: string,
+): Derived<MetadataValue> {
+  owner.assertActive();
+
+  const prepared = prepareMetadataSource(input);
+  const capability = createRuntimeClient(owner);
+  const captured = captureActualReactiveCall(owner, () => capability.derived(prepared.compute));
+  const registration = registerMetadataSource(owner, captured.receipt, prepared, occurrence);
+
+  capability.effect(() => publishMetadataSource(registration));
+
+  return captured.value;
+}
+
+/** Construct the capability retained by generated component code across continuations. */
+export function createClient(owner: Owner): Client {
+  return {
+    events: eventHelpers,
+    ...createRuntimeClient(owner),
+
+    metadata(input: MetadataInput) {
+      createMetadataSource(owner, input, "client.metadata");
+    },
 
     task<Input = void, Output = unknown>(factory: TaskFactory<Input, Output>) {
       return createTask(owner, factory);
@@ -373,8 +468,6 @@ export function createClient(owner: Owner): Client {
 
     unsafeHTML: missingCompilation,
   };
-
-  return capability;
 }
 
 function missingCompilation(): never {
@@ -393,6 +486,7 @@ const uncompiledClient = {
   state: missingCompilation,
   derived: missingCompilation,
   effect: missingCompilation,
+  metadata: missingCompilation,
   cleanup: missingCompilation,
   bind: missingCompilation,
   unsafeBind: missingCompilation,
@@ -409,6 +503,8 @@ export const state: Client["state"] = missingCompilation;
 export const derived: Client["derived"] = missingCompilation;
 /** Compiler-bound effect registration authoring operation. */
 export const effect: Client["effect"] = missingCompilation;
+/** Compiler-bound metadata authoring operation. */
+export const metadata: Client["metadata"] = missingCompilation;
 /** Compiler-bound lifetime cleanup authoring operation. */
 export const cleanup: Client["cleanup"] = missingCompilation;
 /** Compiler-bound required publication reference authoring operation. */

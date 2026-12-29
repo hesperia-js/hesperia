@@ -273,3 +273,24 @@ test("lexical branch and nested-function locals do not leak into outer analysis"
 
   expect(generated.helper()).toBe("plain");
 }, 30000);
+
+test("empty statements preserve condition and loop effects", async () => {
+  const result = await compile(
+    [
+      "export function run() {",
+      "  let conditionReads = 0;",
+      "  if ((conditionReads = conditionReads + 1) === 1) ;",
+      "  let loopTicks = 0;",
+      "  for (; loopTicks < 3; loopTicks = loopTicks + 1) ;",
+      '  return conditionReads + ":" + loopTicks;',
+      "}",
+    ].join("\n"),
+    { filename: "empty-control-flow.ts" },
+  );
+
+  expect(result.diagnostics).toEqual([]);
+
+  const generated = await importGenerated<{ run: () => string }>(result.code);
+
+  expect(generated.run()).toBe("1:3");
+});

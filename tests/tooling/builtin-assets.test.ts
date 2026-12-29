@@ -6,15 +6,16 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Window } from "happy-dom";
 import { mount, type Component } from "hesperia";
+import { readConfiguration } from "../../packages/tooling/src/configuration.ts";
 import { PluginPipeline } from "../../packages/tooling/src/plugin-pipeline.ts";
 import {
   checkProject,
   checkSources,
-  hydratePluginEditor,
   prepareBuild,
   preparePluginEditorWire,
+  hydratePluginEditor,
+  type PreparedBuild,
 } from "../../packages/tooling/src/project.ts";
-import { readConfiguration } from "../../packages/tooling/src/configuration.ts";
 import { editorInProjectProcess } from "../../packages/tooling/src/project-worker-client.ts";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
 
@@ -377,7 +378,20 @@ test(
 
     expect(pipeline.capturedFiles).toHaveLength(1);
 
-    expect(pipeline.capturedFiles[0]?.blob.size).toBe(10_485_761);
+    const captured = pipeline.capturedFiles[0]!;
+
+    expect(captured.blob.size).toBe(10_485_761);
+
+    expect(pipeline.captureUses).toStrictEqual([
+      {
+        version: 1,
+        kind: "builtin-import",
+        importer: filename,
+        specifier: "./logo.svg",
+        filename: assetFilename,
+        digest: captured.digest,
+      },
+    ]);
 
     expect(prepared.projections[1]?.result.diagnostics).toStrictEqual([
       {
@@ -389,9 +403,8 @@ test(
   },
   { timeout: 45_000 },
 );
-
 test(
-  "HTML and SVG imports build as checked components with the default permission",
+  "HTML and SVG component imports use the checked projection with default permissions",
   async () => {
     const root = await mkdtemp(join(tmpdir(), "hesperia-markup-assets-"));
 
@@ -410,16 +423,35 @@ test(
 
     await writeFile(
       join(root, "icon.svg"),
-      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><path d="M0 0"/></svg>',
+      [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        "<!--prolog-->",
+        "<?tool data?>",
+        '<svg:svg xmlns:svg="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1 1">',
+        "<svg:text>A&amp;B&#65;&#x1F600;\rC\r\nD<![CDATA[E\r\nF]]>G</svg:text>",
+        '<svg:path d="M0 0 1 1" data-note=" \t A  &amp;&#x20;&#66;&#9; \r\n C  "/>',
+        '<svg:image href="data:image/png;base64,SGVsbG8=#preview"/>',
+        '<svg:image xlink:href="data:application/octet-stream,%41%42#preview"/>',
+        '<svg:image href="/icons/pixel.png"/>',
+        '<svg:image href="d&#x9;ata:,abc"/>',
+        '<svg:image xlink:href="data:image/png;base64,QQ%3D%3D#preview&#x20;"/>',
+        '<svg:image href="data:,%23%3F#preview&#x20;"/>',
+        '<svg:image href="data:,a%2#0"/>',
+        '<svg:image xlink:href="data:,legacy" href="data:,%41"/>',
+        '<svg:image href="" xlink:href="data:,legacy"/>',
+        '<svg:image href="data:,%2" xlink:href="data:,legacy"/>',
+        "</svg:svg>",
+        "<!--epilog-->",
+        "<?tool data?>",
+      ].join(""),
     );
 
-    await writeFile(
-      filename,
-      `import Panel from "./panel.html" with { type: "html" };
+    const developmentSource = `import Panel from "./panel.html" with { type: "html" };
 import Fragment from "./fragment.html" with { type: "html" };
 import Icon from "./icon.svg" with { type: "svg" };
-export default function App(props: { children: () => unknown }) { return <html><head /><body><main><Panel title="caller" /><Fragment /><Icon /></main>{props.children()}</body></html>; }`,
-    );
+export default function App() { return <html><head /><body><main><Panel title="caller" /><Fragment /><Icon /></main></body></html>; }`;
+
+    await writeFile(filename, developmentSource);
 
     await linkFrameworkPackages(root);
 
@@ -427,15 +459,115 @@ export default function App(props: { children: () => unknown }) { return <html><
       [],
     );
 
-    await writeBrowserStaticProject(root);
-
-    const build = await prepareBuild(root);
+    const build = await prepareBuild(root, true);
 
     expect(build.sources).toContain(join(root, "panel.html"));
 
     expect(build.sources).toContain(join(root, "fragment.html"));
 
     expect(build.sources).toContain(join(root, "icon.svg"));
+
+    const pipeline = new PluginPipeline();
+    const prepared = await pipeline.prepareImports(
+      new Map([[filename, 'import Icon from "./icon.svg" with { type: "svg" };']]),
+      root,
+    );
+
+    expect(pipeline.diagnostics.filter((item) => item.severity === "error")).toStrictEqual([]);
+
+    const markupFacts = prepared.projections[0]?.markup?.svgFacts;
+
+    expect(markupFacts?.availability).toBe("available");
+
+    expect(markupFacts?.roots[0]?.branches[0]).toMatchObject({
+      knownElementSites: 13,
+      pathSites: [{ status: "complete", segmentCount: 1 }],
+      imageSites: [
+        { status: "inline-data", payloadOctets: 5 },
+        { status: "inline-data", payloadOctets: 2 },
+        { status: "external" },
+        { status: "unknown", unknownReason: "unsupported-inline-data-url" },
+        { status: "inline-data", payloadOctets: 1 },
+        { status: "inline-data", payloadOctets: 2 },
+        { status: "unknown", unknownReason: "unsupported-inline-data-url" },
+        { status: "inline-data", payloadOctets: 1 },
+        { status: "absent" },
+        { status: "unknown", unknownReason: "unsupported-inline-data-url" },
+      ],
+    });
+
+    expect(markupFacts?.roots[0]?.branches[0]?.imageSites[2]).not.toHaveProperty("payloadOctets");
+    expect(markupFacts?.roots[0]?.branches[0]?.imageSites[3]).not.toHaveProperty("payloadOctets");
+    expect(markupFacts?.roots[0]?.branches[0]?.imageSites[6]).not.toHaveProperty("payloadOctets");
+    expect(markupFacts?.roots[0]?.branches[0]?.imageSites[8]).not.toHaveProperty("payloadOctets");
+    expect(markupFacts?.roots[0]?.branches[0]?.imageSites[9]).not.toHaveProperty("payloadOctets");
+
+    const editorSource = [
+      'import Icon from "./icon.svg" with { type: "svg" };',
+      "export function EditorApp() { return <Icon />; }",
+    ].join("\n");
+    const editorWire = await preparePluginEditorWire(
+      new Map([[filename, editorSource]]),
+      root,
+      await readConfiguration(root),
+    );
+    const importedRecord = editorWire.svgFacts?.find(
+      (record) =>
+        record.sourceKind === "imported-svg" && record.filename === join(root, "icon.svg"),
+    );
+
+    expect(importedRecord?.sourceDigest).toBe(pipeline.capturedFiles[0]?.digest);
+    expect(importedRecord?.spanCoordinateSpace).toBe("unavailable");
+    expect(importedRecord?.facts.roots[0]?.branches[0]?.pathSites[0]?.segmentCount).toBe(1);
+
+    const browserModule = join(root, "icon.mjs");
+
+    await writeFile(browserModule, prepared.projections[0]!.result.browser.code);
+
+    const generated = (await import(pathToFileURL(browserModule).href)) as {
+      default: Component<object>;
+    };
+    const window = new Window();
+    let app: ReturnType<typeof mount> | undefined;
+
+    try {
+      app = mount(window.document.body as unknown as Element, generated.default, {});
+
+      await app.settled();
+
+      const path = window.document.getElementsByTagName("svg:path")[0];
+
+      expect(path?.namespaceURI).toBe("http://www.w3.org/2000/svg");
+
+      expect(path?.localName).toBe("path");
+
+      expect(path?.getAttribute("data-note")).toBe("   A  & B\t   C  ");
+    } finally {
+      app?.dispose();
+
+      await window.happyDOM.close();
+    }
+
+    const productionSource = `import Panel from "./panel.html" with { type: "html" };
+import Fragment from "./fragment.html" with { type: "html" };
+import Icon from "./icon.svg" with { type: "svg" };
+export default function App(props: { children: () => unknown }) { return <html><head /><body><main><Panel title="caller" /><Fragment /><Icon /></main>{props.children()}</body></html>; }`;
+
+    await writeFile(filename, productionSource);
+
+    expect((await checkProject(root)).filter((item) => item.severity === "error")).toStrictEqual(
+      [],
+    );
+
+    await writeBrowserStaticProject(root);
+
+    const productionBuild = await prepareBuild(root);
+
+    expect(productionBuild.sources).toContain(join(root, "panel.html"));
+
+    expect(productionBuild.sources).toContain(join(root, "fragment.html"));
+
+    expect(productionBuild.sources).toContain(join(root, "icon.svg"));
 
     const source = await Bun.file(filename).text();
 
@@ -453,7 +585,269 @@ export default function App(props: { children: () => unknown }) { return <html><
 
     await writeFile(filename, source);
   },
-  { timeout: 30_000 },
+  { timeout: 120_000 },
+);
+
+const logicalTextRunLimit = 10_000_000;
+
+const repeatedText = (length: number): string => "x".repeat(length);
+
+const svgWithText = (content: string, attributes = ""): string =>
+  `<svg xmlns="http://www.w3.org/2000/svg"><text${attributes}>${content}</text></svg>`;
+
+function svgWithByteLength(length: number): string {
+  const prefix = '<svg xmlns="http://www.w3.org/2000/svg"><!--é';
+  const suffix = "--></svg>";
+  const paddingLength = length - Buffer.byteLength(prefix + suffix, "utf8");
+
+  return prefix + "x".repeat(paddingLength) + suffix;
+}
+
+async function checkSvgProject(contents: string) {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-svg-limit-"));
+
+  roots.push(root);
+
+  const filename = join(root, "app.tsx");
+  const assetFilename = join(root, "icon.svg");
+
+  await mkdir(join(root, "src"));
+
+  await writeFile(assetFilename, contents);
+
+  await writeFile(
+    filename,
+    `import Icon from "./icon.svg" with { type: "svg" };
+export { Icon };
+export default function App() { return <html><head /><body /></html>; }`,
+  );
+
+  await linkFrameworkPackages(root);
+
+  return {
+    assetFilename,
+    errors: (await checkProject(root)).filter((item) => item.severity === "error"),
+  };
+}
+
+test.each([
+  { name: "accepts the exact limit", rawBytes: 10_485_760, rejects: false },
+  { name: "rejects one byte over the limit", rawBytes: 10_485_761, rejects: true },
+])(
+  "checked SVG imports enforce the raw byte limit: $name",
+  async (entry) => {
+    const contents = svgWithByteLength(entry.rawBytes);
+
+    expect(Buffer.byteLength(contents, "utf8")).toBe(entry.rawBytes);
+
+    expect(contents.length).toBe(entry.rawBytes - 1);
+
+    const { assetFilename, errors } = await checkSvgProject(contents);
+
+    if (entry.rejects) {
+      expect(errors).toHaveLength(1);
+
+      expect(errors[0]).toMatchObject({
+        code: "HES-PLUGIN",
+        filename: assetFilename,
+        message: `Standalone SVG exceeds the byte limit: ${assetFilename}. Author an unusually large SVG as a Hesperia component, or import it explicitly as an image.`,
+      });
+
+      expect(errors[0]?.span).toBeUndefined();
+    } else {
+      expect(errors).toStrictEqual([]);
+    }
+  },
+  { timeout: 45_000 },
+);
+test.each([
+  {
+    name: "accepts an exact literal run",
+    svg: () => svgWithText(repeatedText(logicalTextRunLimit)),
+    rejects: false,
+  },
+  {
+    name: "counts predefined, decimal, hexadecimal, and astral references at the exact limit",
+    svg: () => svgWithText(repeatedText(logicalTextRunLimit - 5) + "&amp;&#65;&#x41;&#x1F600;"),
+    rejects: false,
+  },
+  {
+    name: "rejects a decoded reference beyond the exact limit",
+    svg: () => svgWithText(repeatedText(logicalTextRunLimit - 4) + "&amp;&#65;&#x41;&#x1F600;"),
+    rejects: true,
+  },
+  {
+    name: "counts CR and CRLF as two normalized units at the exact limit",
+    svg: () => svgWithText(repeatedText(logicalTextRunLimit - 2) + "\r\r\n"),
+    rejects: false,
+  },
+  {
+    name: "rejects a normalized CR beyond the exact limit",
+    svg: () => svgWithText(repeatedText(logicalTextRunLimit) + "\r"),
+    rejects: true,
+  },
+  {
+    name: "rejects a normalized CRLF beyond the exact limit",
+    svg: () => svgWithText(repeatedText(logicalTextRunLimit) + "\r\n"),
+    rejects: true,
+  },
+  {
+    name: "joins CDATA and ordinary text at the exact limit",
+    svg: () => svgWithText(`<![CDATA[${repeatedText(5_000_000)}]]>${repeatedText(5_000_000)}`),
+    rejects: false,
+  },
+  {
+    name: "rejects CDATA and ordinary text when their joined run exceeds the limit",
+    svg: () => svgWithText(`<![CDATA[${repeatedText(5_000_001)}]]>${repeatedText(5_000_000)}`),
+    rejects: true,
+  },
+  {
+    name: "rejects ordinary text followed by CDATA when their joined run exceeds the limit",
+    svg: () => svgWithText(`${repeatedText(5_000_000)}<![CDATA[${repeatedText(5_000_001)}]]>`),
+    rejects: true,
+  },
+  {
+    name: "resets at a nested element boundary",
+    svg: () => svgWithText(`${repeatedText(5_000_001)}<tspan>${repeatedText(5_000_000)}</tspan>`),
+    rejects: false,
+  },
+  {
+    name: "resets at a comment boundary",
+    svg: () => svgWithText(`${repeatedText(5_000_001)}<!-- split -->${repeatedText(5_000_000)}`),
+    rejects: false,
+  },
+  {
+    name: "resets at a processing instruction boundary",
+    svg: () => svgWithText(`${repeatedText(5_000_001)}<?split data?>${repeatedText(5_000_000)}`),
+    rejects: false,
+  },
+  {
+    name: "keeps attribute content outside the text-run limit",
+    svg: () =>
+      svgWithText(repeatedText(logicalTextRunLimit), ' data-note="&amp;&#65;&#x41;&#x1F600;"'),
+    rejects: false,
+  },
+])(
+  "checked SVG imports enforce decoded logical text runs: $name",
+  async (entry) => {
+    const root = await mkdtemp(join(tmpdir(), "hesperia-svg-text-limit-"));
+
+    roots.push(root);
+
+    const filename = join(root, "app.tsx");
+    const assetFilename = join(root, "icon.svg");
+
+    await mkdir(join(root, "src"));
+
+    await writeFile(assetFilename, entry.svg());
+
+    await writeFile(
+      filename,
+      `import Icon from "./icon.svg" with { type: "svg" };
+export { Icon };
+export default function App() { return <html><head /><body /></html>; }`,
+    );
+
+    await linkFrameworkPackages(root);
+
+    const errors = (await checkProject(root)).filter((item) => item.severity === "error");
+
+    if (entry.rejects) {
+      expect(errors).toHaveLength(1);
+
+      expect(errors[0]).toMatchObject({
+        code: "HES-PLUGIN",
+        filename: assetFilename,
+        message: "Invalid standalone SVG/XML: Limit exceeded",
+      });
+
+      expect(errors[0]?.span).toBeUndefined();
+    } else {
+      expect(errors).toStrictEqual([]);
+    }
+  },
+  { timeout: 45_000 },
+);
+
+test(
+  "HTML fragment imports reject caller props at each authored use",
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), "hesperia-fragment-props-"));
+
+    roots.push(root);
+
+    await mkdir(join(root, "src"));
+
+    await writeFile(
+      join(root, "fragment.html"),
+      '<span id="fragment-one">one</span><span id="fragment-two">two</span>',
+    );
+
+    await writeFile(
+      join(root, "app.tsx"),
+      `import Fragment from "./fragment.html" with { type: "html" };
+export default function App() { return <html><head /><body><main><Fragment /></main></body></html>; }`,
+    );
+
+    const fragmentSource = [
+      'import Fragment from "../fragment.html" with { type: "html" };',
+      "export default function FragmentCase() { return <Fragment />; }",
+    ].join("\n");
+    const fragmentCases = (
+      [
+        ["title", '<Fragment title="blocked" />'],
+        ["children", '<Fragment children="blocked" />'],
+        ["bind", "<Fragment bind={{}} />"],
+      ] as const
+    ).map(([name, use]) => {
+      const source = fragmentSource.replace("<Fragment />", use);
+      const start = source.indexOf(use);
+
+      return {
+        filename: join(root, "src", `fragment-${name}.tsx`),
+        source,
+        start,
+        end: start + use.length,
+      };
+    });
+
+    for (const entry of fragmentCases) {
+      await writeFile(entry.filename, fragmentSource);
+    }
+
+    await linkFrameworkPackages(root);
+
+    expect((await checkProject(root)).filter((item) => item.severity === "error")).toStrictEqual(
+      [],
+    );
+
+    try {
+      for (const entry of fragmentCases) {
+        await writeFile(entry.filename, entry.source);
+      }
+
+      const primary = (await checkProject(root)).filter(
+        (item) => item.severity === "error" && item.code !== "HES-CAPABILITY-UNRESOLVED",
+      );
+
+      for (const entry of fragmentCases) {
+        expect(
+          primary.some(
+            (item) =>
+              item.filename === entry.filename &&
+              item.span !== undefined &&
+              item.span.start >= entry.start &&
+              item.span.end <= entry.end,
+          ),
+        ).toBe(true);
+      }
+    } finally {
+      for (const entry of fragmentCases) {
+        await writeFile(entry.filename, fragmentSource);
+      }
+    }
+  },
+  { timeout: 45_000 },
 );
 
 test("checked SVG imports preserve XML names, normalized attributes, and logical text records", async () => {
@@ -574,168 +968,6 @@ test("checked SVG imports preserve XML names, normalized attributes, and logical
     await window.happyDOM.close();
   }
 });
-
-const logicalTextRunLimit = 10_000_000;
-
-const repeatedText = (length: number): string => "x".repeat(length);
-
-const svgWithText = (content: string, attributes = ""): string =>
-  `<svg xmlns="http://www.w3.org/2000/svg"><text${attributes}>${content}</text></svg>`;
-
-function svgWithByteLength(length: number): string {
-  const prefix = '<svg xmlns="http://www.w3.org/2000/svg"><!--é';
-  const suffix = "--></svg>";
-  const paddingLength = length - Buffer.byteLength(prefix + suffix, "utf8");
-
-  return prefix + "x".repeat(paddingLength) + suffix;
-}
-
-async function checkSvgProject(contents: string) {
-  const root = await mkdtemp(join(tmpdir(), "hesperia-svg-limit-"));
-
-  roots.push(root);
-
-  const filename = join(root, "app.tsx");
-  const assetFilename = join(root, "icon.svg");
-
-  await mkdir(join(root, "src"));
-
-  await writeFile(assetFilename, contents);
-
-  await writeFile(
-    filename,
-    `import Icon from "./icon.svg" with { type: "svg" };
-export { Icon };
-export default function App() { return <html><head /><body /></html>; }`,
-  );
-
-  await linkFrameworkPackages(root);
-
-  return {
-    assetFilename,
-    errors: (await checkProject(root)).filter((item) => item.severity === "error"),
-  };
-}
-
-test.each([
-  { name: "accepts the exact limit", rawBytes: 10_485_760, rejects: false },
-  { name: "rejects one byte over the limit", rawBytes: 10_485_761, rejects: true },
-])(
-  "checked SVG imports enforce the raw byte limit: $name",
-  async (entry) => {
-    const contents = svgWithByteLength(entry.rawBytes);
-
-    expect(Buffer.byteLength(contents, "utf8")).toBe(entry.rawBytes);
-
-    expect(contents.length).toBe(entry.rawBytes - 1);
-
-    const { assetFilename, errors } = await checkSvgProject(contents);
-
-    if (entry.rejects) {
-      expect(errors).toHaveLength(1);
-
-      expect(errors[0]).toMatchObject({
-        code: "HES-PLUGIN",
-        filename: assetFilename,
-        message: `Standalone SVG exceeds the byte limit: ${assetFilename}. Author an unusually large SVG as a Hesperia component, or import it explicitly as an image.`,
-      });
-
-      expect(errors[0]?.span).toBeUndefined();
-    } else {
-      expect(errors).toStrictEqual([]);
-    }
-  },
-  { timeout: 45_000 },
-);
-
-test.each([
-  {
-    name: "accepts an exact literal run",
-    svg: () => svgWithText(repeatedText(logicalTextRunLimit)),
-    rejects: false,
-  },
-  {
-    name: "counts predefined, decimal, hexadecimal, and astral references at the exact limit",
-    svg: () => svgWithText(repeatedText(logicalTextRunLimit - 5) + "&amp;&#65;&#x41;&#x1F600;"),
-    rejects: false,
-  },
-  {
-    name: "rejects a decoded reference beyond the exact limit",
-    svg: () => svgWithText(repeatedText(logicalTextRunLimit - 4) + "&amp;&#65;&#x41;&#x1F600;"),
-    rejects: true,
-  },
-  {
-    name: "counts CR and CRLF as two normalized units at the exact limit",
-    svg: () => svgWithText(repeatedText(logicalTextRunLimit - 2) + "\r\r\n"),
-    rejects: false,
-  },
-  {
-    name: "rejects a normalized CR beyond the exact limit",
-    svg: () => svgWithText(repeatedText(logicalTextRunLimit) + "\r"),
-    rejects: true,
-  },
-  {
-    name: "rejects a normalized CRLF beyond the exact limit",
-    svg: () => svgWithText(repeatedText(logicalTextRunLimit) + "\r\n"),
-    rejects: true,
-  },
-  {
-    name: "joins CDATA and ordinary text at the exact limit",
-    svg: () => svgWithText(`<![CDATA[${repeatedText(5_000_000)}]]>${repeatedText(5_000_000)}`),
-    rejects: false,
-  },
-  {
-    name: "rejects CDATA and ordinary text when their joined run exceeds the limit",
-    svg: () => svgWithText(`<![CDATA[${repeatedText(5_000_001)}]]>${repeatedText(5_000_000)}`),
-    rejects: true,
-  },
-  {
-    name: "rejects ordinary text followed by CDATA when their joined run exceeds the limit",
-    svg: () => svgWithText(`${repeatedText(5_000_000)}<![CDATA[${repeatedText(5_000_001)}]]>`),
-    rejects: true,
-  },
-  {
-    name: "resets at a nested element boundary",
-    svg: () => svgWithText(`${repeatedText(5_000_001)}<tspan>${repeatedText(5_000_000)}</tspan>`),
-    rejects: false,
-  },
-  {
-    name: "resets at a comment boundary",
-    svg: () => svgWithText(`${repeatedText(5_000_001)}<!-- split -->${repeatedText(5_000_000)}`),
-    rejects: false,
-  },
-  {
-    name: "resets at a processing instruction boundary",
-    svg: () => svgWithText(`${repeatedText(5_000_001)}<?split data?>${repeatedText(5_000_000)}`),
-    rejects: false,
-  },
-  {
-    name: "keeps attribute content outside the text-run limit",
-    svg: () =>
-      svgWithText(repeatedText(logicalTextRunLimit), ' data-note="&amp;&#65;&#x41;&#x1F600;"'),
-    rejects: false,
-  },
-])(
-  "checked SVG imports enforce decoded logical text runs: $name",
-  async (entry) => {
-    const { assetFilename, errors } = await checkSvgProject(entry.svg());
-
-    if (entry.rejects) {
-      expect(errors).toHaveLength(1);
-
-      expect(errors[0]).toMatchObject({
-        code: "HES-PLUGIN",
-        filename: assetFilename,
-        message: "Invalid standalone SVG/XML: Limit exceeded",
-      });
-
-      expect(errors[0]?.span).toBeUndefined();
-    } else {
-      expect(errors).toStrictEqual([]);
-    }
-  },
-  { timeout: 45_000 },
-);
 
 test("checked SVG imports report distinct XML and namespace errors", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-markup-svg-errors-"));
@@ -1014,7 +1246,7 @@ export default function App() {
   expect((await checkProject(root)).filter((item) => item.severity === "error")).toStrictEqual([]);
 });
 
-test("markup imports reject active content with either unsafe HTML permission", async () => {
+test("markup imports reject active content regardless of unsafe HTML permission", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-markup-assets-"));
 
   roots.push(root);
@@ -1173,6 +1405,7 @@ test("SVG DOCTYPE rejection happens before any external entity request", async (
   const filename = join(root, "app.ts");
   let requests = 0;
   const server = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
 
     fetch() {
@@ -1199,7 +1432,7 @@ test("SVG DOCTYPE rejection happens before any external entity request", async (
       expect(requests).toBe(0);
     }
   } finally {
-    server.stop(true);
+    await server.stop(true);
   }
 });
 
@@ -1256,199 +1489,77 @@ test("parsed JSON keeps an own __proto__ key in the browser value", async () => 
   expect(Object.getPrototypeOf(value)).toBe(Object.prototype);
 });
 
-test("built-in asset views check without config and bundle with a browser/static target", async () => {
-  const root = await mkdtemp(join(tmpdir(), "hesperia-assets-"));
-
-  roots.push(root);
-
-  await linkFrameworkPackages(root);
-
-  await mkdir(join(root, "src"));
-
-  await writeFile(join(root, "label.txt"), "hello from file");
-
-  await writeFile(join(root, "data.json"), '{"count":4}');
-
-  await writeFile(join(root, "photo.png"), new Uint8Array([0, 1, 2, 255]));
-
-  await writeFile(
-    join(root, "app.tsx"),
-    `import label from "./label.txt";
-import data from "./data.json" with { type: "json" };
-import photo from "./photo.png" with { type: "image" };
-export default function App(props: { children: () => unknown }) { const count: number = data.count;
-  return <html><head></head><body>{label}{count}{photo.type}<button on:click={() => {
-    void import("./data.json", { with: { type: "json" } }).then(result => console.log(result.default.count));
-  }}>Load</button>{props.children()}</body></html>; }`,
-  );
-
-  expect((await checkProject(root)).filter((item) => item.severity === "error")).toStrictEqual([]);
-
-  await writeBrowserStaticProject(root);
-
-  const build = await prepareBuild(root);
-  const js = (
-    await Promise.all(
-      [...build.files].filter(([path]) => path.endsWith(".js")).map(([, blob]) => blob.text()),
-    )
-  ).join("\n");
-
-  expect(js).toContain("hello from file");
-
-  expect(js).toContain("image/png");
-
-  expect(js).not.toContain("with { type:");
-
-  expect(build.sources).toContain(join(root, "photo.png"));
-});
-
 test(
-  "HTML and SVG component imports use the checked projection with default permissions",
+  "built-in asset views check without config and bundle in development and browser/static production",
   async () => {
-    const root = await mkdtemp(join(tmpdir(), "hesperia-markup-assets-"));
+    const root = await mkdtemp(join(tmpdir(), "hesperia-assets-"));
 
     roots.push(root);
 
+    await linkFrameworkPackages(root);
+
     await mkdir(join(root, "src"));
 
-    const filename = join(root, "app.tsx");
+    await writeFile(join(root, "label.txt"), "hello from file");
 
-    await writeFile(join(root, "panel.html"), '<button title="from file">Click</button>');
+    await writeFile(join(root, "data.json"), '{"count":4}');
 
-    await writeFile(
-      join(root, "fragment.html"),
-      '<span id="fragment-one">one</span><span id="fragment-two">two</span>',
-    );
+    await writeFile(join(root, "photo.png"), new Uint8Array([0, 1, 2, 255]));
 
-    await writeFile(
-      join(root, "icon.svg"),
-      [
-        '<?xml version="1.0" encoding="UTF-8"?>',
-        "<!--prolog-->",
-        "<?tool data?>",
-        '<svg:svg xmlns:svg="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1 1">',
-        "<svg:text>A&amp;B&#65;&#x1F600;\rC\r\nD<![CDATA[E\r\nF]]>G</svg:text>",
-        '<svg:path d="M0 0 1 1" data-note=" \t A  &amp;&#x20;&#66;&#9; \r\n C  "/>',
-        '<svg:image href="data:image/png;base64,SGVsbG8=#preview"/>',
-        '<svg:image xlink:href="data:application/octet-stream,%41%42#preview"/>',
-        '<svg:image href="/icons/pixel.png"/>',
-        '<svg:image href="d&#x9;ata:,abc"/>',
-        '<svg:image xlink:href="data:image/png;base64,QQ%3D%3D#preview&#x20;"/>',
-        '<svg:image href="data:,%23%3F#preview&#x20;"/>',
-        '<svg:image href="data:,a%2#0"/>',
-        '<svg:image xlink:href="data:,legacy" href="data:,%41"/>',
-        '<svg:image href="" xlink:href="data:,legacy"/>',
-        '<svg:image href="data:,%2" xlink:href="data:,legacy"/>',
-        "</svg:svg>",
-        "<!--epilog-->",
-        "<?tool data?>",
-      ].join(""),
-    );
+    const developmentSource = `import label from "./label.txt";
+import data from "./data.json" with { type: "json" };
+import photo from "./photo.png" with { type: "image" };
+export default function App() { const count: number = data.count;
+  return <html><head></head><body>{label}{count}{photo.type}<button on:click={() => {
+    void import("./data.json", { with: { type: "json" } }).then(result => console.log(result.default.count));
+  }}>Load</button></body></html>; }`;
 
-    await writeFile(
-      filename,
-      `import Panel from "./panel.html" with { type: "html" };
-import Fragment from "./fragment.html" with { type: "html" };
-import Icon from "./icon.svg" with { type: "svg" };
-export default function App() { return <html><head /><body><main><Panel title="caller" /><Fragment /><Icon /></main></body></html>; }`,
-    );
-
-    await linkFrameworkPackages(root);
+    await writeFile(join(root, "app.tsx"), developmentSource);
 
     expect((await checkProject(root)).filter((item) => item.severity === "error")).toStrictEqual(
       [],
     );
 
-    const build = await prepareBuild(root, true);
+    const developmentBuild = await prepareBuild(root, true);
+    const assertAssetViews = async (build: PreparedBuild) => {
+      const js = (
+        await Promise.all(
+          [...build.files].filter(([path]) => path.endsWith(".js")).map(([, blob]) => blob.text()),
+        )
+      ).join("\n");
 
-    expect(build.sources).toContain(join(root, "panel.html"));
+      expect(js).toContain("hello from file");
 
-    expect(build.sources).toContain(join(root, "fragment.html"));
+      expect(js).toContain("image/png");
 
-    expect(build.sources).toContain(join(root, "icon.svg"));
+      expect(js).not.toContain("with { type:");
 
-    const pipeline = new PluginPipeline();
-    const prepared = await pipeline.prepareImports(
-      new Map([[filename, 'import Icon from "./icon.svg" with { type: "svg" };']]),
-      root,
-    );
-
-    expect(pipeline.diagnostics.filter((item) => item.severity === "error")).toStrictEqual([]);
-
-    const markupFacts = prepared.projections[0]?.markup?.svgFacts;
-
-    expect(markupFacts?.availability).toBe("available");
-
-    expect(markupFacts?.roots[0]?.branches[0]).toMatchObject({
-      knownElementSites: 13,
-      pathSites: [{ status: "complete", segmentCount: 1 }],
-      imageSites: [
-        { status: "inline-data", payloadOctets: 5 },
-        { status: "inline-data", payloadOctets: 2 },
-        { status: "external" },
-        { status: "unknown", unknownReason: "unsupported-inline-data-url" },
-        { status: "inline-data", payloadOctets: 1 },
-        { status: "inline-data", payloadOctets: 2 },
-        { status: "unknown", unknownReason: "unsupported-inline-data-url" },
-        { status: "inline-data", payloadOctets: 1 },
-        { status: "absent" },
-        { status: "unknown", unknownReason: "unsupported-inline-data-url" },
-      ],
-    });
-
-    expect(markupFacts?.roots[0]?.branches[0]?.imageSites[2]).not.toHaveProperty("payloadOctets");
-    expect(markupFacts?.roots[0]?.branches[0]?.imageSites[3]).not.toHaveProperty("payloadOctets");
-    expect(markupFacts?.roots[0]?.branches[0]?.imageSites[6]).not.toHaveProperty("payloadOctets");
-    expect(markupFacts?.roots[0]?.branches[0]?.imageSites[8]).not.toHaveProperty("payloadOctets");
-    expect(markupFacts?.roots[0]?.branches[0]?.imageSites[9]).not.toHaveProperty("payloadOctets");
-
-    const editorSource = [
-      'import Icon from "./icon.svg" with { type: "svg" };',
-      "export function EditorApp() { return <Icon />; }",
-    ].join("\n");
-    const editorWire = await preparePluginEditorWire(
-      new Map([[filename, editorSource]]),
-      root,
-      await readConfiguration(root),
-    );
-    const importedRecord = editorWire.svgFacts?.find(
-      (record) =>
-        record.sourceKind === "imported-svg" && record.filename === join(root, "icon.svg"),
-    );
-
-    expect(importedRecord?.sourceDigest).toBe(pipeline.capturedFiles[0]?.digest);
-    expect(importedRecord?.spanCoordinateSpace).toBe("unavailable");
-    expect(importedRecord?.facts.roots[0]?.branches[0]?.pathSites[0]?.segmentCount).toBe(1);
-
-    const browserModule = join(root, "icon.mjs");
-
-    await writeFile(browserModule, prepared.projections[0]!.result.browser.code);
-
-    const generated = (await import(pathToFileURL(browserModule).href)) as {
-      default: Component<object>;
+      expect(build.sources).toContain(join(root, "photo.png"));
     };
-    const window = new Window();
-    let app: ReturnType<typeof mount> | undefined;
 
-    try {
-      app = mount(window.document.body as unknown as Element, generated.default, {});
+    await assertAssetViews(developmentBuild);
 
-      await app.settled();
+    const productionSource = `import label from "./label.txt";
+import data from "./data.json" with { type: "json" };
+import photo from "./photo.png" with { type: "image" };
+export default function App(props: { children: () => unknown }) { const count: number = data.count;
+  return <html><head></head><body>{label}{count}{photo.type}<button on:click={() => {
+    void import("./data.json", { with: { type: "json" } }).then(result => console.log(result.default.count));
+  }}>Load</button>{props.children()}</body></html>; }`;
 
-      const path = window.document.getElementsByTagName("svg:path")[0];
+    await writeFile(join(root, "app.tsx"), productionSource);
 
-      expect(path?.namespaceURI).toBe("http://www.w3.org/2000/svg");
+    expect((await checkProject(root)).filter((item) => item.severity === "error")).toStrictEqual(
+      [],
+    );
 
-      expect(path?.localName).toBe("path");
+    await writeBrowserStaticProject(root);
 
-      expect(path?.getAttribute("data-note")).toBe("   A  & B\t   C  ");
-    } finally {
-      app?.dispose();
+    const productionBuild = await prepareBuild(root);
 
-      await window.happyDOM.close();
-    }
+    await assertAssetViews(productionBuild);
   },
-  { timeout: 120_000 },
+  { timeout: 45_000 },
 );
 
 test(

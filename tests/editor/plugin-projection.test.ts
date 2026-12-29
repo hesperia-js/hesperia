@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { normalizeChannelProjectDefaults } from "hesperia/runtime";
 import { preparePluginEditor } from "../../packages/tooling/src/project.ts";
 import { EditorProject } from "../../packages/language-server/src/project.ts";
 import type { Plugin } from "../../packages/tooling/src/plugins.ts";
@@ -32,8 +33,9 @@ test("editor uses the configured import declaration and maps authored cursor pos
     };
     const prepared = await preparePluginEditor(new Map([[filename, authored]]), root, {
       allowUnsafeHTML: false,
-      channelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 64 },
+      channelDefaults: normalizeChannelProjectDefaults(),
       mountURL: "/",
+      developmentRuntime: "bun",
       resolutionOverrides: { browser: {} },
       plugins: [plugin],
     });
@@ -163,8 +165,9 @@ test("editor mappings retain authored identity across source order and transform
       ];
       const prepared = await preparePluginEditor(new Map([[filename, authored]]), root, {
         allowUnsafeHTML: false,
-        channelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 64 },
+        channelDefaults: normalizeChannelProjectDefaults(),
         mountURL: "/",
+        developmentRuntime: "bun",
         resolutionOverrides: { browser: {} },
         plugins,
       });
@@ -196,7 +199,7 @@ test("editor mappings retain authored identity across source order and transform
             message,
             span,
           }))
-          .sort((left, right) => left.filename.localeCompare(right.filename));
+          .sort((left, right) => (left.filename ?? "").localeCompare(right.filename ?? ""));
 
         return {
           hover: hover?.type,
@@ -270,8 +273,9 @@ export { count, photo, labelUpper, photoValue };`;
 
     const prepared = await preparePluginEditor(new Map([[filename, authored]]), root, {
       allowUnsafeHTML: false,
-      channelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 64 },
+      channelDefaults: normalizeChannelProjectDefaults(),
       mountURL: "/",
+      developmentRuntime: "bun",
       resolutionOverrides: { browser: {} },
     });
 

@@ -18,16 +18,28 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
+      "development": {
+        "import": "./dist/development/index.js",
+        "default": "./dist/development/index.js"
+      },
       "import": "./dist/index.js",
       "default": "./dist/index.js"
     },
     "./tooling": {
       "types": "./dist/tooling.d.ts",
+      "development": {
+        "import": "./dist/development/tooling.js",
+        "default": "./dist/development/tooling.js"
+      },
       "import": "./dist/tooling.js",
       "default": "./dist/tooling.js"
     },
     "./editor": {
       "types": "./dist/editor.d.ts",
+      "development": {
+        "import": "./dist/development/editor.js",
+        "default": "./dist/development/editor.js"
+      },
       "import": "./dist/editor.js",
       "default": "./dist/editor.js"
     }

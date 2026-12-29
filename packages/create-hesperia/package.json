@@ -16,6 +16,21 @@
   ],
   "type": "module",
   "imports": {
+    "#hesperia-cli-main": {
+      "types": "./dist/cli-main.d.ts",
+      "development": "./dist/development/cli-main.js",
+      "default": "./dist/cli-main.js"
+    },
+    "#creator-view": {
+      "types": "./dist/creator-view.d.ts",
+      "development": "./dist/development/creator-view.js",
+      "default": "./dist/creator-view.js"
+    },
+    "#creator-view-contract": {
+      "types": "./dist/creator-view-contract.d.ts",
+      "development": "./dist/development/creator-view-contract.js",
+      "default": "./dist/creator-view-contract.js"
+    },
     "#hesperia-package-resources": {
       "types": "./dist/package-resources.d.ts",
       "default": "./dist/package-resources.js"
@@ -25,6 +40,12 @@
     "build": "bunx --bun --no-install tsc -p tsconfig.build.json"
   },
   "dependencies": {
-    "citty": "0.2.2"
+    "@opentui/core": "0.6.6",
+    "citty": "0.2.2",
+    "hesperia": "workspace:*",
+    "web-tree-sitter": "0.25.10"
+  },
+  "devDependencies": {
+    "@hesperia/compiler": "workspace:*"
   }
 }

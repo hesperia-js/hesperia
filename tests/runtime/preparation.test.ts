@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import { createClient } from "../../packages/hesperia/src/client.ts";
 import {
+  child,
   createRuntimeRoot,
   defineComponent,
   element,
@@ -69,6 +70,67 @@ test("preparation keeps the committed DOM untouched until installation", async (
 
   expect(target.textContent).toBe("committed");
 });
+
+test.each([false, true])(
+  "a prepared root range publishes only at its installed parent (externally moved: %s)",
+  async (moved) => {
+    const window = new Window();
+
+    windows.push(window);
+
+    const target = window.document.body as unknown as Element;
+    const foreign = target.ownerDocument.createElement("aside");
+    const faults: unknown[] = [];
+    const { owner, context } = createRuntimeRoot(target, {
+      onError: (error) => faults.push(error),
+    });
+    const value = createClient(owner).state<string | null>(null);
+    const prepared = prepareTree(owner, () => child(owner, () => value()));
+    const start = prepared.fragment.firstChild;
+    const end = prepared.fragment.lastChild;
+
+    try {
+      if (!start || !end || start === end) throw new Error("Missing prepared range endpoints");
+
+      target.append(foreign);
+      prepared.install(target);
+
+      expect(prepared.fragment.childNodes).toHaveLength(0);
+      expect(foreign.nextSibling).toBe(start);
+      expect(start.nextSibling).toBe(end);
+      expect(target.lastChild).toBe(end);
+
+      if (moved) foreign.append(start, end);
+
+      value.set("published");
+
+      await context.scheduler.settled();
+
+      if (moved) {
+        expect(faults).toHaveLength(1);
+        expect(faults[0]).toMatchObject({
+          kind: "native-range",
+          message: "A native output range has no live publication endpoint",
+        });
+        expect(foreign.firstChild).toBe(start);
+        expect(start.nextSibling).toBe(end);
+        expect(target.textContent).toBe("");
+      } else {
+        expect(faults).toStrictEqual([]);
+        expect(foreign.nextSibling).toBe(start);
+        expect(start.nextSibling?.nodeValue).toBe("published");
+        expect(start.nextSibling?.nextSibling).toBe(end);
+        expect(target.lastChild).toBe(end);
+      }
+    } finally {
+      await owner.dispose();
+    }
+
+    expect(target.childNodes).toHaveLength(1);
+    expect(target.firstChild).toBe(foreign);
+    expect(foreign.childNodes).toHaveLength(0);
+  },
+);
 
 test("disposing a detached candidate removes its owned nodes without touching committed DOM", () => {
   const { target, runtime } = root();

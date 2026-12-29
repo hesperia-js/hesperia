@@ -3,12 +3,20 @@ import { expect, test } from "@playwright/test";
 for (const mode of ["development", "production"] as const) {
   test(`${mode} optional CSS integrations produce observable browser styles`, async ({ page }) => {
     const pageErrors: string[] = [];
+    const streams: URL[] = [];
     const cssAssets: { readonly pathname: string; readonly status: number }[] = [];
 
     page.on("pageerror", (error) => pageErrors.push(error.message));
 
     page.on("response", (response) => {
       const url = new URL(response.url());
+
+      if (
+        response.status() === 200 &&
+        url.pathname.endsWith("/events") &&
+        response.headers()["content-type"]?.split(";")[0] === "text/event-stream"
+      )
+        streams.push(url);
 
       if (url.pathname.includes("/_hesperia/assets/") && url.pathname.endsWith(".css")) {
         cssAssets.push({ pathname: url.pathname, status: response.status() });
@@ -40,6 +48,12 @@ for (const mode of ["development", "production"] as const) {
     expect(cssAssets.length).toBeGreaterThan(0);
 
     expect(cssAssets.every(({ status }) => status === 200)).toBe(true);
+
+    if (mode === "development") {
+      await expect.poll(() => streams.length).toBeGreaterThan(0);
+      expect(streams[0]!.origin).toBe(new URL(page.url()).origin);
+      expect(streams[0]!.searchParams.get("connection")).toBeTruthy();
+    }
 
     expect(pageErrors).toStrictEqual([]);
   });

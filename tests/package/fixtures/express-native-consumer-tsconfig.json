@@ -1,0 +1,21 @@
+{
+  "compilerOptions": {
+    "lib": ["ESNext", "DOM"],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "strict": true,
+    "esModuleInterop": true,
+    "types": ["node"]
+  },
+  "files": [
+    "express-native-consumer-types.ts",
+    "hosting-node-build.ts",
+    "fastify-native-runtime.mjs",
+    "nest-express-native-runtime.mjs",
+    "nest-fastify-native-runtime.mjs"
+  ]
+}

@@ -1,10 +1,12 @@
-import { isAbsolute, resolve } from "node:path";
+import { realpathSync } from "node:fs";
+import { basename, isAbsolute, relative, resolve } from "node:path";
 import { compile } from "@hesperia/compiler";
 import { createHost } from "../../packages/hosting/src/index.ts";
-import { prepareBuild } from "../../packages/tooling/src/project.ts";
+import { prepareBuild, ProjectError } from "../../packages/tooling/src/project.ts";
 import {
   browserCssCoverageEnabled,
   captureBrowserCssPageRequest,
+  completeBrowserCssCoverage,
   createBrowserCssCoverageBuildPlugin,
   withBrowserCssCoverageFixtureBuild,
 } from "../../scripts/ci/browser-css-coverage-preload.ts";
@@ -164,26 +166,37 @@ function parseNativeGraphQLReady(line: string): NativeGraphQLReady {
 }
 
 function startNativeGraphQLFixture(): NativeGraphQLFixture {
-  const nodeOverride = process.env.HESPERIA_GRAPHQL_NODE;
+  const nodePath = process.env.HESPERIA_GRAPHQL_NODE;
 
-  if (nodeOverride !== undefined && !isAbsolute(nodeOverride))
+  if (nodePath !== undefined && (!nodePath || !isAbsolute(nodePath)))
     throw new Error(
-      "HESPERIA_GRAPHQL_NODE must be an absolute Node 22.23.2 executable path when supplied",
+      "HESPERIA_GRAPHQL_NODE must be a nonempty absolute Node 22.23.2 executable path when supplied",
     );
 
   if (!isAbsolute(process.execPath) || Bun.version !== "1.4.4")
     throw new Error("The GraphQL fixture launcher requires the pinned Bun 1.4.4 executable");
 
-  const command =
-    nodeOverride === undefined
-      ? [process.execPath, "--no-env-file", "--no-install", nativeGraphQLPath, "bun"]
-      : [nodeOverride, nativeGraphQLPath, "node"];
-  const child = Bun.spawn(command, {
-    cwd: resolve(import.meta.dir, "../.."),
-    stdout: "pipe",
-    stderr: "pipe",
-    windowsHide: true,
-  });
+  const runtime = nodePath === undefined ? "bun" : "node";
+  const fixtureEnvironment = { ...process.env };
+
+  if (runtime === "bun" && fixtureEnvironment.HESPERIA_BROWSER_COVERAGE_PRELOAD !== undefined)
+    delete fixtureEnvironment.BUN_OPTIONS;
+
+  const child = Bun.spawn(
+    [
+      nodePath ?? process.execPath,
+      ...(runtime === "bun" ? ["--no-env-file", "--no-install"] : []),
+      nativeGraphQLPath,
+      runtime,
+    ],
+    {
+      cwd: resolve(import.meta.dir, "../.."),
+      env: fixtureEnvironment,
+      stdout: "pipe",
+      stderr: "pipe",
+      windowsHide: true,
+    },
+  );
   const stdout: CapturedOutput = { tail: "" };
   const stderr: CapturedOutput = { tail: "" };
   let readySettled = false;
@@ -405,6 +418,16 @@ const startupJournal = createBrowserCssStartupJournal("fixture-server");
 startupJournal.mark("fixture-body-enter");
 
 const browserCoverageBuildPlugin = createBrowserCssCoverageBuildPlugin();
+const browserFixtureDirectory = resolve(import.meta.dir, "fixtures");
+const browserFixtureDevelopmentDist = realpathSync(
+  resolve(import.meta.dir, "../../packages/hesperia/dist/development"),
+);
+const routeHostFixtures = new Set([
+  "async.fixture.mts",
+  "blob-attributes.fixture.mts",
+  "event-options-cache.fixture.mts",
+  "route-host.fixture.mts",
+]);
 
 startupJournal.mark("initial-build-begin");
 
@@ -432,15 +455,45 @@ const built = await Bun.build({
   target: "browser",
   format: "esm",
   sourcemap: "inline",
+  metafile: true,
   plugins: [
     {
       name: "hesperia-browser-fixtures",
 
       setup(builder) {
+        // The fixtures use the common declarations, but the browser build selects
+        // development through the public Runtime export. Join the private helpers
+        // to that same component registry without redirecting the public imports.
+        builder.onResolve(
+          {
+            filter:
+              /^\.\.\/\.\.\/\.\.\/packages\/hesperia\/dist\/(?:runtime\/(?:dom|error-boundary|project-policy)|routing\/route-host)\.js$/u,
+            namespace: "file",
+          },
+          ({ importer, path }) => {
+            if (!importer) return;
+
+            const fixture = relative(browserFixtureDirectory, resolve(importer));
+            const helper = path.slice("../../../packages/hesperia/dist/".length);
+
+            if (helper === "runtime/project-policy.js" && fixture !== "async.fixture.mts") return;
+
+            if (
+              helper === "runtime/error-boundary.js"
+                ? fixture !== "error-boundary.fixture.mts"
+                : !routeHostFixtures.has(fixture)
+            )
+              return;
+
+            return { path: resolve(browserFixtureDevelopmentDist, helper), namespace: "file" };
+          },
+        );
+
         builder.onLoad({ filter: /\.tsx$/u }, async ({ path }) => {
           const result = await compile(await Bun.file(path).text(), {
             filename: path,
             allowUnsafeHTML: path.endsWith("Structure.tsx"),
+            allowUnsafeEmbed: path === resolve(import.meta.dir, "Async.tsx"),
             documentShell: path.endsWith("AppShell.tsx"),
           });
 
@@ -511,6 +564,7 @@ const embedOutput = built.outputs.find(
 const formOutput = built.outputs.find(
   (artifact) => artifact.kind === "entry-point" && artifact.path.endsWith("form.js"),
 );
+
 const schedulingOutput = built.outputs.find(
   (artifact) => artifact.kind === "entry-point" && artifact.path.endsWith("scheduling.js"),
 );
@@ -541,15 +595,108 @@ if (
 )
   throw new Error("The browser fixture build produced no entry point");
 
+const observedFixtureOutputs = new Set(
+  [
+    output,
+    asyncOutput,
+    eventOptionsCacheOutput,
+    routeHostOutput,
+    blobAttributesOutput,
+    errorBoundaryOutput,
+  ].map((artifact) => basename(artifact.path)),
+);
+const runtimeGraphInput =
+  /(?:^|\/)(?:runtime\/(?:components|dom|index|compiler-runtime|error-boundary|project-policy)|routing\/(?:route-host|index))\.[cm]?[jt]s$/u;
+const registrationInput = /(?:^|\/)(?:Async|EventCache|RouteLayouts|ErrorViews|counter)\.tsx$/u;
+const runtimeSpecifier = /^hesperia(?:\/(?:runtime|routing|internal\/compiler-runtime))?$/u;
+
+function isObservedFixtureInput(path: string): boolean {
+  const normalized = path.replaceAll("\\", "/");
+
+  return (
+    runtimeGraphInput.test(normalized) ||
+    registrationInput.test(normalized) ||
+    observedFixtureOutputs.has(basename(normalized).replace(/\.mts$/u, ".js"))
+  );
+}
+
+function fixtureInputRealpath(path: string): string | null {
+  try {
+    return realpathSync(resolve(path));
+  } catch {
+    return null;
+  }
+}
+
+try {
+  const metadata = built.metafile;
+  const graphs = Object.entries(metadata?.outputs ?? {})
+    .filter(([path]) => observedFixtureOutputs.has(basename(path)))
+    .map(([path, { entryPoint, bytes, inputs }]) => ({
+      path,
+      entryPoint,
+      bytes,
+      inputs: Object.entries(inputs)
+        .filter(([input]) => isObservedFixtureInput(input))
+        .map(([input, { bytesInOutput }]) => ({
+          input,
+          realpath: fixtureInputRealpath(input),
+          bytesInOutput,
+          imports: metadata?.inputs[input]?.imports.filter(
+            ({ path, original }) =>
+              isObservedFixtureInput(path) ||
+              runtimeSpecifier.test(path) ||
+              (original !== undefined && runtimeSpecifier.test(original)),
+          ),
+        })),
+    }));
+
+  console.error(
+    "Browser fixture Runtime graph",
+    JSON.stringify({
+      bunVersion: Bun.version,
+      cwd: process.cwd(),
+      coverage: browserCssCoverageEnabled,
+      metafile: metadata !== undefined,
+      selectedOutputs: [...observedFixtureOutputs],
+      graphs,
+    }),
+  );
+} catch (error) {
+  console.error("Browser fixture Runtime graph observation failed", error);
+}
+
 const importedMarkupRoot = resolve(import.meta.dir, "fixtures/imported-markup");
 
 startupJournal.mark("markup-prepare-begin");
 
 const importedMarkupBuild = await withBrowserCssCoverageFixtureBuild(importedMarkupRoot, () =>
-  prepareBuild(importedMarkupRoot),
+  prepareBuild(importedMarkupRoot).catch((error: unknown) => {
+    try {
+      if (error instanceof ProjectError) {
+        for (const { code, severity, message, filename, span } of error.diagnostics) {
+          console.error(
+            "Imported-markup diagnostic",
+            JSON.stringify({ code, severity, message, filename, span }),
+          );
+        }
+      }
+    } catch {
+      // Reporting must preserve the original build rejection.
+    }
+
+    throw error;
+  }),
 );
 
 startupJournal.mark("markup-prepare-end");
+
+if (
+  importedMarkupBuild.buildKind !== "production-browser-v1" &&
+  importedMarkupBuild.buildKind !== "production-browser-v2"
+)
+  throw new Error("The imported markup fixture must produce a browser build");
+
 const importedMarkupFiles = new Map(
   importedMarkupBuild.hosting.assets.map((asset) => {
     const file = importedMarkupBuild.files.get(asset.path);
@@ -560,17 +707,23 @@ const importedMarkupFiles = new Map(
   }),
 );
 
+const importedMarkupCapture = (() => {
+  if (importedMarkupBuild.buildKind === "production-browser-v1")
+    return { hosting: importedMarkupBuild.hosting, files: importedMarkupFiles };
+
+  if (importedMarkupBuild.buildKind === "production-browser-v2")
+    return {
+      hosting: importedMarkupBuild.hosting,
+      files: importedMarkupFiles,
+      publicFiles: importedMarkupBuild.publicFiles,
+    };
+
+  throw new Error("The imported markup fixture must produce a browser build");
+})();
+
 startupJournal.mark("host-create-begin");
 
-const importedMarkupHost = await createHost(
-  "publicFiles" in importedMarkupBuild
-    ? {
-        hosting: importedMarkupBuild.hosting,
-        files: importedMarkupFiles,
-        publicFiles: importedMarkupBuild.publicFiles,
-      }
-    : { hosting: importedMarkupBuild.hosting, files: importedMarkupFiles },
-);
+const importedMarkupHost = await createHost(importedMarkupCapture);
 
 startupJournal.mark("host-create-end");
 
@@ -713,6 +866,9 @@ const browserServerOptions = {
 
       return proxyNativeGraphQL(request, url, fixture);
     }
+
+    if (browserCssCoverageEnabled && path === "/__coverage/browser-css-complete")
+      return completeBrowserCssCoverage(request);
 
     if (path === "/__coverage/browser-css-page") {
       if (!browserCssCoverageEnabled) return new Response("Not found", { status: 404 });
@@ -872,6 +1028,15 @@ const browserServerOptions = {
 
     if (path === "/form.js")
       return new Response(formOutput, { headers: { "content-type": "text/javascript" } });
+
+    if (path === "/scheduling.js")
+      return new Response(schedulingOutput, { headers: { "content-type": "text/javascript" } });
+
+    if (path === "/scheduling")
+      return new Response(
+        '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Scheduling utilities</title></head><body><div id="app"></div><script type="module" src="/scheduling.js"></script></body></html>',
+        { headers: { "content-type": "text/html" } },
+      );
 
     if (path === "/form")
       return new Response(

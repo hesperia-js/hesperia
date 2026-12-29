@@ -1,17 +1,29 @@
-import { mount } from "hesperia";
+import { createDataApplication, mount } from "hesperia";
 import GraphQL from "./graphql.tsx";
 import {
   disposeGraphQL,
   disposeGraphQLGraph,
   disposeGraphQLSocket,
+  evictNativeCacheState,
+  releaseNativeCacheValidation,
   resetGraphQLGraph,
+  resumeNativeCacheConsumer,
+  snapshotNativeCache,
+  suspendNativeCacheConsumer,
+  writeNativeCacheState,
 } from "./graphql-api.ts";
+
+const dataApplication = createDataApplication();
 
 const application = mount(
   document.getElementById("app")!,
   GraphQL,
   {},
   {
+    dataBinding: {
+      application: dataApplication,
+      security: () => ({ kind: "none" }),
+    },
     onError(error) {
       document.documentElement.dataset.fault = String(error);
     },
@@ -48,6 +60,14 @@ Object.assign(globalThis, {
       resetGraph: resetGraphQLGraph,
       disposeGraph: disposeGraphQLGraph,
       disposeSocket: disposeGraphQLSocket,
+    },
+    nativeCache: {
+      writeState: writeNativeCacheState,
+      evictState: evictNativeCacheState,
+      snapshot: snapshotNativeCache,
+      releaseValidation: releaseNativeCacheValidation,
+      suspend: suspendNativeCacheConsumer,
+      resume: resumeNativeCacheConsumer,
     },
   },
 });

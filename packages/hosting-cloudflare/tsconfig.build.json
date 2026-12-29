@@ -1,0 +1,17 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "noEmitOnError": true,
+    "declaration": true,
+    "rewriteRelativeImportExtensions": true,
+    "rootDir": "./src",
+    "outDir": "./dist",
+    "lib": ["ESNext"],
+    "types": ["bun"],
+    "customConditions": ["workerd"]
+  },
+  "files": ["./worker-configuration.d.ts"],
+  "include": ["src/**/*.ts"],
+  "exclude": []
+}

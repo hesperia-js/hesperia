@@ -8,6 +8,19 @@ import {
   type SourcedRouteRenderPolicy,
 } from "../../packages/tooling/src/route-plan.ts";
 
+const progressivePolicy = {
+  version: 1,
+  identity: "hesperia.progressive/native/1",
+  revision: 1,
+  maxBoundaryCount: 64,
+  maxBoundaryBytes: 262_144,
+  maxQueuedBytes: 1_048_576,
+  maxQueuedEvents: 128,
+  maxFrameBytes: 1_048_576,
+  maxRegionNodes: 4_096,
+  maxRegionTextBytes: 131_072,
+} as const;
+
 const allOptional = {
   clientRender: "optional",
   ssr: "optional",
@@ -326,6 +339,7 @@ for (const scenario of selectionMatrix) {
     const result = resolveRoutePlan(
       [completePolicy("routes/+page.tsx", scenario.constraints)],
       capabilities(scenario.supportedPlans),
+      scenario.expected.delivery === "progressive" ? progressivePolicy : undefined,
     );
 
     expect(result.kind).toBe("admissible-plan");
@@ -348,6 +362,7 @@ test("Q208 prefers progressive only within the same SSR activation and mismatch 
       }),
     ],
     capabilities([ssrHydrateComplete, ssrHydrateProgressive]),
+    progressivePolicy,
   );
 
   expect(result.kind).toBe("admissible-plan");
@@ -355,6 +370,35 @@ test("Q208 prefers progressive only within the same SSR activation and mismatch 
   if (result.kind !== "admissible-plan") throw new Error("Expected progressive SSR");
 
   expect(result.plan).toStrictEqual(ssrHydrateProgressive);
+});
+
+test("a selected progressive route requires the captured target policy", () => {
+  const policies = [
+    completePolicy("routes/+page.tsx", {
+      ssr: "required",
+      stream: "required",
+      ssg: "forbidden",
+      hydration: "forbidden",
+    }),
+  ];
+  const target = capabilities([ssrNoneComplete, ssrNoneProgressive]);
+  const refused = resolveRoutePlan(policies, target);
+
+  expect(refused.kind).toBe("no-plan");
+  if (refused.kind !== "no-plan") throw new Error("Expected missing progressive policy refusal");
+  expect(refused.diagnostics).toStrictEqual([
+    { code: "progressive-policy-required", capabilityIdentity: "test-target/v1" },
+  ]);
+
+  const admitted = resolveRoutePlan(policies, target, progressivePolicy);
+
+  expect(admitted.kind).toBe("admissible-plan");
+  if (admitted.kind !== "admissible-plan") throw new Error("Expected progressive plan");
+  expect(admitted.plan).toStrictEqual(ssrNoneProgressive);
+  expect(admitted.progressivePolicy).toStrictEqual(progressivePolicy);
+  expect(admitted.input.progressivePolicy).toStrictEqual(progressivePolicy);
+  expect(admitted.progressivePolicy).not.toBe(progressivePolicy);
+  expect(Object.isFrozen(admitted.progressivePolicy)).toBe(true);
 });
 
 test("progressive preference keeps a different producer and activation ambiguous", () => {

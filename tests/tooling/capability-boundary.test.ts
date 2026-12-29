@@ -6,7 +6,7 @@ import { prepareBuild, ProjectError } from "../../packages/tooling/src/project.t
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
 import { captureRejection } from "./capture-rejection.ts";
 
-async function writeBrowserStaticTarget(root: string): Promise<void> {
+async function configureBrowserStaticTarget(root: string): Promise<void> {
   await writeFile(
     join(root, "hesperia.config.json"),
     JSON.stringify({ target: { version: 1, runtime: "browser", profile: "static" } }),
@@ -14,18 +14,7 @@ async function writeBrowserStaticTarget(root: string): Promise<void> {
 
   await writeFile(
     join(root, "src/routes/+route.ts"),
-    `import { route } from "hesperia/routing";
-
-export default route({
-  render: {
-    clientRender: "required",
-    ssr: "forbidden",
-    stream: "forbidden",
-    ssg: "forbidden",
-    hydration: "forbidden",
-  },
-});
-`,
+    'import { route } from "hesperia/routing"; export default route({ render: { clientRender: "required", ssr: "forbidden", stream: "forbidden", ssg: "forbidden", hydration: "forbidden" } });',
   );
 }
 
@@ -37,7 +26,7 @@ test("type-only env usage emits no host code, while a value alias blocks browser
 
     await mkdir(join(root, "src/routes"), { recursive: true });
 
-    await writeBrowserStaticTarget(root);
+    await configureBrowserStaticTarget(root);
 
     await writeFile(
       join(root, "app.tsx"),
@@ -95,7 +84,7 @@ test("prepareBuild rejects a browser page that reaches node:fs through an import
 
     await mkdir(join(root, "src/routes"), { recursive: true });
 
-    await writeBrowserStaticTarget(root);
+    await configureBrowserStaticTarget(root);
 
     await writeFile(
       join(root, "app.tsx"),
@@ -144,6 +133,17 @@ test("prepareBuild rejects a browser page that reaches node:fs through an import
         message: expect.stringContaining("node:fs"),
       }),
     );
+
+    const developmentFailure = await captureRejection(prepareBuild(root, true));
+
+    expect(developmentFailure).toBeInstanceOf(ProjectError);
+    expect((developmentFailure as ProjectError).diagnostics).toContainEqual(
+      expect.objectContaining({
+        code: "HES-CAPABILITY",
+        filename: resolve(root, "api.ts"),
+        message: expect.stringContaining("node:fs"),
+      }),
+    );
   } finally {
     await unlinkFrameworkPackages(root);
 
@@ -159,7 +159,7 @@ test("prepareBuild rejects an authored app configuration dependency with a host 
 
     await mkdir(join(root, "src/routes"), { recursive: true });
 
-    await writeBrowserStaticTarget(root);
+    await configureBrowserStaticTarget(root);
 
     await writeFile(
       join(root, "app.tsx"),

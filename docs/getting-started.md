@@ -23,12 +23,12 @@ The creator defaults to an Elysia host. Without `--host`, an interactive termina
 ### Use a local framework checkout
 
 To test unpublished framework changes, create an application from locally built Hesperia packages.
-The installed application checks use package archives and dependency overrides.
-Keep the starter's Aeolia version. Check that the registry offers the exact
-version in the framework's `devDependencies.aeolia` before installing.
+This setup uses local Hesperia archives and the Aeolia version from the generated
+starter. Before you begin, check that the registry provides the exact version in
+`devDependencies.aeolia` in the framework's root `package.json`.
 
 Run the following in PowerShell. Set `$framework` to the Hesperia checkout and
-choose a new or empty application directory. The setup uses Bun 1.4.2 and
+choose a new or empty application directory. The setup uses Bun 1.4.4 and
 TypeScript 7.0.2. `--no-install` leaves dependency installation until the local
 archives are configured.
 
@@ -86,11 +86,10 @@ bun install
 bun run dev
 ```
 
-The overrides supply the local runtime, compiler, hosting, tooling, and
-language-server packages throughout the dependency graph, with one exact
-published Aeolia version. The frontend starter does not need the Elysia adapter,
-Elysia, or Eden. Tooling still depends on `@hesperia/hosting` for development and
-production serving. Other pinned dependencies are installed normally.
+The overrides use the local Hesperia archives throughout the dependency graph.
+They keep every package on the starter's exact Aeolia version. The frontend
+starter needs no Elysia adapter, Elysia, or Eden. Tooling uses
+`@hesperia/hosting` for development and production serving.
 
 Packing copies the built artifacts into the application installation; later framework edits require rebuilding, repacking, and refreshing the application's installed packages. These commands use the current local workflow; they do not establish published-package installation.
 
@@ -118,7 +117,7 @@ This is the scripts section, not a replacement for the whole manifest.
 | `bun run dev`             | Check, build, and serve the application; watch changes and reload. Default port: 5173. |
 | `bun run check`           | Run the Hesperia Compiler, selected linter, and Oxfmt.                                 |
 | `bun run check --fix`     | Write formatting and ordinary configured lint fixes, then check again.                 |
-| `bun run build`           | Produce browser assets under `.hesperia/build`.                                        |
+| `bun run build`           | Produce browser assets and the target's static distribution under `.hesperia/build`.   |
 | `bun run preview`         | Serve the existing production build. Run `build` first. Default port: 4173.            |
 | `bun run dev --port 3000` | Use a chosen port. `preview` accepts the same option; `0` selects a free port.         |
 
@@ -135,8 +134,8 @@ Paths below are relative to your application root.
 ```text
 app.tsx                         HTML, head, body, and the route outlet
 app.config.ts                   Optional application startup settings
-hesperia.config.json            Optional data-only compiler/build settings
-hesperia.config.ts              TypeScript alternative with plugins (use one config file)
+hesperia.config.ts              Starter settings, production target, and optional plugins
+hesperia.config.json            Data-only alternative (use one config file)
 hesperia.d.ts                   Generated route types; do not edit
 src/
   routes/
@@ -213,34 +212,24 @@ The current compiler rejects some native HTML compositions whose parsing rules a
 
 ## Page titles and metadata
 
-For a fixed application title, change `<title>` in `app.tsx`. For a page-specific title, the current browser implementation supports setting `document.title` in an effect. The same approach can update an existing metadata element from the shell.
+Call `client.metadata` inside a component to declare its title, meta attributes, and link attributes. Pass a fixed object or a synchronous callback. A callback tracks the reactive values it reads through the existing derivation and effect lifecycle.
 
 ```tsx
 // src/routes/todos/+page.tsx
 import * as client from "hesperia/client";
 
 export default function Todos() {
-  client.effect(() => {
-    const previousTitle = document.title;
-    const description = document.querySelector('meta[name="description"]');
-    const previousDescription = description?.getAttribute("content");
+  const title = client.state("Todos");
 
-    document.title = "Todos | My app";
-    description?.setAttribute("content", "Manage your tasks");
-
-    return () => {
-      document.title = previousTitle;
-      if (description) {
-        if (previousDescription === null) description.removeAttribute("content");
-        else if (previousDescription !== undefined)
-          description.setAttribute("content", previousDescription);
-      }
-    };
-  });
+  client.metadata(() => ({
+    title: title() + " | My app",
+    meta: [{ name: "description", content: "Manage your tasks" }],
+  }));
 
   return (
     <main>
-      <h1>Todos</h1>
+      <h1>{title()}</h1>
+      <button on:click={() => title.set("Completed todos")}>Show completed</button>
       <input aria-label="New task" />
       <a href="/todos/123?tab=notes">Open task 123</a>
     </main>
@@ -248,11 +237,17 @@ export default function Todos() {
 }
 ```
 
-The effect runs after the page is installed. Its returned cleanup restores the preceding title and description when the page is parked in the history cache or removed. When a cached page returns, its effects run again and reapply its metadata. A page without its own title effect uses the restored shell title.
+Use native HTML attribute names in each `meta` or `link` record, such as `name`, `content`, `http-equiv`, `rel`, `href`, and `hreflang`. Values follow native attribute normalization and escaping. The generated `data-hesperia-key` attribute is reserved and cannot be supplied. These records set literal attributes; they do not install component bindings or event listeners.
 
-For a title derived from reactive data, read that data inside the effect so subsequent changes update the title. Give a head field one active owner; independently changing the same title or metadata element from both a layout and a page needs coordination that this example does not provide.
+Omitted fields inherit from eligible ancestor components. A deeper component overrides an ancestor title. A supplied `meta` or `link` array replaces that inherited API-managed array as a whole. An empty array clears that managed field. Records keep their order and duplicates. Literal meta and link elements authored outside this API remain part of the document.
 
-There is currently no recognized `+head.tsx`, `<Head>` component, or filesystem-page `metadata` export. This example uses browser DOM operations, not a dedicated Hesperia head-management API. It updates the live browser document and does not provide server-rendered metadata. The lower-level router's `PreparedRoute.title` option is not an export consumed from `+page.tsx`.
+Later metadata calls in the same component override the fields they supply. A callback update keeps its registration position. Unrelated components that compete for the same field report a fault through their shared error scope, including when their values are equal. They can supply different fields independently.
+
+The framework validates a complete candidate before publishing any of its fields. A handled failure retains that registration's last valid metadata while its component and view remain eligible. Other valid contributions can still update. A sibling conflict retains the affected field's prior eligible value without choosing a winner. One cached failed computation is reported once; a new evaluation is a new outcome. There is no automatic retry.
+
+Parking, removal, and replacement withdraw a component's contribution. Remaining eligible ancestors become visible again. Cached route restoration reuses the actual component lifetime and source cache. Metadata from an outgoing view does not become the new destination's metadata. The selected title is applied before its navigation announcement. Later reactive updates do not announce another navigation.
+
+Buffered server rendering and static generation include metadata available after their normal boundary settling. Progressive rendering keeps its early shell: the initial head contains ready eligible metadata, and later suspended content updates through browser effects when that content becomes active. Late metadata is not added to the already-sent HTTP head. Supply initial-critical data through pre-render load.
 
 ## Shared content: `+layout.tsx`
 
@@ -446,16 +441,48 @@ An absent file uses these setting defaults. It does not select a production targ
 }
 ```
 
+These defaults support checking and development. They do not select a production target, so add one before running `build`.
+
 | Setting                       | Purpose                                                                                                                                                                                                                                |
 | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `allowUnsafeHTML`             | Boolean; defaults to `false`. Enables compilation of the explicit unsafe raw-HTML operation. It does not sanitize HTML or suppress runtime enforcement and development warnings. Ordinary JSX does not need it.                        |
 | `allowUnsafeEmbed`            | Boolean; defaults to `false`. Allows an Embed rooted in this compiled project to request sandbox tokens beyond `allow-scripts`; the Embed must list each requested token. Direct mounts without compiled project policy remain strict. |
 | `mountURL`                    | Path-only application prefix; defaults to `/`. It prefixes route navigation and the generated `/_hesperia/` asset namespace; for example, `/dashboard` uses `/dashboard/_hesperia/`. It cannot include a query or fragment.            |
-| `target`                      | Required for production builds. Use `{ "version": 1, "runtime": "browser", "profile": "static" }` for a browser-only static build. Native targets are unavailable.                                                                     |
+| `target`                      | Required for production builds. The starter selects `{ version: 1, runtime: "browser", profile: "static" }` to publish browser assets.                                                                                                 |
 | `resolutionOverrides.browser` | An object mapping exact import names to replacement modules for browser checking and builds. Defaults to an empty map. If `resolutionOverrides` is supplied, its `browser` object is required.                                         |
 | `public`                      | Explicit fixed browser values, imported from `hesperia/config/public`. The check/build command generates their declarations.                                                                                                           |
 
+An ordinary rebuild follows the current `mountURL` when the previous deployment used the configuration default. An explicitly selected deployment mount remains in effect until another mount is selected. Older V4 build records without selection origin keep their existing deployment on rebuild. The default generated-asset root follows a configuration mount change; an explicitly selected or retained asset binding stays unchanged.
+
 JSON also accepts `public` for fixed browser values; TypeScript additionally accepts `plugins`. Unknown top-level keys are errors. Routing is discovered under `src/routes`; there is no route-root setting here. Startup settings such as `pageCacheSize` belong in `app.config.ts`.
+
+Production builds require an explicit target. The generated frontend starter selects `browser/static`. This target publishes the entry document, browser assets, and public files. To use JSON instead of the starter's `hesperia.config.ts`, name the file `hesperia.config.json` and use this object. Keep only one configuration file:
+
+```json
+{
+  "mountURL": "/",
+  "target": { "version": 1, "runtime": "browser", "profile": "static" }
+}
+```
+
+Each route needs a compatible render plan. Add this root policy to apply browser rendering to every page:
+
+```ts
+// src/routes/+route.ts
+import { route } from "hesperia/routing";
+
+export default route({
+  render: {
+    clientRender: "required",
+    ssr: "forbidden",
+    stream: "forbidden",
+    ssg: "forbidden",
+    hydration: "forbidden",
+  },
+});
+```
+
+This policy keeps route rendering in the browser. It does not generate per-route HTML or hydration data. `bun run build` writes the static distribution under `.hesperia/build/.captures/<capture-id>/static`. A deploy adapter must use the captured route rules. See [project configuration](../packages/tooling/docs/project-configuration.md) for the artifact and routing contract.
 
 For example, if a dependency needs a browser replacement:
 

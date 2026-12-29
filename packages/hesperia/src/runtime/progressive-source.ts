@@ -163,6 +163,12 @@ export interface ProgressiveByteReservationV1 {
 
 /** @internal Bounded byte admission supplied to the session's fixed producer binding. */
 export interface ProgressiveByteAdmissionV1 {
+  /** Native request's independent diagnostic for an encoder that failed after cancellation. */
+  readonly lateEncoding?: {
+    readonly settled: Promise<void>;
+    readonly reject: (reason: unknown) => void;
+  };
+
   /**
    * Reserve one event slot and bounded wire space before capture or encoding.
    * Boundary reservations use the lesser of the boundary and total queue byte limits; control
@@ -183,9 +189,11 @@ export interface ProgressiveByteAdmissionV1 {
   /**
    * Fail the iterator when an incomplete frame or byte admission cannot be published.
    * @param reason The exact source or bounded-admission failure, including `undefined`.
+   * @param original The observed encoder Promise when its rejection arrives after revocation.
+   * @param cancellation Whether this is the producer's cancellation signal rather than a failure.
    * @returns Nothing. Previously admitted chunks drain before the iterator rejects.
    */
-  fail(reason: unknown): void;
+  fail(reason: unknown, original?: Promise<unknown>, cancellation?: boolean): void;
 }
 
 /** @internal The only operation a genuine session producer can bind to one native body. */
@@ -208,14 +216,14 @@ export interface ProgressiveProducerV1<Event> {
    * The producer reserves capacity before capture/encoding, then publishes one terminal at a time;
    * count-bounded per-boundary rendered records may stay with the session owner, but encoded
    * frames must not accumulate in a pending list awaiting body pulls.
-   * @param encode The actual Hosting event encoder for this server session.
+   * @param encode The actual Hosting encoder, returning a frame directly or in a genuine Promise.
    * @param policy The exact resolved Hosting policy captured for this session.
    * @param admission The one-use native byte queue for this source.
    * @returns Nothing. The source remains joined by its original `settled` promise.
    * @throws The original synchronous binding failure.
    */
   bind(
-    encode: (event: Event) => ProgressiveEncodingResultV1,
+    encode: (event: Event) => ProgressiveEncodingResultV1 | Promise<ProgressiveEncodingResultV1>,
     policy: ResolvedProgressivePolicyV1,
     admission: ProgressiveByteAdmissionV1,
   ): void;
@@ -230,7 +238,17 @@ export interface ClaimedProgressiveSourceV1 {
   readonly settled: Promise<void>;
 
   /** The first bounded-byte failure, including an exact `undefined` reason. */
-  readonly failure?: { readonly reason: unknown };
+  readonly failure?: {
+    readonly reason: unknown;
+    readonly cancellation?: boolean;
+    readonly lateEncoding?: { readonly original: Promise<unknown>; readonly reason: unknown };
+    readonly independentFailure?: ProgressiveQueueFailureV1;
+  };
+
+  /** Return the exact queue failure that rejected this original pull, if any. */
+  failureForPull(
+    original: Promise<IteratorResult<Uint8Array>>,
+  ): ProgressiveQueueFailureV1 | undefined;
 
   /**
    * Revoke publication and close the byte iterator without retiring original work.
@@ -238,6 +256,12 @@ export interface ClaimedProgressiveSourceV1 {
    * @returns Nothing. The producer's `settled` promise still joins original work.
    */
   cancel(reason?: unknown): void;
+}
+
+/** One exact queue failure and its cancellation provenance. @internal */
+export interface ProgressiveQueueFailureV1 {
+  readonly reason: unknown;
+  readonly cancellation: boolean;
 }
 
 /** @internal One acquired source record retained before response construction can call out. */
@@ -268,6 +292,7 @@ const sourceRecords = new WeakMap<object, SourceRecord<never>>();
 const sourceUses = new WeakMap<object, SourceRecord<never>>();
 
 interface QueueReader {
+  readonly original: Promise<IteratorResult<Uint8Array>>;
   readonly resolve: (result: IteratorResult<Uint8Array>) => void;
   readonly reject: (reason: unknown) => void;
 }
@@ -293,15 +318,38 @@ class BoundedByteQueue implements ProgressiveByteAdmissionV1 {
   private reservedEvents = 0;
   private ended = false;
   private cancelledWith?: { readonly reason: unknown };
-  private failedWith?: { readonly reason: unknown };
+  private failedWith?: ProgressiveQueueFailureV1;
+  private lateEncodingFailure?: { readonly original: Promise<unknown>; readonly reason: unknown };
+  private readonly failuresByPull = new WeakMap<
+    Promise<IteratorResult<Uint8Array>>,
+    ProgressiveQueueFailureV1
+  >();
+
   private reservation?: QueueReservationRecord;
   private capacityWaiter?: QueueReservationWaiter;
   private readonly accepted = Object.freeze({ accepted: true as const });
 
-  constructor(private readonly limits: ProgressiveByteLimitsV1) {}
+  constructor(
+    private readonly limits: ProgressiveByteLimitsV1,
+    readonly lateEncoding?: ProgressiveByteAdmissionV1["lateEncoding"],
+  ) {}
 
-  get failure(): { readonly reason: unknown } | undefined {
-    return this.failedWith;
+  get failure(): ClaimedProgressiveSourceV1["failure"] {
+    if (!this.lateEncodingFailure) return this.failedWith;
+
+    return {
+      reason: this.failedWith ? this.failedWith.reason : this.lateEncodingFailure.reason,
+      lateEncoding: this.lateEncodingFailure,
+      ...(this.failedWith && !this.failedWith.cancellation
+        ? { independentFailure: this.failedWith }
+        : {}),
+    };
+  }
+
+  failureForPull(
+    original: Promise<IteratorResult<Uint8Array>>,
+  ): ProgressiveQueueFailureV1 | undefined {
+    return this.failuresByPull.get(original);
   }
 
   /** Seed the actual shell before binding asynchronous terminal production. */
@@ -421,11 +469,16 @@ class BoundedByteQueue implements ProgressiveByteAdmissionV1 {
     this.flushReaders();
   }
 
-  fail(reason: unknown): void {
+  fail(reason: unknown, original?: Promise<unknown>, cancellation = false): void {
+    if (original) {
+      this.lateEncodingFailure ??= { original, reason };
+      return;
+    }
+
     if (this.ended || this.cancelledWith || this.failedWith) return;
 
     this.revision++;
-    this.failedWith = { reason };
+    this.failedWith = { reason, cancellation };
     this.revokeReservation();
     this.rejectCapacityWaiter(reason);
     this.flushReaders();
@@ -457,19 +510,31 @@ class BoundedByteQueue implements ProgressiveByteAdmissionV1 {
       ]) as Promise<IteratorResult<Uint8Array>>;
     }
 
-    if (this.failedWith)
-      return nativeReflectApply(nativePromiseReject, NativePromise, [
+    if (this.failedWith) {
+      const original = nativeReflectApply(nativePromiseReject, NativePromise, [
         this.failedWith.reason,
       ]) as Promise<IteratorResult<Uint8Array>>;
+
+      this.failuresByPull.set(original, this.failedWith);
+
+      return original;
+    }
 
     if (this.ended || this.cancelledWith)
       return nativeReflectApply(nativePromiseResolve, NativePromise, [
         { done: true, value: undefined },
       ]) as Promise<IteratorResult<Uint8Array>>;
 
-    return new NativePromise((resolve, reject) => {
-      this.readers.push({ resolve, reject });
+    let resolve!: (result: IteratorResult<Uint8Array>) => void;
+    let reject!: (reason: unknown) => void;
+    const original = new NativePromise<IteratorResult<Uint8Array>>((accept, fail) => {
+      resolve = accept;
+      reject = fail;
     });
+
+    this.readers.push({ original, resolve, reject });
+
+    return original;
   }
 
   private reservationBytes(kind: ProgressiveByteKindV1): number {
@@ -686,8 +751,10 @@ class BoundedByteQueue implements ProgressiveByteAdmissionV1 {
 
         this.queuedBytes -= value.byteLength;
         reader.resolve({ done: false, value });
-      } else if (this.failedWith) reader.reject(this.failedWith.reason);
-      else reader.resolve({ done: true, value: undefined });
+      } else if (this.failedWith) {
+        this.failuresByPull.set(reader.original, this.failedWith);
+        reader.reject(this.failedWith.reason);
+      } else reader.resolve({ done: true, value: undefined });
     }
   }
 }
@@ -895,18 +962,20 @@ export function acquireProgressiveSource<Event>(
  * terminal work can enqueue output.
  *
  * @param use The exact source use acquired before byte validation or body construction.
- * @param encode Hosting's synchronous event encoder and actual capture transaction.
+ * @param encode Hosting's event encoder and actual capture transaction.
  * @param limits The byte limits resolved for this response's native plan.
  * @param initial The shell's actual bytes and pending graph capture, admitted synchronously by this claim.
+ * @param lateEncoding The native request's separate diagnostic settlement, if present.
  * @returns A one-use byte iterator with the producer's original settled promise and cancel method.
  * @throws {TypeError} If the source is foreign, already claimed or cancelled, or the limits are invalid.
  * @throws {RangeError} If the initial shell exceeds the queued-byte or queued-event limit.
  */
 export function claimProgressiveSource<Event>(
   use: ProgressiveSourceUseV1,
-  encode: (event: Event) => ProgressiveEncodingResultV1,
+  encode: (event: Event) => ProgressiveEncodingResultV1 | Promise<ProgressiveEncodingResultV1>,
   limits: ProgressiveByteLimitsV1,
   initial: ProgressiveInitialFrameV1,
+  lateEncoding?: ProgressiveByteAdmissionV1["lateEncoding"],
 ): ClaimedProgressiveSourceV1 {
   const record = sourceUses.get(use);
 
@@ -926,7 +995,7 @@ export function claimProgressiveSource<Event>(
   )
     throw new TypeError("The progressive queue limits do not match the captured session policy");
 
-  const queue = new BoundedByteQueue(resolvedLimits);
+  const queue = new BoundedByteQueue(resolvedLimits, lateEncoding);
 
   queue.seed(initial);
 
@@ -956,6 +1025,8 @@ export function claimProgressiveSource<Event>(
     get failure() {
       return queue.failure;
     },
+    failureForPull: (original: Promise<IteratorResult<Uint8Array>>) =>
+      queue.failureForPull(original),
     cancel(reason?: unknown) {
       queue.cancel(reason);
       use.cancel(reason);

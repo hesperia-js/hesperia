@@ -5,16 +5,13 @@ import type {
   DataSecurityPartition,
 } from "../data/environment.ts";
 import type { NativeHttpRequestUseV1 } from "./native-http-work.ts";
-import type { Owner } from "./owner.ts";
+import type { BoundServerExecution } from "./native-owner.ts";
+import type { Owner, RuntimeServices } from "./owner.ts";
+import type { StaticProviderConfiguration } from "./static-authority-types.ts";
 import type {
   PhysicalNativeExecutionLifetime,
   PhysicalNativeRequestLifetime,
 } from "./retirement.ts";
-
-const boundServerExecutionKey: unique symbol = Symbol("bound server execution");
-
-/** @internal One opaque identity issued by the native module parent. */
-export type BoundServerExecution = object & { readonly [boundServerExecutionKey]: never };
 
 const requestExecutionContextBrand: unique symbol = Symbol("server request execution context");
 
@@ -207,7 +204,7 @@ interface ServerExecutionRecord {
   readonly dataBindingMode: "fixed" | "deferred-static-render";
   readonly execution?: BoundServerExecution;
   state: "active" | "revoked";
-  owner?: Owner;
+  owner?: Owner<RuntimeServices>;
   dataIdentityState: "pending" | "unbound" | "bound";
   dataIdentity?: RequestDataIdentity;
 }
@@ -235,7 +232,10 @@ export type ServerSourceOwnerBinding =
       readonly reservation: PhysicalNativeExecutionLifetime;
     };
 
-const serverSourceOwnerBindings = new WeakMap<Owner, ServerSourceOwnerBinding>();
+const serverSourceOwnerBindings = new WeakMap<
+  Owner | Owner<RuntimeServices>,
+  ServerSourceOwnerBinding
+>();
 
 /** @internal Issue only for a static or independent execution admitted by its NativeModuleParent. */
 export function issueServerExecutionContext(
@@ -307,7 +307,7 @@ export function assertStaticRenderExecutionContext(
 export function bindServerExecutionOwner(
   context: ServerExecutionContext,
   reservation: PhysicalNativeExecutionLifetime,
-  owner: Owner,
+  owner: Owner<RuntimeServices>,
 ): void {
   assertServerExecutionContext(context, reservation);
 
@@ -340,7 +340,7 @@ export function bindServerExecutionOwner(
 export function bindServerExecutionDataIdentity(
   context: ServerExecutionContext,
   reservation: PhysicalNativeExecutionLifetime,
-  owner: Owner,
+  owner: Owner<RuntimeServices>,
   dataBinding: DataBindingBootstrap | undefined,
   identity: { readonly application: DataApplication; readonly security: DataSecurity } | undefined,
 ): void {
@@ -372,7 +372,7 @@ export function bindServerExecutionDataIdentity(
 export function assertServerExecutionOwner(
   context: ServerExecutionContext,
   reservation: PhysicalNativeExecutionLifetime,
-  owner: Owner,
+  owner: Owner<RuntimeServices>,
 ): void {
   assertServerExecutionContext(context, reservation);
 
@@ -387,7 +387,9 @@ export function assertServerExecutionOwner(
 }
 
 /** @internal Read a live actual Owner binding without accepting copied context fields. */
-export function readServerSourceOwnerBinding(owner: Owner): ServerSourceOwnerBinding | undefined {
+export function readServerSourceOwnerBinding(
+  owner: Owner | Owner<RuntimeServices>,
+): ServerSourceOwnerBinding | undefined {
   const binding = serverSourceOwnerBindings.get(owner);
 
   if (binding === undefined) return undefined;
@@ -412,7 +414,7 @@ export function readServerSourceOwnerBinding(owner: Owner): ServerSourceOwnerBin
 
   const record = serverExecutionRecords.get(binding.context);
 
-  assertServerExecutionOwner(binding.context, binding.reservation, owner as Owner);
+  assertServerExecutionOwner(binding.context, binding.reservation, owner as Owner<RuntimeServices>);
 
   if (
     record === undefined ||
@@ -429,7 +431,7 @@ export function readServerSourceOwnerBinding(owner: Owner): ServerSourceOwnerBin
 
 /** @internal Require the actual Owner policy context to match its original Data identities. */
 export function assertServerSourceOwnerDataIdentity(
-  owner: Owner,
+  owner: Owner | Owner<RuntimeServices>,
   application: DataApplication,
   security: DataSecurityPartition | undefined,
 ): void {
@@ -452,7 +454,7 @@ export function assertServerSourceOwnerDataIdentity(
 }
 
 /** @internal Read the actual Owner's one-time Data identity, preserving unbound versus bound-none. */
-export function readServerSourceOwnerDataIdentity(owner: Owner):
+export function readServerSourceOwnerDataIdentity(owner: Owner | Owner<RuntimeServices>):
   | { readonly kind: "unbound" }
   | {
       readonly kind: "bound";
@@ -498,7 +500,263 @@ export function releaseServerExecutionContext(context: ServerExecutionContext): 
 
   serverExecutionRecords.delete(context);
 }
+const configuredProviderInstallationBrand: unique symbol = Symbol(
+  "configured provider installation",
+);
+const authenticatedProviderConfigBrand: unique symbol = Symbol(
+  "authenticated provider configuration",
+);
+const serverBackendBindingBrand: unique symbol = Symbol("server backend binding");
 
+export type ConfiguredProviderInstallation = object & {
+  readonly [configuredProviderInstallationBrand]: never;
+};
+
+export type AuthenticatedProviderConfig = object & {
+  readonly [authenticatedProviderConfigBrand]: never;
+};
+
+export type ServerBackendBinding = object & { readonly [serverBackendBindingBrand]: never };
+
+interface ConfiguredProviderInstallationRecord {
+  readonly parent: object;
+  readonly entry: object;
+  readonly custody: object;
+  readonly mode: "configured" | "cloudflare-worker-read";
+  readonly configuration: StaticProviderConfiguration;
+  readonly driver: object;
+  state: "issued" | "bound" | "revoked";
+}
+
+interface AuthenticatedProviderConfigRecord {
+  readonly parent: object;
+  readonly entry: object;
+  readonly custody: object;
+  readonly installation: ConfiguredProviderInstallation;
+  readonly mode: "configured" | "cloudflare-worker-read";
+  readonly configuration: StaticProviderConfiguration;
+  readonly driver: object;
+  state: "active" | "revoked";
+}
+
+interface ServerBackendBindingRecord {
+  readonly parent: object;
+  readonly entry: object;
+  readonly custody: object;
+  readonly configurationIdentity: AuthenticatedProviderConfig;
+  readonly mode: "configured" | "cloudflare-worker-read";
+  readonly configuration: StaticProviderConfiguration;
+  readonly driver: object;
+  state: "active" | "revoked";
+}
+
+const configuredProviderInstallationRecords = new WeakMap<
+  ConfiguredProviderInstallation,
+  ConfiguredProviderInstallationRecord
+>();
+const authenticatedProviderConfigRecords = new WeakMap<
+  AuthenticatedProviderConfig,
+  AuthenticatedProviderConfigRecord
+>();
+const serverBackendBindingRecords = new WeakMap<ServerBackendBinding, ServerBackendBindingRecord>();
+
+function assertPolicyIdentity(value: unknown, description: string): asserts value is object {
+  if (value === null || typeof value !== "object")
+    throw new TypeError("A configured provider requires its actual " + description);
+}
+
+/** @internal Retain the exact trusted configuration and matching driver before entry exposure. */
+function issueProviderInstallation(
+  parent: object,
+  entry: object,
+  custody: object,
+  configuration: StaticProviderConfiguration,
+  driver: object,
+  mode: "configured" | "cloudflare-worker-read",
+): ConfiguredProviderInstallation {
+  assertPolicyIdentity(parent, "native parent");
+  assertPolicyIdentity(entry, "associated entry");
+  assertPolicyIdentity(custody, "module custody");
+  assertPolicyIdentity(configuration, "fixed configuration");
+  assertPolicyIdentity(driver, "configured driver");
+
+  const configurationField = Object.getOwnPropertyDescriptor(driver, "configuration");
+
+  if (
+    !configurationField ||
+    !("value" in configurationField) ||
+    configurationField.value !== configuration
+  )
+    throw new TypeError("The configured provider driver must retain the exact fixed configuration");
+
+  const installation = Object.freeze(Object.create(null)) as ConfiguredProviderInstallation;
+
+  configuredProviderInstallationRecords.set(installation, {
+    parent,
+    entry,
+    custody,
+    mode,
+    configuration,
+    driver,
+    state: "issued",
+  });
+
+  return installation;
+}
+
+/** @internal Retain a full provider installation for one associated entry. */
+export function issueConfiguredProviderInstallation(
+  parent: object,
+  entry: object,
+  custody: object,
+  configuration: StaticProviderConfiguration,
+  driver: object,
+): ConfiguredProviderInstallation {
+  return issueProviderInstallation(parent, entry, custody, configuration, driver, "configured");
+}
+
+/** @internal Retain only the specialized Cloudflare Worker read installation. */
+export function issueCloudflareWorkerReadProviderInstallation(
+  parent: object,
+  entry: object,
+  custody: object,
+  configuration: StaticProviderConfiguration,
+  driver: object,
+): ConfiguredProviderInstallation {
+  return issueProviderInstallation(
+    parent,
+    entry,
+    custody,
+    configuration,
+    driver,
+    "cloudflare-worker-read",
+  );
+}
+
+/** @internal Consume one installation and bind its original configuration/driver identities. */
+export function bindConfiguredProvider(
+  parent: object,
+  entry: object,
+  custody: object,
+  installation: unknown,
+): ServerBackendBinding {
+  const record =
+    typeof installation === "object" && installation !== null
+      ? configuredProviderInstallationRecords.get(installation as ConfiguredProviderInstallation)
+      : undefined;
+
+  if (
+    !record ||
+    record.parent !== parent ||
+    record.entry !== entry ||
+    record.custody !== custody ||
+    record.state !== "issued"
+  )
+    throw new TypeError("The configured provider installation is foreign or already consumed");
+
+  record.state = "bound";
+
+  const configurationIdentity = Object.freeze(Object.create(null)) as AuthenticatedProviderConfig;
+  const configurationRecord: AuthenticatedProviderConfigRecord = {
+    parent,
+    entry,
+    custody,
+    installation: installation as ConfiguredProviderInstallation,
+    mode: record.mode,
+    configuration: record.configuration,
+    driver: record.driver,
+    state: "active",
+  };
+
+  authenticatedProviderConfigRecords.set(configurationIdentity, configurationRecord);
+
+  const binding = Object.freeze(Object.create(null)) as ServerBackendBinding;
+
+  serverBackendBindingRecords.set(binding, {
+    parent,
+    entry,
+    custody,
+    configurationIdentity,
+    mode: configurationRecord.mode,
+    configuration: configurationRecord.configuration,
+    driver: configurationRecord.driver,
+    state: "active",
+  });
+
+  return binding;
+}
+
+/** @internal Resolve only the exact binding installed for this parent, entry, and custody. */
+export function serverBackendBindingFor(
+  binding: unknown,
+  parent: object,
+  entry: object,
+  custody: object,
+): {
+  readonly mode: "configured" | "cloudflare-worker-read";
+  readonly configuration: StaticProviderConfiguration;
+  readonly driver: object;
+} {
+  const record =
+    typeof binding === "object" && binding !== null
+      ? serverBackendBindingRecords.get(binding as ServerBackendBinding)
+      : undefined;
+
+  if (
+    !record ||
+    record.parent !== parent ||
+    record.entry !== entry ||
+    record.custody !== custody ||
+    record.state !== "active"
+  )
+    throw new TypeError("The server backend binding is foreign or revoked");
+
+  const configurationRecord = authenticatedProviderConfigRecords.get(record.configurationIdentity);
+  const installationRecord = configurationRecord
+    ? configuredProviderInstallationRecords.get(configurationRecord.installation)
+    : undefined;
+
+  if (
+    !configurationRecord ||
+    configurationRecord.parent !== parent ||
+    configurationRecord.entry !== entry ||
+    configurationRecord.custody !== custody ||
+    configurationRecord.mode !== record.mode ||
+    configurationRecord.configuration !== record.configuration ||
+    configurationRecord.driver !== record.driver ||
+    configurationRecord.state !== "active" ||
+    !installationRecord ||
+    installationRecord.parent !== parent ||
+    installationRecord.entry !== entry ||
+    installationRecord.custody !== custody ||
+    installationRecord.mode !== configurationRecord.mode ||
+    installationRecord.configuration !== configurationRecord.configuration ||
+    installationRecord.driver !== configurationRecord.driver ||
+    installationRecord.state !== "bound"
+  )
+    throw new TypeError("The server backend binding has no active authenticated configuration");
+
+  return configurationRecord;
+}
+
+/** @internal Revoke the actual provider binding when its NativeModuleParent closes. */
+export function revokeConfiguredProviderBinding(binding: ServerBackendBinding): void {
+  const record = serverBackendBindingRecords.get(binding);
+
+  if (!record || record.state === "revoked") return;
+
+  record.state = "revoked";
+  const configurationRecord = authenticatedProviderConfigRecords.get(record.configurationIdentity);
+
+  if (configurationRecord) {
+    configurationRecord.state = "revoked";
+    const installation = configuredProviderInstallationRecords.get(
+      configurationRecord.installation,
+    );
+
+    if (installation) installation.state = "revoked";
+  }
+}
 /** @internal Require the actual Owner and completed Data binding before a request uses its backend. */
 export function assertServerRequestExecutionReady(
   context: ServerRequestExecutionContext,

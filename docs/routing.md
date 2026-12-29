@@ -22,11 +22,12 @@ browser URL and literal anchor resolution keep browser semantics.
 
 ## Route declarations
 
-Filesystem routes use a `+route.ts` declaration next to the route's page, such
-as `src/routes/+route.ts` or `src/routes/admin/+route.ts`. The
-declaration's `guard` admits or redirects a navigation on the client. `load` is
-server-only metadata for the route build, and literal `headers` describe its
-response policy; neither is executed as browser route code.
+Filesystem routes use a `+route.ts` declaration next to the route's page.
+For example, `src/routes/+route.ts` declares the root route, and
+`src/routes/admin/+route.ts` declares `/admin`.
+
+The declaration's `guard` admits or redirects client navigation.
+`load` runs on the server. Literal `headers` describe response policy.
 
 ```ts
 import { route } from "hesperia/routing";
@@ -35,15 +36,141 @@ const guard = () => true;
 
 export default route({
   guard,
-  load: async () => ({ serverOnly: true }),
+  load: async ({ request }) => ({
+    serverOnly: true,
+    requestPath: new URL(request.url).pathname,
+  }),
   headers: { "cache-control": "private" },
 });
 ```
 
 The compiler associates this declaration with its conventional filesystem
 route, extracts the client-safe guard, and keeps server members out of the
-browser manifest. A guard may return `true`, `false`, a `redirect(...)` result,
+browser manifest. `load` runs for a matched native request. The host calls its
+loaders from root to leaf with the same original `request` object.
+
+The guard controls browser navigation. A native Request does not evaluate it or
+use its result as HTTP response policy. The browser adopts a document already
+rendered by the server without calling the guard. Later in-document navigation
+uses the retained guard.
+
+If a loader returns `Response`, the host returns it as the terminal response and
+skips later loaders and page rendering. Otherwise, the selected page and its
+layouts can read their own and ancestor results from `Page.Props.routeData`.
+Each route keeps its own result, and a successful `undefined` remains available.
+For a page at `src/routes/users/[id]/+page.tsx`, read the parent route with
+`props.routeData["/users"]()` and its own route with
+`props.routeData["/users/[id]"]()`. The compiler exposes only keys in that page
+or layout route chain.
+
+The loader receives the exact native `Request` as `context.request`, alongside
+`canonicalMount`, `routeId`, `params`, and `querySearch`. Loaders run in route
+order with the same request. Before moving to the next route, the host checks
+every own member of the current result in the active response context, including
+members that the page does not read.
+
+Ordinary results can contain `null`, strings, numbers, booleans, `undefined`,
+`bigint`, arrays, plain records, `Date`, `Map`, and `Set`. Values can nest and
+can share references or cycles. Hesperia rejects functions, symbols, accessor
+properties, and objects with unsupported custom prototypes. Genuine framework
+render outputs and live queries, feeds, and stores are not loader data. A plain
+record with fields that resemble a `ServerNode` remains ordinary data. The declaration checker
+preserves inferred loader result types and rejects known unsupported types.
+Dynamic or cast values still go through the runtime check.
+
+Successful values remain available through `Page.Props.routeData`, including
+when a loader returns `undefined`. Initial server resume uses the captured
+values without executing the loaders again. Later data requests execute the
+matched loaders on the server and carry their completed values in one ordinary
+graph. The browser restores that graph without invoking a loader locally.
+
+Later in-document navigation requests the matched loader program through the
+selected backend. The browser keeps loader code on the server and requests data
+only when the checked route metadata proves that the destination has applicable
+loader work, including ancestor loaders. A browser-rendered application can use
+this backend capability without an SSR page. A standalone browser build with no
+backend has no framework loader capability.
+
+An admitted path or query navigation, or Back/Forward restoration, refreshes
+applicable loader data asynchronously. When the same retained page lifetime has
+usable data, that page stays visible while the request runs. The winning result
+updates its existing page and layout readers together, preserving the public
+accessors, native nodes, and local component state. A successful `undefined`
+still has a reader. A different destination or path-parameter set cannot borrow
+another page's data. Without usable destination data, the router shows its
+eligible Loading view or keeps the outgoing view until the first valid result;
+it does not mount required route readers with missing data.
+
+Reading or changing a query accessor does not itself start a framework loader
+request. Authored client requests keep their existing behavior. Fragment-only,
+unchanged-URL, and direct History-method exceptions retain the navigation rules
+below.
+
+Each data response carries the complete ordered loader values in one ordinary
+object graph. The browser decodes a fresh graph for every response consumption,
+preserving aliases and cycles within that consumption, including when an HTTP
+cache supplies the same body again. The data path does not resume rendered server
+nodes or component state. Preparation stays detached, and a denied or superseded
+navigation cannot publish its late result.
+
+A valid loader failure selects the existing declared or default root Error view
+with its successful prefix values. Transport errors and invalid data frames
+retain eligible stale data and use the existing error-reporting path. A valid
+framework 404 or 500 is an application outcome, so it is not rejected merely
+because Fetch's `response.ok` is false.
+
+Framework data requests use native Fetch redirect following. Before publishing
+a qualified same-application result, the router validates its actual final URL,
+matched route, query, parameters, build, and representation, then runs final
+browser admission under the original navigation. A redirected backend request
+may already have run, including its cookie effects; route guards do not authorize
+server access. The router reuses that response after final admission. If a final
+browser guard redirects to a different HTTP URI, the same navigation admits that
+destination and requests its applicable loader data. An explicit guard redirect
+that changes only the fragment reuses the received data and follows normal
+fragment navigation.
+
+Native terminal responses keep their own server response path.
+Presentation of arbitrary terminal documents, downloads, external destinations,
+and fragments hidden by Fetch is not yet specified for this data path.
+
+Requestless static generation is outside this API: it does not receive a
+fabricated request. A guard may return `true`, `false`, a `redirect(...)` result,
 or a promise of one of those outcomes.
+
+A loader rejection or unsupported result stops later loaders before response
+commitment. Hesperia selects the nearest eligible `+error` declaration from the
+producing route toward the root and renders it with HTTP 500. If that view
+throws, selection continues outward without running loaders again. An authored
+view that successfully returns empty output handles the failure. The built-in
+root error output remains the final fallback, including when an authored root
+error view throws.
+
+The selected error view retains normal layouts strictly above its declaring
+route. Its own normal layout and descendants are replaced. For root layout →
+shop layout with `+error` → failing product loader, the root layout remains and
+the shop error view replaces the shop layout and product. This cutoff also
+applies when an error declaration has no normal layout at its route.
+
+Error views can read successfully completed own/ancestor loader results through
+the same `routeData` accessors. Failed and not-yet-run results have no accessor;
+a present accessor can return `undefined`. Production exposes the public error
+record `{ status: 500, message: "Internal Server Error" }`. Development can include
+the original stack for debugging. Hesperia excludes its stack-forwarding code
+from production output; the original cause remains available for server diagnostics.
+
+If no page matches, the nearest applicable `+not-found` declaration handles its
+actual URL prefix with HTTP 404. Loaders run only from the root through that
+boundary, with the original Request and query, the boundary route ID and only
+parameters from its prefix match. A terminal native Response remains terminal;
+a loader failure uses the error selection rules above. With no declared
+not-found match, contained hosting leaves the request to its backend and
+standalone hosting returns its default 404.
+
+These statuses are selected before the response is committed. A later streamed
+failure cannot replace an already sent status. Native Response results retain
+their original status, headers and body, with the existing HEAD body-cancellation
+contract.
 
 ## Component departure checks
 
@@ -76,6 +203,13 @@ at `/dashboard`. Set the standalone mount with `mountURL` in
 `hesperia.config.ts` or `hesperia.config.json`; a host adapter can select
 another mount for the same captured build. See [project configuration and
 hosting](../packages/tooling/docs/project-configuration.md#application-mount-and-generated-assets).
+
+Disposing a mounted application closes navigation before route cleanup runs.
+A saved navigation facade then rejects new calls with a synchronous
+`navigation-inactive` fault. Hesperia also stops intercepting links.
+Repeated `dispose()` calls return the same promise. It waits for route cleanup,
+including cleanup that started while a pending navigation was cancelled,
+and rejects with the cleanup failures if any occurred.
 
 Changing only the URL fragment, such as `/guide#examples` to `/guide#reference`, keeps the current page and its component state. The router runs the current route's guards, applies the requested history change, and focuses and scrolls to the fragment target. It does not run departure checks because the page remains active. Removing the fragment also retains the page. Back and Forward restore the saved focus and scroll position for the destination history entry, including entries whose URLs contain fragments.
 

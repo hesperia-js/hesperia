@@ -1,11 +1,12 @@
-import type { ResolvedDeployment } from "./deployment.ts";
 import type {
   CapturedBrowserBuild,
   CapturedPublicBuild,
   CapturedServerBuild,
+  CapturedStaticBuildV1,
   HostingRecordV1,
   HostingRecordV2,
   HostingRecordV3,
+  HostingStaticRecordV1,
 } from "./index.ts";
 import type {
   BrowserStaticBinding,
@@ -13,6 +14,12 @@ import type {
   ServerTargetBinding,
   WorkerdBinding,
 } from "./target.ts";
+import type { ResolvedDeployment, ResolvedDeploymentV1 } from "./deployment.ts";
+
+type BunHonoBinding = Extract<
+  CapturedProductionTargetV1,
+  { readonly descriptorIdentity: "hesperia.target/bun-hono/1" }
+>;
 
 /** Data that can be retained in the serialized control representation. */
 type JsonValue = null | boolean | number | string | readonly JsonValue[] | JsonObject;
@@ -29,6 +36,20 @@ interface SourceDigest {
   /** Existing producer digest, including its recorded prefix convention. */
   readonly digest: string;
 }
+
+type CapturedManifestDigest = SourceDigest &
+  (
+    | {
+        readonly packageName?: never;
+        readonly exportsPresent?: never;
+        readonly importsPresent?: never;
+      }
+    | {
+        readonly packageName?: string;
+        readonly exportsPresent: boolean;
+        readonly importsPresent: boolean;
+      }
+  );
 
 interface ResolutionEdge {
   /** Recorded importer path. */
@@ -86,8 +107,8 @@ interface BrowserResolutionProvenance {
   };
   /** Captured browser source identities, without their source bytes. */
   readonly capturedSources: readonly SourceDigest[];
-  /** Captured package manifest identities, without their source bytes. */
-  readonly capturedManifests: readonly SourceDigest[];
+  /** Captured package manifest identities and, when retained, package metadata. */
+  readonly capturedManifests: readonly CapturedManifestDigest[];
   /** Resolution outcomes and selected-condition paths. */
   readonly edges: readonly ResolutionEdge[];
   /** Generated-source semantic, byte and source-map provenance. */
@@ -139,11 +160,30 @@ export interface ServerControlV3<Target extends ServerTargetBinding = ServerTarg
   readonly hosting: HostingRecordV3 & { readonly mode: "production" };
 }
 
+/** In-memory production control for the distinct generated-static output branch. */
+export interface StaticControlV1<Target extends BunHonoBinding = BunHonoBinding> {
+  /** Static control version, independent of the outer targeted record version. */
+  readonly version: 1;
+  /** Static generation is a separate source and readback branch. */
+  readonly kind: "static";
+  /** Only the implemented Bun/Hono static profile can inhabit this branch. */
+  readonly productionTarget: Target;
+  /** Exact generated page, managed asset, public, and private inventories. */
+  readonly hosting: HostingStaticRecordV1;
+}
+
+/** Source-free static wrapper retaining the validated control and all static bytes. */
+export type TargetedStaticCapturedBuildV1 = {
+  readonly control: StaticControlV1;
+  readonly inventory: CapturedStaticBuildV1;
+};
+
 /** Exact in-memory control variants used before capture directory publication. */
 export type TargetedControlRecordV3 =
   | BrowserControlV3<HostingRecordV1>
   | BrowserControlV3<HostingRecordV2>
-  | ServerControlV3;
+  | ServerControlV3
+  | StaticControlV1;
 
 /** Persisted browser control; inner V1 has no public directory. */
 export type PersistedBrowserV3 =
@@ -174,22 +214,32 @@ export type PersistedServerV3 = ServerControlV3 & {
   readonly serverDirectory: string;
 };
 
+/** Persisted static capture with four separate same-capture directories. */
+export type PersistedTargetedStaticBuildV1 = {
+  /** The outer targeted completed-record version remains three. */
+  readonly version: 3;
+  /** Distinct static output wire branch. */
+  readonly buildKind: "production-static-v1";
+  /** Exact static control and private qualification metadata. */
+  readonly control: StaticControlV1;
+  /** Same-capture managed asset directory. */
+  readonly assetDirectory: string;
+  /** Same-capture authored public directory. */
+  readonly publicDirectory: string;
+  /** Same-capture private server/qualification directory. */
+  readonly serverDirectory: string;
+  /** Same-capture generated static HTML directory. */
+  readonly staticDirectory: string;
+};
+
 /** The new outer completed-record variants, independent of legacy formats. */
-export type PersistedTargetedBuildV3 = PersistedBrowserV3 | PersistedServerV3;
+export type PersistedTargetedBuildV3 =
+  | PersistedBrowserV3
+  | PersistedServerV3
+  | PersistedTargetedStaticBuildV1;
 
-/** Origin of the settings that may be inherited by a later publication. @internal */
-export interface DeploymentOrigin {
-  /** How the effective application mount was selected. */
-  readonly mount: "configuration" | "explicit" | "unknown";
-  /** How the generated-asset root was selected, independently of module credentials. */
-  readonly generatedAssetRoot: "default" | "explicit" | "unknown";
-}
-
-/** Persisted targeted build with a resolved deployment binding. */
-export type PersistedTargetedDeploymentV4 = {
-  /** The origins recorded by the writer. Older records omit this field. */
-  readonly deploymentOrigin?: DeploymentOrigin;
-} & (
+/** Persisted targeted build with an explicit resolved deployment binding. */
+export type PersistedTargetedDeploymentV4 =
   | {
       /** Outer completed-record format version. */
       readonly version: 4;
@@ -224,18 +274,17 @@ export type PersistedTargetedDeploymentV4 = {
       /** Unchanged outer-V3 server control. */
       readonly control: ServerControlV3;
       /** Explicit resolved deployment selected independently from the control. */
-      readonly deployment: ResolvedDeployment;
+      readonly deployment: ResolvedDeploymentV1;
       /** Same-capture managed asset directory. */
       readonly assetDirectory: string;
       /** Same-capture public directory, including an empty inventory. */
       readonly publicDirectory: string;
       /** Same-capture private server-module directory. */
       readonly serverDirectory: string;
-    }
-);
+    };
 
 /** Source-free target wrapper; runtime validation must prove control/inventory correspondence. */
-export type TargetedCapturedBuild<
+type LegacyTargetedCapturedBuild<
   Target extends CapturedProductionTargetV1 = CapturedProductionTargetV1,
 > =
   | {
@@ -251,14 +300,19 @@ export type TargetedCapturedBuild<
       readonly inventory: CapturedPublicBuild;
     }
   | {
-      /** Server control excluding browser/static. */
+      /** Request-time server control excluding browser/static. */
       readonly control: ServerControlV3<Exclude<Target, BrowserStaticBinding>>;
       /** Strict managed/public/private byte inventories. */
       readonly inventory: CapturedServerBuild;
     };
 
+/** Source-free target wrapper; runtime validation must prove control/inventory correspondence. */
+export type TargetedCapturedBuild<
+  Target extends CapturedProductionTargetV1 = CapturedProductionTargetV1,
+> = LegacyTargetedCapturedBuild<Target>;
+
 /** Verified targeted inventory retaining the exact resolved deployment choice. */
-export type TargetedDeploymentCapturedBuildV4 = TargetedCapturedBuild & {
+export type TargetedDeploymentCapturedBuildV4 = LegacyTargetedCapturedBuild & {
   /** Completed-record format version. */
   readonly version: 4;
   /** Strictly snapshotted resolved deployment; no raw selector or default is retained. */
@@ -271,7 +325,7 @@ export type InProcessTargetedCapturedBuild = TargetedCapturedBuild<
 >;
 
 /** V4 targeted input admitted to in-process hosts, excluding Workerd. */
-export type InProcessTargetedDeploymentCapturedBuildV4 = TargetedCapturedBuild<
+export type InProcessTargetedDeploymentCapturedBuildV4 = LegacyTargetedCapturedBuild<
   Exclude<CapturedProductionTargetV1, WorkerdBinding>
 > & {
   /** Completed-record format version. */
@@ -321,6 +375,54 @@ export interface WorkerCaptureDataV1 {
     /** Exact native registered module name. */
     readonly moduleName: string;
     /** Digest shared by the captured source and its registered module. */
+    readonly sha256: string;
+  }[];
+}
+
+/**
+ * Generated worker data with the exact resolved deployment selected by its producer.
+ * This type alone verifies neither asset bytes nor server-module registration.
+ */
+export interface WorkerCaptureDataV2 {
+  /** Owned data-carrier format version. */
+  readonly version: 2;
+  /** Exact module-worker binding. */
+  readonly productionTarget: WorkerdBinding;
+  /** The production browser/public/server hosting branch selected for this package. */
+  readonly hosting: (HostingRecordV1 | HostingRecordV2 | HostingRecordV3) & {
+    readonly mode: "production";
+  };
+  /** Canonical mount and generated-assets binding resolved for this deployment, with no defaults. */
+  readonly deployment: ResolvedDeploymentV1;
+  /** Exact managed inventory encoded without a binary-to-text content conversion. */
+  readonly managed: readonly {
+    /** Logical managed asset key. */
+    readonly path: string;
+    /** Recorded response media type. */
+    readonly contentType: string;
+    /** Expected byte SHA-256. */
+    readonly sha256: string;
+    /** Canonical padded base64; an empty string represents real empty bytes. */
+    readonly bytesBase64: string;
+  }[];
+  /** Exact public inventory; empty for Hosting V1, whose runtime has no public map. */
+  readonly public: readonly {
+    /** Canonical public application URL key. */
+    readonly urlPath: string;
+    /** Recorded response media type. */
+    readonly contentType: string;
+    /** Expected byte SHA-256. */
+    readonly sha256: string;
+    /** Canonical padded base64 of the exact public bytes. */
+    readonly bytesBase64: string;
+  }[];
+  /** Private application module correspondence; empty for browser-only hosting and not registration proof. */
+  readonly serverModules: readonly {
+    /** Original private server-artifact path. */
+    readonly path: string;
+    /** Producer-recorded native module name for this path. */
+    readonly moduleName: string;
+    /** Digest corresponding to the Hosting server-artifact row for this path. */
     readonly sha256: string;
   }[];
 }

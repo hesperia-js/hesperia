@@ -16,7 +16,9 @@ want to use. This example adds CSS nesting:
 bun add --dev @hesperia/postcss@alpha postcss@8.5.28 postcss-nesting
 ```
 
-Register the plugin in `hesperia.config.ts`:
+Register the plugin in `hesperia.config.ts`. This example uses the browser
+starter. If you already have a production target, keep it and add the plugin
+to your existing list.
 
 ```ts
 import { postcss } from "@hesperia/postcss";
@@ -24,6 +26,7 @@ import { defineConfig } from "@hesperia/tooling";
 import nesting from "postcss-nesting";
 
 export default defineConfig({
+  target: { version: 1, runtime: "browser", profile: "static" },
   plugins: [postcss({ plugins: [nesting()] })],
 });
 ```

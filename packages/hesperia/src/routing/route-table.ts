@@ -23,6 +23,24 @@ export interface RouteTableFiles {
   readonly guard?: RouteTableGuardModule;
 }
 
+/**
+ * Checked server loader identities for one selected route view.
+ * Empty actionRouteIds means the checked view has no applicable route loader.
+ * This browser metadata identifies source work; it does not grant Native execution authority.
+ */
+export interface RouteTableRouteLoadProgram {
+  readonly view: "page" | "not-found";
+  readonly routeId: string;
+  readonly actionRouteIds: readonly string[];
+}
+
+/** Host-bound route-data capability installed after the existing resume bootstrap validates it. */
+export interface RouteTableDataCapability {
+  readonly buildIdentity: string;
+  readonly renderIdentity: string;
+  readonly routeLoadPrograms: readonly RouteTableRouteLoadProgram[];
+}
+
 /** Complete CSS selections for one route-view mode. */
 export interface RouteTableViewStyles {
   readonly destination: StyleCompositionId;
@@ -52,4 +70,10 @@ export interface RouteTable {
   readonly version: 1;
   readonly root: RouteTableNode;
   readonly routes: readonly RouteTableNode[];
+  /** App-relative public file paths that take document navigation before matching. */
+  readonly publicFilePaths?: readonly string[];
+  /** Checked server route-load source metadata; absent when the full population is unproven. */
+  readonly routeLoadPrograms?: readonly RouteTableRouteLoadProgram[];
+  /** Actual Host-bound capability, installed only after plan/table population equality. */
+  readonly routeDataCapability?: RouteTableDataCapability;
 }

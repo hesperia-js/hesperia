@@ -18,42 +18,129 @@
   "sideEffects": false,
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "imports": {
+    "#hesperia-style-link-media": {
+      "types": "./dist/runtime/style-link-media.browser.d.ts",
+      "development": {
+        "workerd": "./dist/development/runtime/style-link-media.native.js",
+        "bun": "./dist/development/runtime/style-link-media.native.js",
+        "node": "./dist/development/runtime/style-link-media.native.js",
+        "browser": "./dist/development/runtime/style-link-media.browser.js",
+        "default": "./dist/development/runtime/style-link-media.native.js"
+      },
+      "workerd": "./dist/runtime/style-link-media.native.js",
+      "bun": "./dist/runtime/style-link-media.native.js",
+      "node": "./dist/runtime/style-link-media.native.js",
+      "browser": "./dist/runtime/style-link-media.browser.js",
+      "default": "./dist/runtime/style-link-media.native.js"
+    },
+    "#server-error-projection": {
+      "types": "./dist/runtime/server-error-contract.d.ts",
+      "development": "./dist/development/runtime/server-error.development.js",
+      "default": "./dist/runtime/server-error.production.js"
+    }
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
+      "development": {
+        "import": "./dist/development/index.js",
+        "default": "./dist/development/index.js"
+      },
       "import": "./dist/index.js",
       "default": "./dist/index.js"
     },
-    "./runtime/generated-assets": {
-      "types": "./dist/runtime/generated-assets.d.ts",
-      "import": "./dist/runtime/generated-assets.js",
-      "default": "./dist/runtime/generated-assets.js"
-    },
     "./runtime": {
       "types": "./dist/runtime/index.d.ts",
+      "development": {
+        "import": "./dist/development/runtime/index.js",
+        "default": "./dist/development/runtime/index.js"
+      },
       "import": "./dist/runtime/index.js",
       "default": "./dist/runtime/index.js"
     },
+    "./server": {
+      "types": "./dist/server.d.ts",
+      "development": {
+        "workerd": "./dist/development/server.js",
+        "browser": null,
+        "import": "./dist/development/server.js",
+        "default": "./dist/development/server.js"
+      },
+      "workerd": "./dist/server.js",
+      "browser": null,
+      "import": "./dist/server.js",
+      "default": "./dist/server.js"
+    },
+    "./runtime/generated-assets": {
+      "types": "./dist/runtime/generated-assets.d.ts",
+      "development": {
+        "import": "./dist/development/runtime/generated-assets.js",
+        "default": "./dist/development/runtime/generated-assets.js"
+      },
+      "import": "./dist/runtime/generated-assets.js",
+      "default": "./dist/runtime/generated-assets.js"
+    },
     "./internal/server-intrinsics": {
       "types": "./dist/runtime/server-intrinsics.native.d.ts",
+      "development": {
+        "workerd": "./dist/development/runtime/server-intrinsics.native.js",
+        "bun": "./dist/development/runtime/server-intrinsics.native.js",
+        "node": "./dist/development/runtime/server-intrinsics.native.js",
+        "browser": "./dist/development/runtime/server-intrinsics.browser.js",
+        "default": "./dist/development/runtime/server-intrinsics.browser.js"
+      },
       "workerd": "./dist/runtime/server-intrinsics.native.js",
       "bun": "./dist/runtime/server-intrinsics.native.js",
       "node": "./dist/runtime/server-intrinsics.native.js",
       "browser": "./dist/runtime/server-intrinsics.browser.js",
       "default": "./dist/runtime/server-intrinsics.browser.js"
     },
+    "./internal/native-request-import-carrier": {
+      "types": "./dist/runtime/native-request-import-carrier.d.ts",
+      "development": {
+        "import": "./dist/development/runtime/native-request-import-carrier.js",
+        "default": "./dist/development/runtime/native-request-import-carrier.js"
+      },
+      "import": "./dist/runtime/native-request-import-carrier.js",
+      "default": "./dist/runtime/native-request-import-carrier.js"
+    },
+    "./internal/compiler-runtime": {
+      "types": "./dist/runtime/compiler-runtime.d.ts",
+      "development": {
+        "import": "./dist/development/runtime/compiler-runtime.js",
+        "default": "./dist/development/runtime/compiler-runtime.js"
+      },
+      "import": "./dist/runtime/compiler-runtime.js",
+      "default": "./dist/runtime/compiler-runtime.js"
+    },
     "./client": {
       "types": "./dist/client.d.ts",
+      "development": {
+        "import": "./dist/development/client.js",
+        "default": "./dist/development/client.js"
+      },
       "import": "./dist/client.js",
       "default": "./dist/client.js"
     },
     "./events": {
       "types": "./dist/events.d.ts",
+      "development": {
+        "import": "./dist/development/events.js",
+        "default": "./dist/development/events.js"
+      },
       "import": "./dist/events.js",
       "default": "./dist/events.js"
     },
     "./scheduling": {
       "types": "./dist/scheduling.d.ts",
+      "development": {
+        "node": {
+          "import": "./dist/development/scheduling/node.js",
+          "default": "./dist/development/scheduling/node.js"
+        },
+        "default": "./dist/development/scheduling.js"
+      },
       "node": {
         "import": "./dist/scheduling/node.js",
         "default": "./dist/scheduling/node.js"
@@ -62,31 +149,55 @@
     },
     "./embed": {
       "types": "./dist/embed.d.ts",
+      "development": {
+        "import": "./dist/development/embed.js",
+        "default": "./dist/development/embed.js"
+      },
       "import": "./dist/embed.js",
       "default": "./dist/embed.js"
     },
     "./env": {
       "types": "./dist/env.d.ts",
+      "development": {
+        "import": "./dist/development/env.js",
+        "default": "./dist/development/env.js"
+      },
       "import": "./dist/env.js",
       "default": "./dist/env.js"
     },
     "./config/public": {
       "types": "./dist/config/public.d.ts",
+      "development": {
+        "import": "./dist/development/config/public.js",
+        "default": "./dist/development/config/public.js"
+      },
       "import": "./dist/config/public.js",
       "default": "./dist/config/public.js"
     },
     "./routing": {
       "types": "./dist/routing/index.d.ts",
+      "development": {
+        "import": "./dist/development/routing/index.js",
+        "default": "./dist/development/routing/index.js"
+      },
       "import": "./dist/routing/index.js",
       "default": "./dist/routing/index.js"
     },
     "./navigation": {
       "types": "./dist/navigation.d.ts",
+      "development": {
+        "import": "./dist/development/navigation.js",
+        "default": "./dist/development/navigation.js"
+      },
       "import": "./dist/navigation.js",
       "default": "./dist/navigation.js"
     },
     "./aeolia": {
       "types": "./dist/aeolia/index.d.ts",
+      "development": {
+        "import": "./dist/development/aeolia/index.js",
+        "default": "./dist/development/aeolia/index.js"
+      },
       "import": "./dist/aeolia/index.js",
       "default": "./dist/aeolia/index.js"
     }

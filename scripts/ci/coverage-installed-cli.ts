@@ -82,7 +82,21 @@ interface CreatorChildConfiguration {
   readonly expectedEntryPath: string;
   readonly expectedEntryRealPath: string;
   readonly expectedArgs: readonly string[];
+  readonly expectedCommand: "metadata" | "refused" | "admitted";
 }
+
+const creatorCaptureErrorStages = [
+  "profile",
+  "owner",
+  "counter-store",
+  "source-set",
+  "source-maps",
+  "source-hits",
+  "artifact-create",
+  "artifact-write",
+] as const;
+
+type CreatorCaptureErrorStage = (typeof creatorCaptureErrorStages)[number];
 
 interface CreatorChildReceipt {
   readonly format: "hesperia-creator-cli-capture";
@@ -254,7 +268,14 @@ const creatorCliSources = [
   "packages/create-hesperia/src/templates/elysia.ts",
   "packages/create-hesperia/src/templates/frontend.ts",
 ] as const;
-const creatorParentInvocationLimit = 15;
+
+export const creatorCliCaptureCounts = {
+  preflight: 12,
+  // Windows runs the cancellation control under the existing independent ConPTY wrapper.
+  admitted: process.platform === "win32" ? 6 : 7,
+} as const;
+const creatorParentInvocationLimit =
+  creatorCliCaptureCounts.preflight + creatorCliCaptureCounts.admitted;
 let creatorParentInvocationCount = 0;
 const configuredPluginBuildChildMarker = "HESPERIA_COVERAGE_CONFIGURED_PLUGIN_BUILD_CHILD";
 const configuredPluginBuildChildConfig = "HESPERIA_COVERAGE_CONFIGURED_PLUGIN_BUILD_CONFIG";
@@ -1091,6 +1112,17 @@ function creatorProfileFromEnvironment(): CreatorCaptureProfile {
   );
 }
 
+function creatorInvocationSources(
+  profile: CreatorCaptureProfile,
+  command: CreatorChildConfiguration["expectedCommand"],
+): readonly CreatorCaptureProfileSource[] {
+  return command === "admitted"
+    ? profile.sources
+    : profile.sources.filter(
+        ({ source }) => source === installedCliChildSource || source === creatorCliSource,
+      );
+}
+
 function validateCreatorChildReceipt(
   value: unknown,
   configuration: CreatorChildConfiguration,
@@ -1098,30 +1130,54 @@ function validateCreatorChildReceipt(
   childPid: number,
   status: number,
 ): asserts value is CreatorChildReceipt {
-  if (
-    !isRecord(value) ||
-    value.format !== "hesperia-creator-cli-capture" ||
-    value.version !== 1 ||
-    value.runId !== configuration.runId ||
-    value.ownerId !== configuration.ownerId ||
-    value.populationFingerprint !== configuration.populationFingerprint ||
-    value.contextId !== configuration.contextId ||
-    value.invocationId !== configuration.invocationId ||
-    value.parentPid !== configuration.parentPid ||
-    value.pid !== childPid ||
-    value.execPath !== configuration.expectedExecPath ||
-    canonicalPath(String(value.cwd)) !== canonicalPath(configuration.expectedCwd) ||
-    value.naturalExitCode !== status ||
-    !isStringArray(value.processArgv) ||
-    !isStringArray(value.bunArgv) ||
-    !isStringArray(value.capturedSources) ||
-    !Array.isArray(value.captureErrors) ||
-    value.captureErrors.length !== 0 ||
-    typeof value.hitArtifactPath !== "string" ||
-    typeof value.hitArtifactSha256 !== "string"
-  ) {
-    throw new Error("Creator CLI child capture receipt is missing, malformed, or stale");
+  function invalid(field: string, detail = ""): never {
+    throw new Error(
+      "Creator CLI child capture receipt is missing, malformed, or stale (" + field + ")" + detail,
+    );
   }
+
+  if (!isRecord(value)) invalid("receiptRecord");
+  if (value.format !== "hesperia-creator-cli-capture") invalid("format");
+  if (value.version !== 1) invalid("version");
+  if (value.runId !== configuration.runId) invalid("runId");
+  if (value.ownerId !== configuration.ownerId) invalid("ownerId");
+
+  if (value.populationFingerprint !== configuration.populationFingerprint)
+    invalid("populationFingerprint");
+
+  if (value.contextId !== configuration.contextId) invalid("contextId");
+  if (value.invocationId !== configuration.invocationId) invalid("invocationId");
+  if (value.parentPid !== configuration.parentPid) invalid("parentPid");
+  if (value.pid !== childPid) invalid("pid");
+  if (value.execPath !== configuration.expectedExecPath) invalid("execPath");
+  if (canonicalPath(String(value.cwd)) !== canonicalPath(configuration.expectedCwd)) invalid("cwd");
+
+  if (
+    value.naturalExitCode !== status ||
+    (configuration.expectedCommand === "metadata" && status !== 0) ||
+    (configuration.expectedCommand === "refused" && status !== 1)
+  ) {
+    invalid("naturalExitCode");
+  }
+
+  if (!isStringArray(value.processArgv)) invalid("processArgv");
+  if (!isStringArray(value.bunArgv)) invalid("bunArgv");
+  if (!isStringArray(value.capturedSources)) invalid("capturedSources");
+  if (!Array.isArray(value.captureErrors)) invalid("captureErrorsShape");
+
+  if (value.captureErrors.length !== 0) {
+    const stage = value.captureErrorStage;
+    const detail =
+      typeof stage === "string" &&
+      creatorCaptureErrorStages.some((candidate) => candidate === stage)
+        ? " [stage=" + stage + "]"
+        : "";
+
+    invalid("captureErrors", detail);
+  }
+
+  if (typeof value.hitArtifactPath !== "string") invalid("hitArtifactPath");
+  if (typeof value.hitArtifactSha256 !== "string") invalid("hitArtifactSha256");
 
   const expectedArgv = [
     configuration.expectedExecPath,
@@ -1135,7 +1191,9 @@ function validateCreatorChildReceipt(
     canonicalPath(actual[1]!) === canonicalPath(expectedArgv[1]!) &&
     actual.slice(2).every((item, index) => item === expectedArgv[index + 2]);
 
-  const expectedSources = profile.sources.map((source) => source.source).sort();
+  const expectedSources = creatorInvocationSources(profile, configuration.expectedCommand)
+    .map(({ source }) => source)
+    .sort();
 
   if (
     !actualArgvMatches(value.processArgv) ||
@@ -1188,6 +1246,12 @@ export async function runCreatorCli(input: CreatorCliAdapterInput): Promise<{
     throw new Error("Creator CLI owner supplied an unexpected authored entry");
   }
 
+  // The binary child uses pipes. Read the stock parser so classification adds no authored hits.
+  const { preflightCreatorArguments } =
+    await import("../../packages/create-hesperia/dist/cli-arguments.js");
+  const preflight = preflightCreatorArguments(input.args, false);
+  const expectedCommand =
+    preflight.kind === "run" ? "admitted" : preflight.kind === "invalid" ? "refused" : "metadata";
   const expectedEntryRealPath = realpathSync(expectedEntryPath);
   const expectedCwd = resolve(input.cwd);
   const invocationId = `creator-cli-${creatorParentInvocationCount}-${randomUUID()}`;
@@ -1211,6 +1275,7 @@ export async function runCreatorCli(input: CreatorCliAdapterInput): Promise<{
     expectedEntryPath,
     expectedEntryRealPath,
     expectedArgs: input.args,
+    expectedCommand,
   };
   const configPath = join(receiptDirectory, "child-config.json");
 
@@ -1751,7 +1816,10 @@ function creatorChildConfiguration(): CreatorChildConfiguration | undefined {
       typeof value.expectedCwd !== "string" ||
       typeof value.expectedEntryPath !== "string" ||
       typeof value.expectedEntryRealPath !== "string" ||
-      !isStringArray(value.expectedArgs)
+      !isStringArray(value.expectedArgs) ||
+      (value.expectedCommand !== "metadata" &&
+        value.expectedCommand !== "refused" &&
+        value.expectedCommand !== "admitted")
     ) {
       return undefined;
     }
@@ -1770,7 +1838,15 @@ function installCreatorChildCapture(): void {
     capturedSources: [],
   };
 
-  if (!configuration) state.errors.push("Creator CLI child configuration is missing or malformed");
+  let captureErrorStage: CreatorCaptureErrorStage = "profile";
+  let firstCaptureErrorStage: CreatorCaptureErrorStage | undefined;
+
+  function recordCaptureError(error: unknown): void {
+    firstCaptureErrorStage ??= captureErrorStage;
+    state.errors.push(error instanceof Error ? error.message : String(error));
+  }
+
+  if (!configuration) recordCaptureError("Creator CLI child configuration is missing or malformed");
 
   if (configuration) {
     try {
@@ -1781,6 +1857,8 @@ function installCreatorChildCapture(): void {
         configuration.ownerId,
         configuration.outputDirectory,
       );
+
+      captureErrorStage = "owner";
 
       if (
         state.profile.populationFingerprint !== configuration.populationFingerprint ||
@@ -1795,7 +1873,7 @@ function installCreatorChildCapture(): void {
         );
       }
     } catch (error) {
-      state.errors.push(error instanceof Error ? error.message : String(error));
+      recordCaptureError(error);
     }
   }
 
@@ -1809,6 +1887,7 @@ function installCreatorChildCapture(): void {
 
     if (state.errors.length === 0 && state.profile) {
       try {
+        captureErrorStage = "counter-store";
         const raw = Reflect.get(globalThis, coverageVariable) as
           | Record<string, CoverageFile>
           | undefined;
@@ -1818,21 +1897,48 @@ function installCreatorChildCapture(): void {
         }
 
         const captured = new Map<string, CoverageFile>();
+        const expectedSources = creatorInvocationSources(
+          state.profile,
+          configuration.expectedCommand,
+        );
+        const expectedPaths = new Set(expectedSources.map(({ path }) => canonicalPath(path)));
 
         for (const prepared of state.profile.sources) {
+          captureErrorStage = "source-set";
           const expectedPath = canonicalPath(prepared.path);
           const records = Object.entries(raw).filter(
             ([path, coverage]) =>
-              canonicalPath(path) === expectedPath && canonicalPath(coverage.path) === expectedPath,
+              canonicalPath(path) === expectedPath || canonicalPath(coverage.path) === expectedPath,
           );
 
-          if (records.length !== 1) {
-            throw new Error(`Creator CLI child omitted or duplicated ${prepared.source}`);
+          if (!expectedPaths.has(expectedPath)) {
+            if (records.length !== 0)
+              throw new Error(`Creator CLI preflight unexpectedly reached ${prepared.source}`);
+
+            continue;
           }
 
-          const coverage = records[0]![1];
+          const record = records[0];
 
-          if (!matchesCreatorPreparedSource(coverage, prepared) || !hasCoverageHits(coverage)) {
+          if (
+            records.length !== 1 ||
+            !record ||
+            canonicalPath(record[0]) !== expectedPath ||
+            canonicalPath(record[1].path) !== expectedPath
+          ) {
+            throw new Error(
+              `Creator CLI child omitted, duplicated, or misidentified ${prepared.source}`,
+            );
+          }
+
+          const coverage = record[1];
+
+          captureErrorStage = "source-maps";
+          const mapsMatch = matchesCreatorPreparedSource(coverage, prepared);
+
+          if (mapsMatch) captureErrorStage = "source-hits";
+
+          if (!mapsMatch || !hasCoverageHits(coverage)) {
             throw new Error(
               `Creator CLI child runtime maps, source identity, or genuine hits differ for ${prepared.source}`,
             );
@@ -1843,8 +1949,9 @@ function installCreatorChildCapture(): void {
           state.capturedSources.push(prepared.source);
         }
 
+        captureErrorStage = "artifact-create";
         const coverage = Object.fromEntries(
-          state.profile.sources.map((prepared) => {
+          expectedSources.map((prepared) => {
             const record = captured.get(canonicalPath(prepared.path));
 
             if (!record) throw new Error(`Creator CLI child record is missing: ${prepared.source}`);
@@ -1862,6 +1969,7 @@ function installCreatorChildCapture(): void {
           coverage,
         });
 
+        captureErrorStage = "artifact-write";
         hitArtifactPath = writeCoverageFragment({
           directory: state.profile.outputDirectory,
           contextId: `${configuration.contextId}-hits`,
@@ -1873,30 +1981,32 @@ function installCreatorChildCapture(): void {
         });
         hitArtifactSha256 = sha256(readFileSync(hitArtifactPath));
       } catch (error) {
-        state.errors.push(error instanceof Error ? error.message : String(error));
+        recordCaptureError(error);
       }
     }
 
-    const receipt: CreatorChildReceipt = {
-      format: "hesperia-creator-cli-capture",
-      version: 1,
-      runId: configuration.runId,
-      ownerId: configuration.ownerId,
-      populationFingerprint: configuration.populationFingerprint,
-      contextId: configuration.contextId,
-      invocationId: configuration.invocationId,
-      parentPid: process.ppid,
-      pid: process.pid,
-      execPath: process.execPath,
-      cwd: process.cwd(),
-      processArgv: [...process.argv],
-      bunArgv: [...Bun.argv],
-      naturalExitCode,
-      capturedSources: [...state.capturedSources].sort(),
-      captureErrors: [...state.errors],
-      ...(hitArtifactPath ? { hitArtifactPath } : {}),
-      ...(hitArtifactSha256 ? { hitArtifactSha256 } : {}),
-    };
+    const receipt: CreatorChildReceipt & { readonly captureErrorStage?: CreatorCaptureErrorStage } =
+      {
+        format: "hesperia-creator-cli-capture",
+        version: 1,
+        runId: configuration.runId,
+        ownerId: configuration.ownerId,
+        populationFingerprint: configuration.populationFingerprint,
+        contextId: configuration.contextId,
+        invocationId: configuration.invocationId,
+        parentPid: process.ppid,
+        pid: process.pid,
+        execPath: process.execPath,
+        cwd: process.cwd(),
+        processArgv: [...process.argv],
+        bunArgv: [...Bun.argv],
+        naturalExitCode,
+        capturedSources: [...state.capturedSources].sort(),
+        captureErrors: [...state.errors],
+        ...(firstCaptureErrorStage ? { captureErrorStage: firstCaptureErrorStage } : {}),
+        ...(hitArtifactPath ? { hitArtifactPath } : {}),
+        ...(hitArtifactSha256 ? { hitArtifactSha256 } : {}),
+      };
 
     try {
       writeFileSync(configuration.receiptPath, JSON.stringify(receipt), { flag: "wx" });

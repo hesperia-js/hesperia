@@ -50,6 +50,16 @@ test("a package replacement uses its public declarations and browser implementat
     );
 
     await writeFile(
+      join(root, "src/routes/+route.ts"),
+      'import { route } from "hesperia/routing"; export default route({ render: { clientRender: "required", ssr: "forbidden", stream: "forbidden", ssg: "forbidden", hydration: "forbidden" } });',
+    );
+
+    await writeFile(
+      join(root, "src/routes/+page.tsx"),
+      "export default function Page() { return <main>Replacement route</main>; }",
+    );
+
+    await writeFile(
       join(root, "app.tsx"),
       'import { label } from "chosen-library"; export default function App() { return <html><head/><body><span>{label.toUpperCase()}</span></body></html>; }',
     );

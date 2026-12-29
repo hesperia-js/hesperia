@@ -9,21 +9,50 @@ import {
   type Response as BrowserResponse,
 } from "playwright";
 import { randomUUID } from "node:crypto";
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
 import {
-  readBuild,
-  readTargetedBuild,
-  type InProcessTargetedDeploymentCapturedBuildV4,
-} from "../../packages/hosting/src/index.ts";
+  cp,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  symlink,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { prepareBuild, writeBuild } from "../../packages/tooling/src/project.ts";
 import { previewProject, type ProjectServer } from "../../packages/tooling/src/server.ts";
-import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
+import { createHost, readBuild, readTargetedBuild } from "../../packages/hosting/src/index.ts";
+import {
+  WORKERD_OUTPUT_ARTIFACT_PATH,
+  WORKERD_OUTPUT_COHORT,
+  encodeWorkerdOutputRecord,
+  readCompletedBuildDirectory,
+  snapshotTargetedControl,
+} from "../../packages/hosting/src/internal/index.ts";
+import type {
+  HostingRecordV3,
+  InProcessTargetedDeploymentCapturedBuildV4,
+  TargetedDeploymentCapturedBuildV4,
+} from "../../packages/hosting/src/index.ts";
+import type { WorkerdOutputRecordV1 } from "../../packages/hosting/src/internal/index.ts";
+import {
+  snapshotNativeSourceEmission,
+  type GeneratedNativeArtifactV1,
+  type NativeCompilerModuleV1,
+} from "../../packages/hosting/src/native-closure-output.ts";
+import {
+  acquireWorkerdPackageForPreview,
+  prepareWorkerdPackage,
+} from "../../packages/tooling/src/workerd-package.ts";
 import {
   loadBrowserPageCoverage,
   type BrowserPageCoverageSuite,
 } from "../routing/browser-page-coverage.ts";
+import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
 import {
   createGeneratedAssetProviderFixture,
   type GeneratedAssetProviderEvent,
@@ -31,7 +60,14 @@ import {
   type GeneratedAssetScenarioInput,
 } from "./fixtures/generated-assets-browser.ts";
 
+import {
+  copyWorkerdApplicationBase,
+  verifyWorkerdPreviewJourney,
+  writeWorkerdApplication,
+} from "./fixtures/workerd-preview-journey.ts";
+
 const roots: string[] = [];
+
 let browserPageCoverage: BrowserPageCoverageSuite | undefined;
 
 beforeAll(async () => {
@@ -44,6 +80,7 @@ afterAll(async () => {
 
 afterEach(async () => {
   for (const root of roots.splice(0)) {
+    await unlinkWorkerdPackages(root);
     await unlinkFrameworkPackages(root);
 
     await rm(root, { recursive: true, force: true });
@@ -54,7 +91,7 @@ function sha256(bytes: Uint8Array): string {
   return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
 }
 
-test("one historical V1 capture serves root and nested previews without changing its assets", async () => {
+test("one historical V1 capture serves root and nested HTTP hosts without changing its assets", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-hosting-production-"));
 
   roots.push(root);
@@ -127,6 +164,24 @@ test("one historical V1 capture serves root and nested previews without changing
 
   expect(emittedJavaScript).not.toContain("INSTALLED_SERVER_ROUTE_MARKER");
 
+  const openHost = async (mountURL: string): Promise<ProjectServer> => {
+    const host = await createHost(build, { mountURL });
+    const listener = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        return host.handle(request) ?? new Response(null, { status: 404 });
+      },
+    });
+
+    return {
+      url: listener.url,
+      async close() {
+        await listener.stop(true);
+      },
+    };
+  };
+
   let rootServer: ProjectServer | undefined;
 
   let dashboardServer: ProjectServer | undefined;
@@ -134,9 +189,9 @@ test("one historical V1 capture serves root and nested previews without changing
   let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
 
   try {
-    rootServer = await previewProject(root, 0, { mountURL: "/" });
+    rootServer = await openHost("/");
 
-    dashboardServer = await previewProject(root, 0, { mountURL: "/dashboard" });
+    dashboardServer = await openHost("/dashboard");
 
     const mounts = [
       { name: "root", server: rootServer, mount: "", path: "/early" },
@@ -170,7 +225,7 @@ test("one historical V1 capture serves root and nested previews without changing
       });
 
       expect(await wrapper.text()).toContain(
-        `await start(${JSON.stringify(fixture.mount || "/")}, ${expectedGeneratedAssets},`,
+        `await start(${JSON.stringify(fixture.mount || "/")}, ${expectedGeneratedAssets});`,
       );
 
       for (const asset of build.hosting.assets) {
@@ -399,6 +454,1844 @@ test("one historical V1 capture serves root and nested previews without changing
     await rootServer?.close();
   }
 }, 45_000);
+
+test("standalone static entries retain requestless loader results and terminal responses", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-static-load-"));
+
+  roots.push(root);
+  await linkFrameworkPackages(root, { hosting: true });
+  await mkdir(join(root, "src/routes/articles/[slug]"), { recursive: true });
+  await writeFile(
+    join(root, "hesperia.config.json"),
+    JSON.stringify({ target: { version: 1, runtime: "bun", profile: "hono" } }),
+  );
+  await writeFile(
+    join(root, "app.tsx"),
+    "export default function App(props: { children: () => unknown }) { return <html><head /><body>{props.children()}</body></html>; }\n",
+  );
+  await writeFile(
+    join(root, "src/routes/+route.ts"),
+    [
+      'import { route } from "hesperia/routing";',
+      'import { appendFile } from "node:fs/promises";',
+      "export default route({",
+      '  tags: ["root", "shared"],',
+      "  async load(context) {",
+      '    if (context.request !== undefined || Object.hasOwn(context, "querySearch")) throw new Error("static load received a request");',
+      '    context.tags.set(["root-dynamic", "shared"]);',
+      "    await appendFile(" +
+        JSON.stringify(join(root, "loader-events.txt")) +
+        ', "root:" + context.params.slug + "\\n");',
+      '    return { label: "root:" + context.params.slug };',
+      "  },",
+      "});",
+      "",
+    ].join("\n"),
+  );
+  await writeFile(
+    join(root, "src/routes/articles/+route.ts"),
+    'import { route } from "hesperia/routing"; const section = "section"; export default route({ tags: [section, "shared"] });\n',
+  );
+  await writeFile(
+    join(root, "src/routes/articles/[slug]/+route.ts"),
+    [
+      'import { route } from "hesperia/routing";',
+      'import { appendFile } from "node:fs/promises";',
+      'export default route<"/articles/[slug]">({',
+      '  tags: ["leaf", "shared"],',
+      '  render: { clientRender: "required", ssr: "forbidden", stream: "forbidden", ssg: "required", hydration: "required" },',
+      '  inputs: { locale: { query: "locale" } },',
+      '  entries: async () => ["hello", "blocked"].map((slug) => ({ params: { slug }, search: { locale: "en" }, inputs: { locale: "en" } })),',
+      "  async load(context) {",
+      '    if (context.request !== undefined || Object.hasOwn(context, "querySearch")) throw new Error("static load received a request");',
+      '    context.tags.set(["cleared-leaf"]);',
+      "    context.tags.set([]);",
+      "    await appendFile(" +
+        JSON.stringify(join(root, "loader-events.txt")) +
+        ', "leaf:" + context.params.slug + "\\n");',
+      '    if (context.params.slug === "blocked") {',
+      '      const headers = new Headers({ "content-type": "application/octet-stream", "x-static-terminal": "retained", vary: "X-Caller", "cache-control": "public, max-age=60" });',
+      '      headers.append("set-cookie", "first=1; Path=/");',
+      '      headers.append("set-cookie", "second=2; Path=/");',
+      '      return new Response(new Uint8Array([0, 255, 65]), { status: 403, statusText: "Forbidden Here", headers });',
+      "    }",
+      '    return { label: "leaf:" + context.params.slug + ":" + context.inputs.locale };',
+      "  },",
+      "});",
+      "",
+    ].join("\n"),
+  );
+  await writeFile(
+    join(root, "src/routes/articles/[slug]/+page.tsx"),
+    [
+      'import * as client from "hesperia/client";',
+      'import type { StaticPage } from "hesperia";',
+      'export default function Article(props: StaticPage.Props<"/articles/[slug]", { locale: string }>) {',
+      "  const count = client.state(0);",
+      '  const root = props.routeData["/"]();',
+      '  const leaf = props.routeData["/articles/[slug]"]();',
+      '  return <main><output id="root-data">{root.label}</output><output id="leaf-data">{leaf.label}</output><button id="loaded-count" on:click={() => count.update((value) => value + 1)}>{count()}</button></main>;',
+      "}",
+      "",
+    ].join("\n"),
+  );
+
+  const prepared = await prepareBuild(root);
+
+  if (prepared.buildKind !== "production-static-v1")
+    throw new Error("The requestless loader fixture must produce a standalone static build");
+
+  const directory = await writeBuild(root, prepared);
+  const captured = await readTargetedBuild(directory);
+
+  if (!("staticFiles" in captured.inventory))
+    throw new Error("Static page bytes were not read back");
+
+  const pageRecord = captured.inventory.hosting.staticPages.find(
+    (page) => page.logicalPathname === "/articles/hello",
+  );
+
+  if (!pageRecord) throw new Error("The ordinary loader result has no generated page");
+
+  expect(pageRecord.tags).toHaveLength(5);
+  expect(new Set(pageRecord.tags)).toEqual(
+    new Set(["root", "shared", "section", "leaf", "root-dynamic"]),
+  );
+
+  const terminalRecord = captured.inventory.hosting.staticPages.find(
+    (page) => page.logicalPathname === "/articles/blocked",
+  );
+
+  if (!terminalRecord) throw new Error("The terminal loader result has no generated page");
+  expect(terminalRecord.tags).toHaveLength(5);
+  expect(new Set(terminalRecord.tags)).toEqual(
+    new Set(["root", "shared", "section", "leaf", "root-dynamic"]),
+  );
+
+  const pageFile = captured.inventory.staticFiles.get(pageRecord.path);
+
+  if (!pageFile) throw new Error("The ordinary loader result has no generated page file");
+
+  const body = await pageFile.text();
+
+  expect(body).toContain("root:hello");
+  expect(body).toContain("leaf:hello:en");
+  const events = (await readFile(join(root, "loader-events.txt"), "utf8")).trim().split("\n");
+
+  expect(events).toHaveLength(4);
+
+  for (const slug of ["hello", "blocked"]) {
+    expect(events.filter((event) => event === "root:" + slug)).toHaveLength(1);
+    expect(events.filter((event) => event === "leaf:" + slug)).toHaveLength(1);
+    expect(events.indexOf("root:" + slug)).toBeLessThan(events.indexOf("leaf:" + slug));
+  }
+
+  let server: ProjectServer | undefined;
+  let browser: Browser | undefined;
+
+  try {
+    server = await previewProject(root, 0);
+    const terminal = await fetch(new URL("/articles/blocked?locale=en", server.url), {
+      headers: { accept: "application/octet-stream" },
+    });
+
+    expect(terminal.status).toBe(403);
+    expect(terminal.statusText).toBe("Forbidden Here");
+    expect(terminal.headers.get("content-type")).toBe("application/octet-stream");
+    expect(terminal.headers.get("x-static-terminal")).toBe("retained");
+    expect(terminal.headers.get("vary")).toBe("X-Caller");
+    expect(terminal.headers.get("cache-control")).toBe("public, max-age=60");
+    expect(terminal.headers.getSetCookie()).toStrictEqual(["first=1; Path=/", "second=2; Path=/"]);
+    expect(new Uint8Array(await terminal.arrayBuffer())).toEqual(new Uint8Array([0, 255, 65]));
+    const terminalHead = await fetch(new URL("/articles/blocked?locale=en", server.url), {
+      method: "HEAD",
+      headers: { accept: "application/octet-stream" },
+    });
+
+    expect(terminalHead.status).toBe(403);
+    expect(terminalHead.headers.get("vary")).toBe("X-Caller");
+    expect(await terminalHead.arrayBuffer()).toHaveProperty("byteLength", 0);
+    expect((await readFile(join(root, "loader-events.txt"), "utf8")).trim().split("\n")).toEqual(
+      events,
+    );
+
+    browser = await chromium.launch(browserLaunchOptions("chromium"));
+    const page = await browser.newPage();
+    const errors: string[] = [];
+
+    page.on("pageerror", (error) => errors.push(error.message));
+    const response = await page.goto(new URL("/articles/hello?locale=en", server.url).href);
+
+    if (!response) throw new Error("The generated page returned no response");
+
+    expect(response.status()).toBe(200);
+    expect(await response.text()).toBe(body);
+    expect(await page.locator("#root-data").textContent()).toBe("root:hello");
+    expect(await page.locator("#leaf-data").textContent()).toBe("leaf:hello:en");
+    expect((await readFile(join(root, "loader-events.txt"), "utf8")).trim().split("\n")).toEqual(
+      events,
+    );
+    await page.locator("#loaded-count").click();
+    await page.waitForFunction(() => document.querySelector("#loaded-count")?.textContent === "1");
+    expect(errors).toStrictEqual([]);
+    expect((await readFile(join(root, "loader-events.txt"), "utf8")).trim().split("\n")).toEqual(
+      events,
+    );
+    await page.close();
+  } finally {
+    await browser?.close();
+    await server?.close();
+  }
+}, 240_000);
+
+function expectVaryDimensions(value: string | null): void {
+  const fields = (value ?? "").split(",").map((item) => item.trim().toLowerCase());
+  const dimensions = new Set(fields);
+
+  expect(dimensions.has("accept")).toBe(true);
+  expect(dimensions.has("accept-language")).toBe(true);
+  expect(dimensions.has("cookie")).toBe(true);
+  expect(fields.filter((field) => field === "accept-language")).toHaveLength(1);
+}
+
+test("a hydrated standalone SSG build selects bound variants and restores the live query reader", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-hydrated-static-"));
+
+  roots.push(root);
+
+  await linkFrameworkPackages(root, { hosting: true });
+
+  await mkdir(join(root, "src", "routes", "catalog"), { recursive: true });
+
+  await writeFile(
+    join(root, "hesperia.config.json"),
+    JSON.stringify({ target: { version: 1, runtime: "bun", profile: "hono" } }),
+  );
+
+  await writeFile(
+    join(root, "app.tsx"),
+    [
+      "export default function App(props: { children: () => unknown }) {",
+      "  return (",
+      "    <html>",
+      "      <head><title>Hydrated static page</title></head>",
+      "      <body>{props.children()}</body>",
+      "    </html>",
+      "  );",
+      "}",
+      "",
+    ].join("\n"),
+  );
+
+  await writeFile(
+    join(root, "src/routes/+layout.tsx"),
+    [
+      'import * as client from "hesperia/client";',
+      'import type { Page, Rendered } from "hesperia";',
+      "",
+      "export default function Layout(",
+      "  props: Page.Props<{ queryParams: { tracking?: string }; children: Rendered }>,",
+      ") {",
+      '  const tracking = client.state("unread");',
+      "",
+      "  return (",
+      '    <section id="static-adoption-layout">',
+      '      <output id="static-adoption-query">{tracking()}</output>',
+      '      <button id="static-adoption-query-read"',
+      "        on:click={() => tracking.update(() =>",
+      '          props.queryParams().get("tracking") ?? "missing")}',
+      "      >",
+      "        Read tracking",
+      "      </button>",
+      "      {props.children()}",
+      "    </section>",
+      "  );",
+      "}",
+      "",
+    ].join("\n"),
+  );
+
+  await writeFile(
+    join(root, "src/routes/+route.ts"),
+    [
+      'import { route } from "hesperia/routing";',
+      'export default route({ headers: { "Cache-Control": "public, max-age=120", Vary: "ACCEPT-LANGUAGE", "X-Layer": "root" } });',
+      "",
+    ].join("\n"),
+  );
+
+  await writeFile(
+    join(root, "src/routes/catalog/+route.ts"),
+    [
+      'import { route } from "hesperia/routing";',
+      "",
+      "export default route({",
+      "  render: {",
+      '    clientRender: "required",',
+      '    ssr: "forbidden",',
+      '    stream: "forbidden",',
+      '    ssg: "required",',
+      '    hydration: "required",',
+      "  },",
+      '  headers: { "cache-control": "public, max-age=60", "x-layer": "leaf" },',
+      "  inputs: {",
+      '    locale: { query: "locale" },',
+      '    language: { header: "Accept-Language" },',
+      '    theme: { cookie: "theme" },',
+      "    $schema: {",
+      '      "~standard": {',
+      "        version: 1,",
+      '        vendor: "static-continuity-browser-test",',
+      "        validate(value) {",
+      "          const input = value as { readonly locale?: unknown; readonly language?: unknown; readonly theme?: unknown };",
+      '          if (typeof input.locale !== "string" || typeof input.language !== "string" || typeof input.theme !== "string")',
+      '            return { issues: [{ message: "locale, language, and theme are required" }] };',
+      "          return {",
+      "            value: {",
+      "              locale: input.locale.toLowerCase(),",
+      "              language: input.language.toLowerCase(),",
+      "              theme: input.theme.toLowerCase(),",
+      "            },",
+      "          };",
+      "        },",
+      "      },",
+      "    },",
+      "  },",
+      "  entries: async () => [",
+      '    { params: {}, search: { locale: "en" }, inputs: { locale: "en", language: "en", theme: "light" } },',
+      '    { params: {}, search: { locale: "en" }, inputs: { locale: "en", language: "pt", theme: "light" } },',
+      '    { params: {}, search: { locale: "en" }, inputs: { locale: "en", language: "en", theme: "dark" } },',
+      "  ],",
+      "});",
+      "",
+    ].join("\n"),
+  );
+
+  await writeFile(
+    join(root, "src/routes/catalog/+page.tsx"),
+    [
+      'import * as client from "hesperia/client";',
+      'import type { StaticPage } from "hesperia";',
+      "",
+      'export default function Page(props: StaticPage.Props<"/catalog", { locale: string; language: string; theme: string }>) {',
+      "  const count = client.state(0);",
+      "",
+      "  return (",
+      '    <main id="static-adoption-page">',
+      '      <output id="static-adoption-language">{props.inputs.language}</output>',
+      '      <output id="static-adoption-theme">{props.inputs.theme}</output>',
+      '      <span id="static-adoption-count">{count()}</span>',
+      '      <button id="static-adoption-increment" on:click={() => count.update((value) => value + 1)}>',
+      "        Increment",
+      "      </button>",
+      "    </main>",
+      "  );",
+      "}",
+      "",
+    ].join("\n"),
+  );
+
+  const prepared = await prepareBuild(root);
+
+  if (prepared.buildKind !== "production-static-v1")
+    throw new Error("The hydrated Bun/Hono SSG fixture must produce a standalone static build");
+
+  const preparedPages = prepared.hosting.staticPages;
+
+  expect(preparedPages).toHaveLength(3);
+  expect(new Set(preparedPages.map((item) => item.routeId)).size).toBe(1);
+  expect(preparedPages.every((item) => item.logicalPathname === "/catalog")).toBe(true);
+  expect(new Set(preparedPages.map((item) => item.variantId)).size).toBe(3);
+
+  for (const item of preparedPages) {
+    expect(item.variantId).toMatch(/^[a-f0-9]{64}$/u);
+    expect(item.path).toBe("pages/" + item.variantId + ".html");
+  }
+
+  const publishedDirectory = await writeBuild(root, prepared);
+  const captured = await readTargetedBuild(publishedDirectory);
+
+  if (!("staticFiles" in captured.inventory))
+    throw new Error("The public build reader did not return standalone static page bytes");
+
+  expect(captured.inventory.hosting.staticPages).toStrictEqual(preparedPages);
+
+  expect([...captured.inventory.staticFiles.keys()].sort()).toStrictEqual(
+    preparedPages.map((item) => item.path).sort(),
+  );
+
+  const readbackPages = new Map<
+    string,
+    { readonly page: (typeof preparedPages)[number]; readonly bytes: Blob; readonly html: string }
+  >();
+
+  for (const pageRecord of captured.inventory.hosting.staticPages) {
+    const bytes = captured.inventory.staticFiles.get(pageRecord.path);
+
+    if (!bytes) throw new Error("The public build reader omitted a generated variant");
+
+    const html = await bytes.text();
+    const outputText = (id: string): string | undefined =>
+      new RegExp(`<output\\b[^>]*\\bid="${id}"[^>]*>([\\s\\S]*?)<\\/output>`, "u")
+        .exec(html)?.[1]
+        ?.replace(/<!--[\s\S]*?-->/gu, "")
+        .trim();
+    const language = outputText("static-adoption-language");
+    const theme = outputText("static-adoption-theme");
+    const key = language && theme ? `${language}/${theme}` : undefined;
+
+    if (!key || readbackPages.has(key))
+      throw new Error("The public build reader did not return each unique input variant");
+
+    expect(pageRecord.sha256).toBe(sha256(new TextEncoder().encode(html)));
+    expect(html).toContain('id="static-adoption-count"');
+    readbackPages.set(key, { page: pageRecord, bytes, html });
+  }
+
+  expect([...readbackPages.keys()].sort()).toStrictEqual(["en/dark", "en/light", "pt/light"]);
+
+  const english = readbackPages.get("en/light");
+  const portuguese = readbackPages.get("pt/light");
+  const dark = readbackPages.get("en/dark");
+
+  if (!english || !portuguese || !dark)
+    throw new Error("The public build reader omitted an expected input variant");
+
+  expect(english.page.variantId).not.toBe(portuguese.page.variantId);
+  expect(english.page.path).not.toBe(portuguese.page.path);
+  expect(english.page.routeId).toBe(portuguese.page.routeId);
+  expect(english.page.logicalPathname).toBe(portuguese.page.logicalPathname);
+  expect(dark.page.variantId).not.toBe(english.page.variantId);
+
+  const resumeAssetURL = (html: string): string => {
+    const value = /<script type="module" src="([^"]+)"[^>]*data-hesperia-resume-entry=/u.exec(
+      html,
+    )?.[1];
+
+    if (!value) throw new Error("A generated static page has no resume module URL");
+
+    return value;
+  };
+
+  expect(resumeAssetURL(english.html)).not.toBe(resumeAssetURL(portuguese.html));
+  expect(resumeAssetURL(english.html)).not.toBe(resumeAssetURL(dark.html));
+
+  const staticCarrier = (html: string): string => {
+    const value =
+      /<script type="application\/json" data-hesperia-resume="">([\s\S]*?)<\/script>/u.exec(
+        html,
+      )?.[1];
+
+    if (!value) throw new Error("A generated static page has no resume carrier");
+
+    return value;
+  };
+
+  for (const page of [english, portuguese, dark]) {
+    const carrier = JSON.parse(staticCarrier(page.html)) as {
+      readonly kind: string;
+      readonly version: number;
+      readonly route: { readonly request: Record<string, unknown> };
+    };
+
+    expect(carrier.kind).toBe("hesperia-static-route-adoption");
+    expect(carrier.version).toBe(2);
+    expect(carrier.route.request.kind).toBe("static-variant");
+    expect(carrier.route.request.variantId).toBe(page.page.variantId);
+    expect(Object.hasOwn(carrier.route.request, "href")).toBe(false);
+    expect(Object.hasOwn(carrier.route.request, "querySearch")).toBe(false);
+  }
+
+  let server: ProjectServer | undefined;
+  let browser: Browser | undefined;
+
+  try {
+    server = await previewProject(root, 0);
+
+    const head = await fetch(new URL("/catalog?locale=EN&tracking=head", server.url), {
+      method: "HEAD",
+      headers: { accept: "text/html", "accept-language": "EN", cookie: "theme=light" },
+    });
+
+    expect(head.status).toBe(200);
+    expect(head.headers.get("content-length")).toBe(String(english.bytes.size));
+    expectVaryDimensions(head.headers.get("vary"));
+    expect(head.headers.get("cache-control")).toBe("public, max-age=60");
+    expect(head.headers.get("x-layer")).toBe("leaf");
+    expect(await head.text()).toBe("");
+
+    const missing = await fetch(new URL("/missing", server.url), {
+      headers: { accept: "text/html" },
+    });
+
+    expect(missing.status).toBe(404);
+
+    const unbuilt = await fetch(new URL("/catalog?locale=en&tracking=unknown", server.url), {
+      headers: {
+        accept: "text/html",
+        "accept-language": "DE",
+        cookie: "theme=light",
+      },
+    });
+
+    expect(unbuilt.status).toBe(404);
+    expectVaryDimensions(unbuilt.headers.get("vary"));
+
+    const missingCookie = await fetch(new URL("/catalog?locale=en", server.url), {
+      headers: { accept: "text/html", "accept-language": "en" },
+    });
+
+    expect(missingCookie.status).toBe(404);
+    expectVaryDimensions(missingCookie.headers.get("vary"));
+
+    browser = await chromium.launch(browserLaunchOptions("chromium"));
+
+    const page = await browser.newPage();
+    const errors: string[] = [];
+
+    page.on("pageerror", (error) => errors.push(error.message));
+
+    await page.addInitScript(() => {
+      const observed = window as Window & {
+        __staticSsgOriginalButton?: HTMLButtonElement;
+      };
+      const capture = () => {
+        const button = document.querySelector<HTMLButtonElement>("#static-adoption-increment");
+
+        if (button && observed.__staticSsgOriginalButton === undefined)
+          observed.__staticSsgOriginalButton = button;
+      };
+
+      new MutationObserver(capture).observe(document, { childList: true, subtree: true });
+      capture();
+    });
+
+    const targets: readonly {
+      readonly url: URL;
+      readonly key: "en/light" | "pt/light" | "en/dark";
+      readonly language: string;
+      readonly theme: string;
+    }[] = [
+      {
+        url: new URL("/catalog?locale=en&tracking=same#one", server.url),
+        key: "en/light",
+        language: "EN",
+        theme: "light",
+      },
+      {
+        url: new URL("/catalog/?locale=EN&tracking=b#two", server.url),
+        key: "en/light",
+        language: "en",
+        theme: "light",
+      },
+      {
+        url: new URL("/catalog?locale=en&tracking=same#three", server.url),
+        key: "pt/light",
+        language: "PT",
+        theme: "light",
+      },
+      {
+        url: new URL("/catalog?locale=en&tracking=same#four", server.url),
+        key: "en/dark",
+        language: "EN",
+        theme: "dark",
+      },
+    ];
+    const bodies: string[] = [];
+
+    for (const target of targets) {
+      const targetLanguage = target.key.split("/")[0];
+      const targetTracking = target.url.searchParams.get("tracking");
+
+      if (targetLanguage === undefined || targetTracking === null)
+        throw new Error("The static adoption target lacks its language or tracking query");
+
+      await page.setExtraHTTPHeaders({ "Accept-Language": target.language });
+      await page
+        .context()
+        .addCookies([{ name: "theme", value: target.theme, url: server.url.toString() }]);
+
+      const response = await page.goto(target.url.href, { waitUntil: "load", timeout: 10_000 });
+
+      if (!response) throw new Error("The static document navigation returned no response");
+
+      expect(response.status()).toBe(200);
+      expectVaryDimensions(response.headers()["vary"] ?? null);
+      expect(response.headers()["cache-control"]).toBe("public, max-age=60");
+      expect(response.headers()["x-layer"]).toBe("leaf");
+
+      const actualHtml = await response.text();
+      const expectedPage = readbackPages.get(target.key);
+
+      if (!expectedPage) throw new Error("The browser target has no readback variant");
+
+      expect(actualHtml).toBe(expectedPage.html);
+      bodies.push(actualHtml);
+
+      expect(await page.evaluate(() => document.URL)).toBe(target.url.href);
+
+      expect(
+        await page.evaluate(() => ({
+          search: window.location.search,
+          hash: window.location.hash,
+        })),
+      ).toStrictEqual({
+        search: target.url.search,
+        hash: target.url.hash,
+      });
+
+      expect(
+        await page.evaluate(() => {
+          const observed = window as Window & {
+            __staticSsgOriginalButton?: HTMLButtonElement;
+          };
+
+          return observed.__staticSsgOriginalButton !== undefined;
+        }),
+      ).toBe(true);
+
+      expect(await page.locator("#static-adoption-language").textContent()).toBe(targetLanguage);
+      expect(await page.locator("#static-adoption-theme").textContent()).toBe(target.theme);
+      expect(await page.locator("#static-adoption-count").textContent()).toBe("0");
+      expect(await page.locator("#static-adoption-query").textContent()).toBe("unread");
+      expect(errors).toStrictEqual([]);
+
+      await page.locator("#static-adoption-query-read").click();
+
+      await page.waitForFunction(
+        (expected) => document.querySelector("#static-adoption-query")?.textContent === expected,
+        targetTracking,
+        { timeout: 10_000 },
+      );
+
+      await page.locator("#static-adoption-increment").click();
+
+      await page.waitForFunction(
+        () => document.querySelector("#static-adoption-count")?.textContent === "1",
+        null,
+        { timeout: 10_000 },
+      );
+
+      const adoptedState = await page.evaluate(() => {
+        const observed = window as Window & {
+          __staticSsgOriginalButton?: HTMLButtonElement;
+        };
+
+        return {
+          sameButton:
+            observed.__staticSsgOriginalButton ===
+            document.querySelector("#static-adoption-increment"),
+          documentURL: document.URL,
+          search: window.location.search,
+          hash: window.location.hash,
+          language: document.querySelector("#static-adoption-language")?.textContent,
+          theme: document.querySelector("#static-adoption-theme")?.textContent,
+          tracking: document.querySelector("#static-adoption-query")?.textContent,
+          count: document.querySelector("#static-adoption-count")?.textContent,
+        };
+      });
+
+      expect(adoptedState).toStrictEqual({
+        sameButton: true,
+        documentURL: target.url.href,
+        search: target.url.search,
+        hash: target.url.hash,
+        language: targetLanguage,
+        theme: target.theme,
+        tracking: targetTracking,
+        count: "1",
+      });
+
+      if (target.key === "pt/light") await page.goto("about:blank");
+    }
+
+    expect(bodies[0]).toBe(bodies[1]);
+    expect(bodies[2]).not.toBe(bodies[0]);
+    expect(bodies[3]).not.toBe(bodies[0]);
+    expect(bodies).toStrictEqual(targets.map((target) => readbackPages.get(target.key)!.html));
+
+    const assertCarrierRefusal = async (
+      target: URL,
+      replacementCarrier: string | undefined,
+      wrongBuild: boolean,
+      expectedMutation: "other-variant" | "wrong-build",
+      expectedError: string,
+    ): Promise<void> => {
+      const refusalPage = await browser!.newPage();
+
+      await refusalPage
+        .context()
+        .addCookies([{ name: "theme", value: "light", url: server!.url.toString() }]);
+      const refusalErrors: string[] = [];
+
+      refusalPage.on("pageerror", (error) => refusalErrors.push(error.message));
+
+      await refusalPage.setExtraHTTPHeaders({ "Accept-Language": "en" });
+
+      await refusalPage.addInitScript(
+        (input: { readonly replacementCarrier: string | null; readonly wrongBuild: boolean }) => {
+          const observed = window as Window & {
+            __staticSsgOriginalButton?: HTMLButtonElement;
+            __staticSsgCarrierMutation?: string;
+            __staticSsgCarrierChanged?: boolean;
+          };
+          let changed = false;
+
+          const capture = () => {
+            const button = document.querySelector<HTMLButtonElement>("#static-adoption-increment");
+
+            if (button && observed.__staticSsgOriginalButton === undefined)
+              observed.__staticSsgOriginalButton = button;
+
+            const carrier = document.querySelector<HTMLScriptElement>(
+              'script[type="application/json"][data-hesperia-resume]',
+            );
+
+            if (!carrier || changed) return;
+
+            if (input.wrongBuild) {
+              const payload = JSON.parse(carrier.textContent ?? "null") as {
+                route?: { buildIdentity?: string };
+              } | null;
+
+              if (!payload?.route) return;
+
+              payload.route.buildIdentity = "deliberately-different-build";
+              const replacement = JSON.stringify(payload);
+
+              if (replacement === undefined) return;
+
+              carrier.textContent = replacement;
+              observed.__staticSsgCarrierMutation = "wrong-build";
+            } else {
+              if (!input.replacementCarrier) return;
+
+              carrier.textContent = input.replacementCarrier;
+              observed.__staticSsgCarrierMutation = "other-variant";
+            }
+
+            changed = true;
+            observed.__staticSsgCarrierChanged = true;
+          };
+
+          new MutationObserver(capture).observe(document, { childList: true, subtree: true });
+          capture();
+        },
+        { replacementCarrier: replacementCarrier ?? null, wrongBuild },
+      );
+
+      const refusal = refusalPage.waitForEvent("pageerror", { timeout: 10_000 });
+      const response = await refusalPage.goto(target.href, { waitUntil: "load", timeout: 10_000 });
+
+      if (!response) throw new Error("The static refusal navigation returned no response");
+
+      expect(response.status()).toBe(200);
+      expectVaryDimensions(response.headers()["vary"] ?? null);
+      expect(await response.text()).toBe(english.html);
+
+      const error = await refusal;
+
+      expect(error.message).toContain(expectedError);
+      expect(refusalErrors).toContain(error.message);
+
+      const refusedState = await refusalPage.evaluate(() => {
+        const observed = window as Window & {
+          __staticSsgOriginalButton?: HTMLButtonElement;
+          __staticSsgCarrierMutation?: string;
+          __staticSsgCarrierChanged?: boolean;
+        };
+
+        return {
+          sameButton:
+            observed.__staticSsgOriginalButton ===
+            document.querySelector("#static-adoption-increment"),
+          documentURL: document.URL,
+          search: window.location.search,
+          hash: window.location.hash,
+          language: document.querySelector("#static-adoption-language")?.textContent,
+          theme: document.querySelector("#static-adoption-theme")?.textContent,
+          tracking: document.querySelector("#static-adoption-query")?.textContent,
+          count: document.querySelector("#static-adoption-count")?.textContent,
+          carrierMutation: observed.__staticSsgCarrierMutation,
+          carrierChanged: observed.__staticSsgCarrierChanged,
+        };
+      });
+
+      expect(refusedState).toStrictEqual({
+        sameButton: true,
+        documentURL: target.href,
+        search: target.search,
+        hash: target.hash,
+        language: "en",
+        theme: "light",
+        tracking: "unread",
+        count: "0",
+        carrierMutation: expectedMutation,
+        carrierChanged: true,
+      });
+
+      await refusalPage.close();
+    };
+
+    await assertCarrierRefusal(
+      new URL("/catalog?locale=en&tracking=variant-refusal#kept", server.url),
+      staticCarrier(portuguese.html),
+      false,
+      "other-variant",
+      "The static route binding differs from the generated variant",
+    );
+
+    await assertCarrierRefusal(
+      new URL("/catalog?locale=en&tracking=build-refusal#kept", server.url),
+      undefined,
+      true,
+      "wrong-build",
+      "The carrier does not match the admitted build and render identity",
+    );
+
+    await page.close();
+  } finally {
+    await browser?.close();
+
+    await server?.close();
+  }
+}, 240_000);
+
+const workerdApplicationPrefix = "__hesperia_application__/";
+const workerdVersion = WORKERD_OUTPUT_COHORT.platformVersion;
+const workerdWorkspaceRoot = resolve(import.meta.dir, "../..");
+
+type WorkerdServerCapturedBuildV4 = Extract<
+  TargetedDeploymentCapturedBuildV4,
+  { readonly control: { readonly kind: "server" } }
+>;
+
+interface WorkerdProjectFixture {
+  readonly root: string;
+  readonly output: string;
+  readonly captured: WorkerdServerCapturedBuildV4;
+}
+
+interface WorkerdRecordRewriteOptions {
+  readonly serverPages?: WorkerdServerCapturedBuildV4["control"]["hosting"]["serverPages"];
+  readonly extraServerFiles?: readonly { readonly path: string; readonly source: string }[];
+}
+
+async function unlinkWorkerdPackages(root: string): Promise<void> {
+  for (const name of [
+    "workerd",
+    "@cloudflare/workerd-windows-64",
+    "@cloudflare/workerd-linux-64",
+  ]) {
+    try {
+      await unlink(join(root, "node_modules", name));
+    } catch (error) {
+      if (
+        !(typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT")
+      )
+        throw error;
+    }
+  }
+}
+
+async function linkWorkerdProfile(root: string): Promise<void> {
+  const workspaceRequire = createRequire(join(workerdWorkspaceRoot, "package.json"));
+  let wrapperManifestPath: string;
+
+  try {
+    wrapperManifestPath = workspaceRequire.resolve("workerd/package.json");
+  } catch (cause) {
+    throw new Error(
+      "The Workerd preview owner requires workerd@" +
+        workerdVersion +
+        " and its matching platform package already installed in the test workspace",
+      { cause },
+    );
+  }
+
+  const wrapper = JSON.parse(await readFile(wrapperManifestPath, "utf8")) as {
+    version?: unknown;
+    optionalDependencies?: Record<string, unknown>;
+  };
+
+  if (wrapper.version !== workerdVersion)
+    throw new Error("The Workerd test profile must use workerd@" + workerdVersion);
+
+  const platformPackage =
+    process.platform === "win32" && process.arch === "x64"
+      ? "@cloudflare/workerd-windows-64"
+      : process.platform === "linux" && process.arch === "x64"
+        ? "@cloudflare/workerd-linux-64"
+        : undefined;
+
+  if (!platformPackage)
+    throw new Error("The Workerd preview profile supports only win32/x64 and linux/x64");
+
+  if (wrapper.optionalDependencies?.[platformPackage] !== workerdVersion)
+    throw new Error("The Workerd test profile must pin " + platformPackage + "@" + workerdVersion);
+
+  let platformManifestPath: string;
+
+  try {
+    platformManifestPath = createRequire(wrapperManifestPath).resolve(
+      platformPackage + "/package.json",
+    );
+  } catch (cause) {
+    throw new Error("The Workerd test profile is missing " + platformPackage, { cause });
+  }
+
+  const platform = JSON.parse(await readFile(platformManifestPath, "utf8")) as {
+    version?: unknown;
+    os?: unknown;
+    cpu?: unknown;
+  };
+  const expectedOS = process.platform;
+  const singlePlatform = (value: unknown, expected: string): boolean =>
+    value === expected || (Array.isArray(value) && value.length === 1 && value[0] === expected);
+
+  if (
+    platform.version !== workerdVersion ||
+    !singlePlatform(platform.os, expectedOS) ||
+    !singlePlatform(platform.cpu, "x64")
+  )
+    throw new Error(
+      "The Workerd platform profile must declare " +
+        platformPackage +
+        "@" +
+        workerdVersion +
+        " for " +
+        expectedOS +
+        "/x64",
+    );
+
+  const modules = join(root, "node_modules");
+  const platformModules = join(modules, "@cloudflare");
+
+  await mkdir(platformModules, { recursive: true });
+  await symlink(dirname(wrapperManifestPath), join(modules, "workerd"), "junction");
+  await symlink(
+    dirname(platformManifestPath),
+    join(platformModules, platformPackage.slice("@cloudflare/".length)),
+    "junction",
+  );
+}
+
+async function createWorkerdProjectRoot(includeCloudflareProvider = false): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-workerd-compiler-owner-"));
+
+  roots.push(root);
+
+  await copyWorkerdApplicationBase(root);
+  await linkFrameworkPackages(root, { hosting: true, cloudflare: includeCloudflareProvider });
+  await writeFile(
+    join(root, "package.json"),
+    JSON.stringify(
+      {
+        name: "hesperia-workerd-preview-fixture",
+        ...(includeCloudflareProvider
+          ? { dependencies: { "@hesperia/hosting-cloudflare": "*" } }
+          : {}),
+        private: true,
+        type: "module",
+        devDependencies: { workerd: workerdVersion },
+      },
+      null,
+      2,
+    ) + "\n",
+  );
+  await writeFile(
+    join(root, "hesperia.config.json"),
+    JSON.stringify({
+      mountURL: "/dashboard",
+      target: { version: 1, runtime: "workerd", profile: "module-worker" },
+    }),
+  );
+
+  return root;
+}
+
+async function createWorkerdProjectFixture(
+  includeRuntimeProfile: boolean,
+): Promise<WorkerdProjectFixture> {
+  const root = await createWorkerdProjectRoot();
+
+  await writeWorkerdApplication(root);
+
+  if (includeRuntimeProfile) await linkWorkerdProfile(root);
+
+  const prepared = await prepareBuild(root).catch((error: unknown) => {
+    if (typeof error === "object" && error !== null && "diagnostics" in error)
+      throw new Error(
+        "Workerd compiler fixture diagnostics: " + JSON.stringify(error.diagnostics),
+        { cause: error },
+      );
+
+    throw error;
+  });
+
+  expect(prepared.diagnostics).toStrictEqual([]);
+
+  if (
+    !("control" in prepared) ||
+    prepared.control.kind !== "server" ||
+    prepared.control.productionTarget.declaration.runtime !== "workerd"
+  )
+    throw new Error("The Workerd fixture must produce a completed server build");
+
+  const output = await writeBuild(root, prepared);
+  const completed = await readCompletedBuildDirectory(output);
+
+  if (
+    !("deployment" in completed) ||
+    completed.version !== 4 ||
+    completed.control.kind !== "server" ||
+    !("serverFiles" in completed.inventory) ||
+    completed.control.productionTarget.declaration.runtime !== "workerd"
+  )
+    throw new Error("The Workerd fixture must publish a completed V4 server capture");
+
+  const captured: WorkerdServerCapturedBuildV4 = {
+    version: 4,
+    control: completed.control,
+    inventory: { ...completed.inventory, serverFiles: completed.inventory.serverFiles },
+    deployment: completed.deployment,
+  };
+
+  return { root, output, captured };
+}
+
+test("the Cloudflare producer returns both checked Workerd roles with their actual staged bytes", async () => {
+  const root = await createWorkerdProjectRoot(true);
+
+  await unlink(join(root, "hesperia.config.json"));
+  await writeFile(
+    join(root, "hesperia.config.ts"),
+    'export default { mountURL: "/dashboard", invalidation: { initialDeadlineMs: 12345, latestLookupGraceMs: 0 }, target: { version: 1, runtime: "workerd", profile: "module-worker" } };\n',
+    { flag: "wx" },
+  );
+
+  const adapter = {
+    version: 1,
+    provider: "cloudflare",
+    scope: { applicationId: "app", publicationId: "site", partitionId: "default" },
+    resources: {
+      accountId: "account",
+      workerName: "worker",
+      durableObjectNamespaceId: "namespace",
+      r2BucketName: "bucket",
+    },
+  } as const;
+  const prepared = await prepareBuild(root, { adapter });
+
+  expect(prepared.diagnostics).toStrictEqual([]);
+
+  if (
+    prepared.buildKind !== "production-server-v3" ||
+    prepared.control.productionTarget.declaration.runtime !== "workerd"
+  )
+    throw new Error(
+      "The Cloudflare prepareBuild caller must return its ordinary Workerd server build",
+    );
+
+  const closureBlob = prepared.serverFiles.get("closure-evidence.json");
+
+  if (!closureBlob) throw new Error("The ordinary server build omitted its closure evidence");
+
+  const evidence = JSON.parse(await closureBlob.text()) as {
+    readonly buildIdentity: string;
+    readonly inputSelection: {
+      readonly adapterBuildBinding: { readonly setup: unknown; readonly baseIdentity: string };
+      readonly configuration: unknown;
+      readonly invalidationPolicyResolution: unknown;
+      readonly identityInput: {
+        readonly configuration: unknown;
+        readonly invalidationPolicyResolution: unknown;
+      };
+      readonly inputSelectionEvidence: { readonly invalidationPolicyResolution: unknown };
+    };
+    readonly targets: {
+      readonly server: {
+        readonly checked: {
+          readonly nativeRequestGraph: {
+            readonly invocation: {
+              readonly requestRoots: readonly string[];
+              readonly bootstrapRoots: readonly string[];
+            };
+          };
+        };
+        readonly delivered: { readonly invocation: { readonly entrypoints: readonly string[] } };
+      };
+    };
+    readonly generatedNativeArtifactMap: readonly GeneratedNativeArtifactV1[];
+    readonly rawNativeArtifactMap: {
+      readonly internalArtifactPath: string;
+      readonly sources: readonly {
+        readonly filename: string;
+        readonly packageName: string;
+        readonly artifactPath: string;
+        readonly sha256: string;
+      }[];
+      readonly manifests: readonly {
+        readonly filename: string;
+        readonly packageName: string;
+        readonly artifactPath: string;
+        readonly sha256: string;
+      }[];
+    };
+    readonly outputCapture: {
+      readonly native: {
+        readonly bundle: { readonly sourceEmission: unknown };
+        readonly compilerModules: readonly NativeCompilerModuleV1[];
+        readonly stagedFiles: readonly {
+          readonly sourceFilename: string;
+          readonly artifactPath: string;
+          readonly source: string;
+          readonly sha256: string;
+        }[];
+      };
+    };
+  };
+  const sourceEmission = snapshotNativeSourceEmission(
+    evidence.outputCapture.native.bundle.sourceEmission,
+  );
+  const { census, final, invocation, selection } = sourceEmission;
+  const entrypoints = invocation.entrypoints;
+  const joint = final.joint;
+
+  if (!selection || !entrypoints || !census.joint || !joint)
+    throw new Error("The ordinary Workerd closure omitted its same-build paired emission");
+
+  const buildIdentity = prepared.hosting.buildIdentity;
+
+  if (!buildIdentity)
+    throw new Error("The ordinary Workerd build omitted its production hosting identity");
+
+  const [singleton, factory] = joint.roles;
+
+  expect(selection.buildIdentity).toBe(buildIdentity);
+  expect(evidence.buildIdentity).toBe(buildIdentity);
+  expect(evidence.inputSelection.adapterBuildBinding.setup).toStrictEqual(adapter);
+  expect(evidence.inputSelection.configuration).toMatchObject({
+    invalidationBudgets: {
+      initialDeadlineMs: 12345,
+      recoveryAttemptMs: 30_000,
+      recoveryAdmissionRetentionMs: 86_400_000,
+      latestLookupGraceMs: 0,
+    },
+    invalidationFreshness: { mode: "revoke" },
+  });
+  expect(evidence.inputSelection.invalidationPolicyResolution).toMatchObject({
+    version: 1,
+    root,
+    configurationKind: "typescript",
+    authored: {
+      invalidation: { initialDeadlineMs: 12345, latestLookupGraceMs: 0 },
+      freshness: null,
+    },
+  });
+  expect(evidence.inputSelection.identityInput.configuration).toStrictEqual(
+    evidence.inputSelection.configuration,
+  );
+  expect(evidence.inputSelection.identityInput.invalidationPolicyResolution).toStrictEqual(
+    evidence.inputSelection.invalidationPolicyResolution,
+  );
+  expect(evidence.inputSelection.inputSelectionEvidence.invalidationPolicyResolution).toStrictEqual(
+    evidence.inputSelection.invalidationPolicyResolution,
+  );
+  expect(
+    "sha256-" +
+      new Bun.CryptoHasher("sha256")
+        .update(JSON.stringify(evidence.inputSelection.identityInput))
+        .digest("hex"),
+  ).toBe(evidence.inputSelection.adapterBuildBinding.baseIdentity);
+  expect(evidence.generatedNativeArtifactMap).toHaveLength(4);
+  expect(invocation.external).toStrictEqual([
+    "node:async_hooks",
+    "node:util/types",
+    "cloudflare:workers",
+  ]);
+
+  const bootstrapRoots =
+    evidence.targets.server.checked.nativeRequestGraph.invocation.bootstrapRoots;
+  const providerSources = evidence.rawNativeArtifactMap.sources.filter(
+    (row) => row.packageName === "@hesperia/hosting-cloudflare",
+  );
+  const providerRoots = providerSources.filter((row) =>
+    bootstrapRoots.some((filename) => resolve(root, filename) === resolve(root, row.filename)),
+  );
+  const providerManifest = evidence.rawNativeArtifactMap.manifests.find(
+    (row) => row.packageName === "@hesperia/hosting-cloudflare",
+  );
+
+  expect(bootstrapRoots).toHaveLength(6);
+  expect(providerRoots).toHaveLength(2);
+
+  const outputRecordBlob = prepared.serverFiles.get(WORKERD_OUTPUT_ARTIFACT_PATH);
+  const internalAnchor = evidence.rawNativeArtifactMap.sources.find(
+    (row) => row.artifactPath === evidence.rawNativeArtifactMap.internalArtifactPath,
+  );
+  const anchorBlob = internalAnchor && prepared.serverFiles.get(internalAnchor.artifactPath);
+
+  if (!outputRecordBlob || !internalAnchor || !anchorBlob)
+    throw new Error("The Cloudflare build omitted its actual nonexecuted Hosting anchor");
+
+  const outputRecord = JSON.parse(await outputRecordBlob.text()) as WorkerdOutputRecordV1;
+
+  expect(outputRecord.artifacts.filter((row) => row.kind === "anchor")).toStrictEqual([
+    {
+      artifactPath: internalAnchor.artifactPath,
+      kind: "anchor",
+      moduleName: workerdApplicationPrefix + internalAnchor.artifactPath,
+      imports: [],
+    },
+  ]);
+  expect(Buffer.from(await anchorBlob.arrayBuffer())).toEqual(
+    await readFile(resolve(root, internalAnchor.filename)),
+  );
+  expect(sha256(new Uint8Array(await anchorBlob.arrayBuffer()))).toBe(internalAnchor.sha256);
+
+  if (!providerManifest)
+    throw new Error(
+      "The Cloudflare build omitted its actual provider bootstrap root and package manifest",
+    );
+
+  for (const artifact of [...providerSources, providerManifest]) {
+    const blob = prepared.serverFiles.get(artifact.artifactPath);
+    const staged = evidence.outputCapture.native.stagedFiles.find(
+      (row) => row.artifactPath === artifact.artifactPath,
+    );
+
+    if (!blob || !staged)
+      throw new Error("The Cloudflare provider has no captured staged artifact");
+
+    expect(sha256(await readFile(resolve(root, artifact.filename)))).toBe(artifact.sha256);
+    expect(resolve(root, staged.sourceFilename)).toBe(resolve(root, artifact.filename));
+    expect(await blob.text()).toBe(staged.source);
+    expect(sha256(new Uint8Array(await blob.arrayBuffer()))).toBe(staged.sha256);
+  }
+
+  expect(entrypoints).toStrictEqual([invocation.entrypoint, selection.factory.sourceFilename]);
+  expect(evidence.targets.server.delivered.invocation.entrypoints).toStrictEqual(entrypoints);
+  expect(evidence.targets.server.checked.nativeRequestGraph.invocation.requestRoots).toContain(
+    factory.source,
+  );
+  expect(
+    joint.roles.map(({ role, output, exportName }) => [role, output, exportName]),
+  ).toStrictEqual([
+    ["singleton", "entry.mjs", "default"],
+    [
+      "per-owner-input",
+      "per-owner-entry-factory.mjs",
+      "__hesperia_create_per_owner_entry_input_v1",
+    ],
+  ]);
+  expect(joint.perOwnerOutputs).not.toContain(singleton.output);
+
+  for (const phase of [census, final]) {
+    const rootRequests = phase.requests.filter((row) => !row.importer);
+    const roots = rootRequests.map((row) => resolve(root, row.specifier)).sort();
+
+    expect(rootRequests.map((row) => row.kind)).toStrictEqual([
+      "entry-point-build",
+      "entry-point-build",
+    ]);
+    expect(roots).toStrictEqual(entrypoints.map((name) => resolve(root, name)).sort());
+  }
+
+  for (const role of joint.roles) {
+    const generated = evidence.generatedNativeArtifactMap.find(
+      (row) => row.artifactPath === role.output,
+    );
+    const output = final.outputs.find((row) => row.path === role.output);
+    const blob = prepared.serverFiles.get(role.output);
+
+    if (!generated || !output || !blob)
+      throw new Error("Missing Workerd producer role: " + role.role);
+
+    const staged = Buffer.from(await blob.arrayBuffer());
+    const original = sourceEmission.originals.find(
+      (row) => row.filename === generated.sourceFilename && row.origin === "compiler",
+    );
+
+    expect(original?.code).toBe(
+      evidence.outputCapture.native.compilerModules.find(
+        (row) => row.filename === generated.sourceFilename,
+      )?.code,
+    );
+    expect(original).toBeDefined();
+    expect(staged).toStrictEqual(Buffer.from(output.bytes, "base64"));
+    expect(sha256(staged)).toBe(generated.sha256);
+    expect(sha256(staged)).toBe(role.outputSha256);
+  }
+}, 60_000);
+
+async function verifyCloudflareStaticAgeCapture(
+  regeneration: { readonly revalidateAfterMs: number | false } | undefined,
+): Promise<void> {
+  const root = await createWorkerdProjectRoot(true);
+
+  await rm(join(root, "src/routes/+page.tsx"));
+  await writeFile(
+    join(root, "src/routes/early/+route.ts"),
+    [
+      'import { route } from "hesperia/routing";',
+      "export default route({",
+      '  render: { clientRender: "required", ssr: "required", stream: "forbidden", ssg: "forbidden", hydration: "required" },',
+      "});",
+      "",
+    ].join("\n"),
+  );
+  await writeFile(
+    join(root, "hesperia.config.json"),
+    JSON.stringify({
+      mountURL: "/dashboard",
+      target: { version: 1, runtime: "workerd", profile: "module-worker" },
+      ...(regeneration === undefined ? {} : { regeneration }),
+    }),
+  );
+  const staticRoot = join(root, "src/routes/static");
+
+  await mkdir(join(staticRoot, "present"), { recursive: true });
+  await mkdir(join(staticRoot, "absent"), { recursive: true });
+  await writeFile(
+    join(root, "src/routes/+route.ts"),
+    'import { route } from "hesperia/routing"; export default route({});\n',
+  );
+  await writeFile(
+    join(staticRoot, "+route.ts"),
+    [
+      'import { route } from "hesperia/routing";',
+      "export default route({",
+      '  render: { clientRender: "forbidden", ssr: "forbidden", stream: "forbidden", ssg: "required", hydration: "forbidden" },',
+      "});",
+      "",
+    ].join("\n"),
+  );
+  const routeFilename = join(staticRoot, "present/+route.ts");
+
+  await writeFile(
+    routeFilename,
+    'import { route } from "hesperia/routing"; export default route({});\n',
+  );
+
+  for (const name of ["present", "absent"]) {
+    const routeId = "/static/" + name;
+
+    await writeFile(
+      join(staticRoot, name, "+page.tsx"),
+      [
+        'import type { StaticPage } from "hesperia";',
+        `export default function Page(_props: StaticPage.Props<${JSON.stringify(routeId)}, {}>) {`,
+        `  return <main>${name}</main>;`,
+        "}",
+        "",
+      ].join("\n"),
+    );
+  }
+
+  const adapter = {
+    version: 1,
+    provider: "cloudflare",
+    scope: { applicationId: "app", publicationId: "site", partitionId: "default" },
+    resources: {
+      accountId: "account",
+      workerName: "worker",
+      durableObjectNamespaceId: "namespace",
+      r2BucketName: "bucket",
+    },
+  } as const;
+  const prepared = await prepareBuild(root, { adapter });
+
+  if (
+    prepared.buildKind !== "production-server-v3" ||
+    prepared.control.productionTarget.declaration.runtime !== "workerd"
+  )
+    throw new Error("The joint fixture must produce a Cloudflare Workerd server build");
+
+  const closure = prepared.serverFiles.get("closure-evidence.json");
+
+  if (!closure) throw new Error("The joint build omitted its closure evidence");
+  const evidence = JSON.parse(await closure.text()) as {
+    readonly inputSelection: {
+      readonly regenerationBuildCapture: unknown;
+      readonly inputSelectionEvidence: { readonly regenerationBuildCapture: unknown };
+      readonly identityInput: { readonly regenerationBuildCapture: unknown };
+    };
+    readonly outputCapture: {
+      readonly native: { readonly bundle: { readonly sourceEmission: unknown } };
+    };
+  };
+  const selectedCapture = evidence.inputSelection.regenerationBuildCapture;
+
+  expect(selectedCapture).toMatchObject({
+    version: 2,
+    configurationKind: "json",
+    capture:
+      regeneration === undefined ? { kind: "absent" } : { kind: "present", value: regeneration },
+  });
+  expect(evidence.inputSelection.inputSelectionEvidence.regenerationBuildCapture).toStrictEqual(
+    selectedCapture,
+  );
+  expect(evidence.inputSelection.identityInput.regenerationBuildCapture).toStrictEqual(
+    selectedCapture,
+  );
+  const emission = snapshotNativeSourceEmission(
+    evidence.outputCapture.native.bundle.sourceEmission,
+  );
+  const role = emission.staticProviderRole;
+
+  if (!emission.staticProvider || !role || !emission.final.joint)
+    throw new Error("The joint build omitted its checked STATIC provider role");
+
+  expect(emission.final.joint.roles.map((item) => item.role)).toStrictEqual([
+    "worker-request",
+    "static-provider-input",
+  ]);
+
+  for (const phase of [emission.census, emission.final]) {
+    const rootRequests = phase.requests.filter((request) => !request.importer);
+
+    expect(rootRequests).toHaveLength(2);
+
+    for (const jointRole of emission.final.joint.roles) {
+      const callbacks = rootRequests.filter(
+        (request) => resolve(root, request.specifier) === resolve(root, jointRole.source),
+      );
+
+      expect(callbacks).toHaveLength(1);
+      const callback = callbacks[0]!;
+
+      expect(callback.kind).toBe("entry-point-build");
+      expect(callback.selection).toBeNull();
+      expect(resolve(root, callback.returned?.path ?? "")).toBe(resolve(root, jointRole.source));
+      expect(callback.returned?.namespace).toBe(
+        jointRole.role === "worker-request"
+          ? "hesperia-native-request-generated"
+          : "hesperia-native-static-generated",
+      );
+    }
+  }
+
+  const pages = role.staticPageInputs as readonly {
+    readonly routeId: string;
+    readonly declaration: { readonly kind: string };
+  }[];
+
+  expect(pages.map((page) => [page.routeId, page.declaration.kind]).sort()).toStrictEqual([
+    ["/static/absent", "scanner-absent"],
+    ["/static/present", "absent"],
+  ]);
+  expect(role.requestStaticPageInputs).toStrictEqual(role.staticPageInputs);
+  const routeDigest = "sha256-" + sha256(await readFile(routeFilename));
+
+  expect(
+    emission.census.requests.some(
+      (item) =>
+        item.kind === "dynamic-import" &&
+        resolve(root, item.importer) === resolve(root, emission.invocation.entrypoint) &&
+        item.selection?.kind === "resolved" &&
+        resolve(root, item.selection.filename) === resolve(routeFilename) &&
+        item.selection.digest === routeDigest &&
+        item.returned?.namespace?.startsWith("hesperia-native-request-") === true,
+    ),
+  ).toBe(true);
+
+  const output = await writeBuild(root, prepared);
+  const captures = await readdir(join(output, ".captures"));
+
+  expect(captures).toHaveLength(1);
+  const cloudflareDirectory = join(output, ".captures", captures[0]!, "cloudflare");
+  const wrangler = JSON.parse(
+    await readFile(join(cloudflareDirectory, "wrangler.json"), "utf8"),
+  ) as {
+    readonly main: string;
+  };
+
+  expect(wrangler.main).toBe("__hesperia_internal__/main.mjs");
+  const mainBytes = await readFile(join(cloudflareDirectory, ...wrangler.main.split("/")));
+  const mainSource = mainBytes.toString("utf8");
+  const readGeneratedJson = (prefix: string): unknown => {
+    const matches = mainSource
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.startsWith(prefix));
+
+    if (matches.length !== 1 || !matches[0]!.endsWith(";"))
+      throw new Error("Generated Cloudflare startup has no unique " + prefix);
+
+    return JSON.parse(matches[0]!.slice(prefix.length, -1));
+  };
+  const requestPolicy = readGeneratedJson("const requestPolicyBuild = ") as {
+    readonly regenerationBuildObservation: unknown;
+  };
+  const authorityObservation = readGeneratedJson("const regenerationBuildObservation = ");
+  const expectedObservation = {
+    kind: "build-observed",
+    version: 2,
+    configurationKind: "json",
+    configurationSourceDigest: sha256(await readFile(join(root, "hesperia.config.json"))),
+    capture:
+      regeneration === undefined ? { kind: "absent" } : { kind: "present", value: regeneration },
+  };
+
+  expect(requestPolicy.regenerationBuildObservation).toStrictEqual(expectedObservation);
+  expect(authorityObservation).toStrictEqual(expectedObservation);
+  console.log(
+    "cloudflare-v2-startup-provenance " +
+      JSON.stringify({
+        case:
+          regeneration === undefined
+            ? "omitted"
+            : regeneration.revalidateAfterMs === false
+              ? "disabled"
+              : "interval",
+        mainSha256: sha256(mainBytes),
+        observation: expectedObservation,
+      }),
+  );
+  const completed = await readCompletedBuildDirectory(output);
+  const stagingParent = await mkdtemp(join(tmpdir(), "hesperia-cloudflare-joint-package-"));
+
+  roots.push(stagingParent);
+  const pkg = await prepareWorkerdPackage(completed, stagingParent, root);
+  const lease = await acquireWorkerdPackageForPreview(pkg);
+
+  await lease.release();
+  expect(await readdir(stagingParent)).toStrictEqual([]);
+}
+
+test.each([
+  { name: "omitted", regeneration: undefined },
+  { name: "disabled", regeneration: { revalidateAfterMs: false as const } },
+  { name: "interval", regeneration: { revalidateAfterMs: 2_000 } },
+])(
+  "the Cloudflare joint build verifies age capture: $name",
+  async ({ regeneration }) => {
+    await verifyCloudflareStaticAgeCapture(regeneration);
+  },
+  240_000,
+);
+
+async function resealWorkerdCapture(
+  captured: WorkerdServerCapturedBuildV4,
+  record: WorkerdOutputRecordV1,
+  options: WorkerdRecordRewriteOptions = {},
+): Promise<WorkerdServerCapturedBuildV4> {
+  const recordSource = encodeWorkerdOutputRecord(record);
+  const serverFiles = new Map(captured.inventory.serverFiles);
+
+  serverFiles.set(WORKERD_OUTPUT_ARTIFACT_PATH, new Blob([recordSource]));
+
+  for (const module of options.extraServerFiles ?? [])
+    serverFiles.set(module.path, new Blob([module.source]));
+
+  const serverArtifacts: { path: string; sha256: string }[] = [];
+
+  for (const [path, file] of serverFiles) {
+    serverArtifacts.push({
+      path,
+      sha256: sha256(new Uint8Array(await file.arrayBuffer())),
+    });
+  }
+
+  serverArtifacts.sort((left, right) =>
+    left.path < right.path ? -1 : left.path > right.path ? 1 : 0,
+  );
+
+  const hosting: HostingRecordV3 = {
+    ...captured.control.hosting,
+    ...(options.serverPages ? { serverPages: options.serverPages } : {}),
+    serverArtifacts,
+  };
+  const control = snapshotTargetedControl({
+    version: 3,
+    kind: "server",
+    productionTarget: captured.control.productionTarget,
+    hosting,
+  });
+
+  if (control.kind !== "server")
+    throw new Error("The resealed Workerd negative control requires server hosting");
+
+  const resealed: WorkerdServerCapturedBuildV4 = {
+    version: 4,
+    control,
+    inventory: {
+      ...captured.inventory,
+      hosting: control.hosting,
+      serverFiles,
+    },
+    deployment: captured.deployment,
+  };
+
+  return resealed;
+}
+
+function stagedModulePath(config: string, moduleName: string, kind: "esModule" | "json"): string {
+  const row = config
+    .split("\n")
+    .find((line) => line.includes("(name = " + JSON.stringify(moduleName) + ","));
+  const relativePath = row?.match(new RegExp("\\b" + kind + ' = embed "([^"]+)"', "u"))?.[1];
+
+  if (!relativePath)
+    throw new Error("Workerd config has no " + kind + " registration for " + moduleName);
+
+  return relativePath;
+}
+
+test("Workerd package stages exact module bytes from a compiler-produced capture", async () => {
+  const fixture = await createWorkerdProjectFixture(false);
+  const stagingParent = await mkdtemp(join(tmpdir(), "hesperia-workerd-package-positive-"));
+
+  roots.push(stagingParent);
+
+  const outputRecordBlob = fixture.captured.inventory.serverFiles.get(WORKERD_OUTPUT_ARTIFACT_PATH);
+
+  if (!outputRecordBlob)
+    throw new Error("The compiler-produced Workerd capture has no output record");
+
+  const outputRecordSource = await outputRecordBlob.text();
+  const outputRecord = JSON.parse(outputRecordSource) as WorkerdOutputRecordV1;
+  const recordArtifact = outputRecord.artifacts.find(
+    (artifact) => artifact.artifactPath === WORKERD_OUTPUT_ARTIFACT_PATH,
+  );
+
+  expect(recordArtifact?.kind).toBe("json");
+  expect(await readdir(stagingParent)).toStrictEqual([]);
+
+  const pkg = await prepareWorkerdPackage(fixture.captured, stagingParent);
+  let lease: Awaited<ReturnType<typeof acquireWorkerdPackageForPreview>> | undefined;
+
+  try {
+    lease = await acquireWorkerdPackageForPreview(pkg);
+
+    const config = await readFile(lease.configPath, "utf8");
+
+    for (const artifact of outputRecord.artifacts) {
+      const original = fixture.captured.inventory.serverFiles.get(artifact.artifactPath);
+
+      if (!original)
+        throw new Error(
+          "The compiler-produced Workerd artifact is missing: " + artifact.artifactPath,
+        );
+
+      if (artifact.kind === "anchor") {
+        expect(config).not.toContain(
+          JSON.stringify(workerdApplicationPrefix + artifact.artifactPath),
+        );
+
+        continue;
+      }
+
+      const kind = artifact.kind === "json" ? "json" : "esModule";
+      const stagedPath = stagedModulePath(
+        config,
+        workerdApplicationPrefix + artifact.artifactPath,
+        kind,
+      );
+
+      expect(await readFile(join(lease.directory, stagedPath))).toEqual(
+        Buffer.from(await original.arrayBuffer()),
+      );
+    }
+  } finally {
+    await lease?.release();
+  }
+
+  expect(await readdir(stagingParent)).toStrictEqual([]);
+
+  const closureBlob = fixture.captured.inventory.serverFiles.get("closure-evidence.json");
+
+  if (!closureBlob)
+    throw new Error("The compiler-produced Workerd capture has no closure evidence");
+
+  const evidence = JSON.parse(await closureBlob.text()) as {
+    readonly rawNativeArtifactMap: {
+      readonly internalArtifactPath: string;
+      readonly sources: readonly { readonly artifactPath: string }[];
+    };
+  };
+  const executable = evidence.rawNativeArtifactMap.sources.find(
+    (row) =>
+      row.artifactPath !== evidence.rawNativeArtifactMap.internalArtifactPath &&
+      outputRecord.artifacts.some(
+        (artifact) => artifact.artifactPath === row.artifactPath && artifact.kind === "esModule",
+      ),
+  );
+  const original =
+    executable && fixture.captured.inventory.serverFiles.get(executable.artifactPath);
+
+  if (!executable || !original)
+    throw new Error("The compiler-produced Workerd capture has no installed executable source");
+
+  const forged = await resealWorkerdCapture(fixture.captured, outputRecord, {
+    extraServerFiles: [
+      {
+        path: executable.artifactPath,
+        source: (await original.text()) + '\nthrow new Error("unapproved Workerd module body");\n',
+      },
+    ],
+  });
+
+  await expect(prepareWorkerdPackage(forged, stagingParent)).rejects.toThrow(
+    "Staged native framework bytes differ from the installed package: " + executable.artifactPath,
+  );
+  expect(await readdir(stagingParent)).toStrictEqual([]);
+}, 120_000);
+
+test("Workerd package rejects an invented import absent from the compiled entry before staging", async () => {
+  const fixture = await createWorkerdProjectFixture(false);
+  const outputRecordBlob = fixture.captured.inventory.serverFiles.get(WORKERD_OUTPUT_ARTIFACT_PATH);
+
+  if (!outputRecordBlob)
+    throw new Error("The compiler-produced Workerd capture has no output record");
+
+  const outputRecord = JSON.parse(await outputRecordBlob.text()) as WorkerdOutputRecordV1;
+  const selectedEntry = outputRecord.artifacts.find(
+    (artifact) => artifact.artifactPath === outputRecord.entry.artifactPath,
+  );
+
+  if (!selectedEntry)
+    throw new Error("The compiler-produced Workerd capture has no selected entry module");
+
+  const entryDirectory = selectedEntry.artifactPath.split("/").slice(0, -1).join("/");
+  const extraName = "uncompiled-workerd-module.mjs";
+  const extraPath = entryDirectory ? entryDirectory + "/" + extraName : extraName;
+  const extraSpecifier = "./uncompiled-workerd-module.mjs";
+  const extraImport: WorkerdOutputRecordV1["artifacts"][number]["imports"][number] = {
+    kind: "module",
+    specifier: extraSpecifier,
+    artifactPath: extraPath,
+  };
+  const extraArtifact: WorkerdOutputRecordV1["artifacts"][number] = {
+    artifactPath: extraPath,
+    kind: "esModule",
+    moduleName: workerdApplicationPrefix + extraPath,
+    imports: [],
+  };
+  const rewrittenRecord: WorkerdOutputRecordV1 = {
+    ...outputRecord,
+    artifacts: [
+      ...outputRecord.artifacts.map((artifact) =>
+        artifact.artifactPath === selectedEntry.artifactPath
+          ? {
+              ...artifact,
+              imports: [...artifact.imports, extraImport].sort((left, right) =>
+                left.specifier < right.specifier ? -1 : left.specifier > right.specifier ? 1 : 0,
+              ),
+            }
+          : artifact,
+      ),
+      extraArtifact,
+    ].sort((left, right) =>
+      left.artifactPath < right.artifactPath ? -1 : left.artifactPath > right.artifactPath ? 1 : 0,
+    ),
+  };
+  const forged = await resealWorkerdCapture(fixture.captured, rewrittenRecord, {
+    extraServerFiles: [{ path: extraPath, source: "export const uncompiledWorkerdModule = true;" }],
+  });
+  const stagingParent = await mkdtemp(join(tmpdir(), "hesperia-workerd-package-import-mismatch-"));
+
+  roots.push(stagingParent);
+
+  expect(await readdir(stagingParent)).toStrictEqual([]);
+  await expect(prepareWorkerdPackage(forged, stagingParent)).rejects.toThrow(
+    "Workerd application imports differ from the completed output record",
+  );
+  expect(await readdir(stagingParent)).toStrictEqual([]);
+}, 120_000);
+
+test("Workerd package rejects an actual module import of its packaging record", async () => {
+  const fixture = await createWorkerdProjectFixture(false);
+  const outputBlob = fixture.captured.inventory.serverFiles.get(WORKERD_OUTPUT_ARTIFACT_PATH);
+
+  if (!outputBlob) throw new Error("The compiler-produced Workerd capture has no output record");
+
+  const output = JSON.parse(await outputBlob.text()) as WorkerdOutputRecordV1;
+  const entry = output.artifacts.find(
+    (artifact) => artifact.artifactPath === output.entry.artifactPath,
+  );
+  const entryBlob = entry && fixture.captured.inventory.serverFiles.get(entry.artifactPath);
+
+  if (!entry || !entryBlob) throw new Error("The compiler-produced Workerd capture has no entry");
+
+  const directory = entry.artifactPath.split("/").slice(0, -1);
+  const specifier = directory.length
+    ? "../".repeat(directory.length) + WORKERD_OUTPUT_ARTIFACT_PATH
+    : "./" + WORKERD_OUTPUT_ARTIFACT_PATH;
+  const rewritten: WorkerdOutputRecordV1 = {
+    ...output,
+    artifacts: output.artifacts.map((artifact) =>
+      artifact.artifactPath === entry.artifactPath
+        ? {
+            ...artifact,
+            imports: [
+              ...artifact.imports,
+              { kind: "module" as const, specifier, artifactPath: WORKERD_OUTPUT_ARTIFACT_PATH },
+            ].sort((left, right) =>
+              left.specifier < right.specifier ? -1 : left.specifier > right.specifier ? 1 : 0,
+            ),
+          }
+        : artifact,
+    ),
+  };
+  const forged = await resealWorkerdCapture(fixture.captured, rewritten, {
+    extraServerFiles: [
+      {
+        path: entry.artifactPath,
+        source: (await entryBlob.text()) + "\nimport " + JSON.stringify(specifier) + ";\n",
+      },
+    ],
+  });
+  const stagingParent = await mkdtemp(join(tmpdir(), "hesperia-workerd-package-metadata-import-"));
+
+  roots.push(stagingParent);
+  expect(await readdir(stagingParent)).toStrictEqual([]);
+  await expect(prepareWorkerdPackage(forged, stagingParent)).rejects.toThrow(
+    "Workerd application modules cannot import the packaging record",
+  );
+  expect(await readdir(stagingParent)).toStrictEqual([]);
+}, 120_000);
+
+test("Workerd package rejects a missing export selected from a compiler-produced entry", async () => {
+  const fixture = await createWorkerdProjectFixture(false);
+  const outputRecordBlob = fixture.captured.inventory.serverFiles.get(WORKERD_OUTPUT_ARTIFACT_PATH);
+
+  if (!outputRecordBlob)
+    throw new Error("The compiler-produced Workerd capture has no output record");
+
+  const outputRecord = JSON.parse(await outputRecordBlob.text()) as WorkerdOutputRecordV1;
+  const missingExport = "missingWorkerdEntryExport";
+  const rewrittenRecord: WorkerdOutputRecordV1 = {
+    ...outputRecord,
+    entry: { ...outputRecord.entry, exportName: missingExport },
+  };
+  const serverPages = fixture.captured.control.hosting.serverPages.map((page) => ({
+    ...page,
+    serverEntry: { ...page.serverEntry, exportName: missingExport },
+  }));
+  const forged = await resealWorkerdCapture(fixture.captured, rewrittenRecord, { serverPages });
+  const stagingParent = await mkdtemp(join(tmpdir(), "hesperia-workerd-package-missing-export-"));
+
+  roots.push(stagingParent);
+
+  expect(await readdir(stagingParent)).toStrictEqual([]);
+  await expect(prepareWorkerdPackage(forged, stagingParent)).rejects.toThrow(
+    "Workerd selected entry does not name an exported ESM binding",
+  );
+  expect(await readdir(stagingParent)).toStrictEqual([]);
+}, 120_000);
+
+test("a real Workerd preview preserves SSR, request context, and response body ownership", async () => {
+  const fixture = await createWorkerdProjectFixture(true);
+  const preview = await previewProject(fixture.root, 0);
+
+  try {
+    await verifyWorkerdPreviewJourney(preview.url, fixture.captured.inventory);
+  } finally {
+    await preview.close();
+  }
+}, 180_000);
 
 interface GeneratedAssetBrowserEvent {
   readonly kind:
@@ -2178,6 +4071,261 @@ test("one captured browser graph serves native generated resources at same-origi
   }
 }, 120_000);
 
+test("the emitted entry reports the first import failure while native drain joins its held sibling", async () => {
+  const { AsyncLocalStorage } = await import("node:async_hooks");
+  const { fileURLToPath, pathToFileURL } = await import("node:url");
+  const { createFilesystemServerEntrySource } =
+    await import("../../packages/tooling/src/server-composition.ts");
+  const root = await mkdtemp(join(tmpdir(), "hesperia-generated-import-retirement-"));
+
+  roots.push(root);
+
+  const generatedRoot = join(root, ".hesperia", "generated");
+  const requestFile = join(generatedRoot, "fixture-request.ts");
+  const plansFile = join(generatedRoot, "fixture-plans.ts");
+  const runtimeFile = join(generatedRoot, "fixture-hosting.ts");
+  const progressFile = join(generatedRoot, "fixture-progress.ts");
+  const buildIdentity = "generated-import-retirement";
+  const nativeOwnerURL = new URL(
+    "../../packages/hesperia/src/runtime/native-owner.ts",
+    import.meta.url,
+  );
+  const generated = createFilesystemServerEntrySource(
+    root,
+    requestFile,
+    runtimeFile,
+    "./__hesperia_native_bootstrap_v1/native-owner.ts",
+    plansFile,
+    buildIdentity,
+    fileURLToPath(nativeOwnerURL),
+  );
+  const gate = () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>((done) => {
+      resolve = done;
+    });
+
+    return { promise, resolve };
+  };
+  const control = {
+    requestStarted: gate(),
+    plansStarted: gate(),
+    runtimeStarted: gate(),
+    rejectRequest: gate(),
+    releasePlans: gate(),
+    failure: new Error("selected request import failed"),
+  };
+  const controlKey = "__hesperiaImportRetirement_" + randomUUID();
+  const controlAccess = "globalThis[" + JSON.stringify(controlKey) + "]";
+  const globals = globalThis as unknown as Record<string, unknown>;
+
+  globals[controlKey] = control;
+
+  try {
+    await mkdir(generatedRoot, { recursive: true });
+    await writeFile(generated.filename, generated.source);
+    await writeFile(generated.nativeOwnerBridge.filename, generated.nativeOwnerBridge.source);
+    await writeFile(
+      requestFile,
+      [
+        "const control = " + controlAccess + ";",
+        "control.requestStarted.resolve();",
+        "await control.rejectRequest.promise;",
+        "throw control.failure;",
+        "export function createEntryInput() { throw new Error('unexpected input'); }",
+        "",
+      ].join("\n"),
+    );
+    await writeFile(
+      plansFile,
+      [
+        "const control = " + controlAccess + ";",
+        "control.plansStarted.resolve();",
+        "await control.releasePlans.promise;",
+        "export const plans = Object.freeze([]);",
+        "",
+      ].join("\n"),
+    );
+    await writeFile(
+      runtimeFile,
+      [
+        "const control = " + controlAccess + ";",
+        "control.runtimeStarted.resolve();",
+        "export function createFilesystemServerEntry() { throw new Error('unexpected entry'); }",
+        "export function filesystemServerEntryOwner() { throw new Error('unexpected owner'); }",
+        "",
+      ].join("\n"),
+    );
+    await writeFile(progressFile, "export const completed = true;\n");
+
+    const result = await Bun.build({
+      entrypoints: [generated.filename],
+      target: "bun",
+      format: "esm",
+      plugins: [
+        {
+          name: "retain-generated-fixture-imports",
+          setup(builder) {
+            builder.onResolve({ filter: /^\./ }, (args) =>
+              resolve(args.importer) === resolve(generated.filename)
+                ? { path: args.path, external: true }
+                : undefined,
+            );
+          },
+        },
+      ],
+    });
+
+    if (!result.success) throw new Error("Could not emit the generated entry fixture");
+    const output = result.outputs.find((item) => item.kind === "entry-point");
+
+    if (!output) throw new Error("The generated entry fixture has no emitted entry");
+    const entryFile = join(generatedRoot, "emitted-entry.mjs");
+
+    await writeFile(entryFile, await output.text());
+
+    const bridge = await import(pathToFileURL(generated.nativeOwnerBridge.filename).href);
+    const requestScope = new AsyncLocalStorage<object>();
+    const digest = "sha256-" + "0".repeat(64);
+
+    bridge.admitRequestScope(() => requestScope);
+    bridge.admitClosureBindings(
+      Object.freeze({
+        version: 1,
+        buildIdentity,
+        serverClosure: Object.freeze({
+          version: 2,
+          buildIdentity,
+          target: "server",
+          evidenceRef: "generated-import-server",
+          resolverGraphDigest: digest,
+        }),
+        resumeClosure: Object.freeze({
+          version: 2,
+          buildIdentity,
+          target: "resume",
+          evidenceRef: "generated-import-resume",
+          resolverGraphDigest: digest,
+        }),
+      }),
+    );
+
+    const owner = bridge.__hesperia_native_owner_v1;
+    let drain: Promise<void> | undefined;
+    const deadline = async <T>(promise: Promise<T>, label: string): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+
+      try {
+        return await Promise.race([
+          promise,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error("Timed out: " + label)), 5_000);
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    };
+    const entryOutcome = import(pathToFileURL(entryFile).href).then(
+      () => ({ kind: "fulfilled" as const }),
+      (reason: unknown) => ({ kind: "rejected" as const, reason }),
+    );
+
+    try {
+      await deadline(
+        Promise.all([
+          control.requestStarted.promise,
+          control.plansStarted.promise,
+          control.runtimeStarted.promise,
+        ]),
+        "all three selected imports to start",
+      );
+      const actualPlans = import(pathToFileURL(plansFile).href);
+
+      owner.beginClose();
+      const activeDrain: Promise<void> = owner.drain();
+
+      drain = activeDrain;
+      let drained = false;
+      const drainOutcome = activeDrain.then(
+        () => {
+          drained = true;
+          return { kind: "fulfilled" as const };
+        },
+        (reason: unknown) => {
+          drained = true;
+          return { kind: "rejected" as const, reason };
+        },
+      );
+
+      control.rejectRequest.resolve();
+      const entry = await deadline(entryOutcome, "original entry rejection");
+
+      expect(entry.kind).toBe("rejected");
+      if (entry.kind !== "rejected") throw new Error("The entry unexpectedly succeeded");
+      expect(entry.reason).toBe(control.failure);
+
+      await import(pathToFileURL(progressFile).href);
+      expect(drained).toBe(false);
+
+      control.releasePlans.resolve();
+      await deadline(actualPlans, "actual plans module settlement");
+      const closed = await deadline(drainOutcome, "native drain after actual plans settlement");
+
+      expect(closed.kind).toBe("rejected");
+
+      if (closed.kind !== "rejected")
+        throw new Error("The failed construction unexpectedly retired successfully");
+
+      const containsFailure = (value: unknown): boolean => {
+        if (value === control.failure) return true;
+        if (typeof value !== "object" || value === null) return false;
+        const cause = Object.getOwnPropertyDescriptor(value, "cause");
+
+        if (cause && "value" in cause && containsFailure(cause.value)) return true;
+        return value instanceof AggregateError && value.errors.some(containsFailure);
+      };
+
+      expect(containsFailure(closed.reason)).toBe(true);
+    } finally {
+      control.rejectRequest.resolve();
+      control.releasePlans.resolve();
+      owner.beginClose();
+      await deadline(entryOutcome, "entry cleanup");
+
+      if (drain)
+        await deadline(
+          drain.catch(() => undefined),
+          "native drain cleanup",
+        );
+    }
+  } finally {
+    delete globals[controlKey];
+  }
+}, 20_000);
+
+async function writeMountedPublicBrowserCapture(
+  root: string,
+  build: Awaited<ReturnType<typeof prepareBuild>>,
+): Promise<void> {
+  const output = await writeBuild(root, build);
+  const capture = await readTargetedBuild(output);
+
+  if (
+    !("version" in capture) ||
+    capture.version !== 4 ||
+    capture.control.kind !== "browser" ||
+    !("publicFiles" in capture.inventory)
+  )
+    throw new Error("Expected the mounted public-file fixture's targeted V4 browser capture");
+
+  expect(capture.control.productionTarget.descriptorIdentity).toBe(
+    "hesperia.target/browser-static/1",
+  );
+  expect(capture.deployment.mountPathname).toBe("/shop");
+  expect(capture.inventory.publicFiles.has("/objects/guide.html")).toBe(true);
+}
+
 test("mounted public HTML wins over a dynamic route during in-app navigation", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-public-navigation-"));
 
@@ -2328,7 +4476,7 @@ export default function Page() {
     : await prepareBuild(root);
 
   expect(build.diagnostics).toStrictEqual([]);
-  await writeBuild(root, build);
+  await writeMountedPublicBrowserCapture(root, build);
 
   let server: ProjectServer | undefined;
   let browser: Browser | undefined;
@@ -2690,7 +4838,7 @@ export default function Page() {
     : await prepareBuild(root);
 
   expect(build.diagnostics).toStrictEqual([]);
-  await writeBuild(root, build);
+  await writeMountedPublicBrowserCapture(root, build);
 
   return root;
 }

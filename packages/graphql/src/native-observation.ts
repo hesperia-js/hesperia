@@ -1,6 +1,8 @@
 import type { Cache, InMemoryCache, OperationVariables, TypedDocumentNode } from "@apollo/client";
 import type { NativeQueryObservation } from "hesperia/runtime";
 
+import { observeConfirmations, type CacheNotice } from "./confirmed-fields.ts";
+
 interface CacheObservationOwner {
   readonly stopped: () => boolean;
   readonly terminations: Set<() => void>;
@@ -13,9 +15,10 @@ export function createCacheObservation<TData, TVariables extends OperationVariab
   provider: object,
   representation: object,
   owner: CacheObservationOwner,
-): NativeQueryObservation<TVariables, Cache.DiffResult<TData>> {
-  function start(
+): NativeQueryObservation<TVariables, CacheNotice<TData>> {
+  function watch(
     variables: TVariables,
+    optimistic: boolean,
     receiver: { notify(event: Cache.DiffResult<TData>): void; terminate(cause: unknown): void },
   ) {
     if (owner.stopped()) throw new Error("The GraphQL client has been stopped");
@@ -52,7 +55,7 @@ export function createCacheObservation<TData, TVariables extends OperationVariab
       const remove = cache.watch<TData, TVariables>({
         query: document,
         variables,
-        optimistic: false,
+        optimistic,
         immediate: true,
         callback: (event) => {
           if (!retired) receiver.notify(event);
@@ -75,5 +78,70 @@ export function createCacheObservation<TData, TVariables extends OperationVariab
       ? ({ kind: "complete", value: { data: event.result } } as const)
       : ({ kind: "incomplete" } as const);
 
-  return { provider, representation, map, start };
+  return {
+    provider,
+    representation,
+    map(event) {
+      const mapped = map(event.diff);
+
+      if (mapped.kind === "incomplete") return { ...mapped, partial: { data: event.diff.result } };
+
+      return event.supplied.length ? { ...mapped, confirmedPaths: event.supplied } : mapped;
+    },
+    start(variables, receiver) {
+      const primary = observeConfirmations<TData>(
+        cache,
+        document,
+        representation,
+        variables,
+        (notice) => receiver.notify(notice),
+      );
+
+      try {
+        const stop = watch(variables, false, {
+          notify: primary.receive,
+          terminate(cause) {
+            primary.stop();
+            receiver.terminate(cause);
+          },
+        });
+
+        primary.installed();
+
+        return () => {
+          primary.stop();
+          stop();
+        };
+      } catch (cause) {
+        primary.stop();
+
+        throw cause;
+      }
+    },
+    watchSamples: (variables, receiver) =>
+      watch(variables, true, {
+        notify: (event) =>
+          receiver.notify((check) => {
+            check();
+            if (owner.stopped()) throw new Error("The GraphQL client has been stopped");
+            const visible = map(event);
+
+            check();
+            return Object.freeze({
+              visible,
+              readBase(assertCurrent: () => void) {
+                assertCurrent();
+                if (owner.stopped()) throw new Error("The GraphQL client has been stopped");
+                const base = map(
+                  cache.diff<TData>({ query: document, variables, optimistic: false }),
+                );
+
+                assertCurrent();
+                return base;
+              },
+            });
+          }),
+        terminate: (cause) => receiver.terminate(cause),
+      }),
+  };
 }

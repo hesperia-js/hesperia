@@ -7,11 +7,10 @@ import { pathToFileURL } from "node:url";
 import { Window, type HTMLButtonElement as HappyDOMHTMLButtonElement } from "happy-dom";
 import type { Component, Rendered } from "hesperia";
 import type { RouteTable } from "hesperia/routing";
+import { ProjectError } from "@hesperia/tooling/project-service";
 import { compile } from "../../packages/compiler/src/index.ts";
-import { ProjectError } from "../../packages/tooling/src/project.ts";
-import { buildInProjectProcess } from "../../packages/tooling/src/project-worker-client.ts";
+import { buildInProjectProcess } from "../../packages/tooling/dist/project-worker-client.js";
 import { mount } from "hesperia/runtime";
-import { writeBrowserStaticPage } from "../tooling/browser-static-fixture.ts";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "../tooling/fixture-dependencies.ts";
 import { installHistoryCloneAdapter } from "../routing/history-platform.ts";
 
@@ -42,6 +41,42 @@ async function importGenerated<T extends object>(code: string): Promise<T> {
     await unlink(filename);
   }
 }
+
+test("a named default component retains its sibling binding and one exported definition", async () => {
+  const result = await compile(
+    `export default function Shell() {
+  return <main>retained</main>;
+}
+export function Sibling() {
+  return <Shell />;
+}
+export const reference = () => Shell;`,
+    { filename: "named-default.tsx" },
+  );
+
+  expect(result.diagnostics).toStrictEqual([]);
+  const generated = await importGenerated<{
+    default: Component;
+    Sibling: Component;
+    reference: () => Component;
+  }>(result.code);
+
+  expect(generated.reference()).toBe(generated.default);
+  const window = new Window();
+  const target = window.document.createElement("div");
+
+  window.document.body.append(target);
+
+  const app = mount(target as unknown as Element, generated.Sibling, {});
+
+  try {
+    await app.settled();
+    expect(target.querySelector("main")?.textContent).toBe("retained");
+  } finally {
+    app.dispose();
+    await window.happyDOM.close();
+  }
+});
 
 test("direct imported values are preserved while component references bind through the owner", async () => {
   const result = await compile(
@@ -155,12 +190,19 @@ export default function App() {
     queryOptions({ initial: "initial list", revalidateAfterMs: 5_000 }),
   );
   const listBare = namedApi.list();
+  const listOverride = namedApi.listOverride(
+    queryOptions({ initial: "unoverridden list", revalidateAfterMs: 5_000 }),
+    { initial: "overridden list" },
+  );
   const optionLikeInput = { revalidateAfterMs: "preserved as query input" };
   const optionLikeImplicit = namedApi.optionLike(optionLikeInput);
   const optionLikeExplicit = namedApi.optionLike(optionLikeInput, { revalidateAfterMs: 5_000 });
   const optionalUndefined = namedApi.optionalInput(undefined);
   const overlapImplicit = namedApi.overlap({ initial: "implicit overlap" });
-  const overlapExplicit = namedApi.overlap({ initial: "overlap result" }, {});
+  const overlapExplicit = namedApi.overlap(
+    { initial: "overlap result" },
+    queryOptions({ revalidateAfterMs: 5_000 }),
+  );
   registerQueryViews({
     listWithOptions,
     listBare,
@@ -171,9 +213,15 @@ export default function App() {
     overlapExplicit,
   });
   const save = defaultApi.save();
+  const saveInputless = defaultApi.saveInputless();
   const task = client.task(({ signal }) => async (name) => {
     const result = await user;
-    const saved = await save.run(name, { abortSignal: signal });
+    const saved = await save.run(name, queryOptions({ abortSignal: signal }));
+    await saveInputless.run(queryOptions({ abortSignal: signal }));
+    await saveInputless.run(
+      queryOptions({ abortSignal: AbortSignal.abort("overridden caller") }),
+      { abortSignal: signal },
+    );
     return result().name + ":" + saved.saved;
   });
   registerTask(task);
@@ -181,6 +229,7 @@ export default function App() {
     <button>{modules.native.method()}:{new modules.Box("box").value}:{task.value() ?? "idle"}</button>
     <output id="list-with-options">{listWithOptions.value() ?? "pending"}</output>
     <output id="list-bare">{listBare.value() ?? "pending"}</output>
+    <output id="list-override">{listOverride.value() ?? "pending"}</output>
     <output id="option-like-implicit">{optionLikeImplicit.value() ?? "pending"}</output>
     <output id="option-like-explicit">{optionLikeExplicit.value() ?? "pending"}</output>
     <output id="optional-undefined">{optionalUndefined.value() ?? "pending"}</output>
@@ -199,16 +248,27 @@ export { registerDeparture } from "hesperia/routing";
   try {
     const plainOptions = 'api.list({ initial: "plain options" })';
     const brandedRequired = 'api.overlap(queryOptions({ initial: "required input" }))';
+    const brandedRequiredOverride = 'overlap(queryOptions({ initial: "required input" }), {})';
+    const brandedRequiredMutation =
+      "runRequired(queryOptions({ abortSignal: AbortSignal.abort() }), {})";
     const rawBranded = 'graph.api.list(queryOptions({ initial: "raw initial" }))';
 
     const invalidSource = `import { api, graph } from "./${apiFile.split(/[\\/]/).pop()}";
 import { queryOptions } from "hesperia/aeolia";
+type OperationAlias<F> = F;
 export function App() {
+  const overlap: OperationAlias<typeof api.overlap> = api.overlap;
+  const save = api.saveOverlap();
+  const runRequired: OperationAlias<typeof save.run> = save.run;
   const first = ${plainOptions};
   const second = ${brandedRequired};
+  const third = ${brandedRequiredOverride};
+  const mutate = () => ${brandedRequiredMutation};
   const raw = ${rawBranded};
   void first;
   void second;
+  void third;
+  void mutate;
   return <output>{raw.value.get()}</output>;
 }`;
 
@@ -221,7 +281,12 @@ export function App() {
       (diagnostic) => diagnostic.code === "HES-API-CALL",
     );
 
-    const invalidCallRanges = [plainOptions, brandedRequired].map((call) => {
+    const invalidCallRanges = [
+      plainOptions,
+      brandedRequired,
+      brandedRequiredOverride,
+      brandedRequiredMutation,
+    ].map((call) => {
       const start = invalidSource.indexOf(call);
 
       return { start, end: start + call.length };
@@ -235,11 +300,13 @@ export function App() {
       ),
     ).toStrictEqual([]);
 
-    expect(callDiagnostics).toHaveLength(2);
+    expect(callDiagnostics).toHaveLength(4);
 
     for (const [call, message] of [
       [plainOptions, "Use queryOptions"],
       [brandedRequired, "This operation declares an input"],
+      [brandedRequiredOverride, "This operation declares an input"],
+      [brandedRequiredMutation, "This operation declares an input"],
     ] as const) {
       const start = invalidSource.indexOf(call);
       const diagnostic = callDiagnostics.find((item) => item.span?.start === start);
@@ -259,6 +326,11 @@ export function App() {
     });
 
     expect(result.diagnostics).toStrictEqual([]);
+    expect(result.code).toMatch(/\.list\(\s*undefined,/);
+    expect(result.code).toMatch(/\.optionLike\(\s*optionLikeInput\s*\)/);
+    expect(result.code).toMatch(/\.optionLike\(\s*optionLikeInput\s*,\s*\{/);
+    expect(result.code).toMatch(/\.optionalInput\(\s*undefined\s*\)/);
+    expect(result.code).toMatch(/\.run\(\s*undefined,/);
 
     const module = await importGenerated<{ default: (props: object) => unknown }>(result.code);
 
@@ -333,6 +405,10 @@ export function App() {
         ).toEqual(["initial list", "initial list"]);
       }
 
+      expect(
+        [...window.document.querySelectorAll("#list-override")].map((node) => node.textContent),
+      ).toStrictEqual(["overridden list", "overridden list"]);
+
       const queryReadiness = queryViewSets.flatMap((views) => [
         views.listWithOptions.ready,
         views.listBare.ready,
@@ -400,6 +476,10 @@ export function App() {
       await expect(secondRun).resolves.toBe("Ada:Grace");
 
       expect(apiModule.saveCalls).toStrictEqual(["Grace"]);
+      expect(apiModule.inputlessSaveCalls).toStrictEqual([
+        { input: undefined, aborted: false },
+        { input: undefined, aborted: false },
+      ]);
 
       expect(secondButton.textContent).toBe("before:box:Ada:Grace");
 
@@ -729,14 +809,21 @@ void assertNativeEffectHelperTypes;
 
     await writeFile(shellFilename, await readFile(join(importedApiFixtures, "app.tsx"), "utf8"));
 
-    await writeBrowserStaticPage(
-      root,
+    await mkdir(join(root, "src/routes"), { recursive: true });
+
+    await writeFile(
+      join(root, "src/routes/+page.tsx"),
       await readFile(join(importedApiFixtures, "src/routes/+page.tsx"), "utf8"),
     );
 
     await writeFile(
       join(root, "hesperia.config.ts"),
       await readFile(join(importedApiFixtures, "hesperia.config.ts"), "utf8"),
+    );
+
+    await writeFile(
+      join(root, "src/routes/+route.ts"),
+      'import { route } from "hesperia/routing"; export default route({ render: { clientRender: "required", ssr: "forbidden", stream: "forbidden", ssg: "forbidden", hydration: "forbidden" } });',
     );
 
     delete globalBridge.__hesperiaR16ServerImports;
@@ -855,8 +942,27 @@ void assertNativeEffectHelperTypes;
 
     browserWindow = new Window({ url: baseUrl });
 
-    // Happy DOM rejects replacing its existing Document element.
-    browserWindow.document.documentElement.remove();
+    // Happy DOM inserts the new document root before removing the old one.
+    const document = browserWindow.document;
+    const replaceChild = document.replaceChild.bind(document);
+
+    document.replaceChild = (newChild, oldChild) => {
+      if (oldChild !== document.documentElement || newChild.nodeType !== 1 || newChild === oldChild)
+        return replaceChild(newChild, oldChild);
+
+      const next = oldChild.nextSibling;
+
+      document.removeChild(oldChild);
+
+      try {
+        document.insertBefore(newChild, next);
+      } catch (error) {
+        document.insertBefore(oldChild, next);
+        throw error;
+      }
+
+      return oldChild;
+    };
 
     installHistoryCloneAdapter(
       browserWindow as unknown as Parameters<typeof installHistoryCloneAdapter>[0],
@@ -1767,7 +1873,17 @@ test("public Elysia configuration rejects Eden-reserved subscribe routes", async
 
     await mkdir(sourceDirectory, { recursive: true });
 
-    await writeBrowserStaticPage(root);
+    await mkdir(join(sourceDirectory, "routes"), { recursive: true });
+
+    await writeFile(
+      join(sourceDirectory, "routes/+page.tsx"),
+      "export default function Page() { return <main>Configured Elysia route refusal</main>; }",
+    );
+
+    await writeFile(
+      join(sourceDirectory, "routes/+route.ts"),
+      'import { route } from "hesperia/routing"; export default route({ render: { clientRender: "required", ssr: "forbidden", stream: "forbidden", ssg: "forbidden", hydration: "forbidden" } });',
+    );
 
     await writeFile(
       join(sourceDirectory, "client.ts"),
@@ -2015,13 +2131,26 @@ export const api = withAeolia(client);
 
         await mkdir(sourceDirectory, { recursive: true });
 
-        await writeBrowserStaticPage(root);
+        await mkdir(join(sourceDirectory, "routes"), { recursive: true });
+
+        await writeFile(
+          join(sourceDirectory, "routes/+page.tsx"),
+          "export default function Page() { return <main>Elysia association route</main>; }",
+        );
+
+        await writeFile(
+          join(sourceDirectory, "routes/+route.ts"),
+          'import { route } from "hesperia/routing"; export default route({ render: { clientRender: "required", ssr: "forbidden", stream: "forbidden", ssg: "forbidden", hydration: "forbidden" } });',
+        );
 
         await writeFile(
           join(root, "hesperia.config.ts"),
           `import { defineConfig } from "@hesperia/tooling";
 import { elysia } from "@hesperia/elysia";
-export default defineConfig({ target: { version: 1, runtime: "browser", profile: "static" }, plugins: [elysia({ serverModule: "./src/server.ts", appExport: "app" })] });
+export default defineConfig({
+  target: { version: 1, runtime: "browser", profile: "static" },
+  plugins: [elysia({ serverModule: "./src/server.ts", appExport: "app" })],
+});
 `,
         );
 

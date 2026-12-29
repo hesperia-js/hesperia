@@ -531,3 +531,97 @@ test("query continuation uses the awaiting owner, and failures reach the nearest
 
   app.dispose();
 });
+
+test("client native construction stays lazy while an async body waits and preserves owner-bound updates", async () => {
+  const target = container();
+  const gate = deferred<void>();
+  const activated = deferred<void>();
+  let count!: State<number>;
+  let read!: () => number;
+  let computations = 0;
+  let stateOptionsReads = 0;
+  let derivedOptionsReads = 0;
+  let constructionComputations = -1;
+  const errors: unknown[] = [];
+  const Child = defineComponent(
+    (owner) =>
+      runAsyncBody(owner, function* () {
+        const client = createClient(owner);
+
+        count = client.state(2, {
+          get equals() {
+            stateOptionsReads++;
+
+            return Object.is;
+          },
+        });
+        read = client.derived(
+          () => {
+            computations++;
+
+            return count() * 2;
+          },
+          {
+            get equals() {
+              derivedOptionsReads++;
+
+              return Object.is;
+            },
+          },
+        );
+        constructionComputations = computations;
+
+        yield registerFrameworkAwaitable(gate.promise, owner, "query");
+
+        client.effect(() => activated.resolve());
+
+        return element(owner, "output", {}, [text(owner, read)]);
+      }),
+    { async: true },
+  );
+  const App = defineComponent((owner) =>
+    asyncBoundary(
+      owner,
+      "native-construction",
+      () => "loading",
+      (content) => component(content, Child, {}, "child"),
+    ),
+  );
+  const app = mount(target, App, {}, { onError: (error) => errors.push(error) });
+
+  try {
+    await app.settled();
+
+    expect(target.textContent).toBe("loading");
+    expect(constructionComputations).toBe(0);
+    expect(computations).toBe(0);
+    expect(stateOptionsReads).toBe(1);
+    expect(derivedOptionsReads).toBe(1);
+
+    gate.resolve();
+
+    await activated.promise;
+
+    const output = target.querySelector("output");
+
+    expect(output?.textContent).toBe("4");
+    expect(computations).toBe(1);
+
+    count.set(3);
+
+    expect(target.querySelector("output")).toBe(output);
+    expect(output?.textContent).toBe("6");
+    expect(computations).toBe(2);
+    expect(stateOptionsReads).toBe(1);
+    expect(derivedOptionsReads).toBe(1);
+    expect(errors).toStrictEqual([]);
+
+    app.dispose();
+
+    expect(() => count.set(4)).toThrow();
+    expect(() => read()).toThrow();
+    expect(computations).toBe(2);
+  } finally {
+    app.dispose();
+  }
+});

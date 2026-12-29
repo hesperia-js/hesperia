@@ -1,6 +1,21 @@
 import { readFileSync, writeFileSync } from "node:fs";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { threadId } from "node:worker_threads";
+
+export const editorLanguageServerCliLoadsFile = "language-server-cli-loads.json";
+
+export function editorLanguageServerCliPaths(repoPath: string) {
+  const dist = resolve(repoPath, "packages/language-server/dist");
+
+  return {
+    entry: join(dist, "cli.js"),
+    default: { main: join(dist, "cli-main.js"), server: join(dist, "server.js") },
+    development: {
+      main: join(dist, "development/cli-main.js"),
+      server: join(dist, "development/server.js"),
+    },
+  };
+}
 
 export interface EditorCoverageOutput {
   readonly originalPath: string;

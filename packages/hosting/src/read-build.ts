@@ -1,5 +1,7 @@
-import { lstat, readFile } from "node:fs/promises";
+import { lstat, open, readFile, readdir } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { promisify } from "node:util";
+import { brotliDecompress } from "node:zlib";
 import {
   assertSafeServerArtifactPath,
   captureInput,
@@ -12,19 +14,26 @@ import {
   isRecord,
   snapshotPublicFileMetadata,
   snapshotTargetedControl,
+  snapshotTargetedStaticControl,
   validateTargetedCapturedBuild,
   validateTargetedDeploymentCapturedBuild,
+  validateTargetedStaticCapturedBuild,
 } from "./captured-build.ts";
 import type {
-  DeploymentOrigin,
   InProcessTargetedCapturedBuild,
   InProcessTargetedDeploymentCapturedBuildV4,
   TargetedCapturedBuild,
   TargetedControlRecordV3,
   TargetedDeploymentCapturedBuildV4,
+  StaticControlV1,
+  TargetedStaticCapturedBuildV1,
 } from "./build-control.ts";
-import { snapshotDeployment, type ResolvedDeployment } from "./deployment.ts";
-import { resolveGeneratedAssets } from "./generated-assets.ts";
+import {
+  snapshotDeployment,
+  snapshotDeploymentOrigin,
+  type DeploymentOriginV1,
+  type ResolvedDeployment,
+} from "./deployment.ts";
 import type {
   CapturedBuild,
   CapturedBrowserBuild,
@@ -33,6 +42,7 @@ import type {
   HostingRecordV1,
   HostingRecordV2,
   HostingRecordV3,
+  CapturedStaticBuildV1,
 } from "./index.ts";
 
 const captureIdPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u;
@@ -44,13 +54,13 @@ export async function readBuildDirectory(buildDirectory: string): Promise<Captur
 /**
  * Read a supplied legacy development record and its verified managed and optional public bytes.
  *
- * Unversioned or outer-V1 records with development hosting V1 or V2 are accepted. Rich legacy metadata
+ * Only outer-V1 records with development hosting V1 or V2 are accepted. Rich legacy metadata
  * remains valid; this reader neither converts it to a targeted control nor changes its mode.
  * It reads no current pointer or archive, retries no publication, and evaluates no application
  * entry. The caller owns the relationship between the supplied record and its publication.
  *
  * @param buildDirectory - Real build root containing the record's captured directories.
- * @param recordSource - Supplied unversioned or outer-V1 development record text.
+ * @param recordSource - Supplied outer-V1 development record text.
  * @returns Development hosting metadata and owned, digest-verified managed and public bytes.
  * @throws TypeError through rejection for a different mode or record branch, crossed captures,
  * unsafe paths, links or invalid bytes. Record and filesystem failures retain their rejection.
@@ -83,10 +93,18 @@ export async function readServerBuildDirectory(
 export async function readCompletedBuildDirectory(
   buildDirectory: string,
 ): Promise<
-  CapturedBuild | CapturedServerBuild | TargetedCapturedBuild | TargetedDeploymentCapturedBuildV4
+  | CapturedBuild
+  | CapturedServerBuild
+  | TargetedCapturedBuild
+  | TargetedStaticCapturedBuildV1
+  | TargetedDeploymentCapturedBuildV4
 > {
   return readBuildDirectoryWithRetry<
-    CapturedBuild | CapturedServerBuild | TargetedCapturedBuild | TargetedDeploymentCapturedBuildV4
+    | CapturedBuild
+    | CapturedServerBuild
+    | TargetedCapturedBuild
+    | TargetedStaticCapturedBuildV1
+    | TargetedDeploymentCapturedBuildV4
   >(buildDirectory, (output, recordSource) => {
     const record = JSON.parse(recordSource) as Record<string, unknown>;
 
@@ -94,11 +112,13 @@ export async function readCompletedBuildDirectory(
 
     if (record.version === 4) return readTargetedDeploymentCapture(output, recordSource, record);
 
+    if (record.version === 3 && record.buildKind === "production-static-v1")
+      return readTargetedStaticCapture(output, recordSource, record);
+
     if (!isRecord(record.hosting))
       throw new TypeError("The completed build record has no hosting metadata");
 
-    if (record.version === undefined || record.version === 1)
-      return readCapture(output, recordSource);
+    if (record.version === 1) return readCapture(output, recordSource);
 
     if (record.version === 2) return readServerCapture(output, recordSource);
 
@@ -112,12 +132,12 @@ export async function readCompletedBuildDirectory(
  * Read a completed targeted capture admitted to the in-process build type.
  *
  * The completed reader validates the selected control, same-capture directories, inventory
- * correspondence, and captured bytes before this function returns the same wrapper. It does not
- * evaluate an application entry. Recognized non-Workerd targets remain readable even when their
- * host profile is unavailable; `createTargetedHost` owns that separate admission decision.
+ * correspondence, and captured bytes before returning the wrapper. The static V3 branch retains
+ * four separate maps. No application entry is evaluated. Recognized non-Workerd targets remain
+ * readable even when their host profile is unavailable; `createTargetedHost` owns admission.
  *
  * @param buildDirectory - Completed build directory containing `hesperia-build.json`.
- * @returns The validated V3 or V4 control and inventory wrapper, unchanged.
+ * @returns The validated V3 legacy/static or V4 control and inventory wrapper.
  * @throws {TypeError} If the selected record is not targeted data, selects Workerd, or
  * contains invalid controls, directories, inventories, paths, or artifact bytes. Filesystem,
  * record-parsing, and digest failures retain their original rejection. A changed publication
@@ -125,13 +145,15 @@ export async function readCompletedBuildDirectory(
  */
 export async function readTargetedBuildDirectory(
   buildDirectory: string,
-): Promise<InProcessTargetedCapturedBuild | InProcessTargetedDeploymentCapturedBuildV4> {
+): Promise<
+  | InProcessTargetedCapturedBuild
+  | TargetedStaticCapturedBuildV1
+  | InProcessTargetedDeploymentCapturedBuildV4
+> {
   const completed = await readCompletedBuildDirectory(buildDirectory);
 
   if (!("control" in completed))
-    throw new TypeError(
-      "readTargetedBuild requires an outer version 3 targeted capture or an outer version 4 deployment capture",
-    );
+    throw new TypeError("readTargetedBuild requires an outer version 3 or 4 targeted capture");
 
   if (!isInProcessTargetedCapturedBuild(completed))
     throw new TypeError("workerd captures require their separate worker package and preview owner");
@@ -140,8 +162,14 @@ export async function readTargetedBuildDirectory(
 }
 
 function isInProcessTargetedCapturedBuild(
-  completed: TargetedCapturedBuild | TargetedDeploymentCapturedBuildV4,
-): completed is InProcessTargetedCapturedBuild | InProcessTargetedDeploymentCapturedBuildV4 {
+  completed:
+    | TargetedCapturedBuild
+    | TargetedStaticCapturedBuildV1
+    | TargetedDeploymentCapturedBuildV4,
+): completed is
+  | InProcessTargetedCapturedBuild
+  | TargetedStaticCapturedBuildV1
+  | InProcessTargetedDeploymentCapturedBuildV4 {
   return completed.control.productionTarget.declaration.runtime !== "workerd";
 }
 
@@ -150,6 +178,8 @@ function isInProcessTargetedCapturedBuild(
  *
  * The record's directories remain relative to the build root. Target controls and same-capture
  * directories are validated, and all inner hosting versions yield a V1 managed inventory.
+ * V4 also validates its explicit resolved deployment without reconstructing raw settings. The
+ * managed-only projection retains the compiled mount and adds no deployment or format upgrade.
  * This function proves only the supplied metadata and managed bytes. It does not consult a
  * current pointer, require an archived receipt, or establish that the record was published.
  * Public and private bytes are neither read nor returned, and no application entry is evaluated.
@@ -165,16 +195,15 @@ export async function readManagedBuildRecord(
   recordSource: string,
 ): Promise<ManagedBuildCapture> {
   const output = await resolveBuildDirectory(buildDirectory);
-  const capture = snapshotManagedBuildRecord(recordSource);
 
-  return readManagedCapture(output, capture);
+  return readManagedCapture(output, snapshotManagedBuildRecord(recordSource));
 }
 
-interface ManagedBuildCapture {
+export interface ManagedBuildCapture {
   readonly captureId: string;
   readonly inventory: CapturedBrowserBuild;
   readonly deployment?: ResolvedDeployment;
-  readonly deploymentOrigin?: DeploymentOrigin;
+  readonly deploymentOrigin?: DeploymentOriginV1;
 }
 
 /**
@@ -352,12 +381,12 @@ async function readLegacyCapture(
     throw new TypeError("The completed build record has no hosting metadata");
 
   if (
-    (record.version !== undefined && record.version !== 1) ||
+    record.version !== 1 ||
     Object.hasOwn(record, "productionTarget") ||
     Object.hasOwn(record, "kind")
   )
     throw new TypeError(
-      "A legacy browser build record must be unversioned or use outer version 1 without targeted fields",
+      "A legacy browser build record must use outer version 1 without targeted fields",
     );
 
   const hosting = record.hosting as unknown as HostingRecordV1 | HostingRecordV2;
@@ -458,7 +487,7 @@ async function readLegacyCapture(
     return { hosting, files: new Map([...assets].map(([path, item]) => [path, item.blob])) };
   }
 
-  const publicRecords = snapshotPublicFileMetadata((hosting as HostingRecordV2).publicFiles);
+  const publicRecords = snapshotPublicFileMetadata(hosting.publicFiles);
   const publicRoot = await resolveRealDirectory(output, publicDirectory!, "public file directory");
   const publicFiles = new Map<string, Blob>();
 
@@ -607,20 +636,23 @@ async function readServerCapture(
 
   const serverFiles = new Map<string, Blob>();
 
+  const storedEvidence = await evidenceFile(serverRoot, hosting.serverArtifacts);
+
   for (const artifact of hosting.serverArtifacts) {
     if (!isRecord(artifact) || typeof artifact.path !== "string")
       throw new TypeError("The completed server build contains an invalid artifact record");
 
     assertSafeServerArtifactPath(artifact.path, "server artifact path");
 
-    const bytes = await readCaptureFile(
+    const blob = await readServerArtifact(
       serverRoot,
+      storedEvidence,
       artifact.path,
       `The completed server artifact is missing: ${artifact.path}`,
       `The completed server build contains a symlinked artifact path: ${artifact.path}`,
     );
 
-    serverFiles.set(artifact.path, new Blob([bytes]));
+    serverFiles.set(artifact.path, blob);
   }
 
   const build: CapturedServerBuild = { hosting, files, publicFiles, serverFiles };
@@ -644,14 +676,135 @@ async function readServerCapture(
 }
 
 interface TargetedCaptureLocations {
-  readonly control: TargetedControlRecordV3;
+  readonly control: Exclude<TargetedControlRecordV3, { readonly kind: "static" }>;
   readonly captureId: string;
   readonly assetDirectory: string;
 }
 
 interface TargetedDeploymentCaptureLocations extends TargetedCaptureLocations {
   readonly deployment: ResolvedDeployment;
-  readonly deploymentOrigin?: DeploymentOrigin;
+  readonly deploymentOrigin?: DeploymentOriginV1;
+}
+
+async function readTargetedStaticCapture(
+  output: string,
+  recordSource: string,
+  record: Record<string, unknown>,
+): Promise<TargetedStaticCapturedBuildV1> {
+  const capture = snapshotTargetedStaticCaptureRecord(recordSource, record);
+  const inventory = await readTargetedStaticCaptureInventory(output, capture);
+
+  return validateTargetedStaticCapturedBuild({ control: capture.control, inventory });
+}
+
+interface TargetedStaticCaptureLocations {
+  readonly control: StaticControlV1;
+  readonly captureId: string;
+  readonly assetDirectory: string;
+  readonly publicDirectory: string;
+  readonly serverDirectory: string;
+  readonly staticDirectory: string;
+}
+
+async function readTargetedStaticCaptureInventory(
+  output: string,
+  capture: TargetedStaticCaptureLocations,
+): Promise<CapturedStaticBuildV1> {
+  const { control, assetDirectory, publicDirectory, serverDirectory, staticDirectory } = capture;
+  const hosting = control.hosting;
+  const assetsRoot = await resolveRealDirectory(
+    output,
+    assetDirectory,
+    "static managed asset directory",
+  );
+  const publicRoot = await resolveRealDirectory(
+    output,
+    publicDirectory,
+    "static public file directory",
+  );
+  const serverRoot = await resolveRealDirectory(
+    output,
+    serverDirectory,
+    "static private artifact directory",
+  );
+  const staticRoot = await resolveRealDirectory(
+    output,
+    staticDirectory,
+    "generated static directory",
+  );
+
+  await assertExactCaptureInventory(
+    assetsRoot,
+    hosting.managedFiles.map((file) => file.path.slice("/assets/".length)),
+    "static managed asset directory",
+  );
+  await assertExactCaptureInventory(
+    publicRoot,
+    hosting.publicFiles.map((file) => file.relativePath),
+    "static public file directory",
+  );
+  const storedEvidence = await evidenceFile(serverRoot, hosting.serverArtifacts);
+
+  await assertExactCaptureInventory(
+    serverRoot,
+    hosting.serverArtifacts.map((file) =>
+      file.path === evidenceName ? storedEvidence : file.path,
+    ),
+    "static private artifact directory",
+  );
+  await assertExactCaptureInventory(
+    staticRoot,
+    hosting.staticPages.map((page) => page.path),
+    "generated static directory",
+  );
+
+  const files = await readManagedCaptureFiles(assetsRoot, hosting.managedFiles);
+  const publicFiles = new Map<string, Blob>();
+
+  for (const file of hosting.publicFiles) {
+    const bytes = await readCaptureFile(
+      publicRoot,
+      file.relativePath,
+      "The completed static public file is missing: " + file.urlPath,
+      "The completed static capture contains a symlinked public file path: " + file.urlPath,
+    );
+
+    publicFiles.set(file.urlPath, new Blob([bytes], { type: file.contentType }));
+  }
+
+  const serverFiles = new Map<string, Blob>();
+
+  for (const file of hosting.serverArtifacts) {
+    const blob = await readServerArtifact(
+      serverRoot,
+      storedEvidence,
+      file.path,
+      "The completed static private artifact is missing: " + file.path,
+      "The completed static capture contains a symlinked private artifact path: " + file.path,
+    );
+
+    serverFiles.set(file.path, blob);
+  }
+
+  const staticFiles = new Map<string, Blob>();
+
+  for (const page of hosting.staticPages) {
+    const bytes = await readCaptureFile(
+      staticRoot,
+      page.path,
+      "The completed static page is missing: " + page.logicalPathname,
+      "The completed static capture contains a symlinked page path: " + page.logicalPathname,
+    );
+
+    staticFiles.set(
+      page.path,
+      page.terminalResponse === undefined
+        ? new Blob([bytes], { type: "text/html; charset=utf-8" })
+        : new Blob([bytes]),
+    );
+  }
+
+  return Object.freeze({ hosting, files, publicFiles, serverFiles, staticFiles });
 }
 
 async function readTargetedCapture(
@@ -721,15 +874,18 @@ async function readTargetedCaptureInventory(
     );
     const serverFiles = new Map<string, Blob>();
 
+    const storedEvidence = await evidenceFile(serverRoot, hosting.serverArtifacts);
+
     for (const artifact of hosting.serverArtifacts) {
-      const bytes = await readCaptureFile(
+      const blob = await readServerArtifact(
         serverRoot,
+        storedEvidence,
         artifact.path,
         `The completed server artifact is missing: ${artifact.path}`,
         `The completed server build contains a symlinked artifact path: ${artifact.path}`,
       );
 
-      serverFiles.set(artifact.path, new Blob([bytes]));
+      serverFiles.set(artifact.path, blob);
     }
 
     inventory.serverFiles = serverFiles;
@@ -738,7 +894,87 @@ async function readTargetedCaptureInventory(
   return inventory;
 }
 
-function snapshotTargetedCaptureRecord(recordSource: string, record: Record<string, unknown>) {
+function snapshotTargetedStaticCaptureRecord(
+  recordSource: string,
+  record: Record<string, unknown>,
+): TargetedStaticCaptureLocations {
+  if (record.version !== 3 || record.buildKind !== "production-static-v1")
+    throw new TypeError(
+      "A static targeted build must use outer version 3 and the production-static-v1 branch",
+    );
+
+  const expectedKeys = [
+    "version",
+    "buildKind",
+    "control",
+    "assetDirectory",
+    "publicDirectory",
+    "serverDirectory",
+    "staticDirectory",
+  ];
+  const actualKeys = Reflect.ownKeys(record);
+
+  if (
+    actualKeys.length !== expectedKeys.length ||
+    actualKeys.some((key) => typeof key !== "string" || !expectedKeys.includes(key))
+  )
+    throw new TypeError("The targeted static build record has unknown or missing fields");
+
+  const control = snapshotTargetedStaticControl(record.control);
+
+  const assetDirectory = record.assetDirectory;
+  const publicDirectory = record.publicDirectory;
+  const serverDirectory = record.serverDirectory;
+  const staticDirectory = record.staticDirectory;
+
+  if (
+    typeof assetDirectory !== "string" ||
+    typeof publicDirectory !== "string" ||
+    typeof serverDirectory !== "string" ||
+    typeof staticDirectory !== "string"
+  )
+    throw new TypeError("The targeted static capture directories must be strings");
+
+  const captureId = /^\.captures\/([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\/assets$/u.exec(
+    assetDirectory,
+  )?.[1];
+
+  if (
+    !captureId ||
+    !captureIdPattern.test(captureId) ||
+    publicDirectory !== ".captures/" + captureId + "/public" ||
+    serverDirectory !== ".captures/" + captureId + "/server" ||
+    staticDirectory !== ".captures/" + captureId + "/static"
+  )
+    throw new TypeError("The targeted static capture directories must share one canonical capture");
+
+  const normalized = {
+    version: 3 as const,
+    buildKind: "production-static-v1" as const,
+    control,
+    assetDirectory,
+    publicDirectory,
+    serverDirectory,
+    staticDirectory,
+  };
+
+  if (JSON.stringify(normalized, null, 2) + "\n" !== recordSource)
+    throw new TypeError("The targeted static build record must use its canonical JSON encoding");
+
+  return {
+    control,
+    captureId,
+    assetDirectory,
+    publicDirectory,
+    serverDirectory,
+    staticDirectory,
+  };
+}
+
+function snapshotTargetedCaptureRecord(
+  recordSource: string,
+  record: Record<string, unknown>,
+): TargetedCaptureLocations {
   const { assetDirectory, publicDirectory, serverDirectory, ...fields } = record;
   const rawHosting = record.hosting;
 
@@ -779,6 +1015,10 @@ function snapshotTargetedCaptureRecord(recordSource: string, record: Record<stri
     throw new TypeError("The targeted build directories must share one capture");
 
   const control = snapshotTargetedControl(fields);
+
+  if (control.kind === "static")
+    throw new TypeError("static controls require the production-static-v1 capture branch");
+
   const hosting = control.hosting;
   const normalized = {
     ...control,
@@ -801,14 +1041,23 @@ function snapshotTargetedDeploymentCaptureRecord(
     throw new TypeError("A targeted deployment build record must use outer version 4");
 
   const control = snapshotTargetedControl(record.control);
+
+  if (control.kind === "static")
+    throw new TypeError("static captures do not use targeted deployment version 4");
+
   const deployment = snapshotDeployment(record.deployment);
+
+  if (control.kind !== "browser" && deployment.version !== 1)
+    throw new TypeError("Application origin requires a browser deployment");
+
   const hosting = control.hosting;
   const expectedKeys = ["version", "control", "deployment", "assetDirectory"];
-  const deploymentOrigin = Object.hasOwn(record, "deploymentOrigin")
-    ? readDeploymentOrigin(record.deploymentOrigin, deployment, hosting.standaloneMountURL)
+  const hasOrigin = Object.hasOwn(record, "deploymentOrigin");
+  const deploymentOrigin = hasOrigin
+    ? snapshotDeploymentOrigin(record.deploymentOrigin, deployment, hosting.standaloneMountURL)
     : undefined;
 
-  if (deploymentOrigin) expectedKeys.push("deploymentOrigin");
+  if (hasOrigin) expectedKeys.push("deploymentOrigin");
 
   if (hosting.version !== 1) expectedKeys.push("publicDirectory");
 
@@ -850,55 +1099,67 @@ function snapshotTargetedDeploymentCaptureRecord(
     ...(hosting.version === 3 ? { serverDirectory } : {}),
   };
 
-  if (JSON.stringify(normalized, null, 2) + "\n" !== recordSource)
-    throw new TypeError(
-      "The targeted deployment build record must use its canonical JSON encoding",
-    );
-
-  return { control, deployment, deploymentOrigin, captureId, assetDirectory };
-}
-
-function readDeploymentOrigin(
-  value: unknown,
-  deployment: ResolvedDeployment,
-  configuredMount: string,
-): DeploymentOrigin {
-  if (
-    !isRecord(value) ||
-    Object.keys(value).length !== 2 ||
-    !Object.hasOwn(value, "mount") ||
-    !Object.hasOwn(value, "generatedAssetRoot")
-  )
-    throw new TypeError("The targeted deployment origin must contain mount and generatedAssetRoot");
-
-  const { mount, generatedAssetRoot } = value;
-
-  if (
-    (mount !== "configuration" && mount !== "explicit" && mount !== "unknown") ||
-    (generatedAssetRoot !== "default" &&
-      generatedAssetRoot !== "explicit" &&
-      generatedAssetRoot !== "unknown")
-  )
-    throw new TypeError("The targeted deployment origin has invalid fields");
-
-  if (mount === "configuration" && deployment.mountPathname !== configuredMount)
-    throw new TypeError("The targeted deployment origin does not match the configured mount");
-
-  if (generatedAssetRoot === "default") {
-    const root = deployment.generatedAssets.root;
-    const expectedRoot = resolveGeneratedAssets(deployment.mountPathname).root;
+  if (JSON.stringify(normalized, null, 2) + "\n" !== recordSource) {
+    const legacyControl = hasOrigin ? undefined : legacyV4ServerControl(record.control, control);
 
     if (
-      root.kind !== "path" ||
-      expectedRoot.kind !== "path" ||
-      root.pathname !== expectedRoot.pathname
+      !legacyControl ||
+      JSON.stringify({ ...normalized, control: legacyControl }, null, 2) + "\n" !== recordSource
     )
       throw new TypeError(
-        "The targeted deployment origin does not match the default generated-asset root",
+        "The targeted deployment build record must use its canonical JSON encoding",
       );
   }
 
-  return Object.freeze({ mount, generatedAssetRoot });
+  return {
+    control,
+    deployment,
+    ...(deploymentOrigin ? { deploymentOrigin } : {}),
+    captureId,
+    assetDirectory,
+  };
+}
+
+function legacyV4ServerControl(source: unknown, control: TargetedControlRecordV3) {
+  if (control.kind !== "server" || !isRecord(source) || !isRecord(source.hosting)) return;
+
+  const { hosting } = control;
+  const sourcePages = source.hosting.serverPages;
+
+  if (
+    !Array.isArray(sourcePages) ||
+    sourcePages.length === 0 ||
+    sourcePages.length !== hosting.serverPages.length ||
+    sourcePages.some(
+      (page: unknown) => !isRecord(page) || page.version !== 1 || Object.hasOwn(page, "view"),
+    )
+  )
+    return;
+
+  // The earlier writer had no view field on a complete Page plan.
+  return {
+    version: control.version,
+    kind: control.kind,
+    productionTarget: control.productionTarget,
+    hosting: {
+      version: hosting.version,
+      mode: hosting.mode,
+      standaloneMountURL: hosting.standaloneMountURL,
+      startupAsset: hosting.startupAsset,
+      assets: hosting.assets,
+      publicFiles: hosting.publicFiles,
+      serverPages: hosting.serverPages.map((page) => ({
+        version: page.version,
+        routeId: page.routeId,
+        buildIdentity: page.buildIdentity,
+        format: page.format,
+        serverEntry: page.serverEntry,
+        projection: page.projection,
+        ...(page.resumeAsset === undefined ? {} : { resumeAsset: page.resumeAsset }),
+      })),
+      serverArtifacts: hosting.serverArtifacts,
+    },
+  };
 }
 
 async function readManagedCaptureFiles(
@@ -921,11 +1182,136 @@ async function readManagedCaptureFiles(
   return files;
 }
 
+async function assertExactCaptureInventory(
+  root: string,
+  expectedPaths: readonly string[],
+  label: string,
+): Promise<void> {
+  const expectedFiles = new Set(expectedPaths);
+
+  if (expectedFiles.size !== expectedPaths.length)
+    throw new TypeError(label + " has duplicate expected file paths");
+
+  const expectedDirectories = new Set<string>();
+
+  for (const path of expectedFiles) {
+    const segments = path.split("/");
+    let ancestor = "";
+
+    for (const segment of segments.slice(0, -1)) {
+      ancestor = ancestor === "" ? segment : ancestor + "/" + segment;
+      expectedDirectories.add(ancestor);
+    }
+  }
+
+  const actualFiles = new Set<string>();
+  const actualDirectories = new Set<string>();
+
+  const visit = async (directory: string, prefix: string): Promise<void> => {
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      const relative = prefix === "" ? entry.name : prefix + "/" + entry.name;
+
+      if (entry.isSymbolicLink()) throw new TypeError(label + " contains a symlink: " + relative);
+
+      if (entry.isDirectory()) {
+        if (!expectedDirectories.has(relative))
+          throw new TypeError(label + " contains an unrecorded directory: " + relative);
+
+        actualDirectories.add(relative);
+        await visit(join(directory, entry.name), relative);
+      } else if (entry.isFile()) {
+        if (!expectedFiles.has(relative))
+          throw new TypeError(label + " contains an unrecorded file: " + relative);
+
+        actualFiles.add(relative);
+      } else {
+        throw new TypeError(label + " contains a non-file entry: " + relative);
+      }
+    }
+  };
+
+  await visit(root, "");
+
+  if (
+    actualFiles.size !== expectedFiles.size ||
+    [...expectedFiles].some((path) => !actualFiles.has(path)) ||
+    actualDirectories.size !== expectedDirectories.size ||
+    [...expectedDirectories].some((path) => !actualDirectories.has(path))
+  )
+    throw new TypeError(label + " does not match its exact recorded inventory");
+}
+
+const evidenceName = "closure-evidence.json";
+const compressedEvidenceName = "closure-evidence.v1.json.br";
+const maxEvidenceBytes = 1024 * 1024 * 1024;
+const decompressEvidence = promisify(brotliDecompress);
+
+async function evidenceFile(root: string, artifacts: readonly unknown[]): Promise<string> {
+  // An existing artifact or directory with the storage name owns that name.
+  if (
+    artifacts.some(
+      (item) =>
+        isRecord(item) &&
+        typeof item.path === "string" &&
+        item.path.split("/", 1)[0]?.toLowerCase() === compressedEvidenceName,
+    )
+  )
+    return evidenceName;
+
+  const names = await readdir(root);
+
+  if (!names.includes(compressedEvidenceName)) return evidenceName;
+
+  if (names.includes(evidenceName))
+    throw new TypeError("The capture contains both plain and compressed closure evidence");
+
+  return compressedEvidenceName;
+}
+
+async function readServerArtifact(
+  root: string,
+  storedEvidence: string,
+  path: string,
+  missingMessage: string,
+  symlinkMessage: string,
+): Promise<Blob> {
+  if (path !== evidenceName || storedEvidence === evidenceName)
+    return new Blob([await readCaptureFile(root, path, missingMessage, symlinkMessage)]);
+
+  const bytes = await readCaptureFile(
+    root,
+    compressedEvidenceName,
+    missingMessage,
+    symlinkMessage,
+    maxEvidenceBytes,
+  );
+
+  // The Brotli API accepts trailing bytes. Require exactly one complete stream.
+  const decoded: unknown = await decompressEvidence(bytes, {
+    info: true,
+    maxOutputLength: maxEvidenceBytes,
+  });
+
+  if (
+    !isRecord(decoded) ||
+    !isRecord(decoded.engine) ||
+    decoded.engine.bytesWritten !== bytes.byteLength ||
+    !(decoded.buffer instanceof Uint8Array) ||
+    !(decoded.buffer.buffer instanceof ArrayBuffer)
+  )
+    throw new TypeError("The compressed closure evidence must contain exactly one Brotli stream");
+
+  return new Blob([
+    new Uint8Array(decoded.buffer.buffer, decoded.buffer.byteOffset, decoded.buffer.byteLength),
+  ]);
+}
+
 async function readCaptureFile(
   root: string,
   relativePath: string,
   missingMessage: string,
   symlinkMessage: string,
+  maximumBytes?: number,
 ): Promise<Uint8Array<ArrayBuffer>> {
   let current = root;
   const segments = relativePath.split("/");
@@ -946,6 +1332,36 @@ async function readCaptureFile(
 
     if (index === segments.length - 1 ? !stats.isFile() : !stats.isDirectory())
       throw new TypeError(missingMessage);
+
+    if (index === segments.length - 1 && maximumBytes !== undefined) {
+      if (stats.size > maximumBytes)
+        throw new TypeError("The compressed closure evidence exceeds its storage limit");
+
+      // A file can grow after lstat. Read only the checked length, then probe for more.
+      const file = await open(current, "r");
+
+      try {
+        const size = Number(stats.size);
+        const bytes = new Uint8Array(size);
+        let offset = 0;
+
+        while (offset < size) {
+          const { bytesRead } = await file.read(bytes, offset, size - offset, offset);
+
+          if (bytesRead === 0)
+            throw new TypeError("The compressed closure evidence changed during capture");
+
+          offset += bytesRead;
+        }
+
+        if ((await file.read(new Uint8Array(1), 0, 1, size)).bytesRead !== 0)
+          throw new TypeError("The compressed closure evidence changed during capture");
+
+        return bytes;
+      } finally {
+        await file.close();
+      }
+    }
   }
 
   return new Uint8Array(await readFile(current));

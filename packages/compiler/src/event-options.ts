@@ -69,8 +69,12 @@ export function analyzeNativeEventOptions(module: CanonicalModule): {
   const allowedDescriptorReferences = new Set<string>();
   const diagnostics: CompilerDiagnostic[] = [];
   const contexts: NativeEventHandlerContext[] = [];
+  const targets: (CanonicalElement | CanonicalComponent)[] = [];
 
   visit(module.body, (value) => {
+    if (value.kind === "element" || value.kind === "component")
+      targets.push(value as unknown as CanonicalElement | CanonicalComponent);
+
     if (value.kind === "import") {
       const source = value.source;
 
@@ -499,21 +503,15 @@ export function analyzeNativeEventOptions(module: CanonicalModule): {
     });
   };
 
-  visit(module.body, (value) => {
-    if (value.kind === "element") {
-      const element = value as unknown as CanonicalElement;
-
-      for (const attribute of element.attributes) {
+  for (const target of targets) {
+    if (target.kind === "element") {
+      for (const attribute of target.attributes) {
         if (attribute.kind !== "event") continue;
 
-        unwrap(attribute.expression, element, attribute.name, attribute.span);
+        unwrap(attribute.expression, target, attribute.name, attribute.span);
       }
-    } else if (value.kind === "component") {
-      const component = value as unknown as CanonicalComponent;
-
-      if (resolveValue(component.reference).kind !== "embed") return;
-
-      for (const prop of component.props) {
+    } else if (resolveValue(target.reference).kind === "embed") {
+      for (const prop of target.props) {
         if (prop.kind !== "value" || (prop.name !== "on:load" && prop.name !== "on:error"))
           continue;
 
@@ -525,7 +523,7 @@ export function analyzeNativeEventOptions(module: CanonicalModule): {
         );
       }
     }
-  });
+  }
 
   for (const bindingId of objectOptionBindings) {
     const mutationSpan = mutations.get(bindingId);
@@ -539,6 +537,8 @@ export function analyzeNativeEventOptions(module: CanonicalModule): {
 
     if (mutationSpan) report("A static native event pair cannot be mutated.", mutationSpan);
   }
+
+  if (!objectOptionBindings.size && !descriptorBindings.size) return result();
 
   visit(module.body, (value) => {
     const escapes: CanonicalExpression[] = [];
@@ -591,7 +591,11 @@ export function analyzeNativeEventOptions(module: CanonicalModule): {
       });
   });
 
-  return { diagnostics: dedupeDiagnostics(diagnostics), contexts: dedupeContexts(contexts) };
+  return result();
+
+  function result() {
+    return { diagnostics: dedupeDiagnostics(diagnostics), contexts: dedupeContexts(contexts) };
+  }
 
   function memberValue(object: FrameworkValue, key: string): FrameworkValue {
     if (object.kind === "events" && isHelper(key)) return { kind: "helper", name: key };

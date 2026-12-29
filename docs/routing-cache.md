@@ -21,6 +21,25 @@ history entries may alias one page lifetime. Traversing to one of those entries
 updates the existing query accessor to that entry's snapshot and leaves the
 page's ordinary local state at its latest value.
 
+Server route-loader results follow that same retained lifetime. Query aliases
+and Back/Forward refresh applicable loader data; they do not restore an old
+per-entry data snapshot or roll back component state. The latest successful data
+remains readable until a winning refresh publishes. A new navigation or disposal
+revokes obsolete publication even if the earlier navigation already returned.
+A refresh that loses its navigation signal cannot publish after its original
+asynchronous work settles.
+
+HTTP response reuse is separate from retaining a page. Framework data requests
+use native Fetch cache, credential, and redirect defaults. Literal `route.headers`
+apply from root to leaf, with descendant fields taking precedence. Authored cache
+policy and `Vary` remain in force, while generated representation variation keeps
+HTML and route data distinct. Omitted cache directives stay omitted; Hesperia does
+not force `no-store`, `private`, or `no-cache`, and does not maintain a second TTL
+cache. Cookies and browser guards do not imply that a response is safe to share.
+Revalidation and freshness belong to the native HTTP cache. Each reused body is
+decoded into a fresh ordinary graph, so it does not reuse object identities from a
+previous consumption. Aliases and cycles within one response graph remain intact.
+
 The limit counts inactive page lifetimes in addition to the current page. The
 default is five. A zero limit disables future history retention. The outgoing
 page remains available while a pending navigation is admitted so cancellation

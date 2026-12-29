@@ -112,6 +112,81 @@ test("static preload follows a captured ESM bridge while direct owners stay sepa
   );
 });
 
+test("a generated browser root inherits styles through its captured static sources", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-generated-style-root-"));
+
+  roots.push(root);
+
+  await linkFrameworkPackages(root);
+
+  const component = join(root, "Card.tsx");
+  const bridge = join(root, "card-bridge.mjs");
+  const startup = {
+    filename: join(root, "startup.ts"),
+    source: 'export { Card } from "./card-bridge.mjs";',
+  };
+  const lazy = {
+    filename: join(root, "lazy.ts"),
+    source: 'export const load = () => import("./Card.tsx");',
+  };
+
+  await writeFile(join(root, "card.css"), ".card{color:red}");
+
+  await writeFile(bridge, 'export { Card } from "./Card.tsx";');
+
+  await writeFile(join(root, "card-bridge.d.mts"), 'export { Card } from "./Card.tsx";');
+
+  const pipeline = new PluginPipeline();
+  const prepared = await pipeline.prepareImports(
+    new Map([[component, 'import "./card.css"; export function Card() { return <main/>; }']]),
+    root,
+  );
+  const transformed = await pipeline.transformSources(prepared.sources, root);
+  const current = new Map([...transformed].map(([filename, value]) => [filename, value.current]));
+
+  for (const module of [startup, lazy]) current.set(module.filename, module.source);
+
+  const resolution = new ModuleResolver(root, current, "production");
+  const compilation = await compileProjectModules(
+    [...current].map(([filename, source]) => ({ filename, source })),
+    { root, resolution, browserTarget: true, styleIdentityRoot: root },
+  );
+
+  expect(
+    compilation.checking.diagnostics.filter((item) => item.severity === "error"),
+  ).toStrictEqual([]);
+  expect(resolution.resolve(startup.filename, "./card-bridge.mjs").kind).toBe("resolved");
+  expect(resolution.resolve(bridge, "./Card.tsx").kind).toBe("resolved");
+
+  const bundled = await bundleCssRoots(root, prepared.styles, [], pipeline);
+  const build = (roots: (typeof startup)[], modules: (typeof startup)[]) =>
+    buildStyleTopology(
+      root,
+      transformed,
+      compilation,
+      resolution,
+      prepared.styles,
+      [],
+      bundled.roots,
+      (_, offset) => offset,
+      [],
+      { roots, modules },
+    );
+  const topology = build([startup, lazy], [startup, lazy]);
+
+  expect(topology.entries.find((row) => row.entryId === "startup.ts")?.closure).toStrictEqual([
+    "css:card.css",
+  ]);
+  expect(topology.entries.find((row) => row.entryId === "lazy.ts")?.closure).toStrictEqual([]);
+  expect(topology.owners.find((row) => row.ownerId.startsWith("Card.tsx#"))?.styles).toStrictEqual([
+    "css:card.css",
+  ]);
+
+  const changed = { ...startup, source: startup.source + "\nexport const surprise = true;" };
+
+  expect(() => build([changed], [changed])).toThrow("Missing checked generated stylesheet source");
+});
+
 test("case-distinct CSS roots survive on Linux while repeated references dedupe", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-style-topology-"));
 

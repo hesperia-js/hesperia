@@ -4,6 +4,7 @@ import type { Graph, QueryStore } from "aeolia";
 import type { Rendered } from "./dom.ts";
 import type { AsyncBoundaryHost, Owner, QueryReadKind } from "./owner.ts";
 import { RenderFault, reportFault } from "./owner.ts";
+import { nativePromiseBrand } from "./retirement.ts";
 import type {
   ProgressiveByteAdmissionV1,
   ProgressiveByteReservationV1,
@@ -11,9 +12,11 @@ import type {
   ResolvedProgressivePolicyV1,
   ProgressiveProducerV1,
 } from "./progressive-source.ts";
-import type { AsyncBoundaryHostRecordV1 } from "./async-boundary-record.ts";
+import type { AsyncBoundaryHostRecordV1 } from "./resume.ts";
 import type { ServerErrorProjection } from "./server-error-contract.ts";
 
+const NativePromise = Promise;
+const nativeObjectCreate = Object.create;
 const nativePromiseThen = Promise.prototype.then;
 const nativeReflectApply = Reflect.apply;
 
@@ -142,6 +145,8 @@ export interface ServerProgressiveBoundaryRegistration {
 export interface ServerProgressiveController {
   readonly producer?: ProgressiveProducerV1<ServerProgressiveEvent>;
   readonly settled: Promise<void>;
+  /** Late semantic encoding outcome; physical retirement remains owned by `settled`. */
+  readonly lateEncodingSettled: Promise<void>;
   boundaryLimit(): number;
   waitForShellSelection(boundaries: readonly ServerProgressiveBoundaryDescriptor[]): Promise<void>;
   registeredBoundaries(): readonly ServerProgressiveBoundaryDescriptor[];
@@ -367,9 +372,28 @@ export function createServerProgressiveController(
   const wireWorkWaiters: (() => void)[] = [];
   let readySequence = 0;
   let admission: ProgressiveByteAdmissionV1 | undefined;
-  let encode: ((event: ServerProgressiveEvent) => ProgressiveEncodingResultV1) | undefined;
+  let encode:
+    | ((
+        event: ServerProgressiveEvent,
+      ) => ProgressiveEncodingResultV1 | Promise<ProgressiveEncodingResultV1>)
+    | undefined;
   let publicationFailed = false;
   let publicationFailureReason: unknown;
+  let encodingFailure: { readonly reason: unknown } | undefined;
+  let lateEncodingFailure:
+    | { readonly original?: Promise<unknown>; readonly reason: unknown }
+    | undefined;
+  const retainLateEncoding = (reason: unknown, original?: Promise<unknown>): void => {
+    if (lateEncodingFailure) return;
+
+    lateEncodingFailure = { reason, original };
+
+    // Report without waiting for unrelated boundary work or changing the cleanup outcome.
+    if (cancelled) admission?.lateEncoding?.reject(reason);
+  };
+  let observedEncodingRejection:
+    | { readonly original: Promise<unknown>; readonly reason: unknown }
+    | undefined;
   let completePublished = false;
   let completeSettlementDone = false;
   let pumpRunning = false;
@@ -385,6 +409,14 @@ export function createServerProgressiveController(
   });
 
   void settled.catch(() => undefined);
+  let resolveLateEncoding!: () => void;
+  let rejectLateEncoding!: (reason: unknown) => void;
+  const lateEncodingSettled = new NativePromise<void>((resolve, reject) => {
+    resolveLateEncoding = resolve;
+    rejectLateEncoding = reject;
+  });
+
+  nativeReflectApply(nativePromiseThen, lateEncodingSettled, [undefined, () => undefined]);
 
   const findParentBoundary = (owner: Owner): BoundaryRecord | undefined => {
     const enclosingOwner = owner.asyncBoundary?.owner;
@@ -441,6 +473,16 @@ export function createServerProgressiveController(
     if (!(shellSealed || cancelled) || originalWorkCount !== 0 || pumpRunning) return;
     if (settledState !== "pending") return;
 
+    if (encodingFailure) {
+      settledState = "rejected";
+      rejectSettled(encodingFailure.reason);
+
+      if (lateEncodingFailure) rejectLateEncoding(lateEncodingFailure.reason);
+      else resolveLateEncoding();
+
+      return;
+    }
+
     if (
       !progressiveEnabled ||
       bufferedCompleteRequested ||
@@ -450,6 +492,9 @@ export function createServerProgressiveController(
     ) {
       settledState = "resolved";
       resolveSettled();
+
+      if (lateEncodingFailure) rejectLateEncoding(lateEncodingFailure.reason);
+      else resolveLateEncoding();
     }
   };
 
@@ -1050,6 +1095,15 @@ export function createServerProgressiveController(
     });
   };
 
+  function releaseReservation(reservation: ProgressiveByteReservationV1 | undefined): void {
+    try {
+      reservation?.release();
+    } catch (reason) {
+      if (observedEncodingRejection) encodingFailure ??= { reason };
+      throw reason;
+    }
+  }
+
   async function pumpReady(): Promise<void> {
     if (
       !shellSealed ||
@@ -1064,21 +1118,85 @@ export function createServerProgressiveController(
     const eventEncoder = encode;
     const byteAdmission = admission;
 
+    const recordLateEncoding = (reason: unknown, original: Promise<unknown>): void => {
+      retainLateEncoding(reason, original);
+      byteAdmission.fail(reason, original);
+    };
+    const invokeEncoder = (event: ServerProgressiveEvent) => {
+      try {
+        return eventEncoder(event);
+      } catch (reason) {
+        if (cancelled || publicationFailed) retainLateEncoding(reason);
+        throw reason;
+      }
+    };
+
+    const observeEncoding = (
+      original: Promise<ProgressiveEncodingResultV1>,
+    ): Promise<{ readonly value: ProgressiveEncodingResultV1 }> =>
+      new NativePromise<{ readonly value: ProgressiveEncodingResultV1 }>((resolve, reject) => {
+        if (
+          (original as Promise<unknown>) === settled ||
+          (original as Promise<unknown>) === lateEncodingSettled ||
+          (original as Promise<unknown>) === byteAdmission.lateEncoding?.settled
+        ) {
+          const reason = new RenderFault(
+            "server-progressive-encoding",
+            "A progressive encoder cannot wait for its own retirement",
+          );
+
+          encodingFailure ??= { reason };
+          reject(reason);
+          return;
+        }
+
+        try {
+          nativeReflectApply(nativePromiseThen, original, [
+            (value: ProgressiveEncodingResultV1) => {
+              const result = nativeObjectCreate(null) as { value: ProgressiveEncodingResultV1 };
+
+              result.value = value;
+              resolve(result);
+            },
+            (reason: unknown) => {
+              observedEncodingRejection = { original, reason };
+              reject(reason);
+            },
+          ]);
+        } catch (reason) {
+          const failure = Object.assign(
+            new Error("Progressive encoding Promise observation is unacknowledged", {
+              cause: reason,
+            }),
+            { original, incomplete: true },
+          );
+
+          encodingFailure ??= { reason: failure };
+          reject(failure);
+        }
+      });
+
     const publishEncoded = (
       event: ServerProgressiveEvent,
       reservation: ProgressiveByteReservationV1,
-    ): boolean => {
-      const encoded = eventEncoder(event);
-
-      if (!encoded || typeof encoded !== "object")
-        throw new RenderFault(
+      encoded: ProgressiveEncodingResultV1,
+      original?: Promise<unknown>,
+    ): boolean | undefined => {
+      if (!encoded || typeof encoded !== "object") {
+        const reason = new RenderFault(
           "server-progressive-encoding",
           "The Hosting encoder returned no frame result",
         );
 
-      const transaction = encoded.transaction;
+        if (original && (cancelled || publicationFailed)) recordLateEncoding(reason, original);
+        throw reason;
+      }
+
+      let transaction: ProgressiveEncodingResultV1["transaction"];
       let commitmentStarted = false;
       let discarded = false;
+      let queueOperation = false;
+      let discardWasFailure = false;
       const discardPending = (): void => {
         if (commitmentStarted || discarded || !transaction) return;
         discarded = true;
@@ -1086,6 +1204,8 @@ export function createServerProgressiveController(
       };
 
       try {
+        transaction = encoded.transaction;
+
         if (
           transaction !== undefined &&
           (transaction === null ||
@@ -1103,6 +1223,22 @@ export function createServerProgressiveController(
             "server-progressive-encoding",
             "A boundary frame requires its actual capture transaction",
           );
+
+        if (cancelled || publicationFailed) {
+          try {
+            discardPending();
+          } catch (reason) {
+            if (original) {
+              discardWasFailure = true;
+              encodingFailure ??= { reason };
+            }
+
+            throw reason;
+          }
+
+          reservation.release();
+          return undefined;
+        }
 
         if (encoded.kind === "boundary-overflow") {
           if (event.kind !== "boundary-terminal" || event.outcome !== "fulfilled")
@@ -1123,7 +1259,11 @@ export function createServerProgressiveController(
           );
 
         const bytes = encoded.bytes;
+
+        queueOperation = true;
         const checked = reservation.check(bytes);
+
+        queueOperation = false;
 
         if (!checked.accepted) {
           discardPending();
@@ -1139,7 +1279,10 @@ export function createServerProgressiveController(
           throw new RenderFault("server-progressive-limit", checked.reason);
         }
 
+        queueOperation = true;
         const queue = reservation.prepare(bytes);
+
+        queueOperation = false;
         const prepared = transaction?.preparePublication?.();
         const recheck = prepared?.recheck;
         const seal = prepared?.seal;
@@ -1163,7 +1306,9 @@ export function createServerProgressiveController(
 
         if (recheck) nativeReflectApply(recheck, prepared, []);
 
+        queueOperation = true;
         queueRecheck();
+        queueOperation = false;
 
         const nativeCommit = seal
           ? (nativeReflectApply(seal, prepared, []) as ReturnType<NonNullable<typeof seal>>)
@@ -1189,9 +1334,13 @@ export function createServerProgressiveController(
       } catch (reason) {
         try {
           discardPending();
-        } catch {
+        } catch (cleanup) {
+          if (original && (cancelled || publicationFailed)) encodingFailure ??= { reason: cleanup };
           // Preserve the encoding or admission failure.
         }
+
+        if (original && (cancelled || publicationFailed) && !queueOperation && !discardWasFailure)
+          recordLateEncoding(reason, original);
 
         throw reason;
       }
@@ -1217,9 +1366,21 @@ export function createServerProgressiveController(
         }
 
         let event = makeEvent(record);
-        const published = publishEncoded(event, reservation);
+        const publishedInput = invokeEncoder(event);
+        const publishedAsync = nativePromiseBrand?.(publishedInput) === true;
+        const publishedEncoded = publishedAsync
+          ? (await observeEncoding(publishedInput as Promise<ProgressiveEncodingResultV1>)).value
+          : (publishedInput as ProgressiveEncodingResultV1);
+        const published = publishEncoded(
+          event,
+          reservation,
+          publishedEncoded,
+          publishedAsync ? (publishedInput as Promise<unknown>) : undefined,
+        );
 
         reservation = undefined;
+
+        if (published === undefined) return;
 
         if (!published) {
           const failure = Object.freeze({
@@ -1252,9 +1413,21 @@ export function createServerProgressiveController(
           }
 
           event = makeEvent(record);
-          const recovered = publishEncoded(event, reservation);
+          const recoveredInput = invokeEncoder(event);
+          const recoveredAsync = nativePromiseBrand?.(recoveredInput) === true;
+          const recoveredEncoded = recoveredAsync
+            ? (await observeEncoding(recoveredInput as Promise<ProgressiveEncodingResultV1>)).value
+            : (recoveredInput as ProgressiveEncodingResultV1);
+          const recovered = publishEncoded(
+            event,
+            reservation,
+            recoveredEncoded,
+            recoveredAsync ? (recoveredInput as Promise<unknown>) : undefined,
+          );
 
           reservation = undefined;
+
+          if (recovered === undefined) return;
 
           if (!recovered)
             throw new RenderFault(
@@ -1265,7 +1438,7 @@ export function createServerProgressiveController(
 
         admitTerminal(record, event);
       } finally {
-        reservation?.release();
+        releaseReservation(reservation);
       }
     }
 
@@ -1287,9 +1460,21 @@ export function createServerProgressiveController(
       }
 
       const event = makeCompleteEvent();
-      const published = publishEncoded(event, reservation);
+      const publishedInput = invokeEncoder(event);
+      const publishedAsync = nativePromiseBrand?.(publishedInput) === true;
+      const publishedEncoded = publishedAsync
+        ? (await observeEncoding(publishedInput as Promise<ProgressiveEncodingResultV1>)).value
+        : (publishedInput as ProgressiveEncodingResultV1);
+      const published = publishEncoded(
+        event,
+        reservation,
+        publishedEncoded,
+        publishedAsync ? (publishedInput as Promise<unknown>) : undefined,
+      );
 
       reservation = undefined;
+
+      if (published === undefined) return;
 
       if (!published)
         throw new RenderFault(
@@ -1300,7 +1485,7 @@ export function createServerProgressiveController(
       byteAdmission.finish();
       completePublished = true;
     } finally {
-      reservation?.release();
+      releaseReservation(reservation);
     }
   }
 
@@ -1327,7 +1512,16 @@ export function createServerProgressiveController(
     pumpRunning = true;
     void pumpReady()
       .catch((reason: unknown) => {
-        if (!cancelled && !publicationFailed) failPublication(reason);
+        const observed = observedEncodingRejection;
+
+        observedEncodingRejection = undefined;
+
+        if (observed) {
+          if (cancelled || publicationFailed) {
+            retainLateEncoding(observed.reason, observed.original);
+            admission?.fail(observed.reason, observed.original);
+          } else failPublication(observed.reason);
+        } else if (!cancelled && !publicationFailed) failPublication(reason);
       })
       .finally(() => {
         pumpRunning = false;
@@ -1392,6 +1586,7 @@ export function createServerProgressiveController(
         }
       : {}),
     settled,
+    lateEncodingSettled,
 
     boundaryLimit() {
       if (!validLimit(maxBoundaryCount))
@@ -1739,7 +1934,7 @@ export function createServerProgressiveController(
         },
         assertQueryReadable(consumer, graph) {
           consumer.assertReadable();
-          const version = graph.resetVersion.get();
+          const version = graph.resetVersion.peek();
           const observed = record.queryVersions.get(graph);
 
           if (observed !== undefined && observed !== version) {
@@ -1766,7 +1961,7 @@ export function createServerProgressiveController(
         kind: QueryReadKind,
       ): void => {
         consumer.assertReadable();
-        const version = graph.resetVersion.get();
+        const version = graph.resetVersion.peek();
         const observed = record.queryVersions.get(graph);
 
         if (observed !== undefined && observed !== version) {
@@ -2277,7 +2472,7 @@ export function createServerProgressiveController(
       if (cancelled) return;
       cancelled = true;
       cancelReason = reason;
-      admission?.fail(reason);
+      admission?.fail(reason, undefined, true);
       maybeSettleOriginalWork();
     },
   };

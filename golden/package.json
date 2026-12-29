@@ -3,13 +3,13 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "serve": "bun run server.ts",
+    "serve": "bun --no-env-file --no-install ./server.ts",
     "verify:packages": "bun run verify-packages.ts",
-    "test": "playwright test",
-    "test:chromium": "playwright test --project=chromium",
-    "test:firefox": "playwright test --project=firefox",
-    "test:webkit": "playwright test --project=webkit",
-    "install:browsers": "playwright install chromium firefox webkit"
+    "test": "bun --no-env-file --no-install ./node_modules/@playwright/test/cli.js test",
+    "test:chromium": "bun --no-env-file --no-install ./node_modules/@playwright/test/cli.js test --project=chromium",
+    "test:firefox": "bun --no-env-file --no-install ./node_modules/@playwright/test/cli.js test --project=firefox",
+    "test:webkit": "bun --no-env-file --no-install ./node_modules/@playwright/test/cli.js test --project=webkit",
+    "install:browsers": "bun --no-env-file --no-install ./node_modules/@playwright/test/cli.js install chromium firefox webkit"
   },
   "dependencies": {
     "@hesperia/compiler": "workspace:*",

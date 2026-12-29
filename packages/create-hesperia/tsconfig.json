@@ -8,5 +8,5 @@
     }
   },
   "include": ["src", "templates/elysia"],
-  "exclude": ["dist"]
+  "exclude": ["dist", "src/creator-view.tsx"]
 }

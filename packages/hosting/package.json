@@ -8,27 +8,174 @@
     "directory": "packages/hosting"
   },
   "files": [
-    "dist"
+    "dist",
+    "docs"
   ],
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "imports": {
+    "#hesperia-render-comparison": {
+      "types": "./dist/render-comparison.native.d.ts",
+      "development": {
+        "workerd": "./dist/development/render-comparison.workerd.js",
+        "default": "./dist/development/render-comparison.native.js"
+      },
+      "workerd": "./dist/render-comparison.workerd.js",
+      "default": "./dist/render-comparison.native.js"
+    }
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
+      "development": {
+        "import": "./dist/development/index.js",
+        "default": "./dist/development/index.js"
+      },
       "import": "./dist/index.js",
       "default": "./dist/index.js"
     },
     "./internal": {
       "types": "./dist/internal/index.d.ts",
+      "development": {
+        "import": "./dist/development/internal/index.js",
+        "default": "./dist/development/internal/index.js"
+      },
       "import": "./dist/internal/index.js",
       "default": "./dist/internal/index.js"
+    },
+    "./internal/provider-runtime": {
+      "types": "./dist/internal/provider-runtime.d.ts",
+      "development": {
+        "import": "./dist/development/internal/provider-runtime.js",
+        "default": "./dist/development/internal/provider-runtime.js"
+      },
+      "import": "./dist/internal/provider-runtime.js",
+      "default": "./dist/internal/provider-runtime.js"
+    },
+    "./worker-runtime": {
+      "types": "./dist/worker-runtime.d.ts",
+      "development": {
+        "import": "./dist/development/worker-runtime.js",
+        "default": "./dist/development/worker-runtime.js"
+      },
+      "import": "./dist/worker-runtime.js",
+      "default": "./dist/worker-runtime.js"
+    },
+    "./node": {
+      "types": "./dist/adapters/node.d.ts",
+      "development": {
+        "import": "./dist/development/adapters/node.js",
+        "default": "./dist/development/adapters/node.js"
+      },
+      "import": "./dist/adapters/node.js",
+      "default": "./dist/adapters/node.js"
+    },
+    "./express/node": {
+      "types": "./dist/adapters/express-node.d.ts",
+      "development": {
+        "import": "./dist/development/adapters/express-node.js",
+        "default": "./dist/development/adapters/express-node.js"
+      },
+      "import": "./dist/adapters/express-node.js",
+      "default": "./dist/adapters/express-node.js"
+    },
+    "./fastify/node": {
+      "types": "./dist/adapters/fastify-node.d.ts",
+      "development": {
+        "import": "./dist/development/adapters/fastify-node.js",
+        "default": "./dist/development/adapters/fastify-node.js"
+      },
+      "import": "./dist/adapters/fastify-node.js",
+      "default": "./dist/adapters/fastify-node.js"
+    },
+    "./nest/express": {
+      "types": "./dist/adapters/nest-express-node.d.ts",
+      "development": {
+        "import": "./dist/development/adapters/nest-express-node.js",
+        "default": "./dist/development/adapters/nest-express-node.js"
+      },
+      "import": "./dist/adapters/nest-express-node.js",
+      "default": "./dist/adapters/nest-express-node.js"
+    },
+    "./nest/fastify": {
+      "types": "./dist/adapters/nest-fastify-node.d.ts",
+      "development": {
+        "import": "./dist/development/adapters/nest-fastify-node.js",
+        "default": "./dist/development/adapters/nest-fastify-node.js"
+      },
+      "import": "./dist/adapters/nest-fastify-node.js",
+      "default": "./dist/adapters/nest-fastify-node.js"
+    },
+    "./bun": {
+      "types": "./dist/adapters/bun.d.ts",
+      "development": {
+        "import": "./dist/development/adapters/bun.js",
+        "default": "./dist/development/adapters/bun.js"
+      },
+      "import": "./dist/adapters/bun.js",
+      "default": "./dist/adapters/bun.js"
+    },
+    "./elysia/bun": {
+      "types": "./dist/adapters/elysia-bun.d.ts",
+      "development": {
+        "import": "./dist/development/adapters/elysia-bun.js",
+        "default": "./dist/development/adapters/elysia-bun.js"
+      },
+      "import": "./dist/adapters/elysia-bun.js",
+      "default": "./dist/adapters/elysia-bun.js"
+    },
+    "./hono/bun": {
+      "types": "./dist/adapters/hono-bun.d.ts",
+      "development": {
+        "import": "./dist/development/adapters/hono-bun.js",
+        "default": "./dist/development/adapters/hono-bun.js"
+      },
+      "import": "./dist/adapters/hono-bun.js",
+      "default": "./dist/adapters/hono-bun.js"
+    },
+    "./h3/node": {
+      "types": "./dist/adapters/h3-node.d.ts",
+      "development": {
+        "import": "./dist/development/adapters/h3-node.js",
+        "default": "./dist/development/adapters/h3-node.js"
+      },
+      "import": "./dist/adapters/h3-node.js",
+      "default": "./dist/adapters/h3-node.js"
+    },
+    "./h3/bun": {
+      "types": "./dist/adapters/h3-bun.d.ts",
+      "development": {
+        "import": "./dist/development/adapters/h3-bun.js",
+        "default": "./dist/development/adapters/h3-bun.js"
+      },
+      "import": "./dist/adapters/h3-bun.js",
+      "default": "./dist/adapters/h3-bun.js"
     }
   },
   "scripts": {
     "build": "bunx --bun --no-install tsc -p tsconfig.build.json"
   },
   "dependencies": {
-    "hesperia": "workspace:*"
+    "@jridgewell/remapping": "2.3.5",
+    "hesperia": "workspace:*",
+    "oxc-parser": "0.149.0",
+    "parse5": "8.0.1"
+  },
+  "peerDependencies": {
+    "elysia": "2.0.0-rc.1",
+    "h3": "2.0.8",
+    "srvx": "1.0.6"
+  },
+  "peerDependenciesMeta": {
+    "elysia": {
+      "optional": true
+    },
+    "h3": {
+      "optional": true
+    },
+    "srvx": {
+      "optional": true
+    }
   }
 }

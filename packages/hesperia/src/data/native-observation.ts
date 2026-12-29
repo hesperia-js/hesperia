@@ -1,12 +1,13 @@
 import type { StandardSchemaV1 } from "@standard-schema/spec";
 import type { QueryDefinition } from "aeolia";
+import { validateStandardSchema } from "../validation/standard-schema.ts";
 import { internValidationProfile, type ValidationProfile } from "../validation/profiles.ts";
 
 declare const queryProfile: unique symbol;
 
-type QueryProfileMode = "input" | "derived" | "observed";
+/** Type-only authored-input, completed-value, and raw progress identities. */
+type QueryProfileMode = "legacy" | "derived";
 
-/** Authored input, derived value, progress and the corresponding Store domain. */
 export interface NativeQueryProfile<
   Raw,
   Completed,
@@ -41,8 +42,23 @@ export interface NativeQuerySchemas<I, V, Raw = I, Completed = V> {
 
 /** A native candidate or a notification that supersedes older work without publishing. */
 export type MappedObservation =
-  | { readonly kind: "complete"; readonly value: unknown }
-  | { readonly kind: "incomplete" };
+  | {
+      readonly kind: "complete";
+      readonly value: unknown;
+      /** Paths explicitly confirmed in this result. Omit for ordinary cache changes. */
+      readonly confirmedPaths?: readonly (readonly string[])[];
+    }
+  | {
+      readonly kind: "incomplete";
+      /** Compare later confirmations to this partial result without publishing it. */
+      readonly partial?: unknown;
+    };
+
+/** A scoped provider read, before Hesperia applies the checked output schema. @internal */
+export interface NativeQuerySample {
+  readonly readBase: (check: () => void) => MappedObservation;
+  readonly visible: MappedObservation;
+}
 
 /** Receiver owned by the shared query resource; callbacks contain processing failures. */
 export interface NativeObservationReceiver<Event> {
@@ -60,6 +76,11 @@ export interface NativeQueryObservation<Input, Event> {
   readonly representation: object;
   /** Map a native event without borrowing metadata from an earlier execution. */
   readonly map: (event: Event) => MappedObservation | PromiseLike<MappedObservation>;
+  /** Supply the visible event and read its base under the checked sample's currentness guard. @internal */
+  readonly watchSamples?: (
+    input: Input,
+    receiver: NativeObservationReceiver<(check: () => void) => NativeQuerySample>,
+  ) => () => void | Promise<void>;
   /** Start a watch for validated input and return its actual idempotent release. A returned
    * cleanup Promise is joined as part of that release.
    */
@@ -71,13 +92,16 @@ export interface NativeQueryObservation<Input, Event> {
 
 /** Captured core metadata; registration itself never prepares input or starts a watch. */
 export interface RegisteredNativeQuery {
+  readonly validateOutput?: (sample: unknown) => ReturnType<typeof validateStandardSchema>;
   readonly profile: ValidationProfile;
   readonly observation?: NativeQueryObservation<unknown, unknown>;
   readonly mapIdentity?: object;
   readonly startIdentity?: object;
+  readonly sampleWatchIdentity?: object;
 }
 
 const queries = new WeakMap<object, RegisteredNativeQuery>();
+const rawQueries = new WeakMap<object, RegisteredNativeQuery>();
 
 /**
  * Attach exact schema references to an existing definition without changing raw Aeolia use.
@@ -86,17 +110,6 @@ const queries = new WeakMap<object, RegisteredNativeQuery>();
  * @returns The identical definition with Hesperia's authored and completed types.
  * @throws TypeError when the definition already has incompatible registration.
  */
-export function registerNativeQueryProfile<
-  I,
-  V,
-  K extends string,
-  Raw = I,
-  Completed = V,
-  P = never,
->(
-  definition: QueryDefinition<I, V, K, P>,
-  schemas: NativeQuerySchemas<I, V, Raw, Completed> & { readonly output?: undefined },
-): NativeQueryDefinition<I, V, K, Raw, Completed, P, "input">;
 export function registerNativeQueryProfile<
   I,
   V,
@@ -119,8 +132,19 @@ export function registerNativeQueryProfile<
   P = never,
 >(
   definition: QueryDefinition<I, V, K, P>,
+  schemas: NativeQuerySchemas<I, V, Raw, Completed> & { readonly output?: undefined },
+): NativeQueryDefinition<I, V, K, Raw, Completed, P, "legacy">;
+export function registerNativeQueryProfile<
+  I,
+  V,
+  K extends string,
+  Raw = I,
+  Completed = V,
+  P = never,
+>(
+  definition: QueryDefinition<I, V, K, P>,
   schemas: NativeQuerySchemas<I, V, Raw, Completed>,
-): NativeQueryDefinition<I, V, K, Raw, Completed, P, "input" | "derived">;
+): NativeQueryDefinition<I, V, K, Raw, Completed, P>;
 export function registerNativeQueryProfile<
   I,
   V,
@@ -139,7 +163,6 @@ export function registerNativeQueryProfile<
 
 /**
  * Register the real provider used by an ordinary query definition.
- * The Store keeps raw values. An output schema validates Watch candidates before publication and supplies the derived view's value.
  * @param definition - Exact original definition; registration performs no I/O.
  * @param observation - Captured provider, representation, callbacks and optional schemas.
  * @returns The identical definition, preserving native input, result and key types.
@@ -172,9 +195,11 @@ export function registerNativeQueryObservation<
 >(
   definition: QueryDefinition<I, V, K, P>,
   observation: NativeQueryObservation<I, Event> & {
-    readonly schemas?: NativeQuerySchemas<I, V, Raw, Completed> & { readonly output?: undefined };
+    readonly schemas?: NativeQuerySchemas<I, V, Raw, Completed> & {
+      readonly output?: undefined;
+    };
   },
-): NativeQueryDefinition<I, V, K, Raw, V, P, "observed">;
+): NativeQueryDefinition<I, V, K, Raw, Completed, P, "legacy">;
 export function registerNativeQueryObservation<
   I,
   V,
@@ -188,7 +213,7 @@ export function registerNativeQueryObservation<
   observation: NativeQueryObservation<I, Event> & {
     readonly schemas?: NativeQuerySchemas<I, V, Raw, Completed>;
   },
-): NativeQueryDefinition<I, V, K, Raw, Completed, P, "observed" | "derived">;
+): NativeQueryDefinition<I, V, K, Raw, Completed, P>;
 export function registerNativeQueryObservation<
   I,
   V,
@@ -202,14 +227,15 @@ export function registerNativeQueryObservation<
   observation: NativeQueryObservation<I, Event> & {
     readonly schemas?: NativeQuerySchemas<I, V, Raw, Completed>;
   },
-): NativeQueryDefinition<I, V, K, Raw, Completed, P, "observed" | "derived"> {
-  const { provider, representation, map, start, schemas } = observation;
+): NativeQueryDefinition<I, V, K, Raw, Completed, P> {
+  const { provider, representation, map, start, watchSamples, schemas } = observation;
 
   if (
     !object(provider) ||
     !object(representation) ||
     typeof map !== "function" ||
-    typeof start !== "function"
+    typeof start !== "function" ||
+    (watchSamples !== undefined && typeof watchSamples !== "function")
   )
     throw new TypeError("Native query observation requires provider identities and callbacks");
 
@@ -219,15 +245,24 @@ export function registerNativeQueryObservation<
     Object.freeze({
       provider,
       representation,
+      ...(watchSamples === undefined
+        ? {}
+        : {
+            watchSamples: (
+              input: unknown,
+              receiver: NativeObservationReceiver<(check: () => void) => NativeQuerySample>,
+            ) => watchSamples(input as I, receiver),
+          }),
       map: (event: unknown) => map(event as Event),
       start: (input: unknown, receiver: NativeObservationReceiver<unknown>) =>
         start(input as I, receiver),
     }),
     map,
     start,
+    watchSamples,
   );
 
-  return definition as NativeQueryDefinition<I, V, K, Raw, Completed, P, "observed" | "derived">;
+  return definition as NativeQueryDefinition<I, V, K, Raw, Completed, P>;
 }
 
 function register<I, V, K extends string, Raw, Completed, P>(
@@ -236,11 +271,13 @@ function register<I, V, K extends string, Raw, Completed, P>(
   observation?: NativeQueryObservation<unknown, unknown>,
   mapIdentity?: object,
   startIdentity?: object,
+  sampleWatchIdentity?: object,
 ): void {
   if (!object(definition) || definition.kind !== "query")
     throw new TypeError("Native query registration requires a query definition");
 
   const profile = internValidationProfile(schemas?.input, schemas?.output);
+  const rawProfile = internValidationProfile(schemas?.input, undefined);
   const existing = queries.get(definition);
 
   if (existing) {
@@ -249,21 +286,45 @@ function register<I, V, K extends string, Raw, Completed, P>(
       existing.observation?.provider !== observation?.provider ||
       existing.observation?.representation !== observation?.representation ||
       existing.mapIdentity !== mapIdentity ||
-      existing.startIdentity !== startIdentity
+      existing.startIdentity !== startIdentity ||
+      existing.sampleWatchIdentity !== sampleWatchIdentity
     )
       throw new TypeError("Native query already has an incompatible registration");
 
     return;
   }
 
-  const registered = Object.freeze({ profile, observation, mapIdentity, startIdentity });
+  const output = profile.output;
+  const registered = Object.freeze({
+    profile,
+    observation,
+    mapIdentity,
+    startIdentity,
+    sampleWatchIdentity,
+    ...(output === undefined
+      ? {}
+      : { validateOutput: (sample: unknown) => validateStandardSchema(output, sample) }),
+  });
+  const rawRegistered = Object.freeze({
+    profile: rawProfile,
+    observation,
+    mapIdentity,
+    startIdentity,
+    sampleWatchIdentity,
+  });
 
   queries.set(definition, registered);
+  rawQueries.set(definition, rawRegistered);
 }
 
 /** Look up the exact full-profile registration without acquiring a resource. @internal */
 export function nativeQueryRegistration(definition: object): RegisteredNativeQuery | undefined {
   return queries.get(definition);
+}
+
+/** Look up the same exact provider with its raw, untransformed observation profile. @internal */
+export function nativeRawQueryRegistration(definition: object): RegisteredNativeQuery | undefined {
+  return rawQueries.get(definition);
 }
 
 function object(value: unknown): value is object {

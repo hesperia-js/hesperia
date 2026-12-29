@@ -65,7 +65,15 @@ function testOwner(path: string): Owners | undefined {
   )?.[1];
 
   if (root) return { roots: [root as OrdinaryRoot] };
-  if (path.startsWith("tests/package/")) return { roots: [], package: true };
+
+  if (
+    path.startsWith("tests/package/") ||
+    path === "tests/native/channel-native.mts" ||
+    path === "tests/native/channel.native.integration.test.ts"
+  ) {
+    return { roots: [], package: true };
+  }
+
   if (path.startsWith("tests/browser/")) return { roots: [], browser: true };
   if (path.startsWith("editors/vscode/tests/")) return { roots: [], vscode: true };
   if (path.startsWith("golden/")) return { roots: [], golden: true };

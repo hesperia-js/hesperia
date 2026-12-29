@@ -11,17 +11,20 @@ The Elysia integration connects four parts of an application:
 
 The server module is analyzed for types. Hesperia does not execute it in the browser or import its runtime values into the client bundle. At runtime, `treaty<App>(url)` is an Eden proxy configured with a URL; the generic `App` parameter supplies types, while the URL supplies the request destination.
 
-The integration is part of Hesperia's alpha release channel. Use matching Hesperia alpha packages, Eden 1.4.10, and Aeolia 1.0.0-alpha.2.
+Use matching Hesperia alpha packages with Aeolia `1.0.0-alpha.2`. This adapter requires Elysia and Eden `2.0.0-rc.1`. Applications on Elysia 1 need to upgrade both packages before using this version.
 
 ## Select the server App
 
-Configure the Elysia plugin in `hesperia.config.ts`. `serverModule` is resolved from the project root, and `appExport` names the Elysia App value to inspect.
+The Elysia starter serves a static browser build. Configure its plugin and production target in `hesperia.config.ts`. `serverModule` is resolved from the project root, and `appExport` names the Elysia App value to inspect.
 
 ```ts
 import { elysia } from "@hesperia/elysia";
 import { defineConfig } from "@hesperia/tooling";
 
 export default defineConfig({
+  mountURL: "/",
+  developmentRuntime: "bun",
+  target: { version: 1, runtime: "browser", profile: "static" },
   plugins: [
     elysia({
       serverModule: "./src/server.ts",
@@ -45,15 +48,13 @@ let nextNoteId = 1;
 export const app = new Elysia()
   .onRequest(({ request }) => handleHesperiaRequest(request))
   .get("/api/notes", () => notes)
-  .post(
-    "/api/notes",
-    ({ body }) => {
-      const note = { id: nextNoteId++, text: body.text };
-      notes.push(note);
-      return note;
-    },
-    { body: t.Object({ text: t.String({ minLength: 1 }) }) },
-  );
+  .post("/api/notes", { body: t.Object({ text: t.String({ minLength: 1 }) }) }, ({ body }) => {
+    const note = { id: nextNoteId++, text: body.text };
+
+    notes.push(note);
+
+    return note;
+  });
 
 export type App = typeof app;
 
@@ -69,7 +70,24 @@ export const effects = [
 
 The Elysia starter generates `src/server-internals.ts`, including `handleHesperiaRequest`, and initializes its host from `src/server-entry.ts`. The import above refers to that generated support module. A hand-written server needs its own initialized Hesperia host and request handler; see [application hosting](https://github.com/hesperia-js/hesperia/blob/main/packages/tooling/docs/project-configuration.md#application-mount-and-generated-assets).
 
-The `onRequest` hook lets the server pass Hesperia-owned document and asset requests to its host. It can also widen Eden's checked route result: the response type may include `Response` or `undefined` in addition to the route's returned data. The client code must handle those cases.
+The `onRequest` hook sends document and asset requests to the Hesperia host. With Elysia and Eden `2.0.0-rc.1`, the notes routes keep their declared data types. Eden exposes the Fetch `Response` separately in the Treaty result’s `response` field. The `withAeolia` adapter returns `data` on success and propagates the Treaty error on failure.
+
+## Native Bun/Elysia hosting
+
+For a target-bound native SSR build, load the completed `bun/elysia` capture with
+`readTargetedBuild` and `createTargetedHost`, then call
+`createElysiaBunHost(resource, app)` from `@hesperia/hosting/elysia/bun` before
+`app.listen()`. The native integration uses the actual Elysia server, original
+Request, projected Host response and final framework response. It supports the
+selected complete and progressive SSR hydration plans on Bun 1.4.4 with Elysia
+2.0.0-rc.1. The [native framework guide](https://github.com/hesperia-js/hesperia/blob/main/packages/hosting/docs/native-framework-adapters.md)
+shows setup and shutdown ownership.
+
+The starter example above mounts its captured browser build through a Fetch
+handler. Native SSR uses the adapter's request-use and module-retirement join.
+Eden and Aeolia forward a client task's cancellation signal to its HTTP request;
+server producer, body and module retirement remain owned by the native Hosting
+resource. Await the native integration's close operation to join that cleanup.
 
 ## Create the browser client
 
@@ -94,9 +112,8 @@ Access routes through Eden's path builder. For `/api/notes`, the Treaty path is 
 ```tsx
 import { api } from "../client.ts";
 
-function formatNotes(value: { id: number; text: string }[] | Response | undefined) {
+function formatNotes(value: { id: number; text: string }[] | undefined) {
   if (value === undefined) return "Loading notes…";
-  if (value instanceof Response) return "The host handled this request.";
   return value.map((note) => `${note.id}: ${note.text}`).join("\n");
 }
 
@@ -154,7 +171,7 @@ await save.run(
 );
 ```
 
-The query result can be `undefined` while it is pending and can be a `Response` when the host handles the request. A mutation result can also be a `Response`. Narrow these values before reading route-specific fields. For the notes route, the data branches are an array of `{ id, text }` records and a single `{ id, text }` record respectively.
+For the notes example, `notes.value()` can be `undefined` while the query is pending. A successful GET returns an array of `{ id, text }` records. The POST task resolves to the single note it created.
 
 ## Query options
 

@@ -1,0 +1,47 @@
+{
+  "name": "@hesperia/hosting-cloudflare",
+  "version": "1.0.0-alpha.3",
+  "license": "MPL-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hesperia-js/hesperia.git",
+    "directory": "packages/hosting-cloudflare"
+  },
+  "files": [
+    "dist"
+  ],
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": {
+        "workerd": "./dist/index.d.ts",
+        "default": null
+      },
+      "development": {
+        "workerd": "./dist/development/index.js",
+        "default": null
+      },
+      "workerd": "./dist/index.js",
+      "default": null
+    },
+    "./worker": {
+      "types": {
+        "workerd": "./dist/worker-entry.d.ts",
+        "default": null
+      },
+      "development": {
+        "workerd": "./dist/development/worker-entry.js",
+        "default": null
+      },
+      "workerd": "./dist/worker-entry.js",
+      "default": null
+    }
+  },
+  "scripts": {
+    "build": "bunx --bun --no-install tsc -p tsconfig.build.json"
+  },
+  "dependencies": {
+    "@hesperia/hosting": "workspace:*",
+    "hesperia": "workspace:*"
+  }
+}

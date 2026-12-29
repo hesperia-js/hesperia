@@ -12,6 +12,13 @@ import {
   sep,
   win32,
 } from "node:path";
+import { pathToFileURL } from "node:url";
+import {
+  decodedMappings,
+  encodedMappings,
+  TraceMap,
+  type SourceMapSegment,
+} from "@jridgewell/trace-mapping";
 import { plugin } from "bun";
 import { coverageSourceFiles } from "./coverage-inventory.ts";
 
@@ -220,6 +227,7 @@ export interface SeededCoverageSources {
   readonly coverage: Record<string, CoverageFile>;
   readonly ownerFiles: readonly CoverageOwnerFile[];
   readonly population: CoveragePopulation;
+  readonly cookedSourceMaps?: ReadonlyMap<string, SourceMapData>;
 }
 
 export interface CoverageMap {
@@ -491,23 +499,32 @@ function typecheckCoverageBootstrap(
   source: string,
   relativePath: string,
   expectedPath: string,
+  expanded: boolean,
 ): { readonly source: string; readonly bootstrapHash: string } {
   const prefix = /^(?:#![^\r\n]*\r?\n)?/u.exec(source)?.[0] ?? "";
-  const declaration = /^function (cov_[\w$]+)\(\)\{/u.exec(source.slice(prefix.length));
+  const declaration = (
+    expanded ? /^function (cov_[\w$]+)\(\) \{/u : /^function (cov_[\w$]+)\(\)\{/u
+  ).exec(source.slice(prefix.length));
 
   if (!declaration) {
     throw new Error(`Istanbul emitted no recognizable coverage bootstrap for ${relativePath}`);
   }
 
   const coverageFunction = declaration[1]!;
-  const functionDeclaration = `function ${coverageFunction}(){`;
-  const actualCoverageBlock = "var actualCoverage=coverage[path];{";
+  const functionDeclaration = declaration[0];
+  const actualCoverageBlock = expanded
+    ? "  var actualCoverage = coverage[path];\n  {"
+    : "var actualCoverage=coverage[path];{";
   const blockIndex = source.indexOf(actualCoverageBlock, prefix.length);
   const blockStart = blockIndex + actualCoverageBlock.length;
   const suppressionStart = source.indexOf("// @ts-ignore", blockStart);
-  const assignment = `${coverageFunction}=function(){return actualCoverage;};`;
+  const assignment = expanded
+    ? `${coverageFunction} = function () {\n      return actualCoverage;\n    };`
+    : `${coverageFunction}=function(){return actualCoverage;};`;
   const assignmentStart = source.indexOf(assignment, suppressionStart + "// @ts-ignore".length);
-  const bootstrapTail = `return actualCoverage;}${coverageFunction}();`;
+  const bootstrapTail = expanded
+    ? `return actualCoverage;\n}\n${coverageFunction}();`
+    : `return actualCoverage;}${coverageFunction}();`;
   const tailStart = source.indexOf(bootstrapTail, assignmentStart + assignment.length);
   const bootstrapEnd = tailStart + bootstrapTail.length;
   const extraBlock = source.indexOf(actualCoverageBlock, blockIndex + actualCoverageBlock.length);
@@ -536,6 +553,23 @@ function typecheckCoverageBootstrap(
   }
 
   const bootstrapHeader = source.slice(prefix.length, blockIndex);
+
+  if (expanded) {
+    const global = "\n  var global = globalThis;\n";
+    const globalIndex = bootstrapHeader.indexOf(global);
+
+    if (
+      globalIndex < 0 ||
+      bootstrapHeader.lastIndexOf(global) !== globalIndex ||
+      beforeSuppression !== "\n    " ||
+      afterSuppression !== "\n    " ||
+      source.slice(assignmentStart + assignment.length, tailStart) !== "\n  }\n  " ||
+      source[bootstrapEnd] !== "\n"
+    ) {
+      throw new Error(`Istanbul emitted an unexpected expanded bootstrap for ${relativePath}`);
+    }
+  }
+
   const pathDeclarations = [
     ...bootstrapHeader.matchAll(/\bvar\s+path\s*=\s*("(?:\\.|[^"\\])*")\s*;/gu),
   ];
@@ -578,8 +612,11 @@ function typecheckCoverageBootstrap(
     throw new Error(`Istanbul coverage bootstrap changed unexpectedly for ${relativePath}`);
   }
 
-  const typedDeclaration = `var ${coverageFunction}=  ()=>{`;
-  const typedTail = `return actualCoverage};${coverageFunction}();`;
+  const typedDeclaration = expanded
+    ? `var ${coverageFunction}= () => {`
+    : `var ${coverageFunction}=  ()=>{`;
+  // In expanded output the newline before the standalone invocation terminates the initializer.
+  const typedTail = expanded ? bootstrapTail : `return actualCoverage};${coverageFunction}();`;
 
   if (
     typedDeclaration.length !== functionDeclaration.length ||
@@ -644,9 +681,80 @@ function normalizeInstrumentedSourceMap(
   };
 }
 
+function mapCookedCoverageSource(
+  sourcePath: string,
+  sourceMap: SourceMapData,
+  textBeforeInsertion: string,
+  insertionLength: number,
+): SourceMapData {
+  const prefixLines = textBeforeInsertion.split(/\r\n|[\r\n\u2028\u2029]/u);
+  const line = prefixLines.length - 1;
+  const column = prefixLines[line]!.length;
+  const map = {
+    ...sourceMap,
+    version: 3 as const,
+    file: basename(sourcePath),
+    sources: [pathToFileURL(sourcePath).href],
+    names: [...(sourceMap.names ?? [])],
+  };
+  const mappings = [...decodedMappings(new TraceMap(map))];
+  const segments = mappings[line];
+
+  if (segments?.length) {
+    const preceding: SourceMapSegment[] = [];
+    const following: SourceMapSegment[] = [];
+
+    for (const segment of segments) {
+      const copy: SourceMapSegment = [...segment];
+
+      if (copy[0] < column) preceding.push(copy);
+      else {
+        copy[0] += insertionLength;
+
+        following.push(copy);
+      }
+    }
+
+    const previous = preceding.at(-1);
+    const resumeColumn = column + insertionLength;
+
+    // Restore the mapping active at the original column after the unmapped insertion.
+    if (previous && previous.length > 1 && following[0]?.[0] !== resumeColumn) {
+      const resumed: SourceMapSegment = [...previous];
+
+      resumed[0] = resumeColumn;
+
+      following.unshift(resumed);
+    }
+
+    mappings[line] = [...preceding, [column], ...following];
+  }
+
+  return { ...map, mappings: encodedMappings(new TraceMap({ ...map, mappings })) };
+}
+
+const expandedCoverageMinimumBytes = 128 * 1024;
+const compactCoverageProfileSources = new Set([
+  "packages/hesperia/src/client.ts",
+  "packages/hesperia/src/runtime/application.ts",
+  "packages/hesperia/src/runtime/dom.ts",
+  "packages/hesperia/src/runtime/owner.ts",
+]);
+
+function usesExpandedCoverageLayout(sourceKey: string, authoredSource: string): boolean {
+  if (sourceKey === "packages/tooling/src/project.ts") return true;
+
+  return (
+    /^packages\/(?:compiler|hosting|hesperia)\/src\//u.test(sourceKey) &&
+    !compactCoverageProfileSources.has(sourceKey) &&
+    Buffer.byteLength(authoredSource, "utf8") >= expandedCoverageMinimumBytes
+  );
+}
+
 export async function prepareCoverageSource(
   source: string,
   repoPath: string,
+  captureCookedSourceMap?: (map: SourceMapData) => void,
 ): Promise<PreparedCoverageSource> {
   const root = resolve(repoPath);
   const sourcePath = resolve(root, source);
@@ -662,7 +770,10 @@ export async function prepareCoverageSource(
     throw new Error(`Coverage source is outside the repository: ${sourcePath}`);
 
   const isTsx = sourcePath.toLowerCase().endsWith(".tsx");
+  // All loaders of this source share an Istanbul slot, so its form cannot depend on the graph.
+  const expanded = usesExpandedCoverageLayout(sourceKeyValue, authoredSource);
   const instrumenter = createInstrumenter({
+    ...(expanded ? { compact: false } : {}),
     coverageVariable,
     coverageGlobalScope: "globalThis",
     coverageGlobalScopeFunc: false,
@@ -697,17 +808,38 @@ export async function prepareCoverageSource(
     if (!rawSourceMap) throw new Error(`Istanbul emitted no source map for ${relativePath}`);
 
     sourceMap = normalizeInstrumentedSourceMap(rawSourceMap, sourcePath, root, authoredSource);
-    const bootstrap = typecheckCoverageBootstrap(instrumentedSource, relativePath, sourcePath);
+    const bootstrap = typecheckCoverageBootstrap(
+      instrumentedSource,
+      relativePath,
+      sourcePath,
+      expanded,
+    );
 
     instrumentedSource = bootstrap.source;
     bootstrapHash = bootstrap.bootstrapHash;
+    const globalInitializer = expanded ? "var global = globalThis" : "var global=globalThis";
+    const globalAnnotation = " as any";
     const typedBootstrap = instrumentedSource.replace(
-      "var global=globalThis;",
-      "var global=globalThis as any;",
+      `${globalInitializer};`,
+      `${globalInitializer}${globalAnnotation};`,
     );
 
     if (typedBootstrap === instrumentedSource) {
       throw new Error(`Istanbul generated no typed coverage bootstrap for ${relativePath}`);
+    }
+
+    if (captureCookedSourceMap) {
+      const annotationOffset =
+        instrumentedSource.indexOf(`${globalInitializer};`) + globalInitializer.length;
+
+      captureCookedSourceMap(
+        mapCookedCoverageSource(
+          sourcePath,
+          sourceMap,
+          instrumentedSource.slice(0, annotationOffset),
+          globalAnnotation.length,
+        ),
+      );
     }
 
     instrumentedSource = typedBootstrap;
@@ -843,9 +975,11 @@ function mergeCoverageFragment(
 export async function seedCoverageSources(
   sources: readonly string[],
   repoPath: string,
+  cookedSourceMapPaths?: ReadonlySet<string>,
 ): Promise<SeededCoverageSources> {
   const prepared: PreparedCoverageSource[] = [];
   const errors: unknown[] = [];
+  const cookedSourceMaps = new Map<string, SourceMapData>();
   let nextIndex = 0;
 
   const prepareNext = async () => {
@@ -855,7 +989,17 @@ export async function seedCoverageSources(
       if (index >= sources.length) return;
 
       try {
-        prepared[index] = await prepareCoverageSource(sources[index]!, repoPath);
+        const source = sources[index]!;
+
+        prepared[index] = await prepareCoverageSource(
+          source,
+          repoPath,
+          cookedSourceMapPaths?.has(source)
+            ? (map) => {
+                cookedSourceMaps.set(source, map);
+              }
+            : undefined,
+        );
       } catch (error) {
         errors[index] = error;
       }
@@ -898,7 +1042,13 @@ export async function seedCoverageSources(
     files: populationFiles,
   };
 
-  return { prepared, coverage, ownerFiles: prepared.map((item) => item.ownerFile), population };
+  return {
+    prepared,
+    coverage,
+    ownerFiles: prepared.map((item) => item.ownerFile),
+    population,
+    ...(cookedSourceMapPaths === undefined ? {} : { cookedSourceMaps }),
+  };
 }
 
 export function installCoverageInstrumentation(options: {
@@ -3067,19 +3217,14 @@ function safeSegment(value: string): string {
   return safe;
 }
 
-export function writeCoverageFragment(options: {
+interface CoverageFragmentLocation {
   readonly directory: string;
   readonly contextId: string;
   readonly pid: number;
   readonly threadId: number;
-  readonly repoPath: string;
-  readonly artifact: CoverageArtifact;
-  readonly sourcePopulation: CoveragePopulation;
-}): string {
-  const { closeSync, mkdirSync, openSync, renameSync, writeFileSync } =
-    require("node:fs") as typeof import("node:fs");
-  const { randomUUID } = require("node:crypto") as typeof import("node:crypto");
+}
 
+function validateFragmentIdentity(options: CoverageFragmentLocation): void {
   if (!Number.isSafeInteger(options.pid) || options.pid < 0) {
     throw new Error("Coverage fragment process identity is invalid");
   }
@@ -3087,6 +3232,50 @@ export function writeCoverageFragment(options: {
   if (!Number.isSafeInteger(options.threadId) || options.threadId < 0) {
     throw new Error("Coverage fragment thread identity is invalid");
   }
+}
+
+function publishCoverageFragment(
+  options: CoverageFragmentLocation,
+  artifact: CoverageArtifact,
+): string {
+  const { closeSync, mkdirSync, openSync, renameSync, writeFileSync } =
+    require("node:fs") as typeof import("node:fs");
+  const { randomUUID } = require("node:crypto") as typeof import("node:crypto");
+
+  const directory = resolve(options.directory);
+
+  mkdirSync(directory, { recursive: true });
+
+  const filename = `${safeSegment(artifact.runId)}-${safeSegment(artifact.ownerId)}-${safeSegment(options.contextId)}-${options.pid}-${options.threadId}-${randomUUID()}.json`;
+  const destination = resolve(directory, filename);
+  const temporary = `${destination}.${randomUUID()}.tmp`;
+  const descriptor = openSync(temporary, "wx");
+
+  try {
+    writeFileSync(descriptor, JSON.stringify(artifact));
+
+    closeSync(descriptor);
+
+    renameSync(temporary, destination);
+  } catch (error) {
+    try {
+      closeSync(descriptor);
+    } catch {}
+
+    throw error;
+  }
+
+  return destination;
+}
+
+export function writeCoverageFragment(
+  options: CoverageFragmentLocation & {
+    readonly repoPath: string;
+    readonly artifact: CoverageArtifact;
+    readonly sourcePopulation: CoveragePopulation;
+  },
+): string {
+  validateFragmentIdentity(options);
 
   validatePopulation(options.sourcePopulation);
 
@@ -3101,30 +3290,35 @@ export function writeCoverageFragment(options: {
 
   validateArtifactPopulation(options.artifact, records, options.sourcePopulation, expected);
 
-  const directory = resolve(options.directory);
+  return publishCoverageFragment(options, options.artifact);
+}
 
-  mkdirSync(directory, { recursive: true });
+export function createAndWriteWorkerCoverageSeed(
+  options: CoverageFragmentLocation & {
+    readonly repoPath: string;
+    readonly runId: string;
+    readonly ownerId: string;
+    readonly sourcePopulation: CoveragePopulation;
+    readonly coverage: Record<string, CoverageFile>;
+  },
+): string {
+  const { directory, contextId, pid, threadId } = options;
+  const { repoPath, runId, ownerId, sourcePopulation, coverage } = options;
+  const location = { directory, contextId, pid, threadId };
+  const artifact = createCoverageArtifact({
+    repoPath,
+    kind: "seed",
+    runId,
+    ownerId,
+    populationFingerprint: sourcePopulation.fingerprint,
+    sourcePopulation,
+    coverage,
+  });
 
-  const filename = `${safeSegment(options.artifact.runId)}-${safeSegment(options.artifact.ownerId)}-${safeSegment(options.contextId)}-${options.pid}-${options.threadId}-${randomUUID()}.json`;
-  const destination = resolve(directory, filename);
-  const temporary = `${destination}.${randomUUID()}.tmp`;
-  const descriptor = openSync(temporary, "wx");
+  // The just-created seed passed the live record and population checks in this call.
+  validateFragmentIdentity(location);
 
-  try {
-    writeFileSync(descriptor, JSON.stringify(options.artifact));
-
-    closeSync(descriptor);
-
-    renameSync(temporary, destination);
-  } catch (error) {
-    try {
-      closeSync(descriptor);
-    } catch {}
-
-    throw error;
-  }
-
-  return destination;
+  return publishCoverageFragment(location, artifact);
 }
 
 export function writeLcovReport(

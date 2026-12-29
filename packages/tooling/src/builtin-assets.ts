@@ -70,8 +70,9 @@ const svgPresentationAttributes = new Set([
 ]);
 
 export interface BuiltinMarkupMetadata {
-  readonly svgFacts?: SvgAdvisoryFacts;
   readonly ownerId: string;
+  /** @internal Source-derived facts from the already admitted SVG document. */
+  readonly svgFacts?: SvgAdvisoryFacts;
   readonly resources: readonly string[];
   readonly styles: readonly {
     readonly id: string;

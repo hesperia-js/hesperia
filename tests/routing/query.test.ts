@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
-import { readonlyQueryParams } from "../../packages/hesperia/src/routing/query.ts";
+import {
+  createQueryParams,
+  readonlyQueryParams,
+} from "../../packages/hesperia/src/routing/query.ts";
 
 test("readonly query snapshots retain URL encoding, repeated entries, and destructurable read methods", () => {
   const query = readonlyQueryParams("name=Ana+Mar%C3%ADa&tag=one&tag=two&empty=");
@@ -44,4 +47,25 @@ test("readonly query snapshots retain URL encoding, repeated entries, and destru
     expect(() => Reflect.get(query, method)("tag", "bad")).toThrow("read-only");
 
   expect(getAll("tag")).toStrictEqual(["one", "two"]);
+});
+
+test("requestless static query access fails while live query readers keep native updates", () => {
+  const staticQuery = createQueryParams(undefined, new AbortController().signal);
+
+  expect(() => staticQuery.read()).toThrow(
+    "A live query is not available during static generation",
+  );
+  expect(() => staticQuery.update("mode=static")).toThrow(
+    "A live query is not available during static generation",
+  );
+
+  const liveQuery = createQueryParams("", new AbortController().signal);
+  const read = liveQuery.read;
+
+  expect(read().size).toBe(0);
+
+  liveQuery.update("tag=one&tag=two");
+
+  expect(liveQuery.read).toBe(read);
+  expect(read().getAll("tag")).toStrictEqual(["one", "two"]);
 });

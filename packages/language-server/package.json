@@ -19,12 +19,17 @@
   "imports": {
     "#hesperia-cli-main": {
       "types": "./dist/cli-main.d.ts",
+      "development": "./dist/development/cli-main.js",
       "default": "./dist/cli-main.js"
     }
   },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
+      "development": {
+        "import": "./dist/development/index.js",
+        "default": "./dist/development/index.js"
+      },
       "import": "./dist/index.js",
       "default": "./dist/index.js"
     },

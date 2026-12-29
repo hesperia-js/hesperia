@@ -109,7 +109,7 @@ export function Probe() {
 
   const save = api.save.post();
 
-  const search = api.custom["M-SEARCH"]();
+  const search = api.custom["m-search"]();
 
   const emptyMutation = api["empty-mutation"].post();
 

@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { writeSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { threadId } from "node:worker_threads";
-import { readTargetedBuild } from "../../packages/hosting/src/index.ts";
 import { prepareBuild, ProjectError, writeBuild } from "../../packages/tooling/src/project.ts";
 import { previewProject } from "../../packages/tooling/src/server.ts";
 import {
@@ -24,6 +24,36 @@ import {
 const browserDriver = join(import.meta.dir, "fixtures/drivers/routing-public-flows-browser.mjs");
 
 test("generated public routing flows preserve ownership, shared freshness, guard boundaries and whole-document reload", async () => {
+  const observeRouting =
+    process.env.GITHUB_ACTIONS === "true" &&
+    process.env.HESPERIA_COVERAGE_BROWSER_PAGE_TEMPLATE !== undefined;
+
+  function reportRoutingPhase(
+    phase:
+      | "setup-start"
+      | "build-start"
+      | "build-verified"
+      | "build-written"
+      | "preview-start"
+      | "preview-ready"
+      | "driver-spawned"
+      | "driver-settled"
+      | "driver-verified"
+      | "coverage-written"
+      | "cleanup-start"
+      | "cleanup-done",
+  ): void {
+    if (!observeRouting) return;
+
+    try {
+      writeSync(2, "HESPERIA_ROUTING_PUBLIC_FLOWS_V1 " + phase + "\n");
+    } catch {
+      // Loss of the diagnostic stream does not change the routing result.
+    }
+  }
+
+  reportRoutingPhase("setup-start");
+
   const parent = resolve(import.meta.dir, "../../.hesperia");
 
   await mkdir(parent, { recursive: true });
@@ -202,6 +232,8 @@ export default route({
     let build: Awaited<ReturnType<typeof prepareBuild>>;
     let capturedBuilds: readonly WorkerCoverageBuildRecord[] = [];
 
+    reportRoutingPhase("build-start");
+
     try {
       if (browserPageCoverage) {
         const instrumentedBuild = await withCoverageWorkerBuild({
@@ -220,13 +252,19 @@ export default route({
         build = await prepareBuild(root);
       }
 
-      const output = await writeBuild(root, build);
-      const capture = await readTargetedBuild(output);
-
-      if (capture.control.kind !== "browser")
+      if (
+        build.buildKind !== "production-browser-v1" &&
+        build.buildKind !== "production-browser-v2"
+      )
         throw new Error("The public routing journey requires a production browser build");
 
-      expect(capture.control.productionTarget.declaration).toStrictEqual(target);
+      expect(build.control.productionTarget.declaration).toStrictEqual(target);
+
+      reportRoutingPhase("build-verified");
+
+      await writeBuild(root, build);
+
+      reportRoutingPhase("build-written");
     } catch (error) {
       if (error instanceof ProjectError)
         throw new Error(JSON.stringify(error.diagnostics, null, 2), { cause: error });
@@ -244,7 +282,11 @@ export default route({
 
     expect(javascript.join("\n")).not.toContain("SERVER_REDIRECT_LOAD");
 
+    reportRoutingPhase("preview-start");
+
     server = await previewProject(root, 0);
+
+    reportRoutingPhase("preview-ready");
 
     const browserCoverageScriptConfig = browserPageCoverage
       ? {
@@ -287,6 +329,8 @@ export default route({
 
     const captureDriverPid = child.pid;
 
+    reportRoutingPhase("driver-spawned");
+
     if (browserPageCoverage && (!Number.isSafeInteger(captureDriverPid) || captureDriverPid <= 0)) {
       throw new Error("Generated browser driver has no positive process identity");
     }
@@ -297,6 +341,8 @@ export default route({
       new Response(child.stderr).text(),
     ]);
 
+    reportRoutingPhase("driver-settled");
+
     if (status !== 0) throw new Error(`Generated public routing flow failed\n${output}\n${errors}`);
 
     expect(output.trim().split(/\r?\n/u)).toStrictEqual([
@@ -304,6 +350,8 @@ export default route({
       "firefox public routing flows and authored and browser API reload verified",
       "webkit public routing flows and authored and browser API reload verified",
     ]);
+
+    reportRoutingPhase("driver-verified");
 
     if (browserPageCoverage) {
       const receiptPath = join(root, "routing-public-flows.browser-coverage.json");
@@ -539,10 +587,16 @@ export default route({
           fragments: fragmentReferences,
         }),
       );
+
+      reportRoutingPhase("coverage-written");
     }
   } finally {
+    reportRoutingPhase("cleanup-start");
+
     await server?.close();
 
     await rm(root, { recursive: true, force: true });
+
+    reportRoutingPhase("cleanup-done");
   }
 }, 90_000);

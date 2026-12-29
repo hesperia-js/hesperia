@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
+import { existsSync, writeSync } from "node:fs";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -23,7 +23,7 @@ import type {
 import {
   buildInProjectProcess,
   editorInProjectProcess,
-} from "../../packages/tooling/src/project-worker-client.ts";
+} from "../../packages/tooling/dist/project-worker-client.js";
 import { writeBrowserStaticPage } from "./browser-static-fixture.ts";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
 
@@ -143,8 +143,6 @@ test("configured Elysia App raw analysis compiles and consumes associated route 
 
   await mkdir(join(root, "src"), { recursive: true });
 
-  await writeBrowserStaticPage(root);
-
   const serverFilename = join(root, "src/server.ts");
 
   const serverEntryFilename = join(root, "src/server-entry.ts");
@@ -202,6 +200,18 @@ throw new Error(${JSON.stringify(serverExecutionSentinel)});
       new URL("./fixtures/applications/elysia-analysis/app.tsx", import.meta.url),
       "utf8",
     ),
+  );
+
+  await mkdir(join(root, "src/routes"), { recursive: true });
+
+  await writeFile(
+    join(root, "src/routes/+page.tsx"),
+    "export default function Page() { return <main>Configured Elysia routes</main>; }",
+  );
+
+  await writeFile(
+    join(root, "src/routes/+route.ts"),
+    'import { route } from "hesperia/routing"; export default route({ render: { clientRender: "required", ssr: "forbidden", stream: "forbidden", ssg: "forbidden", hydration: "forbidden" } });',
   );
 
   const pluginFilename = join(import.meta.dir, "../../packages/elysia/src/project-plugin.ts");
@@ -359,7 +369,33 @@ export const app = new Elysia()
   }
 });
 
-async function configuredElysiaEffectsFixture() {
+test("configured Elysia effects preserve selector identity and publish only selected browser captures", async () => {
+  const testStarted = performance.now();
+  const startPhase = (phase: string): (() => void) => {
+    const started = performance.now();
+    const report = (event: "start" | "settled"): void => {
+      const now = performance.now();
+
+      try {
+        writeSync(
+          2,
+          `Configured Elysia effects progress ${JSON.stringify({
+            phase,
+            event,
+            elapsedMs: Math.round(now - testStarted),
+            phaseMs: Math.round(now - started),
+          })}\n`,
+        );
+      } catch {
+        // Progress output must preserve the test and worker outcomes.
+      }
+    };
+
+    report("start");
+
+    return () => report("settled");
+  };
+  const finishSetup = startPhase("setup");
   const root = await mkdtemp(join(tmpdir(), "hesperia-configured-elysia-effects-"));
 
   roots.push(root);
@@ -367,8 +403,6 @@ async function configuredElysiaEffectsFixture() {
   await linkFrameworkPackages(root, { elysia: true, eden: true, elysiaAdapter: true });
 
   await mkdir(join(root, "src"), { recursive: true });
-
-  await writeBrowserStaticPage(root);
 
   const serverFilename = join(root, "src/server.ts");
 
@@ -477,7 +511,33 @@ export default function AppShell() {
 `,
   );
 
+  await mkdir(join(root, "src/routes"), { recursive: true });
+
+  await writeFile(
+    join(root, "src/routes/+page.tsx"),
+    "export default function Page() { return <main>Configured Elysia effects</main>; }",
+  );
+
+  await writeFile(
+    join(root, "src/routes/+route.ts"),
+    'import { route } from "hesperia/routing"; export default route({ render: { clientRender: "required", ssr: "forbidden", stream: "forbidden", ssg: "forbidden", hydration: "forbidden" } });',
+  );
+
   const runtime = globalThis as typeof globalThis & Record<string, unknown>;
+
+  const previousCapture = runtime[captureKey];
+
+  finishSetup();
+
+  const build = async (phase: string) => {
+    const finishBuild = startPhase(phase);
+
+    try {
+      return await buildInProjectProcess(root, false);
+    } finally {
+      finishBuild();
+    }
+  };
 
   const consume = async (
     build: Awaited<ReturnType<typeof buildInProjectProcess>>,
@@ -499,32 +559,29 @@ export default function AppShell() {
 
     expect(entry).toBeDefined();
 
-    const previousCapture = runtime[captureKey];
+    await import(pathToFileURL(entry!).href);
 
-    try {
-      await import(pathToFileURL(entry!).href);
-
-      return runtime[captureKey];
-    } finally {
-      if (previousCapture === undefined) delete runtime[captureKey];
-      else runtime[captureKey] = previousCapture;
-    }
+    return runtime[captureKey];
   };
 
-  const expectBuildError = async (message: string, filename?: string) => {
+  const expectBuildError = async (phase: string, message: string, filename?: string) => {
     let failure: unknown;
 
     try {
-      await buildInProjectProcess(root, false);
+      await build(phase);
     } catch (error) {
       failure = error;
     }
 
     expect(failure).toBeInstanceOf(Error);
 
+    const diagnostics = (failure as { readonly diagnostics?: readonly unknown[] }).diagnostics;
+
+    if (!Array.isArray(diagnostics)) throw failure;
+
     const messageExpectation = filename ? message : expect.stringContaining(message);
 
-    expect((failure as { readonly diagnostics?: readonly unknown[] }).diagnostics).toContainEqual(
+    expect(diagnostics).toContainEqual(
       expect.objectContaining({
         severity: "error",
         message: messageExpectation,
@@ -533,134 +590,83 @@ export default function AppShell() {
     );
   };
 
-  return {
-    clientEffectsFilename,
-    clientPrefix,
-    consume,
-    effect,
-    expectBuildError,
-    privateCapture,
-    privateServer,
-    root,
-    selectorHelperFilename,
-    serverFilename,
-    serverPrefix,
-    writeConfiguration,
-    writeServer,
-  };
-}
+  try {
+    await writeServer([effect("select"), effect("alias"), effect("select", "invalidate")]);
 
-test("configured Elysia server effects preserve selector identity and publish only selected browser captures", async () => {
-  const {
-    consume,
-    effect,
-    expectBuildError,
-    privateCapture,
-    privateServer,
-    root,
-    selectorHelperFilename,
-    serverPrefix,
-    writeConfiguration,
-    writeServer,
-  } = await configuredElysiaEffectsFixture();
+    await writeConfiguration();
 
-  await writeServer([effect("select"), effect("alias"), effect("select", "invalidate")]);
+    const serverBuild = await build("build-server-effects");
+    const finishServerConsumption = startPhase("consume-server-effects");
 
-  await writeConfiguration();
+    expect(await consume(serverBuild, "server")).toStrictEqual({
+      values: [
+        { on: "revalidate", value: { params: { id: `${serverPrefix}42` } } },
+        { on: "invalidate", value: { params: { id: `${serverPrefix}42` } } },
+      ],
+      sameSelector: true,
+    });
+    finishServerConsumption();
 
-  const serverBuild = await buildInProjectProcess(root, false);
+    const finishServerScan = startPhase("scan-server-artifacts-and-maps");
+    const files = new Map<string, string>();
 
-  expect(await consume(serverBuild, "server")).toStrictEqual({
-    values: [
-      { on: "revalidate", value: { params: { id: `${serverPrefix}42` } } },
-      { on: "invalidate", value: { params: { id: `${serverPrefix}42` } } },
-    ],
-    sameSelector: true,
-  });
+    for (const [filename, blob] of serverBuild.files)
+      if (filename.endsWith(".js") || filename.endsWith(".js.map"))
+        files.set(filename, await blob.text());
 
-  const files = new Map<string, string>();
+    const published = [...files.values()].join("\n");
 
-  for (const [filename, blob] of serverBuild.files)
-    if (filename.endsWith(".js") || filename.endsWith(".js.map"))
-      files.set(filename, await blob.text());
+    expect(published).not.toContain(privateCapture);
 
-  const published = [...files.values()].join("\n");
+    expect(published).not.toContain(privateServer);
 
-  expect(published).not.toContain(privateCapture);
+    expect(published).not.toContain("R16_EFFECT_SERVER_MUST_NOT_EXECUTE");
 
-  expect(published).not.toContain(privateServer);
+    const mappedSelectors: { source: string; line: number | null }[] = [];
 
-  expect(published).not.toContain("R16_EFFECT_SERVER_MUST_NOT_EXECUTE");
+    for (const [filename, code] of files) {
+      if (!filename.endsWith(".js")) continue;
 
-  const mappedSelectors: { source: string; line: number | null }[] = [];
+      const mapText = files.get(`${filename}.map`);
 
-  for (const [filename, code] of files) {
-    if (!filename.endsWith(".js")) continue;
+      if (!mapText) continue;
 
-    const mapText = files.get(`${filename}.map`);
+      const map = JSON.parse(mapText) as SourceMapInput & {
+        readonly sources?: readonly string[];
+        readonly sourcesContent?: readonly (string | null)[];
+      };
 
-    if (!mapText) continue;
+      for (const [index, source] of (map.sources ?? []).entries())
+        if (source.replaceAll("\\", "/").endsWith("/src/selectors.ts"))
+          expect(map.sourcesContent?.[index] ?? null).toBeNull();
 
-    const map = JSON.parse(mapText) as SourceMapInput & {
-      readonly sources?: readonly string[];
-      readonly sourcesContent?: readonly (string | null)[];
-    };
+      for (const match of code.matchAll(/\.params\.id\b/gu)) {
+        const preceding = code.slice(0, match.index);
 
-    for (const [index, source] of (map.sources ?? []).entries())
-      if (source.replaceAll("\\", "/").endsWith("/src/selectors.ts"))
-        expect(map.sourcesContent?.[index] ?? null).toBeNull();
+        const lines = preceding.split("\n");
 
-    for (const match of code.matchAll(/\.params\.id\b/gu)) {
-      const preceding = code.slice(0, match.index);
+        const position = originalPositionFor(new TraceMap(map), {
+          line: lines.length,
+          column: lines[lines.length - 1]!.length,
+        });
 
-      const lines = preceding.split("\n");
-
-      const position = originalPositionFor(new TraceMap(map), {
-        line: lines.length,
-        column: lines[lines.length - 1]!.length,
-      });
-
-      if (position.source?.replaceAll("\\", "/").endsWith("/src/selectors.ts"))
-        mappedSelectors.push({ source: position.source, line: position.line });
+        if (position.source?.replaceAll("\\", "/").endsWith("/src/selectors.ts"))
+          mappedSelectors.push({ source: position.source, line: position.line });
+      }
     }
-  }
 
-  expect(mappedSelectors).toContainEqual(expect.objectContaining({ line: 4 }));
+    expect(mappedSelectors).toContainEqual(expect.objectContaining({ line: 4 }));
+    finishServerScan();
 
-  await writeServer([effect("select"), effect("sameText")]);
+    await writeServer([effect("select"), effect("sameText")]);
 
-  await expectBuildError("Conflicting server effect selectors");
+    await expectBuildError("refuse-conflicting-selectors", "Conflicting server effect selectors");
 
-  await writeServer([effect("select")]);
+    await writeServer([effect("select")]);
 
-  await writeConfiguration(false, true);
-
-  await expectBuildError(
-    `Selected effect dependency ${selectorHelperFilename} was transformed before checking; publishing the captured source would not preserve the checked selector.`,
-    selectorHelperFilename,
-  );
-}, 90_000);
-
-test("configured Elysia client effects override server selectors and reject invalid browser captures", async () => {
-  const {
-    clientEffectsFilename,
-    clientPrefix,
-    consume,
-    effect,
-    expectBuildError,
-    privateCapture,
-    root,
-    serverFilename,
-    serverPrefix,
-    writeConfiguration,
-    writeServer,
-  } = await configuredElysiaEffectsFixture();
-
-  await writeServer([effect("select")]);
-
-  await writeFile(
-    clientEffectsFilename,
-    `
+    await writeFile(
+      clientEffectsFilename,
+      `
 import { defineEdenEffect } from "@hesperia/elysia/effects";
 import type { App } from "./server";
 const prefix = ${JSON.stringify(clientPrefix)};
@@ -668,49 +674,54 @@ const select = (input: { readonly params: { readonly id: string } }) =>
   ({ params: { id: prefix + input.params.id } });
 export const effects = [${effect("select")}];
 `,
-  );
+    );
 
-  await writeConfiguration(true);
+    await writeConfiguration(true);
 
-  const clientBuild = await buildInProjectProcess(root, false);
+    const clientBuild = await build("build-client-override");
 
-  expect(clientBuild.diagnostics).toContainEqual(
-    expect.objectContaining({
-      severity: "warning",
-      message: expect.stringContaining("client effect overrides"),
-    }),
-  );
+    expect(clientBuild.diagnostics).toContainEqual(
+      expect.objectContaining({
+        severity: "warning",
+        message: expect.stringContaining("client effect overrides"),
+      }),
+    );
 
-  const warnings: unknown[][] = [];
+    const warnings: unknown[][] = [];
 
-  const originalWarn = console.warn;
+    const originalWarn = console.warn;
 
-  console.warn = (...args: unknown[]) => {
-    warnings.push(args);
-  };
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args);
+    };
 
-  try {
-    expect(await consume(clientBuild, "client")).toStrictEqual({
-      values: [{ on: "revalidate", value: { params: { id: `${clientPrefix}42` } } }],
-      sameSelector: false,
-    });
-  } finally {
-    console.warn = originalWarn;
-  }
+    try {
+      const finishClientConsumption = startPhase("consume-client-override");
 
-  expect(warnings).toContainEqual([expect.stringContaining("client effect overrides")]);
+      expect(await consume(clientBuild, "client")).toStrictEqual({
+        values: [{ on: "revalidate", value: { params: { id: `${clientPrefix}42` } } }],
+        sameSelector: false,
+      });
+      finishClientConsumption();
+    } finally {
+      console.warn = originalWarn;
+    }
 
-  const clientPublished = (
-    await Promise.all([...clientBuild.files.values()].map((blob) => blob.text()))
-  ).join("\n");
+    expect(warnings).toContainEqual([expect.stringContaining("client effect overrides")]);
 
-  expect(clientPublished).not.toContain(serverPrefix);
+    const finishClientScan = startPhase("scan-client-artifacts");
+    const clientPublished = (
+      await Promise.all([...clientBuild.files.values()].map((blob) => blob.text()))
+    ).join("\n");
 
-  expect(clientPublished).not.toContain(privateCapture);
+    expect(clientPublished).not.toContain(serverPrefix);
 
-  await writeFile(
-    join(root, "hesperia.config.ts"),
-    `
+    expect(clientPublished).not.toContain(privateCapture);
+    finishClientScan();
+
+    await writeFile(
+      join(root, "hesperia.config.ts"),
+      `
 import { defineConfig } from "@hesperia/tooling";
 import { elysia } from "@hesperia/elysia";
 export default defineConfig({ target: { version: 1, runtime: "browser", profile: "static" }, plugins: [elysia({
@@ -718,27 +729,42 @@ export default defineConfig({ target: { version: 1, runtime: "browser", profile:
   clientEffectsModule: "./src/client-effects.ts",
 })] });
 `,
-  );
+    );
 
-  await expectBuildError(
-    "clientEffectsModule and clientEffectsExport must be configured together.",
-    serverFilename,
-  );
+    await expectBuildError(
+      "refuse-incomplete-client-pair",
+      "clientEffectsModule and clientEffectsExport must be configured together.",
+      serverFilename,
+    );
 
-  await writeConfiguration(true);
+    await writeConfiguration(true);
 
-  await writeFile(
-    clientEffectsFilename,
-    `
+    await writeFile(
+      clientEffectsFilename,
+      `
 import { defineEdenEffect } from "@hesperia/elysia/effects";
 import type { App } from "./server";
 const host = globalThis as unknown as { process: { env: { SECRET: string } } };
 const select = () => ({ params: { id: host.process.env.SECRET } });
 export const effects = [${effect("select")}];
 `,
-  );
+    );
 
-  await expectBuildError("host capability process");
+    await expectBuildError("refuse-host-capability", "host capability process");
+
+    await writeServer([effect("select")]);
+
+    await writeConfiguration(false, true);
+
+    await expectBuildError(
+      "refuse-transformed-dependency",
+      `Selected effect dependency ${selectorHelperFilename} was transformed before checking; publishing the captured source would not preserve the checked selector.`,
+      selectorHelperFilename,
+    );
+  } finally {
+    if (previousCapture === undefined) delete runtime[captureKey];
+    else runtime[captureKey] = previousCapture;
+  }
 }, 90_000);
 
 test("configured public Elysia analysis rejects reserved route segments and streaming success responses", async () => {
@@ -749,8 +775,6 @@ test("configured public Elysia analysis rejects reserved route segments and stre
   await linkFrameworkPackages(root, { elysia: true, eden: true, elysiaAdapter: true });
 
   await mkdir(join(root, "src"), { recursive: true });
-
-  await writeBrowserStaticPage(root);
 
   await writeFile(
     join(root, "src/server.ts"),
@@ -809,6 +833,18 @@ export default defineConfig({
   plugins: [elysia({ serverModule: "./src/server.ts", appExport: "app" })],
 });
 `,
+  );
+
+  await mkdir(join(root, "src/routes"), { recursive: true });
+
+  await writeFile(
+    join(root, "src/routes/+page.tsx"),
+    "export default function Page() { return <main>Configured unsupported routes</main>; }",
+  );
+
+  await writeFile(
+    join(root, "src/routes/+route.ts"),
+    'import { route } from "hesperia/routing"; export default route({ render: { clientRender: "required", ssr: "forbidden", stream: "forbidden", ssg: "forbidden", hydration: "forbidden" } });',
   );
 
   let buildError: unknown;
@@ -917,19 +953,24 @@ async function runPluginDependencyBuild(root: string, pluginConfiguration: strin
 
   await mkdir(join(root, "src"), { recursive: true });
 
-  await writeBrowserStaticPage(root);
+  await mkdir(join(root, "src/routes"), { recursive: true });
 
   await writeFile(
     join(root, "app.tsx"),
     "export default function App() { return <html><head></head><body>ok</body></html>; }",
   );
 
-  const hookLog = join(root, "plugin-hooks.txt");
-
-  const targetConfiguration = pluginConfiguration.replace(
-    "defineConfig({",
-    'defineConfig({ target: { version: 1, runtime: "browser", profile: "static" },',
+  await writeFile(
+    join(root, "src/routes/+page.tsx"),
+    "export default function Page() { return <main>Plugin dependency fixture</main>; }",
   );
+
+  await writeFile(
+    join(root, "src/routes/+route.ts"),
+    'import { route } from "hesperia/routing"; export default route({ render: { clientRender: "required", ssr: "forbidden", stream: "forbidden", ssg: "forbidden", hydration: "forbidden" } });',
+  );
+
+  const hookLog = join(root, "plugin-hooks.txt");
 
   const config = [
     'import { appendFile } from "node:fs/promises";',
@@ -949,7 +990,7 @@ async function runPluginDependencyBuild(root: string, pluginConfiguration: strin
   ]
     .join("\n")
     .replace("__HOOK_LOG__", JSON.stringify(hookLog))
-    .replace("__PLUGIN_CONFIGURATION__", targetConfiguration);
+    .replace("__PLUGIN_CONFIGURATION__", pluginConfiguration);
 
   await writeFile(join(root, "hesperia.config.ts"), config);
 
@@ -1004,7 +1045,7 @@ test("ordered plugin chains preserve author order and ignore repeated dependsOn 
   const result = await runPluginDependencyBuild(
     root,
     [
-      "export default defineConfig({ plugins: [",
+      'export default defineConfig({ target: { version: 1, runtime: "browser", profile: "static" }, plugins: [',
       '  record("base", "base"),',
       '  record("duplicate", "duplicate-one"),',
       '  record("duplicate", "duplicate-two"),',
@@ -1028,7 +1069,7 @@ test("invalid plugin dependencies report errors and skip affected plugins", asyn
   const result = await runPluginDependencyBuild(
     root,
     [
-      "export default defineConfig({ plugins: [",
+      'export default defineConfig({ target: { version: 1, runtime: "browser", profile: "static" }, plugins: [',
       '  record("duplicate", "duplicate-one"),',
       '  record("duplicate", "duplicate-two"),',
       '  record("ambiguous", "ambiguous", ["duplicate"]),',
@@ -1069,7 +1110,7 @@ test("plugin dependency validation distinguishes repeated configured occurrences
     [
       'const repeated = record("repeated", "repeated", ["base"]);',
       'const base = record("base", "base");',
-      "export default defineConfig({ plugins: [repeated, base, repeated] });",
+      'export default defineConfig({ target: { version: 1, runtime: "browser", profile: "static" }, plugins: [repeated, base, repeated] });',
     ].join("\n"),
   );
 
@@ -1090,31 +1131,7 @@ test("analyzeProject consumes a pinned server root and emits its declared browse
 
   await linkFrameworkPackages(root);
 
-  await mkdir(join(root, "src", "routes"), { recursive: true });
-
-  await writeFile(
-    join(root, "src", "routes", "+page.tsx"),
-    `export default function Page() {
-  return <main>Plugin analysis</main>;
-}
-`,
-  );
-
-  await writeFile(
-    join(root, "src", "routes", "+route.ts"),
-    `import { route } from "hesperia/routing";
-
-export default route({
-  render: {
-    clientRender: "required",
-    ssr: "forbidden",
-    stream: "forbidden",
-    ssg: "forbidden",
-    hydration: "forbidden",
-  },
-});
-`,
-  );
+  await mkdir(join(root, "src"), { recursive: true });
 
   const appFilename = join(root, "app.tsx");
 
@@ -1134,6 +1151,18 @@ export default route({
     "const answer = 0; export default function App() { return <html><head></head><body>{answer}</body></html>; }";
 
   await writeFile(join(root, "app.tsx"), authored);
+
+  await mkdir(join(root, "src/routes"), { recursive: true });
+
+  await writeFile(
+    join(root, "src/routes/+page.tsx"),
+    "export default function Page() { return <main>Analysis lease fixture</main>; }",
+  );
+
+  await writeFile(
+    join(root, "src/routes/+route.ts"),
+    'import { route } from "hesperia/routing"; export default route({ render: { clientRender: "required", ssr: "forbidden", stream: "forbidden", ssg: "forbidden", hydration: "forbidden" } });',
+  );
 
   await writeFile(
     serverFilename,
@@ -1248,10 +1277,7 @@ const leaseProbe: Plugin = {
     return {};
   },
 };
-export default defineConfig({
-  target: { version: 1, runtime: "browser", profile: "static" },
-  plugins: [plugin, leaseProbe],
-});
+export default defineConfig({ target: { version: 1, runtime: "browser", profile: "static" }, plugins: [plugin, leaseProbe] });
 `;
 
   await writeFile(join(root, "hesperia.config.ts"), config);
@@ -1473,8 +1499,9 @@ test("every returned body gets a syntax gate even when it is unreferenced", asyn
     root,
     {
       allowUnsafeHTML: false,
-      channelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 64 },
       mountURL: "/",
+      developmentRuntime: "bun",
+      channelDefaults: { sendTimeoutMs: 10000, maxPendingSends: 64 },
       resolutionOverrides: { browser: {} },
       plugins: [
         {
@@ -1539,8 +1566,9 @@ test("unmapped PostCSS warnings report a filename without a guessed CSS span", a
 
   const diagnostics = await checkSources(new Map([[importer, source]]), root, {
     allowUnsafeHTML: false,
-    channelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 64 },
     mountURL: "/",
+    developmentRuntime: "bun",
+    channelDefaults: { sendTimeoutMs: 10000, maxPendingSends: 64 },
     resolutionOverrides: { browser: {} },
     plugins: [await insertGeneratedCssLine(), warnPostcssNode("comment", "generated-line warning")],
   });
@@ -1577,8 +1605,9 @@ test("mapped PostCSS warnings keep their authored CSS span in project diagnostic
 
   const diagnostics = await checkSources(new Map([[importer, source]]), root, {
     allowUnsafeHTML: false,
-    channelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 64 },
     mountURL: "/",
+    developmentRuntime: "bun",
+    channelDefaults: { sendTimeoutMs: 10000, maxPendingSends: 64 },
     resolutionOverrides: { browser: {} },
     plugins: [await insertGeneratedCssLine(), warnPostcssNode("rule", "mapped-rule warning")],
   });
@@ -1614,8 +1643,9 @@ test("filename-only plugin errors retain their severity and omit a source span",
 
   const diagnostics = await checkSources(new Map([[importer, source]]), root, {
     allowUnsafeHTML: false,
-    channelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 64 },
     mountURL: "/",
+    developmentRuntime: "bun",
+    channelDefaults: { sendTimeoutMs: 10000, maxPendingSends: 64 },
     resolutionOverrides: { browser: {} },
     plugins: [
       {
@@ -1667,8 +1697,9 @@ test("generated application stylesheet failures retain their authored origin", a
 
   const diagnostics = await checkSources(new Map([[filename, source]]), root, {
     allowUnsafeHTML: false,
-    channelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 64 },
     mountURL: "/",
+    developmentRuntime: "bun",
+    channelDefaults: { sendTimeoutMs: 10000, maxPendingSends: 64 },
     resolutionOverrides: { browser: {} },
     plugins: [
       {
@@ -1714,8 +1745,9 @@ async function checkThrownHook(
 
   return checkSources(new Map([[filename, source]]), root, {
     allowUnsafeHTML: false,
-    channelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 64 },
     mountURL: "/",
+    developmentRuntime: "bun",
+    channelDefaults: { sendTimeoutMs: 10000, maxPendingSends: 64 },
     resolutionOverrides: { browser: {} },
     plugins: [plugin],
   });
@@ -1803,8 +1835,9 @@ test("a thrown generateStyles hook uses a filename-only plugin source fallback",
     root,
     {
       allowUnsafeHTML: false,
-      channelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 64 },
       mountURL: "/",
+      developmentRuntime: "bun",
+      channelDefaults: { sendTimeoutMs: 10000, maxPendingSends: 64 },
       resolutionOverrides: { browser: {} },
       plugins: [
         {
@@ -1973,8 +2006,9 @@ test("returned bodies cannot hide unresolved private imports", async () => {
     root,
     {
       allowUnsafeHTML: false,
-      channelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 64 },
       mountURL: "/",
+      developmentRuntime: "bun",
+      channelDefaults: { sendTimeoutMs: 10000, maxPendingSends: 64 },
       resolutionOverrides: { browser: {} },
       plugins: [
         {
@@ -2026,8 +2060,9 @@ test("referenced declarations require a browser body", async () => {
     root,
     {
       allowUnsafeHTML: false,
-      channelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 64 },
       mountURL: "/",
+      developmentRuntime: "bun",
+      channelDefaults: { sendTimeoutMs: 10000, maxPendingSends: 64 },
       resolutionOverrides: { browser: {} },
       plugins: [
         {
@@ -2059,13 +2094,23 @@ test("a configured analysis hook is cancelled with its project-worker operation"
 
   await mkdir(join(root, "src"), { recursive: true });
 
-  await writeBrowserStaticPage(root);
+  await mkdir(join(root, "src/routes"), { recursive: true });
 
   const started = join(root, "hook-started.txt");
 
   await writeFile(
     join(root, "app.tsx"),
     "export default function App() { return <html><head></head><body>ok</body></html>; }",
+  );
+
+  await writeFile(
+    join(root, "src/routes/+page.tsx"),
+    "export default function Page() { return <main>Analysis cancellation fixture</main>; }",
+  );
+
+  await writeFile(
+    join(root, "src/routes/+route.ts"),
+    'import { route } from "hesperia/routing"; export default route({ render: { clientRender: "required", ssr: "forbidden", stream: "forbidden", ssg: "forbidden", hydration: "forbidden" } });',
   );
 
   await writeFile(
