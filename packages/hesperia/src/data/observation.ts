@@ -1,5 +1,6 @@
 import { afterPropagation, observeQueryCommits, signal, subscribe } from "aeolia";
 import { publishObservedQueryValue } from "aeolia/contract";
+import { batch } from "aeolia/reactive";
 import type {
   Graph,
   PassiveTransferClaim,
@@ -428,9 +429,10 @@ function scheduleRawPublication(
   activation: Activation,
   sequence: number,
   write: () => void,
+  schedule: (publish: () => void) => void = afterPropagation,
 ): void {
   try {
-    afterPropagation(() => {
+    schedule(() => {
       if (!eligible(resource, activation, sequence)) return;
 
       try {
@@ -564,13 +566,13 @@ function validateCandidate(
 
     validateCandidate(resource, activation, sequence, mapped, { base: live, value });
   };
+  let deferred = false;
   const publish = (value: unknown, validated?: { readonly value: unknown }): void => {
     if (!eligible(resource, activation, sequence)) return;
 
     const raw = resource.raw;
 
-    scheduleRawPublication(resource, activation, sequence, () => {
-      // Writes in this after-propagation callback reach observers in the next pass together.
+    const write = () => {
       const current = (): boolean => eligible(resource, activation, sequence);
       const publication = publishObservedQueryValue(
         resource.store,
@@ -603,7 +605,11 @@ function validateCandidate(
 
         if (revision) revision.set(revision.peek() + 1);
       }
-    });
+    };
+    const schedule =
+      !deferred && checked && resource.sharedWriters?.size ? batch : afterPropagation;
+
+    scheduleRawPublication(resource, activation, sequence, write, schedule);
   };
 
   const validateOutput =
@@ -658,6 +664,7 @@ function validateCandidate(
     original.original = result;
 
     if (isPromiseLike(result)) {
+      deferred = true;
       retainPhysicalNativeWork(physical, result);
       const completion = Promise.resolve(result);
       const processed = completion.then(accept, reject);
@@ -1431,7 +1438,7 @@ function refreshCheckedSample(
       if (resource.pendingSample?.sequence === sequence) delete resource.pendingSample;
     };
 
-    if (next.kind === "settled" && !resource.registration.validateOutput)
+    if (next.kind === "settled" && !deferred)
       resource.pendingSample = { sequence, read: next.sample };
 
     try {
