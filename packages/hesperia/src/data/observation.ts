@@ -96,6 +96,7 @@ interface Resource {
   sharedWriters?: Set<object>;
   latestWriter?: object;
   sampleState?: ReturnType<typeof signal<QuerySampleState<ReadCheckedSample>>>;
+  pendingSample?: { readonly sequence: number; readonly read: ReadCheckedSample };
   readonly raw: RawWatch;
   processingDiagnostic?: number;
   readonly graph: Graph;
@@ -1426,9 +1427,17 @@ function refreshCheckedSample(
   const publish = (next: QuerySampleState<ReadCheckedSample>): void => {
     if (!current()) return;
     const publication = reserveObservationOriginal(resource);
+    const clear = () => {
+      if (resource.pendingSample?.sequence === sequence) delete resource.pendingSample;
+    };
+
+    if (next.kind === "settled" && !resource.registration.validateOutput)
+      resource.pendingSample = { sequence, read: next.sample };
 
     try {
       afterPropagation(() => {
+        clear();
+
         try {
           if (current()) state.set(next);
         } catch (cause) {
@@ -1438,6 +1447,7 @@ function refreshCheckedSample(
         }
       });
     } catch (cause) {
+      clear();
       completeObservationOriginal(resource, publication);
       report(resource, cause);
     }
@@ -1699,6 +1709,11 @@ export function joinRegisteredRawWatch(
             };
 
             assertMember();
+            const pending = observed.pendingSample;
+
+            if (pending && pending.sequence === observed.sequence)
+              return pending.read(assertMember);
+
             return state.kind === "settled" ? state.sample(assertMember) : state;
           },
           release,

@@ -25,6 +25,7 @@ import {
   type IgnoreModifier,
 } from "@apollo/client/cache";
 import type { DeepPartial } from "@apollo/client/utilities";
+import { prepareConfirmedDisplay } from "./native-observation.ts";
 import type { GraphQLResult } from "./types.ts";
 import { affects, createGraph, createMutation, queryStoreLifetime } from "aeolia";
 import { predictionEditReceipt, prepareMutationPrediction } from "aeolia/contract";
@@ -645,6 +646,10 @@ export class GraphQLNativeOptimismCache extends InMemoryCache {
         }
 
         direct.confirmPrediction?.(direct.covered);
+
+        if (direct.confirmPrediction && direct.covered.paths.length)
+          prepareConfirmedDisplay(this, batch.confirmation);
+
         return;
       }
 
