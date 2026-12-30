@@ -24,6 +24,7 @@ import {
   readCoverageGroups,
   writeCoverageGroup,
 } from "../../scripts/ci/coverage-group-artifacts.ts";
+import { withCoverageWorkerBuild } from "../../scripts/ci/coverage-worker-build.ts";
 import { ordinaryCoverageProgress } from "../../scripts/ci/run-final-coverage.ts";
 
 const temporaryRoots: string[] = [];
@@ -593,7 +594,10 @@ test("ordinary progress streams only ordered routing milestones from the selecte
   const routingGroup = "::group::" + routingFlowsTestPath + ":\n";
   const start = routingFlowsMarker + "setup-start\n";
   const build = routingFlowsMarker + "build-start\n";
-  const other = encoder.encode("::group::" + ordinaryTestPath + ":\n" + start + "::endgroup::\n");
+  const guard = routingFlowsMarker + "guard-1-start\n";
+  const other = encoder.encode(
+    "::group::" + ordinaryTestPath + ":\n" + start + build + guard + "::endgroup::\n",
+  );
 
   expect(await readObservedBytes(observe, other, 5)).toEqual(other);
 
@@ -601,7 +605,14 @@ test("ordinary progress streams only ordered routing milestones from the selecte
   const writer = stream.writable.getWriter();
   const received = new Response(observe(stream.readable)).arrayBuffer();
   const opening = encoder.encode(
-    routingGroup + build + routingFlowsMarker + "setup-start extra\n" + start + start + build,
+    routingGroup +
+      build +
+      routingFlowsMarker +
+      "setup-start extra\n" +
+      start +
+      guard +
+      start +
+      build,
   );
   const ending = encoder.encode(
     "x".repeat(1025) +
@@ -676,6 +687,143 @@ test("ordinary progress shares its record limit with routing milestones across s
       routingPhase: "setup-start",
     },
   ]);
+});
+
+test("routing distinguishes supervisor exit from either pipe ending", async () => {
+  const exit = Promise.withResolvers<number>();
+  const rows: Record<string, unknown>[] = [];
+  const observe = ordinaryCoverageProgress(
+    [routingFlowsTestPath],
+    (bytes) => {
+      rows.push(JSON.parse(Buffer.from(bytes).toString("utf8")));
+
+      return bytes.length;
+    },
+    exit.promise,
+  );
+  const phases = [
+    "setup-start",
+    "build-start",
+    "wrapper-ready",
+    "prepare-enter",
+    "guard-1-start",
+    "guard-1-mapped",
+    "guard-1-return",
+    "guard-2-start",
+    "guard-2-return",
+    "main-start",
+    "main-mapped",
+  ];
+  const group = "::group::" + routingFlowsTestPath + ":\n";
+  const opening =
+    group +
+    phases.map((phase) => routingFlowsMarker + phase + "\n").join("") +
+    routingFlowsMarker +
+    "main-start\n" +
+    routingFlowsMarker +
+    "main-return extra\n";
+  const input = new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>();
+  const writer = input.writable.getWriter();
+  const received = new Response(observe(input.readable, "stderr")).text();
+  const encoder = new TextEncoder();
+  const ending = routingFlowsMarker + "build-refused\n(fail) original failure\n::endgroup::\n";
+
+  try {
+    await writer.write(encoder.encode(opening));
+
+    const empty = new ReadableStream<Uint8Array<ArrayBuffer>>({
+      start(controller) {
+        controller.close();
+      },
+    });
+
+    expect(await new Response(observe(empty, "stdout")).text()).toBe("");
+    expect(rows.at(-1)).toMatchObject({
+      ordinaryCoverageProgress: "routing-sample",
+      routingPhase: "main-mapped",
+      supervisor: "pending",
+      stdoutEof: true,
+      stderrEof: false,
+    });
+
+    exit.resolve(143);
+
+    expect(await exit.promise).toBe(143);
+    expect(rows.at(-1)).toMatchObject({
+      supervisor: "nonzero",
+      stdoutEof: true,
+      stderrEof: false,
+      elapsedMs: expect.any(Number),
+    });
+
+    await writer.write(encoder.encode(ending));
+  } finally {
+    await writer.close();
+  }
+
+  expect(await received).toBe(opening + ending);
+  expect(rows.filter((row) => row.ordinaryCoverageProgress === "routing-sample")).toHaveLength(2);
+  expect(
+    rows
+      .filter((row) => row.ordinaryCoverageProgress === "routing-phase")
+      .map((row) => row.routingPhase),
+  ).toEqual([...phases, "build-refused"]);
+  expect(rows.slice(-2)).toEqual([
+    {
+      ordinaryCoverageProgress: "failure",
+      file: routingFlowsTestPath,
+      observed: 1,
+      last: "(fail) original failure",
+    },
+    {
+      ordinaryCoverageProgress: "file-end",
+      file: routingFlowsTestPath,
+      observed: 1,
+      last: "(fail) original failure",
+    },
+  ]);
+});
+
+test("a throwing routing observer preserves the build refusal and restores Bun.build", async () => {
+  const root = mkdtempSync(join(tmpdir(), "hesperia-coverage-groups-"));
+
+  temporaryRoots.push(root);
+
+  const dist = join(root, "packages/hesperia/dist");
+  const originalPath = join(dist, "test.js");
+  const compiledPath = join(root, "compiled.js");
+  const failure = new Error("original preparation refused");
+  const original = Bun.build;
+  const phases: string[] = [];
+
+  mkdirSync(dist, { recursive: true });
+  writeFileSync(originalPath, authored);
+  writeFileSync(compiledPath, authored);
+
+  await expect(
+    withCoverageWorkerBuild({
+      repoPath: root,
+      buildDirectory: root,
+      projectRoot: root,
+      packageNames: ["hesperia"],
+      outputs: [{ originalPath, compiledPath }],
+
+      onRoutingPhase(phase) {
+        phases.push(phase);
+
+        throw new Error("diagnostic sink closed");
+      },
+
+      async build() {
+        phases.push("callback");
+
+        throw failure;
+      },
+    }),
+  ).rejects.toBe(failure);
+
+  expect(phases).toEqual(["wrapper-ready", "callback"]);
+  expect(Bun.build).toBe(original);
 });
 
 const conditionalCaptureTestPath = "tests/compiler/conditional-capture.test.ts";

@@ -17,6 +17,7 @@ import {
 } from "../../scripts/ci/coverage-collector.ts";
 import {
   withCoverageWorkerBuild,
+  type RoutingBuildPhase,
   type WorkerCoverageBuildRecord,
   type WorkerCoverageOutput,
 } from "../../scripts/ci/coverage-worker-build.ts";
@@ -32,6 +33,9 @@ test("generated public routing flows preserve ownership, shared freshness, guard
     phase:
       | "setup-start"
       | "build-start"
+      | RoutingBuildPhase
+      | "wrapper-verified"
+      | "build-refused"
       | "build-verified"
       | "build-written"
       | "preview-start"
@@ -243,8 +247,16 @@ export default route({
           packageNames: ["tooling", "compiler", "hosting", "hesperia"],
           outputs: browserPageCoverage.outputs,
 
-          build: () => prepareBuild(root),
+          ...(observeRouting ? { onRoutingPhase: reportRoutingPhase } : {}),
+
+          build: () => {
+            reportRoutingPhase("prepare-enter");
+
+            return prepareBuild(root);
+          },
         });
+
+        reportRoutingPhase("wrapper-verified");
 
         build = instrumentedBuild.result;
         capturedBuilds = instrumentedBuild.builds;
@@ -266,6 +278,8 @@ export default route({
 
       reportRoutingPhase("build-written");
     } catch (error) {
+      reportRoutingPhase("build-refused");
+
       if (error instanceof ProjectError)
         throw new Error(JSON.stringify(error.diagnostics, null, 2), { cause: error });
 
