@@ -42,6 +42,7 @@ interface Work {
   active: boolean;
   cleanup: EffectCleanup | undefined;
   readonly kind: "render" | "structural" | "effect";
+  effectIndex: number;
   effectGroup?: readonly Work[];
   developmentOriginAssetAttemptId?: string;
 }
@@ -320,6 +321,8 @@ export class Scheduler {
     });
 
     const effects = this.effects.get(owner) ?? [];
+
+    task.effectIndex = effects.length;
 
     effects.push(task);
 
@@ -734,6 +737,7 @@ export class Scheduler {
       active: true,
       cleanup: undefined,
       kind,
+      effectIndex: -1,
       ...(source ? { developmentOriginAssetAttemptId: source.assetAttemptId } : {}),
       compatibleReads: new Set(),
       refresh: () => {
@@ -985,14 +989,49 @@ export class Scheduler {
       this.flushDom(true);
 
       const ordered: Work[] = [];
+      let visitTree = true;
 
-      this.visit(this.root, (owner) => {
-        if (!owner.isCommitted()) return;
+      // A small batch from one registered owner can use its append-only order.
+      if (this.pendingEffects.size > 0 && this.pendingEffects.size <= 32) {
+        const pending = [...this.pendingEffects];
+        const first = pending[0]!;
+        const group = this.effects.get(first.owner);
 
-        for (const task of this.effects.get(owner) ?? []) {
-          if (this.pendingEffects.has(task)) ordered.push(task);
+        if (
+          group &&
+          pending.every(
+            (task) =>
+              task.owner === first.owner &&
+              this.isRegisteredEffect(task) &&
+              group[task.effectIndex] === task,
+          )
+        ) {
+          let owner: Owner<RuntimeServices> | null = first.owner;
+
+          while (owner && owner !== this.root && owner.parent?.children.includes(owner)) {
+            owner = owner.parent;
+          }
+
+          if (owner === this.root) {
+            visitTree = false;
+
+            if (first.owner.isCommitted()) {
+              pending.sort((a, b) => a.effectIndex - b.effectIndex);
+              ordered.push(...pending);
+            }
+          }
         }
-      });
+      }
+
+      if (visitTree) {
+        this.visit(this.root, (owner) => {
+          if (!owner.isCommitted()) return;
+
+          for (const task of this.effects.get(owner) ?? []) {
+            if (this.pendingEffects.has(task)) ordered.push(task);
+          }
+        });
+      }
 
       for (const task of ordered) {
         if (!task.owner.isCommitted()) continue;
