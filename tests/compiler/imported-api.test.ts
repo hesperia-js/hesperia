@@ -2208,3 +2208,531 @@ export default defineConfig({
     });
   }
 }
+
+test("Eden queries keep colliding tenant headers separate and reuse exact requests", async () => {
+  const { bindImported, defineComponent } = await import("hesperia/runtime");
+  const { createElysiaHttpApi } = await import("../../packages/elysia/src/http-adapter.ts");
+  const window = new Window({ url: "https://example.test/" });
+  const reads: string[] = [];
+  const people = {
+    get: async ({ headers }: { headers: Record<string, string> }) => {
+      const tenant = headers["x-tenant"]!;
+
+      reads.push(tenant);
+
+      return { data: tenant, error: null };
+    },
+  };
+  const imported = createElysiaHttpApi({ people }, [{ method: "GET", path: "/people" }]);
+  let bound!: typeof imported;
+  const probe = defineComponent<Record<string, never>>((owner) => {
+    bound = bindImported(owner, imported) as typeof imported;
+    return "ready";
+  });
+  const mounted = mount(window.document.body as unknown as Element, probe, {});
+
+  try {
+    await mounted.settled();
+
+    const request = { headers: { "X-Tenant": "Aa" } };
+    const first = bound.people.get(request);
+
+    request.headers["X-Tenant"] = "BB";
+
+    const second = bound.people.get(request);
+
+    expect(await first.ready).toBe("Aa");
+
+    expect(await second.ready).toBe("BB");
+
+    expect(await bound.people.get({ headers: { "x-tenant": "Aa" } }).ready).toBe("Aa");
+
+    expect(await bound.people.get(request).ready).toBe("BB");
+
+    expect(reads).toStrictEqual(["Aa", "BB"]);
+
+    await first.revalidate();
+
+    expect(reads).toStrictEqual(["Aa", "BB", "Aa"]);
+
+    expect(second.value()).toBe("BB");
+  } finally {
+    mounted.dispose();
+
+    window.close();
+  }
+});
+
+test("Eden query variants retain path, query and header values across owner disposal", async () => {
+  const { bindImported, defineComponent } = await import("hesperia/runtime");
+  const { createElysiaHttpApi } = await import("../../packages/elysia/src/http-adapter.ts");
+  const window = new Window({ url: "https://example.test/" });
+  const reads: { id: string; tags: string[]; tenant: string }[] = [];
+  const people = Object.assign(
+    ({ id }: { id: string }) => ({
+      "~path": "/people/:id",
+      get: async ({
+        query,
+        headers,
+      }: {
+        query: { tags: string[] };
+        headers: { "x-tenant": string };
+      }) => {
+        const record = { id, tags: [...query.tags], tenant: headers["x-tenant"] };
+
+        reads.push(record);
+
+        return { data: record, error: null };
+      },
+    }),
+    { "~path": "/people/:id" },
+  );
+  const imported = createElysiaHttpApi({ people }, [{ method: "GET", path: "/people/:id" }]);
+  const bindings: (typeof imported)[] = [];
+  const probe = defineComponent<Record<string, never>>((owner) => {
+    bindings.push(bindImported(owner, imported) as typeof imported);
+    return "ready";
+  });
+  const firstTarget = window.document.createElement("section");
+  const secondTarget = window.document.createElement("section");
+
+  window.document.body.append(firstTarget, secondTarget);
+
+  const firstOwner = mount(firstTarget as unknown as Element, probe, {});
+  const secondOwner = mount(secondTarget as unknown as Element, probe, {});
+
+  try {
+    await Promise.all([firstOwner.settled(), secondOwner.settled()]);
+
+    const first = bindings[0]!;
+    const second = bindings[1]!;
+    const request = { query: { tags: ["one", "two"] }, headers: { "x-tenant": "Aa" } };
+    const original = first.people({ id: "1" }).get(request);
+
+    request.query.tags.push("three");
+    request.headers["x-tenant"] = "BB";
+
+    const changed = second.people({ id: "1" }).get(request);
+    const neighbor = second.people({ id: "2" }).get(request);
+    const originalData = { id: "1", tags: ["one", "two"], tenant: "Aa" };
+    const changedData = { id: "1", tags: ["one", "two", "three"], tenant: "BB" };
+    const neighborData = { id: "2", tags: ["one", "two", "three"], tenant: "BB" };
+
+    expect(await original.ready).toStrictEqual(originalData);
+    expect(await changed.ready).toStrictEqual(changedData);
+    expect(await neighbor.ready).toStrictEqual(neighborData);
+    expect(reads).toHaveLength(3);
+
+    const reused = second.people({ id: "1" }).get({
+      query: { tags: ["one", "two"] },
+      headers: { "x-tenant": "Aa" },
+    });
+
+    expect(await reused.ready).toStrictEqual(originalData);
+    expect(reads).toHaveLength(3);
+
+    firstOwner.dispose();
+
+    await changed.revalidate();
+
+    expect(reads).toHaveLength(4);
+    expect(reads[3]).toStrictEqual(changedData);
+    expect(neighbor.value()).toStrictEqual(neighborData);
+    expect(reused.value()).toStrictEqual(originalData);
+
+    await reused.revalidate();
+
+    expect(reads).toHaveLength(5);
+    expect(reads[4]).toStrictEqual(originalData);
+    expect(neighbor.value()).toStrictEqual(neighborData);
+  } finally {
+    firstOwner.dispose();
+    secondOwner.dispose();
+    window.close();
+  }
+});
+
+test("an Eden mutation invalidates only the selected colliding query variant", async () => {
+  const { bindImported, defineComponent } = await import("hesperia/runtime");
+  const { createElysiaHttpApi } = await import("../../packages/elysia/src/http-adapter.ts");
+  const { defineEdenEffect } = await import("../../packages/elysia/src/effects.ts");
+
+  type App = typeof import("./fixtures/applications/imported-api/src/server.ts").app;
+  const window = new Window({ url: "https://example.test/" });
+  const reads: { id: string; sort: string; tenant: string }[] = [];
+  const users = Object.assign(
+    ({ id }: { id: string }) => ({
+      "~path": "/users/:id",
+      get: async ({
+        query,
+        headers,
+      }: {
+        query: { sort: string };
+        headers: { "x-tenant": string };
+      }) => {
+        const data = { id, sort: query.sort, tenant: headers["x-tenant"] };
+
+        reads.push(data);
+
+        return { data, error: null };
+      },
+    }),
+    { "~path": "/users/:id" },
+  );
+  const save = {
+    post: async (
+      body: { name: string; optimistic: string },
+      _options: { query: { source: string }; headers: { "x-save": string } },
+    ) => ({
+      data: { saved: body.name },
+      error: null,
+    }),
+  };
+  const effect = defineEdenEffect<App>()(
+    { method: "POST", path: "/save" },
+    { method: "GET", path: "/users/:id" },
+    ({ body, query, headers }) => ({
+      params: { id: body.name },
+      query: { sort: query.source },
+      headers: { "x-tenant": headers["x-save"] },
+    }),
+    "invalidate",
+  );
+  const imported = createElysiaHttpApi(
+    { users, save },
+    [
+      { method: "GET", path: "/users/:id" },
+      { method: "POST", path: "/save" },
+    ],
+    [
+      {
+        ...effect,
+        select(input) {
+          const { body, query, headers } = input;
+
+          if (
+            body === null ||
+            typeof body !== "object" ||
+            !("name" in body) ||
+            typeof body.name !== "string" ||
+            !("optimistic" in body) ||
+            typeof body.optimistic !== "string" ||
+            query === null ||
+            typeof query !== "object" ||
+            !("source" in query) ||
+            typeof query.source !== "string" ||
+            headers === null ||
+            typeof headers !== "object" ||
+            !("x-save" in headers) ||
+            typeof headers["x-save"] !== "string"
+          )
+            throw new TypeError("Invalid save request in the invalidation fixture.");
+
+          return effect.select({
+            body: { name: body.name, optimistic: body.optimistic },
+            query: { source: query.source },
+            headers: { "x-save": headers["x-save"] },
+          });
+        },
+      },
+    ],
+  );
+  let bound!: typeof imported;
+  const probe = defineComponent<Record<string, never>>((owner) => {
+    bound = bindImported(owner, imported) as typeof imported;
+    return "ready";
+  });
+  const mounted = mount(window.document.body as unknown as Element, probe, {});
+
+  try {
+    await mounted.settled();
+
+    const request = (tenant: string) => ({
+      query: { sort: "latest" },
+      headers: { "x-tenant": tenant },
+    });
+    const first = bound.users({ id: "42" }).get(request("Aa"));
+    const neighbor = bound.users({ id: "42" }).get(request("BB"));
+    const firstData = { id: "42", sort: "latest", tenant: "Aa" };
+    const neighborData = { id: "42", sort: "latest", tenant: "BB" };
+
+    expect(await first.ready).toStrictEqual(firstData);
+    expect(await neighbor.ready).toStrictEqual(neighborData);
+    expect(reads).toStrictEqual([firstData, neighborData]);
+
+    await bound.save.post().run({
+      body: { name: "42", optimistic: "updated" },
+      query: { source: "latest" },
+      headers: { "x-save": "Aa" },
+    });
+
+    expect(first.status()).toBe("stale");
+    expect(neighbor.status()).toBe("ready");
+    expect(await bound.users({ id: "42" }).get(request("BB")).ready).toStrictEqual(neighborData);
+    expect(reads).toStrictEqual([firstData, neighborData]);
+
+    expect(await bound.users({ id: "42" }).get(request("Aa")).ready).toStrictEqual(firstData);
+    expect(reads).toStrictEqual([firstData, neighborData, firstData]);
+    expect(neighbor.value()).toStrictEqual(neighborData);
+  } finally {
+    mounted.dispose();
+    window.close();
+  }
+});
+
+test("an optional Eden prefix remains eligible alongside literal siblings", async () => {
+  const { bindImported, defineComponent } = await import("hesperia/runtime");
+  const { createElysiaHttpApi } = await import("../../packages/elysia/src/http-adapter.ts");
+  const window = new Window({ url: "https://example.test/" });
+  const facts = [
+    { method: "GET", path: "/api/:region?/people" },
+    { method: "GET", path: "/api/status" },
+    { method: "GET", path: "/api/get" },
+    { method: "GET", path: "/api/alerts" },
+    { method: "GET", path: "/api/:region?/alerts" },
+    { method: "GET", path: "/api/:region?/events" },
+    { method: "GET", path: "/api/events" },
+  ];
+  const endpoint = (data: string) => ({
+    get: async () => ({ data, error: null }),
+  });
+  const api = Object.assign(() => ({ "~path": "/api", status: endpoint("status") }), {
+    people: endpoint("people"),
+    status: endpoint("status"),
+    alerts: endpoint("alerts"),
+    get: endpoint("literal"),
+    events: endpoint("events"),
+  });
+  const imported = createElysiaHttpApi({ api }, facts);
+  let bound!: typeof imported;
+  const probe = defineComponent<Record<string, never>>((owner) => {
+    bound = bindImported(owner, imported) as typeof imported;
+
+    return "ready";
+  });
+
+  const mounted = mount(window.document.body as unknown as Element, probe, {});
+
+  try {
+    await mounted.settled();
+
+    expect(await bound.api.status.get().ready).toBe("status");
+    expect(await bound.api().status.get().ready).toBe("status");
+    expect(await bound.api.get.get().ready).toBe("literal");
+    expect(await bound.api.people.get().ready).toBe("people");
+
+    expect(() => bound.api.alerts.get).toThrow(
+      "Eden route access is ambiguous for GET /api/alerts.",
+    );
+    expect(() => bound.api.events.get).toThrow(
+      "Eden route access is ambiguous for GET /api/events.",
+    );
+  } finally {
+    mounted.dispose();
+    window.close();
+  }
+});
+
+test("Eden path matches keep fresh values and reject lookalike properties", async () => {
+  const { bindImported, defineComponent } = await import("hesperia/runtime");
+  const { createElysiaHttpApi } = await import("../../packages/elysia/src/http-adapter.ts");
+  const window = new Window({ url: "https://example.test/" });
+  const requests: string[] = [];
+  const api = ({ id }: { id: string }) => ({
+    "~path": "/api/" + id,
+    people: {
+      get: async () => {
+        requests.push(id);
+
+        return { data: id, error: null };
+      },
+    },
+  });
+  const imported = createElysiaHttpApi({ api }, [
+    { method: "GET", path: "/api/:id/people" },
+    { method: "GET", path: "/api/:id/alerts" },
+    { method: "GET", path: "/api/:id/:region?/alerts" },
+    { method: "GET", path: "/pairs/:id/:region" },
+    { method: "GET", path: "/pairs/:region/:id" },
+  ]);
+  let bound!: typeof imported;
+  const probe = defineComponent<Record<string, never>>((owner) => {
+    bound = bindImported(owner, imported) as typeof imported;
+
+    return "ready";
+  });
+  const mounted = mount(window.document.body as unknown as Element, probe, {});
+
+  try {
+    await mounted.settled();
+
+    const params = { id: "north" };
+    const first = bound.api(params).people.get();
+
+    params.id = "south";
+
+    expect(await first.ready).toBe("north");
+
+    expect(await bound.api(params).people.get().ready).toBe("south");
+
+    expect(await bound.api({ id: "north" }).people.get().ready).toBe("north");
+
+    expect(requests).toStrictEqual(["north", "south"]);
+
+    expect(() => Reflect.apply(bound.api, undefined, [{ region: "east" }])).toThrow(
+      "Eden path parameters do not match a route after /api.",
+    );
+
+    expect(() => Reflect.get(bound.api({ id: "north" }), "alerts").get).toThrow(
+      "Eden route access is ambiguous for GET /api/:id/alerts.",
+    );
+
+    const pairs = Reflect.get(bound, "pairs");
+
+    expect(() => pairs({ id: "1", region: "east" })).toThrow(
+      "Eden path parameter position is ambiguous after /pairs.",
+    );
+
+    const literal = Reflect.get(bound.api, ":id");
+
+    expect(() => literal.people.get({ id: "north" })).toThrow(
+      "Eden path parameters do not match a route",
+    );
+  } finally {
+    mounted.dispose();
+    window.close();
+  }
+});
+
+test("Eden paths distinguish separate properties and captures from joined lookalikes", async () => {
+  const { bindImported, defineComponent } = await import("hesperia/runtime");
+  const { createElysiaHttpApi } = await import("../../packages/elysia/src/http-adapter.ts");
+  const window = new Window({ url: "https://example.test/" });
+  const requests: string[] = [];
+  const client = {
+    api: ({ id }: { id: string }) => ({
+      "~path": "/api/" + id,
+      teams: {
+        members: {
+          get: async () => {
+            requests.push(id);
+
+            return { data: id, error: null };
+          },
+        },
+      },
+    }),
+  };
+  const facts = [{ method: "get", path: "//api//:id/teams/members/" }];
+  const imported = createElysiaHttpApi(client, facts);
+
+  facts[0]!.path = "/other";
+
+  let bound!: typeof imported;
+  const probe = defineComponent<Record<string, never>>((owner) => {
+    bound = bindImported(owner, imported) as typeof imported;
+
+    return "ready";
+  });
+  const mounted = mount(window.document.body as unknown as Element, probe, {});
+
+  try {
+    await mounted.settled();
+
+    const north = bound.api({ id: "north" });
+
+    expect(await north.teams.members.get().ready).toBe("north");
+
+    const joined = Reflect.get(north, "teams/members");
+    const literal = Reflect.get(bound.api, ":id");
+
+    expect(() => joined.get({ id: "bad" })).toThrow("Eden path parameters do not match a route");
+    expect(() => literal.teams.members.get({ id: "bad" })).toThrow(
+      "Eden path parameters do not match a route",
+    );
+    expect(await bound.api({ id: "south" }).teams.members.get().ready).toBe("south");
+    expect(requests).toStrictEqual(["north", "south"]);
+  } finally {
+    mounted.dispose();
+    window.close();
+  }
+});
+
+test("Eden lookups stay local to each API across 65 route shapes and owner disposal", async () => {
+  const { bindImported, defineComponent } = await import("hesperia/runtime");
+  const { createElysiaHttpApi } = await import("../../packages/elysia/src/http-adapter.ts");
+  const window = new Window({ url: "https://example.test/" });
+  const requests: string[] = [];
+  const groups = Array.from({ length: 65 }, (_, index) => `g${index}`);
+  const facts = groups.map((group) => ({ method: "GET", path: `/${group}/:id` }));
+  const client = (label: string) => {
+    const select = ({ id }: { id: string }) => ({
+      "~path": "/entry/" + id,
+      get: async () => {
+        const data = label + ":" + id;
+
+        requests.push(data);
+
+        return { data, error: null };
+      },
+    });
+    const siblings: Record<string, typeof select> = Object.fromEntries(
+      groups.map((group) => [group, select]),
+    );
+
+    return { ...siblings, entry: select };
+  };
+  const entry = { method: "GET", path: "/entry/:id" };
+  const first = createElysiaHttpApi(client("first"), [entry, ...facts]);
+  const second = createElysiaHttpApi(client("second"), [...facts, entry]);
+  let one!: typeof first;
+  let two!: typeof second;
+  const firstProbe = defineComponent<Record<string, never>>((owner) => {
+    one = bindImported(owner, first) as typeof first;
+
+    return "ready";
+  });
+  const secondProbe = defineComponent<Record<string, never>>((owner) => {
+    two = bindImported(owner, second) as typeof second;
+
+    return "ready";
+  });
+  const left = window.document.createElement("section");
+  const right = window.document.createElement("section");
+
+  window.document.body.append(left, right);
+
+  const firstOwner = mount(left as unknown as Element, firstProbe, {});
+  const secondOwner = mount(right as unknown as Element, secondProbe, {});
+
+  try {
+    await Promise.all([firstOwner.settled(), secondOwner.settled()]);
+
+    const original = one.entry({ id: "north" }).get();
+
+    expect(await original.ready).toBe("first:north");
+
+    for (const group of groups) {
+      const select = Reflect.get(one, group) as typeof first.entry;
+
+      expect(typeof select({ id: "ignored" }).get).toBe("function");
+    }
+
+    expect(await one.entry({ id: "south" }).get().ready).toBe("first:south");
+    expect(original.value()).toBe("first:north");
+
+    const neighbor = two.entry({ id: "south" }).get();
+
+    expect(await neighbor.ready).toBe("second:south");
+
+    firstOwner.dispose();
+
+    await neighbor.revalidate();
+
+    expect(requests).toStrictEqual(["first:north", "first:south", "second:south", "second:south"]);
+  } finally {
+    firstOwner.dispose();
+    secondOwner.dispose();
+    window.close();
+  }
+});
