@@ -1198,10 +1198,10 @@ interface BuildConfig {
 
 const reviewedProfileBuildSources = [
   ["scripts/build-packages.ts", "bd4ad4dae3cc0eb1ef68d84e284211b4f8f3b254874c022596935c6019f04261"],
-  ["scripts/build-profiles.ts", "1a536610a702e41b5a1e707eede7d52428b0c326ca614b227b9b7bd9711bb9f0"],
+  ["scripts/build-profiles.ts", "3d12072bbae4e8590eddaa67a6f28d93ddf6833edbb8a60826888b427a258156"],
   [
     "scripts/assertion-specialization.ts",
-    "fc0dc84bfd7eb2c6deda6e147de5d6d345cb36241cedd0e9419fd0ff6c41e8bf",
+    "8d80df9be72709351294b2672bd301b991196a6ad17871b49943e2fd3635f0b9",
   ],
   [
     "scripts/neutral-main-import.ts",
