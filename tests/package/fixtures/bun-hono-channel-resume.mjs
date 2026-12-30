@@ -95,7 +95,7 @@ const prepared = await prepareBuild(root).catch(
               "HES-NATIVE-BINDING-POPULATION-UNSTABLE",
               "HES-NATIVE-BINDING-HOST_OBSERVATION_CHANGED",
             ]);
-            /** @type {Array<{index: number, stage: "checking", reason: string, logicalFile: string, file: string, location: string, code: string, severity: string, span?: {start: number, end: number}}>} */
+            /** @type {Array<{index: number, stage: "checking", reason: string, packageName: string, logicalFile: string, file: string, location: string, code: string, severity: string, span?: {start: number, end: number}}>} */
             const diagnostics = [];
 
             for (let index = 0; index < Math.min(length, 16); index++) {
@@ -134,6 +134,21 @@ const prepared = await prepareBuild(root).catch(
               const code = ownDiagnosticField(item, "code");
               const severity = ownDiagnosticField(item, "severity");
               const message = ownDiagnosticField(item, "message");
+              const packagePath =
+                typeof filename === "string" && filename.length <= 2048
+                  ? filename.replaceAll("\\", "/")
+                  : "";
+              const packagePosition = packagePath.lastIndexOf("/node_modules/");
+              const packageName =
+                [
+                  "@connectrpc/connect",
+                  "@bufbuild/protobuf",
+                  "@hesperia/grpc",
+                  "hesperia",
+                  "aeolia",
+                ].find((name) =>
+                  packagePath.startsWith("/node_modules/" + name + "/", packagePosition),
+                ) ?? "other";
               let reason = "unclassified";
 
               if (typeof message === "string" && message.length <= 8192) {
@@ -157,11 +172,10 @@ const prepared = await prepareBuild(root).catch(
                   )
                     reason = "global-destructure";
                 } else if (code === "HES-CAPABILITY") {
-                  reason = ["process", "Bun", "Deno"].some((name) =>
-                    message.endsWith("reaches host capability " + name + "."),
-                  )
-                    ? "host-name"
-                    : "host-import-or-other";
+                  reason =
+                    ["process", "Bun", "Deno"].find((name) =>
+                      message.endsWith("reaches host capability " + name + "."),
+                    ) ?? "host-import-or-other";
                 }
               }
 
@@ -186,6 +200,7 @@ const prepared = await prepareBuild(root).catch(
                 index,
                 stage: "checking",
                 reason,
+                packageName,
                 logicalFile,
                 file,
                 location,
