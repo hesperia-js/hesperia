@@ -36,6 +36,7 @@ interface MarkerImports {
   readonly clientNamespaces: ReadonlySet<string>;
   readonly documentShell: boolean;
   readonly capabilityKeys?: CapabilityBindingKeys;
+  readonly terminalCli?: boolean;
 }
 
 function node(value: unknown): AstNode | null {
@@ -73,6 +74,8 @@ export interface CanonicalizeOptions {
   readonly documentShell?: boolean;
   /** @internal Inspect executable dependencies without emitting a render module. */
   readonly capabilityKeys?: CapabilityBindingKeys;
+  /** @internal Select the fixed creator terminal schema before canonical lowering. */
+  readonly terminalCli?: boolean;
 }
 
 /** Convert an Oxc AST into the tool-independent canonical render module. */
@@ -86,6 +89,7 @@ export function canonicalize(
     ...markerImports(program),
     documentShell: options.documentShell === true,
     capabilityKeys: options.capabilityKeys,
+    terminalCli: options.terminalCli === true,
   };
   const body = list(program.body)
     .map((item) => statement(node(item), diagnostics, markers))
@@ -100,7 +104,9 @@ export function canonicalize(
   );
   const validated = markers.documentShell ? validateDocumentShell(resolved) : resolved;
   const assigned = assignOccurrences(validated);
-  const nativeEvents = analyzeNativeEventOptions(assigned);
+  const nativeEvents = markers.terminalCli
+    ? { diagnostics: [] }
+    : analyzeNativeEventOptions(assigned);
 
   return {
     ...assigned,
@@ -3136,13 +3142,21 @@ function jsxElement(
         kind: "dynamic",
         name: attrName,
         expression,
-        mode: attrName === "bind" ? "binding" : propertyName(attrName) ? "property" : "attribute",
+        mode:
+          attrName === "bind"
+            ? "binding"
+            : markers.terminalCli || propertyName(attrName)
+              ? "property"
+              : "attribute",
         span: span(attr),
       });
     }
   }
 
-  const namespaceContext = namespaceForTag(parentNamespace, name);
+  const namespaceContext = namespaceForTag(
+    markers.terminalCli ? { namespace: "terminal" } : parentNamespace,
+    name,
+  );
   const encodingAttribute = attributes.find(
     (attribute) => attribute.kind === "static" && attribute.name.toLowerCase() === "encoding",
   );
@@ -3190,9 +3204,17 @@ function jsxElement(
     name.toLowerCase() === "textarea" &&
     children.every(isScalarTextChild);
 
-  validateParserShape(name, input, diagnostics, elementContext, markers.documentShell, scalarText);
+  if (!markers.terminalCli)
+    validateParserShape(
+      name,
+      input,
+      diagnostics,
+      elementContext,
+      markers.documentShell,
+      scalarText,
+    );
 
-  if (["iframe", "embed", "object"].includes(name.toLowerCase()))
+  if (!markers.terminalCli && ["iframe", "embed", "object"].includes(name.toLowerCase()))
     diagnostic(
       diagnostics,
       "HES-EMBED",
@@ -3200,7 +3222,7 @@ function jsxElement(
       input,
     );
 
-  return {
+  const element: CanonicalElement = {
     kind: "element",
     occurrence: "",
     tag: name,
@@ -3210,6 +3232,8 @@ function jsxElement(
     children,
     span: span(input),
   };
+
+  return element;
 }
 
 function annotationChildHasUnknownNamespace(raw: unknown): boolean {

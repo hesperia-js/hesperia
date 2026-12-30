@@ -19,7 +19,7 @@
     "@hesperia/tailwind": "workspace:*",
     "@hesperia/tooling": "workspace:*",
     "@stylexjs/stylex": "0.19.1",
-    "aeolia": "1.0.0-alpha.1",
+    "aeolia": "1.0.0-alpha.2",
     "hesperia": "workspace:*",
     "postcss": "8.5.28",
     "tailwindcss": "4.3.3"

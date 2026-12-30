@@ -70,10 +70,15 @@ const optionLike = createQuery({
     new Promise<string>((resolve) => optionLikeResolvers.push({ input, resolve })),
 });
 
+export const overlapFetchInputs: { readonly initial: string }[] = [];
+
 const overlap = createQuery({
   name: "fixture.overlap",
   key: (input: { readonly initial: string }) => "fixture.overlap/" + input.initial,
-  fetch: async (input: { readonly initial: string }) => input.initial,
+  fetch: async (input: { readonly initial: string }) => {
+    overlapFetchInputs.push(input);
+    return input.initial;
+  },
 });
 
 const optionalInput = createQuery({

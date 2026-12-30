@@ -39,7 +39,7 @@ const startupFinished = new Promise<void>((resolveStartup) => {
 });
 
 function assertStartupActive(): void {
-  if (shuttingDown) throw startupInterrupted;
+  if (shuttingDown || startupFailed) throw startupInterrupted;
 }
 
 function closeProductionResources(): Promise<void> {
@@ -138,14 +138,7 @@ try {
 
   assertStartupActive();
 
-  const fixtureHosts: {
-    readonly basePath: string;
-    readonly generatedBase: string;
-    readonly host: ApplicationHost;
-    readonly files: ReadonlyMap<string, Blob>;
-  }[] = [];
-
-  for (const name of ["component-css", "checklist", "public-values"]) {
+  async function openNamedFixture(name: string) {
     assertStartupActive();
     const generatedBase = `/_hesperia/golden/${name}/`;
     const fixture = await openProductionFixture(
@@ -154,21 +147,69 @@ try {
       generatedBase,
     );
 
-    fixtureHosts.push({ basePath: `/${name}`, generatedBase, ...fixture });
+    return { basePath: `/${name}`, generatedBase, ...fixture };
   }
 
+  async function openLocalFixtures() {
+    const component = await openNamedFixture("component-css");
+    const checklist = await openNamedFixture("checklist");
+
+    return [component, checklist];
+  }
+
+  async function openStylingFixtures() {
+    assertStartupActive();
+    const root = resolve(import.meta.dir, "fixtures/optional-styling");
+    const build = await prepareBuild(root, true);
+
+    assertStartupActive();
+    const development = await createHost(captureHostingBuild(build), {
+      mountURL: "/optional-styling/development",
+    });
+    const production = await openProductionFixture(
+      root,
+      "/optional-styling/production",
+      "/optional-styling/production/_hesperia/",
+    );
+
+    return { development, production: production.host };
+  }
+
+  const startupFailures: unknown[] = [];
+
+  function observeStartup<T>(operation: Promise<T>): Promise<T> {
+    return operation.catch((cause: unknown) => {
+      if (cause !== startupInterrupted) startupFailures.push(cause);
+      throw cause;
+    });
+  }
+
+  // Separate project workers can overlap the serial in-process builds. Keep each root sequential.
+  const startup = [
+    observeStartup(openStylingFixtures()),
+    observeStartup(openNamedFixture("public-values")),
+    observeStartup(openLocalFixtures()),
+  ] as const;
+  const stopFailedStartup = async (cause: unknown): Promise<never> => {
+    startupFailed = true;
+
+    // A late Host acquisition must register its resource before cleanup takes the snapshot.
+    await Promise.allSettled(startup);
+
+    if (startupFailures.length > 1)
+      throw new AggregateError(startupFailures, "Golden fixture startup failed", {
+        cause: startupFailures[0],
+      });
+
+    throw startupFailures.length === 1 ? startupFailures[0] : cause;
+  };
+  const [styling, publicValues, localFixtures] =
+    await Promise.all(startup).catch(stopFailedStartup);
+
   assertStartupActive();
-  const optionalStylingRoot = resolve(import.meta.dir, "fixtures/optional-styling");
-  const optionalStylingDevelopmentBuild = await prepareBuild(optionalStylingRoot, true);
-  const optionalStylingDevelopmentHost = await createHost(
-    captureHostingBuild(optionalStylingDevelopmentBuild),
-    { mountURL: "/optional-styling/development" },
-  );
-  const { host: optionalStylingProductionHost } = await openProductionFixture(
-    optionalStylingRoot,
-    "/optional-styling/production",
-    "/optional-styling/production/_hesperia/",
-  );
+  const fixtureHosts = [...localFixtures, publicValues];
+  const optionalStylingDevelopmentHost = styling.development;
+  const optionalStylingProductionHost = styling.production;
   const componentCssFrame =
     '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Component CSS mount document</title></head><body><section id="first-target"></section><section id="second-target"></section><section id="control-target"></section></body></html>';
   const assetContentTypes: Readonly<Record<string, string>> = {

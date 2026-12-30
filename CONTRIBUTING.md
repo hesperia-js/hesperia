@@ -38,10 +38,19 @@ merge.
 
 ## Getting started
 
+This draft uses the [Aeolia Git preview](docs/ci.md#aeolia-preview) while
+`1.0.0-alpha.2` is under review. In a fresh checkout, use the GitHub CLI
+to download the reviewed SDK before the first frozen install.
+
+```sh
+gh run download 49167817961 --repo hesperia-js/aeolia --name aeolia-package --dir .hesperia/aeolia-e84b2e32
+bun --no-install scripts/ci/aeolia-preview.ts
+```
+
 Use Bun to install dependencies and run the development tools:
 
 ```sh
-bun install
+bun install --frozen-lockfile
 bun run build
 bun run typecheck
 bun run test
@@ -57,8 +66,8 @@ golden, and editor test suites.
 Use `bun run fmt -- <paths>` to format the files you change. Keep unrelated
 work intact, including files in the neighboring Aeolia repository.
 
-The workspace installs the exact published `aeolia@1.0.0-alpha.1` dependency;
-building Hesperia does not require an Aeolia source checkout. CI always builds,
+The workspace requires the exact Aeolia version in `devDependencies.aeolia`.
+You can build Hesperia without a separate Aeolia checkout. CI always builds,
 typechecks, lints, and checks formatting. Ordinary pull requests can select test
 suites; release pull requests and full runs retain all platform and coverage gates.
 

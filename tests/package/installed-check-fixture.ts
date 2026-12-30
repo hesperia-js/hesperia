@@ -1,7 +1,8 @@
+import { verifyPreviewInstall } from "../../scripts/ci/aeolia-preview.ts";
 import { expect } from "bun:test";
 import { readdir, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { readPinnedAeoliaVersion } from "./package-manifest.ts";
+import { readAeoliaInstallSource } from "./package-manifest.ts";
 import { suppliedReleaseArchive } from "./release-candidate.ts";
 
 export const packageRoot = resolve(
@@ -53,6 +54,8 @@ export async function run(cwd: string, ...args: string[]): Promise<string> {
       `${args.join(" ")} failed (${result.status})\n${result.stdout}\n${result.stderr}`,
     );
 
+  if (args[0] === "install") await verifyPreviewInstall(cwd);
+
   return result.stdout;
 }
 
@@ -88,7 +91,7 @@ export async function resolveInstalledCheckDependencies(workspace: string) {
   };
 
   return {
-    aeolia: await readPinnedAeoliaVersion(packageRoot),
+    aeolia: await readAeoliaInstallSource(packageRoot),
     hesperia: tarballs.hesperia,
     "@hesperia/compiler": tarballs.compiler,
     "@hesperia/hosting": tarballs.hosting,

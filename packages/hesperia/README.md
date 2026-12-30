@@ -13,7 +13,7 @@ browser rendering.
 Add the runtime and its Aeolia peer dependency to your application:
 
 ```sh
-bun add hesperia@alpha aeolia@1.0.0-alpha.1
+bun add hesperia@alpha aeolia@1.0.0-alpha.2
 bun add --dev @hesperia/tooling@alpha typescript@7.0.2
 ```
 

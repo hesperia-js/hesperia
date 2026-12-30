@@ -1,6 +1,7 @@
+import { verifyPreviewInstall } from "../../scripts/ci/aeolia-preview.ts";
 import { browserLaunchOptions } from "../support/browser-launch.mjs";
 import { expect, test } from "bun:test";
-import { readPinnedAeoliaVersion, writePackageManifest } from "./package-manifest.ts";
+import { readAeoliaInstallSource, writePackageManifest } from "./package-manifest.ts";
 import { suppliedReleaseArchive } from "./release-candidate.ts";
 import { chromium } from "playwright";
 import { createRequire } from "node:module";
@@ -600,7 +601,7 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
     };
 
     const overrides = {
-      aeolia: await readPinnedAeoliaVersion(packageRoot),
+      aeolia: await readAeoliaInstallSource(packageRoot),
       hesperia: tarballs.hesperia,
       "@hesperia/compiler": tarballs.compiler,
       "@hesperia/elysia": tarballs.elysia,
@@ -1012,7 +1013,7 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
 
     expect(appManifest.dependencies["@elysia/eden"]).toBe("1.4.10");
 
-    appManifest.dependencies.aeolia = await readPinnedAeoliaVersion(packageRoot);
+    appManifest.dependencies.aeolia = await readAeoliaInstallSource(packageRoot);
 
     appManifest.dependencies.hesperia = tarballs.hesperia;
 
@@ -1024,7 +1025,7 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
 
     await writePackageManifest(appManifestPath, appManifest);
 
-    noHostManifest.dependencies.aeolia = await readPinnedAeoliaVersion(packageRoot);
+    noHostManifest.dependencies.aeolia = await readAeoliaInstallSource(packageRoot);
 
     noHostManifest.dependencies.hesperia = tarballs.hesperia;
 
@@ -1049,6 +1050,7 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
     await copyFile(join(creatorFixtures, "notes/+page.tsx"), join(notesRoute, "+page.tsx"));
 
     await run(application, "install", "--ignore-scripts");
+    await verifyPreviewInstall(application);
 
     const requireFromApplication = createRequire(appManifestPath);
 
@@ -1152,6 +1154,7 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
     expect(await run(application, "run", "build")).toContain("Built browser application");
 
     await run(noHostApplication, "install", "--ignore-scripts");
+    await verifyPreviewInstall(noHostApplication);
 
     const requireFromNoHostApplication = createRequire(noHostManifestPath);
 

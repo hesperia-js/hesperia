@@ -1,3 +1,4 @@
+import { previewArchive } from "../../scripts/ci/aeolia-preview.ts";
 import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
@@ -45,4 +46,8 @@ export async function readPinnedAeoliaVersion(workspaceRoot: string): Promise<st
     throw new Error(`Expected an exact Aeolia version in ${workspaceRoot}/package.json`);
 
   return version;
+}
+
+export async function readAeoliaInstallSource(workspaceRoot: string): Promise<string> {
+  return previewArchive(workspaceRoot, await readPinnedAeoliaVersion(workspaceRoot));
 }

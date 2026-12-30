@@ -1,8 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { checkProject } from "../../packages/tooling/src/project.ts";
 import { readConfiguration } from "../../packages/tooling/src/configuration.ts";
 
 const roots: string[] = [];
@@ -19,6 +20,7 @@ test("unsafe HTML and embedded documents require explicit boolean project permis
   expect(await readConfiguration(root)).toStrictEqual({
     allowUnsafeHTML: false,
     allowUnsafeEmbed: false,
+    channelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 64 },
     mountURL: "/",
     resolutionOverrides: { browser: {} },
   });
@@ -31,6 +33,7 @@ test("unsafe HTML and embedded documents require explicit boolean project permis
   expect(await readConfiguration(root)).toStrictEqual({
     allowUnsafeHTML: true,
     allowUnsafeEmbed: true,
+    channelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 64 },
     mountURL: "/",
     resolutionOverrides: { browser: {} },
   });
@@ -40,6 +43,7 @@ test("unsafe HTML and embedded documents require explicit boolean project permis
   expect(await readConfiguration(root)).toStrictEqual({
     allowUnsafeHTML: false,
     allowUnsafeEmbed: false,
+    channelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 64 },
     mountURL: "/",
     resolutionOverrides: { browser: {} },
   });
@@ -65,6 +69,63 @@ test("unsafe HTML and embedded documents require explicit boolean project permis
   await expect(readConfiguration(root)).rejects.toThrow();
 });
 
+test("resolves the complete channel defaults from project configuration", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-config-"));
+
+  roots.push(root);
+  const file = join(root, "hesperia.config.json");
+
+  await writeFile(file, JSON.stringify({ channels: { sendTimeoutMs: 1250 } }));
+  expect((await readConfiguration(root)).channelDefaults).toStrictEqual({
+    sendTimeoutMs: 1250,
+    maxPendingSends: 64,
+  });
+
+  await writeFile(file, JSON.stringify({ channels: { maxPendingSends: 0 } }));
+  await expect(readConfiguration(root)).rejects.toThrow(
+    "channels.maxPendingSends must be a positive safe integer",
+  );
+});
+
+test("TypeScript channel settings reject accessors without executing them", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-config-channel-accessor-"));
+
+  roots.push(root);
+
+  const filename = join(root, "hesperia.config.ts");
+
+  await mkdir(join(root, "src"));
+
+  for (const [source, reason] of [
+    [
+      "{ get channels() { mark(); return { sendTimeoutMs: 1250 }; } }",
+      "channels must be an own data property",
+    ],
+    [
+      "{ channels: { get sendTimeoutMs() { mark(); return 1250; } } }",
+      "Project policy field sendTimeoutMs must not be an accessor",
+    ],
+  ] as const) {
+    await writeFile(
+      filename,
+      `import { writeFileSync } from "node:fs";
+function mark() { writeFileSync("getter-ran", "yes"); }
+export default ${source};`,
+    );
+
+    const result = await readTypeScriptConfiguration(root);
+
+    const diagnostic = `Invalid channels configuration in ${filename}: ${reason}`;
+
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr).toContain(diagnostic);
+
+    await expect(checkProject(root)).rejects.toThrow(diagnostic);
+
+    expect(await Bun.file(join(root, "getter-ran")).exists()).toBe(false);
+  }
+});
+
 test("reads exact browser resolution overrides, including relative module names", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-config-"));
 
@@ -86,6 +147,7 @@ test("reads exact browser resolution overrides, including relative module names"
   expect(await readConfiguration(root)).toStrictEqual({
     allowUnsafeHTML: false,
     allowUnsafeEmbed: false,
+    channelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 64 },
     mountURL: "/",
     resolutionOverrides: {
       browser: {
@@ -116,6 +178,7 @@ test("mountURL defaults and canonicalizes from JSON and TypeScript configuration
   expect(await readConfiguration(root)).toStrictEqual({
     allowUnsafeHTML: false,
     allowUnsafeEmbed: false,
+    channelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 64 },
     mountURL: "/dashboard",
     resolutionOverrides: { browser: {} },
   });
@@ -131,6 +194,7 @@ test("mountURL defaults and canonicalizes from JSON and TypeScript configuration
   expect(JSON.parse(defaultConfig.stdout)).toStrictEqual({
     allowUnsafeHTML: false,
     allowUnsafeEmbed: false,
+    channelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 64 },
     mountURL: "/",
     resolutionOverrides: { browser: {} },
   });
@@ -144,6 +208,7 @@ test("mountURL defaults and canonicalizes from JSON and TypeScript configuration
   expect(JSON.parse(unicodeConfig.stdout)).toStrictEqual({
     allowUnsafeHTML: false,
     allowUnsafeEmbed: false,
+    channelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 64 },
     mountURL: "/%E6%9D%B1%E4%BA%AC/caf%C3%A9",
     resolutionOverrides: { browser: {} },
   });
@@ -194,12 +259,14 @@ console.log(JSON.stringify({ initial, unchanged, afterChange }));
     initial: {
       allowUnsafeHTML: true,
       allowUnsafeEmbed: true,
+      channelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 64 },
       mountURL: "/first",
       resolutionOverrides: { browser: {} },
     },
     unchanged: {
       allowUnsafeHTML: true,
       allowUnsafeEmbed: true,
+      channelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 64 },
       mountURL: "/first",
       resolutionOverrides: { browser: {} },
     },

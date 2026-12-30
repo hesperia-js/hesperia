@@ -1,6 +1,7 @@
+import { verifyPreviewInstall } from "../../scripts/ci/aeolia-preview.ts";
 import { browserLaunchOptions } from "../support/browser-launch.mjs";
 import { expect, test } from "bun:test";
-import { readPinnedAeoliaVersion, writePackageManifest } from "./package-manifest.ts";
+import { readAeoliaInstallSource, writePackageManifest } from "./package-manifest.ts";
 import { suppliedReleaseArchive } from "./release-candidate.ts";
 import { copyFile, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -100,8 +101,18 @@ test("packed public Embed preserves root policy, events, and wrapper binding in 
   const workspace = await mkdtemp(join(tmpdir(), "hesperia-installed-embed-"));
 
   const applications = [
-    { name: "strict", allowUnsafeEmbed: false },
-    { name: "permissive", allowUnsafeEmbed: true },
+    {
+      name: "strict",
+      allowUnsafeEmbed: false,
+      channels: { sendTimeoutMs: 1_250 },
+      expectedChannelDefaults: { sendTimeoutMs: 1_250, maxPendingSends: 64 },
+    },
+    {
+      name: "permissive",
+      allowUnsafeEmbed: true,
+      channels: { maxPendingSends: 8 },
+      expectedChannelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 8 },
+    },
   ] as const;
 
   const previews: ReturnType<typeof Bun.spawn>[] = [];
@@ -167,8 +178,15 @@ test("packed public Embed preserves root policy, events, and wrapper binding in 
 
       await writeFile(
         join(directory, "hesperia.config.json"),
-        `{ "allowUnsafeEmbed": ${application.allowUnsafeEmbed}, ` +
-          '"target": { "version": 1, "runtime": "browser", "profile": "static" } }\n',
+        `${JSON.stringify(
+          {
+            allowUnsafeEmbed: application.allowUnsafeEmbed,
+            channels: application.channels,
+            target: { version: 1, runtime: "browser", profile: "static" },
+          },
+          null,
+          2,
+        )}\n`,
       );
 
       await copyFile(
@@ -187,18 +205,19 @@ test("packed public Embed preserves root policy, events, and wrapper binding in 
 
       manifest.dependencies = {
         hesperia: tarballs.hesperia,
-        aeolia: await readPinnedAeoliaVersion(packageRoot),
+        aeolia: await readAeoliaInstallSource(packageRoot),
       };
 
       manifest.devDependencies["@hesperia/tooling"] = tarballs["@hesperia/tooling"];
 
       manifest.devDependencies["@hesperia/language-server"] = tarballs["@hesperia/language-server"];
 
-      manifest.overrides = tarballs;
+      manifest.overrides = { ...tarballs, aeolia: manifest.dependencies.aeolia };
 
       await writePackageManifest(manifestPath, manifest);
 
       await run(directory, "install", "--ignore-scripts");
+      await verifyPreviewInstall(directory);
 
       const invalid = join(directory, "src", "invalid-embed.tsx");
 
@@ -243,6 +262,23 @@ export function Invalid() {
       expect(await run(directory, "run", "check")).toContain("Hesperia checking passed");
 
       expect(await run(directory, "run", "build")).toContain("Built browser application");
+
+      const buildRecord = await readFile(
+        join(directory, ".hesperia/build/hesperia-build.json"),
+        "utf8",
+      );
+
+      expect(JSON.parse(buildRecord)).toMatchObject({
+        version: 4,
+        control: {
+          version: 3,
+          kind: "browser",
+          configuration: {
+            allowUnsafeEmbed: application.allowUnsafeEmbed,
+            channelDefaults: application.expectedChannelDefaults,
+          },
+        },
+      });
 
       const preview = Bun.spawn(
         [

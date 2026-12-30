@@ -71,6 +71,8 @@ interface Piece {
 
 /** Compiler-only route context used to specialize trusted Page.Props types. */
 export interface CheckingViewOptions {
+  /** @internal Use the compiler-owned creator terminal intrinsic namespace. */
+  readonly terminalCli?: boolean;
   readonly pageRouteContext?: string;
   /** Keep ordinary loader data scoped to the locally selected default component. */
   readonly scopePageLoadersToDefault?: true;
@@ -537,7 +539,7 @@ export function checkingView(
 
   const result = diagnostics.some((item) => item.code === "HES-OXC" && item.severity === "error")
     ? copy(0, source.length)
-    : renderRange(0, source.length, root, { namespace: "html" });
+    : renderRange(0, source.length, root, { namespace: options.terminalCli ? "terminal" : "html" });
   const reverse = new Map<number, number>();
 
   for (let offset = 0; offset < result.offsets.length; offset++) {

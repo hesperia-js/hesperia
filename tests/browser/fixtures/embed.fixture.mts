@@ -12,6 +12,7 @@ import {
 } from "../../../packages/hesperia/src/runtime/index.ts";
 
 interface EmbedMessage {
+  readonly type: "hesperia-embed-proof";
   readonly name: string;
   readonly childOrigin: string;
   readonly parentAccess: string;
@@ -43,7 +44,7 @@ declare global {
 }
 
 const messages: EmbedMessage[] = [];
-const loads: Record<string, number> = { dynamic: 0, strict: 0 };
+const loads = { dynamic: 0, strict: 0 };
 const errors: unknown[] = [];
 
 window.addEventListener("message", (event: MessageEvent<unknown>) => {
@@ -53,13 +54,28 @@ window.addEventListener("message", (event: MessageEvent<unknown>) => {
     "type" in event.data &&
     event.data.type === "hesperia-embed-proof"
   ) {
-    const data = event.data as {
-      name: string;
-      childOrigin: string;
-      parentAccess: string;
-    };
+    const { data } = event;
 
-    messages.push({ ...data, eventOrigin: event.origin });
+    if (
+      !("name" in data) ||
+      typeof data.name !== "string" ||
+      !("childOrigin" in data) ||
+      typeof data.childOrigin !== "string" ||
+      !("parentAccess" in data) ||
+      typeof data.parentAccess !== "string"
+    ) {
+      errors.push(new TypeError("The Embed probe returned an invalid message"));
+      return;
+    }
+
+    messages.push({
+      ...data,
+      type: event.data.type,
+      name: data.name,
+      childOrigin: data.childOrigin,
+      parentAccess: data.parentAccess,
+      eventOrigin: event.origin,
+    });
   }
 });
 
@@ -82,7 +98,7 @@ let application!: MountedApplication;
 let setSandbox!: (tokens: string) => void;
 let wrapperBinding!: () => HTMLElement;
 let rememberedBinding: HTMLElement | undefined;
-let rememberedWrapper: Element | undefined;
+let rememberedWrapper: Element | null | undefined;
 let rememberedFrame: Element | null | undefined;
 
 const Root = defineComponent((owner) => {
@@ -125,7 +141,10 @@ const Root = defineComponent((owner) => {
   ];
 });
 
-const definition = registerProjectPolicy(Root, { allowUnsafeEmbed: true });
+const definition = registerProjectPolicy(Root, {
+  allowUnsafeEmbed: true,
+  channelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 64 },
+});
 
 application = mount(
   document.querySelector("#app")!,

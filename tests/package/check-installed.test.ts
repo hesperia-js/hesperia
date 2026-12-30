@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { readPinnedAeoliaVersion } from "./package-manifest.ts";
+import { readAeoliaInstallSource } from "./package-manifest.ts";
 import {
   expectFileDiagnostic,
   packageRoot,
@@ -366,7 +366,7 @@ test("isolated tooling consumer resolves runtime imports and public project type
     await mkdir(join(application, "src", "routes"), { recursive: true });
 
     const dependencies = {
-      aeolia: await readPinnedAeoliaVersion(packageRoot),
+      aeolia: await readAeoliaInstallSource(packageRoot),
       hesperia: tarballs.hesperia,
       "@hesperia/tooling": tarballs.tooling,
     };
@@ -374,7 +374,7 @@ test("isolated tooling consumer resolves runtime imports and public project type
     const devDependencies = { "@types/bun": "1.4.2" };
 
     const overrides = {
-      aeolia: await readPinnedAeoliaVersion(packageRoot),
+      aeolia: await readAeoliaInstallSource(packageRoot),
       hesperia: tarballs.hesperia,
       "@hesperia/compiler": tarballs.compiler,
       "@hesperia/hosting": tarballs.hosting,
