@@ -26,6 +26,7 @@ import {
 } from "../../packages/tooling/dist/project-worker-client.js";
 import { writeBrowserStaticPage } from "./browser-static-fixture.ts";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
+import { observeProjectWorkerCall, type EffectsBuild } from "./fixtures/project-worker-timing.ts";
 
 const roots: string[] = [];
 
@@ -529,11 +530,11 @@ export default function AppShell() {
 
   finishSetup();
 
-  const build = async (phase: string) => {
+  const build = async (phase: EffectsBuild) => {
     const finishBuild = startPhase(phase);
 
     try {
-      return await buildInProjectProcess(root, false);
+      return await observeProjectWorkerCall(root, phase, () => buildInProjectProcess(root, false));
     } finally {
       finishBuild();
     }
@@ -564,7 +565,7 @@ export default function AppShell() {
     return runtime[captureKey];
   };
 
-  const expectBuildError = async (phase: string, message: string, filename?: string) => {
+  const expectBuildError = async (phase: EffectsBuild, message: string, filename?: string) => {
     let failure: unknown;
 
     try {
