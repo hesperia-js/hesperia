@@ -109,6 +109,11 @@ test("selects the matched page's resolved inputs and restores its detached row",
   } as Route.InputsDeclaration;
   const treeIdentity = await routeTreeIdentity(manifest);
   const plans = [pagePlan(treeIdentity, inputsDeclaration)];
+  const expectedConfiguredScope = Object.freeze({
+    ...scope,
+    configuration: Object.freeze({ ...scope.configuration }),
+    partition: Object.freeze({ ...scope.partition }),
+  });
   const first = selected(
     await selectStaticRequestV1({
       request: new Request("https://app.example/shop/items/Book?region=PT"),
@@ -132,6 +137,9 @@ test("selects the matched page's resolved inputs and restores its detached row",
   expect(first.route.id).toBe(leaf.id);
   expect(first.row.params).toStrictEqual({ id: "Book" });
   expect(first.row.inputs.locale).toBe("pt");
+  expect(Object.isFrozen(scope)).toBe(false);
+  expect(Object.isFrozen(scope.configuration)).toBe(false);
+  expect(Object.isFrozen(scope.partition)).toBe(false);
   expect(first.carrier.version).toBe(2);
   expect(first.carrier.scope.partition).toStrictEqual({ partitionId: "selection-partition" });
   const configuredIdentityText = canonicalStaticVariantIdentityTextV3({
@@ -149,7 +157,7 @@ test("selects the matched page's resolved inputs and restores its detached row",
     params: first.row.params,
     inputs: first.row.inputs,
     renderTarget,
-    scope,
+    scope: expectedConfiguredScope,
   });
 
   expect(first.carrier.variantId).toBe(
@@ -209,6 +217,10 @@ test("selects the matched page's resolved inputs and restores its detached row",
     buildIdentity: "selection-build",
     partition: { kind: "private" as const, partitionId: "selection-build" },
   };
+  const expectedStandaloneScope = Object.freeze({
+    ...standaloneScope,
+    partition: Object.freeze({ ...standaloneScope.partition }),
+  });
   const standalone = selected(
     await selectStaticRequestV1({
       request: new Request("https://app.example/shop/items/Book?region=PT"),
@@ -219,6 +231,8 @@ test("selects the matched page's resolved inputs and restores its detached row",
     }),
   );
 
+  expect(Object.isFrozen(standaloneScope)).toBe(false);
+  expect(Object.isFrozen(standaloneScope.partition)).toBe(false);
   expect(standalone.carrier.version).toBe(1);
   expect(standalone.carrier.scope).toStrictEqual(standaloneScope);
   const standaloneIdentityText = canonicalStaticVariantIdentityTextV2({
@@ -236,7 +250,7 @@ test("selects the matched page's resolved inputs and restores its detached row",
     params: standalone.row.params,
     inputs: standalone.row.inputs,
     renderTarget,
-    scope: standaloneScope,
+    scope: expectedStandaloneScope,
   });
 
   expect(standalone.carrier.variantId).toBe(
