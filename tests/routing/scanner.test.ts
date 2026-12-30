@@ -3,7 +3,11 @@ import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve, dirname, join } from "node:path";
 import { scanRoutes, scanRouteFiles, RouteScanError } from "../../packages/compiler/src/scanner.ts";
-import { matchRoute, matchNotFound } from "../../packages/hesperia/src/routing/manifest.ts";
+import {
+  matchNativeRequestRoute,
+  matchRoute,
+  matchNotFound,
+} from "../../packages/hesperia/src/routing/manifest.ts";
 import type { Route } from "../../packages/hesperia/src/routing/index.ts";
 
 const temporary: string[] = [];
@@ -119,6 +123,70 @@ test("real group collisions and renamed parameter siblings reject both paths", a
   await expect(scanRoutes(separated)).rejects.toBeInstanceOf(RouteScanError);
 });
 
+test("optional captures require the page suffix but not-found boundaries can match a prefix", async () => {
+  const root = await files([
+    "docs/[[lang]]/[[section]]/intro/+page.tsx",
+    "docs/[[lang]]/[[section]]/intro/+not-found.tsx",
+    "docs/[[lang]]/[[section]]/news/+page.tsx",
+  ]);
+  const manifest = await scanRoutes(root);
+  const missing = new URL("https://example.test/docs/fr/intro/missing");
+
+  expect(matchRoute(manifest, missing)).toBeNull();
+  expect(matchNativeRequestRoute(manifest, missing)).toBeNull();
+  expect(matchNotFound(manifest, missing)!.params).toStrictEqual({ lang: "fr" });
+
+  for (const [path, params] of [
+    ["/docs/fr/%6Eews", { lang: "fr" }],
+    ["/docs/intro", {}],
+    ["/docs//intro", { lang: "" }],
+    ["/docs/fr/intro", { lang: "fr" }],
+  ] as const) {
+    const url = new URL(path, "https://example.test");
+    const ordinary = matchRoute(manifest, url)!;
+    const native = matchNativeRequestRoute(manifest, url)!;
+
+    expect(ordinary.params).toStrictEqual(params);
+    expect(native.params).toStrictEqual(ordinary.params);
+    expect(native.leaf.id).toBe(ordinary.leaf.id);
+    const chain = ordinary.chain.map((node) => node.id);
+
+    expect(native.chain.map((node) => node.id)).toStrictEqual(chain);
+    expect(Object.isFrozen(native.params)).toBe(true);
+  }
+});
+
+test("native matching does not read an inherited negative index for an empty path", async () => {
+  const root = await files(["[[lang]]/intro/+page.tsx"]);
+  const manifest = await scanRoutes(root);
+
+  const positive = matchNativeRequestRoute(manifest, new URL("https://example.test/fr/intro"))!;
+
+  expect(positive.params).toStrictEqual({ lang: "fr" });
+
+  const descriptor = Object.getOwnPropertyDescriptor(Array.prototype, "-1");
+  let reads = 0;
+  let result: ReturnType<typeof matchNativeRequestRoute>;
+
+  try {
+    Object.defineProperty(Array.prototype, "-1", {
+      configurable: true,
+      get() {
+        reads++;
+        throw new Error("Unexpected inherited negative index");
+      },
+    });
+
+    result = matchNativeRequestRoute(manifest, new URL("https://example.test/"));
+  } finally {
+    if (descriptor) Object.defineProperty(Array.prototype, "-1", descriptor);
+    else Reflect.deleteProperty(Array.prototype, "-1");
+  }
+
+  expect(result).toBeNull();
+  expect(reads).toBe(0);
+});
+
 test("optional and rest matching backtrack without treating empty internal path segments as absent", async () => {
   const root = await files([
     "docs/[[lang]]/intro/+page.tsx",
@@ -141,12 +209,16 @@ test("optional and rest matching backtrack without treating empty internal path 
   ).toStrictEqual({ parts: ["a", "b"] });
 
   expect(matchRoute(manifest, new URL("https://example.test/docs/%E0%A4/intro"))).toBeNull();
+  expect(
+    matchNativeRequestRoute(manifest, new URL("https://example.test/docs/%E0%A4/intro")),
+  ).toBeNull();
 
   expect(matchRoute(manifest, new URL("https://example.test/docs//intro"))!.params).toStrictEqual({
     lang: "",
   });
 
   expect(matchRoute(manifest, new URL("https://example.test/required"))).toBeNull();
+  expect(matchNativeRequestRoute(manifest, new URL("https://example.test/required"))).toBeNull();
 
   expect(
     matchRoute(manifest, new URL("https://example.test/required/a%2Fb/c"))!.params,
@@ -157,12 +229,29 @@ test("optional and rest matching backtrack without treating empty internal path 
   expect(optionalAbsent.params).toStrictEqual({});
 
   expect(optionalAbsent.params.parts).toBeUndefined();
+  const nativeAbsent = matchNativeRequestRoute(manifest, new URL("https://example.test/optional"))!;
+
+  expect(nativeAbsent.params).toStrictEqual(optionalAbsent.params);
+  expect(nativeAbsent.params.parts).toBeUndefined();
 
   const optionalPresent = matchRoute(manifest, new URL("https://example.test/optional/a%2Fb/c"))!;
 
   expect(optionalPresent.params).toStrictEqual({ parts: ["a/b", "c"] });
 
   expect(Object.isFrozen(optionalPresent.params.parts)).toBe(true);
+  const nativeRequired = matchNativeRequestRoute(
+    manifest,
+    new URL("https://example.test/required/a%2Fb/c"),
+  )!;
+  const nativeOptional = matchNativeRequestRoute(
+    manifest,
+    new URL("https://example.test/optional/a%2Fb/c"),
+  )!;
+
+  expect(nativeRequired.params).toStrictEqual({ parts: ["a/b", "c"] });
+  expect(nativeOptional.params).toStrictEqual(optionalPresent.params);
+  expect(Object.isFrozen(nativeRequired.params.parts)).toBe(true);
+  expect(Object.isFrozen(nativeOptional.params.parts)).toBe(true);
 });
 
 test("required rest precedes optional rest and both support static suffixes", async () => {
