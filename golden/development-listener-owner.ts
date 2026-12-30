@@ -2,6 +2,15 @@ import type { ChildProcessByStdio } from "node:child_process";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 
+type DevelopmentJoinState = Readonly<{
+  pid: number;
+  marker: boolean;
+  exitObserved: boolean;
+  statusAvailable: boolean;
+  stdoutEnded: boolean;
+  stdoutClosed: boolean;
+}>;
+
 export function openDevelopmentListener({
   spawnChild,
   startupInterrupted,
@@ -13,7 +22,11 @@ export function openDevelopmentListener({
   spawnChild: () => ChildProcessByStdio<Writable, Readable, null>;
   startupInterrupted: Error;
   traceStartup: (phase: string, event: "begin" | "complete" | "interrupted" | "failed") => void;
-  register: (stop: () => void, resource: { close(): Promise<void> }) => void;
+  register: (
+    stop: () => void,
+    resource: { close(): Promise<void> },
+    pendingJoin: () => DevelopmentJoinState | undefined,
+  ) => void;
   onReportedFailure: () => void;
   onJoined: () => void;
 }): Promise<URL> {
@@ -25,6 +38,7 @@ export function openDevelopmentListener({
   let stopping = false;
   let exited = false;
   let closed = false;
+  let retired = false;
 
   function stop() {
     if (stopping) return;
@@ -34,6 +48,19 @@ export function openDevelopmentListener({
     if (!child.stdin.destroyed) child.stdin.end();
   }
 
+  function pendingJoin(): DevelopmentJoinState | undefined {
+    if (!stopping || retired || !child.pid) return undefined;
+
+    return {
+      pid: child.pid,
+      marker: closed,
+      exitObserved: exited,
+      statusAvailable: child.exitCode !== null || child.signalCode !== null,
+      stdoutEnded: child.stdout.readableEnded,
+      stdoutClosed: child.stdout.closed,
+    };
+  }
+
   function fail() {
     failure ??= new Error("Golden development listener failed");
     ready.reject(failure);
@@ -41,13 +68,17 @@ export function openDevelopmentListener({
     if (reported) onReportedFailure();
   }
 
-  register(stop, {
-    async close() {
-      stop();
-      await joined.promise;
-      if (failure) throw failure;
+  register(
+    stop,
+    {
+      async close() {
+        stop();
+        await joined.promise;
+        if (failure) throw failure;
+      },
     },
-  });
+    pendingJoin,
+  );
 
   child.on("error", fail);
   child.stdin.on("error", fail);
@@ -89,6 +120,7 @@ export function openDevelopmentListener({
     if (!stopping || code !== 0 || signal !== null) fail();
   });
   child.once("close", (code, signal) => {
+    retired = true;
     traceStartup(
       "development-pipes-close",
       stopping && exited && closed && code === 0 && signal === null ? "complete" : "failed",

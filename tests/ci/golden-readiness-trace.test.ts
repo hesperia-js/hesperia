@@ -337,7 +337,11 @@ async function ownedDevelopment(mode: "normal" | "terminate" | "held-pipe" | "he
   let reportedFailure = 0;
   const events: string[] = [];
   const output: string[] = [];
-  const registration = Promise.withResolvers<{ stop(): void; close(): Promise<void> }>();
+  const registration = Promise.withResolvers<{
+    stop(): void;
+    close(): Promise<void>;
+    pendingJoin: Parameters<Parameters<typeof openDevelopmentListener>[0]["register"]>[2];
+  }>();
   const spawned = Promise.withResolvers<ReturnType<typeof spawn>>();
   const startupInterrupted = new Error("Owner interrupted");
   let original: unknown;
@@ -423,7 +427,8 @@ async function ownedDevelopment(mode: "normal" | "terminate" | "held-pipe" | "he
         events.push(phase + ":" + event);
         if (phase === "development-closed-marker" && event === "complete") markerObserved.resolve();
       },
-      register: (stop, resource) => registration.resolve({ stop, close: () => resource.close() }),
+      register: (stop, resource, pendingJoin) =>
+        registration.resolve({ stop, close: () => resource.close(), pendingJoin }),
       onReportedFailure: () => reportedFailure++,
       onJoined: () => {
         joined = true;
@@ -434,6 +439,9 @@ async function ownedDevelopment(mode: "normal" | "terminate" | "held-pipe" | "he
     const owner = await within(registration.promise);
     const proc = await within(spawned.promise);
 
+    if (!proc.pid) throw new Error("Missing development child PID");
+
+    expect(owner.pendingJoin()).toBeUndefined();
     expect(url.hostname).toBe("127.0.0.1");
     const response = await within(fetch(url, { signal: AbortSignal.timeout(2000) }));
 
@@ -495,6 +503,14 @@ async function ownedDevelopment(mode: "normal" | "terminate" | "held-pipe" | "he
         expect(joined).toBe(false);
         expect(closeSettled).toBe(false);
         expect(events).not.toContain("development-exit:complete");
+        expect(owner.pendingJoin()).toEqual({
+          pid: proc.pid,
+          marker: true,
+          exitObserved: false,
+          statusAvailable: false,
+          stdoutEnded: false,
+          stdoutClosed: false,
+        });
         releaseHold!();
       }
 
@@ -507,6 +523,12 @@ async function ownedDevelopment(mode: "normal" | "terminate" | "held-pipe" | "he
         expect(events).toContain("development-exit:complete");
         await within(buffered!);
         expect(proc.stdout!.readableLength).toBeGreaterThan(0);
+        const snapshot = owner.pendingJoin();
+
+        expect(snapshot?.pid).toBe(proc.pid);
+        expect(snapshot?.exitObserved).toBe(true);
+        expect(snapshot?.statusAvailable).toBe(true);
+        expect(snapshot?.stdoutEnded).toBe(false);
         releaseHold!();
       }
 
@@ -526,6 +548,8 @@ async function ownedDevelopment(mode: "normal" | "terminate" | "held-pipe" | "he
       expect(reportedFailure).toBe(0);
       expect(joined).toBe(true);
     }
+
+    expect(owner.pendingJoin()).toBeUndefined();
   } catch (cause) {
     failed = true;
     original = cause;
