@@ -25,6 +25,7 @@ import {
   applyCapturedSetter,
   capturedLinkMediaSetter,
   capturedLinkPrototype,
+  captureOrdinaryMedia,
 } from "#hesperia-style-link-media";
 import type { DevelopmentStyleRevisionPlan } from "./update-protocol.ts";
 
@@ -315,6 +316,7 @@ interface PreparedMediaUpdate {
   readonly target: {
     readonly link: HTMLLinkElement;
     readonly setter?: NativeLinkMediaSetter;
+    readonly ordinary?: ReturnType<NonNullable<typeof captureOrdinaryMedia>>;
   };
 }
 
@@ -1016,23 +1018,66 @@ function releaseRecord(record: LeaseRecord): void {
   }
 }
 
+function captureFallbackMedia(
+  link: HTMLLinkElement,
+  head: HTMLHeadElement,
+  sheet: HTMLLinkElement["sheet"],
+) {
+  const list = sheet?.media;
+  const validate = () => {
+    if (link.parentNode !== head || link.sheet !== sheet || sheet?.media !== list)
+      throw new RenderFault("stylesheet-readiness", "The prepared stylesheet changed ownership");
+  };
+  let previous: string | undefined;
+
+  return {
+    sheet,
+    validate,
+    write(media: string) {
+      validate();
+
+      if (list) {
+        previous = list.mediaText;
+        list.mediaText = media;
+      } else {
+        previous = link.media;
+        link.media = media;
+      }
+    },
+    restore() {
+      if (previous === undefined) return;
+
+      validate();
+
+      if (list) {
+        if (list.mediaText !== previous) list.mediaText = previous;
+      } else if (link.media !== previous) link.media = previous;
+    },
+  };
+}
+
 function prepareMediaUpdate(
   group: PhysicalStyleGroup,
   style: StyleId,
   enabled: boolean,
   requireNativeSetter = false,
+  ordinary = false,
 ): PreparedMediaUpdate | undefined {
   const state = group.linkStates.get(style);
 
   if (!state) throw new RenderFault("style-vector", `Style ${style} is absent from its group`);
 
   const link = group.links[state.index]!;
-  const sheet = link.sheet;
+  const owned =
+    ordinary && capturedLinkPrototype && Object.getPrototypeOf(link) === capturedLinkPrototype
+      ? captureOrdinaryMedia?.(link, group.head)
+      : undefined;
+  const sheet = owned ? owned.sheet : link.sheet;
   const asset = group.styles[state.index]!;
 
   if (
     (!sheet && !asset.link?.disabled) ||
-    link.parentNode !== group.head ||
+    (!owned && link.parentNode !== group.head) ||
     group.status !== "ready"
   )
     throw new RenderFault(
@@ -1055,6 +1100,9 @@ function prepareMediaUpdate(
 
   const media = enabled ? (asset.link?.media ?? "all") : "not all";
 
+  if (ordinary && typeof media !== "string")
+    throw new RenderFault("style-media", "Authored stylesheet media must be a DOMString");
+
   if (requireNativeSetter && typeof media !== "string")
     throw new RenderFault("style-revision-native", "Stylesheet media must be a captured DOMString");
 
@@ -1066,6 +1114,7 @@ function prepareMediaUpdate(
     target: {
       link,
       ...(setter ? { setter } : {}),
+      ...(ordinary ? { ordinary: owned ?? captureFallbackMedia(link, group.head, sheet) } : {}),
     },
   };
 }
@@ -1083,6 +1132,41 @@ function applyMediaUpdate(update: PreparedMediaUpdate): void {
   update.group.linkStates.get(update.style)!.enabled = update.enabled;
 }
 
+function applySelectionMedia(updates: readonly PreparedMediaUpdate[]): void {
+  let attempted = 0;
+
+  try {
+    for (const update of updates) {
+      attempted++;
+      update.target.ordinary!.write(update.media);
+    }
+  } catch (cause) {
+    const failures: unknown[] = [cause];
+
+    while (attempted > 0) {
+      const update = updates[--attempted]!;
+
+      // Until the batch succeeds, only a completed nested crossing can publish this state.
+      if (update.group.linkStates.get(update.style)!.enabled === update.enabled) continue;
+
+      try {
+        update.target.ordinary!.restore();
+      } catch (failure) {
+        failures.push(failure);
+      }
+    }
+
+    if (failures.length > 1)
+      throw new AggregateError(failures, "Stylesheet activation and restoration failed");
+
+    throw cause;
+  }
+
+  for (const update of updates) {
+    update.group.linkStates.get(update.style)!.enabled = update.enabled;
+  }
+}
+
 function setLinkEnabled(group: PhysicalStyleGroup, style: StyleId, enabled: boolean): void {
   const state = group.linkStates.get(style);
 
@@ -1090,9 +1174,9 @@ function setLinkEnabled(group: PhysicalStyleGroup, style: StyleId, enabled: bool
 
   if (group.linkStates.get(style)?.enabled === enabled) return;
 
-  const update = prepareMediaUpdate(group, style, enabled);
+  const update = prepareMediaUpdate(group, style, enabled, false, true);
 
-  if (update) applyMediaUpdate(update);
+  if (update) applySelectionMedia([update]);
 }
 
 function changeActiveRefs(
@@ -1153,17 +1237,107 @@ function refsForRoot(
   return refs;
 }
 
-function updateOwnerRefs(state: RuntimeState, binding: OwnerBindingRecord, delta: 1 | -1): void {
+function prepareCrossings(
+  group: PhysicalStyleGroup,
+  refs: ReadonlyMap<StyleId, number>,
+  enabled: boolean,
+): () => PreparedMediaUpdate[] {
+  const prepared = new Map<StyleId, PreparedMediaUpdate>();
+  const crosses = (id: StyleId, count: number) =>
+    enabled ? !group.activeRefs.has(id) : group.activeRefs.get(id) === count;
+
+  for (const [id, count] of refs) {
+    if (!crosses(id, count)) continue;
+
+    const update = prepareMediaUpdate(group, id, enabled, false, true);
+
+    if (update) prepared.set(id, update);
+  }
+
+  // Authored media may have synchronously changed another root's share.
+  return () => {
+    const updates: PreparedMediaUpdate[] = [];
+
+    for (const [id, count] of refs) {
+      if (!crosses(id, count)) continue;
+
+      const update = prepared.get(id);
+
+      if (!update || group.linkStates.get(id)?.enabled === enabled)
+        throw new RenderFault("style-selection-stale", "The pending stylesheet transition changed");
+
+      update.target.ordinary?.validate();
+      updates.push(update);
+    }
+
+    return updates;
+  };
+}
+
+function enableOwnerStyles(state: RuntimeState, binding: OwnerBindingRecord): void {
+  if (binding.active) return;
+
+  if (!binding.styles.length || !state.selections.has(binding.root)) {
+    binding.active = true;
+
+    return;
+  }
+
+  const refs = refsForOwner(binding.styles);
+  let selection = state.selections.get(binding.root);
+  const visited = new Set<PhysicalStyleGroup>();
+
+  while (selection) {
+    const { group } = selection;
+
+    if (visited.has(group))
+      throw new RenderFault(
+        "style-selection-stale",
+        "The Owner repeatedly changed stylesheet groups",
+      );
+
+    visited.add(group);
+
+    const activation = prepareCrossings(group, refs, true);
+
+    if (
+      binding.active ||
+      state.owners.get(binding.owner) !== binding ||
+      binding.owner.state !== "mounted"
+    )
+      return;
+
+    // A nested switch saw this binding inactive. Only its new vector can gain the refs.
+    if (state.selections.get(binding.root) !== selection) {
+      selection = state.selections.get(binding.root);
+      continue;
+    }
+
+    assertGroupReady(group);
+    applySelectionMedia(activation());
+    changeActiveRefs(group, refs, 1, true);
+
+    for (const id of binding.styles) {
+      selection.refs.set(id, (selection.refs.get(id) ?? 0) + 1);
+    }
+
+    break;
+  }
+
+  binding.active = true;
+}
+
+function disableOwnerStyles(state: RuntimeState, binding: OwnerBindingRecord): void {
   const selection = state.selections.get(binding.root);
 
   if (!selection || !binding.styles.length) return;
 
-  changeActiveRefs(selection.group, refsForOwner(binding.styles), delta);
+  changeActiveRefs(selection.group, refsForOwner(binding.styles), -1);
 
   for (const id of binding.styles) {
     const count = selection.refs.get(id) ?? 0;
 
-    const next = count + delta;
+    const next = count - 1;
 
     if (next < 0) throw new RenderFault("style-refcount", `Owner style ${id} was released twice`);
 
@@ -1239,16 +1413,7 @@ function retireDisconnectedHeads(document: Document, currentHead: HTMLHeadElemen
   if (!heads.size) physicalHeads.delete(document);
 }
 
-function activateGroup(state: RuntimeState, group: PhysicalStyleGroup, rootOwner: Owner): void {
-  rootOwner.assertActive();
-
-  if (rootOwner.parent) {
-    throw new RenderFault(
-      "style-root",
-      "A stylesheet group must be selected by a mounted root Owner",
-    );
-  }
-
+function assertGroupReady(group: PhysicalStyleGroup): void {
   if (group.status !== "ready" || !isCurrentHead(group.head)) {
     throw new RenderFault(
       "stylesheet-readiness",
@@ -1269,6 +1434,21 @@ function activateGroup(state: RuntimeState, group: PhysicalStyleGroup, rootOwner
       );
     }
   }
+}
+
+function activateGroup(record: LeaseRecord, rootOwner: Owner): void {
+  const { state, group } = record;
+
+  rootOwner.assertActive();
+
+  if (rootOwner.parent) {
+    throw new RenderFault(
+      "style-root",
+      "A stylesheet group must be selected by a mounted root Owner",
+    );
+  }
+
+  assertGroupReady(group);
 
   const selectedRuntime = selectedRootRuntimes.get(rootOwner);
 
@@ -1314,18 +1494,45 @@ function activateGroup(state: RuntimeState, group: PhysicalStyleGroup, rootOwner
     state.releaseBoundRoots.add(rootOwner);
   }
 
+  const activation = prepareCrossings(group, refs, true);
+  const retirement = current && prepareCrossings(current.group, current.refs, false);
+
+  rootOwner.assertActive();
+  assertGroupReady(group);
+
+  const fresh = refsForRoot(state, rootOwner, group);
+
+  if (
+    record.released ||
+    record.group !== group ||
+    state.selections.get(rootOwner) !== current ||
+    (selectedRootRuntimes.get(rootOwner) ?? state) !== state ||
+    fresh.size !== refs.size
+  )
+    throw new RenderFault(
+      "style-selection-stale",
+      "The stylesheet selection changed during activation",
+    );
+
+  for (const [id, count] of fresh) {
+    if (refs.get(id) !== count)
+      throw new RenderFault("style-selection-stale", "The active stylesheet owners changed");
+  }
+
   const next: RootSelection = { root: rootOwner, refs, group };
+
+  applySelectionMedia([...activation(), ...(retirement?.() ?? [])]);
 
   group.selectedRoots.set(rootOwner, state);
 
-  changeActiveRefs(group, refs, 1);
+  changeActiveRefs(group, refs, 1, true);
 
   state.selections.set(rootOwner, next);
 
   selectedRootRuntimes.set(rootOwner, state);
 
   if (current) {
-    changeActiveRefs(current.group, current.refs, -1);
+    changeActiveRefs(current.group, current.refs, -1, true);
 
     current.group.selectedRoots.delete(rootOwner);
 
@@ -1339,7 +1546,7 @@ function createLease(record: LeaseRecord): PreparedStyleGroupLease {
       if (record.released)
         throw new RenderFault("style-lease", "A released stylesheet lease cannot activate");
 
-      activateGroup(record.state, record.group, rootOwner);
+      activateGroup(record, rootOwner);
     },
 
     release() {
@@ -1973,7 +2180,7 @@ class StyleRuntime implements InternalStyleRuntime {
         if (record.released)
           throw new RenderFault("style-lease", "A released stylesheet lease cannot activate");
 
-        activateGroup(this.state, record.group, rootOwner);
+        activateGroup(record, rootOwner);
       },
       release: () => releaseRecord(record),
     };
@@ -2027,11 +2234,7 @@ class StyleRuntime implements InternalStyleRuntime {
   committed(owner: Owner, ownerId: string): void {
     const binding = this.requireOwner(owner, ownerId);
 
-    if (binding.active) return;
-
-    binding.active = true;
-
-    updateOwnerRefs(this.state, binding, 1);
+    enableOwnerStyles(this.state, binding);
   }
 
   suspended(owner: Owner, ownerId: string): void {
@@ -2041,17 +2244,13 @@ class StyleRuntime implements InternalStyleRuntime {
 
     binding.active = false;
 
-    updateOwnerRefs(this.state, binding, -1);
+    disableOwnerStyles(this.state, binding);
   }
 
   resumed(owner: Owner, ownerId: string): void {
     const binding = this.requireOwner(owner, ownerId);
 
-    if (binding.active) return;
-
-    binding.active = true;
-
-    updateOwnerRefs(this.state, binding, 1);
+    enableOwnerStyles(this.state, binding);
   }
 
   released(owner: Owner, ownerId: string): void {
@@ -2060,7 +2259,7 @@ class StyleRuntime implements InternalStyleRuntime {
     if (binding.active) {
       binding.active = false;
 
-      updateOwnerRefs(this.state, binding, -1);
+      disableOwnerStyles(this.state, binding);
     }
 
     this.state.owners.delete(owner);

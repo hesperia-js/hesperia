@@ -487,6 +487,313 @@ test("activating a building root includes its committed child but excludes other
   expect(current.links()).toHaveLength(0);
 });
 
+test.each([
+  "same root",
+  "another root",
+  "disposal",
+  "return after same root",
+  "return after another root",
+] as const)(
+  "a CSS switch preserves nested ownership during authored media access: %s",
+  async (action) => {
+    const plan = compiledStylePlan();
+    const styles = [styleIds.red, styleIds.blue];
+    const failure = new Error("authored media failed");
+    let onRead: (() => void) | undefined;
+    const link = {
+      rel: "stylesheet",
+      get media() {
+        const run = onRead;
+
+        onRead = undefined;
+        run?.();
+
+        return "screen";
+      },
+    };
+    const current = fixture({
+      ...plan,
+      assets: [plan.assets[0]!, { ...plan.assets[1]!, link }],
+      owners: [{ ownerId: ownerIds.red, styles }],
+      entries: [
+        { entryId: entryIds.red, closure: [styleIds.blue, styleIds.red] },
+        { entryId: entryIds.blue, closure: styles },
+      ],
+      compositions: [],
+    });
+    const { runtime, head } = current;
+    const root = createRuntimeRoot(container(current.document)).owner;
+    const nested = action.endsWith("another root")
+      ? createRuntimeRoot(container(current.document)).owner
+      : root;
+
+    for (const owner of new Set([root, nested])) {
+      runtime.bindStyles(owner, ownerIds.red);
+      owner.commit();
+    }
+
+    const first = runtime.preloadEntry(entryIds.red, head);
+    const switchGroup = runtime.preloadEntry(entryIds.blue, head);
+    const shared = runtime.preloadEntry(entryIds.blue, head);
+    const links = current.links();
+
+    expect(links).toHaveLength(4);
+
+    for (const stylesheet of links) current.completeLoad(stylesheet);
+
+    const [original, candidate, retained] = await Promise.all([first, switchGroup, shared]);
+
+    original.activate(root);
+
+    expect(links.map(current.mediaText)).toStrictEqual(["screen", "all", "not all", "not all"]);
+
+    onRead = () => {
+      if (action === "disposal") root.disposeSync();
+      else retained.activate(nested);
+
+      if (!action.startsWith("return")) throw failure;
+    };
+
+    if (action === "return after another root") candidate.activate(root);
+    else if (action === "return after same root")
+      expect(() => candidate.activate(root)).toThrow("selection changed during activation");
+    else expect(() => candidate.activate(root)).toThrow(failure);
+
+    const inactive = ["not all", "not all"];
+
+    expect(links.map(current.mediaText)).toStrictEqual([
+      ...(action === "another root" ? ["screen", "all"] : inactive),
+      ...(action === "disposal" ? inactive : ["all", "screen"]),
+    ]);
+
+    candidate.release();
+
+    if (nested !== root) {
+      await root.dispose();
+
+      expect(links.map(current.mediaText)).toStrictEqual([...inactive, "all", "screen"]);
+    }
+
+    await nested.dispose();
+
+    expect(links.map(current.mediaText)).toStrictEqual([...inactive, ...inactive]);
+
+    original.release();
+    retained.release();
+
+    expect(current.links()).toHaveLength(0);
+  },
+);
+
+test("a returning media getter cannot select CSS for a disposed root on first activation", async () => {
+  const plan = compiledStylePlan();
+  const styles = [styleIds.red, styleIds.blue];
+  let onRead: (() => void) | undefined;
+  const link = {
+    rel: "stylesheet",
+    get media() {
+      onRead?.();
+
+      return "print";
+    },
+  };
+  const current = fixture({
+    ...plan,
+    assets: [plan.assets[0]!, { ...plan.assets[1]!, link }],
+    owners: [{ ownerId: ownerIds.red, styles }],
+    entries: [{ entryId: entryIds.red, closure: styles }],
+    compositions: [],
+  });
+  const { runtime, head } = current;
+  const root = createRuntimeRoot(container(current.document)).owner;
+  const observer = createRuntimeRoot(container(current.document)).owner;
+
+  for (const owner of [root, observer]) {
+    runtime.bindStyles(owner, ownerIds.red);
+    owner.commit();
+  }
+
+  const preparation = runtime.preloadEntry(entryIds.red, head);
+  const links = current.links();
+
+  for (const stylesheet of links) current.completeLoad(stylesheet);
+
+  const lease = await preparation;
+  const observations: string[][] = [];
+
+  onRead = () => {
+    observations.push(links.map(current.mediaText));
+    root.disposeSync();
+  };
+
+  expect(() => lease.activate(root)).toThrow("is no longer active");
+  expect(root.state).toBe("destroyed");
+  expect(observations).toStrictEqual([["not all", "not all"]]);
+  expect(links.map(current.mediaText)).toStrictEqual(["not all", "not all"]);
+
+  onRead = undefined;
+  lease.activate(observer);
+
+  expect(links.map(current.mediaText)).toStrictEqual(["all", "print"]);
+
+  await observer.dispose();
+
+  expect(links.map(current.mediaText)).toStrictEqual(["not all", "not all"]);
+
+  lease.release();
+
+  expect(current.links()).toHaveLength(0);
+});
+
+test.each(["disposal", "throw"] as const)(
+  "a child media getter cannot publish after child disposal or failure: %s",
+  async (action) => {
+    const plan = compiledStylePlan();
+    const failure = new Error("child media failed");
+    let onRead: (() => void) | undefined;
+    const link = {
+      rel: "stylesheet",
+      get media() {
+        const run = onRead;
+
+        onRead = undefined;
+        run?.();
+
+        return "print";
+      },
+    };
+    const current = fixture({
+      ...plan,
+      assets: [plan.assets[0]!, { ...plan.assets[1]!, link }],
+      entries: [{ entryId: entryIds.red, closure: [styleIds.red, styleIds.blue] }],
+      compositions: [],
+    });
+    const root = createRuntimeRoot(container(current.document)).owner;
+    const peer = createRuntimeRoot(container(current.document)).owner;
+
+    current.runtime.bindStyles(root, ownerIds.red);
+    current.runtime.bindStyles(peer, ownerIds.blue);
+    root.commit();
+    peer.commit();
+
+    const preparation = current.runtime.preloadEntry(entryIds.red, current.head);
+    const links = current.links();
+
+    for (const stylesheet of links) current.completeLoad(stylesheet);
+    const lease = await preparation;
+
+    lease.activate(root);
+    expect(links.map(current.mediaText)).toStrictEqual(["all", "not all"]);
+
+    const child = new Owner(root.context, root, "blue child");
+
+    current.runtime.bindStyles(child, ownerIds.blue);
+    let reads = 0;
+
+    onRead = () => {
+      reads++;
+
+      if (action === "disposal") child.disposeSync();
+      else throw failure;
+    };
+
+    if (action === "throw") {
+      expect(() => child.commit()).toThrow(failure);
+      child.disposeSync();
+    } else {
+      child.commit();
+      expect(child.state).toBe("destroyed");
+    }
+
+    expect(reads).toBe(1);
+    expect(links.map(current.mediaText)).toStrictEqual(["all", "not all"]);
+    lease.activate(peer);
+    expect(links.map(current.mediaText)).toStrictEqual(["all", "print"]);
+    await peer.dispose();
+    expect(links.map(current.mediaText)).toStrictEqual(["all", "not all"]);
+    await root.dispose();
+    expect(links.map(current.mediaText)).toStrictEqual(["not all", "not all"]);
+    lease.release();
+    expect(current.links()).toHaveLength(0);
+  },
+);
+
+test.each(["rollback", "peer handoff"] as const)(
+  "a failed second media write supports %s",
+  async (action) => {
+    const styles = [styleIds.red, styleIds.blue];
+    const current = fixture({
+      ...compiledStylePlan(),
+      owners: [
+        { ownerId: ownerIds.red, styles },
+        { ownerId: ownerIds.blue, styles: [styleIds.blue] },
+      ],
+      entries: [{ entryId: entryIds.red, closure: styles }],
+      compositions: [],
+    });
+    const root = createRuntimeRoot(container(current.document)).owner;
+
+    const peer = createRuntimeRoot(container(current.document)).owner;
+
+    current.runtime.bindStyles(peer, ownerIds.blue);
+    peer.commit();
+    current.runtime.bindStyles(root, ownerIds.red);
+    root.commit();
+
+    const preparation = current.runtime.preloadEntry(entryIds.red, current.head);
+    const links = current.links();
+
+    for (const stylesheet of links) current.completeLoad(stylesheet);
+
+    const lease = await preparation;
+    const failure = new Error("second stylesheet write failed");
+    const media = links[1]!.sheet!.media;
+    const observed: string[] = [];
+    let armed = true;
+    let value = media.mediaText;
+
+    Object.defineProperty(media, "mediaText", {
+      configurable: true,
+      get() {
+        return value;
+      },
+      set(next: string) {
+        value = next;
+        observed.push(current.mediaText(links[0]!));
+
+        if (armed && next === "all") {
+          armed = false;
+
+          if (action === "peer handoff") lease.activate(peer);
+
+          throw failure;
+        }
+      },
+    });
+
+    expect(() => lease.activate(root)).toThrow(failure);
+    expect(observed).toStrictEqual(["all", "all"]);
+
+    if (action === "peer handoff") {
+      expect(links.map(current.mediaText)).toStrictEqual(["not all", "all"]);
+      lease.activate(peer);
+      expect(links.map(current.mediaText)).toStrictEqual(["not all", "all"]);
+    }
+
+    await peer.dispose();
+    expect(links.map(current.mediaText)).toStrictEqual(["not all", "not all"]);
+
+    Object.defineProperty(media, "mediaText", { value, writable: true });
+    lease.activate(root);
+    expect(links.map(current.mediaText)).toStrictEqual(["all", "all"]);
+
+    await root.dispose();
+    expect(links.map(current.mediaText)).toStrictEqual(["not all", "not all"]);
+    lease.release();
+    expect(current.links()).toHaveLength(0);
+  },
+);
+
 test("preparing the same CSS after failure and release installs fresh links", async () => {
   const current = fixture();
   const prepare = () => current.runtime.prepareInstalledHead(compositionIds.red, current.head);

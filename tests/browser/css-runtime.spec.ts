@@ -12,6 +12,16 @@ type CssRuntimeHarness = {
 
   mountConditional(target: Element, name: string, includeChild: boolean): void;
 
+  exerciseMediaHandoff(): Promise<{
+    readonly caught: boolean;
+    readonly beforeNested: readonly string[];
+    readonly intercepted: number;
+    readonly afterFailure: readonly (string | null)[];
+    readonly afterFirst: readonly (string | null)[];
+    readonly peerColor: string;
+    readonly afterPeer: readonly (string | null)[];
+  }>;
+
   mountOrdered(target: Element, name: string, reversed: boolean): Promise<void>;
 
   mountNested(target: Element, name: string): void;
@@ -633,6 +643,23 @@ test("conditional owner styles stay inactive until the conditional Owner is moun
   await page.evaluate(() => window.__cssRuntimeHarness.dispose("without-conditional-child"));
 
   await page.evaluate(() => window.__cssRuntimeHarness.disposeAll());
+});
+
+test("an authored media failure preserves a nested root handoff and its owned stylesheet", async ({
+  page,
+}) => {
+  await openFixture(page);
+
+  const result = await page.evaluate(() => window.__cssRuntimeHarness.exerciseMediaHandoff());
+
+  expect(result.caught).toBe(true);
+  expect(result.beforeNested).toStrictEqual(["not all", "not all"]);
+  expect(result.intercepted).toBe(0);
+  expect(result.afterFailure).toStrictEqual(["screen", "all", "all", "screen"]);
+  expect(result.afterFirst).toStrictEqual(["not all", "not all", "all", "screen"]);
+  expect(result.peerColor).toBe("rgb(0, 0, 220)");
+  expect(result.afterPeer).toStrictEqual([null, null, "not all", "not all"]);
+  expect(await page.locator("head link[data-hesperia-style-id]").count()).toBe(0);
 });
 
 test("reversed style compositions reverse the cascade order for one selected root", async ({

@@ -26,6 +26,16 @@ interface CssRuntimeHarness {
 
   mountConditional(target: Element, name: string, includeChild: boolean): void;
 
+  exerciseMediaHandoff(): Promise<{
+    readonly caught: boolean;
+    readonly beforeNested: readonly string[];
+    readonly intercepted: number;
+    readonly afterFailure: readonly (string | null)[];
+    readonly afterFirst: readonly (string | null)[];
+    readonly peerColor: string;
+    readonly afterPeer: readonly (string | null)[];
+  }>;
+
   mountOrdered(target: Element, name: string, reversed: boolean): Promise<void>;
 
   mountNested(target: Element, name: string): void;
@@ -603,6 +613,96 @@ window.__cssRuntimeHarness = {
     nextConditionalChild = includeChild;
 
     applications.set(name, mount(target, ConditionalShell, {}, { onError: onError(name) }));
+  },
+
+  async exerciseMediaHandoff() {
+    let onRead: (() => void) | undefined;
+    const authored = {
+      rel: "stylesheet",
+      get media() {
+        const read = onRead;
+
+        onRead = undefined;
+        read?.();
+
+        return "screen";
+      },
+    };
+    const revision = await runtime.prepareRevision(
+      plan([redAsset, { ...blueAsset, link: authored }, documentAsset]),
+      document.head,
+    );
+
+    revision.publish();
+
+    const harness = window.__cssRuntimeHarness;
+
+    await harness.mountOrdered(document.querySelector("#first-target")!, "first", true);
+    await harness.mountOrdered(document.querySelector("#second-target")!, "peer", true);
+
+    const first = rootOwners.get("first")!;
+    const peer = rootOwners.get("peer")!;
+    const candidate = await runtime.prepareInstalledHead(
+      ids.orderedForwardComposition,
+      document.head,
+    );
+    const retained = await runtime.prepareInstalledHead(
+      ids.orderedForwardComposition,
+      document.head,
+    );
+    const links = [
+      ...document.head.querySelectorAll<HTMLLinkElement>("link[data-hesperia-style-id]"),
+    ];
+    const red = links[2]!;
+    const sheet = red.sheet!;
+    const list = sheet.media;
+    const other = links[0]!.sheet!.media;
+    const failure = new Error("authored media failed");
+    let intercepted = 0;
+    const beforeNested: string[] = [];
+    let caught = false;
+
+    Object.defineProperty(sheet, "media", {
+      configurable: true,
+      get() {
+        intercepted++;
+        return other;
+      },
+    });
+
+    try {
+      onRead = () => {
+        beforeNested.push(red.media, list.mediaText);
+        retained.activate(peer);
+        throw failure;
+      };
+
+      try {
+        candidate.activate(first);
+      } catch (error) {
+        if (error !== failure) throw error;
+        caught = true;
+      }
+    } finally {
+      Reflect.deleteProperty(sheet, "media");
+    }
+
+    const media = () => links.map((link) => link.sheet?.media.mediaText ?? null);
+    const afterFailure = media();
+
+    candidate.release();
+    harness.dispose("first");
+
+    const afterFirst = media();
+    const peerColor = getComputedStyle(document.querySelector("#second-target .order-node")!).color;
+
+    harness.dispose("peer");
+
+    const afterPeer = media();
+
+    retained.release();
+
+    return { caught, beforeNested, intercepted, afterFailure, afterFirst, peerColor, afterPeer };
   },
 
   async mountOrdered(target, name, reversed) {
