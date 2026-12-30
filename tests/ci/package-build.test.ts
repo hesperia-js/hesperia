@@ -55,6 +55,23 @@ function packageManifest(
   };
 }
 
+test("the integrated check shares its build and standalone editor checks build first", async () => {
+  const { scripts } = await Bun.file(new URL("../../package.json", import.meta.url)).json();
+  const steps = scripts.check.split(" && ");
+
+  expect(steps[0]).toBe("bun run build");
+  expect(steps.filter((step: string) => step === "bun run build")).toHaveLength(1);
+
+  for (const command of ["test:editor", "test:editor:installed"]) {
+    const built = `${command}:built`;
+
+    expect(scripts[command]).toBe(`bun run build && bun run ${built}`);
+    expect(scripts[built]).not.toContain("bun run build");
+    expect(steps).toContain(`bun run ${built}`);
+    expect(steps).not.toContain(`bun run ${command}`);
+  }
+});
+
 test("root build inventory includes every immediate publishable package and emitted output", async () => {
   const workspaceRoot = resolve(import.meta.dir, "../..");
   const rootManifest = JSON.parse(await readFile(join(workspaceRoot, "package.json"), "utf8")) as {
