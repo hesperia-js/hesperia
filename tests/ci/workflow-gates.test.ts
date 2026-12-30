@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, expect, test } from "bun:test";
 import { fileURLToPath } from "node:url";
+import { selectedBehaviorBatches } from "../../scripts/ci/select-verification.ts";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 
@@ -86,6 +87,82 @@ test("full coverage runs four independent groups per OS before platform and comb
   }
 });
 
+test("parallel checks still require the build and all three project scripts", async () => {
+  const steps = workflow.jobs.checks!.steps;
+  const build = steps.findIndex((step) => step.run === "bun run build");
+  const gate = steps.findIndex(
+    (step) => step.run === "bun run --parallel typecheck lint fmt:check",
+  );
+  const prepare = steps.findIndex((step) => step.name === "Prepare the package candidate");
+  const { scripts } = await Bun.file(new URL("../../package.json", import.meta.url)).json();
+
+  expect(build).toBeGreaterThanOrEqual(0);
+  expect(gate).toBeGreaterThan(build);
+  expect(prepare).toBeGreaterThan(gate);
+  expect(steps[gate]).not.toHaveProperty("continue-on-error");
+  for (const key of ["typecheck", "lint", "fmt:check"]) expect(scripts[key]).toBeTruthy();
+});
+
+test("golden jobs install and require pinned Chrome only for Chromium", () => {
+  const golden = workflow.jobs.golden as {
+    env: Record<string, string>;
+    steps: { uses?: string; if?: string; run?: string }[];
+  };
+  const setup = golden.steps.findIndex((step) => step.uses === "./.github/actions/setup-chrome");
+  const run = golden.steps.findIndex((step) =>
+    step.run?.includes(
+      'node ../node_modules/@playwright/test/cli.js test --project="$GOLDEN_PROJECT" "${suites[@]}"',
+    ),
+  );
+
+  expect(setup).toBeGreaterThanOrEqual(0);
+  expect(run).toBeGreaterThan(setup);
+  expect(golden.steps[setup]!.if).toBe("matrix.project == 'chromium'");
+  expect(golden.env.HESPERIA_REQUIRE_CHROME_EXECUTABLE_PATH).toBe(
+    "${{ matrix.project == 'chromium' && '1' || '0' }}",
+  );
+});
+
+test("the golden runner passes suites separately and rejects empty or malformed input", () => {
+  const run = workflow.jobs.golden!.steps.find(
+    (step) => step.name === "Run every selected suite in the matrix browser",
+  )!.run!;
+  const parse = /suites_text=\$\(node -e '([\s\S]*?)'\)/.exec(run)?.[1];
+
+  assert.ok(parse);
+  expect(run).toContain('mapfile -t suites <<< "$suites_text"');
+  const decode = (json: string) => {
+    let output = "";
+
+    new Function("process", parse)({
+      env: { GOLDEN_SUITES_JSON: json },
+      stdout: {
+        write: (value: string) => {
+          output += value;
+        },
+      },
+    });
+    return output;
+  };
+
+  const suites = ["tests/checklist.spec.ts", "tests/another case.spec.ts"];
+
+  expect(decode(JSON.stringify(suites))).toBe(suites.join("\n"));
+
+  for (const invalid of [
+    "[",
+    "[]",
+    "{}",
+    '""',
+    "[null]",
+    '["--list"]',
+    '["tests/a\\nb.spec.ts"]',
+    '["tests/a\\u0000b.spec.ts"]',
+  ]) {
+    expect(() => decode(invalid)).toThrow();
+  }
+});
+
 test("installed native Oxlint must pass on both selected editor platforms", () => {
   const jobs = workflow.jobs as unknown as Record<
     string,
@@ -153,7 +230,6 @@ test("browser-bearing jobs require the selected Chrome before running tests", ()
     ["source-quality", "bun test --timeout=45000 tests/tooling"],
     ["browser", "bun run test:browser"],
     ["package", "bun test --timeout=60000 tests/package"],
-    ["golden", "node ../node_modules/@playwright/test/cli.js test"],
   ] as const) {
     const job = jobs[name]!;
     const setupIndex = job.steps.findIndex((step) => step.uses === setup);
@@ -161,8 +237,38 @@ test("browser-bearing jobs require the selected Chrome before running tests", ()
 
     expect(job.env?.HESPERIA_REQUIRE_CHROME_EXECUTABLE_PATH).toBe("1");
     expect(setupIndex).toBeGreaterThanOrEqual(0);
-    expect(job.steps[setupIndex]!.if).toBeUndefined();
     expect(testIndex).toBeGreaterThan(setupIndex);
+
+    if (name !== "source-quality") {
+      expect(job.steps[setupIndex]!.if).toBeUndefined();
+      continue;
+    }
+
+    const installs = job.steps.filter((step) => step.name?.startsWith("Install browser engines"));
+    const enabled = (condition: string, suite: string, os: string) =>
+      new Function("matrix", "runner", `return (${condition});`)(
+        { batch: { suite } },
+        { os },
+      ) as boolean;
+
+    expect(installs).toHaveLength(2);
+
+    for (const os of ["Linux", "Windows"]) {
+      for (const suite of ["tooling", "other", "compiler", "ci", "unknown"]) {
+        const required = suite !== "compiler" && suite !== "ci";
+        const selected = installs.filter((step) => enabled(step.if!, suite, os));
+
+        expect(enabled(job.steps[setupIndex]!.if!, suite, os)).toBe(required);
+        expect(selected).toHaveLength(required ? 1 : 0);
+
+        if (required) {
+          expect(selected[0]!.run).toContain(
+            os === "Linux" ? "install-playwright-linux.sh" : "playwright/cli.js",
+          );
+          expect(job.steps.indexOf(selected[0]!)).toBeLessThan(setupIndex);
+        }
+      }
+    }
   }
 
   const coverage = jobs["coverage-groups"]!;
@@ -227,6 +333,76 @@ test("full coverage retains Saxe evidence after running the original group", () 
   expect(steps[evidenceIndex]?.with?.path).toContain(".hesperia/coverage/runs/");
 });
 
+test("selected behavior schedules every shard and one job for supporting checks per OS", () => {
+  const job = workflow.jobs["source-quality"] as unknown as {
+    strategy: { "fail-fast": boolean; matrix: { platform: string[]; batch: string } };
+    steps: { if?: string; run?: string }[];
+  };
+
+  expect(job.strategy["fail-fast"]).toBe(false);
+  expect(job.strategy.matrix.platform).toEqual(["ubuntu-24.04", "windows-2025"]);
+  expect(job.strategy.matrix.batch).toBe("${{ fromJSON(needs.checks.outputs.batches) }}");
+
+  const roots = [
+    "compiler",
+    "runtime",
+    "data",
+    "tooling",
+    "routing",
+    "editor",
+    "hosting",
+    "ci",
+  ] as const;
+
+  for (let mask = 0; mask < 1 << roots.length; mask++) {
+    const selected = roots.filter((_, index) => mask & (1 << index));
+    const batches = selectedBehaviorBatches(selected);
+
+    for (const suite of ["compiler", "tooling", "ci"] as const) {
+      const count = suite === "tooling" ? 5 : 2;
+
+      expect(batches.filter((batch) => batch.suite === suite)).toEqual(
+        Array.from({ length: selected.includes(suite) ? count : 0 }, (_, i) => ({
+          suite,
+          index: i + 1,
+          count,
+        })),
+      );
+    }
+
+    const other = batches.filter((batch) => batch.suite === "other");
+
+    expect(other).toHaveLength(
+      Number(selected.some((suite) => !["compiler", "ci"].includes(suite))),
+    );
+  }
+
+  for (const suite of ["compiler", "tooling", "ci"]) {
+    const command = job.steps.find((step) =>
+      step.run?.startsWith(`bun test --timeout=45000 tests/${suite} `),
+    );
+
+    expect(command?.if).toBe(`matrix.batch.suite == '${suite}'`);
+    expect(command?.run).toContain(
+      "--shard=${{ matrix.batch.index }}/${{ matrix.batch.count }} --timings=.github/test-timings.json",
+    );
+  }
+
+  for (const suite of ["runtime", "data", "routing", "editor", "hosting"]) {
+    const command = job.steps.find(
+      (step) => step.run === `bun test --timeout=45000 tests/${suite}`,
+    );
+
+    expect(command?.if).toBe(
+      `matrix.batch.suite == 'other' && needs.checks.outputs.${suite} == 'true'`,
+    );
+  }
+
+  expect(job.steps.find((step) => step.run?.includes("q10-public-source-swap"))?.if).toBe(
+    "matrix.batch.suite == 'other' && needs.checks.outputs.tooling == 'true'",
+  );
+});
+
 test("selected tooling verification runs the Saxe gate and retains its evidence", () => {
   const steps = workflow.jobs["source-quality"]!.steps as {
     name?: string;
@@ -241,7 +417,7 @@ test("selected tooling verification runs the Saxe gate and retains its evidence"
 
   expect(gateIndex).toBeGreaterThanOrEqual(0);
   expect(steps[gateIndex]?.if).toBe(
-    "needs.checks.outputs.full == 'false' && needs.checks.outputs.tooling == 'true'",
+    "matrix.batch.suite == 'other' && needs.checks.outputs.tooling == 'true'",
   );
   expect(steps[gateIndex]?.run).toBe(
     "bun run scripts/ci/check-saxe-integration-coverage.ts --capture",
@@ -249,7 +425,7 @@ test("selected tooling verification runs the Saxe gate and retains its evidence"
   expect(steps[gateIndex]?.["continue-on-error"]).not.toBe(true);
   expect(evidenceIndex).toBeGreaterThan(gateIndex);
   expect(steps[evidenceIndex]?.if).toBe(
-    "always() && needs.checks.outputs.full == 'false' && needs.checks.outputs.tooling == 'true'",
+    "always() && matrix.batch.suite == 'other' && needs.checks.outputs.tooling == 'true'",
   );
   expect(steps[evidenceIndex]?.uses).toBe(
     "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
