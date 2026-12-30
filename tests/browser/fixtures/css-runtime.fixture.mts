@@ -6,6 +6,7 @@ import {
   element,
   mount,
   type MountedApplication,
+  type PreparedStyleRevision,
   type StyleAsset,
   type StyleCompositionId,
   type StyleEntryId,
@@ -68,6 +69,12 @@ interface CssRuntimeHarness {
   prepareRevisionWithLateBlue(): Promise<RevisionOutcome>;
 
   failRevision(): Promise<RevisionOutcome>;
+
+  prepareNativeRevision(): Promise<{ readonly ready: boolean; readonly kind?: string }>;
+
+  commitNativeRevision(index: number): void;
+
+  releaseNativeRevisions(): void;
 
   preloadOriginalDocumentHead(): Promise<void>;
 
@@ -203,6 +210,10 @@ let originalHead: HTMLHeadElement | undefined;
 let originalPreload: { release(): void } | undefined;
 let revisionPreload: { release(): void } | undefined;
 let revisionPromise: Promise<import("hesperia/runtime").PreparedStyleRevision> | undefined;
+const nativeRevisions: {
+  revision: PreparedStyleRevision;
+  preparation: ReturnType<PreparedStyleRevision["prepareCommit"]>;
+}[] = [];
 
 function onError(name: string): (error: unknown) => void {
   const list = faults.get(name) ?? [];
@@ -546,6 +557,10 @@ window.__cssRuntimeHarness = {
     originalPreload?.release();
 
     revisionPreload?.release();
+
+    for (const { revision } of nativeRevisions) revision.release();
+
+    nativeRevisions.length = 0;
   },
 
   async settleFailed(name) {
@@ -643,6 +658,31 @@ window.__cssRuntimeHarness = {
     } catch (error) {
       return { status: "rejected", kind: (error as { kind?: string }).kind };
     }
+  },
+
+  async prepareNativeRevision() {
+    const revision = await runtime.prepareRevision(nextRevisionPlan, document.head);
+    const preparation = revision.prepareCommit();
+
+    nativeRevisions.push({ revision, preparation });
+
+    return preparation.ready
+      ? { ready: true }
+      : { ready: false, kind: (preparation.fault as { kind?: string })?.kind };
+  },
+
+  commitNativeRevision(index) {
+    const preparation = nativeRevisions[index]?.preparation;
+
+    if (!preparation?.ready) throw new Error("No ready native stylesheet commit");
+
+    preparation.commit();
+  },
+
+  releaseNativeRevisions() {
+    for (const { revision } of nativeRevisions) revision.release();
+
+    nativeRevisions.length = 0;
   },
 
   async preloadOriginalDocumentHead() {

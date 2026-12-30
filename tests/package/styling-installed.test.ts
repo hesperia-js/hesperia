@@ -405,6 +405,18 @@ test("packed PostCSS, Tailwind, and StyleX work in an installed development and 
 
       devPage.on("pageerror", (error) => errors.push(error.message));
 
+      const cssEvents = { requests: 0, responses: 0, failures: 0 };
+
+      devPage.on("request", (request) => {
+        if (request.resourceType() === "stylesheet") cssEvents.requests++;
+      });
+      devPage.on("response", (response) => {
+        if (response.request().resourceType() === "stylesheet") cssEvents.responses++;
+      });
+      devPage.on("requestfailed", (request) => {
+        if (request.resourceType() === "stylesheet") cssEvents.failures++;
+      });
+
       await devPage.goto(devUrl);
 
       await devPage.locator("#counter").waitFor();
@@ -464,16 +476,33 @@ test("packed PostCSS, Tailwind, and StyleX work in an installed development and 
       if (revisedCss === originalCss)
         throw new Error("CSS fixture update did not change its input");
 
+      const beforeCssEvents = { ...cssEvents };
+
       await writeFile(cssPath, revisedCss);
       stage("CSS revision input written");
 
-      await devPage.waitForFunction(
-        () =>
-          getComputedStyle(document.querySelector("#css-update-proof")!).backgroundColor ===
-          "rgb(20, 180, 60)",
-        undefined,
-        { timeout: 15_000 },
-      );
+      try {
+        await devPage.waitForFunction(
+          () =>
+            getComputedStyle(document.querySelector("#css-update-proof")!).backgroundColor ===
+            "rgb(20, 180, 60)",
+          undefined,
+          { timeout: 15_000 },
+        );
+      } catch (error) {
+        try {
+          console.error("[Q10-STYLING] CSS revision failure counts", {
+            beforeWrite: beforeCssEvents,
+            atFailure: { ...cssEvents },
+            pageErrors: errors.length,
+          });
+        } catch {
+          // Observation must never replace the original CSS wait failure.
+        }
+
+        throw error;
+      }
+
       stage("CSS revision visible");
 
       expect(await counter.textContent()).toBe("Count: 2");

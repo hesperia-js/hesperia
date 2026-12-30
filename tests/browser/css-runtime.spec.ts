@@ -56,6 +56,12 @@ type CssRuntimeHarness = {
 
   failRevision(): Promise<{ readonly status: string; readonly kind?: string }>;
 
+  prepareNativeRevision(): Promise<{ readonly ready: boolean; readonly kind?: string }>;
+
+  commitNativeRevision(index: number): void;
+
+  releaseNativeRevisions(): void;
+
   preloadOriginalDocumentHead(): Promise<void>;
 
   snapshot(): {
@@ -1062,4 +1068,171 @@ test("a failed CSS-only revision leaves old styles, native nodes, and local stat
   });
 
   await page.evaluate(() => window.__cssRuntimeHarness.disposeAll());
+});
+
+async function mountNativeRevisionTarget(page: import("@playwright/test").Page): Promise<void> {
+  await openFixture(page);
+
+  await page.evaluate(() =>
+    window.__cssRuntimeHarness.mountDirect(
+      document.querySelector("#first-target")!,
+      "native-revision",
+    ),
+  );
+
+  expect(await page.evaluate(() => window.__cssRuntimeHarness.settle("native-revision"))).toBe(
+    "resolved",
+  );
+
+  await page.evaluate(() => {
+    const node = document.querySelector("#first-target .css-red-node") as HTMLButtonElement;
+
+    node.textContent = "retained native state";
+    window.__cssRuntimeRevisionNode = node;
+    window.__cssRuntimeRevisionEffects = window.__cssRuntimeHarness.snapshot().effects.length;
+  });
+}
+
+async function readNativeRevisionState(page: import("@playwright/test").Page) {
+  return page.evaluate(() => {
+    const node = document.querySelector("#first-target .css-red-node") as HTMLButtonElement;
+    const links = [
+      ...document.head.querySelectorAll<HTMLLinkElement>("link[data-hesperia-style-id='css-red']"),
+    ];
+    const nextLinkMedia =
+      links.find((link) => new URL(link.href).pathname === "/css/red-next.css")?.media ?? null;
+    const media = (path: string) =>
+      links.find((link) => new URL(link.href).pathname === path)?.sheet?.media.mediaText ?? null;
+
+    return {
+      color: getComputedStyle(node).color,
+      sameNode: node === window.__cssRuntimeRevisionNode,
+      text: node.textContent,
+      effects: window.__cssRuntimeHarness.snapshot().effects.length,
+      oldEffectCount: window.__cssRuntimeRevisionEffects,
+      originalMedia: media("/css/red.css"),
+      nextMedia: media("/css/red-next.css"),
+      nextLinkMedia,
+      faults: window.__cssRuntimeHarness.snapshot().faults,
+      unhandled: window.__cssRuntimeHarness.snapshot().unhandled,
+    };
+  });
+}
+
+test("a native prepared CSS commit preserves the mounted node and releases its styles", async ({
+  page,
+}) => {
+  const pageErrors: string[] = [];
+
+  page.on("pageerror", (error) => pageErrors.push(error.message));
+
+  await mountNativeRevisionTarget(page);
+
+  expect(
+    await page.evaluate(() => window.__cssRuntimeHarness.prepareNativeRevision()),
+  ).toStrictEqual({
+    ready: true,
+  });
+
+  expect(await readNativeRevisionState(page)).toStrictEqual({
+    color: "rgb(220, 0, 0)",
+    sameNode: true,
+    text: "retained native state",
+    effects: 1,
+    oldEffectCount: 1,
+    originalMedia: "all",
+    nextMedia: "not all",
+    nextLinkMedia: "not all",
+    faults: [],
+    unhandled: [],
+  });
+
+  await page.evaluate(() => window.__cssRuntimeHarness.commitNativeRevision(0));
+
+  expect(await readNativeRevisionState(page)).toStrictEqual({
+    color: "rgb(0, 180, 0)",
+    sameNode: true,
+    text: "retained native state",
+    effects: 1,
+    oldEffectCount: 1,
+    originalMedia: "not all",
+    nextMedia: "all",
+    nextLinkMedia: "all",
+    faults: [],
+    unhandled: [],
+  });
+
+  await page.evaluate(() => window.__cssRuntimeHarness.releaseNativeRevisions());
+
+  expect(await readNativeRevisionState(page)).toMatchObject({
+    color: "rgb(0, 180, 0)",
+    sameNode: true,
+    nextMedia: "all",
+  });
+
+  await page.evaluate(() => window.__cssRuntimeHarness.dispose("native-revision"));
+
+  expect(
+    await page.evaluate(() => ({
+      connected: window.__cssRuntimeRevisionNode?.isConnected,
+      links: document.head.querySelectorAll("link[data-hesperia-style-id='css-red']").length,
+      faults: window.__cssRuntimeHarness.snapshot().faults,
+      unhandled: window.__cssRuntimeHarness.snapshot().unhandled,
+    })),
+  ).toStrictEqual({ connected: false, links: 0, faults: [], unhandled: [] });
+
+  expect(pageErrors).toStrictEqual([]);
+
+  await page.evaluate(() => window.__cssRuntimeHarness.disposeAll());
+});
+
+test("a superseded native prepared commit cannot change the active stylesheet", async ({
+  page,
+}) => {
+  await mountNativeRevisionTarget(page);
+
+  expect(
+    await page.evaluate(() => window.__cssRuntimeHarness.prepareNativeRevision()),
+  ).toStrictEqual({
+    ready: true,
+  });
+
+  expect(
+    await page.evaluate(() => window.__cssRuntimeHarness.prepareNativeRevision()),
+  ).toStrictEqual({
+    ready: true,
+  });
+
+  const before = await readNativeRevisionState(page);
+
+  expect(before).toMatchObject({
+    color: "rgb(220, 0, 0)",
+    sameNode: true,
+    originalMedia: "all",
+    nextMedia: "not all",
+    nextLinkMedia: "not all",
+    faults: [],
+    unhandled: [],
+  });
+
+  await page.evaluate(() => window.__cssRuntimeHarness.commitNativeRevision(0));
+
+  expect(await readNativeRevisionState(page)).toStrictEqual(before);
+
+  await page.evaluate(() => window.__cssRuntimeHarness.commitNativeRevision(1));
+
+  expect(await readNativeRevisionState(page)).toMatchObject({
+    color: "rgb(0, 180, 0)",
+    sameNode: true,
+    text: "retained native state",
+    nextMedia: "all",
+    nextLinkMedia: "all",
+    faults: [],
+    unhandled: [],
+  });
+
+  await page.evaluate(() => {
+    window.__cssRuntimeHarness.releaseNativeRevisions();
+    window.__cssRuntimeHarness.disposeAll();
+  });
 });
