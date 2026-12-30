@@ -20,6 +20,7 @@ export interface CacheNotice<T> {
   readonly diff: Cache.DiffResult<T>;
   readonly supersedesExecution?: object;
   readonly supplied: readonly Path[];
+  readonly rawPublication?: true;
 }
 
 function own(value: unknown, name: string): unknown {
@@ -89,6 +90,7 @@ function visitEntityFields(
   supplied: OperationVariables | undefined,
   result: unknown,
   visit: (id: string, key: string, path: Path, stored: unknown) => void,
+  snapshot?: ReturnType<InMemoryCache["extract"]>,
 ): void {
   const operation = getOperationAST(document);
 
@@ -109,7 +111,7 @@ function visitEntityFields(
     if (def.kind === "FragmentDefinition") fragments.set(def.name.value, def);
   }
 
-  const records = cache.extract(false);
+  const records = snapshot ?? cache.extract(false);
   const active = new Set<SelectionSetNode>();
 
   const sources = new Map<unknown[], unknown>();
@@ -377,6 +379,68 @@ function matchingPaths(
   return Object.freeze([...paths.values()]);
 }
 
+/** Check retained Query coordinates without evaluating its cache read policy. @internal */
+export function matchesConfirmedFields(
+  cache: InMemoryCache,
+  document: DocumentNode,
+  variables: OperationVariables,
+  result: unknown,
+  fields: QueryConfirmation["fields"],
+): boolean {
+  return matchingPaths(cache, document, variables, result, fields).length > 0;
+}
+
+/** Test retained coordinates against the current normalized fields without running a cache read. @internal */
+export function changedConfirmedFields(
+  cache: InMemoryCache,
+  document: DocumentNode,
+  variables: OperationVariables,
+  result: unknown,
+  fields: QueryConfirmation["fields"],
+  snapshot?: ReturnType<InMemoryCache["extract"]>,
+): boolean {
+  let changed = false;
+
+  visitEntityFields(
+    cache,
+    "ROOT_QUERY",
+    document,
+    variables,
+    result,
+    (id, key, path, stored) => {
+      if (!fields.get(id)?.has(key)) return;
+
+      let prior = result;
+
+      for (const part of path) prior = own(prior, part);
+
+      if (!Object.is(prior, stored)) changed = true;
+    },
+    snapshot,
+  );
+
+  return changed;
+}
+
+/** Capture normalized fields supplied by an authenticated query response. @internal */
+export function queryWrite(
+  cache: InMemoryCache,
+  query: DocumentNode,
+  variables: OperationVariables,
+  result: unknown,
+) {
+  const fields = new Map<string, Set<string>>();
+
+  visitEntityFields(cache, "ROOT_QUERY", query, variables, result, (id, key) => {
+    let selected = fields.get(id);
+
+    if (!selected) fields.set(id, (selected = new Set()));
+    selected.add(key);
+  });
+
+  return fields;
+}
+
 interface Primary {
   readonly cache: InMemoryCache;
   readonly input: unknown;
@@ -417,17 +481,31 @@ export function observeConfirmations<T>(
     },
   };
 
-  function deliver(pending: Delivery, diff: Cache.DiffResult<T>, silent: boolean): void {
+  function deliver(
+    pending: Delivery,
+    diff: Cache.DiffResult<T>,
+    silent: boolean,
+    rawPublication = false,
+  ): void {
     const supplied = diff.complete
       ? matchingPaths(cache, document, input, diff.result, pending.fields)
       : [];
 
-    if (!stopped && (!silent || supplied.length)) notify({ diff, supplied });
+    if (!stopped && (!silent || supplied.length))
+      notify({ diff, supplied, ...(rawPublication ? { rawPublication: true as const } : {}) });
   }
 
   return {
     installed() {
       if (!stopped) readers.add(reader);
+    },
+    confirm(diff: Cache.DiffResult<T>, fields: QueryConfirmation["fields"]) {
+      if (stopped) return;
+
+      const pending = broadcasts.get(cache);
+
+      if (pending?.waiting.delete(reader)) deliver(pending, diff, false, true);
+      else deliver({ fields, waiting: new Set(), failures: [] }, diff, false, true);
     },
     receive(diff: Cache.DiffResult<T>) {
       if (stopped) return;

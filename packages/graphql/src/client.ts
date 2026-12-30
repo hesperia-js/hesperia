@@ -686,13 +686,13 @@ export function createGraphQLClient(
           abortSignal,
           policy,
           reportProgress,
-          execution && validation === undefined ? { representation, execution } : undefined,
+          execution ? { representation, execution } : undefined,
         ),
     });
 
     if (cache !== undefined) {
       const observation = createCacheObservation(cache, document, native, representation, {
-        prepareDisplay: validation === undefined,
+        prepareDisplay: true,
         stopped: () => stopped,
         terminations,
       });
