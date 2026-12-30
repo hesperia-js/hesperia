@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 
 import { openDevelopmentListener } from "../../golden/development-listener-owner";
@@ -651,4 +651,308 @@ test("development owner waits for buffered stdout after child exit", async () =>
 
 test("development owner waits for child exit after its closed marker", async () => {
   await ownedDevelopment("held-exit");
+}, 40000);
+
+// Run the real startup join and Bun build in a child with a held production host.
+// Plain TS entries exercise readiness, leaving real TSX and project workers to the browser runs.
+async function startupJoin(mode: "ready" | "refuse" | "eof") {
+  const root = await mkdtemp(join(tmpdir(), "golden-startup-"));
+  const golden = join(root, "golden");
+  const events: string[] = [];
+  const modules = join(root, "node_modules");
+  const compiler = join(root, "packages", "compiler");
+  const names = [
+    "blob-attributes",
+    "identity",
+    "native-events",
+    "task-cancellation",
+    "embed-security",
+    "lifecycle",
+  ];
+
+  let childPending = false;
+
+  async function put(path: string, body: string | Uint8Array) {
+    const target = join(root, path);
+
+    await mkdir(dirname(target), { recursive: true });
+    await writeFile(target, body);
+  }
+
+  try {
+    await put("golden/server.ts", await readFile(new URL("./server.ts", wrapper)));
+    await put("golden/index.html", "fixture");
+    await put("golden/verify-packages.ts", "export function verifyWorkspacePackages() {}");
+    await put(
+      "packages/compiler/package.json",
+      JSON.stringify({
+        name: "@hesperia/compiler",
+        type: "module",
+        exports: { "./tooling": "./dist/tooling.js" },
+      }),
+    );
+    await put(
+      "packages/compiler/dist/tooling.js",
+      "export const emitAnalysis = 0, openCheckingProject = 0;",
+    );
+    await mkdir(join(modules, "@hesperia"), { recursive: true });
+    await symlink(compiler, join(modules, "@hesperia/compiler"), "junction");
+    await put("node_modules/aeolia/package.json", '{"name":"aeolia"}');
+
+    for (const name of names) {
+      const folder = name === "identity" ? "native-identity" : name;
+
+      await put(
+        "golden/fixtures/" + folder + "/" + name + ".fixture.ts",
+        "console.log('" + name + "')",
+      );
+    }
+
+    await put(
+      "node_modules/@hesperia/tooling/project-service.js",
+      `
+import { basename } from "node:path";
+export const prepareBuild = root => basename(root);
+export const writeBuild = (root, name, { mountURL, generatedAssets }) => ({
+  name, version: 4, control: { kind: "browser" }, inventory: { files: new Map() },
+  deployment: { mountPathname: mountURL, generatedAssets: {
+    root: { kind: "path", pathname: generatedAssets.baseURL }
+  } }
+});
+`,
+    );
+    await put(
+      "node_modules/@hesperia/hosting/internal.js",
+      "export const BROWSER_MODULE_PRELOADS_ASSET = '/preloads';\n" +
+        "export const BROWSER_STATIC_ROUTING_ASSET = '/routes';",
+    );
+    await put(
+      "node_modules/@hesperia/hosting/index.js",
+      `
+import { stylingHeld, valuesAcquired, release } from "../../../golden/development-listener-owner";
+export const readTargetedBuild = output => output;
+export async function createTargetedHost({ name }) {
+  if (name === "optional-styling") {
+    stylingHeld.resolve();
+    await release.promise;
+    console.error("CONTROL:acquired");
+  }
+  const resource = {
+    kind: "browser",
+    host: { handle() {} },
+    async close() { console.error("CONTROL:closed:" + name); },
+  };
+  if (name === "public-values") {
+    console.error("CONTROL:values-acquired");
+    valuesAcquired.resolve();
+  }
+  return resource;
+}
+`,
+    );
+    await put(
+      "golden/development-listener-owner.ts",
+      `
+export const stylingHeld = Promise.withResolvers();
+export const valuesAcquired = Promise.withResolvers();
+export const release = Promise.withResolvers();
+export function openDevelopmentListener({ register }) {
+  let stopped = false;
+  register(
+    () => {
+      if (stopped) return;
+      stopped = true;
+      console.error("CONTROL:stop");
+      release.resolve();
+    },
+    { async close() { console.error("CONTROL:closed:development"); } },
+    () => undefined,
+  );
+  return Promise.resolve(new URL("http://127.0.0.1/"));
+}
+`,
+    );
+    await put(
+      "golden/verify-aeolia-inputs.ts",
+      `
+import { stylingHeld, valuesAcquired, release } from "./development-listener-owner";
+export async function verifyAeoliaInputs() {
+  await Promise.all([stylingHeld.promise, valuesAcquired.promise]);
+  console.error("CONTROL:identity");
+  if (process.env.STARTUP_MODE === "refuse") throw new Error("identity refused");
+  if (process.env.STARTUP_MODE === "eof") await release.promise;
+  release.resolve();
+  console.error("CONTROL:verified");
+}
+`,
+    );
+
+    const reservation = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => new Response("reserved"),
+    });
+    const port = reservation.port;
+
+    await reservation.stop(true);
+
+    const child = spawn(process.execPath, [join(golden, "server.ts")], {
+      cwd: golden,
+      env: {
+        ...process.env,
+        HESPERIA_GOLDEN_PORT: String(port),
+        HESPERIA_GOLDEN_OWNER_PIPE: "1",
+        HESPERIA_GOLDEN_STARTUP_TRACE: "1",
+        STARTUP_MODE: mode,
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    childPending = true;
+    child.once("close", () => {
+      childPending = false;
+    });
+
+    const closed = once(child, "close");
+    const ready = Promise.withResolvers<void>();
+    const lines = createInterface({ input: child.stderr });
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => stdout.push(chunk));
+    lines.on("line", (line) => {
+      stderr.push(line);
+
+      if (line.startsWith("[hesperia-golden-startup] ")) {
+        const { phase, event, fixture } = JSON.parse(
+          line.slice("[hesperia-golden-startup] ".length),
+        );
+
+        events.push([phase, event, fixture].filter(Boolean).join(":"));
+
+        if (phase === "listener" && event === "complete") ready.resolve();
+      } else if (line.startsWith("CONTROL:")) {
+        events.push(line);
+
+        if (mode === "eof" && line === "CONTROL:identity") child.stdin.end();
+      }
+    });
+
+    try {
+      if (mode === "ready") {
+        await bounded(
+          Promise.race([
+            ready.promise,
+            closed.then(() => {
+              throw new Error(stderr.join("\n"));
+            }),
+          ]),
+          10000,
+        );
+
+        for (const path of ["health", ...names.map((name) => name + ".js")]) {
+          const response = await fetch("http://127.0.0.1:" + port + "/" + path, {
+            signal: AbortSignal.timeout(2000),
+          });
+
+          expect(response.status).toBe(200);
+          expect(await response.text()).toContain(
+            path === "health" ? "hesperia-golden-ready" : path.slice(0, -3),
+          );
+        }
+
+        child.stdin.end();
+      }
+
+      const [code, signal] = await bounded(closed, 10000);
+
+      expect(signal).toBeNull();
+      expect(code === 0).toBe(mode !== "refuse");
+
+      const output = stdout.join("");
+
+      expect(output.includes("production hosts closed")).toBe(mode !== "refuse");
+      expect(output.includes("entrypoint output mapping verified")).toBe(mode === "ready");
+      expect(output.includes("Aeolia inputs share one emitted package root")).toBe(
+        mode === "ready",
+      );
+      expect(stderr.join("\n").includes("identity refused")).toBe(mode === "refuse");
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+
+      await bounded(closed, 5000);
+      lines.close();
+    }
+  } finally {
+    if (!childPending) await rm(root, { recursive: true, force: true });
+  }
+
+  expect(events.filter((event) => event.startsWith("CONTROL:closed:")).sort()).toEqual([
+    "CONTROL:closed:checklist",
+    "CONTROL:closed:component-css",
+    "CONTROL:closed:development",
+    "CONTROL:closed:optional-styling",
+    "CONTROL:closed:public-values",
+  ]);
+
+  expectInOrder(events, "CONTROL:values-acquired", "CONTROL:identity");
+
+  return events;
+}
+
+function expectInOrder(events: string[], ...ordered: string[]) {
+  expect(events.filter((event) => ordered.includes(event))).toEqual(ordered);
+}
+
+test("checklist releases the bundle while styling is held, readiness joins both", async () => {
+  const events = await startupJoin("ready");
+
+  expectInOrder(
+    events,
+    "production-publication:complete:component-css",
+    "production-build:begin:checklist",
+    "production-publication:complete:checklist",
+    "fixture-bundle:begin",
+    "fixture-bundle:complete",
+    "CONTROL:identity",
+    "CONTROL:verified",
+    "CONTROL:acquired",
+    "production-publication:complete:optional-styling",
+    "listener:begin",
+    "listener:complete",
+    "server-stop:complete",
+  );
+  expectInOrder(events, "bundle-identity:complete", "listener:begin");
+}, 40000);
+
+test("identity failure stops development and joins the late host before cleanup", async () => {
+  const events = await startupJoin("refuse");
+
+  expect(events).not.toContain("listener:begin");
+  expect(events).not.toContain("bundle-identity:complete");
+  expectInOrder(
+    events,
+    "CONTROL:identity",
+    "CONTROL:stop",
+    "CONTROL:acquired",
+    "startup:failed",
+    "fixture-resources-close:begin",
+  );
+}, 40000);
+
+test("owner EOF during identity verification waits for the interrupted continuation", async () => {
+  const events = await startupJoin("eof");
+
+  expect(events).not.toContain("listener:begin");
+  expect(events).not.toContain("bundle-identity:complete");
+  expectInOrder(
+    events,
+    "CONTROL:identity",
+    "owner-eof:complete",
+    "CONTROL:stop",
+    "CONTROL:verified",
+    "startup:interrupted",
+    "fixture-resources-close:begin",
+  );
 }, 40000);
