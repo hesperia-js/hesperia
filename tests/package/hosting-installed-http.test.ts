@@ -1805,11 +1805,33 @@ function readInstalledWorkerdPreparePhasePrefix(
     "guards-entered",
     "guards-returned",
     "final-configured-entered",
-    "final-configured-returned",
   ];
+  const configuredPhases = [
+    "checking-entered",
+    "checking-returned",
+    "browser-entered",
+    "browser-returned",
+    "native-entered",
+    "native-returned",
+    "binding-entered",
+    "binding-returned",
+  ];
+  let prepareIndex = 0;
+  let configuredIndex = 0;
+  let cleanupState = 0;
+  let browserOpened = false;
+  let bindingBranchObserved = false;
+  let capturePhases: string[] | undefined;
+  let captureIndex = 0;
+  let progressCount = 0;
+  let previousProgress = -1;
+  let progressLeftSetup = false;
+  let captureStartedMs = -1;
+  let previousValidationMs = 0;
+  let previousOperationMs = 0;
   const namespace = "HESPERIA_WORKERD_";
   const record =
-    /^HESPERIA_WORKERD_(BUILD|PREPARE)_R40_V1 (local-workerd-json )?([a-z-]+) ([1-9][0-9]{0,9}) (0|[1-9][0-9]{0,11})\r?$/u;
+    /^HESPERIA_WORKERD_(BUILD|PREPARE)_R40_V1 (local-workerd-json )?([a-z0-9-]+) ([1-9][0-9]{0,9}) (0|[1-9][0-9]{0,11})\r?$/u;
   const lines = stderr.split("\n");
 
   if (lines.pop()?.startsWith(namespace)) return undefined;
@@ -1823,7 +1845,7 @@ function readInstalledWorkerdPreparePhasePrefix(
 
     const match = record.exec(line);
 
-    if (!match || match[4] !== String(pid)) return undefined;
+    if (!match || match[3] === undefined || match[4] !== String(pid)) return undefined;
 
     const monotonicMs = Number(match[5]);
 
@@ -1835,10 +1857,117 @@ function readInstalledWorkerdPreparePhasePrefix(
 
       outerCount += 1;
     } else {
-      const phase = preparePhases[observed.length];
+      if (outerCount !== 1 || match[2] === undefined) return undefined;
+      let phase: string | undefined;
 
-      if (outerCount !== 1 || match[2] === undefined || phase === undefined || match[3] !== phase)
-        return undefined;
+      if (prepareIndex < preparePhases.length) {
+        phase = preparePhases[prepareIndex++];
+      } else if (match[3] === "cleanup-entered" && cleanupState === 0) {
+        phase = "cleanup-entered";
+        cleanupState = 1;
+      } else if (cleanupState === 1) {
+        phase = "cleanup-attempts-settled";
+        cleanupState = 2;
+      } else if (
+        cleanupState === 0 &&
+        configuredIndex === 7 &&
+        !bindingBranchObserved &&
+        (match[3] === "binding-capture" || match[3] === "binding-fallback")
+      ) {
+        phase = match[3];
+        bindingBranchObserved = true;
+
+        if (phase === "binding-capture") {
+          capturePhases = [
+            "capture-browser-entered",
+            "capture-browser-returned",
+            "capture-native-entered",
+            "capture-native-returned",
+          ];
+        }
+      } else if (match[3].startsWith("capture-progress-")) {
+        const progress =
+          /^capture-progress-(0|[1-9][0-9]{0,8})-(setup|pre|await|post|idle)-(0|[1-9][0-9]{0,5})-(0|[1-9][0-9]{0,5})$/u.exec(
+            match[3],
+          );
+
+        if (
+          !progress ||
+          cleanupState !== 0 ||
+          configuredIndex !== 7 ||
+          capturePhases === undefined ||
+          captureIndex !== 1 ||
+          progressCount >= 11
+        ) {
+          return undefined;
+        }
+
+        const count = Number(progress[1]);
+        const validationMs = Number(progress[3]);
+        const operationMs = Number(progress[4]);
+
+        if (
+          count < previousProgress ||
+          validationMs < previousValidationMs ||
+          operationMs < previousOperationMs ||
+          captureStartedMs < 0 ||
+          validationMs + operationMs > monotonicMs - captureStartedMs
+        )
+          return undefined;
+
+        if (
+          progress[2] === "setup" &&
+          (progressLeftSetup || count !== 0 || validationMs !== 0 || operationMs !== 0)
+        )
+          return undefined;
+
+        previousValidationMs = validationMs;
+        previousOperationMs = operationMs;
+        if (progress[2] !== "setup") progressLeftSetup = true;
+        previousProgress = count;
+        progressCount += 1;
+        phase = match[3];
+      } else if (
+        cleanupState === 0 &&
+        configuredIndex === 7 &&
+        capturePhases !== undefined &&
+        match[3] !== "binding-returned"
+      ) {
+        if (captureIndex === 4) {
+          capturePhases.push(
+            ...(match[3] === "capture-declarations-skipped"
+              ? ["capture-declarations-skipped"]
+              : ["capture-declarations-entered", "capture-declarations-returned"]),
+            "capture-finalize-entered",
+            "capture-finalize-returned",
+            "capture-validation-returned",
+          );
+        }
+
+        phase = capturePhases[captureIndex++];
+        if (phase === "capture-browser-entered") captureStartedMs = monotonicMs;
+      } else if (
+        cleanupState === 2 &&
+        (configuredIndex === configuredPhases.length ||
+          configuredIndex === configuredPhases.length - 2)
+      ) {
+        phase = "final-configured-returned";
+        cleanupState = 3;
+      } else if (cleanupState === 0) {
+        // A checking session can have no browser options.
+        if (configuredIndex === 2 && match[3] === "native-entered") configuredIndex = 4;
+        if (configuredIndex === 2 && match[3] === "browser-entered") browserOpened = true;
+
+        if (configuredIndex === 6 && !browserOpened && match[3] === "binding-entered")
+          return undefined;
+
+        if (configuredIndex === 7 && match[3] === "binding-returned" && !bindingBranchObserved)
+          return undefined;
+
+        phase = configuredPhases[configuredIndex++];
+      }
+
+      if (phase === undefined || match[3] !== phase) return undefined;
 
       observed.push({ phase, monotonicMs });
     }
@@ -1846,6 +1975,261 @@ function readInstalledWorkerdPreparePhasePrefix(
 
   return observed.length === 0 ? undefined : observed;
 }
+
+test("Workerd prepare observations preserve optional sessions and disposal attempts", () => {
+  const prefix = [
+    "discovery-entered",
+    "discovery-returned",
+    "guards-entered",
+    "guards-returned",
+    "final-configured-entered",
+    "checking-entered",
+    "checking-returned",
+  ];
+  const browser = ["browser-entered", "browser-returned"];
+  const native = ["native-entered", "native-returned"];
+  const capture = [
+    "capture-browser-entered",
+    "capture-browser-returned",
+    "capture-native-entered",
+    "capture-native-returned",
+  ];
+  const finalized = [
+    "capture-finalize-entered",
+    "capture-finalize-returned",
+    "capture-validation-returned",
+  ];
+  const captureBranches = [
+    [...capture, "capture-declarations-entered", "capture-declarations-returned", ...finalized],
+    [...capture, "capture-declarations-skipped", ...finalized],
+  ];
+  const binding = [
+    "binding-entered",
+    "binding-capture",
+    ...captureBranches[0]!,
+    "binding-returned",
+  ];
+  const cleanup = ["cleanup-entered", "cleanup-attempts-settled"];
+  const read = (phases: string[]) =>
+    readInstalledWorkerdPreparePhasePrefix(
+      [
+        "HESPERIA_WORKERD_BUILD_R40_V1 prepare-entered 42 0",
+        ...phases.map(
+          (phase, index) =>
+            "HESPERIA_WORKERD_PREPARE_R40_V1 local-workerd-json " + phase + " 42 " + (index + 1),
+        ),
+        "",
+      ].join("\n"),
+      42,
+    );
+
+  for (const browserPhases of [[], browser]) {
+    for (const bindingPhases of [[], binding]) {
+      if (bindingPhases.length && !browserPhases.length) continue;
+      const phases = [
+        ...prefix,
+        ...browserPhases,
+        ...native,
+        ...bindingPhases,
+        ...cleanup,
+        "final-configured-returned",
+      ];
+
+      expect(read(phases)?.map(({ phase }) => phase)).toEqual(phases);
+    }
+  }
+
+  const interrupted = [...prefix, "browser-entered", ...cleanup];
+
+  for (const branch of ["binding-capture", "binding-fallback"]) {
+    const selected = [...prefix, ...browser, ...native, "binding-entered", branch];
+
+    for (const steps of branch === "binding-capture" ? captureBranches : [[]]) {
+      const completed = [
+        ...selected,
+        ...steps,
+        "binding-returned",
+        ...cleanup,
+        "final-configured-returned",
+      ];
+
+      expect(read(completed)?.map(({ phase }) => phase)).toEqual(completed);
+
+      for (let index = 0; index < steps.length; index += 1) {
+        const partial = [...selected, ...steps.slice(0, index)];
+
+        expect(read(partial)?.map(({ phase }) => phase)).toEqual(partial);
+        expect(read([...partial, ...cleanup])?.map(({ phase }) => phase)).toEqual([
+          ...partial,
+          ...cleanup,
+        ]);
+        const returned = [...partial, "binding-returned"];
+
+        expect(read(returned)?.map(({ phase }) => phase)).toEqual(returned);
+      }
+    }
+
+    expect(read([...selected, branch])).toBeUndefined();
+    expect(read([...prefix, ...browser, ...native, branch])).toBeUndefined();
+  }
+
+  const captureSelected = [...prefix, ...browser, ...native, "binding-entered", "binding-capture"];
+  const fallbackSelected = [
+    ...prefix,
+    ...browser,
+    ...native,
+    "binding-entered",
+    "binding-fallback",
+  ];
+
+  expect(read([...fallbackSelected, capture[0]!])).toBeUndefined();
+  expect(read([...captureSelected, capture[1]!])).toBeUndefined();
+  expect(read([...captureSelected, ...capture, "capture-declarations-returned"])).toBeUndefined();
+  expect(
+    read([
+      ...captureSelected,
+      ...capture,
+      "capture-declarations-skipped",
+      "capture-declarations-entered",
+    ]),
+  ).toBeUndefined();
+  expect(
+    read([...captureSelected, ...captureBranches[0]!, "capture-validation-returned"]),
+  ).toBeUndefined();
+
+  const browserCapture = [...captureSelected, "capture-browser-entered"];
+  const progress = [
+    "capture-progress-0-setup-0-0",
+    "capture-progress-1-pre-1-0",
+    "capture-progress-1-await-1-1",
+    "capture-progress-2-post-1-2",
+    "capture-progress-2-idle-2-2",
+  ];
+  const progressed = [...browserCapture, ...progress];
+  const sample = "capture-progress-3-await-1234-8766";
+  const sampleText = [
+    "HESPERIA_WORKERD_BUILD_R40_V1 prepare-entered 42 0",
+    ...browserCapture.map(
+      (phase) => "HESPERIA_WORKERD_PREPARE_R40_V1 local-workerd-json " + phase + " 42 0",
+    ),
+    "HESPERIA_WORKERD_PREPARE_R40_V1 local-workerd-json " + sample + " 42 10000",
+    "",
+  ].join("\n");
+
+  expect(readInstalledWorkerdPreparePhasePrefix(sampleText, 42)?.at(-1)).toEqual({
+    phase: sample,
+    monotonicMs: 10_000,
+  });
+  expect(
+    readInstalledWorkerdPreparePhasePrefix(sampleText.replace("1234-8766", "1234-8767"), 42),
+  ).toBeUndefined();
+  expect(readInstalledWorkerdPreparePhasePrefix(sampleText.padEnd(4097, "x"), 42)).toBeUndefined();
+
+  expect(read(progressed)?.map(({ phase }) => phase)).toEqual(progressed);
+  expect(read([...progressed, ...captureBranches[0]!.slice(1), "binding-returned"])).toBeDefined();
+  expect(read([...progressed, ...cleanup])?.map(({ phase }) => phase)).toEqual([
+    ...progressed,
+    ...cleanup,
+  ]);
+
+  for (const invalid of [
+    "capture-progress-01-pre-0-0",
+    "capture-progress-1000000000-pre-0-0",
+    "capture-progress--1-pre-0-0",
+    "capture-progress-3-unknown-0-0",
+    "capture-progress-1-idle-2-2",
+    "capture-progress-3-idle-1-2",
+    "capture-progress-3-idle-2-1",
+    "capture-progress-3-idle-3",
+    "capture-progress-3-idle-1000000-0",
+    "capture-progress-3-idle-2-1000000",
+    "capture-progress-3-idle-4-4",
+  ]) {
+    expect(read([...progressed, invalid])).toBeUndefined();
+  }
+
+  expect(read([...captureSelected, progress[0]!])).toBeUndefined();
+  expect(
+    read([...browserCapture, "capture-progress-0-pre-0-0", "capture-progress-0-setup-0-0"]),
+  ).toBeUndefined();
+  expect(read([...browserCapture, "capture-progress-1-setup-0-0"])).toBeUndefined();
+  expect(read([...fallbackSelected, progress[0]!])).toBeUndefined();
+  expect(read([...browserCapture, "capture-browser-returned", progress[0]!])).toBeUndefined();
+  const atLimit = [...browserCapture, ...Array<string>(11).fill("capture-progress-0-idle-0-0")];
+
+  expect(read(atLimit)).toBeDefined();
+  expect(read([...atLimit, "capture-progress-0-idle-0-0"])).toBeUndefined();
+
+  const pending = [...prefix, ...browser, ...native, "binding-entered"];
+  const pendingText = [
+    "HESPERIA_WORKERD_BUILD_R40_V1 prepare-entered 42 0",
+    ...pending.map(
+      (phase, index) =>
+        "HESPERIA_WORKERD_PREPARE_R40_V1 local-workerd-json " + phase + " 42 " + (index + 1),
+    ),
+    "",
+  ].join("\n");
+
+  const progressText = [
+    "HESPERIA_WORKERD_BUILD_R40_V1 prepare-entered 42 0",
+    ...progressed.map(
+      (phase, index) =>
+        "HESPERIA_WORKERD_PREPARE_R40_V1 local-workerd-json " + phase + " 42 " + (index + 1),
+    ),
+    "",
+  ].join("\n");
+
+  expect(
+    readInstalledWorkerdPreparePhasePrefix(progressText, 42)?.map(({ phase }) => phase),
+  ).toEqual(progressed);
+  expect(
+    readInstalledWorkerdPreparePhasePrefix(
+      progressText +
+        "HESPERIA_WORKERD_PREPARE_R40_V1 local-workerd-json capture-progress-3-pre-2-2",
+      42,
+    ),
+  ).toBeUndefined();
+  expect(
+    readInstalledWorkerdPreparePhasePrefix(
+      progressText +
+        "HESPERIA_WORKERD_PREPARE_R40_V1 local-workerd-json capture-progress-3-pre-2-2 43 999\n",
+      42,
+    ),
+  ).toBeUndefined();
+  expect(
+    readInstalledWorkerdPreparePhasePrefix(
+      progressText +
+        "HESPERIA_WORKERD_PREPARE_R40_V1 local-workerd-json capture-progress-3-pre-2-2 42 0\n",
+      42,
+    ),
+  ).toBeUndefined();
+
+  expect(readInstalledWorkerdPreparePhasePrefix(pendingText + "HESPERIA_WORK", 42)).toEqual(
+    read(pending),
+  );
+  expect(
+    readInstalledWorkerdPreparePhasePrefix(pendingText + "HESPERIA_WORKERD_", 42),
+  ).toBeUndefined();
+  expect(
+    readInstalledWorkerdPreparePhasePrefix(
+      pendingText + "HESPERIA_WORKERD_PREPARE_R40_V1 local-workerd-json binding-capture 42 99",
+      42,
+    ),
+  ).toBeUndefined();
+  expect(
+    readInstalledWorkerdPreparePhasePrefix(pendingText + "x".repeat(4097), 42),
+  ).toBeUndefined();
+
+  expect(read(interrupted)?.map(({ phase }) => phase)).toEqual(interrupted);
+  expect(read([...prefix, "browser-entered", ...native])).toBeUndefined();
+  expect(
+    read([...prefix, ...browser, ...native, "binding-entered", "binding-returned"]),
+  ).toBeUndefined();
+  expect(read([...prefix, ...native, "binding-returned"])).toBeUndefined();
+  expect(read([...prefix, ...native, ...binding])).toBeUndefined();
+  expect(read([...prefix, ...native, "cleanup-entered", "cleanup-returned"])).toBeUndefined();
+  expect(read([...interrupted, "final-configured-returned"])).toBeUndefined();
+});
 
 async function runCommand(
   command: readonly string[],
@@ -8061,7 +8445,7 @@ async function prepareInstalledH3Build(
 
   const producerOutput = await run(
     workspace,
-    [join(workspace, "hosting-h3-build.ts"), application, profile],
+    [join(workspace, "hosting-h3-build.ts"), application, profile, "--observe-h3-producer"],
     admission,
   );
 

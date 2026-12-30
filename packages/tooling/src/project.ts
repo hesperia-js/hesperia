@@ -7852,12 +7852,35 @@ function cloudflareStaticProviderRouteTarget(
 
 function reportInstalledWorkerdPreparePhase(
   phase:
+    | `capture-progress-${number}-${"setup" | "pre" | "await" | "post" | "idle"}-${number}-${number}`
     | "discovery-entered"
     | "discovery-returned"
     | "guards-entered"
     | "guards-returned"
     | "final-configured-entered"
-    | "final-configured-returned",
+    | "final-configured-returned"
+    | "checking-entered"
+    | "checking-returned"
+    | "browser-entered"
+    | "browser-returned"
+    | "native-entered"
+    | "native-returned"
+    | "binding-entered"
+    | "binding-capture"
+    | "binding-fallback"
+    | "binding-returned"
+    | "capture-browser-entered"
+    | "capture-browser-returned"
+    | "capture-native-entered"
+    | "capture-native-returned"
+    | "capture-declarations-entered"
+    | "capture-declarations-returned"
+    | "capture-declarations-skipped"
+    | "capture-finalize-entered"
+    | "capture-finalize-returned"
+    | "capture-validation-returned"
+    | "cleanup-entered"
+    | "cleanup-attempts-settled",
 ): void {
   try {
     console.error(
@@ -10181,6 +10204,7 @@ async function prepareServerBuildLocal(
         renderIdentity,
         ...(adapter ? { routeRole: "request" as const } : {}),
         finalPopulation,
+        ...(reportPreparePhase ? { reportPreparePhase } : {}),
         ...(development || resumeExpectation
           ? { preparedInputs: configured.inputPreparation }
           : {}),
@@ -27488,6 +27512,7 @@ async function configuredCompilation(
     readonly preparedInputs?: ConfiguredCompilationInputsV1;
     readonly serverDescriptorModulesByView?: FilesystemGeneratedPopulation["serverDescriptorModulesByView"];
     readonly enrollPluginWatch?: (watch: PluginWatch) => Promise<void>;
+    readonly reportPreparePhase?: typeof reportInstalledWorkerdPreparePhase;
   },
   enrollPluginWatch?: (watch: PluginWatch) => Promise<void>,
   managedAssetAttemptId?: string,
@@ -28132,6 +28157,7 @@ async function configuredCompilation(
     );
 
   signal?.throwIfAborted();
+  filesystem?.reportPreparePhase?.("checking-entered");
   const originalChecking = await checkProjectModules(
     [...prepared.sources].map(([filename, source]) => ({ filename, source: source.current })),
     requestCheckingCancellation(
@@ -28152,6 +28178,7 @@ async function configuredCompilation(
     ),
   );
 
+  filesystem?.reportPreparePhase?.("checking-returned");
   signal?.throwIfAborted();
   const currentOriginalTypeDiagnostics = originalChecking.modules.flatMap((module) =>
     module.diagnostics
@@ -28556,7 +28583,9 @@ async function configuredCompilation(
 
     if (browserCheckingOptions) {
       if (hasFilesystemGuards) requestCheckedRouteGuardAnalyses(browserCheckingOptions);
+      filesystem?.reportPreparePhase?.("browser-entered");
       browserSession = await openCheckingProject(checkingModules, browserCheckingOptions);
+      filesystem?.reportPreparePhase?.("browser-returned");
       ownedSessions.push(browserSession);
       signal?.throwIfAborted();
     }
@@ -28578,6 +28607,7 @@ async function configuredCompilation(
           )
         : undefined;
     let rootSession: CheckingSession;
+    filesystem?.reportPreparePhase?.("native-entered");
 
     if (selectedPageDispatch) {
       if (!configuredNativeReservation)
@@ -28594,6 +28624,7 @@ async function configuredCompilation(
 
       rootSession = await openCheckingProject(checkingModules, checkingOptions);
     }
+    filesystem?.reportPreparePhase?.("native-returned");
     ownedSessions.push(rootSession);
     signal?.throwIfAborted();
 
@@ -29026,9 +29057,12 @@ async function configuredCompilation(
         filesystemPrimary !== undefined &&
         filesystemPrimary.staticPlans.length === 0 &&
         filesystemPrimary.requestStaticSelections.length === 0;
+      filesystem?.reportPreparePhase?.("binding-entered");
+      filesystem?.reportPreparePhase?.(ordinaryRequest ? "binding-capture" : "binding-fallback");
       const bindingRead = ordinaryRequest
-        ? await captureWorkerdBindingScope(bindingInput)
+        ? await captureWorkerdBindingScope(bindingInput, filesystem?.reportPreparePhase)
         : await readBrowserNativeModuleBindings(bindingInput);
+      filesystem?.reportPreparePhase?.("binding-returned");
       const mapCheckingDiagnostics = (
         checkingSession: CheckingSession,
       ): readonly ProjectDiagnostic[] =>
@@ -30966,6 +31000,7 @@ async function configuredCompilation(
     configuredNativeReservation?.cancel();
     configuredNativeGraph?.cancel();
 
+    filesystem?.reportPreparePhase?.("cleanup-entered");
     for (const ownedSession of ownedSessions.reverse()) {
       try {
         await ownedSession.dispose();
@@ -30974,6 +31009,7 @@ async function configuredCompilation(
       }
     }
 
+    filesystem?.reportPreparePhase?.("cleanup-attempts-settled");
     if (operationFailed || populationRebuild || cleanupFailures.length > 0 || !result)
       configuredNativeContinuation?.cancel();
   }
