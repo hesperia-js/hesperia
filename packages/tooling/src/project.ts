@@ -108,6 +108,7 @@ import {
   runtimeKeyRegistry,
   scanRouteFiles,
   requestCheckingCancellation,
+  requestPluginEditorChecking,
   requestTypingEvidenceCapture,
   registerMappedProjectCompilation,
   deferredProjectTypingEvidence,
@@ -28516,7 +28517,9 @@ async function configuredCompilation(
   requestCheckingCancellation(checkingOptions, signal);
   if (browserCheckingOptions) requestCheckingCancellation(browserCheckingOptions, signal);
 
-  if (development || finalPopulation) requestTypingEvidenceCapture(checkingOptions);
+  if (development && runtimeModule === undefined && !filesystem)
+    requestPluginEditorChecking(checkingOptions);
+  else if (development || finalPopulation) requestTypingEvidenceCapture(checkingOptions);
   if (workerdFinalPopulation && browserCheckingOptions)
     requestTypingEvidenceCapture(browserCheckingOptions);
 

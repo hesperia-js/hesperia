@@ -1,10 +1,11 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Window } from "happy-dom";
+import { Program } from "typescript/unstable/async";
 import { mount, type Component } from "hesperia";
 import { readConfiguration } from "../../packages/tooling/src/configuration.ts";
 import { PluginPipeline } from "../../packages/tooling/src/plugin-pipeline.ts";
@@ -12,6 +13,7 @@ import {
   checkProject,
   checkSources,
   prepareBuild,
+  prepareBuildLocal,
   preparePluginEditorWire,
   hydratePluginEditor,
   type PreparedBuild,
@@ -53,6 +55,58 @@ afterEach(async () => {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("editor diagnostics leave the native typing inventory to builds", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-editor-inventory-"));
+
+  roots.push(root);
+  await linkFrameworkPackages(root);
+  await mkdir(join(root, "src"));
+
+  const filename = join(root, "app.tsx");
+  const source =
+    "export default function App() { return <html><head></head><body>OK</body></html>; }";
+
+  await writeFile(filename, source);
+  const names = spyOn(Program.prototype, "getSourceFileNames");
+
+  try {
+    const metadata = spyOn(Program.prototype, "getSourceFileMetadata");
+
+    try {
+      const build = await prepareBuildLocal(root, true);
+
+      expect(build.diagnostics.filter((item) => item.severity === "error")).toStrictEqual([]);
+      expect(names).toHaveBeenCalled();
+      expect(metadata).toHaveBeenCalled();
+      names.mockClear();
+      metadata.mockClear();
+
+      const configuration = await readConfiguration(root);
+      const files = new Map([[filename, source]]);
+      const valid = await preparePluginEditorWire(files, root, configuration);
+
+      expect(valid.diagnostics.filter((item) => item.severity === "error")).toStrictEqual([]);
+      expect(valid.modules).toContainEqual({ filename, source });
+
+      const edited = 'export const count: number = "wrong";\n' + source;
+
+      files.set(filename, edited);
+      const wire = await preparePluginEditorWire(files, root, configuration);
+
+      expect(wire.modules).toContainEqual({ filename, source: edited });
+      expect(
+        wire.diagnostics.some((item) => item.code === "TS2322" && item.filename === filename),
+      ).toBe(true);
+      expect(names).not.toHaveBeenCalled();
+      expect(metadata).not.toHaveBeenCalled();
+    } finally {
+      metadata.mockRestore();
+    }
+  } finally {
+    names.mockRestore();
+  }
+}, 60_000);
 
 test("an open configuration imported as text also counts as an asset dependency", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-config-asset-"));
