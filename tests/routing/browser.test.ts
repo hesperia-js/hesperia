@@ -1145,6 +1145,263 @@ for (const engine of [chromium, firefox, webkit]) {
       }
     }, 20_000);
 
+    const actions = ["normalize", "stop", "replace", "copy", "update", "rename"] as const;
+
+    for (const action of actions) {
+      test(`${engine.name()} ${mode}: unread trusted Back after ${action} capture`, async () => {
+        const browser = await engine.launch(browserLaunchOptions(engine.name()));
+
+        try {
+          const page = await browser.newPage();
+
+          await page.addInitScript(
+            ({ legacy, action }) => {
+              if (legacy)
+                Object.defineProperty(window, "navigation", {
+                  configurable: true,
+                  value: undefined,
+                });
+
+              const getter = Object.getOwnPropertyDescriptor(PopStateEvent.prototype, "state")?.get;
+              const events: PopStateEvent[] = [];
+              const paths: string[] = [];
+              let copy: unknown;
+
+              // Registered before application startup. Keep the Back event without
+              // reading its state. Only the live History entry is read to normalize its URL.
+              window.addEventListener(
+                "popstate",
+                (event) => {
+                  if (!event.isTrusted) return;
+
+                  if (!events.length && location.pathname === "/early") {
+                    events.push(event);
+
+                    paths.push(location.pathname + location.search);
+
+                    if (action === "normalize")
+                      history.replaceState(history.state, "", "/early?normalized=1");
+                    else if (action === "stop") event.stopImmediatePropagation();
+                    else if (action === "replace")
+                      history.replaceState({ tab: "replacement" }, "", "/early?normalized=1");
+                    else if (action === "copy")
+                      History.prototype.replaceState.call(history, copy, "", "/early?normalized=1");
+                    else {
+                      history.replaceState(history.state, "", "/early?normalized=1");
+
+                      paths.push(location.pathname + location.search);
+
+                      if (action === "update") history.replaceState({ tab: "final" }, "");
+                      else history.replaceState({ tab: "final" }, "", "/early?normalized=2");
+                    }
+
+                    paths.push(location.pathname + location.search);
+                  } else if (events.length === 1 && location.pathname === "/away") {
+                    events.push(event);
+                  }
+                },
+                true,
+              );
+
+              Object.assign(window, {
+                unreadBack: {
+                  paths,
+                  events,
+
+                  prepare() {
+                    if (action !== "copy") return;
+
+                    // Author writes outside tracking can reuse the same identifiers.
+                    // Neither matching IDs nor a trusted traversal proves the old URL.
+                    const get = Object.getOwnPropertyDescriptor(History.prototype, "state")?.get;
+
+                    if (!get) throw new Error("Missing native History.state getter");
+
+                    const input = Reflect.apply(get, history, []) as {
+                      __hesperiaHistory: { url: string };
+                    };
+                    const metadata = input.__hesperiaHistory;
+                    const authored = {
+                      ...input,
+                      __hesperiaHistory: { ...metadata, url: location.href + "?authored=1" },
+                    };
+
+                    copy = {
+                      state: { tab: "replacement" },
+                      __hesperiaHistory: { ...metadata, url: location.href + "?normalized=1" },
+                    };
+
+                    History.prototype.replaceState.call(history, authored, "", location.href);
+                  },
+
+                  physical(event: PopStateEvent) {
+                    if (!getter) throw new Error("Missing native PopStateEvent.state getter");
+
+                    return Reflect.apply(getter, event, []);
+                  },
+                },
+              });
+            },
+            { legacy: mode === "legacy", action },
+          );
+
+          await page.goto(`http://127.0.0.1:${server.port}/`);
+
+          await page.waitForFunction(
+            () =>
+              (window as unknown as { routingFixture: { ready: boolean } }).routingFixture.ready,
+          );
+
+          const selectedNativePath = await page.evaluate(() => {
+            const candidate = window as unknown as {
+              navigation?: {
+                currentEntry?: unknown;
+                addEventListener?: unknown;
+                back?: unknown;
+              };
+              NavigateEvent?: { prototype?: { intercept?: unknown } };
+              NavigationPrecommitController?: unknown;
+            };
+
+            return (
+              candidate.navigation !== undefined &&
+              typeof candidate.NavigateEvent?.prototype?.intercept === "function" &&
+              typeof candidate.NavigationPrecommitController === "function" &&
+              candidate.navigation.currentEntry !== undefined &&
+              typeof candidate.navigation.addEventListener === "function" &&
+              typeof candidate.navigation.back === "function"
+            );
+          });
+
+          expect(selectedNativePath).toBe(mode === "native");
+
+          await page.locator("#route-focus").click();
+
+          const probe = await page.evaluateHandle(async () => {
+            const { routingFixture, unreadBack } = window as unknown as {
+              routingFixture: { router: Router };
+              unreadBack: {
+                prepare(): void;
+                paths: string[];
+                events: PopStateEvent[];
+                physical(event: PopStateEvent): unknown;
+              };
+            };
+            const { events, paths, physical } = unreadBack;
+            let downstream = 0;
+            let first: unknown;
+
+            history.pushState({ tab: "early" }, "", "/early");
+
+            unreadBack.prepare();
+
+            history.pushState({ tab: "away" }, "", "/away");
+
+            await routingFixture.router.navigate(location.href, { history: "none" });
+
+            window.addEventListener(
+              "popstate",
+              (event) => {
+                if (event === events[0]) downstream++;
+              },
+              true,
+            );
+
+            return {
+              done(index: number) {
+                const event = events[index];
+
+                return event?.currentTarget === null && event.eventPhase === Event.NONE;
+              },
+
+              delayed() {
+                const event = events[0]!;
+
+                first = event.state;
+
+                return {
+                  trusted: event.isTrusted,
+                  paths,
+                  downstream,
+                  raw: physical(event),
+                  author: structuredClone(first),
+                  current: history.state,
+                };
+              },
+
+              retained() {
+                return {
+                  trusted: events.map((event) => event.isTrusted),
+                  path: location.pathname,
+                  current: history.state,
+                  author: events[0]!.state,
+                  same: events[0]!.state === first,
+                };
+              },
+            };
+          });
+
+          await page.evaluate(() => history.back());
+
+          await page.waitForFunction((probe) => probe.done(0), probe);
+
+          const delayed = await probe.evaluate((stored) => stored.delayed());
+
+          await page.evaluate(() => history.forward());
+
+          await page.waitForFunction((probe) => probe.done(1), probe);
+
+          const retained = await probe.evaluate((stored) => stored.retained());
+
+          expect(delayed.trusted).toBe(true);
+
+          if (action === "update" || action === "rename")
+            expect(delayed.paths).toStrictEqual([
+              "/early",
+              "/early?normalized=1",
+              action === "update" ? "/early?normalized=1" : "/early?normalized=2",
+            ]);
+          else
+            expect(delayed.paths).toStrictEqual([
+              "/early",
+              action === "stop" ? "/early" : "/early?normalized=1",
+            ]);
+
+          expect(delayed.downstream).toBe(action === "stop" ? 0 : 1);
+
+          expect(delayed.raw).toMatchObject({
+            __hesperiaHistory: {
+              version: 2,
+              url: `http://127.0.0.1:${server.port}/early${action === "copy" ? "?authored=1" : ""}`,
+            },
+            state: { tab: "early" },
+          });
+
+          if (action === "update" || action === "rename")
+            expect(delayed.current).toStrictEqual({ tab: "final" });
+          else if (action === "replace" || action === "copy")
+            expect(delayed.current).toStrictEqual({ tab: "replacement" });
+          else expect(delayed.current).toStrictEqual({ tab: "early" });
+
+          expect(retained.trusted).toStrictEqual([true, true]);
+
+          expect(retained.path).toBe("/away");
+
+          expect(retained.current).toStrictEqual({ tab: "away" });
+
+          const expected = action === "copy" ? delayed.raw : { tab: "early" };
+
+          expect([delayed.author, retained.author, retained.same]).toStrictEqual([
+            expected,
+            expected,
+            true,
+          ]);
+        } finally {
+          await browser.close();
+        }
+      }, 20_000);
+    }
+
     test(`${engine.name()} ${mode}: a newer programmatic route wins over a pending traversal`, async () => {
       const diagnosticsRoot = resolve(import.meta.dir, "../../.hesperia/browser-diagnostics");
 

@@ -76,11 +76,24 @@ interface WindowRecord {
   tracker?: SharedHistoryTracker;
 }
 
+interface Replacement {
+  readonly receiver: symbol;
+  readonly trackerId: string;
+  readonly id: number;
+  readonly position: number;
+  readonly firstUrl: string;
+  readonly previousUrl: string;
+}
+
 const windows = new WeakMap<Window, WindowRecord>();
 const historyStateGetters = new WeakMap<History, () => unknown>();
 const projectedHistory = new WeakSet<History>();
 const nativePopStateGetters = new WeakMap<() => unknown, () => unknown>();
 const popStateReceivers = new WeakMap<Window, symbol>();
+
+// Only the physical object installed by a tracked replacement can attest
+// to earlier URLs. Keep two endpoints, never a chain of entries or payloads.
+const replacedUrls = new WeakMap<object, Replacement & { url: string }>();
 const popStateDeliveries = new WeakMap<
   PopStateEvent,
   { receiver: symbol; physical: unknown; state: unknown }
@@ -224,7 +237,11 @@ function installPopStateGetter(prototype: object): void {
 
   function get(this: PopStateEvent): unknown {
     const saved = popStateDeliveries.get(this);
-    const target = this.currentTarget as Window | null;
+    let target = this.currentTarget as Window | null;
+
+    // An earlier listener can stop a traversal before our capture. Only use
+    // the persistent target for a trusted event with no delivery snapshot.
+    if (!target && !saved && this.isTrusted) target = this.target as Window | null;
 
     if (saved && (!target || saved.receiver === popStateReceivers.get(target))) return saved.state;
 
@@ -242,8 +259,56 @@ function installPopStateGetter(prototype: object): void {
   Object.defineProperty(prototype, "state", { ...descriptor, get });
 }
 
+function sameEntry(a: Replacement, b: HistoryEntry): boolean {
+  return a.trackerId === b.trackerId && a.id === b.id && a.position === b.position;
+}
+
+function replacementSource(target: Window, physical: unknown, entry: HistoryEntry): Replacement {
+  const receiver = popStateReceivers.get(target)!;
+  const prior = isNonNullObject(physical) && replacedUrls.get(physical);
+  const continues =
+    prior && prior.receiver === receiver && prior.url === entry.url && sameEntry(prior, entry);
+
+  return {
+    receiver,
+    trackerId: entry.trackerId,
+    id: entry.id,
+    position: entry.position,
+    firstUrl: continues ? prior.firstUrl : entry.url,
+    previousUrl: entry.url,
+  };
+}
+
+// An earlier listener can replace the destination before our first read.
+// Validate the live entry and the event against their respective URLs.
+function replacedDestination(target: Window, physical: unknown): HistoryEntry | undefined {
+  const history = target.history;
+  const getter = historyStateGetters.get(history);
+  const current: unknown = getter && Reflect.apply(getter, history, []);
+  const prior = isNonNullObject(current) && replacedUrls.get(current);
+
+  if (!prior || prior.receiver !== popStateReceivers.get(target)) return undefined;
+
+  const { origin, href } = target.location;
+  const after = readEnvelope(current, href, origin);
+
+  if (!after || prior.url !== href || !sameEntry(prior, after)) return undefined;
+
+  const before =
+    readEnvelope(physical, prior.previousUrl, origin) ??
+    (prior.firstUrl !== prior.previousUrl
+      ? readEnvelope(physical, prior.firstUrl, origin)
+      : undefined);
+
+  return before && sameEntry(prior, before) ? before : undefined;
+}
+
 function snapshotPopState(event: PopStateEvent, target: Window, physical: unknown): unknown {
-  const state = projectState(physical, target.location.origin, target.location.href);
+  const replaced =
+    event.isTrusted && isNonNullObject(physical) && replacedDestination(target, physical);
+  const state = replaced
+    ? replaced.state
+    : projectState(physical, target.location.origin, target.location.href);
 
   // A refusal and a projected undefined are both complete snapshots.
   popStateDeliveries.set(event, { receiver: popStateReceivers.get(target)!, physical, state });
@@ -467,12 +532,10 @@ class SharedHistoryTracker {
         };
       }
 
-      let wrapped: HistoryEnvelope | undefined;
+      const wrapped =
+        nativeArgs.length > 0 ? this.#lazyEnvelope(args[0], disposition, url) : undefined;
 
-      if (nativeArgs.length > 0) {
-        wrapped = this.#lazyEnvelope(args[0], disposition, url);
-        nativeArgs[0] = wrapped;
-      }
+      if (wrapped) nativeArgs[0] = wrapped.value;
 
       // Preserve the original argument count so native missing-argument errors
       // remain observable.
@@ -483,9 +546,9 @@ class SharedHistoryTracker {
       );
 
       if (wrapped) {
-        const writtenUrl = wrapped.__hesperiaHistory.url;
+        const writtenUrl = wrapped.value.__hesperiaHistory.url;
 
-        this.#accept(writtenUrl);
+        this.#accept(writtenUrl, wrapped.replacement);
 
         this.#notifyNativeWrite(disposition, writtenUrl);
       }
@@ -570,12 +633,12 @@ class SharedHistoryTracker {
     const wrapped = this.#lazyEnvelope(entry.state, disposition, actual.url, navigationState);
 
     Reflect.apply(disposition === "push" ? this.#pushState : this.#replaceState, this.#history, [
-      wrapped,
+      wrapped.value,
       "",
       actual.url,
     ]);
 
-    this.#accept(wrapped.__hesperiaHistory.url);
+    this.#accept(wrapped.value.__hesperiaHistory.url, wrapped.replacement);
 
     return this.#read(actual.url) ?? actual;
   }
@@ -640,10 +703,12 @@ class SharedHistoryTracker {
   }
 
   updateNavigationState(state: unknown): HistoryEntry | undefined {
-    const current = this.#read();
+    const physical = this.#getNativeState();
+    const current = this.#read(this.#window.location.href, physical);
 
     if (!current) return undefined;
 
+    const replacement = replacementSource(this.#window, physical, current);
     const updated: HistoryEntry = { ...current, navigationState: state };
 
     Reflect.apply(this.#replaceState, this.#history, [
@@ -652,7 +717,7 @@ class SharedHistoryTracker {
       this.#window.location.href,
     ]);
 
-    this.#accept(this.#window.location.href);
+    this.#accept(this.#window.location.href, replacement);
 
     return this.#read();
   }
@@ -705,7 +770,7 @@ class SharedHistoryTracker {
     };
   }
 
-  #accept(expectedUrl: string): void {
+  #accept(expectedUrl: string, replacement?: Replacement): void {
     const currentUrl = this.#window.location.href;
     const physical = this.#getNativeState();
     let actual = readEnvelope(physical, currentUrl, this.#window.location.origin, false);
@@ -725,6 +790,15 @@ class SharedHistoryTracker {
         "",
         currentUrl,
       ]);
+    } else if (
+      replacement &&
+      (replacement.firstUrl !== currentUrl || replacement.previousUrl !== currentUrl) &&
+      replacement.receiver === popStateReceivers.get(this.#window) &&
+      sameEntry(replacement, actual) &&
+      isNonNullObject(physical) &&
+      this.#read(currentUrl, physical)
+    ) {
+      replacedUrls.set(physical, { ...replacement, url: currentUrl });
     }
 
     this.#nextEntryId = Math.max(this.#nextEntryId, actual.id);
@@ -749,12 +823,23 @@ class SharedHistoryTracker {
     disposition: "push" | "replace",
     url: string | (() => string),
     navigationState?: unknown,
-  ): HistoryEnvelope {
+  ): { value: HistoryEnvelope; readonly replacement: Replacement | undefined } {
     const resolveUrl = typeof url === "string" ? () => url : url;
     let candidate: HistoryEntry | undefined;
+    let replacement: Replacement | undefined;
 
-    const getCandidate = () =>
-      (candidate ??= this.#candidate(this.#read(), resolveUrl(), state, disposition));
+    const getCandidate = () => {
+      if (candidate) return candidate;
+
+      const physical = this.#getNativeState();
+      const current = this.#read(this.#window.location.href, physical);
+
+      if (disposition === "replace" && current)
+        replacement = replacementSource(this.#window, physical, current);
+
+      candidate = this.#candidate(current, resolveUrl(), state, disposition);
+      return candidate;
+    };
 
     const window = this.#window;
     const metadata: HistoryEnvelope["__hesperiaHistory"] = {
@@ -789,7 +874,13 @@ class SharedHistoryTracker {
       __hesperiaHistory: metadata,
     };
 
-    return wrapped;
+    return {
+      value: wrapped,
+
+      get replacement() {
+        return replacement;
+      },
+    };
   }
 }
 

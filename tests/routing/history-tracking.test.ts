@@ -343,6 +343,43 @@ test("popstate revisits the original input on first, second and first window red
   expect(event.state).toBe(physical);
 });
 
+test("synthetic popstate cannot borrow the prior URL of a tracked replacement", () => {
+  const window = browser();
+  const tracker = installHistoryTracking(window);
+  const Constructor = (window as unknown as { PopStateEvent: typeof PopStateEvent }).PopStateEvent;
+
+  window.history.pushState({ tab: "original" }, "", "/entry");
+
+  const original = physicalHistoryState(window);
+  const event = new Constructor("popstate", { state: original });
+
+  window.dispatchEvent(event);
+
+  expect(event.state).toStrictEqual({ tab: "original" });
+
+  window.history.replaceState({ tab: "new" }, "", "/entry?normalized=1");
+
+  expect(window.history.state).toStrictEqual({ tab: "new" });
+
+  expect(tracker.read(window.location.href, original)).toBeUndefined();
+
+  window.dispatchEvent(event);
+
+  expect([false, undefined]).toContain(event.isTrusted);
+
+  expect(event.state).toBe(original);
+
+  tracker.release();
+
+  window.history.replaceState(original, "", "/entry?normalized=1");
+
+  expect(window.history.state).toStrictEqual(original);
+
+  window.history.replaceState(null, "", "/entry");
+
+  expect(event.state).toBe(original);
+});
+
 test("popstate retains explicit undefined and an unread refusal through tracker release", () => {
   const window = browser();
   const tracker = installHistoryTracking(window);
