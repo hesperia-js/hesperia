@@ -92,7 +92,6 @@ test("editor diagnostics leave the native typing inventory to builds", async () 
       expect(build.diagnostics.filter((item) => item.severity === "error")).toStrictEqual([]);
       expect(names).toHaveBeenCalled();
       expect(metadata).toHaveBeenCalled();
-      names.mockClear();
       metadata.mockClear();
 
       const configuration = await readConfiguration(root);
@@ -101,6 +100,9 @@ test("editor diagnostics leave the native typing inventory to builds", async () 
 
       expect(valid.diagnostics.filter((item) => item.severity === "error")).toStrictEqual([]);
       expect(valid.modules).toContainEqual({ filename, source });
+      // Diagnostics enumerate source names for operation analysis and trusted prop brands.
+      expect(metadata).not.toHaveBeenCalled();
+      metadata.mockClear();
 
       const edited = 'export const count: number = "wrong";\n' + source;
 
@@ -111,9 +113,10 @@ test("editor diagnostics leave the native typing inventory to builds", async () 
       expect(
         wire.diagnostics.some((item) => item.code === "TS2322" && item.filename === filename),
       ).toBe(true);
-      expect(names).not.toHaveBeenCalled();
       expect(metadata).not.toHaveBeenCalled();
 
+      names.mockClear();
+      metadata.mockClear();
       const rebuilt = await prepareBuildLocal(root, true);
 
       expect(rebuilt.diagnostics.filter((item) => item.severity === "error")).toStrictEqual([]);
