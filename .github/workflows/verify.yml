@@ -73,16 +73,13 @@ jobs:
           '
       - name: "Select verification owners and consumers"
         id: paths
+        if: "inputs.full == false"
         continue-on-error: true
         shell: bash
         env:
           VERIFICATION_BASE: ${{ inputs.base }}
           VERIFICATION_HEAD: ${{ inputs.ref }}
-          VERIFICATION_FULL: ${{ inputs.full }}
-        run: |
-          args=(--base "$VERIFICATION_BASE" --head "$VERIFICATION_HEAD")
-          if [ "$VERIFICATION_FULL" = true ]; then args+=(--full); fi
-          bun scripts/ci/select-verification.ts "${args[@]}"
+        run: 'bun scripts/ci/select-verification.ts --base "$VERIFICATION_BASE" --head "$VERIFICATION_HEAD"'
       - name: "Resolve verification scope"
         id: scope
         shell: bash
@@ -170,7 +167,7 @@ jobs:
         run: "bash scripts/ci/install-playwright-linux.sh chromium firefox webkit"
       - name: "Install browser engines"
         if: "runner.os == 'Windows' && matrix.batch.suite != 'compiler' && matrix.batch.suite != 'ci'"
-        run: "node node_modules/playwright/cli.js install chromium firefox webkit"
+        run: "node node_modules/playwright/cli.js install --only-shell chromium firefox webkit"
       - uses: ./.github/actions/setup-chrome
         if: "matrix.batch.suite != 'compiler' && matrix.batch.suite != 'ci'"
       - name: "Test compiler"
@@ -259,14 +256,14 @@ jobs:
         run: "bash scripts/ci/install-playwright-linux.sh chromium firefox webkit"
       - name: "Install ordinary test browser engines"
         if: "matrix.group == 'bun-tests-ordinary' && runner.os == 'Windows'"
-        run: "node node_modules/playwright/cli.js install chromium firefox webkit"
+        run: "node node_modules/playwright/cli.js install --only-shell chromium firefox webkit"
       - name: "Install CSS capture Chromium and system dependencies"
         if: "matrix.group == 'browser-css' && runner.os == 'Linux'"
         timeout-minutes: 25
         run: "bash scripts/ci/install-playwright-linux.sh chromium"
       - name: "Install CSS capture Chromium"
         if: "matrix.group == 'browser-css' && runner.os == 'Windows'"
-        run: "node node_modules/playwright/cli.js install chromium"
+        run: "node node_modules/playwright/cli.js install --only-shell chromium"
       - uses: ./.github/actions/setup-chrome
         if: "matrix.group == 'bun-tests-ordinary' || matrix.group == 'browser-css'"
       - name: "Set up the real editor"
@@ -359,7 +356,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           ref: ${{ needs.checks.outputs.revision }}
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
       - name: "Download this platform's original groups"
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
@@ -408,7 +405,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           ref: ${{ needs.checks.outputs.revision }}
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
       - name: "Download Windows coverage evidence"
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
@@ -449,7 +446,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           ref: ${{ inputs.ref }}
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
       - uses: ./.github/actions/setup
       - name: "Build Hesperia packages"
@@ -460,7 +457,7 @@ jobs:
         run: "bash scripts/ci/install-playwright-linux.sh chromium firefox webkit"
       - name: "Install all browser engines"
         if: "runner.os == 'Windows'"
-        run: "node node_modules/playwright/cli.js install chromium firefox webkit"
+        run: "node node_modules/playwright/cli.js install --only-shell chromium firefox webkit"
       - uses: ./.github/actions/setup-chrome
       - name: "Run browser suite in Chromium, Firefox, and WebKit"
         run: "bun run test:browser"
@@ -492,7 +489,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           ref: ${{ inputs.ref }}
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
       - name: "Initialize the package job dependency cache"
         shell: bash
@@ -542,7 +539,7 @@ jobs:
         run: "bash scripts/ci/install-playwright-linux.sh chromium firefox webkit"
       - name: "Install browser engines"
         if: "runner.os == 'Windows'"
-        run: "node node_modules/playwright/cli.js install chromium firefox webkit"
+        run: "node node_modules/playwright/cli.js install --only-shell chromium firefox webkit"
       - uses: ./.github/actions/setup-chrome
       - name: "Download the tested package candidate"
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
@@ -611,7 +608,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           ref: ${{ inputs.ref }}
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
       - uses: ./.github/actions/setup
       - name: "Build packages"
@@ -623,7 +620,7 @@ jobs:
         shell: bash
       - name: "Install the selected browser engine"
         if: "runner.os == 'Windows'"
-        run: 'node node_modules/playwright/cli.js install "$GOLDEN_PROJECT"'
+        run: 'node node_modules/playwright/cli.js install --only-shell "$GOLDEN_PROJECT"'
         shell: bash
       - uses: ./.github/actions/setup-chrome
         if: "matrix.project == 'chromium'"
@@ -675,7 +672,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           ref: ${{ needs.checks.outputs.revision }}
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
       - uses: ./.github/actions/setup
       - name: "Set up the real editor"
@@ -751,7 +748,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           ref: ${{ needs.checks.outputs.revision }}
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
       - uses: ./.github/actions/setup
       - name: "Set up the official Linux VS Code and process observers"
@@ -823,7 +820,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           ref: ${{ needs.checks.outputs.revision }}
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
       - uses: ./.github/actions/setup
       - name: "Set up the real editor and process observers"
