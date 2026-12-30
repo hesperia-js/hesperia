@@ -4,6 +4,7 @@ import {
   capturePositionedStore,
   positionedFoldReceipt,
   project,
+  Signal,
   signal,
   subscribe,
   type Projection,
@@ -1397,11 +1398,16 @@ export function createFeedController<T, V = T>(
   let attachedSource: StreamStore<T> | undefined;
   let attachedProjection: Projection<V> | undefined;
   let ownsProjection = false;
+  let snapshots: WeakSet<object> | undefined;
+  let historyTracked = false;
   const projectedValue =
     policy === undefined
       ? undefined
       : signal<V>(projectionSeedAtPhase(policy, "creation"), {
           label: "feed:value",
+          [Signal.subtle.watched]() {
+            historyTracked = true;
+          },
         });
   const projectionFailure =
     policy === undefined
@@ -1638,21 +1644,49 @@ export function createFeedController<T, V = T>(
           )
             throw new Fault("contract", ["max"]);
 
+          const initial = resumeValue as unknown as readonly T[];
+
           projection = project(currentSource, {
             kind: "reduce",
-            initial: resumeValue as unknown as readonly T[],
+            initial,
             step: (current: readonly T[], item: T): readonly T[] => {
-              if (current.length >= observePolicyRead("emission", "max", connectionPolicy.max)) {
+              const active = projection;
+              const full =
+                current.length >= observePolicyRead("emission", "max", connectionPolicy.max);
+
+              if (full) {
                 if (
                   (observePolicyRead("emission", "onOverflow", connectionPolicy.onOverflow) ??
                     "fail") === "fail"
                 )
                   throw new Error("Aeolia projection accumulation exceeded max");
-
-                return [...current.slice(1), item];
               }
 
-              return [...current, item];
+              if (
+                group === undefined &&
+                stagedSource === undefined &&
+                attachedProjection === undefined &&
+                attachedSource === undefined &&
+                ownsProjection &&
+                !historyTracked &&
+                !snapshots?.has(current) &&
+                current !== initial &&
+                active !== undefined &&
+                active === projection &&
+                active.status.peek() === "open" &&
+                active.value.peek() === current &&
+                projectedValue!.peek() === current
+              ) {
+                const mutable = current as T[];
+
+                if (full) mutable.shift();
+
+                mutable.push(item);
+
+                return mutable;
+              }
+
+              return full ? [...current.slice(1), item] : [...current, item];
             },
           }) as unknown as Projection<V>;
         }
@@ -1973,7 +2007,14 @@ export function createFeedController<T, V = T>(
         return actual;
       }
 
-      return projectedValue!.get();
+      const value = projectedValue!.get();
+
+      if (!historyTracked) {
+        if (Signal.subtle.currentComputed() !== null) historyTracked = true;
+        else if (isNonNullObject(value)) (snapshots ??= new WeakSet()).add(value);
+      }
+
+      return value;
     });
 
   const pending: Accessor<boolean> = () => read(() => sourceCell.get()?.pending.get() ?? false);
