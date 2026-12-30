@@ -1,17 +1,32 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Window } from "happy-dom";
+import { Program } from "typescript/unstable/async";
 import { mount, type Component } from "hesperia";
+import {
+  isCheckingSessionActive,
+  openCheckingProject,
+  requestCheckingCancellation,
+  requestPluginEditorChecking,
+  type ProjectCheckingOptions,
+} from "../../packages/compiler/src/checking.ts";
+import { ModuleResolver } from "../../packages/compiler/src/module-resolution.ts";
+import {
+  hasProjectTypingEvidenceCapture,
+  readLiveTypingInputCapture,
+  requestTypingEvidenceCapture,
+} from "../../packages/compiler/src/typing-inputs.ts";
 import { readConfiguration } from "../../packages/tooling/src/configuration.ts";
 import { PluginPipeline } from "../../packages/tooling/src/plugin-pipeline.ts";
 import {
   checkProject,
   checkSources,
   prepareBuild,
+  prepareBuildLocal,
   preparePluginEditorWire,
   hydratePluginEditor,
   type PreparedBuild,
@@ -53,6 +68,122 @@ afterEach(async () => {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("editor diagnostics leave the native typing inventory to builds", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-editor-inventory-"));
+
+  roots.push(root);
+  await linkFrameworkPackages(root);
+  await mkdir(join(root, "src"));
+
+  const filename = join(root, "app.tsx");
+  const source =
+    "export default function App() { return <html><head></head><body>OK</body></html>; }";
+
+  await writeFile(filename, source);
+  const names = spyOn(Program.prototype, "getSourceFileNames");
+
+  try {
+    const metadata = spyOn(Program.prototype, "getSourceFileMetadata");
+
+    try {
+      const build = await prepareBuildLocal(root, true);
+
+      expect(build.diagnostics.filter((item) => item.severity === "error")).toStrictEqual([]);
+      expect(names).toHaveBeenCalled();
+      expect(metadata).toHaveBeenCalled();
+      metadata.mockClear();
+
+      const configuration = await readConfiguration(root);
+      const files = new Map([[filename, source]]);
+      const valid = await preparePluginEditorWire(files, root, configuration);
+
+      expect(valid.diagnostics.filter((item) => item.severity === "error")).toStrictEqual([]);
+      expect(valid.modules).toContainEqual({ filename, source });
+      // Diagnostics enumerate source names for operation analysis and trusted prop brands.
+      expect(metadata).not.toHaveBeenCalled();
+      metadata.mockClear();
+
+      const edited = 'export const count: number = "wrong";\n' + source;
+
+      files.set(filename, edited);
+      const wire = await preparePluginEditorWire(files, root, configuration);
+
+      expect(wire.modules).toContainEqual({ filename, source: edited });
+      expect(
+        wire.diagnostics.some((item) => item.code === "TS2322" && item.filename === filename),
+      ).toBe(true);
+      expect(metadata).not.toHaveBeenCalled();
+
+      names.mockClear();
+      metadata.mockClear();
+      const rebuilt = await prepareBuildLocal(root, true);
+
+      expect(rebuilt.diagnostics.filter((item) => item.severity === "error")).toStrictEqual([]);
+      expect(names).toHaveBeenCalled();
+      expect(metadata).toHaveBeenCalled();
+    } finally {
+      metadata.mockRestore();
+    }
+  } finally {
+    names.mockRestore();
+  }
+}, 60_000);
+
+test("prepared editor checks preserve cancellation and explicit evidence", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-editor-route-"));
+
+  roots.push(root);
+  await linkFrameworkPackages(root);
+  await mkdir(join(root, "src", "routes"), { recursive: true });
+
+  const filename = join(root, "src", "routes", "+route.ts");
+  const source = 'import { route } from "hesperia/routing"; export default route({});';
+  const modules = [{ filename, source }];
+  const resolution = new ModuleResolver(root, new Map([[filename, source]]), "development");
+  const jsx = join(root, ".hesperia", "jsx.d.ts");
+  const options: ProjectCheckingOptions = {
+    root,
+    browserTarget: false,
+    resolution,
+    routeSelections: [{ filename, routeId: "/", pattern: "/", modes: ["request"] }],
+  };
+
+  requestPluginEditorChecking(options);
+  expect(resolution.capturedPathIdentity(jsx)).toBeUndefined();
+
+  const editor = await openCheckingProject(modules, options);
+
+  try {
+    expect(editor.result.diagnostics).toStrictEqual([]);
+    expect(resolution.capturedPathIdentity(jsx)).toBeDefined();
+    expect(hasProjectTypingEvidenceCapture(editor)).toBe(false);
+  } finally {
+    await editor.dispose();
+  }
+
+  expect(isCheckingSessionActive(editor)).toBe(false);
+  requestTypingEvidenceCapture(options);
+  const build = await openCheckingProject(modules, options);
+
+  try {
+    expect(build.result.diagnostics).toStrictEqual([]);
+    const live = readLiveTypingInputCapture(build);
+
+    expect(live?.environment.projectInputs.routeCheckingMode).toBe("request");
+  } finally {
+    await build.dispose();
+  }
+
+  expect(readLiveTypingInputCapture(build)).toBeUndefined();
+
+  const controller = new AbortController();
+  const cancelled = requestCheckingCancellation({ ...options }, controller.signal);
+
+  requestPluginEditorChecking(cancelled);
+  controller.abort(new Error("editor request retired"));
+  await expect(openCheckingProject(modules, cancelled)).rejects.toThrow("editor request retired");
+}, 60_000);
 
 test("an open configuration imported as text also counts as an asset dependency", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-config-asset-"));
