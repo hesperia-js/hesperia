@@ -11,19 +11,45 @@ import { bootstrapDataBindingRoot } from "../../packages/hesperia/src/data/envir
 import { invokeDevelopmentOwnerFunction } from "../../packages/hesperia/src/runtime/components.ts";
 import { acquirePhysicalServerLifetime } from "../../packages/hesperia/src/runtime/retirement.ts";
 import {
+  readCompiledUpdateSemanticAbi,
+  type CompiledUpdateFacts,
+} from "../../packages/hesperia/src/runtime/compatible-facts.ts";
+import {
   createDevelopmentControlSession,
   endDevelopmentControlSession,
+  readDevelopmentControlSessionState,
 } from "../../packages/hesperia/src/runtime/development-control.ts";
 import {
+  beginDevelopmentAttemptAcquisition,
+  beginDevelopmentControllerAttempt,
   beginDevelopmentMemberAcquisition,
+  beginDevelopmentResourceReleaseForResource,
+  beginDevelopmentResourceReleaseForSlot,
+  bindDevelopmentCandidateNativeSites,
+  completeDevelopmentSynchronousResourceRelease,
   completeDevelopmentSynchronousWork,
+  createDevelopmentAttemptUseBinding,
+  createDevelopmentModuleUsePort,
   createDevelopmentRetentionRoot,
+  createDevelopmentStartupOrLoaderPermit,
   failDevelopmentSynchronousWork,
+  invokeDevelopmentDefinitionsFactory,
   isDevelopmentOwnerSourceSuppressed,
+  observeDevelopmentAttemptTerminal,
+  readCurrentDevelopmentOriginBinding,
+  readDevelopmentMemberRetention,
+  readDevelopmentMemberRetirementState,
+  recordDevelopmentAttemptTerminalization,
+  recordDevelopmentObservationDebt,
   recordDevelopmentRootMounted,
+  recordDevelopmentSynchronousAcquisition,
+  registerDevelopmentReceiver,
+  transferDevelopmentAcquisition,
+  transferDevelopmentAcquisitionToRootSlot,
   type DevelopmentMemberRetention,
   type DevelopmentRetentionRoot,
 } from "../../packages/hesperia/src/runtime/development-retention.ts";
+import { createCompatibleController } from "../../packages/hesperia/src/runtime/hot-update.ts";
 import {
   child,
   component,
@@ -35,6 +61,7 @@ import {
   text,
 } from "../../packages/hesperia/src/runtime/dom.ts";
 import {
+  associateDevelopmentOwnerWithDefinitionOrigin,
   createOwnerStagingFactory,
   installTemplateCreationDocument,
   readOwnerCleanupDisposition,
@@ -56,6 +83,145 @@ function container(): Element {
   windows.push(window);
 
   return window.document.body as unknown as Element;
+}
+
+function controllerFacts(revision: string): CompiledUpdateFacts {
+  const graphIdentity = `sha256-${"c".repeat(64)}`;
+
+  return {
+    version: 3,
+    revision,
+    evaluationSafe: true,
+    requiredCss: [],
+    components: [],
+    updateVersion: 5,
+    graphHash: graphIdentity,
+    ...readCompiledUpdateSemanticAbi(),
+    styleTopologyHash: graphIdentity,
+    projectPolicy: {
+      kind: "resolved",
+      policy: {
+        allowUnsafeEmbed: false,
+        channelDefaults: { sendTimeoutMs: 10_000, maxPendingSends: 4 },
+      },
+      generatedAssets: {
+        root: { kind: "path", pathname: "/assets/" },
+        moduleCredentials: "anonymous",
+        credentials: "same-origin",
+      },
+    },
+    compositions: [],
+  };
+}
+
+function createLeaseRetention() {
+  const window = new Window({ url: "https://runtime-lifecycle.test/" });
+  const runtimeWindow = window as unknown as Parameters<typeof createDevelopmentControlSession>[0];
+  const rootId = "runtime-lease";
+  const assetAttemptId = "11111111-1111-4111-8111-111111111111";
+  const publication = {
+    epoch: rootId,
+    sequence: 1,
+    buildIdentity: "sha256-" + "0".repeat(64),
+  };
+  const control = createDevelopmentControlSession(
+    runtimeWindow,
+    rootId,
+    new URL("/_hesperia/control", runtimeWindow.location.href),
+  );
+  const root = createDevelopmentRetentionRoot(runtimeWindow.document, control, {
+    root: rootId,
+    initialAssetAttemptId: assetAttemptId,
+    initialPublication: publication,
+    nativeImportSites: [],
+  });
+  const initial = { kind: "initial" as const, installedPublication: publication, assetAttemptId };
+  const offer = "22222222-2222-4222-8222-222222222222";
+  const candidate = {
+    ...publication,
+    sequence: 2,
+    buildIdentity: "sha256-" + "1".repeat(64),
+  };
+  const site = {
+    siteId: "a".repeat(64),
+    href: "/_hesperia/assets/offer.js",
+    assetAttemptId: offer,
+  };
+
+  function bindCandidate(actual: object) {
+    expect(recordDevelopmentRootMounted(root, publication, assetAttemptId)).toBeDefined();
+    expect(
+      bindDevelopmentCandidateNativeSites(root, actual, rootId, offer, publication, candidate, [
+        site,
+      ]),
+    ).toBe(true);
+  }
+
+  windows.push(window);
+
+  return {
+    root,
+    rootId,
+    initial,
+    assetAttemptId,
+    publication,
+    offer,
+    candidate,
+    bindCandidate,
+    registerAttempt() {
+      const controller = new AbortController();
+      const member = registerDevelopmentReceiver(
+        root,
+        controller,
+        "compatible-controller",
+        initial,
+      );
+      const decoded = { offer, base: publication, candidate };
+
+      bindCandidate(decoded);
+
+      const receipt = { outcome: "rejected" };
+      const update = { terminal: Promise.resolve(receipt) };
+      const attempt = beginDevelopmentControllerAttempt(
+        member,
+        update,
+        decoded,
+        controller.signal,
+        rootId,
+        offer,
+        publication,
+        candidate,
+      );
+
+      return {
+        attempt,
+        offer,
+        member,
+        decoded,
+        site,
+        state: () => readDevelopmentMemberRetirementState(member, offer).state,
+        async reject() {
+          recordDevelopmentAttemptTerminalization(attempt, receipt);
+          observeDevelopmentAttemptTerminal(attempt, update.terminal);
+          await update.terminal;
+        },
+      };
+    },
+    produced: () => readDevelopmentControlSessionState(control).lastProduced,
+    registerOwner() {
+      const { owner } = createRuntimeRoot(runtimeWindow.document.createElement("div"));
+      const member = registerDevelopmentRootOwner(owner, root, initial);
+
+      return { owner, member };
+    },
+    async end() {
+      const ended = endDevelopmentControlSession(control, new Error("test cleanup"));
+
+      await Promise.all(ended.operations);
+      expect(ended.pagehideOutcome).toStrictEqual({ state: "removed" });
+      expect(ended.abortFailures).toStrictEqual([]);
+    },
+  };
 }
 
 describe("browser component lifetimes", () => {
@@ -1638,6 +1804,461 @@ describe("browser component lifetimes", () => {
     expect(raw.get()).toBe(0);
 
     expect(errors).toStrictEqual([]);
+  });
+
+  test("a transferred lease blocks only its receiving Owner until release completes", async () => {
+    const fixture = createLeaseRetention();
+
+    try {
+      const { root, assetAttemptId } = fixture;
+      const source = fixture.registerOwner();
+      const target = fixture.registerOwner();
+      const peer = fixture.registerOwner();
+      const { attempt, decoded, offer, reject } = fixture.registerAttempt();
+      const binding = createDevelopmentAttemptUseBinding(attempt, decoded);
+      const port = createDevelopmentModuleUsePort(binding);
+      const origin = invokeDevelopmentDefinitionsFactory<
+        ReturnType<typeof readCurrentDevelopmentOriginBinding>
+      >(port, decoded, readCurrentDevelopmentOriginBinding, [port]);
+
+      if (!origin) throw new Error("Definitions factory did not issue its exact origin");
+
+      associateDevelopmentOwnerWithDefinitionOrigin(source.owner, origin);
+      await reject();
+
+      const acquire = () => new Set([assetAttemptId]);
+      const acquisition = beginDevelopmentMemberAcquisition(
+        source.member,
+        assetAttemptId,
+        "style-lease",
+        acquire,
+        [assetAttemptId, offer],
+      );
+      const lease = acquire();
+
+      recordDevelopmentSynchronousAcquisition(acquisition, lease);
+      await source.owner.dispose();
+
+      const sourceState = () =>
+        readDevelopmentMemberRetirementState(source.member, assetAttemptId).state;
+      const offerState = () => readDevelopmentMemberRetirementState(source.member, offer).state;
+
+      expect(sourceState()).toBe("live");
+      expect(offerState()).toBe("live");
+
+      transferDevelopmentAcquisition(acquisition, target.member, assetAttemptId, target.owner);
+      expect(sourceState()).toBe("enqueued");
+      expect(offerState()).toBe("enqueued");
+      await target.owner.dispose();
+
+      const state = () => readDevelopmentMemberRetirementState(target.member, assetAttemptId).state;
+
+      expect(state()).toBe("live");
+
+      const clear = () => lease.clear();
+      const releases = beginDevelopmentResourceReleaseForSlot(root, target.owner, clear);
+
+      expect(releases).toHaveLength(1);
+
+      const [release] = releases;
+
+      if (!release) throw new Error("The live slot lost its release");
+
+      const duplicate = () => beginDevelopmentResourceReleaseForResource(root, lease, clear);
+      const retarget = () =>
+        transferDevelopmentAcquisition(acquisition, peer.member, assetAttemptId, peer.owner);
+
+      expect(duplicate).toThrow(TypeError);
+      expect(retarget).toThrow(TypeError);
+      expect(beginDevelopmentResourceReleaseForSlot(root, peer.owner, clear)).toHaveLength(0);
+
+      const releaseAgain = () => beginDevelopmentResourceReleaseForSlot(root, target.owner, clear);
+
+      expect(releaseAgain).toThrow(TypeError);
+      await peer.owner.dispose();
+
+      const peerState = readDevelopmentMemberRetirementState(peer.member, assetAttemptId);
+
+      expect(peerState.state).toBe("enqueued");
+      clear();
+      expect(state()).toBe("live");
+      completeDevelopmentSynchronousResourceRelease(release);
+      expect(state()).toBe("enqueued");
+      expect(beginDevelopmentResourceReleaseForSlot(root, target.owner, clear)).toHaveLength(0);
+      expect(() => completeDevelopmentSynchronousResourceRelease(release)).toThrow(TypeError);
+    } finally {
+      await fixture.end();
+    }
+  });
+
+  test("an offered membership cannot take a lease after its own retirement", async () => {
+    const fixture = createLeaseRetention();
+
+    try {
+      const { root, assetAttemptId } = fixture;
+      const source = fixture.registerOwner();
+      const { member, offer, reject, state } = fixture.registerAttempt();
+      const acquire = () => new Set([assetAttemptId]);
+      const acquisition = beginDevelopmentMemberAcquisition(
+        source.member,
+        assetAttemptId,
+        "style-lease",
+        acquire,
+      );
+      const lease = acquire();
+      const slot = {};
+
+      recordDevelopmentSynchronousAcquisition(acquisition, lease);
+      await reject();
+      await source.owner.dispose();
+
+      const held = () => readDevelopmentMemberRetirementState(source.member, assetAttemptId).state;
+      const handoff = () => transferDevelopmentAcquisition(acquisition, member, offer, slot);
+
+      expect(held()).toBe("live");
+      expect(state()).toBe("enqueued");
+      expect(readDevelopmentMemberRetirementState(member, assetAttemptId).state).toBe("live");
+      expect(handoff).toThrow(TypeError);
+
+      const clear = () => lease.clear();
+
+      expect(beginDevelopmentResourceReleaseForSlot(root, slot, clear)).toHaveLength(0);
+      expect(held()).toBe("live");
+
+      const release = beginDevelopmentResourceReleaseForResource(root, lease, clear);
+
+      clear();
+      expect(held()).toBe("live");
+      completeDevelopmentSynchronousResourceRelease(release);
+      expect(held()).toBe("enqueued");
+      expect(state()).toBe("enqueued");
+    } finally {
+      await fixture.end();
+    }
+  });
+
+  for (const cleanup of ["returned", "fulfilled", "threw", "rejected"] as const) {
+    test(`a rejected style offer tracks releaseCode when it ${cleanup}`, async () => {
+      const fixture = createLeaseRetention();
+
+      try {
+        const { root, initial, rootId, publication, offer, candidate } = fixture;
+        const accepted = controllerFacts("accepted");
+        const facts = controllerFacts("offered");
+        const base = {
+          revision: accepted.revision,
+          generation: 1,
+          token: {},
+          capabilities: {},
+          invalidationSignal: new AbortController().signal,
+        };
+        const lease = {
+          baseToken: base.token,
+          baseRevision: base.revision,
+          candidateRevision: facts.revision,
+          rootGeneration: base.generation,
+        };
+        const styles = new Error("style preparation failed");
+        const failure = new Error("code release failed");
+        const calls: { lease: object; reason: unknown }[] = [];
+        const unexpected = (): never => {
+          throw new Error("Unexpected publication of a rejected offer");
+        };
+        const controller = createCompatibleController(
+          {
+            readBase: () => base,
+            isCurrent: (current) => current === base,
+            readRouteLifecycle: () => undefined,
+            stageCode: () => Promise.resolve(lease),
+            prepareCodeCommit: unexpected,
+            preparePublicationCommit: unexpected,
+            activate: unexpected,
+            reportFault: unexpected,
+            releaseCode(resource, reason) {
+              calls.push({ lease: resource, reason });
+
+              if (cleanup === "threw") throw failure;
+              if (cleanup === "rejected") return Promise.reject(failure);
+
+              if (cleanup === "fulfilled") return Promise.resolve();
+            },
+          },
+          accepted,
+          { root, initialMembership: initial },
+        );
+        const member = readDevelopmentMemberRetention(root, controller);
+
+        if (!member) throw new Error("Controller did not register its initial membership");
+
+        const transition = {
+          facts,
+          publication: {
+            root: rootId,
+            connection: "test-connection",
+            offer,
+            base: publication,
+            candidate,
+          },
+          loadDefinitions: () => Promise.resolve({ components: {} }),
+          prepareStyles: () => Promise.reject(styles),
+        };
+
+        fixture.bindCandidate(transition);
+
+        const result = await controller.prepareUpdate(base, transition);
+
+        if (result.kind !== "prepared") throw new Error("The style rejection was never reached");
+
+        const receipt = await result.update.terminalPromise;
+
+        if (receipt.outcome !== "rejected") throw new Error("The rejected offer was published");
+
+        const failed = cleanup === "threw" || cleanup === "rejected";
+        const state = () => readDevelopmentMemberRetirementState(member, offer).state;
+        const remaining = () => beginDevelopmentResourceReleaseForSlot(root, lease, unexpected);
+
+        expect(receipt.phase).toBe("styles");
+        expect(receipt.reason).toBe(styles);
+        expect(receipt.cleanupErrors).toHaveLength(failed ? 1 : 0);
+
+        if (failed) expect(receipt.cleanupErrors[0]).toBe(failure);
+
+        expect(calls).toHaveLength(1);
+        expect(calls[0]?.lease).toBe(lease);
+        expect(calls[0]?.reason).toBe(styles);
+        expect(state()).toBe(failed ? "live" : "enqueued");
+
+        if (failed) expect(remaining).toThrow(TypeError);
+        else expect(remaining()).toHaveLength(0);
+
+        result.update.revoke();
+        await controller.close?.();
+        expect(calls).toHaveLength(1);
+        expect(state()).toBe(failed ? "live" : "enqueued");
+      } finally {
+        await fixture.end();
+      }
+    });
+  }
+
+  test("a rejected attempt waits for its held stylesheet after terminal settlement", async () => {
+    const fixture = createLeaseRetention();
+
+    try {
+      const { root, assetAttemptId } = fixture;
+      const { attempt, member, offer, reject } = fixture.registerAttempt();
+      const acquire = () => new Set([offer]);
+      const acquisition = beginDevelopmentAttemptAcquisition(attempt, "style-lease", acquire);
+      const lease = acquire();
+
+      recordDevelopmentSynchronousAcquisition(acquisition, lease);
+      await reject();
+      expect(readDevelopmentMemberRetirementState(member, offer).state).toBe("live");
+
+      const clear = () => lease.clear();
+      const release = beginDevelopmentResourceReleaseForResource(root, lease, clear);
+
+      clear();
+      completeDevelopmentSynchronousResourceRelease(release);
+      expect(readDevelopmentMemberRetirementState(member, offer).state).toBe("enqueued");
+      expect(readDevelopmentMemberRetirementState(member, assetAttemptId).state).toBe("live");
+    } finally {
+      await fixture.end();
+    }
+  });
+
+  test("a published group releases its closed Owner while retaining its root slot", async () => {
+    const fixture = createLeaseRetention();
+
+    try {
+      const { root, assetAttemptId, publication } = fixture;
+      const source = fixture.registerOwner();
+
+      expect(recordDevelopmentRootMounted(root, publication, assetAttemptId)).toBeDefined();
+
+      const acquire = () => new Set([assetAttemptId]);
+      const acquisition = beginDevelopmentMemberAcquisition(
+        source.member,
+        assetAttemptId,
+        "physical-style-group",
+        acquire,
+      );
+      const lease = acquire();
+      const group = { lease };
+      const state = () => readDevelopmentMemberRetirementState(source.member, assetAttemptId).state;
+
+      recordDevelopmentSynchronousAcquisition(acquisition, lease);
+      await source.owner.dispose();
+      expect(state()).toBe("live");
+      transferDevelopmentAcquisitionToRootSlot(acquisition, group);
+      expect(state()).toBe("enqueued");
+
+      const clear = () => lease.clear();
+      const releases = beginDevelopmentResourceReleaseForSlot(root, group, clear);
+
+      expect(releases).toHaveLength(1);
+
+      const [release] = releases;
+
+      if (!release) throw new Error("The live slot lost its release");
+
+      clear();
+      completeDevelopmentSynchronousResourceRelease(release);
+      expect(beginDevelopmentResourceReleaseForSlot(root, group, clear)).toHaveLength(0);
+    } finally {
+      await fixture.end();
+    }
+  });
+
+  test("an attempt hands its physical group to exactly one root slot", async () => {
+    const fixture = createLeaseRetention();
+
+    try {
+      const { attempt, offer, reject, state } = fixture.registerAttempt();
+      const acquire = () => new Set([offer]);
+      const acquisition = beginDevelopmentAttemptAcquisition(
+        attempt,
+        "physical-style-group",
+        acquire,
+      );
+      const lease = acquire();
+      const group = { lease };
+
+      recordDevelopmentSynchronousAcquisition(acquisition, lease);
+      await reject();
+      expect(state()).toBe("live");
+      transferDevelopmentAcquisitionToRootSlot(acquisition, group);
+      expect(state()).toBe("enqueued");
+      transferDevelopmentAcquisitionToRootSlot(acquisition, group);
+
+      const clear = () => lease.clear();
+      const releases = beginDevelopmentResourceReleaseForSlot(fixture.root, group, clear);
+
+      expect(releases).toHaveLength(1);
+
+      const [release] = releases;
+
+      if (!release) throw new Error("The live slot lost its release");
+
+      clear();
+      completeDevelopmentSynchronousResourceRelease(release);
+      expect(beginDevelopmentResourceReleaseForSlot(fixture.root, group, clear)).toHaveLength(0);
+      expect(() => completeDevelopmentSynchronousResourceRelease(release)).toThrow(TypeError);
+    } finally {
+      await fixture.end();
+    }
+  });
+
+  test("a rejected attempt waits for an entered loader to leave", async () => {
+    const fixture = createLeaseRetention();
+
+    try {
+      const { attempt, decoded, reject, state } = fixture.registerAttempt();
+      const binding = createDevelopmentAttemptUseBinding(attempt, decoded);
+      const port = createDevelopmentModuleUsePort(binding);
+      const load = () => decoded;
+      const span = port.enter(load);
+      const result = load();
+
+      await reject();
+      expect(state()).toBe("live");
+      port.leave(span, { kind: "returned", result });
+      expect(state()).toBe("enqueued");
+    } finally {
+      await fixture.end();
+    }
+  });
+
+  test("an observed import holds its exited span through native settlement", async () => {
+    const fixture = createLeaseRetention();
+
+    try {
+      const { attempt, decoded, site, reject, state } = fixture.registerAttempt();
+      const binding = createDevelopmentAttemptUseBinding(attempt, decoded);
+      const port = createDevelopmentModuleUsePort(binding);
+      const pending = Promise.withResolvers<void>();
+      const load = () => pending.promise;
+      const span = port.enter(load);
+      const before = fixture.produced();
+      const ticket = port.reserve(span, site.siteId);
+      const original = load();
+
+      port.observe(ticket, original);
+      port.leave(span, { kind: "returned" });
+      await reject();
+      expect(state()).toBe("live");
+      expect(fixture.produced()).toBe(before + 1);
+
+      pending.resolve();
+      await original;
+      expect(fixture.produced()).toBe(before + 3);
+      expect(state()).toBe("enqueued");
+    } finally {
+      await fixture.end();
+    }
+  });
+
+  test("a loader throw settles the exact import ticket on a rejected attempt", async () => {
+    const fixture = createLeaseRetention();
+
+    try {
+      const { attempt, decoded, site, reject, state } = fixture.registerAttempt();
+      const binding = createDevelopmentAttemptUseBinding(attempt, decoded);
+      const port = createDevelopmentModuleUsePort(binding);
+      const permit = createDevelopmentStartupOrLoaderPermit(binding);
+      const before = fixture.produced();
+      const ticket = port.reserve(permit, site.siteId);
+      const cause = new Error("loader threw before returning its native Promise");
+      const load = () => {
+        throw cause;
+      };
+
+      expect(fixture.produced()).toBe(before + 1);
+
+      try {
+        load();
+      } catch (error) {
+        port.threw(ticket, error);
+        expect(error).toBe(cause);
+      }
+
+      expect(fixture.produced()).toBe(before + 2);
+      expect(state()).toBe("live");
+      await reject();
+      expect(state()).toBe("enqueued");
+    } finally {
+      await fixture.end();
+    }
+  });
+
+  test("missing source evidence holds the known Owner without blocking its peer", async () => {
+    const fixture = createLeaseRetention();
+
+    try {
+      const { root, publication, assetAttemptId } = fixture;
+      const affected = fixture.registerOwner();
+      const peer = fixture.registerOwner();
+
+      expect(recordDevelopmentRootMounted(root, publication, assetAttemptId)).toBeDefined();
+      recordDevelopmentObservationDebt(
+        affected.member,
+        root,
+        undefined,
+        {},
+        new Error("missing stylesheet source"),
+      );
+
+      await affected.owner.dispose();
+      await peer.owner.dispose();
+      expect(readDevelopmentMemberRetirementState(affected.member, assetAttemptId).state).toBe(
+        "live",
+      );
+      expect(readDevelopmentMemberRetirementState(peer.member, assetAttemptId).state).toBe(
+        "enqueued",
+      );
+    } finally {
+      await fixture.end();
+    }
   });
 
   test("source-less DOM callbacks suppress member work and retain one cleanup", async () => {

@@ -742,11 +742,15 @@ function markObservationDebt(
   membership: MembershipRecord | undefined,
   actual: unknown,
   cause: unknown,
+  unsourcedMember?: MemberRecord,
 ): void {
   const debt = Object.freeze({ actual, cause });
 
   if (membership) membership.observationDebt.add(debt);
-  else root.rootObservationDebt.add(debt);
+  else {
+    root.rootObservationDebt.add(debt);
+    if (unsourcedMember?.root === root) unsourcedMember.observationDebt.add(debt);
+  }
 }
 
 function observeNativePromise<T>(
@@ -3114,8 +3118,7 @@ export function createDevelopmentModuleUsePort(
       membership ? [membership] : [],
       binding.attempt?.actualAttempt ?? membership?.member.actualReceiver ?? binding.actualProducer,
     );
-    const record: ExecutionSpanRecord = {
-      ...obligation,
+    const record: ExecutionSpanRecord = Object.assign(obligation, {
       binding,
       originBinding,
       callable: actualCallable,
@@ -3123,8 +3126,8 @@ export function createDevelopmentModuleUsePort(
       sourceAttempt: binding.attempt,
       startup: binding.startup,
       ended: false,
-      childImports: new Set(),
-    };
+      childImports: new Set<ImportRecord>(),
+    });
 
     root.executionSpans.set(span, record);
     executionSpans.set(span, record);
@@ -3454,8 +3457,8 @@ export function createDevelopmentModuleUsePort(
 
     const ticket = Object.freeze({}) as DevelopmentImportTicket;
     const memberships = binding.membership ? [binding.membership] : [];
-    const imported: ImportRecord = {
-      ...attachObligation(
+    const imported: ImportRecord = Object.assign(
+      attachObligation(
         root,
         ticket,
         "native-import",
@@ -3465,15 +3468,17 @@ export function createDevelopmentModuleUsePort(
           binding.membership?.member.actualReceiver ??
           binding.actualProducer,
       ),
-      importId,
-      site,
-      sourceMembership: binding.membership,
-      sourceAttempt: binding.attempt,
-      sourceSpan: span,
-      startup: binding.startup,
-      observed: false,
-      observerInstalled: false,
-    };
+      {
+        importId,
+        site,
+        sourceMembership: binding.membership,
+        sourceAttempt: binding.attempt,
+        sourceSpan: span,
+        startup: binding.startup,
+        observed: false,
+        observerInstalled: false,
+      },
+    );
 
     root.imports.set(importId, imported);
     root.importTickets.set(ticket, imported);
@@ -3561,8 +3566,9 @@ function makeAcquisition(
     );
 
   const handle = Object.freeze({}) as DevelopmentAcquisition;
-  const acquisition: AcquisitionRecord = {
-    ...attachObligation(
+  // Release and transfer must use the same object registered in the obligation sets.
+  const acquisition: AcquisitionRecord = Object.assign(
+    attachObligation(
       root,
       actualCall,
       kind,
@@ -3570,12 +3576,8 @@ function makeAcquisition(
       memberships,
       attempt?.actualAttempt ?? member.actualReceiver!,
     ),
-    handle,
-    member,
-    attempt,
-    acquisitionKind: kind,
-    actualCall,
-  };
+    { handle, member, attempt, acquisitionKind: kind, actualCall },
+  );
 
   attempt?.acquisitions.add(acquisition);
   acquisitions.set(handle, acquisition);
@@ -4142,6 +4144,50 @@ export function failDevelopmentSynchronousResourceRelease(
   for (const membership of acquisition.memberships) membership.incomplete = true;
 }
 
+function moveAcquisitionToSlot(
+  acquisition: AcquisitionRecord,
+  slot: object,
+  custodian: object,
+  target?: MembershipRecord,
+): void {
+  const previousMemberships = [...acquisition.memberships];
+
+  for (const membership of previousMemberships) membership.obligations.delete(acquisition);
+
+  acquisition.memberships.clear();
+
+  if (target) {
+    acquisition.memberships.add(target);
+    target.obligations.add(acquisition);
+  }
+
+  acquisition.custodian = custodian;
+
+  const { slotAcquisitions } = acquisition.root;
+
+  if (acquisition.slot && acquisition.slot !== slot) {
+    const previous = slotAcquisitions.get(acquisition.slot);
+
+    previous?.delete(acquisition.handle);
+    if (previous?.size === 0) slotAcquisitions.delete(acquisition.slot);
+  }
+
+  acquisition.slot = slot;
+  const retained = slotAcquisitions.get(slot) ?? new Set<DevelopmentAcquisition>();
+
+  retained.add(acquisition.handle);
+  slotAcquisitions.set(slot, retained);
+
+  if (acquisition.attempt) {
+    acquisition.attempt.acquisitions.delete(acquisition);
+    finishAttemptRetention(acquisition.attempt);
+  }
+
+  // A closed source may have been waiting on this handoff alone.
+  for (const membership of previousMemberships)
+    if (membership !== target) maybeIssueRetirementProof(membership.member, membership);
+}
+
 /** Transfer a real returned object to a real root slot or receiving Runtime member. */
 export function transferDevelopmentAcquisition(
   acquisitionHandle: DevelopmentAcquisition,
@@ -4156,8 +4202,12 @@ export function transferDevelopmentAcquisition(
   if (
     !acquisition.actualResource ||
     acquisition.state !== "live" ||
+    acquisition.releaseInFlight ||
+    acquisitionByResource.get(acquisition.actualResource) !== acquisitionHandle ||
     !actualTargetSlot ||
     !targetMembership ||
+    targetMembership.gateClosed ||
+    target.admissionClosed ||
     !target.actualReceiver ||
     target.root !== acquisition.root
   )
@@ -4165,29 +4215,7 @@ export function transferDevelopmentAcquisition(
       "Resource transfer requires the actual returned object and receiving slot membership",
     );
 
-  for (const membership of acquisition.memberships) membership.obligations.delete(acquisition);
-  acquisition.memberships.clear();
-  acquisition.memberships.add(targetMembership);
-  targetMembership.obligations.add(acquisition);
-  acquisition.custodian = target.actualReceiver;
-
-  if (acquisition.slot) {
-    const priorSlot = acquisition.root.slotAcquisitions.get(acquisition.slot);
-
-    priorSlot?.delete(acquisition.handle);
-    if (priorSlot?.size === 0) acquisition.root.slotAcquisitions.delete(acquisition.slot);
-  }
-
-  acquisition.slot = actualTargetSlot;
-  const slotAcquisitions =
-    acquisition.root.slotAcquisitions.get(actualTargetSlot) ?? new Set<DevelopmentAcquisition>();
-
-  slotAcquisitions.add(acquisition.handle);
-  acquisition.root.slotAcquisitions.set(actualTargetSlot, slotAcquisitions);
-  acquisition.attempt?.acquisitions.delete(acquisition);
-
-  if (acquisition.attempt) finishAttemptRetention(acquisition.attempt);
-  else finishAcquisition(acquisition);
+  moveAcquisitionToSlot(acquisition, actualTargetSlot, target.actualReceiver, targetMembership);
 }
 
 /** Transfer one live source acquisition into its exact published document-owned slot. */
@@ -4253,26 +4281,7 @@ function transferDevelopmentAcquisitionToRootSlotActual(
   )
     throw new TypeError("Root-slot transfer lost its exact source membership obligation");
 
-  for (const membership of acquisition.memberships) membership.obligations.delete(acquisition);
-  acquisition.memberships.clear();
-  acquisition.custodian = acquisition.root.document;
-
-  if (acquisition.slot) {
-    const previous = acquisition.root.slotAcquisitions.get(acquisition.slot);
-
-    previous?.delete(acquisitionHandle);
-    if (previous?.size === 0) acquisition.root.slotAcquisitions.delete(acquisition.slot);
-  }
-
-  acquisition.slot = actualRootSlot;
-  const retained =
-    acquisition.root.slotAcquisitions.get(actualRootSlot) ?? new Set<DevelopmentAcquisition>();
-
-  retained.add(acquisitionHandle);
-  acquisition.root.slotAcquisitions.set(actualRootSlot, retained);
-  acquisition.attempt?.acquisitions.delete(acquisition);
-
-  if (acquisition.attempt) finishAttemptRetention(acquisition.attempt);
+  moveAcquisitionToSlot(acquisition, actualRootSlot, acquisition.root.document);
 }
 
 /** Reserve exact native parent/node removal debt before the physical callout. */
@@ -4463,7 +4472,13 @@ export function recordDevelopmentObservationDebt(
   const member = memberHandle ? memberRecord(memberHandle) : undefined;
   const membership = member && assetAttemptId ? membershipFor(member, assetAttemptId) : undefined;
 
-  markObservationDebt(root, membership, actualOperation, originalCause);
+  markObservationDebt(
+    root,
+    membership,
+    actualOperation,
+    originalCause,
+    assetAttemptId === undefined ? member : undefined,
+  );
 }
 
 /** Read one member's local state without treating an ACK as resource release. */

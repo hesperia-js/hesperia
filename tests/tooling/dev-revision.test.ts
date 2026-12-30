@@ -336,7 +336,7 @@ test("CSS-only publication keeps previous hashed sheets available", async () => 
       payload += new TextDecoder().decode(chunk.value);
     }
 
-    expect(payload).toContain('"path":"./card-blue.css"');
+    expect(payload).toContain('"path":"/_hesperia/assets/card-blue.css"');
 
     expect(payload).not.toContain('"reload"');
     expect(payload).not.toContain('"kind":"reload-only"');

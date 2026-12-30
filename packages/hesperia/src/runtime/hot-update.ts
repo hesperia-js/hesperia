@@ -391,9 +391,20 @@ export function createCompatibleController<
       if (attempt.codeLease) {
         try {
           const codeLease = attempt.codeLease;
-          const releases = attempt.codeAcquisition
-            ? [beginDevelopmentResourceRelease(attempt.codeAcquisition, rootBridge.releaseCode)]
-            : [];
+          const releases: DevelopmentResourceRelease[] = [];
+
+          if (attempt.codeAcquisition)
+            releases.push(
+              beginDevelopmentResourceRelease(attempt.codeAcquisition, rootBridge.releaseCode),
+            );
+          else if (development && attempt.developmentRetention)
+            releases.push(
+              ...beginDevelopmentResourceReleaseForSlot(
+                development.root,
+                codeLease,
+                rootBridge.releaseCode,
+              ),
+            );
 
           await invokeTrackedAsyncRelease(
             rootBridge,
