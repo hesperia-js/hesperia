@@ -284,12 +284,33 @@ export function selectVerification(options: VerificationOptions): VerificationSe
   };
 }
 
+export function selectedBehaviorBatches(roots: readonly OrdinaryRoot[]) {
+  const batches = [];
+
+  for (const suite of ["compiler", "tooling", "ci"] as const) {
+    if (!roots.includes(suite)) continue;
+
+    const count = suite === "tooling" ? 5 : 2;
+
+    for (let index = 1; index <= count; index++) {
+      batches.push({ suite, index, count });
+    }
+  }
+
+  if (roots.some((root) => root !== "compiler" && root !== "ci")) {
+    batches.push({ suite: "other", index: 1, count: 1 });
+  }
+
+  return batches;
+}
+
 function verificationOutputs(selection: VerificationSelection): string {
   return (
     Object.entries({
       all_count: String(selection.changedPaths.length),
       full: String(selection.full),
       policy: "false",
+      batches: JSON.stringify(selectedBehaviorBatches(selection.roots)),
       ...Object.fromEntries(
         ordinaryRoots.map((root) => [root, String(selection.roots.includes(root))]),
       ),
