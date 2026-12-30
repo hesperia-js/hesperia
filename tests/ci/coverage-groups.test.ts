@@ -31,6 +31,7 @@ const source = "packages/sample/src/value.ts";
 const supportSource = "scripts/support.ts";
 const authored = "export function value(input: number) { return input > 0 ? input : 0; }\n";
 const report = "TN:sample\n".repeat(14000) + "end_of_record\n";
+const boundary = "x".repeat(64 * 1024);
 
 afterAll(() => {
   for (const root of temporaryRoots) {
@@ -114,6 +115,7 @@ async function captures() {
 
     writeFileSync(join(outputDirectory, "lcov.info"), report);
     writeFileSync(join(outputDirectory, "empty.log"), "");
+    writeFileSync(join(outputDirectory, "boundary.log"), boundary);
 
     writeCoverageGroup({
       repoPath: producer,
@@ -232,7 +234,11 @@ test("group transport preserves original bytes and transform identities across c
 
     expect(manifest.files["lcov.info"]).toBe(createHash("sha256").update(report).digest("hex"));
     expect(manifest.files["empty.log"]).toBe(createHash("sha256").digest("hex"));
+    expect(manifest.files["boundary.log"]).toBe(
+      createHash("sha256").update(boundary).digest("hex"),
+    );
     expect(readFileSync(join(group.outputDirectory, "lcov.info"), "utf8")).toBe(report);
+    expect(readFileSync(join(group.outputDirectory, "boundary.log"), "utf8")).toBe(boundary);
   }
 
   expect(fixture.originals[0]!.coverage[resolve(fixture.producer, source)]!.path).toBe(
@@ -260,6 +266,12 @@ test("group admission rejects missing, foreign, stale, duplicate, failed, and ch
       writeFileSync(file, bytes);
     }
   }
+
+  rejectChange(
+    join(group, "evidence/coverage/runs", manifest.runId, "boundary.log"),
+    boundary.slice(0, -1) + "!",
+    /evidence changed/u,
+  );
 
   rejectChange(
     join(group, "evidence/coverage/runs", manifest.runId, "lcov.info"),
