@@ -59,7 +59,7 @@ async function checkDiscovery(continuation: string) {
         () => [],
         () => {
           const binding = bindStructuralSite(frame, owner, inner, {});
-          const nested = region(owner, "inner", () => null, undefined, binding);
+          const nested = region(owner, "conditional:inner", () => null, undefined, binding);
 
           envelopes.push(nested);
           return nested;
@@ -80,7 +80,7 @@ async function checkDiscovery(continuation: string) {
         () => {
           const output = region(
             owner,
-            "outer",
+            "conditional:outer",
             () => componentItem(Child, {}, "then"),
             undefined,
             binding,
@@ -168,7 +168,7 @@ test("logical discovery rejects a foreign session and a region without its captu
     (owner) => {
       const binding = bindStructuralSite(bindStructuralSiteFrame(owner), owner, manifest, {});
 
-      return region(owner, "missing", () => null, undefined, binding);
+      return region(owner, "conditional:missing", () => null, undefined, binding);
     },
     { id: "Missing", structuralSites: [manifest], resume: unexpectedResume },
   );
