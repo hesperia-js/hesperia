@@ -37,6 +37,23 @@ export interface ReadonlyQueryParams<K extends string = string> extends Iterable
 
 const querySnapshots = new WeakMap<object, string>();
 
+const queryApply = Reflect.apply;
+const queryCharCodeAt = String.prototype.charCodeAt;
+
+function isWellFormedQueryString(value: string): boolean {
+  for (let index = 0; index < value.length; index++) {
+    const unit = queryApply(queryCharCodeAt, value, [index]) as number;
+
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const next = queryApply(queryCharCodeAt, value, [++index]) as number;
+
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
+    } else if (unit >= 0xdc00 && unit <= 0xdfff) return false;
+  }
+
+  return true;
+}
+
 /** @internal Read provenance only for immutable query snapshots created by this runtime. */
 export function recordedQuerySnapshot(value: unknown): string | undefined {
   return typeof value === "object" && value !== null ? querySnapshots.get(value) : undefined;
@@ -53,12 +70,41 @@ export function readonlyQueryParams(search: string): ReadonlyQueryParams {
     );
   };
 
+  let checks = 0;
+  let members: Map<string, Set<string>> | undefined;
+
   const view: ReadonlyQueryParams = Object.freeze({
     size: params.size,
     get: (name: string) => params.get(name),
     getAll: (name: string) => params.getAll(name),
-    has: (name: string, value?: string) =>
-      value === undefined ? params.has(name) : params.has(name, value),
+    has: (name: string, value?: string) => {
+      if (value === undefined) return params.has(name);
+
+      if (
+        typeof name !== "string" ||
+        typeof value !== "string" ||
+        !isWellFormedQueryString(name) ||
+        !isWellFormedQueryString(value)
+      )
+        return params.has(name, value);
+
+      if (!members) {
+        if (++checks <= 32) return params.has(name, value);
+
+        const index = new Map<string, Set<string>>();
+
+        params.forEach((entry, key) => {
+          const values = index.get(key);
+
+          if (values) values.add(entry);
+          else index.set(key, new Set([entry]));
+        });
+
+        members = index;
+      }
+
+      return members.get(name)?.has(value) ?? false;
+    },
     keys: () => params.keys(),
     values: () => params.values(),
     entries: () => params.entries(),
