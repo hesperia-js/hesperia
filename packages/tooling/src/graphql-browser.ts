@@ -8,7 +8,7 @@ import { sourceKey } from "./utils.ts";
 
 const specifier = "@hesperia/graphql/browser-build";
 
-interface DependencyInput {
+export interface DependencyInput {
   readonly filename: string;
   readonly physicalFilename?: string;
   readonly original: string;
@@ -52,10 +52,11 @@ function resolverSpelling(absolute: string): string {
 }
 
 /** Match the resolver's issuer spelling only for a verified alias of a pinned input. */
-async function resolverInput(
+export async function resolverInput(
   root: string,
   physicalRoot: string,
   file: DependencyInput,
+  label = "GraphQL",
 ): Promise<DependencyInput> {
   const suffix = relative(physicalRoot, file.filename);
 
@@ -74,7 +75,7 @@ async function resolverInput(
     (await realpath(filename)) !== file.filename ||
     resolverSpelling(absolute) !== filename
   )
-    throw new TypeError("GraphQL browser input alias changed (phase=align)");
+    throw new TypeError(label + " browser input alias changed (phase=align)");
 
   if (sourceKey(filename) === sourceKey(file.filename)) return Object.freeze({ ...file, filename });
 
@@ -174,9 +175,10 @@ export async function selectGraphQLBrowserInputs(
 }
 
 /** Replace only the original package files pinned by the selected adapter. */
-export function seedGraphQLBrowserInputs(
+export function seedBrowserInputs(
   sources: Map<string, string>,
   inputs: ReadonlyMap<string, DependencyInput>,
+  label = "GraphQL",
 ): void {
   const physical = new Set<string>();
 
@@ -186,12 +188,16 @@ export function seedGraphQLBrowserInputs(
 
   for (const [filename, source] of sources) {
     if (physical.has(sourceKey(filename)))
-      throw new TypeError("A GraphQL dependency has conflicting project spellings (phase=seed)");
+      throw new TypeError(
+        "A " + label + " dependency has conflicting project spellings (phase=seed)",
+      );
 
     const selected = inputs.get(sourceKey(filename));
 
     if (selected && (selected.filename !== filename || selected.original !== source))
-      throw new TypeError("A GraphQL dependency conflicts with another project input: " + filename);
+      throw new TypeError(
+        "A " + label + " dependency conflicts with another project input: " + filename,
+      );
   }
 
   for (const file of inputs.values()) sources.set(file.filename, file.browser);
@@ -207,16 +213,17 @@ export function nativeDependencySource(
   if (!file) return input.source;
 
   if (file.filename !== input.filename || file.browser !== input.source)
-    throw new TypeError("GraphQL browser dependency changed: " + input.filename);
+    throw new TypeError("Browser dependency changed: " + input.filename);
 
   return file.original;
 }
 
 /** Rebuilt and forked resolvers must preserve the actual selected input for their own target. */
-export function checkGraphQLBrowserInputs(
+export function checkBrowserInputs(
   inputs: ReadonlyMap<string, DependencyInput>,
   resolution: ModuleResolver,
   role: "browser" | "original",
+  label = "GraphQL",
 ): void {
   const selected = new Map(
     resolution.capturedSources.map((file) => [sourceKey(file.filename), file]),
@@ -225,14 +232,14 @@ export function checkGraphQLBrowserInputs(
   for (const [key, input] of inputs) {
     if (input.physicalFilename && selected.has(sourceKey(input.physicalFilename)))
       throw new TypeError(
-        "Duplicate GraphQL dependency spelling (phase=capture role=" + role + ")",
+        "Duplicate " + label + " dependency spelling (phase=capture role=" + role + ")",
       );
 
     const file = selected.get(key);
 
     if (!file || file.filename !== input.filename || file.source !== input[role])
       throw new TypeError(
-        "GraphQL dependency changed in the " + role + " capture: " + input.filename,
+        label + " dependency changed in the " + role + " capture: " + input.filename,
       );
   }
 }

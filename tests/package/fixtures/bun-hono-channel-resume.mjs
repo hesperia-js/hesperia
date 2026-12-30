@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { readFile, realpath } from "node:fs/promises";
+import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
+import { grpcBrowser } from "@hesperia/grpc/browser-build";
 import { createTargetedHost, readTargetedBuild } from "@hesperia/hosting";
 import { createBunHostServer } from "@hesperia/hosting/bun";
 import { createHonoBunNativeMiddleware } from "@hesperia/hosting/hono/bun";
@@ -242,6 +244,114 @@ const capture = await readTargetedBuild(directory);
 assert.ok("deployment" in capture);
 assert.equal(capture.control.kind, "server");
 assert.equal(capture.control.productionTarget.descriptorIdentity, "hesperia.target/bun-hono/1");
+
+const closure = capture.inventory.serverFiles.get("closure-evidence.json");
+
+assert.ok(closure);
+
+const { buildIdentity, targets } = JSON.parse(await closure.text());
+
+assert.equal(buildIdentity, capture.control.hosting.buildIdentity);
+assert.ok(buildIdentity);
+
+// The copied app has no local installation. Bind owners to the packed workspace above it.
+const peers = new Map();
+
+for (const name of ["@hesperia/grpc", "@connectrpc/connect", "@bufbuild/protobuf"]) {
+  const manifest = await realpath(resolve(dirname(root), "node_modules", name, "package.json"));
+
+  assert.equal(JSON.parse(await readFile(manifest, "utf8")).name, name);
+  peers.set(name, manifest);
+}
+
+const resume = targets.resume.delivered.resolverGraph;
+const required = new Set([
+  "api.ts -> @hesperia/grpc/browser",
+  "api.ts -> @connectrpc/connect",
+  "api.ts -> @bufbuild/protobuf",
+  "service-all_pb.ts -> @bufbuild/protobuf/codegenv2",
+  "service-all_pb.ts -> @bufbuild/protobuf/wkt",
+  "@hesperia/grpc -> @connectrpc/connect",
+  "@hesperia/grpc -> @bufbuild/protobuf",
+  "@connectrpc/connect -> @bufbuild/protobuf",
+]);
+const issuers = new Map([
+  [await realpath(resolve(root, "api.ts")), "api.ts"],
+  [await realpath(resolve(root, "service-all_pb.ts")), "service-all_pb.ts"],
+]);
+
+for (const { observed, result } of resume.edges) {
+  const name = observed.specifier.split("/").slice(0, 2).join("/");
+  const expected = peers.get(name);
+
+  if (!expected) continue;
+  assert.equal(observed.outcome, "resolved");
+  assert.equal(result.kind, "resolved");
+  assert.equal(observed.resolvedFilename, result.filename);
+  assert.equal(observed.resolvedDigest, result.digest);
+  assert.equal(result.provenance.packageName, name);
+  assert.equal(await realpath(result.provenance.packageManifest), expected);
+
+  const from = await realpath(observed.from);
+  const issuer = issuers.get(from);
+
+  if (issuer) required.delete(issuer + " -> " + observed.specifier);
+
+  for (const [owner, manifest] of peers) {
+    const path = relative(dirname(manifest), from);
+
+    if (!isAbsolute(path) && path !== ".." && !path.startsWith(".." + sep))
+      required.delete(owner + " -> " + observed.specifier);
+  }
+}
+
+assert.deepEqual([...required], [], "Missing installed Channel peer requests");
+
+const inputs = await grpcBrowser().prepareBrowserInputs(resolve(root, "hesperia.config.ts"));
+
+assert.equal(inputs.connectManifest, peers.get("@connectrpc/connect"));
+assert.equal(inputs.protobufManifest, peers.get("@bufbuild/protobuf"));
+assert.equal(inputs.files.length, 3);
+
+for (const input of inputs.files) {
+  assert.ok(input.original === (await readFile(input.filename, "utf8")));
+  assert.ok(input.original !== input.browser);
+
+  for (const role of ["server", "resume"]) {
+    const graph = targets[role].delivered.resolverGraph;
+    const expected = role === "server" ? input.original : input.browser;
+    let matches = 0;
+
+    assert.equal(targets[role].buildIdentity, buildIdentity);
+
+    for (const row of graph.sources) {
+      if (basename(row.filename) !== basename(input.filename)) continue;
+      if ((await realpath(row.filename)) !== input.filename) continue;
+      assert.ok(row.source === expected, "Unexpected Channel dependency bytes for " + role);
+      matches++;
+    }
+
+    assert.equal(matches, 1, "Expected a single Channel dependency for " + role);
+
+    if (role === "resume") {
+      let reached = false;
+
+      for (const { observed, result } of graph.edges) {
+        if (result.kind !== "resolved" || basename(result.filename) !== basename(input.filename))
+          continue;
+
+        if ((await realpath(result.filename)) !== input.filename) continue;
+        assert.equal(observed.outcome, "resolved");
+        assert.equal(observed.resolvedFilename, result.filename);
+        assert.equal(observed.resolvedDigest, result.digest);
+        assert.ok(result.source === expected, "Unadapted Channel dependency on a browser edge");
+        reached = true;
+      }
+
+      assert.ok(reached, "Unreachable Channel browser dependency " + basename(input.filename));
+    }
+  }
+}
 
 const resource = await createTargetedHost(capture);
 const failures = [];

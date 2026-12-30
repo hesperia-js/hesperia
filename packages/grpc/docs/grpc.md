@@ -174,6 +174,37 @@ const upload = browserGrpcChannel(UploadService.method.upload, {
 
 Check that your browser transport and server support the streaming method you use. The Connect `Transport` type covers transports with different capabilities. Your app configures and owns the connection. Channel send, finish, terminal outcome and cleanup follow the same rules described below.
 
+### Select the gRPC browser build
+
+For browser compilation, opt in to the pinned Protobuf ESM compatibility
+transforms in the application configuration:
+
+```ts
+import { grpcBrowser } from "@hesperia/grpc/browser-build";
+import { defineConfig } from "@hesperia/tooling";
+
+export default defineConfig({
+  target: { version: 1, runtime: "bun", profile: "hono" },
+  plugins: [grpcBrowser()],
+});
+```
+
+Include the selection in the application's existing configuration. The app,
+generated service modules (including `codegenv2` and `wkt` imports), gRPC
+adapter, and Connect must resolve the same `@bufbuild/protobuf` installation.
+The app and adapter must also share `@connectrpc/connect`. The selection
+checks the installed versions and the original bytes of the three transformed
+Protobuf ESM files. An unrecognized version, changed source, or split peer
+installation is refused. The normal browser compiler checks still apply to
+the resulting sources and to the application's transport and generated code.
+
+This selection applies only to browser compilation. It leaves native, server,
+and ordinary package imports unchanged. It retains Protobuf's BigInt and
+DataView capability checks and string fallback. In the selected browser
+sources, the host-only `BUF_BIGINT_DISABLE` environment probe is omitted,
+including when a browser supplies a simulated `process.env`. The selection
+does not supply a transport or add support for streaming methods to one.
+
 ## Acquire and use a native channel
 
 For a caller outside a component, use `bindChannel` with an explicit application, security scope, and lifetime:

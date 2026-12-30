@@ -1,0 +1,230 @@
+import { readFile, realpath } from "node:fs/promises";
+import { basename, dirname, isAbsolute, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import type { ModuleResolver } from "@hesperia/compiler/tooling";
+import type { ProjectConfiguration } from "./configuration.ts";
+import { checkBrowserInputs, type DependencyInput, resolverInput } from "./graphql-browser.ts";
+import { isMissingFile, sourceKey } from "./utils.ts";
+
+const specifier = "@hesperia/grpc/browser-build";
+const protobuf = "@bufbuild/protobuf";
+const connect = "@connectrpc/connect";
+
+interface BrowserBuild {
+  readonly name: typeof specifier;
+  readonly prepareBrowserInputs: (application: string) => Promise<{
+    readonly files: readonly DependencyInput[];
+    readonly connectManifest: string;
+    readonly protobufManifest: string;
+  }>;
+}
+
+interface PackageOwner {
+  readonly filename: string;
+  readonly source: string;
+}
+
+export interface GrpcBrowserInputs {
+  readonly files: ReadonlyMap<string, DependencyInput>;
+  readonly manifests: ReadonlyMap<string, PackageOwner>;
+}
+
+// Resolve the package owner independently of a particular ESM or CommonJS entry.
+async function packageManifest(
+  entry: string,
+  name: string,
+  version: string,
+): Promise<PackageOwner> {
+  let directory = dirname(await realpath(entry));
+
+  for (;;) {
+    const filename = resolve(directory, "package.json");
+    const source = await readFile(filename, "utf8").catch((error: unknown) => {
+      if (!isMissingFile(error)) throw error;
+
+      return undefined;
+    });
+
+    if (source !== undefined) {
+      const manifest = JSON.parse(source) as { readonly name?: string; readonly version?: string };
+
+      if (manifest.name !== undefined) {
+        if (
+          manifest.name !== name ||
+          manifest.version !== version ||
+          (await realpath(filename)) !== filename
+        )
+          throw new TypeError("Unexpected gRPC browser package owner: " + name);
+
+        return Object.freeze({ filename, source });
+      }
+    }
+
+    const parent = dirname(directory);
+
+    if (parent === directory) throw new TypeError("Missing gRPC browser package owner: " + name);
+
+    directory = parent;
+  }
+}
+
+/** Select the application's own opt-in adapter and the package owners used by its browser graph. */
+export async function selectGrpcBrowserInputs(
+  root: string,
+  plugins: ProjectConfiguration["plugins"],
+): Promise<GrpcBrowserInputs | undefined> {
+  const selections = plugins?.filter((plugin) => plugin.name === specifier);
+
+  if (!selections?.length) return undefined;
+  if (selections.length !== 1) throw new TypeError("Select the gRPC browser build only once");
+
+  const resolved = Bun.resolveSync(specifier, root);
+
+  if (!isAbsolute(resolved)) throw new TypeError("Expected an absolute gRPC adapter entry");
+
+  const entry = await realpath(resolved);
+  const windows = process.platform === "win32";
+  const applicationURL = pathToFileURL(windows ? resolved : entry).href;
+  const checkEntry = async () => {
+    if ((await realpath(fileURLToPath(applicationURL))) !== entry)
+      throw new TypeError("The gRPC browser adapter entry changed");
+  };
+
+  await checkEntry();
+
+  const adapter = (await import(applicationURL)) as { readonly grpcBrowser: () => BrowserBuild };
+
+  await checkEntry();
+
+  const selected = adapter.grpcBrowser();
+
+  if (selected !== selections[0] || !Object.isFrozen(selected))
+    throw new TypeError("The gRPC browser build must come from the application's adapter");
+
+  const physicalRoot = await realpath(root);
+  const prepared = await selected.prepareBrowserInputs(resolve(root, "hesperia.config.ts"));
+
+  await checkEntry();
+
+  const adapterManifest = await packageManifest(entry, "@hesperia/grpc", "1.0.0-alpha.3");
+  const connectManifest = await packageManifest(prepared.connectManifest, connect, "2.2.0");
+  const protobufManifest = await packageManifest(prepared.protobufManifest, protobuf, "2.16.0");
+
+  if (
+    !Object.isFrozen(prepared) ||
+    !Object.isFrozen(prepared.files) ||
+    prepared.connectManifest !== connectManifest.filename ||
+    prepared.protobufManifest !== protobufManifest.filename
+  )
+    throw new TypeError("Changed gRPC browser package identity");
+
+  const files = new Map<string, DependencyInput>();
+  const names = new Set(["registry.js", "from-binary.js", "proto-int64.js"]);
+
+  for (const file of prepared.files) {
+    if (
+      !isAbsolute(file.filename) ||
+      !Object.isFrozen(file) ||
+      typeof file.original !== "string" ||
+      typeof file.browser !== "string" ||
+      file.original === file.browser ||
+      !names.delete(basename(file.filename)) ||
+      sourceKey(await realpath(resolve(dirname(file.filename), "../../package.json"))) !==
+        sourceKey(protobufManifest.filename)
+    )
+      throw new TypeError("Invalid gRPC browser dependency");
+
+    const aligned = windows ? await resolverInput(root, physicalRoot, file, "gRPC") : file;
+    const key = sourceKey(aligned.filename);
+
+    if (files.has(key)) throw new TypeError("Duplicate gRPC browser input");
+
+    files.set(key, aligned);
+  }
+
+  if (names.size || (await realpath(root)) !== physicalRoot)
+    throw new TypeError("Incomplete or changed gRPC browser inputs");
+
+  return Object.freeze({
+    files,
+    manifests: new Map<string, PackageOwner>([
+      ["@hesperia/grpc", adapterManifest],
+      [connect, connectManifest],
+      [protobuf, protobufManifest],
+    ]),
+  });
+}
+
+/** Verify the captured bytes and actual package decisions, including issuer-relative requests. */
+export function checkGrpcBrowserInputs(
+  inputs: GrpcBrowserInputs,
+  resolution: ModuleResolver,
+): void {
+  checkBrowserInputs(inputs.files, resolution, "browser", "gRPC");
+
+  const captured = new Map<string, string>();
+
+  for (const manifest of resolution.capturedManifests) {
+    const filename = sourceKey(manifest.filename);
+
+    for (const [name, owner] of inputs.manifests) {
+      if (filename !== sourceKey(owner.filename)) {
+        if (manifest.packageName === name)
+          throw new TypeError("Duplicate gRPC browser package owner: " + name);
+
+        continue;
+      }
+
+      if (manifest.packageName !== name || manifest.source !== owner.source)
+        throw new TypeError("Changed gRPC browser package manifest: " + name);
+
+      captured.set(name, filename);
+    }
+  }
+
+  const packages = [...inputs.manifests.keys()];
+
+  for (const edge of resolution.capturedEdges) {
+    const requested = packages.find(
+      (name) => edge.specifier === name || edge.specifier.startsWith(name + "/"),
+    );
+
+    if (
+      requested &&
+      (edge.outcome !== "resolved" ||
+        edge.provenance.packageName !== requested ||
+        edge.provenance.packageSubpath !== "." + edge.specifier.slice(requested.length))
+    )
+      throw new TypeError("The gRPC browser package request changed owner: " + requested);
+
+    if (edge.outcome !== "resolved") continue;
+
+    const owner = edge.provenance.packageName;
+    const filename = sourceKey(edge.resolvedFilename);
+
+    if (
+      owner &&
+      inputs.manifests.has(owner) &&
+      (!edge.provenance.packageManifest ||
+        sourceKey(edge.provenance.packageManifest) !== captured.get(owner) ||
+        !filename.startsWith(sourceKey(dirname(edge.provenance.packageManifest)) + "/"))
+    )
+      throw new TypeError("The gRPC browser dependency selected another package: " + owner);
+
+    for (const [name, manifest] of inputs.manifests) {
+      if (
+        filename.includes("/node_modules/" + name + "/") &&
+        !filename.startsWith(sourceKey(dirname(manifest.filename)) + "/")
+      )
+        throw new TypeError("The gRPC browser graph contains another package copy: " + name);
+    }
+
+    if (edge.specifier.startsWith(".")) {
+      const requestedFile = sourceKey(resolve(dirname(edge.from), edge.specifier));
+      const pinned = inputs.files.get(requestedFile);
+
+      if (pinned && filename !== sourceKey(pinned.filename))
+        throw new TypeError("The gRPC browser dependency request changed target");
+    }
+  }
+}

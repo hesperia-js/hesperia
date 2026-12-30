@@ -9540,7 +9540,7 @@ async function runInstalledDataResume(mode: boolean | "channel") {
     "api.ts",
     "app.config.ts",
     "app.tsx",
-    "hesperia.config.json",
+    channel ? "hesperia.config.ts" : "hesperia.config.json",
     "server-data-binding.ts",
     "tsconfig.json",
     "src/routes/+page.tsx",
