@@ -267,9 +267,15 @@ async function checkCreatorReceiptRejection(stdin: "omitted" | "inherit") {
   await writeFile(
     childPreloadPath,
     [
-      'import { readFileSync, writeFileSync, writeSync } from "node:fs";',
+      'import { readFileSync, readSync, writeFileSync, writeSync } from "node:fs";',
       'const config = JSON.parse(readFileSync(process.env.HESPERIA_COVERAGE_CREATOR_CLI_CONFIG, "utf8"));',
       'if (process.argv[1] !== config.expectedEntryPath) throw new Error("wrong Creator entry");',
+      "const byte = Buffer.alloc(1);",
+      "try {",
+      '  if (readSync(0, byte, 0, 1, null) === 1) writeSync(2, "CREATOR_STDIN=" + byte[0] + "\\n");',
+      "} catch (error) {",
+      '  if (error.code !== "EBADF") throw error;',
+      "}",
       'writeFileSync(config.receiptPath, "{}", { flag: "wx" });',
       'writeSync(2, "CREATOR_RECEIPT_REJECTION_STDERR\\n");',
     ].join("\n"),
@@ -331,6 +337,7 @@ async function checkCreatorReceiptRejection(stdin: "omitted" | "inherit") {
       HESPERIA_COVERAGE_CREATOR_CLI_PROFILE: profilePath,
       CREATOR_RECEIPT_CONTROL_ENTRY: entryPath,
     },
+    input: Buffer.from([88]),
     encoding: "utf8",
     timeout: 30_000,
   });
@@ -345,12 +352,13 @@ async function checkCreatorReceiptRejection(stdin: "omitted" | "inherit") {
       "Creator CLI child capture receipt is missing, malformed, or stale (format)",
   );
   expect(refusal.message).toContain("-h, --help");
+  expect(refusal.message.match(/CREATOR_STDIN=\d+/gu) ?? []).toEqual(
+    stdin === "inherit" ? ["CREATOR_STDIN=88"] : [],
+  );
   expect(refusal.message).toEndWith("\nCREATOR_RECEIPT_REJECTION_STDERR\n");
   expect(refusal.message).not.toContain("observer unavailable");
 }
 
-// These inputs distinguish the ordinary request from the ConPTY wrapper request.
-// The diagnostic does not change the adapter's child spawn options.
 test.each(["omitted", "inherit"] as const)(
   "Creator adapter rejects a malformed receipt with captured stderr and %s stdin request",
   checkCreatorReceiptRejection,

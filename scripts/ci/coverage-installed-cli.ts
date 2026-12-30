@@ -51,6 +51,7 @@ interface CreatorCliAdapterInput {
   readonly args: readonly string[];
   readonly preload?: string;
   readonly env: Record<string, string | undefined>;
+  readonly stdin?: "inherit";
   readonly onCreatorCliSettled?: (settlement: CreatorCliSettlement) => void;
 }
 
@@ -1367,6 +1368,7 @@ export async function runCreatorCli(input: CreatorCliAdapterInput): Promise<{
     const child = Bun.spawn(spawnArgs, {
       cwd: expectedCwd,
       env: childEnvironment,
+      ...(input.stdin === "inherit" ? { stdin: "inherit" } : {}),
       stdout: "pipe",
       stderr: "pipe",
     });
