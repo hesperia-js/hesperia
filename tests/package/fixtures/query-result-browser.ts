@@ -1298,6 +1298,65 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
 
     assert.ok(response);
     assert.equal(response.status(), 200);
+    const originalPage = await page.evaluateHandle(() => {
+      // The streamed Page can still be in its server template when the shell is ready.
+      const roots: ParentNode[] = [document];
+      const regions = document.querySelectorAll<HTMLTemplateElement>(
+        "template[data-hesperia-progressive-region]",
+      );
+
+      for (const template of Array.from(regions)) roots.push(template.content);
+
+      const selector = "#page-query-start";
+      const controls = roots.flatMap((root) => Array.from(root.querySelectorAll(selector)));
+      const start = controls[0];
+
+      if (controls.length !== 1 || start?.localName !== "button")
+        throw new Error("Expected one initial Page Query control across the shell and stream");
+
+      const main = start.closest("main");
+
+      if (!main) throw new Error("Missing initial Page Query main");
+
+      return { start, main };
+    });
+    const assertInitialPage = async () => {
+      assert.deepEqual(
+        await originalPage.evaluate(({ start, main }) => {
+          const controls = document.querySelectorAll("#page-query-start");
+
+          return {
+            root: location.pathname === "/",
+            controls: controls.length,
+            original: start.isConnected && start === controls[0],
+            originalMain: main.isConnected && start.closest("main") === main,
+            away: document.getElementById("page-query-return") !== null,
+            observation: document.getElementById("q15-observation")?.textContent,
+            replays: performance.getEntriesByName("q15-initializer-replay", "mark").length,
+          };
+        }),
+        {
+          root: true,
+          controls: 1,
+          original: true,
+          originalMain: true,
+          away: false,
+          observation: "server initialized",
+          replays: 0,
+        },
+      );
+    };
+    const assertParkedPage = async () => {
+      assert.deepEqual(
+        await originalPage.evaluate(({ start, main }) => ({
+          controls: document.querySelectorAll("#page-query-start").length,
+          startConnected: start.isConnected,
+          mainConnected: main.isConnected,
+        })),
+        { controls: 0, startConnected: false, mainConnected: false },
+      );
+    };
+
     await page.evaluate(async () => {
       const entries = document.querySelectorAll(
         'script[type="module"][data-hesperia-resume-entry][src]',
@@ -1309,6 +1368,7 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
       await import(entries[0].src);
     });
     await page.locator("#page-query-start").click({ timeout: 15_000 });
+    await assertInitialPage();
     await page.waitForFunction(
       () => document.querySelector("#page-query-value")?.textContent === "committed undefined",
       null,
@@ -1383,6 +1443,7 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
     await page.locator("#page-query-away").click({ timeout: 15_000 });
     await page.locator("#page-query-return").waitFor({ timeout: 15_000 });
     assert.equal(await node.evaluate((element) => element.isConnected), false);
+    await assertParkedPage();
     const navigationSignals = await page.evaluateHandle(() => {
       const navigation = (window as Window & { navigation?: EventTarget }).navigation;
       const events: Array<{ kind: string; canIntercept?: boolean; defaultPrevented?: boolean }> =
@@ -1492,6 +1553,8 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
       await entryProbe.dispose().catch(() => undefined);
     }
 
+    await assertInitialPage();
+
     const fresh = await inspect();
 
     assert.equal(
@@ -1523,10 +1586,12 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
     assert.equal(parked.available, true);
     assert.deepEqual(parked.commit, { hasValue: true, valueUndefined: true });
     assert.equal(parked.providerHeld, false);
+    await assertParkedPage();
 
     await page.locator("#page-query-return").click({ timeout: 15_000 });
     await page.locator("#page-query-inspect").waitFor({ timeout: 15_000 });
 
+    await assertInitialPage();
     await page.locator("#page-query-await-start").click({ timeout: 15_000 });
     await page.waitForFunction(
       () => {
@@ -1584,6 +1649,7 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
     assert.equal(retired.calls, 2);
     assert.deepEqual(errors, []);
     await node.dispose();
+    await originalPage.dispose();
   } finally {
     await context.close();
   }
