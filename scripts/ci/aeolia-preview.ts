@@ -4,9 +4,9 @@ import { readFile, readdir, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 // Temporary until the reviewed Aeolia package is available through the registry.
-export const previewLocator = "./.hesperia/aeolia-897f14f2/aeolia.tgz";
+export const previewLocator = "./.hesperia/aeolia-8d75883a/aeolia.tgz";
 export const previewIntegrity =
-  "sha512-MpzK3f+VSdhry9zX+3RmZntolKkTZTD55V7l441Xc5wS+H/OImhxtLJmw452A3w4ABbsHbxKUBmzR7Bhj6yy0Q==";
+  "sha512-Dh5kpZEWqtkhYTnDWMJw2awpBpuxvpf3cLeeBNyiHboF4mKEiTX0eGsiYyFdamYe23njvbLH9TtK8Lddx8BfOg==";
 
 export async function previewArchive(workspace: string, version: string): Promise<string> {
   assert.equal(version, "1.0.0-alpha.2");
@@ -51,7 +51,7 @@ export async function verifyPreviewInstall(project: string): Promise<void> {
   assert.equal(files.length, 64);
   assert.equal(
     createHash("sha256").update(JSON.stringify(files)).digest("hex"),
-    "007fadcd0bab822906c3a43dcd05a8c97e4e1d16534e8e9ebeb0042147b6d9f8",
+    "e3b41fb22ed8c4c7717972851ef39cebe9e223d5dee56d4f678473fb18030108",
     "Installed Aeolia files differ from the pinned SDK",
   );
 }
