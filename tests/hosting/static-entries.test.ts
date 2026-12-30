@@ -138,6 +138,17 @@ function observePromise(promise: Promise<unknown>): Promise<PromiseOutcome> {
   );
 }
 
+function trackSettlement(promise: Promise<unknown>) {
+  let settled = false;
+  const markSettled = () => {
+    settled = true;
+  };
+
+  void promise.then(markSettled, markSettled);
+
+  return () => settled;
+}
+
 function containsReason(value: unknown, expected: unknown): boolean {
   if (Object.is(value, expected)) return true;
   if (value === null || typeof value !== "object") return false;
@@ -451,10 +462,14 @@ test("rejected callback still joins a held failing Host cleanup after synchronou
     });
     const originalResult = operation.result;
     const originalRetirement = observePromise(operation.retired);
+    const retired = trackSettlement(operation.retired);
 
     expect(originalResult).toBe(returned.promise);
 
     fixture.owner.beginClose();
+    const entryDrain = fixture.owner.drain();
+    const drained = trackSettlement(entryDrain);
+
     returned.reject(callbackFailure);
 
     const callbackOutcome = await observePromise(originalResult);
@@ -475,6 +490,9 @@ test("rejected callback still joins a held failing Host cleanup after synchronou
       expect(containsReason(settlement.disposal.reason, disposalFailure)).toBe(true);
 
     expect(cleanupStarted).toBe(true);
+    await Promise.resolve();
+    expect(retired()).toBe(false);
+    expect(drained()).toBe(false);
 
     cleanup.reject(cleanupFailure);
 
@@ -485,13 +503,53 @@ test("rejected callback still joins a held failing Host cleanup after synchronou
     if (retirementOutcome.kind === "rejected") {
       expect(containsReason(retirementOutcome.reason, cleanupFailure)).toBe(true);
       expect(containsReason(retirementOutcome.reason, disposalFailure)).toBe(true);
+      expect(containsReason(retirementOutcome.reason, callbackFailure)).toBe(false);
     }
 
-    await fixture.owner.drain();
+    await entryDrain;
+    fixture.bridge.nativeRuntime.beginClose();
+    const drain = await observePromise(fixture.bridge.nativeRuntime.drain());
+
+    expect(drain.kind).toBe("rejected");
+
+    if (drain.kind === "rejected") {
+      expect(containsReason(drain.reason, cleanupFailure)).toBe(true);
+      expect(containsReason(drain.reason, disposalFailure)).toBe(true);
+      expect(containsReason(drain.reason, callbackFailure)).toBe(false);
+    }
   } finally {
     returned.reject(callbackFailure);
     cleanup.reject(cleanupFailure);
-    await closeEntriesFixture(fixture, [callbackFailure, cleanupFailure, disposalFailure]);
+    await closeEntriesFixture(fixture, [cleanupFailure, disposalFailure]);
+  }
+}, 20_000);
+
+test("a callback rejection alone leaves Host retirement and Native drain successful", async () => {
+  const failure = new Error("entries callback rejected without cleanup failures");
+  const returned = deferred<readonly string[]>();
+  const fixture = await createEntriesFixture(() => () => returned.promise);
+
+  try {
+    const operation = startFilesystemStaticEntries(
+      fixture.entry,
+      fixture.callbackSource.entriesCallback,
+    );
+
+    expect(operation.result).toBe(returned.promise);
+    returned.reject(failure);
+    await expect(operation.result).rejects.toBe(failure);
+
+    const settlement = await operation.settled;
+
+    expect(settlement.callback.kind).toBe("rejected");
+
+    if (settlement.callback.kind === "rejected") expect(settlement.callback.reason).toBe(failure);
+
+    expect(settlement.disposal.kind).toBe("fulfilled");
+    await operation.retired;
+  } finally {
+    returned.reject(failure);
+    await closeEntriesFixture(fixture);
   }
 }, 20_000);
 
@@ -546,7 +604,56 @@ test("synchronous entries callback throws use Native failed-start retirement", a
     expect(caught).toBe(invocationFailure);
     expect(callbackCount).toBe(1);
   } finally {
-    await closeEntriesFixture(fixture, [invocationFailure]);
+    await closeEntriesFixture(fixture);
+  }
+}, 20_000);
+
+test("a synchronous throw escapes while Native waits for failed-start cleanup", async () => {
+  const invocationFailure = new Error("entries callback threw before returning a Promise");
+  const cleanupFailure = new Error("failed-start cleanup rejected");
+  const cleanup = deferred<void>();
+  let cleanupStarted = false;
+  const fixture = await createEntriesFixture(() => () => {
+    throw invocationFailure;
+  });
+
+  try {
+    let caught: unknown;
+
+    try {
+      startOperationWithSession(fixture, (session) => {
+        session.owner.onCleanup(() => {
+          cleanupStarted = true;
+
+          return cleanup.promise;
+        });
+      });
+    } catch (reason) {
+      caught = reason;
+    }
+
+    expect(caught).toBe(invocationFailure);
+    fixture.owner.beginClose();
+    fixture.bridge.nativeRuntime.beginClose();
+    const nativeDrain = fixture.bridge.nativeRuntime.drain();
+    const outcome = observePromise(nativeDrain);
+    const drained = trackSettlement(nativeDrain);
+
+    await fixture.owner.drain();
+    expect(cleanupStarted).toBe(true);
+    expect(drained()).toBe(false);
+    cleanup.reject(cleanupFailure);
+    const result = await outcome;
+
+    expect(result.kind).toBe("rejected");
+
+    if (result.kind === "rejected") {
+      expect(containsReason(result.reason, cleanupFailure)).toBe(true);
+      expect(containsReason(result.reason, invocationFailure)).toBe(false);
+    }
+  } finally {
+    cleanup.reject(cleanupFailure);
+    await closeEntriesFixture(fixture, [cleanupFailure]);
   }
 }, 20_000);
 

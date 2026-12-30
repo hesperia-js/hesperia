@@ -153,6 +153,7 @@ async function staticFixture(
   renderComposition: FilesystemStaticRequestComposition["renderComposition"],
   routeNamespace?: object,
   staticLoadProgram?: FilesystemStaticRequestComposition["staticLoadProgram"],
+  invalidEvidenceFor?: "server" | "resume",
 ) {
   const buildIdentity = "finite-static-build-lifetime";
   const renderIdentity = "finite-static-build-render";
@@ -164,14 +165,14 @@ async function staticFixture(
     version: 2 as const,
     buildIdentity,
     target: "server" as const,
-    evidenceRef: "finite-static-server",
+    evidenceRef: invalidEvidenceFor === "server" ? "finite-static-server" : "closure-evidence.json",
     resolverGraphDigest: digest,
   });
   const resumeClosure = Object.freeze({
     version: 2 as const,
     buildIdentity,
     target: "resume" as const,
-    evidenceRef: "finite-static-resume",
+    evidenceRef: invalidEvidenceFor === "resume" ? "finite-static-resume" : "closure-evidence.json",
     resolverGraphDigest: digest,
   });
   const closureBindings: ClosedClosureBindingsV1 = Object.freeze({
@@ -304,7 +305,7 @@ async function staticFixture(
   bridge.admitRequestScope(() => requestScope);
   bridge.admitClosureBindings(closureBindings);
 
-  const entry = await bridge.createEntry(
+  const creation = bridge.createEntry(
     () => Promise.resolve(input),
     bridge.entryCapability,
     async (captured, admittedBindings) => {
@@ -318,6 +319,16 @@ async function staticFixture(
       return { entry, companion: filesystemStaticServerEntryOwner(entry) };
     },
   );
+
+  const entry = await creation.catch(async (reason: unknown) => {
+    bridge.nativeRuntime.beginClose();
+    const drain = await observe(bridge.nativeRuntime.drain());
+
+    if (drain.kind !== "rejected" || !containsReason(drain.reason, reason))
+      throw new Error("Native drain omitted the original static entry construction failure");
+
+    throw reason;
+  });
 
   return {
     bridge,
@@ -350,6 +361,48 @@ async function closeFixture(
 
   for (const failure of expectedFailures)
     expect(containsReason(outcome.reason, failure)).toBe(true);
+}
+
+test("a nonempty static population admits the shared evidence file for both targets", async () => {
+  const fixture = await staticFixture(["verified"], () => {
+    throw new Error("Admission must not render a document");
+  });
+
+  try {
+    const references = fixture.plans[0]?.closureReferences;
+
+    expect(references?.serverClosure.evidenceRef).toBe("closure-evidence.json");
+    expect(references?.resumeClosure.evidenceRef).toBe("closure-evidence.json");
+    expect(fixture.imports()).toBe(0);
+  } finally {
+    await closeFixture(fixture);
+  }
+});
+
+for (const target of ["server", "resume"] as const) {
+  test(`matching noncanonical ${target} evidence fails static admission`, async () => {
+    const creation = staticFixture(
+      ["verified"],
+      () => {
+        throw new Error("Invalid evidence must not render a document");
+      },
+      undefined,
+      undefined,
+      target,
+    );
+
+    const outcome = await observe(creation.then((fixture) => closeFixture(fixture)));
+
+    expect(outcome.kind).toBe("rejected");
+
+    if (outcome.kind === "rejected") {
+      expect(outcome.reason).toBeInstanceOf(TypeError);
+      expect(outcome.reason).toHaveProperty(
+        "message",
+        "The static bootstrap references a different verified server/resume closure pair",
+      );
+    }
+  });
 }
 
 test("an empty final static population closes without a document or composition import", async () => {
