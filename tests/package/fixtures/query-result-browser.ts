@@ -1342,6 +1342,44 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
     assert.equal(initial.available, true);
     assert.deepEqual(initial.commit, { hasValue: true, valueUndefined: true });
 
+    const entryProbe = await node.evaluateHandle((owner) => {
+      const readEntry = () => {
+        try {
+          // The instance getter projects author state. Compare only the stored logical identity.
+          const getState = Object.getOwnPropertyDescriptor(History.prototype, "state")?.get;
+          const entry = getState?.call(history)?.__hesperiaHistory;
+
+          if (
+            entry?.version === 2 &&
+            typeof entry.trackerId === "string" &&
+            /^hesperia-history-v2:[a-f0-9]{32}$/.test(entry.trackerId) &&
+            Number.isSafeInteger(entry.id) &&
+            Number.isSafeInteger(entry.position) &&
+            entry.position >= 0 &&
+            entry.origin === location.origin &&
+            entry.url === location.href
+          )
+            return { tracker: entry.trackerId, id: entry.id };
+        } catch {
+          return undefined;
+        }
+      };
+      const original = readEntry();
+
+      return () => {
+        const destination = readEntry();
+
+        return {
+          sameStoredLogicalEntry:
+            original && destination
+              ? original.tracker === destination.tracker && original.id === destination.id
+              : "unavailable",
+          originalConnected: owner.isConnected,
+          originalMounted: owner === document.getElementById("page-query-owner"),
+        };
+      };
+    });
+
     await page.locator("#page-query-away").click({ timeout: 15_000 });
     await page.locator("#page-query-return").waitFor({ timeout: 15_000 });
     assert.equal(await node.evaluate((element) => element.isConnected), false);
@@ -1391,6 +1429,8 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
       let observation: unknown = "unavailable";
       let sameDocument: boolean | "unavailable" = "unavailable";
       let signals: unknown = "unavailable";
+      let entry: unknown = "unavailable";
+      let lifecycle: unknown = "unavailable";
 
       try {
         observation = await page.evaluate(() => ({
@@ -1414,8 +1454,31 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
         // A replaced document may have invalidated the observer.
       }
 
+      try {
+        entry = await entryProbe.evaluate((snapshot) => snapshot());
+      } catch {
+        // Traversal can invalidate the original entry handle.
+      }
+
+      try {
+        lifecycle = await node.evaluate(() => {
+          window.dispatchEvent(new Event("q15-page-snapshot"));
+
+          const marks = performance.getEntriesByName("q15-page-lifecycle", "mark");
+          const mark = marks.at(-1) as PerformanceMark | undefined;
+
+          if (!mark) return "unavailable";
+
+          const { calls, mounts, cleanups, effects, effectCleanups } = mark.detail;
+
+          return { calls, mounts, cleanups, effects, effectCleanups };
+        });
+      } catch {
+        // Only the original document can report its retained counters.
+      }
+
       throw new Error(
-        `Page Query return did not restore its inspector: ${JSON.stringify(observation)}; sameDocument=${sameDocument}; pageErrors=${errors.length}; navigation=${JSON.stringify(signals)}`,
+        `Page Query return did not restore its inspector: ${JSON.stringify(observation)}; sameDocument=${sameDocument}; pageErrors=${errors.length}; navigation=${JSON.stringify(signals)}; entry=${JSON.stringify(entry)}; lifecycle=${JSON.stringify(lifecycle)}`,
         { cause },
       );
     } finally {
@@ -1426,6 +1489,7 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
       }
 
       await navigationSignals.dispose().catch(() => undefined);
+      await entryProbe.dispose().catch(() => undefined);
     }
 
     const fresh = await inspect();
