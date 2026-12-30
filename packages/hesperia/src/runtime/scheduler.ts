@@ -41,7 +41,8 @@ interface Work {
   initial: boolean;
   active: boolean;
   cleanup: EffectCleanup | undefined;
-  readonly structural: boolean;
+  readonly kind: "render" | "structural" | "effect";
+  effectGroup?: readonly Work[];
   developmentOriginAssetAttemptId?: string;
 }
 
@@ -264,7 +265,7 @@ export class Scheduler {
 
   /** Track a native write immediately, then repeat after synchronous Aeolia settlement. */
   render(owner: Owner<RuntimeServices>, run: () => void, structural = false): void {
-    const task = this.createWork(owner, run, structural);
+    const task = this.createWork(owner, run, structural ? "structural" : "render");
 
     if (structural && owner.deferStructural && owner.state === "building") {
       this.renders.add(task);
@@ -297,7 +298,7 @@ export class Scheduler {
     run: () => void,
     structural = false,
   ): void {
-    const task = this.createWork(owner, run, structural);
+    const task = this.createWork(owner, run, structural ? "structural" : "render");
 
     this.trackRender(task, read);
 
@@ -308,7 +309,7 @@ export class Scheduler {
   effect(owner: Owner<RuntimeServices>, run: Effect): ScheduledEffect | undefined {
     if (owner.context.target === "server") return;
 
-    const task = this.createWork(owner, run);
+    const task = this.createWork(owner, run, "effect");
 
     owner.onEffectCleanup(() => {
       const cleanup = task.cleanup;
@@ -321,6 +322,8 @@ export class Scheduler {
     const effects = this.effects.get(owner) ?? [];
 
     effects.push(task);
+
+    task.effectGroup = effects;
 
     this.effects.set(owner, effects);
 
@@ -650,7 +653,7 @@ export class Scheduler {
 
         if (this.renders.has(task)) this.renders.delete(task);
 
-        if (this.effects.get(owner)?.includes(task)) {
+        if (this.isRegisteredEffect(task)) {
           task.initial = true;
 
           this.pendingEffects.add(task);
@@ -719,7 +722,7 @@ export class Scheduler {
       owner.context.warn(`Second recreation of ${owner.identity} in one render frame`);
   }
 
-  private createWork(owner: Owner<RuntimeServices>, run: () => unknown, structural = false): Work {
+  private createWork(owner: Owner<RuntimeServices>, run: () => unknown, kind: Work["kind"]): Work {
     owner.assertActive();
     const source = readCurrentDevelopmentOwnerExecutionOrigin(owner);
 
@@ -730,7 +733,7 @@ export class Scheduler {
       initial: true,
       active: true,
       cleanup: undefined,
-      structural,
+      kind,
       ...(source ? { developmentOriginAssetAttemptId: source.assetAttemptId } : {}),
       compatibleReads: new Set(),
       refresh: () => {
@@ -739,7 +742,7 @@ export class Scheduler {
 
         work.initial = true;
 
-        if (this.effects.get(owner)?.includes(work)) this.pendingEffects.add(work);
+        if (this.isRegisteredEffect(work)) this.pendingEffects.add(work);
         else this.renders.add(work);
 
         this.requestEffects();
@@ -756,6 +759,7 @@ export class Scheduler {
 
     owner.onRelease(() => {
       work.active = false;
+      delete work.effectGroup;
 
       this.detachCompatibleReads(work);
 
@@ -772,7 +776,7 @@ export class Scheduler {
       const remaining = this.works.get(owner);
 
       if (remaining) {
-        const index = remaining.indexOf(work);
+        const index = remaining.lastIndexOf(work);
 
         if (index >= 0) remaining.splice(index, 1);
 
@@ -922,7 +926,7 @@ export class Scheduler {
     try {
       while (this.renders.size) {
         const batch = [...this.renders].filter(
-          (task) => !this.flushingEffects || effectPassStart || !task.structural,
+          (task) => !this.flushingEffects || effectPassStart || task.kind !== "structural",
         );
 
         if (!batch.length) break;
@@ -1109,6 +1113,10 @@ export class Scheduler {
     return [...this.pendingEffects].some((task) => task.active && task.owner.isCommitted());
   }
 
+  private isRegisteredEffect(task: Work): boolean {
+    return task.effectGroup !== undefined && this.effects.get(task.owner) === task.effectGroup;
+  }
+
   private makeObserver(task: Work): Observer {
     return createObserver({
       notify: () => {
@@ -1117,7 +1125,7 @@ export class Scheduler {
         if (task.active && task.owner.isDispatchEligible()) {
           if (task.owner.state === "suspended") return;
 
-          if (this.effects.get(task.owner)?.includes(task)) {
+          if (this.isRegisteredEffect(task)) {
             this.pendingEffects.add(task);
 
             this.requestEffects();
