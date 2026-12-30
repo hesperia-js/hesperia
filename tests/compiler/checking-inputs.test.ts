@@ -339,6 +339,73 @@ test("typing evidence stays tied to the actual emitted module population", async
   }
 });
 
+test("typing evidence joins same-named modules in different directories in input order", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-typing-joins-"));
+  const absolute = join(root, "first/entry.ts");
+  const modules = [
+    { filename: "second/entry.ts", source: "export const value = 2;" },
+    { filename: absolute, source: "export const value = 1;" },
+  ];
+  let session: Awaited<ReturnType<typeof openCheckingProject>> | undefined;
+
+  try {
+    session = await openCheckingProject(modules, requestTypingEvidenceCapture({ root }));
+
+    const compilation = emitCheckingSession(session);
+    const evidence = issuedProjectTypingEvidence(compilation);
+
+    expect(compilation.checking.diagnostics).toEqual([]);
+    expect(evidence?.modules).toMatchObject([
+      {
+        filename: "second/entry.ts",
+        nativeFilename: join(root, "second/entry.ts"),
+        sourceJoin: true,
+      },
+      { filename: absolute, nativeFilename: absolute, sourceJoin: true },
+    ]);
+  } finally {
+    await session?.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("typing evidence refuses duplicate normalized native module identities", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-typing-alias-"));
+  const source = "export const value = 1;";
+  let session: Awaited<ReturnType<typeof openCheckingProject>> | undefined;
+
+  try {
+    session = await openCheckingProject(
+      [{ filename: "entry.ts", source }],
+      requestTypingEvidenceCapture({ root }),
+    );
+
+    const valid = emitCheckingSession(session);
+
+    expect(issuedProjectTypingEvidence(valid)?.modules).toMatchObject([
+      { filename: "entry.ts", sourceJoin: true },
+    ]);
+    await session.dispose();
+    session = undefined;
+    session = await openCheckingProject(
+      [
+        { filename: "entry.ts", source },
+        { filename: "./entry.ts", source },
+      ],
+      requestTypingEvidenceCapture({ root }),
+    );
+
+    expect(checkedSourceOrigin(session, session.result)).toBeUndefined();
+
+    const duplicate = emitCheckingSession(session);
+
+    expect(issuedProjectTypingEvidence(duplicate)).toBeUndefined();
+  } finally {
+    await session?.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("typing evidence preserves object, instantiated and recursive prop contracts", async () => {
   const filename = "checked-structural-props.tsx";
   const source = `import { type Component } from "hesperia";
