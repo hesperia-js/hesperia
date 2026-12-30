@@ -1274,6 +1274,48 @@ describe("structural ownership and recovery", () => {
     expectThirdRecreation(observation);
   });
 
+  test("a callable release skips the build marker and runs once on disposal", async () => {
+    let activeOwner!: Owner;
+    let releases = 0;
+    const App = defineComponent((owner) => {
+      activeOwner = owner;
+
+      return [];
+    });
+    const app = mount(container(), App, {});
+    const originalMarker = Object.getOwnPropertyDescriptor(globalThis, "__HESPERIA_DEV__");
+    let markerReads = 0;
+
+    try {
+      Object.defineProperty(globalThis, "__HESPERIA_DEV__", {
+        configurable: true,
+        get() {
+          markerReads++;
+
+          throw new Error("A callable release must not read the build marker");
+        },
+      });
+
+      activeOwner.onRelease(() => {
+        releases++;
+      });
+
+      expect(markerReads).toBe(0);
+      expect(releases).toBe(0);
+    } finally {
+      if (originalMarker) Object.defineProperty(globalThis, "__HESPERIA_DEV__", originalMarker);
+      else Reflect.deleteProperty(globalThis, "__HESPERIA_DEV__");
+
+      await app.dispose();
+    }
+
+    expect(releases).toBe(1);
+
+    await app.dispose();
+
+    expect(releases).toBe(1);
+  });
+
   test("warning selection reads its source once and keeps explicit overrides lazy", async () => {
     expect(Reflect.has(globalThis, "__HESPERIA_DEV__")).toBe(false);
 
