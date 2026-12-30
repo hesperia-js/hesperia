@@ -84,7 +84,7 @@ interface OwnerRetirementOperation {
   readonly mode: OwnerRetirementMode;
   readonly reportSynchronous: boolean;
   readonly failures: CleanupFailureSlot[];
-  readonly synchronousFailures: unknown[];
+  synchronousFailures?: unknown[];
   readonly promise: Promise<void>;
   readonly dependencies: Set<OwnerRetirementOperation>;
   readonly dependencySlots: Map<OwnerRetirementOperation, CleanupFailureSlot>;
@@ -99,12 +99,18 @@ interface OwnerRetirementOperation {
   teardownFinished: boolean;
   incomplete: boolean;
   settled: boolean;
+  hasSynchronousFailure: boolean;
   synchronousReported: boolean;
   asynchronousReported: boolean;
   reporterFault?: unknown;
 }
 
-const ownerRetirementOperations = new WeakMap<RuntimeServices, Set<OwnerRetirementOperation>>();
+interface ActiveOwnerRetirements {
+  readonly operations: Set<OwnerRetirementOperation>;
+  sharedDepth: number | undefined;
+}
+
+const ownerRetirementOperations = new WeakMap<RuntimeServices, ActiveOwnerRetirements>();
 const ownerRetirementByPromise = new WeakMap<Promise<void>, OwnerRetirementOperation>();
 const ownerRetirementByOwner = new WeakMap<object, OwnerRetirementOperation>();
 const ownerRetirementAliasesByOwner = new WeakMap<object, Set<Promise<void>>>();
@@ -332,24 +338,41 @@ function observeSyncRetirementPromise(operation: OwnerRetirementOperation): void
   nativeReflectApply(nativePromiseThen, operation.promise, [undefined, () => undefined]);
 }
 
+function preserveSynchronousFailuresBeforeOverwrite(
+  operation: OwnerRetirementOperation,
+  slot: CleanupFailureSlot,
+): void {
+  if (!slot.asynchronous && slot.state === "rejected") {
+    // The slot can be reclassified or overwritten while the immediate failure remains visible.
+    operation.synchronousFailures ??= operation.failures
+      .filter((failure) => !failure.asynchronous && failure.state === "rejected")
+      .map((failure) => failure.reason);
+  }
+}
+
 function storeSynchronousIncompleteFailure(
   operation: OwnerRetirementOperation,
   slot: CleanupFailureSlot,
   owner: Owner<RuntimeServices>,
   fault: unknown,
 ): void {
+  preserveSynchronousFailuresBeforeOverwrite(operation, slot);
+
   let synchronousIndex = 0;
 
-  for (const current of operation.failures) {
-    if (current === slot) break;
-    if (!current.asynchronous && current.state === "rejected") synchronousIndex++;
+  if (operation.synchronousFailures) {
+    for (const current of operation.failures) {
+      if (current === slot) break;
+      if (!current.asynchronous && current.state === "rejected") synchronousIndex++;
+    }
   }
 
   slot.asynchronous = false;
   slot.incomplete = true;
   slot.state = "rejected";
   slot.reason = fault;
-  operation.synchronousFailures.splice(synchronousIndex, 0, fault);
+  operation.synchronousFailures?.splice(synchronousIndex, 0, fault);
+  operation.hasSynchronousFailure = true;
   operation.incomplete = true;
 
   if (slot.physicalFailure) slot.physicalFailure([fault]);
@@ -463,10 +486,41 @@ function dependOnOwnerRetirement(
   }
 }
 
+function retirementDepth(initiator: Owner<RuntimeServices>): number | undefined {
+  let depth = 0;
+
+  for (let parent = initiator.parent; parent; parent = parent.parent) {
+    if (parent.context !== initiator.context) return undefined;
+
+    depth++;
+  }
+
+  return depth;
+}
+
 function registerOwnerRetirement(operation: OwnerRetirementOperation): void {
-  const context = operation.initiator.context;
-  const active = ownerRetirementOperations.get(context) ?? new Set<OwnerRetirementOperation>();
-  const pending = [...active].filter((candidate) => !candidate.settled);
+  const { initiator } = operation;
+  const active = ownerRetirementOperations.get(initiator.context);
+
+  if (!active) {
+    ownerRetirementOperations.set(initiator.context, {
+      operations: new Set([operation]),
+      sharedDepth: retirementDepth(initiator),
+    });
+
+    return;
+  }
+
+  const { sharedDepth } = active;
+
+  if (sharedDepth !== undefined && sharedDepth === retirementDepth(initiator)) {
+    active.operations.add(operation);
+
+    return;
+  }
+
+  active.sharedDepth = undefined;
+  const pending = [...active.operations].filter((candidate) => !candidate.settled);
   const ancestors = pending
     .map((candidate) => ({
       operation: candidate,
@@ -478,8 +532,7 @@ function registerOwnerRetirement(operation: OwnerRetirementOperation): void {
     )
     .sort((left, right) => left.distance - right.distance);
 
-  active.add(operation);
-  ownerRetirementOperations.set(context, active);
+  active.operations.add(operation);
 
   if (ancestors.length) {
     dependOnOwnerRetirement(ancestors[0]!.operation, operation);
@@ -490,12 +543,14 @@ function registerOwnerRetirement(operation: OwnerRetirementOperation): void {
   for (const candidate of pending) {
     if (ownerAncestorDistance(operation.initiator, candidate.initiator) === undefined) continue;
 
-    const hasIntermediateOperation = pending.some(
-      (intermediate) =>
-        intermediate !== candidate &&
-        ownerAncestorDistance(operation.initiator, intermediate.initiator) !== undefined &&
-        ownerAncestorDistance(intermediate.initiator, candidate.initiator) !== undefined,
-    );
+    const hasIntermediateOperation =
+      sharedDepth === undefined &&
+      pending.some(
+        (intermediate) =>
+          intermediate !== candidate &&
+          ownerAncestorDistance(operation.initiator, intermediate.initiator) !== undefined &&
+          ownerAncestorDistance(intermediate.initiator, candidate.initiator) !== undefined,
+      );
 
     if (!hasIntermediateOperation) dependOnOwnerRetirement(operation, candidate);
   }
@@ -518,7 +573,6 @@ function makeOwnerRetirementOperation(
     mode,
     reportSynchronous,
     failures: [],
-    synchronousFailures: [],
     promise,
     dependencies: new Set(),
     dependencySlots: new Map(),
@@ -530,6 +584,7 @@ function makeOwnerRetirementOperation(
     teardownFinished: false,
     incomplete: false,
     settled: false,
+    hasSynchronousFailure: false,
     synchronousReported: false,
     asynchronousReported: false,
   };
@@ -576,9 +631,9 @@ function finishOwnerRetirement(operation: OwnerRetirementOperation): void {
   const aggregate = cleanupFailureAggregate(operation.failures, "Component cleanup failed");
   const active = ownerRetirementOperations.get(operation.initiator.context);
 
-  active?.delete(operation);
+  active?.operations.delete(operation);
 
-  if (active?.size === 0) ownerRetirementOperations.delete(operation.initiator.context);
+  if (active?.operations.size === 0) ownerRetirementOperations.delete(operation.initiator.context);
   operation.dependencies.clear();
   operation.dependencySlots.clear();
 
@@ -1346,6 +1401,10 @@ export class Owner<Context extends RuntimeServices = RuntimeContext> {
       if (index >= 0) this.parentOwner.children.splice(index, 1);
     }
 
+    const active = ownerRetirementOperations.get(this.context);
+
+    if (active) active.sharedDepth = undefined;
+
     this.parentOwner = parent;
 
     parent.children.push(this);
@@ -1613,7 +1672,13 @@ export class Owner<Context extends RuntimeServices = RuntimeContext> {
     if (existing && !existing.settled && this.parentOwner === null)
       this.retireDataBinding(reason, existing);
 
-    return this.startRetirement("sync", reason, false).synchronousFailures.slice();
+    const operation = this.startRetirement("sync", reason, false);
+
+    return operation.synchronousFailures
+      ? operation.synchronousFailures.slice()
+      : operation.failures
+          .filter((failure) => !failure.asynchronous && failure.state === "rejected")
+          .map((failure) => failure.reason);
   }
 
   private startRetirement(
@@ -1660,7 +1725,7 @@ export class Owner<Context extends RuntimeServices = RuntimeContext> {
       operation.mode === "sync" &&
       operation.reportSynchronous &&
       !operation.synchronousReported &&
-      operation.synchronousFailures.length
+      operation.hasSynchronousFailure
     ) {
       operation.synchronousReported = true;
       const report = reportRetirementFailures(
@@ -1712,7 +1777,11 @@ export class Owner<Context extends RuntimeServices = RuntimeContext> {
       reason,
     });
 
-    if (!asynchronous) operation.synchronousFailures.push(reason);
+    if (!asynchronous) {
+      operation.synchronousFailures?.push(reason);
+      operation.hasSynchronousFailure = true;
+    }
+
     if (incomplete) operation.incomplete = true;
 
     recordPhysicalOwnerCleanupFailure(this, reason);
@@ -1723,17 +1792,22 @@ export class Owner<Context extends RuntimeServices = RuntimeContext> {
     slot: CleanupFailureSlot,
     reason: unknown,
   ): void {
+    preserveSynchronousFailuresBeforeOverwrite(operation, slot);
+
     let synchronousIndex = 0;
 
-    for (const current of operation.failures) {
-      if (current === slot) break;
-      if (!current.asynchronous && current.state === "rejected") synchronousIndex++;
+    if (operation.synchronousFailures) {
+      for (const current of operation.failures) {
+        if (current === slot) break;
+        if (!current.asynchronous && current.state === "rejected") synchronousIndex++;
+      }
     }
 
     slot.asynchronous = false;
     slot.state = "rejected";
     slot.reason = reason;
-    operation.synchronousFailures.splice(synchronousIndex, 0, reason);
+    operation.synchronousFailures?.splice(synchronousIndex, 0, reason);
+    operation.hasSynchronousFailure = true;
     slot.physicalFailure?.([reason]);
   }
 
@@ -1787,6 +1861,8 @@ export class Owner<Context extends RuntimeServices = RuntimeContext> {
       const dependencySlot = operation.dependencySlots.get(dependency);
 
       if (dependencySlot) {
+        preserveSynchronousFailuresBeforeOverwrite(operation, dependencySlot);
+
         dependencySlot.asynchronous = true;
         dependencySlot.incomplete = dependency.incomplete;
         dependencySlot.reportable = dependency.mode !== "sync";
