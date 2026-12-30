@@ -99,11 +99,14 @@ export interface CssLifecycleFixture {
 }
 
 /** Build native Happy DOM fixtures with CSS resource loading controlled by each test. */
-export function createCssLifecycleFixture(): CssLifecycleFixture {
-  const window = new Window({ settings: { disableCSSFileLoading: true } });
+export function createCssLifecycleFixture(
+  plan = compiledStylePlan(),
+  url?: string,
+): CssLifecycleFixture {
+  const window = new Window({ ...(url ? { url } : {}), settings: { disableCSSFileLoading: true } });
   const document = window.document as unknown as Document;
   const head = document.head;
-  const runtime = createInternalStyleRuntime(compiledStylePlan());
+  const runtime = createInternalStyleRuntime(plan);
 
   const makeComponent = (
     label: string,
