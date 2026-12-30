@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { threadId } from "node:worker_threads";
 import {
   coverageVariable,
-  createAndWriteWorkerCoverageSeed,
+  createWorkerCoverageSeedWriter,
   createCoverageArtifact,
   writeCoverageFragment,
   type CoverageFile,
@@ -512,7 +512,9 @@ function installChildCapture(ownerId: string): void {
 }
 
 function writeWorkerSeed(
-  config: WorkerCaptureConfig,
+  writeSeed: ReturnType<typeof createWorkerCoverageSeedWriter>,
+  outputDirectory: string,
+  runId: string,
   ownerId: string,
   invocationId: string,
   timing?: ProjectWorkerTiming,
@@ -521,16 +523,13 @@ function writeWorkerSeed(
   let returned = false;
 
   try {
-    const seedPath = createAndWriteWorkerCoverageSeed({
-      directory: config.outputDirectory,
+    const seedPath = writeSeed({
+      directory: outputDirectory,
       contextId: `project-worker-seed-${invocationId}`,
       pid: process.pid,
       threadId,
-      repoPath: config.repoPath,
-      runId: config.runId,
+      runId,
       ownerId,
-      sourcePopulation: config.template.sourcePopulation,
-      coverage: config.template.seedCoverage,
     });
 
     returned = true;
@@ -649,6 +648,19 @@ function supportInvocationDetails(
 }
 
 async function installParentCapture(config: WorkerCaptureConfig): Promise<void> {
+  let seedWriter: ReturnType<typeof createWorkerCoverageSeedWriter> | undefined;
+  const writeSeed = (
+    invocation: Parameters<ReturnType<typeof createWorkerCoverageSeedWriter>>[0],
+  ) => {
+    seedWriter ??= createWorkerCoverageSeedWriter({
+      repoPath: config.repoPath,
+      sourcePopulation: config.template.sourcePopulation,
+      coverageJson: JSON.stringify(config.template.seedCoverage),
+    });
+
+    return seedWriter(invocation);
+  };
+
   const outputByOriginalPath = new Map(
     config.outputs.map((output) => [canonicalPath(output.originalPath), output] as const),
   );
@@ -799,7 +811,14 @@ async function installParentCapture(config: WorkerCaptureConfig): Promise<void> 
     const invocationId = randomUUID();
     const ownerId = `tooling-project-worker:${invocationId}`;
     const timing = bindProjectWorkerTiming(options?.cwd, invocationId);
-    const seedPath = writeWorkerSeed(config, ownerId, invocationId, timing);
+    const seedPath = writeWorkerSeed(
+      writeSeed,
+      config.outputDirectory,
+      config.runId,
+      ownerId,
+      invocationId,
+      timing,
+    );
     const record: WorkerInvocationReceipt = {
       invocationId,
       ownerId,

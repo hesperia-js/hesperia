@@ -455,7 +455,18 @@ function validateEmbeddedSource(
   }
 }
 
+const workerTemplateOwners = new WeakMap<
+  CoverageFile,
+  { readonly root: string; readonly owner: CoverageOwnerFile }
+>();
+
 function ownerFileFromCoverage(coverage: CoverageFile, repoPath: string): CoverageOwnerFile {
+  const cached = workerTemplateOwners.get(coverage);
+
+  if (cached && cached.root === resolve(repoPath)) {
+    return { ...cached.owner, sources: [...cached.owner.sources] };
+  }
+
   validateCoverageCounters(coverage, coverage.path);
 
   const source = coverageSourceKey(coverage, repoPath);
@@ -1030,7 +1041,7 @@ export async function seedCoverageSources(
     populationFiles.push({
       source,
       sourceSha256: sha256(authored),
-      canonicalUnitsSha256: unitLayoutSha256(item.seed),
+      canonicalUnitsSha256: item.ownerFile.unitLayoutSha256,
     });
   }
 
@@ -1165,6 +1176,7 @@ function validatePopulation(population: CoveragePopulation): void {
 function validateArtifactRecords(
   artifact: CoverageArtifact,
   repoPath: string,
+  createdOwners?: CoverageOwnerFile[],
 ): Map<string, CoverageFile> {
   if (
     artifact.format !== "hesperia-coverage" ||
@@ -1205,7 +1217,11 @@ function validateArtifactRecords(
 
   const ownerFiles = new Map<string, CoverageOwnerFile>();
 
-  for (const ownerFile of artifact.ownerFiles) {
+  if (createdOwners && (createdOwners !== artifact.ownerFiles || createdOwners.length !== 0)) {
+    throw new Error("New coverage artifacts must start with an empty owner list");
+  }
+
+  const registerOwner = (ownerFile: CoverageOwnerFile) => {
     if (!Array.isArray(ownerFile.sources) || ownerFile.sources.length !== 1) {
       throw new Error(`Coverage owner ${artifact.ownerId} must identify one source per record`);
     }
@@ -1227,7 +1243,9 @@ function validateArtifactRecords(
     }
 
     ownerFiles.set(source, ownerFile);
-  }
+  };
+
+  for (const ownerFile of artifact.ownerFiles) registerOwner(ownerFile);
 
   const root = resolve(repoPath);
   const records = new Map<string, CoverageFile>();
@@ -1249,13 +1267,20 @@ function validateArtifactRecords(
 
     const ownerFile = ownerFiles.get(source);
 
-    if (!ownerFile) {
+    if (!ownerFile && !createdOwners) {
       throw new Error(`Coverage artifact has no owner transform metadata for ${source}`);
     }
 
     const currentOwnerFile = ownerFileFromCoverage(coverage, root);
 
-    if (stableJson(currentOwnerFile) !== stableJson(ownerFile)) {
+    if (createdOwners) {
+      if (currentOwnerFile.sources[0] !== source) {
+        throw new Error(`Coverage owner transform identity does not match ${source}`);
+      }
+
+      registerOwner(currentOwnerFile);
+      createdOwners.push(currentOwnerFile);
+    } else if (stableJson(currentOwnerFile) !== stableJson(ownerFile)) {
       throw new Error(`Coverage owner transform identity does not match ${source}`);
     }
 
@@ -1339,9 +1364,7 @@ export function createCoverageArtifact(options: {
   }
 
   const root = resolve(options.repoPath);
-  const ownerFiles = Object.values(options.coverage).map((coverage) =>
-    ownerFileFromCoverage(coverage, root),
-  );
+  const ownerFiles: CoverageOwnerFile[] = [];
   const artifact: CoverageArtifact = {
     format: "hesperia-coverage",
     version: 2,
@@ -1354,7 +1377,7 @@ export function createCoverageArtifact(options: {
     ownerFiles,
     coverage: options.coverage,
   };
-  const records = validateArtifactRecords(artifact, root);
+  const records = validateArtifactRecords(artifact, root, ownerFiles);
   const population = options.population ?? options.sourcePopulation;
 
   if (population) {
@@ -3319,6 +3342,55 @@ export function createAndWriteWorkerCoverageSeed(
   validateFragmentIdentity(location);
 
   return publishCoverageFragment(location, artifact);
+}
+
+function freezeWorkerTemplate(value: unknown): void {
+  if (value === null || typeof value !== "object" || Object.isFrozen(value)) return;
+
+  Object.freeze(value);
+
+  for (const child of Object.values(value)) freezeWorkerTemplate(child);
+}
+
+export function createWorkerCoverageSeedWriter(options: {
+  readonly repoPath: string;
+  readonly sourcePopulation: CoveragePopulation;
+  readonly coverageJson: string;
+}): (
+  invocation: Omit<
+    Parameters<typeof createAndWriteWorkerCoverageSeed>[0],
+    "repoPath" | "sourcePopulation" | "coverage"
+  >,
+) => string {
+  const root = resolve(options.repoPath);
+  const sourcePopulation = options.sourcePopulation;
+  const coverageJson = options.coverageJson;
+  let coverage: Record<string, CoverageFile> | undefined;
+
+  return (invocation) => {
+    if (!coverage) {
+      const snapshot = JSON.parse(coverageJson) as Record<string, CoverageFile>;
+
+      // Only this private snapshot is eligible for reuse. Mutable caller records still take
+      // the full validation path, and authored source bytes are checked on every write.
+      freezeWorkerTemplate(snapshot);
+
+      for (const record of Object.values(snapshot)) {
+        const owner = ownerFileFromCoverage(record, root);
+
+        workerTemplateOwners.set(record, { root, owner });
+      }
+
+      coverage = snapshot;
+    }
+
+    return createAndWriteWorkerCoverageSeed({
+      ...invocation,
+      repoPath: root,
+      sourcePopulation,
+      coverage,
+    });
+  };
 }
 
 export function writeLcovReport(
