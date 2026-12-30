@@ -320,6 +320,105 @@ describe("browser module resolution integration", () => {
     );
   });
 
+  test("plugin project browser records follow fresh captured body bytes", async () => {
+    const root = await temporaryProject();
+    const id = "hesperia:plugin/digest-proof/answer";
+    const answerFilename = join(root, "src/plugin-answer.ts");
+    const originFilename = join(root, "hesperia.config.ts");
+    const firstSource = "export const answer = 17;\n";
+    const secondSource = "export const answer = 29;\n";
+
+    await writeBrowserStaticRoute(root);
+    await writeFile(answerFilename, firstSource);
+    await writeFile(
+      join(root, "app.tsx"),
+      `import { answer } from "${id}"; export default function App() { return <html><head></head><body>{answer}</body></html>; }`,
+    );
+    await writeFile(
+      originFilename,
+      `import { defineConfig, type Plugin } from "@hesperia/tooling";
+const id = ${JSON.stringify(id)};
+const filename = ${JSON.stringify(answerFilename)};
+const origin = { filename: ${JSON.stringify(originFilename)}, start: 0, end: 0 };
+const plugin: Plugin = {
+  name: "digest-proof",
+  projectSources: ["src/plugin-answer.ts"],
+  projectDeclarations: [{ id, code: ${JSON.stringify('declare module "hesperia:plugin/digest-proof/answer" { export const answer: number; }')}, origin }],
+  analyzeProject(input) {
+    const captured = input.capturedSources.get(filename);
+    if (!captured) throw new Error("missing captured plugin source");
+    return { browserModules: [{ id, code: captured.source, origin }] };
+  },
+};
+export default defineConfig({ target: { version: 1, runtime: "browser", profile: "static" }, plugins: [plugin] });
+`,
+    );
+
+    const filename = `.hesperia/plugin-project/${new Bun.CryptoHasher("sha256").update(id).digest("hex").slice(0, 24)}.js`;
+    const digest = (source: string) =>
+      `sha256-${new Bun.CryptoHasher("sha256").update(source).digest("hex")}`;
+    const check = async (development: boolean, source: string) => {
+      const build = await prepareBuild(root, development);
+      const record = JSON.parse(await build.files.get("/hesperia-build.json")!.text());
+      const generated = record.resolution.generatedSources.filter(
+        (item: { semantic: string }) => item.semantic === "plugin-project",
+      );
+
+      expect(generated).toHaveLength(1);
+      expect(generated[0]).toMatchObject({ filename, digest: digest(source) });
+      expect(record.resolution.capturedSources).toContainEqual({
+        filename,
+        digest: digest(source),
+      });
+    };
+
+    await check(true, firstSource);
+    await writeFile(answerFilename, secondSource);
+    await check(false, secondSource);
+    expect(digest(firstSource)).not.toBe(digest(secondSource));
+  });
+
+  test("configured project analysis rejects duplicate browser module identities", async () => {
+    const root = await temporaryProject();
+    const id = "hesperia:plugin/digest-proof/duplicate";
+    const originFilename = join(root, "hesperia.config.ts");
+
+    await writeBrowserStaticRoute(root);
+    await writeFile(
+      join(root, "app.tsx"),
+      "export default function App() { return <html><head></head><body/></html>; }",
+    );
+    await writeFile(
+      originFilename,
+      `import { defineConfig, type Plugin } from "@hesperia/tooling";
+const id = ${JSON.stringify(id)};
+const origin = { filename: ${JSON.stringify(originFilename)}, start: 0, end: 0 };
+const plugin: Plugin = {
+  name: "digest-proof",
+  projectDeclarations: [{ id, code: ${JSON.stringify('declare module "hesperia:plugin/digest-proof/duplicate" { export const answer: number; }')}, origin }],
+  analyzeProject() {
+    return { browserModules: [
+      { id, code: "export const answer = 17;", origin },
+      { id, code: "export const answer = 29;", origin },
+    ] };
+  },
+};
+export default defineConfig({ target: { version: 1, runtime: "browser", profile: "static" }, plugins: [plugin] });
+`,
+    );
+
+    const error = await captureRejection(prepareBuild(root, false));
+
+    expect(error).toBeInstanceOf(ProjectError);
+    expect((error as ProjectError).diagnostics).toContainEqual(
+      expect.objectContaining({
+        code: "HES-PLUGIN",
+        severity: "error",
+        message: `Plugin digest-proof analyzeProject failed: returned duplicate project module ID: ${id}`,
+      }),
+    );
+  });
+
   test("a browser module entry supplies the bundle and still undergoes capability checks", async () => {
     const root = await temporaryProject();
     const directory = join(root, "node_modules/mode-package");
