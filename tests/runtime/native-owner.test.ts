@@ -26,6 +26,7 @@ import {
   NativeHttpWorkLedger,
   type NativeHttpRequestUseV1,
 } from "../../packages/hesperia/src/runtime/native-http-work.ts";
+import { RenderFault } from "../../packages/hesperia/src/runtime/owner.ts";
 import { readServerSourceOwnerBinding } from "../../packages/hesperia/src/runtime/server-policy.ts";
 import type { PhysicalNativeRequestLifetime } from "../../packages/hesperia/src/runtime/retirement.ts";
 
@@ -1044,11 +1045,38 @@ test.each([false, true])(
       async () => {
         release.resolve();
 
-        for (const tracked of uses) failTrackedUse(tracked, new Error("End held response control"));
+        // Neither admitted request dispatches a response. Drain retains both original failures.
+        const failures = [
+          new Error("End foreign response control"),
+          new Error("End held response control"),
+        ];
+
+        for (const [index, tracked] of uses.entries()) failTrackedUse(tracked, failures[index]);
 
         runtime.beginClose();
-        await withTestDeadline(Promise.all(uses.map((tracked) => tracked.outcome)), "HTTP uses");
-        await withTestDeadline(runtime.drain(), "held response module retirement");
+        const outcomes = await withTestDeadline(
+          Promise.all(uses.map((tracked) => tracked.outcome)),
+          "HTTP uses",
+        );
+        const [drain] = await withTestDeadline(
+          Promise.allSettled([runtime.drain()]),
+          "held response module retirement",
+        );
+
+        expect(outcomes).toHaveLength(2);
+
+        for (const [index, outcome] of outcomes.entries()) {
+          if (outcome.kind !== "rejected") throw new Error("Missing dispatch failure");
+
+          expect(outcome.reason).toBe(failures[index]);
+        }
+
+        if (drain.status !== "rejected" || !(drain.reason instanceof AggregateError))
+          throw new Error("Module retirement must report both dispatch failures");
+
+        expect(drain.reason.errors).toHaveLength(2);
+        expect(drain.reason.errors[0]).toBe(failures[0]);
+        expect(drain.reason.errors[1]).toBe(failures[1]);
       },
     );
   },
@@ -1451,13 +1479,31 @@ test.each([false, true])(
         use.observeResponse(hostResponse);
         await hostResponse;
 
-        if (revokeBeforeHandoff) revokeData!(new Error("Data authority was revoked"));
+        const retirement = Promise.allSettled([use.retired]);
+        let refusal: RenderFault | undefined;
 
         if (revokeBeforeHandoff) {
-          expect(() => use.recordPlatformResponseHandoff(response)).toThrow(TypeError);
+          revokeData!(new Error("Data authority was revoked"));
+
+          try {
+            use.recordPlatformResponseHandoff(response);
+          } catch (reason) {
+            if (!(reason instanceof RenderFault)) throw reason;
+
+            refusal = reason;
+          }
+
+          if (!refusal) throw new Error("The revoked Data Owner allowed a response handoff");
+
+          expect(refusal.kind).toBe("data-binding-environment");
+          expect(refusal.message).toBe(
+            "No current data environment; configure explicit dataBinding through createServerRenderSession options.dataBinding",
+          );
         } else {
           expect(use.recordPlatformResponseHandoff(response)).toBe(response);
         }
+
+        expect(dataSecurityReads).toBe(1);
 
         handoff.resolve(undefined);
         await withTestDeadline(
@@ -1467,13 +1513,16 @@ test.each([false, true])(
           ),
           "static response and Owner retirement",
         );
-        await withTestDeadline(
-          use.retired.then(
-            () => undefined,
-            () => undefined,
-          ),
-          "static native response retirement",
-        );
+        const [outcome] = await withTestDeadline(retirement, "static native response retirement");
+
+        if (revokeBeforeHandoff) {
+          if (outcome.status !== "rejected")
+            throw new Error("Revoked handoff retirement succeeded");
+
+          expect(outcome.reason).toBe(refusal);
+        } else {
+          expect(outcome.status).toBe("fulfilled");
+        }
       },
       async () => {
         handoff.resolve(undefined);
