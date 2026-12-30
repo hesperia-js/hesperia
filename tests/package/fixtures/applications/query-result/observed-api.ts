@@ -32,21 +32,203 @@ let equalMarker: Message | undefined;
 let equalValidations = 0;
 let equalReject = false;
 const equalRejectIssues = [{ message: "equal refresh rejected" }];
-let cancelEqualRecovery: (() => void) | undefined;
 
-export function cancelEqualRejectionRecovery(): void {
-  cancelEqualRecovery?.();
+type SavedControlSession = {
+  readonly cancellation: PromiseWithResolvers<void>;
+  readonly cancellationReason: Error;
+  readonly pending: Set<Promise<void>>;
+  readonly failures: Set<unknown>;
+  readonly gates: Set<ProviderGate>;
+  readonly providers: Set<SavedProvider>;
+  nextGate: number;
+  cancelled: boolean;
+};
+
+let savedSession: SavedControlSession | undefined;
+let savedRetired = false;
+let savedCleanup: Promise<void> | undefined;
+
+function activeSavedSession(): SavedControlSession {
+  const session = savedSession;
+
+  if (!session || savedRetired || session.cancelled)
+    throw session?.cancellationReason ?? new Error("Saved Query controls have retired");
+
+  return session;
+}
+
+export function assertSavedControlActive(): void {
+  activeSavedSession();
+}
+
+function trackSavedWork<T>(session: SavedControlSession, work: Promise<T>): Promise<T> {
+  const observed = work.then(
+    () => undefined,
+    (reason: unknown) => {
+      if (reason !== session.cancellationReason) session.failures.add(reason);
+    },
+  );
+
+  session.pending.add(observed);
+  void observed.then(() => session.pending.delete(observed));
+  return work;
+}
+
+async function waitSaved<T>(session: SavedControlSession, work: Promise<T>): Promise<T> {
+  if (session.cancelled) {
+    void work.then(
+      () => undefined,
+      () => undefined,
+    );
+    throw session.cancellationReason;
+  }
+
+  const result = await Promise.race([
+    work,
+    session.cancellation.promise.then(() => {
+      throw session.cancellationReason;
+    }),
+  ]);
+
+  if (session.cancelled) throw session.cancellationReason;
+  return result;
+}
+
+export function runSavedControl<T>(operation: () => Promise<T>): Promise<T | undefined> {
+  if (savedRetired) return (savedCleanup ?? Promise.resolve()).then(() => undefined);
+  const session = (savedSession ??= {
+    cancellation: Promise.withResolvers<void>(),
+    cancellationReason: new Error("Saved Query controls were cancelled"),
+    pending: new Set(),
+    failures: new Set(),
+    gates: new Set(),
+    providers: new Set(),
+    nextGate: 0,
+    cancelled: false,
+  });
+  const action = Promise.resolve().then(() => {
+    if (session.cancelled) throw session.cancellationReason;
+    return operation();
+  });
+
+  const outcome = action.catch((reason: unknown) => {
+    if (reason !== session.cancellationReason) throw reason;
+    return undefined;
+  });
+
+  return trackSavedWork(session, outcome);
+}
+
+export function cleanupSavedControls(): Promise<void> {
+  if (savedCleanup) return savedCleanup;
+  savedRetired = true;
+  const session = savedSession;
+
+  if (!session) return (savedCleanup = Promise.resolve());
+  session.cancelled = true;
+  session.cancellation.resolve();
+  if (pair) pair.cancelled = true;
+  savedCleanup = (async () => {
+    for (;;) {
+      for (const gate of session.gates) gate.result.resolve(gate.cleanupValue);
+      const pending = [
+        ...session.pending,
+        ...[...session.providers]
+          .filter((provider) => !provider.didFinish)
+          .map((provider) => provider.finished.promise),
+        ...[...session.gates]
+          .filter((gate) => gate.didStart && !gate.didFinish)
+          .map((gate) => gate.finished.promise),
+      ];
+
+      if (!pending.length) break;
+      await Promise.all(pending);
+    }
+
+    controlledProviders = undefined;
+    pairProviders = undefined;
+    pair = undefined;
+    const failures = [...session.failures];
+
+    if (failures.length) {
+      const error = new AggregateError(failures, "Saved Query controls failed during cleanup", {
+        cause: failures[0],
+      });
+
+      Object.assign(error, {
+        startedProviders: [...session.providers].map((provider) => provider.id),
+      });
+      throw error;
+    }
+  })();
+  return savedCleanup;
+}
+
+type SavedProvider = {
+  readonly id: string;
+  readonly finished: PromiseWithResolvers<void>;
+  didFinish: boolean;
+};
+
+function beginSavedProvider(label: string): SavedProvider | undefined {
+  const session = savedSession;
+
+  if (!session) return undefined;
+  if (session.cancelled) throw session.cancellationReason;
+  const provider: SavedProvider = {
+    id: label + ":" + ++session.nextGate,
+    finished: Promise.withResolvers<void>(),
+    didFinish: false,
+  };
+
+  session.providers.add(provider);
+  return provider;
+}
+
+function finishSavedProvider(provider: SavedProvider | undefined): void {
+  if (!provider) return;
+  provider.didFinish = true;
+  provider.finished.resolve();
 }
 
 type ProviderGate = {
+  readonly id: string;
   readonly started: PromiseWithResolvers<void>;
   readonly result: PromiseWithResolvers<Message>;
+  readonly finished: PromiseWithResolvers<void>;
+  readonly cleanupValue: Message;
+  didStart: boolean;
+  didFinish: boolean;
 };
 
 let controlledProviders: ProviderGate[] | undefined;
 
-function providerGate(): ProviderGate {
-  return { started: Promise.withResolvers<void>(), result: Promise.withResolvers<Message>() };
+function providerGate(label: string, cleanupValue: Message = { value: "cleanup" }): ProviderGate {
+  const session = activeSavedSession();
+  const gate: ProviderGate = {
+    id: label + ":" + ++session.nextGate,
+    started: Promise.withResolvers<void>(),
+    result: Promise.withResolvers<Message>(),
+    finished: Promise.withResolvers<void>(),
+    cleanupValue,
+    didStart: false,
+    didFinish: false,
+  };
+
+  session.gates.add(gate);
+  return gate;
+}
+
+async function runProviderGate(gate: ProviderGate): Promise<Message> {
+  gate.didStart = true;
+  gate.started.resolve();
+
+  try {
+    return await gate.result.promise;
+  } finally {
+    gate.didFinish = true;
+    gate.finished.resolve();
+  }
 }
 
 export function repeatWatch(value: Message | undefined): void {
@@ -69,23 +251,27 @@ const definition = createQuery<string, Message | undefined, string>({
   key: (input) => input,
   equals: (left, right) => left?.value === right?.value,
   async fetch(_input, { abortSignal }) {
-    providerCalls.count++;
+    const provider = beginSavedProvider("query");
 
-    if (controlledProviders) {
-      const gate = controlledProviders.shift();
+    try {
+      providerCalls.count++;
 
-      if (!gate) throw new Error("Unexpected additional provider request");
-      gate.started.resolve();
+      if (controlledProviders) {
+        const gate = controlledProviders.shift();
 
-      return gate.result.promise;
+        if (!gate) throw new Error("Unexpected additional provider request");
+        return await runProviderGate(gate);
+      }
+
+      if (heldRefresh) {
+        heldRefresh.signal = abortSignal;
+        return await heldRefresh.provider.promise;
+      }
+
+      return { value: "server-A" };
+    } finally {
+      finishSavedProvider(provider);
     }
-
-    if (heldRefresh) {
-      heldRefresh.signal = abortSignal;
-      return heldRefresh.provider.promise;
-    }
-
-    return { value: "server-A" };
   },
 });
 
@@ -360,17 +546,21 @@ const pairDefinition = createQuery<string, Message | undefined, string>({
   key: (input) => input,
   equals: (left, right) => left?.value === right?.value,
   async fetch() {
-    pairCalls.count++;
+    const provider = beginSavedProvider("pair-query");
 
-    if (!pairProviders) return { value: "server-A" };
+    try {
+      pairCalls.count++;
 
-    const gate = pairProviders.shift();
+      if (!pairProviders) return { value: "server-A" };
 
-    if (!gate) throw new Error("Unexpected additional paired provider request");
+      const gate = pairProviders.shift();
 
-    gate.started.resolve();
+      if (!gate) throw new Error("Unexpected additional paired provider request");
 
-    return gate.result.promise;
+      return await runProviderGate(gate);
+    } finally {
+      finishSavedProvider(provider);
+    }
   },
 });
 
@@ -468,6 +658,7 @@ type PairedRefresh = {
 let pair: PairedRefresh | undefined;
 
 function observeRefresh(request: Promise<void>, settled?: () => void): Promise<RefreshOutcome> {
+  if (savedSession) trackSavedWork(savedSession, request);
   return request.then(
     () => {
       settled?.();
@@ -520,24 +711,26 @@ export async function startPair(
   sibling: PairView,
   original: ReturnType<typeof snapshotOriginalWatch>,
 ): Promise<string> {
+  const session = activeSavedSession();
+
   pairStage("entered");
 
   if (pair || pairProviders || controlledProviders || heldRefresh || heldValidation)
     throw new Error("Query work already pending");
 
-  const viewReady = view.ready;
+  const viewReady = trackSavedWork(session, view.ready);
 
   void viewReady.then(
     () => pairStage("view-ready"),
     () => pairStage("view-ready-rejected"),
   );
-  const siblingReady = sibling.ready;
+  const siblingReady = trackSavedWork(session, sibling.ready);
 
   void siblingReady.then(
     () => pairStage("sibling-ready"),
     () => pairStage("sibling-ready-rejected"),
   );
-  await Promise.all([viewReady, siblingReady]);
+  await waitSaved(session, Promise.all([viewReady, siblingReady]));
   pairStage("ready");
   assertOriginalWatch(original);
 
@@ -556,11 +749,12 @@ export async function startPair(
     throw new Error("The paired callers did not share an active independent Query");
 
   const callsBeforeReset = pairCalls.count;
-  const first = providerGate();
-  const second = providerGate();
+  const first = providerGate("pair-first");
+  const second = providerGate("pair-second");
 
   pairStage("reset-started");
-  await pairGraph.reset();
+  activeSavedSession();
+  await waitSaved(session, trackSavedWork(session, pairGraph.reset()));
   pairStage("reset-completed");
   assertOriginalWatch(original);
 
@@ -580,13 +774,14 @@ export async function startPair(
     secondSettled: false,
   };
 
+  activeSavedSession();
   pair = state;
   pairProviders = [first, second];
   state.firstOutcome = observeRefresh(view.revalidate(), () => {
     state.firstSettled = true;
   });
   pairStage("request-returned");
-  await waitForProviderStart(first, state.firstOutcome);
+  await waitSaved(session, waitForProviderStart(first, state.firstOutcome));
   pairStage("provider-started");
   assertOriginalWatch(original);
 
@@ -608,6 +803,7 @@ export async function startPair(
 }
 
 export async function startSibling(): Promise<string> {
+  const session = activeSavedSession();
   const state = pair;
 
   if (!state?.firstOutcome || state.secondOutcome) throw new Error("Missing first refresh");
@@ -616,13 +812,16 @@ export async function startSibling(): Promise<string> {
     state.secondSettled = true;
   });
   pairStage("sibling-request-returned");
-  await Promise.race([
-    waitForProviderStart(state.second, state.secondOutcome),
-    state.firstOutcome.then((result) => {
-      requireSuccess(result);
-      throw new Error("The first refresh settled before the sibling provider started");
-    }),
-  ]);
+  await waitSaved(
+    session,
+    Promise.race([
+      waitForProviderStart(state.second, state.secondOutcome),
+      state.firstOutcome.then((result) => {
+        requireSuccess(result);
+        throw new Error("The first refresh settled before the sibling provider started");
+      }),
+    ]),
+  );
   pairStage("sibling-provider-started");
 
   const firstPendingAtSecondStart = !state.firstSettled;
@@ -630,18 +829,21 @@ export async function startSibling(): Promise<string> {
 
   assertOriginalWatch(state.original);
   state.second.result.resolve({ value: "second-response" });
-  await Promise.race([
-    state.secondOutcome.then(requireSuccess),
-    state.firstOutcome.then((result) => {
-      requireSuccess(result);
-      throw new Error("The first refresh settled before the sibling completed");
-    }),
-  ]);
+  await waitSaved(
+    session,
+    Promise.race([
+      state.secondOutcome.then(requireSuccess),
+      state.firstOutcome.then((result) => {
+        requireSuccess(result);
+        throw new Error("The first refresh settled before the sibling completed");
+      }),
+    ]),
+  );
 
   // Yield one task so any incorrectly shared completion can settle.
-  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  await waitSaved(session, new Promise<void>((resolve) => setTimeout(resolve, 0)));
 
-  if (state.firstSettled) requireSuccess(await state.firstOutcome);
+  if (state.firstSettled) requireSuccess(await waitSaved(session, state.firstOutcome));
 
   assertOriginalWatch(state.original);
   return JSON.stringify({
@@ -658,6 +860,7 @@ export async function startSibling(): Promise<string> {
 }
 
 export async function releasePair(): Promise<string> {
+  const session = activeSavedSession();
   const state = pair;
 
   if (!state) throw new Error("Missing paired refresh");
@@ -671,8 +874,8 @@ export async function releasePair(): Promise<string> {
     const firstSettledBeforeRelease = state.firstSettled;
 
     state.first.result.resolve({ value: "first-response" });
-    if (state.firstOutcome) requireSuccess(await state.firstOutcome);
-    if (state.secondOutcome) requireSuccess(await state.secondOutcome);
+    if (state.firstOutcome) requireSuccess(await waitSaved(session, state.firstOutcome));
+    if (state.secondOutcome) requireSuccess(await waitSaved(session, state.secondOutcome));
     if (!state.firstOutcome || !state.secondOutcome) return JSON.stringify({ phase: "cleaned" });
     if (pair !== state) throw new Error("The paired refresh was replaced during cleanup");
 
@@ -697,6 +900,7 @@ export async function releasePair(): Promise<string> {
 }
 
 export async function rejectPair(): Promise<string> {
+  const session = activeSavedSession();
   const state = pair;
 
   if (!state?.firstOutcome || !state.secondOutcome || state.firstSettled)
@@ -715,16 +919,21 @@ export async function rejectPair(): Promise<string> {
     () => false,
     (reason: unknown) => reason === sentinel,
   );
-  const third = providerGate();
+  const third = providerGate("pair-third");
 
   state.third = third;
 
   try {
     state.first.result.reject(sentinel);
-    const first = await state.firstOutcome;
-    const rejectedSentinel = await providerFailure;
+    const first = await waitSaved(session, state.firstOutcome);
+    const rejectedSentinel = await waitSaved(session, providerFailure);
 
-    if (state.cancelled) throw new Error("The paired refresh was cancelled");
+    if (state.cancelled) {
+      throw session.cancelled
+        ? session.cancellationReason
+        : new Error("The paired refresh was cancelled");
+    }
+
     const afterFailure = {
       first: first.status,
       rejectedSentinel,
@@ -737,15 +946,33 @@ export async function rejectPair(): Promise<string> {
     };
 
     assertOriginalWatch(state.original);
-    if (state.cancelled) throw new Error("The paired refresh was cancelled");
+
+    if (state.cancelled) {
+      throw session.cancelled
+        ? session.cancellationReason
+        : new Error("The paired refresh was cancelled");
+    }
+
     pairProviders = [third];
     const recovery = observeRefresh(state.sibling.revalidate());
 
-    await waitForProviderStart(third, recovery);
-    if (state.cancelled) throw new Error("The paired refresh was cancelled");
+    await waitSaved(session, waitForProviderStart(third, recovery));
+
+    if (state.cancelled) {
+      throw session.cancelled
+        ? session.cancellationReason
+        : new Error("The paired refresh was cancelled");
+    }
+
     third.result.resolve({ value: "third-response" });
-    requireSuccess(await recovery);
-    if (state.cancelled) throw new Error("The paired refresh was cancelled");
+    requireSuccess(await waitSaved(session, recovery));
+
+    if (state.cancelled) {
+      throw session.cancelled
+        ? session.cancellationReason
+        : new Error("The paired refresh was cancelled");
+    }
+
     assertOriginalWatch(state.original);
     retainedPairView = state.view;
 
@@ -772,10 +999,12 @@ export async function rejectPair(): Promise<string> {
 }
 
 export async function equalRefresh(view: MessageView, readDerived: () => unknown): Promise<string> {
+  const session = activeSavedSession();
+
   if (pair || controlledProviders || heldRefresh || heldValidation)
     throw new Error("Query work already pending");
 
-  await view.ready;
+  await waitSaved(session, trackSavedWork(session, view.ready));
   const source = view.source;
   const marker = source?.value.peek();
 
@@ -785,7 +1014,7 @@ export async function equalRefresh(view: MessageView, readDerived: () => unknown
   readDerived();
   const starts = watchState.starts;
   const stops = watchState.stops;
-  const gate = providerGate();
+  const gate = providerGate("equal-positive", marker);
 
   equalMarker = marker;
   equalValidations = 0;
@@ -794,9 +1023,9 @@ export async function equalRefresh(view: MessageView, readDerived: () => unknown
   try {
     const request = observeRefresh(view.revalidate());
 
-    await gate.started.promise;
+    await waitSaved(session, waitForProviderStart(gate, request));
     gate.result.resolve(marker);
-    requireSuccess(await request);
+    requireSuccess(await waitSaved(session, request));
 
     // Read the saved derived accessor first, then the direct public view.
     const derived = readDerived();
@@ -823,10 +1052,12 @@ export async function equalRejectionRecovery(
   view: MessageView,
   readDerived: () => unknown,
 ): Promise<string> {
+  const session = activeSavedSession();
+
   if (pair || controlledProviders || heldRefresh || heldValidation)
     throw new Error("Query work already pending");
 
-  await view.ready;
+  await waitSaved(session, trackSavedWork(session, view.ready));
   const source = view.source;
   const marker = source?.value.peek();
 
@@ -836,12 +1067,9 @@ export async function equalRejectionRecovery(
   if (typeof warm !== "string") throw new Error("Saved Derived was not warmed with a value");
   const starts = watchState.starts;
   const stops = watchState.stops;
-  const first = providerGate();
-  const recovery = providerGate();
-  const cancelled = Promise.withResolvers<never>();
-  const cancel = () => cancelled.reject(new Error("The equal refresh was cancelled"));
+  const first = providerGate("equal-rejected", marker);
+  const recovery = providerGate("equal-recovery", marker);
 
-  cancelEqualRecovery = cancel;
   equalMarker = marker;
   equalValidations = 0;
   equalReject = true;
@@ -850,9 +1078,9 @@ export async function equalRejectionRecovery(
   try {
     const request = observeRefresh(view.revalidate());
 
-    await Promise.race([waitForProviderStart(first, request), cancelled.promise]);
+    await waitSaved(session, waitForProviderStart(first, request));
     first.result.resolve(marker);
-    requireSuccess(await Promise.race([request, cancelled.promise]));
+    requireSuccess(await waitSaved(session, request));
     const rejectedDerived = readDerived();
     const rejectedValidations = equalValidations;
     const rejectedDirect = view.value();
@@ -870,11 +1098,12 @@ export async function equalRejectionRecovery(
     };
 
     equalReject = false;
+    activeSavedSession();
     const retry = observeRefresh(view.revalidate());
 
-    await Promise.race([waitForProviderStart(recovery, retry), cancelled.promise]);
+    await waitSaved(session, waitForProviderStart(recovery, retry));
     recovery.result.resolve(marker);
-    requireSuccess(await Promise.race([retry, cancelled.promise]));
+    requireSuccess(await waitSaved(session, retry));
     const recoveredDerived = readDerived();
     const recoveredDirect = view.value();
 
@@ -895,6 +1124,5 @@ export async function equalRejectionRecovery(
     controlledProviders = undefined;
     equalMarker = undefined;
     equalReject = false;
-    if (cancelEqualRecovery === cancel) cancelEqualRecovery = undefined;
   }
 }
