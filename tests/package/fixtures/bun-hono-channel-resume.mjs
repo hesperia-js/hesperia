@@ -53,18 +53,73 @@ const prepared = await prepareBuild(root).catch(
               "src/routes/persistent/next/+page.tsx",
               "src/routes/persistent/panel.tsx",
             ]);
-            const codes = new Set(["HES-TS-PROJECT", "EXPORTED_MEMBER_TYPE_UNAVAILABLE"]);
-            /** @type {Array<{index: number, file: string, code: string, severity: string, span?: {start: number, end: number}}>} */
+            const codes = new Set([
+              "HES-TS-PROJECT",
+              "EXPORTED_MEMBER_TYPE_UNAVAILABLE",
+              "HES-NATIVE-BINDING-SESSION_INACTIVE",
+              "HES-NATIVE-BINDING-PROJECT_UNAVAILABLE",
+              "HES-NATIVE-BINDING-RESULT_ORIGIN_UNOWNED",
+              "HES-NATIVE-BINDING-LIVE_WITNESS_UNAVAILABLE",
+              "HES-NATIVE-BINDING-LIVE_WITNESS_INCOMPLETE",
+              "HES-NATIVE-BINDING-ROOT_SELECTOR_UNOWNED",
+              "HES-NATIVE-BINDING-ROOT_SELECTOR_AMBIGUOUS",
+              "HES-NATIVE-BINDING-PROGRAM_SOURCE_MISSING",
+              "HES-NATIVE-BINDING-PROGRAM_SOURCE_MISMATCH",
+              "HES-NATIVE-BINDING-RESOLVER_UNAVAILABLE",
+              "HES-NATIVE-BINDING-RESOLVER_SNAPSHOT_UNAVAILABLE",
+              "HES-NATIVE-BINDING-GENERATED_ALIAS_ORIGIN_UNAVAILABLE",
+              "HES-NATIVE-BINDING-GENERATED_ALIAS_ANCHOR_UNAVAILABLE",
+              "HES-NATIVE-BINDING-PATH_IDENTITY_NOT_CAPTURED",
+              "HES-NATIVE-BINDING-RESOLUTION_EDGE_NOT_CAPTURED",
+              "HES-NATIVE-BINDING-RESOLUTION_FAILED",
+              "HES-NATIVE-BINDING-RESOLUTION_MANIFEST_ASSOCIATION_UNAVAILABLE",
+              "HES-NATIVE-BINDING-NON_LITERAL_REQUEST",
+              "HES-NATIVE-BINDING-UNSUPPORTED_REQUEST",
+              "HES-NATIVE-BINDING-SYMBOL_MISSING",
+              "HES-NATIVE-BINDING-DECLARATION_MISSING",
+              "HES-NATIVE-BINDING-DECLARATION_AMBIGUOUS",
+              "HES-NATIVE-BINDING-DECLARATION_SOURCE_UNAVAILABLE",
+              "HES-NATIVE-BINDING-EXPORTED_MEMBER_MISSING",
+              "HES-NATIVE-BINDING-EXPORTED_MEMBER_TYPE_UNAVAILABLE",
+              "HES-NATIVE-BINDING-EXPORTED_MEMBER_SHAPE_UNSUPPORTED",
+              "HES-NATIVE-BINDING-EXPORTED_MEMBER_DECLARATION_UNAVAILABLE",
+              "HES-NATIVE-BINDING-EXPORTED_MEMBER_DECLARATION_AMBIGUOUS",
+              "HES-NATIVE-BINDING-EXPORTED_MEMBER_MISMATCH",
+              "HES-NATIVE-BINDING-NATIVE_OWNER_ASSOCIATION_UNAVAILABLE",
+              "HES-NATIVE-BINDING-NATIVE_OWNER_ASSOCIATION_MISMATCH",
+              "HES-NATIVE-BINDING-QUERY_FAILED",
+              "HES-NATIVE-BINDING-SESSION_DISPOSED_DURING_QUERY",
+              "HES-NATIVE-BINDING-HOST_OBSERVATION_CHANGED",
+              "HES-NATIVE-BINDING-BROWSER_GRAPH_INCOMPLETE",
+              "HES-NATIVE-BINDING-UNPROVED",
+              "HES-NATIVE-BINDING-POPULATION-UNSTABLE",
+              "HES-NATIVE-BINDING-HOST_OBSERVATION_CHANGED",
+            ]);
+            /** @type {Array<{index: number, file: string, location: string, code: string, severity: string, span?: {start: number, end: number}}>} */
             const diagnostics = [];
 
             for (let index = 0; index < Math.min(length, 16); index++) {
               const item = ownDiagnosticField(raw, String(index));
               const filename = ownDiagnosticField(item, "filename");
               const candidate =
-                typeof filename === "string" && filename.length <= 2048
-                  ? relative(root, resolve(root, filename)).split(sep).join("/")
-                  : "";
-              const file = files.has(candidate) ? candidate : "other";
+                typeof filename === "string" && filename.length > 0 && filename.length <= 2048
+                  ? relative(root, resolve(root, filename))
+                  : undefined;
+              const outside =
+                candidate !== undefined &&
+                (isAbsolute(candidate) || candidate === ".." || candidate.startsWith(".." + sep));
+              const normalized = candidate?.split(sep).join("/");
+              const file = normalized !== undefined && files.has(normalized) ? normalized : "other";
+              const location =
+                filename === undefined || filename === null || filename === ""
+                  ? "missing"
+                  : candidate === undefined
+                    ? "invalid"
+                    : outside
+                      ? "outside"
+                      : file === "other"
+                        ? "in-root-unlisted"
+                        : "allowlisted";
               const span = ownDiagnosticField(item, "span");
               const start = ownDiagnosticField(span, "start");
               const end = ownDiagnosticField(span, "end");
@@ -88,6 +143,7 @@ const prepared = await prepareBuild(root).catch(
               diagnostics.push({
                 index,
                 file,
+                location,
                 code: safeCode,
                 severity:
                   severity === "error" || severity === "warning" || severity === "info"
