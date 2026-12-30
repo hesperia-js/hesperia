@@ -76,6 +76,7 @@ type CssRuntimeHarness = {
     readonly after: unknown;
     readonly afterFirstDispose: unknown;
     readonly afterPeerDispose: unknown;
+    readonly probes: readonly string[];
     readonly intercepted: number;
   }>;
 
@@ -1324,7 +1325,8 @@ test("a prepared revision reactivates a retained sheet after ordinary deactivati
     unhandled: [],
   });
 
-  expect(result.intercepted).toBe(0);
+  expect(result.probes, diagnostic).toStrictEqual(["own get", "own set", "prototype set"]);
+  expect(result.intercepted, diagnostic).toBe(0);
 });
 
 test("a superseded native prepared commit cannot change the active stylesheet", async ({

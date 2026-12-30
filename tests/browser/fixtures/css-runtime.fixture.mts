@@ -90,6 +90,7 @@ interface CssRuntimeHarness {
     readonly after: unknown;
     readonly afterFirstDispose: unknown;
     readonly afterPeerDispose: unknown;
+    readonly probes: readonly string[];
     readonly intercepted: number;
   }>;
 
@@ -900,9 +901,21 @@ window.__cssRuntimeHarness = {
 
     const findLink = () =>
       document.head.querySelector<HTMLLinkElement>('link[data-hesperia-style-revision="r2"]');
-    const mediaText = Object.getOwnPropertyDescriptor(MediaList.prototype, "mediaText")!.get!;
+    const platform = Object.getOwnPropertyDescriptor(MediaList.prototype, "mediaText")!;
+    const mediaText = platform.get!;
+    const link = findLink();
+    const href = new URL("/css/red-next.css", document.baseURI).href;
 
-    // Track wrappers without keeping a superseded sheet alive or rebasing the original probe.
+    if (!link) throw new Error("The staged B link is unavailable");
+
+    const sameLink = () =>
+      findLink() === link &&
+      link.parentNode === document.head &&
+      link.ownerDocument === document &&
+      link.dataset.hesperiaStyleId === ids.red &&
+      link.href === href &&
+      link.rel === "stylesheet";
+
     const identities = new WeakMap<object, number>();
     const timeline: unknown[] = [];
     let serial = 0;
@@ -921,6 +934,7 @@ window.__cssRuntimeHarness = {
       return id;
     };
 
+    const failure = (phase: string) => new Error(`${phase}: ${JSON.stringify(timeline)}`);
     const sample = (phase: string) => {
       const current = findLink();
       const currentSheet = current?.sheet;
@@ -935,6 +949,8 @@ window.__cssRuntimeHarness = {
         reflected: current?.media ?? null,
         liveMedia: currentList ? Reflect.apply(mediaText, currentList, []) : null,
       });
+
+      if (!sameLink()) throw failure(phase);
     };
 
     sample("staged");
@@ -942,13 +958,14 @@ window.__cssRuntimeHarness = {
     sample("activated");
     toB.release();
 
-    const link = findLink();
-    const sheet = link?.sheet;
-    const list = sheet?.media;
-
-    if (!link || !sheet || !list) throw new Error("The fresh B sheet is unavailable");
+    const fresh = link.sheet;
 
     sample("fresh");
+
+    if (!fresh || fresh.ownerNode !== link || fresh.href !== href || link.media !== "all")
+      throw failure("Invalid fresh activation");
+
+    const freshList = fresh.media;
 
     const peerRuntime = createInternalStyleRuntime(nextRevisionPlan);
     const Peer = defineComponent((owner) => {
@@ -978,46 +995,104 @@ window.__cssRuntimeHarness = {
       document.head,
     );
 
+    // The fresh link write can replace its sheet. Pin the live CSSOM pair before the first
+    // ordinary write and require that exact receiver through commit and peer ownership.
+    const activeColor = getComputedStyle(firstNode).color;
+
     sample("before-ordinary-off");
+
+    const sheet = link.sheet;
+
+    if (!sheet) throw failure("Missing active B sheet");
+
+    const list = sheet.media;
+    const sameSheet = () =>
+      link.sheet === sheet && sheet.ownerNode === link && sheet.media === list;
+    const retained = (phase: string, media: "all" | "not all") => {
+      sample(phase);
+
+      if (!sameSheet() || link.media !== "all" || Reflect.apply(mediaText, list, []) !== media)
+        throw failure(phase);
+    };
+
+    if (
+      !sameSheet() ||
+      sheet.href !== href ||
+      fresh.media !== freshList ||
+      (fresh !== sheet && (fresh.ownerNode !== null || freshList === list)) ||
+      link.media !== "all" ||
+      Reflect.apply(mediaText, list, []) !== "all" ||
+      !firstNode.isConnected ||
+      activeColor !== "rgb(0, 180, 0)"
+    )
+      throw failure(`Invalid active B sheet ${activeColor}`);
+
     alternate.activate(first);
-    sample("ordinary-off");
+    retained("ordinary-off", "not all");
 
     const toA = await runtime.prepareRevision(plan(), document.head);
     const backToA = toA.prepareCommit();
 
     if (!backToA.ready) throw backToA.fault;
 
-    sample("return-ready");
+    retained("return-ready", "not all");
     backToA.commit();
-    sample("returned");
+    retained("returned", "not all");
     toA.release();
 
     const direct = await runtime.preloadEntry(ids.redEntry, document.head);
 
     direct.activate(first);
-    sample("direct");
+    retained("direct", "not all");
     alternate.release();
 
     const again = await runtime.prepareRevision(nextRevisionPlan, document.head);
 
-    sample("retained");
+    retained("retained", "not all");
 
-    let intercepted = 0;
-    const shadow = () => {
-      intercepted++;
-
-      throw new Error("Instance mediaText must not be dispatched");
+    const own = Object.getOwnPropertyDescriptor(list, "mediaText");
+    const restoreInstance = () => {
+      if (own) Object.defineProperty(list, "mediaText", own);
+      else if (!Reflect.deleteProperty(list, "mediaText")) throw failure("Restore mediaText");
     };
 
-    Object.defineProperty(list, "mediaText", { configurable: true, get: shadow, set: shadow });
+    const readTrap = new Error("own get");
+    const writeTrap = new Error("own set");
+    const lateTrap = new Error("prototype set");
+    const probes: string[] = [];
+    let checking: Error | undefined;
+    let intercepted = 0;
+
+    const shadow = (sentinel: Error) =>
+      function (this: MediaList) {
+        if (checking !== sentinel || this !== list) intercepted++;
+
+        throw sentinel;
+      };
+    const prove = (sentinel: Error, dispatch: () => unknown) => {
+      checking = sentinel;
+
+      try {
+        dispatch();
+      } catch (error) {
+        if (error !== sentinel) throw error;
+
+        probes.push(sentinel.message);
+        return;
+      } finally {
+        checking = undefined;
+      }
+
+      throw failure(`Unreachable ${sentinel.message} accessor`);
+    };
 
     const read = () => ({
-      sameLink: document.head.querySelector('link[data-hesperia-style-revision="r2"]') === link,
-      sameSheet: link.sheet === sheet && sheet.ownerNode === link && sheet.media === list,
-      originalSheet: identity(sheet),
-      originalOwner: identity(sheet.ownerNode),
-      originalList: identity(list),
-      originalSheetList: identity(sheet.media),
+      sameLink: sameLink(),
+      sameSheet: sameSheet(),
+      originalSheet: identity(fresh),
+      originalOwner: identity(fresh.ownerNode),
+      originalList: identity(freshList),
+      originalSheetList: identity(fresh.media),
       linkMedia: link.media,
       sheetMedia: Reflect.apply(mediaText, list, []) as string,
       firstColor: firstNode.isConnected ? getComputedStyle(firstNode).color : null,
@@ -1025,28 +1100,56 @@ window.__cssRuntimeHarness = {
     });
 
     try {
+      Object.defineProperty(list, "mediaText", {
+        configurable: true,
+        get: shadow(readTrap),
+        set: shadow(writeTrap),
+      });
+      prove(readTrap, () => list.mediaText);
+      prove(writeTrap, () => Reflect.set(list, "mediaText", "not all"));
+
       const prepared = again.prepareCommit();
 
       if (!prepared.ready) throw prepared.fault;
 
-      sample("prepared");
+      retained("prepared", "not all");
 
       const before = read();
 
-      sample("observed");
+      retained("observed", "not all");
 
-      prepared.commit();
+      // Starting lookup on the prototype bypasses the own shadow with the same live receiver.
+      const origin = MediaList.prototype;
+      const saved = Object.getOwnPropertyDescriptor(origin, "mediaText");
 
-      sample("committed");
+      if (
+        Object.getPrototypeOf(list) !== origin ||
+        !saved?.configurable ||
+        saved.get !== mediaText ||
+        !saved.set ||
+        saved.set !== platform.set
+      )
+        throw failure("Unexpected mediaText descriptor");
+
+      try {
+        Object.defineProperty(origin, "mediaText", { ...saved, set: shadow(lateTrap) });
+        prove(lateTrap, () => Reflect.set(origin, "mediaText", "not all", list));
+        prepared.commit();
+      } finally {
+        Object.defineProperty(origin, "mediaText", saved);
+      }
+
+      retained("committed", "all");
 
       const after = read();
 
       peer.resume();
+      retained("resumed", "all");
       harness.dispose("retained-first");
 
       const afterFirstDispose = read();
 
-      sample("peer-only");
+      retained("peer-only", "all");
 
       peerApplication.dispose();
       peerLease.release();
@@ -1065,10 +1168,12 @@ window.__cssRuntimeHarness = {
           faults: harness.snapshot().faults,
           unhandled: harness.snapshot().unhandled,
         },
+        probes,
         intercepted,
       };
     } finally {
-      Reflect.deleteProperty(list, "mediaText");
+      restoreInstance();
+
       again.release();
       direct.release();
       peerLease.release();
