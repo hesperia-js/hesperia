@@ -2760,9 +2760,22 @@ function comparePairedInputs(
   }
 }
 
+type WorkerdCapturePhase =
+  | "capture-browser-entered"
+  | "capture-browser-returned"
+  | "capture-native-entered"
+  | "capture-native-returned"
+  | "capture-declarations-entered"
+  | "capture-declarations-returned"
+  | "capture-declarations-skipped"
+  | "capture-finalize-entered"
+  | "capture-finalize-returned"
+  | "capture-validation-returned";
+
 /** @internal Prove only the exact supplied ordered checked scope on the two retained Projects. */
 export async function captureWorkerdBindingScope(
   input: NativeModuleBindingReadInput,
+  reportPhase: ((phase: WorkerdCapturePhase) => void) | undefined = undefined,
 ): Promise<WorkerdBindingCaptureResult> {
   const refuse = (issues: readonly BindingReadIssue[]): WorkerdBindingCaptureResult =>
     Object.freeze({ kind: "unproved", issues: Object.freeze(deduplicateBindingIssues(issues)) });
@@ -2777,7 +2790,11 @@ export async function captureWorkerdBindingScope(
       typed,
       issues,
       observation,
-    } = await observePairedBindings({ browserSession, nativeSession, browserRoots }, true);
+    } = await observePairedBindings(
+      { browserSession, nativeSession, browserRoots },
+      true,
+      reportPhase,
+    );
     const left = browser.liveTyping?.environment;
     const right = native.liveTyping?.environment;
     if (
@@ -3426,11 +3443,20 @@ function observePairedBindings(
 function observePairedBindings(
   input: NativeModuleBindingReadInput,
   forIssuance: true,
+  reportPhase?: (phase: WorkerdCapturePhase) => void,
 ): Promise<PairedBindingObservation>;
 async function observePairedBindings(
   input: NativeModuleBindingReadInput,
   forIssuance: boolean,
+  reportPhase?: (phase: WorkerdCapturePhase) => void,
 ): Promise<NativeModuleBindingReadResult | PairedBindingObservation> {
+  const report = (phase: WorkerdCapturePhase): void => {
+    try {
+      reportPhase?.(phase);
+    } catch {
+      // Observation must not alter capture or its failures.
+    }
+  };
   const issues: BindingReadIssue[] = [];
   const capturedRoots = captureCheckingModules(input.browserRoots);
 
@@ -3473,18 +3499,27 @@ async function observePairedBindings(
     contexts,
     issues,
   );
+  if (forIssuance) report("capture-browser-entered");
   const browserCapture = await captureBindingTarget(browser, rootFacts, contexts, issues);
+  if (forIssuance) report("capture-browser-returned");
+  if (forIssuance) report("capture-native-entered");
   const nativeCapture = await captureBindingTarget(native, rootFacts, contexts, issues);
+  if (forIssuance) report("capture-native-returned");
 
   const initialBrowserEnvironment = forIssuance ? browser.liveTyping?.environment : undefined;
   const initialNativeEnvironment = forIssuance ? native.liveTyping?.environment : undefined;
   const initialBrowserProgram = forIssuance ? browser.project?.program : undefined;
   const initialNativeProgram = forIssuance ? native.project?.program : undefined;
-  const typed =
-    forIssuance && issues.length === 0
-      ? await capturePairedDeclarationInputs(contexts, issues)
-      : undefined;
+  const captureDeclarations = forIssuance && issues.length === 0;
+  if (forIssuance)
+    report(captureDeclarations ? "capture-declarations-entered" : "capture-declarations-skipped");
+  const typed = captureDeclarations
+    ? await capturePairedDeclarationInputs(contexts, issues)
+    : undefined;
+  if (captureDeclarations) report("capture-declarations-returned");
+  if (forIssuance) report("capture-finalize-entered");
   await finalizeCheckingSessionTypingInputCapturePair(input.browserSession, input.nativeSession);
+  if (forIssuance) report("capture-finalize-returned");
 
   refreshBindingSessionContext(browser, issues);
 
@@ -3525,6 +3560,7 @@ async function observePairedBindings(
   }
   finishBindingSessionContext(browser, issues);
   finishBindingSessionContext(native, issues);
+  if (forIssuance) report("capture-validation-returned");
   browserCapture.liveTyping = liveTypingView(browser);
   nativeCapture.liveTyping = liveTypingView(native);
 

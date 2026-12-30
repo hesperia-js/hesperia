@@ -1821,6 +1821,8 @@ function readInstalledWorkerdPreparePhasePrefix(
   let cleanupState = 0;
   let browserOpened = false;
   let bindingBranchObserved = false;
+  let capturePhases: string[] | undefined;
+  let captureIndex = 0;
   const namespace = "HESPERIA_WORKERD_";
   const record =
     /^HESPERIA_WORKERD_(BUILD|PREPARE)_R40_V1 (local-workerd-json )?([a-z-]+) ([1-9][0-9]{0,9}) (0|[1-9][0-9]{0,11})\r?$/u;
@@ -1868,6 +1870,33 @@ function readInstalledWorkerdPreparePhasePrefix(
       ) {
         phase = match[3];
         bindingBranchObserved = true;
+
+        if (phase === "binding-capture") {
+          capturePhases = [
+            "capture-browser-entered",
+            "capture-browser-returned",
+            "capture-native-entered",
+            "capture-native-returned",
+          ];
+        }
+      } else if (
+        cleanupState === 0 &&
+        configuredIndex === 7 &&
+        capturePhases !== undefined &&
+        match[3] !== "binding-returned"
+      ) {
+        if (captureIndex === 4) {
+          capturePhases.push(
+            ...(match[3] === "capture-declarations-skipped"
+              ? ["capture-declarations-skipped"]
+              : ["capture-declarations-entered", "capture-declarations-returned"]),
+            "capture-finalize-entered",
+            "capture-finalize-returned",
+            "capture-validation-returned",
+          );
+        }
+
+        phase = capturePhases[captureIndex++];
       } else if (
         cleanupState === 2 &&
         (configuredIndex === configuredPhases.length ||
@@ -1910,7 +1939,27 @@ test("Workerd prepare observations preserve optional sessions and disposal attem
   ];
   const browser = ["browser-entered", "browser-returned"];
   const native = ["native-entered", "native-returned"];
-  const binding = ["binding-entered", "binding-capture", "binding-returned"];
+  const capture = [
+    "capture-browser-entered",
+    "capture-browser-returned",
+    "capture-native-entered",
+    "capture-native-returned",
+  ];
+  const finalized = [
+    "capture-finalize-entered",
+    "capture-finalize-returned",
+    "capture-validation-returned",
+  ];
+  const captureBranches = [
+    [...capture, "capture-declarations-entered", "capture-declarations-returned", ...finalized],
+    [...capture, "capture-declarations-skipped", ...finalized],
+  ];
+  const binding = [
+    "binding-entered",
+    "binding-capture",
+    ...captureBranches[0]!,
+    "binding-returned",
+  ];
   const cleanup = ["cleanup-entered", "cleanup-attempts-settled"];
   const read = (phases: string[]) =>
     readInstalledWorkerdPreparePhasePrefix(
@@ -1946,12 +1995,58 @@ test("Workerd prepare observations preserve optional sessions and disposal attem
   for (const branch of ["binding-capture", "binding-fallback"]) {
     const selected = [...prefix, ...browser, ...native, "binding-entered", branch];
 
-    const completed = [...selected, "binding-returned", ...cleanup, "final-configured-returned"];
+    for (const steps of branch === "binding-capture" ? captureBranches : [[]]) {
+      const completed = [
+        ...selected,
+        ...steps,
+        "binding-returned",
+        ...cleanup,
+        "final-configured-returned",
+      ];
 
-    expect(read(completed)?.map(({ phase }) => phase)).toEqual(completed);
+      expect(read(completed)?.map(({ phase }) => phase)).toEqual(completed);
+
+      for (let index = 0; index < steps.length; index += 1) {
+        const partial = [...selected, ...steps.slice(0, index)];
+
+        expect(read(partial)?.map(({ phase }) => phase)).toEqual(partial);
+        expect(read([...partial, ...cleanup])?.map(({ phase }) => phase)).toEqual([
+          ...partial,
+          ...cleanup,
+        ]);
+        const returned = [...partial, "binding-returned"];
+
+        expect(read(returned)?.map(({ phase }) => phase)).toEqual(returned);
+      }
+    }
+
     expect(read([...selected, branch])).toBeUndefined();
     expect(read([...prefix, ...browser, ...native, branch])).toBeUndefined();
   }
+
+  const captureSelected = [...prefix, ...browser, ...native, "binding-entered", "binding-capture"];
+  const fallbackSelected = [
+    ...prefix,
+    ...browser,
+    ...native,
+    "binding-entered",
+    "binding-fallback",
+  ];
+
+  expect(read([...fallbackSelected, capture[0]!])).toBeUndefined();
+  expect(read([...captureSelected, capture[1]!])).toBeUndefined();
+  expect(read([...captureSelected, ...capture, "capture-declarations-returned"])).toBeUndefined();
+  expect(
+    read([
+      ...captureSelected,
+      ...capture,
+      "capture-declarations-skipped",
+      "capture-declarations-entered",
+    ]),
+  ).toBeUndefined();
+  expect(
+    read([...captureSelected, ...captureBranches[0]!, "capture-validation-returned"]),
+  ).toBeUndefined();
 
   const pending = [...prefix, ...browser, ...native, "binding-entered"];
   const pendingText = [

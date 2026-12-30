@@ -7868,6 +7868,16 @@ function reportInstalledWorkerdPreparePhase(
     | "binding-capture"
     | "binding-fallback"
     | "binding-returned"
+    | "capture-browser-entered"
+    | "capture-browser-returned"
+    | "capture-native-entered"
+    | "capture-native-returned"
+    | "capture-declarations-entered"
+    | "capture-declarations-returned"
+    | "capture-declarations-skipped"
+    | "capture-finalize-entered"
+    | "capture-finalize-returned"
+    | "capture-validation-returned"
     | "cleanup-entered"
     | "cleanup-attempts-settled",
 ): void {
@@ -29049,7 +29059,7 @@ async function configuredCompilation(
       filesystem?.reportPreparePhase?.("binding-entered");
       filesystem?.reportPreparePhase?.(ordinaryRequest ? "binding-capture" : "binding-fallback");
       const bindingRead = ordinaryRequest
-        ? await captureWorkerdBindingScope(bindingInput)
+        ? await captureWorkerdBindingScope(bindingInput, filesystem?.reportPreparePhase)
         : await readBrowserNativeModuleBindings(bindingInput);
       filesystem?.reportPreparePhase?.("binding-returned");
       const mapCheckingDiagnostics = (
