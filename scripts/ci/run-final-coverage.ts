@@ -800,7 +800,11 @@ function expectedRunDirectory(root: string, runId: string, outputDirectory: unkn
 export function ordinaryCoverageProgress(
   selectedPaths: readonly string[],
   writeRecord: (record: Uint8Array) => number = (record) => writeSync(2, record),
-): (stream: ReadableStream<Uint8Array<ArrayBuffer>>) => ReadableStream<Uint8Array<ArrayBuffer>> {
+  supervisorExit?: Promise<number>,
+): (
+  stream: ReadableStream<Uint8Array<ArrayBuffer>>,
+  channel?: "stdout" | "stderr",
+) => ReadableStream<Uint8Array<ArrayBuffer>> {
   const selected = new Set(selectedPaths);
   const ansiSgr = new RegExp(String.raw`\x1b\[[0-9;]*m`, "gu");
   const creatorReceiptRefusal =
@@ -855,6 +859,20 @@ export function ordinaryCoverageProgress(
   const routingPhases: readonly string[] = [
     "setup-start",
     "build-start",
+    "wrapper-ready",
+    "prepare-enter",
+    "guard-1-start",
+    "guard-1-mapped",
+    "guard-1-return",
+    "guard-2-start",
+    "guard-2-mapped",
+    "guard-2-return",
+    "main-start",
+    "main-mapped",
+    "main-return",
+    "prepare-return",
+    "wrapper-verified",
+    "build-refused",
     "build-verified",
     "build-written",
     "preview-start",
@@ -928,7 +946,54 @@ export function ordinaryCoverageProgress(
   let remaining = 512;
   let creatorRefusalReported = false;
 
-  return (stream) => {
+  function emit(record: Buffer): void {
+    if (remaining === 0) return;
+
+    remaining--;
+
+    try {
+      if (writeRecord(record) !== record.length) remaining = 0;
+    } catch {
+      // A closed log sink must not affect the original child or its result.
+      remaining = 0;
+    }
+  }
+
+  // This child is the coverage owner launcher. Its exit and either pipe's EOF
+  // are independent observations, none of which proves that Bun test exited.
+  let supervisor: "pending" | "zero" | "nonzero" | "rejected" = "pending";
+  const eof = { stdout: false, stderr: false };
+  let snapshot: (() => void) | undefined;
+  let sampled = false;
+
+  function linuxMemoryFullAvg10(): number | undefined {
+    if (process.platform !== "linux") return;
+
+    try {
+      // Host-wide pressure stall percentage. No process identity is inferred.
+      const pressure = readFileSync("/proc/pressure/memory", "utf8");
+      const full = /^full avg10=(\d{1,3}\.\d{2}) /mu.exec(pressure);
+
+      if (full && Number(full[1]) <= 100) return Number(full[1]);
+    } catch {
+      // PSI is optional.
+    }
+  }
+
+  if (supervisorExit && selected.has(routingTestPath)) {
+    void supervisorExit.then(
+      (code) => {
+        supervisor = code === 0 ? "zero" : "nonzero";
+        snapshot?.();
+      },
+      () => {
+        supervisor = "rejected";
+        snapshot?.();
+      },
+    );
+  }
+
+  return (stream, channel) => {
     const buffer = Buffer.alloc(1024);
     let size = 0;
     let tooLong = false;
@@ -957,8 +1022,6 @@ export function ordinaryCoverageProgress(
     ): void {
       if (remaining === 0 || file === undefined) return;
 
-      remaining--;
-
       const record = Buffer.from(
         JSON.stringify({
           ordinaryCoverageProgress: phase,
@@ -981,11 +1044,68 @@ export function ordinaryCoverageProgress(
           .replaceAll("::", "\\u003a\\u003a") + "\n",
       );
 
+      emit(record);
+    }
+
+    let timer: ReturnType<typeof setInterval> | undefined;
+
+    function stopSampling(): void {
+      if (timer === undefined) return;
+
+      snapshot = undefined;
+
+      clearInterval(timer);
+
+      timer = undefined;
+    }
+
+    function startSampling(): void {
+      if (!supervisorExit || sampled || remaining === 0) return;
+
+      sampled = true;
+
+      const start = performance.now();
+      let ticks = 0;
+
+      function sample(): void {
+        try {
+          if (remaining === 0 || routingPhaseIndex === undefined || observed !== 0) return;
+
+          const elapsedMs = Math.floor(performance.now() - start);
+          const pressure = linuxMemoryFullAvg10();
+
+          const record = {
+            ordinaryCoverageProgress: "routing-sample",
+            file: routingTestPath,
+            routingPhase: routingPhases[routingPhaseIndex],
+            elapsedMs,
+            supervisor,
+            stdoutEof: eof.stdout,
+            stderrEof: eof.stderr,
+            linuxMemoryFullAvg10: pressure,
+          };
+
+          emit(Buffer.from(JSON.stringify(record) + "\n"));
+        } catch {
+          // Observation must not affect settlement.
+        }
+      }
+
       try {
-        if (writeRecord(record) !== record.length) remaining = 0;
+        timer = setInterval(() => {
+          sample();
+
+          ticks++;
+
+          // Leave only the three one-shot exit/EOF observations after the last tick.
+          if (ticks === 4 || remaining === 0) clearInterval(timer);
+        }, 30_000);
+
+        timer.unref();
+
+        snapshot = sample;
       } catch {
-        // A closed log sink must not affect the original child or its result.
-        remaining = 0;
+        stopSampling();
       }
     }
 
@@ -994,6 +1114,8 @@ export function ordinaryCoverageProgress(
       const path = group?.[2]?.replaceAll("\\", "/");
 
       if (group && path !== undefined) {
+        stopSampling();
+
         file = selected.has(path) ? path : undefined;
         groupEnd = group[1] === "::group::" ? "::endgroup::" : "##[endgroup]";
         last = undefined;
@@ -1008,6 +1130,7 @@ export function ordinaryCoverageProgress(
       }
 
       if (line === groupEnd) {
+        stopSampling();
         report("file-end");
         frameGroup = false;
         routingPhaseIndex = undefined;
@@ -1022,11 +1145,24 @@ export function ordinaryCoverageProgress(
 
       if (routingPhaseIndex !== undefined && observed === 0 && line.startsWith(routingMarker)) {
         const next = routingPhases.indexOf(line.slice(routingMarker.length));
+        const start = routingPhases.indexOf("build-start");
+        const innerBuild = next > start && next < routingPhases.indexOf("build-verified");
 
-        if (next > routingPhaseIndex && (next === 0 || routingPhaseIndex >= 0)) {
+        if (
+          next > routingPhaseIndex &&
+          (next === 0 || routingPhaseIndex >= 0) &&
+          (!innerBuild || routingPhaseIndex >= start) &&
+          (routingPhases[routingPhaseIndex] !== "build-refused" ||
+            next >= routingPhases.indexOf("cleanup-start"))
+        ) {
+          const phase = routingPhases[next]!;
+
           routingPhaseIndex = next;
 
-          report("routing-phase", routingPhases[next]!);
+          report("routing-phase", phase);
+
+          if (phase === "build-start") startSampling();
+          else if (next >= routingPhases.indexOf("build-refused")) stopSampling();
         }
 
         return;
@@ -1090,6 +1226,7 @@ export function ordinaryCoverageProgress(
         if (title !== expected) support = undefined;
       }
 
+      stopSampling();
       observed++;
       last = displayed.slice(0, 256);
 
@@ -1101,6 +1238,13 @@ export function ordinaryCoverageProgress(
 
     return stream.pipeThrough(
       new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({
+        flush() {
+          if (!channel || eof[channel]) return;
+
+          eof[channel] = true;
+          snapshot?.();
+        },
+
         transform(chunk, controller) {
           controller.enqueue(chunk);
 
@@ -1119,6 +1263,7 @@ export function ordinaryCoverageProgress(
               size += end - from;
             } else if (!tooLong) {
               tooLong = true;
+              stopSampling();
               routingPhaseIndex = undefined;
 
               if (frameGroup) {
@@ -1184,12 +1329,12 @@ async function runFamily(options: {
   );
   const progress =
     options.family === "bun-tests-ordinary" && process.env.GITHUB_ACTIONS === "true"
-      ? ordinaryCoverageProgress(options.arguments)
+      ? ordinaryCoverageProgress(options.arguments, undefined, child.exited)
       : undefined;
   const [status, stdout, stderr] = await Promise.all([
     child.exited,
-    new Response(progress ? progress(child.stdout) : child.stdout).text(),
-    new Response(progress ? progress(child.stderr) : child.stderr).text(),
+    new Response(progress ? progress(child.stdout, "stdout") : child.stdout).text(),
+    new Response(progress ? progress(child.stderr, "stderr") : child.stderr).text(),
   ]);
 
   if (stdout) process.stderr.write(stdout);

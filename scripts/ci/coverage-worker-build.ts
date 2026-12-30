@@ -53,6 +53,21 @@ export interface WorkerCoverageBuildSubstitution {
   readonly compiledPath?: string;
 }
 
+/** Fixed observations for the ordinary routing fixture's two guards and browser entry. */
+export type RoutingBuildPhase =
+  | "wrapper-ready"
+  | "prepare-enter"
+  | "guard-1-start"
+  | "guard-1-mapped"
+  | "guard-1-return"
+  | "guard-2-start"
+  | "guard-2-mapped"
+  | "guard-2-return"
+  | "main-start"
+  | "main-mapped"
+  | "main-return"
+  | "prepare-return";
+
 export interface WorkerCoverageBuildRecord {
   readonly kind: "fixture" | "project" | "route-guard";
   readonly entrypoints: readonly string[];
@@ -1510,6 +1525,8 @@ export async function withCoverageWorkerBuild<T>(options: {
   readonly packageNames: readonly string[];
   readonly outputs: readonly WorkerCoverageOutput[];
   readonly build: () => Promise<T>;
+  /** Receive fixed routing observations without affecting bundle admission or error handling. */
+  readonly onRoutingPhase?: (phase: RoutingBuildPhase) => void;
 }): Promise<{ readonly result: T; readonly builds: readonly WorkerCoverageBuildRecord[] }> {
   const repoRoot = resolve(options.repoPath);
   const buildDirectory = resolve(options.buildDirectory);
@@ -1598,6 +1615,15 @@ export async function withCoverageWorkerBuild<T>(options: {
   const scopedBuilds: WorkerCoverageBuildRecord[] = [];
   const originalBuild = Bun.build;
   let wrappedBuild!: typeof Bun.build;
+  let guards = 0;
+
+  function observe(phase: RoutingBuildPhase): void {
+    try {
+      options.onRoutingPhase?.(phase);
+    } catch {
+      // Preserve the caller's operation and the original restoration outcome.
+    }
+  }
 
   wrappedBuild = ((buildOptions: Parameters<typeof Bun.build>[0]) => {
     if (
@@ -1640,24 +1666,43 @@ export async function withCoverageWorkerBuild<T>(options: {
     }
 
     const kind = isProjectBuild ? "project" : "route-guard";
+    const guard = isRouteGuardBuild ? ++guards : 0;
     const scopedSubstitutions: WorkerCoverageBuildSubstitution[] = [];
     const plugin: Bun.BunPlugin = {
       name: "hesperia-coverage-worker-build-map",
 
       setup(build) {
-        const onLoad = ({ path }: { path: string }) =>
-          loadInstrumentedOutput(path, scopedSubstitutions);
+        const onLoad = ({ path }: { path: string }) => {
+          const output = loadInstrumentedOutput(path, scopedSubstitutions);
+
+          if (scopedSubstitutions.length === 1) {
+            if (isProjectBuild) observe("main-mapped");
+            else if (guard === 1) observe("guard-1-mapped");
+            else if (guard === 2) observe("guard-2-mapped");
+          }
+
+          return output;
+        };
 
         build.onLoad({ filter: packageDistFilter }, onLoad);
 
         build.onLoad({ filter: packageDistFilter, namespace: "hesperia-resolved" }, onLoad);
       },
     };
+
+    if (isProjectBuild) observe("main-start");
+    else if (guard === 1) observe("guard-1-start");
+    else if (guard === 2) observe("guard-2-start");
+
     const promise = Reflect.apply(originalBuild, Bun, [
       { ...buildOptions, plugins: [plugin, ...(buildOptions.plugins ?? [])] },
     ]) as ReturnType<typeof Bun.build>;
 
     return promise.then((result) => {
+      if (isProjectBuild) observe("main-return");
+      else if (guard === 1) observe("guard-1-return");
+      else if (guard === 2) observe("guard-2-return");
+
       scopedBuilds.push({
         kind,
         entrypoints: [...entrypoints],
@@ -1679,7 +1724,12 @@ export async function withCoverageWorkerBuild<T>(options: {
   let restorationError: unknown;
 
   try {
+    observe("wrapper-ready");
+
     result = await options.build();
+
+    observe("prepare-return");
+
     const projectBuildCount = scopedBuilds.filter((build) => build.kind === "project").length;
 
     if (projectBuildCount !== 1) {
