@@ -1,4 +1,24 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
+
+interface TextContentSnapshot {
+  text: string | null;
+  count: number;
+  type: number | null;
+  attribute: string | null;
+}
+
+interface AuthoredTitleSnapshot {
+  replacedShell: boolean;
+  installedHead: boolean;
+  installedBody: boolean;
+  authoredTitle: boolean;
+  authoredText: boolean;
+  titleCount: number;
+  childCount: number;
+  text: string;
+  contents: string;
+  browserTitle: string;
+}
 
 declare global {
   interface Window {
@@ -6,6 +26,15 @@ declare global {
       events(): string[];
 
       optionEvents(): string[];
+
+      probeTextContent(): Promise<{ runtime: TextContentSnapshot; direct: TextContentSnapshot }[]>;
+
+      probeAuthoredTitle(conflict: boolean): Promise<{
+        installed: AuthoredTitleSnapshot;
+        reports: AuthoredTitleSnapshot[];
+        settled: AuthoredTitleSnapshot;
+        faults: (string | undefined)[];
+      }>;
 
       firstFault():
         | {
@@ -41,6 +70,55 @@ declare global {
       sameRestoredNode(): boolean;
     };
   }
+}
+
+test("an initial sibling title conflict leaves the authored browser title in place", async ({
+  page,
+}) => {
+  await checkAuthoredTitle(page, true);
+});
+
+test("replacing the document shell preserves a literal title without metadata", async ({
+  page,
+}) => {
+  await checkAuthoredTitle(page, false);
+});
+
+async function checkAuthoredTitle(page: Page, conflict: boolean) {
+  const errors: string[] = [];
+
+  page.on("pageerror", (error) => errors.push(error.message));
+
+  await page.goto("/native");
+  await expect(page.locator("html")).toHaveAttribute("data-ready", "true");
+  await expect(page).toHaveTitle("Native binding fixture");
+
+  const result = await page.evaluate(
+    (value) => window.nativeFixture.probeAuthoredTitle(value),
+    conflict,
+  );
+  const baseline = "literal title baseline";
+  const authored = {
+    replacedShell: true,
+    installedHead: true,
+    installedBody: true,
+    authoredTitle: true,
+    authoredText: true,
+    titleCount: 1,
+    childCount: 1,
+    text: baseline,
+    contents: baseline,
+    browserTitle: baseline,
+  };
+
+  expect(result).toStrictEqual({
+    installed: authored,
+    reports: conflict ? [authored] : [],
+    settled: authored,
+    faults: conflict ? ["metadata-conflict"] : [],
+  });
+  expect(await page.evaluate(() => window.nativeFixture.firstFault())).toBeUndefined();
+  expect(errors).toStrictEqual([]);
 }
 
 test("compiled browser constructors read native form state and release an abortable listener", async ({
@@ -141,6 +219,16 @@ test("compiled typed native bindings, namespaces, scalar attributes and events a
   await page.locator("#native-text-content-clear").click();
 
   await expect(nativeText).toBeEmpty();
+
+  const snapshots = await page.evaluate(() => window.nativeFixture.probeTextContent());
+
+  expect(snapshots.map((pair) => pair.direct)).toStrictEqual([
+    { text: "false", count: 1, type: 3, attribute: null },
+    { text: "0", count: 1, type: 3, attribute: null },
+    { text: "", count: 0, type: null, attribute: null },
+  ]);
+
+  for (const pair of snapshots) expect(pair.runtime).toStrictEqual(pair.direct);
 
   const standards = await page.locator("#standards-content").elementHandle();
   const row = await page.locator("#standards-row-a").elementHandle();

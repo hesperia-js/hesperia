@@ -1,9 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
 import {
   captureReactiveConstruction,
+  computed,
   createGraph,
   createQuery,
+  createStore,
   defineContract,
+  preparePassiveTransferClaim,
+  prepareRequiredTransferAdoption,
   prepareRequiredTransferCapture,
   signal,
   type RequiredTransferCodec,
@@ -2079,8 +2083,12 @@ test("server session retirement joins actual required-transfer capture cleanup t
     const construction = captureReactiveConstruction(source);
     let actualOwner: Owner | undefined;
     let nativePlan: ReturnType<typeof prepareRequiredTransferCapture> | undefined;
+    let originalRetired: Promise<void> | undefined;
     let wrappedPlan: ReturnType<typeof prepareRequiredTransferCapture> | undefined;
+    const ownerCleanup = Promise.withResolvers<void>();
+    let cleanupCalls = 0;
     let notificationsDeliver: (() => void) | undefined;
+    let captureFinished = false;
     let ownerRetirement: Promise<void> | undefined;
     let ownerRetirementObservation: Promise<RetirementOutcome> | undefined;
     let ownerRetirementOutcome: RetirementOutcome | undefined;
@@ -2153,6 +2161,7 @@ test("server session retirement joins actual required-transfer capture cleanup t
           });
 
           nativePlan = plan;
+          originalRetired = plan.retired;
 
           return plan;
         });
@@ -2190,17 +2199,19 @@ test("server session retirement joins actual required-transfer capture cleanup t
       } else {
         expect(preparationFailure).toBe(noThrow);
 
-        if (!nativePlan || !wrappedPlan)
+        if (!nativePlan || !wrappedPlan || !originalRetired)
           throw new Error("The native preparation did not return its actual plan");
 
         expect(wrappedPlan).toBe(nativePlan);
-        const originalRetired = nativePlan.retired;
-
         expect(wrappedPlan.retired).toBe(originalRetired);
 
         planRetirementObservation = observeRetirementOutcome(originalRetired, (outcome) => {
           planRetirementOutcome = outcome;
         });
+
+        // Capture owns address reads until seal or discard, but has no pending retirement work.
+        await Promise.resolve();
+        expect(planRetirementOutcome).toStrictEqual({ kind: "fulfilled" });
 
         if (scenario.kind === "publish") {
           if (componentOwner.signal.aborted)
@@ -2214,6 +2225,11 @@ test("server session retirement joins actual required-transfer capture cleanup t
           notificationsDeliver = commit.notifications.deliver;
         }
 
+        componentOwner.onCleanup(() => {
+          cleanupCalls++;
+
+          return ownerCleanup.promise;
+        });
         ownerRetirement = componentOwner.dispose();
         ownerRetirementObservation = observeRetirementOutcome(ownerRetirement, (outcome) => {
           ownerRetirementOutcome = outcome;
@@ -2234,12 +2250,15 @@ test("server session retirement joins actual required-transfer capture cleanup t
           "Owner retirement event-loop turn",
         );
 
-        expect(planRetirementOutcome).toBeUndefined();
+        expect(cleanupCalls).toBe(1);
         expect(ownerRetirementOutcome).toBeUndefined();
         expect(sessionRetirementOutcome).toBeUndefined();
 
         if (scenario.kind === "publish") notificationsDeliver!();
         else nativePlan.discard();
+
+        captureFinished = true;
+        ownerCleanup.resolve();
 
         const [planOutcome, ownerOutcome, sessionOutcome] = await Promise.all([
           withTestDeadline(
@@ -2264,7 +2283,9 @@ test("server session retirement joins actual required-transfer capture cleanup t
       primaryFailure = { error };
     }
 
-    if (nativePlan && planRetirementOutcome === undefined) {
+    ownerCleanup.resolve();
+
+    if (nativePlan && !captureFinished) {
       try {
         if (notificationsDeliver) notificationsDeliver();
         else nativePlan.discard();
@@ -2289,9 +2310,9 @@ test("server session retirement joins actual required-transfer capture cleanup t
       }
     }
 
-    if (nativePlan && !planRetirementObservation) {
+    if (originalRetired && !planRetirementObservation) {
       try {
-        planRetirementObservation = observeRetirementOutcome(nativePlan.retired, (outcome) => {
+        planRetirementObservation = observeRetirementOutcome(originalRetired, (outcome) => {
           planRetirementOutcome = outcome;
         });
       } catch (error) {
@@ -2333,6 +2354,167 @@ test("server session retirement joins actual required-transfer capture cleanup t
   };
 
   for (const scenario of scenarios) await runScenario(scenario);
+}, 20_000);
+
+test("server session retirement joins a required-transfer adoption through its Owner", async () => {
+  const lifetime = retain(acquireServerRenderSessionLifetime());
+  const session = lifetime.create("server-lifetime.required-transfer/adoption");
+  const contract = defineContract({
+    namespace: "server-lifetime.required-transfer",
+    operations: { count: createStore({ name: "count", initial: 17, snapshot: true }) },
+  });
+  const sender = createGraph({ contract });
+  const receiver = createGraph({ contract });
+  const codec: RequiredTransferCodec = {
+    encodeValue(value) {
+      if (value !== 17) throw new Error("Unexpected transfer value");
+
+      return value;
+    },
+    decodeValue(value) {
+      if (value !== 17) throw new Error("Unexpected encoded transfer value");
+
+      return value;
+    },
+    encodeFailure(reason) {
+      throw new Error("Unexpected source failure", { cause: reason });
+    },
+    decodeFailure(reason) {
+      throw new Error("Unexpected encoded failure", { cause: reason });
+    },
+  };
+  let actualOwner: Owner | undefined;
+  const definition = defineComponent((owner) => {
+    actualOwner = owner;
+
+    return "adopting";
+  });
+  const retirements: Promise<void>[] = [];
+  let discardClaim: (() => void) | undefined;
+  let nativePlan: ReturnType<typeof prepareRequiredTransferAdoption> | undefined;
+  let originalRetired: Promise<void> | undefined;
+  let sessionRetirement: Promise<void> | undefined;
+  let primaryFailure: { readonly error: unknown } | undefined;
+  const cleanupFailures: unknown[] = [];
+
+  try {
+    expect(renderServerComponent(session, definition, {})).toBe("adopting");
+    const componentOwner = actualOwner;
+
+    if (!componentOwner) throw new Error("The component did not receive its actual Owner");
+
+    const store = sender.api.count();
+    const source = computed(() => store.value.get());
+
+    expect(source.get()).toBe(17);
+    const capture = prepareRequiredTransferCapture({
+      graphs: [sender],
+      roots: [{ source, construction: captureReactiveConstruction(source) }],
+      codec,
+    });
+    const commit = capture.seal();
+
+    if (!commit) {
+      capture.discard();
+      throw new Error("The actual required capture could not be sealed");
+    }
+
+    commit.publish();
+    commit.notifications.deliver();
+    await withTestDeadline(capture.retired, "sender capture retirement");
+
+    expect(capture.image.stores).toHaveLength(1);
+    const [row] = capture.image.stores;
+    const root = capture.sources.find((entry) => entry.readable === source);
+
+    if (!row || !root) throw new Error("The capture must include the declared Store and its root");
+
+    const claim = preparePassiveTransferClaim(receiver, receiver.api.count);
+
+    discardClaim = () => claim.discard();
+    retirements.push(claim.retired);
+
+    const target = computed(() => claim.store.value.get());
+    const wrappedPlan = runCheckedSourcePlanPreparation(componentOwner, () => {
+      nativePlan = prepareRequiredTransferAdoption(capture.image, {
+        graphs: [receiver],
+        sources: [{ slot: row.slot, claim }],
+        reactive: [{ slot: root.slot, target, construction: captureReactiveConstruction(target) }],
+        mappedStateWrites: [],
+        codec,
+      });
+      originalRetired = nativePlan.retired;
+      retirements.push(originalRetired);
+
+      return nativePlan;
+    });
+
+    if (nativePlan === undefined || originalRetired === undefined)
+      throw new Error("Adoption did not record the native plan and its retirement promise");
+
+    expect(wrappedPlan).toBe(nativePlan);
+    expect(wrappedPlan.retired).toBe(originalRetired);
+    expect(wrappedPlan.retired).not.toBe(claim.retired);
+
+    const ownerRetirement = componentOwner.dispose();
+
+    sessionRetirement = lifetime.retire();
+
+    retirements.push(ownerRetirement, sessionRetirement);
+
+    expect(wrappedPlan.retired).not.toBe(ownerRetirement);
+    expect(wrappedPlan.retired).not.toBe(sessionRetirement);
+    expect(componentOwner.signal.aborted).toBe(true);
+    expect(componentOwner.state).toBe("destroyed");
+    expect(session.owner.signal.aborted).toBe(true);
+    expect(session.owner.state).toBe("destroyed");
+
+    // Only the prepared native claim can hold this Owner and session open.
+    const turn = new Promise<"pending">((resolve) => setTimeout(() => resolve("pending"), 0));
+    const first = await withTestDeadline(Promise.race([...retirements, turn]), "adoption turn");
+
+    expect(first).toBe("pending");
+  } catch (error) {
+    primaryFailure = { error };
+  } finally {
+    if (nativePlan) {
+      try {
+        nativePlan.discard();
+        discardClaim = undefined;
+      } catch (error) {
+        cleanupFailures.push(error);
+      }
+    }
+
+    try {
+      discardClaim?.();
+    } catch (error) {
+      cleanupFailures.push(error);
+    }
+
+    try {
+      if (sessionRetirement === undefined) retirements.push(lifetime.retire());
+    } catch (error) {
+      cleanupFailures.push(error);
+    }
+
+    for (const close of [
+      () => Promise.allSettled(retirements),
+      () => Promise.allSettled([receiver.retire(), sender.retire()]),
+    ]) {
+      try {
+        const results = await withTestDeadline(close(), "required adoption retirement");
+
+        for (const result of results) {
+          if (result.status === "rejected") cleanupFailures.push(result.reason);
+        }
+      } catch (error) {
+        cleanupFailures.push(error);
+      }
+    }
+  }
+
+  finishTestCleanup(primaryFailure, cleanupFailures, "Required transfer adoption");
 }, 20_000);
 
 for (const property of ["then", "constructor"] as const) {
