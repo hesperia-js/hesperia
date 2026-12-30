@@ -7,7 +7,6 @@ import {
   type State,
 } from "../../packages/hesperia/src/client.ts";
 import {
-  child,
   component,
   componentItem,
   defineComponent,
@@ -202,16 +201,20 @@ test("equal-valued sibling fields conflict and retain the prior publication", as
   const target = container();
   const snapshots: ResolvedMetadata[] = [];
   const errors: unknown[] = [];
+  let leftOwner!: Owner;
+  let rightOwner!: Owner;
   let showRight!: State<boolean>;
   let leftTitle!: State<string>;
 
   const Left = defineComponent((owner) => {
+    leftOwner = owner;
     leftTitle = createClient(owner).state("same");
     createClient(owner).metadata(() => ({ title: leftTitle() }));
 
     return element(owner, "span");
   });
   const Right = defineComponent((owner) => {
+    rightOwner = owner;
     createClient(owner).metadata({ title: "same" });
 
     return element(owner, "span");
@@ -229,7 +232,7 @@ test("equal-valued sibling fields conflict and retain the prior publication", as
 
     return element(owner, "main", {}, [
       component(owner, Left, {}, "left"),
-      child(owner, () => (showRight() ? component(owner, Right, {}, "right") : null)),
+      region(owner, "right", () => (showRight() ? componentItem(Right, {}, "right") : null)),
     ]);
   });
   const application = mount(target, App, {}, { onError: (error) => errors.push(error) });
@@ -239,9 +242,13 @@ test("equal-valued sibling fields conflict and retain the prior publication", as
 
     expect(latest(snapshots).title).toBe("same");
 
+    const originalLeft = leftOwner;
+
     showRight.set(true);
     await application.settled();
 
+    expect(leftOwner.state).toBe("mounted");
+    expect(rightOwner.state).toBe("mounted");
     expect(errors).toHaveLength(1);
     expect((errors[0] as { kind?: string }).kind).toBe("metadata-conflict");
     expect(latest(snapshots).title).toBe("same");
@@ -256,7 +263,16 @@ test("equal-valued sibling fields conflict and retain the prior publication", as
     showRight.set(false);
     await application.settled();
 
+    expect(rightOwner.state).toBe("destroyed");
+    expect(leftOwner).toBe(originalLeft);
+    expect(leftOwner.state).toBe("mounted");
     expect(latest(snapshots).title).toBe("left updated while conflicted");
+    expect(errors).toHaveLength(1);
+
+    leftTitle.set("left after recovery");
+    await application.settled();
+
+    expect(latest(snapshots).title).toBe("left after recovery");
     expect(errors).toHaveLength(1);
   } finally {
     application.dispose();
@@ -532,12 +548,53 @@ test("buffered server metadata serializes its title and ordered managed head row
   }
 });
 
-test("an initial sibling title conflict leaves the authored browser title in place", async () => {
+test("Happy DOM rejects a native root replacement before detaching the installed shell", () => {
+  const window = new Window();
+  const document = window.document as unknown as Document;
+  const previous = document.documentElement;
+  const originalHead = document.head;
+  const shell = document.createElement("html");
+  const head = document.createElement("head");
+  const title = document.createElement("title");
+  const text = document.createTextNode("literal title baseline");
+
+  windows.push(window);
+  title.appendChild(text);
+  head.appendChild(title);
+  shell.appendChild(head);
+  shell.appendChild(document.createElement("body"));
+
+  // Happy DOM inserts the new root before removing the old one.
+  expect(() => document.replaceChild(shell, previous)).toThrow(
+    "Failed to execute 'insertBefore' on 'Node': Only one element on document allowed.",
+  );
+  expect(document.documentElement).toBe(previous);
+  expect(document.head).toBe(originalHead);
+  expect(document.head.querySelector("title")).toBeNull();
+  expect(previous.isConnected).toBe(true);
+  expect(originalHead.isConnected).toBe(true);
+  expect(document.title).toBe("");
+  expect(shell.parentNode).toBeNull();
+  expect(shell.firstChild).toBe(head);
+  expect(head.firstChild).toBe(title);
+  expect(title.firstChild).toBe(text);
+  expect(text.textContent).toBe("literal title baseline");
+  expect(title.textContent).toBe("literal title baseline");
+  for (const node of [shell, head, title, text]) expect(node.isConnected).toBe(false);
+});
+
+test("an initial sibling title conflict keeps the title in an empty document", async () => {
   const window = new Window();
   const errors: unknown[] = [];
   const document = window.document as unknown as Document;
+  const baseline = "literal title baseline";
+  let head!: Element;
+  let title!: Element;
+  let text!: ChildNode | null;
 
   windows.push(window);
+
+  document.documentElement.remove();
 
   const Left = defineComponent((owner) => {
     createClient(owner).metadata({ title: "left title" });
@@ -549,25 +606,65 @@ test("an initial sibling title conflict leaves the authored browser title in pla
 
     return element(owner, "span");
   });
-  const App = defineComponent((owner) =>
-    element(owner, "html", {}, [
-      element(owner, "head", {}, [element(owner, "title", {}, ["literal title baseline"])]),
-      element(owner, "body", {}, [
-        component(owner, Left, {}, "left"),
-        component(owner, Right, {}, "right"),
-      ]),
-    ]),
+  const App = defineComponent((owner) => {
+    title = element(owner, "title", {}, [baseline]);
+    text = title.firstChild;
+    head = element(owner, "head", {}, [title]);
+
+    const children = [component(owner, Left, {}, "left"), component(owner, Right, {}, "right")];
+
+    return element(owner, "html", {}, [head, element(owner, "body", {}, children)]);
+  });
+
+  const inspect = () => ({
+    installedHead: document.head === head && head.isConnected,
+    authoredTitle: document.head?.querySelector("title") === title && title.isConnected,
+    authoredText: text?.isConnected && title.firstChild === text,
+    text: text?.textContent,
+    contents: title.textContent,
+    browserTitle: document.title,
+  });
+
+  const reports: ReturnType<typeof inspect>[] = [];
+  const application = mount(
+    document,
+    App,
+    {},
+    {
+      onError(error) {
+        errors.push(error);
+        reports.push(inspect());
+      },
+    },
   );
-  const application = mount(document, App, {}, { onError: (error) => errors.push(error) });
 
   try {
+    const installed = inspect();
+
     await application.settled();
 
-    expect(document.title).toBe("literal title baseline");
-    expect(errors).toHaveLength(1);
-    expect((errors[0] as { kind?: string }).kind).toBe("metadata-conflict");
+    const authored = {
+      installedHead: true,
+      authoredTitle: true,
+      authoredText: true,
+      text: baseline,
+      contents: baseline,
+      browserTitle: baseline,
+    };
+
+    expect({
+      installed,
+      reports,
+      settled: inspect(),
+      faults: errors.map((error) => (error as { kind?: string })?.kind),
+    }).toStrictEqual({
+      installed: authored,
+      reports: [authored],
+      settled: authored,
+      faults: ["metadata-conflict"],
+    });
   } finally {
-    application.dispose();
+    await application.dispose();
   }
 });
 
