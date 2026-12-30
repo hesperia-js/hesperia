@@ -162,6 +162,57 @@ test("disposing a detached candidate removes its owned nodes without touching co
   runtime.owner.dispose();
 });
 
+test("teardown keeps remaining siblings in order during reentrant cleanup", async () => {
+  const { runtime } = root();
+  const parent = runtime.owner;
+  const first = new Owner(runtime.context, parent, "first");
+  const next = new Owner(runtime.context, parent, "next");
+  const middle = new Owner(runtime.context, parent, "middle");
+  const last = new Owner(runtime.context, parent, "last");
+  const siblings = parent.children;
+  const traces: string[][] = [];
+
+  first.onCleanup(() => {
+    void middle.dispose();
+    traces.push(siblings.map((owner) => owner.identity));
+    void last.dispose();
+    traces.push(siblings.map((owner) => owner.identity));
+  });
+
+  next.onCleanup(() => {
+    traces.push(siblings.map((owner) => owner.identity));
+  });
+
+  parent.commit();
+  await parent.dispose();
+
+  expect(parent.children).toBe(siblings);
+  expect(siblings).toStrictEqual([]);
+  expect(traces).toStrictEqual([["first", "next", "last"], ["first", "next"], ["next"]]);
+});
+
+test.each([0, 1, 2])("reparenting preserves sibling order at position %s", async (index) => {
+  const { runtime } = root();
+  const parent = new Owner(runtime.context, runtime.owner, "parent");
+  const destination = new Owner(runtime.context, runtime.owner, "destination");
+  const siblings = ["first", "middle", "last"].map((id) => new Owner(runtime.context, parent, id));
+  const children = parent.children;
+
+  runtime.owner.commit();
+  const moved = siblings[index]!;
+
+  moved.suspend();
+  moved.reparent(destination);
+
+  expect(parent.children).toBe(children);
+  expect(children).toEqual(siblings.filter((owner) => owner !== moved));
+  expect(destination.children).toEqual([moved]);
+  expect(moved.parent).toBe(destination);
+
+  await runtime.owner.dispose();
+  expect(children).toEqual([]);
+});
+
 test("render failures dispose the candidate and leave existing DOM in place", () => {
   const { target, runtime } = root();
   const existing = target.ownerDocument.createElement("p");

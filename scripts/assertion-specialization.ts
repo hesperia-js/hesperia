@@ -18,7 +18,7 @@ const coverageAssertionOwners = new Map([
   ],
   [
     "packages/hesperia/src/runtime/owner.ts",
-    "3D3DA30D3F4857465C83E6457479EEB6C80EB3AB4DA11B247414CD8E3D1E2E15",
+    "3A00F18D4B73F949B1B2E4AC2B94A963F21B9BF47552F6626EEFF1D7146A5CF4",
   ],
   [WARNING_SELECTOR_OWNER_ROLE, WARNING_SELECTOR_OWNER_DIGEST],
 ]);
@@ -537,6 +537,99 @@ function isCanonicalCondition(test: AstNode): readonly AstNode[] | undefined {
   }
 
   return [typeofExpression.argument as AstNode, logicalRight];
+}
+
+// A release callback's type check can precede the development marker so valid
+// registrations never read that marker. Erase the enclosing check only when
+// it is a pure typeof of this method's own simple parameter and contains the
+// exact admitted guard. Other enclosing statements retain their original shape.
+function releaseGuardWrappers(
+  program: AstNode,
+  guards: readonly GuardRecord[],
+  filename: string,
+  source: string,
+): ReadonlyMap<AstNode, GuardRecord> {
+  const visits = new Map<AstNode, AstVisit>();
+
+  visitAst(program, (visit) => visits.set(visit.node, visit));
+  const parent = (node: AstNode | undefined) => node && visits.get(node)?.parent;
+  const wrappers = new Map<AstNode, GuardRecord>();
+
+  for (const guard of guards) {
+    const block = parent(guard.node);
+    const wrapper = parent(block);
+    const methodBody = parent(wrapper);
+    const methodFunction = parent(methodBody);
+    const method = parent(methodFunction);
+    const classBody = parent(method);
+    const owner = parent(classBody);
+    const test = wrapper && asNode(wrapper.test);
+    const typeofOperand = test && asNode(asNode(test.left)?.argument);
+    const body = block?.body;
+    const params = methodFunction?.params;
+    const innerBody = asNode(guard.node.consequent)?.body;
+    const thrown = Array.isArray(innerBody) ? asNode(innerBody[0]) : undefined;
+    const construction = thrown && asNode(thrown.argument);
+    const args = construction?.arguments;
+
+    if (
+      block?.type !== "BlockStatement" ||
+      !Array.isArray(body) ||
+      body.length !== 1 ||
+      body[0] !== guard.node ||
+      wrapper?.type !== "IfStatement" ||
+      wrapper.consequent !== block ||
+      (wrapper.alternate !== null && wrapper.alternate !== undefined) ||
+      !isTypeofFunctionTest(test) ||
+      !identifier(typeofOperand, "release") ||
+      methodBody?.type !== "BlockStatement" ||
+      !Array.isArray(methodBody.body) ||
+      !methodBody.body.includes(wrapper) ||
+      methodFunction?.type !== "FunctionExpression" ||
+      methodFunction.body !== methodBody ||
+      methodFunction.async === true ||
+      methodFunction.generator === true ||
+      !Array.isArray(params) ||
+      params.length !== 1 ||
+      !identifier(params[0], "release") ||
+      method?.type !== "MethodDefinition" ||
+      method.value !== methodFunction ||
+      method.computed === true ||
+      method.static === true ||
+      method.kind !== "method" ||
+      !identifier(method.key, "onRelease") ||
+      classBody?.type !== "ClassBody" ||
+      owner?.type !== "ClassDeclaration" ||
+      !identifier(owner.id, "Owner") ||
+      !Array.isArray(innerBody) ||
+      innerBody.length !== 1 ||
+      thrown?.type !== "ThrowStatement" ||
+      construction?.type !== "NewExpression" ||
+      !identifier(construction.callee, "TypeError") ||
+      !Array.isArray(args) ||
+      args.length !== 1 ||
+      !isStringLiteral(
+        args[0],
+        "HES-DEV-OWNER-RELEASE: onRelease() expects release to be a function",
+      )
+    )
+      continue;
+
+    const visit = visits.get(wrapper);
+    const key = visit && statementKey(visit);
+
+    if (!key)
+      return reject(filename, source, guard.range.start, "release wrapper lost its statement slot");
+
+    wrappers.set(guard.node, {
+      ...guard,
+      node: wrapper,
+      range: nodeRange(wrapper, filename, source),
+      statementKey: key,
+    });
+  }
+
+  return wrappers;
 }
 
 function collectGuards(program: AstNode, filename: string, source: string): GuardRecord[] {
@@ -3146,15 +3239,22 @@ export function specializeAssertions(
   validateReservedName(sourceProgram, guards, warningSelector, input.filename, source);
   validateGuards(guards, input.filename, source);
   const sortedGuards = [...guards].sort((left, right) => left.range.start - right.range.start);
-  const erasedGuards = sortedGuards.filter(
-    (guard) =>
-      !sortedGuards.some(
-        (outer) =>
-          outer !== guard &&
-          outer.range.start <= guard.range.start &&
-          outer.range.end >= guard.range.end,
-      ),
-  );
+  const releaseWrappers =
+    originalMap.resolvedSources.length === 1 &&
+    originalMap.resolvedSources[0]?.endsWith("/packages/hesperia/src/runtime/owner.ts")
+      ? releaseGuardWrappers(sourceProgram, sortedGuards, input.filename, source)
+      : new Map<AstNode, GuardRecord>();
+  const erasedGuards = sortedGuards
+    .filter(
+      (guard) =>
+        !sortedGuards.some(
+          (outer) =>
+            outer !== guard &&
+            outer.range.start <= guard.range.start &&
+            outer.range.end >= guard.range.end,
+        ),
+    )
+    .map((guard) => releaseWrappers.get(guard.node) ?? guard);
   const developmentCondition = (guard: GuardRecord | WarningSelectorRecord) =>
     coverageView
       ? coverageDevelopmentCondition(asNode(guard.node.test)!, coverageView, input.filename, source)
