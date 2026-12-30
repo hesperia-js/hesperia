@@ -174,6 +174,7 @@ export type BrowserBuild = BrowserBuildV1 | BrowserBuildV2;
 interface GeneratedBrowserSource {
   readonly filename: string;
   readonly source: string;
+  readonly digest: string;
   readonly semantic: string;
   readonly semanticHash: string;
   readonly authoredFilename?: string;
@@ -1047,6 +1048,7 @@ async function prepareBuildLocalAttempt(
     const item: GeneratedBrowserSource = {
       filename: captured.filename,
       source: captured.source,
+      digest: captured.digest,
       semantic,
       semanticHash,
       ...(authoredFilename ? { authoredFilename } : {}),
@@ -1173,6 +1175,7 @@ async function prepareBuildLocalAttempt(
     generatedSources.set(sourceKey(captured.filename), {
       filename: captured.filename,
       source: captured.source,
+      digest: captured.digest,
       semantic: "plugin-project",
       semanticHash,
       authoredFilename: body.origin.filename,
@@ -1716,9 +1719,7 @@ async function prepareBuildLocalAttempt(
         ...(item.authoredFilename
           ? { authoredFilename: recordFilename(root, item.authoredFilename) }
           : {}),
-        digest: resolution.capturedSources.find(
-          (captured) => sourceKey(captured.filename) === sourceKey(item.filename),
-        )?.digest,
+        digest: item.digest,
         ...(item.sourceMapDigest ? { sourceMapDigest: item.sourceMapDigest } : {}),
       })),
     },
