@@ -4901,6 +4901,7 @@ export function adoptClaimedChild(
       : undefined;
   let pending = activation?.writes;
   let sampled: (() => boolean | undefined) | undefined;
+  let physicalSeed = false;
 
   runtimeChild(
     owner,
@@ -4918,6 +4919,8 @@ export function adoptClaimedChild(
           )
         : read();
 
+      physicalSeed = value === output && !existing && nativeRange.revision === 0;
+
       return value === output ? nativeRange.parts : value;
     },
     range.start,
@@ -4933,6 +4936,9 @@ export function adoptClaimedChild(
 
       for (const value of values) {
         if (typeof value !== "object") continue;
+
+        // The opening marker already claimed this nested range, including its closing marker.
+        if (physicalSeed && parts.has(value)) continue;
 
         if (value.nodeType === 11 && !claimedRangeOutputs.has(value))
           throw new RenderFault("resume-claim", "An adopted fragment has no recorded native range");

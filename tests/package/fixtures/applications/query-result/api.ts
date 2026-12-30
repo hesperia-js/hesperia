@@ -119,14 +119,27 @@ function pageCommitFor(source: QueryStore<Message | undefined>) {
   return result;
 }
 
-export async function preparePageQuery() {
+export function beginPageQuery(source: QueryStore<Message | undefined>) {
   if (pageSource) throw new Error("Page Query already prepared");
 
-  const source = graph.api.pageQuery("page");
-  const absent = pageCommitFor(source);
+  return pageCommitFor(source);
+}
 
-  await source.ready;
+export function completePageQuery(
+  source: QueryStore<Message | undefined>,
+  absent: ReturnType<typeof beginPageQuery>,
+) {
   pageSource = source;
+
+  // Keep the counters observable even if the parked owner has already been disposed.
+  if (typeof window !== "undefined")
+    window.addEventListener(
+      "q15-page-snapshot",
+      () => {
+        window.performance.mark("q15-page-lifecycle", { detail: { ...pageJourney } });
+      },
+      { once: true },
+    );
 
   return { absent, committed: pageCommitFor(source), calls: pageJourney.calls };
 }

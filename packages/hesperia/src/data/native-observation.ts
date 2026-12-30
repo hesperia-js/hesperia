@@ -47,6 +47,8 @@ export type MappedObservation =
       readonly value: unknown;
       /** Paths explicitly confirmed in this result. Omit for ordinary cache changes. */
       readonly confirmedPaths?: readonly (readonly string[])[];
+      /** The native adapter separately supplies checked views for this raw publication. */
+      readonly rawPublication?: true;
       /** An intervening edit may replace this active request's value while the request settles. */
       readonly supersedesExecution?: object;
     }
@@ -66,6 +68,10 @@ export interface NativeQuerySample {
 export interface NativeObservationReceiver<Event> {
   /** Deliver one native event; even incomplete events supersede older processing. */
   readonly notify: (event: Event) => void;
+  /** A reversible visible layer, independent of the committed Watch and its sequence. @internal */
+  readonly project?: (
+    sample: { readonly base: unknown; readonly visible: unknown } | undefined,
+  ) => void;
   /** End this provider without replacing the retained observation issue. */
   readonly terminate: (cause: unknown) => void;
 }

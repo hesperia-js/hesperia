@@ -2383,6 +2383,17 @@ export function createRouteHost(
 
       if (!root) return;
 
+      if (root === candidate.rootRoleOwner && candidate.root === rootFragment) {
+        // The claimed outlet stays with the host. Keep this route's logical parts
+        // before the next installation publishes its own content into that outlet.
+        const outlet = nativeLayoutRangeFor(rootFragment);
+
+        if (!outlet || outlet.owner !== hostOwner)
+          throw new RenderFault("route-adoption", "The claimed root outlet lost its host");
+
+        candidate.root = outlet.parts;
+      }
+
       const terminal = replacementSnapshot(candidate).terminal;
       const asyncControl = candidate.page?.views?.async;
       const retainedContent = asyncControl?.captureRetainedContent();

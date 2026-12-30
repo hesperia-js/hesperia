@@ -25,7 +25,20 @@ import {
   type IgnoreModifier,
 } from "@apollo/client/cache";
 import type { DeepPartial } from "@apollo/client/utilities";
-import { prepareConfirmedDisplay, prepareRefresh } from "./native-observation.ts";
+import {
+  beginObservationBroadcast,
+  hasPreparedObservations,
+  invalidateObservationReads,
+  observationGeneration,
+  prepareCacheDisplays,
+  prepareConfirmedBase,
+  prepareObservedEdit,
+  preparePeerPredictions,
+  preparePolicyEdits,
+  prepareRefresh,
+  recordObservationDiff,
+  withObservationReads,
+} from "./native-observation.ts";
 import { matchRefresh, type QueryRefresh } from "./query-publication.ts";
 import type { GraphQLResult } from "./types.ts";
 import { affects, createGraph, createMutation, queryStoreLifetime } from "aeolia";
@@ -166,6 +179,7 @@ interface ReplaySlot {
 }
 
 interface ConfirmationBatch {
+  started?: boolean;
   refresh?: QueryRefresh;
   write?: Pick<Cache.WriteOptions<unknown, OperationVariables>, "query" | "variables" | "result">;
   ambiguous?: boolean;
@@ -176,6 +190,7 @@ interface ConfirmationBatch {
   beforeBroadcast?: () => void;
   finished?: () => void;
   readonly root: boolean;
+  readonly removeOptimistic: string | undefined;
   replay?: boolean;
   ready: boolean;
 }
@@ -190,6 +205,9 @@ type IncrementalDiff = Record<
 
 interface LayerPopulation {
   publishing?: QueryRefresh;
+  modifying?: boolean;
+  checkingPolicy?: boolean;
+  policyEdited?: boolean;
   next?: LayerReceipt;
   recording?: { readonly update: object; readonly id: string; readonly receipt: LayerReceipt };
   updateDepth: number;
@@ -292,6 +310,10 @@ function replaceCacheLayers<T>(cache: InMemoryCache, replace: () => T): T {
   return result;
 }
 
+function hasNativePrediction(population: LayerPopulation): boolean {
+  return population.slots.some(({ prediction }) => prediction.receipt || prediction.writer);
+}
+
 function findRemoval(population: LayerPopulation, id: string) {
   return population.slots.filter((slot) => slot.prediction.id === id);
 }
@@ -366,6 +388,20 @@ function removeSlot(
 export class GraphQLNativeOptimismCache extends InMemoryCache {
   constructor(options?: ConstructorParameters<typeof InMemoryCache>[0]) {
     super(options);
+    const invalidate = () => invalidateObservationReads(this);
+    const policies = this.policies;
+    const addTypePolicies = policies.addTypePolicies;
+    const addPossibleTypes = policies.addPossibleTypes;
+
+    policies.addTypePolicies = function (definitions) {
+      invalidate();
+      return addTypePolicies.call(this, definitions);
+    };
+    policies.addPossibleTypes = function (definitions) {
+      invalidate();
+      return addPossibleTypes.call(this, definitions);
+    };
+
     layerPopulations.set(this, {
       updateDepth: 0,
       layers: new Map(),
@@ -420,21 +456,32 @@ export class GraphQLNativeOptimismCache extends InMemoryCache {
   override diff<TData = unknown, TVariables extends OperationVariables = OperationVariables>(
     options: Cache.DiffOptions<TData, TVariables>,
   ): Cache.DiffResult<TData> | Cache.InternalDiffResultWithDataState<TData> {
+    const generation = observationGeneration(this);
     const replay = this.#replayOptions(options);
     const diff = super.diff<TData, TVariables>(replay);
 
-    if (replay === options || diff.complete || !diff.missing) return diff;
+    if (replay === options || diff.complete || !diff.missing) {
+      recordObservationDiff(this, diff, generation);
+      return diff;
+    }
 
     const { message, path, variables } = diff.missing;
+    const result = {
+      ...diff,
+      missing: new MissingFieldError(message, path, options.query, variables),
+    };
 
-    return { ...diff, missing: new MissingFieldError(message, path, options.query, variables) };
+    recordObservationDiff(this, result, generation);
+    return result;
   }
 
   override reset(options?: Cache.ResetOptions): Promise<void> {
+    invalidateObservationReads(this);
     return replaceCacheLayers(this, () => super.reset(options));
   }
 
   override restore(data: Parameters<InMemoryCache["restore"]>[0]): this {
+    invalidateObservationReads(this);
     return replaceCacheLayers(this, () => super.restore(data));
   }
 
@@ -453,6 +500,7 @@ export class GraphQLNativeOptimismCache extends InMemoryCache {
   override write<TData = unknown, TVariables extends OperationVariables = OperationVariables>(
     options: Cache.WriteOptions<TData, TVariables> & Parameters<InMemoryCache["write"]>[0],
   ) {
+    invalidateObservationReads(this);
     const population = layerPopulations.get(this);
     const batch = population?.batch;
 
@@ -528,6 +576,27 @@ export class GraphQLNativeOptimismCache extends InMemoryCache {
     }
   }
 
+  override modify<Entity extends Record<string, any> = Record<string, any>>(
+    options: Cache.ModifyOptions<Entity>,
+  ): boolean {
+    invalidateObservationReads(this);
+    const population = layerPopulations.get(this);
+
+    if (!population || population.updateDepth || population.modifying) return super.modify(options);
+    population.modifying = true;
+
+    try {
+      return super.modify(options);
+    } finally {
+      delete population.modifying;
+    }
+  }
+
+  override evict(options: Cache.EvictOptions): boolean {
+    invalidateObservationReads(this);
+    return super.evict(options);
+  }
+
   override recordOptimisticTransaction(
     update: Parameters<InMemoryCache["recordOptimisticTransaction"]>[0],
     id: string,
@@ -556,6 +625,7 @@ export class GraphQLNativeOptimismCache extends InMemoryCache {
   }
 
   override batch<T>(options: Cache.BatchOptions<InMemoryCache, T>): T {
+    invalidateObservationReads(this);
     // Apollo can confirm a write and remove its layer in one batch.
     const { update, optimistic, removeOptimistic, onWatchUpdated } = options;
     const population = layerPopulations.get(this);
@@ -590,7 +660,7 @@ export class GraphQLNativeOptimismCache extends InMemoryCache {
     }
 
     const parent = population.batch;
-    const batch: ConfirmationBatch = { ready: false, root: optimistic === false };
+    const batch: ConfirmationBatch = { ready: false, root: optimistic === false, removeOptimistic };
     let slot: ReplaySlot | undefined;
     let removal: CachePrediction | undefined;
     let placed = false;
@@ -626,7 +696,7 @@ export class GraphQLNativeOptimismCache extends InMemoryCache {
 
     batch.beforeBroadcast = () => {
       const direct = batch.direct;
-      const id = direct?.id ?? removeOptimistic;
+      const id = direct?.id ?? batch.removeOptimistic;
 
       if (id === undefined) {
         if (batch.replay) this.#replayWithoutRemoval(population);
@@ -664,9 +734,6 @@ export class GraphQLNativeOptimismCache extends InMemoryCache {
 
         direct.confirmPrediction?.(direct.covered);
 
-        if (direct.confirmPrediction && direct.covered.paths.length)
-          prepareConfirmedDisplay(this, batch.confirmation);
-
         return;
       }
 
@@ -694,6 +761,8 @@ export class GraphQLNativeOptimismCache extends InMemoryCache {
         optimistic: slot?.key ?? optimistic,
         onWatchUpdated,
         update: (cache) => {
+          batch.started = true;
+
           if (slot) {
             const replay = slot.prediction.update;
             const value = applyPrediction(population, () => replay(cache)) as T;
@@ -733,7 +802,7 @@ export class GraphQLNativeOptimismCache extends InMemoryCache {
   }
 
   #replayWithoutRemoval(population: LayerPopulation): void {
-    if (!population.slots.some(({ prediction }) => prediction.writer || prediction.receipt)) return;
+    if (!hasNativePrediction(population)) return;
 
     // A confirmation without a layer must retain every pending edit. Add one
     // empty slot and remove the oldest in a single Apollo transaction. Only
@@ -788,11 +857,30 @@ export class GraphQLNativeOptimismCache extends InMemoryCache {
   protected override broadcastWatches(options?: BroadcastOptions): void {
     const population = layerPopulations.get(this);
 
+    // The batch may remove its final layer immediately before preparation.
+    return withObservationReads(
+      this,
+      () => !!population?.slots.length,
+      () => this.#broadcastWatches(options),
+    );
+  }
+
+  #broadcastWatches(options?: BroadcastOptions): void {
+    const population = layerPopulations.get(this);
+
     if (!population) return super.broadcastWatches(options);
 
     if (population.removing) {
       if (!population.updateDepth) population.removing.observed = true;
 
+      return;
+    }
+
+    // A public modify during a preflight read cannot reenter the same
+    // memoized Apollo selection. Finish the read, then sample the newer
+    // revision before entering Apollo's application callback traversal.
+    if (population.checkingPolicy && !options) {
+      population.policyEdited = true;
       return;
     }
 
@@ -810,6 +898,7 @@ export class GraphQLNativeOptimismCache extends InMemoryCache {
       delete batch.beforeBroadcast;
       const publish = () => {
         before?.();
+        beginObservationBroadcast(this);
 
         const confirmed =
           batch.ambiguous || !batch.confirmation?.fields.size ? undefined : batch.confirmation;
@@ -823,25 +912,99 @@ export class GraphQLNativeOptimismCache extends InMemoryCache {
 
           delete batch.refresh;
 
-          try {
-            batchSignals(() => {
-              if (prepareRefresh(this, refresh)) population.publishing = refresh;
-            });
-          } finally {
-            delete population.publishing;
-          }
+          population.publishing = refresh;
+          batchSignals(() => prepareRefresh(this, refresh));
         }
 
-        return broadcastConfirmation(this, confirmed, () => super.broadcastWatches(options));
+        return broadcastConfirmation(this, confirmed, () => {
+          if (confirmed) {
+            prepareConfirmedBase(this, confirmed);
+            prepareCacheDisplays(this, confirmed);
+          }
+
+          preparePeerPredictions(this, hasNativePrediction(population));
+          return confirmed || population.publishing || population.slots.length
+            ? super.broadcastWatches(options)
+            : this.#broadcastEdits(options);
+        });
       };
 
-      return batch.direct?.confirmPrediction ? batchSignals(publish) : publish();
+      // A dependent Store can synchronously correct this refresh as the
+      // enclosing signal batch leaves. Retain its execution through delivery.
+      const enclosing = population.publishing;
+
+      try {
+        return batch.direct?.confirmPrediction ||
+          batch.confirmation ||
+          population.slots.length ||
+          batch.removeOptimistic !== undefined ||
+          hasPreparedObservations(this)
+          ? batchSignals(publish)
+          : publish();
+      } finally {
+        if (enclosing) population.publishing = enclosing;
+        else delete population.publishing;
+      }
     }
 
-    broadcastConfirmation(this, undefined, () => super.broadcastWatches(options));
+    // Apollo's onWatchUpdated batch prepass runs before the update starts.
+    if (!population.updateDepth && (!batch || batch.started)) {
+      if (hasPreparedObservations(this)) batchSignals(() => beginObservationBroadcast(this));
+      else beginObservationBroadcast(this);
+    }
+
+    broadcastConfirmation(this, undefined, () => {
+      if (population.updateDepth || (batch && !batch.started))
+        return super.broadcastWatches(options);
+
+      if (population.slots.length) {
+        batchSignals(() => preparePeerPredictions(this, hasNativePrediction(population)));
+
+        return super.broadcastWatches(options);
+      }
+
+      preparePeerPredictions(this, false);
+
+      return this.#broadcastEdits(options);
+    });
+  }
+
+  #broadcastEdits(options?: BroadcastOptions): void {
+    const application = options?.onWatchUpdated;
+    const generation = observationGeneration(this);
+    const population = layerPopulations.get(this);
+
+    if (population?.modifying) {
+      delete population.modifying;
+      population.checkingPolicy = true;
+
+      try {
+        batchSignals(() => {
+          do {
+            delete population.policyEdited;
+            preparePolicyEdits(this);
+          } while (population.policyEdited);
+        });
+      } finally {
+        delete population.checkingPolicy;
+        delete population.policyEdited;
+      }
+
+      if (generation !== observationGeneration(this)) return;
+    }
+
+    super.broadcastWatches({
+      ...options,
+      onWatchUpdated: (watch, diff, previous) => {
+        if (generation === observationGeneration(this)) prepareObservedEdit(this, watch, diff);
+
+        return application?.call(this, watch, diff, previous);
+      },
+    });
   }
 
   override removeOptimistic(id: string): void {
+    invalidateObservationReads(this);
     const population = layerPopulations.get(this);
 
     if (!population) return super.removeOptimistic(id);
@@ -868,7 +1031,18 @@ export class GraphQLNativeOptimismCache extends InMemoryCache {
 
       removed = true;
 
-      super.broadcastWatches();
+      withObservationReads(
+        this,
+        () => !!population.slots.length,
+        () => {
+          batchSignals(() => {
+            beginObservationBroadcast(this);
+            preparePeerPredictions(this, hasNativePrediction(population));
+          });
+
+          super.broadcastWatches();
+        },
+      );
     } catch (cause) {
       receipt?.failed(cause);
 
