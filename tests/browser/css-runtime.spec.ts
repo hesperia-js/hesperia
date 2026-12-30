@@ -23,6 +23,9 @@ type CssRuntimeHarness = {
     readonly afterReactivation: number;
     readonly redMediaBeforeDispose: string | null;
     readonly redMediaAfterDispose: string | null;
+    readonly activation: unknown;
+    readonly beforeStyle: unknown;
+    readonly afterStyle: unknown;
   }>;
 
   replaceHeadThenDispose(name: string): {
@@ -70,6 +73,7 @@ type CssRuntimeHarness = {
     readonly unhandled: readonly string[];
     readonly directButtons: readonly HTMLButtonElement[];
     readonly documentSnapshot?: { readonly display: string; readonly color: string };
+    readonly documentStyle?: unknown;
     readonly oldHeadDetached: boolean;
     readonly oldHeadLeaseCount: number;
     readonly leaseCount: number;
@@ -697,7 +701,14 @@ test("root style release cleanup stays bounded across vector switches and head r
 
   expect(result.afterReactivation).toBe(result.initialRegistrations);
 
-  expect(result.redMediaBeforeDispose).toBe("all");
+  expect(
+    result.redMediaBeforeDispose,
+    JSON.stringify({
+      activation: result.activation,
+      beforeStyle: result.beforeStyle,
+      afterStyle: result.afterStyle,
+    }),
+  ).toBe("all");
 
   expect(result.redMediaAfterDispose).toBe("not all");
 
@@ -801,6 +812,7 @@ test("Document mount waits on its installed head and releases preloaded old-head
     return {
       bodyDisplay: getComputedStyle(document.body).display,
       documentSnapshot: snapshot.documentSnapshot,
+      documentStyle: snapshot.documentStyle,
       oldHeadDetached: snapshot.oldHeadDetached,
       oldHeadLeaseCount: snapshot.oldHeadLeaseCount,
       linkHead:
@@ -812,7 +824,10 @@ test("Document mount waits on its installed head and releases preloaded old-head
 
   expect(ready.bodyDisplay).toBe("grid");
 
-  expect(ready.documentSnapshot).toStrictEqual({ display: "grid", color: "rgb(80, 0, 160)" });
+  expect(ready.documentSnapshot, JSON.stringify(ready.documentStyle)).toStrictEqual({
+    display: "grid",
+    color: "rgb(80, 0, 160)",
+  });
 
   expect(ready.oldHeadDetached).toBe(true);
 

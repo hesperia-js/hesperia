@@ -37,6 +37,9 @@ interface CssRuntimeHarness {
     readonly afterReactivation: number;
     readonly redMediaBeforeDispose: string | null;
     readonly redMediaAfterDispose: string | null;
+    readonly activation: unknown;
+    readonly beforeStyle: unknown;
+    readonly afterStyle: unknown;
   }>;
 
   replaceHeadThenDispose(name: string): {
@@ -84,6 +87,7 @@ interface CssRuntimeHarness {
     readonly unhandled: readonly string[];
     readonly directButtons: readonly HTMLButtonElement[];
     readonly documentSnapshot?: { readonly display: string; readonly color: string };
+    readonly documentStyle?: unknown;
     readonly oldHeadDetached: boolean;
     readonly oldHeadLeaseCount: number;
     readonly leaseCount: number;
@@ -206,6 +210,7 @@ const childOwners = new Map<string, Owner>();
 let nextName = "";
 let nextConditionalChild = false;
 let documentSnapshot: { display: string; color: string } | undefined;
+let documentStyle: unknown;
 let originalHead: HTMLHeadElement | undefined;
 let originalPreload: { release(): void } | undefined;
 let revisionPreload: { release(): void } | undefined;
@@ -214,6 +219,47 @@ const nativeRevisions: {
   revision: PreparedStyleRevision;
   preparation: ReturnType<PreparedStyleRevision["prepareCommit"]>;
 }[] = [];
+
+function safelyObserve<T>(read: () => T): T | { error: "style-observation" } {
+  try {
+    return read();
+  } catch {
+    return { error: "style-observation" };
+  }
+}
+
+function mediaCategory(value: string | undefined): "all" | "not-all" | "other" | null {
+  if (value === undefined) return null;
+  if (value === "all") return "all";
+  if (value === "not all") return "not-all";
+  return "other";
+}
+
+function observeStyleLink(
+  link: HTMLLinkElement | null,
+  previousSheet: CSSStyleSheet | null,
+  node: Element | null,
+) {
+  const sheet = link?.sheet ?? null;
+  const color = node?.isConnected ? getComputedStyle(node).color : null;
+
+  return {
+    linkPresent: Boolean(link),
+    linkMedia: mediaCategory(link?.media),
+    sheetMedia: mediaCategory(sheet?.media.mediaText),
+    sheetPresent: Boolean(sheet),
+    sameSheet: sheet && previousSheet ? sheet === previousSheet : null,
+    ownerIsLink: sheet && "ownerNode" in sheet ? sheet.ownerNode === link : null,
+    color:
+      color === null
+        ? null
+        : color === "rgb(220, 0, 0)"
+          ? "red"
+          : color === "rgb(80, 0, 160)"
+            ? "document"
+            : "other",
+  };
+}
 
 function onError(name: string): (error: unknown) => void {
   const list = faults.get(name) ?? [];
@@ -376,6 +422,14 @@ const DocumentShell = defineComponent((owner) => {
       color: window.getComputedStyle(body.querySelector(".css-document-node")!).color,
     };
 
+    documentStyle = safelyObserve(() => {
+      const link = document.head.querySelector<HTMLLinkElement>(
+        'link[data-hesperia-style-id="css-document"]',
+      );
+
+      return observeStyleLink(link, null, body.querySelector(".css-document-node"));
+    });
+
     effects.push("document");
   });
 
@@ -451,6 +505,14 @@ window.__cssRuntimeHarness = {
     const renewed = await runtime.prepareInstalledHead(ids.orderedForwardComposition, replacement);
     const afterHeadRetirement = registrations.count;
 
+    const activationBefore = safelyObserve(() => {
+      const link = replacement.querySelector<HTMLLinkElement>(
+        'link[data-hesperia-style-id="css-red"]',
+      );
+
+      return { link, sheet: link?.sheet ?? null, style: observeStyleLink(link, null, null) };
+    });
+
     renewed.activate(root);
 
     const afterReactivation = registrations.count;
@@ -458,10 +520,43 @@ window.__cssRuntimeHarness = {
       'link[data-hesperia-style-id="css-red"]',
     ) as HTMLLinkElement | null;
     const redMediaBeforeDispose = redLink?.sheet?.media.mediaText ?? null;
+    const activationAfter = safelyObserve(() => {
+      const link = replacement.querySelector<HTMLLinkElement>(
+        'link[data-hesperia-style-id="css-red"]',
+      );
+
+      return {
+        sameLink:
+          link && "link" in activationBefore && activationBefore.link
+            ? link === activationBefore.link
+            : null,
+        style: observeStyleLink(
+          link,
+          "sheet" in activationBefore ? activationBefore.sheet : null,
+          document.querySelector("#ordered-target .css-red-node"),
+        ),
+      };
+    });
+    const previousSheet = safelyObserve(() => redLink?.sheet ?? null);
+    const comparisonSheet = previousSheet && "error" in previousSheet ? null : previousSheet;
+    const beforeStyle = safelyObserve(() =>
+      observeStyleLink(
+        redLink,
+        comparisonSheet,
+        document.querySelector("#ordered-target .css-red-node"),
+      ),
+    );
 
     application.dispose();
 
     const redMediaAfterDispose = redLink?.sheet?.media.mediaText ?? null;
+    const afterStyle = safelyObserve(() =>
+      observeStyleLink(
+        redLink,
+        comparisonSheet,
+        document.querySelector("#ordered-target .css-red-node"),
+      ),
+    );
 
     renewed.release();
 
@@ -476,6 +571,12 @@ window.__cssRuntimeHarness = {
       afterReactivation,
       redMediaBeforeDispose,
       redMediaAfterDispose,
+      beforeStyle,
+      afterStyle,
+      activation: {
+        before: "style" in activationBefore ? activationBefore.style : activationBefore,
+        after: activationAfter,
+      },
     };
   },
 
@@ -713,6 +814,7 @@ window.__cssRuntimeHarness = {
       unhandled: window.__cssRuntimeUnhandled.slice(),
       directButtons: directButtons.slice(),
       ...(documentSnapshot ? { documentSnapshot: { ...documentSnapshot } } : {}),
+      ...(documentStyle ? { documentStyle } : {}),
       oldHeadDetached: originalHead
         ? !originalHead.isConnected &&
           originalHead.querySelectorAll("link[data-hesperia-style-id]").length === 0
