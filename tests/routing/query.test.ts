@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import {
   createQueryParams,
   readonlyQueryParams,
+  recordedQuerySnapshot,
 } from "../../packages/hesperia/src/routing/query.ts";
 
 test("readonly query snapshots retain URL encoding, repeated entries, and destructurable read methods", () => {
@@ -158,4 +159,139 @@ test("query membership does not consult the mutable isWellFormed method", () => 
     if (descriptor) Object.defineProperty(String.prototype, "isWellFormed", descriptor);
     else Reflect.deleteProperty(String.prototype, "isWellFormed");
   }
+});
+
+test("repeated query getters preserve first values and platform coercion", () => {
+  for (const size of [31, 32, 33, 1025]) {
+    const search = [
+      "tag=",
+      "tag=second",
+      "=empty-key",
+      "%EF%BF%BD=replacement",
+      ...Array.from({ length: size - 4 }, (_, index) => "key" + index + "=value" + index),
+    ].join("&");
+    const native = new URLSearchParams(search);
+    const view = readonlyQueryParams(search);
+
+    for (let index = 0; index < 35; index++) {
+      expect(view.get("tag")).toBe(native.get("tag"));
+      expect(view.has("tag", "second")).toBe(native.has("tag", "second"));
+    }
+
+    for (const name of [
+      "",
+      "tag",
+      "key0",
+      "key" + (size - 5),
+      "missing",
+      "\uD800",
+      "\uDC00",
+      "\uFFFD",
+      "\uD83D\uDE00",
+    ]) {
+      expect(view.get(name)).toBe(native.get(name));
+      expect(view.get(name)).toBe(native.get(name));
+    }
+
+    for (const value of [null, undefined, Object("tag"), Symbol("tag")]) {
+      const name = value as unknown as string;
+      let expected: string | null | undefined;
+      let error: unknown;
+
+      try {
+        expected = native.get(name);
+      } catch (caught) {
+        error = caught;
+      }
+
+      if (error) expect(() => view.get(name)).toThrow();
+      else expect(view.get(name)).toBe(expected!);
+    }
+
+    const calls: string[] = [];
+    const name = {
+      [Symbol.toPrimitive](hint: string) {
+        calls.push(hint);
+        return "tag";
+      },
+    } as unknown as string;
+
+    expect(view.get(name)).toBe(native.get("tag"));
+    expect(calls).toStrictEqual(["string"]);
+    const failure = new Error("getter coercion");
+    const throwing = {
+      toString() {
+        throw failure;
+      },
+    } as unknown as string;
+
+    expect(() => view.get(throwing)).toThrow(failure);
+    expect(recordedQuerySnapshot(view)).toBe(native.toString());
+    expect(recordedQuerySnapshot({ ...view })).toBeUndefined();
+  }
+});
+
+test("query getters retain captured UTF-16 checks after prototype changes", () => {
+  const view = readonlyQueryParams(
+    "tag=%EF%BF%BD&" + Array.from({ length: 32 }, (_, i) => "k" + i + "=v").join("&"),
+  );
+  const descriptor = Object.getOwnPropertyDescriptor(String.prototype, "charCodeAt")!;
+  const wellFormed = Object.getOwnPropertyDescriptor(String.prototype, "isWellFormed");
+  const results: (string | null)[] = [];
+
+  try {
+    const fail = () => {
+      throw new Error("unexpected prototype call");
+    };
+
+    Object.defineProperty(String.prototype, "charCodeAt", { configurable: true, value: fail });
+    Object.defineProperty(String.prototype, "isWellFormed", { configurable: true, value: fail });
+    for (let index = 0; index < 35; index++) results.push(view.get("tag"));
+    results.push(view.get("\uD800"));
+  } finally {
+    Object.defineProperty(String.prototype, "charCodeAt", descriptor);
+
+    if (wellFormed) Object.defineProperty(String.prototype, "isWellFormed", wellFormed);
+    else Reflect.deleteProperty(String.prototype, "isWellFormed");
+  }
+
+  expect(results.slice(0, 35)).toStrictEqual(Array(35).fill("\uFFFD"));
+  expect(results[35]).toBeNull();
+});
+
+test("query getter retains its own iterator and map operations", () => {
+  const view = readonlyQueryParams(
+    ["first=one", "first=two", ...Array.from({ length: 40 }, (_, i) => "k" + i + "=v" + i)].join(
+      "&",
+    ),
+  );
+
+  for (let i = 0; i < 33; i++) view.get("first");
+  const iteratorPrototype = Object.getPrototypeOf(new URLSearchParams().entries()) as object;
+  const next = Object.getOwnPropertyDescriptor(iteratorPrototype, "next");
+  const entries = URLSearchParams.prototype.entries;
+  const mapGet = Map.prototype.get;
+  const mapSet = Map.prototype.set;
+  const results: (string | null)[] = [];
+
+  try {
+    const fail = () => {
+      throw new Error("unexpected mutable prototype call");
+    };
+
+    Object.defineProperty(iteratorPrototype, "next", { configurable: true, ...next, value: fail });
+    URLSearchParams.prototype.entries = fail;
+    Map.prototype.get = fail;
+    Map.prototype.set = fail;
+    results.push(view.get("first"), view.get("k2"), view.get("k3"));
+  } finally {
+    if (next) Object.defineProperty(iteratorPrototype, "next", next);
+    else Reflect.deleteProperty(iteratorPrototype, "next");
+
+    URLSearchParams.prototype.entries = entries;
+    Map.prototype.get = mapGet;
+    Map.prototype.set = mapSet;
+  }
+
+  expect(results).toStrictEqual(["one", "v2", "v3"]);
 });

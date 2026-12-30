@@ -147,8 +147,28 @@ function matchSegments(
 
   if (segment.kind === "rest" || segment.kind === "optional-rest") {
     const allowEmpty = segment.kind === "optional-rest";
+    const next = pi + 1 < pattern.length ? pattern[pi + 1] : undefined;
+    let maxEnd = path.length;
 
-    for (let end = path.length; end >= ui + (allowEmpty ? 0 : 1); end--) {
+    if (!prefix) {
+      for (let index = pattern.length - 1; index > pi; index--) {
+        const suffix = pattern[index]!;
+
+        if (suffix.kind !== "static" && suffix.kind !== "param") break;
+
+        maxEnd--;
+
+        if (maxEnd < ui || (suffix.kind === "static" && suffix.value !== path[maxEnd])) return null;
+      }
+    }
+
+    for (let end = maxEnd; end >= ui + (allowEmpty ? 0 : 1); end--) {
+      if (
+        next?.kind === "static" &&
+        (end < path.length ? next.value !== path[end] : native || !prefix)
+      )
+        continue;
+
       const captured = native ? nativeRouteCopy(path, ui, end) : path.slice(ui, end);
       const result = matchSegments(
         pattern,
