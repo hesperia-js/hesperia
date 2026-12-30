@@ -237,6 +237,12 @@ jobs:
       - name: "Test hosting"
         if: "matrix.batch.suite == 'other' && needs.checks.outputs.hosting == 'true'"
         run: "bun test --timeout=45000 tests/hosting"
+      - name: "Prepare the isolated typing evidence checkout"
+        id: typing-checkout
+        if: "matrix.batch.suite == 'ci'"
+        env:
+          HESPERIA_CI_COVERAGE_REVISION: ${{ needs.checks.outputs.revision }}
+        run: "bun run scripts/ci/prepare-native-worker-checkout.ts --elysia"
       - name: "Prepare the isolated worker coverage checkout"
         id: worker-checkout
         if: "matrix.batch.suite == 'ci'"
@@ -247,6 +253,8 @@ jobs:
         if: "matrix.batch.suite == 'ci'"
         env:
           HESPERIA_CI_COVERAGE_REVISION: ${{ needs.checks.outputs.revision }}
+          HESPERIA_NATIVE_WORKER_COVERAGE_ROOT: ${{ steps.worker-checkout.outputs.path }}
+          HESPERIA_TYPING_WORKER_COVERAGE_ROOT: ${{ steps.typing-checkout.outputs.path }}
         run: "bun test --timeout=45000 tests/ci --shard=${{ matrix.batch.index }}/${{ matrix.batch.count }} --timings=.github/test-timings.json"
       - name: "Retain isolated worker coverage evidence"
         if: "always() && steps.worker-checkout.outputs.path != ''"
@@ -259,6 +267,18 @@ jobs:
             ${{ steps.worker-checkout.outputs.path }}/.hesperia/native-worker-*
             ${{ steps.worker-checkout.outputs.path }}/.hesperia/coverage/runs/*/worker-invocations.json
             ${{ steps.worker-checkout.outputs.path }}/.hesperia/coverage/worker-builds/*/native-adoption/*.json
+          retention-days: 14
+      - name: "Retain isolated typing evidence"
+        if: "always() && steps.typing-checkout.outputs.path != ''"
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: "hesperia-native-worker-typing-selected-${{ matrix.platform }}-${{ matrix.batch.index }}-${{ github.run_attempt }}"
+          if-no-files-found: warn
+          include-hidden-files: true
+          path: |
+            ${{ steps.typing-checkout.outputs.path }}/.hesperia/native-worker-*
+            ${{ steps.typing-checkout.outputs.path }}/.hesperia/coverage/runs/*/worker-invocations.json
+            ${{ steps.typing-checkout.outputs.path }}/.hesperia/coverage/worker-builds/*/native-adoption/*.json
           retention-days: 14
       - name: "Retain browser failure diagnostics"
         if: "failure()"
@@ -326,6 +346,10 @@ jobs:
       - name: "Test public source swaps"
         if: "matrix.group == 'bun-tests-ordinary'"
         run: "bun test --isolate --timeout=45000 ./tests/tooling/fixtures/q10-public-source-swap.fixture.ts"
+      - name: "Prepare the isolated typing evidence checkout"
+        id: typing-checkout
+        if: "matrix.group == 'bun-tests-ordinary'"
+        run: "bun run scripts/ci/prepare-native-worker-checkout.ts --elysia"
       - name: "Prepare the isolated worker coverage checkout"
         id: worker-checkout
         if: "matrix.group == 'bun-tests-ordinary' || matrix.group == 'project-worker-owner'"
@@ -333,6 +357,8 @@ jobs:
       - name: "Run the original coverage group"
         env:
           COVERAGE_GROUP: ${{ matrix.group }}
+          HESPERIA_NATIVE_WORKER_COVERAGE_ROOT: ${{ steps.worker-checkout.outputs.path }}
+          HESPERIA_TYPING_WORKER_COVERAGE_ROOT: ${{ steps.typing-checkout.outputs.path }}
           CODE_PATH: ${{ steps.editor.outputs.code-path }}
           CODE_VERSION: ${{ steps.editor.outputs.code-version }}
         shell: bash
@@ -368,6 +394,18 @@ jobs:
             ${{ steps.worker-checkout.outputs.path }}/.hesperia/native-worker-*
             ${{ steps.worker-checkout.outputs.path }}/.hesperia/coverage/runs/*/worker-invocations.json
             ${{ steps.worker-checkout.outputs.path }}/.hesperia/coverage/worker-builds/*/native-adoption/*.json
+          retention-days: 14
+      - name: "Retain isolated typing evidence"
+        if: "always() && steps.typing-checkout.outputs.path != ''"
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: "hesperia-native-worker-typing-ordinary-${{ matrix.platform }}-${{ github.run_attempt }}"
+          if-no-files-found: warn
+          include-hidden-files: true
+          path: |
+            ${{ steps.typing-checkout.outputs.path }}/.hesperia/native-worker-*
+            ${{ steps.typing-checkout.outputs.path }}/.hesperia/coverage/runs/*/worker-invocations.json
+            ${{ steps.typing-checkout.outputs.path }}/.hesperia/coverage/worker-builds/*/native-adoption/*.json
           retention-days: 14
       - name: "Retain the original group evidence"
         if: "always() && (matrix.group != 'project-worker-owner' || steps.worker-checkout.outputs.path != '')"
