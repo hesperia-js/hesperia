@@ -1,6 +1,25 @@
 import { afterEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
-import { mount } from "../../packages/hesperia/src/runtime/dom.ts";
+import {
+  createRuntimeRoot,
+  defineComponent,
+  element,
+  mount,
+} from "../../packages/hesperia/src/runtime/dom.ts";
+import {
+  createDevelopmentControlSession,
+  endDevelopmentControlSession,
+} from "../../packages/hesperia/src/runtime/development-control.ts";
+import {
+  createDevelopmentRetentionRoot,
+  invokeDevelopmentOwnerComponentFactory,
+  readDevelopmentMemberRetirementState,
+  recordDevelopmentRootMounted,
+  type DevelopmentMemberRetention,
+} from "../../packages/hesperia/src/runtime/development-retention.ts";
+
+import { Owner, registerDevelopmentRootOwner } from "../../packages/hesperia/src/runtime/owner.ts";
+import { createInternalStyleRuntime } from "../../packages/hesperia/src/runtime/style.ts";
 import {
   compositionIds,
   compiledStylePlan,
@@ -17,8 +36,8 @@ afterEach(() => {
   for (const window of windows.splice(0)) window.close();
 });
 
-function fixture(): CssLifecycleFixture {
-  const created = createCssLifecycleFixture();
+function fixture(plan = compiledStylePlan(), url?: string): CssLifecycleFixture {
+  const created = createCssLifecycleFixture(plan, url);
 
   windows.push(created.window);
 
@@ -419,4 +438,446 @@ test("retiring one document head releases only its groups and permits same-root 
   expect(replacementRed.parentNode).toBeNull();
 
   expect(otherBlue.parentNode).toBeNull();
+});
+
+test("activating a building root includes its committed child but excludes other roots", async () => {
+  const current = fixture();
+  const parent = createRuntimeRoot(container(current.document));
+  const child = new Owner(parent.context, parent.owner, "child");
+  const other = createRuntimeRoot(container(current.document));
+  const preload = current.runtime.preloadEntry(entryIds.red, current.head);
+  const link = current.link(styleIds.red, "r1");
+
+  current.completeLoad(link);
+
+  const lease = await preload;
+
+  current.runtime.bindStyles(child, ownerIds.redChild);
+
+  child.commit();
+
+  current.runtime.bindStyles(other.owner, ownerIds.red);
+
+  lease.activate(other.owner);
+
+  expect(current.mediaText(link)).toBe("not all");
+
+  lease.activate(parent.owner);
+
+  expect(current.mediaText(link)).toBe("all");
+
+  child.dispose();
+
+  expect(current.mediaText(link)).toBe("not all");
+
+  other.owner.commit();
+
+  expect(current.mediaText(link)).toBe("all");
+
+  parent.owner.dispose();
+
+  expect(current.mediaText(link)).toBe("all");
+
+  other.owner.dispose();
+
+  expect(current.mediaText(link)).toBe("not all");
+
+  lease.release();
+
+  expect(current.links()).toHaveLength(0);
+});
+
+test("preparing the same CSS after failure and release installs fresh links", async () => {
+  const current = fixture();
+  const prepare = () => current.runtime.prepareInstalledHead(compositionIds.red, current.head);
+  const failed = prepare();
+  const first = current.link(styleIds.red, "r1");
+
+  current.failLoad(first);
+
+  await expect(failed).rejects.toMatchObject({ kind: "stylesheet-load" });
+
+  expect(first.parentNode).toBeNull();
+
+  const retry = prepare();
+  const shared = prepare();
+  const second = current.link(styleIds.red, "r1");
+
+  expect(second).not.toBe(first);
+
+  current.completeLoad(second);
+
+  (await retry).release();
+
+  expect(second.parentNode).toBe(current.head);
+
+  (await shared).release();
+
+  expect(second.parentNode).toBeNull();
+
+  const next = prepare();
+  const third = current.link(styleIds.red, "r1");
+
+  expect(third).not.toBe(second);
+
+  current.completeLoad(third);
+
+  (await next).release();
+
+  expect(current.links()).toStrictEqual([]);
+});
+
+test("preloading a stylesheet respects changes to authored link attributes", async () => {
+  const current = fixture();
+  const plan = compiledStylePlan();
+  const link = { rel: "stylesheet", title: "first" };
+  const revision = await current.runtime.prepareRevision(
+    { ...plan, assets: plan.assets.map((asset) => ({ ...asset, link })) },
+    current.head,
+  );
+
+  revision.publish();
+
+  const first = current.runtime.preloadEntry(entryIds.red, current.head);
+  const original = current.link(styleIds.red, "r1");
+
+  current.completeLoad(original);
+
+  const lease = await first;
+
+  link.title = "second";
+
+  const second = current.runtime.preloadEntry(entryIds.red, current.head);
+  const links = current.links();
+
+  expect(links.map((node) => node.title)).toStrictEqual(["first", "second"]);
+
+  current.completeLoad(links[1]!);
+
+  (await second).release();
+
+  expect(current.links()).toStrictEqual([original]);
+
+  lease.release();
+
+  expect(current.links()).toStrictEqual([]);
+});
+
+test("each ordered CSS group enables only its own link for the same owner style", async () => {
+  const current = fixture({
+    ...compiledStylePlan(),
+    entries: [
+      { entryId: entryIds.red, closure: [styleIds.red, styleIds.blue] },
+      { entryId: entryIds.blue, closure: [styleIds.blue, styleIds.red] },
+    ],
+    compositions: [],
+  });
+  const first = current.makeComponent("first", ownerIds.red, entryIds.red);
+  const second = current.makeComponent("second", ownerIds.red, entryIds.blue);
+  const left = mount(container(current.document), first.definition, {});
+  const right = mount(container(current.document), second.definition, {});
+  const links = current.links();
+
+  for (const link of links) current.completeLoad(link);
+
+  await Promise.all([left.settled(), right.settled()]);
+
+  expect(links.map(current.mediaText)).toStrictEqual(["all", "not all", "not all", "all"]);
+
+  left.dispose();
+
+  expect(links.map(current.mediaText)).toStrictEqual(["not all", "not all", "not all", "all"]);
+
+  right.dispose();
+
+  expect(current.links()).toStrictEqual([]);
+});
+
+test("a revision moves every group sharing style IDs in its own head, including late leases", async () => {
+  const current = fixture();
+  const other = fixture();
+  const { runtime } = current;
+  const target = container(current.document);
+  const component = current.makeComponent("red");
+  const app = mount(target, component.definition, {});
+  const original = current.link(styleIds.red, "r1");
+
+  current.completeLoad(original);
+
+  await app.settled();
+
+  const first = await runtime.prepareInstalledHead(compositionIds.red, current.head);
+  const preload = runtime.preloadEntry(entryIds.red, other.head);
+
+  other.completeLoad(other.link(styleIds.red, "r1"));
+
+  const foreign = await preload;
+  const update = runtime.prepareRevision(compiledStylePlan("r2", "r1"), other.head);
+  const foreignLink = other.link(styleIds.red, "r2");
+
+  other.completeLoad(foreignLink);
+
+  (await update).publish();
+
+  const pending = runtime.preloadEntry(entryIds.red, current.head);
+  const second = current.link(styleIds.red, "r2");
+
+  current.completeLoad(second);
+
+  const early = await pending;
+  const revision = runtime.prepareRevision(compiledStylePlan("r3", "r1"), current.head);
+  const next = current.link(styleIds.red, "r3");
+  const late = await runtime.prepareInstalledHead(compositionIds.red, current.head);
+
+  expect(current.links().length).toBe(3);
+
+  expect(current.mediaText(original)).toBe("all");
+
+  expect(current.mediaText(next)).toBe("not all");
+
+  current.completeLoad(next);
+
+  (await revision).publish();
+
+  expect(current.links().length).toBe(1);
+
+  expect(next.isConnected).toBe(true);
+
+  expect(current.mediaText(next)).toBe("all");
+
+  expect(target.querySelector("button")).toBe(component.nodes[0]!);
+
+  expect(foreignLink.isConnected).toBe(true);
+
+  app.dispose();
+
+  first.release();
+
+  early.release();
+
+  expect(current.mediaText(next)).toBe("not all");
+
+  expect(next.isConnected).toBe(true);
+
+  late.release();
+
+  expect(current.links()).toHaveLength(0);
+
+  expect(foreignLink.isConnected).toBe(true);
+
+  foreign.release();
+
+  expect(other.links()).toHaveLength(0);
+});
+
+test("different plans with the same style IDs retain their own physical bytes", async () => {
+  const current = fixture();
+  const plan = compiledStylePlan();
+  const other = createInternalStyleRuntime({
+    ...plan,
+    assets: plan.assets.map((asset) => ({ ...asset, href: `/other${asset.href}` })),
+  });
+  const first = current.runtime.preloadEntry(entryIds.red, current.head);
+  const second = other.preloadEntry(entryIds.red, current.head);
+  const links = current.links();
+
+  expect(links.map((link) => link.getAttribute("href"))).toStrictEqual([
+    "/css/red-r1.css",
+    "/other/css/red-r1.css",
+  ]);
+
+  for (const link of links) current.completeLoad(link);
+
+  const [one, two] = await Promise.all([first, second]);
+
+  one.release();
+
+  expect(current.links()).toStrictEqual([links[1]!]);
+
+  two.release();
+
+  expect(current.links()).toStrictEqual([]);
+});
+
+test("a development Owner retains a cached physical stylesheet until its lease is released", async () => {
+  const current = fixture(compiledStylePlan(), "https://runtime-lifecycle.test/");
+  const rootId = "css-cache-retention";
+  const assetAttemptId = "11111111-1111-4111-8111-111111111111";
+  const publication = { epoch: rootId, sequence: 1, buildIdentity: "sha256-" + "0".repeat(64) };
+  let control: ReturnType<typeof createDevelopmentControlSession> | undefined;
+  let app: ReturnType<typeof mount> | undefined;
+  let original: Awaited<ReturnType<typeof current.runtime.preloadEntry>> | undefined;
+  let hit: Awaited<ReturnType<typeof current.runtime.preloadEntry>> | undefined;
+
+  try {
+    control = createDevelopmentControlSession(
+      current.window as unknown as Parameters<typeof createDevelopmentControlSession>[0],
+      rootId,
+      new URL("/_hesperia/control", current.window.location.href),
+    );
+    const retention = createDevelopmentRetentionRoot(current.document, control, {
+      root: rootId,
+      initialAssetAttemptId: assetAttemptId,
+      initialPublication: publication,
+      nativeImportSites: [],
+    });
+    let owner!: Owner;
+    let member!: DevelopmentMemberRetention;
+    const App = defineComponent((actualOwner) => {
+      owner = actualOwner;
+      member = registerDevelopmentRootOwner(actualOwner, retention, {
+        kind: "initial",
+        installedPublication: publication,
+        assetAttemptId,
+      });
+      return element(actualOwner, "div");
+    });
+    const warm = current.runtime.preloadEntry(entryIds.red, current.head);
+    const link = current.link(styleIds.red, "r1");
+
+    current.completeLoad(link);
+    original = await warm;
+    app = mount(container(current.document), App, {});
+    expect(recordDevelopmentRootMounted(retention, publication, assetAttemptId)).toBeDefined();
+    await app.settled();
+    hit = await invokeDevelopmentOwnerComponentFactory<
+      ReturnType<typeof current.runtime.preloadEntry>
+    >(
+      owner,
+      undefined,
+      () => current.runtime.preloadEntry(entryIds.red, current.head, { kind: "owner", owner }),
+      undefined,
+      [],
+    );
+    expect(current.links()).toStrictEqual([link]);
+    await app.dispose();
+    expect(readDevelopmentMemberRetirementState(member, assetAttemptId).state).toBe("live");
+    hit.release();
+    expect(readDevelopmentMemberRetirementState(member, assetAttemptId).state).not.toBe("live");
+    expect(link.parentNode).toBe(current.head);
+    original.release();
+    expect(link.parentNode).toBeNull();
+  } finally {
+    try {
+      await app?.dispose();
+    } finally {
+      try {
+        hit?.release();
+      } finally {
+        try {
+          original?.release();
+        } finally {
+          if (control) {
+            const ended = endDevelopmentControlSession(control, new Error("test cleanup"));
+
+            await Promise.all(ended.operations);
+          }
+        }
+      }
+    }
+  }
+});
+
+test("the Bun revision path refuses native commit without a captured browser setter", async () => {
+  const current = fixture();
+  let app: ReturnType<typeof mount> | undefined;
+  let revision: Awaited<ReturnType<typeof current.runtime.prepareRevision>> | undefined;
+
+  try {
+    app = mount(container(current.document), current.makeComponent("red").definition, {});
+    const original = current.link(styleIds.red, "r1");
+
+    current.completeLoad(original);
+    await app.settled();
+    const pending = current.runtime.prepareRevision(compiledStylePlan("r2", "r1"), current.head);
+    const next = current.link(styleIds.red, "r2");
+
+    current.completeLoad(next);
+    revision = await pending;
+    const prepared = revision.prepareCommit();
+
+    expect(prepared.ready).toBe(false);
+    if (!prepared.ready) expect(prepared.fault).toMatchObject({ kind: "style-revision-native" });
+    expect(current.mediaText(original)).toBe("all");
+    expect(current.mediaText(next)).toBe("not all");
+    revision.publish();
+    expect(current.mediaText(next)).toBe("all");
+  } finally {
+    try {
+      revision?.release();
+    } finally {
+      await app?.dispose();
+    }
+  }
+});
+
+test("a source-less Owner cache hit cannot prove development retirement", async () => {
+  const current = fixture(compiledStylePlan(), "https://runtime-lifecycle.test/");
+  const rootId = "css-cache-no-origin";
+  const assetAttemptId = "11111111-1111-4111-8111-111111111111";
+  const publication = { epoch: rootId, sequence: 1, buildIdentity: "sha256-" + "0".repeat(64) };
+  let control: ReturnType<typeof createDevelopmentControlSession> | undefined;
+  let app: ReturnType<typeof mount> | undefined;
+  let original: Awaited<ReturnType<typeof current.runtime.preloadEntry>> | undefined;
+  let hit: Awaited<ReturnType<typeof current.runtime.preloadEntry>> | undefined;
+
+  try {
+    control = createDevelopmentControlSession(
+      current.window as unknown as Parameters<typeof createDevelopmentControlSession>[0],
+      rootId,
+      new URL("/_hesperia/control", current.window.location.href),
+    );
+    const retention = createDevelopmentRetentionRoot(current.document, control, {
+      root: rootId,
+      initialAssetAttemptId: assetAttemptId,
+      initialPublication: publication,
+      nativeImportSites: [],
+    });
+    let owner!: Owner;
+    let member!: DevelopmentMemberRetention;
+    const App = defineComponent((actualOwner) => {
+      owner = actualOwner;
+      member = registerDevelopmentRootOwner(actualOwner, retention, {
+        kind: "initial",
+        installedPublication: publication,
+        assetAttemptId,
+      });
+      return element(actualOwner, "div");
+    });
+    const warm = current.runtime.preloadEntry(entryIds.red, current.head);
+    const link = current.link(styleIds.red, "r1");
+
+    current.completeLoad(link);
+    original = await warm;
+    app = mount(container(current.document), App, {});
+    expect(recordDevelopmentRootMounted(retention, publication, assetAttemptId)).toBeDefined();
+    await app.settled();
+    hit = await current.runtime.preloadEntry(entryIds.red, current.head, {
+      kind: "owner",
+      owner,
+    });
+    expect(current.links()).toStrictEqual([link]);
+    await app.dispose();
+    hit.release();
+    original.release();
+    expect(readDevelopmentMemberRetirementState(member, assetAttemptId).state).toBe("live");
+  } finally {
+    try {
+      await app?.dispose();
+    } finally {
+      try {
+        hit?.release();
+      } finally {
+        try {
+          original?.release();
+        } finally {
+          if (control) {
+            const ended = endDevelopmentControlSession(control, new Error("test cleanup"));
+
+            await Promise.all(ended.operations);
+          }
+        }
+      }
+    }
+  }
 });

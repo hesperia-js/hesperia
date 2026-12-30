@@ -233,6 +233,8 @@ export interface InternalStyleRuntime {
 }
 
 interface NormalizedPlan {
+  readonly vectors: WeakSet<readonly StyleId[]>;
+  readonly physicalKeys: WeakMap<readonly StyleId[], string>;
   readonly assets: Map<StyleId, StyleAsset>;
   readonly owners: Map<StyleOwnerId, readonly StyleId[]>;
   readonly entries: Map<StyleEntryId, readonly StyleId[]>;
@@ -246,7 +248,7 @@ interface PhysicalStyleGroup {
   readonly key: string;
   readonly styles: readonly StyleAsset[];
   readonly links: readonly HTMLLinkElement[];
-  readonly enabled: Map<StyleId, boolean>;
+  readonly linkStates: ReadonlyMap<StyleId, { readonly index: number; enabled: boolean }>;
   readonly activeRefs: Map<StyleId, number>;
   readonly selectedRoots: Map<Owner, RuntimeState>;
   readonly leases: Set<LeaseRecord>;
@@ -557,7 +559,12 @@ function normalizePlan(plan: CompiledStylePlan): NormalizedPlan {
     );
   }
 
-  return { assets, owners, entries, compositions };
+  const vectors = new WeakSet<readonly StyleId[]>();
+
+  for (const closure of entries.values()) vectors.add(closure);
+  for (const composition of compositions.values()) vectors.add(composition.styles);
+
+  return { assets, owners, entries, compositions, vectors, physicalKeys: new WeakMap() };
 }
 
 function physicalKey(styles: readonly StyleAsset[]): string {
@@ -649,7 +656,7 @@ function createPhysicalGroup(
     key,
     styles: Object.freeze([...styles]),
     links: Object.freeze(links),
-    enabled: new Map(styles.map(({ id }) => [id, false])),
+    linkStates: new Map(styles.map(({ id }, index) => [id, { index, enabled: false }])),
     activeRefs: new Map(),
     selectedRoots: new Map(),
     leases: new Set(),
@@ -879,6 +886,11 @@ function groupFor(
 
   retireDisconnectedHeads(head.ownerDocument, head);
 
+  const key = plan.vectors.has(ids) ? plan.physicalKeys.get(ids) : undefined;
+  const existing = key === undefined ? undefined : physicalGroups.get(head)?.get(key);
+
+  if (existing && existing.status !== "failed" && existing.status !== "cancelled") return existing;
+
   const styles = ids.map((id) => {
     const asset = plan.assets.get(id);
 
@@ -887,7 +899,21 @@ function groupFor(
     return asset;
   });
 
-  return createPhysicalGroup(head, styles, sourceAcquisition);
+  const group = createPhysicalGroup(head, styles, sourceAcquisition);
+
+  if (
+    plan.vectors.has(ids) &&
+    styles.every(
+      (asset) =>
+        asset.link === undefined &&
+        typeof asset.id === "string" &&
+        typeof asset.href === "string" &&
+        typeof asset.revision === "string",
+    )
+  )
+    plan.physicalKeys.set(ids, group.key);
+
+  return group;
 }
 
 function retainGroup(
@@ -996,16 +1022,13 @@ function prepareMediaUpdate(
   enabled: boolean,
   requireNativeSetter = false,
 ): PreparedMediaUpdate | undefined {
-  const index = group.styles.findIndex((asset) => asset.id === style);
+  const state = group.linkStates.get(style);
 
-  if (index < 0) throw new RenderFault("style-vector", `Style ${style} is absent from its group`);
+  if (!state) throw new RenderFault("style-vector", `Style ${style} is absent from its group`);
 
-  if (!group.enabled.has(style))
-    throw new RenderFault("style-vector", `Style ${style} is absent from its group state`);
-
-  const link = group.links[index]!;
+  const link = group.links[state.index]!;
   const sheet = link.sheet;
-  const asset = group.styles[index]!;
+  const asset = group.styles[state.index]!;
 
   if (
     (!sheet && !asset.link?.disabled) ||
@@ -1026,7 +1049,7 @@ function prepareMediaUpdate(
       "A captured browser-native stylesheet setter is unavailable for this target",
     );
 
-  if (group.enabled.get(style) === enabled) return;
+  if (group.linkStates.get(style)?.enabled === enabled) return;
 
   const media = enabled ? (asset.link?.media ?? "all") : "not all";
 
@@ -1055,15 +1078,15 @@ function applyMediaUpdate(update: PreparedMediaUpdate): void {
     else update.target.link.media = update.media;
   }
 
-  update.group.enabled.set(update.style, update.enabled);
+  update.group.linkStates.get(update.style)!.enabled = update.enabled;
 }
 
 function setLinkEnabled(group: PhysicalStyleGroup, style: StyleId, enabled: boolean): void {
-  const index = group.styles.findIndex((asset) => asset.id === style);
+  const state = group.linkStates.get(style);
 
-  if (index < 0) throw new RenderFault("style-vector", `Style ${style} is absent from its group`);
+  if (!state) throw new RenderFault("style-vector", `Style ${style} is absent from its group`);
 
-  if (group.enabled.get(style) === enabled) return;
+  if (group.linkStates.get(style)?.enabled === enabled) return;
 
   const update = prepareMediaUpdate(group, style, enabled);
 
@@ -1079,7 +1102,7 @@ function changeActiveRefs(
   for (const [style, amount] of refs) {
     if (amount === 0) continue;
 
-    if (!group.enabled.has(style))
+    if (!group.linkStates.has(style))
       throw new RenderFault(
         "style-vector",
         `Active owner requires style ${style} outside its vector`,
@@ -1108,15 +1131,13 @@ function refsForRoot(
   root: Owner,
   group: PhysicalStyleGroup,
 ): Map<StyleId, number> {
-  const available = new Set(group.styles.map(({ id }) => id));
-
   const refs = new Map<StyleId, number>();
 
   for (const binding of state.owners.values()) {
     if (!binding.active || !includesOwner(binding.owner, root)) continue;
 
     for (const id of binding.styles) {
-      if (!available.has(id)) {
+      if (!group.linkStates.has(id)) {
         throw new RenderFault(
           "style-vector",
           `Active Owner ${binding.ownerId} requires ${id}, absent from its prepared vector`,
@@ -1256,7 +1277,12 @@ function activateGroup(state: RuntimeState, group: PhysicalStyleGroup, rootOwner
     );
   }
 
-  const refs = refsForRoot(state, rootOwner, group);
+  const refs =
+    rootOwner.state === "building" &&
+    rootOwner.children.length === 0 &&
+    !state.owners.get(rootOwner)?.active
+      ? new Map<StyleId, number>()
+      : refsForRoot(state, rootOwner, group);
 
   const current = state.selections.get(rootOwner);
 
@@ -1397,6 +1423,20 @@ function assertSameTopology(current: NormalizedPlan, next: NormalizedPlan): void
   }
 }
 
+function retainedGroups(state: RuntimeState, head: HTMLHeadElement): Set<PhysicalStyleGroup> {
+  const groups = new Set<PhysicalStyleGroup>();
+
+  for (const lease of state.leases) {
+    if (lease.role !== "revision" && lease.group.head === head) groups.add(lease.group);
+  }
+
+  for (const selection of state.selections.values()) {
+    if (selection.group.head === head) groups.add(selection.group);
+  }
+
+  return groups;
+}
+
 function styleVectorKey(group: PhysicalStyleGroup): string {
   return JSON.stringify(group.styles.map(({ id }) => id));
 }
@@ -1413,7 +1453,7 @@ function projectRefChange(
   for (const [style, amount] of refs) {
     if (amount === 0) continue;
 
-    if (!Number.isSafeInteger(amount) || amount < 0 || !group.enabled.has(style))
+    if (!Number.isSafeInteger(amount) || amount < 0 || !group.linkStates.has(style))
       throw new RenderFault(
         "style-vector",
         `Active owner requires style ${style} outside its vector`,
@@ -1444,14 +1484,7 @@ function prepareRevisionCommitPlan(
   const coveredVectors = new Set(attempt.staged.keys());
   const currentVectors = new Set<string>();
 
-  for (const lease of state.leases) {
-    if (lease.role !== "revision" && lease.group.head === head)
-      currentVectors.add(styleVectorKey(lease.group));
-  }
-
-  for (const selection of state.selections.values()) {
-    if (selection.group.head === head) currentVectors.add(styleVectorKey(selection.group));
-  }
+  for (const group of retainedGroups(state, head)) currentVectors.add(styleVectorKey(group));
 
   for (const vector of currentVectors) {
     if (!coveredVectors.has(vector))
@@ -1550,14 +1583,14 @@ function prepareRevisionCommitPlan(
       );
 
     for (const [style, count] of group.activeRefs) {
-      if (!group.enabled.has(style) || !Number.isSafeInteger(count) || count < 0)
+      if (!group.linkStates.has(style) || !Number.isSafeInteger(count) || count < 0)
         throw new RenderFault("style-refcount", `Style ${style} reference count became invalid`);
     }
 
     const nextRefs = projectedRefs.get(group) ?? group.activeRefs;
 
     for (const { id } of group.styles) {
-      if (!group.enabled.has(id))
+      if (!group.linkStates.has(id))
         throw new RenderFault("style-vector", `Style ${id} is absent from its group state`);
 
       const currentCount = group.activeRefs.get(id) ?? 0;
@@ -1565,7 +1598,7 @@ function prepareRevisionCommitPlan(
       if (
         !Number.isSafeInteger(currentCount) ||
         currentCount < 0 ||
-        group.enabled.get(id) !== currentCount > 0
+        group.linkStates.get(id)?.enabled !== currentCount > 0
       )
         throw new RenderFault(
           "style-revision-stale",
@@ -1746,7 +1779,7 @@ function makeRevisionHandle(attempt: RevisionAttempt): PreparedStyleRevision {
     try {
       for (const group of attempt.staged.values()) {
         for (const { id } of group.styles) {
-          const enabled = group.enabled.get(id);
+          const enabled = group.linkStates.get(id)?.enabled;
 
           if (typeof enabled !== "boolean")
             throw new RenderFault("style-vector", `Style ${id} is absent from its group state`);
@@ -2124,22 +2157,10 @@ class StyleRuntime implements InternalStyleRuntime {
 
     const vectors = new Map<string, readonly StyleId[]>();
 
-    for (const lease of state.leases) {
-      if (lease.role !== "revision" && lease.group.head === head) {
-        vectors.set(
-          JSON.stringify(lease.group.styles.map(({ id: styleId }) => styleId)),
-          lease.group.styles.map(({ id: styleId }) => styleId),
-        );
-      }
-    }
+    for (const group of retainedGroups(state, head)) {
+      const ids = group.styles.map(({ id }) => id);
 
-    for (const selection of state.selections.values()) {
-      if (selection.group.head === head) {
-        vectors.set(
-          JSON.stringify(selection.group.styles.map(({ id: styleId }) => styleId)),
-          selection.group.styles.map(({ id: styleId }) => styleId),
-        );
-      }
+      vectors.set(JSON.stringify(ids), ids);
     }
 
     if (requiredStyles.length) vectors.set(JSON.stringify(requiredStyles), requiredStyles);
