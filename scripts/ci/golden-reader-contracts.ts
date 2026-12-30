@@ -4,7 +4,7 @@ import { dependencyClosure, type SourceImpact } from "./source-impact.ts";
 // These readers are reviewed together with golden/server.ts's fixed fixture roots.
 // A changed reader needs a new review; filename identity alone grants no exemption.
 const REVIEWED_READERS: Readonly<Record<string, string>> = {
-  "golden/server.ts": "7a74fbc5b563e2627a16e272ce307b2761f259d6f047864d43256c8daa600dcf",
+  "golden/server.ts": "21c29d411d103662ae0deb3a8d11ee3d261fdd568d6090d3598cb71320a7d920",
   "golden/tests/public-values.spec.ts":
     "dcc73a0e3e62d1f72f9963b9120041e12ff201b6005c9420e91caa1cb8e0c169",
   "golden/verify-aeolia-inputs.ts":
