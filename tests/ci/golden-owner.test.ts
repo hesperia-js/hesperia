@@ -54,10 +54,11 @@ import { readFileSync } from "node:fs";
 import { createServer } from "node:net";
 import setup from "./playwright-server-owner/setup.mjs";
 import teardown from "./playwright-server-owner/teardown.mjs";
-import { failGoldenSetup, startGoldenServer } from "./playwright-server-owner/owner.mjs";
+import { failGoldenSetup, startGoldenServer, streamJoinObservation, withJoinObservation } from "./playwright-server-owner/owner.mjs";
 
 const mode = process.env.GOLDEN_OWNER_TEST;
 const prefix = "Golden global setup failed and its server did not retire cleanly ";
+
 const reservation = createServer().listen(0, "127.0.0.1");
 await once(reservation, "listening");
 process.env.HESPERIA_GOLDEN_PORT = String(reservation.address().port);
@@ -125,11 +126,21 @@ try {
         },
       };
       const combined = await rejection(failGoldenSetup(cause));
+      if (mode !== "exited-open") {
+        assert.equal(typeof combined.message, "string");
+        assert.ok(!combined.message.includes("~"));
+      }
       assert.equal(inspected, false);
       assert.ok(combined instanceof AggregateError);
       assert.equal(combined.errors.length, 2);
       assert.equal(combined.errors[0], cause);
       const cleanup = combined.errors[1];
+
+      if (mode !== "exited-open") {
+        assert.equal(typeof cleanup.message, "string");
+        assert.ok(!cleanup.message.includes("~"));
+      }
+
       assert.ok(cleanup instanceof AggregateError);
       assert.equal(cleanup.errors.length, 2);
       const [timeout, fallback] = cleanup.errors;
@@ -157,7 +168,10 @@ try {
       assert.equal(cleanup.message,
         "Golden startup cleanup required force [cleanup=" + summary + "]");
       assert.ok(cleanup.message.length < 200);
-      assert.equal(combined.message, prefix + "[setup=unknown; cleanup=" + summary + "]");
+      const expectedMessage = prefix + "[setup=unknown; cleanup=" + summary + "]";
+      assert.equal(combined.message.slice(0, expectedMessage.length), expectedMessage);
+      const suffix = combined.message.slice(expectedMessage.length);
+      assert.ok(refused ? suffix === "~EP" || suffix === "~BP" : suffix === "");
       assert.ok(combined.message.length < 256);
       assert.equal(combined.cause, undefined);
       assert.equal(cleanup.cause, undefined);
@@ -170,6 +184,7 @@ try {
       assert.ok(combined.message.replace("setup=unknown", "setup=" + setup)
         .replace(summary, boundary).length < 256);
       if (refused) {
+        assert.ok(combined.message.endsWith("~EP") || combined.message.endsWith("~BP"));
         assert.deepEqual(events, ["exit", "release", "pending stderr", "close"]);
         assert.deepEqual(fallback, {
           attempted: false,
@@ -192,6 +207,34 @@ try {
       await assert.rejects(close(), /exited unsuccessfully during normal teardown/u);
     else await close();
     await close();
+
+    if (mode === "clean") {
+      assert.equal(streamJoinObservation(undefined), "unavailable");
+      assert.equal(streamJoinObservation({}), "unavailable");
+      assert.equal(streamJoinObservation({ readableEnded: 1, closed: false }), "unavailable");
+      assert.equal(streamJoinObservation({ readableEnded: false, closed: "false" }), "unavailable");
+      assert.equal(streamJoinObservation({ get readableEnded() { throw new Error(); } }), "unavailable");
+      assert.equal(streamJoinObservation({
+        readableEnded: false,
+        get closed() { throw new Error(); },
+      }), "unavailable");
+      assert.equal(streamJoinObservation({ readableEnded: true, closed: true }), "ended-closed");
+      assert.equal(streamJoinObservation({ readableEnded: true, closed: false }), "ended");
+      assert.equal(streamJoinObservation({ readableEnded: false, closed: true }), "closed");
+      assert.equal(streamJoinObservation({ readableEnded: false, closed: false }), "pending");
+      const observation = { stdout: "ended", stderr: "pending" };
+      assert.equal(withJoinObservation("base", observation, 200), "base~EP");
+      assert.equal(withJoinObservation("base", undefined, 200), "base");
+      assert.equal(withJoinObservation("base", { stdout: "unknown", stderr: "pending" }, 200), "base");
+      assert.equal(withJoinObservation("base", {
+        get stdout() { throw new Error(); },
+      }, 200), "base");
+      assert.equal(withJoinObservation("x".repeat(196), observation, 200), "x".repeat(196) + "~EP");
+      assert.equal(withJoinObservation("x".repeat(197), observation, 200), "x".repeat(197));
+      assert.equal(withJoinObservation("x".repeat(252), observation, 256), "x".repeat(252) + "~EP");
+      assert.equal(withJoinObservation("x".repeat(253), observation, 256), "x".repeat(253));
+    }
+
     assert.match(readFileSync("events", "utf8"), /^(health\\n)+eof\\n$/u);
   }
 } finally {
@@ -220,7 +263,11 @@ async function checkOwner(
 
     const result = spawnSync("node", ["check.mjs"], {
       cwd: root,
-      env: { ...process.env, GOLDEN_OWNER_TEST: mode },
+      env: {
+        ...process.env,
+        GOLDEN_OWNER_TEST: mode,
+        HESPERIA_GOLDEN_STARTUP_TRACE: mode === "clean" || mode === "exited-open" ? "1" : "0",
+      },
       encoding: "utf8",
       timeout: 25_000,
     });

@@ -35,6 +35,8 @@ let closing: Promise<void> | undefined;
 let shuttingDown = false;
 let startupFailed = false;
 let stopDevelopment: (() => void) | undefined;
+let observeDevelopmentJoin: (() => void) | undefined;
+let joinObservation: ReturnType<typeof setTimeout> | undefined;
 let signalShutdown: Promise<void> | undefined;
 const ownerPipeEnabled = process.env.HESPERIA_GOLDEN_OWNER_PIPE === "1";
 const traceEnabled =
@@ -89,8 +91,15 @@ function openOwnedDevelopmentListener(): Promise<URL> {
       ),
     startupInterrupted,
     traceStartup,
-    register(stop, resource) {
+    register(stop, resource, pendingJoin) {
       stopDevelopment = stop;
+      if (startupTraceOrigin !== undefined) {
+        observeDevelopmentJoin = () => {
+          const state = pendingJoin();
+
+          if (state) console.error(`[hesperia-golden-development-join] ${JSON.stringify(state)}`);
+        };
+      }
       fixtureResources.push({ label: "development", resource });
     },
     onReportedFailure() {
@@ -98,6 +107,8 @@ function openOwnedDevelopmentListener(): Promise<URL> {
     },
     onJoined() {
       stopDevelopment = undefined;
+      observeDevelopmentJoin = undefined;
+      clearTimeout(joinObservation);
     },
   });
 }
@@ -163,6 +174,20 @@ function requestShutdown(fromOwnerPipe: boolean): void {
   shuttingDown = true;
   if (signalShutdown) return;
   stopDevelopment?.();
+
+  if (observeDevelopmentJoin) {
+    // Sample once inside the existing grace period without keeping the server alive.
+    const observe = observeDevelopmentJoin;
+
+    joinObservation = setTimeout(() => {
+      try {
+        observe();
+      } catch {
+        // Preserve the original shutdown outcome.
+      }
+    }, 2500);
+    joinObservation.unref();
+  }
 
   signalShutdown = startupFinished
     .then(closeFixtureResources)
