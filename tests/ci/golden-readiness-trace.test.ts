@@ -41,7 +41,14 @@ async function exercise(
       );
 
       const source = `
+import { writeSync } from "node:fs";
+
 export async function devProject() {
+  if (process.env.HESPERIA_GOLDEN_STARTUP_TRACE === "1") {
+    process.stdin.once("close", () => writeSync(2, "FIXTURE:stdin-close:complete\\n"));
+    process.once("beforeExit", () => writeSync(2, "FIXTURE:before-exit:begin\\n"));
+  }
+
   if (process.env.FIXTURE_MODE === "pending" || process.env.FIXTURE_MODE === "pending-refuse") {
     await new Promise(resolve => {
       process.stdin.once("end", resolve);
@@ -196,13 +203,13 @@ export async function devProject() {
   return outcome.value;
 }
 
-function phases(result: Awaited<ReturnType<typeof exercise>>) {
+function phases(result: Awaited<ReturnType<typeof exercise>>, tracing = true) {
   const prefix = "[hesperia-golden-development-trace] ";
   const lines = result.stderr.filter((line) => line.startsWith(prefix));
 
   expect(lines.length).toBeLessThanOrEqual(16);
 
-  return lines.map((line, index) => {
+  const events = lines.map((line, index) => {
     const event = JSON.parse(line.slice(prefix.length)) as Record<string, unknown>;
 
     expect(Object.keys(event).sort()).toEqual(["elapsedMs", "event", "phase", "pid", "sequence"]);
@@ -213,6 +220,16 @@ function phases(result: Awaited<ReturnType<typeof exercise>>) {
 
     return String(event.phase) + ":" + String(event.event);
   });
+
+  if (!tracing) return events;
+
+  // The input pipe may close while listener.close() is still pending.
+  const retirement = ["stdin-close:complete", "before-exit:begin"];
+  const witnessed = retirement.filter((phase) => result.stderr.includes("FIXTURE:" + phase));
+
+  expect(events.filter((phase) => retirement.includes(phase)).sort()).toEqual(witnessed.sort());
+
+  return events.filter((phase) => !retirement.includes(phase));
 }
 
 const entered = ["module-import:begin", "module-import:complete", "dev-project:begin"];
@@ -233,6 +250,7 @@ test("owner EOF closes a ready listener and retains its protocol", async () => {
   expect(result.stdout).toHaveLength(2);
   expect(result.stdout[0]).toMatch(new RegExp(`^listening ${result.pid} [0-9]+$`));
   expect(result.stdout[1]).toBe(`closed ${result.pid}`);
+  expect(result.stderr).toContain("FIXTURE:before-exit:begin");
   expect(phases(result)).toEqual(expected);
   expect(result.stderr.filter((line) => line === "FIXTURE:close")).toHaveLength(1);
 }, 15_000);
@@ -244,7 +262,8 @@ test("explicit trace disable preserves protocol without records", async () => {
   expect(result.stdout).toHaveLength(2);
   expect(result.stdout[0]).toMatch(new RegExp(`^listening ${result.pid} [0-9]+$`));
   expect(result.stdout[1]).toBe(`closed ${result.pid}`);
-  expect(phases(result)).toEqual([]);
+  expect(phases(result, false)).toEqual([]);
+  expect(result.stderr.filter((line) => line.startsWith("[hesperia-golden-"))).toEqual([]);
 }, 15_000);
 
 test("owner EOF during pending listener never reports listening", async () => {
