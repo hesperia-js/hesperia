@@ -614,6 +614,75 @@ test("ordinary progress pairs a bounded Creator cancellation observation with it
     })),
   );
 
+  const details = "signals=0 outcome=install-9 retirement=complete fallback=saw-etx";
+  const extended = marker
+    .replace("HESPERIA_CREATOR_CANCEL_V1", "HESPERIA_CREATOR_CANCEL_V2")
+    .replace("signal=seen", "signal=none")
+    .replace("errors=0", "errors=1 " + details);
+
+  const unclassified = extended.replace(
+    details,
+    "signals=0 outcome=unknown retirement=unknown fallback=unknown",
+  );
+  const refused = unclassified
+    .replace("result=1 failure=0 cli=1 ", "result=0 failure=1 cli=absent ")
+    .replace("out=1 err=1 wrapper=ok terminal=ok", "out=0 err=0 wrapper=other terminal=other")
+    .replace("finish=1 errors=1", "finish=0 errors=5");
+  const timedOut = unclassified
+    .replace("readyAttempt=1 etx=one", "readyAttempt=0 etx=absent")
+    .replace("deadline=0", "deadline=1")
+    .replace("errors=1", "errors=3")
+    .replace("fallback=unknown", "fallback=fired");
+  const noReceipt = timedOut
+    .replace("receipt=match signal=none", "receipt=absent signal=missing")
+    .replace(
+      "result=1 failure=0 cli=1 cliSettlement=natural-1",
+      "result=0 failure=0 cli=absent cliSettlement=unavailable",
+    )
+    .replace("out=1 err=1", "out=0 err=0")
+    .replace("signals=0", "signals=unknown");
+
+  for (const example of [
+    extended,
+    extended.replace("install-9", "install-1").replace("saw-etx", "fired"),
+    extended
+      .replace("signal=none", "signal=seen")
+      .replace("signals=0", "signals=1")
+      .replace("install-9", "install-other")
+      .replace("retirement=complete", "retirement=incomplete"),
+    extended.replace("install-9", "failed").replace("saw-etx", "unknown"),
+    extended
+      .replace("cli=1 cliSettlement=natural-1", "cli=130 cliSettlement=natural-130")
+      .replace("install-9", "cancelled"),
+    unclassified,
+    unclassified.replace("cli=1 cliSettlement=natural-1", "cli=130 cliSettlement=natural-130"),
+    unclassified.replace("cli=1 cliSettlement=natural-1", "cli=other cliSettlement=natural-other"),
+    unclassified.replace("natural-1", "direct-unobserved"),
+    refused,
+    refused.replace("natural-1", "natural-130"),
+    refused.replace("natural-1", "natural-other"),
+    refused.replace("natural-1", "signal-int"),
+    refused.replace("natural-1", "signal-other"),
+    refused.replace("natural-1", "rejected"),
+    refused.replace("natural-1", "unavailable"),
+    refused.replace("natural-1", "direct-unobserved"),
+    timedOut,
+    noReceipt,
+    noReceipt.replace("receipt=absent", "receipt=foreign"),
+    extended.replace("fallback=saw-etx", "fallback=unknown"),
+  ]) {
+    const control = collectOrdinaryProgress([creator]);
+    const input = encoder.encode(start + example + failure);
+
+    expect(
+      await readObservedBytes((stream) => control.observe(stream, "stderr"), input, 1),
+    ).toEqual(input);
+    expect(
+      control.observations().find((row) => row.ordinaryCoverageProgress === "failure")
+        ?.creatorCancellation,
+    ).toBe(example.trim().slice("HESPERIA_CREATOR_CANCEL_V2 ".length));
+  }
+
   const foreign = marker
     .replace(
       "receipt=match signal=seen result=1 failure=0 cli=1 cliSettlement=natural-1 out=1 err=1",
@@ -647,6 +716,48 @@ test("ordinary progress pairs a bounded Creator cancellation observation with it
   }
 
   for (const body of [
+    start + unclassified.replace("cli=1 ", "cli=130 ") + failure,
+    start + unclassified.replace("natural-1", "natural-130") + failure,
+    start + unclassified.replace("natural-1", "natural-other") + failure,
+    start + unclassified.replace("natural-1", "signal-int") + failure,
+    start + unclassified.replace("natural-1", "signal-other") + failure,
+    start + unclassified.replace("natural-1", "rejected") + failure,
+    start + unclassified.replace("natural-1", "unavailable") + failure,
+    start + unclassified.replace("result=1", "result=0") + failure,
+    start + unclassified.replace("failure=0", "failure=1") + failure,
+    start + refused.replace("failure=1", "failure=0") + failure,
+    start + refused.replace("cli=absent", "cli=1") + failure,
+    start + refused.replace("out=0", "out=1") + failure,
+    start + refused.replace("err=0", "err=1") + failure,
+    start + noReceipt.replace("receipt=absent", "receipt=match") + failure,
+    start + timedOut.replace("fallback=fired", "fallback=saw-etx") + failure,
+    start + extended + extended + failure,
+    start + extended.replace("HESPERIA_CREATOR_CANCEL_V2", "HESPERIA_CREATOR_CANCEL_V1") + failure,
+    start + marker.replace("HESPERIA_CREATOR_CANCEL_V1", "HESPERIA_CREATOR_CANCEL_V2") + failure,
+    start + extended.replace("signals=0", "signals=unknown") + failure,
+    start + extended.replace("signal=none", "signal=seen") + failure,
+    start + extended + marker + failure,
+    start + extended.replace("signals=0", "signals=100") + failure,
+    start + extended.replace("install-9", "install-99") + failure,
+    start + extended.replace("retirement=complete", "retirement=secret") + failure,
+    start + extended.replace("receipt=match", "receipt=foreign") + failure,
+    start + extended.replace("receipt=match", "receipt=absent") + failure,
+    start + extended.replace("failure=0", "failure=1") + failure,
+    start + extended + failure.replace("(fail)", "(pass)"),
+    start + extended + failure.replace("starts", "starts early"),
+    start + extended.replace("signals=0", "signals=1") + failure,
+    start + extended.replace("cliSettlement=natural-1", "cliSettlement=natural-130") + failure,
+    start + extended.replace("cliSettlement=natural-1", "cliSettlement=signal-int") + failure,
+    start + extended.replace("cli=1", "cli=130") + failure,
+    start + extended.replace("readyAttempt=1", "readyAttempt=0") + failure,
+    start + extended.replace("outcome=install-9", "outcome=unknown") + failure,
+    start + extended.replace("fallback=saw-etx", "fallback=before") + failure,
+    start + extended.replace("etx=one", "etx=short") + failure,
+    start + extended.replace("outcome=install-9", "outcome=cancelled") + failure,
+    start + extended.replace("retirement=complete", "retirement=unknown") + failure,
+    start + extended.replace("outcome=install-9", "outcome=secret") + failure,
+    start + extended.replace("result=1", "result=0") + failure,
+    start + extended.replace("errors=1", "errors=1 secret") + failure,
     start + marker + marker + failure,
     start + marker + failure.replace("(fail)", "(pass)") + failure,
     start + marker + failure.replace("(fail)", "(skip)") + failure,

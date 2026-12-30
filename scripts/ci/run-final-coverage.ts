@@ -808,6 +808,8 @@ export function ordinaryCoverageProgress(
   const ansiSgr = new RegExp(String.raw`\x1b\[[0-9;]*m`, "gu");
   const cancellationRecord =
     /^HESPERIA_CREATOR_CANCEL_V1 (readyAttempt=[01] etx=(?:throw|one|absent|short) watchError=[01] deadline=[01] receipt=(?:absent|foreign|match) signal=(?:missing|seen|none) result=[01] failure=[01] cli=(?:absent|130|1|other) cliSettlement=(?:natural-130|natural-1|natural-other|signal-int|signal-other|rejected|direct-unobserved|unavailable) out=[01] err=[01] wrapper=(?:rejected|ok|other) terminal=(?:rejected|ok|other) closed=[01] handle=[01] closeError=[01] finish=[01] errors=(?:[0-9]|1[0-9]))$/u;
+  const cancellationDetail =
+    /^HESPERIA_CREATOR_CANCEL_V2 (.+) (signals=(?:unknown|[0-9]|many) outcome=(?:unknown|cancelled|failed|install-9|install-1|install-other) retirement=(?:unknown|complete|incomplete) fallback=(?:unknown|fired|saw-etx))$/u;
   const cancellationTitle =
     "cancels an explicit Elysia JSON install after the local postinstall starts";
   const cancellationFile = "tests/tooling/create-hesperia.test.ts";
@@ -1072,7 +1074,10 @@ export function ordinaryCoverageProgress(
           line === displayed &&
           size + 1 <= 512
         ) {
-          const candidate = cancellationRecord.exec(line)?.[1];
+          const detail = cancellationDetail.exec(line);
+          const candidate = cancellationRecord.exec(
+            detail ? "HESPERIA_CREATOR_CANCEL_V1 " + detail[1] : line,
+          )?.[1];
 
           if (
             candidate !== undefined &&
@@ -1081,7 +1086,45 @@ export function ordinaryCoverageProgress(
                 candidate,
               ))
           ) {
-            creatorCancellation = candidate;
+            if (!detail) {
+              creatorCancellation = candidate;
+            } else {
+              const evidence = detail[2]!;
+              const signalsMatch =
+                (candidate.includes("signal=missing ") &&
+                  evidence.startsWith("signals=unknown ")) ||
+                (candidate.includes("signal=none ") && evidence.startsWith("signals=0 ")) ||
+                (candidate.includes("signal=seen ") && /^signals=(?:[1-9]|many) /u.test(evidence));
+              const resultMatches =
+                candidate.includes("result=1 failure=0 ") &&
+                (candidate.includes("cli=130 cliSettlement=natural-130 ") ||
+                  candidate.includes("cli=1 cliSettlement=natural-1 ") ||
+                  candidate.includes("cli=other cliSettlement=natural-other ") ||
+                  /cli=(?:130|1|other) cliSettlement=direct-unobserved /u.test(candidate));
+              // Stream and receipt checks can refuse a result after natural settlement.
+              const refusalMatches =
+                candidate.includes("result=0 failure=1 cli=absent ") &&
+                candidate.includes("out=0 err=0 ");
+              const receiptMatches =
+                !candidate.includes("receipt=match ") ||
+                (!candidate.includes("signal=missing ") && (resultMatches || refusalMatches));
+              const outcomeMatches =
+                evidence.includes("outcome=unknown retirement=unknown ") ||
+                (candidate.includes("receipt=match ") &&
+                  candidate.includes("result=1 failure=0 ") &&
+                  !evidence.includes("retirement=unknown ") &&
+                  (evidence.includes("outcome=cancelled ")
+                    ? candidate.includes("cli=130 cliSettlement=natural-130 ")
+                    : candidate.includes("cli=1 cliSettlement=natural-1 ") &&
+                      !evidence.includes("outcome=unknown ")));
+              const fallbackMatches =
+                !evidence.endsWith("fallback=saw-etx") ||
+                candidate.startsWith("readyAttempt=1 etx=one ");
+
+              if (signalsMatch && receiptMatches && outcomeMatches && fallbackMatches) {
+                creatorCancellation = candidate + " " + evidence;
+              }
+            }
           }
 
           cancellationRefused = creatorCancellation === undefined;

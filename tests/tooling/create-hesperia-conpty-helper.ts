@@ -295,6 +295,62 @@ function recognizedCreatorSettlement(
   }
 }
 
+function creatorCancellationOutcome(
+  result: CreatorCommandResult | undefined,
+  destination: string,
+): string {
+  const unknown = "outcome=unknown retirement=unknown";
+
+  if (!result || typeof result.stdout !== "string") return unknown;
+
+  try {
+    const json = JSON.parse(result.stdout) as Record<string, unknown> | null;
+
+    if (
+      json?.schemaVersion !== 1 ||
+      json.projectRoot !== destination ||
+      json.packageName !== "elysia-app" ||
+      (json.retirement !== "complete" && json.retirement !== "incomplete")
+    ) {
+      return unknown;
+    }
+
+    const retirement = " retirement=" + json.retirement;
+
+    if (result.exitCode === 130 && json.status === "cancelled" && !("message" in json)) {
+      return "outcome=cancelled" + retirement;
+    }
+
+    if (result.exitCode !== 1 || json.status !== "failed" || typeof json.message !== "string") {
+      return unknown;
+    }
+
+    const code = /^Dependency installation failed with exit code ([1-9][0-9]{0,9})\.$/u.exec(
+      json.message,
+    )?.[1];
+
+    if (code === "9") return "outcome=install-9" + retirement;
+    if (code === "1") return "outcome=install-1" + retirement;
+
+    return (code === undefined ? "outcome=failed" : "outcome=install-other") + retirement;
+  } catch {
+    return unknown;
+  }
+}
+
+function creatorFallback(readyPath: string, etxRecorded: boolean): string {
+  try {
+    const sample = readFileSync(readyPath + ".fallback", "utf8");
+
+    if (sample === "saw-etx" && etxRecorded) return "saw-etx";
+    if (sample === "fired") return "fired";
+  } catch {
+    // Missing evidence cannot establish that the fallback ran or which event won.
+  }
+
+  return "unknown";
+}
+
 export async function runCreatorWithConpty(input: {
   readonly cwd: string;
   readonly entryPath: string;
@@ -330,6 +386,7 @@ export async function runCreatorWithConpty(input: {
   await writeFile(configPath, `${JSON.stringify(config)}\n`, { flag: "wx" });
 
   let etxAttempted = false;
+  let etxRecorded = false;
   let etxWriteBytes: number | undefined;
   let etxWriteError: string | undefined;
   let etxWriteCause: unknown;
@@ -365,6 +422,16 @@ export async function runCreatorWithConpty(input: {
     } catch (error) {
       etxWriteCause = error;
       etxWriteError = errorText(error);
+    }
+
+    // The fallback can only see this file after the one-byte write returned.
+    if (etxWriteBytes === 1) {
+      try {
+        writeFileSync(input.readyPath + ".etx", "one", { flag: "wx" });
+        etxRecorded = true;
+      } catch {
+        // A missing observation establishes no ordering.
+      }
     }
   };
   const watcher = watch(input.cwd, signalCreator);
@@ -549,8 +616,14 @@ export async function runCreatorWithConpty(input: {
           : terminalExit.value.code === 0 && terminalExit.value.signal === null
             ? "ok"
             : "other";
+      const count =
+        typeof signal !== "number" || !Number.isSafeInteger(signal) || signal < 0
+          ? "unknown"
+          : signal > 9
+            ? "many"
+            : signal;
       const fields = [
-        "HESPERIA_CREATOR_CANCEL_V1",
+        "HESPERIA_CREATOR_CANCEL_V2",
         "readyAttempt=" + Number(etxAttempted),
         "etx=" + etx,
         "watchError=" + Number(readyWatchError !== undefined),
@@ -572,6 +645,9 @@ export async function runCreatorWithConpty(input: {
         "closeError=" + Number(terminalCloseError !== undefined),
         "finish=" + Number(terminalOutput.includes("CREATOR_CONPTY_WRAPPER_FINISHED")),
         "errors=" + transportFailures.length,
+        "signals=" + count,
+        creatorCancellationOutcome(result, resolve(input.cwd, input.args[0] ?? ".")),
+        "fallback=" + creatorFallback(input.readyPath, etxRecorded),
       ];
 
       writeSync(2, fields.join(" ") + "\n");
