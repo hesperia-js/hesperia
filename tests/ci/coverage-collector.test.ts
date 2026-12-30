@@ -7,6 +7,7 @@ import { generatedPositionFor, originalPositionFor, TraceMap } from "@jridgewell
 import {
   coverageVariable,
   createAndWriteWorkerCoverageSeed,
+  createWorkerCoverageSeedWriter,
   createCoverageArtifact,
   installCoverageInstrumentation,
   mergeCoverageArtifacts,
@@ -82,6 +83,196 @@ test("worker seed preserves fragment bytes and file identity", async () => {
   );
 });
 
+test("worker seed writer preserves per-invocation bytes and isolates its snapshot", async () => {
+  const { filename, options } = await workerSeedFixture();
+  const writer = createWorkerCoverageSeedWriter({
+    repoPath: options.repoPath,
+    sourcePopulation: options.sourcePopulation,
+    coverageJson: JSON.stringify(options.coverage),
+  });
+  const first = writer(options);
+  const genericFirst = createAndWriteWorkerCoverageSeed(options);
+
+  expect(await readFile(first)).toEqual(await readFile(genericFirst));
+  expect(first).not.toBe(genericFirst);
+
+  const secondOptions = {
+    ...options,
+    directory: join(options.repoPath, "second-fragments"),
+    contextId: "project-worker-seed-call-2",
+    runId: "run-2",
+    ownerId: "tooling-project-worker:call-2",
+  };
+  const second = writer(secondOptions);
+  const genericSecond = createAndWriteWorkerCoverageSeed(secondOptions);
+
+  expect(await readFile(second)).toEqual(await readFile(genericSecond));
+  expect(second).not.toBe(first);
+  expect(JSON.parse(await readFile(second, "utf8")).ownerId).toBe(secondOptions.ownerId);
+  expect(JSON.parse(await readFile(second, "utf8")).runId).toBe(secondOptions.runId);
+
+  const original = options.coverage[filename]!;
+
+  original.s[Object.keys(original.s)[0]!] = 1;
+
+  expect(() => createAndWriteWorkerCoverageSeed(options)).toThrow(
+    "Coverage seed contains executed hits",
+  );
+  expect(await readFile(writer(options))).toEqual(await readFile(first));
+});
+
+test("worker seed writer rechecks live source and population on every invocation", async () => {
+  const { filename, options } = await workerSeedFixture();
+  const writer = createWorkerCoverageSeedWriter({
+    repoPath: options.repoPath,
+    sourcePopulation: options.sourcePopulation,
+    coverageJson: JSON.stringify(options.coverage),
+  });
+  const expected = await readFile(writer(options));
+  const refusedDirectory = join(options.repoPath, "refused-seeds");
+  const refused = { ...options, directory: refusedDirectory };
+  const original = await readFile(filename, "utf8");
+
+  await writeFile(filename, original.replace("17", "18"));
+
+  expect(() => writer(refused)).toThrow("source contents do not match the authored source");
+  await expect(readdir(refusedDirectory)).rejects.toMatchObject({ code: "ENOENT" });
+
+  await writeFile(filename, original);
+  expect(await readFile(writer(options))).toEqual(expected);
+
+  const file = options.sourcePopulation.files[0]!;
+  const previous = file.sourceSha256;
+
+  Object.assign(file, { sourceSha256: "0".repeat(64) });
+  expect(() => writer(refused)).toThrow("Coverage population fingerprint does not match");
+  await expect(readdir(refusedDirectory)).rejects.toMatchObject({ code: "ENOENT" });
+  Object.assign(file, { sourceSha256: previous });
+
+  expect(await readFile(writer(options))).toEqual(expected);
+});
+
+test("fragment writes recheck owners and reject duplicate sources", async () => {
+  const { filename, options } = await workerSeedFixture();
+  const artifact = createCoverageArtifact({
+    ...options,
+    kind: "seed",
+    populationFingerprint: options.sourcePopulation.fingerprint,
+  });
+  const owner = artifact.ownerFiles[0]!;
+  const publish = (candidate: CoverageArtifact) =>
+    writeCoverageFragment({ ...options, artifact: candidate });
+
+  expect(() => publish({ ...artifact, ownerFiles: [owner, owner] })).toThrow(
+    `Coverage owner ${options.ownerId} repeats ${owner.sources[0]}`,
+  );
+  expect(() => publish({ ...artifact, ownerFiles: [] })).toThrow("has no owner transform metadata");
+
+  const record = options.coverage[filename]!;
+  const map = record.inputSourceMap!;
+
+  record.inputSourceMap = { ...map, mappings: map.mappings + ";" };
+  expect(() => publish(artifact)).toThrow("Coverage owner transform identity does not match");
+  record.inputSourceMap = map;
+
+  const alias = join(dirname(filename), "alias.ts");
+
+  expect(() =>
+    createCoverageArtifact({
+      ...options,
+      kind: "seed",
+      populationFingerprint: options.sourcePopulation.fingerprint,
+      coverage: { ...options.coverage, [alias]: { ...record, path: alias } },
+    }),
+  ).toThrow("Coverage artifact repeats authored source");
+  await expect(readdir(options.directory)).rejects.toMatchObject({ code: "ENOENT" });
+
+  const restored = publish(artifact);
+
+  expect(await readFile(restored)).toEqual(
+    await readFile(createAndWriteWorkerCoverageSeed(options)),
+  );
+});
+
+test("fresh source bytes still need the captured population", async () => {
+  const { filename, options } = await workerSeedFixture();
+  const member = options.sourcePopulation.files[0]!;
+  const original = await readFile(filename, "utf8");
+  const seed = createCoverageArtifact({
+    ...options,
+    kind: "seed",
+    populationFingerprint: options.sourcePopulation.fingerprint,
+  });
+  const publish = () => writeCoverageFragment({ ...options, artifact: seed });
+  const writer = createWorkerCoverageSeedWriter({
+    repoPath: options.repoPath,
+    sourcePopulation: options.sourcePopulation,
+    coverageJson: JSON.stringify(options.coverage),
+  });
+  const first = writer(options);
+  const expected = await readFile(first);
+  const directory = join(options.repoPath, "refused");
+  const changed = original.replace("17", "18");
+
+  await writeFile(filename, changed);
+  expect(() => publish()).toThrow("source contents do not match the authored source");
+
+  const fresh = await seedCoverageSources([member.source], options.repoPath);
+  const current = createWorkerCoverageSeedWriter({
+    repoPath: options.repoPath,
+    sourcePopulation: options.sourcePopulation,
+    coverageJson: JSON.stringify(fresh.coverage),
+  });
+
+  const stale = { ...options, directory };
+
+  expect(() => current(stale)).toThrow("Coverage source changed after capture");
+  await expect(readdir(directory)).rejects.toMatchObject({ code: "ENOENT" });
+  expect(await readdir(options.directory)).toEqual([basename(first)]);
+  expect(await readFile(first)).toEqual(expected);
+
+  await writeFile(filename, original);
+  expect(await readFile(publish())).toEqual(expected);
+  expect(await readFile(writer(options))).toEqual(expected);
+});
+
+test("worker seed writer preserves an existing file when publication fails", async () => {
+  const { options } = await workerSeedFixture();
+  const writer = createWorkerCoverageSeedWriter({
+    repoPath: options.repoPath,
+    sourcePopulation: options.sourcePopulation,
+    coverageJson: JSON.stringify(options.coverage),
+  });
+  const blockedDirectory = join(options.repoPath, "not-a-directory");
+
+  await writeFile(blockedDirectory, "original");
+  expect(() => writer({ ...options, directory: blockedDirectory })).toThrow();
+  expect(await readFile(blockedDirectory, "utf8")).toBe("original");
+  expect(await readFile(writer(options))).toEqual(
+    await readFile(createAndWriteWorkerCoverageSeed(options)),
+  );
+});
+
+test("worker seed writer can recover after first-invocation source drift", async () => {
+  const { filename, options } = await workerSeedFixture();
+  const writer = createWorkerCoverageSeedWriter({
+    repoPath: options.repoPath,
+    sourcePopulation: options.sourcePopulation,
+    coverageJson: JSON.stringify(options.coverage),
+  });
+  const original = await readFile(filename, "utf8");
+
+  await writeFile(filename, original.replace("17", "18"));
+
+  expect(() => writer(options)).toThrow("source contents do not match the authored source");
+  await expect(readdir(options.directory)).rejects.toMatchObject({ code: "ENOENT" });
+
+  await writeFile(filename, original);
+  expect(await readFile(writer(options))).toEqual(
+    await readFile(createAndWriteWorkerCoverageSeed(options)),
+  );
+});
+
 const workerSeedRefusals = {
   "authored drift": "source contents do not match the authored source",
   "authored drift with refreshed embedded source": "Coverage source changed after capture",
@@ -117,6 +308,13 @@ for (const [input, expected] of Object.entries(workerSeedRefusals)) {
 
     expect(() => writeWorkerSeedInSeparateSteps(options)).toThrow(expected);
     expect(() => createAndWriteWorkerCoverageSeed(options)).toThrow(expected);
+    const writer = createWorkerCoverageSeedWriter({
+      repoPath: options.repoPath,
+      sourcePopulation: options.sourcePopulation,
+      coverageJson: JSON.stringify(options.coverage),
+    });
+
+    expect(() => writer(options)).toThrow(expected);
     await expect(readdir(options.directory)).rejects.toMatchObject({ code: "ENOENT" });
   });
 }
@@ -436,6 +634,15 @@ test("direct TS collection preserves behavior and merges canonical hits with off
     population: seeded.population,
     coverage: seeded.coverage,
   });
+
+  expect(seedArtifact.ownerFiles).toStrictEqual(seeded.ownerFiles);
+
+  for (const owner of seedArtifact.ownerFiles) {
+    const member = seeded.population.files.find((file) => file.source === owner.sources[0]);
+
+    expect(member?.canonicalUnitsSha256).toBe(owner.unitLayoutSha256);
+  }
+
   let legacyArtifactError: unknown;
 
   try {
@@ -463,6 +670,28 @@ test("direct TS collection preserves behavior and merges canonical hits with off
       [helperPath!]: childResult.helperCoverage,
     },
   });
+
+  expect(hitArtifact.ownerFiles).toStrictEqual([
+    usedPrepared.ownerFile,
+    seeded.prepared.find((item) => item.path === helperPath)!.ownerFile,
+  ]);
+
+  const changedOwner = {
+    ...hitArtifact,
+    ownerFiles: [
+      { ...hitArtifact.ownerFiles[0]!, unitLayoutSha256: "0".repeat(64) },
+      ...hitArtifact.ownerFiles.slice(1),
+    ],
+  };
+
+  await expect(
+    mergeCoverageArtifacts({
+      repoPath: root,
+      expectedSources: sourcePaths,
+      seeds: [seedArtifact],
+      fragments: [changedOwner],
+    }),
+  ).rejects.toThrow("Coverage owner transform identity does not match");
 
   const merged = await mergeCoverageArtifacts({
     repoPath: root,

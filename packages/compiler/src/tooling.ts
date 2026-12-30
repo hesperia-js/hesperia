@@ -55,6 +55,7 @@ export {
   readCheckedRouteAnalyses,
   requestCheckingCancellation,
   requestCheckedRouteGuardAnalyses,
+  requestPluginEditorChecking,
 } from "./checking.ts";
 /** @internal Capture actual browser module bindings from one active checking session. */
 export { captureBrowserModuleBindings } from "./checking.ts";

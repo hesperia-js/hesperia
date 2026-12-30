@@ -272,11 +272,34 @@ test("ARIA booleans use string values and HTML aliases follow native context", a
 });
 
 test("textContent uses native prop-before-child order and replaces children on updates", async () => {
-  const target = container();
+  const window = new Window();
+
+  windows.push(window);
+
+  const target = window.document.body as unknown as Element;
+  const writes: unknown[] = [];
+
+  class TextProbe extends window.HTMLElement {
+    override get textContent(): string {
+      return super.textContent;
+    }
+
+    override set textContent(value: string) {
+      writes.push(value);
+      super.textContent = value;
+    }
+  }
+
+  window.customElements.define("native-text-probe", TextProbe);
+
+  const direct = window.document.createElement("p");
+
+  Reflect.set(direct, "textContent", false);
+
   let value!: State<string | undefined>;
   let child!: HTMLSpanElement;
   let childless!: HTMLDivElement;
-  let booleanText!: HTMLParagraphElement;
+  let booleanText!: Element;
   let parent!: HTMLDivElement;
   let dispose: (() => Promise<void>) | undefined;
   let hasPrimaryFailure = false;
@@ -287,7 +310,7 @@ test("textContent uses native prop-before-child order and replaces children on u
     const App = defineComponent((owner) => {
       value = createClient(owner).state<string | undefined>("prefix");
       childless = element(owner, "div", { textContent: dynamic(value) }) as HTMLDivElement;
-      booleanText = element(owner, "p", { textContent: false }) as HTMLParagraphElement;
+      booleanText = element(owner, "native-text-probe", { textContent: false });
       child = element(owner, "span", {}, ["child"]);
       parent = element(owner, "div", { textContent: dynamic(value) }, [child]) as HTMLDivElement;
 
@@ -302,7 +325,9 @@ test("textContent uses native prop-before-child order and replaces children on u
 
     expect(childless.hasAttribute("textContent")).toBe(false);
 
-    expect(booleanText.textContent).toBe("false");
+    expect(writes).toStrictEqual([false]);
+
+    expect(booleanText.textContent).toBe(direct.textContent);
 
     expect(booleanText.hasAttribute("textContent")).toBe(false);
 
@@ -325,6 +350,12 @@ test("textContent uses native prop-before-child order and replaces children on u
     expect(childless.textContent).toBe("");
 
     expect(parent.textContent).toBe("");
+
+    expect(childless.childNodes).toHaveLength(0);
+
+    expect(parent.childNodes).toHaveLength(0);
+
+    expect(parent.hasAttribute("textContent")).toBe(false);
   } catch (failure) {
     hasPrimaryFailure = true;
     primaryFailure = failure;

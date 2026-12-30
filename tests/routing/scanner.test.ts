@@ -291,6 +291,152 @@ test("required rest precedes optional rest and both support static suffixes", as
   ).toStrictEqual({});
 });
 
+test("rest captures preserve decoded segments and greedy prefix matches", () => {
+  const root = resolve("routes");
+  const manifest = scanRouteFiles(root, [
+    resolve(root, "files/[...parts]/edit/[id]/+page.tsx"),
+    resolve(root, "files/[[...parts]]/edit/+not-found.tsx"),
+    resolve(root, "reports/[...parts]/[[period]]/show/[id]/+page.tsx"),
+    resolve(root, "logs/[[...parts]]/by/[[day]]/show/[id]/+page.tsx"),
+  ]);
+
+  for (const url of [
+    "https://example.test/files/a%2Fb/edit/edit",
+    "https://example.test/reports/team%2Fone/2026/%73how/42",
+    "https://example.test/logs/by/show/3",
+    "https://example.test/logs/a/by/mon/show/3",
+    "https://example.test/reports/show/42",
+    "https://example.test/files/%E0%A4/edit/42",
+    "https://example.test/reports//show/42",
+  ]) {
+    const ordinary = matchRoute(manifest, new URL(url));
+    const native = matchNativeRequestRoute(manifest, new URL(url));
+
+    expect(native?.leaf.id ?? null).toBe(ordinary?.leaf.id ?? null);
+    expect(native?.params ?? null).toStrictEqual(ordinary?.params ?? null);
+  }
+
+  const page = matchRoute(manifest, new URL("https://example.test/files/a%2Fb/edit/edit"))!;
+
+  expect(page.params).toStrictEqual({ parts: ["a/b"], id: "edit" });
+  expect(Object.isFrozen(page.params.parts)).toBe(true);
+
+  const fallback = matchNotFound(
+    manifest,
+    new URL("https://example.test/files/a%2Fb/edit/edit/extra/tail"),
+  )!;
+
+  expect(fallback.params).toStrictEqual({ parts: ["a/b", "edit"] });
+  expect(Object.isFrozen(fallback.params.parts)).toBe(true);
+  expect(matchNotFound(manifest, new URL("https://example.test/files/edit"))!.params).toStrictEqual(
+    {},
+  );
+  expect(matchNotFound(manifest, new URL("https://example.test/files/archive"))).toBeNull();
+  expect(matchRoute(manifest, new URL("https://example.test/reports/show/42"))).toBeNull();
+  expect(
+    matchRoute(manifest, new URL("https://example.test/reports/team%2Fone/2026/%73how/42"))!.params,
+  ).toStrictEqual({ parts: ["team/one", "2026"], id: "42" });
+  expect(
+    matchRoute(manifest, new URL("https://example.test/logs/by/show/3"))!.params,
+  ).toStrictEqual({
+    id: "3",
+  });
+});
+
+test("terminal rest matching does not read an inherited pattern index", () => {
+  const root = resolve("routes");
+  const middle = Array(62).fill("a").join("/");
+  const manifest = scanRouteFiles(root, [resolve(root, `guard/${middle}/[...parts]/+page.tsx`)]);
+  const segments = manifest.routes[0]!.segments;
+  const url = new URL(`https://example.test/guard/${middle}/last`);
+  const previous = Object.getOwnPropertyDescriptor(Array.prototype, "64");
+  let ordinary: ReturnType<typeof matchRoute>;
+  let native: ReturnType<typeof matchNativeRequestRoute>;
+
+  try {
+    Object.defineProperty(Array.prototype, "64", {
+      configurable: true,
+      get() {
+        if (Object.is(this, segments)) throw new Error("Unexpected inherited pattern index");
+        return undefined;
+      },
+      set(value: unknown) {
+        Object.defineProperty(this, "64", { value, writable: true, configurable: true });
+      },
+    });
+    ordinary = matchRoute(manifest, url);
+    native = matchNativeRequestRoute(manifest, url);
+  } finally {
+    if (previous) Object.defineProperty(Array.prototype, "64", previous);
+    else Reflect.deleteProperty(Array.prototype, "64");
+  }
+
+  expect(ordinary?.params).toStrictEqual({ parts: ["last"] });
+  expect(native?.params).toStrictEqual(ordinary?.params);
+});
+
+test("native rest matching ignores inherited indices beyond the decoded path", () => {
+  const root = resolve("routes");
+  const manifest = scanRouteFiles(root, [
+    resolve(root, "guard/[[...parts]]/edit/[[tail]]/+page.tsx"),
+  ]);
+  const url = new URL("https://example.test/guard/" + Array(63).fill("a").join("/"));
+  const probe: string[] = [];
+
+  probe.length = 64;
+  let observed: string | undefined;
+  const key = "64";
+  const previous = Object.getOwnPropertyDescriptor(Array.prototype, key);
+  let reads = 0;
+  let result: ReturnType<typeof matchNativeRequestRoute>;
+
+  try {
+    Object.defineProperty(Array.prototype, key, {
+      configurable: true,
+      get() {
+        reads++;
+        return "edit";
+      },
+    });
+    observed = probe[64];
+    reads = 0;
+    result = matchNativeRequestRoute(manifest, url);
+  } finally {
+    if (previous) Object.defineProperty(Array.prototype, key, previous);
+    else Reflect.deleteProperty(Array.prototype, key);
+  }
+
+  expect(result).toBeNull();
+  expect(observed).toBe("edit");
+  expect(reads).toBe(0);
+});
+
+test("ordinary not-found rest retains inherited prefix lookup behavior", () => {
+  const root = resolve("routes");
+  const manifest = scanRouteFiles(root, [resolve(root, "guard/[[...parts]]/edit/+not-found.tsx")]);
+  const url = new URL("https://example.test/guard/" + Array(63).fill("a").join("/"));
+  const previous = Object.getOwnPropertyDescriptor(Array.prototype, "64");
+  let reads = 0;
+  let result: ReturnType<typeof matchNotFound>;
+
+  try {
+    Object.defineProperty(Array.prototype, "64", {
+      configurable: true,
+      get() {
+        reads++;
+        return reads === 1 ? "edit" : "other";
+      },
+    });
+    result = matchNotFound(manifest, url);
+  } finally {
+    if (previous) Object.defineProperty(Array.prototype, "64", previous);
+    else Reflect.deleteProperty(Array.prototype, "64");
+  }
+
+  expect(reads).toBe(1);
+  expect(result?.params.parts).toStrictEqual(Array(63).fill("a"));
+});
+
 test("repeated parameter names, invalid segments, and paths outside the source root fail closed", async () => {
   const root = await files(["users/[id]/posts/[id]/+page.tsx"]);
 
