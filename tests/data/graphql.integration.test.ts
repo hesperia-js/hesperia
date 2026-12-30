@@ -28,7 +28,7 @@ import type { StandardSchemaV1 } from "@standard-schema/spec";
 import { GraphQLError, parse } from "graphql";
 import { Window } from "happy-dom";
 import { createClient as createNativeWebSocketClient } from "graphql-ws";
-import { Observable, tap } from "rxjs";
+import { Observable, Subject, tap } from "rxjs";
 import { randomUUID } from "node:crypto";
 import { isAbsolute, resolve } from "node:path";
 import {
@@ -3257,6 +3257,142 @@ test("subscription return, abort, client stop, and external socket disposal reta
 
   expect(await closedAfterSocketClose).toBe("closed");
 });
+
+test("a partially drained GraphQL backlog keeps later events in order before failure", async () => {
+  const events = new Subject<ApolloLink.Result>();
+  const client = makeGraphQLClientWithLink(new ApolloLink(() => events));
+  const definition = client.subscription({
+    name: "graphql-buffered.events",
+    document: nativeEventsDocument,
+    key: ({ id }) => id,
+  });
+  const iterator = definition
+    .open(
+      { id: "backlog" },
+      {
+        abortSignal: new AbortController().signal,
+        graph: "graphql-buffered" as OpenOptions["graph"],
+        key: storeKey("graphql-buffered"),
+        reportGap: () => undefined,
+      },
+    )
+    [Symbol.asyncIterator]();
+  const failure = new Error("connection dropped");
+  const emit = (sequence: number) =>
+    events.next({ data: { events: { sequence, value: "event", broken: null, fatal: "ok" } } });
+
+  for (let i = 0; i < 3000; i++) emit(i);
+
+  for (let i = 0; i < 2000; i++) {
+    const next = await iterator.next();
+
+    expect(next.done ? undefined : next.value.data?.events.sequence).toBe(i);
+  }
+
+  for (let i = 3000; i < 3200; i++) emit(i);
+
+  events.error(failure);
+
+  for (let i = 2000; i < 3200; i++) {
+    const next = await iterator.next();
+
+    expect(next.done ? undefined : next.value.data?.events.sequence).toBe(i);
+  }
+
+  expect(await captureFailure(iterator.next())).toBe(failure);
+});
+
+test("pending subscription reads stay ordered across refill and all see the terminal error", async () => {
+  const events = new Subject<ApolloLink.Result>();
+  const client = makeGraphQLClientWithLink(new ApolloLink(() => events));
+  const definition = client.subscription({
+    name: "graphql-pending.events",
+    document: nativeEventsDocument,
+    key: ({ id }) => id,
+  });
+  const iterator = definition
+    .open(
+      { id: "pending" },
+      {
+        abortSignal: new AbortController().signal,
+        graph: "graphql-pending" as OpenOptions["graph"],
+        key: storeKey("graphql-pending"),
+        reportGap: () => undefined,
+      },
+    )
+    [Symbol.asyncIterator]();
+  const read = () =>
+    iterator.next().then((next) => (next.done ? undefined : next.value.data?.events.sequence));
+  const emit = (sequence: number) =>
+    events.next({ data: { events: { sequence, value: "event", broken: null, fatal: "ok" } } });
+  const first = read();
+  const second = read();
+
+  emit(1);
+
+  const third = read();
+
+  emit(2);
+  emit(3);
+
+  expect(await Promise.all([first, second, third])).toStrictEqual([1, 2, 3]);
+
+  const fourth = read();
+  const pending = [captureFailure(read()), captureFailure(read())];
+  const failure = new Error("connection dropped");
+
+  emit(4);
+  events.error(failure);
+
+  expect(await fourth).toBe(4);
+
+  for (const cause of await Promise.all(pending)) expect(cause).toBe(failure);
+
+  expect(await captureFailure(read())).toBe(failure);
+});
+
+test.each(["abort", "return"] as const)(
+  "pending GraphQL subscription reads settle together on %s",
+  async (action) => {
+    const events = new Subject<ApolloLink.Result>();
+    const client = makeGraphQLClientWithLink(new ApolloLink(() => events));
+    const definition = client.subscription({
+      name: "graphql-pending-cancellation.events",
+      document: nativeEventsDocument,
+      key: ({ id }) => id,
+    });
+    const controller = new AbortController();
+    const iterator = definition
+      .open(
+        { id: "pending-cancellation" },
+        {
+          abortSignal: controller.signal,
+          graph: "graphql-pending-cancellation" as OpenOptions["graph"],
+          key: storeKey("graphql-pending-cancellation"),
+          reportGap: () => undefined,
+        },
+      )
+      [Symbol.asyncIterator]();
+    const first = iterator.next();
+    const second = iterator.next();
+
+    if (action === "abort") {
+      const reason = new Error("subscription cancelled");
+      const failures = [captureFailure(first), captureFailure(second)];
+
+      controller.abort(reason);
+      for (const cause of await Promise.all(failures)) expect(cause).toBe(reason);
+      expect(await captureFailure(iterator.next())).toBe(reason);
+    } else {
+      expect(await iterator.return?.()).toStrictEqual({ done: true, value: undefined });
+      expect(await Promise.all([first, second])).toStrictEqual([
+        { done: true, value: undefined },
+        { done: true, value: undefined },
+      ]);
+      expect(await iterator.next()).toStrictEqual({ done: true, value: undefined });
+    }
+  },
+);
 
 test("synchronous configured Apollo links preserve policy envelopes and release on completion", async () => {
   for (const policy of ["none", "all", "ignore"] as const) {

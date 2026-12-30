@@ -69,3 +69,93 @@ test("requestless static query access fails while live query readers keep native
   expect(liveQuery.read).toBe(read);
   expect(read().getAll("tag")).toStrictEqual(["one", "two"]);
 });
+
+test("repeated query membership follows platform coercion and Unicode semantics", () => {
+  const search = "tag=%2B&tag=+&tag=%EF%BF%BD&empty=&%EF%BF%BD=value&emoji=%F0%9F%98%80";
+  const { has } = readonlyQueryParams(search);
+  const native = new URLSearchParams(search);
+
+  for (let index = 0; index < 32; index++) expect(has("tag", "+")).toBe(true);
+
+  for (const [name, value] of [
+    ["tag", "+"],
+    ["tag", " "],
+    ["tag", ""],
+    ["empty", ""],
+    ["missing", ""],
+    ["tag", "\uD800"],
+    ["\uD800", "value"],
+    ["\uDC00", "value"],
+    ["emoji", "😀"],
+    ["emoji", "\uD800x"],
+  ])
+    expect(has(name!, value!)).toBe(native.has(name!, value!));
+
+  expect(has("empty")).toBe(native.has("empty"));
+
+  const calls: string[] = [];
+  const name = { toString: () => (calls.push("name"), "tag") } as unknown as string;
+  const value = { toString: () => (calls.push("value"), "+") } as unknown as string;
+
+  const expected = native.has(name, value);
+
+  expect(calls).toStrictEqual(["name", "value"]);
+  calls.length = 0;
+  expect(has(name, value)).toBe(expected);
+  expect(calls).toStrictEqual(["name", "value"]);
+
+  const failure = new Error("query coercion");
+  const throwing = {
+    toString: () => {
+      throw failure;
+    },
+  } as unknown as string;
+
+  expect(() => native.has(throwing, value)).toThrow(failure);
+  expect(() => has(throwing, value)).toThrow(failure);
+});
+
+test("query membership delegates the first 32 eligible checks before indexing", () => {
+  const { has } = readonlyQueryParams("tag=one&tag=two");
+  const original = URLSearchParams.prototype.has;
+  let calls = 0;
+
+  URLSearchParams.prototype.has = function (...args: [string, string?]) {
+    calls++;
+    return Reflect.apply(original, this, args) as boolean;
+  };
+
+  try {
+    expect(has("tag")).toBe(true);
+    expect(has("tag", "\uD800")).toBe(false);
+
+    for (let index = 0; index < 32; index++) expect(has("tag", "two")).toBe(true);
+
+    expect(calls).toBe(34);
+    expect(has("tag", "one")).toBe(true);
+    expect(has("tag", "missing")).toBe(false);
+    expect(calls).toBe(34);
+  } finally {
+    URLSearchParams.prototype.has = original;
+  }
+});
+
+test("query membership does not consult the mutable isWellFormed method", () => {
+  const { has } = readonlyQueryParams("tag=%EF%BF%BD");
+  const descriptor = Object.getOwnPropertyDescriptor(String.prototype, "isWellFormed");
+
+  try {
+    Object.defineProperty(String.prototype, "isWellFormed", {
+      configurable: true,
+      value: () => {
+        throw new Error("unexpected prototype call");
+      },
+    });
+
+    for (let index = 0; index < 34; index++) expect(has("tag", "�")).toBe(true);
+    expect(has("tag", "\uD800")).toBe(new URLSearchParams("tag=%EF%BF%BD").has("tag", "\uD800"));
+  } finally {
+    if (descriptor) Object.defineProperty(String.prototype, "isWellFormed", descriptor);
+    else Reflect.deleteProperty(String.prototype, "isWellFormed");
+  }
+});

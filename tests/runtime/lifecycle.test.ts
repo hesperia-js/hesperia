@@ -9,6 +9,7 @@ import {
 import { createClient, type State } from "../../packages/hesperia/src/client.ts";
 import { bootstrapDataBindingRoot } from "../../packages/hesperia/src/data/environment.ts";
 import { invokeDevelopmentOwnerFunction } from "../../packages/hesperia/src/runtime/components.ts";
+import { acquirePhysicalServerLifetime } from "../../packages/hesperia/src/runtime/retirement.ts";
 import {
   createDevelopmentControlSession,
   endDevelopmentControlSession,
@@ -40,7 +41,7 @@ import {
   registerOwnerDisposalPromiseAlias,
   registerDevelopmentRootOwner,
   registerOwnerResourceLifecycle,
-  type Owner,
+  Owner,
 } from "../../packages/hesperia/src/runtime/owner.ts";
 
 const windows: Window[] = [];
@@ -58,6 +59,238 @@ function container(): Element {
 }
 
 describe("browser component lifetimes", () => {
+  test("synchronous disposal preserves both reasons when physical observation fails", async () => {
+    const browserRoot = createRuntimeRoot(container(), { onError: () => {} });
+    const lifetime = acquirePhysicalServerLifetime();
+
+    lifetime.beginConstruction();
+    lifetime.bindContext(browserRoot.context);
+
+    const parent = new Owner(browserRoot.context, null, "physical-root");
+
+    lifetime.completeConstruction();
+    parent.onCleanup(() => ({}));
+
+    const physicalFailure = new Error("physical cleanup observation");
+    const descriptor = Object.getOwnPropertyDescriptor(Array.prototype, Symbol.iterator);
+
+    if (!descriptor || typeof descriptor.value !== "function") {
+      throw new Error("Array iterator is unavailable");
+    }
+
+    let injections = 0;
+    let immediate: readonly unknown[];
+
+    try {
+      Object.defineProperty(Array.prototype, Symbol.iterator, {
+        ...descriptor,
+        value(this: unknown[]) {
+          const value = this[0];
+
+          if (
+            injections === 0 &&
+            this.length === 1 &&
+            value instanceof Error &&
+            value.name === "CleanupObservationFault"
+          ) {
+            injections++;
+            throw physicalFailure;
+          }
+
+          return Reflect.apply(descriptor.value, this, []);
+        },
+      });
+
+      immediate = parent.disposeWithErrors("test");
+    } finally {
+      Object.defineProperty(Array.prototype, Symbol.iterator, descriptor);
+    }
+
+    const joined = await parent.dispose().catch((error: unknown) => error);
+    const physical = await lifetime.retired.catch((error: unknown) => error);
+
+    expect(injections).toBe(1);
+
+    expect(immediate).toHaveLength(2);
+
+    expect(immediate[0]).toBe(physicalFailure);
+
+    expect(immediate[1]).toMatchObject({
+      name: "CleanupObservationFault",
+      kind: "cleanup-observation",
+      incomplete: true,
+      cause: expect.any(TypeError),
+    });
+
+    expect(joined).toBeInstanceOf(AggregateError);
+
+    expect((joined as AggregateError).errors).toStrictEqual([physicalFailure]);
+
+    expect(physical).toBe(physicalFailure);
+
+    await browserRoot.owner.dispose();
+  });
+
+  test("synchronous disposal retains an observation fault after slot reclassification", async () => {
+    const { owner: parent } = createRuntimeRoot(container());
+    const child = new Owner(parent.context, parent, "child");
+    const gate = Promise.withResolvers<void>();
+    const observationFailure = new Error("child promise constructor");
+    const childFailure = new Error("child cleanup");
+
+    child.onCleanup(() => gate.promise);
+
+    const pending = child.dispose();
+    const observed = pending.catch((error: unknown) => error);
+
+    Object.defineProperty(pending, "constructor", {
+      configurable: true,
+      get() {
+        throw observationFailure;
+      },
+    });
+
+    parent.onCleanup(() => {
+      throw undefined;
+    });
+
+    parent.onCleanup(() => pending);
+
+    let immediate: readonly unknown[];
+
+    try {
+      immediate = parent.disposeWithErrors("test");
+    } finally {
+      Reflect.deleteProperty(pending, "constructor");
+      gate.reject(childFailure);
+    }
+
+    const childOutcome = await observed;
+    const joined = await parent.dispose().catch((error: unknown) => error);
+
+    expect(immediate).toHaveLength(2);
+
+    expect(immediate[0]).toBeUndefined();
+
+    const fault = immediate[1];
+
+    expect(fault).toMatchObject({
+      name: "CleanupObservationFault",
+      kind: "cleanup-observation",
+      incomplete: true,
+      cause: observationFailure,
+    });
+
+    expect((fault as Error).cause).toBe(observationFailure);
+
+    expect(childOutcome).toBeInstanceOf(AggregateError);
+
+    expect((childOutcome as AggregateError).errors).toStrictEqual([childFailure]);
+
+    expect(joined).toBeInstanceOf(AggregateError);
+
+    expect((joined as AggregateError).errors).toHaveLength(2);
+
+    expect((joined as AggregateError).errors[0]).toBe(fault);
+
+    expect((joined as AggregateError).errors[1]).toBeUndefined();
+  });
+
+  test("disposeSync reports incomplete cleanups even without a thrown callback", async () => {
+    const reports: unknown[] = [];
+    let app!: ReturnType<typeof mount>;
+    const App = defineComponent((owner) => {
+      const client = createClient(owner);
+
+      client.cleanup(() => app.dispose());
+
+      client.cleanup(() => ({}));
+
+      return null;
+    });
+
+    app = mount(container(), App, {}, { onError: (error) => reports.push(error) });
+
+    app.disposeSync();
+
+    expect(reports).toHaveLength(1);
+
+    const immediate = (reports[0] as AggregateError).errors;
+
+    expect(immediate).toHaveLength(2);
+
+    expect(immediate[0]).toMatchObject({ kind: "cleanup-observation", incomplete: true });
+
+    expect(immediate[1]).toMatchObject({ kind: "cleanup-retirement-cycle", incomplete: true });
+
+    const joined = await app.dispose().catch((error: AggregateError) => error);
+
+    expect(joined).toBeInstanceOf(AggregateError);
+
+    expect((joined as AggregateError).errors).toStrictEqual(immediate);
+
+    expect(reports).toHaveLength(1);
+  });
+
+  test("a nested child disposal preserves its parent's earlier cleanup slot", async () => {
+    const reports: unknown[] = [];
+    const outer = new Error("outer");
+    const nested = new Error("nested");
+    const later = new Error("async");
+    let childOwner!: Owner;
+    const Child = defineComponent((owner) => {
+      childOwner = owner;
+
+      createClient(owner).cleanup(() => {
+        throw nested;
+      });
+
+      return null;
+    });
+    const App = defineComponent((owner) => {
+      const client = createClient(owner);
+
+      client.cleanup(() => Promise.reject(later));
+
+      client.cleanup(() => {
+        childOwner.disposeSync();
+
+        throw outer;
+      });
+
+      return component(owner, Child, {});
+    });
+    const app = mount(container(), App, {}, { onError: (error) => reports.push(error) });
+
+    app.disposeSync();
+
+    expect(reports).toHaveLength(2);
+
+    expect((reports[0] as AggregateError).errors).toStrictEqual([nested]);
+
+    expect((reports[0] as AggregateError).errors[0]).toBe(nested);
+
+    expect((reports[1] as AggregateError).errors).toStrictEqual([outer]);
+
+    expect((reports[1] as AggregateError).errors[0]).toBe(outer);
+
+    const joined = await app.dispose().catch((error: AggregateError) => error);
+
+    expect((joined as AggregateError).errors).toStrictEqual([outer, nested, later]);
+
+    expect((joined as AggregateError).errors[0]).toBe(outer);
+
+    expect((joined as AggregateError).errors[1]).toBe(nested);
+
+    expect((joined as AggregateError).errors[2]).toBe(later);
+
+    expect(reports).toHaveLength(3);
+
+    expect((reports[2] as AggregateError).errors).toStrictEqual([later]);
+
+    expect((reports[2] as AggregateError).errors[0]).toBe(later);
+  });
+
   test("stops remaining commit callbacks after a component is disposed", async () => {
     const target = container();
     const calls: string[] = [];
