@@ -1402,6 +1402,1086 @@ for (const engine of [chromium, firefox, webkit]) {
       }, 20_000);
     }
 
+    test(`${engine.name()} ${mode}: stopped popstate crosses two receivers`, async () => {
+      const browser = await engine.launch(browserLaunchOptions(engine.name()));
+
+      try {
+        const page = await browser.newPage();
+
+        await page.addInitScript((legacy) => {
+          if (legacy)
+            Object.defineProperty(window, "navigation", { configurable: true, value: undefined });
+        }, mode === "legacy");
+
+        await page.route("**/delivery/*", (route) =>
+          route.fulfill({ contentType: "text/html", body: "<!doctype html><title>owner</title>" }),
+        );
+
+        await page.goto(`http://127.0.0.1:${server.port}/`);
+
+        await page.waitForFunction(
+          () => (window as unknown as { routingFixture: { ready: boolean } }).routingFixture.ready,
+        );
+
+        const result = await page.evaluate(async () => {
+          const { routingFixture } = window as unknown as { routingFixture: { router: Router } };
+          const Constructor = routingFixture.router.constructor as typeof Router;
+
+          // Each receiver starts with a separate, script-free same-origin realm.
+          const owner = async (path: string) => {
+            const frame = document.createElement("iframe");
+
+            frame.src = path;
+
+            const loaded = new Promise<void>((resolve) => {
+              frame.addEventListener("load", () => resolve(), { once: true });
+            });
+
+            document.body.append(frame);
+
+            await loaded;
+
+            const target = frame.contentWindow;
+
+            if (!target || "routingFixture" in target || target.location.pathname !== path)
+              throw new Error("Expected a clean receiving Window");
+
+            return target as Window & typeof globalThis;
+          };
+
+          const track = (target: Window) =>
+            new Constructor({
+              window: target,
+
+              resolve() {
+                throw new Error("No route should render during synthetic delivery");
+              },
+            });
+
+          const deliver = async (copy?: { state: unknown }) => {
+            const first = await owner("/delivery/first");
+            const second = await owner("/delivery/second");
+            const native = Object.getOwnPropertyDescriptor(first.History.prototype, "state")?.get;
+
+            if (!native) throw new Error("Missing native History state");
+
+            let suppress = true;
+            let active: PopStateEvent;
+            let callbacks: string[] = [];
+
+            const receiver = (incoming: PopStateEvent) => {
+              if (
+                incoming !== active ||
+                incoming.isTrusted ||
+                incoming.currentTarget !== incoming.target
+              )
+                return "unexpected";
+
+              if (incoming.currentTarget === first) return "first";
+              if (incoming.currentTarget === second) return "second";
+
+              return "unexpected";
+            };
+
+            first.addEventListener(
+              "popstate",
+              (event) => {
+                callbacks.push(`${receiver(event)}:early`);
+
+                if (suppress) event.stopImmediatePropagation();
+              },
+              true,
+            );
+
+            const left = copy ? undefined : track(first);
+            const right = copy ? undefined : track(second);
+            const exercise = () => {
+              first.history.replaceState(copy ?? { tab: "author" }, "", "/entry");
+
+              second.history.replaceState({ tab: "peer" }, "", "/other");
+
+              const entry = Reflect.apply(native, first.history, []) as { state: unknown };
+              const original = copy ?? entry;
+
+              const identify = (value: unknown) => {
+                if (value === original) return "physical";
+                if (value === original.state) return "author";
+
+                return "unexpected";
+              };
+
+              const receive = (incoming: PopStateEvent) => {
+                callbacks.push(`${receiver(incoming)}:${identify(incoming.state)}`);
+              };
+
+              first.addEventListener("popstate", receive);
+
+              second.addEventListener("popstate", receive);
+
+              const dispatch = (target: Window, event: PopStateEvent) => {
+                active = event;
+                callbacks = [];
+
+                const returned = target.dispatchEvent(event);
+
+                return { returned, callbacks, state: identify(event.state) };
+              };
+
+              const traverse = (event: PopStateEvent) => [
+                dispatch(first, event),
+                dispatch(second, event),
+                dispatch(first, event),
+              ];
+
+              const retained = new first.PopStateEvent("popstate", { state: original });
+              const stopped = dispatch(first, retained);
+
+              suppress = false;
+
+              const replay = traverse(retained);
+              const fresh = new first.PopStateEvent("popstate", { state: original });
+              const independent = traverse(fresh);
+
+              return {
+                entry,
+                original,
+                trace: { distinct: fresh !== retained, stopped, replay, independent },
+                after: () => [identify(retained.state), identify(fresh.state)],
+              };
+            };
+
+            try {
+              return exercise();
+            } finally {
+              right?.dispose();
+
+              left?.dispose();
+            }
+          };
+
+          const tracked = await deliver();
+
+          // Replay the same physical object in two fresh, untracked Windows.
+          const plain = await deliver(tracked.original);
+          const report = ({ trace, after }: typeof tracked) => ({
+            ...trace,
+            disposed: after(),
+          });
+
+          return {
+            tracked: report(tracked),
+            plain: report(plain),
+            sameInput: plain.original === tracked.original,
+            entry: tracked.entry,
+            copy: plain.entry,
+          };
+        });
+
+        const { plain, tracked } = result;
+
+        console.info(
+          `[popstate pair ${engine.name()} ${mode}]`,
+          JSON.stringify({ plain, tracked, sameInput: result.sameInput }),
+        );
+
+        expect(result.sameInput).toBe(true);
+
+        expect(result.copy).toStrictEqual(result.entry);
+
+        expect(result.entry).toMatchObject({
+          __hesperiaHistory: { version: 2, url: `http://127.0.0.1:${server.port}/entry` },
+          state: { tab: "author" },
+        });
+
+        const stopped = { returned: true, callbacks: ["first:early"], state: "physical" };
+        const deliveries = (state: string) => [
+          { returned: true, callbacks: ["first:early", `first:${state}`], state },
+          { returned: true, callbacks: ["second:physical"], state: "physical" },
+          { returned: true, callbacks: ["first:early", `first:${state}`], state },
+        ];
+
+        // Direct Window dispatch can keep an immediate stop on that object.
+        // The untracked pair alone selects the profile. Require the entire
+        // sequence on both sides and a fully delivered independent event.
+        const silent = plain.replay.every((step) => step.callbacks.length === 0);
+        const skipped = { returned: true, callbacks: [], state: "physical" };
+        const expected = (state: string) => ({
+          distinct: true,
+          stopped,
+          replay: silent ? [skipped, skipped, skipped] : deliveries(state),
+          independent: deliveries(state),
+          disposed: [silent ? "physical" : state, state],
+        });
+
+        expect(plain).toStrictEqual(expected("physical"));
+
+        expect(tracked).toStrictEqual(expected("author"));
+      } finally {
+        await browser.close();
+      }
+    }, 20_000);
+
+    test(`${engine.name()} ${mode}: native Back identity on first read after push`, async () => {
+      const browser = await engine.launch(browserLaunchOptions(engine.name()));
+
+      try {
+        const page = await browser.newPage();
+
+        // No routing code, projected accessor or tracked write can touch this event.
+        await page.route("**/entry.js", (route) =>
+          route.fulfill({ contentType: "text/javascript", body: "" }),
+        );
+
+        if (mode === "legacy")
+          await page.addInitScript(() => {
+            Object.defineProperty(window, "navigation", { configurable: true, value: undefined });
+          });
+
+        await page.goto(`http://127.0.0.1:${server.port}/`);
+
+        await page.locator("#probe").click();
+
+        const result = await page.evaluate(() => {
+          const get = Object.getOwnPropertyDescriptor(PopStateEvent.prototype, "state")?.get;
+
+          if (!get) throw new Error("Missing native PopStateEvent getter");
+
+          history.pushState({ tab: "early" }, "", "/early");
+
+          history.pushState({ tab: "away" }, "", "/away");
+
+          return new Promise<{
+            trusted: boolean;
+            receiving: boolean;
+            current: boolean;
+            before: string;
+            after: string;
+            physical: unknown;
+            delayed: unknown;
+            identical: boolean;
+          }>((resolve) => {
+            window.addEventListener(
+              "popstate",
+              (event) => {
+                const before = location.pathname;
+                const physical = history.state;
+                const current = Reflect.get(window, "event") === event;
+
+                history.pushState({ tab: "new" }, "", "/new");
+
+                const delayed: unknown = Reflect.apply(get, event, []);
+
+                resolve({
+                  trusted: event.isTrusted,
+                  receiving: event.currentTarget === window && event.target === window,
+                  current,
+                  before,
+                  after: location.pathname,
+                  physical,
+                  delayed,
+                  identical: delayed === physical,
+                });
+              },
+              { capture: true, once: true },
+            );
+
+            history.back();
+          });
+        });
+
+        // Native object sharing is an observation, not a browser API guarantee.
+        console.info(`[native Back ${engine.name()} ${mode}]`, {
+          current: result.current,
+          identical: result.identical,
+        });
+
+        expect(result.trusted).toBe(true);
+
+        expect(result.receiving).toBe(true);
+
+        expect(result.before).toBe("/early");
+
+        expect(result.after).toBe("/new");
+
+        expect(result.physical).toStrictEqual({ tab: "early" });
+
+        expect(result.delayed).toStrictEqual({ tab: "early" });
+      } finally {
+        await browser.close();
+      }
+    }, 20_000);
+
+    for (const kind of ["bound", "proxy"] as const) {
+      test(`${engine.name()} ${mode}: pre-start ${kind} event getter stays idle`, async () => {
+        const browser = await engine.launch(browserLaunchOptions(engine.name()));
+
+        try {
+          const page = await browser.newPage();
+
+          await page.addInitScript(
+            ({ legacy, kind }) => {
+              if (legacy)
+                Object.defineProperty(window, "navigation", {
+                  configurable: true,
+                  value: undefined,
+                });
+
+              const push = history.pushState;
+              let calls = 0;
+
+              function applicationGetter() {
+                calls++;
+                throw new Error("Unexpected pre-start getter");
+              }
+
+              const get =
+                kind === "bound"
+                  ? applicationGetter.bind(window)
+                  : new Proxy(applicationGetter, {});
+
+              Object.defineProperty(get, "name", { value: "get event" });
+
+              Object.defineProperty(window, "event", {
+                configurable: true,
+                enumerable: true,
+                get,
+              });
+
+              Object.assign(window, {
+                checkWrite() {
+                  if (history.pushState === push) throw new Error("Missing tracked push");
+
+                  history.pushState({ tab: "new" }, "", "/new");
+
+                  return {
+                    calls,
+                    intact: Object.getOwnPropertyDescriptor(window, "event")?.get === get,
+                    path: location.pathname,
+                    current: history.state,
+                  };
+                },
+              });
+            },
+            { legacy: mode === "legacy", kind },
+          );
+
+          await page.goto(`http://127.0.0.1:${server.port}/`);
+
+          await page.waitForFunction(
+            () =>
+              (window as unknown as { routingFixture: { ready: boolean } }).routingFixture.ready,
+          );
+
+          const result = await page.evaluate(() =>
+            (window as unknown as { checkWrite(): unknown }).checkWrite(),
+          );
+
+          expect(result).toStrictEqual({
+            calls: 0,
+            intact: true,
+            path: "/new",
+            current: { tab: "new" },
+          });
+        } finally {
+          await browser.close();
+        }
+      }, 20_000);
+    }
+
+    const departures = [
+      ["absent", "unread"],
+      ["shadowed", "unread"],
+      ["reassigned", "unread"],
+      ["nested", "unread"],
+      ["nested", "read-first"],
+      ["nested", "tracker-first"],
+      ["wrong-url", "unread"],
+      ["wrong-url", "direct"],
+      ["absent", "read-first"],
+      ["absent", "tracker-first"],
+      ["shadowed", "read-first"],
+      ["shadowed", "tracker-first"],
+      ["reassigned", "read-first"],
+      ["reassigned", "tracker-first"],
+      ["absent", "ordinary"],
+      ["regular", "ordinary"],
+      ["nested", "ordinary"],
+      ["nested", "ordinary-read-first"],
+      ["nested", "ordinary-tracker-first"],
+      ["absent", "ordinary-read-first"],
+      ["absent", "ordinary-tracker-first"],
+      ["shadowed", "ordinary"],
+      ["reassigned", "ordinary"],
+      // The /early copy arrives at /wrong. Only the subsequent push matches its URL.
+      ["wrong-url", "direct", "/early"],
+      ["wrong-url", "read-first", "/early"],
+      ["wrong-url", "tracker-first", "/early"],
+    ] as const;
+
+    for (const [source, order, destination = "/new"] of departures) {
+      let label: string = source;
+
+      if (order !== "unread") label = source === "nested" ? order : `${source} ${order}`;
+
+      if (destination === "/early") label += " to /early";
+
+      const nested = source === "nested" || (source === "wrong-url" && order !== "direct");
+      const probeEvent = source === "regular" || source === "nested" || destination === "/early";
+      const ordinary = order.startsWith("ordinary");
+      const readFirst = order.endsWith("read-first");
+      const trackerFirst = order.endsWith("tracker-first");
+
+      test(`${engine.name()} ${mode}: Back departure fallback (${label})`, async () => {
+        const browser = await engine.launch(browserLaunchOptions(engine.name()));
+
+        try {
+          const page = await browser.newPage();
+
+          await page.addInitScript(
+            ({ legacy, source, order, destination, nested, probeEvent }) => {
+              if (legacy)
+                Object.defineProperty(window, "navigation", {
+                  configurable: true,
+                  value: undefined,
+                });
+
+              const live = Object.getOwnPropertyDescriptor(History.prototype, "state")?.get;
+              const raw = Object.getOwnPropertyDescriptor(PopStateEvent.prototype, "state")?.get;
+
+              if (!raw || !live) throw new Error("Missing browser History getters");
+
+              if (source === "absent")
+                Object.defineProperty(window, "event", { configurable: true, value: undefined });
+
+              let calls = 0;
+              let departing: unknown;
+              let retained: PopStateEvent | undefined;
+              let first: unknown;
+              let copy: unknown;
+              let ambient: string | undefined;
+              let outer: boolean | undefined;
+
+              const traces = new WeakMap<PopStateEvent, string[]>();
+
+              // These two Window capture listeners bracket the real tracker.
+              // Never read the event payload or change registration in flight.
+              const mark = (event: PopStateEvent, step: string) => {
+                if (!event.isTrusted || event.currentTarget !== window || event.target !== window)
+                  return;
+
+                const trace = traces.get(event) ?? [];
+
+                trace.push(`${step}:${location.pathname}`);
+
+                traces.set(event, trace);
+              };
+
+              if (source === "wrong-url" && location.pathname === "/early") {
+                // Reload a genuine tracked entry. Move its bytes to the wrong
+                // URL and leave it behind before this document starts tracking.
+                copy = Reflect.apply(live, history, []);
+
+                History.prototype.replaceState.call(history, copy, "", "/wrong");
+
+                History.prototype.pushState.call(history, null, "", "/away");
+              }
+
+              const receive = (event: PopStateEvent) => {
+                const expected = source === "wrong-url" ? "/wrong" : "/early";
+
+                if (!event.isTrusted || location.pathname !== expected) return;
+
+                retained = event;
+                mark(event, "listen");
+                departing = Reflect.apply(live, history, []);
+
+                if (order.endsWith("read-first")) first = event.state;
+
+                const original = Object.getOwnPropertyDescriptor(window, "event");
+
+                if (source === "shadowed")
+                  Object.defineProperty(window, "event", {
+                    configurable: true,
+
+                    get() {
+                      calls++;
+                      throw new Error("Unexpected application getter");
+                    },
+                  });
+
+                if (source === "reassigned")
+                  Object.defineProperty(window, "event", {
+                    configurable: true,
+                    value: new PopStateEvent("popstate", { state: departing }),
+                  });
+
+                const move = () => {
+                  if (probeEvent) {
+                    const active = Reflect.get(window, "event") as Event | undefined;
+
+                    ambient = active?.type;
+                    outer = active === event;
+                  }
+
+                  mark(event, "write");
+
+                  history.pushState({ tab: "new" }, "", destination);
+
+                  mark(event, "moved");
+                };
+
+                if (nested) {
+                  window.addEventListener("nested-write", move, { once: true });
+
+                  window.dispatchEvent(new Event("nested-write"));
+                } else move();
+
+                if (source === "shadowed" || source === "reassigned") {
+                  if (original) Object.defineProperty(window, "event", original);
+                  else Reflect.deleteProperty(window, "event");
+                }
+              };
+
+              const listen = () =>
+                window.addEventListener("popstate", receive, !order.startsWith("ordinary"));
+
+              if (!order.endsWith("tracker-first")) listen();
+
+              window.addEventListener("popstate", (event) => mark(event, "before"), true);
+
+              Object.assign(window, {
+                listenAfterTracking() {
+                  window.addEventListener("popstate", (event) => mark(event, "after"), true);
+
+                  if (order.endsWith("tracker-first")) listen();
+                },
+
+                departed: () => retained?.currentTarget === null,
+
+                observeDeparture() {
+                  if (!retained) throw new Error("Back was not delivered");
+
+                  const physical: unknown = Reflect.apply(raw, retained, []);
+
+                  return {
+                    trusted: retained.isTrusted,
+                    trace: traces.get(retained) ?? [],
+                    ambient,
+                    outer,
+                    path: location.pathname,
+                    current: history.state,
+                    calls,
+                    physical,
+                    copy,
+                    first,
+                    kept: first === retained.state,
+                    shared: physical === departing,
+                    projected: retained.state === (physical as { state: unknown }).state,
+                    unchanged: retained.state === physical,
+                  };
+                },
+              });
+            },
+            { legacy: mode === "legacy", source, order, destination, nested, probeEvent },
+          );
+
+          await page.goto(`http://127.0.0.1:${server.port}/`);
+
+          await page.waitForFunction(
+            () =>
+              (window as unknown as { routingFixture: { ready: boolean } }).routingFixture.ready,
+          );
+
+          if (source === "wrong-url") {
+            await page.evaluate(() => history.replaceState({ tab: "early" }, "", "/early"));
+
+            await page.reload();
+
+            await page.waitForFunction(
+              () =>
+                (window as unknown as { routingFixture: { ready: boolean } }).routingFixture.ready,
+            );
+          }
+
+          await page.locator("#route-focus").click();
+
+          await page.evaluate(
+            async ({ source }) => {
+              const { routingFixture } = window as unknown as {
+                routingFixture: { router: Router };
+              };
+
+              (window as unknown as { listenAfterTracking(): void }).listenAfterTracking();
+
+              if (source !== "wrong-url") {
+                history.pushState({ tab: "early" }, "", "/early");
+
+                history.pushState({ tab: "away" }, "", "/away");
+              }
+
+              await routingFixture.router.navigate(location.href, { history: "none" });
+
+              history.back();
+            },
+            { source, order },
+          );
+
+          await page.waitForFunction(() =>
+            (window as unknown as { departed(): boolean }).departed(),
+          );
+
+          const result = await page.evaluate(() => {
+            const { observeDeparture, routingFixture } = window as unknown as {
+              routingFixture: { router: Router };
+              observeDeparture(): {
+                trusted: boolean;
+                trace: string[];
+                ambient: string | undefined;
+                outer: boolean | undefined;
+                path: string;
+                current: unknown;
+                calls: number;
+                physical: unknown;
+                copy: unknown;
+                first: unknown;
+                kept: boolean;
+                shared: boolean;
+                projected: boolean;
+                unchanged: boolean;
+              };
+            };
+
+            routingFixture.router.dispose();
+
+            return observeDeparture();
+          });
+
+          const from = source === "wrong-url" ? "/wrong" : "/early";
+          const write = [`listen:${from}`, `write:${from}`, `moved:${destination}`];
+          const early = [...write, `before:${destination}`, `after:${destination}`];
+          const tracked = [`before:${from}`, `after:${from}`, ...write];
+          const movedFirst = result.trace[0] === write[0];
+
+          // At Window, an older ordinary listener can run on either side of
+          // capture. Require both markers on the very same trusted delivery.
+          if (trackerFirst) expect(result.trace).toStrictEqual(tracked);
+          else if (!ordinary) expect(result.trace).toStrictEqual(early);
+          else expect(result.trace).toStrictEqual(movedFirst ? early : tracked);
+
+          const orderingDiagnostic =
+            movedFirst && !readFirst && (source === "nested" || source === "absent");
+
+          console.info(`[departure ${engine.name()} ${mode} ${label}]`, {
+            trace: result.trace,
+            orderingDiagnostic,
+            shared: result.shared,
+            projected: result.projected,
+          });
+
+          expect(result.trusted).toBe(true);
+
+          expect(result.path).toBe(destination);
+
+          expect(result.current).toStrictEqual({ tab: "new" });
+
+          expect(result.calls).toBe(0);
+
+          expect(result.physical).toMatchObject({
+            __hesperiaHistory: { version: 2, url: `http://127.0.0.1:${server.port}/early` },
+            state: { tab: "early" },
+          });
+
+          if (probeEvent) {
+            expect(result.outer).toBe(!nested);
+
+            expect(result.ambient).toBe(nested ? "nested-write" : "popstate");
+          }
+
+          if (readFirst) {
+            const expected = source === "wrong-url" ? result.copy : { tab: "early" };
+
+            expect(result.first).toStrictEqual(expected);
+
+            expect(result.kept).toBe(true);
+          }
+
+          if (source === "wrong-url") {
+            expect(result.physical).toStrictEqual(result.copy);
+
+            expect(result.projected).toBe(false);
+
+            expect(result.unchanged).toBe(true);
+          } else if (orderingDiagnostic && !result.shared) {
+            // Outside the required ordering, a separate native copy has no
+            // delivery URL. Record the refusal without matching by content.
+            expect(result.projected).toBe(false);
+
+            expect(result.unchanged).toBe(true);
+          } else {
+            expect(result.projected).toBe(true);
+
+            expect(result.unchanged).toBe(false);
+          }
+        } finally {
+          await browser.close();
+        }
+      }, 20_000);
+    }
+
+    const deliveries = ["forward", "push", "alias", "identity", "downstream", "saved"] as const;
+
+    for (const delivery of deliveries) {
+      test(`${engine.name()} ${mode}: deferred Back with ${delivery} witness`, async () => {
+        const browser = await engine.launch(browserLaunchOptions(engine.name()));
+
+        try {
+          const page = await browser.newPage();
+
+          await page.addInitScript(
+            ({ legacy, delivery }) => {
+              if (legacy)
+                Object.defineProperty(window, "navigation", {
+                  configurable: true,
+                  value: undefined,
+                });
+
+              const replace = History.prototype.replaceState;
+              const push = history.pushState;
+              const stop = PopStateEvent.prototype.stopImmediatePropagation;
+              const baseStop = Event.prototype.stopImmediatePropagation;
+              const dispatch = EventTarget.prototype.dispatchEvent;
+              const state = Object.getOwnPropertyDescriptor(History.prototype, "state")?.get;
+              const getter = Object.getOwnPropertyDescriptor(PopStateEvent.prototype, "state")?.get;
+
+              if (!state || !getter) throw new Error("Missing native state getter");
+
+              const events: PopStateEvent[] = [];
+              const paths: string[] = [];
+              const targets: boolean[] = [];
+              let identical: boolean | undefined;
+              let savedRead: unknown;
+
+              // Capture before startup. The identity probe samples both native
+              // getters. Only the saved-method control reads Back before Forward.
+              window.addEventListener(
+                "popstate",
+                (event) => {
+                  if (!event.isTrusted) return;
+
+                  events.push(event);
+
+                  paths.push(location.pathname);
+
+                  targets.push(event.target === window && event.currentTarget === window);
+
+                  if (events.length !== 1) return;
+
+                  if (delivery === "forward" || delivery === "alias") {
+                    event.stopImmediatePropagation();
+
+                    return;
+                  }
+
+                  if (delivery === "saved") {
+                    Reflect.apply(stop, event, []);
+
+                    // This escape skips our stop observer. Read while the
+                    // receiving URL is still available, as documented.
+                    savedRead = event.state;
+
+                    return;
+                  }
+
+                  if (delivery === "identity") {
+                    const original: unknown = Reflect.apply(getter, event, []);
+
+                    identical = original === Reflect.apply(state, history, []);
+                  }
+
+                  history.pushState({ tab: "new" }, "", "/new");
+
+                  if (delivery === "downstream") {
+                    // Move again before tracking sees Back. A single latest
+                    // departure would now describe /new, not /early.
+                    history.pushState({ tab: "new" }, "", "/new");
+                  }
+
+                  paths.push(location.pathname);
+                },
+                true,
+              );
+
+              Object.assign(window, {
+                deferredBack: {
+                  events,
+                  paths,
+                  targets,
+
+                  prepare() {
+                    if (
+                      Event.prototype.stopImmediatePropagation !== baseStop ||
+                      EventTarget.prototype.dispatchEvent !== dispatch
+                    )
+                      throw new Error("Unrelated event methods changed");
+
+                    if (delivery === "saved") {
+                      const active = PopStateEvent.prototype.stopImmediatePropagation;
+
+                      try {
+                        Reflect.apply(active, {}, []);
+                      } catch (error) {
+                        if (error instanceof TypeError) return;
+
+                        throw error;
+                      }
+
+                      throw new Error("Invalid event receiver accepted");
+                    }
+
+                    if (delivery !== "alias") return;
+
+                    // Place a genuine /away record verbatim at /early outside
+                    // tracking. Its URL will match only at the late read.
+                    const copy: unknown = Reflect.apply(state, history, []);
+
+                    Reflect.apply(replace, history, [copy, "", "/early"]);
+
+                    return copy;
+                  },
+
+                  physical(event: PopStateEvent): unknown {
+                    return Reflect.apply(getter, event, []);
+                  },
+
+                  live: (): unknown => Reflect.apply(state, history, []),
+                  installed: () => history.pushState !== push && history.replaceState !== replace,
+                  released: () => history.pushState === push && history.replaceState === replace,
+                  identical: () => identical,
+                  savedRead: () => savedRead,
+                  restored: () => PopStateEvent.prototype.stopImmediatePropagation === stop,
+                },
+              });
+            },
+            { legacy: mode === "legacy", delivery },
+          );
+
+          await page.goto(`http://127.0.0.1:${server.port}/`);
+
+          await page.waitForFunction(
+            () =>
+              (window as unknown as { routingFixture: { ready: boolean } }).routingFixture.ready,
+          );
+
+          const selectedNativePath = await page.evaluate(() => {
+            const candidate = window as unknown as {
+              navigation?: {
+                currentEntry?: unknown;
+                addEventListener?: unknown;
+                back?: unknown;
+              };
+              NavigateEvent?: { prototype?: { intercept?: unknown } };
+              NavigationPrecommitController?: unknown;
+            };
+
+            return (
+              candidate.navigation !== undefined &&
+              typeof candidate.NavigateEvent?.prototype?.intercept === "function" &&
+              typeof candidate.NavigationPrecommitController === "function" &&
+              candidate.navigation.currentEntry !== undefined &&
+              typeof candidate.navigation.addEventListener === "function" &&
+              typeof candidate.navigation.back === "function"
+            );
+          });
+
+          expect(selectedNativePath).toBe(mode === "native");
+
+          await page.locator("#route-focus").click();
+
+          const probe = await page.evaluateHandle(async (scenario) => {
+            const { routingFixture, deferredBack } = window as unknown as {
+              routingFixture: { router: Router };
+              deferredBack: {
+                events: PopStateEvent[];
+                paths: string[];
+                targets: boolean[];
+                prepare(): unknown;
+                physical(event: PopStateEvent): unknown;
+                live(): unknown;
+                installed(): boolean;
+                released(): boolean;
+                identical(): boolean | undefined;
+                savedRead(): unknown;
+                restored(): boolean;
+              };
+            };
+            const { events, paths, targets } = deferredBack;
+            const downstream: number[] = [];
+
+            if (!deferredBack.installed()) throw new Error("Missing tracked History methods");
+
+            if (deferredBack.restored()) throw new Error("Missing PopStateEvent stop observer");
+
+            history.pushState({ tab: "early" }, "", scenario === "alias" ? "/away" : "/early");
+
+            const copy = deferredBack.prepare();
+
+            history.pushState({ tab: "away" }, "", "/away");
+
+            await routingFixture.router.navigate(location.href, { history: "none" });
+
+            window.addEventListener(
+              "popstate",
+              (event) => {
+                if (event.isTrusted) downstream.push(events.indexOf(event));
+              },
+              true,
+            );
+
+            let during: unknown;
+            let observed: unknown;
+
+            if (scenario === "downstream") {
+              window.addEventListener("popstate", (event) => {
+                if (event !== events[0]) return;
+
+                observed = event.state;
+                during = {
+                  trusted: event.isTrusted,
+                  active: event.currentTarget === window && event.eventPhase === Event.AT_TARGET,
+                  path: location.pathname,
+                  current: history.state,
+                  author: structuredClone(observed),
+                };
+
+                if (typeof observed === "object" && observed !== null)
+                  Reflect.set(observed, "seen", true);
+              });
+            }
+
+            return {
+              done(index: number) {
+                const event = events[index];
+
+                return event?.currentTarget === null && event.eventPhase === Event.NONE;
+              },
+
+              delivery() {
+                return {
+                  paths,
+                  targets,
+                  downstream,
+                  trusted: events.map((event) => event.isTrusted),
+                  path: location.pathname,
+                };
+              },
+
+              read() {
+                routingFixture.router.dispose();
+
+                if (!deferredBack.released()) throw new Error("History methods still patched");
+
+                const event = events[0]!;
+                const author = event.state;
+
+                return {
+                  author,
+                  during,
+                  retained: author === observed,
+                  saved: author === deferredBack.savedRead(),
+                  restored: deferredBack.restored(),
+                  same: event.state === author,
+                  raw: deferredBack.physical(event),
+                  copy,
+                  current: history.state,
+                  live: deferredBack.live(),
+                  identical: deferredBack.identical(),
+                };
+              },
+            };
+          }, delivery);
+
+          await page.evaluate(() => history.back());
+
+          await page.waitForFunction((probe) => probe.done(0), probe);
+
+          const back = await probe.evaluate((stored) => stored.delivery());
+          const stopped = delivery === "forward" || delivery === "alias" || delivery === "saved";
+
+          expect(back).toStrictEqual({
+            paths: stopped ? ["/early"] : ["/early", "/new"],
+            targets: [true],
+            downstream: stopped ? [] : [0],
+            trusted: [true],
+            path: stopped ? "/early" : "/new",
+          });
+
+          if (stopped) {
+            await page.evaluate(() => history.forward());
+
+            await page.waitForFunction((probe) => probe.done(1), probe);
+
+            expect(await probe.evaluate((stored) => stored.delivery())).toStrictEqual({
+              paths: ["/early", "/away"],
+              targets: [true, true],
+              downstream: [1],
+              trusted: [true, true],
+              path: "/away",
+            });
+          }
+
+          const result = await probe.evaluate((stored) => stored.read());
+
+          expect(result.raw).toMatchObject({
+            __hesperiaHistory: {
+              version: 2,
+              url: `http://127.0.0.1:${server.port}/${delivery === "alias" ? "away" : "early"}`,
+            },
+            state: { tab: "early" },
+          });
+
+          expect(result.same).toBe(true);
+
+          const destination = stopped ? "away" : "new";
+
+          expect(result.current).toStrictEqual({ tab: destination });
+
+          expect(result.live).toMatchObject({
+            __hesperiaHistory: {
+              version: 2,
+              url: `http://127.0.0.1:${server.port}/${destination}`,
+            },
+            state: { tab: destination },
+          });
+
+          expect(result.restored).toBe(true);
+
+          if (delivery === "saved") expect(result.saved).toBe(true);
+
+          if (delivery === "identity") expect(result.identical).toBe(true);
+
+          if (delivery === "downstream") {
+            expect(result.during).toStrictEqual({
+              trusted: true,
+              active: true,
+              path: "/new",
+              current: { tab: "new" },
+              author: { tab: "early" },
+            });
+
+            expect(result.retained).toBe(true);
+
+            expect(result.author).toStrictEqual({ tab: "early", seen: true });
+          } else if (delivery === "alias") {
+            expect(result.raw).toStrictEqual(result.copy);
+
+            expect(result.author).toStrictEqual(result.raw);
+          } else expect(result.author).toStrictEqual({ tab: "early" });
+        } finally {
+          await browser.close();
+        }
+      }, 20_000);
+    }
+
     test(`${engine.name()} ${mode}: a newer programmatic route wins over a pending traversal`, async () => {
       const diagnosticsRoot = resolve(import.meta.dir, "../../.hesperia/browser-diagnostics");
 

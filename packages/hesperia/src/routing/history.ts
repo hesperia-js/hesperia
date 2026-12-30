@@ -76,11 +76,10 @@ interface WindowRecord {
   tracker?: SharedHistoryTracker;
 }
 
-interface Replacement {
+type EntryIdentity = Pick<HistoryEntry, "trackerId" | "id" | "position">;
+
+interface Replacement extends EntryIdentity {
   readonly receiver: symbol;
-  readonly trackerId: string;
-  readonly id: number;
-  readonly position: number;
   readonly firstUrl: string;
   readonly previousUrl: string;
 }
@@ -94,6 +93,13 @@ const popStateReceivers = new WeakMap<Window, symbol>();
 // Only the physical object installed by a tracked replacement can attest
 // to earlier URLs. Keep two endpoints, never a chain of entries or payloads.
 const replacedUrls = new WeakMap<object, Replacement & { url: string }>();
+
+// A push in an earlier capture listener moves the live URL before delivery.
+// Key the departure by the native object alone. A refusal must also survive.
+const pushSources = new WeakMap<
+  object,
+  { receiver: symbol; entry: (EntryIdentity & { url: string }) | undefined }
+>();
 const popStateDeliveries = new WeakMap<
   PopStateEvent,
   { receiver: symbol; physical: unknown; state: unknown }
@@ -259,7 +265,7 @@ function installPopStateGetter(prototype: object): void {
   Object.defineProperty(prototype, "state", { ...descriptor, get });
 }
 
-function sameEntry(a: Replacement, b: HistoryEntry): boolean {
+function sameEntry(a: EntryIdentity, b: HistoryEntry): boolean {
   return a.trackerId === b.trackerId && a.id === b.id && a.position === b.position;
 }
 
@@ -303,16 +309,89 @@ function replacedDestination(target: Window, physical: unknown): HistoryEntry | 
   return before && sameEntry(prior, before) ? before : undefined;
 }
 
+function deliveryState(event: PopStateEvent, target: Window, physical: unknown): unknown {
+  if (event.isTrusted && isNonNullObject(physical)) {
+    const source =
+      event.currentTarget === target && event.target === target && pushSources.get(physical);
+
+    if (source) {
+      const { entry, receiver } = source;
+
+      if (!entry || receiver !== popStateReceivers.get(target)) return physical;
+
+      const before = readEnvelope(physical, entry.url, target.location.origin);
+
+      return before && sameEntry(entry, before) ? before.state : physical;
+    }
+
+    const replaced = replacedDestination(target, physical);
+
+    if (replaced) return replaced.state;
+  }
+
+  return projectState(physical, target.location.origin, target.location.href);
+}
+
 function snapshotPopState(event: PopStateEvent, target: Window, physical: unknown): unknown {
-  const replaced =
-    event.isTrusted && isNonNullObject(physical) && replacedDestination(target, physical);
-  const state = replaced
-    ? replaced.state
-    : projectState(physical, target.location.origin, target.location.href);
+  const state = deliveryState(event, target, physical);
 
   // A refusal and a projected undefined are both complete snapshots.
   popStateDeliveries.set(event, { receiver: popStateReceivers.get(target)!, physical, state });
   return state;
+}
+
+// Window.event is replaceable. Inspect the descriptor without reading the
+// property, including when it was shadowed before the tracker started.
+function eventAccessor(window: Window): (() => unknown) | undefined {
+  const descriptor = Object.getOwnPropertyDescriptor(window, "event");
+
+  if (descriptor) return descriptor.get as (() => unknown) | undefined;
+
+  return nativeGetter(window, "event");
+}
+
+function currentEventGetter(window: Window): (() => unknown) | undefined {
+  const get = eventAccessor(window);
+
+  if (!get) return undefined;
+
+  // Bound functions and callable proxies can look native but stringify as
+  // anonymous functions. Decline ambiguous forms even if their name was copied.
+  const source = Function.prototype.toString.call(get);
+
+  if (!/^function (?:get )?event\(\)\s*\{\s*\[native code\]\s*\}$/.test(source)) return undefined;
+
+  const name: unknown = Object.getOwnPropertyDescriptor(get, "name")?.value;
+
+  return name === "get event" || name === "event" ? get : undefined;
+}
+
+// A first native read after push need not share the departing History object.
+// Snapshot only while the live delivery and both native accessors agree.
+function observeDepartingPopState(window: Window, get: () => unknown, physical: object): void {
+  try {
+    // Use the captured browser getter with its original Window. Application
+    // code can replace the property during dispatch, including with a getter.
+    const event = Reflect.apply(get, window, []) as PopStateEvent | undefined;
+
+    if (
+      !event?.isTrusted ||
+      event.type !== "popstate" ||
+      event.currentTarget !== window ||
+      event.target !== window ||
+      event.eventPhase !== Event.AT_TARGET ||
+      popStateDeliveries.has(event)
+    )
+      return;
+
+    const getter = nativeGetter(event, "state");
+    const native = getter && nativePopStateGetters.get(getter);
+
+    if (native && Reflect.apply(native, event, []) === physical)
+      snapshotPopState(event, window, physical);
+  } catch {
+    // Observation must not change the result or exception of the History call.
+  }
 }
 
 function capturePopState(event: PopStateEvent): void {
@@ -342,6 +421,121 @@ function capturePopState(event: PopStateEvent): void {
   const native = getter && nativePopStateGetters.get(getter);
 
   if (native) snapshotPopState(event, target, Reflect.apply(native, event, []));
+}
+
+interface StopObservation {
+  readonly receivers: WeakSet<Window>;
+  readonly prior: PropertyDescriptor | undefined;
+  readonly stop: Event["stopImmediatePropagation"];
+  users: number;
+}
+
+const stopObservations = new WeakMap<object, StopObservation>();
+
+// A listener installed before tracking can suppress our capture. Observe only
+// a native traversal at its receiving Window while it still has a live lease.
+function observeStoppedDelivery(
+  event: PopStateEvent,
+  receivers: WeakSet<Window>,
+  prototype: object,
+): void {
+  if (!event.isTrusted || event.type !== "popstate" || popStateDeliveries.has(event)) return;
+
+  const target = event.currentTarget as Window | null;
+
+  if (
+    !target ||
+    event.eventPhase !== Event.AT_TARGET ||
+    target !== event.target ||
+    !receivers.has(target)
+  )
+    return;
+
+  const get = Object.getOwnPropertyDescriptor(prototype, "state")?.get;
+  const native = get && nativePopStateGetters.get(get);
+
+  if (!native) return;
+
+  // A wrong-URL author record must stay refused even if a later traversal
+  // takes us to the URL embedded in the record.
+  snapshotPopState(event, target, Reflect.apply(native, event, []));
+}
+
+function wrapPopStateStop(prototype: object): StopObservation | undefined {
+  const name = "stopImmediatePropagation";
+  const prior = Object.getOwnPropertyDescriptor(prototype, name);
+  let descriptor = prior;
+  let parent = Object.getPrototypeOf(prototype) as object | null;
+
+  while (!descriptor && parent) {
+    descriptor = Object.getOwnPropertyDescriptor(parent, name);
+
+    parent = Object.getPrototypeOf(parent) as object | null;
+  }
+
+  if (!descriptor || typeof descriptor.value !== "function" || (prior && !prior.configurable))
+    return undefined;
+
+  if (!prior && !Object.isExtensible(prototype)) return undefined;
+
+  const native = descriptor.value as (this: Event, ...args: unknown[]) => unknown;
+  const receivers = new WeakSet<Window>();
+  const { stopImmediatePropagation } = {
+    stopImmediatePropagation(this: PopStateEvent, ...args: unknown[]) {
+      // Let native receiver validation and suppression happen first.
+      const result = Reflect.apply(native, this, args);
+
+      try {
+        observeStoppedDelivery(this, receivers, prototype);
+      } catch {
+        // An unavailable state accessor must not change the native result.
+      }
+
+      return result;
+    },
+  };
+
+  Object.defineProperty(prototype, name, {
+    ...descriptor,
+    configurable: true,
+    value: stopImmediatePropagation,
+  });
+
+  return { receivers, prior, stop: stopImmediatePropagation, users: 0 };
+}
+
+function retainPopStateStop(window: Window): (() => void) | undefined {
+  const constructor = (window as Window & { PopStateEvent?: typeof PopStateEvent }).PopStateEvent;
+  const prototype = constructor?.prototype;
+
+  if (!prototype) return undefined;
+
+  const shared = stopObservations.get(prototype) ?? wrapPopStateStop(prototype);
+
+  if (!shared) return undefined;
+
+  stopObservations.set(prototype, shared);
+
+  shared.receivers.add(window);
+
+  shared.users++;
+
+  return () => {
+    shared.receivers.delete(window);
+
+    shared.users--;
+
+    if (shared.users !== 0) return;
+
+    stopObservations.delete(prototype);
+
+    const name = "stopImmediatePropagation";
+
+    if (Object.getOwnPropertyDescriptor(prototype, name)?.value !== shared.stop) return;
+
+    if (shared.prior) Object.defineProperty(prototype, name, shared.prior);
+    else Reflect.deleteProperty(prototype, name);
+  };
 }
 
 function installStateProjection(window: Window): () => unknown {
@@ -392,7 +586,7 @@ function installStateProjection(window: Window): () => unknown {
  * PopStateEvent state accessors expose only its author payload. Those read
  * projections last for the Window lifetime because older entries cannot be
  * enumerated and unwrapped safely during tracker release. Native write patches
- * still end with their final tracker lease.
+ * and stopped-event observation still end with their final tracker lease.
  */
 export function installHistoryTracking(window: Window): HistoryTracker {
   installStateProjection(window);
@@ -435,6 +629,10 @@ class SharedHistoryTracker {
 
   readonly #replaceDescriptor: PropertyDescriptor | undefined;
 
+  readonly #releaseStop: (() => void) | undefined;
+
+  readonly #currentEvent: (() => unknown) | undefined;
+
   #leases = 0;
 
   #nextEntryId = 0;
@@ -448,6 +646,7 @@ class SharedHistoryTracker {
     this.#history = window.history;
     this.#record = record;
     this.#getNativeState = installStateProjection(window);
+    this.#currentEvent = currentEventGetter(window);
     this.#pushState = this.#history.pushState;
     this.#replaceState = this.#history.replaceState;
     this.#pushDescriptor = Object.getOwnPropertyDescriptor(this.#history, "pushState");
@@ -545,13 +744,7 @@ class SharedHistoryTracker {
         nativeArgs,
       );
 
-      if (wrapped) {
-        const writtenUrl = wrapped.value.__hesperiaHistory.url;
-
-        this.#accept(writtenUrl, wrapped.replacement);
-
-        this.#notifyNativeWrite(disposition, writtenUrl);
-      }
+      if (wrapped) this.#notifyNativeWrite(disposition, wrapped.accept());
     };
 
     this.#pushWrapper = function (this: History, ...args: unknown[]): void {
@@ -574,6 +767,8 @@ class SharedHistoryTracker {
       writable: true,
       value: this.#replaceWrapper,
     });
+
+    this.#releaseStop = retainPopStateStop(window);
   }
 
   lease(): HistoryTracker {
@@ -638,7 +833,7 @@ class SharedHistoryTracker {
       actual.url,
     ]);
 
-    this.#accept(wrapped.value.__hesperiaHistory.url, wrapped.replacement);
+    wrapped.accept();
 
     return this.#read(actual.url) ?? actual;
   }
@@ -733,6 +928,8 @@ class SharedHistoryTracker {
 
     this.#nativeWriteObservers.clear();
 
+    this.#releaseStop?.();
+
     if (this.#history.pushState === this.#pushWrapper)
       restore(this.#history, "pushState", this.#pushDescriptor);
 
@@ -823,10 +1020,11 @@ class SharedHistoryTracker {
     disposition: "push" | "replace",
     url: string | (() => string),
     navigationState?: unknown,
-  ): { value: HistoryEnvelope; readonly replacement: Replacement | undefined } {
+  ): { value: HistoryEnvelope; accept(): string } {
     const resolveUrl = typeof url === "string" ? () => url : url;
     let candidate: HistoryEntry | undefined;
     let replacement: Replacement | undefined;
+    let rememberPush: (() => void) | undefined;
 
     const getCandidate = () => {
       if (candidate) return candidate;
@@ -836,6 +1034,22 @@ class SharedHistoryTracker {
 
       if (disposition === "replace" && current)
         replacement = replacementSource(this.#window, physical, current);
+      else if (disposition === "push" && isNonNullObject(physical)) {
+        if (this.#currentEvent)
+          observeDepartingPopState(this.#window, this.#currentEvent, physical);
+
+        const receiver = popStateReceivers.get(this.#window)!;
+        const entry = current && {
+          url: current.url,
+          trackerId: current.trackerId,
+          id: current.id,
+          position: current.position,
+        };
+
+        rememberPush = () => {
+          pushSources.set(physical, { receiver, entry });
+        };
+      }
 
       candidate = this.#candidate(current, resolveUrl(), state, disposition);
       return candidate;
@@ -877,8 +1091,14 @@ class SharedHistoryTracker {
     return {
       value: wrapped,
 
-      get replacement() {
-        return replacement;
+      accept: () => {
+        const writtenUrl = wrapped.__hesperiaHistory.url;
+
+        rememberPush?.();
+
+        this.#accept(writtenUrl, replacement);
+
+        return writtenUrl;
       },
     };
   }

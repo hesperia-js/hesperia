@@ -343,6 +343,182 @@ test("popstate revisits the original input on first, second and first window red
   expect(event.state).toBe(physical);
 });
 
+test("immediate stop belongs to live popstate leases and leaves native event methods alone", () => {
+  const first = browser();
+  const second = browser();
+  const realm = first as unknown as typeof globalThis;
+  const prototype = realm.PopStateEvent.prototype;
+  const name = "stopImmediatePropagation";
+  const prior = Object.getOwnPropertyDescriptor(prototype, name);
+  const saved = prototype.stopImmediatePropagation;
+  const base = realm.Event.prototype.stopImmediatePropagation;
+  const dispatch = realm.EventTarget.prototype.dispatchEvent;
+
+  // A pair of Windows can use a common event prototype.
+  Object.defineProperty(second, "PopStateEvent", {
+    configurable: true,
+    value: realm.PopStateEvent,
+  });
+
+  const left = installHistoryTracking(first);
+  const active = prototype.stopImmediatePropagation;
+  const other = installHistoryTracking(first);
+  const right = installHistoryTracking(second);
+
+  expect(active).not.toBe(saved);
+
+  expect(prototype.stopImmediatePropagation).toBe(active);
+
+  expect(realm.Event.prototype.stopImmediatePropagation).toBe(base);
+
+  expect(realm.EventTarget.prototype.dispatchEvent).toBe(dispatch);
+
+  left.release();
+
+  left.release();
+
+  expect(prototype.stopImmediatePropagation).toBe(active);
+
+  other.release();
+
+  expect(prototype.stopImmediatePropagation).toBe(active);
+
+  right.release();
+
+  expect(Object.getOwnPropertyDescriptor(prototype, name)).toStrictEqual(prior);
+
+  expect(prototype.stopImmediatePropagation).toBe(saved);
+
+  const next = installHistoryTracking(first);
+
+  expect(prototype.stopImmediatePropagation).not.toBe(saved);
+
+  next.release();
+
+  expect(Object.getOwnPropertyDescriptor(prototype, name)).toStrictEqual(prior);
+});
+
+test("an earlier immediate stop leaves the next synthetic event independent", () => {
+  const first = browser();
+  const second = browser();
+  const Constructor = (first as unknown as { PopStateEvent: typeof PopStateEvent }).PopStateEvent;
+  let suppress = true;
+  let later = 0;
+
+  first.addEventListener(
+    "popstate",
+    (event) => {
+      if (suppress) event.stopImmediatePropagation();
+    },
+    true,
+  );
+
+  const left = installHistoryTracking(first);
+  const right = installHistoryTracking(second);
+
+  first.history.replaceState({ tab: "author" }, "", "/entry");
+
+  second.history.replaceState({ tab: "peer" }, "", "/other");
+
+  const original = physicalHistoryState(first) as { state: unknown };
+  const event = new Constructor("popstate", { state: original });
+  let received: PopStateEvent | undefined;
+
+  first.addEventListener("popstate", (incoming) => {
+    received = incoming;
+    later++;
+  });
+
+  first.dispatchEvent(event);
+
+  expect(later).toBe(0);
+
+  expect(event.state).toBe(original);
+
+  expect(received).toBeUndefined();
+
+  suppress = false;
+
+  // happy-dom carries an immediate stop into the next dispatch of that object.
+  // The browser pair checks reuse of the stopped event across both receivers.
+  const fresh = new Constructor("popstate", { state: original });
+
+  expect(fresh).not.toBe(event);
+
+  expect(fresh.state).toBe(original);
+
+  first.dispatchEvent(fresh);
+
+  expect(later).toBe(1);
+
+  expect(received).toBe(fresh);
+
+  expect(fresh.state).toBe(original.state);
+
+  second.dispatchEvent(fresh);
+
+  expect(fresh.state).toBe(original);
+
+  first.dispatchEvent(fresh);
+
+  expect(later).toBe(2);
+
+  expect(fresh.state).toBe(original.state);
+
+  expect(event.state).toBe(original);
+
+  left.release();
+
+  right.release();
+});
+
+test("a tracked push cannot lend an outgoing object to synthetic delivery", () => {
+  const first = browser();
+  const second = browser();
+  const left = installHistoryTracking(first);
+  const right = installHistoryTracking(second);
+  const Constructor = (first as unknown as { PopStateEvent: typeof PopStateEvent }).PopStateEvent;
+
+  first.history.replaceState({ tab: "inner" }, "", "/early");
+
+  const inner = physicalHistoryState(first);
+
+  first.history.replaceState(inner, "", "/early");
+
+  const physical = physicalHistoryState(first) as { state: unknown };
+  const event = new Constructor("popstate", { state: physical });
+
+  first.history.pushState({ tab: "middle" }, "", "/middle");
+
+  first.history.pushState({ tab: "new" }, "", "/new");
+
+  second.history.replaceState({ tab: "peer" }, "", "/new");
+
+  first.dispatchEvent(event);
+
+  expect(event.state).toBe(physical);
+
+  first.history.replaceState(null, "", "/early");
+
+  first.dispatchEvent(event);
+
+  expect(event.state).toBe(physical.state);
+
+  expect(event.state).toStrictEqual(inner);
+
+  second.dispatchEvent(event);
+
+  expect(event.state).toBe(physical);
+
+  expect(second.history.state).toStrictEqual({ tab: "peer" });
+
+  left.release();
+
+  right.release();
+
+  expect(event.state).toBe(physical);
+});
+
 test("synthetic popstate cannot borrow the prior URL of a tracked replacement", () => {
   const window = browser();
   const tracker = installHistoryTracking(window);
