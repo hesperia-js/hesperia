@@ -39,8 +39,8 @@ runs:
       if: "inputs.install == 'true'"
       uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
       with:
-        name: aeolia-preview-8d75883a
-        path: .hesperia/aeolia-8d75883a
+        name: aeolia-preview-25c56987
+        path: .hesperia/aeolia-25c56987
     - if: "inputs.install == 'true'"
       shell: bash
       run: |
