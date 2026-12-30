@@ -95,7 +95,7 @@ const prepared = await prepareBuild(root).catch(
               "HES-NATIVE-BINDING-POPULATION-UNSTABLE",
               "HES-NATIVE-BINDING-HOST_OBSERVATION_CHANGED",
             ]);
-            /** @type {Array<{index: number, file: string, location: string, code: string, severity: string, span?: {start: number, end: number}}>} */
+            /** @type {Array<{index: number, stage: "checking", reason: string, packageName: string, logicalFile: string, file: string, location: string, code: string, severity: string, span?: {start: number, end: number}}>} */
             const diagnostics = [];
 
             for (let index = 0; index < Math.min(length, 16); index++) {
@@ -109,6 +109,14 @@ const prepared = await prepareBuild(root).catch(
                 candidate !== undefined &&
                 (isAbsolute(candidate) || candidate === ".." || candidate.startsWith(".." + sep));
               const normalized = candidate?.split(sep).join("/");
+              const logicalFile =
+                normalized !== undefined && files.has(normalized)
+                  ? normalized
+                  : typeof filename === "string" && filename.length <= 2048
+                    ? (Array.from(files).find((name) =>
+                        filename.replaceAll("\\", "/").endsWith("/channel-resume/" + name),
+                      ) ?? "other")
+                    : "other";
               const file = normalized !== undefined && files.has(normalized) ? normalized : "other";
               const location =
                 filename === undefined || filename === null || filename === ""
@@ -125,9 +133,57 @@ const prepared = await prepareBuild(root).catch(
               const end = ownDiagnosticField(span, "end");
               const code = ownDiagnosticField(item, "code");
               const severity = ownDiagnosticField(item, "severity");
+              const message = ownDiagnosticField(item, "message");
+              const packagePath =
+                typeof filename === "string" && filename.length <= 2048
+                  ? filename.replaceAll("\\", "/")
+                  : "";
+              const packagePosition = packagePath.lastIndexOf("/node_modules/");
+              const packageName =
+                [
+                  "@connectrpc/connect",
+                  "@bufbuild/protobuf",
+                  "@hesperia/grpc",
+                  "hesperia",
+                  "aeolia",
+                ].find((name) =>
+                  packagePath.startsWith("/node_modules/" + name + "/", packagePosition),
+                ) ?? "other";
+              let reason = "unclassified";
+
+              if (typeof message === "string" && message.length <= 8192) {
+                if (code === "HES-CAPABILITY-UNRESOLVED") {
+                  if (
+                    message.includes(
+                      "contains executable syntax whose provenance cannot be classified.",
+                    )
+                  )
+                    reason = "executable-syntax";
+                  else if (
+                    message.includes(
+                      "cannot establish the source and constant Symbol.for key of a computed binding.",
+                    )
+                  )
+                    reason = "computed-symbol";
+                  else if (message.includes("cannot resolve a destructuring assignment target."))
+                    reason = "destructuring-target";
+                  else if (
+                    message.includes("cannot establish the value copied from a global object.")
+                  )
+                    reason = "global-destructure";
+                } else if (code === "HES-CAPABILITY") {
+                  reason =
+                    ["process", "Bun", "Deno"].find((name) =>
+                      message.endsWith("reaches host capability " + name + "."),
+                    ) ?? "host-import-or-other";
+                }
+              }
+
               const safeCode =
                 typeof code === "string" &&
-                (codes.has(code) || /^TS[0-9]{1,6}$/.exec(code)?.[0] === code)
+                (codes.has(code) ||
+                  /^TS[0-9]{1,6}$/.exec(code)?.[0] === code ||
+                  /^HES-[A-Z0-9_-]{1,96}$/.exec(code)?.[0] === code)
                   ? code
                   : "other";
               const positioned =
@@ -142,6 +198,10 @@ const prepared = await prepareBuild(root).catch(
 
               diagnostics.push({
                 index,
+                stage: "checking",
+                reason,
+                packageName,
+                logicalFile,
                 file,
                 location,
                 code: safeCode,

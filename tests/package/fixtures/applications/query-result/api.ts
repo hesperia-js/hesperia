@@ -119,13 +119,16 @@ function pageCommitFor(source: QueryStore<Message | undefined>) {
   return result;
 }
 
-export async function preparePageQuery() {
+export function beginPageQuery(source: QueryStore<Message | undefined>) {
   if (pageSource) throw new Error("Page Query already prepared");
 
-  const source = graph.api.pageQuery("page");
-  const absent = pageCommitFor(source);
+  return pageCommitFor(source);
+}
 
-  await source.ready;
+export function completePageQuery(
+  source: QueryStore<Message | undefined>,
+  absent: ReturnType<typeof beginPageQuery>,
+) {
   pageSource = source;
 
   return { absent, committed: pageCommitFor(source), calls: pageJourney.calls };

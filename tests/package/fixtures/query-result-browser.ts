@@ -1197,7 +1197,34 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
     await page.locator("#page-query-return").waitFor({ timeout: 15_000 });
     assert.equal(await node.evaluate((element) => element.isConnected), false);
     await page.locator("#page-query-return").click({ timeout: 15_000 });
-    await page.locator("#page-query-inspect").waitFor({ timeout: 15_000 });
+
+    try {
+      await page.locator("#page-query-inspect").waitFor({ timeout: 15_000 });
+    } catch (cause) {
+      let observation: unknown = "unavailable";
+      let sameDocument: boolean | "unavailable" = "unavailable";
+
+      try {
+        observation = await page.evaluate(() => ({
+          route:
+            location.pathname === "/"
+              ? "root"
+              : location.pathname === "/local-only"
+                ? "away"
+                : "other",
+          startPresent: document.querySelector("#page-query-start") !== null,
+          returnPresent: document.querySelector("#page-query-return") !== null,
+        }));
+        sameDocument = await page.evaluate((original) => original.ownerDocument === document, node);
+      } catch {
+        // Navigation may have replaced the original document or its execution context.
+      }
+
+      throw new Error(
+        `Page Query return did not restore its inspector: ${JSON.stringify(observation)}; sameDocument=${sameDocument}; pageErrors=${errors.length}`,
+        { cause },
+      );
+    }
 
     const fresh = await inspect();
 
@@ -1283,9 +1310,7 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
     await page.locator("#page-query-stop").click({ timeout: 15_000 });
     await page.locator("#page-query-owner").waitFor({ state: "detached", timeout: 15_000 });
     await page.locator("#page-query-final").click({ timeout: 15_000 });
-    const retired = JSON.parse(
-      (await page.locator("#page-query-prepared").textContent()) ?? "null",
-    );
+    const retired = JSON.parse((await page.locator("#page-query-retired").textContent()) ?? "null");
 
     assert.equal(retired.mounts, 1);
     assert.equal(retired.cleanups, 1);
