@@ -1805,8 +1805,21 @@ function readInstalledWorkerdPreparePhasePrefix(
     "guards-entered",
     "guards-returned",
     "final-configured-entered",
-    "final-configured-returned",
   ];
+  const configuredPhases = [
+    "checking-entered",
+    "checking-returned",
+    "browser-entered",
+    "browser-returned",
+    "native-entered",
+    "native-returned",
+    "binding-entered",
+    "binding-returned",
+  ];
+  let prepareIndex = 0;
+  let configuredIndex = 0;
+  let cleanupState = 0;
+  let browserOpened = false;
   const namespace = "HESPERIA_WORKERD_";
   const record =
     /^HESPERIA_WORKERD_(BUILD|PREPARE)_R40_V1 (local-workerd-json )?([a-z-]+) ([1-9][0-9]{0,9}) (0|[1-9][0-9]{0,11})\r?$/u;
@@ -1835,10 +1848,36 @@ function readInstalledWorkerdPreparePhasePrefix(
 
       outerCount += 1;
     } else {
-      const phase = preparePhases[observed.length];
+      if (outerCount !== 1 || match[2] === undefined) return undefined;
+      let phase: string | undefined;
 
-      if (outerCount !== 1 || match[2] === undefined || phase === undefined || match[3] !== phase)
-        return undefined;
+      if (prepareIndex < preparePhases.length) {
+        phase = preparePhases[prepareIndex++];
+      } else if (match[3] === "cleanup-entered" && cleanupState === 0) {
+        phase = "cleanup-entered";
+        cleanupState = 1;
+      } else if (cleanupState === 1) {
+        phase = "cleanup-attempts-settled";
+        cleanupState = 2;
+      } else if (
+        cleanupState === 2 &&
+        (configuredIndex === configuredPhases.length ||
+          configuredIndex === configuredPhases.length - 2)
+      ) {
+        phase = "final-configured-returned";
+        cleanupState = 3;
+      } else if (cleanupState === 0) {
+        // A checking session can have no browser options.
+        if (configuredIndex === 2 && match[3] === "native-entered") configuredIndex = 4;
+        if (configuredIndex === 2 && match[3] === "browser-entered") browserOpened = true;
+
+        if (configuredIndex === 6 && !browserOpened && match[3] === "binding-entered")
+          return undefined;
+
+        phase = configuredPhases[configuredIndex++];
+      }
+
+      if (phase === undefined || match[3] !== phase) return undefined;
 
       observed.push({ phase, monotonicMs });
     }
@@ -1846,6 +1885,59 @@ function readInstalledWorkerdPreparePhasePrefix(
 
   return observed.length === 0 ? undefined : observed;
 }
+
+test("Workerd prepare observations preserve optional sessions and disposal attempts", () => {
+  const prefix = [
+    "discovery-entered",
+    "discovery-returned",
+    "guards-entered",
+    "guards-returned",
+    "final-configured-entered",
+    "checking-entered",
+    "checking-returned",
+  ];
+  const browser = ["browser-entered", "browser-returned"];
+  const native = ["native-entered", "native-returned"];
+  const binding = ["binding-entered", "binding-returned"];
+  const cleanup = ["cleanup-entered", "cleanup-attempts-settled"];
+  const read = (phases: string[]) =>
+    readInstalledWorkerdPreparePhasePrefix(
+      [
+        "HESPERIA_WORKERD_BUILD_R40_V1 prepare-entered 42 0",
+        ...phases.map(
+          (phase, index) =>
+            "HESPERIA_WORKERD_PREPARE_R40_V1 local-workerd-json " + phase + " 42 " + (index + 1),
+        ),
+        "",
+      ].join("\n"),
+      42,
+    );
+
+  for (const browserPhases of [[], browser]) {
+    for (const bindingPhases of [[], binding]) {
+      if (bindingPhases.length && !browserPhases.length) continue;
+      const phases = [
+        ...prefix,
+        ...browserPhases,
+        ...native,
+        ...bindingPhases,
+        ...cleanup,
+        "final-configured-returned",
+      ];
+
+      expect(read(phases)?.map(({ phase }) => phase)).toEqual(phases);
+    }
+  }
+
+  const interrupted = [...prefix, "browser-entered", ...cleanup];
+
+  expect(read(interrupted)?.map(({ phase }) => phase)).toEqual(interrupted);
+  expect(read([...prefix, "browser-entered", ...native])).toBeUndefined();
+  expect(read([...prefix, ...native, "binding-returned"])).toBeUndefined();
+  expect(read([...prefix, ...native, ...binding])).toBeUndefined();
+  expect(read([...prefix, ...native, "cleanup-entered", "cleanup-returned"])).toBeUndefined();
+  expect(read([...interrupted, "final-configured-returned"])).toBeUndefined();
+});
 
 async function runCommand(
   command: readonly string[],
@@ -8061,7 +8153,7 @@ async function prepareInstalledH3Build(
 
   const producerOutput = await run(
     workspace,
-    [join(workspace, "hosting-h3-build.ts"), application, profile],
+    [join(workspace, "hosting-h3-build.ts"), application, profile, "--observe-h3-producer"],
     admission,
   );
 
