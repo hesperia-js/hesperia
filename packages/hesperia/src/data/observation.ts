@@ -1,5 +1,10 @@
 import { afterPropagation, observeQueryCommits, signal, subscribe } from "aeolia";
-import { publishObservedQueryValue } from "aeolia/contract";
+import {
+  predictionEditReceipt,
+  prepareQueryPrediction,
+  publishObservedQueryValue,
+  type QueryPrediction,
+} from "aeolia/contract";
 import { batch } from "aeolia/reactive";
 import type {
   Graph,
@@ -50,6 +55,8 @@ interface RawWatch {
 const rawWatches = new WeakMap<Graph, WeakMap<object, RawWatch>>();
 
 interface Membership {
+  store?: QueryStore<unknown, unknown> | undefined;
+  prediction?: CallerPrediction | undefined;
   readonly owner: Owner;
   readonly guard: () => void;
   activity?: MembershipActivity | undefined;
@@ -70,6 +77,7 @@ interface NativeObservationOriginal {
 }
 
 interface Activation {
+  visible?: VisibleSample | undefined;
   providerBase?: { readonly value: unknown };
   partialBase?: { readonly value: unknown };
   stopped: boolean;
@@ -307,8 +315,23 @@ function stopActivation(resource: Resource): void {
   resource.sequence++;
 
   try {
-    releaseStop(resource, activation);
+    if (activation.visible)
+      batch(() => {
+        for (const member of resource.members) {
+          if (resource.activation) return;
+
+          try {
+            setPrediction(member, undefined);
+          } catch (cause) {
+            report(resource, cause);
+          }
+        }
+      });
+  } catch (cause) {
+    report(resource, cause);
   } finally {
+    releaseStop(resource, activation);
+
     if (resource.sampleState && !resource.activation && !resource.retired && !resource.terminal) {
       try {
         resource.sampleState.set({ kind: "waiting" });
@@ -581,11 +604,12 @@ function validateCandidate(
 
     const write = () => {
       const current = (): boolean => eligible(resource, activation, sequence);
+      const execution = resource.store.progress.peek().execution;
       const publication = publishObservedQueryValue(
         resource.store,
         value,
         () => current() && sameBase(),
-        mapped.supersedesExecution,
+        mapped.supersedesExecution === execution ? execution : undefined,
       );
 
       if (!publication) {
@@ -615,15 +639,20 @@ function validateCandidate(
       }
     };
     const schedule =
-      !deferred && checked && (resource.sharedWriters?.size || mapped.supersedesExecution)
+      !deferred &&
+      checked &&
+      (resource.sharedWriters?.size || mapped.rawPublication || mapped.supersedesExecution)
         ? batch
         : afterPropagation;
 
     scheduleRawPublication(resource, activation, sequence, write, schedule);
   };
 
+  // Only an adapter that supplies independently checked samples can opt into raw delivery.
   const validateOutput =
-    resource.raw.outputRegistration?.validateOutput ?? resource.registration.validateOutput;
+    checked && mapped.rawPublication
+      ? undefined
+      : (resource.raw.outputRegistration?.validateOutput ?? resource.registration.validateOutput);
 
   if (!eligible(resource, activation, sequence)) return;
 
@@ -702,6 +731,126 @@ function validateCandidate(
 
     reject(cause);
   }
+}
+
+interface VisibleSample {
+  readonly base: unknown;
+  readonly visible: unknown;
+}
+
+interface CallerPrediction {
+  readonly handle: QueryPrediction;
+  readonly samples: Map<string, VisibleSample>;
+  readonly revision: bigint;
+}
+
+function withdrawPrediction(member: Membership, current: CallerPrediction): void {
+  const witness = predictionEditReceipt();
+
+  try {
+    const status = current.handle.remove(current.revision, witness);
+
+    if (status === "refused") throw new TypeError("The current Query prediction refused removal");
+    if (status === "unavailable" && member.prediction === current) member.prediction = undefined;
+  } finally {
+    if (member.prediction === current && witness.installed) member.prediction = undefined;
+  }
+}
+
+// Apollo has one physical Watch per resource, but each native acquisition has
+// its own provider scope. Losing the first caller must not retract a sibling.
+function setPrediction(member: Membership, sample: VisibleSample | undefined): void {
+  const current = member.prediction;
+  const store = member.store;
+
+  if (!sample) {
+    if (current) withdrawPrediction(member, current);
+
+    return;
+  }
+
+  if (!store) return;
+
+  const witness = predictionEditReceipt();
+  const revision = current ? current.revision + 1n : 0n;
+  // Keep native envelopes intact. The SDK stores only the current replay key;
+  // both versions are available during trial, then the receipt selects the survivor.
+  const facts = String(revision);
+  const samples = current?.samples ?? new Map<string, VisibleSample>();
+
+  samples.set(facts, sample);
+  const handle =
+    current?.handle ??
+    prepareQueryPrediction(store, facts, (base, key) => {
+      const captured = samples.get(key);
+
+      if (!captured) throw new TypeError("The Query prediction sample expired");
+      if (base === undefined) throw new TypeError("The predicted Query lost its base");
+
+      if (base === captured.base || base === captured.visible) return captured.visible;
+
+      return mergeObservedFields(captured.base, captured.visible, base, "provider");
+    });
+
+  try {
+    const status = current
+      ? handle.replace(current.revision, facts, witness)
+      : handle.install(witness);
+
+    if (status === "unavailable") {
+      if (member.prediction === current) member.prediction = undefined;
+      return;
+    }
+
+    if (status === "refused") {
+      // An ordinary mutation can lack replay authority. Never reinstall above
+      // it or keep showing an obsolete projection after a refused replacement.
+      if (current && member.prediction === current) withdrawPrediction(member, current);
+
+      throw new TypeError("The Query refused its visible prediction");
+    }
+  } finally {
+    // The receipt is authoritative even when a subscriber throws after publication.
+    if (witness.installed) {
+      if (current) samples.delete(String(current.revision));
+      if (member.prediction === current) member.prediction = { handle, samples, revision };
+    } else samples.delete(facts);
+  }
+}
+
+function projectVisible(resource: Resource, activation: Activation, sample?: VisibleSample): void {
+  if (!eligible(resource, activation, resource.sequence)) return;
+
+  // The enrolled writer already supplies its own ordered mutation predictions.
+  const visible = resource.sharedWriters?.size ? undefined : sample;
+  const sequence = resource.sequence;
+
+  activation.visible = visible;
+  batch(() => {
+    for (const member of resource.members) {
+      if (activation.visible !== visible || !currentActivation(resource, activation, sequence))
+        return;
+
+      if (!member.store || !currentMember(resource, member)) continue;
+      const epoch = member.activity;
+
+      try {
+        member.guard();
+
+        if (activation.visible !== visible || !currentActivation(resource, activation, sequence))
+          return;
+
+        if (epoch === member.activity && currentMember(resource, member))
+          setPrediction(member, visible);
+      } catch (cause) {
+        if (activation.visible === visible && currentActivation(resource, activation, sequence)) {
+          resource.raw.issue.set({ kind: "processing", phase: "mapping", cause });
+        }
+
+        report(resource, cause);
+      }
+    }
+  });
 }
 
 function notify(resource: Resource, activation: Activation, event: unknown): void {
@@ -818,6 +967,10 @@ function activate(resource: Resource): void {
           terminate: end,
         })
       : observation.start(resource.input, {
+          ...(observation.watchSamples && {
+            project: (sample: VisibleSample | undefined) =>
+              projectVisible(resource, activation, sample),
+          }),
           notify: (event) => {
             try {
               notify(resource, activation, event);
@@ -1081,6 +1234,12 @@ function prepareMembershipOperations(
   const pause = (): void => {
     membership.activity = undefined;
 
+    try {
+      setPrediction(membership, undefined);
+    } catch (cause) {
+      report(current, cause);
+    }
+
     if (![...current.members].some((member) => member.activity !== undefined && !member.released))
       stopActivation(current);
   };
@@ -1128,6 +1287,11 @@ function prepareMembershipOperations(
       return;
 
     membership.activity ??= {};
+    const sample = current.activation?.visible;
+
+    if (sample && membership.store && !membership.prediction)
+      batch(() => setPrediction(membership, sample));
+
     activate(current);
 
     if (membership.released || current.retired) return;
@@ -1616,7 +1780,10 @@ export function joinRegisteredRawWatch(
       }
     }
   };
-  const joined = joinLiveMembership(selected, owner, guard, signals, forget, membership);
+  const caller: Membership = membership ?? { owner, guard, released: false };
+
+  caller.store = store;
+  const joined = joinLiveMembership(selected, owner, guard, signals, forget, caller);
 
   return {
     ...joined,

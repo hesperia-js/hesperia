@@ -2,7 +2,9 @@ import { expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import { createClient, type State } from "../../packages/hesperia/src/client.ts";
 import {
+  adoptClaimedChild,
   child,
+  claimedRangeOutput,
   component,
   defineComponent,
   dynamic,
@@ -379,6 +381,237 @@ test("a retained child validates nested range markers before publishing its revi
   } finally {
     try {
       await application.dispose();
+    } finally {
+      await window.happyDOM.close();
+    }
+  }
+});
+
+function mountAdoptedOutlet(document: Document) {
+  const faults: unknown[] = [];
+  const connections: boolean[] = [];
+  const lifetime = { mounts: 0, cleanups: 0, effectCleanups: 0 };
+  const start = document.createComment("outlet");
+  const end = document.createComment("/outlet");
+  let container!: Element;
+  let control!: Element;
+  let sibling!: Element;
+  let away!: Element;
+  let boundary!: DocumentFragment;
+  let outlet!: DocumentFragment;
+  let selection!: State<Rendered>;
+  let suspend!: () => void;
+  let resume!: () => void;
+
+  const Page = defineComponent((owner) => {
+    const client = createClient(owner);
+
+    lifetime.mounts++;
+    suspend = () => owner.suspend();
+    resume = () => owner.resume();
+    control = element(owner, "button", { id: "original" });
+    client.effect(() => {
+      connections.push(control.isConnected && container.querySelector("#original") === control);
+
+      return () => {
+        lifetime.effectCleanups++;
+      };
+    });
+    client.cleanup(() => {
+      lifetime.cleanups++;
+    });
+
+    return control;
+  });
+  const App = defineComponent((owner) => {
+    const page = component(owner, Page, {}, "page");
+
+    boundary = child(owner, () => page);
+    sibling = element(owner, "aside");
+    away = element(owner, "button", { id: "away" });
+    container = element(owner, "section", {}, [start, boundary, sibling, end]);
+    selection = createClient(owner).state<Rendered>(claimedRangeOutput(start, end));
+    outlet = adoptClaimedChild(owner, { start, end }, selection);
+
+    return container;
+  });
+  const app = mount(document.body, App, {}, { onError: (error) => faults.push(error) });
+  const range = nativeLayoutRangeFor(outlet)!;
+  const park = () => {
+    const saved = range.parts;
+
+    suspend();
+    selection.set(away);
+
+    return () => selection.set(saved);
+  };
+
+  return {
+    app,
+    range,
+    boundary,
+    container,
+    control,
+    sibling,
+    away,
+    connections,
+    lifetime,
+    faults,
+    park,
+    resume,
+  };
+}
+
+test("an adopted outlet restores the same nested Page before effects resume", async () => {
+  const window = new Window();
+  const document = window.document as unknown as Document;
+  const journey = mountAdoptedOutlet(document);
+  const { app, range, boundary, container, control, sibling, away, connections, lifetime, faults } =
+    journey;
+
+  try {
+    await app.settled();
+
+    const original = [...container.childNodes];
+    const pageNodes = original.slice(1, -2);
+    const assertReturned = () => {
+      expect(container.childNodes.length).toBe(original.length);
+
+      for (const [index, node] of original.entries())
+        expect(container.childNodes[index] === node).toBe(true);
+
+      expect(container.querySelectorAll("#original")).toHaveLength(1);
+      expect(container.querySelector("#original") === control).toBe(true);
+      expect(away.isConnected).toBe(false);
+      expect(range.parts).toHaveLength(2);
+      expect(range.parts[0] === boundary).toBe(true);
+      expect(range.parts[1] === sibling).toBe(true);
+    };
+
+    expect(connections).toStrictEqual([true]);
+    expect(pageNodes.includes(control)).toBe(true);
+    expect(original.at(-2) === sibling).toBe(true);
+
+    for (const cycle of [1, 2]) {
+      const restore = journey.park();
+
+      expect(away.isConnected).toBe(true);
+      expect(control.isConnected).toBe(false);
+      expect(sibling.isConnected).toBe(false);
+      expect(connections).toHaveLength(cycle);
+      expect(lifetime.effectCleanups).toBe(cycle);
+      expect(lifetime.cleanups).toBe(0);
+
+      const parked = [...boundary.childNodes];
+
+      restore();
+
+      expect(faults).toStrictEqual([]);
+      expect(parked).toHaveLength(pageNodes.length);
+
+      for (const [index, node] of pageNodes.entries()) expect(parked[index] === node).toBe(true);
+
+      assertReturned();
+      journey.resume();
+      await app.settled();
+      assertReturned();
+      expect(connections).toHaveLength(cycle + 1);
+      expect(connections.at(-1)).toBe(true);
+      expect(lifetime.mounts).toBe(1);
+      expect(lifetime.cleanups).toBe(0);
+    }
+  } finally {
+    try {
+      await app.dispose();
+    } finally {
+      await window.happyDOM.close();
+    }
+  }
+
+  expect(lifetime).toStrictEqual({ mounts: 1, cleanups: 1, effectCleanups: 3 });
+  expect(faults).toStrictEqual([]);
+  expect(control.isConnected).toBe(false);
+});
+
+for (const damage of ["wrong parent", "reversed endpoints"]) {
+  test(`a claimed outlet refuses ${damage} before replacing the away view`, async () => {
+    const window = new Window();
+    const document = window.document as unknown as Document;
+    const journey = mountAdoptedOutlet(document);
+    const { app, range, boundary, container, control, away, connections, lifetime, faults } =
+      journey;
+
+    try {
+      await app.settled();
+
+      const restore = journey.park();
+      const revision = range.revision;
+      const { start, end } = nativeLayoutRangeFor(boundary)!.segments[0]!;
+
+      expect(start.parentNode === boundary).toBe(true);
+      expect(end.parentNode === boundary).toBe(true);
+      expect(faults).toStrictEqual([]);
+
+      if (damage === "wrong parent") document.createDocumentFragment().appendChild(end);
+      else boundary.insertBefore(end, start);
+
+      try {
+        restore();
+
+        expect(faults).toHaveLength(1);
+        expect(faults[0]).toMatchObject({
+          kind: "native-range",
+          message:
+            damage === "wrong parent"
+              ? "A native range segment lost its actual same-parent endpoints"
+              : "A native range segment has no reachable final endpoint",
+        });
+        expect(range.revision).toBe(revision);
+        expect(range.parts[0] === away).toBe(true);
+        expect(container.querySelector("#away") === away).toBe(true);
+        expect(control.isConnected).toBe(false);
+        expect(connections).toStrictEqual([true]);
+        expect(lifetime).toStrictEqual({ mounts: 1, cleanups: 0, effectCleanups: 1 });
+      } finally {
+        boundary.appendChild(end);
+      }
+    } finally {
+      try {
+        await app.dispose();
+      } finally {
+        await window.happyDOM.close();
+      }
+    }
+  });
+}
+
+test("an explicit child covered by an earlier part must still fit its claimed outlet", async () => {
+  const window = new Window();
+  const document = window.document as unknown as Document;
+  const start = document.createComment("outlet");
+  const first = document.createComment("first");
+  const nested = document.createComment("nested");
+  const last = document.createComment("/first");
+  const end = document.createComment("/outlet");
+  const outside = document.createComment("/nested");
+  const App = defineComponent((owner) => {
+    const shell = element(owner, "div", {}, [start, first, nested, last, end, outside]);
+    const covered = claimedRangeOutput(first, last);
+
+    claimedRangeOutput(nested, outside);
+    expect(() => adoptClaimedChild(owner, { start, end }, () => [covered, nested])).toThrow(
+      "An adopted child is outside its claimed parent range",
+    );
+
+    return shell;
+  });
+  const app = mount(document.body, App, {});
+
+  try {
+    await app.settled();
+  } finally {
+    try {
+      await app.dispose();
     } finally {
       await window.happyDOM.close();
     }

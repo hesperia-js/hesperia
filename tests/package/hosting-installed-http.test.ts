@@ -9566,6 +9566,10 @@ async function runInstalledDataResume(mode: boolean | "channel") {
     const local = join("src", "routes", "local-only");
 
     await createTestDirectory(join(application, local));
+    await copyTestFile(
+      join(fixture, "src", "CachedQuery.tsx"),
+      join(application, "src", "CachedQuery.tsx"),
+    );
     await copyTestFile(join(fixture, "local-api.ts"), join(application, "local-api.ts"));
     await copyTestFile(join(fixture, local, "+page.tsx"), join(application, local, "+page.tsx"));
   }

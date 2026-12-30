@@ -11,6 +11,11 @@ import {
   schemaCalls,
   snapshotOriginalWatch,
   equalRefresh,
+  equalRejectionRecovery,
+  cleanupSavedControls,
+  runSavedControl,
+  assertSavedControlActive,
+  rejectPair,
   releasePair,
   startPair,
   startSibling,
@@ -43,6 +48,8 @@ export default async function ObservedQuery() {
   const refreshReceipt = client.state("idle");
   const pairedReceipt = client.state("idle");
   const equalReceipt = client.state("idle");
+  const rejectedEqualReceipt = client.state("idle");
+  const cleanupReceipt = client.state("idle");
 
   return (
     <section>
@@ -213,45 +220,124 @@ export default async function ObservedQuery() {
       <output id="q20-refresh">{refreshReceipt()}</output>
       <button
         id="q20-equal-refresh"
-        on:click={async () => {
-          equalReceipt.set(await equalRefresh(view, saved));
-        }}
+        on:click={() =>
+          runSavedControl(async () => {
+            const result = await equalRefresh(view, saved);
+
+            assertSavedControlActive();
+            equalReceipt.set(result);
+          })
+        }
       >
         Refresh the equal raw value
       </button>
       <output id="q20-equal">{equalReceipt()}</output>
       <button
-        id="q20-paired-start"
+        id="q20-rejected-equal"
+        on:click={() =>
+          runSavedControl(async () => {
+            const result = await equalRejectionRecovery(view, saved);
+
+            assertSavedControlActive();
+            rejectedEqualReceipt.set(result);
+          })
+        }
+      >
+        Reject and recover the equal raw value
+      </button>
+      <output id="q20-rejected-equal-result">{rejectedEqualReceipt()}</output>
+      <button
+        id="q20-cleanup-saved"
         on:click={async () => {
+          cleanupReceipt.set("running");
+
+          try {
+            await cleanupSavedControls();
+            cleanupReceipt.set(JSON.stringify({ phase: "done" }));
+          } catch (error) {
+            cleanupReceipt.set(
+              JSON.stringify({
+                phase: "failed",
+                message: error instanceof Error ? error.message : String(error),
+              }),
+            );
+          }
+        }}
+      >
+        Retire saved Query controls
+      </button>
+      <output id="q20-cleanup-saved-result">{cleanupReceipt()}</output>
+      <button
+        id="q20-paired-start"
+        on:click={() => {
           try {
             console.debug('Q20_PAIR_STAGE {"stage":"sibling-starting"}');
           } catch {
             // A diagnostic must not change Query behavior.
           }
 
-          const original = snapshotOriginalWatch();
-          const pairedView = pairApi.message("q15");
-          const sibling = pairApi.message("q15");
+          pairedReceipt.set("starting");
+          return runSavedControl(async () => {
+            const original = snapshotOriginalWatch();
+            const pairedView = pairApi.message("q15");
+            const sibling = pairApi.message("q15");
 
-          try {
-            console.debug('Q20_PAIR_STAGE {"stage":"sibling-returned"}');
-          } catch {
-            // A diagnostic must not change Query behavior.
-          }
+            try {
+              console.debug('Q20_PAIR_STAGE {"stage":"sibling-returned"}');
+            } catch {
+              // A diagnostic must not change Query behavior.
+            }
 
-          pairedReceipt.set(await startPair(pairedView, sibling, original));
+            const result = await startPair(pairedView, sibling, original);
+
+            assertSavedControlActive();
+            pairedReceipt.set(result);
+          });
         }}
       >
         Refresh the saved Watch after reset
       </button>
       <button
         id="q20-paired-sibling"
-        on:click={async () => pairedReceipt.set(await startSibling())}
+        on:click={() => {
+          pairedReceipt.set("starting");
+          return runSavedControl(async () => {
+            const result = await startSibling();
+
+            assertSavedControlActive();
+            pairedReceipt.set(result);
+          });
+        }}
       >
         Complete the sibling refresh
       </button>
-      <button id="q20-paired-release" on:click={async () => pairedReceipt.set(await releasePair())}>
+      <button
+        id="q20-paired-release"
+        on:click={() => {
+          pairedReceipt.set("starting");
+          return runSavedControl(async () => {
+            const result = await releasePair();
+
+            assertSavedControlActive();
+            pairedReceipt.set(result);
+          });
+        }}
+      >
         Complete the original refresh
+      </button>
+      <button
+        id="q20-paired-reject"
+        on:click={() => {
+          pairedReceipt.set("starting");
+          return runSavedControl(async () => {
+            const result = await rejectPair();
+
+            assertSavedControlActive();
+            pairedReceipt.set(result);
+          });
+        }}
+      >
+        Reject the original and recover the sibling
       </button>
       <output id="q20-paired">{pairedReceipt()}</output>
     </section>
