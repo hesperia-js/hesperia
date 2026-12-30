@@ -1823,9 +1823,15 @@ function readInstalledWorkerdPreparePhasePrefix(
   let bindingBranchObserved = false;
   let capturePhases: string[] | undefined;
   let captureIndex = 0;
+  let progressCount = 0;
+  let previousProgress = -1;
+  let progressLeftSetup = false;
+  let captureStartedMs = -1;
+  let previousValidationMs = 0;
+  let previousOperationMs = 0;
   const namespace = "HESPERIA_WORKERD_";
   const record =
-    /^HESPERIA_WORKERD_(BUILD|PREPARE)_R40_V1 (local-workerd-json )?([a-z-]+) ([1-9][0-9]{0,9}) (0|[1-9][0-9]{0,11})\r?$/u;
+    /^HESPERIA_WORKERD_(BUILD|PREPARE)_R40_V1 (local-workerd-json )?([a-z0-9-]+) ([1-9][0-9]{0,9}) (0|[1-9][0-9]{0,11})\r?$/u;
   const lines = stderr.split("\n");
 
   if (lines.pop()?.startsWith(namespace)) return undefined;
@@ -1839,7 +1845,7 @@ function readInstalledWorkerdPreparePhasePrefix(
 
     const match = record.exec(line);
 
-    if (!match || match[4] !== String(pid)) return undefined;
+    if (!match || match[3] === undefined || match[4] !== String(pid)) return undefined;
 
     const monotonicMs = Number(match[5]);
 
@@ -1879,6 +1885,48 @@ function readInstalledWorkerdPreparePhasePrefix(
             "capture-native-returned",
           ];
         }
+      } else if (match[3].startsWith("capture-progress-")) {
+        const progress =
+          /^capture-progress-(0|[1-9][0-9]{0,8})-(setup|pre|await|post|idle)-(0|[1-9][0-9]{0,5})-(0|[1-9][0-9]{0,5})$/u.exec(
+            match[3],
+          );
+
+        if (
+          !progress ||
+          cleanupState !== 0 ||
+          configuredIndex !== 7 ||
+          capturePhases === undefined ||
+          captureIndex !== 1 ||
+          progressCount >= 11
+        ) {
+          return undefined;
+        }
+
+        const count = Number(progress[1]);
+        const validationMs = Number(progress[3]);
+        const operationMs = Number(progress[4]);
+
+        if (
+          count < previousProgress ||
+          validationMs < previousValidationMs ||
+          operationMs < previousOperationMs ||
+          captureStartedMs < 0 ||
+          validationMs + operationMs > monotonicMs - captureStartedMs
+        )
+          return undefined;
+
+        if (
+          progress[2] === "setup" &&
+          (progressLeftSetup || count !== 0 || validationMs !== 0 || operationMs !== 0)
+        )
+          return undefined;
+
+        previousValidationMs = validationMs;
+        previousOperationMs = operationMs;
+        if (progress[2] !== "setup") progressLeftSetup = true;
+        previousProgress = count;
+        progressCount += 1;
+        phase = match[3];
       } else if (
         cleanupState === 0 &&
         configuredIndex === 7 &&
@@ -1897,6 +1945,7 @@ function readInstalledWorkerdPreparePhasePrefix(
         }
 
         phase = capturePhases[captureIndex++];
+        if (phase === "capture-browser-entered") captureStartedMs = monotonicMs;
       } else if (
         cleanupState === 2 &&
         (configuredIndex === configuredPhases.length ||
@@ -2048,6 +2097,69 @@ test("Workerd prepare observations preserve optional sessions and disposal attem
     read([...captureSelected, ...captureBranches[0]!, "capture-validation-returned"]),
   ).toBeUndefined();
 
+  const browserCapture = [...captureSelected, "capture-browser-entered"];
+  const progress = [
+    "capture-progress-0-setup-0-0",
+    "capture-progress-1-pre-1-0",
+    "capture-progress-1-await-1-1",
+    "capture-progress-2-post-1-2",
+    "capture-progress-2-idle-2-2",
+  ];
+  const progressed = [...browserCapture, ...progress];
+  const sample = "capture-progress-3-await-1234-8766";
+  const sampleText = [
+    "HESPERIA_WORKERD_BUILD_R40_V1 prepare-entered 42 0",
+    ...browserCapture.map(
+      (phase) => "HESPERIA_WORKERD_PREPARE_R40_V1 local-workerd-json " + phase + " 42 0",
+    ),
+    "HESPERIA_WORKERD_PREPARE_R40_V1 local-workerd-json " + sample + " 42 10000",
+    "",
+  ].join("\n");
+
+  expect(readInstalledWorkerdPreparePhasePrefix(sampleText, 42)?.at(-1)).toEqual({
+    phase: sample,
+    monotonicMs: 10_000,
+  });
+  expect(
+    readInstalledWorkerdPreparePhasePrefix(sampleText.replace("1234-8766", "1234-8767"), 42),
+  ).toBeUndefined();
+  expect(readInstalledWorkerdPreparePhasePrefix(sampleText.padEnd(4097, "x"), 42)).toBeUndefined();
+
+  expect(read(progressed)?.map(({ phase }) => phase)).toEqual(progressed);
+  expect(read([...progressed, ...captureBranches[0]!.slice(1), "binding-returned"])).toBeDefined();
+  expect(read([...progressed, ...cleanup])?.map(({ phase }) => phase)).toEqual([
+    ...progressed,
+    ...cleanup,
+  ]);
+
+  for (const invalid of [
+    "capture-progress-01-pre-0-0",
+    "capture-progress-1000000000-pre-0-0",
+    "capture-progress--1-pre-0-0",
+    "capture-progress-3-unknown-0-0",
+    "capture-progress-1-idle-2-2",
+    "capture-progress-3-idle-1-2",
+    "capture-progress-3-idle-2-1",
+    "capture-progress-3-idle-3",
+    "capture-progress-3-idle-1000000-0",
+    "capture-progress-3-idle-2-1000000",
+    "capture-progress-3-idle-4-4",
+  ]) {
+    expect(read([...progressed, invalid])).toBeUndefined();
+  }
+
+  expect(read([...captureSelected, progress[0]!])).toBeUndefined();
+  expect(
+    read([...browserCapture, "capture-progress-0-pre-0-0", "capture-progress-0-setup-0-0"]),
+  ).toBeUndefined();
+  expect(read([...browserCapture, "capture-progress-1-setup-0-0"])).toBeUndefined();
+  expect(read([...fallbackSelected, progress[0]!])).toBeUndefined();
+  expect(read([...browserCapture, "capture-browser-returned", progress[0]!])).toBeUndefined();
+  const atLimit = [...browserCapture, ...Array<string>(11).fill("capture-progress-0-idle-0-0")];
+
+  expect(read(atLimit)).toBeDefined();
+  expect(read([...atLimit, "capture-progress-0-idle-0-0"])).toBeUndefined();
+
   const pending = [...prefix, ...browser, ...native, "binding-entered"];
   const pendingText = [
     "HESPERIA_WORKERD_BUILD_R40_V1 prepare-entered 42 0",
@@ -2057,6 +2169,40 @@ test("Workerd prepare observations preserve optional sessions and disposal attem
     ),
     "",
   ].join("\n");
+
+  const progressText = [
+    "HESPERIA_WORKERD_BUILD_R40_V1 prepare-entered 42 0",
+    ...progressed.map(
+      (phase, index) =>
+        "HESPERIA_WORKERD_PREPARE_R40_V1 local-workerd-json " + phase + " 42 " + (index + 1),
+    ),
+    "",
+  ].join("\n");
+
+  expect(
+    readInstalledWorkerdPreparePhasePrefix(progressText, 42)?.map(({ phase }) => phase),
+  ).toEqual(progressed);
+  expect(
+    readInstalledWorkerdPreparePhasePrefix(
+      progressText +
+        "HESPERIA_WORKERD_PREPARE_R40_V1 local-workerd-json capture-progress-3-pre-2-2",
+      42,
+    ),
+  ).toBeUndefined();
+  expect(
+    readInstalledWorkerdPreparePhasePrefix(
+      progressText +
+        "HESPERIA_WORKERD_PREPARE_R40_V1 local-workerd-json capture-progress-3-pre-2-2 43 999\n",
+      42,
+    ),
+  ).toBeUndefined();
+  expect(
+    readInstalledWorkerdPreparePhasePrefix(
+      progressText +
+        "HESPERIA_WORKERD_PREPARE_R40_V1 local-workerd-json capture-progress-3-pre-2-2 42 0\n",
+      42,
+    ),
+  ).toBeUndefined();
 
   expect(readInstalledWorkerdPreparePhasePrefix(pendingText + "HESPERIA_WORK", 42)).toEqual(
     read(pending),

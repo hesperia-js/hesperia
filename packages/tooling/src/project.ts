@@ -7852,6 +7852,7 @@ function cloudflareStaticProviderRouteTarget(
 
 function reportInstalledWorkerdPreparePhase(
   phase:
+    | `capture-progress-${number}-${"setup" | "pre" | "await" | "post" | "idle"}-${number}-${number}`
     | "discovery-entered"
     | "discovery-returned"
     | "guards-entered"
