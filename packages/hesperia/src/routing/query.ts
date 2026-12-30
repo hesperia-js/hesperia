@@ -39,6 +39,13 @@ const querySnapshots = new WeakMap<object, string>();
 
 const queryApply = Reflect.apply;
 const queryCharCodeAt = String.prototype.charCodeAt;
+const queryEntries = URLSearchParams.prototype.entries;
+const queryIteratorNext = (
+  queryApply(queryEntries, new URLSearchParams(), []) as IterableIterator<[string, string]>
+).next;
+const QueryMap = Map;
+const queryMapGet = Map.prototype.get;
+const queryMapSet = Map.prototype.set;
 
 function isWellFormedQueryString(value: string): boolean {
   for (let index = 0; index < value.length; index++) {
@@ -70,12 +77,50 @@ export function readonlyQueryParams(search: string): ReadonlyQueryParams {
     );
   };
 
+  let reads = 0;
+  let firstValues: Map<string, string> | undefined;
+  let remaining: IterableIterator<[string, string]> | undefined;
   let checks = 0;
   let members: Map<string, Set<string>> | undefined;
 
   const view: ReadonlyQueryParams = Object.freeze({
     size: params.size,
-    get: (name: string) => params.get(name),
+    get: (name: string) => {
+      if (++reads <= 32 || params.size < 32) return params.get(name);
+      if (typeof name !== "string" || !isWellFormedQueryString(name)) return params.get(name);
+
+      if (!firstValues) {
+        firstValues = new QueryMap<string, string>();
+        remaining = queryApply(queryEntries, params, []) as IterableIterator<[string, string]>;
+      }
+
+      const known = queryApply(queryMapGet, firstValues, [name]) as string | undefined;
+
+      if (known !== undefined) return known;
+
+      let budget = Math.ceil(params.size / 512);
+
+      while (remaining && budget-- > 0) {
+        const entry = queryApply(queryIteratorNext, remaining, []) as IteratorResult<
+          [string, string]
+        >;
+
+        if (entry.done) {
+          remaining = undefined;
+          break;
+        }
+
+        const key = entry.value[0];
+        const value = entry.value[1];
+
+        if (queryApply(queryMapGet, firstValues, [key]) === undefined)
+          queryApply(queryMapSet, firstValues, [key, value]);
+
+        if (key === name) return value;
+      }
+
+      return remaining ? params.get(name) : null;
+    },
     getAll: (name: string) => params.getAll(name),
     has: (name: string, value?: string) => {
       if (value === undefined) return params.has(name);
