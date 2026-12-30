@@ -366,6 +366,87 @@ test("coverage runner captures Creator engine hits separately in CLI children an
   expect(lcovCount(creatorRecord!, "LH")).toBeGreaterThan(0);
 }, 150_000);
 
+test("Creator coverage compiles the strict instrumented graph for both runtime profiles", async () => {
+  const { buildCreatorCoverageGraph } = await import("../../scripts/ci/coverage-worker-build.ts");
+  const fixtureParent = resolve(repoPath, ".hesperia/coverage");
+  const physicalPath = (path: string) =>
+    process.platform === "win32" ? resolve(path).toLowerCase() : resolve(path);
+
+  for (const directory of [repoPath, resolve(repoPath, ".hesperia"), fixtureParent]) {
+    if (!existsSync(directory)) {
+      try {
+        await mkdir(directory);
+      } catch (error) {
+        if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) {
+          throw error;
+        }
+      }
+    }
+
+    const entry = lstatSync(directory);
+
+    if (
+      !entry.isDirectory() ||
+      entry.isSymbolicLink() ||
+      physicalPath(realpathSync(directory)) !== physicalPath(directory)
+    ) {
+      throw new Error("Creator coverage fixture directory is not physical");
+    }
+  }
+
+  const root = await mkdtemp(join(fixtureParent, "creator-strict-graph-"));
+
+  temporaryRoots.push(root);
+
+  const { outputs, preparedSources } = await buildCreatorCoverageGraph({
+    repoPath,
+    directory: root,
+  });
+  const sources = ["creator.ts", "templates/elysia.ts", "templates/frontend.ts"];
+  const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+
+  expect(preparedSources.map(({ path }) => physicalPath(path)).sort()).toEqual(
+    sources
+      .map((source) => physicalPath(resolve(repoPath, "packages/create-hesperia/src", source)))
+      .sort(),
+  );
+  expect(outputs).toHaveLength(6);
+
+  for (const source of sources) {
+    const sourcePath = resolve(repoPath, "packages/create-hesperia/src", source);
+    const prepared = preparedSources.find(
+      ({ path }) => physicalPath(path) === physicalPath(sourcePath),
+    );
+
+    expect(prepared?.bootstrapHash).toMatch(/^[a-f0-9]{40}$/u);
+    expect(prepared?.instrumentedCode).toContain("__hesperiaCoverage__");
+
+    for (const profile of ["", "development"]) {
+      const stockPath = resolve(
+        repoPath,
+        "packages/create-hesperia/dist",
+        profile,
+        source.replace(/\.ts$/u, ".js"),
+      );
+      const output = outputs.find(
+        ({ originalPath }) => physicalPath(originalPath) === physicalPath(stockPath),
+      );
+
+      expect(output).toBeDefined();
+
+      const compiled = readFileSync(output!.compiledPath);
+      const mapBytes = readFileSync(output!.compiledPath + ".map");
+      const map = JSON.parse(mapBytes.toString("utf8")) as { sourcesContent?: string[] };
+
+      expect(compiled.equals(readFileSync(stockPath))).toBe(false);
+      expect(compiled.toString("utf8")).toContain("__hesperiaCoverage__");
+      expect(map.sourcesContent).toContain(readFileSync(sourcePath, "utf8"));
+      expect(digest(compiled)).toBe(output!.compiledSha256);
+      expect(digest(mapBytes)).toBe(output!.compiledMapSha256);
+    }
+  }
+}, 150_000);
+
 test("Creator executable verification rejects a changed private copy of each stock profile", async () => {
   const { assertCreatorExecutableBytes } =
     await import("../../scripts/ci/coverage-worker-build.ts");
