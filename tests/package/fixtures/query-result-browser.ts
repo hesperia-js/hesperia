@@ -867,6 +867,7 @@ export async function verifyInstalledQueryResult(
   }
 
   if (watchCase) await verifySavedQueryControls(browser, origin);
+  else await verifyPageQueryRestore(browser, origin);
 }
 
 // Use a fresh document because resetting the graph would invalidate the earlier
@@ -1131,4 +1132,168 @@ async function verifySavedQueryControls(browser: Browser, origin: string): Promi
     });
 
   if (failures.length === 1) throw failures[0];
+}
+
+async function verifyPageQueryRestore(browser: Browser, origin: string): Promise<void> {
+  const context = await browser.newContext({ serviceWorkers: "block" });
+  const errors: Error[] = [];
+
+  try {
+    const page = await context.newPage();
+
+    page.on("pageerror", (error) => errors.push(error));
+    const response = await page.goto(new URL("/", origin).href, {
+      waitUntil: "domcontentloaded",
+      timeout: 15_000,
+    });
+
+    assert.ok(response);
+    assert.equal(response.status(), 200);
+    await page.evaluate(async () => {
+      const entries = document.querySelectorAll(
+        'script[type="module"][data-hesperia-resume-entry][src]',
+      );
+
+      if (entries.length !== 1 || !(entries[0] instanceof HTMLScriptElement))
+        throw new Error("Expected one actual managed resume entry");
+
+      await import(entries[0].src);
+    });
+    await page.locator("#page-query-start").click({ timeout: 15_000 });
+    await page.waitForFunction(
+      () => document.querySelector("#page-query-value")?.textContent === "committed undefined",
+      null,
+      { timeout: 12_000 },
+    );
+
+    const prepared = JSON.parse(
+      (await page.locator("#page-query-prepared").textContent()) ?? "null",
+    );
+
+    assert.deepEqual(prepared, {
+      absent: { hasValue: false, valueUndefined: false },
+      committed: { hasValue: true, valueUndefined: true },
+      calls: 1,
+    });
+
+    const node = await page.locator("#page-query-owner").elementHandle();
+
+    assert.ok(node);
+    const inspect = async () => {
+      await page.locator("#page-query-inspect").click({ timeout: 15_000 });
+
+      return JSON.parse((await page.locator("#page-query-receipt").textContent()) ?? "null");
+    };
+    const initial = await inspect();
+
+    assert.equal(initial.mounts, 1);
+    assert.equal(initial.cleanups, 0);
+    assert.ok(initial.effects >= 1);
+    assert.equal(initial.calls, 1);
+    assert.equal(initial.available, true);
+    assert.deepEqual(initial.commit, { hasValue: true, valueUndefined: true });
+
+    await page.locator("#page-query-away").click({ timeout: 15_000 });
+    await page.locator("#page-query-return").waitFor({ timeout: 15_000 });
+    assert.equal(await node.evaluate((element) => element.isConnected), false);
+    await page.locator("#page-query-return").click({ timeout: 15_000 });
+    await page.locator("#page-query-inspect").waitFor({ timeout: 15_000 });
+
+    const fresh = await inspect();
+
+    assert.equal(
+      await node.evaluate((element) => element === document.getElementById("page-query-owner")),
+      true,
+    );
+    assert.ok(fresh.effects > initial.effects);
+    assert.ok(fresh.effectCleanups >= initial.effects);
+    assert.equal(fresh.mounts, 1);
+    assert.equal(fresh.cleanups, 0);
+    assert.equal(fresh.calls, 1);
+    assert.equal(fresh.available, true);
+    assert.deepEqual(fresh.commit, { hasValue: true, valueUndefined: true });
+
+    await page.locator("#page-query-away").click({ timeout: 15_000 });
+    await page.locator("#page-query-invalidate").click({ timeout: 15_000 });
+    await page.waitForFunction(
+      () => document.querySelector("#page-query-parked")?.textContent?.startsWith("{") === true,
+      null,
+      { timeout: 12_000 },
+    );
+    const parked = JSON.parse((await page.locator("#page-query-parked").textContent()) ?? "null");
+
+    assert.ok(parked.effectCleanups >= fresh.effects);
+    assert.equal(parked.calls, 1);
+    assert.equal(parked.mounts, 1);
+    assert.equal(parked.cleanups, 0);
+    assert.equal(parked.status, "stale");
+    assert.equal(parked.available, true);
+    assert.deepEqual(parked.commit, { hasValue: true, valueUndefined: true });
+    assert.equal(parked.providerHeld, false);
+
+    await page.locator("#page-query-return").click({ timeout: 15_000 });
+    await page.locator("#page-query-inspect").waitFor({ timeout: 15_000 });
+
+    await page.locator("#page-query-await-start").click({ timeout: 15_000 });
+    await page.waitForFunction(
+      () => {
+        const text = document.querySelector("#page-query-receipt")?.textContent;
+
+        return text?.startsWith("{") === true && JSON.parse(text).providerHeld === true;
+      },
+      null,
+      { timeout: 12_000 },
+    );
+    const pending = JSON.parse((await page.locator("#page-query-receipt").textContent()) ?? "null");
+
+    assert.equal(
+      await node.evaluate((element) => element === document.getElementById("page-query-owner")),
+      true,
+    );
+    assert.equal(pending.mounts, 1);
+    assert.equal(pending.cleanups, 0);
+    assert.equal(pending.calls, 2);
+    assert.equal(pending.providerHeld, true);
+    assert.equal(pending.available, true);
+    assert.deepEqual(pending.commit, { hasValue: true, valueUndefined: true });
+    assert.equal(await page.locator("#page-query-value").textContent(), "committed undefined");
+
+    await page.locator("#page-query-release").click({ timeout: 15_000 });
+    await page.waitForFunction(
+      () => document.querySelector("#page-query-value")?.textContent === "page-refreshed",
+      null,
+      { timeout: 12_000 },
+    );
+    const complete = await inspect();
+
+    assert.equal(complete.calls, 2);
+    assert.equal(complete.mounts, 1);
+    assert.equal(complete.cleanups, 0);
+    assert.ok(complete.effects > initial.effects);
+    assert.ok(complete.effectCleanups > initial.effectCleanups);
+    assert.deepEqual(complete.commit, {
+      hasValue: true,
+      valueUndefined: false,
+      value: { value: "page-refreshed" },
+    });
+    assert.equal(
+      await node.evaluate((element) => element === document.getElementById("page-query-owner")),
+      true,
+    );
+    await page.locator("#page-query-stop").click({ timeout: 15_000 });
+    await page.locator("#page-query-owner").waitFor({ state: "detached", timeout: 15_000 });
+    await page.locator("#page-query-final").click({ timeout: 15_000 });
+    const retired = JSON.parse(
+      (await page.locator("#page-query-prepared").textContent()) ?? "null",
+    );
+
+    assert.equal(retired.mounts, 1);
+    assert.equal(retired.cleanups, 1);
+    assert.equal(retired.effectCleanups, retired.effects);
+    assert.equal(retired.calls, 2);
+    assert.deepEqual(errors, []);
+    await node.dispose();
+  } finally {
+    await context.close();
+  }
 }

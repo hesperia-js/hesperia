@@ -41,6 +41,7 @@ function rootMark(name: string): void {
 }
 
 export default {
+  pageCacheSize: 5,
   dataBinding: {
     application: createDataApplication(),
     security: () => ({ kind: "none" }),

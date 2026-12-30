@@ -371,12 +371,25 @@ async function verifySiblingFailure() {
     targetClaim = target.prepareAdoption("shared");
     secondTargetClaim = secondTarget.prepareAdoption("shared");
     foreignClaim = foreignBinding.prepareAdoption("shared");
-    const observeTargets = () => {
-      stops.push(subscribe(targetClaim.store.available, (value) => notifications[0].push(value)));
-      stops.push(
-        subscribe(secondTargetClaim.store.available, (value) => notifications[1].push(value)),
-      );
-      return notifications.map((events) => events.slice());
+
+    const assertDormant = (claim, events) => {
+      assert.throws(() => claim.store.available.get(), {
+        name: "TypeError",
+        message: "The passive Store is dormant",
+      });
+      assert.throws(() => claim.store.value.get(), {
+        name: "TypeError",
+        message: "The passive Store is dormant",
+      });
+      assert.throws(() => subscribe(claim.store, (value) => events.push(value)), {
+        name: "TypeError",
+        message: "The passive Store is dormant",
+      });
+      assert.deepEqual(events, []);
+    };
+    const observePublishedTargets = () => {
+      stops.push(subscribe(targetClaim.store, (value) => notifications[0].push(value)));
+      stops.push(subscribe(secondTargetClaim.store, (value) => notifications[1].push(value)));
     };
     const makeOptions = () => {
       const result = summarize([targetClaim.store, secondTargetClaim.store]);
@@ -398,7 +411,11 @@ async function verifySiblingFailure() {
         codec,
       };
     };
-    const before = observeTargets();
+
+    assertDormant(targetClaim, notifications[0]);
+    assertDormant(secondTargetClaim, notifications[1]);
+
+    const before = notifications.map((events) => events.slice());
     let options = makeOptions();
 
     assert.throws(
@@ -413,31 +430,30 @@ async function verifySiblingFailure() {
       { name: "TypeError", message: "Scoped Stream slot requires its own current binding and key" },
     );
     assert.deepEqual(notifications, before);
-    assert.equal(targetClaim.store.available.get(), false);
-    assert.equal(secondTargetClaim.store.available.get(), false);
+    assertDormant(targetClaim, notifications[0]);
+    assertDormant(secondTargetClaim, notifications[1]);
     assert.equal(sibling.store.value.get(), 11);
     assert.equal(opens, 1);
 
     stale = prepareRequiredTransferAdoption(image, options);
     secondTargetClaim.discard();
     assert.equal(stale.seal(), undefined);
-    assert.equal(targetClaim.store.available.get(), false);
-    assert.equal(notifications[0].includes(true), false);
-    assert.equal(notifications[1].includes(true), false);
+    assertDormant(targetClaim, notifications[0]);
+    assertDormant(secondTargetClaim, notifications[1]);
     assert.equal(sibling.store.value.get(), 11);
     stale.discard();
     targetClaim.discard();
     secondTargetClaim.discard();
     await Promise.all([stale.retired, targetClaim.retired, secondTargetClaim.retired]);
-    assert.equal(notifications[0].includes(true), false);
-    assert.equal(notifications[1].includes(true), false);
+    assert.deepEqual(notifications, [[], []]);
     stale = undefined;
     for (const unsubscribe of stops.splice(0)) unsubscribe();
     for (const events of notifications) events.length = 0;
 
     targetClaim = target.prepareAdoption("shared");
     secondTargetClaim = secondTarget.prepareAdoption("shared");
-    observeTargets();
+    assertDormant(targetClaim, notifications[0]);
+    assertDormant(secondTargetClaim, notifications[1]);
     options = makeOptions();
     adoption = prepareRequiredTransferAdoption(image, options);
     const commit = adoption.seal();
@@ -449,15 +465,14 @@ async function verifySiblingFailure() {
       assert.equal(targetClaim.store.available.get(), true);
       assert.equal(targetClaim.store.value.get(), 9);
       assert.equal(secondTargetClaim.store.value.get(), 10);
+      observePublishedTargets();
     } finally {
       commit.notifications.deliver();
     }
 
     await adoption.retired;
-    assert.deepEqual(
-      notifications.map((events) => events.at(-1)),
-      [true, true],
-    );
+    assert.ok(notifications[0].length > 0 && notifications[0].every((value) => value === 9));
+    assert.ok(notifications[1].length > 0 && notifications[1].every((value) => value === 10));
     await Promise.all([targetScope.retire(), targetSecondScope.retire()]);
     second.resolve({ done: false, value: 12 });
     await secondSeen.promise;
