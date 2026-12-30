@@ -165,6 +165,43 @@ test("typing evidence joins same-named modules in different directories in input
   }
 });
 
+test("typing evidence refuses duplicate normalized native module identities", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-typing-alias-"));
+  const source = "export const value = 1;";
+  let session: Awaited<ReturnType<typeof openCheckingProject>> | undefined;
+
+  try {
+    session = await openCheckingProject(
+      [{ filename: "entry.ts", source }],
+      requestTypingEvidenceCapture({ root }),
+    );
+
+    const valid = emitCheckingSession(session);
+
+    expect(issuedProjectTypingEvidence(valid)?.modules).toMatchObject([
+      { filename: "entry.ts", sourceJoin: true },
+    ]);
+    await session.dispose();
+    session = undefined;
+    session = await openCheckingProject(
+      [
+        { filename: "entry.ts", source },
+        { filename: "./entry.ts", source },
+      ],
+      requestTypingEvidenceCapture({ root }),
+    );
+
+    expect(checkedSourceOrigin(session, session.result)).toBeUndefined();
+
+    const duplicate = emitCheckingSession(session);
+
+    expect(issuedProjectTypingEvidence(duplicate)).toBeUndefined();
+  } finally {
+    await session?.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("typing evidence retains checked JSX props and marks unsupported types", async () => {
   const filename = "checked-origin-component.tsx";
   const source = `import { type Component } from "hesperia";
