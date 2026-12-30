@@ -881,9 +881,49 @@ async function verifySavedQueryControls(browser: Browser, origin: string): Promi
   let page: Page | undefined;
   let pairStarted = false;
   let pairReleased = false;
-  let queryRemoved = false;
+  let watchStopArmed = false;
   let watchStopReleased = false;
+  let savedControlsComplete = false;
+  let savedCleanupRequested = false;
+  let savedCleanupDeadline: number | undefined;
   const failures: unknown[] = [];
+
+  const finishSavedControls = async () => {
+    if (savedControlsComplete) return;
+    if (!page || page.isClosed()) throw new Error("Saved Query page closed before control cleanup");
+    savedCleanupDeadline ??= Date.now() + 2_000;
+    const remaining = () => {
+      const time = savedCleanupDeadline! - Date.now();
+
+      if (time <= 0) throw new Error("Saved Query control cleanup exceeded its deadline");
+      return time;
+    };
+    const result = page.locator("#q20-cleanup-saved-result");
+    const initial = await result.textContent({ timeout: remaining() });
+
+    if (!savedCleanupRequested) {
+      assert.equal(initial, "idle", "Cleanup receipt is not fresh");
+      savedCleanupRequested = true;
+      await page.locator("#q20-cleanup-saved").click({ timeout: remaining() });
+    } else if (initial === "idle") {
+      throw new Error("Saved Query control cleanup was not dispatched");
+    }
+
+    await page.waitForFunction(
+      () =>
+        document.querySelector("#q20-cleanup-saved-result")?.textContent?.startsWith("{") === true,
+      null,
+      { timeout: remaining() },
+    );
+    const cleanup = JSON.parse((await result.textContent({ timeout: remaining() })) ?? "null");
+
+    if (cleanup?.phase !== "done")
+      throw new Error(
+        "Saved Query control cleanup failed: " + String(cleanup?.message ?? cleanup?.phase),
+      );
+
+    savedControlsComplete = true;
+  };
 
   try {
     page = await context.newPage();
@@ -946,8 +986,56 @@ async function verifySavedQueryControls(browser: Browser, origin: string): Promi
     assert.equal(equal.starts, 0, "The saved Derived must not start an additional Watch");
     assert.equal(equal.stops, 0, "The saved Derived must not stop the active Watch");
 
-    await page.locator("#q20-paired-start").click({ timeout: 15_000 });
+    await page.locator("#q20-rejected-equal").click({ timeout: 15_000 });
+    await Promise.race([
+      page.waitForFunction(
+        () =>
+          document.querySelector("#q20-rejected-equal-result")?.textContent?.startsWith("{") ===
+          true,
+        null,
+        { timeout: 12_000 },
+      ),
+      firstPageError.promise.then((error) => {
+        throw error;
+      }),
+    ]);
+    const rejectedEqual = JSON.parse(
+      (await page.locator("#q20-rejected-equal-result").textContent()) ?? "null",
+    );
+
+    assert.ok(rejectedEqual, "Missing rejected equal-refresh receipt");
+    assert.equal(typeof rejectedEqual.warm, "string", "The saved Derived must be warm");
+    assert.equal(
+      rejectedEqual.rejected.derivedUndefined,
+      true,
+      "The saved Derived retained a stale value",
+    );
+    assert.equal(
+      rejectedEqual.rejected.directUndefined,
+      true,
+      "The direct checked view retained a stale value",
+    );
+    assert.equal(rejectedEqual.rejected.status, "failed");
+    assert.equal(rejectedEqual.rejected.errorName, "OperationValidationError");
+    assert.equal(rejectedEqual.rejected.issuesIdentical, true);
+    assert.equal(rejectedEqual.rejected.derivedValidations, 1);
+    assert.equal(rejectedEqual.rejected.validations, 1);
+    assert.equal(rejectedEqual.rejected.sameRaw, true);
+    assert.equal(
+      rejectedEqual.rejected.available,
+      true,
+      "Checked failure must not mean raw absence",
+    );
+    assert.equal(rejectedEqual.recoveredDerived, "equal-refreshed:server-A");
+    assert.equal(rejectedEqual.recoveredDirect, rejectedEqual.recoveredDerived);
+    assert.equal(rejectedEqual.recoveredStatus, "ready");
+    assert.equal(rejectedEqual.recoveredErrorUndefined, true);
+    assert.equal(rejectedEqual.recoveredSameRaw, true);
+    assert.equal(rejectedEqual.starts, 0);
+    assert.equal(rejectedEqual.stops, 0);
+
     pairStarted = true;
+    await page.locator("#q20-paired-start").click({ timeout: 15_000 });
     await Promise.race([
       page.waitForFunction(
         () => {
@@ -1000,7 +1088,6 @@ async function verifySavedQueryControls(browser: Browser, origin: string): Promi
     assert.equal(second.firstSettled, false, "The first request must still await its own response");
 
     await page.locator("#q20-paired-release").click({ timeout: 15_000 });
-    pairReleased = true;
     await Promise.race([
       page.waitForFunction(
         () => {
@@ -1031,9 +1118,67 @@ async function verifySavedQueryControls(browser: Browser, origin: string): Promi
       "The first request must complete on its own response",
     );
     assert.equal(released.calls, 2, "Completing the first request must not start another");
+    pairReleased = true;
 
+    const waitPairPhase = async (phase: string) => {
+      if (!page) throw new Error("Missing saved Query page");
+      await Promise.race([
+        page.waitForFunction(
+          (expected) => {
+            const text = document.querySelector("#q20-paired")?.textContent;
+
+            return text?.startsWith("{") === true && JSON.parse(text).phase === expected;
+          },
+          phase,
+          { timeout: 12_000 },
+        ),
+        firstPageError.promise.then((error) => {
+          throw error;
+        }),
+      ]);
+    };
+
+    pairReleased = false;
+    await page.locator("#q20-paired-start").click({ timeout: 15_000 });
+    await waitPairPhase("first");
+    const adverseFirst = JSON.parse((await page.locator("#q20-paired").textContent()) ?? "null");
+
+    assert.equal(adverseFirst.calls, 1);
+    assert.equal(adverseFirst.watchActiveAfterRecovery, true);
+    assert.equal(adverseFirst.sharedSource, true);
+    assert.equal(adverseFirst.originalUnchanged, true);
+    await page.locator("#q20-paired-sibling").click({ timeout: 15_000 });
+    await waitPairPhase("second");
+    const adverseSecond = JSON.parse((await page.locator("#q20-paired").textContent()) ?? "null");
+
+    assert.equal(adverseSecond.firstPendingAtSecondStart, true);
+    assert.equal(adverseSecond.secondPendingAtStart, true);
+    assert.equal(adverseSecond.firstSettled, false);
+    assert.equal(adverseSecond.second, "fulfilled");
+    assert.equal(adverseSecond.calls, 2);
+    await page.locator("#q20-paired-reject").click({ timeout: 15_000 });
+    await waitPairPhase("rejected-recovered");
+    const adverse = JSON.parse((await page.locator("#q20-paired").textContent()) ?? "null");
+
+    assert.equal(adverse.afterFailure.rejectedSentinel, true);
+    assert.equal(adverse.afterFailure.first, "fulfilled");
+    assert.equal(adverse.afterFailure.sameRaw, true);
+    assert.equal(adverse.afterFailure.sameStatus, true);
+    assert.equal(adverse.afterFailure.sameError, true);
+    assert.equal(adverse.afterFailure.noPublishedError, true);
+    assert.equal(adverse.afterFailure.view, "projected:second-response");
+    assert.equal(adverse.afterFailure.sibling, "projected:second-response");
+    assert.equal(adverse.recoveredView, "projected:third-response");
+    assert.equal(adverse.recoveredSibling, "projected:third-response");
+    assert.equal(adverse.recoveredRaw, "third-response");
+    assert.equal(adverse.recoveredErrorUndefined, true);
+    assert.equal(adverse.originalUnchanged, true);
+    assert.equal(adverse.calls, 3);
+    pairReleased = true;
+
+    await finishSavedControls();
+    watchStopArmed = true;
     await page.locator("#q15-remove-query").click({ timeout: 15_000 });
-    queryRemoved = true;
     await Promise.race([
       page.waitForFunction(
         () => {
@@ -1090,6 +1235,8 @@ async function verifySavedQueryControls(browser: Browser, origin: string): Promi
         "Q20_PAIR_FAILURE",
         JSON.stringify({
           pairStages,
+          pairStarted,
+          pairReleased,
           consoleErrors,
           pageClosed: page?.isClosed() ?? null,
           path: page?.url() ?? null,
@@ -1104,17 +1251,19 @@ async function verifySavedQueryControls(browser: Browser, origin: string): Promi
     }
   }
 
-  if (pairStarted && !pairReleased && page && !page.isClosed()) {
+  if (failures.length && watchStopArmed && !watchStopReleased && page) {
     try {
-      await page.locator("#q20-paired-release").click({ timeout: 2_000 });
+      if (page.isClosed()) throw new Error("Saved Query page closed before Watch stop release");
+      await page.locator("#q15-release-watch-stop").click({ timeout: 2_000 });
+      watchStopReleased = true;
     } catch (cleanup) {
       failures.push(cleanup);
     }
   }
 
-  if (queryRemoved && !watchStopReleased && page && !page.isClosed()) {
+  if (failures.length && !savedControlsComplete && page) {
     try {
-      await page.locator("#q15-release-watch-stop").click({ timeout: 2_000 });
+      await finishSavedControls();
     } catch (cleanup) {
       failures.push(cleanup);
     }
@@ -1196,13 +1345,52 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
     await page.locator("#page-query-away").click({ timeout: 15_000 });
     await page.locator("#page-query-return").waitFor({ timeout: 15_000 });
     assert.equal(await node.evaluate((element) => element.isConnected), false);
-    await page.locator("#page-query-return").click({ timeout: 15_000 });
+    const navigationSignals = await page.evaluateHandle(() => {
+      const navigation = (window as Window & { navigation?: EventTarget }).navigation;
+      const events: Array<{ kind: string; canIntercept?: boolean; defaultPrevented?: boolean }> =
+        [];
+      const record = (event: (typeof events)[number]) => {
+        if (events.length < 12) events.push(event);
+      };
+      const onNavigate = (event: Event) => {
+        const navigate = event as Event & { navigationType?: string; canIntercept?: boolean };
+
+        if (navigate.navigationType === "traverse")
+          record({
+            kind: "traverse",
+            canIntercept: navigate.canIntercept,
+            defaultPrevented: event.defaultPrevented,
+          });
+      };
+      const onSuccess = () => record({ kind: "success" });
+      const onError = () => record({ kind: "error" });
+      const onEntryChange = () => record({ kind: "entrychange" });
+      const onPopState = () => record({ kind: "popstate" });
+
+      navigation?.addEventListener("navigate", onNavigate);
+      navigation?.addEventListener("navigatesuccess", onSuccess);
+      navigation?.addEventListener("navigateerror", onError);
+      navigation?.addEventListener("currententrychange", onEntryChange);
+      window.addEventListener("popstate", onPopState);
+      return {
+        snapshot: () => ({ navigationAvailable: navigation !== undefined, events: events.slice() }),
+        stop: () => {
+          navigation?.removeEventListener("navigate", onNavigate);
+          navigation?.removeEventListener("navigatesuccess", onSuccess);
+          navigation?.removeEventListener("navigateerror", onError);
+          navigation?.removeEventListener("currententrychange", onEntryChange);
+          window.removeEventListener("popstate", onPopState);
+        },
+      };
+    });
 
     try {
+      await page.locator("#page-query-return").click({ timeout: 15_000 });
       await page.locator("#page-query-inspect").waitFor({ timeout: 15_000 });
     } catch (cause) {
       let observation: unknown = "unavailable";
       let sameDocument: boolean | "unavailable" = "unavailable";
+      let signals: unknown = "unavailable";
 
       try {
         observation = await page.evaluate(() => ({
@@ -1220,10 +1408,24 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
         // Navigation may have replaced the original document or its execution context.
       }
 
+      try {
+        signals = await navigationSignals.evaluate((probe) => probe.snapshot());
+      } catch {
+        // A replaced document may have invalidated the observer.
+      }
+
       throw new Error(
-        `Page Query return did not restore its inspector: ${JSON.stringify(observation)}; sameDocument=${sameDocument}; pageErrors=${errors.length}`,
+        `Page Query return did not restore its inspector: ${JSON.stringify(observation)}; sameDocument=${sameDocument}; pageErrors=${errors.length}; navigation=${JSON.stringify(signals)}`,
         { cause },
       );
+    } finally {
+      try {
+        await navigationSignals.evaluate((probe) => probe.stop());
+      } catch {
+        // A replaced document may have invalidated the observer.
+      }
+
+      await navigationSignals.dispose().catch(() => undefined);
     }
 
     const fresh = await inspect();

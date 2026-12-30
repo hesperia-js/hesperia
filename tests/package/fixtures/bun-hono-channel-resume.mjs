@@ -95,7 +95,7 @@ const prepared = await prepareBuild(root).catch(
               "HES-NATIVE-BINDING-POPULATION-UNSTABLE",
               "HES-NATIVE-BINDING-HOST_OBSERVATION_CHANGED",
             ]);
-            /** @type {Array<{index: number, stage: "checking", reason: string, packageName: string, logicalFile: string, file: string, location: string, code: string, severity: string, span?: {start: number, end: number}}>} */
+            /** @type {Array<{index: number, stage: "checking", reason: string, packageName: string, packageFile: string, logicalFile: string, file: string, location: string, code: string, severity: string, span?: {start: number, end: number}}>} */
             const diagnostics = [];
 
             for (let index = 0; index < Math.min(length, 16); index++) {
@@ -139,6 +139,12 @@ const prepared = await prepareBuild(root).catch(
                   ? filename.replaceAll("\\", "/")
                   : "";
               const packagePosition = packagePath.lastIndexOf("/node_modules/");
+              const packageFile =
+                packagePosition >= 0 &&
+                packagePath.slice(packagePosition) ===
+                  "/node_modules/@bufbuild/protobuf/dist/esm/proto-int64.js"
+                  ? "protobuf-proto-int64"
+                  : "other";
               const packageName =
                 [
                   "@connectrpc/connect",
@@ -187,7 +193,7 @@ const prepared = await prepareBuild(root).catch(
                   ? code
                   : "other";
               const positioned =
-                file !== "other" &&
+                (file !== "other" || packageFile !== "other") &&
                 typeof start === "number" &&
                 typeof end === "number" &&
                 Number.isSafeInteger(start) &&
@@ -201,6 +207,7 @@ const prepared = await prepareBuild(root).catch(
                 stage: "checking",
                 reason,
                 packageName,
+                packageFile,
                 logicalFile,
                 file,
                 location,
