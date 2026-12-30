@@ -358,6 +358,7 @@ interface ObservedProgress {
     | "file-end"
     | "creator-refusal"
     | "routing-phase";
+  readonly creatorCancellation?: string;
   readonly creatorReceiptField?: string;
   readonly creatorCaptureStage?: string;
   readonly creatorSourceSet?: {
@@ -585,6 +586,133 @@ test("ordinary progress attaches only a recognized stage to the first Creator ca
       last: "(fail) original failure",
     },
   ]);
+});
+
+test("ordinary progress pairs a bounded Creator cancellation observation with its failure", async () => {
+  const creator = "tests/tooling/create-hesperia.test.ts";
+  const title = "cancels an explicit Elysia JSON install after the local postinstall starts";
+  const fields =
+    "readyAttempt=1 etx=one watchError=0 deadline=0 receipt=match signal=seen result=1 failure=0 " +
+    "cli=1 cliSettlement=natural-1 out=1 err=1 wrapper=ok terminal=ok closed=1 handle=1 closeError=0 finish=1 errors=0";
+  const marker = "HESPERIA_CREATOR_CANCEL_V1 " + fields + "\r\n";
+  const start = "::group::" + creator + ":\n" + "(pass) prior\n".repeat(8);
+  const failure = "(fail) " + title + " [8517.83ms]\n";
+  const encoder = new TextEncoder();
+  const { observe, observations } = collectOrdinaryProgress([creator]);
+  const bytes = encoder.encode(
+    start + marker + failure + "::endgroup::\n" + start + marker + failure + "::endgroup::\n",
+  );
+
+  expect(await readObservedBytes((stream) => observe(stream, "stderr"), bytes, 1)).toEqual(bytes);
+  expect(observations().filter((row) => row.ordinaryCoverageProgress === "failure")).toEqual(
+    Array.from({ length: 2 }, () => ({
+      ordinaryCoverageProgress: "failure",
+      file: creator,
+      observed: 9,
+      last: failure.trim(),
+      creatorCancellation: fields,
+    })),
+  );
+
+  const foreign = marker
+    .replace(
+      "receipt=match signal=seen result=1 failure=0 cli=1 cliSettlement=natural-1 out=1 err=1",
+      "receipt=foreign signal=missing result=0 failure=0 cli=absent cliSettlement=unavailable out=0 err=0",
+    )
+    .replace("errors=0", "errors=2");
+
+  const foreignControl = collectOrdinaryProgress([creator]);
+  const foreignInput = encoder.encode(start + foreign + failure);
+
+  await readObservedBytes((stream) => foreignControl.observe(stream, "stderr"), foreignInput, 17);
+  expect(
+    foreignControl.observations().find((row) => row.ordinaryCoverageProgress === "failure")
+      ?.creatorCancellation,
+  ).toBe(foreign.trim().slice("HESPERIA_CREATOR_CANCEL_V1 ".length));
+
+  for (const [from, to] of [
+    ["signal=missing", "signal=seen"],
+    ["result=0", "result=1"],
+    ["failure=0", "failure=1"],
+    ["cli=absent", "cli=1"],
+    ["cliSettlement=unavailable", "cliSettlement=natural-1"],
+    ["out=0", "out=1"],
+    ["err=0", "err=1"],
+  ] as const) {
+    const control = collectOrdinaryProgress([creator]);
+    const input = encoder.encode(start + foreign.replace(from, to) + failure);
+
+    await readObservedBytes((stream) => control.observe(stream, "stderr"), input, 17);
+    expect(control.observations().some((row) => row.creatorCancellation !== undefined)).toBe(false);
+  }
+
+  for (const body of [
+    start + marker + marker + failure,
+    start + marker + failure.replace("(fail)", "(pass)") + failure,
+    start + marker + failure.replace("(fail)", "(skip)") + failure,
+    start + marker.trim() + " secret\n" + failure,
+    start + marker.replace("cliSettlement=natural-1", "cliSettlement=unknown") + failure,
+    start + marker.replace("receipt=match", "receipt=foreign") + failure,
+    start + marker.replace("receipt=match", "receipt=absent") + failure,
+    start + marker.replace("cliSettlement=natural-1", "cliSettlement=secret") + failure,
+    start + marker + "x".repeat(1025) + "\n" + failure,
+    start + marker + "(fail) unrelated\n" + failure,
+    start + marker + "::endgroup::\n" + start + failure,
+    start + marker + "(pass) prior\n" + failure,
+    start + failure,
+    start + marker + failure.replace("starts", "starts early"),
+    start + marker + failure.replace("(fail)", "(pass)"),
+    start.replace(creator, ordinaryTestPath) + marker + failure,
+  ]) {
+    const control = collectOrdinaryProgress([creator, ordinaryTestPath]);
+    const input = encoder.encode(body);
+
+    expect(
+      await readObservedBytes((stream) => control.observe(stream, "stderr"), input, 17),
+    ).toEqual(input);
+    expect(control.observations().some((row) => row.creatorCancellation !== undefined)).toBe(false);
+  }
+
+  for (const width of [0, 8]) {
+    const stale = collectOrdinaryProgress([creator]);
+    const previous = start.slice(0, -"(pass) prior\n".length);
+
+    const header = "::group::" + "x".repeat(1100) + ":\n";
+    const before = encoder.encode(previous + header.slice(0, width));
+    const rest = encoder.encode(header.slice(width) + "(pass) prior\n" + marker + failure);
+    const stream = new ReadableStream<Uint8Array<ArrayBuffer>>({
+      start(controller) {
+        controller.enqueue(before);
+        controller.enqueue(rest);
+        controller.close();
+      },
+    });
+
+    await new Response(stale.observe(stream, "stderr")).arrayBuffer();
+    expect(stale.observations().some((row) => row.creatorCancellation !== undefined)).toBe(false);
+  }
+
+  const wrongStream = collectOrdinaryProgress([creator]);
+
+  await readObservedBytes((stream) => wrongStream.observe(stream, "stdout"), bytes, 17);
+  expect(wrongStream.observations().some((row) => row.creatorCancellation !== undefined)).toBe(
+    false,
+  );
+
+  const split = collectOrdinaryProgress([creator]);
+
+  await readObservedBytes(
+    (stream) => split.observe(stream, "stderr"),
+    encoder.encode(start + marker),
+    5,
+  );
+  await readObservedBytes(
+    (stream) => split.observe(stream, "stderr"),
+    encoder.encode(start + failure),
+    3,
+  );
+
+  expect(split.observations().some((row) => row.creatorCancellation !== undefined)).toBe(false);
 });
 
 test("ordinary progress projects only bounded Creator source-set diagnostics", async () => {

@@ -17,6 +17,7 @@ import {
   inventoryCoverageSources,
   type CoverageArtifact,
 } from "../../scripts/ci/coverage-collector.ts";
+import { reportCreatorCliSettlement } from "../../scripts/ci/coverage-installed-cli.ts";
 import { productionProtocolModes } from "../../scripts/ci/fixtures/coverage-worker-protocol-controls.ts";
 
 interface CoverageRunSummary {
@@ -209,6 +210,195 @@ function lcovCount(record: string, name: "LH" | "FNH"): number {
 
   return match ? Number(match[1]) : 0;
 }
+
+async function checkCreatorReceiptRejection(stdin: "omitted" | "inherit") {
+  const coverageRoot = resolve(repoPath, ".hesperia/coverage");
+  const bootstrapRoot = join(coverageRoot, "bootstrap-builds");
+  const physical = (path: string) =>
+    process.platform === "win32" ? resolve(path).toLowerCase() : resolve(path);
+
+  for (const path of [
+    repoPath,
+    join(repoPath, ".hesperia"),
+    coverageRoot,
+    bootstrapRoot,
+    runsRoot,
+  ]) {
+    try {
+      await mkdir(path);
+    } catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
+    }
+
+    const entry = lstatSync(path);
+
+    if (
+      !entry.isDirectory() ||
+      entry.isSymbolicLink() ||
+      physical(realpathSync(path)) !== physical(path)
+    ) {
+      throw new Error("Creator receipt fixture directory is not physical");
+    }
+  }
+
+  const bootstrap = await mkdtemp(join(bootstrapRoot, "creator-receipt-control-"));
+
+  temporaryRoots.push(bootstrap);
+
+  const outputDirectory = await mkdtemp(join(runsRoot, "creator-receipt-control-"));
+
+  temporaryRoots.push(outputDirectory);
+
+  const runId = relative(bootstrapRoot, bootstrap);
+  const directory = join(bootstrap, "creator-cli-child");
+  const childPreloadPath = join(directory, "bootstrap-preload.ts");
+  const profilePath = join(directory, "creator-cli-profile.json");
+  const entryPath = resolve(repoPath, "packages/create-hesperia/src/cli.ts");
+  const sources = [
+    "scripts/ci/coverage-installed-cli.ts",
+    "packages/create-hesperia/src/cli.ts",
+    "packages/create-hesperia/src/creator.ts",
+    "packages/create-hesperia/src/templates/elysia.ts",
+    "packages/create-hesperia/src/templates/frontend.ts",
+  ];
+  const populationFingerprint = "0".repeat(64);
+
+  await mkdir(directory);
+  await writeFile(
+    childPreloadPath,
+    [
+      'import { readFileSync, writeFileSync, writeSync } from "node:fs";',
+      'const config = JSON.parse(readFileSync(process.env.HESPERIA_COVERAGE_CREATOR_CLI_CONFIG, "utf8"));',
+      'if (process.argv[1] !== config.expectedEntryPath) throw new Error("wrong Creator entry");',
+      'writeFileSync(config.receiptPath, "{}", { flag: "wx" });',
+      'writeSync(2, "CREATOR_RECEIPT_REJECTION_STDERR\\n");',
+    ].join("\n"),
+    { flag: "wx" },
+  );
+  await writeFile(
+    profilePath,
+    JSON.stringify({
+      format: "hesperia-creator-cli-profile",
+      version: 1,
+      runId,
+      ownerId: "bun-tests",
+      outputDirectory,
+      populationFingerprint,
+      sourcePopulation: {
+        schema: 1,
+        fingerprint: populationFingerprint,
+        files: sources.map((source) => ({ source })),
+      },
+      childPreloadPath,
+      sources: sources.map((source) => {
+        const path = resolve(repoPath, source);
+
+        return {
+          source,
+          path,
+          runtimeHash: "0".repeat(40),
+          runtimeSchema: "0".repeat(40),
+          seed: { path, statementMap: {}, fnMap: {}, branchMap: {} },
+        };
+      }),
+    }),
+    { flag: "wx" },
+  );
+
+  const driver = [
+    'import { runCreatorCli } from "./scripts/ci/coverage-installed-cli.ts";',
+    "const observed = [];",
+    "try {",
+    "  await runCreatorCli({",
+    "    cwd: process.cwd(), execPath: process.execPath, entryPath: process.env.CREATOR_RECEIPT_CONTROL_ENTRY,",
+    '    args: ["--help"], env: process.env,',
+    stdin === "inherit" ? '    stdin: "inherit",' : "",
+    '    onCreatorCliSettled(value) { observed.push(value); throw new Error("observer unavailable"); },',
+    "  });",
+    '  throw new Error("malformed receipt accepted");',
+    "} catch (error) {",
+    "  if (!(error instanceof Error)) throw error;",
+    "  process.stdout.write(JSON.stringify({ observed, message: error.message }));",
+    "}",
+  ].join("\n");
+  const child = spawnSync(process.execPath, ["--no-env-file", "--no-install", "-e", driver], {
+    cwd: repoPath,
+    env: {
+      ...process.env,
+      HESPERIA_COVERAGE_RUN_ID: runId,
+      HESPERIA_COVERAGE_OWNER_ID: "bun-tests",
+      HESPERIA_COVERAGE_OUTPUT_DIR: outputDirectory,
+      HESPERIA_COVERAGE_CREATOR_CLI_PROFILE: profilePath,
+      CREATOR_RECEIPT_CONTROL_ENTRY: entryPath,
+    },
+    encoding: "utf8",
+    timeout: 30_000,
+  });
+
+  expect(child.status, child.stderr).toBe(0);
+
+  const refusal = JSON.parse(child.stdout) as { observed: string[]; message: string };
+
+  expect(refusal.observed).toEqual(["natural-other"]);
+  expect(refusal.message).toStartWith(
+    "Creator CLI coverage failed after natural child exit 0: " +
+      "Creator CLI child capture receipt is missing, malformed, or stale (format)",
+  );
+  expect(refusal.message).toContain("-h, --help");
+  expect(refusal.message).toEndWith("\nCREATOR_RECEIPT_REJECTION_STDERR\n");
+  expect(refusal.message).not.toContain("observer unavailable");
+}
+
+// These inputs distinguish the ordinary request from the ConPTY wrapper request.
+// The diagnostic does not change the adapter's child spawn options.
+test.each(["omitted", "inherit"] as const)(
+  "Creator adapter rejects a malformed receipt with captured stderr and %s stdin request",
+  checkCreatorReceiptRejection,
+  45_000,
+);
+
+test("Creator child settlement observes the original exit without replacing its outcome", async () => {
+  const observed: string[] = [];
+  const child = Bun.spawn([process.execPath, "-e", "process.exit(1)"], {
+    stdout: "ignore",
+    stderr: "ignore",
+  });
+  const status = await child.exited;
+
+  reportCreatorCliSettlement(
+    (settlement) => {
+      observed.push(settlement);
+      throw new Error("observer unavailable");
+    },
+    { status: "fulfilled", code: status, signalCode: child.signalCode },
+  );
+
+  expect(status).toBe(1);
+  expect(observed).toEqual(["natural-1"]);
+
+  for (const [code, signalCode, expected] of [
+    [130, null, "natural-130"],
+    [0, null, "natural-other"],
+    [130, "SIGINT", "signal-int"],
+    [1, "SIGTERM", "signal-other"],
+  ] as const) {
+    reportCreatorCliSettlement((settlement) => observed.push(settlement), {
+      status: "fulfilled",
+      code,
+      signalCode,
+    });
+    expect(observed.at(-1)).toBe(expected);
+  }
+
+  reportCreatorCliSettlement(
+    (settlement) => {
+      observed.push(settlement);
+      throw new Error("observer unavailable");
+    },
+    { status: "rejected" },
+  );
+  expect(observed.at(-1)).toBe("rejected");
+});
 
 test("coverage runner captures Creator engine hits separately in CLI children and the ordinary parent", () => {
   const result = runCoverageOwner(creatorOwnerPath);

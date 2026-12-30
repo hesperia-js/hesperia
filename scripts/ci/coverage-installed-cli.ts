@@ -36,6 +36,14 @@ interface ConfiguredPluginBuildAdapterInput {
   readonly args: readonly string[];
 }
 
+export type CreatorCliSettlement =
+  | "natural-130"
+  | "natural-1"
+  | "natural-other"
+  | "signal-int"
+  | "signal-other"
+  | "rejected";
+
 interface CreatorCliAdapterInput {
   readonly cwd: string;
   readonly execPath: string;
@@ -43,6 +51,7 @@ interface CreatorCliAdapterInput {
   readonly args: readonly string[];
   readonly preload?: string;
   readonly env: Record<string, string | undefined>;
+  readonly onCreatorCliSettled?: (settlement: CreatorCliSettlement) => void;
 }
 
 interface CreatorCaptureProfileSource {
@@ -1240,6 +1249,33 @@ function validateCreatorChildReceipt(
   }
 }
 
+/** @internal Report only a bounded category without changing the child outcome. */
+export function reportCreatorCliSettlement(
+  onSettled: (settlement: CreatorCliSettlement) => void,
+  outcome:
+    | { readonly status: "rejected" }
+    | { readonly status: "fulfilled"; readonly code: number; readonly signalCode: string | null },
+): void {
+  const settlement =
+    outcome.status === "rejected"
+      ? "rejected"
+      : outcome.signalCode !== null
+        ? outcome.signalCode === "SIGINT"
+          ? "signal-int"
+          : "signal-other"
+        : outcome.code === 130
+          ? "natural-130"
+          : outcome.code === 1
+            ? "natural-1"
+            : "natural-other";
+
+  try {
+    onSettled(settlement);
+  } catch {
+    // A diagnostic observer must not replace the original child outcome.
+  }
+}
+
 export async function runCreatorCli(input: CreatorCliAdapterInput): Promise<{
   readonly exitCode: number;
   readonly stdout: string;
@@ -1338,7 +1374,24 @@ export async function runCreatorCli(input: CreatorCliAdapterInput): Promise<{
       new Response(child.stdout).text(),
       new Response(child.stderr).text(),
     ]);
-    const status = await child.exited;
+    let status: number;
+
+    try {
+      status = await child.exited;
+    } catch (error) {
+      if (input.onCreatorCliSettled)
+        reportCreatorCliSettlement(input.onCreatorCliSettled, { status: "rejected" });
+
+      throw error;
+    }
+
+    if (input.onCreatorCliSettled)
+      reportCreatorCliSettlement(input.onCreatorCliSettled, {
+        status: "fulfilled",
+        code: status,
+        signalCode: child.signalCode,
+      });
+
     const [stdoutResult, stderrResult] = await streamsPromise;
 
     if (child.signalCode !== null) {
