@@ -5,21 +5,12 @@ const capturedFunctionToString = Function.prototype.toString;
 
 export const capturedLinkPrototype = globalThis.HTMLLinkElement?.prototype;
 // Preserve the browser's platform accessor before application modules can replace it.
-export const capturedLinkMediaSetter = (() => {
-  const setter = capturedLinkPrototype
-    ? Object.getOwnPropertyDescriptor(capturedLinkPrototype, "media")?.set
-    : undefined;
+const linkSetter = capturedLinkPrototype
+  ? Object.getOwnPropertyDescriptor(capturedLinkPrototype, "media")?.set
+  : undefined;
 
-  if (!setter) return undefined;
-
-  try {
-    const source = applyCapturedSetter(capturedFunctionToString, setter, []) as string;
-
-    return /\{\s*\[native code\]\s*\}/.test(source) ? (setter as NativeLinkMediaSetter) : undefined;
-  } catch {
-    return undefined;
-  }
-})();
+export const capturedLinkMediaSetter =
+  linkSetter && isPlatformAccessor(linkSetter) ? (linkSetter as NativeLinkMediaSetter) : undefined;
 
 function platformGetter<T extends object, K extends keyof T>(prototype: T | undefined, key: K) {
   const get = prototype && Object.getOwnPropertyDescriptor(prototype, key)?.get;
@@ -41,9 +32,6 @@ function isPlatformAccessor(accessor: unknown): boolean {
   }
 }
 
-const writeLinkMedia = isPlatformAccessor(capturedLinkMediaSetter)
-  ? capturedLinkMediaSetter
-  : undefined;
 const readSheet = platformGetter(capturedLinkPrototype, "sheet");
 const readLinkMedia = platformGetter(capturedLinkPrototype, "media");
 const readParent = platformGetter(globalThis.Node?.prototype, "parentNode");
@@ -57,7 +45,7 @@ const setter = globalThis.MediaList
   : undefined;
 const writeText = setter && isPlatformAccessor(setter) ? setter : undefined;
 
-export function captureOrdinaryMedia(link: HTMLLinkElement, head: HTMLHeadElement) {
+export function captureOwnedMedia(link: HTMLLinkElement, head: HTMLHeadElement) {
   if (
     !readSheet ||
     !readLinkMedia ||
@@ -68,7 +56,7 @@ export function captureOrdinaryMedia(link: HTMLLinkElement, head: HTMLHeadElemen
     !readMedia ||
     !readText ||
     !writeText ||
-    !writeLinkMedia
+    !capturedLinkMediaSetter
   )
     throw new TypeError("Native stylesheet media accessors are unavailable");
 
@@ -87,38 +75,58 @@ export function captureOrdinaryMedia(link: HTMLLinkElement, head: HTMLHeadElemen
 
   validate();
 
-  let previousLink: string | undefined;
-  let previousList: string | null = null;
+  let previous: string | undefined;
 
   return {
     sheet,
     validate,
+    prepare(media: string, ordinarySheet: StyleSheet | null) {
+      validate();
+
+      // An ordinary CSSOM transition can leave the attribute at the next target.
+      // Reassigning that same attribute need not update the live stylesheet.
+      if (ordinarySheet && sheet !== ordinarySheet)
+        throw new TypeError("The ordinarily selected sheet was replaced");
+
+      const reflected = readLinkMedia(link);
+      const listWrite =
+        list && sheet === ordinarySheet && reflected === media
+          ? { receiver: list, setter: writeText }
+          : undefined;
+
+      return {
+        listWrite,
+        validate() {
+          validate();
+
+          if (readLinkMedia(link) !== reflected)
+            throw new TypeError("The prepared link media changed");
+        },
+      };
+    },
     write(media: string) {
       validate();
-      previousLink = readLinkMedia(link);
-      previousList = list && readText(list);
-      applyCapturedSetter(writeLinkMedia, link, [media]);
 
-      validate();
-
-      if (!list) return;
-
-      if (readText(list) !== media) applyCapturedSetter(writeText, list, [media]);
+      // Writing link.media can restart loading and detach the very sheet we own.
+      if (list) {
+        previous = readText(list);
+        applyCapturedSetter(writeText, list, [media]);
+      } else {
+        previous = readLinkMedia(link);
+        applyCapturedSetter(capturedLinkMediaSetter, link, [media]);
+      }
 
       validate();
     },
     restore() {
-      if (previousLink === undefined) return;
+      if (previous === undefined) return;
 
       validate();
 
-      if (readLinkMedia(link) !== previousLink)
-        applyCapturedSetter(writeLinkMedia, link, [previousLink]);
-
-      validate();
-
-      if (list && previousList !== null && readText(list) !== previousList)
-        applyCapturedSetter(writeText, list, [previousList]);
+      if (list) {
+        if (readText(list) !== previous) applyCapturedSetter(writeText, list, [previous]);
+      } else if (readLinkMedia(link) !== previous)
+        applyCapturedSetter(capturedLinkMediaSetter, link, [previous]);
 
       validate();
     },

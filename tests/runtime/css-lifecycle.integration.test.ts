@@ -1188,3 +1188,137 @@ test("a source-less Owner cache hit cannot prove development retirement", async 
     }
   }
 });
+
+test.each(["release", "suspend", "peer"] as const)(
+  "a %s during authored media resolution invalidates the projected revision",
+  async (action) => {
+    const current = fixture();
+    const target = container(current.document);
+    const component = current.makeComponent("red");
+    const app = mount(target, component.definition, {});
+    const original = current.link(styleIds.red, "r1");
+
+    current.completeLoad(original);
+    await app.settled();
+
+    const button = target.querySelector("button");
+    const effects = [...component.effects];
+    const owner = component.owners[0]!;
+    const other = createInternalStyleRuntime(compiledStylePlan());
+    const peer = createRuntimeRoot(container(current.document)).owner;
+
+    other.bindStyles(peer, ownerIds.red);
+    peer.commit();
+
+    const peerLease =
+      action === "peer" ? await other.preloadEntry(entryIds.red, current.head) : undefined;
+    let onRead: (() => void) | undefined;
+    const link = {
+      rel: "stylesheet",
+      get media() {
+        const run = onRead;
+
+        onRead = undefined;
+        run?.();
+
+        return "screen";
+      },
+    };
+    const plan = compiledStylePlan("r2", "r1");
+    const pending = current.runtime.prepareRevision(
+      { ...plan, assets: [{ ...plan.assets[0]!, link }, plan.assets[1]!] },
+      current.head,
+    );
+    const next = current.link(styleIds.red, "r2");
+
+    current.completeLoad(next);
+
+    const revision = await pending;
+    const observations: string[][] = [];
+
+    onRead = () => {
+      observations.push([current.mediaText(original), current.mediaText(next)]);
+
+      if (action === "release") revision.release();
+      else if (action === "suspend") owner.suspend();
+      else {
+        peerLease!.activate(peer);
+        observations.push([current.mediaText(original), current.mediaText(next)]);
+      }
+    };
+
+    try {
+      let failure: unknown;
+
+      try {
+        revision.publish();
+      } catch (error) {
+        failure = error;
+      }
+
+      expect(failure).toMatchObject({ kind: "style-revision-stale" });
+      expect(observations).toStrictEqual(
+        action === "peer"
+          ? [
+              ["all", "not all"],
+              ["all", "not all"],
+            ]
+          : [["all", "not all"]],
+      );
+      expect(current.links()).toStrictEqual([original]);
+      expect(current.mediaText(next)).toBe("not all");
+      expect(next.parentNode).toBeNull();
+      expect(target.querySelector("button")).toBe(button);
+
+      if (action === "suspend") {
+        expect(owner.state).toBe("suspended");
+        expect(current.mediaText(original)).toBe("not all");
+        owner.resume();
+        await app.settled();
+      } else expect(component.effects).toStrictEqual(effects);
+
+      expect(current.mediaText(original)).toBe("all");
+      revision.release();
+
+      const retainedEffects = [...component.effects];
+      const later = current.runtime.prepareRevision(compiledStylePlan("r3", "r1"), current.head);
+      const laterLink = current.link(styleIds.red, "r3");
+
+      current.completeLoad(laterLink);
+
+      const valid = await later;
+
+      try {
+        valid.publish();
+        expect(current.mediaText(laterLink)).toBe("all");
+        expect(target.querySelector("button")).toBe(button);
+        expect(component.effects).toStrictEqual(retainedEffects);
+
+        if (peerLease) {
+          expect(current.mediaText(original)).toBe("all");
+          await peer.dispose();
+          expect(current.mediaText(original)).toBe("not all");
+          expect(current.mediaText(laterLink)).toBe("all");
+        } else expect(current.links()).toStrictEqual([laterLink]);
+      } finally {
+        valid.release();
+      }
+    } finally {
+      try {
+        revision.release();
+      } finally {
+        try {
+          await peer.dispose();
+        } finally {
+          try {
+            peerLease?.release();
+          } finally {
+            await app.dispose();
+          }
+        }
+      }
+    }
+
+    expect(current.links()).toHaveLength(0);
+  },
+);

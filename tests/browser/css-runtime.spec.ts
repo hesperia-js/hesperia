@@ -16,6 +16,7 @@ type CssRuntimeHarness = {
     readonly caught: boolean;
     readonly beforeNested: readonly string[];
     readonly intercepted: number;
+    readonly sameOwnedSheet: boolean;
     readonly afterFailure: readonly (string | null)[];
     readonly afterFirst: readonly (string | null)[];
     readonly peerColor: string;
@@ -68,6 +69,14 @@ type CssRuntimeHarness = {
   prepareRevisionWithLateBlue(): Promise<{ readonly status: string; readonly kind?: string }>;
 
   failRevision(): Promise<{ readonly status: string; readonly kind?: string }>;
+
+  exerciseRetainedPreparedCrossing(): Promise<{
+    readonly before: unknown;
+    readonly after: unknown;
+    readonly afterFirstDispose: unknown;
+    readonly afterPeerDispose: unknown;
+    readonly intercepted: number;
+  }>;
 
   prepareNativeRevision(): Promise<{ readonly ready: boolean; readonly kind?: string }>;
 
@@ -655,6 +664,7 @@ test("an authored media failure preserves a nested root handoff and its owned st
   expect(result.caught).toBe(true);
   expect(result.beforeNested).toStrictEqual(["not all", "not all"]);
   expect(result.intercepted).toBe(0);
+  expect(result.sameOwnedSheet).toBe(true);
   expect(result.afterFailure).toStrictEqual(["screen", "all", "all", "screen"]);
   expect(result.afterFirst).toStrictEqual(["not all", "not all", "all", "screen"]);
   expect(result.peerColor).toBe("rgb(0, 0, 220)");
@@ -1199,8 +1209,28 @@ test("a native prepared CSS commit preserves the mounted node and releases its s
     try {
       const before = getComputedStyle(oldOnly).color;
       const baseline = getComputedStyle(control).color;
+      const links = [
+        ...document.head.querySelectorAll<HTMLLinkElement>("link[data-hesperia-style-id]"),
+      ];
+      const original = links.find((link) => new URL(link.href).pathname === "/css/red.css")!;
+      const incoming = links.find((link) => new URL(link.href).pathname === "/css/red-next.css")!;
+      const list = original.sheet!.media;
 
-      window.__cssRuntimeHarness.commitNativeRevision(0);
+      const shadow = () => {
+        throw new Error("Prepared CSS dispatch must use its captured receivers and setters");
+      };
+
+      Object.defineProperty(original, "sheet", { configurable: true, get: shadow });
+      Object.defineProperty(list, "mediaText", { configurable: true, get: shadow, set: shadow });
+      Object.defineProperty(incoming, "media", { configurable: true, get: shadow, set: shadow });
+
+      try {
+        window.__cssRuntimeHarness.commitNativeRevision(0);
+      } finally {
+        Reflect.deleteProperty(original, "sheet");
+        Reflect.deleteProperty(list, "mediaText");
+        Reflect.deleteProperty(incoming, "media");
+      }
 
       return { before, baseline, after: getComputedStyle(oldOnly).color };
     } finally {
@@ -1248,6 +1278,50 @@ test("a native prepared CSS commit preserves the mounted node and releases its s
   expect(pageErrors).toStrictEqual([]);
 
   await page.evaluate(() => window.__cssRuntimeHarness.disposeAll());
+});
+
+test("a prepared revision reactivates a retained sheet after ordinary deactivation", async ({
+  page,
+}) => {
+  await openFixture(page);
+
+  const result = await page.evaluate(() =>
+    window.__cssRuntimeHarness.exerciseRetainedPreparedCrossing(),
+  );
+
+  expect(result.before).toMatchObject({
+    sameLink: true,
+    sameSheet: true,
+    linkMedia: "all",
+    sheetMedia: "not all",
+    firstColor: "rgb(220, 0, 0)",
+  });
+
+  expect(result.after).toMatchObject({
+    sameLink: true,
+    sameSheet: true,
+    linkMedia: "all",
+    sheetMedia: "all",
+    firstColor: "rgb(0, 180, 0)",
+    peerColor: "rgb(0, 180, 0)",
+  });
+
+  expect(result.afterFirstDispose).toMatchObject({
+    sameLink: true,
+    sameSheet: true,
+    sheetMedia: "all",
+    peerColor: "rgb(0, 180, 0)",
+  });
+
+  expect(result.afterPeerDispose).toStrictEqual({
+    connected: false,
+    firstConnected: false,
+    peerConnected: false,
+    faults: [],
+    unhandled: [],
+  });
+
+  expect(result.intercepted).toBe(0);
 });
 
 test("a superseded native prepared commit cannot change the active stylesheet", async ({

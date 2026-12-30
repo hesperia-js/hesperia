@@ -30,6 +30,7 @@ interface CssRuntimeHarness {
     readonly caught: boolean;
     readonly beforeNested: readonly string[];
     readonly intercepted: number;
+    readonly sameOwnedSheet: boolean;
     readonly afterFailure: readonly (string | null)[];
     readonly afterFirst: readonly (string | null)[];
     readonly peerColor: string;
@@ -82,6 +83,14 @@ interface CssRuntimeHarness {
   prepareRevisionWithLateBlue(): Promise<RevisionOutcome>;
 
   failRevision(): Promise<RevisionOutcome>;
+
+  exerciseRetainedPreparedCrossing(): Promise<{
+    readonly before: unknown;
+    readonly after: unknown;
+    readonly afterFirstDispose: unknown;
+    readonly afterPeerDispose: unknown;
+    readonly intercepted: number;
+  }>;
 
   prepareNativeRevision(): Promise<{ readonly ready: boolean; readonly kind?: string }>;
 
@@ -688,6 +697,7 @@ window.__cssRuntimeHarness = {
     }
 
     const media = () => links.map((link) => link.sheet?.media.mediaText ?? null);
+    const sameOwnedSheet = red.sheet === sheet && sheet.ownerNode === red && sheet.media === list;
     const afterFailure = media();
 
     candidate.release();
@@ -702,7 +712,16 @@ window.__cssRuntimeHarness = {
 
     retained.release();
 
-    return { caught, beforeNested, intercepted, afterFailure, afterFirst, peerColor, afterPeer };
+    return {
+      caught,
+      beforeNested,
+      intercepted,
+      sameOwnedSheet,
+      afterFailure,
+      afterFirst,
+      peerColor,
+      afterPeer,
+    };
   },
 
   async mountOrdered(target, name, reversed) {
@@ -858,6 +877,140 @@ window.__cssRuntimeHarness = {
       return { status: "resolved" };
     } catch (error) {
       return { status: "rejected", kind: (error as { kind?: string }).kind };
+    }
+  },
+
+  async exerciseRetainedPreparedCrossing() {
+    const harness = window.__cssRuntimeHarness;
+    const firstTarget = document.querySelector("#first-target")!;
+    const peerTarget = document.querySelector("#second-target")!;
+
+    harness.mountDirect(firstTarget, "retained-first");
+
+    if ((await harness.settle("retained-first")) !== "resolved")
+      throw new Error("The first root did not settle");
+
+    const first = rootOwners.get("retained-first")!;
+    const firstNode = firstTarget.querySelector(".css-red-node")!;
+    const toB = await runtime.prepareRevision(nextRevisionPlan, document.head);
+    const firstCommit = toB.prepareCommit();
+
+    if (!firstCommit.ready) throw firstCommit.fault;
+
+    firstCommit.commit();
+    toB.release();
+
+    const link = document.head.querySelector<HTMLLinkElement>(
+      'link[data-hesperia-style-revision="r2"]',
+    );
+    const sheet = link?.sheet;
+    const list = sheet?.media;
+
+    if (!link || !sheet || !list) throw new Error("The fresh B sheet is unavailable");
+
+    const peerRuntime = createInternalStyleRuntime(nextRevisionPlan);
+    const Peer = defineComponent((owner) => {
+      rootOwners.set("retained-peer", owner);
+      peerRuntime.bindStyles(owner, ids.rootRed);
+
+      return button(owner, "retained-peer");
+    });
+    const peerApplication = mount(peerTarget, Peer, {}, { onError: onError("retained-peer") });
+
+    applications.set("retained-peer", peerApplication);
+
+    if ((await harness.settle("retained-peer")) !== "resolved")
+      throw new Error("The peer root did not settle");
+
+    const peer = rootOwners.get("retained-peer")!;
+    const peerLease = await peerRuntime.preloadEntry(ids.redEntry, document.head);
+
+    peerLease.activate(peer);
+
+    peer.suspend();
+
+    const alternate = await runtime.prepareInstalledHead(
+      ids.orderedForwardComposition,
+      document.head,
+    );
+
+    alternate.activate(first);
+
+    const toA = await runtime.prepareRevision(plan(), document.head);
+    const backToA = toA.prepareCommit();
+
+    if (!backToA.ready) throw backToA.fault;
+
+    backToA.commit();
+    toA.release();
+
+    const direct = await runtime.preloadEntry(ids.redEntry, document.head);
+
+    direct.activate(first);
+    alternate.release();
+
+    const again = await runtime.prepareRevision(nextRevisionPlan, document.head);
+    const mediaText = Object.getOwnPropertyDescriptor(MediaList.prototype, "mediaText")!.get!;
+
+    let intercepted = 0;
+    const shadow = () => {
+      intercepted++;
+
+      throw new Error("Instance mediaText must not be dispatched");
+    };
+
+    Object.defineProperty(list, "mediaText", { configurable: true, get: shadow, set: shadow });
+
+    const read = () => ({
+      sameLink: document.head.querySelector('link[data-hesperia-style-revision="r2"]') === link,
+      sameSheet: link.sheet === sheet && sheet.ownerNode === link && sheet.media === list,
+      linkMedia: link.media,
+      sheetMedia: Reflect.apply(mediaText, list, []) as string,
+      firstColor: firstNode.isConnected ? getComputedStyle(firstNode).color : null,
+      peerColor: getComputedStyle(peerTarget.querySelector(".css-red-node")!).color,
+    });
+
+    try {
+      const prepared = again.prepareCommit();
+
+      if (!prepared.ready) throw prepared.fault;
+
+      const before = read();
+
+      prepared.commit();
+
+      const after = read();
+
+      peer.resume();
+      harness.dispose("retained-first");
+
+      const afterFirstDispose = read();
+
+      peerApplication.dispose();
+      peerLease.release();
+      direct.release();
+      again.release();
+
+      return {
+        before,
+        after,
+        afterFirstDispose,
+        afterPeerDispose: {
+          connected: link.isConnected,
+          firstConnected: firstNode.isConnected,
+          peerConnected: Boolean(peerTarget.querySelector(".css-red-node")),
+          faults: harness.snapshot().faults,
+          unhandled: harness.snapshot().unhandled,
+        },
+        intercepted,
+      };
+    } finally {
+      Reflect.deleteProperty(list, "mediaText");
+      again.release();
+      direct.release();
+      peerLease.release();
+      alternate.release();
+      harness.disposeAll();
     }
   },
 

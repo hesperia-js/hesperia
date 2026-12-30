@@ -25,7 +25,7 @@ import {
   applyCapturedSetter,
   capturedLinkMediaSetter,
   capturedLinkPrototype,
-  captureOrdinaryMedia,
+  captureOwnedMedia,
 } from "#hesperia-style-link-media";
 import type { DevelopmentStyleRevisionPlan } from "./update-protocol.ts";
 
@@ -244,12 +244,18 @@ interface NormalizedPlan {
 
 type GroupStatus = "loading" | "ready" | "failed" | "cancelled";
 
+interface PhysicalLinkState {
+  readonly index: number;
+  enabled: boolean;
+  ordinarySheet: StyleSheet | null;
+}
+
 interface PhysicalStyleGroup {
   readonly head: HTMLHeadElement;
   readonly key: string;
   readonly styles: readonly StyleAsset[];
   readonly links: readonly HTMLLinkElement[];
-  readonly linkStates: ReadonlyMap<StyleId, { readonly index: number; enabled: boolean }>;
+  readonly linkStates: ReadonlyMap<StyleId, PhysicalLinkState>;
   readonly activeRefs: Map<StyleId, number>;
   readonly selectedRoots: Map<Owner, RuntimeState>;
   readonly leases: Set<LeaseRecord>;
@@ -308,15 +314,19 @@ interface PlannedLeaseShift {
   readonly next: PhysicalStyleGroup;
 }
 
+type OwnedMedia = ReturnType<NonNullable<typeof captureOwnedMedia>>;
+
 interface PreparedMediaUpdate {
+  readonly state: PhysicalLinkState;
   readonly group: PhysicalStyleGroup;
   readonly style: StyleId;
   readonly enabled: boolean;
   readonly media: string;
   readonly target: {
     readonly link: HTMLLinkElement;
-    readonly setter?: NativeLinkMediaSetter;
-    readonly ordinary?: ReturnType<NonNullable<typeof captureOrdinaryMedia>>;
+    readonly setter: NativeLinkMediaSetter | undefined;
+    readonly prepared: ReturnType<OwnedMedia["prepare"]> | undefined;
+    readonly ordinary?: ReturnType<typeof captureFallbackMedia>;
   };
 }
 
@@ -658,7 +668,9 @@ function createPhysicalGroup(
     key,
     styles: Object.freeze([...styles]),
     links: Object.freeze(links),
-    linkStates: new Map(styles.map(({ id }, index) => [id, { index, enabled: false }])),
+    linkStates: new Map(
+      styles.map(({ id }, index) => [id, { index, enabled: false, ordinarySheet: null }]),
+    ),
     activeRefs: new Map(),
     selectedRoots: new Map(),
     leases: new Set(),
@@ -1069,8 +1081,8 @@ function prepareMediaUpdate(
 
   const link = group.links[state.index]!;
   const owned =
-    ordinary && capturedLinkPrototype && Object.getPrototypeOf(link) === capturedLinkPrototype
-      ? captureOrdinaryMedia?.(link, group.head)
+    capturedLinkPrototype && Object.getPrototypeOf(link) === capturedLinkPrototype
+      ? captureOwnedMedia?.(link, group.head)
       : undefined;
   const sheet = owned ? owned.sheet : link.sheet;
   const asset = group.styles[state.index]!;
@@ -1085,10 +1097,7 @@ function prepareMediaUpdate(
       `Stylesheet ${style} is not ready in its target head`,
     );
 
-  const setter =
-    capturedLinkMediaSetter && Object.getPrototypeOf(link) === capturedLinkPrototype
-      ? capturedLinkMediaSetter
-      : undefined;
+  const setter = owned ? capturedLinkMediaSetter : undefined;
 
   if (requireNativeSetter && !setter)
     throw new RenderFault(
@@ -1096,31 +1105,38 @@ function prepareMediaUpdate(
       "A captured browser-native stylesheet setter is unavailable for this target",
     );
 
-  if (group.linkStates.get(style)?.enabled === enabled) return;
+  if (state.enabled === enabled) return;
 
   const media = enabled ? (asset.link?.media ?? "all") : "not all";
 
-  if (ordinary && typeof media !== "string")
-    throw new RenderFault("style-media", "Authored stylesheet media must be a DOMString");
+  if (typeof media !== "string") {
+    if (ordinary)
+      throw new RenderFault("style-media", "Authored stylesheet media must be a DOMString");
 
-  if (requireNativeSetter && typeof media !== "string")
     throw new RenderFault("style-revision-native", "Stylesheet media must be a captured DOMString");
+  }
 
   return {
+    state,
     group,
     style,
     enabled,
     media,
     target: {
       link,
-      ...(setter ? { setter } : {}),
+      setter,
+      prepared: !ordinary && setter ? owned?.prepare(media, state.ordinarySheet) : undefined,
       ...(ordinary ? { ordinary: owned ?? captureFallbackMedia(link, group.head, sheet) } : {}),
     },
   };
 }
 
 function applyMediaUpdate(update: PreparedMediaUpdate): void {
-  if (update.target.setter)
+  const prepared = update.target.prepared;
+
+  if (prepared?.listWrite)
+    applyCapturedSetter(prepared.listWrite.setter, prepared.listWrite.receiver, [update.media]);
+  else if (update.target.setter)
     applyCapturedSetter(update.target.setter, update.target.link, [update.media]);
   else {
     const sheet = update.target.link.sheet;
@@ -1129,7 +1145,9 @@ function applyMediaUpdate(update: PreparedMediaUpdate): void {
     else update.target.link.media = update.media;
   }
 
-  update.group.linkStates.get(update.style)!.enabled = update.enabled;
+  update.state.enabled = update.enabled;
+
+  if (!prepared?.listWrite) update.state.ordinarySheet = null;
 }
 
 function applySelectionMedia(updates: readonly PreparedMediaUpdate[]): void {
@@ -1147,7 +1165,7 @@ function applySelectionMedia(updates: readonly PreparedMediaUpdate[]): void {
       const update = updates[--attempted]!;
 
       // Until the batch succeeds, only a completed nested crossing can publish this state.
-      if (update.group.linkStates.get(update.style)!.enabled === update.enabled) continue;
+      if (update.state.enabled === update.enabled) continue;
 
       try {
         update.target.ordinary!.restore();
@@ -1163,7 +1181,8 @@ function applySelectionMedia(updates: readonly PreparedMediaUpdate[]): void {
   }
 
   for (const update of updates) {
-    update.group.linkStates.get(update.style)!.enabled = update.enabled;
+    update.state.enabled = update.enabled;
+    update.state.ordinarySheet = update.target.ordinary!.sheet;
   }
 }
 
@@ -1172,7 +1191,7 @@ function setLinkEnabled(group: PhysicalStyleGroup, style: StyleId, enabled: bool
 
   if (!state) throw new RenderFault("style-vector", `Style ${style} is absent from its group`);
 
-  if (group.linkStates.get(style)?.enabled === enabled) return;
+  if (state.enabled === enabled) return;
 
   const update = prepareMediaUpdate(group, style, enabled, false, true);
 
@@ -1685,11 +1704,29 @@ function projectRefChange(
   return updates;
 }
 
+function sameStyleRefs(
+  left: ReadonlyMap<StyleId, number>,
+  right: ReadonlyMap<StyleId, number>,
+): boolean {
+  if (left.size !== right.size) return false;
+
+  for (const [id, count] of left) {
+    if (right.get(id) !== count) return false;
+  }
+
+  return true;
+}
+
 function prepareRevisionCommitPlan(
   attempt: RevisionAttempt,
   requireNativeSetter: boolean,
 ): RevisionCommitPlan {
   const { state, head } = attempt;
+  const selected = () => [...state.selections.values()].filter(({ group }) => group.head === head);
+  const retained = () =>
+    [...state.leases].filter((lease) => lease.role !== "revision" && lease.group.head === head);
+  const selections = selected();
+  const leases = retained();
   const coveredVectors = new Set(attempt.staged.keys());
   const currentVectors = new Set<string>();
 
@@ -1709,9 +1746,7 @@ function prepareRevisionCommitPlan(
   const touched = new Set<PhysicalStyleGroup>();
   const retiredGroups = new Set<PhysicalStyleGroup>();
 
-  for (const selection of state.selections.values()) {
-    if (selection.group.head !== head) continue;
-
+  for (const selection of selections) {
     const replacement = attempt.staged.get(styleVectorKey(selection.group));
 
     if (!replacement)
@@ -1746,9 +1781,7 @@ function prepareRevisionCommitPlan(
     retiredGroups.add(selection.group);
   }
 
-  for (const lease of state.leases) {
-    if (lease.role === "revision" || lease.group.head !== head) continue;
-
+  for (const lease of leases) {
     const replacement = attempt.staged.get(styleVectorKey(lease.group));
 
     if (!replacement)
@@ -1782,6 +1815,7 @@ function prepareRevisionCommitPlan(
     touched.add(shift.old.group);
   }
 
+  const initialRefs = new Map([...touched].map((group) => [group, new Map(group.activeRefs)]));
   const mediaUpdates: PreparedMediaUpdate[] = [];
 
   for (const group of touched) {
@@ -1823,6 +1857,28 @@ function prepareRevisionCommitPlan(
 
       if (update) mediaUpdates.push(update);
     }
+  }
+
+  // A media getter can change ordinary ownership without replacing the revision token.
+  const liveSelections = selected();
+  const liveLeases = retained();
+
+  if (
+    liveSelections.length !== selections.length ||
+    liveSelections.some((selection, index) => selection !== selections[index]) ||
+    liveLeases.length !== leases.length ||
+    liveLeases.some((lease, index) => lease !== leases[index]) ||
+    shiftedSelections.some(({ old, next }) => !sameStyleRefs(old.refs, next.refs)) ||
+    shiftedLeases.some(({ lease, old }) => lease.released || lease.group !== old)
+  )
+    throw new RenderFault(
+      "style-revision-stale",
+      "Stylesheet ownership changed during preparation",
+    );
+
+  for (const [group, refs] of initialRefs) {
+    if (!sameStyleRefs(group.activeRefs, refs))
+      throw new RenderFault("style-revision-stale", "The shared stylesheet counts changed");
   }
 
   return {
@@ -1984,6 +2040,9 @@ function makeRevisionHandle(attempt: RevisionAttempt): PreparedStyleRevision {
     }
 
     let plan: RevisionCommitPlan;
+    const token = {};
+
+    preparedToken = token;
 
     try {
       for (const group of attempt.staged.values()) {
@@ -1998,13 +2057,26 @@ function makeRevisionHandle(attempt: RevisionAttempt): PreparedStyleRevision {
       }
 
       plan = prepareRevisionCommitPlan(attempt, requireNativeSetter);
+
+      // An authored media getter can release the attempt or detach an earlier target.
+      if (
+        !isCurrentHead(attempt.head) ||
+        attempt.signal?.aborted ||
+        preparedToken !== token ||
+        !attempt.active ||
+        attempt.published ||
+        attempt.id !== attempt.state.revisionAttemptId ||
+        attempt.baseVersion !== attempt.state.version
+      )
+        throw new RenderFault(
+          "style-revision-stale",
+          "The stylesheet revision changed during preparation",
+        );
+
+      for (const update of plan.mediaUpdates) update.target.prepared?.validate();
     } catch (fault) {
       return { ready: false, fault };
     }
-
-    const token = {};
-
-    preparedToken = token;
 
     const commit = (): void => {
       if (preparedToken !== token || !attempt.active || attempt.published) return;
