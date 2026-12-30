@@ -153,6 +153,31 @@ async function compileAssertionFixtures(
   const sourceRoot = join(workspaceRoot, "assertion-ts");
   const outputRoot = join(workspaceRoot, "assertion-js");
   const sources = new Map<string, string>([
+    ...[
+      ["owner-release", 'typeof release !== "function"', ""],
+      ["owner-release-binding", 'typeof other !== "function"', ""],
+      ["owner-release-extra", 'typeof release !== "function"', 'throw new TypeError("extra");'],
+      ["owner-release-effect", 'typeof observed !== "function"', ""],
+      ["owner-release-else", 'typeof release !== "function"', ""],
+      ["owner-release-other-class", 'typeof release !== "function"', ""],
+    ].map(([name, condition, extra]): [string, string] => [
+      name!,
+      `declare const __HESPERIA_DEV__: boolean | undefined;
+declare function observe(): { release: unknown };
+declare const other: unknown;
+declare const observed: unknown;
+export class ${name === "owner-release-other-class" ? "Other" : "Owner"} {
+  onRelease(release: unknown): void {
+    if (${condition}) {
+      if (typeof __HESPERIA_DEV__ !== "undefined" && __HESPERIA_DEV__) {
+        throw new TypeError("HES-DEV-OWNER-RELEASE: onRelease() expects release to be a function");
+        ${extra}
+      }
+    }${name === "owner-release-else" ? " else { observe(); }" : ""}
+  }
+}
+`,
+    ]),
     ["no-guard", `export const retained = "plain 😀";\n`],
     [
       "accepted",
@@ -1507,6 +1532,64 @@ test("assertion specialization preserves admitted behavior and rejects unsafe em
         productionMapUrl: pathToFileURL(production.mapPath).href,
       };
     };
+
+    const ownerInput = (name: string) => {
+      const fixture = fixtures.get(name);
+
+      if (!fixture || typeof fixture.map === "string" || fixture.map.sources.length !== 1) {
+        throw new Error(`Expected a single-source ${name} fixture`);
+      }
+
+      return inputFor(fixture, {
+        ...fixture.map,
+        sources: [
+          pathToFileURL(join(workspaceRoot, "packages/hesperia/src/runtime/owner.ts")).href,
+        ],
+      });
+    };
+    const ownerRelease = specializeAssertions(ownerInput("owner-release"));
+
+    expect(ownerRelease.development.code).toContain('typeof release !== "function"');
+    expect(ownerRelease.development.code).toContain("HES-DEV-OWNER-RELEASE");
+    expect(ownerRelease.production.code).not.toContain('typeof release !== "function"');
+    expect(ownerRelease.production.code).not.toContain("HES-DEV-OWNER-RELEASE");
+
+    const ownerFixture = fixtures.get("owner-release")!;
+    const ownerDevelopmentPath = outputPaths(ownerFixture, "development").javascriptPath;
+
+    await mkdir(dirname(ownerDevelopmentPath), { recursive: true });
+    await writeFile(ownerDevelopmentPath, ownerRelease.development.code);
+    const ownerDevelopment = (await import(pathToFileURL(ownerDevelopmentPath).href)) as {
+      Owner: new () => { onRelease(release: unknown): void };
+    };
+    const releaseOwner = new ownerDevelopment.Owner();
+
+    expect(() => releaseOwner.onRelease(() => {})).not.toThrow();
+    expect(() => releaseOwner.onRelease(0)).toThrow(
+      new TypeError("HES-DEV-OWNER-RELEASE: onRelease() expects release to be a function"),
+    );
+
+    for (const name of ["owner-release-binding", "owner-release-extra"]) {
+      const result = specializeAssertions(ownerInput(name));
+
+      expect(result.production.code).not.toContain("HES-DEV-OWNER-RELEASE");
+      expect(result.production.code).toContain(
+        name === "owner-release-binding"
+          ? 'typeof other !== "function"'
+          : 'typeof release !== "function"',
+      );
+    }
+
+    for (const [name, retained] of [
+      ["owner-release-effect", 'typeof observed !== "function"'],
+      ["owner-release-else", "observe()"],
+      ["owner-release-other-class", 'typeof release !== "function"'],
+    ] as const) {
+      const result = specializeAssertions(ownerInput(name));
+
+      expect(result.production.code).toContain(retained);
+      expect(result.production.code).not.toContain("HES-DEV-OWNER-RELEASE");
+    }
 
     if (typeof accepted.map === "string" || !accepted.map.sourcesContent) {
       throw new Error("Expected the TypeScript CLI map with inline source content");

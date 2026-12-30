@@ -1529,8 +1529,8 @@ export class Owner<Context extends RuntimeServices = RuntimeContext> {
   onRelease(release: () => void): void {
     this.assertActive();
 
-    if (typeof __HESPERIA_DEV__ !== "undefined" && __HESPERIA_DEV__) {
-      if (typeof release !== "function") {
+    if (typeof release !== "function") {
+      if (typeof __HESPERIA_DEV__ !== "undefined" && __HESPERIA_DEV__) {
         throw new TypeError("HES-DEV-OWNER-RELEASE: onRelease() expects release to be a function");
       }
     }
