@@ -1,6 +1,7 @@
 import type { Cache, InMemoryCache, OperationVariables } from "@apollo/client";
 import type { DocumentNode } from "graphql";
 import type { GraphQLResponseCapture } from "./response.ts";
+import { queryWrite } from "./confirmed-fields.ts";
 
 interface Refresh {
   readonly representation: object;
@@ -27,8 +28,9 @@ export function trackRefresh(cache: InMemoryCache, request: Refresh): () => void
   };
 }
 
-function sameVariables(input: OperationVariables, variables: OperationVariables): boolean {
+export function sameVariables(input: unknown, variables: OperationVariables): boolean {
   if (input === variables) return true;
+  if (input === null || typeof input !== "object") return false;
 
   const keys = Object.keys(input);
 
@@ -82,6 +84,7 @@ export function matchRefresh(cache: InMemoryCache, write: QueryWrite) {
     representation: request.representation,
     input: request.input,
     execution: request.execution,
+    fields: queryWrite(cache, request.document, request.input, response?.data),
     current() {
       const state = request.capture.getLinkState();
 

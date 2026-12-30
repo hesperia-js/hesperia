@@ -85,6 +85,18 @@ type FixtureProcess = {
   readonly stderr: Promise<string>;
 };
 
+type PairedOptimismReceipt = {
+  readonly firstCallbackAgrees: boolean;
+  readonly siblingRetired: boolean;
+  readonly lateResultIgnored: boolean;
+};
+
+type CheckedOverlapReceipt = {
+  readonly serverRevision: number;
+  readonly latestRevision: number;
+  readonly independentlyChecked: boolean;
+};
+
 type DocumentAssertionReceipt = {
   readonly condition: string;
   readonly factoryIdentity: boolean;
@@ -941,16 +953,19 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
         };
       };
       readonly synchronousOptimism: {
-        readonly paired: {
-          readonly firstCallbackAgrees: boolean;
-          readonly siblingRetired: boolean;
-          readonly lateResultIgnored: boolean;
-        };
+        readonly paired: PairedOptimismReceipt;
         readonly reentrant: {
           readonly serverRevision: number;
           readonly latestRevision: number;
           readonly synchronous: boolean;
         };
+        readonly checkedSuccessFirst: PairedOptimismReceipt;
+        readonly checkedRejectionFirst: PairedOptimismReceipt;
+        readonly checkedRetirement: PairedOptimismReceipt;
+        readonly checkedOverlapResolveFirst: CheckedOverlapReceipt;
+        readonly checkedOverlapRejectFirst: CheckedOverlapReceipt;
+        readonly checkedOverlapLateReject: CheckedOverlapReceipt;
+        readonly checkedOverlapLateResolve: CheckedOverlapReceipt;
       };
       readonly nativeCacheRawContract: {
         readonly rawEnvelope: boolean;
@@ -1100,9 +1115,19 @@ test("an installed GraphQL archive executes its public Apollo adapter against th
       nativeDocumentErrorName: "Invariant Violation",
       nativeLinkCalls: 0,
     });
+    const paired = { firstCallbackAgrees: true, siblingRetired: true, lateResultIgnored: true };
+    const overlap = { serverRevision: 2, latestRevision: 102, independentlyChecked: true };
+
     expect(receipt.synchronousOptimism).toEqual({
-      paired: { firstCallbackAgrees: true, siblingRetired: true, lateResultIgnored: true },
+      paired,
       reentrant: { serverRevision: 2, latestRevision: 102, synchronous: true },
+      checkedSuccessFirst: paired,
+      checkedRejectionFirst: paired,
+      checkedRetirement: paired,
+      checkedOverlapResolveFirst: overlap,
+      checkedOverlapRejectFirst: overlap,
+      checkedOverlapLateReject: overlap,
+      checkedOverlapLateResolve: overlap,
     });
     expect(receipt.nativeCacheRawContract.rawEnvelope).toBe(true);
     expect(receipt.nativeCacheRawContract.rawUnchangedBeforeMount).toBe(true);

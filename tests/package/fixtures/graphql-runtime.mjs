@@ -181,6 +181,7 @@ Object.assign(entrypoints, {
   "hesperia/runtime": await resolveInstalledPackage("hesperia", "hesperia/runtime"),
   "hesperia/aeolia": await resolveInstalledPackage("hesperia", "hesperia/aeolia"),
   aeolia: await resolveInstalledPackage("aeolia"),
+  "aeolia/contract": await resolveInstalledPackage("aeolia", "aeolia/contract"),
   graphql: await resolveInstalledPackage("graphql"),
   rxjs: await resolveInstalledPackage("rxjs"),
 });
@@ -204,6 +205,7 @@ assert.equal(
 assert.equal(installedEntry("@hesperia/graphql").version, expectedVersions["@hesperia/graphql"]);
 assert.equal(installedEntry("hesperia/runtime").root, installedEntry("hesperia").root);
 assert.equal(installedEntry("hesperia/aeolia").root, installedEntry("hesperia").root);
+assert.equal(installedEntry("aeolia/contract").root, installedEntry("aeolia").root);
 
 const [
   graphqlRoot,
@@ -214,6 +216,7 @@ const [
   apolloErrors,
   graphqlLanguage,
   aeolia,
+  aeoliaContract,
   apollo,
   hesperia,
   hesperiaRuntime,
@@ -231,6 +234,7 @@ const [
   import("@apollo/client/errors"),
   import("graphql"),
   import("aeolia"),
+  import("aeolia/contract"),
   import("@apollo/client"),
   import("hesperia"),
   import("hesperia/runtime"),
@@ -416,7 +420,8 @@ const { parse } = graphqlLanguage;
 const { affects, computed, createGraph, createQuery, defineContract, subscribe } = aeolia;
 const { ApolloClient, InMemoryCache } = apollo;
 const { createDataApplication } = hesperia;
-const { mount, defineComponent, bindImported, registerNativeQueryProfile, text } = hesperiaRuntime;
+const { mount, defineComponent, component, bindImported, registerNativeQueryProfile, text } =
+  hesperiaRuntime;
 const { withAeolia } = hesperiaAeolia;
 const { Window } = happyDom;
 const { createClient } = graphqlWs;
@@ -1483,8 +1488,12 @@ async function checkInstalledSynchronousOptimism() {
     );
 
   /** @param {boolean} edit */
-  async function run(edit) {
-    const session = edit ? "installed-sync-edit" : "installed-sync-pair";
+  async function run(edit, checkOrder = 0) {
+    const session = checkOrder
+      ? "installed-sync-checked-" + checkOrder
+      : edit
+        ? "installed-sync-edit"
+        : "installed-sync-pair";
     const variables = { gateId: "installed-sync-refresh" };
     const cache = new graphqlRoot.GraphQLNativeOptimismCache();
     /** @type {Array<{ name: string | undefined, data: unknown }>} */
@@ -1543,6 +1552,20 @@ async function checkInstalledSynchronousOptimism() {
       nativeCache: { cache, ...(edit ? { fetchPolicy: "network-only" } : {}) },
     });
     const actualClient = new ApolloClient({ cache, link, queryDeduplication: false });
+    let peerRequests = 0;
+    const peerClient = checkOrder
+      ? createGraphQLClient({
+          link: ApolloLink.from([
+            new ApolloLink((operation, forward) => {
+              peerRequests++;
+              if (!forward) throw new Error("Missing checked peer HTTP link");
+              return forward(operation);
+            }),
+            link,
+          ]),
+          nativeCache: { cache, fetchPolicy: "cache-first" },
+        })
+      : client;
     const select = () => variables;
     /** @param {{ data: ColorData }} current @param {{ id: string }} input */
     const predict = (current, input) => ({
@@ -1561,10 +1584,129 @@ async function checkInstalledSynchronousOptimism() {
       if (!current?.data) throw new Error("Missing committed installed Query");
       return predict(/** @type {{ data: ColorData }} */ (current), input);
     };
+    const validationGates = [Promise.withResolvers(), Promise.withResolvers()];
+    const validationStarted = [Promise.withResolvers(), Promise.withResolvers()];
+    const validationIssues = [{ message: "Installed checked consumer denied the result" }];
+    const validationCalls = [0, 0];
+    const refreshedStarted = [Promise.withResolvers(), Promise.withResolvers()];
+    const newerGates = [Promise.withResolvers(), Promise.withResolvers()];
+    const newerStarted = [Promise.withResolvers(), Promise.withResolvers()];
+    const newerCalls = [0, 0];
+    /** @type {Array<Promise<unknown>>} */
+    const olderResults = [];
+    /** @type {Array<Promise<{ value: import("@hesperia/graphql").GraphQLResult<ColorData> }> | undefined>} */
+    const refreshedResults = [undefined, undefined];
+    /** @param {number} index @param {import("@hesperia/graphql").GraphQLResult<ColorData>} value */
+    const validateOverlapping = (index, value) => {
+      const item = value.data?.state;
+
+      if (item?.shade !== "red" || ![-1, 2, 102].includes(item.revision)) return { value };
+
+      if (item.revision === 102) {
+        assert.equal(++newerCalls[index], 1);
+        newerStarted[index].resolve();
+        return newerGates[index].promise.then(() => ({ value }));
+      }
+
+      if (item.revision === -1) {
+        assert.equal(++validationCalls[index], 1);
+        validationStarted[index].resolve();
+      } else refreshedStarted[index].resolve();
+
+      const original = validationGates[index].promise.then(() => {
+        if ((checkOrder - 4) % 2 === 0 ? index === 1 : index === 0)
+          throw new Error("Late superseded validation");
+
+        return { value };
+      });
+
+      if (item.revision === 2) {
+        assert.equal(refreshedResults[index], undefined);
+        refreshedResults[index] = original;
+      }
+
+      olderResults.push(original);
+      void original.catch(() => undefined);
+      return original;
+    };
+    /** @type {Array<Promise<unknown> | undefined>} */
+    const validationResults = [];
+    let secondRenders = 0;
+    let checkedWatchDeliveries = 0;
+    /** @type {number | undefined} */
+    let readingView;
+    /** @template T @param {number} index @param {() => T} read @returns {T} */
+    const readView = (index, read) => {
+      const previous = readingView;
+
+      readingView = index;
+
+      try {
+        return read();
+      } finally {
+        readingView = previous;
+      }
+    };
+    /** @template T @param {Promise<T>} promise @param {string} description */
+    const bounded = async (promise, description) => {
+      /** @type {ReturnType<typeof setTimeout> | undefined} */
+      let timeout;
+
+      try {
+        return await Promise.race([
+          promise,
+          new Promise((_, reject) => {
+            timeout = setTimeout(
+              () => reject(new Error("Timed out waiting for " + description)),
+              8_000,
+            );
+          }),
+        ]);
+      } finally {
+        clearTimeout(timeout);
+      }
+    };
+    /** @param {number} index @param {import("@hesperia/graphql").GraphQLResult<ColorData>} envelope */
+    const validateChecked = (index, envelope) => {
+      if (checkOrder >= 4) return validateOverlapping(index, envelope);
+
+      if (envelope.data?.state.shade !== "red" || envelope.data.state.revision !== -1)
+        return { value: envelope };
+
+      if (++validationCalls[index] !== 1)
+        throw new Error("Repeated validation for checked caller " + index);
+
+      validationStarted[index].resolve();
+      const result = validationGates[index].promise.then(() =>
+        index === 0 ? { value: envelope } : { issues: validationIssues },
+      );
+
+      validationResults[index] = result;
+      return result;
+    };
     const state = client.query({
       name: "installed-sync-color.state",
       document: query,
       key: () => "installed-sync-color",
+      ...(checkOrder
+        ? {
+            validation: {
+              output: {
+                "~standard": {
+                  version: /** @type {const} */ (1),
+                  vendor: "installed-independent-color",
+                  /** @param {unknown} value */
+                  validate(value) {
+                    const envelope =
+                      /** @type {import("@hesperia/graphql").GraphQLResult<ColorData>} */ (value);
+
+                    return validateChecked(0, envelope);
+                  },
+                },
+              },
+            },
+          }
+        : {}),
     });
     const source = client.mutation({
       name: "installed-sync-color.write",
@@ -1576,7 +1718,7 @@ async function checkInstalledSynchronousOptimism() {
     /** @type {object | undefined} */
     let selectedWatch;
     let atConfirmation;
-    /** @type {{ view?: ReturnType<typeof imported.state> }} */
+    /** @type {{ view?: ReturnType<typeof imported.state>, second?: ReturnType<typeof imported.state>, secondOwner?: import("hesperia/runtime").Owner, originalPeer?: ReturnType<typeof imported.state>, originalPeerOwner?: import("hesperia/runtime").Owner }} */
     const binding = {};
     const display = () => cache.readQuery({ query, variables, optimistic: true })?.state;
     /** @type {Array<{ source: string, boundary: string, revisions: Array<number | undefined> }>} */
@@ -1585,20 +1727,65 @@ async function checkInstalledSynchronousOptimism() {
     const mountedSamples = [];
     let observeRefresh = false;
     let editBoundary = "before";
-    /** @type {Array<{ source: string, cache: unknown, raw: unknown, mounted: unknown }>} */
+    /** @type {Array<{ source: string, cache: ColorState | undefined, raw: ColorState | undefined, secondRaw: ColorState | undefined, statuses: Array<string | undefined>, values: Array<unknown> }>} */
+    const editDeliveries = [];
+    /** @type {Array<{ source: string, cache: unknown, raw: unknown, mounted: unknown, second: unknown, status: unknown, secondStatus: unknown }>} */
     const outward = [];
     /** @type {Array<{ phase: string, payload: unknown, current: Array<number | undefined> }>} */
     const watchNotifications = [];
     let armed = false;
     /** @param {string} source */
     const observeDelivery = (source) => {
-      if (armed)
+      if (checkOrder >= 4 && editBoundary === "editing") {
+        editDeliveries.push({
+          source,
+          cache: structuredClone(display()),
+          raw: structuredClone(readRaw()?.data?.state),
+          secondRaw: structuredClone(binding.second?.source?.value.get()?.data?.state),
+          statuses: [
+            readView(0, () => binding.view?.status()),
+            readView(1, () => binding.second?.status()),
+          ],
+          values: [
+            readView(0, () => binding.view?.value()),
+            readView(1, () => binding.second?.value()),
+          ],
+        });
+      }
+
+      if (armed) {
+        if (checkOrder) {
+          assert.deepEqual(readRaw()?.data?.state, display());
+          assert.deepEqual(binding.second?.source?.value.get()?.data?.state, display());
+
+          assert.equal(
+            readView(0, () => binding.view?.value()),
+            undefined,
+          );
+          assert.equal(
+            readView(0, () => binding.view?.status()),
+            "validating",
+          );
+          assert.equal(
+            readView(1, () => binding.second?.value()),
+            undefined,
+          );
+          assert.equal(
+            readView(1, () => binding.second?.status()),
+            "validating",
+          );
+        }
+
         outward.push({
           source,
           cache: structuredClone(display()),
           raw: structuredClone(readRaw()?.data?.state),
-          mounted: structuredClone(binding.view?.value()?.data?.state),
+          mounted: structuredClone(readView(0, () => binding.view?.value()?.data?.state)),
+          second: structuredClone(readView(1, () => binding.second?.value()?.data?.state)),
+          status: readView(0, () => binding.view?.status()),
+          secondStatus: readView(1, () => binding.second?.status()),
         });
+      }
     };
     /** @param {string} source */
     const sample = (source) => {
@@ -1649,16 +1836,53 @@ async function checkInstalledSynchronousOptimism() {
     });
     const graph = graphqlRoot.createGraphQLNativeOptimismGraph({ contract });
     const imported = withAeolia(graph, contract);
+    const secondContract = checkOrder
+      ? defineContract({
+          namespace: "installed-sync-color-second",
+          operations: {
+            state: peerClient.query({
+              name: "installed-sync-color.second-state",
+              document: query,
+              key: () => "installed-sync-color",
+              validation: {
+                output: {
+                  "~standard": {
+                    version: /** @type {const} */ (1),
+                    vendor: "installed-independent-color-second",
+                    /** @param {unknown} input */
+                    validate(input) {
+                      return validateChecked(
+                        1,
+                        /** @type {import("@hesperia/graphql").GraphQLResult<ColorData>} */ (input),
+                      );
+                    },
+                  },
+                },
+              },
+            }),
+          },
+        })
+      : contract;
+    const secondGraph = checkOrder
+      ? graphqlRoot.createGraphQLNativeOptimismGraph({ contract: secondContract })
+      : graph;
+    const secondImported = checkOrder ? withAeolia(secondGraph, secondContract) : imported;
     const window = new Window({ url: "https://installed-sync-color.test/" });
     /** @type {import("hesperia/runtime").Owner | undefined} */
     let owner;
     /** @type {import("hesperia/runtime").MountedApplication | undefined} */
     let application;
+    /** @type {import("hesperia/runtime").MountedApplication | undefined} */
+    let secondApplication;
+    /** @type {import("hesperia/runtime").MountedApplication | undefined} */
+    let originalPeerApplication;
     let watching;
     /** @type {(() => void) | undefined} */
     let stopRaw;
     /** @type {(() => void) | undefined} */
     let stopBound;
+    /** @type {(() => void) | undefined} */
+    let stopSecondBound;
     /** @type {(() => void) | undefined} */
     let stopCache;
     /** @type {(() => void) | undefined} */
@@ -1678,7 +1902,7 @@ async function checkInstalledSynchronousOptimism() {
       for (const [key, value] of Object.entries({ gate: id, phase, count: String(count), session }))
         url.searchParams.set(key, value);
 
-      const response = await fetch(url);
+      const response = await fetch(url, { signal: AbortSignal.timeout(8_000) });
 
       assert.equal(response.status, 200);
       return response.json();
@@ -1689,7 +1913,7 @@ async function checkInstalledSynchronousOptimism() {
 
       url.searchParams.set("gate", id);
       url.searchParams.set("session", session);
-      const response = await fetch(url, { method: "POST" });
+      const response = await fetch(url, { method: "POST", signal: AbortSignal.timeout(8_000) });
 
       if (!cleanup) assert.equal(response.status, 200);
     };
@@ -1701,10 +1925,29 @@ async function checkInstalledSynchronousOptimism() {
 
         binding.view = api.state(variables);
         return text(consumer, () => {
-          const value = binding.view?.value()?.data?.state;
+          const value = readView(0, () => binding.view?.value()?.data?.state);
 
           return value ? value.shade + "/" + value.revision : "pending";
         });
+      });
+
+      const Second = defineComponent((consumer) => {
+        binding.secondOwner = consumer;
+        const api = /** @type {typeof imported} */ (bindImported(consumer, secondImported));
+
+        binding.second = api.state(variables);
+        return text(consumer, () => {
+          if (checkOrder === 3) secondRenders++;
+          return readView(1, () => binding.second?.value()?.data?.state.shade) ?? "pending";
+        });
+      });
+
+      const OriginalPeer = defineComponent((consumer) => {
+        binding.originalPeerOwner = consumer;
+        const api = /** @type {typeof imported} */ (bindImported(consumer, secondImported));
+
+        binding.originalPeer = api.state(variables);
+        return text(consumer, () => "");
       });
 
       application = mount(
@@ -1721,13 +1964,61 @@ async function checkInstalledSynchronousOptimism() {
       await waitGate(variables.gateId, "started");
       await release(variables.gateId);
       const seed = (await view.ready)?.data;
+
+      if (!seed) throw new Error("Missing installed seed");
+      assert.equal(seed.state.shade, "red");
+      cache.writeQuery({ query, variables, data: seed });
+
+      if (checkOrder) {
+        if (checkOrder === 3) {
+          const originalPeerRoot = window.document.createElement("div");
+
+          window.document.body.appendChild(originalPeerRoot);
+          originalPeerApplication = mount(
+            /** @type {Element} */ (/** @type {unknown} */ (originalPeerRoot)),
+            OriginalPeer,
+            {},
+            {
+              dataBinding: {
+                application: createDataApplication(),
+                security: () => ({ kind: "none" }),
+              },
+            },
+          );
+          if (!binding.originalPeer) throw new Error("Missing original peer provider");
+          assert.deepEqual((await binding.originalPeer.ready)?.data, seed);
+        }
+
+        const secondRoot = window.document.createElement("div");
+
+        window.document.body.appendChild(secondRoot);
+        secondApplication = mount(
+          /** @type {Element} */ (/** @type {unknown} */ (secondRoot)),
+          Second,
+          {},
+          {
+            dataBinding: {
+              application: createDataApplication(),
+              security: () => ({ kind: "none" }),
+            },
+          },
+        );
+        if (!binding.second) throw new Error("Missing second installed checked consumer");
+        assert.deepEqual((await binding.second.ready)?.data, seed);
+
+        if (!binding.second.source || binding.second.source === view.source)
+          throw new Error("The checked peer did not acquire its own raw Store");
+
+        assert.equal(peerRequests, 0, "The checked peer must read the seeded cache");
+      }
+
       const raw = view.source;
 
       if (!raw) throw new Error("Missing mounted installed Query source");
       if (!seed) throw new Error("Missing installed seed");
-      const committed = () => {
+      const committed = (source = raw) => {
         let value;
-        const stop = aeolia.observeQueryCommits(raw, (snapshot) => {
+        const stop = aeolia.observeQueryCommits(source, (snapshot) => {
           if (snapshot.hasValue) value = snapshot.value.data?.state;
         });
 
@@ -1735,8 +2026,47 @@ async function checkInstalledSynchronousOptimism() {
         return value;
       };
 
-      assert.equal(seed.state.shade, "red");
-      cache.writeQuery({ query, variables, data: seed });
+      // Exercise the packed contract against the actual mounted Store before
+      // any writer starts. Each edit consumes a different publication witness.
+      if (!edit && !checkOrder) {
+        const { prepareQueryPrediction, predictionEditReceipt } = aeoliaContract;
+        const layer = prepareQueryPrediction(raw, "7", (base, facts) => {
+          if (!base?.data) throw new Error("Missing the installed projection base");
+
+          return {
+            ...base,
+            data: { ...base.data, state: { ...base.data.state, revision: Number(facts) } },
+          };
+        });
+        const opened = predictionEditReceipt();
+
+        assert.equal(layer.install(opened), "installed");
+        assert.equal(opened.installed, true);
+        assert.equal(raw.value.get()?.data?.state.revision, 7);
+        assert.deepEqual(committed(), seed.state);
+        assert.deepEqual((await bounded(raw.ready, "installed committed seed"))?.data, seed);
+        const replaced = predictionEditReceipt();
+
+        assert.equal(layer.replace(0n, "8", replaced), "installed");
+        assert.equal(replaced.installed, true);
+        const stale = predictionEditReceipt();
+
+        assert.equal(layer.remove(0n, stale), "refused");
+        assert.equal(stale.installed, false);
+        assert.equal(raw.value.get()?.data?.state.revision, 8);
+        const withdrawn = predictionEditReceipt();
+
+        assert.equal(layer.remove(1n, withdrawn), "removed");
+        assert.equal(withdrawn.installed, true);
+        assert.deepEqual(raw.value.get()?.data, seed);
+        const detached = predictionEditReceipt();
+
+        assert.equal(layer.remove(1n, detached), "unavailable");
+        assert.equal(detached.installed, false);
+        assert.deepEqual(committed(), seed.state);
+        assert.deepEqual(display(), seed.state);
+      }
+
       const enrollment = await graphqlRoot.enrollGraphQLNativeOptimismQuery(
         graph,
         owner,
@@ -1762,6 +2092,7 @@ async function checkInstalledSynchronousOptimism() {
       const watchingReady = Promise.withResolvers();
       const subscription = watching.subscribe({
         next(result) {
+          if (checkOrder === 3) checkedWatchDeliveries++;
           observeDelivery("watchNext");
 
           if (armed || (edit && observeRefresh))
@@ -1828,20 +2159,35 @@ async function checkInstalledSynchronousOptimism() {
       /** @type {Array<ColorState | undefined>} */
       const rawNotifications = [];
 
-      stopBound = subscribe(computed(view.value), (value) => {
-        observeDelivery("mounted");
+      stopBound = subscribe(
+        computed(() => readView(0, () => view.value())),
+        (value) => {
+          observeDelivery("mounted");
 
-        if (edit && observeRefresh)
-          mountedSamples.push({
-            boundary: !refreshReceived ? "awaiting" : editBoundary,
-            payload: structuredClone(value?.data?.state),
-            revisions: [
-              view.value()?.data?.state.revision,
-              readRaw()?.data?.state.revision,
-              display()?.revision,
-            ],
-          });
-      });
+          if (edit && observeRefresh)
+            mountedSamples.push({
+              boundary: !refreshReceived ? "awaiting" : editBoundary,
+              payload: structuredClone(value?.data?.state),
+              revisions: [
+                view.value()?.data?.state.revision,
+                readRaw()?.data?.state.revision,
+                display()?.revision,
+              ],
+            });
+        },
+      );
+
+      if (checkOrder >= 4 && binding.second) {
+        const second = binding.second;
+
+        stopSecondBound = subscribe(
+          computed(() => readView(1, () => second.value())),
+          () => {
+            if (editBoundary === "editing") observeDelivery("secondMounted");
+          },
+        );
+      }
+
       stopRaw = subscribe(raw.value, (envelope) => {
         observeDelivery("raw");
 
@@ -1858,6 +2204,7 @@ async function checkInstalledSynchronousOptimism() {
         if (envelope?.data?.state.revision !== 2) return;
         edited = true;
         sample("refresh");
+        if (checkOrder >= 4) return;
         editBoundary = "editing";
         const data = cache.readQuery({ query, variables, optimistic: false });
 
@@ -1873,7 +2220,7 @@ async function checkInstalledSynchronousOptimism() {
       });
       armed = true;
       await release(aId);
-      await confirming.promise;
+      await bounded(confirming.promise, "mutation confirmation");
       const expectedWrite = { __typename: "MutationState", id: seed.state.id, paint: "red" };
 
       assert.deepEqual(
@@ -1883,30 +2230,205 @@ async function checkInstalledSynchronousOptimism() {
       const remaining = { ...seed.state, shade: "red", revision: -1 };
 
       {
-        assert.deepEqual(atConfirmation, { cache: remaining, raw: remaining, mounted: remaining });
+        assert.deepEqual(atConfirmation, {
+          cache: remaining,
+          raw: remaining,
+          mounted: checkOrder ? undefined : remaining,
+        });
         assert.deepEqual(committed(), seed.state);
         assert.ok(outward.length > 0);
         assert.ok(outward.some((event) => event.source === "onQueryUpdated"));
 
         for (const event of outward)
           assert.deepEqual(
-            { cache: event.cache, raw: event.raw, mounted: event.mounted },
-            { cache: remaining, raw: remaining, mounted: remaining },
+            {
+              cache: event.cache,
+              raw: event.raw,
+              mounted: event.mounted,
+              second: event.second,
+              status: event.status,
+              secondStatus: event.secondStatus,
+            },
+            {
+              cache: remaining,
+              raw: remaining,
+              mounted: checkOrder ? undefined : remaining,
+              second: undefined,
+              status: checkOrder ? "validating" : "ready",
+              secondStatus: checkOrder ? "validating" : undefined,
+            },
           );
 
         armed = false;
+
+        if (checkOrder) {
+          const second = binding.second;
+
+          if (!second?.source) throw new Error("Missing second installed checked consumer");
+          const peerStore = second.source;
+
+          assert.deepEqual(committed(peerStore), seed.state);
+          assert.deepEqual((await bounded(second.ready, "peer committed readiness"))?.data, seed);
+          await bounded(
+            Promise.all(validationStarted.map((gate) => gate.promise)),
+            "both checked callers",
+          );
+          assert.deepEqual(validationCalls, [1, 1]);
+          /** @param {typeof view} target @param {string} expected */
+          const waitStatus = async (target, expected) => {
+            const reached = Promise.withResolvers();
+            const index = target === view ? 0 : 1;
+            const stop = subscribe(
+              computed(() => readView(index, () => target.status())),
+              (status) => {
+                if (status === expected) reached.resolve();
+              },
+            );
+
+            try {
+              await bounded(reached.promise, "checked caller status " + expected);
+            } finally {
+              stop();
+            }
+          };
+
+          if (checkOrder >= 4) {
+            if (!edit) throw new Error("Missing controlled refresh for overlapping validation");
+            assert.equal(view.status(), "validating");
+            assert.equal(second.status(), "validating");
+            assert.equal(view.value(), undefined);
+            assert.equal(second.value(), undefined);
+            assert.deepEqual(second.source?.value.get()?.data?.state, remaining);
+          } else if (checkOrder === 3) {
+            const retiringOwner = binding.secondOwner;
+
+            if (!retiringOwner) throw new Error("Missing second checked owner");
+            assert.equal(view.status(), "validating");
+            assert.equal(second.status(), "validating");
+            assert.equal(view.value(), undefined);
+            assert.equal(second.value(), undefined);
+            assert.deepEqual(display(), remaining);
+            assert.deepEqual(readRaw()?.data?.state, remaining);
+            const originalValidation = validationResults[1];
+
+            if (!originalValidation) throw new Error("Missing original second validation");
+            // The first peer acquisition hosts the physical Watch shared with the
+            // still-mounted checked caller. Its retirement must never expose the base.
+            const firstPeer = binding.originalPeerOwner;
+            const originalPeer = binding.originalPeer?.source;
+            const peerStore = second.source;
+
+            if (!firstPeer || !originalPeer || !peerStore)
+              throw new Error("Missing the first provider on the shared peer Query");
+
+            assert.notEqual(originalPeer, peerStore);
+            assert.equal(originalPeer.value, peerStore.value);
+            assert.deepEqual(peerStore.value.get()?.data?.state, remaining);
+            /** @type {Array<ColorState | undefined>} */
+            const peerDeliveries = [];
+            const preparedBeforeClose = aeoliaContract.prepareQueryPrediction(
+              originalPeer,
+              "reserved",
+              (base) => {
+                if (!base) throw new Error("Missing the peer provider base");
+                return base;
+              },
+            );
+            const stopPeer = subscribe(peerStore.value, (value) => {
+              peerDeliveries.push(value?.data?.state);
+            });
+
+            try {
+              const retiring = firstPeer.dispose();
+
+              assert.equal(firstPeer.signal.aborted, true);
+              assert.deepEqual(peerStore.value.get()?.data?.state, remaining);
+              await bounded(retiring, "first peer provider retirement");
+              const expired = aeoliaContract.predictionEditReceipt();
+
+              assert.equal(preparedBeforeClose.install(expired), "unavailable");
+              assert.equal(expired.installed, false);
+              assert.deepEqual(peerStore.value.get()?.data?.state, remaining);
+              assert.deepEqual(committed(peerStore), seed.state);
+              assert.equal(second.status(), "validating");
+              assert.equal(second.value(), undefined);
+              for (const delivered of peerDeliveries) assert.deepEqual(delivered, remaining);
+            } finally {
+              stopPeer();
+            }
+
+            const closing = retiringOwner.dispose(new Error("Retire the held checked owner"));
+
+            void closing.catch(() => undefined);
+            const rendersAtClose = secondRenders;
+
+            validationGates[0]?.resolve();
+            await waitStatus(view, "ready");
+            assert.deepEqual(view.value()?.data?.state, remaining);
+            assert.deepEqual(display(), remaining);
+            assert.deepEqual(readRaw()?.data?.state, remaining);
+            const rawAtRelease = rawNotifications.length;
+            const watchAtRelease = checkedWatchDeliveries;
+
+            validationGates[1]?.resolve();
+            assert.deepEqual(await bounded(originalValidation, "retired original validation"), {
+              issues: validationIssues,
+            });
+            await new Promise((resolve) => setImmediate(resolve));
+            await bounded(closing, "retired checked owner cleanup");
+            assert.equal(secondRenders, rendersAtClose);
+            assert.equal(rawNotifications.length, rawAtRelease);
+            assert.equal(checkedWatchDeliveries, watchAtRelease);
+            assert.deepEqual(view.value()?.data?.state, remaining);
+            assert.deepEqual(display(), remaining);
+            assert.deepEqual(readRaw()?.data?.state, remaining);
+            assert.deepEqual(validationCalls, [1, 1]);
+          } else if (checkOrder === 1) {
+            validationGates[0]?.resolve();
+            await waitStatus(view, "ready");
+            assert.equal(second.status(), "validating");
+            validationGates[1]?.resolve();
+          } else {
+            validationGates[1]?.resolve();
+            await waitStatus(second, "failed");
+            assert.equal(view.status(), "validating");
+            validationGates[0]?.resolve();
+          }
+
+          if (checkOrder < 3) {
+            await waitStatus(view, "ready");
+            await waitStatus(second, "failed");
+            assert.deepEqual(view.value()?.data?.state, remaining);
+            assert.equal(second.value(), undefined);
+            const secondError = second.error();
+
+            assert.ok(secondError instanceof Error);
+            assert.equal(secondError.name, "OperationValidationError");
+            assert.deepEqual(validationCalls, [1, 1]);
+          }
+        }
+
         abortB.abort(new DOMException("Discard pending revision", "AbortError"));
         assert.ok(bJoined);
-        const outcomes = await bJoined;
+        const outcomes = await bounded(bJoined, "sibling operation retirement");
 
         assert.deepEqual(
-          outcomes.map((outcome) => outcome.status),
+          outcomes.map((/** @type {PromiseSettledResult<unknown>} */ outcome) => outcome.status),
           ["rejected", "rejected", "rejected", "fulfilled"],
         );
         await waitGate(bId, "aborted");
         assert.deepEqual(display(), { ...seed.state, shade: "red" });
         assert.deepEqual(raw.value.get()?.data?.state, { ...seed.state, shade: "red" });
         assert.deepEqual(view.value()?.data?.state, { ...seed.state, shade: "red" });
+
+        if (checkOrder && checkOrder !== 3) {
+          const peer = binding.second?.source;
+
+          if (!peer) throw new Error("Missing live checked peer after prediction withdrawal");
+          assert.deepEqual(peer.value.get()?.data?.state, { ...seed.state, shade: "red" });
+          assert.deepEqual(committed(peer), seed.state);
+        }
+
         await release(bId);
         await waitGate(bId, "lateCompletion");
         assert.deepEqual(display(), { ...seed.state, shade: "red" });
@@ -1937,14 +2459,214 @@ async function checkInstalledSynchronousOptimism() {
 
       void ready?.catch(() => undefined);
       await release(variables.gateId);
-      const outcomes = await aJoined;
+      const outcomes = await bounded(aJoined, "original operation retirement");
 
       assert.deepEqual(
-        outcomes.map((outcome) => outcome.status),
+        outcomes.map((/** @type {PromiseSettledResult<unknown>} */ outcome) => outcome.status),
         ["fulfilled", "fulfilled", "fulfilled", "fulfilled"],
       );
 
-      if (edit) {
+      if (checkOrder >= 4) {
+        const second = binding.second;
+
+        if (!second) throw new Error("Missing second independently checked consumer");
+        await bounded(
+          Promise.all(refreshedStarted.map((gate) => gate.promise)),
+          "both original refresh validations",
+        );
+        const refreshed = { ...seed.state, revision: 2 };
+
+        assert.deepEqual(display(), refreshed);
+        assert.deepEqual(readRaw()?.data?.state, refreshed);
+        assert.deepEqual(second.source?.value.get()?.data?.state, refreshed);
+        assert.equal(view.status(), "validating");
+        assert.equal(second.status(), "validating");
+        assert.equal(view.value(), undefined);
+        assert.equal(second.value(), undefined);
+        const data = cache.readQuery({ query, variables, optimistic: false });
+
+        if (!data) throw new Error("Missing refreshed Apollo base");
+        editBoundary = "editing";
+        cache.writeQuery({
+          query,
+          variables,
+          data: { ...data, state: { ...data.state, revision: 102 } },
+        });
+        editBoundary = "accepted";
+        receipts.returned = true;
+        await bounded(
+          Promise.all(newerStarted.map((gate) => gate.promise)),
+          "both newer validations",
+        );
+        const expected = { ...seed.state, revision: 102 };
+        const firstEditDelivery = editDeliveries[0];
+
+        assert.ok(firstEditDelivery, "Missing synchronous outward edit delivery");
+        assert.deepEqual(
+          {
+            cache: firstEditDelivery.cache,
+            raw: firstEditDelivery.raw,
+            secondRaw: firstEditDelivery.secondRaw,
+            statuses: firstEditDelivery.statuses,
+            values: firstEditDelivery.values,
+          },
+          {
+            cache: expected,
+            raw: expected,
+            secondRaw: expected,
+            statuses: ["validating", "validating"],
+            values: [undefined, undefined],
+          },
+          firstEditDelivery.source,
+        );
+        const assertPending = () => {
+          assert.deepEqual(display(), expected);
+          assert.deepEqual(readRaw()?.data?.state, expected);
+          assert.deepEqual(second.source?.value.get()?.data?.state, expected);
+          assert.equal(view.status(), "validating");
+          assert.equal(second.status(), "validating");
+          assert.equal(view.value(), undefined);
+          assert.equal(second.value(), undefined);
+          assert.equal(view.error(), undefined);
+          assert.equal(second.error(), undefined);
+        };
+
+        assertPending();
+        assert.equal(receipts.query?.ordinal, 2);
+        const response = /** @type {{ state?: { revision: number } }} */ (receipts.query?.data);
+
+        assert.equal(response?.state?.revision, 2);
+        assert.deepEqual(newerCalls, [1, 1]);
+        const firstOriginal = refreshedResults[0];
+        const secondOriginal = refreshedResults[1];
+
+        if (!firstOriginal || !secondOriginal)
+          throw new Error("Missing original refresh validations");
+
+        assert.notEqual(firstOriginal, secondOriginal);
+        /** @type {Array<{ index: number, status: string, revision: number | undefined, error: unknown }>} */
+        const deliveries = [];
+        const views = [view, second];
+        const stops = views.map((target, index) =>
+          subscribe(
+            computed(() =>
+              readView(index, () => ({
+                status: target.status(),
+                revision: target.value()?.data?.state.revision,
+                error: target.error(),
+              })),
+            ),
+            (snapshot) => deliveries.push({ index, ...snapshot }),
+          ),
+        );
+
+        /** @param {boolean} afterReady */
+        const settleOriginals = async (afterReady) => {
+          const startDelivery = deliveries.length;
+
+          for (const gate of validationGates) gate.resolve();
+          const old = await bounded(
+            Promise.allSettled(olderResults),
+            "superseded original validations",
+          );
+
+          assert.ok(
+            old.every(
+              (/** @type {PromiseSettledResult<unknown>} */ result) =>
+                result.status === "fulfilled" || result.status === "rejected",
+            ),
+          );
+          const originals = await bounded(
+            Promise.allSettled([firstOriginal, secondOriginal]),
+            "original refresh by view",
+          );
+          const successfulIndex = (checkOrder - 4) % 2 === 0 ? 0 : 1;
+          const successful = originals[successfulIndex];
+          const rejected = originals[1 - successfulIndex];
+
+          assert.equal(successful.status, "fulfilled");
+
+          if (successful.status !== "fulfilled")
+            throw new Error("Original refresh validation did not succeed");
+
+          assert.equal(successful.value.value.data?.state.revision, 2);
+          assert.equal(rejected.status, "rejected");
+
+          if (rejected.status !== "rejected")
+            throw new Error("Original refresh validation did not reject");
+
+          assert.match(String(rejected.reason), /Late superseded validation/);
+          await new Promise((resolve) => setImmediate(resolve));
+
+          if (afterReady) {
+            for (const target of views) {
+              assert.equal(target.status(), "ready");
+              assert.deepEqual(target.value()?.data?.state, expected);
+              assert.equal(target.error(), undefined);
+            }
+
+            assert.deepEqual(display(), expected);
+            assert.deepEqual(readRaw()?.data?.state, expected);
+            assert.deepEqual(second.source?.value.get()?.data?.state, expected);
+
+            for (const delivery of deliveries.slice(startDelivery)) {
+              assert.equal(delivery.status, "ready");
+              assert.equal(delivery.revision, 102);
+              assert.equal(delivery.error, undefined);
+            }
+          } else {
+            assertPending();
+
+            for (const delivery of deliveries.slice(startDelivery)) {
+              assert.equal(delivery.status, "validating");
+              assert.equal(delivery.revision, undefined);
+              assert.equal(delivery.error, undefined);
+            }
+          }
+        };
+
+        try {
+          if (checkOrder < 6) await settleOriginals(false);
+
+          const first = (checkOrder - 4) % 2 === 0 ? 0 : 1;
+          const secondIndex = 1 - first;
+          /** @param {number} index */
+          const waitComplete = async (index) => {
+            const target = views[index];
+            const reached = Promise.withResolvers();
+            const stop = subscribe(
+              computed(() => readView(index, () => target.status())),
+              (status) => {
+                if (status === "ready") reached.resolve();
+              },
+            );
+
+            try {
+              await bounded(reached.promise, "newer checked completion");
+            } finally {
+              stop();
+            }
+          };
+
+          newerGates[first].resolve();
+          await waitComplete(first);
+          assert.deepEqual(views[first].value()?.data?.state, expected);
+          assert.equal(views[secondIndex].status(), "validating");
+          assert.equal(views[secondIndex].value(), undefined);
+          newerGates[secondIndex].resolve();
+          await waitComplete(secondIndex);
+          for (const target of views) assert.deepEqual(target.value()?.data?.state, expected);
+          assert.deepEqual(display(), expected);
+          assert.deepEqual(readRaw()?.data?.state, expected);
+          assert.deepEqual(second.source?.value.get()?.data?.state, expected);
+
+          if (checkOrder >= 6) await settleOriginals(true);
+        } finally {
+          for (const stop of stops) stop();
+        }
+
+        observed = { serverRevision: 2, latestRevision: 102, independentlyChecked: true };
+      } else if (edit) {
         const expected = { ...seed.state, revision: 102 };
 
         if (!ready) throw new Error("Missing pending installed Query readiness");
@@ -2034,6 +2756,7 @@ async function checkInstalledSynchronousOptimism() {
       abortB.abort();
       forwardRefresh.resolve(false);
       finish.resolve();
+      for (const gate of [...validationGates, ...newerGates]) gate.resolve();
 
       for (const id of [aId, bId, variables.gateId]) {
         try {
@@ -2043,21 +2766,30 @@ async function checkInstalledSynchronousOptimism() {
         }
       }
 
-      await Promise.all(joins);
+      try {
+        await bounded(Promise.all(joins), "operation cleanup");
+      } catch (cause) {
+        failures.push(cause);
+      }
 
       for (const close of [
         () => stopRaw?.(),
         () => stopBound?.(),
+        () => stopSecondBound?.(),
         () => stopCache?.(),
         () => stopOther?.(),
+        () => secondApplication?.dispose(),
+        () => originalPeerApplication?.dispose(),
         () => application?.dispose(),
         () => graph.retire(),
+        () => (secondGraph === graph ? undefined : secondGraph.retire()),
+        () => (peerClient === client ? undefined : peerClient.stop()),
         () => client.stop(),
         () => actualClient.stop(),
         () => window.happyDOM.close(),
       ]) {
         try {
-          await close();
+          await bounded(Promise.resolve().then(close), "fixture cleanup");
         } catch (cause) {
           failures.push(cause);
         }
@@ -2073,7 +2805,394 @@ async function checkInstalledSynchronousOptimism() {
     return observed;
   }
 
-  return { paired: await run(false), reentrant: await run(true) };
+  await checkNestedPublication();
+  return {
+    paired: await run(false),
+    reentrant: await run(true),
+    checkedSuccessFirst: await run(false, 1),
+    checkedRejectionFirst: await run(false, 2),
+    checkedRetirement: await run(false, 3),
+    checkedOverlapResolveFirst: await run(true, 4),
+    checkedOverlapRejectFirst: await run(true, 5),
+    checkedOverlapLateReject: await run(true, 6),
+    checkedOverlapLateResolve: await run(true, 7),
+  };
+}
+
+// Exercise Apollo's veto and reentrant policy reads against independent checked Stores.
+async function checkNestedPublication() {
+  /** @typedef {{ __typename: "MutationState", id: string, shade: string, revision: number }} State */
+  /** @typedef {{ state: State }} Data */
+  const query =
+    /** @type {import("@apollo/client").TypedDocumentNode<Data, Record<string, never>>} */ (
+      parse("query InstalledNestedState { state { __typename id shade: color revision } }")
+    );
+  const seedQuery = parse(
+    "query InstalledNestedSeed { state { __typename id color revision trigger } }",
+  );
+  const unrelated = parse("query InstalledNestedUnrelated { unrelatedRevision }");
+
+  /** @param {"veto" | "nested"} mode */
+  async function run(mode) {
+    let nestedArmed = false;
+    let nestedEdits = 0;
+    let vetoes = 0;
+    let network = 0;
+    let observing = false;
+    const gates = [0, 1].map(() => ({
+      old: Promise.withResolvers(),
+      latest: Promise.withResolvers(),
+      oldStarted: Promise.withResolvers(),
+      latestStarted: Promise.withResolvers(),
+    }));
+    /** @type {Array<Promise<unknown>>} */
+    const originals = [];
+    /** @type {Array<{ source: string, cache: number | undefined, raw: Array<number | undefined>, status: string[], values: Array<number | undefined> }>} */
+    const samples = [];
+    /** @type {InstanceType<typeof graphqlRoot.GraphQLNativeOptimismCache>} */
+    const cache = new graphqlRoot.GraphQLNativeOptimismCache({
+      typePolicies: {
+        MutationState: {
+          fields: {
+            color: {
+              read(existing, { readField }) {
+                const revision = readField("revision");
+
+                // The extra dependency invalidates this read on the later trigger edit.
+                readField("trigger");
+
+                if (nestedArmed && revision === 102) {
+                  nestedArmed = false;
+                  nestedEdits++;
+                  const id = cache.identify({ __typename: "MutationState", id: "nested" });
+
+                  if (!id || !cache.modify({ id, fields: { revision: () => 103 } }))
+                    throw new Error("The nested Apollo edit did not change its entity");
+                }
+
+                return existing;
+              },
+            },
+          },
+        },
+      },
+    });
+    const link = ApolloLink.from([
+      new ApolloLink((operation, forward) => {
+        network++;
+        if (!forward) throw new Error("Missing nested-publication HTTP link");
+        return forward(operation);
+      }),
+      new HttpLink({ uri: graphqlUrl }),
+    ]);
+    const client = createGraphQLClient({
+      link,
+      nativeCache: { cache, fetchPolicy: "cache-first" },
+    });
+    const initial = {
+      __typename: "MutationState",
+      id: "nested",
+      color: "red",
+      revision: 2,
+      trigger: 0,
+    };
+
+    cache.writeQuery({ query: seedQuery, data: { state: initial } });
+
+    const contracts = gates.map((gate, index) =>
+      defineContract({
+        namespace: "installed-nested-" + index,
+        operations: {
+          state: client.query({
+            name: "installed-nested.state-" + index,
+            document: query,
+            key: () => "state",
+            validation: {
+              output: {
+                "~standard": {
+                  version: /** @type {const} */ (1),
+                  vendor: "installed-nested-check-" + index,
+                  /** @param {unknown} input */
+                  validate(input) {
+                    const value = /** @type {import("@hesperia/graphql").GraphQLResult<Data>} */ (
+                      input
+                    );
+                    const revision = value.data?.state.revision;
+
+                    if (revision !== 102 && revision !== 103) return { value };
+                    const started = revision === 102 ? gate.oldStarted : gate.latestStarted;
+                    const release = revision === 102 ? gate.old : gate.latest;
+
+                    started.resolve();
+                    const result = release.promise.then(() => {
+                      if (revision === 102 && index === 1)
+                        throw new Error("Old nested check rejected");
+
+                      return { value };
+                    });
+
+                    if (revision === 102) originals[index] = result;
+                    void result.catch(() => undefined);
+                    return result;
+                  },
+                },
+              },
+            },
+          }),
+        },
+      }),
+    );
+    const pairs = contracts.map((contract) => {
+      const graph = graphqlRoot.createGraphQLNativeOptimismGraph({ contract });
+
+      return { graph, imported: withAeolia(graph, contract) };
+    });
+    /** @type {Array<ReturnType<(typeof pairs)[number]["imported"]["state"]>>} */
+    const views = [];
+    const window = new Window({ url: "https://installed-nested-publication.test/" });
+    /** @type {import("hesperia/runtime").MountedApplication | undefined} */
+    let application;
+    /** @type {Array<() => void>} */
+    const stops = [];
+    /** @template T @param {Promise<T>} promise @param {string} description */
+    const bounded = async (promise, description) => {
+      /** @type {ReturnType<typeof setTimeout> | undefined} */
+      let timeout;
+
+      try {
+        return await Promise.race([
+          promise,
+          new Promise((_, reject) => {
+            timeout = setTimeout(
+              () => reject(new Error("Timed out waiting for " + description)),
+              8_000,
+            );
+          }),
+        ]);
+      } finally {
+        clearTimeout(timeout);
+      }
+    };
+    const current = () => cache.readQuery({ query, optimistic: false })?.state.revision;
+    /** @param {string} source */
+    const sample = (source) => {
+      if (!observing || views.length !== 2) return;
+      samples.push({
+        source,
+        cache: current(),
+        raw: views.map((view) => view.source?.value.get()?.data?.state.revision),
+        status: views.map((view) => view.status()),
+        values: views.map((view) => view.value()?.data?.state.revision),
+      });
+    };
+    const onApollo = () => sample("apollo");
+
+    stops.push(cache.watch({ query, optimistic: false, callback: onApollo }));
+    /** @param {number} index @param {string} status */
+    const waitStatus = async (index, status) => {
+      const reached = Promise.withResolvers();
+      const view = views[index];
+      const stop = subscribe(
+        computed(() => view.status()),
+        (actual) => {
+          if (actual === status) reached.resolve();
+        },
+      );
+
+      try {
+        await bounded(reached.promise, "checked view " + index + " " + status);
+      } finally {
+        stop();
+      }
+    };
+
+    try {
+      const consumers = pairs.map(({ imported }, index) =>
+        defineComponent((owner) => {
+          const api = /** @type {typeof imported} */ (bindImported(owner, imported));
+          const view = api.state({});
+
+          views[index] = view;
+          return text(owner, () => view.status());
+        }),
+      );
+      const Pair = defineComponent((root) =>
+        consumers.map((consumer, index) => component(root, consumer, {}, String(index))),
+      );
+
+      application = mount(
+        /** @type {Element} */ (/** @type {unknown} */ (window.document.body)),
+        Pair,
+        {},
+        {
+          dataBinding: { application: createDataApplication(), security: () => ({ kind: "none" }) },
+        },
+      );
+      assert.equal(views.length, 2);
+      const raws = views.map((view) => view.source);
+
+      if (!raws[0] || !raws[1] || raws[0] === raws[1])
+        throw new Error("Missing distinct nested Stores");
+
+      await bounded(Promise.all(views.map((view) => view.ready)), "initial checked views");
+      assert.deepEqual(
+        raws.map((raw) => raw?.value.get()?.data?.state.revision),
+        [2, 2],
+      );
+      assert.deepEqual(
+        views.map((view) => view.value()?.data?.state.revision),
+        [2, 2],
+      );
+      assert.equal(network, 0);
+
+      for (const raw of raws) {
+        if (!raw) throw new Error("Missing nested raw Store");
+        stops.push(subscribe(raw.value, () => sample("raw")));
+      }
+
+      for (const view of views)
+        stops.push(subscribe(computed(view.value), () => sample("checked")));
+
+      /** @param {number} revision */
+      const write = (revision) =>
+        cache.writeQuery({
+          query,
+          data: { state: { __typename: "MutationState", id: "nested", shade: "red", revision } },
+        });
+
+      observing = true;
+
+      if (mode === "veto") {
+        cache.batch({
+          update: () => write(102),
+          onWatchUpdated(watch, diff) {
+            const state = /** @type {Data | undefined} */ (diff.complete ? diff.result : undefined);
+
+            if (watch.callback === onApollo && state?.state.revision === 102) {
+              vetoes++;
+              return false;
+            }
+          },
+        });
+      } else {
+        write(102);
+      }
+
+      await bounded(
+        Promise.all(gates.map((gate) => gate.oldStarted.promise)),
+        "both original checks",
+      );
+      assert.equal(current(), 102);
+      assert.deepEqual(
+        raws.map((raw) => raw?.value.get()?.data?.state.revision),
+        [102, 102],
+      );
+      assert.deepEqual(
+        views.map((view) => view.status()),
+        ["validating", "validating"],
+      );
+      assert.deepEqual(
+        views.map((view) => view.value()),
+        [undefined, undefined],
+      );
+
+      if (mode === "veto") {
+        assert.ok(vetoes > 0, "Apollo did not veto the selected watch");
+        write(2);
+        cache.writeQuery({ query: unrelated, data: { unrelatedRevision: 1 } });
+        assert.equal(current(), 2);
+        assert.deepEqual(
+          raws.map((raw) => raw?.value.get()?.data?.state.revision),
+          [2, 2],
+        );
+        assert.deepEqual(
+          views.map((view) => view.value()?.data?.state.revision),
+          [2, 2],
+        );
+      } else {
+        nestedArmed = true;
+        const id = cache.identify(initial);
+
+        if (!id || !cache.modify({ id, fields: { trigger: () => 1 } }))
+          throw new Error("The policy dependency did not change");
+
+        assert.equal(nestedEdits, 1, "The 102 policy read did not perform its nested edit");
+        await bounded(
+          Promise.all(gates.map((gate) => gate.latestStarted.promise)),
+          "both nested checks",
+        );
+        assert.equal(current(), 103);
+        assert.deepEqual(
+          raws.map((raw) => raw?.value.get()?.data?.state.revision),
+          [103, 103],
+        );
+        assert.deepEqual(
+          views.map((view) => view.status()),
+          ["validating", "validating"],
+        );
+        assert.deepEqual(
+          views.map((view) => view.value()),
+          [undefined, undefined],
+        );
+        gates[0].latest.resolve();
+        await waitStatus(0, "ready");
+        assert.equal(views[1].status(), "validating");
+        assert.equal(views[1].value(), undefined);
+        gates[1].latest.resolve();
+        await waitStatus(1, "ready");
+      }
+
+      for (const gate of gates) gate.old.resolve();
+      const old = await bounded(Promise.allSettled(originals), "superseded original checks");
+
+      assert.equal(old.length, 2);
+      assert.equal(old[0].status, "fulfilled");
+      assert.equal(old[1].status, "rejected");
+      await new Promise((resolve) => setImmediate(resolve));
+      const expected = mode === "veto" ? 2 : 103;
+
+      assert.equal(current(), expected);
+      assert.deepEqual(
+        raws.map((raw) => raw?.value.get()?.data?.state.revision),
+        [expected, expected],
+      );
+      assert.deepEqual(
+        views.map((view) => view.value()?.data?.state.revision),
+        [expected, expected],
+      );
+      assert.ok(samples.length > 0, "No outward nested-publication observations");
+
+      for (const event of samples) {
+        assert.deepEqual(event.raw, [event.cache, event.cache], event.source);
+
+        for (const [index, status] of event.status.entries()) {
+          if (status === "validating") assert.equal(event.values[index], undefined, event.source);
+          else {
+            assert.equal(status, "ready", event.source);
+            assert.equal(event.values[index], event.cache, event.source);
+          }
+        }
+      }
+
+      assert.equal(network, 0);
+    } finally {
+      observing = false;
+      nestedArmed = false;
+
+      for (const gate of gates) {
+        gate.old.resolve();
+        gate.latest.resolve();
+      }
+
+      for (const stop of stops) stop();
+      await application?.dispose();
+      await Promise.all(pairs.map(({ graph }) => graph.retire()));
+      await client.stop();
+      await window.happyDOM.close();
+    }
+  }
+  await run("veto");
+  await run("nested");
 }
 
 async function checkNativeOptimismContract() {
