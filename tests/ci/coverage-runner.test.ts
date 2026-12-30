@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
   existsSync,
   readFileSync,
@@ -8,13 +9,14 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   inventoryCoverageSources,
   type CoverageArtifact,
 } from "../../scripts/ci/coverage-collector.ts";
+import { classifyProjectWorkerOwnerSelection } from "../../scripts/ci/coverage-owner-launcher.ts";
 import { productionProtocolModes } from "../../scripts/ci/fixtures/coverage-worker-protocol-controls.ts";
 
 interface CoverageRunSummary {
@@ -80,26 +82,79 @@ function parseSummary(stdout: string, stderr: string): CoverageRunSummary | unde
   return undefined;
 }
 
-function focusedWorkerCheckout(): string {
-  const selected = process.env.HESPERIA_NATIVE_WORKER_COVERAGE_ROOT;
+function containsCheckout(parent: string, child: string): boolean {
+  const path = relative(parent, child);
 
-  if (!selected) throw new Error("Focused worker coverage requires its isolated hosted checkout");
+  return !isAbsolute(path) && path !== ".." && !path.startsWith(`..${sep}`);
+}
+
+function workerCheckout(
+  ownerPath: string,
+  env: Readonly<Record<string, string | undefined>>,
+): string {
+  const selection = classifyProjectWorkerOwnerSelection([ownerPath]);
+
+  if (!selection) return repoPath;
+
+  const focused = env.HESPERIA_NATIVE_WORKER_COVERAGE_ROOT;
+  const typing = env.HESPERIA_TYPING_WORKER_COVERAGE_ROOT;
+  const selected = selection === "elysia" ? typing : focused;
+  const other = selection === "elysia" ? focused : typing;
+
+  if (!selected) throw new Error("Worker coverage requires its isolated hosted checkout");
 
   const root = realpathSync(selected);
+  const ordinary = realpathSync(repoPath);
+
+  if (containsCheckout(ordinary, root) || containsCheckout(root, ordinary)) {
+    throw new Error("Worker coverage must be outside the ordinary workspace");
+  }
+
+  if (other) {
+    const peer = realpathSync(other);
+
+    if (containsCheckout(root, peer) || containsCheckout(peer, root)) {
+      throw new Error("Nested worker coverage checkouts must be disjoint");
+    }
+  }
+
   const receipt = JSON.parse(
     readFileSync(join(root, ".hesperia/native-worker-checkout.json"), "utf8"),
-  ) as { readonly revision?: string; readonly ordinary?: string; readonly stage?: string };
+  ) as {
+    readonly revision?: string;
+    readonly ordinary?: string;
+    readonly stage?: string;
+    readonly selection?: string;
+  };
 
   if (
+    receipt.selection !== selection ||
     receipt.stage !== root ||
-    receipt.ordinary !== realpathSync(repoPath) ||
+    receipt.ordinary !== ordinary ||
     !receipt.revision ||
-    receipt.revision !== process.env.HESPERIA_CI_COVERAGE_REVISION
+    !/^[0-9a-f]{40}$/u.test(receipt.revision) ||
+    receipt.revision !== env.HESPERIA_CI_COVERAGE_REVISION
   ) {
-    throw new Error("Focused worker coverage checkout does not match the current hosted revision");
+    throw new Error("Worker coverage checkout does not match the hosted revision and owner");
   }
 
   return root;
+}
+
+function checkWorkerOutput(root: string, summary: CoverageRunSummary): void {
+  const { runId, outputDirectory, lcovPath } = summary;
+
+  if (
+    typeof runId !== "string" ||
+    !/^[a-f0-9-]{36}$/u.test(runId) ||
+    outputDirectory !== resolve(root, ".hesperia/coverage/runs", runId) ||
+    realpathSync(outputDirectory) !== outputDirectory ||
+    (summary.status === "completed" && !lcovPath) ||
+    (lcovPath !== undefined &&
+      (lcovPath !== join(outputDirectory, "lcov.info") || realpathSync(lcovPath) !== lcovPath))
+  ) {
+    throw new Error("Worker coverage returned receipts outside its isolated checkout");
+  }
 }
 
 function runCoverageOwner(
@@ -112,18 +167,22 @@ function runCoverageOwner(
   readonly stderr: string;
   readonly summary?: CoverageRunSummary;
 } {
-  const focused = ownerPath === projectWorkerOwnerPath;
-  const root = focused ? focusedWorkerCheckout() : repoPath;
+  const root = workerCheckout(ownerPath, process.env);
+  const isolated = root !== repoPath;
   const argv = [
     resolve(root, relative(repoPath, launcherPath)),
     resolve(root, relative(repoPath, runnerPath)),
     "--",
     resolve(root, relative(repoPath, ownerPath)),
   ];
-  const focusedStarted = focused ? performance.now() : undefined;
+  const focusedStarted = ownerPath === projectWorkerOwnerPath ? performance.now() : undefined;
   const child = spawnSync(process.execPath, argv, {
     cwd: root,
-    env: { ...process.env, ...env },
+    env: {
+      ...process.env,
+      ...env,
+      ...(isolated ? { HESPERIA_NATIVE_WORKER_COVERAGE_ROOT: root } : {}),
+    },
     encoding: "utf8",
     maxBuffer: 8 * 1024 * 1024,
     timeout,
@@ -134,10 +193,12 @@ function runCoverageOwner(
   const stderr = child.stderr ?? "";
   const summary = parseSummary(stdout, stderr);
 
-  if (focusedMs !== undefined) {
+  if (isolated) {
     writeFileSync(join(root, ".hesperia/native-worker-driver.stdout.log"), stdout, { flag: "wx" });
     writeFileSync(join(root, ".hesperia/native-worker-driver.stderr.log"), stderr, { flag: "wx" });
+  }
 
+  if (focusedMs !== undefined) {
     const errorCode = child.error && "code" in child.error ? child.error.code : undefined;
 
     try {
@@ -164,24 +225,16 @@ function runCoverageOwner(
     }
   }
 
-  if (summary?.outputDirectory) {
+  if (isolated && summary && (summary.outputDirectory || summary.status === "completed")) {
+    checkWorkerOutput(root, summary);
+  } else if (summary?.outputDirectory) {
     const outputDirectory = resolve(summary.outputDirectory);
-    const coverageRuns = focused ? resolve(root, ".hesperia/coverage/runs") : runsRoot;
-    const relativeOutputDirectory = relative(coverageRuns, outputDirectory);
-    const valid =
-      /^[a-f0-9-]{36}$/u.test(relativeOutputDirectory) &&
-      resolve(coverageRuns, relativeOutputDirectory) === outputDirectory;
+    const relativeOutputDirectory = relative(runsRoot, outputDirectory);
 
-    if (focused) {
-      if (
-        !valid ||
-        realpathSync(outputDirectory) !== outputDirectory ||
-        (summary.lcovPath !== undefined &&
-          resolve(summary.lcovPath) !== join(outputDirectory, "lcov.info"))
-      ) {
-        throw new Error("Focused worker coverage returned receipts outside its isolated checkout");
-      }
-    } else if (valid) {
+    if (
+      /^[a-f0-9-]{36}$/u.test(relativeOutputDirectory) &&
+      resolve(runsRoot, relativeOutputDirectory) === outputDirectory
+    ) {
       runDirectories.push(outputDirectory);
     }
   }
@@ -295,6 +348,69 @@ test("coverage runner captures Creator engine hits separately in CLI children an
 
   expect(lcovCount(creatorRecord!, "LH")).toBeGreaterThan(0);
 }, 150_000);
+
+test("nested worker controls refuse swapped checkouts, aliases and escaped receipts", async () => {
+  const temporary = await mkdtemp(join(tmpdir(), "hesperia-worker-receipts-"));
+
+  temporaryRoots.push(temporary);
+
+  const root = realpathSync(temporary);
+  const focused = join(root, "focused");
+  const typing = join(root, "typing");
+  const revision = "a".repeat(40);
+  const env = {
+    HESPERIA_NATIVE_WORKER_COVERAGE_ROOT: focused,
+    HESPERIA_TYPING_WORKER_COVERAGE_ROOT: typing,
+    HESPERIA_CI_COVERAGE_REVISION: revision,
+  };
+
+  for (const [stage, selection] of [
+    [focused, "project-worker"],
+    [typing, "elysia"],
+  ] as const) {
+    await mkdir(join(stage, ".hesperia"), { recursive: true });
+    await writeFile(
+      join(stage, ".hesperia/native-worker-checkout.json"),
+      JSON.stringify({ revision, ordinary: realpathSync(repoPath), stage, selection }),
+    );
+  }
+
+  expect(workerCheckout(projectWorkerOwnerPath, env)).toBe(focused);
+  expect(workerCheckout(analyzeProjectOwnerPath, env)).toBe(typing);
+  expect(workerCheckout(creatorOwnerPath, env)).toBe(repoPath);
+
+  const swapped = {
+    ...env,
+    HESPERIA_NATIVE_WORKER_COVERAGE_ROOT: typing,
+    HESPERIA_TYPING_WORKER_COVERAGE_ROOT: focused,
+  };
+
+  expect(() => workerCheckout(projectWorkerOwnerPath, swapped)).toThrow("revision and owner");
+  expect(() => workerCheckout(analyzeProjectOwnerPath, swapped)).toThrow("revision and owner");
+
+  const alias = { ...env, HESPERIA_NATIVE_WORKER_COVERAGE_ROOT: typing };
+  const nested = { ...env, HESPERIA_NATIVE_WORKER_COVERAGE_ROOT: join(typing, ".hesperia") };
+  const stale = { ...env, HESPERIA_CI_COVERAGE_REVISION: "b".repeat(40) };
+  const ordinary = { ...env, HESPERIA_TYPING_WORKER_COVERAGE_ROOT: repoPath };
+
+  expect(() => workerCheckout(analyzeProjectOwnerPath, alias)).toThrow("disjoint");
+  expect(() => workerCheckout(analyzeProjectOwnerPath, nested)).toThrow("disjoint");
+  expect(() => workerCheckout(analyzeProjectOwnerPath, stale)).toThrow("revision and owner");
+  expect(() => workerCheckout(analyzeProjectOwnerPath, ordinary)).toThrow("ordinary workspace");
+
+  const runId = randomUUID();
+  const outputDirectory = join(typing, ".hesperia/coverage/runs", runId);
+  const lcovPath = join(outputDirectory, "lcov.info");
+  const summary = { status: "completed", outputDirectory, runId, lcovPath } as const;
+  const escaped = { ...summary, lcovPath: join(focused, "lcov.info") };
+
+  await mkdir(outputDirectory, { recursive: true });
+  await writeFile(lcovPath, "");
+
+  expect(() => checkWorkerOutput(typing, summary)).not.toThrow();
+  expect(() => checkWorkerOutput(focused, summary)).toThrow("outside");
+  expect(() => checkWorkerOutput(typing, escaped)).toThrow("outside");
+});
 
 test("coverage runner captures each compiled project worker process under its own source identity", () => {
   const result = runCoverageOwner(projectWorkerOwnerPath);

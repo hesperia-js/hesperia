@@ -8,17 +8,24 @@ const root = fileURLToPath(new URL("../../", import.meta.url));
 interface WorkflowStep {
   id?: string;
   name?: string;
+  "working-directory"?: string;
   if?: string;
   run?: string;
   env?: Record<string, string>;
   uses?: string;
-  with?: { "fetch-depth"?: number };
+  with?: {
+    "fetch-depth"?: number;
+    name?: string;
+    path?: string;
+    "include-hidden-files"?: boolean;
+    "retention-days"?: number;
+  };
 }
 
 const workflow = Bun.YAML.parse(
   await Bun.file(new URL("../../.github/workflows/verify.yml", import.meta.url)).text(),
 ) as {
-  jobs: Record<string, { steps: WorkflowStep[] }>;
+  jobs: Record<string, { steps: WorkflowStep[]; env?: Record<string, string> }>;
 };
 
 function workflowScript(job: string, name: string) {
@@ -436,6 +443,79 @@ test("each selected CI shard prepares and retains its own worker checkout", () =
   expect(steps[retain]!.with?.path).toContain("${{ steps.worker-checkout.outputs.path }}");
   expect(steps[retain]!.with?.path).toContain("worker-invocations.json");
   expect(steps[retain]!.with?.path).toContain("native-adoption/*.json");
+});
+
+test("nested worker drivers bind separate stages and retain both on failure", () => {
+  const revision = "${{ needs.checks.outputs.revision }}";
+  const focusedRoot = "${{ steps.worker-checkout.outputs.path }}";
+  const typingRoot = "${{ steps.typing-checkout.outputs.path }}";
+  const prepare = "bun run scripts/ci/prepare-native-worker-checkout.ts";
+  const groups = workflow.jobs["coverage-groups"]!;
+  const matrix = "matrix.group == 'project-worker-owner'";
+
+  for (const selected of [true, false]) {
+    const job = selected ? workflow.jobs["source-quality"]! : groups;
+    const steps = job.steps;
+    const typing = steps.findIndex((step) => step.id === "typing-checkout");
+    const focused = steps.findIndex((step) => step.id === "worker-checkout");
+    const run = steps.findIndex((step) =>
+      selected
+        ? step.run?.includes(" tests/ci --shard=")
+        : step.name === "Run the original coverage group",
+    );
+    const condition = selected
+      ? "matrix.batch.suite == 'ci'"
+      : "matrix.group == 'bun-tests-ordinary'";
+
+    expect(steps.filter((step) => step.run?.startsWith(prepare))).toHaveLength(2);
+    expect(typing).toBeGreaterThanOrEqual(0);
+    expect(focused).toBeGreaterThan(typing);
+    expect(run).toBeGreaterThan(focused);
+    expect(steps[typing]!.if).toBe(condition);
+    expect(steps[typing]!.run).toBe(prepare + " --elysia");
+    expect(steps[run]!.run).toContain(selected ? " tests/ci --shard=" : "--group");
+    expect(steps[run]!.env?.HESPERIA_NATIVE_WORKER_COVERAGE_ROOT).toBe(focusedRoot);
+    expect(steps[run]!.env?.HESPERIA_TYPING_WORKER_COVERAGE_ROOT).toBe(typingRoot);
+
+    if (selected) {
+      expect(steps[typing]!.env?.HESPERIA_CI_COVERAGE_REVISION).toBe(revision);
+    } else {
+      expect(groups.env?.HESPERIA_CI_COVERAGE_REVISION).toBe(revision);
+      expect(steps[focused]!.if).toBe(condition + " || " + matrix);
+      expect(steps[focused]!.run).toBe(prepare + " ${{ " + matrix + " && '--elysia' || '' }}");
+      expect(steps[run]!["working-directory"]).toBe(
+        "${{ " + matrix + " && steps.worker-checkout.outputs.path || github.workspace }}",
+      );
+    }
+
+    const suffix = selected
+      ? "${{ matrix.platform }}-${{ matrix.batch.index }}-${{ github.run_attempt }}"
+      : "${{ matrix.platform }}-${{ github.run_attempt }}";
+    const primary = selected
+      ? "focused-selected"
+      : "${{ matrix.group == 'project-worker-owner' && 'elysia' || 'focused-ordinary' }}";
+
+    for (const [id, role, output] of [
+      ["worker-checkout", primary, focusedRoot],
+      ["typing-checkout", selected ? "typing-selected" : "typing-ordinary", typingRoot],
+    ] as const) {
+      const name = `hesperia-native-worker-${role}-${suffix}`;
+      const retain = steps.findIndex((step) => step.with?.name === name);
+
+      expect(retain).toBeGreaterThan(run);
+      expect(steps[retain]!.if).toBe(`always() && steps.${id}.outputs.path != ''`);
+      expect(steps[retain]!.uses).toBe(
+        "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
+      );
+      expect(steps[retain]!.with?.["include-hidden-files"]).toBe(true);
+      expect(steps[retain]!.with?.["retention-days"]).toBe(14);
+      expect(steps[retain]!.with?.path?.trim().split("\n")).toEqual([
+        output + "/.hesperia/native-worker-*",
+        output + "/.hesperia/coverage/runs/*/worker-invocations.json",
+        output + "/.hesperia/coverage/worker-builds/*/native-adoption/*.json",
+      ]);
+    }
+  }
 });
 
 test("selected tooling verification runs the Saxe gate and retains its evidence", () => {
