@@ -360,6 +360,12 @@ interface ObservedProgress {
     | "routing-phase";
   readonly creatorReceiptField?: string;
   readonly creatorCaptureStage?: string;
+  readonly creatorSourceSet?: {
+    invocation: number;
+    command: string;
+    sourceIndex: number;
+    reason: string;
+  };
   readonly routingPhase?: string;
   readonly file: string;
   readonly frames?: readonly string[];
@@ -577,6 +583,101 @@ test("ordinary progress attaches only a recognized stage to the first Creator ca
       file: creator,
       observed: 1,
       last: "(fail) original failure",
+    },
+  ]);
+});
+
+test("ordinary progress projects only bounded Creator source-set diagnostics", async () => {
+  const creator = "tests/tooling/create-hesperia.test.ts";
+  const encoder = new TextEncoder();
+  const error =
+    "error: Creator CLI coverage failed after natural child exit 0: Creator CLI child capture receipt is missing, malformed, or stale";
+  const valid = [
+    ["metadata", 0, "unexpected"],
+    ["refused", 1, "missing"],
+    ["admitted", 2, "duplicate"],
+    ["admitted", 3, "identity"],
+    ["admitted", 4, "missing"],
+  ] as const;
+
+  for (const [command, sourceIndex, reason] of valid) {
+    const { observe, observations } = collectOrdinaryProgress([creator]);
+    const input = encoder.encode(
+      `::group::${creator}:\n${error} (captureErrors) [stage=source-set] [source-set invocation=1 command=${command} sourceIndex=${sourceIndex} reason=${reason}]\n(fail) original failure\n::endgroup::\n`,
+    );
+
+    expect(await readObservedBytes(observe, input, 1)).toEqual(input);
+    expect(
+      observations().filter((row) => row.ordinaryCoverageProgress === "creator-refusal"),
+    ).toEqual([
+      {
+        ordinaryCoverageProgress: "creator-refusal",
+        file: creator,
+        observed: 0,
+        creatorReceiptField: "captureErrors",
+        creatorCaptureStage: "source-set",
+        creatorSourceSet: { invocation: 1, command, sourceIndex, reason },
+      },
+    ]);
+    expect(observations().filter((row) => row.ordinaryCoverageProgress === "failure")).toHaveLength(
+      1,
+    );
+  }
+
+  const invalid = [
+    "[source-set invocation=0 command=admitted sourceIndex=1 reason=missing]",
+    "[source-set invocation=20 command=admitted sourceIndex=1 reason=missing]",
+    "[source-set invocation=1 command=admitted sourceIndex=5 reason=missing]",
+    "[source-set invocation=1 command=other sourceIndex=1 reason=missing]",
+    "[source-set invocation=1 command=admitted sourceIndex=1 reason=other]",
+    "[source-set invocation=1 command=admitted sourceIndex=1 reason=missing] extra",
+    "[source-set invocation=1 command=admitted sourceIndex=1 reason=missing] [source-set invocation=1 command=admitted sourceIndex=1 reason=missing]",
+  ];
+
+  for (const suffix of invalid) {
+    const { observe, observations } = collectOrdinaryProgress([creator]);
+    const input = encoder.encode(
+      `::group::${creator}:\n${error} (captureErrors) [stage=source-set] ${suffix}\n` +
+        `${error} (captureErrors) [stage=source-set]\n::endgroup::\n`,
+    );
+
+    expect(await readObservedBytes(observe, input, 17)).toEqual(input);
+    expect(
+      observations().filter((row) => row.ordinaryCoverageProgress === "creator-refusal"),
+    ).toEqual([
+      {
+        ordinaryCoverageProgress: "creator-refusal",
+        file: creator,
+        observed: 0,
+        creatorReceiptField: "captureErrors",
+        creatorCaptureStage: "source-set",
+      },
+    ]);
+  }
+
+  const { observe, observations } = collectOrdinaryProgress([ordinaryTestPath, creator]);
+  const suffix = "[source-set invocation=1 command=admitted sourceIndex=2 reason=missing]";
+  const first = encoder.encode(
+    `::group::${ordinaryTestPath}:\n${error} (captureErrors) [stage=source-set] ${suffix}\n::endgroup::\n` +
+      `::group::${creator}:\n${error} (cwd) [stage=source-set] ${suffix}\n` +
+      `${error} (captureErrors) [stage=source-hits] ${suffix}\n` +
+      `${error} (captureErrors) [stage=source-set]\n::endgroup::\n`,
+  );
+  const second = encoder.encode(
+    `##[group]${creator}:\n${error} (captureErrors) [stage=source-set] ${suffix}\n##[endgroup]\n`,
+  );
+
+  expect(await readObservedBytes(observe, first, 1)).toEqual(first);
+  expect(await readObservedBytes(observe, second, 17)).toEqual(second);
+  expect(
+    observations().filter((row) => row.ordinaryCoverageProgress === "creator-refusal"),
+  ).toEqual([
+    {
+      ordinaryCoverageProgress: "creator-refusal",
+      file: creator,
+      observed: 0,
+      creatorReceiptField: "captureErrors",
+      creatorCaptureStage: "source-set",
     },
   ]);
 });

@@ -469,7 +469,13 @@ also contribute Creator and both template modules. The Windows cancellation case
 uses the separate ConPTY transport. The runner retains the full authored source
 population and verifies each child against its original source maps, runtime hits,
 and natural exit. The installation fixture still supplies its original preload.
-The four installed Tooling commands retain their separate capture.
+
+Selecting `tests/package/check-installed.test.ts` captures five installed Tooling
+commands, including three `--fix` invocations and the intentional tool-failure
+case. Each fragment must contain genuine hits from `cli-main.ts`, `check.ts`, and
+`coverage-installed-cli.ts`. Other Tooling sibling hits are accepted when present.
+The receiver requires five distinct child ordinals from the current run. Existing
+failure cases retain their natural nonzero exits.
 
 Run both owners together through the measured launcher:
 

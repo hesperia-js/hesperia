@@ -804,7 +804,7 @@ export function ordinaryCoverageProgress(
   const selected = new Set(selectedPaths);
   const ansiSgr = new RegExp(String.raw`\x1b\[[0-9;]*m`, "gu");
   const creatorReceiptRefusal =
-    /^error: Creator CLI coverage failed after natural child exit -?\d{1,10}: Creator CLI child capture receipt is missing, malformed, or stale \(([A-Za-z0-9]+)\)(?: \[stage=([a-z-]{1,24})\])?$/u;
+    /^error: Creator CLI coverage failed after natural child exit -?\d{1,10}: Creator CLI child capture receipt is missing, malformed, or stale \(([A-Za-z0-9]+)\)(?: \[stage=([a-z-]{1,24})\])?(?: \[source-set invocation=([1-9]|1[0-9]) command=(metadata|refused|admitted) sourceIndex=([0-4]) reason=(unexpected|missing|duplicate|identity)\])?$/u;
   const creatorCaptureStages = new Set([
     "profile",
     "owner",
@@ -954,6 +954,12 @@ export function ordinaryCoverageProgress(
       phase: "file" | "progress" | "failure" | "file-end" | "creator-refusal" | "routing-phase",
       detail?: string,
       creatorCaptureStage?: string,
+      creatorSourceSet?: {
+        invocation: number;
+        command: string;
+        sourceIndex: number;
+        reason: string;
+      },
     ): void {
       if (remaining === 0 || file === undefined) return;
 
@@ -967,6 +973,7 @@ export function ordinaryCoverageProgress(
           last: detail === undefined ? last : undefined,
           creatorReceiptField: phase === "creator-refusal" ? detail : undefined,
           creatorCaptureStage: phase === "creator-refusal" ? creatorCaptureStage : undefined,
+          creatorSourceSet: phase === "creator-refusal" ? creatorSourceSet : undefined,
           routingPhase: phase === "routing-phase" ? detail : undefined,
           ...(phase === "failure" && frameGroup && support ? { support } : {}),
           ...(phase === "failure" &&
@@ -1051,10 +1058,20 @@ export function ordinaryCoverageProgress(
         if (
           field !== undefined &&
           creatorReceiptFields.has(field) &&
-          (stage === undefined || (field === "captureErrors" && creatorCaptureStages.has(stage)))
+          (stage === undefined || (field === "captureErrors" && creatorCaptureStages.has(stage))) &&
+          (receipt?.[3] === undefined || (field === "captureErrors" && stage === "source-set"))
         ) {
+          const sourceSet = receipt?.[3]
+            ? {
+                invocation: Number(receipt[3]),
+                command: receipt[4]!,
+                sourceIndex: Number(receipt[5]),
+                reason: receipt[6]!,
+              }
+            : undefined;
+
           creatorRefusalReported = true;
-          report("creator-refusal", field, stage);
+          report("creator-refusal", field, stage, sourceSet);
           return;
         }
       }

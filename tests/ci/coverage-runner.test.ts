@@ -1,14 +1,16 @@
 import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   existsSync,
+  lstatSync,
   readFileSync,
   readdirSync,
   realpathSync,
   writeFileSync,
   writeSync,
 } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import {
@@ -235,7 +237,73 @@ test("coverage runner captures Creator engine hits separately in CLI children an
     name.startsWith(`${summary.runId}-bun-tests-creator-cli-`),
   );
 
-  expect(creatorFragments).toHaveLength(15);
+  const expectedCreatorFragments = process.platform === "win32" ? 18 : 19;
+
+  expect(creatorFragments).toHaveLength(expectedCreatorFragments);
+
+  const normalizeCreatorSource = (path: string) => {
+    const absolute = resolve(repoPath, path);
+
+    return process.platform === "win32" ? absolute.toLowerCase() : absolute;
+  };
+  const preflightSources = [
+    "scripts/ci/coverage-installed-cli.ts",
+    "packages/create-hesperia/src/cli.ts",
+  ].map(normalizeCreatorSource);
+  const admittedSources = [
+    ...preflightSources,
+    "packages/create-hesperia/src/creator.ts",
+    "packages/create-hesperia/src/templates/elysia.ts",
+    "packages/create-hesperia/src/templates/frontend.ts",
+  ].map(normalizeCreatorSource);
+  const ordinarySeeds = namedArtifacts.filter(
+    ({ artifact }) => artifact.ownerId === "bun-tests" && artifact.kind === "seed",
+  );
+
+  expect(ordinarySeeds).toHaveLength(1);
+
+  const ordinarySources = ordinarySeeds[0]!.artifact.coverage;
+
+  let preflightFragments = 0;
+  let admittedFragments = 0;
+
+  for (const { artifact } of creatorFragments) {
+    const entries = Object.entries(artifact.coverage);
+    const paths = entries.map(([path]) => normalizeCreatorSource(path));
+    const expected = paths.length === preflightSources.length ? preflightSources : admittedSources;
+
+    expect(new Set(paths).size).toBe(expected.length);
+    expect([...paths].sort()).toStrictEqual([...expected].sort());
+
+    for (const [path, coverage] of entries) {
+      expect(normalizeCreatorSource(coverage.path)).toBe(normalizeCreatorSource(path));
+
+      const seed = Object.values(ordinarySources).find(
+        (source) => normalizeCreatorSource(source.path) === normalizeCreatorSource(path),
+      );
+
+      expect(seed).toBeDefined();
+
+      if (!seed) throw new Error("Creator source omitted its ordinary seed");
+
+      expect(coverage.statementMap).toEqual(seed.statementMap);
+      expect(coverage.fnMap).toEqual(seed.fnMap);
+      expect(coverage.branchMap).toEqual(seed.branchMap);
+      expect(coverage.inputSourceMap).toEqual(seed.inputSourceMap);
+
+      expect(
+        Object.values(coverage.s).some((count) => count > 0) ||
+          Object.values(coverage.f).some((count) => count > 0) ||
+          Object.values(coverage.b).some((counts) => counts.some((count) => count > 0)),
+      ).toBe(true);
+    }
+
+    if (paths.length === preflightSources.length) preflightFragments++;
+    else admittedFragments++;
+  }
+
+  expect(preflightFragments).toBe(12);
+  expect(admittedFragments).toBe(expectedCreatorFragments - 12);
 
   const creatorImplementationPath = resolve(repoPath, "packages/create-hesperia/src/creator.ts");
 
@@ -257,9 +325,11 @@ test("coverage runner captures Creator engine hits separately in CLI children an
 
   expect(
     childIdentities.map((identity) => Number(identity![1])).sort((left, right) => left - right),
-  ).toStrictEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+  ).toStrictEqual(Array.from({ length: expectedCreatorFragments }, (_, index) => index + 1));
 
-  expect(new Set(childIdentities.map((identity) => identity![2])).size).toBe(15);
+  expect(new Set(childIdentities.map((identity) => identity![2])).size).toBe(
+    expectedCreatorFragments,
+  );
 
   const parentFragments = namedArtifacts.filter(({ name }) =>
     name.startsWith(`${summary.runId}-bun-tests-coverage-runner-hits-`),
@@ -295,6 +365,102 @@ test("coverage runner captures Creator engine hits separately in CLI children an
 
   expect(lcovCount(creatorRecord!, "LH")).toBeGreaterThan(0);
 }, 150_000);
+
+test("Creator executable verification rejects a changed private copy of each stock profile", async () => {
+  const { assertCreatorExecutableBytes } =
+    await import("../../scripts/ci/coverage-worker-build.ts");
+  const physicalPath = (path: string) => {
+    const value = resolve(path);
+
+    return process.platform === "win32" ? value.toLowerCase() : value;
+  };
+  const fixtureParent = resolve(repoPath, ".hesperia/coverage");
+
+  for (const directory of [repoPath, resolve(repoPath, ".hesperia"), fixtureParent]) {
+    if (!existsSync(directory)) await mkdir(directory);
+    const entry = lstatSync(directory);
+
+    if (
+      !entry.isDirectory() ||
+      entry.isSymbolicLink() ||
+      physicalPath(realpathSync(directory)) !== physicalPath(directory)
+    ) {
+      throw new Error("Creator coverage fixture directory is not physical");
+    }
+  }
+
+  const root = await mkdtemp(join(fixtureParent, "creator-byte-check-"));
+
+  temporaryRoots.push(root);
+
+  for (const [index, profile] of ["", "development"].entries()) {
+    const stockPath = resolve(repoPath, "packages/create-hesperia/dist", profile, "creator.js");
+    const stock = readFileSync(stockPath);
+    const copyPath = join(root, `creator-${index}.js`);
+
+    expect(stock.length).toBeGreaterThan(0);
+    writeFileSync(copyPath, stock, { flag: "wx" });
+    expect(assertCreatorExecutableBytes(copyPath, stock)).toEqual(stock);
+
+    const changed = Buffer.from(stock);
+
+    changed[0] = changed[0]! ^ 1;
+    writeFileSync(copyPath, changed);
+    expect(() => assertCreatorExecutableBytes(copyPath, stock)).toThrow(
+      "Creator executable differs from its expected bytes",
+    );
+    expect(readFileSync(stockPath)).toEqual(stock);
+  }
+
+  const { bindCreatorModules } = await import("../../scripts/ci/run-coverage.ts");
+  const graphDirectory = join(root, "graph");
+  const graphDist = join(graphDirectory, "creator-cli-graph", "dist");
+  const outputs: import("../../scripts/ci/coverage-worker-build.ts").CreatorCoverageOutput[] = [];
+  const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+
+  for (const profile of ["", "development"]) {
+    for (const module of ["creator.js", "templates/elysia.js", "templates/frontend.js"]) {
+      const originalPath = resolve(repoPath, "packages/create-hesperia/dist", profile, module);
+      const compiledPath = join(graphDist, profile, module);
+      const original = readFileSync(originalPath);
+      const originalMap = readFileSync(`${originalPath}.map`);
+
+      await mkdir(dirname(compiledPath), { recursive: true });
+      writeFileSync(compiledPath, original, { flag: "wx" });
+      writeFileSync(`${compiledPath}.map`, originalMap, { flag: "wx" });
+      outputs.push({
+        originalPath,
+        compiledPath,
+        originalRealPath: realpathSync(originalPath),
+        originalSha256: digest(original),
+        originalMapRealPath: realpathSync(`${originalPath}.map`),
+        originalMapSha256: digest(originalMap),
+        compiledRealPath: realpathSync(compiledPath),
+        compiledSha256: digest(original),
+        compiledMapRealPath: realpathSync(`${compiledPath}.map`),
+        compiledMapSha256: digest(originalMap),
+      });
+    }
+  }
+
+  expect(bindCreatorModules(graphDirectory, outputs)).toHaveLength(6);
+  expect(() => bindCreatorModules(graphDirectory, outputs.slice(1))).toThrow();
+  expect(() => bindCreatorModules(graphDirectory, [...outputs.slice(0, 5), outputs[0]!])).toThrow();
+  expect(() =>
+    bindCreatorModules(graphDirectory, [
+      { ...outputs[0]!, originalMapSha256: "0".repeat(64) },
+      ...outputs.slice(1),
+    ]),
+  ).toThrow();
+
+  const changedMapPath = `${outputs[0]!.compiledPath}.map`;
+  const changedMap = readFileSync(changedMapPath);
+
+  expect(changedMap.length).toBeGreaterThan(0);
+  changedMap[0] = changedMap[0]! ^ 1;
+  writeFileSync(changedMapPath, changedMap);
+  expect(() => bindCreatorModules(graphDirectory, outputs)).toThrow();
+});
 
 test("coverage runner captures each compiled project worker process under its own source identity", () => {
   const result = runCoverageOwner(projectWorkerOwnerPath);
