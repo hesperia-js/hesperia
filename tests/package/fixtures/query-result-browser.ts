@@ -1426,7 +1426,30 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
       };
       const original = readEntry();
 
-      return () => {
+      const physicalKey = (read: () => unknown) => {
+        try {
+          const key = read();
+
+          return typeof key === "string" && key.length > 0 ? key : undefined;
+        } catch {
+          return undefined;
+        }
+      };
+      const originalKey = physicalKey(() => {
+        const browser = window as Window & { navigation?: { currentEntry?: { key: string } } };
+
+        return browser.navigation?.currentEntry?.key;
+      });
+      const compareDestination = (event: Event) => {
+        const key = physicalKey(
+          () => (event as Event & { destination?: { key: string } }).destination?.key,
+        );
+
+        if (!originalKey || !key) return "unavailable";
+
+        return originalKey === key ? "same" : "different";
+      };
+      const snapshot = () => {
         const destination = readEntry();
 
         return {
@@ -1438,16 +1461,33 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
           originalMounted: owner === document.getElementById("page-query-owner"),
         };
       };
+
+      return { snapshot, compareDestination };
     });
 
     await page.locator("#page-query-away").click({ timeout: 15_000 });
     await page.locator("#page-query-return").waitFor({ timeout: 15_000 });
     assert.equal(await node.evaluate((element) => element.isConnected), false);
     await assertParkedPage();
-    const navigationSignals = await page.evaluateHandle(() => {
-      const navigation = (window as Window & { navigation?: EventTarget }).navigation;
-      const events: Array<{ kind: string; canIntercept?: boolean; defaultPrevented?: boolean }> =
-        [];
+    const navigationSignals = await entryProbe.evaluateHandle((probe) => {
+      const browser = window as Window & {
+        navigation?: EventTarget & { currentEntry?: unknown };
+        NavigateEvent?: { prototype?: { intercept?: unknown } };
+        NavigationPrecommitController?: unknown;
+      };
+      const navigation = browser.navigation;
+      const currentEntryAvailable = Boolean(navigation?.currentEntry);
+      const nativeHooks =
+        navigation !== undefined &&
+        typeof browser.NavigateEvent?.prototype?.intercept === "function" &&
+        typeof browser.NavigationPrecommitController === "function";
+      const events: Array<{
+        kind: string;
+        canIntercept?: boolean;
+        defaultPrevented?: boolean;
+        destinationKeyMatch?: string;
+        failure?: string;
+      }> = [];
       const record = (event: (typeof events)[number]) => {
         if (events.length < 12) events.push(event);
       };
@@ -1459,10 +1499,66 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
             kind: "traverse",
             canIntercept: navigate.canIntercept,
             defaultPrevented: event.defaultPrevented,
+            destinationKeyMatch: probe.compareDestination(event),
           });
       };
       const onSuccess = () => record({ kind: "success" });
-      const onError = () => record({ kind: "error" });
+      const classify = (error: unknown) => {
+        if (error instanceof DOMException) {
+          if (error.name === "AbortError") {
+            if (error.message === "Navigation superseded") return "superseded";
+            if (error.message === "Navigation denied") return "denied";
+
+            return "abort";
+          }
+
+          if (error.name === "HierarchyRequestError") return "hierarchy";
+          if (error.name === "NotFoundError") return "missing-node";
+          if (error.name === "InvalidStateError") return "invalid-state";
+        }
+
+        if (error instanceof AggregateError) {
+          const rollback =
+            "The cached route failed to restore and the outgoing route could not be restored";
+
+          return error.message === rollback ? "restore-and-rollback" : "aggregate";
+        }
+
+        if (error instanceof Error && error.name === "RenderFault" && "kind" in error) {
+          switch (error.kind) {
+            case "native-range":
+              if (error.message === "A native range segment lost its actual same-parent endpoints")
+                return "range-parent";
+
+              if (error.message === "A native range segment has no reachable final endpoint")
+                return "range-end";
+
+              if (error.message === "A native range cannot be inserted inside itself")
+                return "range-self";
+
+              return "native-range";
+            case "route-adoption":
+              return "route-adoption";
+            case "owner-state":
+              return "owner-state";
+            case "disposed":
+              return "disposed";
+          }
+        }
+
+        return "unknown";
+      };
+      const onError = (event: Event) => {
+        let failure = "unknown";
+
+        try {
+          failure = classify((event as ErrorEvent).error);
+        } catch {
+          // An opaque rejection must not mask the original return failure.
+        }
+
+        record({ kind: "error", failure });
+      };
       const onEntryChange = () => record({ kind: "entrychange" });
       const onPopState = () => record({ kind: "popstate" });
 
@@ -1472,7 +1568,12 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
       navigation?.addEventListener("currententrychange", onEntryChange);
       window.addEventListener("popstate", onPopState);
       return {
-        snapshot: () => ({ navigationAvailable: navigation !== undefined, events: events.slice() }),
+        snapshot: () => ({
+          navigationAvailable: navigation !== undefined,
+          nativeHooks,
+          currentEntryAvailable,
+          events: events.slice(),
+        }),
         stop: () => {
           navigation?.removeEventListener("navigate", onNavigate);
           navigation?.removeEventListener("navigatesuccess", onSuccess);
@@ -1516,7 +1617,7 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
       }
 
       try {
-        entry = await entryProbe.evaluate((snapshot) => snapshot());
+        entry = await entryProbe.evaluate((probe) => probe.snapshot());
       } catch {
         // Traversal can invalidate the original entry handle.
       }
