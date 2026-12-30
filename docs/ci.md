@@ -10,16 +10,16 @@ describes the individual suites and their evidence.
 
 ## Aeolia preview
 
-While [Aeolia #85](https://github.com/hesperia-js/aeolia/pull/85) is under
+While [Aeolia #93](https://github.com/hesperia-js/aeolia/pull/93) is under
 review, [prepare the SDK archive](../CONTRIBUTING.md#getting-started) before
 installing this draft. CI checks out the exact SDK commit
-`897f14f23d8e7258c1c7c01226e1ce59e1f6c4a4` on Ubuntu, installs its frozen
+`8d75883a62568eb0e382ae7cf650dabe6633201b` on Ubuntu, installs its frozen
 dependencies with Bun 1.4.2 and packs its build once. The SHA-256 must match
-the [original build](https://github.com/hesperia-js/aeolia/actions/runs/52592061388).
+the [original build](https://github.com/hesperia-js/aeolia/actions/runs/52670362742).
 Windows and Linux use that same archive for the workspace, package consumers
 and installed editor projects. Hesperia still builds with Bun 1.4.4.
 
-If the original artifact has expired, use the `aeolia-preview-897f14f2`
+If the original artifact has expired, use the `aeolia-preview-8d75883a`
 artifact from a successful build of this draft. Keep its filename
 `aeolia.tgz` and the same destination. The verification script checks the
 archive against the pinned integrity before installation.
