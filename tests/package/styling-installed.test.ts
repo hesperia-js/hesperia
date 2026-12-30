@@ -6,13 +6,71 @@ import { suppliedReleaseArchive } from "./release-candidate.ts";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
-import { chromium } from "playwright";
+import {
+  chromium,
+  type ConsoleMessage,
+  type Page,
+  type Request,
+  type Response as BrowserResponse,
+} from "playwright";
 
 const packageRoot = resolve(
   process.env.HESPERIA_PACKAGE_TEST_ROOT ?? resolve(import.meta.dir, "../.."),
 );
 
 const stylingFixtureRoot = join(import.meta.dir, "fixtures/applications/styling");
+
+function observeRevision(page: Page) {
+  const traffic = { streams: 0, streamStatus: 0, sheets: 0, sheetStatus: 0, failedSheets: 0 };
+  let latest = "unobserved";
+  let samples = 0;
+
+  const response = (result: BrowserResponse) => {
+    const type = result.request().resourceType();
+
+    if (type === "eventsource") {
+      traffic.streams++;
+      traffic.streamStatus = result.status();
+    } else if (type === "stylesheet") {
+      traffic.sheets++;
+      traffic.sheetStatus = result.status();
+    }
+  };
+  const failure = (request: Request) => {
+    if (request.resourceType() === "stylesheet") traffic.failedSheets++;
+  };
+  // Each link reports a digest prefix, sheet presence, disabled bit and effective media.
+  // a = all, x = not all, o = other. Never forward arbitrary console text.
+  const shape = /^Q10-CSS (?:old|other) (?:(?:[a-f0-9]{12}|unknown):[01]:[01]:[axo] ){0,6}end$/u;
+  const sample = (message: ConsoleMessage) => {
+    if (samples >= 16 || message.type() !== "debug") return;
+
+    const text = message.text();
+
+    if (text.length <= 180 && shape.test(text)) {
+      latest = text;
+      samples++;
+    }
+  };
+
+  page.on("response", response);
+  page.on("requestfailed", failure);
+  page.on("console", sample);
+
+  return {
+    traffic,
+    latest: () => ({ state: latest, samples }),
+    stop() {
+      try {
+        page.off("console", sample);
+        page.off("requestfailed", failure);
+        page.off("response", response);
+      } catch {
+        // Closing the page also retires its listeners.
+      }
+    },
+  };
+}
 
 interface PackedManifest {
   readonly name: string;
@@ -385,6 +443,7 @@ test("packed PostCSS, Tailwind, and StyleX work in an installed development and 
     stage("launch browser");
     const browser = await chromium.launch(browserLaunchOptions("chromium"));
     let browserFailure: { error: unknown } | undefined;
+    let revision: ReturnType<typeof observeRevision> | undefined;
 
     try {
       stage("start development server");
@@ -404,6 +463,10 @@ test("packed PostCSS, Tailwind, and StyleX work in an installed development and 
       const devPage = await browser.newPage();
 
       devPage.on("pageerror", (error) => errors.push(error.message));
+
+      const css = observeRevision(devPage);
+
+      revision = css;
 
       await devPage.goto(devUrl);
 
@@ -439,9 +502,39 @@ test("packed PostCSS, Tailwind, and StyleX work in an installed development and 
 
       expect(await stylex.getAttribute("style")).toContain("--x-color:steelblue");
 
-      expect(await stylex.evaluate((node) => getComputedStyle(node).color)).toBe(
-        "rgb(70, 130, 180)",
-      );
+      // Use the existing browser read so diagnostics add no wait before the edit.
+      const before = await stylex.evaluate((node) => {
+        const color = getComputedStyle(node).color;
+
+        try {
+          const proof = document.querySelector("#css-update-proof");
+          const background = proof && getComputedStyle(proof).backgroundColor;
+          const revisions = Array.from(
+            document.head.querySelectorAll<HTMLLinkElement>("link[data-hesperia-style-revision]"),
+          )
+            .slice(0, 6)
+            .map((link) => {
+              const revision = link.getAttribute("data-hesperia-style-revision") ?? "";
+
+              return /^[a-f0-9]{64}$/u.test(revision) ? revision.slice(0, 12) : "unknown";
+            });
+
+          return {
+            color,
+            proof:
+              background === "rgb(201, 14, 25)"
+                ? "old"
+                : background === "rgb(20, 180, 60)"
+                  ? "green"
+                  : "other",
+            revisions,
+          };
+        } catch {
+          return { color, proof: "unobserved", revisions: [] };
+        }
+      });
+
+      expect(before.color).toBe("rgb(70, 130, 180)");
 
       const counter = devPage.locator("#counter");
 
@@ -464,17 +557,73 @@ test("packed PostCSS, Tailwind, and StyleX work in an installed development and 
       if (revisedCss === originalCss)
         throw new Error("CSS fixture update did not change its input");
 
+      const baseline = { ...css.traffic, errors: errors.length };
+
       await writeFile(cssPath, revisedCss);
       stage("CSS revision input written");
 
-      await devPage.waitForFunction(
-        () =>
-          getComputedStyle(document.querySelector("#css-update-proof")!).backgroundColor ===
-          "rgb(20, 180, 60)",
-        undefined,
-        { timeout: 15_000 },
-      );
+      try {
+        await devPage.waitForFunction(
+          (sample) => {
+            const proof = document.querySelector("#css-update-proof")!;
+            const color = getComputedStyle(proof).backgroundColor;
+
+            if (color === "rgb(20, 180, 60)") return true;
+
+            if (sample.count >= 16) return false;
+
+            try {
+              const background = color === "rgb(201, 14, 25)" ? "old" : "other";
+              const links = document.head.querySelectorAll<HTMLLinkElement>(
+                "link[data-hesperia-style-revision]",
+              );
+              const sheets = Array.from(links)
+                .slice(0, 6)
+                .map((link) => {
+                  const revision = link.getAttribute("data-hesperia-style-revision") ?? "";
+                  const id = /^[a-f0-9]{64}$/u.test(revision) ? revision.slice(0, 12) : "unknown";
+                  const media = link.sheet?.media.mediaText ?? link.media;
+                  const selection =
+                    !media || media === "all" ? "a" : media === "not all" ? "x" : "o";
+
+                  return [id, Number(!!link.sheet), Number(link.disabled), selection].join(":");
+                });
+              const state = [background, ...sheets, "end"].join(" ");
+
+              if (state !== sample.last) {
+                sample.last = state;
+                sample.count++;
+                console.debug(`Q10-CSS ${state}`);
+              }
+            } catch {
+              // Sampling cannot decide whether the edit became visible.
+            }
+
+            return false;
+          },
+          { last: "", count: 0 },
+          { timeout: 15_000 },
+        );
+      } catch (error) {
+        try {
+          stage(
+            "CSS revision observations " +
+              JSON.stringify({
+                before: { proof: before.proof, revisions: before.revisions, ...baseline },
+                latest: css.latest(),
+                after: { ...css.traffic, errors: errors.length },
+              }),
+          );
+        } catch {
+          // Preserve the original browser failure.
+        }
+
+        throw error;
+      }
+
       stage("CSS revision visible");
+      css.stop();
+      revision = undefined;
 
       expect(await counter.textContent()).toBe("Count: 2");
 
@@ -567,6 +716,7 @@ test("packed PostCSS, Tailwind, and StyleX work in an installed development and 
         // The stderr diagnostic must not replace the browser failure.
       }
     } finally {
+      revision?.stop();
       stage("close browser");
 
       try {

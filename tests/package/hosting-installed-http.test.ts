@@ -1962,6 +1962,25 @@ async function runCommand(
         timeout = setTimeout(() => {
           resolve({ kind: "timeout" });
 
+          const observation = command.at(-1);
+
+          if (observation === "--observe-h3-producer" || observation === "--observe-h3-consumer") {
+            try {
+              const role = observation === "--observe-h3-producer" ? "producer" : "consumer";
+
+              timeoutProgress = `\nInstalled H3 ${role} at timeout ${JSON.stringify({
+                exitCode: process_.exitCode,
+                signalCode: process_.signalCode,
+                stdout: stdout.progress,
+                stderr: stderr.progress,
+              })}`;
+            } catch {
+              timeoutProgress = "\nInstalled H3 timeout progress unavailable";
+            }
+
+            return;
+          }
+
           try {
             if (typeof budget === "number" || !budget.reportTimeoutProgress) return;
 
@@ -8061,7 +8080,7 @@ async function prepareInstalledH3Build(
 
   const producerOutput = await run(
     workspace,
-    [join(workspace, "hosting-h3-build.ts"), application, profile],
+    [join(workspace, "hosting-h3-build.ts"), application, profile, "--observe-h3-producer"],
     admission,
   );
 
@@ -8847,6 +8866,7 @@ if (runH3NodeCase) {
           join(application, "h3-node-native-runtime.mjs"),
           buildDirectory,
           hostingVersion,
+          "--observe-h3-consumer",
         ],
         application,
         90_000,
@@ -9488,6 +9508,40 @@ if (!anyAdmissionRequested) {
   );
 }
 
+const queryReadiness = /^\{"kind":"q15-listener","origin":"(http:\/\/127\.0\.0\.1:\d+)"\}\r?$/mu;
+
+function sampleWatchStartup(
+  child: Pick<ReturnType<typeof Bun.spawn>, "exitCode" | "signalCode">,
+  stdout: Pick<ProcessOutputCapture, "partial" | "progress">,
+  stderr: Pick<ProcessOutputCapture, "partial" | "progress">,
+  spawnedAt: number,
+) {
+  try {
+    const stages: Record<string, number> = {};
+    const pattern =
+      /^q15-watch (prepare|publish|read|inspect|host|bind|bound|flushed) (\d{1,6})\r?\n/gmu;
+
+    for (const match of stderr.partial().matchAll(pattern)) {
+      if (match[1]) stages[match[1]] = Number(match[2]);
+    }
+
+    const ready = queryReadiness.test(stdout.partial());
+    const exited = child.exitCode !== null || child.signalCode !== null;
+
+    return {
+      elapsedMs: Date.now() - spawnedAt,
+      stages,
+      ready,
+      exited,
+      stdout: stdout.progress,
+      stderr: stderr.progress,
+    };
+  } catch {
+    // Sampling must preserve the original readiness or cleanup error.
+    return { unavailable: true };
+  }
+}
+
 async function runInstalledDataResume(mode: boolean | "channel") {
   const observed = mode === true;
   const channel = mode === "channel";
@@ -9593,6 +9647,7 @@ async function runInstalledDataResume(mode: boolean | "channel") {
   await copyTestFile(join(workspace, driverName), driver);
   await assertNoLocalNodeModules(application);
 
+  const spawnedAt = Date.now();
   const listener = Bun.spawn([process.execPath, driver, application], {
     cwd: application,
     stdin: "pipe",
@@ -9608,7 +9663,9 @@ async function runInstalledDataResume(mode: boolean | "channel") {
 
   const readiness = channel
     ? /^\{"kind":"channel-resume-listener","origin":"(http:\/\/127\.0\.0\.1:\d+)"\}\r?$/mu
-    : /^\{"kind":"q15-listener","origin":"(http:\/\/127\.0\.0\.1:\d+)"\}\r?$/mu;
+    : queryReadiness;
+  let awaitingWatch = observed && process.platform === "win32";
+  let startupFailure: ReturnType<typeof sampleWatchStartup> | undefined;
   const failures: unknown[] = [];
   let browser: Browser | undefined;
   let verification: Promise<void> | undefined;
@@ -9625,6 +9682,7 @@ async function runInstalledDataResume(mode: boolean | "channel") {
 
     if (!origin) throw new Error("The installed Query listener exited before readiness");
     if (!new URL(origin).port) throw new Error("The installed Query listener has no bound port");
+    awaitingWatch = false;
 
     browser = await chromium.launch({
       ...browserLaunchOptions("chromium"),
@@ -9640,6 +9698,7 @@ async function runInstalledDataResume(mode: boolean | "channel") {
     );
   } catch (cause) {
     failures.push(cause);
+    if (awaitingWatch) startupFailure = sampleWatchStartup(listener, stdout, stderr, spawnedAt);
   }
 
   try {
@@ -9711,18 +9770,28 @@ async function runInstalledDataResume(mode: boolean | "channel") {
     let message = "Installed Bun/Hono Query result verification failed";
 
     try {
-      const detail = stderr.partial();
+      if (startupFailure) {
+        const detail = JSON.stringify({
+          atFailure: startupFailure,
+          afterCleanup: sampleWatchStartup(listener, stdout, stderr, spawnedAt),
+        });
 
-      message += "\n" + stdout.partial() + "\n" + detail;
+        message += "\n" + detail;
+        console.error("Installed Watch listener startup", detail);
+      } else {
+        const detail = stderr.partial();
 
-      // Bun can print just the nested failures and omit the aggregate message.
-      if (detail)
-        console.error(
-          "Installed Bun/Hono Query listener stderr",
-          JSON.stringify(
-            detail.length <= 8192 ? detail : detail.slice(0, 4096) + "…" + detail.slice(-4096),
-          ),
-        );
+        message += "\n" + stdout.partial() + "\n" + detail;
+
+        // Bun can print just the nested failures and omit the aggregate message.
+        if (detail)
+          console.error(
+            "Installed Bun/Hono Query listener stderr",
+            JSON.stringify(
+              detail.length <= 8192 ? detail : detail.slice(0, 4096) + "…" + detail.slice(-4096),
+            ),
+          );
+      }
     } catch {
       // A reporting failure must not replace the listener or cleanup failures.
     }
@@ -9732,6 +9801,56 @@ async function runInstalledDataResume(mode: boolean | "channel") {
 }
 
 if (!anyAdmissionRequested) {
+  test("observed Query startup distinguishes a late listener from progress at the deadline", () => {
+    const child = { exitCode: null, signalCode: null };
+    const pending = { bytes: 0, readerSettled: false };
+    const stdout = { partial: () => "", progress: pending };
+    const stderr = {
+      partial: () =>
+        "q15-watch prepare 1\nq15-watch private 7\nq15-watch publish 81234\nq15-watch read 8",
+      progress: { bytes: 63, readerSettled: false },
+    };
+    const start = Date.now();
+    const before = sampleWatchStartup(child, stdout, stderr, start);
+    const ready = {
+      partial: () => '{"kind":"q15-listener","origin":"http://127.0.0.1:1234"}\r\n',
+      progress: { bytes: 56, readerSettled: false },
+    };
+
+    expect(before).toMatchObject({
+      ready: false,
+      exited: false,
+      stdout: pending,
+    });
+    expect(before.stages).toEqual({ prepare: 1, publish: 81234 });
+    expect(sampleWatchStartup(child, ready, stderr, start).ready).toBe(true);
+
+    const late = sampleWatchStartup({ ...child, exitCode: 0 }, ready, stderr, start);
+
+    expect(late.ready).toBe(true);
+    expect(before.ready).toBe(false);
+  });
+
+  test("observed Query listener exit and incomplete stdout are independent", () => {
+    const partial = {
+      partial: () => '{"kind":"q15-listener","origin":"http://127.0.0.1:',
+      progress: { bytes: 50, readerSettled: false },
+    };
+    const start = Date.now();
+    const exited = sampleWatchStartup({ exitCode: 1, signalCode: null }, partial, partial, start);
+
+    expect(exited).toMatchObject({ exited: true, ready: false, stdout: partial.progress });
+
+    const closed = sampleWatchStartup(
+      { exitCode: null, signalCode: null },
+      { ...partial, progress: { bytes: 50, readerSettled: true } },
+      partial,
+      start,
+    );
+
+    expect(closed).toMatchObject({ exited: false, ready: false, stdout: { readerSettled: true } });
+  });
+
   test(
     "packed Bun Hono resumes a scoped Channel through its mounted Page",
     () => runInstalledDataResume("channel"),
