@@ -2,7 +2,6 @@ import { spawn } from "node:child_process";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
-import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { createTargetedHost, readTargetedBuild, type ApplicationHost } from "@hesperia/hosting";
 import {
@@ -11,6 +10,7 @@ import {
 } from "@hesperia/hosting/internal";
 import type { CompileResult, VirtualModule } from "@hesperia/compiler/tooling";
 import { prepareBuild, writeBuild } from "@hesperia/tooling/project-service";
+import { openDevelopmentListener } from "./development-listener-owner";
 import { verifyAeoliaInputs } from "./verify-aeolia-inputs";
 import { verifyWorkspacePackages } from "./verify-packages";
 
@@ -20,7 +20,16 @@ if (!Number.isInteger(port) || port < 1 || port > 65535) {
   throw new Error("HESPERIA_GOLDEN_PORT must be an integer between 1 and 65535");
 }
 
-const fixtureResources: { close(): Promise<void> }[] = [];
+const fixtureResources: {
+  resource: { close(): Promise<void> };
+  label:
+    | "development"
+    | "component-css"
+    | "checklist"
+    | "public-values"
+    | "optional-styling"
+    | "other";
+}[] = [];
 let server: ReturnType<typeof Bun.serve> | undefined;
 let closing: Promise<void> | undefined;
 let shuttingDown = false;
@@ -70,93 +79,27 @@ function traceStartup(
   }
 }
 
-function openDevelopmentListener(): Promise<URL> {
-  const child = spawn(
-    process.execPath,
-    ["--conditions=development", resolve(import.meta.dir, "optional-styling-development.ts")],
-    { stdio: ["pipe", "pipe", "inherit"] },
-  );
-  const ready = Promise.withResolvers<URL>();
-  const joined = Promise.withResolvers<void>();
-  let failure: Error | undefined;
-  let reported = false;
-  let stopping = false;
-  let exited = false;
-  let closed = false;
-
-  function stop() {
-    if (stopping) return;
-    stopping = true;
-    traceStartup("development-stop", "begin");
-    if (!reported) ready.reject(startupInterrupted);
-    if (!child.stdin.destroyed) child.stdin.end();
-  }
-
-  function fail() {
-    failure ??= new Error("Golden development listener failed");
-    ready.reject(failure);
-    stop();
-    if (reported && !shuttingDown && !startupFailed) requestShutdown(false);
-  }
-
-  stopDevelopment = stop;
-  fixtureResources.push({
-    async close() {
-      stop();
-      await joined.promise;
-      if (failure) throw failure;
+function openOwnedDevelopmentListener(): Promise<URL> {
+  return openDevelopmentListener({
+    spawnChild: () =>
+      spawn(
+        process.execPath,
+        ["--conditions=development", resolve(import.meta.dir, "optional-styling-development.ts")],
+        { stdio: ["pipe", "pipe", "inherit"] },
+      ),
+    startupInterrupted,
+    traceStartup,
+    register(stop, resource) {
+      stopDevelopment = stop;
+      fixtureResources.push({ label: "development", resource });
+    },
+    onReportedFailure() {
+      if (!shuttingDown && !startupFailed) requestShutdown(false);
+    },
+    onJoined() {
+      stopDevelopment = undefined;
     },
   });
-
-  child.on("error", fail);
-  child.stdin.on("error", fail);
-  child.stdout.on("error", fail);
-  const lines = createInterface({ input: child.stdout });
-
-  lines.on("error", fail);
-  lines.on("line", (line) => {
-    if (!child.pid) return fail();
-    if (line === `closed ${child.pid}` && stopping && !closed) {
-      traceStartup("development-closed-marker", "complete");
-      closed = true;
-      return;
-    }
-
-    const match = /^listening (\d+) (\d{1,5})$/.exec(line);
-
-    if (!match || Number(match[1]) !== child.pid || reported || closed) return fail();
-    const selectedPort = Number(match[2]);
-
-    if (selectedPort < 1 || selectedPort > 65535) return fail();
-    reported = true;
-
-    if (stopping || exited || child.exitCode !== null || child.signalCode !== null) {
-      if (!stopping) fail();
-      return;
-    }
-
-    traceStartup("development-port-admitted", "complete");
-    ready.resolve(new URL(`http://127.0.0.1:${selectedPort}/`));
-  });
-  child.once("exit", (code, signal) => {
-    traceStartup(
-      "development-exit",
-      stopping && code === 0 && signal === null ? "complete" : "failed",
-    );
-    exited = true;
-    if (!stopping || code !== 0 || signal !== null) fail();
-  });
-  child.once("close", (code, signal) => {
-    traceStartup(
-      "development-pipes-close",
-      stopping && exited && closed && code === 0 && signal === null ? "complete" : "failed",
-    );
-    stopDevelopment = undefined;
-    if (!stopping || !exited || !closed || code !== 0 || signal !== null) fail();
-    joined.resolve();
-  });
-
-  return ready.promise;
 }
 
 function closeFixtureResources(): Promise<void> {
@@ -178,7 +121,23 @@ function closeFixtureResources(): Promise<void> {
 
     traceStartup("fixture-resources-close", "begin");
     const results = await Promise.allSettled(
-      fixtureResources.map((resource) => Promise.resolve().then(() => resource.close())),
+      fixtureResources.map(({ resource, label }) =>
+        Promise.resolve()
+          .then(() => {
+            traceStartup("fixture-resource-close", "begin", label);
+            return resource.close();
+          })
+          .then(
+            (value) => {
+              traceStartup("fixture-resource-close", "complete", label);
+              return value;
+            },
+            (cause: unknown) => {
+              traceStartup("fixture-resource-close", "failed", label);
+              throw cause;
+            },
+          ),
+      ),
     );
 
     traceStartup(
@@ -300,7 +259,7 @@ try {
     assertStartupActive();
     traceStartup("optional-styling-development-listener", "begin");
 
-    const development = await openDevelopmentListener();
+    const development = await openOwnedDevelopmentListener();
 
     assertStartupActive();
     traceStartup("optional-styling-development-listener", "complete");
@@ -403,7 +362,15 @@ try {
       assertStartupActive();
       const resource = await createTargetedHost(captured);
 
-      fixtureResources.push(resource);
+      const label =
+        fixtureName === "component-css" ||
+        fixtureName === "checklist" ||
+        fixtureName === "public-values" ||
+        fixtureName === "optional-styling"
+          ? fixtureName
+          : "other";
+
+      fixtureResources.push({ resource, label });
 
       if (resource.kind !== "browser")
         throw new Error(`Golden production fixture returned a non-browser host: ${root}`);

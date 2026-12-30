@@ -6,37 +6,43 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 
+import { openDevelopmentListener } from "../../golden/development-listener-owner";
+
 const wrapper = new URL("../../golden/optional-styling-development.ts", import.meta.url);
 
-async function exercise(mode: "ready" | "pending" | "refuse", trace: boolean) {
+async function exercise(
+  mode: "ready" | "pending" | "refuse" | "pending-refuse" | "pending-close",
+  trace: boolean,
+) {
   const root = await mkdtemp(join(tmpdir(), "golden-trace-"));
   const golden = join(root, "golden");
   const tooling = join(root, "node_modules", "@hesperia", "tooling");
   const bundle = join(root, "packages", "tooling", "dist", "development");
   let child: ReturnType<typeof spawn> | undefined;
-  let retired: Promise<unknown[]> | undefined;
+  let retired: Promise<void> | undefined;
 
-  try {
-    await Promise.all(
-      [golden, tooling, bundle].map((folder) => mkdir(folder, { recursive: true })),
-    );
-    await writeFile(join(golden, "optional-styling-development.ts"), await readFile(wrapper));
-    await writeFile(
-      join(tooling, "package.json"),
-      JSON.stringify({
-        name: "@hesperia/tooling",
-        type: "module",
-        exports: { "./project-service": "./project-service.js" },
-      }),
-    );
-    await writeFile(
-      join(tooling, "project-service.js"),
-      "export class ProjectError extends Error {}\n",
-    );
+  const outcome = await (async () => {
+    try {
+      await Promise.all(
+        [golden, tooling, bundle].map((folder) => mkdir(folder, { recursive: true })),
+      );
+      await writeFile(join(golden, "optional-styling-development.ts"), await readFile(wrapper));
+      await writeFile(
+        join(tooling, "package.json"),
+        JSON.stringify({
+          name: "@hesperia/tooling",
+          type: "module",
+          exports: { "./project-service": "./project-service.js" },
+        }),
+      );
+      await writeFile(
+        join(tooling, "project-service.js"),
+        "export class ProjectError extends Error {}\n",
+      );
 
-    const source = `
+      const source = `
 export async function devProject() {
-  if (process.env.FIXTURE_MODE === "pending") {
+  if (process.env.FIXTURE_MODE === "pending" || process.env.FIXTURE_MODE === "pending-refuse") {
     await new Promise(resolve => {
       process.stdin.once("end", resolve);
       console.error("FIXTURE:entered");
@@ -49,67 +55,145 @@ export async function devProject() {
   });
   return { url: new URL(server.url), async close() {
     console.error("FIXTURE:close");
+    if (process.env.FIXTURE_MODE === "pending-close") {
+      const release = Promise.withResolvers();
+      const control = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch: () => {
+          console.error("FIXTURE:released");
+          release.resolve();
+          return new Response("released");
+        },
+      });
+      console.error("FIXTURE:close-pending " + control.port);
+      await release.promise;
+      await control.stop(false);
+    }
     await server.stop(true);
-    if (process.env.FIXTURE_MODE === "refuse") throw new Error("fixture close refusal");
+    if (process.env.FIXTURE_MODE === "refuse" || process.env.FIXTURE_MODE === "pending-refuse")
+      throw new Error("fixture close refusal");
   } };
 }
 `;
 
-    await writeFile(join(bundle, "server.js"), source);
-    child = spawn(process.execPath, [join(golden, "optional-styling-development.ts")], {
-      cwd: root,
-      env: {
-        ...process.env,
-        HESPERIA_GOLDEN_OWNER_PIPE: "1",
-        HESPERIA_GOLDEN_STARTUP_TRACE: trace ? "1" : "0",
-        FIXTURE_MODE: mode,
-      },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+      await writeFile(join(bundle, "server.js"), source);
+      child = spawn(process.execPath, [join(golden, "optional-styling-development.ts")], {
+        cwd: root,
+        env: {
+          ...process.env,
+          HESPERIA_GOLDEN_OWNER_PIPE: "1",
+          HESPERIA_GOLDEN_STARTUP_TRACE: trace ? "1" : "0",
+          FIXTURE_MODE: mode,
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
 
-    const stdout: string[] = [];
-    const stderr: string[] = [];
-    const barrier = Promise.withResolvers<void>();
-    const out = createInterface({ input: child.stdout! });
-    const err = createInterface({ input: child.stderr! });
+      const stdout: string[] = [];
+      const stderr: string[] = [];
+      const barrier = Promise.withResolvers<void>();
+      const closePending = Promise.withResolvers<number>();
+      const out = createInterface({ input: child.stdout! });
+      const err = createInterface({ input: child.stderr! });
 
-    out.on("line", (line) => {
-      stdout.push(line);
-      if (mode !== "pending" && line.startsWith("listening ")) barrier.resolve();
-    });
-    err.on("line", (line) => {
-      stderr.push(line);
-      if (mode === "pending" && line === "FIXTURE:entered") barrier.resolve();
-    });
+      out.on("line", (line) => {
+        stdout.push(line);
 
-    const exited = once(child, "close");
-    const endedEarly = exited.then(() => {
-      throw new Error("Child exited before barrier");
-    });
-    const deadline = Promise.withResolvers<never>();
-    const timer = setTimeout(() => deadline.reject(new Error("Fixture deadline")), 10_000);
+        if (mode !== "pending" && mode !== "pending-refuse" && line.startsWith("listening "))
+          barrier.resolve();
+      });
+      err.on("line", (line) => {
+        stderr.push(line);
 
-    retired = exited;
+        if (line.startsWith("FIXTURE:close-pending "))
+          closePending.resolve(Number(line.slice("FIXTURE:close-pending ".length)));
 
-    try {
-      await Promise.race([barrier.promise, endedEarly, deadline.promise]);
-      child.stdin!.end();
-      const [code, signal] = await Promise.race([exited, deadline.promise]);
+        if ((mode === "pending" || mode === "pending-refuse") && line === "FIXTURE:entered")
+          barrier.resolve();
+      });
 
-      return { stdout, stderr, code, signal, pid: child.pid };
-    } finally {
-      clearTimeout(timer);
-      out.close();
-      err.close();
+      const exited = once(child, "close");
+      const endedEarly = exited.then(() => {
+        throw new Error("Child exited before barrier");
+      });
+      const deadline = Promise.withResolvers<never>();
+      const timer = setTimeout(() => deadline.reject(new Error("Fixture deadline")), 10_000);
+
+      retired = new Promise<void>((resolve) => child!.once("close", () => resolve()));
+
+      try {
+        await Promise.race([barrier.promise, endedEarly, deadline.promise]);
+
+        if (mode === "ready") {
+          const marker = stdout.find((line) => line.startsWith("listening "));
+          const port = Number(marker?.split(" ")[2]);
+
+          expect(Number.isInteger(port) && port > 0).toBe(true);
+
+          const response = await fetch(`http://127.0.0.1:${port}/`, {
+            signal: AbortSignal.timeout(1000),
+          });
+
+          expect(response.status).toBe(200);
+          expect(await response.text()).toBe("fixture");
+        }
+
+        child.stdin!.end();
+
+        if (mode === "pending-close") {
+          const port = await Promise.race([closePending.promise, endedEarly, deadline.promise]);
+
+          expect(Number.isInteger(port) && port > 0).toBe(true);
+          expect(stdout.some((line) => line.startsWith("closed "))).toBe(false);
+          expect(child.exitCode).toBeNull();
+          expect(child.signalCode).toBeNull();
+
+          const release = await fetch(`http://127.0.0.1:${port}/`, {
+            signal: AbortSignal.timeout(1000),
+          });
+
+          expect(release.status).toBe(200);
+          expect(await release.text()).toBe("released");
+        }
+
+        const [code, signal] = await Promise.race([exited, deadline.promise]);
+
+        return { ok: true as const, value: { stdout, stderr, code, signal, pid: child.pid } };
+      } finally {
+        clearTimeout(timer);
+        out.close();
+        err.close();
+      }
+    } catch (cause) {
+      return { ok: false as const, cause };
     }
-  } finally {
-    try {
-      if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-    } finally {
-      await retired?.catch(() => undefined);
-      await rm(root, { recursive: true, force: true });
+  })();
+
+  try {
+    if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+
+    if (retired) {
+      const deadline = Promise.withResolvers<never>();
+      const timer = setTimeout(() => deadline.reject(new Error("Fixture did not retire")), 5000);
+
+      try {
+        await Promise.race([retired, deadline.promise]);
+      } finally {
+        clearTimeout(timer);
+      }
     }
+
+    await rm(root, { recursive: true, force: true });
+  } catch (cleanupError) {
+    if (!outcome.ok)
+      throw new AggregateError([outcome.cause, cleanupError], "Fixture cleanup failed");
+
+    throw cleanupError;
   }
+
+  if (!outcome.ok) throw outcome.cause;
+
+  return outcome.value;
 }
 
 function phases(result: Awaited<ReturnType<typeof exercise>>) {
@@ -133,10 +217,16 @@ function phases(result: Awaited<ReturnType<typeof exercise>>) {
 
 const entered = ["module-import:begin", "module-import:complete", "dev-project:begin"];
 const readyHost = [...entered, "dev-project:complete", "owner-eof:begin", "listener-close:begin"];
+const processCleanup = ["process-cleanup:begin", "process-cleanup:complete"];
 
 test("owner EOF closes a ready listener and retains its protocol", async () => {
   const result = await exercise("ready", true);
-  const expected = [...readyHost, "listener-close:complete", "closed-marker:complete"];
+  const expected = [
+    ...readyHost,
+    "listener-close:complete",
+    "closed-marker:complete",
+    ...processCleanup,
+  ];
 
   expect(result.code).toBe(0);
   expect(result.signal).toBeNull();
@@ -144,6 +234,7 @@ test("owner EOF closes a ready listener and retains its protocol", async () => {
   expect(result.stdout[0]).toMatch(new RegExp(`^listening ${result.pid} [0-9]+$`));
   expect(result.stdout[1]).toBe(`closed ${result.pid}`);
   expect(phases(result)).toEqual(expected);
+  expect(result.stderr.filter((line) => line === "FIXTURE:close")).toHaveLength(1);
 }, 15_000);
 
 test("explicit trace disable preserves protocol without records", async () => {
@@ -161,6 +252,7 @@ test("owner EOF during pending listener never reports listening", async () => {
 
   expect(result.code).toBe(0);
   expect(result.stdout).toEqual([`closed ${result.pid}`]);
+  expect(result.stderr.filter((line) => line === "FIXTURE:close")).toHaveLength(1);
   expect(phases(result)).toEqual([
     ...entered,
     "owner-eof:begin",
@@ -168,6 +260,7 @@ test("owner EOF during pending listener never reports listening", async () => {
     "listener-close:begin",
     "listener-close:complete",
     "closed-marker:complete",
+    ...processCleanup,
   ]);
 }, 15_000);
 
@@ -180,5 +273,281 @@ test("close refusal fails and never reports a closed marker", async () => {
   expect(result.stdout).toHaveLength(1);
   expect(result.stdout[0]).toMatch(new RegExp(`^listening ${result.pid} [0-9]+$`));
   expect(result.stderr.join("\n")).toContain("fixture close refusal");
-  expect(phases(result)).toEqual([...readyHost, "listener-close:failed"]);
+  expect(result.stderr.filter((line) => line === "FIXTURE:close")).toHaveLength(1);
+  expect(phases(result)).toEqual([...readyHost, "listener-close:failed", ...processCleanup]);
 }, 15_000);
+
+test("a late acquired listener preserves an independent close refusal after owner EOF", async () => {
+  const result = await exercise("pending-refuse", true);
+
+  expect(result.signal).toBeNull();
+  expect(typeof result.code).toBe("number");
+  expect(result.code).not.toBe(0);
+  expect(result.stdout).toEqual([]);
+  expect(result.stderr.filter((line) => line === "FIXTURE:close")).toHaveLength(1);
+  expect(result.stderr.join("\n")).toContain("fixture close refusal");
+  expect(phases(result)).toEqual([
+    ...entered,
+    "owner-eof:begin",
+    "dev-project:complete",
+    "listener-close:begin",
+    "listener-close:failed",
+    ...processCleanup,
+  ]);
+}, 15_000);
+
+test("an unfinished close cannot emit the closed marker before release", async () => {
+  const result = await exercise("pending-close", true);
+  const releaseIndex = result.stderr.indexOf("FIXTURE:released");
+  const completeIndex = result.stderr.findIndex((line) =>
+    line.includes('"phase":"listener-close","event":"complete"'),
+  );
+
+  expect(releaseIndex).toBeGreaterThanOrEqual(0);
+  expect(completeIndex).toBeGreaterThan(releaseIndex);
+  expect(result.code).toBe(0);
+  expect(result.signal).toBeNull();
+  expect(result.stdout).toHaveLength(2);
+  expect(result.stdout[0]).toMatch(new RegExp(`^listening ${result.pid} [0-9]+$`));
+  expect(result.stdout[1]).toBe(`closed ${result.pid}`);
+  expect(result.stderr.filter((line) => line === "FIXTURE:close")).toHaveLength(1);
+  expect(phases(result)).toEqual([
+    ...readyHost,
+    "listener-close:complete",
+    "closed-marker:complete",
+    ...processCleanup,
+  ]);
+}, 15_000);
+
+// These controls run the actual owner join around the actual development child.
+// Only devProject is replaced with a deterministic listener.
+async function ownedDevelopment(mode: "normal" | "terminate" | "held-pipe") {
+  const root = await mkdtemp(join(tmpdir(), "golden-owner-"));
+  const golden = join(root, "golden");
+  const tooling = join(root, "node_modules", "@hesperia", "tooling");
+  const bundle = join(root, "packages", "tooling", "dist", "development");
+  let releaseHold: (() => void) | undefined;
+  let child: ReturnType<typeof spawn> | undefined;
+  let retired: Promise<void> | undefined;
+  let joined = false;
+  let reportedFailure = 0;
+  const events: string[] = [];
+  const output: string[] = [];
+  const registration = Promise.withResolvers<{ stop(): void; close(): Promise<void> }>();
+  const spawned = Promise.withResolvers<ReturnType<typeof spawn>>();
+  const startupInterrupted = new Error("Owner interrupted");
+  let original: unknown;
+  let failed = false;
+  const deadline = Promise.withResolvers<never>();
+
+  void deadline.promise.catch(() => {});
+  let operationTimer: ReturnType<typeof setTimeout> | undefined;
+  const within = <T>(promise: Promise<T>) => Promise.race([promise, deadline.promise]);
+
+  try {
+    await Promise.all([golden, tooling, bundle].map((p) => mkdir(p, { recursive: true })));
+    await writeFile(join(golden, "optional-styling-development.ts"), await readFile(wrapper));
+    await writeFile(
+      join(tooling, "package.json"),
+      JSON.stringify({
+        name: "@hesperia/tooling",
+        type: "module",
+        exports: { "./project-service": "./project-service.js" },
+      }),
+    );
+    await writeFile(
+      join(tooling, "project-service.js"),
+      "export class ProjectError extends Error {}\n",
+    );
+
+    await writeFile(
+      join(bundle, "server.js"),
+      [
+        "export async function devProject() {",
+        "  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('fixture') });",
+        "  return { url: new URL(server.url), close: async () => { await server.stop(true); } };",
+        "}",
+      ].join("\n"),
+    );
+
+    operationTimer = setTimeout(() => deadline.reject(new Error("Owned fixture deadline")), 10000);
+    const ready = openDevelopmentListener({
+      spawnChild: () => {
+        const proc = spawn(
+          process.execPath,
+          ["--conditions=development", join(golden, "optional-styling-development.ts")],
+          {
+            cwd: golden,
+            env: {
+              ...process.env,
+              HESPERIA_GOLDEN_OWNER_PIPE: "1",
+              HESPERIA_GOLDEN_STARTUP_TRACE: "0",
+            },
+            stdio: ["pipe", "pipe", "inherit"],
+          },
+        );
+
+        child = proc;
+        spawned.resolve(proc);
+        proc.stdout.setEncoding("utf8");
+        proc.stdout.on("data", (chunk: string) => output.push(chunk));
+        retired = new Promise<void>((resolve) => proc.once("close", () => resolve()));
+        return proc;
+      },
+      startupInterrupted,
+      traceStartup: (phase, event) => events.push(phase + ":" + event),
+      register: (stop, resource) => registration.resolve({ stop, close: () => resource.close() }),
+      onReportedFailure: () => reportedFailure++,
+      onJoined: () => {
+        joined = true;
+      },
+    });
+
+    const url = await within(ready);
+    const owner = await within(registration.promise);
+    const proc = await within(spawned.promise);
+
+    expect(url.hostname).toBe("127.0.0.1");
+    const response = await within(fetch(url, { signal: AbortSignal.timeout(2000) }));
+
+    expect(response.status).toBe(200);
+    expect(await within(response.text())).toBe("fixture");
+
+    if (mode === "terminate") {
+      const exited = new Promise<[number | null, NodeJS.Signals | null]>((resolve) => {
+        proc.once("exit", (code, signal) => resolve([code, signal]));
+      });
+
+      expect(proc.kill("SIGKILL")).toBe(true);
+      const [code, signal] = await within(exited);
+
+      expect(code === 0 && signal === null).toBe(false);
+      await within(retired!);
+      await expect(within(owner.close())).rejects.toThrow("Golden development listener failed");
+      expect(reportedFailure).toBeGreaterThan(0);
+      expect(output.join("")).not.toContain("closed " + proc.pid);
+      expect(events).toContain("development-exit:failed");
+      expect(events).toContain("development-pipes-close:failed");
+    } else {
+      const exited = new Promise<[number | null, NodeJS.Signals | null]>((resolve) => {
+        proc.once("exit", (code, signal) => resolve([code, signal]));
+      });
+      let buffered: Promise<void> | undefined;
+
+      if (mode === "held-pipe") {
+        const stream = proc.stdout;
+
+        if (!stream) throw new Error("Missing owned stdout");
+        const hold = () => {};
+
+        stream.on("readable", hold);
+        buffered = new Promise<void>((resolve) => stream.once("readable", resolve));
+        let holding = true;
+
+        releaseHold = () => {
+          if (!holding) return;
+          holding = false;
+          stream.off("readable", hold);
+          stream.resume();
+        };
+      }
+
+      let closeSettled = false;
+      const closing = owner.close().then(() => {
+        closeSettled = true;
+      });
+
+      void closing.catch(() => {});
+
+      if (mode === "held-pipe") {
+        const [code, signal] = await within(exited);
+
+        expect([code, signal]).toEqual([0, null]);
+        expect(joined).toBe(false);
+        expect(closeSettled).toBe(false);
+        expect(events).toContain("development-exit:complete");
+        await within(buffered!);
+        expect(proc.stdout!.readableLength).toBeGreaterThan(0);
+        releaseHold!();
+      }
+
+      await within(closing);
+      await within(retired!);
+      const [code, signal] = await within(exited);
+
+      expect([code, signal]).toEqual([0, null]);
+      expect(output.join("").split(/\r?\n/).filter(Boolean)).toEqual([
+        "listening " + proc.pid + " " + url.port,
+        "closed " + proc.pid,
+      ]);
+      expect(events).toContain("development-port-admitted:complete");
+      expect(events).toContain("development-closed-marker:complete");
+      expect(events).toContain("development-exit:complete");
+      expect(events).toContain("development-pipes-close:complete");
+      expect(reportedFailure).toBe(0);
+      expect(joined).toBe(true);
+    }
+  } catch (cause) {
+    failed = true;
+    original = cause;
+  }
+
+  clearTimeout(operationTimer);
+
+  try {
+    const cleanupErrors: unknown[] = [];
+
+    try {
+      releaseHold?.();
+    } catch (cause) {
+      cleanupErrors.push(cause);
+    }
+
+    try {
+      if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    } catch (cause) {
+      cleanupErrors.push(cause);
+    }
+
+    try {
+      if (retired) await bounded(retired, 5000);
+    } catch (cause) {
+      cleanupErrors.push(cause);
+      throw new AggregateError(cleanupErrors, "Owned child did not retire");
+    }
+
+    await rm(root, { recursive: true, force: true });
+    if (cleanupErrors.length) throw new AggregateError(cleanupErrors, "Owned child cleanup failed");
+  } catch (cleanupError) {
+    if (failed) throw new AggregateError([original, cleanupError], "Owned fixture cleanup failed");
+    throw cleanupError;
+  }
+
+  if (failed) throw original;
+}
+
+async function bounded<T>(promise: Promise<T>, milliseconds: number): Promise<T> {
+  const deadline = Promise.withResolvers<never>();
+  const timer = setTimeout(
+    () => deadline.reject(new Error("Owned fixture deadline")),
+    milliseconds,
+  );
+
+  try {
+    return await Promise.race([promise, deadline.promise]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+test("development owner joins the actual child after owner EOF", async () => {
+  await ownedDevelopment("normal");
+}, 40000);
+
+test("development owner refuses externally terminated child", async () => {
+  await ownedDevelopment("terminate");
+}, 40000);
+
+test("development owner waits for buffered stdout after child exit", async () => {
+  await ownedDevelopment("held-pipe");
+}, 40000);
