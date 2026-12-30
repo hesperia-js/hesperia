@@ -1713,10 +1713,19 @@ for (const engine of [chromium, firefox, webkit]) {
 
     for (const kind of ["bound", "proxy"] as const) {
       test(`${engine.name()} ${mode}: pre-start ${kind} event getter stays idle`, async () => {
+        const mark = (phase: string) =>
+          console.info(`[event-getter:${engine.name()} ${mode} ${kind}] ${phase}`);
+
+        mark("launch");
+
         const browser = await engine.launch(browserLaunchOptions(engine.name()));
 
         try {
+          mark("new-page");
+
           const page = await browser.newPage();
+
+          mark("init");
 
           await page.addInitScript(
             ({ legacy, kind }) => {
@@ -1765,16 +1774,24 @@ for (const engine of [chromium, firefox, webkit]) {
             { legacy: mode === "legacy", kind },
           );
 
+          mark("goto");
+
           await page.goto(`http://127.0.0.1:${server.port}/`);
+
+          mark("ready");
 
           await page.waitForFunction(
             () =>
               (window as unknown as { routingFixture: { ready: boolean } }).routingFixture.ready,
           );
 
+          mark("write");
+
           const result = await page.evaluate(() =>
             (window as unknown as { checkWrite(): unknown }).checkWrite(),
           );
+
+          mark("result");
 
           expect(result).toStrictEqual({
             calls: 0,
@@ -1783,7 +1800,11 @@ for (const engine of [chromium, firefox, webkit]) {
             current: { tab: "new" },
           });
         } finally {
+          mark("close");
+
           await browser.close();
+
+          mark("closed");
         }
       }, 20_000);
     }
