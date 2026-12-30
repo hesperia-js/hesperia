@@ -131,6 +131,16 @@ export function completePageQuery(
 ) {
   pageSource = source;
 
+  // Keep the counters observable even if the parked owner has already been disposed.
+  if (typeof window !== "undefined")
+    window.addEventListener(
+      "q15-page-snapshot",
+      () => {
+        window.performance.mark("q15-page-lifecycle", { detail: { ...pageJourney } });
+      },
+      { once: true },
+    );
+
   return { absent, committed: pageCommitFor(source), calls: pageJourney.calls };
 }
 

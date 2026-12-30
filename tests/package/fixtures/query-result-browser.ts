@@ -881,9 +881,49 @@ async function verifySavedQueryControls(browser: Browser, origin: string): Promi
   let page: Page | undefined;
   let pairStarted = false;
   let pairReleased = false;
-  let queryRemoved = false;
+  let watchStopArmed = false;
   let watchStopReleased = false;
+  let savedControlsComplete = false;
+  let savedCleanupRequested = false;
+  let savedCleanupDeadline: number | undefined;
   const failures: unknown[] = [];
+
+  const finishSavedControls = async () => {
+    if (savedControlsComplete) return;
+    if (!page || page.isClosed()) throw new Error("Saved Query page closed before control cleanup");
+    savedCleanupDeadline ??= Date.now() + 2_000;
+    const remaining = () => {
+      const time = savedCleanupDeadline! - Date.now();
+
+      if (time <= 0) throw new Error("Saved Query control cleanup exceeded its deadline");
+      return time;
+    };
+    const result = page.locator("#q20-cleanup-saved-result");
+    const initial = await result.textContent({ timeout: remaining() });
+
+    if (!savedCleanupRequested) {
+      assert.equal(initial, "idle", "Cleanup receipt is not fresh");
+      savedCleanupRequested = true;
+      await page.locator("#q20-cleanup-saved").click({ timeout: remaining() });
+    } else if (initial === "idle") {
+      throw new Error("Saved Query control cleanup was not dispatched");
+    }
+
+    await page.waitForFunction(
+      () =>
+        document.querySelector("#q20-cleanup-saved-result")?.textContent?.startsWith("{") === true,
+      null,
+      { timeout: remaining() },
+    );
+    const cleanup = JSON.parse((await result.textContent({ timeout: remaining() })) ?? "null");
+
+    if (cleanup?.phase !== "done")
+      throw new Error(
+        "Saved Query control cleanup failed: " + String(cleanup?.message ?? cleanup?.phase),
+      );
+
+    savedControlsComplete = true;
+  };
 
   try {
     page = await context.newPage();
@@ -946,8 +986,56 @@ async function verifySavedQueryControls(browser: Browser, origin: string): Promi
     assert.equal(equal.starts, 0, "The saved Derived must not start an additional Watch");
     assert.equal(equal.stops, 0, "The saved Derived must not stop the active Watch");
 
-    await page.locator("#q20-paired-start").click({ timeout: 15_000 });
+    await page.locator("#q20-rejected-equal").click({ timeout: 15_000 });
+    await Promise.race([
+      page.waitForFunction(
+        () =>
+          document.querySelector("#q20-rejected-equal-result")?.textContent?.startsWith("{") ===
+          true,
+        null,
+        { timeout: 12_000 },
+      ),
+      firstPageError.promise.then((error) => {
+        throw error;
+      }),
+    ]);
+    const rejectedEqual = JSON.parse(
+      (await page.locator("#q20-rejected-equal-result").textContent()) ?? "null",
+    );
+
+    assert.ok(rejectedEqual, "Missing rejected equal-refresh receipt");
+    assert.equal(typeof rejectedEqual.warm, "string", "The saved Derived must be warm");
+    assert.equal(
+      rejectedEqual.rejected.derivedUndefined,
+      true,
+      "The saved Derived retained a stale value",
+    );
+    assert.equal(
+      rejectedEqual.rejected.directUndefined,
+      true,
+      "The direct checked view retained a stale value",
+    );
+    assert.equal(rejectedEqual.rejected.status, "failed");
+    assert.equal(rejectedEqual.rejected.errorName, "OperationValidationError");
+    assert.equal(rejectedEqual.rejected.issuesIdentical, true);
+    assert.equal(rejectedEqual.rejected.derivedValidations, 1);
+    assert.equal(rejectedEqual.rejected.validations, 1);
+    assert.equal(rejectedEqual.rejected.sameRaw, true);
+    assert.equal(
+      rejectedEqual.rejected.available,
+      true,
+      "Checked failure must not mean raw absence",
+    );
+    assert.equal(rejectedEqual.recoveredDerived, "equal-refreshed:server-A");
+    assert.equal(rejectedEqual.recoveredDirect, rejectedEqual.recoveredDerived);
+    assert.equal(rejectedEqual.recoveredStatus, "ready");
+    assert.equal(rejectedEqual.recoveredErrorUndefined, true);
+    assert.equal(rejectedEqual.recoveredSameRaw, true);
+    assert.equal(rejectedEqual.starts, 0);
+    assert.equal(rejectedEqual.stops, 0);
+
     pairStarted = true;
+    await page.locator("#q20-paired-start").click({ timeout: 15_000 });
     await Promise.race([
       page.waitForFunction(
         () => {
@@ -1000,7 +1088,6 @@ async function verifySavedQueryControls(browser: Browser, origin: string): Promi
     assert.equal(second.firstSettled, false, "The first request must still await its own response");
 
     await page.locator("#q20-paired-release").click({ timeout: 15_000 });
-    pairReleased = true;
     await Promise.race([
       page.waitForFunction(
         () => {
@@ -1031,9 +1118,67 @@ async function verifySavedQueryControls(browser: Browser, origin: string): Promi
       "The first request must complete on its own response",
     );
     assert.equal(released.calls, 2, "Completing the first request must not start another");
+    pairReleased = true;
 
+    const waitPairPhase = async (phase: string) => {
+      if (!page) throw new Error("Missing saved Query page");
+      await Promise.race([
+        page.waitForFunction(
+          (expected) => {
+            const text = document.querySelector("#q20-paired")?.textContent;
+
+            return text?.startsWith("{") === true && JSON.parse(text).phase === expected;
+          },
+          phase,
+          { timeout: 12_000 },
+        ),
+        firstPageError.promise.then((error) => {
+          throw error;
+        }),
+      ]);
+    };
+
+    pairReleased = false;
+    await page.locator("#q20-paired-start").click({ timeout: 15_000 });
+    await waitPairPhase("first");
+    const adverseFirst = JSON.parse((await page.locator("#q20-paired").textContent()) ?? "null");
+
+    assert.equal(adverseFirst.calls, 1);
+    assert.equal(adverseFirst.watchActiveAfterRecovery, true);
+    assert.equal(adverseFirst.sharedSource, true);
+    assert.equal(adverseFirst.originalUnchanged, true);
+    await page.locator("#q20-paired-sibling").click({ timeout: 15_000 });
+    await waitPairPhase("second");
+    const adverseSecond = JSON.parse((await page.locator("#q20-paired").textContent()) ?? "null");
+
+    assert.equal(adverseSecond.firstPendingAtSecondStart, true);
+    assert.equal(adverseSecond.secondPendingAtStart, true);
+    assert.equal(adverseSecond.firstSettled, false);
+    assert.equal(adverseSecond.second, "fulfilled");
+    assert.equal(adverseSecond.calls, 2);
+    await page.locator("#q20-paired-reject").click({ timeout: 15_000 });
+    await waitPairPhase("rejected-recovered");
+    const adverse = JSON.parse((await page.locator("#q20-paired").textContent()) ?? "null");
+
+    assert.equal(adverse.afterFailure.rejectedSentinel, true);
+    assert.equal(adverse.afterFailure.first, "fulfilled");
+    assert.equal(adverse.afterFailure.sameRaw, true);
+    assert.equal(adverse.afterFailure.sameStatus, true);
+    assert.equal(adverse.afterFailure.sameError, true);
+    assert.equal(adverse.afterFailure.noPublishedError, true);
+    assert.equal(adverse.afterFailure.view, "projected:second-response");
+    assert.equal(adverse.afterFailure.sibling, "projected:second-response");
+    assert.equal(adverse.recoveredView, "projected:third-response");
+    assert.equal(adverse.recoveredSibling, "projected:third-response");
+    assert.equal(adverse.recoveredRaw, "third-response");
+    assert.equal(adverse.recoveredErrorUndefined, true);
+    assert.equal(adverse.originalUnchanged, true);
+    assert.equal(adverse.calls, 3);
+    pairReleased = true;
+
+    await finishSavedControls();
+    watchStopArmed = true;
     await page.locator("#q15-remove-query").click({ timeout: 15_000 });
-    queryRemoved = true;
     await Promise.race([
       page.waitForFunction(
         () => {
@@ -1090,6 +1235,8 @@ async function verifySavedQueryControls(browser: Browser, origin: string): Promi
         "Q20_PAIR_FAILURE",
         JSON.stringify({
           pairStages,
+          pairStarted,
+          pairReleased,
           consoleErrors,
           pageClosed: page?.isClosed() ?? null,
           path: page?.url() ?? null,
@@ -1104,17 +1251,19 @@ async function verifySavedQueryControls(browser: Browser, origin: string): Promi
     }
   }
 
-  if (pairStarted && !pairReleased && page && !page.isClosed()) {
+  if (failures.length && watchStopArmed && !watchStopReleased && page) {
     try {
-      await page.locator("#q20-paired-release").click({ timeout: 2_000 });
+      if (page.isClosed()) throw new Error("Saved Query page closed before Watch stop release");
+      await page.locator("#q15-release-watch-stop").click({ timeout: 2_000 });
+      watchStopReleased = true;
     } catch (cleanup) {
       failures.push(cleanup);
     }
   }
 
-  if (queryRemoved && !watchStopReleased && page && !page.isClosed()) {
+  if (failures.length && !savedControlsComplete && page) {
     try {
-      await page.locator("#q15-release-watch-stop").click({ timeout: 2_000 });
+      await finishSavedControls();
     } catch (cleanup) {
       failures.push(cleanup);
     }
@@ -1149,6 +1298,65 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
 
     assert.ok(response);
     assert.equal(response.status(), 200);
+    const originalPage = await page.evaluateHandle(() => {
+      // The streamed Page can still be in its server template when the shell is ready.
+      const roots: ParentNode[] = [document];
+      const regions = document.querySelectorAll<HTMLTemplateElement>(
+        "template[data-hesperia-progressive-region]",
+      );
+
+      for (const template of Array.from(regions)) roots.push(template.content);
+
+      const selector = "#page-query-start";
+      const controls = roots.flatMap((root) => Array.from(root.querySelectorAll(selector)));
+      const start = controls[0];
+
+      if (controls.length !== 1 || start?.localName !== "button")
+        throw new Error("Expected one initial Page Query control across the shell and stream");
+
+      const main = start.closest("main");
+
+      if (!main) throw new Error("Missing initial Page Query main");
+
+      return { start, main };
+    });
+    const assertInitialPage = async () => {
+      assert.deepEqual(
+        await originalPage.evaluate(({ start, main }) => {
+          const controls = document.querySelectorAll("#page-query-start");
+
+          return {
+            root: location.pathname === "/",
+            controls: controls.length,
+            original: start.isConnected && start === controls[0],
+            originalMain: main.isConnected && start.closest("main") === main,
+            away: document.getElementById("page-query-return") !== null,
+            observation: document.getElementById("q15-observation")?.textContent,
+            replays: performance.getEntriesByName("q15-initializer-replay", "mark").length,
+          };
+        }),
+        {
+          root: true,
+          controls: 1,
+          original: true,
+          originalMain: true,
+          away: false,
+          observation: "server initialized",
+          replays: 0,
+        },
+      );
+    };
+    const assertParkedPage = async () => {
+      assert.deepEqual(
+        await originalPage.evaluate(({ start, main }) => ({
+          controls: document.querySelectorAll("#page-query-start").length,
+          startConnected: start.isConnected,
+          mainConnected: main.isConnected,
+        })),
+        { controls: 0, startConnected: false, mainConnected: false },
+      );
+    };
+
     await page.evaluate(async () => {
       const entries = document.querySelectorAll(
         'script[type="module"][data-hesperia-resume-entry][src]',
@@ -1160,6 +1368,7 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
       await import(entries[0].src);
     });
     await page.locator("#page-query-start").click({ timeout: 15_000 });
+    await assertInitialPage();
     await page.waitForFunction(
       () => document.querySelector("#page-query-value")?.textContent === "committed undefined",
       null,
@@ -1193,16 +1402,96 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
     assert.equal(initial.available, true);
     assert.deepEqual(initial.commit, { hasValue: true, valueUndefined: true });
 
+    const entryProbe = await node.evaluateHandle((owner) => {
+      const readEntry = () => {
+        try {
+          // The instance getter projects author state. Compare only the stored logical identity.
+          const getState = Object.getOwnPropertyDescriptor(History.prototype, "state")?.get;
+          const entry = getState?.call(history)?.__hesperiaHistory;
+
+          if (
+            entry?.version === 2 &&
+            typeof entry.trackerId === "string" &&
+            /^hesperia-history-v2:[a-f0-9]{32}$/.test(entry.trackerId) &&
+            Number.isSafeInteger(entry.id) &&
+            Number.isSafeInteger(entry.position) &&
+            entry.position >= 0 &&
+            entry.origin === location.origin &&
+            entry.url === location.href
+          )
+            return { tracker: entry.trackerId, id: entry.id };
+        } catch {
+          return undefined;
+        }
+      };
+      const original = readEntry();
+
+      return () => {
+        const destination = readEntry();
+
+        return {
+          sameStoredLogicalEntry:
+            original && destination
+              ? original.tracker === destination.tracker && original.id === destination.id
+              : "unavailable",
+          originalConnected: owner.isConnected,
+          originalMounted: owner === document.getElementById("page-query-owner"),
+        };
+      };
+    });
+
     await page.locator("#page-query-away").click({ timeout: 15_000 });
     await page.locator("#page-query-return").waitFor({ timeout: 15_000 });
     assert.equal(await node.evaluate((element) => element.isConnected), false);
-    await page.locator("#page-query-return").click({ timeout: 15_000 });
+    await assertParkedPage();
+    const navigationSignals = await page.evaluateHandle(() => {
+      const navigation = (window as Window & { navigation?: EventTarget }).navigation;
+      const events: Array<{ kind: string; canIntercept?: boolean; defaultPrevented?: boolean }> =
+        [];
+      const record = (event: (typeof events)[number]) => {
+        if (events.length < 12) events.push(event);
+      };
+      const onNavigate = (event: Event) => {
+        const navigate = event as Event & { navigationType?: string; canIntercept?: boolean };
+
+        if (navigate.navigationType === "traverse")
+          record({
+            kind: "traverse",
+            canIntercept: navigate.canIntercept,
+            defaultPrevented: event.defaultPrevented,
+          });
+      };
+      const onSuccess = () => record({ kind: "success" });
+      const onError = () => record({ kind: "error" });
+      const onEntryChange = () => record({ kind: "entrychange" });
+      const onPopState = () => record({ kind: "popstate" });
+
+      navigation?.addEventListener("navigate", onNavigate);
+      navigation?.addEventListener("navigatesuccess", onSuccess);
+      navigation?.addEventListener("navigateerror", onError);
+      navigation?.addEventListener("currententrychange", onEntryChange);
+      window.addEventListener("popstate", onPopState);
+      return {
+        snapshot: () => ({ navigationAvailable: navigation !== undefined, events: events.slice() }),
+        stop: () => {
+          navigation?.removeEventListener("navigate", onNavigate);
+          navigation?.removeEventListener("navigatesuccess", onSuccess);
+          navigation?.removeEventListener("navigateerror", onError);
+          navigation?.removeEventListener("currententrychange", onEntryChange);
+          window.removeEventListener("popstate", onPopState);
+        },
+      };
+    });
 
     try {
+      await page.locator("#page-query-return").click({ timeout: 15_000 });
       await page.locator("#page-query-inspect").waitFor({ timeout: 15_000 });
     } catch (cause) {
       let observation: unknown = "unavailable";
       let sameDocument: boolean | "unavailable" = "unavailable";
+      let signals: unknown = "unavailable";
+      let entry: unknown = "unavailable";
+      let lifecycle: unknown = "unavailable";
 
       try {
         observation = await page.evaluate(() => ({
@@ -1220,11 +1509,51 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
         // Navigation may have replaced the original document or its execution context.
       }
 
+      try {
+        signals = await navigationSignals.evaluate((probe) => probe.snapshot());
+      } catch {
+        // A replaced document may have invalidated the observer.
+      }
+
+      try {
+        entry = await entryProbe.evaluate((snapshot) => snapshot());
+      } catch {
+        // Traversal can invalidate the original entry handle.
+      }
+
+      try {
+        lifecycle = await node.evaluate(() => {
+          window.dispatchEvent(new Event("q15-page-snapshot"));
+
+          const marks = performance.getEntriesByName("q15-page-lifecycle", "mark");
+          const mark = marks.at(-1) as PerformanceMark | undefined;
+
+          if (!mark) return "unavailable";
+
+          const { calls, mounts, cleanups, effects, effectCleanups } = mark.detail;
+
+          return { calls, mounts, cleanups, effects, effectCleanups };
+        });
+      } catch {
+        // Only the original document can report its retained counters.
+      }
+
       throw new Error(
-        `Page Query return did not restore its inspector: ${JSON.stringify(observation)}; sameDocument=${sameDocument}; pageErrors=${errors.length}`,
+        `Page Query return did not restore its inspector: ${JSON.stringify(observation)}; sameDocument=${sameDocument}; pageErrors=${errors.length}; navigation=${JSON.stringify(signals)}; entry=${JSON.stringify(entry)}; lifecycle=${JSON.stringify(lifecycle)}`,
         { cause },
       );
+    } finally {
+      try {
+        await navigationSignals.evaluate((probe) => probe.stop());
+      } catch {
+        // A replaced document may have invalidated the observer.
+      }
+
+      await navigationSignals.dispose().catch(() => undefined);
+      await entryProbe.dispose().catch(() => undefined);
     }
+
+    await assertInitialPage();
 
     const fresh = await inspect();
 
@@ -1257,10 +1586,12 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
     assert.equal(parked.available, true);
     assert.deepEqual(parked.commit, { hasValue: true, valueUndefined: true });
     assert.equal(parked.providerHeld, false);
+    await assertParkedPage();
 
     await page.locator("#page-query-return").click({ timeout: 15_000 });
     await page.locator("#page-query-inspect").waitFor({ timeout: 15_000 });
 
+    await assertInitialPage();
     await page.locator("#page-query-await-start").click({ timeout: 15_000 });
     await page.waitForFunction(
       () => {
@@ -1318,6 +1649,7 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
     assert.equal(retired.calls, 2);
     assert.deepEqual(errors, []);
     await node.dispose();
+    await originalPage.dispose();
   } finally {
     await context.close();
   }
