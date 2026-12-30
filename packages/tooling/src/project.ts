@@ -7865,6 +7865,8 @@ function reportInstalledWorkerdPreparePhase(
     | "native-entered"
     | "native-returned"
     | "binding-entered"
+    | "binding-capture"
+    | "binding-fallback"
     | "binding-returned"
     | "cleanup-entered"
     | "cleanup-attempts-settled",
@@ -29045,6 +29047,7 @@ async function configuredCompilation(
         filesystemPrimary.staticPlans.length === 0 &&
         filesystemPrimary.requestStaticSelections.length === 0;
       filesystem?.reportPreparePhase?.("binding-entered");
+      filesystem?.reportPreparePhase?.(ordinaryRequest ? "binding-capture" : "binding-fallback");
       const bindingRead = ordinaryRequest
         ? await captureWorkerdBindingScope(bindingInput)
         : await readBrowserNativeModuleBindings(bindingInput);
