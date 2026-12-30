@@ -1147,7 +1147,29 @@ test("a native prepared CSS commit preserves the mounted node and releases its s
     unhandled: [],
   });
 
-  await page.evaluate(() => window.__cssRuntimeHarness.commitNativeRevision(0));
+  const probe = await page.evaluate(() => {
+    const oldOnly = document.createElement("button");
+    const control = document.createElement("button");
+
+    oldOnly.className = "order-node";
+    document.body.append(oldOnly, control);
+
+    try {
+      const before = getComputedStyle(oldOnly).color;
+      const baseline = getComputedStyle(control).color;
+
+      window.__cssRuntimeHarness.commitNativeRevision(0);
+
+      return { before, baseline, after: getComputedStyle(oldOnly).color };
+    } finally {
+      oldOnly.remove();
+      control.remove();
+    }
+  });
+
+  expect(probe.before).toBe("rgb(220, 0, 0)");
+  expect(probe.baseline).not.toBe(probe.before);
+  expect(probe.after).toBe(probe.baseline);
 
   expect(await readNativeRevisionState(page)).toStrictEqual({
     color: "rgb(0, 180, 0)",

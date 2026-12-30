@@ -1040,10 +1040,12 @@ function prepareMediaUpdate(
       `Stylesheet ${style} is not ready in its target head`,
     );
 
-  if (
-    requireNativeSetter &&
-    (!capturedLinkMediaSetter || Object.getPrototypeOf(link) !== capturedLinkPrototype)
-  )
+  const setter =
+    capturedLinkMediaSetter && Object.getPrototypeOf(link) === capturedLinkPrototype
+      ? capturedLinkMediaSetter
+      : undefined;
+
+  if (requireNativeSetter && !setter)
     throw new RenderFault(
       "style-revision-native",
       "A captured browser-native stylesheet setter is unavailable for this target",
@@ -1063,7 +1065,7 @@ function prepareMediaUpdate(
     media,
     target: {
       link,
-      ...(requireNativeSetter ? { setter: capturedLinkMediaSetter! } : {}),
+      ...(setter ? { setter } : {}),
     },
   };
 }
