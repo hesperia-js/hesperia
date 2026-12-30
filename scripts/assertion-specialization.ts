@@ -9,7 +9,7 @@ import type { CoverageFile } from "./ci/coverage-collector.ts";
 
 const DEVELOPMENT_IDENTIFIER = "__HESPERIA_DEV__";
 const WARNING_SELECTOR_OWNER_DIGEST =
-  "0EE773CE9A08D4E468662C985A89144BDCB9B6CFD2723BB4DAABC80BBE89DDB6";
+  "5DDA2D6579F830275C6933DC91684EB1BFC23BF919D5F3EDE023C88B6F024107";
 const WARNING_SELECTOR_OWNER_ROLE = "packages/hesperia/src/runtime/dom.ts";
 const coverageAssertionOwners = new Map([
   [
