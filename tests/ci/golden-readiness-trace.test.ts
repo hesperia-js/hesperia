@@ -321,12 +321,16 @@ test("an unfinished close cannot emit the closed marker before release", async (
 
 // These controls run the actual owner join around the actual development child.
 // Only devProject is replaced with a deterministic listener.
-async function ownedDevelopment(mode: "normal" | "terminate" | "held-pipe") {
+async function ownedDevelopment(mode: "normal" | "terminate" | "held-pipe" | "held-exit") {
   const root = await mkdtemp(join(tmpdir(), "golden-owner-"));
   const golden = join(root, "golden");
   const tooling = join(root, "node_modules", "@hesperia", "tooling");
   const bundle = join(root, "packages", "tooling", "dist", "development");
   let releaseHold: (() => void) | undefined;
+  let control: ReturnType<typeof Bun.serve> | undefined;
+  const holdEntered = Promise.withResolvers<void>();
+  const allowExit = Promise.withResolvers<void>();
+  const markerObserved = Promise.withResolvers<void>();
   let child: ReturnType<typeof spawn> | undefined;
   let retired: Promise<void> | undefined;
   let joined = false;
@@ -345,6 +349,19 @@ async function ownedDevelopment(mode: "normal" | "terminate" | "held-pipe") {
   const within = <T>(promise: Promise<T>) => Promise.race([promise, deadline.promise]);
 
   try {
+    if (mode === "held-exit") {
+      control = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch() {
+          holdEntered.resolve();
+          await allowExit.promise;
+          return new Response("released");
+        },
+      });
+      releaseHold = () => allowExit.resolve();
+    }
+
     await Promise.all([golden, tooling, bundle].map((p) => mkdir(p, { recursive: true })));
     await writeFile(join(golden, "optional-styling-development.ts"), await readFile(wrapper));
     await writeFile(
@@ -365,7 +382,13 @@ async function ownedDevelopment(mode: "normal" | "terminate" | "held-pipe") {
       [
         "export async function devProject() {",
         "  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('fixture') });",
-        "  return { url: new URL(server.url), close: async () => { await server.stop(true); } };",
+        "  return { url: new URL(server.url), close: async () => {",
+        "    if (process.env.FIXTURE_CONTROL) {",
+        "      void fetch(process.env.FIXTURE_CONTROL, { signal: AbortSignal.timeout(8000) })",
+        "        .then(response => response.text()).catch(() => { process.exitCode = 1; });",
+        "    }",
+        "    await server.stop(true);",
+        "  } };",
         "}",
       ].join("\n"),
     );
@@ -382,6 +405,7 @@ async function ownedDevelopment(mode: "normal" | "terminate" | "held-pipe") {
               ...process.env,
               HESPERIA_GOLDEN_OWNER_PIPE: "1",
               HESPERIA_GOLDEN_STARTUP_TRACE: "0",
+              FIXTURE_CONTROL: control?.url.href ?? "",
             },
             stdio: ["pipe", "pipe", "inherit"],
           },
@@ -395,7 +419,10 @@ async function ownedDevelopment(mode: "normal" | "terminate" | "held-pipe") {
         return proc;
       },
       startupInterrupted,
-      traceStartup: (phase, event) => events.push(phase + ":" + event),
+      traceStartup: (phase, event) => {
+        events.push(phase + ":" + event);
+        if (phase === "development-closed-marker" && event === "complete") markerObserved.resolve();
+      },
       register: (stop, resource) => registration.resolve({ stop, close: () => resource.close() }),
       onReportedFailure: () => reportedFailure++,
       onJoined: () => {
@@ -459,6 +486,18 @@ async function ownedDevelopment(mode: "normal" | "terminate" | "held-pipe") {
 
       void closing.catch(() => {});
 
+      if (mode === "held-exit") {
+        await within(Promise.all([markerObserved.promise, holdEntered.promise]));
+
+        expect(output.join("")).toContain("closed " + proc.pid);
+        expect(proc.exitCode).toBeNull();
+        expect(proc.signalCode).toBeNull();
+        expect(joined).toBe(false);
+        expect(closeSettled).toBe(false);
+        expect(events).not.toContain("development-exit:complete");
+        releaseHold!();
+      }
+
       if (mode === "held-pipe") {
         const [code, signal] = await within(exited);
 
@@ -509,14 +548,29 @@ async function ownedDevelopment(mode: "normal" | "terminate" | "held-pipe") {
       cleanupErrors.push(cause);
     }
 
+    let retiredCleanly = !child;
+
     try {
-      if (retired) await bounded(retired, 5000);
+      if (retired) {
+        await bounded(retired, 5000);
+        retiredCleanly = true;
+      } else if (child) throw new Error("Owned child retirement was not tracked");
     } catch (cause) {
       cleanupErrors.push(cause);
-      throw new AggregateError(cleanupErrors, "Owned child did not retire");
     }
 
-    await rm(root, { recursive: true, force: true });
+    try {
+      if (control) await bounded(Promise.resolve(control.stop(true)), 5000);
+    } catch (cause) {
+      cleanupErrors.push(cause);
+    }
+
+    try {
+      if (retiredCleanly) await rm(root, { recursive: true, force: true });
+    } catch (cause) {
+      cleanupErrors.push(cause);
+    }
+
     if (cleanupErrors.length) throw new AggregateError(cleanupErrors, "Owned child cleanup failed");
   } catch (cleanupError) {
     if (failed) throw new AggregateError([original, cleanupError], "Owned fixture cleanup failed");
@@ -550,4 +604,8 @@ test("development owner refuses externally terminated child", async () => {
 
 test("development owner waits for buffered stdout after child exit", async () => {
   await ownedDevelopment("held-pipe");
+}, 40000);
+
+test("development owner waits for child exit after its closed marker", async () => {
+  await ownedDevelopment("held-exit");
 }, 40000);
