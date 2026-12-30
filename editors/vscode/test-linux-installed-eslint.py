@@ -1131,11 +1131,14 @@ def observe_roles(
                 )
                 sample = generation._complete_sample() or generation._terminal_sample
 
-                if sample is None or any(
-                    partial["ppid"] != generation.ppid for partial in (error.proc, sample[0])
-                ):
+                if sample is None:
                     raise observer.CaptureError(
-                        f"Incomplete installed {role} sample has no matching prior image and parent: PID {pid}"
+                        f"Incomplete installed {role} sample has no prior image: PID {pid}"
+                    ) from error
+
+                if any(partial["ppid"] != generation.ppid for partial in (error.proc, sample[0])):
+                    raise observer.CaptureError(
+                        f"Incomplete installed {role} sample has a mismatched parent: PID {pid}"
                     ) from error
 
                 if role == "hesperia-language-server":
