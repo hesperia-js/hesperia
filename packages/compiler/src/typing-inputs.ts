@@ -2342,18 +2342,31 @@ function sealProjectTypingEvidenceUnchecked(
     );
   const cohortMatches =
     !state.baselineHasErrors && checkingMatches && analysesMatch && modulePopulationMatches;
+  const viewsByFilename = new Map<string, CheckingSessionTypingState["views"][number]>();
+  const nativeFilenameCounts = new Map<string, number>();
+  const nativeSources = new Map<string, CapturedTypingSourceFile>();
+
+  for (const view of state.views) {
+    const key = normalizePath(view.nativeFilename);
+
+    if (!viewsByFilename.has(view.filename)) viewsByFilename.set(view.filename, view);
+
+    nativeFilenameCounts.set(key, (nativeFilenameCounts.get(key) ?? 0) + 1);
+  }
+
+  for (const file of state.environment.sourceFiles) {
+    const key = normalizePath(file.filename);
+
+    if (nativeFilenameCounts.has(key) && !nativeSources.has(key)) nativeSources.set(key, file);
+  }
+
   const modules = state.modules.map((module) => {
     const analysis = session.analyses.get(module.filename);
     const emitted = compilation.modules.get(module.filename);
-    const view = state.views.find((item) => item.filename === module.filename);
+    const view = viewsByFilename.get(module.filename);
     const sourceDigest_ = sourceDigest(module.source);
     const normalizedNativeFilename = view ? normalizePath(view.nativeFilename) : "";
-    const nativeSource = state.environment.sourceFiles.find(
-      (item) => normalizePath(item.filename) === normalizedNativeFilename,
-    );
-    const nativeFilenameCount = state.views.filter(
-      (item) => normalizePath(item.nativeFilename) === normalizedNativeFilename,
-    ).length;
+    const nativeSource = nativeSources.get(normalizedNativeFilename);
     const sourceJoin = Boolean(
       analysis &&
       emitted &&
@@ -2361,7 +2374,7 @@ function sealProjectTypingEvidenceUnchecked(
       cohortMatches &&
       nativeSource &&
       nativeSource.source === view.source &&
-      nativeFilenameCount === 1,
+      nativeFilenameCounts.get(normalizedNativeFilename) === 1,
     );
     const components = analysis
       ? componentEvidence(module.filename, analysis, emitted, sourceJoin)
