@@ -120,7 +120,9 @@ try {
   console.log(`closed ${process.pid}`);
   trace("closed-marker", "complete");
 } finally {
+  trace("process-cleanup", "begin");
   process.off("SIGINT", onInterrupt);
   process.off("SIGTERM", onTerminate);
   process.stdin.destroy();
+  trace("process-cleanup", "complete");
 }
