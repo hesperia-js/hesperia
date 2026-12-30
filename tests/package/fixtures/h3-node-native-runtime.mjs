@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { once } from "node:events";
+import { writeSync } from "node:fs";
 import { readFile, realpath } from "node:fs/promises";
 import http from "node:http";
 import { dirname, join } from "node:path";
@@ -76,6 +77,19 @@ const [buildDirectoryArgument, expectedHostingVersion] = process.argv.slice(2);
 if (!buildDirectoryArgument || !expectedHostingVersion)
   throw new TypeError("Expected the completed Node/H3 build and installed Hosting version");
 
+/** @param {string} phase */
+function h3ConsumerPhase(phase) {
+  if (process.argv[4] !== "--observe-h3-consumer") return;
+
+  try {
+    writeSync(2, `HESPERIA_H3_NODE_CONSUMER ${phase}\n`);
+  } catch {
+    // A missing diagnostic sink must not change the consumer outcome.
+  }
+}
+
+h3ConsumerPhase("runtime-start");
+
 const buildDirectory = await realpath(buildDirectoryArgument);
 const [hostingManifest, h3Manifest, srvxManifest] = await Promise.all([
   readInstalledManifest("@hesperia/hosting/h3/node", "@hesperia/hosting"),
@@ -133,6 +147,7 @@ let fallbackCalls = 0;
 let host;
 /** @type {import("node:http").Server | undefined} */
 let controlServer;
+let outputQueued = false;
 
 try {
   controlServer = http.createServer(async (request, response) => {
@@ -356,6 +371,7 @@ try {
 
   host.server.once("close", () => {
     nativeServerClosed = true;
+    h3ConsumerPhase("native-server-closed");
   });
   host.server.listen(0, "127.0.0.1");
   await once(host.server, "listening");
@@ -418,14 +434,18 @@ try {
     return result;
   });
 
+  h3ConsumerPhase("on-response-wait");
   await onResponseReady.promise;
+  h3ConsumerPhase("on-response-ready");
   const onResponseState = await (await fetch(new URL("/state", controlOrigin))).json();
 
   assert.equal(onResponseState.onResponseCompleted, false);
   assert.equal(onResponseReturned, false);
   releaseOnResponse.resolve();
+  h3ConsumerPhase("on-response-released");
   const onResponseResult = await onResponseGate;
 
+  h3ConsumerPhase("on-response-returned");
   assert.equal(onResponseResult.headers.onResponse, "awaited");
   assert.equal(onResponseReturned, true);
 
@@ -495,7 +515,10 @@ try {
     (cause) => (cause instanceof Error ? cause.name : String(cause)),
   );
 
+  h3ConsumerPhase("after-selection-wait");
   await afterSelectionReady.promise;
+
+  h3ConsumerPhase("after-selection-ready");
 
   const beforeHostAbort = new AbortController();
   const beforeHostRequest = fetch(new URL("/__h3/before-host?project=before-host-final", origin), {
@@ -506,7 +529,10 @@ try {
     (cause) => (cause instanceof Error ? cause.name : String(cause)),
   );
 
+  h3ConsumerPhase("before-host-wait");
   await beforeHostReady.promise;
+
+  h3ConsumerPhase("before-host-ready");
 
   const abortController = new AbortController();
   const lateRequest = fetch(new URL("/__h3/rewrite?hold=loader&project=late-final", origin), {
@@ -517,42 +543,55 @@ try {
     (cause) => (cause instanceof Error ? cause.name : String(cause)),
   );
 
+  h3ConsumerPhase("loader-wait");
   await loaderReady.promise;
+  h3ConsumerPhase("loader-ready");
   afterSelectionAbort.abort();
   beforeHostAbort.abort();
   abortController.abort();
 
+  h3ConsumerPhase("close-start");
   const closePromise = host.close();
 
   closePromise.then(
     () => {
       closeSettled = true;
+      h3ConsumerPhase("close-fulfilled");
     },
     () => {
       closeSettled = true;
+      h3ConsumerPhase("close-rejected");
     },
   );
   assert.strictEqual(host.close(), closePromise);
+  h3ConsumerPhase("before-host-state");
   const beforeHostRelease = await (await fetch(new URL("/state", controlOrigin))).json();
 
   assert.equal(beforeHostRelease.closeSettled, false);
   releaseBeforeHost.resolve();
+  h3ConsumerPhase("before-host-released");
   await beforeHostFinalReady.promise;
+  h3ConsumerPhase("before-host-final-ready");
   const beforeHostFinalRelease = await (await fetch(new URL("/state", controlOrigin))).json();
 
   assert.equal(beforeHostFinalRelease.closeSettled, false);
   releaseBeforeHostFinal.resolve();
+  h3ConsumerPhase("before-host-final-released");
   const afterSelectionRelease = await (await fetch(new URL("/state", controlOrigin))).json();
 
   assert.equal(afterSelectionRelease.closeSettled, false);
   assert.equal(afterSelectionRelease.afterSelectionCompleted, false);
   releaseAfterSelection.resolve();
 
+  h3ConsumerPhase("after-selection-released");
+
   const beforeLoaderRelease = await (await fetch(new URL("/state", controlOrigin))).json();
 
   assert.equal(beforeLoaderRelease.closeSettled, false);
   releaseLoader.resolve();
+  h3ConsumerPhase("loader-released");
   await lateFinalReady.promise;
+  h3ConsumerPhase("late-final-ready");
   const beforeFinalSelection = await (await fetch(new URL("/state", controlOrigin))).json();
 
   assert.equal(beforeFinalSelection.closeSettled, false);
@@ -561,9 +600,12 @@ try {
   assert.equal(beforeFinalSelection.originalBodyCancelled, false);
   releaseLateFinal.resolve();
 
+  h3ConsumerPhase("late-final-released");
   const closeOutcome = await settle(closePromise);
 
+  h3ConsumerPhase("close-joined");
   await lateRequest;
+  h3ConsumerPhase("late-client-joined");
   const afterClose = await (await fetch(new URL("/state", controlOrigin))).json();
 
   assert.equal(nativeServerClosed, true);
@@ -571,15 +613,22 @@ try {
   assert.equal(afterClose.beforeHostFinalCompleted, true);
   assert.equal(afterClose.afterSelectionCompleted, true);
   assert.ok(afterClose.originalBodyCompleted || afterClose.originalBodyCancelled);
+  h3ConsumerPhase("before-host-client-wait");
   await beforeHostRequest;
+  h3ConsumerPhase("after-selection-client-wait");
   await afterSelectionRequest;
+
+  h3ConsumerPhase("clients-joined");
 
   const completedControl = controlServer;
 
+  h3ConsumerPhase("control-close-start");
   await new Promise((resolve, reject) => {
     completedControl.close((cause) => (cause ? reject(cause) : resolve(undefined)));
   });
 
+  h3ConsumerPhase("control-closed");
+  h3ConsumerPhase("json-start");
   process.stdout.write(
     JSON.stringify({
       nodeVersion: process.version,
@@ -630,16 +679,23 @@ try {
       lateRequestOutcome: await lateRequest,
     }) + "\n",
   );
+  outputQueued = true;
 } finally {
+  h3ConsumerPhase(outputQueued ? "finally-after-output" : "finally-before-output");
   releaseLoader.resolve();
   releaseLateFinal.resolve();
   releaseOnResponse.resolve();
   releaseBeforeHost.resolve();
   releaseBeforeHostFinal.resolve();
   releaseAfterSelection.resolve();
+  h3ConsumerPhase("finally-host-join");
   if (host) await host.close().catch(() => {});
   const remainingControl = controlServer;
 
+  h3ConsumerPhase("finally-control-check");
+
   if (remainingControl?.listening)
     await new Promise((resolve) => remainingControl.close(() => resolve(undefined)));
+
+  h3ConsumerPhase("finally-complete");
 }

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { isAbsolute, posix } from "node:path";
+import { writeSync } from "node:fs";
+import { basename, isAbsolute, posix } from "node:path";
 import { createInterface } from "node:readline";
 import { createTargetedHost, readTargetedBuild } from "@hesperia/hosting";
 import { createBunHostServer } from "@hesperia/hosting/bun";
@@ -13,10 +14,30 @@ const [root, ...extra] = process.argv.slice(2);
 if (!root || !isAbsolute(root) || extra.length !== 0)
   throw new TypeError("Expected one absolute authored application root");
 
+const traceStartup =
+  process.platform === "win32" && basename(root) === "external Native observed Query app";
+const enteredAt = performance.now();
+
+/** @param {string} stage */
+function checkpoint(stage) {
+  if (!traceStartup) return;
+
+  try {
+    writeSync(2, `q15-watch ${stage} ${Math.round(performance.now() - enteredAt)}\n`);
+  } catch {
+    // Missing progress must not change startup or shutdown.
+  }
+}
+
 let buildDirectory;
 
 try {
-  buildDirectory = await writeBuild(root, await prepareBuild(root));
+  checkpoint("prepare");
+
+  const prepared = await prepareBuild(root);
+
+  checkpoint("publish");
+  buildDirectory = await writeBuild(root, prepared);
 } catch (error) {
   try {
     if (error instanceof ProjectError)
@@ -37,7 +58,11 @@ try {
   throw error;
 }
 
+checkpoint("read");
+
 const capture = await readTargetedBuild(buildDirectory);
+
+checkpoint("inspect");
 
 assert.ok("deployment" in capture, "Expected a V4 deployment capture");
 assert.equal(capture.version, 4);
@@ -74,6 +99,7 @@ for (const files of [capture.inventory.files, capture.inventory.publicFiles]) {
 let resource;
 
 try {
+  checkpoint("host");
   resource = await createTargetedHost(capture);
 } catch (error) {
   try {
@@ -110,6 +136,7 @@ try {
   const dispatch = createHonoBunNativeMiddleware(resource);
 
   app.use("*", dispatch);
+  checkpoint("bind");
   listener = await createBunHostServer(resource, {
     hostname: "127.0.0.1",
     port: 0,
@@ -120,7 +147,17 @@ try {
 
   const origin = new URL(listener.server.url).origin;
 
-  process.stdout.write(`${JSON.stringify({ kind: "q15-listener", origin })}\n`);
+  const marker = `${JSON.stringify({ kind: "q15-listener", origin })}\n`;
+
+  checkpoint("bound");
+
+  if (traceStartup) {
+    process.stdout.write(marker, (error) => {
+      if (!error) checkpoint("flushed");
+    });
+  } else {
+    process.stdout.write(marker);
+  }
 
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
   let received = false;
