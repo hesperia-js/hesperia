@@ -872,11 +872,31 @@ test("cancels an explicit Elysia JSON install after the local postinstall starts
       const preload = join(root, "creator-json-cancel-preload.mjs");
       const useWindowsConpty = process.platform === "win32";
       const postinstallSource = [
-        'import { writeFileSync, writeSync } from "node:fs";',
+        useWindowsConpty
+          ? 'import { readFileSync, writeFileSync, writeSync } from "node:fs";'
+          : 'import { writeFileSync, writeSync } from "node:fs";',
         'writeSync(1, "HESPERIA_JSON_CANCEL_STDOUT\\n");',
         'writeSync(2, "HESPERIA_JSON_CANCEL_STDERR\\n");',
         'writeFileSync(process.env.HESPERIA_CREATOR_TEST_READY_PATH, "ready");',
-        "setTimeout(() => process.exit(9), 8_000);",
+        "setTimeout(() => {",
+        ...(useWindowsConpty
+          ? [
+              "  const ready = process.env.HESPERIA_CREATOR_TEST_READY_PATH;",
+              '  let fallback = "fired";',
+              "  try {",
+              '    if (readFileSync(ready + ".etx", "utf8") === "one") fallback = "saw-etx";',
+              "  } catch {",
+              "    // The timer fired, but the order is unknown.",
+              "  }",
+              "  try {",
+              '    writeFileSync(ready + ".fallback", fallback, { flag: "wx" });',
+              "  } catch {",
+              "    // Keep the original exit even if the observation cannot be recorded.",
+              "  }",
+            ]
+          : []),
+        "  process.exit(9);",
+        "}, 8_000);",
       ].join("\n");
 
       await writeFile(

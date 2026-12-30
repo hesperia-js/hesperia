@@ -800,11 +800,22 @@ function expectedRunDirectory(root: string, runId: string, outputDirectory: unkn
 export function ordinaryCoverageProgress(
   selectedPaths: readonly string[],
   writeRecord: (record: Uint8Array) => number = (record) => writeSync(2, record),
-): (stream: ReadableStream<Uint8Array<ArrayBuffer>>) => ReadableStream<Uint8Array<ArrayBuffer>> {
+): (
+  stream: ReadableStream<Uint8Array<ArrayBuffer>>,
+  channel?: "stdout" | "stderr",
+) => ReadableStream<Uint8Array<ArrayBuffer>> {
   const selected = new Set(selectedPaths);
   const ansiSgr = new RegExp(String.raw`\x1b\[[0-9;]*m`, "gu");
+  const cancellationRecord =
+    /^HESPERIA_CREATOR_CANCEL_V1 (readyAttempt=[01] etx=(?:throw|one|absent|short) watchError=[01] deadline=[01] receipt=(?:absent|foreign|match) signal=(?:missing|seen|none) result=[01] failure=[01] cli=(?:absent|130|1|other) cliSettlement=(?:natural-130|natural-1|natural-other|signal-int|signal-other|rejected|direct-unobserved|unavailable) out=[01] err=[01] wrapper=(?:rejected|ok|other) terminal=(?:rejected|ok|other) closed=[01] handle=[01] closeError=[01] finish=[01] errors=(?:[0-9]|1[0-9]))$/u;
+  const cancellationDetail =
+    /^HESPERIA_CREATOR_CANCEL_V2 (.+) (signals=(?:unknown|[0-9]|many) outcome=(?:unknown|cancelled|failed|install-9|install-1|install-other) retirement=(?:unknown|complete|incomplete) fallback=(?:unknown|fired|saw-etx))$/u;
+  const cancellationTitle =
+    "cancels an explicit Elysia JSON install after the local postinstall starts";
+  const cancellationFile = "tests/tooling/create-hesperia.test.ts";
+  const cancellationMarker = /^\s*HESPERIA_CREATOR_CANCEL/u;
   const creatorReceiptRefusal =
-    /^error: Creator CLI coverage failed after natural child exit -?\d{1,10}: Creator CLI child capture receipt is missing, malformed, or stale \(([A-Za-z0-9]+)\)(?: \[stage=([a-z-]{1,24})\])?$/u;
+    /^error: Creator CLI coverage failed after natural child exit -?\d{1,10}: Creator CLI child capture receipt is missing, malformed, or stale \(([A-Za-z0-9]+)\)(?: \[stage=([a-z-]{1,24})\])?(?: \[source-set invocation=([1-9]|1[0-9]) command=(metadata|refused|admitted) sourceIndex=([0-4]) reason=(unexpected|missing|duplicate|identity)\])?$/u;
   const creatorCaptureStages = new Set([
     "profile",
     "owner",
@@ -928,7 +939,7 @@ export function ordinaryCoverageProgress(
   let remaining = 512;
   let creatorRefusalReported = false;
 
-  return (stream) => {
+  return (stream, channel) => {
     const buffer = Buffer.alloc(1024);
     let size = 0;
     let tooLong = false;
@@ -940,10 +951,15 @@ export function ordinaryCoverageProgress(
     let routingPhaseIndex: number | undefined;
     let support: Record<string, unknown> | undefined;
     let supportSeen = false;
+    let creatorCancellation: string | undefined;
+    let cancellationRefused = false;
+    let cancellationScopeLost = false;
     const frames: string[] = [];
     let clipped = false;
 
     function resetEvidence(): void {
+      creatorCancellation = undefined;
+      cancellationRefused = false;
       support = undefined;
       supportSeen = false;
       frames.length = 0;
@@ -954,6 +970,12 @@ export function ordinaryCoverageProgress(
       phase: "file" | "progress" | "failure" | "file-end" | "creator-refusal" | "routing-phase",
       detail?: string,
       creatorCaptureStage?: string,
+      creatorSourceSet?: {
+        invocation: number;
+        command: string;
+        sourceIndex: number;
+        reason: string;
+      },
     ): void {
       if (remaining === 0 || file === undefined) return;
 
@@ -965,8 +987,10 @@ export function ordinaryCoverageProgress(
           file,
           observed,
           last: detail === undefined ? last : undefined,
+          creatorCancellation: phase === "failure" ? creatorCancellation : undefined,
           creatorReceiptField: phase === "creator-refusal" ? detail : undefined,
           creatorCaptureStage: phase === "creator-refusal" ? creatorCaptureStage : undefined,
+          creatorSourceSet: phase === "creator-refusal" ? creatorSourceSet : undefined,
           routingPhase: phase === "routing-phase" ? detail : undefined,
           ...(phase === "failure" && frameGroup && support ? { support } : {}),
           ...(phase === "failure" &&
@@ -994,6 +1018,7 @@ export function ordinaryCoverageProgress(
       const path = group?.[2]?.replaceAll("\\", "/");
 
       if (group && path !== undefined) {
+        cancellationScopeLost = false;
         file = selected.has(path) ? path : undefined;
         groupEnd = group[1] === "::group::" ? "::endgroup::" : "##[endgroup]";
         last = undefined;
@@ -1034,6 +1059,83 @@ export function ordinaryCoverageProgress(
 
       const displayed = line.replaceAll(ansiSgr, "");
 
+      if (/^\s*(?:::(?:end)?group::|##\[(?:end)?group\])/iu.test(displayed)) {
+        cancellationScopeLost = true;
+        creatorCancellation = undefined;
+      }
+
+      if (file === cancellationFile && cancellationMarker.test(displayed)) {
+        if (
+          channel === "stderr" &&
+          observed === 8 &&
+          !cancellationScopeLost &&
+          !cancellationRefused &&
+          creatorCancellation === undefined &&
+          line === displayed &&
+          size + 1 <= 512
+        ) {
+          const detail = cancellationDetail.exec(line);
+          const candidate = cancellationRecord.exec(
+            detail ? "HESPERIA_CREATOR_CANCEL_V1 " + detail[1] : line,
+          )?.[1];
+
+          if (
+            candidate !== undefined &&
+            (candidate.includes("receipt=match ") ||
+              /receipt=(?:foreign|absent) signal=missing result=0 failure=0 cli=absent cliSettlement=unavailable out=0 err=0 /u.test(
+                candidate,
+              ))
+          ) {
+            if (!detail) {
+              creatorCancellation = candidate;
+            } else {
+              const evidence = detail[2]!;
+              const signalsMatch =
+                (candidate.includes("signal=missing ") &&
+                  evidence.startsWith("signals=unknown ")) ||
+                (candidate.includes("signal=none ") && evidence.startsWith("signals=0 ")) ||
+                (candidate.includes("signal=seen ") && /^signals=(?:[1-9]|many) /u.test(evidence));
+              const resultMatches =
+                candidate.includes("result=1 failure=0 ") &&
+                (candidate.includes("cli=130 cliSettlement=natural-130 ") ||
+                  candidate.includes("cli=1 cliSettlement=natural-1 ") ||
+                  candidate.includes("cli=other cliSettlement=natural-other ") ||
+                  /cli=(?:130|1|other) cliSettlement=direct-unobserved /u.test(candidate));
+              // Stream and receipt checks can refuse a result after natural settlement.
+              const refusalMatches =
+                candidate.includes("result=0 failure=1 cli=absent ") &&
+                candidate.includes("out=0 err=0 ");
+              const receiptMatches =
+                !candidate.includes("receipt=match ") ||
+                (!candidate.includes("signal=missing ") && (resultMatches || refusalMatches));
+              const outcomeMatches =
+                evidence.includes("outcome=unknown retirement=unknown ") ||
+                (candidate.includes("receipt=match ") &&
+                  candidate.includes("result=1 failure=0 ") &&
+                  !evidence.includes("retirement=unknown ") &&
+                  (evidence.includes("outcome=cancelled ")
+                    ? candidate.includes("cli=130 cliSettlement=natural-130 ")
+                    : candidate.includes("cli=1 cliSettlement=natural-1 ") &&
+                      !evidence.includes("outcome=unknown ")));
+              const fallbackMatches =
+                !evidence.endsWith("fallback=saw-etx") ||
+                candidate.startsWith("readyAttempt=1 etx=one ");
+
+              if (signalsMatch && receiptMatches && outcomeMatches && fallbackMatches) {
+                creatorCancellation = candidate + " " + evidence;
+              }
+            }
+          }
+
+          cancellationRefused = creatorCancellation === undefined;
+        } else {
+          creatorCancellation = undefined;
+          cancellationRefused = true;
+        }
+
+        return;
+      }
+
       if (frameGroup && file !== graphQLTestPath && displayed.startsWith(supportMarker)) {
         support =
           !supportSeen && size + 1 <= 512 && line === displayed
@@ -1051,10 +1153,20 @@ export function ordinaryCoverageProgress(
         if (
           field !== undefined &&
           creatorReceiptFields.has(field) &&
-          (stage === undefined || (field === "captureErrors" && creatorCaptureStages.has(stage)))
+          (stage === undefined || (field === "captureErrors" && creatorCaptureStages.has(stage))) &&
+          (receipt?.[3] === undefined || (field === "captureErrors" && stage === "source-set"))
         ) {
+          const sourceSet = receipt?.[3]
+            ? {
+                invocation: Number(receipt[3]),
+                command: receipt[4]!,
+                sourceIndex: Number(receipt[5]),
+                reason: receipt[6]!,
+              }
+            : undefined;
+
           creatorRefusalReported = true;
-          report("creator-refusal", field, stage);
+          report("creator-refusal", field, stage, sourceSet);
           return;
         }
       }
@@ -1062,6 +1174,11 @@ export function ordinaryCoverageProgress(
       const result = /^(\((?:pass|fail|skip|todo)\)|[✓✗»✎]) (.+)$/u.exec(displayed);
 
       if (!result) {
+        if (/^\s*(?:\((?:pass|fail|skip|todo)\)|[✓✗»✎])/u.test(displayed)) {
+          cancellationScopeLost = true;
+          creatorCancellation = undefined;
+        }
+
         if (frameGroup && /^\s*at /u.test(displayed)) {
           const normalized = displayed.replaceAll("\\", "/");
           const frame =
@@ -1080,8 +1197,11 @@ export function ordinaryCoverageProgress(
         return;
       }
 
+      const title = result[2]!.replace(/ \[\d+(?:\.\d+)?(?:ms|s)\]$/u, "");
+
+      if (title !== cancellationTitle || cancellationScopeLost) creatorCancellation = undefined;
+
       if (support) {
-        const title = result[2]!.replace(/ \[\d+(?:\.\d+)?(?:ms|s)\]$/u, "");
         const expected =
           support.serverBase === "absent"
             ? "a page adopts the existing Support Channel and leaves it live after unmount"
@@ -1120,6 +1240,8 @@ export function ordinaryCoverageProgress(
             } else if (!tooLong) {
               tooLong = true;
               routingPhaseIndex = undefined;
+              cancellationScopeLost = true;
+              creatorCancellation = undefined;
 
               if (frameGroup) {
                 // A discarded line may end a test. Clear pending observations before continuing.
@@ -1189,7 +1311,7 @@ async function runFamily(options: {
   const [status, stdout, stderr] = await Promise.all([
     child.exited,
     new Response(progress ? progress(child.stdout) : child.stdout).text(),
-    new Response(progress ? progress(child.stderr) : child.stderr).text(),
+    new Response(progress ? progress(child.stderr, "stderr") : child.stderr).text(),
   ]);
 
   if (stdout) process.stderr.write(stdout);

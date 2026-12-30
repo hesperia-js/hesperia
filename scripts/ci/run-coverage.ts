@@ -4,12 +4,15 @@ import {
   copyFileSync,
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   rmSync,
+  rmdirSync,
   unlinkSync,
   statSync,
   writeFileSync,
@@ -17,7 +20,11 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseSync } from "oxc-parser";
-import { buildCoverageWorkerGraph, elysiaWorkerCoveragePackages } from "./coverage-worker-build.ts";
+import {
+  buildCoverageWorkerGraph,
+  buildCreatorCoverageGraph,
+  elysiaWorkerCoveragePackages,
+} from "./coverage-worker-build.ts";
 import {
   bindCoverageOwnerRun,
   classifyProjectWorkerOwnerSelection,
@@ -25,7 +32,11 @@ import {
   elysiaWorkerOwnerTestPaths,
   snapshotCoverageOwnerHits,
 } from "./coverage-owner-launcher.ts";
-import type { WorkerCoverageOutput, WorkerCoverageSourceOutput } from "./coverage-worker-build.ts";
+import type {
+  CreatorCoverageOutput,
+  WorkerCoverageOutput,
+  WorkerCoverageSourceOutput,
+} from "./coverage-worker-build.ts";
 import {
   creatorCliCaptureCounts,
   installedCliSiblingModules,
@@ -248,6 +259,339 @@ function escapeRegularExpression(value: string): string {
     .join("");
 }
 
+interface CreatorModulePin {
+  readonly path: string;
+  readonly realPath: string;
+  readonly hash: string;
+  readonly mapRealPath: string;
+  readonly mapHash: string;
+}
+
+interface CreatorDirectoryCustody {
+  readonly path: string;
+  readonly dev: number;
+  readonly ino: number;
+  readonly birthtimeMs: number;
+}
+
+function claimCreatorDirectory(path: string): CreatorDirectoryCustody {
+  if (canonicalPath(realpathSync(repoPath)) !== canonicalPath(repoPath)) {
+    throw new Error("Creator coverage repository is not physical");
+  }
+
+  let ancestor = dirname(path);
+
+  while (canonicalPath(ancestor) !== canonicalPath(repoPath)) {
+    try {
+      const entry = lstatSync(ancestor);
+
+      if (
+        entry.isSymbolicLink() ||
+        canonicalPath(realpathSync(ancestor)) !== canonicalPath(ancestor)
+      ) {
+        throw new Error("Creator coverage directory contains a redirect: " + ancestor);
+      }
+    } catch (error) {
+      if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") throw error;
+    }
+
+    const parent = dirname(ancestor);
+
+    if (parent === ancestor) throw new Error("Creator coverage directory escaped its repository");
+    ancestor = parent;
+  }
+
+  mkdirSync(dirname(path), { recursive: true });
+
+  if (canonicalPath(realpathSync(dirname(path))) !== canonicalPath(dirname(path))) {
+    throw new Error("Creator coverage parent changed physical identity");
+  }
+
+  mkdirSync(path);
+  const identity = lstatSync(path);
+
+  if (!identity.isDirectory() || canonicalPath(realpathSync(path)) !== canonicalPath(path)) {
+    throw new Error("Creator coverage directory changed physical identity");
+  }
+
+  return { path, dev: identity.dev, ino: identity.ino, birthtimeMs: identity.birthtimeMs };
+}
+
+interface CreatorDirectoryEntry {
+  readonly kind: "directory" | "file" | "link";
+  readonly identity: string;
+}
+
+interface CreatorDirectoryInventory {
+  readonly entries: ReadonlyMap<string, CreatorDirectoryEntry>;
+  readonly links: ReadonlyMap<string, string>;
+}
+
+function creatorDependencyLinks(path: string): Map<string, string> {
+  const source = resolve(repoPath, "packages/create-hesperia/node_modules");
+  const destination = join(path, "creator-cli-graph", "node_modules");
+  const links = new Map<string, string>();
+
+  if (!existsSync(source)) return links;
+
+  for (const entry of readdirSync(source, { withFileTypes: true })) {
+    if (entry.name === ".bin") continue;
+    const sourcePath = join(source, entry.name);
+    const targetPath = join(destination, entry.name);
+
+    if (entry.isDirectory()) {
+      for (const child of readdirSync(sourcePath, { withFileTypes: true })) {
+        links.set(join(targetPath, child.name), realpathSync(join(sourcePath, child.name)));
+      }
+    } else {
+      links.set(targetPath, realpathSync(sourcePath));
+    }
+  }
+
+  return links;
+}
+
+function creatorDirectoryEntry(path: string, target: string | undefined): CreatorDirectoryEntry {
+  const entry = lstatSync(path);
+  const identity = [entry.dev, entry.ino, entry.birthtimeMs];
+
+  if (entry.isSymbolicLink()) {
+    const link = readlinkSync(path);
+    const normalized = link.startsWith("\\\\?\\") ? link.slice(4) : link;
+
+    if (!target || canonicalPath(resolve(dirname(path), normalized)) !== canonicalPath(target)) {
+      throw new Error("Unexpected Creator coverage link: " + path);
+    }
+
+    return { kind: "link", identity: JSON.stringify([...identity, link]) };
+  }
+
+  if (target || canonicalPath(realpathSync(path)) !== canonicalPath(path)) {
+    throw new Error("Creator coverage entry redirected or replaced: " + path);
+  }
+
+  if (entry.isDirectory()) return { kind: "directory", identity: JSON.stringify(identity) };
+
+  if (!entry.isFile() || entry.nlink !== 1) {
+    throw new Error("Unexpected Creator coverage file type or link count: " + path);
+  }
+
+  const hash = createHash("sha256").update(readFileSync(path)).digest("hex");
+  const after = lstatSync(path);
+
+  if (
+    !after.isFile() ||
+    after.nlink !== 1 ||
+    after.dev !== entry.dev ||
+    after.ino !== entry.ino ||
+    after.birthtimeMs !== entry.birthtimeMs ||
+    after.size !== entry.size ||
+    after.mtimeMs !== entry.mtimeMs ||
+    canonicalPath(realpathSync(path)) !== canonicalPath(path)
+  ) {
+    throw new Error("Creator coverage file changed while reading: " + path);
+  }
+
+  return { kind: "file", identity: JSON.stringify([...identity, entry.size, entry.nlink, hash]) };
+}
+
+function inventoryCreatorDirectory(
+  custody: CreatorDirectoryCustody,
+  links: ReadonlyMap<string, string>,
+): CreatorDirectoryInventory {
+  const entries = new Map<string, CreatorDirectoryEntry>();
+  const seen = new Set<string>();
+  const dependencyRoot = join(custody.path, "creator-cli-graph", "node_modules");
+  const linkParents = new Set<string>([dependencyRoot]);
+
+  for (const path of links.keys()) {
+    let parent = dirname(path);
+
+    while (parent !== dependencyRoot) {
+      linkParents.add(parent);
+      const next = dirname(parent);
+
+      if (next === parent) throw new Error("Creator dependency link escaped its root");
+      parent = next;
+    }
+  }
+
+  const visit = (path: string) => {
+    const key = canonicalPath(path);
+
+    if (seen.has(key)) throw new Error("Duplicate Creator coverage path: " + path);
+    seen.add(key);
+    const entry = creatorDirectoryEntry(path, links.get(path));
+    const inDependencies = path === dependencyRoot || path.startsWith(dependencyRoot + sep);
+
+    if (
+      inDependencies &&
+      !links.has(path) &&
+      !(entry.kind === "directory" && linkParents.has(path))
+    ) {
+      throw new Error("Unexpected Creator dependency entry: " + path);
+    }
+
+    entries.set(path, entry);
+
+    if (entry.kind === "directory") {
+      for (const name of readdirSync(path).sort()) visit(join(path, name));
+    }
+  };
+
+  visit(custody.path);
+  const root = lstatSync(custody.path);
+
+  if (
+    root.dev !== custody.dev ||
+    root.ino !== custody.ino ||
+    root.birthtimeMs !== custody.birthtimeMs ||
+    [...links.keys()].some((path) => entries.get(path)?.kind !== "link")
+  ) {
+    throw new Error("Creator coverage directory custody or dependency inventory changed");
+  }
+
+  return { entries, links };
+}
+
+function retireCreatorDirectory(
+  custody: CreatorDirectoryCustody,
+  inventory: CreatorDirectoryInventory | undefined,
+): void {
+  if (!inventory)
+    throw new Error("Incomplete Creator coverage directory retained: " + custody.path);
+
+  const current = inventoryCreatorDirectory(custody, inventory.links);
+  const matches = (path: string, actual: CreatorDirectoryEntry | undefined) => {
+    const expected = inventory.entries.get(path);
+
+    return (
+      !!actual &&
+      !!expected &&
+      actual.kind === expected.kind &&
+      actual.identity === expected.identity
+    );
+  };
+
+  if (
+    current.entries.size !== inventory.entries.size ||
+    [...current.entries].some(([path, entry]) => !matches(path, entry))
+  ) {
+    throw new Error(
+      "Creator coverage directory contents changed before retirement: " + custody.path,
+    );
+  }
+
+  // Remove only individually verified entries. A new child makes the directory removal fail.
+  const paths = [...inventory.entries.keys()].sort((a, b) => b.length - a.length);
+
+  for (const path of paths) {
+    if (!matches(path, creatorDirectoryEntry(path, inventory.links.get(path)))) {
+      throw new Error("Creator coverage entry changed before retirement: " + path);
+    }
+
+    const kind = inventory.entries.get(path)!.kind;
+
+    if (kind === "directory") rmdirSync(path);
+    else if (kind === "link") rmSync(path);
+    else unlinkSync(path);
+  }
+}
+
+export function bindCreatorModules(directory: string, outputs: readonly CreatorCoverageOutput[]) {
+  const stockRoot = resolve(repoPath, "packages/create-hesperia/dist");
+  const compiledRoot = resolve(directory, "creator-cli-graph/dist");
+  const modules = ["creator.js", "templates/elysia.js", "templates/frontend.js"];
+  const expected = ["", "development"].flatMap((profile) =>
+    modules.map((module) => join(profile, module)),
+  );
+  const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+  const within = (root: string, path: string) => {
+    const part = relative(root, path);
+
+    return !!part && part !== ".." && !part.startsWith(`..${sep}`) && !isAbsolute(part);
+  };
+  const pin = (path: string, root: string): CreatorModulePin => {
+    const realPath = realpathSync(path);
+    const mapRealPath = realpathSync(`${path}.map`);
+
+    if (
+      !within(root, path) ||
+      !within(root, realPath) ||
+      !within(root, mapRealPath) ||
+      !statSync(realPath).isFile() ||
+      !statSync(mapRealPath).isFile()
+    ) {
+      throw new Error(`Creator coverage module escaped its profile: ${path}`);
+    }
+
+    return {
+      path,
+      realPath,
+      hash: hash(readFileSync(realPath)),
+      mapRealPath,
+      mapHash: hash(readFileSync(mapRealPath)),
+    };
+  };
+
+  if (
+    outputs.length !== expected.length ||
+    canonicalPath(realpathSync(stockRoot)) !== canonicalPath(stockRoot) ||
+    canonicalPath(realpathSync(compiledRoot)) !== canonicalPath(compiledRoot)
+  ) {
+    throw new Error("Creator coverage profile roots or inventory differ");
+  }
+
+  const seenOriginal = new Set<string>();
+  const seenCompiled = new Set<string>();
+
+  return expected.map((module) => {
+    const originalPath = join(stockRoot, module);
+    const compiledPath = join(compiledRoot, module);
+    const matches = outputs.filter(
+      (output) => canonicalPath(output.originalPath) === canonicalPath(originalPath),
+    );
+
+    if (
+      matches.length !== 1 ||
+      canonicalPath(matches[0]!.compiledPath) !== canonicalPath(compiledPath)
+    ) {
+      throw new Error(`Creator coverage profile has no unique matching output: ${module}`);
+    }
+
+    const original = pin(originalPath, stockRoot);
+    const compiled = pin(compiledPath, compiledRoot);
+    const verified = matches[0]!;
+
+    if (
+      canonicalPath(original.realPath) !== canonicalPath(verified.originalRealPath) ||
+      original.hash !== verified.originalSha256 ||
+      canonicalPath(original.mapRealPath) !== canonicalPath(verified.originalMapRealPath) ||
+      original.mapHash !== verified.originalMapSha256 ||
+      canonicalPath(compiled.realPath) !== canonicalPath(verified.compiledRealPath) ||
+      compiled.hash !== verified.compiledSha256 ||
+      canonicalPath(compiled.mapRealPath) !== canonicalPath(verified.compiledMapRealPath) ||
+      compiled.mapHash !== verified.compiledMapSha256
+    ) {
+      throw new Error(`Creator coverage module differs from its verified build: ${module}`);
+    }
+
+    const originalKeys = [canonicalPath(original.path), canonicalPath(original.realPath)];
+    const compiledKeys = [canonicalPath(compiled.path), canonicalPath(compiled.realPath)];
+
+    if (
+      originalKeys.some((key) => seenOriginal.has(key)) ||
+      compiledKeys.some((key) => seenCompiled.has(key))
+    ) {
+      throw new Error(`Creator coverage profile contains a duplicate module: ${module}`);
+    }
+
+    originalKeys.forEach((key) => seenOriginal.add(key));
+    compiledKeys.forEach((key) => seenCompiled.add(key));
+    return { original, compiled };
+  });
+}
+
 function createBootstrapPreload(
   runId: string,
   preparedSources: readonly PreparedCoverageSource[],
@@ -256,7 +600,14 @@ function createBootstrapPreload(
     | typeof workerPreloadSource
     | typeof installedCliChildSource = defaultBootstrapImport,
   childProfile: "installed-cli" | "creator-cli" | "configured-plugin-build" = "installed-cli",
+  creatorGraph?: { readonly directory: string; readonly outputs: readonly CreatorCoverageOutput[] },
 ): BootstrapPreload {
+  if ((childProfile === "creator-cli") !== (creatorGraph !== undefined)) {
+    throw new Error("Creator coverage bootstrap requires its exact compiled graph");
+  }
+
+  const creatorBindings =
+    creatorGraph && bindCreatorModules(creatorGraph.directory, creatorGraph.outputs);
   const runDirectory = resolve(repoPath, ".hesperia/coverage/bootstrap-builds", runId);
   const directory =
     importAfterSetup === installedCliChildSource
@@ -302,7 +653,13 @@ function createBootstrapPreload(
     throw new Error("Coverage bootstrap preparation does not match its known import target");
   }
 
-  const bindings = expectedSources.map((source) => {
+  const loadSources =
+    childProfile === "creator-cli"
+      ? expectedSources.filter(
+          (source) => source === installedCliChildSource || source === creatorCliSources[0],
+        )
+      : expectedSources;
+  const bindings = loadSources.map((source) => {
     const item = preparedByRelativePath.get(source);
 
     if (!item) throw new Error(`Coverage bootstrap preparation omitted ${source}`);
@@ -315,10 +672,64 @@ function createBootstrapPreload(
   });
   const pathsPattern = `^(?:${bindings.map(([source]) => escapeRegularExpression(source)).join("|")})$`;
   const preloadPath = join(directory, "bootstrap-preload.ts");
+  const creatorPattern = creatorBindings
+    ? "^(?:" +
+      creatorBindings
+        .flatMap(({ original }) => [original.path, original.realPath])
+        .map((path) =>
+          escapeRegularExpression(path.replaceAll("\\", "/")).replaceAll("/", String.raw`[\\/]`),
+        )
+        .join("|") +
+      ")$"
+    : undefined;
+  const creatorPrelude = creatorBindings
+    ? `
+import { createHash } from "node:crypto";
+import { realpathSync, statSync } from "node:fs";
+const creatorBindings = ${JSON.stringify(creatorBindings)};
+const creatorKey = (path) => process.platform === "win32" ? resolve(path).toLowerCase() : resolve(path);
+const creatorModules = new Map(creatorBindings.flatMap((binding) =>
+  [binding.original.path, binding.original.realPath].map((path) => [creatorKey(path), binding])));
+const creatorSeen = new Set();
+const creatorFilter = new RegExp(${JSON.stringify(creatorPattern)}, process.platform === "win32" ? "iu" : "u");
+function readCreatorPin(pin) {
+  const mapPath = pin.path + ".map";
+  if (creatorKey(realpathSync(pin.path)) !== creatorKey(pin.realPath) ||
+      creatorKey(realpathSync(mapPath)) !== creatorKey(pin.mapRealPath) ||
+      !statSync(pin.realPath).isFile() || !statSync(pin.mapRealPath).isFile()) {
+    throw new Error("Creator coverage module path changed");
+  }
+  const bytes = readFileSync(pin.realPath);
+  const map = readFileSync(pin.mapRealPath);
+  const hash = (value) => createHash("sha256").update(value).digest("hex");
+  if (hash(bytes) !== pin.hash || hash(map) !== pin.mapHash ||
+      creatorKey(realpathSync(pin.path)) !== creatorKey(pin.realPath) ||
+      creatorKey(realpathSync(mapPath)) !== creatorKey(pin.mapRealPath)) {
+    throw new Error("Creator coverage module bytes changed");
+  }
+  return bytes;
+}
+`
+    : "";
+  const creatorSetup = creatorBindings
+    ? `
+    build.onLoad({ filter: creatorFilter }, ({ path }) => {
+      const binding = creatorModules.get(creatorKey(path));
+      if (!binding) throw new Error("Creator coverage matched an unknown runtime module");
+      const key = creatorKey(binding.original.realPath);
+      if (creatorSeen.has(key)) throw new Error("Creator coverage loaded a runtime module twice");
+      readCreatorPin(binding.original);
+      const contents = readCreatorPin(binding.compiled);
+      creatorSeen.add(key);
+      return { contents: contents.toString("utf8"), loader: "js" };
+    });
+`
+    : "";
   const preloadSource = `
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+${creatorPrelude}
 
 const preparedByPath = new Map(
   ${JSON.stringify(bindings)}.map(([source, prepared]) => [
@@ -342,6 +753,7 @@ Bun.plugin({
       }
       return { contents: readFileSync(preparedPath, "utf8"), loader: "ts" };
     });
+${creatorSetup}
   },
 });
 
@@ -2002,6 +2414,8 @@ async function main(): Promise<void> {
   let outputDirectory: string | undefined;
   let bootstrapDirectory: string | undefined;
   let workerBuildDirectory: string | undefined;
+  let creatorDirectoryCustody: CreatorDirectoryCustody | undefined;
+  let creatorDirectoryInventory: CreatorDirectoryInventory | undefined;
   let workerGraph: Awaited<ReturnType<typeof buildCoverageWorkerGraph>> | undefined;
   let browserPageBuildDirectory: string | undefined;
   let browserPageGraph: Awaited<ReturnType<typeof buildCoverageWorkerGraph>> | undefined;
@@ -2360,11 +2774,66 @@ async function main(): Promise<void> {
       }
 
       creatorPreparedSourcesForCapture = preparedCaptureSources;
+      const creatorGraphDirectory = resolve(repoPath, ".hesperia/coverage/creator-builds", runId);
+
+      creatorDirectoryCustody = claimCreatorDirectory(creatorGraphDirectory);
+      const creatorGraph = await buildCreatorCoverageGraph({
+        repoPath,
+        directory: creatorGraphDirectory,
+      });
+
+      creatorDirectoryInventory = inventoryCreatorDirectory(
+        creatorDirectoryCustody,
+        creatorDependencyLinks(creatorGraphDirectory),
+      );
+      const creatorGraphSources = creatorGraph.preparedSources;
+
+      if (creatorGraphSources.length !== creatorCliSources.length - 1) {
+        throw new Error("Creator compiled graph has an unexpected source inventory");
+      }
+
+      const graphSourcesSeen = new Set<string>();
+
+      for (const prepared of creatorGraphSources) {
+        const key = canonicalPath(prepared.path);
+        const ordinary = creatorPreparedSources.find((item) => canonicalPath(item.path) === key);
+
+        if (
+          !ordinary ||
+          graphSourcesSeen.has(key) ||
+          !creatorCliSources
+            .slice(1)
+            .includes(prepared.relativePath as (typeof creatorCliSources)[number])
+        ) {
+          throw new Error("Creator compiled graph has a foreign or duplicate source");
+        }
+
+        assertPreparedSourceMatchesPopulation(
+          prepared,
+          creatorPopulation,
+          creatorCanonicalSeedCoverage,
+        );
+
+        if (
+          prepared.relativePath !== ordinary.relativePath ||
+          prepared.bootstrapHash !== ordinary.bootstrapHash ||
+          preparedRuntimeSchema(prepared) !== preparedRuntimeSchema(ordinary) ||
+          prepared.instrumentedCode !== ordinary.instrumentedCode ||
+          JSON.stringify(prepared.seed) !== JSON.stringify(ordinary.seed) ||
+          JSON.stringify(prepared.ownerFile) !== JSON.stringify(ordinary.ownerFile)
+        ) {
+          throw new Error("Creator compiled graph differs from the ordinary source identity");
+        }
+
+        graphSourcesSeen.add(key);
+      }
+
       const creatorBootstrap = createBootstrapPreload(
         runId,
         preparedCaptureSources,
         installedCliChildSource,
         "creator-cli",
+        { directory: creatorGraphDirectory, outputs: creatorGraph.outputs },
       );
 
       creatorCliChildPreloadPath = creatorBootstrap.preloadPath;
@@ -2678,6 +3147,13 @@ async function main(): Promise<void> {
 
     if (!workerMode) assertBootstrapCapture(artifacts.hits);
 
+    if (creatorDirectoryCustody) {
+      const custody = creatorDirectoryCustody;
+
+      creatorDirectoryCustody = undefined;
+      retireCreatorDirectory(custody, creatorDirectoryInventory);
+    }
+
     const lcovPath = join(outputDirectory, "lcov.info");
 
     writeLcovReport(merged, lcovPath);
@@ -2717,6 +3193,23 @@ async function main(): Promise<void> {
     );
 
     process.exitCode = 1;
+  } finally {
+    if (creatorDirectoryCustody) {
+      const custody = creatorDirectoryCustody;
+
+      creatorDirectoryCustody = undefined;
+
+      try {
+        retireCreatorDirectory(custody, creatorDirectoryInventory);
+      } catch (error) {
+        console.error(
+          JSON.stringify({
+            status: "creator-coverage-retirement-failed",
+            error: error instanceof Error ? error.message : String(error),
+          }),
+        );
+      }
+    }
   }
 }
 

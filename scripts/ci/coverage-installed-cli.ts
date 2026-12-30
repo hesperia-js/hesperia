@@ -36,6 +36,14 @@ interface ConfiguredPluginBuildAdapterInput {
   readonly args: readonly string[];
 }
 
+export type CreatorCliSettlement =
+  | "natural-130"
+  | "natural-1"
+  | "natural-other"
+  | "signal-int"
+  | "signal-other"
+  | "rejected";
+
 interface CreatorCliAdapterInput {
   readonly cwd: string;
   readonly execPath: string;
@@ -43,6 +51,8 @@ interface CreatorCliAdapterInput {
   readonly args: readonly string[];
   readonly preload?: string;
   readonly env: Record<string, string | undefined>;
+  readonly stdin?: "inherit";
+  readonly onCreatorCliSettled?: (settlement: CreatorCliSettlement) => void;
 }
 
 interface CreatorCaptureProfileSource {
@@ -98,6 +108,10 @@ const creatorCaptureErrorStages = [
 
 type CreatorCaptureErrorStage = (typeof creatorCaptureErrorStages)[number];
 
+const creatorSourceSetReasons = ["unexpected", "missing", "duplicate", "identity"] as const;
+
+type CreatorSourceSetReason = (typeof creatorSourceSetReasons)[number];
+
 interface CreatorChildReceipt {
   readonly format: "hesperia-creator-cli-capture";
   readonly version: 1;
@@ -115,6 +129,8 @@ interface CreatorChildReceipt {
   readonly naturalExitCode: number;
   readonly capturedSources: readonly string[];
   readonly captureErrors: readonly string[];
+  readonly sourceSetReason?: CreatorSourceSetReason;
+  readonly sourceSetIndex?: number;
   readonly hitArtifactPath?: string;
   readonly hitArtifactSha256?: string;
 }
@@ -1173,7 +1189,24 @@ function validateCreatorChildReceipt(
         ? " [stage=" + stage + "]"
         : "";
 
-    invalid("captureErrors", detail);
+    const reason = value.sourceSetReason;
+    const index = value.sourceSetIndex;
+    const invocation = /^creator-cli-([1-9]|1[0-9])-[a-f0-9-]{36}$/u.exec(
+      configuration.invocationId,
+    )?.[1];
+    const sourceSetDetail =
+      stage === "source-set" &&
+      invocation !== undefined &&
+      typeof reason === "string" &&
+      creatorSourceSetReasons.some((candidate) => candidate === reason) &&
+      typeof index === "number" &&
+      Number.isInteger(index) &&
+      index >= 0 &&
+      index < profile.sources.length
+        ? ` [source-set invocation=${invocation} command=${configuration.expectedCommand} sourceIndex=${index} reason=${reason}]`
+        : "";
+
+    invalid("captureErrors", detail + sourceSetDetail);
   }
 
   if (typeof value.hitArtifactPath !== "string") invalid("hitArtifactPath");
@@ -1214,6 +1247,33 @@ function validateCreatorChildReceipt(
     sha256(readFileSync(hitPath)) !== value.hitArtifactSha256
   ) {
     throw new Error("Creator CLI child hit artifact is missing or has changed");
+  }
+}
+
+/** @internal Report only a bounded category without changing the child outcome. */
+export function reportCreatorCliSettlement(
+  onSettled: (settlement: CreatorCliSettlement) => void,
+  outcome:
+    | { readonly status: "rejected" }
+    | { readonly status: "fulfilled"; readonly code: number; readonly signalCode: string | null },
+): void {
+  const settlement =
+    outcome.status === "rejected"
+      ? "rejected"
+      : outcome.signalCode !== null
+        ? outcome.signalCode === "SIGINT"
+          ? "signal-int"
+          : "signal-other"
+        : outcome.code === 130
+          ? "natural-130"
+          : outcome.code === 1
+            ? "natural-1"
+            : "natural-other";
+
+  try {
+    onSettled(settlement);
+  } catch {
+    // A diagnostic observer must not replace the original child outcome.
   }
 }
 
@@ -1308,6 +1368,7 @@ export async function runCreatorCli(input: CreatorCliAdapterInput): Promise<{
     const child = Bun.spawn(spawnArgs, {
       cwd: expectedCwd,
       env: childEnvironment,
+      ...(input.stdin === "inherit" ? { stdin: "inherit" } : {}),
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -1315,7 +1376,24 @@ export async function runCreatorCli(input: CreatorCliAdapterInput): Promise<{
       new Response(child.stdout).text(),
       new Response(child.stderr).text(),
     ]);
-    const status = await child.exited;
+    let status: number;
+
+    try {
+      status = await child.exited;
+    } catch (error) {
+      if (input.onCreatorCliSettled)
+        reportCreatorCliSettlement(input.onCreatorCliSettled, { status: "rejected" });
+
+      throw error;
+    }
+
+    if (input.onCreatorCliSettled)
+      reportCreatorCliSettlement(input.onCreatorCliSettled, {
+        status: "fulfilled",
+        code: status,
+        signalCode: child.signalCode,
+      });
+
     const [stdoutResult, stderrResult] = await streamsPromise;
 
     if (child.signalCode !== null) {
@@ -1840,6 +1918,8 @@ function installCreatorChildCapture(): void {
 
   let captureErrorStage: CreatorCaptureErrorStage = "profile";
   let firstCaptureErrorStage: CreatorCaptureErrorStage | undefined;
+  let sourceSetReason: CreatorSourceSetReason | undefined;
+  let sourceSetIndex: number | undefined;
 
   function recordCaptureError(error: unknown): void {
     firstCaptureErrorStage ??= captureErrorStage;
@@ -1903,7 +1983,7 @@ function installCreatorChildCapture(): void {
         );
         const expectedPaths = new Set(expectedSources.map(({ path }) => canonicalPath(path)));
 
-        for (const prepared of state.profile.sources) {
+        for (const [index, prepared] of state.profile.sources.entries()) {
           captureErrorStage = "source-set";
           const expectedPath = canonicalPath(prepared.path);
           const records = Object.entries(raw).filter(
@@ -1912,8 +1992,11 @@ function installCreatorChildCapture(): void {
           );
 
           if (!expectedPaths.has(expectedPath)) {
-            if (records.length !== 0)
+            if (records.length !== 0) {
+              sourceSetReason = "unexpected";
+              sourceSetIndex = index;
               throw new Error(`Creator CLI preflight unexpectedly reached ${prepared.source}`);
+            }
 
             continue;
           }
@@ -1926,6 +2009,9 @@ function installCreatorChildCapture(): void {
             canonicalPath(record[0]) !== expectedPath ||
             canonicalPath(record[1].path) !== expectedPath
           ) {
+            sourceSetReason =
+              records.length === 0 ? "missing" : records.length > 1 ? "duplicate" : "identity";
+            sourceSetIndex = index;
             throw new Error(
               `Creator CLI child omitted, duplicated, or misidentified ${prepared.source}`,
             );
@@ -2004,6 +2090,9 @@ function installCreatorChildCapture(): void {
         capturedSources: [...state.capturedSources].sort(),
         captureErrors: [...state.errors],
         ...(firstCaptureErrorStage ? { captureErrorStage: firstCaptureErrorStage } : {}),
+        ...(sourceSetReason === undefined || sourceSetIndex === undefined
+          ? {}
+          : { sourceSetReason, sourceSetIndex }),
         ...(hitArtifactPath ? { hitArtifactPath } : {}),
         ...(hitArtifactSha256 ? { hitArtifactSha256 } : {}),
       };
