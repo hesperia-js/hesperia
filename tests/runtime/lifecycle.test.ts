@@ -945,6 +945,356 @@ describe("browser component lifetimes", () => {
     }
   });
 
+  for (const size of [32, 33]) {
+    const indices = Array.from({ length: size }, (_, index) => index);
+    const runs = (value: number) => indices.map((index) => `run ${index}:${value}`);
+    const releases = (value: number) => indices.map((index) => `release ${index}:${value}`);
+    const reruns = (from: number, to: number) =>
+      indices.flatMap((index) => [`release ${index}:${from}`, `run ${index}:${to}`]);
+
+    function mountEffects(onRelease?: (owner: Owner, index: number) => void, addLate = false) {
+      const events: string[] = [];
+      const values = indices.map(() => new Signal.State(0));
+      let root!: Owner;
+      const App = defineComponent((owner) => {
+        root = owner;
+        const client = createClient(owner);
+
+        for (const [index, state] of values.entries()) {
+          client.effect(() => {
+            const value = state.get();
+
+            events.push(`run ${index}:${value}`);
+
+            if (addLate && index === 0 && value === 1) {
+              client.effect(() => {
+                events.push("late");
+
+                return () => {
+                  events.push("release late");
+                };
+              });
+            }
+
+            return () => {
+              events.push(`release ${index}:${value}`);
+              if (value === 0) onRelease?.(owner, index);
+            };
+          });
+        }
+
+        return text(owner, () => values[0]!.get());
+      });
+      const target = container();
+      const app = mount(target, App, {});
+      const invalidate = (value: number) => {
+        for (const state of [...values].reverse()) state.set(value);
+      };
+
+      return { app, events, invalidate, root, target };
+    }
+
+    test(`${size} reversed notifications preserve order before a late effect`, async () => {
+      const { app, events, invalidate } = mountEffects(undefined, true);
+
+      try {
+        await app.settled();
+        expect(events).toStrictEqual(runs(0));
+        events.length = 0;
+        invalidate(1);
+        await app.settled();
+
+        expect(events).toStrictEqual([...reruns(0, 1), "late"]);
+        events.length = 0;
+      } finally {
+        await app.dispose();
+      }
+
+      expect(events).toStrictEqual(["release late", ...releases(1).reverse()]);
+    });
+
+    test(`${size} queued effects pause when parked before dispatch`, async () => {
+      const { app, events, invalidate, root } = mountEffects();
+
+      try {
+        await app.settled();
+        expect(events).toStrictEqual(runs(0));
+        events.length = 0;
+        invalidate(1);
+        root.suspend();
+        invalidate(2);
+        await app.settled();
+        expect([...events].sort()).toStrictEqual(releases(0).sort());
+
+        events.length = 0;
+        root.resume();
+        await app.settled();
+        expect(events).toStrictEqual(runs(2));
+      } finally {
+        await app.dispose();
+      }
+    });
+
+    test(`${size} effects wait when the first cleanup parks their own owner`, async () => {
+      const { app, events, invalidate, root, target } = mountEffects((owner, index) => {
+        if (index === 0) owner.suspend();
+      });
+
+      try {
+        await app.settled();
+        expect(events).toStrictEqual(runs(0));
+        events.length = 0;
+        invalidate(1);
+        await app.settled();
+
+        expect(root.state).toBe("suspended");
+        expect(events[0]).toBe("release 0:0");
+        expect([...events].sort()).toStrictEqual(releases(0).sort());
+        events.length = 0;
+        invalidate(2);
+        await app.settled();
+        expect(target.textContent).toBe("1");
+        expect(events).toStrictEqual([]);
+
+        root.resume();
+        expect(target.textContent).toBe("2");
+        await app.settled();
+        expect(events).toStrictEqual(runs(2));
+
+        events.length = 0;
+        invalidate(3);
+        await app.settled();
+        expect(events).toStrictEqual(reruns(2, 3));
+        events.length = 0;
+      } finally {
+        await app.dispose();
+      }
+
+      expect(events).toStrictEqual(releases(3).reverse());
+    });
+
+    test(`${size} effects retire once when the first cleanup disposes their owner`, async () => {
+      const { app, events, invalidate, root } = mountEffects((owner, index) => {
+        if (index === 0) owner.disposeSync();
+      });
+
+      try {
+        await app.settled();
+        expect(events).toStrictEqual(runs(0));
+        events.length = 0;
+        invalidate(1);
+        await app.settled();
+        expect(root.state).toBe("destroyed");
+
+        invalidate(2);
+        await app.settled();
+      } finally {
+        await app.dispose();
+      }
+
+      expect(events).toStrictEqual(["release 0:0", ...releases(0).slice(1).reverse()]);
+    });
+
+    test(`${size} effects resume in order when cleanup parks and restores them`, async () => {
+      const { app, events, invalidate } = mountEffects((owner, index) => {
+        if (index !== 1) return;
+
+        owner.suspend();
+        events.push("restore");
+        owner.resume();
+      });
+
+      try {
+        await app.settled();
+        expect(events).toStrictEqual(runs(0));
+        events.length = 0;
+        invalidate(1);
+        await app.settled();
+
+        const restore = events.indexOf("restore");
+
+        expect(restore).toBe(size + 2);
+        expect(events.slice(0, 3)).toStrictEqual(["release 0:0", "run 0:1", "release 1:0"]);
+        // Parking releases every live generation once. Restoration orders the new bodies.
+        expect(events.slice(3, restore).sort()).toStrictEqual(
+          ["release 0:1", ...releases(0).slice(2)].sort(),
+        );
+        expect(events.slice(restore + 1)).toStrictEqual(runs(1));
+        events.length = 0;
+      } finally {
+        await app.dispose();
+      }
+
+      expect(events).toStrictEqual(releases(1).reverse());
+    });
+  }
+
+  test("restoring during cleanup leaves queued siblings in the current pass", async () => {
+    const events: string[] = [];
+    const count = new Signal.State(0);
+    const latest = new Signal.State(0);
+    const Left = defineComponent((owner) => {
+      createClient(owner).effect(() => {
+        const value = count.get();
+
+        events.push(`left ${value}`);
+
+        return () => {
+          if (value !== 0) return;
+
+          owner.suspend();
+          owner.resume();
+        };
+      });
+      return null;
+    });
+    const Right = defineComponent((owner) => {
+      const client = createClient(owner);
+
+      client.effect(() => {
+        const value = count.get();
+
+        events.push(`right ${value}`);
+        if (value === 1) latest.set(2);
+      });
+      client.effect(() => {
+        events.push(`tail ${latest.get()}`);
+      });
+      return null;
+    });
+    const App = defineComponent((owner) => [
+      component(owner, Left, {}),
+      component(owner, Right, {}),
+    ]);
+    const app = mount(container(), App, {});
+
+    try {
+      await app.settled();
+      expect(events).toStrictEqual(["left 0", "right 0", "tail 0"]);
+
+      events.length = 0;
+      latest.set(1);
+      count.set(1);
+      await app.settled();
+
+      expect(events).toStrictEqual(["right 1", "tail 2", "left 1"]);
+    } finally {
+      await app.dispose();
+    }
+  });
+
+  test("cleanup failure after resume preserves the fault and fresh effects", async () => {
+    const count = new Signal.State(0);
+    const failure = new Error("cleanup after resume");
+    const errors: unknown[] = [];
+    const events: string[] = [];
+    const App = defineComponent((owner) => {
+      const client = createClient(owner);
+
+      client.effect(() => {
+        const value = count.get();
+
+        events.push(`first ${value}`);
+
+        return () => {
+          events.push(`release ${value}`);
+          if (value !== 0) return;
+
+          owner.suspend();
+          owner.resume();
+          throw failure;
+        };
+      });
+      client.effect(() => {
+        events.push(`second ${count.get()}`);
+      });
+      return null;
+    });
+    const app = mount(container(), App, {}, { onError: (error) => errors.push(error) });
+
+    try {
+      await app.settled();
+      expect(events).toStrictEqual(["first 0", "second 0"]);
+
+      events.length = 0;
+      count.set(1);
+      await app.settled();
+
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toBe(failure);
+      expect(events).toStrictEqual(["release 0", "first 1", "second 1"]);
+    } finally {
+      await app.dispose();
+    }
+
+    expect(events).toStrictEqual(["release 0", "first 1", "second 1", "release 1"]);
+  });
+
+  test("nested cleanup can retire a restored sibling before its fresh turn", async () => {
+    const count = new Signal.State(0);
+    const events: string[] = [];
+    let right!: Owner;
+    const Left = defineComponent((owner) => {
+      const client = createClient(owner);
+
+      client.effect(() => {
+        const value = count.get();
+
+        events.push(`left ${value}`);
+
+        return () => {
+          if (value !== 0) return;
+
+          owner.suspend();
+          owner.resume();
+        };
+      });
+      client.effect(() => {
+        return () => {
+          if (right.state === "destroyed") return;
+
+          right.suspend();
+          right.resume();
+          right.disposeSync();
+        };
+      });
+      return null;
+    });
+    const Right = defineComponent((owner) => {
+      right = owner;
+      createClient(owner).effect(() => {
+        const value = count.get();
+
+        events.push(`right ${value}`);
+        return () => {
+          events.push(`release right ${value}`);
+        };
+      });
+      return null;
+    });
+    const App = defineComponent((owner) => [
+      component(owner, Left, {}),
+      component(owner, Right, {}),
+    ]);
+    const app = mount(container(), App, {});
+
+    try {
+      await app.settled();
+      expect(events).toStrictEqual(["left 0", "right 0"]);
+      events.length = 0;
+      count.set(1);
+      await app.settled();
+
+      expect(right.state).toBe("destroyed");
+      expect(events).toStrictEqual(["release right 0", "left 1"]);
+      count.set(2);
+      await app.settled();
+      expect(events).toStrictEqual(["release right 0", "left 1", "left 2"]);
+    } finally {
+      await app.dispose();
+    }
+  });
+
   test("effects on different owners retain child-first order after parent-first notification", async () => {
     const events: string[] = [];
     const parentValue = new Signal.State(0);

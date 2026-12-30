@@ -255,6 +255,7 @@ export class Scheduler {
   private effectScheduled = false;
   private flushingDom = false;
   private flushingEffects = false;
+  private resumedEffects: Set<Work> | undefined;
   private installationPending = false;
   private finishingInstallation = false;
 
@@ -659,6 +660,12 @@ export class Scheduler {
         if (this.isRegisteredEffect(task)) {
           task.initial = true;
 
+          // The old dispatch list still holds this work, but resume replaced its observer.
+          if (this.flushingEffects) {
+            this.resumedEffects ??= new Set<Work>();
+            this.resumedEffects.add(task);
+          }
+
           this.pendingEffects.add(task);
         } else {
           try {
@@ -988,6 +995,9 @@ export class Scheduler {
 
       this.flushDom(true);
 
+      // Restorations during DOM work belong to the batch we are about to order.
+      this.resumedEffects?.clear();
+
       const ordered: Work[] = [];
       let visitTree = true;
 
@@ -1034,20 +1044,26 @@ export class Scheduler {
       }
 
       for (const task of ordered) {
-        if (!task.owner.isCommitted()) continue;
+        if (this.resumedEffects?.has(task) || !task.owner.isCommitted()) continue;
 
         this.pendingEffects.delete(task);
 
         if (!this.permitRun(task)) continue;
 
         try {
-          if (!task.initial && !task.observer?.check()) continue;
+          const observer = task.observer;
+
+          if (!task.initial && !observer?.check()) continue;
+          if (task.observer !== observer) continue;
 
           const cleanup = task.cleanup;
 
           task.cleanup = undefined;
 
-          if (cleanup) runCleanup(cleanup.run);
+          if (cleanup) {
+            runCleanup(cleanup.run);
+            if (task.observer !== observer || !task.active) continue;
+          }
 
           task.initial = false;
 
@@ -1063,7 +1079,7 @@ export class Scheduler {
             const run = (): unknown =>
               invokeDevelopmentOwnerFunction(task.owner, task.run, undefined, []);
 
-            result = task.observer?.track(run);
+            result = observer?.track(run);
           } catch (error) {
             failSchedulerAcquisition(
               task.owner,
@@ -1121,6 +1137,7 @@ export class Scheduler {
         }
       });
     } finally {
+      this.resumedEffects = undefined;
       this.flushingEffects = false;
 
       if (this.hasRunnableEffects() || this.renders.size) this.requestEffects();
