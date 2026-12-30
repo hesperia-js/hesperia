@@ -35,6 +35,15 @@ runs:
     - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
       with:
         bun-version: 1.4.4
+    - name: Fetch the pinned Aeolia preview
+      if: "inputs.install == 'true'"
+      uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+      with:
+        name: aeolia-preview-e84b2e32
+        path: .hesperia/aeolia-e84b2e32
     - if: "inputs.install == 'true'"
       shell: bash
-      run: "bun install --frozen-lockfile"
+      run: |
+        bun --no-install scripts/ci/aeolia-preview.ts
+        bun install --frozen-lockfile
+        bun --no-install scripts/ci/aeolia-preview.ts --installed

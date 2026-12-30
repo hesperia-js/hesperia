@@ -24,7 +24,8 @@ The creator defaults to an Elysia host. Without `--host`, an interactive termina
 
 To test unpublished framework changes, create an application from locally built Hesperia packages.
 The installed application checks use package archives and dependency overrides.
-Aeolia comes from the exact published `1.0.0-alpha.1` dependency.
+Keep the starter's Aeolia version. Check that the registry offers the exact
+version in the framework's `devDependencies.aeolia` before installing.
 
 Run the following in PowerShell. Set `$framework` to the Hesperia checkout and
 choose a new or empty application directory. The setup uses Bun 1.4.2 and
@@ -68,11 +69,10 @@ Stop if a command fails. Before installing the generated application, replace it
 $manifestPath = "$application/package.json"
 $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
 $manifest.dependencies.hesperia = $runtime
-$manifest.dependencies.aeolia = '1.0.0-alpha.1'
 $manifest.devDependencies.'@hesperia/tooling' = $tooling
 $manifest.devDependencies.'@hesperia/language-server' = $languageServer
 $manifest | Add-Member -MemberType NoteProperty -Name overrides -Force -Value @{
-  aeolia = '1.0.0-alpha.1'
+  aeolia = $manifest.dependencies.aeolia
   hesperia = $runtime
   '@hesperia/compiler' = $compiler
   '@hesperia/hosting' = $hosting

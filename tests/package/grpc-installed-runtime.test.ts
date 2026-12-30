@@ -1,3 +1,4 @@
+import { verifyPreviewInstall, previewArchive } from "../../scripts/ci/aeolia-preview.ts";
 import { expect, test } from "bun:test";
 import {
   copyFile,
@@ -128,15 +129,21 @@ test("installed gRPC archive serves the native HTTP/2 consumer", async () => {
       dependencies[name] = version;
     }
 
+    const aeolia = await previewArchive(root, dependencies.aeolia!);
+
+    dependencies.aeolia = aeolia;
+
     await writeFile(
       join(app, "package.json"),
-      `${JSON.stringify({ name: "grpc-installed-consumer", private: true, type: "module", dependencies }, null, 2)}\n`,
+      `${JSON.stringify({ name: "grpc-installed-consumer", private: true, type: "module", dependencies, overrides: { aeolia } }, null, 2)}\n`,
     );
     await run(
       [process.execPath, "install", "--ignore-scripts", "--backend", "copyfile"],
       app,
       90_000,
     );
+
+    await verifyPreviewInstall(app);
 
     const consumer = join(app, "tests/package/fixtures");
     const fixture = join(app, "tests/data/fixtures");

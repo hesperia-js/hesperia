@@ -8,8 +8,45 @@ an accumulated or otherwise projected value. Both expose owner-bound views:
 their reads stop being valid when the component owner is released.
 
 An adapter module constructs an Aeolia graph and its matching contract, then
-exports the adapted API. Components import that value directly from the module.
-There is no startup registration step and no `client.api` property.
+exports the adapted API. Components import that value directly from the module;
+there is no `client.api` property.
+
+## Application data identity
+
+An application can supply `dataBinding` in `app.config.ts` to give its root an
+explicit application identity and security scope. Create the identity once and
+reuse it for roots that belong to the same application:
+
+```ts
+import { createDataApplication } from "hesperia";
+
+const application = createDataApplication();
+
+export default {
+  dataBinding: {
+    application,
+    security: () => ({ kind: "none" as const }),
+  },
+};
+```
+
+For authenticated scopes, create a `DataSecurityPartition` with
+`createDataSecurityPartition()` and return it from `security` as
+`{ kind: "partition", partition }`. The authentication owner decides when
+callers can share a partition. The identity and partition are local to the
+JavaScript realm that created them.
+
+The optional `attach` callback receives a root control before component setup.
+Call `replaceSecurity(control.generation, nextScope, apply)` to fence the old
+scope before changing credentials. The returned promise resolves to the new
+generation after `apply` succeeds, or rejects with the failure. Stale or
+concurrent replacements do not call `apply`. The callback can return a
+synchronous unsubscribe, which runs when the root is disposed. `revoke(reason)`
+fences the current scope without removing the component tree.
+
+For an explicit `mount`, pass the same descriptor in `MountOptions.dataBinding`.
+A synchronous mount cannot complete an asynchronous security replacement
+started by `attach`; finish authentication before mounting in that case.
 
 ```tsx
 import { AsyncBoundary, type Component } from "hesperia";
@@ -39,10 +76,52 @@ component using this form needs an `AsyncBoundary` around it. If the view is
 already ready, stale, or revalidating, the await resolves immediately and
 starts a refresh when no request is running.
 
-`view.ready` remains the original Aeolia readiness promise. Awaiting it keeps
-Aeolia's semantics and does not return Hesperia's live accessor. Use it when
-interoperating with Aeolia directly; use `await view` for the Hesperia query
-wait described above.
+For an ordinary query, `view.ready` follows Aeolia's readiness promise. When
+an adapter registers an output schema, `view.ready` waits for validation of
+the committed result. In both cases the promise resolves to a value. Use
+`await view` for the live accessor described above.
+
+Closing a registered Query view rejects its pending `.ready` promises with
+`AbortError`. This applies during input validation, while the provider runs
+and during output validation. A caller that cancels through its own abort
+signal keeps its original reason. Settled promises keep their results. Other
+views of the same Query can still receive the result. The final owner waits
+for provider cleanup.
+
+### Live observation issues
+
+A cache Watch can reject an update while the underlying request remains
+healthy. Read `view.observationIssue()` to show that problem separately
+from `view.error()`. A `schema` issue contains the original issues and paths.
+A `processing` issue identifies the mapping or validation phase and retains
+the original cause. Hesperia also reports that cause once per failed update.
+
+Views sharing the Watch see the same issue and keep the last valid value.
+An incomplete notification supersedes older validation work without
+publishing a value. A successful request leaves the issue in place.
+The Watch stops when its last listener leaves. If a later view reuses the
+same Store and profile in the same live data context, it sees the issue
+until the next accepted Watch update publishes a value. A new Store or
+data context starts without the issue.
+
+A Graph reset discards the old issue. A component reading just the issue
+updates even if it never reads the query value. If a later recovery attaches
+a new Watch to that view, the same accessor follows the replacement.
+
+### Query progress
+
+A progress-capable query view exposes `project()` for the latest reported value,
+or `project(policy)` to accumulate or reduce reported values. Each projection
+is read-only and belongs to its creating owner. It does not start, own, or cancel
+the shared request. Its `pending()`, `status()`, and `error()` describe progress;
+the ordinary query value and readiness remain independent.
+
+When input validation is asynchronous, projections created while validation is
+pending join the same native query acquisition before its fetch can report. They
+observe eligible reports in order without starting another request. A projection
+created later receives the current state once and future reports; it does not
+replay earlier reports. Releasing one owner removes its projections without
+cancelling a shared query used by another owner.
 
 Query waits have explicit failure behavior. An initial request failure rejects
 with the backend error. If a view is already in `failed` status, awaiting it
@@ -127,13 +206,11 @@ const controller = new AbortController();
 await refresh.run(queryOptions({ abortSignal: controller.signal }));
 ```
 
-`queryOptions` does not remove an operation's declared input. Hesperia checks
-single-argument operation calls against their concrete input and options
-types. An argument that fits both produces `HES-API-CALL`; supply both
-positions explicitly, such as `api.lookup(input, queryOptions({}))` or
-`api.lookup(input, undefined)`. A typed input with a field such as
-`revalidateAfterMs: string` remains input when it does not fit the options
-type.
+An unbranded sole argument is input, including an object with a field named
+`initial`, `revalidateAfterMs`, `optimistic`, or `abortSignal`. For an inputless
+operation, pass `queryOptions(options)` or `undefined, options`. For an inputless
+query or mutation, slot two overrides matching fields in branded options. An input-bearing operation takes options in slot two.
+A registered schema-backed query still takes its authored input in slot one.
 
 ### Resetting an adapted graph
 
@@ -162,8 +239,8 @@ fallback, and builds fresh content after those consumed sources have reached a
 fresh terminal state. A callback that reads one of those sources from a
 still-live owner while recovery is pending faults immediately and is not
 queued or replayed. Merely obtaining `view.source` does not make the query a
-rendered dependency. `view.ready` keeps Aeolia's original promise semantics
-without joining the boundary's fresh-data wait. Both a render read of
+rendered dependency. `view.ready` follows committed readiness and any
+registered output validation independently of the boundary's fresh-data wait. Both a render read of
 `value()`, `pending()`, `status()`, or `error()` and awaiting the view in a
 component body consume the query.
 The ordinary same-identity refresh behavior is unchanged: a live

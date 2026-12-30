@@ -1,6 +1,7 @@
+import { verifyPreviewInstall } from "../../scripts/ci/aeolia-preview.ts";
 import { browserLaunchOptions } from "../support/browser-launch.mjs";
 import { expect, test } from "bun:test";
-import { readPinnedAeoliaVersion } from "./package-manifest.ts";
+import { readAeoliaInstallSource } from "./package-manifest.ts";
 import { suppliedReleaseArchive } from "./release-candidate.ts";
 import { chromium } from "playwright";
 import { createRequire } from "node:module";
@@ -134,14 +135,14 @@ test("packed hosting serves legacy mounts and renders a browser/static capture i
       private: true,
       type: "module",
       dependencies: {
-        aeolia: await readPinnedAeoliaVersion(packageRoot),
+        aeolia: await readAeoliaInstallSource(packageRoot),
         hesperia: tarballs.hesperia,
         "@hesperia/hosting": tarballs.hosting,
         "@hesperia/tooling": tarballs.tooling,
         "@hesperia/compiler": tarballs.compiler,
       },
       overrides: {
-        aeolia: await readPinnedAeoliaVersion(packageRoot),
+        aeolia: await readAeoliaInstallSource(packageRoot),
         hesperia: tarballs.hesperia,
         "@hesperia/hosting": tarballs.hosting,
         "@hesperia/tooling": tarballs.tooling,
@@ -176,6 +177,7 @@ test("packed hosting serves legacy mounts and renders a browser/static capture i
     );
 
     await run(application, "install", "--ignore-scripts");
+    await verifyPreviewInstall(application);
 
     const buildDirectory = join(application, ".hesperia", "build");
     const migrationError =

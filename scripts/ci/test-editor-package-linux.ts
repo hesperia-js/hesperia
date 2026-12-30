@@ -1,3 +1,4 @@
+import { previewArchive, verifyPreviewInstall } from "./aeolia-preview.ts";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -367,6 +368,7 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
   let passed = false;
 
   try {
+    const aeolia = await previewArchive(workspaceRoot, aeoliaVersion);
     const fixtureManifest: ConsumerManifest = {
       name: `hesperia-installed-native-${engine}-consumer`,
       private: true,
@@ -374,7 +376,7 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
       dependencies: {
         hesperia: archiveFor("hesperia"),
         "@hesperia/language-server": archiveFor("@hesperia/language-server"),
-        aeolia: aeoliaVersion,
+        aeolia,
       },
       devDependencies: useOxlint
         ? { oxlint: "1.82.0" }
@@ -383,10 +385,11 @@ export async function main(args: readonly string[] = process.argv.slice(2)): Pro
             eslint: eslintPackageVersion,
             typescript: parserTypeScriptVersion,
           },
-      overrides: Object.fromEntries(archives),
+      overrides: { ...Object.fromEntries(archives), aeolia },
     };
 
     await installApplication(project, fixtureManifest, evidenceDirectory, coverage);
+    await verifyPreviewInstall(project);
 
     const modules = join(project, "node_modules");
     const languageServerRoot = await readFixturePackage(

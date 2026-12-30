@@ -90,6 +90,6 @@
     "@standard-schema/spec": "1.1.0"
   },
   "peerDependencies": {
-    "aeolia": "1.0.0-alpha.1"
+    "aeolia": "1.0.0-alpha.2"
   }
 }

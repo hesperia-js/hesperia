@@ -17,6 +17,8 @@ import { isNonArrayObject, isNonNullObject } from "./utils.ts";
 import type { AppRouteFact } from "./route-facts.ts";
 import type { AppEffectFact, EffectRequest } from "./effect-facts.ts";
 
+type BindOperation = (operation: string, mapInput: (input: unknown) => unknown) => unknown;
+
 interface RouteInvocation {
   readonly params: readonly PathCapture[];
   readonly request: unknown;
@@ -276,7 +278,8 @@ export function createElysiaHttpApi<Client extends object>(
   return markImportedApi(
     graph,
     contract,
-    (bound) => createRouteFacade(bound, routes, [], []) as unknown as ElysiaHttpApi<Client>,
+    (bound, bindOperation) =>
+      createRouteFacade(bound, bindOperation, routes, [], []) as unknown as ElysiaHttpApi<Client>,
   );
 }
 
@@ -636,6 +639,7 @@ function requireSnapshotSignature(signature: string | undefined): string {
 
 function createRouteFacade(
   bound: object,
+  bindOperation: BindOperation,
   routes: readonly RouteEntry[],
   pathSegments: readonly string[],
   captures: readonly PathCapture[],
@@ -649,9 +653,9 @@ function createRouteFacade(
 
       const route = findRouteForFacade(routes, pathSegments, property, captures);
 
-      if (route) return makeRouteMember(bound, route, captures);
+      if (route) return makeRouteMember(bound, bindOperation, route, captures);
 
-      return createRouteFacade(bound, routes, [...pathSegments, property], captures);
+      return createRouteFacade(bound, bindOperation, routes, [...pathSegments, property], captures);
     },
 
     apply(_target, _thisArgument, args) {
@@ -660,6 +664,7 @@ function createRouteFacade(
 
       return createRouteFacade(
         bound,
+        bindOperation,
         routes,
         [...pathSegments, ...additions.map(({ name }) => `:${name}`)],
         [...captures, ...additions],
@@ -859,23 +864,21 @@ function readPathParams(value: unknown): Readonly<Record<string, string | number
 
 function makeRouteMember(
   bound: object,
+  bindOperation: BindOperation,
   route: RouteEntry,
   captures: readonly PathCapture[],
 ): unknown {
-  const factory = Reflect.get(bound, route.operation);
+  const factory = bindOperation(route.operation, (input): RouteInvocation => ({
+    params: captures,
+    request: normalizeRequest(input),
+  }));
 
   if (typeof factory !== "function")
     throw new TypeError("Hesperia route operation is unavailable.");
 
   if (isReadMethod(route.method)) {
-    return (request: unknown, options?: unknown): unknown => {
-      const query = Reflect.apply(factory, bound, [
-        { params: captures, request: normalizeRequest(request) } satisfies RouteInvocation,
-        options,
-      ]);
-
-      return query;
-    };
+    return (...args: [request?: unknown, options?: unknown]): unknown =>
+      Reflect.apply(factory, bound, args);
   }
 
   return () => {
@@ -894,11 +897,8 @@ function makeRouteMember(
       error: Reflect.get(task, "error"),
       status: Reflect.get(task, "status"),
 
-      run(request: unknown = undefined, options?: unknown) {
-        return Reflect.apply(run, task, [
-          { params: captures, request: normalizeRequest(request) } satisfies RouteInvocation,
-          options,
-        ]);
+      run(...args: [request?: unknown, options?: unknown]) {
+        return Reflect.apply(run, task, args);
       },
     });
   };

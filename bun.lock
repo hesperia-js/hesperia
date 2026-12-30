@@ -24,7 +24,7 @@
         "@types/node": "22.20.2",
         "@types/ws": "8.18.1",
         "@vscode/vsce": "4.0.0",
-        "aeolia": "1.0.0-alpha.1",
+        "aeolia": "1.0.0-alpha.2",
         "elysia": "1.4.30",
         "graphql": "17.0.2",
         "graphql-ws": "6.4.1",
@@ -68,7 +68,7 @@
         "@hesperia/tailwind": "workspace:*",
         "@hesperia/tooling": "workspace:*",
         "@stylexjs/stylex": "0.19.1",
-        "aeolia": "1.0.0-alpha.1",
+        "aeolia": "1.0.0-alpha.2",
         "hesperia": "workspace:*",
         "postcss": "8.5.28",
         "tailwindcss": "4.3.3",
@@ -94,11 +94,11 @@
     "packages/create-hesperia": {
       "name": "create-hesperia",
       "version": "1.0.0-alpha.3",
-      "dependencies": {
-        "citty": "0.2.2",
-      },
       "bin": {
         "create-hesperia": "./dist/cli.js",
+      },
+      "dependencies": {
+        "citty": "0.2.2",
       },
     },
     "packages/elysia": {
@@ -117,7 +117,7 @@
         "@elysia/eden": "1.4.10",
         "@hesperia/compiler": "workspace:*",
         "@hesperia/tooling": "workspace:*",
-        "aeolia": "1.0.0-alpha.1",
+        "aeolia": "1.0.0-alpha.2",
         "hesperia": "workspace:*",
         "typescript": "7.0.2",
       },
@@ -129,7 +129,7 @@
         "@apollo/client": "4.3.5",
       },
       "peerDependencies": {
-        "aeolia": "1.0.0-alpha.1",
+        "aeolia": "1.0.0-alpha.2",
         "graphql": "17.0.2",
         "rxjs": "7.8.2",
       },
@@ -144,7 +144,7 @@
         "@bufbuild/protobuf": "2.16.0",
         "@connectrpc/connect": "2.2.0",
         "@connectrpc/connect-node": "2.2.0",
-        "aeolia": "1.0.0-alpha.1",
+        "aeolia": "1.0.0-alpha.2",
       },
       "optionalPeers": [
         "@connectrpc/connect-node",
@@ -157,7 +157,7 @@
         "@standard-schema/spec": "1.1.0",
       },
       "peerDependencies": {
-        "aeolia": "1.0.0-alpha.1",
+        "aeolia": "1.0.0-alpha.2",
       },
     },
     "packages/hosting": {
@@ -258,7 +258,7 @@
     },
   },
   "overrides": {
-    "aeolia": "1.0.0-alpha.1",
+    "aeolia": "file:./.hesperia/aeolia-e84b2e32/aeolia.tgz",
   },
   "packages": {
     "@alloc/quick-lru": ["@alloc/quick-lru@5.3.0", "", {}, "sha512-U4+70Pc5ZS9osnCBCE5Jha/ciHM+Yp+CNMNC/7HvYbNRk1Ldd+f7qO65W5qfhu/TCv+/ozljlXXe9Nj8419DMA=="],
@@ -783,7 +783,7 @@
 
     "acorn-jsx": ["acorn-jsx@5.3.2", "", { "peerDependencies": { "acorn": "^6.0.0 || ^7.0.0 || ^8.0.0" } }, "sha512-rq9s+JNhf0IChjtDXxllJ7g41oZk5SlXtp0LHwyA5cejwn7vKmKp4pPri6YEePv2PU65sAsegbXtIinmDFDXgQ=="],
 
-    "aeolia": ["aeolia@1.0.0-alpha.1", "", { "peerDependencies": { "@types/bun": "^1.4", "typescript": ">=6.0.0" }, "optionalPeers": ["@types/bun", "typescript"] }, "sha512-9yFzlYD2p1JbnrTGQH4EjXxXn66DAqpc8xUiLLSk3wWlYgZwo0ekmxzA07yJ9jmywo0XaeLkbWGNTvWsRPpEKQ=="],
+    "aeolia": ["aeolia@./.hesperia/aeolia-e84b2e32/aeolia.tgz", { "peerDependencies": { "@types/bun": "^1.4", "typescript": ">=6.0.0" }, "optionalPeers": ["@types/bun", "typescript"] }, "sha512-5c10K4rqJ0pmpOgkLj2axwOoKXPlO8oWryWrx2sQgj/ss2n/7XI2+aY/lWxpB/EoYmqi+g8xvl7YCmMTMs0lPw=="],
 
     "agent-base": ["agent-base@7.1.4", "", {}, "sha512-MnA+YT8fwfJPgBx3m60MNqakm30XOkyIoH1y6huTQvC0PwZG7ki8NacLBcrPbNoo8vEZy7Jpuk7+jMO+CUovTQ=="],
 

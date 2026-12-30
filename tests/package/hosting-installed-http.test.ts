@@ -1,5 +1,6 @@
+import { verifyPreviewInstall } from "../../scripts/ci/aeolia-preview.ts";
 import { afterEach, expect, test } from "bun:test";
-import { readPinnedAeoliaVersion } from "./package-manifest.ts";
+import { readAeoliaInstallSource } from "./package-manifest.ts";
 import { suppliedReleaseArchive } from "./release-candidate.ts";
 import { createRequire } from "node:module";
 import {
@@ -131,14 +132,14 @@ test("packed tooling and hosting serve captured assets at root and a nested moun
         private: true,
         type: "module",
         dependencies: {
-          aeolia: await readPinnedAeoliaVersion(packageRoot),
+          aeolia: await readAeoliaInstallSource(packageRoot),
           hesperia: tarballs.hesperia,
           "@hesperia/compiler": tarballs.compiler,
           "@hesperia/hosting": tarballs.hosting,
           "@hesperia/tooling": tarballs.tooling,
         },
         overrides: {
-          aeolia: await readPinnedAeoliaVersion(packageRoot),
+          aeolia: await readAeoliaInstallSource(packageRoot),
           hesperia: tarballs.hesperia,
           "@hesperia/compiler": tarballs.compiler,
           "@hesperia/hosting": tarballs.hosting,
@@ -151,6 +152,7 @@ test("packed tooling and hosting serve captured assets at root and a nested moun
   );
 
   await run(workspace, "install", "--ignore-scripts");
+  await verifyPreviewInstall(workspace);
 
   const require = createRequire(join(workspace, "package.json"));
 
