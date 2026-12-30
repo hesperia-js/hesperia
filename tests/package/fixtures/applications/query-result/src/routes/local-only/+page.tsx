@@ -1,11 +1,10 @@
 import * as client from "hesperia/client";
-import { api as pageApi, inspectPageQuery } from "../../../api";
+import { graph, inspectPageQuery } from "../../../api";
 import { api } from "../../../local-api";
 
 export default async function Page() {
   const message = await api.message("local-only");
   const notice = await api.notice("transferable");
-  const invalidate = pageApi.invalidatePage();
   const receipt = client.state("idle");
 
   return (
@@ -15,7 +14,7 @@ export default async function Page() {
       <button
         id="page-query-invalidate"
         on:click={async () => {
-          await invalidate.run(undefined);
+          await graph.api.invalidatePage(undefined);
           receipt.set(JSON.stringify(inspectPageQuery()));
         }}
       >

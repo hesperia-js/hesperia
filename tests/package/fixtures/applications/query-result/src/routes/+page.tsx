@@ -1,15 +1,13 @@
 import * as client from "hesperia/client";
 import { precommit } from "../../app.config.ts";
+import { CachedQuery } from "../CachedQuery";
 import {
   api,
   graph,
   inspectPageQuery,
   moduleIdentity,
-  pageLifecycle,
   preparePageQuery,
   providerCalls,
-  releasePageQuery,
-  waitForPageQueryStart,
   schemaCalls,
 } from "../../api";
 
@@ -20,55 +18,6 @@ function initialObservation(): string {
   }
 
   return "server initialized";
-}
-
-async function CachedQuery() {
-  const view = api.pageQuery("page");
-  const value = await view;
-  const receipt = client.state("idle");
-
-  pageLifecycle.mounts++;
-
-  client.cleanup(() => {
-    pageLifecycle.cleanups++;
-  });
-
-  client.effect(() => {
-    value();
-    pageLifecycle.effects++;
-
-    return () => {
-      pageLifecycle.effectCleanups++;
-    };
-  });
-
-  return (
-    <section id="page-query-owner">
-      <output id="page-query-value">{value()?.value ?? "committed undefined"}</output>
-      <a id="page-query-away" href="/local-only">
-        Park Page
-      </a>
-      <button
-        id="page-query-inspect"
-        on:click={() => receipt.set(JSON.stringify(inspectPageQuery()))}
-      >
-        Inspect Page Query
-      </button>
-      <button
-        id="page-query-await-start"
-        on:click={async () => {
-          await waitForPageQueryStart();
-          receipt.set(JSON.stringify(inspectPageQuery()));
-        }}
-      >
-        Wait for Page Query
-      </button>
-      <button id="page-query-release" on:click={releasePageQuery}>
-        Release Page Query
-      </button>
-      <output id="page-query-receipt">{receipt()}</output>
-    </section>
-  );
 }
 
 export default async function Page() {
