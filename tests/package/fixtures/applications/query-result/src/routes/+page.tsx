@@ -6,7 +6,6 @@ import {
   graph,
   inspectPageQuery,
   moduleIdentity,
-  preparePageQuery,
   providerCalls,
   schemaCalls,
 } from "../../api";
@@ -88,20 +87,14 @@ export default async function Page() {
         Inspect browser seed
       </button>
       <output id="q15-observation">{observation()}</output>
-      <button
-        id="page-query-start"
-        on:click={async () => {
-          prepared.set(JSON.stringify(await preparePageQuery()));
-          cached.set(true);
-        }}
-      >
+      <button id="page-query-start" on:click={() => cached.set(true)}>
         Start cached Query journey
       </button>
-      <output id="page-query-prepared">{prepared()}</output>
       {cached() ? <CachedQuery /> : null}
       <button id="page-query-stop" on:click={() => cached.set(false)}>
         Retire Query
       </button>
+      <output id="page-query-retired">{prepared()}</output>
       <button
         id="page-query-final"
         on:click={() => prepared.set(JSON.stringify(inspectPageQuery()))}

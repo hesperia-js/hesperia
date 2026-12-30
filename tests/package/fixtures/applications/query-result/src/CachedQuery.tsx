@@ -1,6 +1,8 @@
 import * as client from "hesperia/client";
 import {
   api as pageApi,
+  beginPageQuery,
+  completePageQuery,
   inspectPageQuery,
   pageLifecycle,
   releasePageQuery,
@@ -9,7 +11,13 @@ import {
 
 export async function CachedQuery() {
   const view = pageApi.pageQuery("page");
+  const source = view.source;
+
+  if (!source) throw new Error("Missing original Page Query source");
+
+  const absent = beginPageQuery(source);
   const value = await view;
+  const prepared = completePageQuery(source, absent);
   const receipt = client.state("idle");
 
   pageLifecycle.mounts++;
@@ -29,6 +37,7 @@ export async function CachedQuery() {
 
   return (
     <section id="page-query-owner">
+      <output id="page-query-prepared">{JSON.stringify(prepared)}</output>
       <output id="page-query-value">{value()?.value ?? "committed undefined"}</output>
       <a id="page-query-away" href="/local-only">
         Park Page

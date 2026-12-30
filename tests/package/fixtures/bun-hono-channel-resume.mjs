@@ -95,7 +95,7 @@ const prepared = await prepareBuild(root).catch(
               "HES-NATIVE-BINDING-POPULATION-UNSTABLE",
               "HES-NATIVE-BINDING-HOST_OBSERVATION_CHANGED",
             ]);
-            /** @type {Array<{index: number, stage: "checking", logicalFile: string, file: string, location: string, code: string, severity: string, span?: {start: number, end: number}}>} */
+            /** @type {Array<{index: number, stage: "checking", reason: string, logicalFile: string, file: string, location: string, code: string, severity: string, span?: {start: number, end: number}}>} */
             const diagnostics = [];
 
             for (let index = 0; index < Math.min(length, 16); index++) {
@@ -133,6 +133,38 @@ const prepared = await prepareBuild(root).catch(
               const end = ownDiagnosticField(span, "end");
               const code = ownDiagnosticField(item, "code");
               const severity = ownDiagnosticField(item, "severity");
+              const message = ownDiagnosticField(item, "message");
+              let reason = "unclassified";
+
+              if (typeof message === "string" && message.length <= 8192) {
+                if (code === "HES-CAPABILITY-UNRESOLVED") {
+                  if (
+                    message.includes(
+                      "contains executable syntax whose provenance cannot be classified.",
+                    )
+                  )
+                    reason = "executable-syntax";
+                  else if (
+                    message.includes(
+                      "cannot establish the source and constant Symbol.for key of a computed binding.",
+                    )
+                  )
+                    reason = "computed-symbol";
+                  else if (message.includes("cannot resolve a destructuring assignment target."))
+                    reason = "destructuring-target";
+                  else if (
+                    message.includes("cannot establish the value copied from a global object.")
+                  )
+                    reason = "global-destructure";
+                } else if (code === "HES-CAPABILITY") {
+                  reason = ["process", "Bun", "Deno"].some((name) =>
+                    message.endsWith("reaches host capability " + name + "."),
+                  )
+                    ? "host-name"
+                    : "host-import-or-other";
+                }
+              }
+
               const safeCode =
                 typeof code === "string" &&
                 (codes.has(code) ||
@@ -153,6 +185,7 @@ const prepared = await prepareBuild(root).catch(
               diagnostics.push({
                 index,
                 stage: "checking",
+                reason,
                 logicalFile,
                 file,
                 location,
