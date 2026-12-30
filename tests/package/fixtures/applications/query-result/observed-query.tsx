@@ -11,6 +11,9 @@ import {
   schemaCalls,
   snapshotOriginalWatch,
   equalRefresh,
+  equalRejectionRecovery,
+  cancelEqualRejectionRecovery,
+  rejectPair,
   releasePair,
   startPair,
   startSibling,
@@ -43,6 +46,7 @@ export default async function ObservedQuery() {
   const refreshReceipt = client.state("idle");
   const pairedReceipt = client.state("idle");
   const equalReceipt = client.state("idle");
+  const rejectedEqualReceipt = client.state("idle");
 
   return (
     <section>
@@ -221,6 +225,18 @@ export default async function ObservedQuery() {
       </button>
       <output id="q20-equal">{equalReceipt()}</output>
       <button
+        id="q20-rejected-equal"
+        on:click={async () => {
+          rejectedEqualReceipt.set(await equalRejectionRecovery(view, saved));
+        }}
+      >
+        Reject and recover the equal raw value
+      </button>
+      <output id="q20-rejected-equal-result">{rejectedEqualReceipt()}</output>
+      <button id="q20-cancel-rejected-equal" on:click={() => cancelEqualRejectionRecovery()}>
+        Cancel the equal refresh
+      </button>
+      <button
         id="q20-paired-start"
         on:click={async () => {
           try {
@@ -252,6 +268,9 @@ export default async function ObservedQuery() {
       </button>
       <button id="q20-paired-release" on:click={async () => pairedReceipt.set(await releasePair())}>
         Complete the original refresh
+      </button>
+      <button id="q20-paired-reject" on:click={async () => pairedReceipt.set(await rejectPair())}>
+        Reject the original and recover the sibling
       </button>
       <output id="q20-paired">{pairedReceipt()}</output>
     </section>

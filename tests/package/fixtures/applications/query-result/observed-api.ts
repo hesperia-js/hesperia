@@ -30,6 +30,13 @@ export function releaseWatchStop(): void {
 let repeated: Message | undefined;
 let equalMarker: Message | undefined;
 let equalValidations = 0;
+let equalReject = false;
+const equalRejectIssues = [{ message: "equal refresh rejected" }];
+let cancelEqualRecovery: (() => void) | undefined;
+
+export function cancelEqualRejectionRecovery(): void {
+  cancelEqualRecovery?.();
+}
 
 type ProviderGate = {
   readonly started: PromiseWithResolvers<void>;
@@ -119,6 +126,7 @@ const message = registerNativeQueryObservation(definition, {
 
           if (equalMarker !== undefined && value === equalMarker) {
             equalValidations++;
+            if (equalReject) return { issues: equalRejectIssues };
             return { value: "equal-refreshed:" + equalMarker.value };
           }
 
@@ -446,6 +454,8 @@ type PairedRefresh = {
   readonly original: ReturnType<typeof snapshotOriginalWatch>;
   readonly first: ProviderGate;
   readonly second: ProviderGate;
+  third?: ProviderGate;
+  cancelled: boolean;
   readonly callsBeforeReset: number;
   readonly callsDuringReset: number;
   readonly callsBefore: number;
@@ -562,6 +572,7 @@ export async function startPair(
     original,
     first,
     second,
+    cancelled: false,
     callsBeforeReset,
     callsDuringReset,
     callsBefore,
@@ -651,8 +662,11 @@ export async function releasePair(): Promise<string> {
 
   if (!state) throw new Error("Missing paired refresh");
 
+  state.cancelled = true;
+
   try {
     state.second.result.resolve({ value: "second-response" });
+    state.third?.result.resolve({ value: "third-response" });
 
     const firstSettledBeforeRelease = state.firstSettled;
 
@@ -660,6 +674,7 @@ export async function releasePair(): Promise<string> {
     if (state.firstOutcome) requireSuccess(await state.firstOutcome);
     if (state.secondOutcome) requireSuccess(await state.secondOutcome);
     if (!state.firstOutcome || !state.secondOutcome) return JSON.stringify({ phase: "cleaned" });
+    if (pair !== state) throw new Error("The paired refresh was replaced during cleanup");
 
     assertOriginalWatch(state.original);
     retainedPairView = state.view;
@@ -674,8 +689,85 @@ export async function releasePair(): Promise<string> {
       calls: pairCalls.count - state.callsBefore,
     });
   } finally {
-    pairProviders = undefined;
-    pair = undefined;
+    if (pair === state) {
+      pairProviders = undefined;
+      pair = undefined;
+    }
+  }
+}
+
+export async function rejectPair(): Promise<string> {
+  const state = pair;
+
+  if (!state?.firstOutcome || !state.secondOutcome || state.firstSettled)
+    throw new Error("Missing the pending original refresh");
+
+  const source = state.sibling.source;
+  const newer = source?.value.peek();
+
+  if (!source || newer?.value !== "second-response")
+    throw new Error("The newer sibling result is not current");
+
+  const priorStatus = source.status.peek();
+  const priorError = source.error.peek();
+  const sentinel = new Error("original provider rejected");
+  const providerFailure = state.first.result.promise.then(
+    () => false,
+    (reason: unknown) => reason === sentinel,
+  );
+  const third = providerGate();
+
+  state.third = third;
+
+  try {
+    state.first.result.reject(sentinel);
+    const first = await state.firstOutcome;
+    const rejectedSentinel = await providerFailure;
+
+    if (state.cancelled) throw new Error("The paired refresh was cancelled");
+    const afterFailure = {
+      first: first.status,
+      rejectedSentinel,
+      sameRaw: source.value.peek() === newer,
+      sameStatus: source.status.peek() === priorStatus,
+      sameError: source.error.peek() === priorError,
+      noPublishedError: source.error.peek() === undefined,
+      view: state.view.value(),
+      sibling: state.sibling.value(),
+    };
+
+    assertOriginalWatch(state.original);
+    if (state.cancelled) throw new Error("The paired refresh was cancelled");
+    pairProviders = [third];
+    const recovery = observeRefresh(state.sibling.revalidate());
+
+    await waitForProviderStart(third, recovery);
+    if (state.cancelled) throw new Error("The paired refresh was cancelled");
+    third.result.resolve({ value: "third-response" });
+    requireSuccess(await recovery);
+    if (state.cancelled) throw new Error("The paired refresh was cancelled");
+    assertOriginalWatch(state.original);
+    retainedPairView = state.view;
+
+    return JSON.stringify({
+      phase: "rejected-recovered",
+      afterFailure,
+      recoveredView: state.view.value(),
+      recoveredSibling: state.sibling.value(),
+      recoveredRaw: source.value.peek()?.value,
+      recoveredErrorUndefined: source.error.peek() === undefined,
+      originalUnchanged: true,
+      calls: pairCalls.count - state.callsBefore,
+    });
+  } finally {
+    state.first.result.resolve({ value: "cleanup-first" });
+    state.second.result.resolve({ value: "second-response" });
+    third.result.resolve({ value: "third-response" });
+
+    if (pair === state) {
+      pairProviders = undefined;
+      pair = undefined;
+    }
   }
 }
 
@@ -724,5 +816,85 @@ export async function equalRefresh(view: MessageView, readDerived: () => unknown
     gate.result.resolve(marker);
     controlledProviders = undefined;
     equalMarker = undefined;
+  }
+}
+
+export async function equalRejectionRecovery(
+  view: MessageView,
+  readDerived: () => unknown,
+): Promise<string> {
+  if (pair || controlledProviders || heldRefresh || heldValidation)
+    throw new Error("Query work already pending");
+
+  await view.ready;
+  const source = view.source;
+  const marker = source?.value.peek();
+
+  if (!source || !marker) throw new Error("Missing committed raw Query value");
+  const warm = readDerived();
+
+  if (typeof warm !== "string") throw new Error("Saved Derived was not warmed with a value");
+  const starts = watchState.starts;
+  const stops = watchState.stops;
+  const first = providerGate();
+  const recovery = providerGate();
+  const cancelled = Promise.withResolvers<never>();
+  const cancel = () => cancelled.reject(new Error("The equal refresh was cancelled"));
+
+  cancelEqualRecovery = cancel;
+  equalMarker = marker;
+  equalValidations = 0;
+  equalReject = true;
+  controlledProviders = [first, recovery];
+
+  try {
+    const request = observeRefresh(view.revalidate());
+
+    await Promise.race([waitForProviderStart(first, request), cancelled.promise]);
+    first.result.resolve(marker);
+    requireSuccess(await Promise.race([request, cancelled.promise]));
+    const rejectedDerived = readDerived();
+    const rejectedValidations = equalValidations;
+    const rejectedDirect = view.value();
+    const error = view.error();
+    const rejected = {
+      derivedUndefined: rejectedDerived === undefined,
+      directUndefined: rejectedDirect === undefined,
+      status: view.status(),
+      errorName: error instanceof Error ? error.name : null,
+      issuesIdentical: error instanceof Error && Reflect.get(error, "issues") === equalRejectIssues,
+      derivedValidations: rejectedValidations,
+      validations: equalValidations,
+      sameRaw: source.value.peek() === marker,
+      available: source.available.peek(),
+    };
+
+    equalReject = false;
+    const retry = observeRefresh(view.revalidate());
+
+    await Promise.race([waitForProviderStart(recovery, retry), cancelled.promise]);
+    recovery.result.resolve(marker);
+    requireSuccess(await Promise.race([retry, cancelled.promise]));
+    const recoveredDerived = readDerived();
+    const recoveredDirect = view.value();
+
+    return JSON.stringify({
+      warm,
+      rejected,
+      recoveredDerived,
+      recoveredDirect,
+      recoveredStatus: view.status(),
+      recoveredErrorUndefined: view.error() === undefined,
+      recoveredSameRaw: source.value.peek() === marker,
+      starts: watchState.starts - starts,
+      stops: watchState.stops - stops,
+    });
+  } finally {
+    first.result.resolve(marker);
+    recovery.result.resolve(marker);
+    controlledProviders = undefined;
+    equalMarker = undefined;
+    equalReject = false;
+    if (cancelEqualRecovery === cancel) cancelEqualRecovery = undefined;
   }
 }

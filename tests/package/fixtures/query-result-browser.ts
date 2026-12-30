@@ -881,6 +881,7 @@ async function verifySavedQueryControls(browser: Browser, origin: string): Promi
   let page: Page | undefined;
   let pairStarted = false;
   let pairReleased = false;
+  let equalRecoveryStarted = false;
   let queryRemoved = false;
   let watchStopReleased = false;
   const failures: unknown[] = [];
@@ -945,6 +946,56 @@ async function verifySavedQueryControls(browser: Browser, origin: string): Promi
     assert.equal(equal.sameRaw, true, "The raw result must remain equal by identity");
     assert.equal(equal.starts, 0, "The saved Derived must not start an additional Watch");
     assert.equal(equal.stops, 0, "The saved Derived must not stop the active Watch");
+
+    equalRecoveryStarted = true;
+    await page.locator("#q20-rejected-equal").click({ timeout: 15_000 });
+    await Promise.race([
+      page.waitForFunction(
+        () =>
+          document.querySelector("#q20-rejected-equal-result")?.textContent?.startsWith("{") ===
+          true,
+        null,
+        { timeout: 12_000 },
+      ),
+      firstPageError.promise.then((error) => {
+        throw error;
+      }),
+    ]);
+    const rejectedEqual = JSON.parse(
+      (await page.locator("#q20-rejected-equal-result").textContent()) ?? "null",
+    );
+
+    equalRecoveryStarted = false;
+    assert.ok(rejectedEqual, "Missing rejected equal-refresh receipt");
+    assert.equal(typeof rejectedEqual.warm, "string", "The saved Derived must be warm");
+    assert.equal(
+      rejectedEqual.rejected.derivedUndefined,
+      true,
+      "The saved Derived retained a stale value",
+    );
+    assert.equal(
+      rejectedEqual.rejected.directUndefined,
+      true,
+      "The direct checked view retained a stale value",
+    );
+    assert.equal(rejectedEqual.rejected.status, "failed");
+    assert.equal(rejectedEqual.rejected.errorName, "OperationValidationError");
+    assert.equal(rejectedEqual.rejected.issuesIdentical, true);
+    assert.equal(rejectedEqual.rejected.derivedValidations, 1);
+    assert.equal(rejectedEqual.rejected.validations, 1);
+    assert.equal(rejectedEqual.rejected.sameRaw, true);
+    assert.equal(
+      rejectedEqual.rejected.available,
+      true,
+      "Checked failure must not mean raw absence",
+    );
+    assert.equal(rejectedEqual.recoveredDerived, "equal-refreshed:server-A");
+    assert.equal(rejectedEqual.recoveredDirect, rejectedEqual.recoveredDerived);
+    assert.equal(rejectedEqual.recoveredStatus, "ready");
+    assert.equal(rejectedEqual.recoveredErrorUndefined, true);
+    assert.equal(rejectedEqual.recoveredSameRaw, true);
+    assert.equal(rejectedEqual.starts, 0);
+    assert.equal(rejectedEqual.stops, 0);
 
     await page.locator("#q20-paired-start").click({ timeout: 15_000 });
     pairStarted = true;
@@ -1032,6 +1083,62 @@ async function verifySavedQueryControls(browser: Browser, origin: string): Promi
     );
     assert.equal(released.calls, 2, "Completing the first request must not start another");
 
+    const waitPairPhase = async (phase: string) => {
+      if (!page) throw new Error("Missing saved Query page");
+      await Promise.race([
+        page.waitForFunction(
+          (expected) => {
+            const text = document.querySelector("#q20-paired")?.textContent;
+
+            return text?.startsWith("{") === true && JSON.parse(text).phase === expected;
+          },
+          phase,
+          { timeout: 12_000 },
+        ),
+        firstPageError.promise.then((error) => {
+          throw error;
+        }),
+      ]);
+    };
+
+    pairReleased = false;
+    await page.locator("#q20-paired-start").click({ timeout: 15_000 });
+    await waitPairPhase("first");
+    const adverseFirst = JSON.parse((await page.locator("#q20-paired").textContent()) ?? "null");
+
+    assert.equal(adverseFirst.calls, 1);
+    assert.equal(adverseFirst.watchActiveAfterRecovery, true);
+    assert.equal(adverseFirst.sharedSource, true);
+    assert.equal(adverseFirst.originalUnchanged, true);
+    await page.locator("#q20-paired-sibling").click({ timeout: 15_000 });
+    await waitPairPhase("second");
+    const adverseSecond = JSON.parse((await page.locator("#q20-paired").textContent()) ?? "null");
+
+    assert.equal(adverseSecond.firstPendingAtSecondStart, true);
+    assert.equal(adverseSecond.secondPendingAtStart, true);
+    assert.equal(adverseSecond.firstSettled, false);
+    assert.equal(adverseSecond.second, "fulfilled");
+    assert.equal(adverseSecond.calls, 2);
+    await page.locator("#q20-paired-reject").click({ timeout: 15_000 });
+    await waitPairPhase("rejected-recovered");
+    pairReleased = true;
+    const adverse = JSON.parse((await page.locator("#q20-paired").textContent()) ?? "null");
+
+    assert.equal(adverse.afterFailure.rejectedSentinel, true);
+    assert.equal(adverse.afterFailure.first, "fulfilled");
+    assert.equal(adverse.afterFailure.sameRaw, true);
+    assert.equal(adverse.afterFailure.sameStatus, true);
+    assert.equal(adverse.afterFailure.sameError, true);
+    assert.equal(adverse.afterFailure.noPublishedError, true);
+    assert.equal(adverse.afterFailure.view, "projected:second-response");
+    assert.equal(adverse.afterFailure.sibling, "projected:second-response");
+    assert.equal(adverse.recoveredView, "projected:third-response");
+    assert.equal(adverse.recoveredSibling, "projected:third-response");
+    assert.equal(adverse.recoveredRaw, "third-response");
+    assert.equal(adverse.recoveredErrorUndefined, true);
+    assert.equal(adverse.originalUnchanged, true);
+    assert.equal(adverse.calls, 3);
+
     await page.locator("#q15-remove-query").click({ timeout: 15_000 });
     queryRemoved = true;
     await Promise.race([
@@ -1101,6 +1208,14 @@ async function verifySavedQueryControls(browser: Browser, origin: string): Promi
       );
     } catch {
       // Preserve the original failure if diagnostics cannot be reported.
+    }
+  }
+
+  if (equalRecoveryStarted && page && !page.isClosed()) {
+    try {
+      await page.locator("#q20-cancel-rejected-equal").click({ timeout: 2_000 });
+    } catch (cleanup) {
+      failures.push(cleanup);
     }
   }
 
