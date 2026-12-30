@@ -71,6 +71,7 @@ type CssRuntimeHarness = {
   failRevision(): Promise<{ readonly status: string; readonly kind?: string }>;
 
   exerciseRetainedPreparedCrossing(): Promise<{
+    readonly timeline: readonly unknown[];
     readonly before: unknown;
     readonly after: unknown;
     readonly afterFirstDispose: unknown;
@@ -1289,7 +1290,9 @@ test("a prepared revision reactivates a retained sheet after ordinary deactivati
     window.__cssRuntimeHarness.exerciseRetainedPreparedCrossing(),
   );
 
-  expect(result.before).toMatchObject({
+  const diagnostic = JSON.stringify(result);
+
+  expect(result.before, diagnostic).toMatchObject({
     sameLink: true,
     sameSheet: true,
     linkMedia: "all",
@@ -1297,7 +1300,7 @@ test("a prepared revision reactivates a retained sheet after ordinary deactivati
     firstColor: "rgb(220, 0, 0)",
   });
 
-  expect(result.after).toMatchObject({
+  expect(result.after, diagnostic).toMatchObject({
     sameLink: true,
     sameSheet: true,
     linkMedia: "all",
@@ -1306,7 +1309,7 @@ test("a prepared revision reactivates a retained sheet after ordinary deactivati
     peerColor: "rgb(0, 180, 0)",
   });
 
-  expect(result.afterFirstDispose).toMatchObject({
+  expect(result.afterFirstDispose, diagnostic).toMatchObject({
     sameLink: true,
     sameSheet: true,
     sheetMedia: "all",

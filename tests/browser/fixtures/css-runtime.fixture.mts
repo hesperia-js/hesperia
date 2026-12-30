@@ -85,6 +85,7 @@ interface CssRuntimeHarness {
   failRevision(): Promise<RevisionOutcome>;
 
   exerciseRetainedPreparedCrossing(): Promise<{
+    readonly timeline: readonly unknown[];
     readonly before: unknown;
     readonly after: unknown;
     readonly afterFirstDispose: unknown;
@@ -897,16 +898,57 @@ window.__cssRuntimeHarness = {
 
     if (!firstCommit.ready) throw firstCommit.fault;
 
+    const findLink = () =>
+      document.head.querySelector<HTMLLinkElement>('link[data-hesperia-style-revision="r2"]');
+    const mediaText = Object.getOwnPropertyDescriptor(MediaList.prototype, "mediaText")!.get!;
+
+    // Track wrappers without keeping a superseded sheet alive or rebasing the original probe.
+    const identities = new WeakMap<object, number>();
+    const timeline: unknown[] = [];
+    let serial = 0;
+
+    const identity = (value: object | null | undefined) => {
+      if (!value) return null;
+
+      const prior = identities.get(value);
+
+      if (prior !== undefined) return prior;
+
+      const id = ++serial;
+
+      identities.set(value, id);
+
+      return id;
+    };
+
+    const sample = (phase: string) => {
+      const current = findLink();
+      const currentSheet = current?.sheet;
+      const currentList = currentSheet?.media;
+
+      timeline.push({
+        phase,
+        link: identity(current),
+        sheet: identity(currentSheet),
+        owner: identity(currentSheet?.ownerNode),
+        list: identity(currentList),
+        reflected: current?.media ?? null,
+        liveMedia: currentList ? Reflect.apply(mediaText, currentList, []) : null,
+      });
+    };
+
+    sample("staged");
     firstCommit.commit();
+    sample("activated");
     toB.release();
 
-    const link = document.head.querySelector<HTMLLinkElement>(
-      'link[data-hesperia-style-revision="r2"]',
-    );
+    const link = findLink();
     const sheet = link?.sheet;
     const list = sheet?.media;
 
     if (!link || !sheet || !list) throw new Error("The fresh B sheet is unavailable");
+
+    sample("fresh");
 
     const peerRuntime = createInternalStyleRuntime(nextRevisionPlan);
     const Peer = defineComponent((owner) => {
@@ -926,31 +968,39 @@ window.__cssRuntimeHarness = {
     const peerLease = await peerRuntime.preloadEntry(ids.redEntry, document.head);
 
     peerLease.activate(peer);
+    sample("shared");
 
     peer.suspend();
+    sample("suspended");
 
     const alternate = await runtime.prepareInstalledHead(
       ids.orderedForwardComposition,
       document.head,
     );
 
+    sample("before-ordinary-off");
     alternate.activate(first);
+    sample("ordinary-off");
 
     const toA = await runtime.prepareRevision(plan(), document.head);
     const backToA = toA.prepareCommit();
 
     if (!backToA.ready) throw backToA.fault;
 
+    sample("return-ready");
     backToA.commit();
+    sample("returned");
     toA.release();
 
     const direct = await runtime.preloadEntry(ids.redEntry, document.head);
 
     direct.activate(first);
+    sample("direct");
     alternate.release();
 
     const again = await runtime.prepareRevision(nextRevisionPlan, document.head);
-    const mediaText = Object.getOwnPropertyDescriptor(MediaList.prototype, "mediaText")!.get!;
+
+    sample("retained");
 
     let intercepted = 0;
     const shadow = () => {
@@ -964,6 +1014,10 @@ window.__cssRuntimeHarness = {
     const read = () => ({
       sameLink: document.head.querySelector('link[data-hesperia-style-revision="r2"]') === link,
       sameSheet: link.sheet === sheet && sheet.ownerNode === link && sheet.media === list,
+      originalSheet: identity(sheet),
+      originalOwner: identity(sheet.ownerNode),
+      originalList: identity(list),
+      originalSheetList: identity(sheet.media),
       linkMedia: link.media,
       sheetMedia: Reflect.apply(mediaText, list, []) as string,
       firstColor: firstNode.isConnected ? getComputedStyle(firstNode).color : null,
@@ -975,9 +1029,15 @@ window.__cssRuntimeHarness = {
 
       if (!prepared.ready) throw prepared.fault;
 
+      sample("prepared");
+
       const before = read();
 
+      sample("observed");
+
       prepared.commit();
+
+      sample("committed");
 
       const after = read();
 
@@ -986,12 +1046,15 @@ window.__cssRuntimeHarness = {
 
       const afterFirstDispose = read();
 
+      sample("peer-only");
+
       peerApplication.dispose();
       peerLease.release();
       direct.release();
       again.release();
 
       return {
+        timeline,
         before,
         after,
         afterFirstDispose,
