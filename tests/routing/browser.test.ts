@@ -339,19 +339,39 @@ for (const engine of [chromium, firefox, webkit]) {
   }, 20_000);
 
   test(`${engine.name()}: direct history writes retain author state across router adoption and native traversal`, async () => {
+    const mark = (phase: string) => console.info(`[direct-history:${engine.name()}] ${phase}`);
+
+    mark("launch");
+
     const browser = await engine.launch(browserLaunchOptions(engine.name()));
 
     try {
+      mark("new-page");
+
       const page = await browser.newPage();
       const errors: string[] = [];
 
       page.on("pageerror", (error) => errors.push(error.message));
 
+      page.on("console", (message) => {
+        const step = message.text();
+        const phase =
+          /^history:(?:push|replace|null|branch|back-one|back-two|forward|adopted|adopt-(?:direct|replace|null|branch|one|two|forward))$/;
+
+        if (phase.test(step)) mark(step);
+      });
+
+      mark("goto");
+
       await page.goto(`http://127.0.0.1:${server.port}/`);
+
+      mark("ready");
 
       await page.waitForFunction(
         () => (window as unknown as { routingFixture: { ready: boolean } }).routingFixture.ready,
       );
+
+      mark("writes");
 
       const writes = await page.evaluate(async () => {
         const fixture = (
@@ -360,22 +380,34 @@ for (const engine of [chromium, firefox, webkit]) {
         const length = history.length;
         const author = { selection: { tab: "details" } };
 
+        console.debug("history:push");
+
         history.pushState(author, "", "/direct");
 
         author.selection.tab = "changed after push";
         const unchanged = document.querySelector("main")?.textContent;
 
+        console.debug("history:adopt-direct");
+
         await fixture.router.navigate(location.href, { history: "none" });
 
         const pushed = fixture.router.state;
 
+        console.debug("history:replace");
+
         history.replaceState(undefined, "", "/replaced");
+
+        console.debug("history:adopt-replace");
 
         await fixture.router.navigate(location.href, { history: "none" });
 
         const replacedUndefined = fixture.router.state === undefined;
 
+        console.debug("history:null");
+
         history.pushState(null, "", "/null");
+
+        console.debug("history:adopt-null");
 
         await fixture.router.navigate(location.href, { history: "none" });
 
@@ -411,6 +443,8 @@ for (const engine of [chromium, firefox, webkit]) {
         };
       });
 
+      mark("writes-returned");
+
       expect(writes).toStrictEqual({
         unchanged: "/",
         pushed: { selection: { tab: "details" } },
@@ -424,6 +458,8 @@ for (const engine of [chromium, firefox, webkit]) {
         events: ["install:/", "install:/direct", "install:/replaced", "install:/null"],
       });
 
+      mark("traversal");
+
       const traversal = await page.evaluate(async () => {
         const { router } = (window as unknown as { routingFixture: { router: Router } })
           .routingFixture;
@@ -435,26 +471,46 @@ for (const engine of [chromium, firefox, webkit]) {
             history.go(delta);
           });
 
+        console.debug("history:back-one");
+
         await traverse(-1);
+
+        console.debug("history:adopt-one");
 
         await router.navigate(location.href, { history: "none" });
 
         const replaced = { path: location.pathname, undefinedState: router.state === undefined };
 
+        console.debug("history:branch");
+
         history.pushState({ branch: "new" }, "", "/branch");
 
+        console.debug("history:adopt-branch");
+
         await router.navigate(location.href, { history: "none" });
+
+        console.debug("history:back-two");
 
         await traverse(-1);
 
+        console.debug("history:adopt-two");
+
         await router.navigate(location.href, { history: "none" });
+
+        console.debug("history:forward");
 
         await traverse(1);
 
+        console.debug("history:adopt-forward");
+
         await router.navigate(location.href, { history: "none" });
+
+        console.debug("history:adopted");
 
         return { replaced, path: location.pathname, state: router.state };
       });
+
+      mark("traversal-returned");
 
       expect(traversal).toStrictEqual({
         replaced: { path: "/replaced", undefinedState: true },
@@ -464,7 +520,11 @@ for (const engine of [chromium, firefox, webkit]) {
 
       expect(errors).toStrictEqual([]);
     } finally {
+      mark("close");
+
       await browser.close();
+
+      mark("closed");
     }
   }, 20_000);
 
@@ -830,6 +890,261 @@ for (const engine of [chromium, firefox, webkit]) {
     engine.name() === "webkit" ? (["legacy"] as const) : (["native", "legacy"] as const);
 
   for (const mode of modes) {
+    test(`${engine.name()} ${mode}: retained popstate projects author state once at delivery`, async () => {
+      const browser = await engine.launch(browserLaunchOptions(engine.name()));
+
+      try {
+        const page = await browser.newPage();
+
+        await page.addInitScript((legacy) => {
+          if (legacy)
+            Object.defineProperty(window, "navigation", { configurable: true, value: undefined });
+
+          // This capture listener predates the routing fixture. It reads only
+          // the first Back event, through the accessor installed by delivery.
+          let first: PopStateEvent | undefined;
+          let observed: unknown;
+
+          window.addEventListener(
+            "popstate",
+            (event) => {
+              if (!first && event.isTrusted && location.pathname === "/early") {
+                first = event;
+
+                observed = event.state;
+              }
+            },
+            true,
+          );
+
+          // Save the browser accessor before the fixture installs the public projection.
+          const getter = Object.getOwnPropertyDescriptor(PopStateEvent.prototype, "state")?.get;
+
+          Object.assign(window, {
+            beforeTracker(event: PopStateEvent, state: unknown) {
+              return first === event && observed === state;
+            },
+
+            physicalEventState(event: PopStateEvent) {
+              if (!getter) throw new Error("Missing native PopStateEvent.state getter");
+
+              return Reflect.apply(getter, event, []);
+            },
+          });
+        }, mode === "legacy");
+
+        await page.goto(`http://127.0.0.1:${server.port}/`);
+
+        await page.waitForFunction(
+          () => (window as unknown as { routingFixture: { ready: boolean } }).routingFixture.ready,
+        );
+
+        const selectedNativePath = await page.evaluate(() => {
+          const candidate = window as unknown as {
+            navigation?: {
+              currentEntry?: unknown;
+              addEventListener?: unknown;
+              back?: unknown;
+            };
+            NavigateEvent?: { prototype?: { intercept?: unknown } };
+            NavigationPrecommitController?: unknown;
+          };
+
+          return (
+            candidate.navigation !== undefined &&
+            typeof candidate.NavigateEvent?.prototype?.intercept === "function" &&
+            typeof candidate.NavigationPrecommitController === "function" &&
+            candidate.navigation.currentEntry !== undefined &&
+            typeof candidate.navigation.addEventListener === "function" &&
+            typeof candidate.navigation.back === "function"
+          );
+        });
+
+        expect(selectedNativePath).toBe(mode === "native");
+
+        await page.locator("#route-focus").click();
+
+        const probe = await page.evaluateHandle(async () => {
+          const { router } = (window as unknown as { routingFixture: { router: Router } })
+            .routingFixture;
+          const { physicalEventState, beforeTracker } = window as unknown as {
+            physicalEventState(event: PopStateEvent): unknown;
+            beforeTracker(event: PopStateEvent, state: unknown): boolean;
+          };
+          const nativeState = Object.getOwnPropertyDescriptor(History.prototype, "state")?.get;
+
+          if (!nativeState) throw new Error("Missing native History.state getter");
+
+          history.pushState({ tab: "late" }, "", "/late");
+
+          history.pushState({ tab: "early" }, "", "/early");
+
+          history.pushState({ tab: "nested" }, "", "/nested");
+
+          // A genuine, valid same-URL envelope is itself the next author payload.
+          const author: unknown = Reflect.apply(nativeState, history, []);
+
+          history.replaceState(author, "", "/nested");
+
+          const outer: unknown = Reflect.apply(nativeState, history, []);
+
+          await router.navigate(location.href, { history: "none" });
+
+          const events: PopStateEvent[] = [];
+          const paths: string[] = [];
+          let early: unknown;
+          let atDelivery: unknown;
+          let nested: unknown;
+          let physical: unknown;
+
+          window.addEventListener("popstate", (event) => {
+            events.push(event);
+
+            paths.push(location.pathname);
+
+            if (events.length === 1) {
+              physical = physicalEventState(event);
+
+              early = event.state;
+
+              atDelivery = structuredClone(early);
+            }
+
+            // The second Back event is deliberately untouched until both Forwards.
+            if (events.length === 4) nested = event.state;
+          });
+
+          return {
+            paths,
+
+            read() {
+              return {
+                trusted: events.map((event) => event.isTrusted),
+                paths,
+                physical,
+                atDelivery,
+                priorCapture: beforeTracker(events[0]!, early),
+                retained: events[0]!.state,
+                same: events[0]!.state === early,
+                late: events[1]!.state,
+                nested,
+                author,
+                outer,
+                current: history.state,
+              };
+            },
+          };
+        });
+
+        const traverse = async (direction: "back" | "forward", path: string, count: number) => {
+          await page.evaluate((method) => history[method](), direction);
+
+          await page.waitForFunction(
+            ({ probe, path, count }) =>
+              probe.paths.length === count &&
+              location.pathname === path &&
+              document.querySelector("main")?.textContent === path,
+            { probe, path, count },
+          );
+        };
+
+        await traverse("back", "/early", 1);
+
+        await traverse("back", "/late", 2);
+
+        await traverse("forward", "/early", 3);
+
+        await traverse("forward", "/nested", 4);
+
+        const result = await probe.evaluate((stored) => stored.read());
+
+        expect(result.trusted).toStrictEqual([true, true, true, true]);
+
+        expect(result.paths).toStrictEqual(["/early", "/late", "/early", "/nested"]);
+
+        expect(result.physical).toMatchObject({
+          __hesperiaHistory: { version: 2, url: `http://127.0.0.1:${server.port}/early` },
+          state: { tab: "early" },
+        });
+
+        expect(result.author).toMatchObject({
+          __hesperiaHistory: { version: 2, url: `http://127.0.0.1:${server.port}/nested` },
+          state: { tab: "nested" },
+        });
+
+        expect(result.atDelivery).toStrictEqual({ tab: "early" });
+
+        expect(result.priorCapture).toBe(true);
+
+        expect(result.retained).toStrictEqual({ tab: "early" });
+
+        expect(result.same).toBe(true);
+
+        expect(result.late).toStrictEqual({ tab: "late" });
+
+        expect(result.outer).toMatchObject({ state: result.author });
+
+        expect(result.current).toStrictEqual(result.author);
+
+        expect(result.nested).toStrictEqual(result.author);
+
+        const synthetic = await page.evaluate(() => {
+          const { router } = (window as unknown as { routingFixture: { router: Router } })
+            .routingFixture;
+          const getter = Object.getOwnPropertyDescriptor(History.prototype, "state")?.get;
+
+          if (!getter) throw new Error("Missing native History.state getter");
+
+          const input = Reflect.apply(getter, history, []) as { state: unknown };
+          const event = new PopStateEvent("popstate", { state: input });
+          const before = event.state === input;
+          const observed: unknown[] = [];
+
+          router.dispose();
+
+          window.addEventListener("popstate", (incoming) => {
+            if (incoming === event) observed.push(incoming.state);
+          });
+
+          window.dispatchEvent(event);
+
+          history.replaceState(input, "", "/moved");
+
+          const retained = event.state === input.state;
+
+          window.dispatchEvent(event);
+
+          history.replaceState(null, "", "/nested");
+
+          const refused = event.state === input;
+
+          window.dispatchEvent(event);
+
+          return {
+            before,
+            retained,
+            refused,
+            acceptedAgain: event.state === input.state,
+            observations: observed.map((value) => value === input.state),
+            count: observed.length,
+            rejectedInput: observed[1] === input,
+          };
+        });
+
+        expect(synthetic).toStrictEqual({
+          before: true,
+          retained: true,
+          refused: true,
+          acceptedAgain: true,
+          observations: [true, false, true],
+          count: 3,
+          rejectedInput: true,
+        });
+      } finally {
+        await browser.close();
+      }
+    }, 20_000);
+
     test(`${engine.name()} ${mode}: a newer programmatic route wins over a pending traversal`, async () => {
       const diagnosticsRoot = resolve(import.meta.dir, "../../.hesperia/browser-diagnostics");
 

@@ -201,6 +201,177 @@ test("marker-shaped author state remains author state", () => {
   tracker.release();
 });
 
+test("popstate validates one layer against the receiving window at dispatch", () => {
+  const first = browser();
+  const second = browser();
+  const firstTracker = installHistoryTracking(first);
+  const secondTracker = installHistoryTracking(second);
+
+  first.history.replaceState({ author: "first" }, "", "/one");
+
+  second.history.replaceState({ author: "second" }, "", "/two");
+
+  const physical = physicalHistoryState(first) as {
+    __hesperiaHistory: Record<string, unknown>;
+    state: unknown;
+  };
+  const metadata = physical.__hesperiaHistory;
+  const Constructor = (first as unknown as { PopStateEvent: typeof PopStateEvent }).PopStateEvent;
+
+  // Use one prototype for both targets. The creating realm must not supply the URL.
+  const deliver = (target: globalThis.Window, state: unknown) => {
+    const event = new Constructor("popstate", { state });
+
+    target.dispatchEvent(event);
+
+    return event;
+  };
+
+  const accepted = deliver(first, physical);
+  const wrongUrl = deliver(second, physical);
+  const other = physicalHistoryState(second) as { state: unknown };
+
+  expect(deliver(second, other).state).toBe(other.state);
+
+  expect(accepted.state).toBe(physical.state);
+
+  expect(wrongUrl.state).toBe(physical);
+
+  const rejected = [
+    { ...physical, __hesperiaHistory: { ...metadata, position: -1 } },
+    { ...physical, __hesperiaHistory: { ...metadata, origin: "https://foreign.test" } },
+    { ...physical, __hesperiaHistory: { ...metadata, url: "https://foreign.test/one" } },
+    { ...physical, extra: true },
+  ];
+
+  for (const invalid of rejected) {
+    expect(deliver(first, invalid).state).toBe(invalid);
+
+    expect(firstTracker.read(first.location.href, invalid)).toBeUndefined();
+  }
+
+  expect(secondTracker.read(second.location.href, physical)).toBeUndefined();
+
+  second.history.replaceState({ author: "moved" }, "", "/one");
+
+  expect(wrongUrl.state).toBe(physical);
+
+  expect(second.history.state).toStrictEqual({ author: "moved" });
+
+  firstTracker.release();
+
+  secondTracker.release();
+
+  for (const invalid of rejected) {
+    first.history.replaceState(invalid, "", "/one");
+
+    expect(first.history.state).toStrictEqual(invalid);
+  }
+
+  first.history.replaceState(physical, "", "/elsewhere");
+
+  expect(first.history.state).toStrictEqual(physical);
+
+  expect(accepted.state).toBe(physical.state);
+});
+
+test("popstate revisits the original input on first, second and first window redispatch", () => {
+  const first = browser();
+  const second = browser();
+  const left = installHistoryTracking(first);
+  const right = installHistoryTracking(second);
+
+  first.history.replaceState({ tab: "inner" }, "", "/entry");
+
+  const author = physicalHistoryState(first);
+
+  first.history.replaceState(author, "", "/entry");
+
+  second.history.replaceState({ tab: "other" }, "", "/other");
+
+  const physical = physicalHistoryState(first) as { state: unknown };
+  const Constructor = (first as unknown as { PopStateEvent: typeof PopStateEvent }).PopStateEvent;
+  const event = new Constructor("popstate", { state: physical });
+  const observed: unknown[] = [];
+  const observe = (incoming: Event) => {
+    expect(incoming).toBe(event);
+
+    observed.push(event.state);
+  };
+
+  // Construction and an early read do not admit a dispatch on any window.
+  expect(event.state).toBe(physical);
+
+  expect(physical.state).toStrictEqual(author);
+
+  first.addEventListener("popstate", observe);
+
+  second.addEventListener("popstate", observe);
+
+  first.dispatchEvent(event);
+
+  expect(observed[0]).toBe(physical.state);
+
+  expect(event.state).toBe(observed[0]);
+
+  second.dispatchEvent(event);
+
+  expect(observed[1]).toBe(physical);
+
+  expect(event.state).toBe(physical);
+
+  first.dispatchEvent(event);
+
+  expect(observed).toHaveLength(3);
+
+  expect(observed[2]).toBe(physical.state);
+
+  expect(event.state).toBe(observed[2]);
+
+  left.release();
+
+  right.release();
+
+  first.history.replaceState(null, "", "/moved");
+
+  expect(event.state).toBe(physical.state);
+
+  first.dispatchEvent(event);
+
+  expect(observed[3]).toBe(physical);
+
+  expect(event.state).toBe(physical);
+});
+
+test("popstate retains explicit undefined and an unread refusal through tracker release", () => {
+  const window = browser();
+  const tracker = installHistoryTracking(window);
+  const Constructor = (window as unknown as { PopStateEvent: typeof PopStateEvent }).PopStateEvent;
+
+  window.history.replaceState(undefined, "", "/undefined");
+
+  const physical = physicalHistoryState(window);
+  const accepted = new Constructor("popstate", { state: physical });
+
+  window.dispatchEvent(accepted);
+
+  window.history.replaceState(null, "", "/other");
+
+  const refused = new Constructor("popstate", { state: physical });
+
+  window.dispatchEvent(refused);
+
+  tracker.release();
+
+  expect(accepted.state).toBeUndefined();
+
+  window.history.replaceState(null, "", "/undefined");
+
+  expect(refused.state).toBe(physical);
+
+  expect(window.history.state).toBeNull();
+});
+
 test("public History and synthetic popstate state stay projected after release", () => {
   const window = browser();
   const tracker = installHistoryTracking(window);
