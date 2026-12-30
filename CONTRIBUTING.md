@@ -42,15 +42,15 @@ Use Bun to install dependencies and run the development tools:
 
 ```sh
 bun install
-bun run build
-bun run typecheck
 bun run test
+bun run typecheck
 bun run lint
 bun run fmt:check
 ```
 
-Build before typechecking: consumer checks resolve the package's emitted
-declarations in `dist/`. `bun run check` performs that build first, then runs
+The test command builds the workspace before running the tests. Typechecking
+uses the resulting declarations in `dist/`. After editing a package, rebuild
+before checking its consumers. `bun run check` builds the workspace once, then runs
 typechecking, lint, formatting checks, and the deterministic, browser, package,
 golden, and editor test suites.
 
