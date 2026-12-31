@@ -46,6 +46,19 @@ function Row(props: Component.Props<RowValue>) {
   );
 }
 
+function PlainRow(props: Component.Props<RowValue>) {
+  return (
+    <li>
+      <em>0-{props.label()}</em>
+      <em>1-{props.id()}</em>
+      <em>2-{props.id()}</em>
+      <em>3-{props.id()}</em>
+      <em>4-{props.id()}</em>
+      <em>5-{props.id()}</em>
+    </li>
+  );
+}
+
 function Panel() {
   client.cleanup(() => {
     panelCleanups++;
@@ -111,6 +124,11 @@ export default function Structure() {
           ))}
         </ul>
       </section>
+      <ul id="plain-rows">
+        {rows().map((row) => (
+          <PlainRow key={row.id} id={row.id} label={row.label} />
+        ))}
+      </ul>
       <ul id="native-rows">
         {rows().map((row) => (
           <li key={row.id} data-native-row={row.id}>

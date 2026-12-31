@@ -31,6 +31,7 @@ import {
   nativeRangeMovementHasFailure,
   withNativeLayoutMoveFrame,
   moveNativeLayoutRange,
+  isCreatedListElement,
   nativeLayoutRangeFor,
   publishNativeLayoutRange,
   claimedRangeOutput,
@@ -360,7 +361,19 @@ export interface StructureHost<Handle, Output, Context extends RuntimeServices> 
     scope?(range: object, run: () => void): void;
     publish(range: object, prepared: Handle, parts: readonly Output[]): void;
     snapshot(fragment: Handle): readonly Output[];
-    move(range: object, parent: Handle, before: Handle, isCurrent?: () => boolean): void;
+    plainList?(
+      parent: Handle,
+      region: object,
+      entries: readonly Entry<Handle, Output, Context>[],
+      requested?: readonly Entry<Handle, Output, Context>[],
+    ): boolean;
+    move(
+      range: object,
+      parent: Handle,
+      before: Handle,
+      isCurrent?: () => boolean,
+      keepAdjacent?: boolean,
+    ): void;
     first(range: object): Handle;
     last(range: object): Handle;
     adopt(
@@ -475,6 +488,141 @@ function moveEntry(parent: Node, first: Node, last: Node, before: Node): void {
   for (const node of nodes) parent.insertBefore(node, before);
 }
 
+// Check the complete list once per placement pass, never per row. Exclude even
+// closed shadow hosts by admitting only types that cannot host a shadow tree.
+function plainList(
+  parent: Node,
+  region: object,
+  entries: readonly Entry<Node, Rendered, RuntimeContext>[],
+  requested = entries,
+): boolean {
+  if (!isCreatedListElement(parent)) return false;
+
+  const document = parent.ownerDocument;
+  const view = document?.defaultView;
+
+  if (
+    !view ||
+    document !== globalThis.document ||
+    view !== globalThis.window ||
+    !(parent instanceof view.HTMLUListElement) ||
+    parent.localName !== "ul" ||
+    parent.namespaceURI !== "http://www.w3.org/1999/xhtml" ||
+    Object.getPrototypeOf(parent) !== view.HTMLUListElement.prototype ||
+    parent.getRootNode() !== document ||
+    typeof parent.moveBefore !== "function" ||
+    typeof parent.getAnimations !== "function" ||
+    parent.hasAttribute("is") ||
+    parent.hasAttribute("popover") ||
+    parent.hasAttribute("contenteditable")
+  )
+    return false;
+
+  const list = region as NativeDOMRange;
+  const segment = list.segments[0];
+
+  if (
+    !segment ||
+    list.segments.length !== 1 ||
+    segment.parent !== parent ||
+    parent.firstChild !== segment.start ||
+    parent.lastChild !== segment.end ||
+    list.owner.state !== "mounted" ||
+    !list.owner.isDispatchEligible() ||
+    list.occurrence !== "structure" ||
+    nativeLayoutRangeFor(list.output) !== list ||
+    nativeLayoutHasTable(list)
+  )
+    return false;
+
+  const lift = entries.at(-1) === requested[0];
+  let cursor = segment.start.nextSibling;
+
+  for (let index = 0; index < entries.length; index++) {
+    const entry = entries[index]!;
+
+    if (entry !== requested[lift ? (index + 1) % entries.length : index]) return false;
+
+    const range = nativeLayoutRangeFor(entry.view);
+    const part = range?.segments[0];
+
+    if (
+      entry.adoption ||
+      !range ||
+      range !== entry.layout ||
+      range.source !== entry ||
+      range.instance !== entry.instance ||
+      range.occurrence !== "structure" ||
+      range.owner !== entry.instance.owner ||
+      range.owner.parent !== list.owner ||
+      range.owner.state !== "mounted" ||
+      !range.owner.isDispatchEligible() ||
+      range.segments.length !== 1 ||
+      !part ||
+      part.parent !== parent ||
+      part.start !== cursor ||
+      part.start !== entry.start ||
+      part.end !== entry.end ||
+      nativeLayoutHasTable(range)
+    )
+      return false;
+
+    // A direct row has one part. A compiled component encloses that row in
+    // a region and an item. An unowned marker must not widen either interval.
+    if (range.parts.length !== 1 && range.parts.length !== 5) return false;
+
+    cursor = part.start.nextSibling;
+
+    for (const [offset, node] of range.parts.entries()) {
+      if (
+        !cursor ||
+        cursor !== node ||
+        (offset === (range.parts.length - 1) / 2
+          ? !isCreatedListElement(cursor) || !(cursor instanceof view.HTMLLIElement)
+          : cursor.nodeType !== 8)
+      )
+        return false;
+
+      cursor = cursor.nextSibling;
+    }
+
+    if (!cursor || cursor !== part.end) return false;
+
+    cursor = cursor.nextSibling;
+  }
+
+  if (
+    cursor !== segment.end ||
+    parent.isContentEditable ||
+    parent.contains(document.activeElement) ||
+    document.getSelection()?.rangeCount !== 0
+  )
+    return false;
+
+  const walker = document.createTreeWalker(parent, view.NodeFilter.SHOW_ELEMENT);
+
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (!isCreatedListElement(node)) return false;
+
+    const element = node as Element;
+    const prototype = Object.getPrototypeOf(element);
+
+    if (
+      element.namespaceURI !== parent.namespaceURI ||
+      element.hasAttribute("is") ||
+      element.hasAttribute("popover") ||
+      element.hasAttribute("contenteditable") ||
+      !(
+        (element.localName === "li" && prototype === view.HTMLLIElement.prototype) ||
+        (element.localName === "em" && prototype === view.HTMLElement.prototype)
+      )
+    )
+      return false;
+  }
+
+  return parent.getAnimations({ subtree: true }).length === 0;
+}
+
 function domStructureHost(): StructureHost<Node, Rendered, RuntimeContext> {
   return {
     fragment: (owner) => ownerCreationDocument(owner).createDocumentFragment(),
@@ -569,8 +717,9 @@ function domStructureHost(): StructureHost<Node, Rendered, RuntimeContext> {
         publishNativeLayoutRange(range, prepared, parts, range.revision + 1);
       },
       snapshot: (fragment) => [...fragment.childNodes],
-      move: (range, parent, before, isCurrent) =>
-        moveNativeLayoutRange(range as NativeDOMRange, parent, before, isCurrent),
+      plainList,
+      move: (range, parent, before, isCurrent, keepAdjacent) =>
+        moveNativeLayoutRange(range as NativeDOMRange, parent, before, isCurrent, keepAdjacent),
       first(value) {
         const segment = (value as NativeDOMRange).segments[0];
 
@@ -1069,6 +1218,19 @@ export function runtimeRegion<Handle, Output, Context extends RuntimeServices>(
                     "A structural range lost its logical parent",
                   );
 
+                // A last-to-first lift writes every displaced sibling before reaching
+                // the lifted row. Recheck the resulting list once at that final turn.
+                const lift = workingEntries.at(-1) === next[0];
+                const keepAdjacent =
+                  !adoption &&
+                  pendingEntries === undefined &&
+                  regionLayout !== undefined &&
+                  next.length >= 3 &&
+                  retained.size === next.length &&
+                  workingEntries.length === next.length &&
+                  (lift || next[0] === workingEntries[0]) &&
+                  host.layout?.plainList?.(container, regionLayout, workingEntries, next);
+
                 let before: Handle = regionEnd;
 
                 for (let index = next.length - 1; index >= 0; index--) {
@@ -1080,6 +1242,9 @@ export function runtimeRegion<Handle, Output, Context extends RuntimeServices>(
                       container,
                       before,
                       () => revision === reconciliationRevision && owner.isDispatchEligible(),
+                      keepAdjacent &&
+                        (!lift ||
+                          (index === 0 && host.layout.plainList?.(container, regionLayout!, next))),
                     );
 
                     if (revision !== reconciliationRevision || !owner.isDispatchEligible()) {
