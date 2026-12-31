@@ -6,9 +6,8 @@ import { fileURLToPath } from "node:url";
 import { threadId } from "node:worker_threads";
 import {
   coverageVariable,
+  createAndWriteWorkerCoverageHits,
   createWorkerCoverageSeedWriter,
-  createCoverageArtifact,
-  writeCoverageFragment,
   type CoverageFile,
   type CoveragePopulation,
 } from "./coverage-collector.ts";
@@ -23,6 +22,7 @@ import {
   observeChildPreload,
   preloadClock,
   type ProjectWorkerTiming,
+  workerEntrySampler,
 } from "../../tests/tooling/fixtures/project-worker-timing.ts";
 
 type SpawnArrayCommand = Parameters<typeof Bun.spawn>[0];
@@ -431,7 +431,18 @@ function installChildCapture(ownerId: string): void {
   installCompiledWorkerLoader(config, capture);
 
   const invocationId = ownerId.slice("tooling-project-worker:".length);
-  const observe = observeChildPreload(config.captureDirectory, invocationId, started, configured);
+  const observe = observeChildPreload(
+    config.captureDirectory,
+    invocationId,
+    started,
+    configured,
+    () =>
+      workerEntrySampler(
+        config.repoPath,
+        config.template.seedCoverage,
+        () => Object.getOwnPropertyDescriptor(globalThis, coverageVariable)?.value,
+      ),
+  );
 
   process.once("exit", () => {
     observe?.();
@@ -469,24 +480,16 @@ function installChildCapture(ownerId: string): void {
         }
       }
 
-      const artifact = createCoverageArtifact({
-        repoPath: config.repoPath,
-        kind: "hits",
-        runId: config.runId,
-        ownerId,
-        populationFingerprint: config.template.sourcePopulation.fingerprint,
-        sourcePopulation: config.template.sourcePopulation,
-        coverage,
-      });
-
-      writeCoverageFragment({
+      createAndWriteWorkerCoverageHits({
         directory: config.outputDirectory,
         contextId: "project-worker-hits",
         pid: process.pid,
         threadId,
         repoPath: config.repoPath,
-        artifact,
+        runId: config.runId,
+        ownerId,
         sourcePopulation: config.template.sourcePopulation,
+        coverage,
       });
 
       if (config.template.sourceOutputs.length > 0) {

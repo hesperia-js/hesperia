@@ -8,6 +8,7 @@ import {
   writeSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import type { CoverageFile } from "../../../scripts/ci/coverage-collector.ts";
 
 const effectsBuilds = [
   "build-server-effects",
@@ -61,6 +62,7 @@ type PreloadTiming = {
 
 type TimingDetail =
   | PreloadTiming
+  | EntrySample
   | { readonly stage: "call.begin" | "seed.begin" | "spawn.return" }
   | ({ readonly stage: "seed.settled" } & SeedFields)
   | { readonly stage: "exit.observed"; readonly exitCode: number }
@@ -101,6 +103,203 @@ function transferSample(path: string, slot: Uint32Array, write: boolean): boolea
   }
 }
 
+// The checking wrapper opens a session itself. "open2" means a second entry, not a
+// particular target. Names here describe function entries, never completion or duration.
+const entries = [
+  ["check", "compiler/src/checking.ts", "checkProjectModules", 1],
+  ["merge", "tooling/src/project.ts", "mergeVirtualFiles", 1],
+  ["open2", "compiler/src/checking.ts", "openCheckingProject", 2],
+  ["app", "elysia/src/app-analysis.ts", "analyzeConfiguredApp", 1],
+  ["effects", "elysia/src/effect-analysis.ts", "analyzeConfiguredEffects", 1],
+  ["refs", "tooling/src/project.ts", "referencedProjectIds", 1],
+  ["emit", "compiler/src/project-compilation.ts", "emitCheckingSession", 1],
+  ["frame", "tooling/src/project-worker.ts", "writeWorkerFrame", 1],
+] as const;
+
+type CounterFile = Pick<CoverageFile, "path" | "fnMap" | "f">;
+type Counters = Readonly<Record<string, CounterFile>>;
+type EntrySample = {
+  readonly stage: "child.sample";
+  readonly afterMs: number | null;
+  readonly byMs: number;
+  readonly marks: readonly string[];
+};
+
+// Keep the six original clock words. A group with no hit mask is incomplete.
+// Recovery on forced termination is best effort, with no atomic-write assumption.
+const headerWords = 6;
+const extendedWords = headerWords + 3 * entries.length;
+
+/** Read the existing worker counters without changing their values or installing hooks on them. */
+export function workerEntrySampler(
+  root: string,
+  seed: Counters,
+  current: () => Counters | undefined,
+): (slot: Uint32Array, elapsed: () => number) => boolean {
+  const probes = entries.map(([, source, name, threshold], index) => {
+    const path = resolve(root, "packages", source);
+    const prepared = seed[path];
+
+    if (prepared?.path !== path) return;
+
+    const matches = Object.keys(prepared.fnMap).filter((key) => prepared.fnMap[key]!.name === name);
+
+    if (matches.length !== 1) return;
+
+    const key = matches[0]!;
+    const { line, column } = prepared.fnMap[key]!.decl.start;
+
+    return { path, name, threshold, key, line, column, bit: 1 << index };
+  });
+
+  let seen = 0;
+  let nextGroup = headerWords;
+  let previousClear = 0;
+  let previousStart = 0;
+
+  return (slot: Uint32Array, elapsed: () => number): boolean => {
+    try {
+      const beforeMs = Math.floor(elapsed());
+      const coverage = current();
+      let clear = 0;
+      let hits = 0;
+
+      for (const probe of probes) {
+        if (!coverage || !probe || (seen & probe.bit) !== 0) continue;
+
+        const file = Object.getOwnPropertyDescriptor(coverage, probe.path)?.value as
+          | CounterFile
+          | undefined;
+        const location = file?.fnMap[probe.key];
+        const count = file && Object.getOwnPropertyDescriptor(file.f, probe.key)?.value;
+
+        if (
+          file?.path !== probe.path ||
+          location?.name !== probe.name ||
+          location.decl.start.line !== probe.line ||
+          location.decl.start.column !== probe.column ||
+          typeof count !== "number" ||
+          !Number.isSafeInteger(count) ||
+          count < 0
+        )
+          continue;
+
+        if (count >= probe.threshold) hits |= probe.bit;
+        else clear |= probe.bit;
+      }
+
+      // A synchronous stretch may span several entries. Publish one window for the whole
+      // group. A lower bound requires a previous, readable below-threshold count for each.
+      const afterMs = Math.ceil(elapsed());
+
+      if (
+        !Number.isSafeInteger(beforeMs) ||
+        beforeMs < previousStart ||
+        afterMs < beforeMs ||
+        !Number.isSafeInteger(afterMs) ||
+        afterMs >= 0xffff_ffff
+      )
+        return false;
+
+      if (hits) {
+        const offset = nextGroup;
+
+        slot[offset] = (previousClear & hits) === hits ? previousStart + 1 : 0;
+        slot[offset + 1] = afterMs + 1;
+        slot[offset + 2] = hits;
+        nextGroup += 3;
+        seen |= hits;
+      }
+
+      previousClear = clear;
+      previousStart = beforeMs;
+
+      return hits !== 0;
+    } catch {
+      previousClear = 0;
+
+      return false;
+    }
+  };
+}
+
+// Only the six effects calls have room for observations. At most eight polls publish,
+// after the mutable counters have been read. The timer cannot keep a worker alive.
+function startSampling(
+  path: string,
+  slot: Uint32Array,
+  ready: number,
+  prepare: () => ReturnType<typeof workerEntrySampler>,
+): (() => void) | undefined {
+  try {
+    const sample = prepare();
+    let polls = 0;
+    let stopped = false;
+
+    const elapsed = () => performance.now() - ready;
+
+    const tick = () => {
+      if (stopped) return;
+
+      try {
+        const changed = sample(slot, elapsed);
+
+        polls++;
+
+        if ((changed && !transferSample(path, slot, true)) || polls >= 360) {
+          stopped = true;
+          clearInterval(timer);
+        }
+      } catch {
+        stopped = true;
+        clearInterval(timer);
+      }
+    };
+
+    const timer = setInterval(tick, 250);
+
+    try {
+      timer.unref();
+    } catch {
+      clearInterval(timer);
+
+      return undefined;
+    }
+
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+      sample(slot, elapsed);
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Decode first observations. Missing counters and truncated tails remain unknown. */
+export function readWorkerEntries(slot: Uint32Array): EntrySample[] {
+  const groups: EntrySample[] = [];
+  let seen = 0;
+
+  for (let offset = headerWords; offset + 2 < slot.length; offset += 3) {
+    const after = slot[offset]!;
+    const by = slot[offset + 1]!;
+    const hits = slot[offset + 2]!;
+
+    if (!by || after > by || !hits || hits >= 1 << entries.length || (seen & hits) !== 0) break;
+
+    seen |= hits;
+    groups.push({
+      stage: "child.sample",
+      afterMs: after === 0 ? null : after - 1,
+      byMs: by - 1,
+      marks: entries.filter((_, i) => (hits & (1 << i)) !== 0).map(([label]) => label),
+    });
+  }
+
+  return groups;
+}
+
 export function preloadClock(): number | undefined {
   try {
     return performance.now();
@@ -114,13 +313,19 @@ export function observeChildPreload(
   invocationId: string,
   started: number | undefined,
   configured: number | undefined,
+  prepare: () => ReturnType<typeof workerEntrySampler>,
 ): ((captured?: boolean) => void) | undefined {
   try {
     if (started === undefined || configured === undefined) return undefined;
 
     const ready = performance.now();
     const path = clockPath(captureDirectory, invocationId);
-    const sample = new Uint32Array([
+    const extended =
+      lstatSync(path, { throwIfNoEntry: false })?.size ===
+      extendedWords * Uint32Array.BYTES_PER_ELEMENT;
+    const sample = new Uint32Array(extended ? extendedWords : headerWords);
+
+    sample.set([
       process.pid,
       Math.round(configured - started),
       Math.round(ready - configured),
@@ -132,6 +337,7 @@ export function observeChildPreload(
     // The parent provisions the slot. Each mark is usable even if the next one is missing.
     if (!transferSample(path, sample, true)) return undefined;
 
+    const stop = extended ? startSampling(path, sample, ready, prepare) : undefined;
     let terminal: number | undefined;
 
     return (captured) => {
@@ -142,6 +348,7 @@ export function observeChildPreload(
           terminal = now;
           sample[3] = Math.round(now - ready);
           sample[5] = 2;
+          stop?.();
         } else {
           if (terminal === undefined) return;
 
@@ -159,9 +366,11 @@ export function observeChildPreload(
   }
 }
 
-function readChildSample(path: string, childPid: number | undefined): PreloadTiming | undefined {
-  const slot = new Uint32Array(6);
-
+function readChildSample(
+  path: string,
+  childPid: number | undefined,
+  slot: Uint32Array,
+): PreloadTiming | undefined {
   if (!transferSample(path, slot, false)) return undefined;
 
   const [pid, configMs, setupMs, readyToExitMs, captureMs, state] = slot;
@@ -292,14 +501,21 @@ export function bindProjectWorkerTiming(
     observePreload(captureDirectory) {
       try {
         const path = clockPath(captureDirectory, invocationId);
+        const slot = new Uint32Array(
+          effectsBuilds.some((name) => name === observation.call) ? extendedWords : headerWords,
+        );
 
-        writeFileSync(path, new Uint32Array(6), { flag: "wx", mode: 0o600 });
+        writeFileSync(path, slot, { flag: "wx", mode: 0o600 });
 
         return () => {
           try {
-            const sample = readChildSample(path, observation.childPid);
+            const sample = readChildSample(path, observation.childPid, slot);
 
-            if (sample) report(observation, sample);
+            if (!sample) return;
+
+            report(observation, sample);
+
+            for (const group of readWorkerEntries(slot)) report(observation, group);
           } catch {
             // Retirement may run long after the original operation failed or timed out.
           }

@@ -3316,21 +3316,24 @@ export function writeCoverageFragment(
   return publishCoverageFragment(options, options.artifact);
 }
 
-export function createAndWriteWorkerCoverageSeed(
-  options: CoverageFragmentLocation & {
-    readonly repoPath: string;
-    readonly runId: string;
-    readonly ownerId: string;
-    readonly sourcePopulation: CoveragePopulation;
-    readonly coverage: Record<string, CoverageFile>;
-  },
+interface WorkerCoverageFragmentOptions extends CoverageFragmentLocation {
+  readonly repoPath: string;
+  readonly runId: string;
+  readonly ownerId: string;
+  readonly sourcePopulation: CoveragePopulation;
+  readonly coverage: Record<string, CoverageFile>;
+}
+
+function createAndWriteWorkerCoverage(
+  options: WorkerCoverageFragmentOptions,
+  kind: "seed" | "hits",
 ): string {
   const { directory, contextId, pid, threadId } = options;
   const { repoPath, runId, ownerId, sourcePopulation, coverage } = options;
   const location = { directory, contextId, pid, threadId };
   const artifact = createCoverageArtifact({
     repoPath,
-    kind: "seed",
+    kind,
     runId,
     ownerId,
     populationFingerprint: sourcePopulation.fingerprint,
@@ -3338,10 +3341,18 @@ export function createAndWriteWorkerCoverageSeed(
     coverage,
   });
 
-  // The just-created seed passed the live record and population checks in this call.
+  // The just-created fragment passed the live record and population checks in this call.
   validateFragmentIdentity(location);
 
   return publishCoverageFragment(location, artifact);
+}
+
+export function createAndWriteWorkerCoverageSeed(options: WorkerCoverageFragmentOptions): string {
+  return createAndWriteWorkerCoverage(options, "seed");
+}
+
+export function createAndWriteWorkerCoverageHits(options: WorkerCoverageFragmentOptions): string {
+  return createAndWriteWorkerCoverage(options, "hits");
 }
 
 function freezeWorkerTemplate(value: unknown): void {
