@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
@@ -9,10 +9,17 @@ import type { Component, Rendered } from "hesperia";
 import type { RouteTable } from "hesperia/routing";
 import { ProjectError } from "@hesperia/tooling/project-service";
 import { compile } from "../../packages/compiler/src/index.ts";
-import { buildInProjectProcess } from "../../packages/tooling/dist/project-worker-client.js";
 import { mount } from "hesperia/runtime";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "../tooling/fixture-dependencies.ts";
 import { installHistoryCloneAdapter } from "../routing/history-platform.ts";
+
+type WorkerClient = typeof import("../../packages/tooling/dist/project-worker-client.js");
+
+const workerClientURL = new URL(
+  "./project-worker-client.js",
+  import.meta.resolve("@hesperia/tooling/project-service"),
+);
+const { buildInProjectProcess }: WorkerClient = await import(workerClientURL.href);
 
 const fixtureDirectory = resolve(import.meta.dir, "../../.hesperia");
 
@@ -498,6 +505,166 @@ export function App() {
   }
 });
 
+type EmittedEdenProbe = Pick<
+  typeof import("hesperia/runtime"),
+  "bindImported" | "defineComponent" | "mount"
+> & {
+  readonly createEdenProbeApi: () => object;
+};
+
+type NullableEdenApi = {
+  readonly nullable: { readonly get: () => { readonly ready: Promise<null> } };
+};
+
+function edenMemberReads(action: () => void): string[] {
+  const descriptors = spyOn(Object, "getOwnPropertyDescriptor");
+  let calls: typeof descriptors.mock.calls;
+
+  try {
+    action();
+    calls = [...descriptors.mock.calls];
+  } finally {
+    descriptors.mockRestore();
+  }
+
+  return calls.flatMap(([source, key]) =>
+    typeof key === "string" &&
+    /^route[0-9]+$/.test(key) &&
+    typeof Object.getOwnPropertyDescriptor(source, key)?.value === "function"
+      ? [key]
+      : [],
+  );
+}
+
+function edenRouteNames(count: number): string[] {
+  return Array.from({ length: count }, (_, index) => "route" + index).sort();
+}
+
+async function verifyEmittedEdenProjection(
+  window: Window,
+  emitted: EmittedEdenProbe,
+  cleanupErrors: unknown[],
+): Promise<void> {
+  const body = window.document.body;
+
+  if (!body?.isConnected) throw new Error("The emitted Eden probe requires a live document body");
+
+  let selectedMarker!: object;
+  const captured = edenMemberReads(() => {
+    selectedMarker = emitted.createEdenProbeApi();
+  });
+  const read = Reflect.get;
+  let hidden = 0;
+  const omitCapability = spyOn(Reflect, "get").mockImplementation(
+    new Proxy(read, {
+      apply(get, receiver, args) {
+        const original: unknown = Reflect.apply(get, receiver, args);
+
+        if (
+          args[1] !== "markOwnedProviderProjectionV2" ||
+          read(args[0], "bindImported") !== emitted.bindImported
+        )
+          return original;
+
+        expect(typeof original).toBe("function");
+        hidden++;
+
+        return undefined;
+      },
+    }),
+  );
+  let eagerMarker: object;
+
+  try {
+    // Hide just the optional export at the real emitted client's discovery point.
+    eagerMarker = emitted.createEdenProbeApi();
+  } finally {
+    omitCapability.mockRestore();
+  }
+
+  expect(hidden).toBe(1);
+
+  const owners: ReturnType<EmittedEdenProbe["mount"]>[] = [];
+  const targets: Element[] = [];
+
+  async function bindBoth() {
+    let selected!: NullableEdenApi;
+    let eager!: NullableEdenApi;
+    let selectedReads!: string[];
+    let eagerReads!: string[];
+    const component = emitted.defineComponent<Record<string, never>>((owner) => {
+      selectedReads = edenMemberReads(() => {
+        selected = emitted.bindImported(owner, selectedMarker) as NullableEdenApi;
+      });
+      eagerReads = edenMemberReads(() => {
+        eager = emitted.bindImported(owner, eagerMarker) as NullableEdenApi;
+      });
+
+      return "ready";
+    });
+    const target = window.document.createElement("section");
+
+    body.append(target);
+    targets.push(target as unknown as Element);
+
+    const mounted = emitted.mount(target as unknown as Element, component, {});
+
+    owners.push(mounted);
+    await mounted.settled();
+
+    return { selected, eager, selectedReads, eagerReads };
+  }
+
+  try {
+    const first = await bindBoth();
+    const second = await bindBoth();
+    const expected = edenRouteNames(captured.length);
+
+    expect(expected.length).toBeGreaterThanOrEqual(16);
+    expect(captured.toSorted()).toStrictEqual(expected);
+    expect(first.selectedReads).toEqual([]);
+    expect(first.eagerReads.toSorted()).toStrictEqual(expected);
+    expect(second.selectedReads).toEqual([]);
+    expect(second.eagerReads.toSorted()).toStrictEqual(expected);
+    expect(first.selected).not.toBe(second.selected);
+    expect(first.eager).not.toBe(second.eager);
+
+    let readSelected!: NullableEdenApi["nullable"]["get"];
+    let readEager!: NullableEdenApi["nullable"]["get"];
+
+    const visited = edenMemberReads(() => {
+      readSelected = second.selected.nullable.get;
+    });
+
+    expect(visited).toHaveLength(1);
+    expect(visited.every((name) => expected.includes(name))).toBe(true);
+    expect(
+      edenMemberReads(() => {
+        readEager = second.eager.nullable.get;
+      }),
+    ).toEqual([]);
+
+    expect(await readSelected().ready).toBeNull();
+    expect(await readEager().ready).toBeNull();
+  } finally {
+    for (const owner of owners.reverse()) {
+      try {
+        await owner.dispose();
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+    }
+
+    for (const target of targets) {
+      try {
+        target.remove();
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+    }
+  }
+}
+
 test("a compiled Elysia client adapts real Treaty HTTP routes through owner-bound queries and mutations", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-elysia-http-adapter-"));
 
@@ -679,6 +846,10 @@ const client = treaty<App, { readonly "x-global-head": string }>(runtime.__hespe
 });
 export const api = withAeolia(client);
 
+export function createEdenProbeApi() {
+  return withAeolia(client);
+}
+
 type IsAssignable<From, To> = [From] extends [To] ? true : false;
 type Equal<Left, Right> = IsAssignable<Left, Right> extends true
   ? IsAssignable<Right, Left>
@@ -807,7 +978,14 @@ void assertNativeEffectHelperTypes;
 `,
     );
 
-    await writeFile(shellFilename, await readFile(join(importedApiFixtures, "app.tsx"), "utf8"));
+    const shell = await readFile(join(importedApiFixtures, "app.tsx"), "utf8");
+
+    await writeFile(
+      shellFilename,
+      shell +
+        '\nexport { createEdenProbeApi } from "./src/client";\n' +
+        'export { bindImported, defineComponent } from "hesperia/runtime";\n',
+    );
 
     await mkdir(join(root, "src/routes"), { recursive: true });
 
@@ -976,8 +1154,7 @@ void assertNativeEffectHelperTypes;
       readonly default: Component<{ children: Rendered }>;
       readonly Probe: Component<Record<string, never>>;
       readonly bootstrapApplication: typeof import("hesperia/runtime").bootstrapApplication;
-      readonly mount: typeof mount;
-    };
+    } & EmittedEdenProbe;
 
     expect(typeof emittedShell.mount).toBe("function");
 
@@ -1652,6 +1829,8 @@ void assertNativeEffectHelperTypes;
     expect(laterReads).toBe(0);
     expect(countGuardedFetches()).toBe(0);
     expect(countGuardedRequests()).toBe(0);
+
+    await verifyEmittedEdenProjection(browserWindow, emittedShell, cleanupErrors);
 
     const pendingRequest = serverModule!.waitForRequest("pending");
 
@@ -2730,6 +2909,166 @@ test("Eden lookups stay local to each API across 65 route shapes and owner dispo
     await neighbor.revalidate();
 
     expect(requests).toStrictEqual(["first:north", "first:south", "second:south", "second:south"]);
+  } finally {
+    firstOwner.dispose();
+    secondOwner.dispose();
+    window.close();
+  }
+});
+
+test("Eden selects one factory per Owner and projects each capture independently", async () => {
+  const { bindImported, defineComponent } = await import("hesperia/runtime");
+  const { markOwnedProviderProjectionV2 } = await import("hesperia/internal/compiler-runtime");
+  const { createElysiaHttpApi, createElysiaProviderHttpApi } =
+    await import("../../packages/elysia/src/http-adapter.ts");
+  const window = new Window({ url: "https://example.test/" });
+  const requests: string[] = [];
+  const entry = ({ id }: { id: string }) => ({
+    "~path": "/entry/" + id,
+    get: async () => {
+      requests.push("read:" + id);
+
+      return { data: id, error: null };
+    },
+    post: async (body: string) => {
+      const data = id + ":" + body;
+
+      requests.push(data);
+
+      return { data, error: null };
+    },
+  });
+  const groups = Array.from({ length: 15 }, (_, i) => "g" + i);
+  const siblings: Record<string, typeof entry> = Object.fromEntries(
+    groups.map((group) => [group, entry]),
+  );
+  const client = { ...siblings, entry };
+  const facts = [
+    { method: "GET", path: "/entry/:id" },
+    { method: "POST", path: "/entry/:id" },
+    ...groups.map((group) => ({ method: "GET", path: "/" + group + "/:id" })),
+  ];
+
+  const small = createElysiaProviderHttpApi(
+    client,
+    facts.slice(0, 15),
+    [],
+    markOwnedProviderProjectionV2,
+  );
+  let exact!: typeof small;
+  let larger!: typeof small;
+  const exactConstruction = edenMemberReads(() => {
+    exact = createElysiaProviderHttpApi(
+      client,
+      facts.slice(0, 16),
+      [],
+      markOwnedProviderProjectionV2,
+    );
+  });
+  const largerConstruction = edenMemberReads(() => {
+    larger = createElysiaProviderHttpApi(client, facts, [], markOwnedProviderProjectionV2);
+  });
+
+  expect(exactConstruction.toSorted()).toStrictEqual(edenRouteNames(16));
+  expect(largerConstruction.toSorted()).toStrictEqual(edenRouteNames(17));
+  const supplied = Reflect.apply(createElysiaHttpApi, undefined, [client, facts, [], {}]);
+  let first!: typeof exact;
+  let second!: typeof exact;
+  let dense!: typeof larger;
+  const left = defineComponent<Record<string, never>>((owner) => {
+    expect(edenMemberReads(() => bindImported(owner, small)).toSorted()).toStrictEqual(
+      edenRouteNames(15),
+    );
+    expect(edenMemberReads(() => bindImported(owner, supplied)).toSorted()).toStrictEqual(
+      edenRouteNames(17),
+    );
+    const exactCold = edenMemberReads(() => {
+      first = bindImported(owner, exact) as typeof exact;
+    });
+    const largerCold = edenMemberReads(() => {
+      dense = bindImported(owner, larger) as typeof larger;
+    });
+
+    expect(exactCold).toEqual([]);
+    expect(largerCold).toEqual([]);
+    expect(edenMemberReads(() => expect(bindImported(owner, exact)).toBe(first))).toStrictEqual([]);
+
+    return "ready";
+  });
+  const right = defineComponent<Record<string, never>>((owner) => {
+    expect(
+      edenMemberReads(() => {
+        second = bindImported(owner, exact) as typeof exact;
+      }),
+    ).toStrictEqual([]);
+
+    return "ready";
+  });
+  const firstRoot = window.document.createElement("section");
+  const secondRoot = window.document.createElement("section");
+
+  window.document.body.append(firstRoot, secondRoot);
+
+  const firstOwner = mount(firstRoot as unknown as Element, left, {});
+  const secondOwner = mount(secondRoot as unknown as Element, right, {});
+
+  try {
+    await Promise.all([firstOwner.settled(), secondOwner.settled()]);
+
+    const north = first.entry({ id: "north" });
+    const south = first.entry({ id: "south" });
+
+    expect(
+      edenMemberReads(() => {
+        expect(typeof north.get).toBe("function");
+        expect(typeof south.get).toBe("function");
+        expect(typeof south.post).toBe("function");
+        expect(typeof north.post).toBe("function");
+        expect(typeof second.entry({ id: "east" }).get).toBe("function");
+      }),
+    ).toStrictEqual(["route0", "route1", "route0"]);
+
+    const selectAll = () => {
+      for (const group of groups) {
+        const choose = Reflect.get(dense, group) as typeof dense.entry;
+
+        expect(typeof choose({ id: group }).get).toBe("function");
+      }
+
+      expect(typeof dense.entry({ id: "dense" }).get).toBe("function");
+      expect(typeof dense.entry({ id: "dense" }).post).toBe("function");
+    };
+
+    expect(edenMemberReads(selectAll)).toStrictEqual([
+      ...groups.map((_, i) => "route" + (i + 2)),
+      "route0",
+      "route1",
+    ]);
+    expect(edenMemberReads(selectAll)).toStrictEqual([]);
+    expect(requests).toStrictEqual([]);
+
+    const readNorth = north.get;
+    const readSouth = south.get;
+    const writeNorth = north.post;
+    const writeSouth = south.post;
+
+    expect(await readSouth().ready).toBe("south");
+    expect(await readNorth().ready).toBe("north");
+
+    await writeSouth().run({ body: "one" });
+    await writeNorth().run({ body: "two" });
+
+    expect(requests).toStrictEqual(["read:south", "read:north", "south:one", "north:two"]);
+
+    firstOwner.dispose();
+
+    const cold = Reflect.get(first, "g0") as typeof first.entry;
+
+    expect(() => north.get).toThrow("no longer active");
+    expect(() => cold({ id: "cold" }).get).toThrow("no longer active");
+    expect(() => readNorth()).toThrow("no longer active");
+    expect(() => writeSouth()).toThrow("no longer active");
+    expect(await second.entry({ id: "west" }).get().ready).toBe("west");
   } finally {
     firstOwner.dispose();
     secondOwner.dispose();

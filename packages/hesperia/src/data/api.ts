@@ -1,5 +1,19 @@
-import type { Contract, Graph, GraphOptions, OperationDefinition, OperationTree } from "aeolia";
 import {
+  affects,
+  createGraph,
+  createMutation,
+  createQuery,
+  defineContract,
+  type Affected,
+  type Contract,
+  type Graph,
+  type GraphOptions,
+  type OperationDefinition,
+  type OperationTree,
+  type QueryDefinition,
+} from "aeolia";
+import {
+  captureProviderOperations,
   createContractApi,
   createProviderBinding,
   type BindOperation,
@@ -170,6 +184,13 @@ export interface RequestApiScope {
 export type ImportedApi<C extends Contract = Contract> = HesperiaContractApi<C>;
 
 const adaptedApis = new WeakMap<object, AdaptedApiRecord>();
+const providerProjections = new WeakMap<
+  object,
+  {
+    readonly graph: Graph;
+    readonly operations: NonNullable<ReturnType<typeof captureProviderOperations>>;
+  }
+>();
 const projectorFreeImportedPositionedFeedMemberReceipts = new WeakMap<
   object,
   ProjectorFreeImportedPositionedFeedMemberReceipt
@@ -689,6 +710,109 @@ export function markImportedApi<C extends Contract, Facade extends object>(
   return value as ImportedApi<C> | Facade;
 }
 
+interface OwnedQueryRecipe<Input> {
+  readonly operation: string;
+  readonly name: string;
+  readonly key: (input: Input) => string;
+  readonly fetch: (input: Input, signal: AbortSignal) => Promise<unknown>;
+}
+
+interface OwnedQueryEffect<Input> {
+  readonly target: string;
+  readonly on: "invalidate" | "revalidate";
+  readonly select: (input: Input) => Input;
+}
+
+interface OwnedMutationRecipe<Input> {
+  readonly operation: string;
+  readonly name: string;
+  readonly run: (input: Input, signal: AbortSignal) => Promise<unknown>;
+  readonly effects: readonly OwnedQueryEffect<Input>[];
+}
+
+/** @internal Construct the graph for a flat HTTP provider without lending its declarations. */
+export function markOwnedProviderProjectionV2<Input, Facade extends object>(
+  namespace: string,
+  reads: readonly OwnedQueryRecipe<Input>[],
+  writes: readonly OwnedMutationRecipe<Input>[],
+  project: (bound: object, bind: BindOperation) => Facade,
+): Facade {
+  if (
+    typeof namespace !== "string" ||
+    !Array.isArray(reads) ||
+    !Array.isArray(writes) ||
+    typeof project !== "function"
+  )
+    throw new TypeError("Expected owned provider recipes");
+
+  const operations: Record<string, OperationDefinition> = Object.create(null);
+  const queries = new Map<string, QueryDefinition<Input, unknown, string>>();
+
+  const insert = (operation: string, definition: OperationDefinition): void => {
+    if (typeof operation !== "string" || !operation || Object.hasOwn(operations, operation))
+      throw new TypeError("Expected a unique provider operation");
+
+    operations[operation] = definition;
+  };
+
+  for (const { operation, name, key, fetch } of reads) {
+    if (typeof key !== "function" || typeof fetch !== "function")
+      throw new TypeError("Expected a provider query recipe");
+
+    // Aeolia supplies the definition as the callback receiver. Only forward the
+    // recipe input and the original signal to the adapter.
+    const definition = createQuery<Input, unknown, string>({
+      name,
+      key: (input) => key(input),
+      fetch: (input, { abortSignal }) => fetch(input, abortSignal),
+    });
+
+    insert(operation, definition);
+    queries.set(operation, definition);
+  }
+
+  for (const { operation, name, run, effects } of writes) {
+    if (typeof run !== "function" || !Array.isArray(effects))
+      throw new TypeError("Expected a provider mutation recipe");
+
+    const paired: Affected<Input>[] = [];
+
+    for (const { target, on, select } of effects) {
+      const query = queries.get(target);
+
+      if (!query || typeof select !== "function" || (on !== "invalidate" && on !== "revalidate"))
+        throw new TypeError("Expected an effect targeting an owned provider query");
+
+      paired.push(affects(query, { on, select: (input: Input) => select(input) }));
+    }
+
+    insert(
+      operation,
+      createMutation<Input, unknown>({
+        name,
+        run: (input, { abortSignal }) => run(input, abortSignal),
+        affects: paired,
+      }),
+    );
+  }
+
+  const contract = defineContract({ namespace, operations: Object.freeze(operations) });
+  const graph = createGraph({ contract });
+  const admitted = captureProviderOperations(graph, contract);
+
+  if (!admitted) {
+    graph.dispose();
+
+    throw new TypeError("Expected a complete owned provider operation table");
+  }
+
+  const marker = markImportedApi(graph, contract, project);
+
+  providerProjections.set(marker, { graph, operations: admitted });
+
+  return marker;
+}
+
 function snapshotPolicies(
   operations: OperationTree,
   policies: OperationPolicies | undefined,
@@ -1137,9 +1261,25 @@ function bindValue(
     }
 
     const resolveEnvironment = () => currentDataBindingEnvironment(owner.context);
+    const request = server && requestScope ? physicalRequestApiScopes.get(requestScope) : undefined;
+    const projection =
+      !server && contract === record.contract ? providerProjections.get(value) : undefined;
+    const operations =
+      projection?.graph === graph &&
+      projection.operations.source === Object.getOwnPropertyDescriptor(graph, "api")?.value
+        ? projection.operations
+        : undefined;
+
     const provider =
       record.project && record.policies === undefined
-        ? createProviderBinding(owner, graph, contract, resolveEnvironment)
+        ? createProviderBinding(
+            owner,
+            graph,
+            contract,
+            resolveEnvironment,
+            operations,
+            request?.rootSignal,
+          )
         : undefined;
     const bound =
       provider?.bound ??

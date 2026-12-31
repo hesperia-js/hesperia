@@ -24,7 +24,11 @@ export {
   recordCompatibleEnvironment,
 } from "./components.ts";
 export { createClient } from "../client.ts";
-export { bindImported, createRecordedAeoliaGraph } from "../data/api.ts";
+export {
+  bindImported,
+  createRecordedAeoliaGraph,
+  markOwnedProviderProjectionV2,
+} from "../data/api.ts";
 
 export { registerModuleImport } from "../data/protocol.ts";
 export { bootstrapApplication, bootstrapDevelopmentAuthorityApplication } from "./application.ts";
