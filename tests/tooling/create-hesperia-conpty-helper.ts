@@ -1,8 +1,10 @@
+import { randomUUID } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
-import { readFileSync, watch, writeFileSync } from "node:fs";
-import { isAbsolute, resolve } from "node:path";
+import { readFileSync, watch, writeFileSync, writeSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { inspect } from "node:util";
+import type { CreatorCliSettlement } from "../../scripts/ci/coverage-installed-cli.ts";
 
 interface CreatorCommandResult {
   readonly exitCode: number;
@@ -19,7 +21,9 @@ interface CreatorAdapter {
     readonly preload?: string;
     readonly env: Record<string, string | undefined>;
     readonly stdin?: "inherit";
-  }): Promise<CreatorCommandResult>;
+    readonly wrapperNonce?: string;
+    readonly onCreatorCliSettled?: (settlement: CreatorCliSettlement) => void;
+  }): Promise<CreatorCommandResult & { readonly checkedInvocation?: string }>;
 }
 
 interface CreatorConptyConfig {
@@ -28,12 +32,15 @@ interface CreatorConptyConfig {
   readonly args: readonly string[];
   readonly preload?: string;
   readonly adapterPath?: string;
+  readonly wrapperNonce?: string;
   readonly receiptPath: string;
 }
 
 interface CreatorConptyReceipt {
   readonly wrapperPid: number;
   readonly wrapperSignals: number;
+  readonly checkedInvocation?: string;
+  readonly cliSettlement?: CreatorCliSettlement | "direct-unobserved" | "unavailable";
   readonly result?: CreatorCommandResult;
   readonly failure?: string;
 }
@@ -205,12 +212,16 @@ async function runCreatorDirectly(
 async function runCreatorWrapper(configPath: string): Promise<void> {
   const config = JSON.parse(await readFile(configPath, "utf8")) as CreatorConptyConfig;
   let wrapperSignals = 0;
+  let cliSettlement: CreatorCliSettlement | "direct-unobserved" | "unavailable" = config.adapterPath
+    ? "unavailable"
+    : "direct-unobserved";
   const onInterrupt = () => {
     wrapperSignals += 1;
   };
 
   process.on("SIGINT", onInterrupt);
   let result: CreatorCommandResult | undefined;
+  let checkedInvocation: string | undefined;
   let failure: string | undefined;
 
   const env = { ...process.env };
@@ -230,7 +241,7 @@ async function runCreatorWrapper(configPath: string): Promise<void> {
     if (config.adapterPath) {
       const adapter = (await import(pathToFileURL(config.adapterPath).href)) as CreatorAdapter;
 
-      result = await adapter.runCreatorCli({
+      const checked = await adapter.runCreatorCli({
         cwd: config.cwd,
         execPath: process.execPath,
         entryPath: config.entryPath,
@@ -238,7 +249,14 @@ async function runCreatorWrapper(configPath: string): Promise<void> {
         ...(config.preload === undefined ? {} : { preload: config.preload }),
         env,
         stdin: "inherit",
+        ...(config.wrapperNonce === undefined ? {} : { wrapperNonce: config.wrapperNonce }),
+        onCreatorCliSettled(settlement) {
+          cliSettlement = settlement;
+        },
       });
+
+      checkedInvocation = checked.checkedInvocation;
+      result = { exitCode: checked.exitCode, stdout: checked.stdout, stderr: checked.stderr };
     } else {
       result = await runCreatorDirectly(config, env);
     }
@@ -255,6 +273,8 @@ async function runCreatorWrapper(configPath: string): Promise<void> {
   const receipt: CreatorConptyReceipt = {
     wrapperPid: process.pid,
     wrapperSignals,
+    cliSettlement,
+    ...(checkedInvocation === undefined ? {} : { checkedInvocation }),
     ...(result === undefined ? { failure } : { result }),
   };
 
@@ -266,6 +286,79 @@ async function runCreatorWrapper(configPath: string): Promise<void> {
   } else {
     process.stdout.write("CREATOR_CONPTY_WRAPPER_FINISHED\n");
   }
+}
+
+function recognizedCreatorSettlement(
+  value: unknown,
+): CreatorCliSettlement | "direct-unobserved" | "unavailable" {
+  switch (value) {
+    case "natural-130":
+    case "natural-1":
+    case "natural-other":
+    case "signal-int":
+    case "signal-other":
+    case "rejected":
+    case "direct-unobserved":
+      return value;
+    default:
+      return "unavailable";
+  }
+}
+
+function creatorCancellationOutcome(
+  result: CreatorCommandResult | undefined,
+  destination: string,
+): string {
+  const unknown = "outcome=unknown retirement=unknown";
+
+  if (!result || typeof result.stdout !== "string") return unknown;
+
+  try {
+    const json = JSON.parse(result.stdout) as Record<string, unknown> | null;
+
+    if (
+      json?.schemaVersion !== 1 ||
+      json.projectRoot !== destination ||
+      json.packageName !== "elysia-app" ||
+      (json.retirement !== "complete" && json.retirement !== "incomplete")
+    ) {
+      return unknown;
+    }
+
+    const retirement = " retirement=" + json.retirement;
+
+    if (result.exitCode === 130 && json.status === "cancelled" && !("message" in json)) {
+      return "outcome=cancelled" + retirement;
+    }
+
+    if (result.exitCode !== 1 || json.status !== "failed" || typeof json.message !== "string") {
+      return unknown;
+    }
+
+    const code = /^Dependency installation failed with exit code ([1-9][0-9]{0,9})\.$/u.exec(
+      json.message,
+    )?.[1];
+
+    if (code === "9") return "outcome=install-9" + retirement;
+    if (code === "1") return "outcome=install-1" + retirement;
+
+    return (code === undefined ? "outcome=failed" : "outcome=install-other") + retirement;
+  } catch {
+    return unknown;
+  }
+}
+
+function creatorFallback(readyPath: string, etxRecorded: boolean): string {
+  try {
+    const sample = readFileSync(readyPath + ".fallback", "utf8");
+
+    if (sample === "saw-etx" && etxRecorded) return "saw-etx";
+    if (sample === "fired") return "fired";
+  } catch {
+    // Missing evidence cannot establish that the fallback ran or which event won.
+  }
+
+  return "unknown";
 }
 
 export async function runCreatorWithConpty(input: {
@@ -291,7 +384,10 @@ export async function runCreatorWithConpty(input: {
   if (bunOptions !== undefined) wrapperEnv.HESPERIA_CREATOR_CONPTY_BUN_OPTIONS = bunOptions;
   if (nodeOptions !== undefined) wrapperEnv.HESPERIA_CREATOR_CONPTY_NODE_OPTIONS = nodeOptions;
 
+  const profile = input.env.HESPERIA_COVERAGE_CREATOR_CLI_PROFILE;
+  const wrapperNonce = adapterPath && profile ? randomUUID() : undefined;
   const config: CreatorConptyConfig = {
+    ...(wrapperNonce === undefined ? {} : { wrapperNonce }),
     cwd: input.cwd,
     entryPath: input.entryPath,
     args: input.args,
@@ -303,6 +399,7 @@ export async function runCreatorWithConpty(input: {
   await writeFile(configPath, `${JSON.stringify(config)}\n`, { flag: "wx" });
 
   let etxAttempted = false;
+  let etxRecorded = false;
   let etxWriteBytes: number | undefined;
   let etxWriteError: string | undefined;
   let etxWriteCause: unknown;
@@ -338,6 +435,16 @@ export async function runCreatorWithConpty(input: {
     } catch (error) {
       etxWriteCause = error;
       etxWriteError = errorText(error);
+    }
+
+    // The fallback can only see this file after the one-byte write returned.
+    if (etxWriteBytes === 1) {
+      try {
+        writeFileSync(input.readyPath + ".etx", "one", { flag: "wx" });
+        etxRecorded = true;
+      } catch {
+        // A missing observation establishes no ordering.
+      }
     }
   };
   const watcher = watch(input.cwd, signalCreator);
@@ -493,6 +600,75 @@ export async function runCreatorWithConpty(input: {
     transportFailures.push(new Error("Creator ConPTY wrapper did not observe Ctrl+C."));
   }
 
+  if (
+    process.platform === "win32" &&
+    process.env.GITHUB_ACTIONS === "true" &&
+    process.env.HESPERIA_COVERAGE_CONTEXT === "coverage-runner" &&
+    process.env.HESPERIA_COVERAGE_OWNER_ID === "bun-tests" &&
+    process.env.HESPERIA_COVERAGE_WORKER_CAPTURE === undefined
+  ) {
+    try {
+      const matched = receipt?.wrapperPid === wrapperProcess.pid ? receipt : undefined;
+      const result = matched?.result;
+      const exit = result?.exitCode;
+      const stderr = typeof result?.stderr === "string" ? result.stderr : "";
+      const etx =
+        etxWriteError !== undefined
+          ? "throw"
+          : etxWriteBytes === 1
+            ? "one"
+            : etxWriteBytes === undefined
+              ? "absent"
+              : "short";
+      const signal = matched?.wrapperSignals;
+      const wrapper =
+        wrapperExit.status === "rejected" ? "rejected" : wrapperExit.value === 0 ? "ok" : "other";
+      const terminal =
+        terminalExit.status === "rejected"
+          ? "rejected"
+          : terminalExit.value.code === 0 && terminalExit.value.signal === null
+            ? "ok"
+            : "other";
+      const count =
+        typeof signal !== "number" || !Number.isSafeInteger(signal) || signal < 0
+          ? "unknown"
+          : signal > 9
+            ? "many"
+            : signal;
+      const fields = [
+        "HESPERIA_CREATOR_CANCEL_V2",
+        "readyAttempt=" + Number(etxAttempted),
+        "etx=" + etx,
+        "watchError=" + Number(readyWatchError !== undefined),
+        "deadline=" + Number(readyWatchTimedOut),
+        "receipt=" +
+          (matched ? "match" : receipt === undefined || receipt === null ? "absent" : "foreign"),
+        "signal=" + (signal === undefined ? "missing" : signal > 0 ? "seen" : "none"),
+        "result=" + Number(result !== undefined && result !== null),
+        "failure=" + Number(matched?.failure !== undefined),
+        "cli=" +
+          (exit === undefined ? "absent" : exit === 130 ? "130" : exit === 1 ? "1" : "other"),
+        "cliSettlement=" + recognizedCreatorSettlement(matched?.cliSettlement),
+        "out=" + Number(stderr.includes("HESPERIA_JSON_CANCEL_STDOUT")),
+        "err=" + Number(stderr.includes("HESPERIA_JSON_CANCEL_STDERR")),
+        "wrapper=" + wrapper,
+        "terminal=" + terminal,
+        "closed=" + Number(terminalClosed),
+        "handle=" + Number(terminalHandleClosed),
+        "closeError=" + Number(terminalCloseError !== undefined),
+        "finish=" + Number(terminalOutput.includes("CREATOR_CONPTY_WRAPPER_FINISHED")),
+        "errors=" + transportFailures.length,
+        "signals=" + count,
+        creatorCancellationOutcome(result, resolve(input.cwd, input.args[0] ?? ".")),
+        "fallback=" + creatorFallback(input.readyPath, etxRecorded),
+      ];
+
+      writeSync(2, fields.join(" ") + "\n");
+    } catch {
+      // Diagnostic failure must preserve the original transport outcome.
+    }
+  }
+
   if (transportFailures.length > 0) {
     throw new Error(
       `Creator ConPTY transport did not settle cleanly: ${JSON.stringify(transport)}`,
@@ -503,6 +679,31 @@ export async function runCreatorWithConpty(input: {
   if (receipt?.result === undefined) {
     throw new Error(
       `Creator ConPTY result is missing after transport settlement: ${JSON.stringify(transport)}`,
+    );
+  }
+
+  // Only the spawning test process can confirm the wrapper's completed transport.
+  if (
+    profile &&
+    wrapperNonce &&
+    receipt.checkedInvocation &&
+    receipt.cliSettlement === "natural-130" &&
+    receipt.result.exitCode === 130
+  ) {
+    const acknowledgement = {
+      runId: input.env.HESPERIA_COVERAGE_RUN_ID,
+      invocationId: receipt.checkedInvocation,
+      wrapperNonce,
+      ownerPid: process.pid,
+      wrapperPid: wrapperProcess.pid,
+      settlement: receipt.cliSettlement,
+      exitCode: receipt.result.exitCode,
+    };
+
+    writeFileSync(
+      join(dirname(profile), "creator-parents", "conpty.json"),
+      JSON.stringify(acknowledgement),
+      { flag: "wx" },
     );
   }
 

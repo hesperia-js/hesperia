@@ -358,8 +358,15 @@ interface ObservedProgress {
     | "file-end"
     | "creator-refusal"
     | "routing-phase";
+  readonly creatorCancellation?: string;
   readonly creatorReceiptField?: string;
   readonly creatorCaptureStage?: string;
+  readonly creatorSourceSet?: {
+    invocation: number;
+    command: string;
+    sourceIndex: number;
+    reason: string;
+  };
   readonly routingPhase?: string;
   readonly file: string;
   readonly frames?: readonly string[];
@@ -581,8 +588,414 @@ test("ordinary progress attaches only a recognized stage to the first Creator ca
   ]);
 });
 
+function creatorCancellationFixture() {
+  const creator = "tests/tooling/create-hesperia.test.ts";
+  const title = "cancels an explicit Elysia JSON install after the local postinstall starts";
+  const fields =
+    "readyAttempt=1 etx=one watchError=0 deadline=0 receipt=match signal=seen result=1 failure=0 " +
+    "cli=1 cliSettlement=natural-1 out=1 err=1 wrapper=ok terminal=ok closed=1 handle=1 closeError=0 finish=1 errors=0";
+  const marker = "HESPERIA_CREATOR_CANCEL_V1 " + fields + "\r\n";
+  const start = "::group::" + creator + ":\n" + "(pass) prior\n".repeat(8);
+  const failure = "(fail) " + title + " [8517.83ms]\n";
+
+  return { creator, fields, marker, start, failure };
+}
+
+test("ordinary progress pairs a bounded Creator cancellation observation with its failure", async () => {
+  const { creator, fields, marker, start, failure } = creatorCancellationFixture();
+  const encoder = new TextEncoder();
+  const { observe, observations } = collectOrdinaryProgress([creator]);
+  const bytes = encoder.encode(
+    start + marker + failure + "::endgroup::\n" + start + marker + failure + "::endgroup::\n",
+  );
+
+  expect(await readObservedBytes((stream) => observe(stream, "stderr"), bytes, 1)).toEqual(bytes);
+  expect(observations().filter((row) => row.ordinaryCoverageProgress === "failure")).toEqual(
+    Array.from({ length: 2 }, () => ({
+      ordinaryCoverageProgress: "failure",
+      file: creator,
+      observed: 9,
+      last: failure.trim(),
+      creatorCancellation: fields,
+    })),
+  );
+
+  const details = "signals=0 outcome=install-9 retirement=complete fallback=saw-etx";
+  const extended = marker
+    .replace("HESPERIA_CREATOR_CANCEL_V1", "HESPERIA_CREATOR_CANCEL_V2")
+    .replace("signal=seen", "signal=none")
+    .replace("errors=0", "errors=1 " + details);
+
+  const unclassified = extended.replace(
+    details,
+    "signals=0 outcome=unknown retirement=unknown fallback=unknown",
+  );
+  const refused = unclassified
+    .replace("result=1 failure=0 cli=1 ", "result=0 failure=1 cli=absent ")
+    .replace("out=1 err=1 wrapper=ok terminal=ok", "out=0 err=0 wrapper=other terminal=other")
+    .replace("finish=1 errors=1", "finish=0 errors=5");
+  const timedOut = unclassified
+    .replace("readyAttempt=1 etx=one", "readyAttempt=0 etx=absent")
+    .replace("deadline=0", "deadline=1")
+    .replace("errors=1", "errors=3")
+    .replace("fallback=unknown", "fallback=fired");
+  const noReceipt = timedOut
+    .replace("receipt=match signal=none", "receipt=absent signal=missing")
+    .replace(
+      "result=1 failure=0 cli=1 cliSettlement=natural-1",
+      "result=0 failure=0 cli=absent cliSettlement=unavailable",
+    )
+    .replace("out=1 err=1", "out=0 err=0")
+    .replace("signals=0", "signals=unknown");
+
+  for (const example of [
+    extended,
+    extended.replace("install-9", "install-1").replace("saw-etx", "fired"),
+    extended
+      .replace("signal=none", "signal=seen")
+      .replace("signals=0", "signals=1")
+      .replace("install-9", "install-other")
+      .replace("retirement=complete", "retirement=incomplete"),
+    extended.replace("install-9", "failed").replace("saw-etx", "unknown"),
+    extended
+      .replace("cli=1 cliSettlement=natural-1", "cli=130 cliSettlement=natural-130")
+      .replace("install-9", "cancelled"),
+    unclassified,
+    unclassified.replace("cli=1 cliSettlement=natural-1", "cli=130 cliSettlement=natural-130"),
+    unclassified.replace("cli=1 cliSettlement=natural-1", "cli=other cliSettlement=natural-other"),
+    unclassified.replace("natural-1", "direct-unobserved"),
+    refused,
+    refused.replace("natural-1", "natural-130"),
+    refused.replace("natural-1", "natural-other"),
+    refused.replace("natural-1", "signal-int"),
+    refused.replace("natural-1", "signal-other"),
+    refused.replace("natural-1", "rejected"),
+    refused.replace("natural-1", "unavailable"),
+    refused.replace("natural-1", "direct-unobserved"),
+    timedOut,
+    noReceipt,
+    noReceipt.replace("receipt=absent", "receipt=foreign"),
+    extended.replace("fallback=saw-etx", "fallback=unknown"),
+  ]) {
+    const control = collectOrdinaryProgress([creator]);
+    const input = encoder.encode(start + example + failure);
+
+    expect(
+      await readObservedBytes((stream) => control.observe(stream, "stderr"), input, 1),
+    ).toEqual(input);
+    expect(
+      control.observations().find((row) => row.ordinaryCoverageProgress === "failure")
+        ?.creatorCancellation,
+    ).toBe(example.trim().slice("HESPERIA_CREATOR_CANCEL_V2 ".length));
+  }
+
+  const foreign = marker
+    .replace(
+      "receipt=match signal=seen result=1 failure=0 cli=1 cliSettlement=natural-1 out=1 err=1",
+      "receipt=foreign signal=missing result=0 failure=0 cli=absent cliSettlement=unavailable out=0 err=0",
+    )
+    .replace("errors=0", "errors=2");
+
+  const foreignControl = collectOrdinaryProgress([creator]);
+  const foreignInput = encoder.encode(start + foreign + failure);
+
+  await readObservedBytes((stream) => foreignControl.observe(stream, "stderr"), foreignInput, 17);
+  expect(
+    foreignControl.observations().find((row) => row.ordinaryCoverageProgress === "failure")
+      ?.creatorCancellation,
+  ).toBe(foreign.trim().slice("HESPERIA_CREATOR_CANCEL_V1 ".length));
+
+  for (const [from, to] of [
+    ["signal=missing", "signal=seen"],
+    ["result=0", "result=1"],
+    ["failure=0", "failure=1"],
+    ["cli=absent", "cli=1"],
+    ["cliSettlement=unavailable", "cliSettlement=natural-1"],
+    ["out=0", "out=1"],
+    ["err=0", "err=1"],
+  ] as const) {
+    const control = collectOrdinaryProgress([creator]);
+    const input = encoder.encode(start + foreign.replace(from, to) + failure);
+
+    await readObservedBytes((stream) => control.observe(stream, "stderr"), input, 17);
+    expect(control.observations().some((row) => row.creatorCancellation !== undefined)).toBe(false);
+  }
+
+  for (const body of [
+    start + unclassified.replace("cli=1 ", "cli=130 ") + failure,
+    start + unclassified.replace("natural-1", "natural-130") + failure,
+    start + unclassified.replace("natural-1", "natural-other") + failure,
+    start + unclassified.replace("natural-1", "signal-int") + failure,
+    start + unclassified.replace("natural-1", "signal-other") + failure,
+    start + unclassified.replace("natural-1", "rejected") + failure,
+    start + unclassified.replace("natural-1", "unavailable") + failure,
+    start + unclassified.replace("result=1", "result=0") + failure,
+    start + unclassified.replace("failure=0", "failure=1") + failure,
+    start + refused.replace("failure=1", "failure=0") + failure,
+    start + refused.replace("cli=absent", "cli=1") + failure,
+    start + refused.replace("out=0", "out=1") + failure,
+    start + refused.replace("err=0", "err=1") + failure,
+    start + noReceipt.replace("receipt=absent", "receipt=match") + failure,
+    start + timedOut.replace("fallback=fired", "fallback=saw-etx") + failure,
+    start + extended + extended + failure,
+    start + extended.replace("HESPERIA_CREATOR_CANCEL_V2", "HESPERIA_CREATOR_CANCEL_V1") + failure,
+    start + marker.replace("HESPERIA_CREATOR_CANCEL_V1", "HESPERIA_CREATOR_CANCEL_V2") + failure,
+    start + extended.replace("signals=0", "signals=unknown") + failure,
+    start + extended.replace("signal=none", "signal=seen") + failure,
+    start + extended + marker + failure,
+    start + extended.replace("signals=0", "signals=100") + failure,
+    start + extended.replace("install-9", "install-99") + failure,
+    start + extended.replace("retirement=complete", "retirement=secret") + failure,
+    start + extended.replace("receipt=match", "receipt=foreign") + failure,
+    start + extended.replace("receipt=match", "receipt=absent") + failure,
+    start + extended.replace("failure=0", "failure=1") + failure,
+    start + extended + failure.replace("(fail)", "(pass)"),
+    start + extended + failure.replace("starts", "starts early"),
+    start + extended.replace("signals=0", "signals=1") + failure,
+    start + extended.replace("cliSettlement=natural-1", "cliSettlement=natural-130") + failure,
+    start + extended.replace("cliSettlement=natural-1", "cliSettlement=signal-int") + failure,
+    start + extended.replace("cli=1", "cli=130") + failure,
+    start + extended.replace("readyAttempt=1", "readyAttempt=0") + failure,
+    start + extended.replace("outcome=install-9", "outcome=unknown") + failure,
+    start + extended.replace("fallback=saw-etx", "fallback=before") + failure,
+    start + extended.replace("etx=one", "etx=short") + failure,
+    start + extended.replace("outcome=install-9", "outcome=cancelled") + failure,
+    start + extended.replace("retirement=complete", "retirement=unknown") + failure,
+    start + extended.replace("outcome=install-9", "outcome=secret") + failure,
+    start + extended.replace("result=1", "result=0") + failure,
+    start + extended.replace("errors=1", "errors=1 secret") + failure,
+    start + marker + marker + failure,
+    start + marker + failure.replace("(fail)", "(pass)") + failure,
+    start + marker + failure.replace("(fail)", "(skip)") + failure,
+    start + marker.trim() + " secret\n" + failure,
+    start + marker.replace("cliSettlement=natural-1", "cliSettlement=unknown") + failure,
+    start + marker.replace("receipt=match", "receipt=foreign") + failure,
+    start + marker.replace("receipt=match", "receipt=absent") + failure,
+    start + marker.replace("cliSettlement=natural-1", "cliSettlement=secret") + failure,
+    start + marker + "x".repeat(1025) + "\n" + failure,
+    start + marker + "(fail) unrelated\n" + failure,
+    start + marker + "::endgroup::\n" + start + failure,
+    start + marker + "(pass) prior\n" + failure,
+    start + failure,
+    start + marker + failure.replace("starts", "starts early"),
+    start + marker + failure.replace("(fail)", "(pass)"),
+    start.replace(creator, ordinaryTestPath) + marker + failure,
+  ]) {
+    const control = collectOrdinaryProgress([creator, ordinaryTestPath]);
+    const input = encoder.encode(body);
+
+    expect(
+      await readObservedBytes((stream) => control.observe(stream, "stderr"), input, 17),
+    ).toEqual(input);
+    expect(control.observations().some((row) => row.creatorCancellation !== undefined)).toBe(false);
+  }
+
+  for (const width of [0, 8]) {
+    const stale = collectOrdinaryProgress([creator]);
+    const previous = start.slice(0, -"(pass) prior\n".length);
+
+    const header = "::group::" + "x".repeat(1100) + ":\n";
+    const before = encoder.encode(previous + header.slice(0, width));
+    const rest = encoder.encode(header.slice(width) + "(pass) prior\n" + marker + failure);
+    const stream = new ReadableStream<Uint8Array<ArrayBuffer>>({
+      start(controller) {
+        controller.enqueue(before);
+        controller.enqueue(rest);
+        controller.close();
+      },
+    });
+
+    await new Response(stale.observe(stream, "stderr")).arrayBuffer();
+    expect(stale.observations().some((row) => row.creatorCancellation !== undefined)).toBe(false);
+  }
+
+  const wrongStream = collectOrdinaryProgress([creator]);
+
+  await readObservedBytes((stream) => wrongStream.observe(stream, "stdout"), bytes, 17);
+  expect(wrongStream.observations().some((row) => row.creatorCancellation !== undefined)).toBe(
+    false,
+  );
+
+  const split = collectOrdinaryProgress([creator]);
+
+  await readObservedBytes(
+    (stream) => split.observe(stream, "stderr"),
+    encoder.encode(start + marker),
+    5,
+  );
+  await readObservedBytes(
+    (stream) => split.observe(stream, "stderr"),
+    encoder.encode(start + failure),
+    3,
+  );
+
+  expect(split.observations().some((row) => row.creatorCancellation !== undefined)).toBe(false);
+});
+
+test("ordinary progress projects only bounded Creator source-set diagnostics", async () => {
+  const creator = "tests/tooling/create-hesperia.test.ts";
+  const encoder = new TextEncoder();
+  const error =
+    "error: Creator CLI coverage failed after natural child exit 0: Creator CLI child capture receipt is missing, malformed, or stale";
+  const valid = [
+    ["metadata", 0, "unexpected"],
+    ["refused", 1, "missing"],
+    ["admitted", 2, "duplicate"],
+    ["admitted", 3, "identity"],
+    ["admitted", 4, "missing"],
+  ] as const;
+
+  for (const [command, sourceIndex, reason] of valid) {
+    const { observe, observations } = collectOrdinaryProgress([creator]);
+    const input = encoder.encode(
+      `::group::${creator}:\n${error} (captureErrors) [stage=source-set] [source-set invocation=1 command=${command} sourceIndex=${sourceIndex} reason=${reason}]\n(fail) original failure\n::endgroup::\n`,
+    );
+
+    expect(await readObservedBytes(observe, input, 1)).toEqual(input);
+    expect(
+      observations().filter((row) => row.ordinaryCoverageProgress === "creator-refusal"),
+    ).toEqual([
+      {
+        ordinaryCoverageProgress: "creator-refusal",
+        file: creator,
+        observed: 0,
+        creatorReceiptField: "captureErrors",
+        creatorCaptureStage: "source-set",
+        creatorSourceSet: { invocation: 1, command, sourceIndex, reason },
+      },
+    ]);
+    expect(observations().filter((row) => row.ordinaryCoverageProgress === "failure")).toHaveLength(
+      1,
+    );
+  }
+
+  const invalid = [
+    "[source-set invocation=0 command=admitted sourceIndex=1 reason=missing]",
+    "[source-set invocation=20 command=admitted sourceIndex=1 reason=missing]",
+    "[source-set invocation=1 command=admitted sourceIndex=5 reason=missing]",
+    "[source-set invocation=1 command=other sourceIndex=1 reason=missing]",
+    "[source-set invocation=1 command=admitted sourceIndex=1 reason=other]",
+    "[source-set invocation=1 command=admitted sourceIndex=1 reason=missing] extra",
+    "[source-set invocation=1 command=admitted sourceIndex=1 reason=missing] [source-set invocation=1 command=admitted sourceIndex=1 reason=missing]",
+  ];
+
+  for (const suffix of invalid) {
+    const { observe, observations } = collectOrdinaryProgress([creator]);
+    const input = encoder.encode(
+      `::group::${creator}:\n${error} (captureErrors) [stage=source-set] ${suffix}\n` +
+        `${error} (captureErrors) [stage=source-set]\n::endgroup::\n`,
+    );
+
+    expect(await readObservedBytes(observe, input, 17)).toEqual(input);
+    expect(
+      observations().filter((row) => row.ordinaryCoverageProgress === "creator-refusal"),
+    ).toEqual([
+      {
+        ordinaryCoverageProgress: "creator-refusal",
+        file: creator,
+        observed: 0,
+        creatorReceiptField: "captureErrors",
+        creatorCaptureStage: "source-set",
+      },
+    ]);
+  }
+
+  const { observe, observations } = collectOrdinaryProgress([ordinaryTestPath, creator]);
+  const suffix = "[source-set invocation=1 command=admitted sourceIndex=2 reason=missing]";
+  const first = encoder.encode(
+    `::group::${ordinaryTestPath}:\n${error} (captureErrors) [stage=source-set] ${suffix}\n::endgroup::\n` +
+      `::group::${creator}:\n${error} (cwd) [stage=source-set] ${suffix}\n` +
+      `${error} (captureErrors) [stage=source-hits] ${suffix}\n` +
+      `${error} (captureErrors) [stage=source-set]\n::endgroup::\n`,
+  );
+  const second = encoder.encode(
+    `##[group]${creator}:\n${error} (captureErrors) [stage=source-set] ${suffix}\n##[endgroup]\n`,
+  );
+
+  expect(await readObservedBytes(observe, first, 1)).toEqual(first);
+  expect(await readObservedBytes(observe, second, 17)).toEqual(second);
+  expect(
+    observations().filter((row) => row.ordinaryCoverageProgress === "creator-refusal"),
+  ).toEqual([
+    {
+      ordinaryCoverageProgress: "creator-refusal",
+      file: creator,
+      observed: 0,
+      creatorReceiptField: "captureErrors",
+      creatorCaptureStage: "source-set",
+    },
+  ]);
+});
+
 const routingFlowsTestPath = "tests/tooling/routing-public-flows.test.ts";
 const routingFlowsMarker = "HESPERIA_ROUTING_PUBLIC_FLOWS_V1 ";
+
+test("a routing milestone can exhaust the shared budget before a Creator failure", async () => {
+  const { creator, fields, start, marker, failure } = creatorCancellationFixture();
+  const encoder = new TextEncoder();
+  const close = "::endgroup::\n";
+  const setup = routingFlowsMarker + "setup-start\n";
+  const build = routingFlowsMarker + "build-start\n";
+
+  for (const atCap of [false, true]) {
+    const rows: Record<string, unknown>[] = [];
+    const observe = ordinaryCoverageProgress(
+      [ordinaryTestPath, routingFlowsTestPath, creator],
+      (bytes) => {
+        rows.push(JSON.parse(Buffer.from(bytes).toString("utf8")));
+
+        return bytes.length;
+      },
+    );
+    const stdout = new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>();
+    const stderr = new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>();
+    const stdoutWriter = stdout.writable.getWriter();
+    const stderrWriter = stderr.writable.getWriter();
+    const receivedStdout = new Response(observe(stdout.readable, "stdout")).arrayBuffer();
+    const receivedStderr = new Response(observe(stderr.readable, "stderr")).arrayBuffer();
+    const group = `::group::${ordinaryTestPath}:\n${close}`;
+    const routing = `::group::${routingFlowsTestPath}:\n${setup}`;
+    const stdoutStart = group.repeat(atCap ? 127 : 126) + routing;
+    const stderrStart = group.repeat(127) + start + marker;
+    const stderrEnd = failure + close;
+
+    try {
+      await stdoutWriter.write(encoder.encode(stdoutStart));
+      await stderrWriter.write(encoder.encode(stderrStart));
+      expect(rows).toHaveLength(atCap ? 511 : 509);
+      await stdoutWriter.write(encoder.encode(build));
+      expect(rows).toHaveLength(atCap ? 512 : 510);
+      expect(rows.at(-1)).toMatchObject({
+        ordinaryCoverageProgress: "routing-phase",
+        file: routingFlowsTestPath,
+        routingPhase: "build-start",
+      });
+      await stderrWriter.write(encoder.encode(stderrEnd));
+      await stdoutWriter.write(encoder.encode(close));
+    } finally {
+      await Promise.all([stdoutWriter.close(), stderrWriter.close()]);
+    }
+
+    expect(new Uint8Array(await receivedStdout)).toEqual(
+      encoder.encode(stdoutStart + build + close),
+    );
+    expect(new Uint8Array(await receivedStderr)).toEqual(encoder.encode(stderrStart + stderrEnd));
+    expect(rows).toHaveLength(512);
+    expect(rows.filter((row) => row.ordinaryCoverageProgress === "failure")).toEqual(
+      atCap
+        ? []
+        : [
+            {
+              ordinaryCoverageProgress: "failure",
+              file: creator,
+              observed: 9,
+              last: failure.trim(),
+              creatorCancellation: fields,
+            },
+          ],
+    );
+  }
+});
 
 test("ordinary progress streams only ordered routing milestones from the selected file", async () => {
   const { observe, observations } = collectOrdinaryProgress([

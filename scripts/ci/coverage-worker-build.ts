@@ -1,7 +1,9 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   realpathSync,
   readFileSync,
@@ -39,6 +41,17 @@ const browserProfilePackages = [...defaultCoveragePackages, "hesperia"] as const
 export interface WorkerCoverageOutput {
   readonly originalPath: string;
   readonly compiledPath: string;
+}
+
+export interface CreatorCoverageOutput extends WorkerCoverageOutput {
+  readonly originalRealPath: string;
+  readonly originalSha256: string;
+  readonly originalMapRealPath: string;
+  readonly originalMapSha256: string;
+  readonly compiledRealPath: string;
+  readonly compiledSha256: string;
+  readonly compiledMapRealPath: string;
+  readonly compiledMapSha256: string;
 }
 
 export interface WorkerCoverageSourceOutput {
@@ -129,9 +142,15 @@ const toolingCommonJavaScript = new Set([
   "cli-arguments.js",
 ]);
 
-function readPairedRuntimeMap(javaScriptPath: string, code: string): EncodedSourceMap {
+function readPairedRuntimeMap(
+  javaScriptPath: string,
+  code: string,
+  mapBytes?: Uint8Array,
+): EncodedSourceMap {
   const mapPath = `${javaScriptPath}.map`;
-  const map = JSON.parse(readFileSync(mapPath, "utf8")) as EncodedSourceMap;
+  const map = JSON.parse(
+    mapBytes === undefined ? readFileSync(mapPath, "utf8") : Buffer.from(mapBytes).toString("utf8"),
+  ) as EncodedSourceMap;
 
   if (
     !code.trimEnd().endsWith(`\n//# sourceMappingURL=${basename(mapPath)}`) ||
@@ -1500,6 +1519,390 @@ export async function buildCoverageWorkerGraph(options: {
     sourcePopulation: seeded.population,
     ...(preparedCoverageSources === undefined ? {} : { preparedCoverageSources }),
   };
+}
+
+export function assertCreatorExecutableBytes(path: string, expected: Uint8Array): Buffer {
+  if (!lstatSync(path).isFile() || canonicalPath(realpathSync(path)) !== canonicalPath(path)) {
+    throw new Error("Creator executable is not a physical file: " + path);
+  }
+
+  const actual = readFileSync(path);
+
+  if (!actual.equals(Buffer.from(expected))) {
+    throw new Error("Creator executable differs from its expected bytes: " + path);
+  }
+
+  return actual;
+}
+
+function creatorExecutableSha256(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+/** Build the Creator's authored counters for both actual runtime profiles. */
+export async function buildCreatorCoverageGraph(options: {
+  readonly repoPath: string;
+  readonly directory: string;
+}): Promise<{
+  readonly outputs: readonly CreatorCoverageOutput[];
+  readonly preparedSources: readonly PreparedCoverageSource[];
+}> {
+  const repoPath = resolve(options.repoPath);
+  const directory = resolve(options.directory);
+  const relativeDirectory = relative(repoPath, directory);
+
+  if (
+    !relativeDirectory ||
+    relativeDirectory === ".." ||
+    relativeDirectory.startsWith(`..${sep}`) ||
+    isAbsolute(relativeDirectory)
+  ) {
+    throw new Error("Creator coverage build directory must be inside the repository");
+  }
+
+  if (canonicalPath(realpathSync(repoPath)) !== canonicalPath(repoPath)) {
+    throw new Error("Creator coverage repository must be physical");
+  }
+
+  let ancestor = directory;
+
+  while (canonicalPath(ancestor) !== canonicalPath(repoPath)) {
+    try {
+      const entry = lstatSync(ancestor);
+
+      if (
+        entry.isSymbolicLink() ||
+        canonicalPath(realpathSync(ancestor)) !== canonicalPath(ancestor)
+      ) {
+        throw new Error("Creator coverage directory contains a redirect: " + ancestor);
+      }
+    } catch (error) {
+      if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") throw error;
+    }
+
+    const parent = dirname(ancestor);
+
+    if (parent === ancestor) throw new Error("Creator coverage directory escaped its repository");
+    ancestor = parent;
+  }
+
+  const packageRoot = join(repoPath, "packages", "create-hesperia");
+  const sourceRoot = join(packageRoot, "src");
+  const stockRoot = join(packageRoot, "dist");
+  const sources = [
+    "packages/create-hesperia/src/creator.ts",
+    "packages/create-hesperia/src/templates/elysia.ts",
+    "packages/create-hesperia/src/templates/frontend.ts",
+  ];
+  const seeded = await seedCoverageSources(sources, repoPath, new Set(sources));
+  const prepared = new Map(seeded.prepared.map((item) => [canonicalPath(item.path), item]));
+  const buildRoot = join(directory, "creator-cli-graph");
+  const cookedRoot = join(buildRoot, "src");
+  const emittedRoot = join(buildRoot, "emit");
+  const projectedRoot = join(buildRoot, "dist");
+  const baselineRoot = join(buildRoot, "baseline-src");
+  const baselineEmit = join(buildRoot, "baseline-emit");
+
+  mkdirSync(directory, { recursive: true });
+
+  if (canonicalPath(realpathSync(directory)) !== canonicalPath(directory)) {
+    throw new Error("Creator coverage directory changed physical identity");
+  }
+
+  mkdirSync(buildRoot);
+
+  if (canonicalPath(realpathSync(buildRoot)) !== canonicalPath(buildRoot)) {
+    throw new Error("Creator coverage build root changed physical identity");
+  }
+
+  // Resolve the package's private type routes against the same published declarations.
+  const manifest = readFileSync(join(packageRoot, "package.json"));
+
+  writeFileSync(join(buildRoot, "package.json"), manifest, { flag: "wx" });
+  linkPackageDependencies(packageRoot, join(buildRoot, "node_modules"));
+  const declarationPins = new Map<string, Buffer>();
+
+  for (const declaration of filesBelow(stockRoot, ".d.ts", true)) {
+    const target = join(projectedRoot, relative(stockRoot, declaration));
+    const bytes = readFileSync(declaration);
+
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, bytes, { flag: "wx" });
+    declarationPins.set(declaration, bytes);
+  }
+
+  const sourcePins = new Map<string, Buffer>();
+
+  for (const source of [
+    ...filesBelow(sourceRoot, ".ts", true),
+    ...filesBelow(sourceRoot, ".tsx", true),
+  ]) {
+    const relativeSource = relative(sourceRoot, source);
+    const target = join(cookedRoot, relativeSource);
+    const baseline = join(baselineRoot, relativeSource);
+    const item = prepared.get(canonicalPath(source));
+    const original = readFileSync(source);
+
+    sourcePins.set(source, original);
+    mkdirSync(dirname(target), { recursive: true });
+    mkdirSync(dirname(baseline), { recursive: true });
+    writeFileSync(target, item?.instrumentedCode ?? original, { flag: "wx" });
+    writeFileSync(baseline, original, { flag: "wx" });
+  }
+
+  const configPath = join(buildRoot, "tsconfig.json");
+
+  writeFileSync(
+    configPath,
+    JSON.stringify({
+      extends: join(packageRoot, "tsconfig.build.json"),
+      compilerOptions: {
+        noEmit: false,
+        noEmitOnError: true,
+        strict: true,
+        noCheck: false,
+        declaration: true,
+        declarationMap: false,
+        sourceMap: true,
+        inlineSources: true,
+        rootDir: cookedRoot,
+        outDir: emittedRoot,
+      },
+      files: sources.map((source) =>
+        join(cookedRoot, relative(sourceRoot, resolve(repoPath, source))),
+      ),
+      include: [],
+      exclude: [],
+    }),
+    { flag: "wx" },
+  );
+
+  const baselineConfig = join(buildRoot, "baseline-tsconfig.json");
+
+  writeFileSync(
+    baselineConfig,
+    JSON.stringify({
+      extends: configPath,
+      compilerOptions: { rootDir: baselineRoot, outDir: baselineEmit },
+      files: sources.map((source) =>
+        join(baselineRoot, relative(sourceRoot, resolve(repoPath, source))),
+      ),
+      include: [],
+      exclude: [],
+    }),
+    { flag: "wx" },
+  );
+
+  const baselineCompiler = spawnSync(
+    process.execPath,
+    ["x", "tsc", "-p", baselineConfig, "--pretty", "false"],
+    {
+      cwd: repoPath,
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
+      env: coverageCompilerEnvironment(),
+    },
+  );
+
+  if (baselineCompiler.error) throw baselineCompiler.error;
+
+  if (baselineCompiler.status !== 0) {
+    throw new Error(
+      "Creator baseline emit failed: " + baselineCompiler.stdout + "\n" + baselineCompiler.stderr,
+    );
+  }
+
+  const compiler = spawnSync(
+    process.execPath,
+    ["x", "tsc", "-p", configPath, "--pretty", "false"],
+    {
+      cwd: repoPath,
+      encoding: "utf8",
+      maxBuffer: 16 * 1024 * 1024,
+      env: coverageCompilerEnvironment(),
+    },
+  );
+
+  if (compiler.error) throw compiler.error;
+
+  if (compiler.status !== 0) {
+    throw new Error(
+      `Creator coverage emit failed (${compiler.status}): ${compiler.stdout}\n${compiler.stderr}`,
+    );
+  }
+
+  if (
+    !readFileSync(join(packageRoot, "package.json")).equals(manifest) ||
+    !readFileSync(join(buildRoot, "package.json")).equals(manifest)
+  ) {
+    throw new Error("Creator coverage changed its package manifest during compilation");
+  }
+
+  for (const [source, bytes] of sourcePins) {
+    if (
+      !readFileSync(source).equals(bytes) ||
+      !readFileSync(join(baselineRoot, relative(sourceRoot, source))).equals(bytes)
+    ) {
+      throw new Error("Creator coverage changed its baseline source: " + source);
+    }
+  }
+
+  for (const [declaration, bytes] of declarationPins) {
+    const staged = join(projectedRoot, relative(stockRoot, declaration));
+
+    if (!readFileSync(declaration).equals(bytes) || !readFileSync(staged).equals(bytes)) {
+      throw new Error(`Creator coverage changed its private declaration input: ${declaration}`);
+    }
+  }
+
+  const outputs: CreatorCoverageOutput[] = [];
+
+  for (const source of sources) {
+    const item = prepared.get(canonicalPath(resolve(repoPath, source)));
+    const cookedMap = seeded.cookedSourceMaps?.get(source);
+
+    if (!item?.bootstrapHash || !cookedMap) {
+      throw new Error(`Creator coverage omitted the prepared source map: ${source}`);
+    }
+
+    const relativeSource = relative(sourceRoot, item.path);
+    const relativeOutput = relativeSource.replace(/\.ts$/u, ".js");
+    const emitted = join(emittedRoot, relativeOutput);
+    const declarationOutput = relativeOutput.replace(/\.js$/u, ".d.ts");
+    const emittedDeclaration = readFileSync(join(emittedRoot, declarationOutput), "utf8");
+    const stockDeclaration = readFileSync(join(stockRoot, declarationOutput), "utf8");
+
+    if (
+      declarationShape(declarationOutput, emittedDeclaration) !==
+      declarationShape(declarationOutput, stockDeclaration)
+    ) {
+      throw new Error(`Creator coverage changed the published declaration: ${source}`);
+    }
+
+    const cookedPath = join(cookedRoot, relativeSource);
+    const emittedBytes = readFileSync(emitted);
+    const emittedMap = readPairedRuntimeMap(emitted, emittedBytes.toString("utf8"));
+    const emittedTrace = new TraceMap(emittedMap, pathToFileURL(`${emitted}.map`).href);
+    const authored = item.sourceMap.sourcesContent?.[0];
+    const authoredUrl = pathToFileURL(item.path).href;
+
+    if (
+      typeof authored !== "string" ||
+      authored !== readFileSync(item.path, "utf8") ||
+      canonicalPath(fileURLToPath(emittedTrace.resolvedSources[0]!)) !==
+        canonicalPath(cookedPath) ||
+      emittedTrace.sourcesContent?.[0] !== item.instrumentedCode ||
+      readFileSync(cookedPath, "utf8") !== item.instrumentedCode
+    ) {
+      throw new Error(`Creator coverage emit lost its exact authored input: ${source}`);
+    }
+
+    const sourceMap = composeCoverageRuntimeMap(
+      item,
+      emittedMap,
+      cookedMap,
+      pathToFileURL(cookedPath).href,
+      authoredUrl,
+      authored,
+      emitted,
+    );
+    const projection = projectProfileJavaScript({
+      packageName: "create-hesperia",
+      relativePath: relativeOutput,
+      originalPath: emitted,
+      outputRoot: projectedRoot,
+      normalJavaScriptBytes: emittedBytes,
+      sourceMap: { ...sourceMap, file: basename(emitted) },
+    });
+
+    if (!projection.development) {
+      throw new Error(`Creator coverage omitted its development profile: ${source}`);
+    }
+
+    const baselineEmitted = join(baselineEmit, relativeOutput);
+    const baselineBytes = readFileSync(baselineEmitted);
+    const baselineMap = readPairedRuntimeMap(baselineEmitted, baselineBytes.toString("utf8"));
+    const baselineProjection = projectProfileJavaScript({
+      packageName: "create-hesperia",
+      relativePath: relativeOutput,
+      originalPath: baselineEmitted,
+      outputRoot: join(buildRoot, "baseline-dist"),
+      normalJavaScriptBytes: baselineBytes,
+      sourceMap: baselineMap,
+    });
+
+    if (!baselineProjection.development) {
+      throw new Error("Creator baseline omitted its development profile: " + source);
+    }
+
+    for (const [stockPath, output, baselineOutput] of [
+      [join(stockRoot, relativeOutput), projection.production, baselineProjection.production],
+      [
+        join(stockRoot, "development", relativeOutput),
+        projection.development,
+        baselineProjection.development,
+      ],
+    ] as const) {
+      const stockBytes = assertCreatorExecutableBytes(stockPath, Buffer.from(baselineOutput.code));
+      const stockCode = stockBytes.toString("utf8");
+      const stockMapPath = stockPath + ".map";
+      const stockMapBytes = readFileSync(stockMapPath);
+
+      assertCreatorExecutableBytes(stockMapPath, stockMapBytes);
+      const stockMap = readPairedRuntimeMap(stockPath, stockCode, stockMapBytes);
+      const stockTrace = new TraceMap(stockMap, pathToFileURL(`${stockPath}.map`).href);
+
+      if (
+        canonicalPath(fileURLToPath(stockTrace.resolvedSources[0]!)) !== canonicalPath(item.path) ||
+        stockTrace.sourcesContent?.[0] !== authored ||
+        moduleSpecifierGraph(stockPath, stockCode) !==
+          moduleSpecifierGraph(output.path, output.code)
+      ) {
+        throw new Error(`Creator coverage changed its stock profile or source: ${stockPath}`);
+      }
+
+      mkdirSync(dirname(output.path), { recursive: true });
+      const compiledBytes = Buffer.from(output.code);
+      const compiledMapPath = output.path + ".map";
+      const compiledMapBytes = Buffer.from(JSON.stringify(output.map));
+
+      writeFileSync(output.path, compiledBytes, { flag: "wx" });
+      writeFileSync(compiledMapPath, compiledMapBytes, { flag: "wx" });
+      assertCreatorExecutableBytes(stockMapPath, stockMapBytes);
+      assertCreatorExecutableBytes(output.path, compiledBytes);
+      assertCreatorExecutableBytes(compiledMapPath, compiledMapBytes);
+      outputs.push({
+        originalPath: stockPath,
+        originalRealPath: realpathSync(stockPath),
+        originalSha256: creatorExecutableSha256(stockBytes),
+        originalMapRealPath: realpathSync(stockMapPath),
+        originalMapSha256: creatorExecutableSha256(stockMapBytes),
+        compiledPath: output.path,
+        compiledRealPath: realpathSync(output.path),
+        compiledSha256: creatorExecutableSha256(compiledBytes),
+        compiledMapRealPath: realpathSync(compiledMapPath),
+        compiledMapSha256: creatorExecutableSha256(compiledMapBytes),
+      });
+    }
+  }
+
+  for (const output of outputs) {
+    for (const [path, realPath, sha256] of [
+      [output.originalPath, output.originalRealPath, output.originalSha256],
+      [output.originalPath + ".map", output.originalMapRealPath, output.originalMapSha256],
+      [output.compiledPath, output.compiledRealPath, output.compiledSha256],
+      [output.compiledPath + ".map", output.compiledMapRealPath, output.compiledMapSha256],
+    ] as const) {
+      if (
+        canonicalPath(realpathSync(path)) !== canonicalPath(realPath) ||
+        creatorExecutableSha256(assertCreatorExecutableBytes(path, readFileSync(path))) !== sha256
+      ) {
+        throw new Error("Creator coverage output changed before return: " + path);
+      }
+    }
+  }
+
+  return { outputs, preparedSources: seeded.prepared };
 }
 
 /** Run each project-scoped bundle with the exact dist-to-instrumented map prepared for its owner. */
