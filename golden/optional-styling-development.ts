@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { writeSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -17,15 +18,18 @@ function trace(phase: string, event: "begin" | "complete" | "failed" | "interrup
   traceCount++;
 
   try {
-    console.error(
-      `[hesperia-golden-development-trace] ${JSON.stringify({
-        pid: process.pid,
-        sequence: traceCount,
-        elapsedMs: Math.round(performance.now() - traceOrigin),
-        phase,
-        event,
-      })}`,
-    );
+    const line = `[hesperia-golden-development-trace] ${JSON.stringify({
+      pid: process.pid,
+      sequence: traceCount,
+      elapsedMs: Math.round(performance.now() - traceOrigin),
+      phase,
+      event,
+    })}`;
+
+    // An asynchronous write here could itself give an idle loop more work.
+    if (phase === "before-exit" || phase === "exit-hook" || phase === "cleanup-turn")
+      writeSync(2, line + "\n");
+    else console.error(line);
   } catch {
     // Preserve the original setup or retirement result.
   }
@@ -47,6 +51,12 @@ function onInterrupt(): void {
 
 function onTerminate(): void {
   stop("sigterm");
+}
+
+if (traceEnabled) {
+  process.stdin.once("close", () => trace("stdin-close", "complete"));
+  process.once("beforeExit", () => trace("before-exit", "begin"));
+  process.once("exit", () => trace("exit-hook", "begin"));
 }
 
 process.stdin.once("end", () => stop("owner-eof"));
@@ -125,4 +135,17 @@ try {
   process.off("SIGTERM", onTerminate);
   process.stdin.destroy();
   trace("process-cleanup", "complete");
+}
+
+// Sample once without holding the child open. Only the owner can confirm exit and pipe closure.
+if (traceEnabled) {
+  let sample: ReturnType<typeof setTimeout> | undefined;
+
+  try {
+    sample = setTimeout(() => trace("cleanup-turn", "complete"), 1000);
+    sample.unref();
+  } catch {
+    // Observability must not leave a referenced timer if unref is unavailable.
+    if (sample) clearTimeout(sample);
+  }
 }

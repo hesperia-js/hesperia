@@ -15,5 +15,5 @@ const markerPlugin = {
 
 export default defineConfig({
   target: { version: 1, runtime: "browser", profile: "static" },
-  plugins: [stylex(), tailwind({ base: "." }), postcss({ plugins: [markerPlugin] })],
+  plugins: [stylex(), tailwind({ base: "./src" }), postcss({ plugins: [markerPlugin] })],
 });
