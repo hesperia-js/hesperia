@@ -9,6 +9,31 @@ import { createHonoBunNativeMiddleware } from "@hesperia/hosting/hono/bun";
 import { prepareBuild, writeBuild } from "@hesperia/tooling";
 import { Hono } from "hono";
 
+/** @param {string} message */
+function writeChannelDiagnostic(message) {
+  try {
+    process.stderr.write(message + "\n");
+  } catch {
+    // A reporting error must not replace the startup error.
+  }
+}
+
+/** @param {string} event */
+function reportStartup(event) {
+  writeChannelDiagnostic("Channel startup " + event);
+}
+
+/**
+ * @param {unknown} cause
+ * @returns {never}
+ */
+function failStartup(cause) {
+  reportStartup("failure other");
+  throw cause;
+}
+
+reportStartup("phase imports-ready");
+
 const [root, ...extra] = process.argv.slice(2);
 
 if (!root || !isAbsolute(root) || extra.length)
@@ -27,14 +52,28 @@ function ownDiagnosticField(value, key) {
   return descriptor && Object.hasOwn(descriptor, "value") ? descriptor.value : undefined;
 }
 
+reportStartup("phase prepare");
+
 const prepared = await prepareBuild(root).catch(
   /** @param {unknown} cause */
   (cause) => {
+    let firstFailure = "other";
+    let checkingReport;
+
     try {
-      if (
-        cause instanceof Error &&
-        ownDiagnosticField(cause, "message") === "Hesperia checking failed"
-      ) {
+      const failureMessage = ownDiagnosticField(cause, "message");
+      const duplicate =
+        typeof failureMessage === "string" &&
+        /^Duplicate gRPC browser package owner: (@hesperia\/grpc|@connectrpc\/connect|@bufbuild\/protobuf) \[directory=(same|distinct|unavailable) issuer=(@hesperia\/grpc|@connectrpc\/connect|@bufbuild\/protobuf|non-package|other-package|unobserved) request=(root|codegenv2|wkt|other-subpath|relative|other|unobserved)\]$/u.exec(
+          failureMessage,
+        );
+
+      if (duplicate && duplicate[0] === failureMessage)
+        firstFailure = `duplicate-owner ${duplicate[1]} directory=${duplicate[2]} issuer=${duplicate[3]} request=${duplicate[4]}`;
+
+      if (cause instanceof Error && failureMessage === "Hesperia checking failed") {
+        firstFailure = "checking";
+
         const raw = ownDiagnosticField(cause, "diagnostics");
 
         if (Array.isArray(raw)) {
@@ -204,6 +243,17 @@ const prepared = await prepareBuild(root).catch(
                 end >= start &&
                 end <= 10_000_000;
 
+              if (
+                firstFailure === "checking" &&
+                severity === "error" &&
+                typeof code === "string" &&
+                (codes.has(code) ||
+                  code === "HES-CAPABILITY" ||
+                  code === "HES-CAPABILITY-UNRESOLVED" ||
+                  /^TS[0-9]{1,6}$/u.exec(code)?.[0] === code)
+              )
+                firstFailure = "checking " + code + (positioned ? ` ${start}:${end}` : "");
+
               diagnostics.push({
                 index,
                 stage: "checking",
@@ -223,10 +273,9 @@ const prepared = await prepareBuild(root).catch(
             }
 
             const serialized = JSON.stringify(diagnostics);
-            const report =
-              serialized.length > 2900 ? serialized.slice(0, 2900) + "... [truncated]" : serialized;
 
-            process.stderr.write("Channel checking diagnostics " + report + "\n");
+            checkingReport =
+              serialized.length > 2900 ? serialized.slice(0, 2900) + "... [truncated]" : serialized;
           }
         }
       }
@@ -234,12 +283,24 @@ const prepared = await prepareBuild(root).catch(
       // Preserve the original checking failure if reporting fails.
     }
 
+    reportStartup("failure " + firstFailure);
+
+    if (checkingReport !== undefined)
+      writeChannelDiagnostic("Channel checking diagnostics " + checkingReport);
+
     throw cause;
   },
 );
 
-const directory = await writeBuild(root, prepared);
-const capture = await readTargetedBuild(directory);
+reportStartup("phase publish");
+
+const directory = await writeBuild(root, prepared).catch(failStartup);
+
+reportStartup("phase read-capture");
+
+const capture = await readTargetedBuild(directory).catch(failStartup);
+
+reportStartup("phase verify-capture");
 
 assert.ok("deployment" in capture);
 assert.equal(capture.control.kind, "server");
@@ -354,9 +415,14 @@ for (const input of inputs.files) {
   }
 }
 
-const resource = await createTargetedHost(capture);
+reportStartup("phase create-host");
+
+const resource = await createTargetedHost(capture).catch(failStartup);
 const failures = [];
 let listener;
+let ready = false;
+
+reportStartup("phase bind-listener");
 
 try {
   assert.equal(resource.kind, "server");
@@ -373,6 +439,8 @@ try {
   const origin = new URL(listener.server.url).origin;
 
   process.stdout.write(JSON.stringify({ kind: "channel-resume-listener", origin }) + "\n");
+  ready = true;
+
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
   let received = false;
 
@@ -387,6 +455,8 @@ try {
 
   if (!received) throw new Error("Channel listener control closed before shutdown");
 } catch (cause) {
+  if (!ready) reportStartup("failure other");
+
   failures.push(cause);
 }
 
