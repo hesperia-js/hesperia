@@ -27,17 +27,19 @@ import {
   type StoreOptions,
 } from "aeolia";
 import { testBackend } from "aeolia/testing";
-import type { ValidationQueryView } from "../../packages/hesperia/src/data/types.ts";
+import type { QueryView, ValidationQueryView } from "../../packages/hesperia/src/data/types.ts";
 import { createNativeOperationPolicy } from "../../packages/hesperia/src/validation/native-operation.ts";
 import {
   bindImported,
   createRecordedAeoliaGraph,
   createRequestApiScope,
   markImportedApi,
+  markOwnedProviderProjectionV2,
   type RequestApiPair,
 } from "../../packages/hesperia/src/data/api.ts";
 import { queryOptions, reset, withAeolia } from "../../packages/hesperia/src/aeolia/index.ts";
 import {
+  type BindOperation,
   createContractApi,
   prepareResumeQuery,
   recordActualQueryCall,
@@ -5398,6 +5400,447 @@ test("an adapted stream forwards terminal errors through its feed view", async (
   expect(feed.source.status.get()).toBe("failed");
 
   graph.dispose();
+});
+
+function routeDefinitions(observe?: { key?(input: string): void; fetch(input: string): void }) {
+  const definitions = Array.from({ length: 16 }, (_, index) =>
+    createQuery({
+      name: "adapter.route." + index,
+      key: (input: string) => {
+        observe?.key?.(input);
+
+        return "adapter.route/" + index + "/" + input;
+      },
+      fetch: async (input: string) => {
+        observe?.fetch(input);
+
+        return input;
+      },
+    }),
+  );
+  const operations: Record<string, (typeof definitions)[number]> = Object.create(null);
+
+  for (const [index, definition] of definitions.entries()) operations["route" + index] = definition;
+
+  const contract = defineContract({
+    namespace: "hesperia.elysia.http",
+    operations: Object.freeze(operations),
+  });
+
+  return { contract, definitions };
+}
+
+function routeContract(observe?: Parameters<typeof routeDefinitions>[0]) {
+  const { contract, definitions } = routeDefinitions(observe);
+  const graph = createRecordedAeoliaGraph(createGraph, { contract });
+
+  return { graph, contract, definitions };
+}
+
+test("legacy projectors ignore extra arguments and retain policies and eager accessors", () => {
+  const { graph, contract, definitions } = routeContract();
+  const owner = makeOwner();
+  const project = (bound: object) => ({ bound });
+
+  owner.commit();
+
+  try {
+    const ordinary = Reflect.apply(markImportedApi, undefined, [
+      graph,
+      contract,
+      project,
+      undefined,
+      () => {
+        throw new Error("An extra argument replaced the ordinary projector");
+      },
+    ]) as ReturnType<typeof project>;
+    const policies = Reflect.apply(markImportedApi, undefined, [
+      graph,
+      contract,
+      project,
+      new Map(),
+      () => {
+        throw new Error("Supplied policies reached route selection");
+      },
+    ]) as typeof ordinary;
+
+    for (const marker of [ordinary, policies]) {
+      const { bound } = bindImported(owner, marker) as typeof ordinary;
+
+      expect(Object.isFrozen(bound)).toBe(true);
+      expect(Object.keys(bound)).toStrictEqual(Object.keys(contract.operations));
+      expect(typeof Object.getOwnPropertyDescriptor(bound, "route15")?.value).toBe("function");
+    }
+
+    const operations: typeof contract.operations = Object.assign(Object.create(null), {
+      ...contract.operations,
+    });
+    let reads = 0;
+
+    const authored = defineContract({ namespace: contract.namespace, operations });
+    const authorGraph = createGraph({ contract: authored });
+
+    Object.defineProperty(operations, "route15", {
+      get() {
+        reads++;
+
+        return definitions[15];
+      },
+    });
+
+    Object.freeze(operations);
+
+    try {
+      const marker = markImportedApi(authorGraph, authored, project);
+
+      reads = 0;
+
+      const { bound } = bindImported(owner, marker) as typeof marker;
+
+      expect(reads).toBe(1);
+      expect(typeof Reflect.get(bound, "route15")).toBe("function");
+    } finally {
+      authorGraph.dispose();
+    }
+  } finally {
+    owner.dispose();
+    graph.dispose();
+  }
+});
+
+test("caller-owned projectors stay eager and reject unused malformed members", () => {
+  const { graph, contract } = routeContract();
+  const first = makeOwner();
+  const second = makeOwner();
+  const original = graph.api;
+  let projections = 0;
+  const marker = markImportedApi(graph, contract, (bound, bind) => {
+    projections++;
+
+    return { bound, bind };
+  });
+
+  first.commit();
+  second.commit();
+
+  try {
+    expect(Reflect.set(graph, "api", Object.freeze({ ...original, route15: 17 }))).toBe(true);
+    expect(() => bindImported(first, marker)).toThrow(
+      "Aeolia graph member route15 does not match its declaration",
+    );
+    expect(projections).toBe(0);
+    expect(Reflect.set(graph, "api", original)).toBe(true);
+
+    for (const owner of [first, second]) {
+      const whole = bindImported(owner, marker) as typeof marker;
+
+      expect(Object.keys(whole.bound)).toStrictEqual(Object.keys(contract.operations));
+      expect(typeof whole.bind("route0", (input) => input)).toBe("function");
+    }
+
+    expect(projections).toBe(2);
+  } finally {
+    first.dispose();
+    second.dispose();
+    graph.dispose();
+  }
+});
+
+test("only owned recipes can enter sparse projection and unused operations are checked", async () => {
+  const runtime = await import("hesperia/internal/compiler-runtime");
+  const { graph, contract } = routeContract();
+  const caller = (_input: string): Promise<string> => {
+    throw new Error("A recipe callback ran during construction");
+  };
+  const read = { operation: "route0", name: "owned.get", key: String, fetch: caller };
+  const project = (): object => {
+    throw new Error("A malformed recipe reached projection");
+  };
+
+  try {
+    expect(Reflect.get(runtime, "markProviderProjectionV1")).toBeUndefined();
+    expect(() =>
+      Reflect.apply(markOwnedProviderProjectionV2, undefined, [graph, contract, project, project]),
+    ).toThrow("Expected owned provider recipes");
+    expect(() =>
+      Reflect.apply(markOwnedProviderProjectionV2, undefined, [
+        "owned.malformed",
+        [read, { ...read, operation: "unused", fetch: undefined }],
+        [],
+        project,
+      ]),
+    ).toThrow("Expected a provider query recipe");
+    expect(() =>
+      markOwnedProviderProjectionV2(
+        "owned.invalid-effect",
+        [read],
+        [
+          {
+            operation: "write",
+            name: "owned.write",
+            run: caller,
+            effects: [{ target: "missing", on: "revalidate", select: String }],
+          },
+        ],
+        project,
+      ),
+    ).toThrow("Expected an effect targeting an owned provider query");
+  } finally {
+    graph.dispose();
+  }
+});
+
+test("owned recipes invoke queries and paired mutation effects without lending definitions", async () => {
+  const owner = makeOwner();
+  const sent: string[] = [];
+  const checkedReceivers: unknown[] = [];
+  const selected: string[] = [];
+  const signalTypes: boolean[] = [];
+  const marker = markOwnedProviderProjectionV2<string, { bind: BindOperation }>(
+    "owned.recipe-callbacks",
+    [
+      {
+        operation: "read",
+        name: "owned.read",
+        key(this: unknown, input) {
+          checkedReceivers.push(this);
+          expect(arguments.length).toBe(1);
+
+          return input;
+        },
+        fetch(this: unknown, input, signal) {
+          checkedReceivers.push(this);
+          signalTypes.push(signal instanceof AbortSignal);
+          expect(arguments.length).toBe(2);
+
+          sent.push("read:" + input);
+
+          return Promise.resolve(input);
+        },
+      },
+    ],
+    [
+      {
+        operation: "write",
+        name: "owned.write",
+        run(this: unknown, input, signal) {
+          checkedReceivers.push(this);
+          signalTypes.push(signal instanceof AbortSignal);
+          expect(arguments.length).toBe(2);
+
+          sent.push("write:" + input);
+
+          return Promise.resolve(input);
+        },
+        effects: [
+          {
+            target: "read",
+            on: "revalidate",
+            select(this: unknown, input) {
+              checkedReceivers.push(this);
+              expect(arguments.length).toBe(1);
+
+              selected.push(input);
+
+              return input;
+            },
+          },
+        ],
+      },
+    ],
+    (bound, bind) => {
+      expect(Object.keys(bound)).toEqual([]);
+
+      return { bind };
+    },
+  );
+
+  owner.commit();
+
+  try {
+    const bound = bindImported(owner, marker) as typeof marker;
+    const read = bound.bind("read", (input) => input);
+    const write = bound.bind("write", (input) => input);
+
+    if (typeof read !== "function" || typeof write !== "function")
+      throw new TypeError("Missing owned provider factories");
+
+    const view = read("north") as QueryView<string>;
+
+    expect(await view.ready).toBe("north");
+    expect(sent).toStrictEqual(["read:north"]);
+
+    const task = write() as { run(input: string): PromiseLike<unknown> };
+
+    expect(await task.run("north")).toBe("north");
+    expect(await view.ready).toBe("north");
+    expect(sent).toStrictEqual(["read:north", "write:north", "read:north"]);
+    expect(selected).toStrictEqual(["north", "north"]);
+    expect(checkedReceivers.length).toBeGreaterThan(3);
+    expect(checkedReceivers.every((receiver) => receiver === undefined)).toBe(true);
+    expect(signalTypes).toStrictEqual([true, true, true]);
+
+    const closing = bound.bind("read", (input) => {
+      owner.dispose();
+
+      return input;
+    });
+
+    if (typeof closing !== "function") throw new TypeError("Missing owned Query factory");
+
+    expect(() => closing("south")).toThrow("no longer active");
+    expect(sent).toStrictEqual(["read:north", "write:north", "read:north"]);
+    expect(() => read("north")).toThrow("no longer active");
+    expect(() => task.run("north")).toThrow("no longer active");
+  } finally {
+    owner.dispose();
+    await reset(marker);
+  }
+});
+
+test.each(["eager", "owned"] as const)(
+  "the %s retained query preserves shared revalidation when its owner closes during signal setup",
+  async (projection) => {
+    const first = makeOwner();
+    const peer = makeOwner();
+    const sent: string[] = [];
+    const { graph, contract, definitions } = routeContract({
+      fetch: (input) => void sent.push(input),
+    });
+    const unrelated = definitions[0]!;
+
+    const read = (input: string) => {
+      sent.push(input);
+
+      return Promise.resolve(input);
+    };
+    const project = (_bound: object, bind: BindOperation) => ({ bind });
+    const marker =
+      projection === "eager"
+        ? markImportedApi(graph, contract, project)
+        : markOwnedProviderProjectionV2(
+            "owned.retained-query",
+            [{ operation: "route0", name: unrelated.name, key: String, fetch: read }],
+            [],
+            project,
+          );
+
+    first.commit();
+    peer.commit();
+
+    const open = (owner: Owner) => {
+      const bound = bindImported(owner, marker) as typeof marker;
+      const factory = bound.bind("route0", (input) => input);
+
+      if (typeof factory !== "function") throw new TypeError("Missing provider Query factory");
+
+      return factory("north") as QueryView<string>;
+    };
+
+    try {
+      const view = open(first);
+      const peerView = open(peer);
+
+      expect(await view.ready).toBe("north");
+      expect(await peerView.ready).toBe("north");
+      expect(view.source.key).toBe(peerView.source.key);
+      expect(sent).toStrictEqual(["north"]);
+
+      const signal = new AbortController().signal;
+      const readAborted = Object.getOwnPropertyDescriptor(AbortSignal.prototype, "aborted")?.get;
+
+      if (!readAborted) throw new TypeError("The real AbortSignal has no aborted getter");
+
+      const schema: StandardSchemaV1<string, string> = {
+        "~standard": {
+          version: 1,
+          vendor: "owned-provider-retirement",
+          validate: (value) => ({ value: String(value) }),
+        },
+      };
+      let reads = 0;
+
+      Object.defineProperty(signal, "aborted", {
+        configurable: true,
+        get() {
+          const aborted: unknown = Reflect.apply(readAborted, signal, []);
+
+          reads++;
+
+          if (reads === 2) {
+            registerNativeQueryProfile(unrelated, { input: schema });
+            first.dispose();
+          }
+
+          return aborted;
+        },
+      });
+
+      await view.revalidate({ abortSignal: signal });
+      expect(reads).toBeGreaterThanOrEqual(2);
+      expect(nativeQueryRegistration(unrelated)?.profile.input).toBe(schema);
+      expect(sent).toStrictEqual(["north", "north"]);
+      expect(() => view.revalidate()).toThrow("no longer active");
+      await peerView.revalidate();
+      expect(sent).toStrictEqual(["north", "north", "north"]);
+    } finally {
+      first.dispose();
+      peer.dispose();
+      await reset(marker);
+      graph.dispose();
+    }
+  },
+);
+
+test("a recorded eager provider keeps its request graph across reset and closes with its scope", async () => {
+  const { graph, contract } = routeContract();
+  const root = new AbortController();
+  const scope = createRequestApiScope(root.signal);
+  const owner = makeOwner();
+  const unrecorded = createGraph({ contract });
+  const project = (_bound: object, bind: BindOperation) => ({ bind });
+  const imported = markImportedApi(graph, contract, project);
+  const withoutRecipe = markImportedApi(unrecorded, contract, project);
+
+  Object.assign(owner.context, { target: "server", requestApiScope: scope });
+  owner.commit();
+
+  try {
+    expect(() => bindImported(owner, withoutRecipe)).toThrow(
+      "Server Aeolia API binding requires a compiler-recorded graph recipe",
+    );
+
+    const selected = bindImported(owner, imported) as typeof imported;
+    const pair = scope.select(graph, contract);
+    const requestVersion = pair.graph.resetVersion.get();
+    const originalVersion = graph.resetVersion.get();
+
+    expect(pair.graph).not.toBe(graph);
+    expect(bindImported(owner, imported)).toBe(selected);
+    const saved = selected.bind("route0", (input) => input);
+
+    if (typeof saved !== "function") throw new Error("Missing request Query factory");
+
+    const view = saved("north") as QueryView<string>;
+
+    expect(await view.ready).toBe("north");
+    await reset(selected);
+
+    expect(pair.graph.resetVersion.get()).toBe(requestVersion + 1);
+    expect(graph.resetVersion.get()).toBe(originalVersion);
+
+    root.abort();
+    expect(() => scope.select(graph, contract)).toThrow("request scope has ended");
+    scope.dispose();
+
+    expect(pair.graph.active).toBe(false);
+    expect(() => saved("stale")).toThrow("Query input validation was superseded");
+  } finally {
+    owner.dispose();
+    scope.dispose();
+    graph.dispose();
+    unrecorded.dispose();
+  }
 });
 
 test("reset forwards the graph promise for marker, bound, and projected APIs", async () => {

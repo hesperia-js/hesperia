@@ -245,63 +245,122 @@ export function createElysiaHttpApi<Client extends object>(
   routeFacts: readonly AppRouteFact[],
   effectFacts: readonly AppEffectFact[] = [],
 ): ElysiaHttpApi<Client> {
+  return buildElysiaHttpApi(client, routeFacts, effectFacts);
+}
+
+interface RouteQueryRecipe {
+  readonly operation: string;
+  readonly name: string;
+  readonly key: (input: RouteInvocation) => string;
+  readonly fetch: (input: RouteInvocation, signal: AbortSignal) => Promise<unknown>;
+}
+
+interface RouteMutationRecipe {
+  readonly operation: string;
+  readonly name: string;
+  readonly run: (input: RouteInvocation, signal: AbortSignal) => Promise<unknown>;
+  readonly effects: readonly {
+    readonly target: string;
+    readonly on: AppEffectFact["on"];
+    readonly select: (input: RouteInvocation) => RouteInvocation;
+  }[];
+}
+
+// Structural so the adapter's declarations also work with a runtime predating this capability.
+type ProviderProjection = <Facade extends object>(
+  namespace: string,
+  reads: readonly RouteQueryRecipe[],
+  writes: readonly RouteMutationRecipe[],
+  project: (bound: object, bind: BindOperation) => Facade,
+) => Facade;
+
+export function createElysiaProviderHttpApi<Client extends object>(
+  client: Client,
+  routeFacts: readonly AppRouteFact[],
+  effectFacts: readonly AppEffectFact[],
+  mark: ProviderProjection,
+): ElysiaHttpApi<Client> {
+  return buildElysiaHttpApi(client, routeFacts, effectFacts, mark);
+}
+
+function buildElysiaHttpApi<Client extends object>(
+  client: Client,
+  routeFacts: readonly AppRouteFact[],
+  effectFacts: readonly AppEffectFact[],
+  mark?: ProviderProjection,
+): ElysiaHttpApi<Client> {
   const { routes, root, lookup } = makeRouteEntries(routeFacts);
   const effects = checkedRouteEffects(lookup.byRoute, effectFacts);
   const variants = createQueryVariantRegistry();
+  const reads: RouteQueryRecipe[] = [];
+  const writes: RouteMutationRecipe[] = [];
+
+  for (const route of routes) {
+    const name = "elysia." + route.method.toLowerCase() + "." + route.path;
+
+    if (isReadMethod(route.method)) {
+      reads.push({
+        operation: route.operation,
+        name,
+        key: (input) => queryKey(route, input, variants),
+        fetch: (input, signal) =>
+          requestEden(client, route, input, signal, internQueryVariant(route, input, variants)),
+      });
+    } else {
+      writes.push({
+        operation: route.operation,
+        name,
+        run: (input, signal) => requestEden(client, route, input, signal),
+        effects: (effects.get(route.operation) ?? []).map(({ fact, target }) => ({
+          target: target.operation,
+          on: fact.on,
+          select: (input) => selectedEffectInvocation(target, fact.select(effectRequest(input))),
+        })),
+      });
+    }
+  }
+
+  const namespace = "hesperia.elysia.http";
+  const project = (bound: object, bind: BindOperation) =>
+    createRouteFacade(
+      bound,
+      bind,
+      lookup,
+      root.routes,
+      [],
+      [],
+      root.children,
+    ) as unknown as ElysiaHttpApi<Client>;
+
+  if (routes.length >= 16 && mark) return mark(namespace, reads, writes, project);
+
   const operations: Record<string, OperationDefinition> = Object.create(null);
   const queries = new Map<string, QueryDefinition<RouteInvocation, unknown, string>>();
 
-  for (const route of routes) {
-    if (!isReadMethod(route.method)) continue;
-
+  for (const { operation, name, key, fetch } of reads) {
     const definition = createQuery<RouteInvocation, unknown, string>({
-      name: `elysia.${route.method.toLowerCase()}.${route.path}`,
-      key: (input) => queryKey(route, input, variants),
-      fetch: (input, { abortSignal }) =>
-        requestEden(client, route, input, abortSignal, internQueryVariant(route, input, variants)),
+      name,
+      key,
+      fetch: (input, { abortSignal }) => fetch(input, abortSignal),
     });
 
-    queries.set(route.operation, definition);
-
-    operations[route.operation] = definition;
+    queries.set(operation, definition);
+    operations[operation] = definition;
   }
 
-  for (const route of routes) {
-    if (isReadMethod(route.method)) continue;
-
-    operations[route.operation] = createMutation<RouteInvocation, unknown>({
-      name: `elysia.${route.method.toLowerCase()}.${route.path}`,
-      affects: (effects.get(route.operation) ?? []).map(({ fact, target }) =>
-        affects(queries.get(target.operation)!, {
-          on: fact.on,
-          select: (input: RouteInvocation) =>
-            selectedEffectInvocation(target, fact.select(effectRequest(input))),
-        }),
+  for (const { operation, name, run, effects: selected } of writes) {
+    operations[operation] = createMutation<RouteInvocation, unknown>({
+      name,
+      run: (input, { abortSignal }) => run(input, abortSignal),
+      affects: selected.map(({ target, on, select }) =>
+        affects(queries.get(target)!, { on, select }),
       ),
-      run: (input, { abortSignal }) => requestEden(client, route, input, abortSignal),
     });
   }
 
-  const contract = defineContract({
-    namespace: "hesperia.elysia.http",
-    operations,
-  });
-  const graph = createGraph({ contract });
+  const contract = defineContract({ namespace, operations });
 
-  return markImportedApi(
-    graph,
-    contract,
-    (bound, bindOperation) =>
-      createRouteFacade(
-        bound,
-        bindOperation,
-        lookup,
-        root.routes,
-        [],
-        [],
-        root.children,
-      ) as unknown as ElysiaHttpApi<Client>,
-  );
+  return markImportedApi(createGraph({ contract }), contract, project);
 }
 
 function checkedRouteEffects(

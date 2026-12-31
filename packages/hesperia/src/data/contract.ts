@@ -1688,27 +1688,119 @@ type QueryArguments = [input?: unknown, options?: StoreOptions<unknown>];
 
 export type BindOperation = (operation: string, mapInput: InputProjection) => unknown;
 
+type ProviderDeclaration =
+  | QueryDefinition<unknown, unknown, string, any>
+  | MutationDefinition<unknown, unknown>;
+
+interface ProviderOperations {
+  readonly source: object;
+  readonly declarations: ReadonlyMap<string, ProviderDeclaration>;
+}
+
+/** Validate the complete flat table before any operation-only projector runs. @internal */
+export function captureProviderOperations(
+  graph: Graph,
+  contract: Contract,
+): ProviderOperations | undefined {
+  const operations = Object.getOwnPropertyDescriptor(contract, "operations");
+  const api = Object.getOwnPropertyDescriptor(graph, "api");
+  const declarations: unknown = operations?.value;
+  const source: unknown = api?.value;
+
+  if (
+    !operations ||
+    operations.configurable ||
+    operations.writable ||
+    !api ||
+    !isNonNullObject(source) ||
+    !Object.isFrozen(source) ||
+    !isNonNullObject(declarations) ||
+    Object.getPrototypeOf(declarations) !== null ||
+    !Object.isFrozen(declarations)
+  )
+    return undefined;
+
+  const members = new Map<string, ProviderDeclaration>();
+
+  for (const name of Reflect.ownKeys(declarations)) {
+    if (typeof name !== "string") return undefined;
+
+    const entry = Object.getOwnPropertyDescriptor(declarations, name);
+    const definition: unknown = entry?.value;
+
+    if (
+      !entry?.enumerable ||
+      typeof Object.getOwnPropertyDescriptor(source, name)?.value !== "function" ||
+      !isNonNullObject(definition) ||
+      !Object.isFrozen(definition) ||
+      typeof Object.getOwnPropertyDescriptor(definition, "kind")?.value !== "string" ||
+      registeredChannel(definition) ||
+      (!isMutationDefinition(definition) &&
+        !(isQueryDefinition(definition) && !nativeQueryRegistration(definition)))
+    )
+      return undefined;
+
+    members.set(name, definition);
+  }
+
+  if (Object.getOwnPropertyDescriptor(graph, "api")?.value !== source) return undefined;
+
+  return { source, declarations: members };
+}
+
 /** Bind a provider's route projection to members captured on this Owner's API. @internal */
 export function createProviderBinding(
   owner: Owner,
   graph: Graph,
   contract: Contract,
   resolveEnvironment: () => DataBindingEnvironment,
+  admitted?: ProviderOperations,
+  requestSignal?: AbortSignal,
 ) {
   owner.assertActive();
   const operations: OperationBindings = new Map();
-  const bound = buildTree(
+  const source = admitted?.source ?? graph.api;
+  const assertRouteOpen = (): void => {
+    if (
+      requestSignal?.aborted ||
+      !graph.active ||
+      Object.getOwnPropertyDescriptor(graph, "api")?.value !== source
+    )
+      throw new TypeError("Expected a live ordinary route operation");
+  };
+  const members = createMemberBinder(
     owner,
     graph,
-    graph.api,
-    contract.operations,
+    source,
     undefined,
     resolveEnvironment,
     operations,
+    admitted ? assertRouteOpen : undefined,
   );
+  const bound = admitted ? Object.freeze({}) : members.all(contract.operations);
+
+  if (admitted) owner.onRelease(() => operations.clear());
+
   const bindOperation: BindOperation = (name, mapInput) => {
     owner.assertActive();
-    const bind = operations.get(name);
+
+    let bind = operations.get(name);
+
+    if (admitted) {
+      // Recheck before a hit too. A declaration can acquire a Native profile
+      // after capture. Never cache path parameters or a projected factory.
+      const declaration = admitted.declarations.get(name);
+
+      assertRouteOpen();
+
+      if (!declaration || typeof mapInput !== "function" || nativeQueryRegistration(declaration))
+        throw new TypeError("Expected a live ordinary route operation");
+
+      if (!bind) {
+        members.bind(name, declaration);
+        bind = operations.get(name);
+      }
+    }
 
     if (!bind || typeof mapInput !== "function")
       throw new TypeError("Expected an ordinary bound query or mutation and an input projection");
@@ -1726,8 +1818,19 @@ function buildTree(
   declarations: OperationTree,
   policies: OperationPolicies | undefined,
   resolveEnvironment: () => DataBindingEnvironment,
-  operations?: OperationBindings,
 ): object {
+  return createMemberBinder(owner, graph, rawApi, policies, resolveEnvironment).all(declarations);
+}
+
+function createMemberBinder(
+  owner: Owner,
+  graph: Graph,
+  rawApi: unknown,
+  policies: OperationPolicies | undefined,
+  resolveEnvironment: () => DataBindingEnvironment,
+  operations?: OperationBindings,
+  assertRouteOpen?: () => void,
+) {
   if (rawApi === null || typeof rawApi !== "object")
     throw new TypeError("Aeolia graph API must be an object");
 
@@ -1737,7 +1840,7 @@ function buildTree(
   const channelMembers = new Map<string, OwnerBoundChannelApiMember>();
   const positionedFeedMembers = new Map<string, OwnerBoundPositionedFeedApiMember>();
 
-  for (const [property, declaration] of Object.entries(declarations)) {
+  const bind = (property: string, declaration: OperationTree[string]): void => {
     const memberDescriptor = Object.getOwnPropertyDescriptor(source, property);
 
     if (!memberDescriptor || !("value" in memberDescriptor)) throw malformedMember(property);
@@ -1838,7 +1941,7 @@ function buildTree(
         }),
       );
 
-      continue;
+      return;
     }
 
     if (isStoreDefinition(declaration)) {
@@ -1855,6 +1958,7 @@ function buildTree(
 
       const query = (receiver: unknown, args: QueryArguments, mapInput?: InputProjection) => {
         owner.assertActive();
+        assertRouteOpen?.();
 
         const registration = nativeQueryRegistration(declaration);
 
@@ -1944,10 +2048,21 @@ function buildTree(
           // Resolve branded arguments before the provider wraps the request.
           // Retain the actual mapped graph arguments for Native capture and recovery.
           let projectionGuard: (() => void) | undefined;
+          const assertProjection = assertRouteOpen
+            ? () => {
+                assertRouteOpen();
+
+                if (nativeQueryRegistration(declaration))
+                  throw new TypeError("Registered queries require their authored input");
+              }
+            : undefined;
 
           if (mapInput) {
-            projectionGuard = queryInputGuard(owner, graph);
+            projectionGuard = queryInputGuard(owner, graph, assertProjection);
             const call = normalizeOperationArguments("query", args[0], args[1], projectionGuard);
+
+            if (assertProjection) projectionGuard();
+
             const input = mapInput(call.input);
 
             projectionGuard();
@@ -1988,8 +2103,16 @@ function buildTree(
 
               return {
                 store: acquire(projectionGuard),
+                ...(assertProjection
+                  ? {
+                      assertCurrent: () => {
+                        owner.assertActive();
+                        assertProjection();
+                      },
+                    }
+                  : {}),
                 recover: () => {
-                  acquire(projectionGuard && queryInputGuard(owner, graph));
+                  acquire(projectionGuard && queryInputGuard(owner, graph, assertProjection));
                 },
               };
             },
@@ -2065,6 +2188,9 @@ function buildTree(
             },
         );
 
+      // Operation-only facades have no ordinary receiver or native-member receipt.
+      if (assertRouteOpen) return;
+
       defineApiMember(result, property, apiMember);
       queryMembers.set(
         property,
@@ -2084,6 +2210,11 @@ function buildTree(
       const policy = policies?.get(declaration);
 
       const mutation = (mapInput?: InputProjection) => {
+        if (assertRouteOpen) {
+          owner.assertActive();
+          assertRouteOpen();
+        }
+
         type Invocation = {
           readonly args: [input?: unknown, options?: MutationOptions];
           readonly record: MutationInvocation;
@@ -2108,6 +2239,7 @@ function buildTree(
 
               const assertAttempt = (): void => {
                 owner.assertActive();
+                assertRouteOpen?.();
                 if (taskSignal.aborted) throw taskSignal.reason ?? cancellationReason();
 
                 if (
@@ -2262,6 +2394,7 @@ function buildTree(
 
         const run = (...args: [input?: unknown, options?: MutationOptions]) => {
           owner.assertActive();
+          assertRouteOpen?.();
 
           if (owner.executingBody)
             throw new RenderFault("task-body", "Task dispatch is forbidden in a component body");
@@ -2311,8 +2444,9 @@ function buildTree(
         return Object.freeze({ ...task, value, run });
       };
 
-      defineApiMember(result, property, () => mutation());
       operations?.set(property, (mapInput) => () => mutation(mapInput));
+
+      if (!assertRouteOpen) defineApiMember(result, property, () => mutation());
     } else if (isStreamDefinition(declaration)) {
       if (isChannelIncoming(declaration) || typeof member !== "function")
         throw malformedMember(property);
@@ -2438,15 +2572,21 @@ function buildTree(
     } else {
       throw malformedMember(property);
     }
-  }
+  };
 
-  const frozenResult = Object.freeze(result);
+  const all = (declarations: OperationTree) => {
+    for (const [name, declaration] of Object.entries(declarations)) bind(name, declaration);
 
-  ownerBoundQueryApiMembers.set(frozenResult, queryMembers);
-  ownerBoundChannelApiMembers.set(frozenResult, channelMembers);
-  ownerBoundPositionedFeedApiMembers.set(frozenResult, positionedFeedMembers);
+    const frozenResult = Object.freeze(result);
 
-  return frozenResult;
+    ownerBoundQueryApiMembers.set(frozenResult, queryMembers);
+    ownerBoundChannelApiMembers.set(frozenResult, channelMembers);
+    ownerBoundPositionedFeedApiMembers.set(frozenResult, positionedFeedMembers);
+
+    return frozenResult;
+  };
+
+  return { bind, all };
 }
 
 function queryInputGuard(owner: Owner, graph: Graph, assertAuthority?: () => void): () => void {

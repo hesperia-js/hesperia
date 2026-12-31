@@ -1,6 +1,7 @@
 import { routes } from "hesperia:plugin/elysia/app-routes";
 import { effects } from "hesperia:plugin/elysia/app-effects";
-import { createElysiaHttpApi } from "./http-adapter.ts";
+import * as compilerRuntime from "hesperia/internal/compiler-runtime";
+import { createElysiaHttpApi, createElysiaProviderHttpApi } from "./http-adapter.ts";
 import type { ElysiaHttpApi } from "./http-adapter.ts";
 
 /**
@@ -22,7 +23,14 @@ import type { ElysiaHttpApi } from "./http-adapter.ts";
  *   or an effect declaration contains invalid route references.
  */
 export function withAeolia<Client extends object>(client: Client): ElysiaHttpApi<Client> {
-  return createElysiaHttpApi(client, routes, effects);
+  const mark: Parameters<typeof createElysiaProviderHttpApi>[3] | undefined = Reflect.get(
+    compilerRuntime,
+    "markOwnedProviderProjectionV2",
+  );
+
+  return arguments.length === 1 && typeof mark === "function"
+    ? createElysiaProviderHttpApi(client, routes, effects, mark)
+    : createElysiaHttpApi(client, routes, effects);
 }
 
 export type { ElysiaHttpApi } from "./http-adapter.ts";
