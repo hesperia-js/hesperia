@@ -17,6 +17,7 @@ import {
   createContractApi,
   createProviderBinding,
   type BindOperation,
+  type BindPolicyOperation,
   resolveOwnerBoundChannelApiMember,
   resolveOwnerBoundPositionedFeedApiMember,
   resolveOwnerBoundQueryApiMember,
@@ -48,8 +49,9 @@ type OperationPolicies = ReadonlyMap<FiniteOperation, NativeOperationPolicy>;
 interface AdaptedApiRecord {
   readonly graph: Graph;
   readonly contract: Contract;
-  readonly project?: (bound: object, bindOperation?: BindOperation) => object;
+  readonly project?: (bound: object, bindOperation?: BindPolicyOperation) => object;
   readonly policies?: OperationPolicies;
+  readonly projectsPolicyCalls?: true;
 }
 
 /** Internal issuer result for one direct no-project Owner-bound Query member. @internal */
@@ -682,6 +684,25 @@ export function markImportedApi<C extends Contract, Facade extends object>(
   project?: (bound: HesperiaContractApi<C>, bindOperation: BindOperation) => Facade,
   policies?: OperationPolicies,
 ): ImportedApi<C> | Facade {
+  return createImportedApiMarker(
+    graph,
+    contract,
+    project &&
+      ((bound, bindOperation) =>
+        bindOperation === undefined
+          ? (project as (bound: object) => Facade)(bound)
+          : project(bound as unknown as HesperiaContractApi<C>, bindOperation)),
+    policies,
+  ) as ImportedApi<C> | Facade;
+}
+
+function createImportedApiMarker(
+  graph: Graph,
+  contract: Contract,
+  project: AdaptedApiRecord["project"],
+  policies: OperationPolicies | undefined,
+  projectsPolicyCalls?: true,
+): object {
   const recipe = recordedGraphRecipes.get(graph);
 
   if (recipe && recipe.contract !== contract)
@@ -689,25 +710,49 @@ export function markImportedApi<C extends Contract, Facade extends object>(
 
   const capturedPolicies = snapshotPolicies(contract.operations, policies);
   const value = Object.freeze(Object.create(null)) as object;
-  const record: AdaptedApiRecord = project
-    ? {
-        graph,
-        contract,
-        project: (bound, bindOperation) =>
-          bindOperation === undefined
-            ? (project as (bound: object) => Facade)(bound)
-            : project(bound as unknown as HesperiaContractApi<C>, bindOperation),
-        ...(capturedPolicies === undefined ? {} : { policies: capturedPolicies }),
-      }
-    : {
-        graph,
-        contract,
-        ...(capturedPolicies === undefined ? {} : { policies: capturedPolicies }),
-      };
+  const record: AdaptedApiRecord = {
+    graph,
+    contract,
+    ...(project === undefined ? {} : { project }),
+    ...(capturedPolicies === undefined ? {} : { policies: capturedPolicies }),
+    ...(projectsPolicyCalls === undefined ? {} : { projectsPolicyCalls }),
+  };
 
   adaptedApis.set(value, Object.freeze(record));
 
-  return value as ImportedApi<C> | Facade;
+  return value;
+}
+
+/**
+ * Mark an eager provider facade that projects each call before policy preparation.
+ *
+ * @param graph - Graph holding the provider operations.
+ * @param contract - Exact contract used to create the graph.
+ * @param project - Owner-bound facade factory with the finite-operation binder.
+ * @param policies - Policies for the finite operations in this contract.
+ * @returns The marker for the provider facade.
+ * @internal
+ */
+export function markProjectedPolicyApi<C extends Contract, Facade extends object>(
+  graph: Graph<C>,
+  contract: C,
+  project: (bound: HesperiaContractApi<C, true>, bindOperation: BindPolicyOperation) => Facade,
+  policies: OperationPolicies,
+): Facade {
+  if (policies === undefined)
+    throw new TypeError("The policy provider requires operation policies");
+
+  return createImportedApiMarker(
+    graph,
+    contract,
+    (bound, bindOperation) => {
+      if (!bindOperation) throw new TypeError("The policy provider requires an operation binder");
+
+      return project(bound as HesperiaContractApi<C, true>, bindOperation);
+    },
+    policies,
+    true,
+  ) as Facade;
 }
 
 interface OwnedQueryRecipe<Input> {
@@ -1271,7 +1316,7 @@ function bindValue(
         : undefined;
 
     const provider =
-      record.project && record.policies === undefined
+      record.project && (record.policies === undefined || record.projectsPolicyCalls)
         ? createProviderBinding(
             owner,
             graph,
@@ -1279,6 +1324,7 @@ function bindValue(
             resolveEnvironment,
             operations,
             request?.rootSignal,
+            record.projectsPolicyCalls ? record.policies : undefined,
           )
         : undefined;
     const bound =

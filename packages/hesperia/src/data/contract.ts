@@ -1683,10 +1683,48 @@ export function createContractApi<C extends Contract>(
 }
 
 type InputProjection = (input: unknown) => unknown;
-type OperationBindings = Map<string, (mapInput: InputProjection) => unknown>;
+type CallProjection = {
+  readonly projectCall: (
+    input: unknown,
+    options: unknown,
+    assertCurrent: () => void,
+  ) => { readonly input: unknown; readonly options: unknown };
+};
+type OperationProjection = InputProjection | CallProjection;
+type OperationBindings = Map<string, (projection: OperationProjection) => unknown>;
 type QueryArguments = [input?: unknown, options?: StoreOptions<unknown>];
 
 export type BindOperation = (operation: string, mapInput: InputProjection) => unknown;
+export type BindPolicyOperation = (operation: string, projection: OperationProjection) => unknown;
+
+function projectPolicyCall(
+  projection: OperationProjection,
+  input: unknown,
+  options: unknown,
+  assertCurrent: () => void,
+): { input: unknown; options: unknown } {
+  if (typeof projection === "function") {
+    const projectedInput = projection(input);
+
+    assertCurrent();
+
+    return { input: projectedInput, options };
+  }
+
+  const projected = projection.projectCall(input, options, assertCurrent);
+
+  assertCurrent();
+
+  const projectedOptions = projected.options;
+
+  assertCurrent();
+
+  const projectedInput = projected.input;
+
+  assertCurrent();
+
+  return { input: projectedInput, options: projectedOptions };
+}
 
 type ProviderDeclaration =
   | QueryDefinition<unknown, unknown, string, any>
@@ -1756,6 +1794,7 @@ export function createProviderBinding(
   resolveEnvironment: () => DataBindingEnvironment,
   admitted?: ProviderOperations,
   requestSignal?: AbortSignal,
+  policies?: OperationPolicies,
 ) {
   owner.assertActive();
   const operations: OperationBindings = new Map();
@@ -1772,7 +1811,7 @@ export function createProviderBinding(
     owner,
     graph,
     source,
-    undefined,
+    policies,
     resolveEnvironment,
     operations,
     admitted ? assertRouteOpen : undefined,
@@ -1781,7 +1820,7 @@ export function createProviderBinding(
 
   if (admitted) owner.onRelease(() => operations.clear());
 
-  const bindOperation: BindOperation = (name, mapInput) => {
+  const bindOperation: BindPolicyOperation = (name, projection) => {
     owner.assertActive();
 
     let bind = operations.get(name);
@@ -1793,7 +1832,7 @@ export function createProviderBinding(
 
       assertRouteOpen();
 
-      if (!declaration || typeof mapInput !== "function" || nativeQueryRegistration(declaration))
+      if (!declaration || typeof projection !== "function" || nativeQueryRegistration(declaration))
         throw new TypeError("Expected a live ordinary route operation");
 
       if (!bind) {
@@ -1802,10 +1841,21 @@ export function createProviderBinding(
       }
     }
 
-    if (!bind || typeof mapInput !== "function")
-      throw new TypeError("Expected an ordinary bound query or mutation and an input projection");
+    if (bind && typeof projection === "function") return bind(projection);
 
-    return bind(mapInput);
+    if (bind && policies !== undefined && isNonArrayObject(projection)) {
+      const projectCall = projection.projectCall;
+
+      owner.assertActive();
+
+      if (typeof projectCall === "function")
+        return bind({
+          projectCall: (input, options, assertCurrent) =>
+            Reflect.apply(projectCall, projection, [input, options, assertCurrent]),
+        });
+    }
+
+    throw new TypeError("Expected an ordinary bound query or mutation and an input projection");
   };
 
   return { bound, bindOperation };
@@ -1956,14 +2006,14 @@ function createMemberBinder(
       if (typeof member !== "function") throw malformedMember(property);
       const queryMember = member as ActualQueryCallFacts["member"];
 
-      const query = (receiver: unknown, args: QueryArguments, mapInput?: InputProjection) => {
+      const query = (receiver: unknown, args: QueryArguments, projection?: OperationProjection) => {
         owner.assertActive();
         assertRouteOpen?.();
 
         const registration = nativeQueryRegistration(declaration);
 
         if (registration) {
-          if (mapInput) throw new TypeError("Registered queries require their authored input");
+          if (projection) throw new TypeError("Registered queries require their authored input");
           const originalArgs = Object.freeze(args);
           const callFacts: ActualQueryCallFacts = Object.freeze({
             owner,
@@ -2057,13 +2107,16 @@ function createMemberBinder(
               }
             : undefined;
 
-          if (mapInput) {
+          if (projection !== undefined) {
+            if (typeof projection !== "function")
+              throw new TypeError("A call projection requires an operation policy");
+
             projectionGuard = queryInputGuard(owner, graph, assertProjection);
             const call = normalizeOperationArguments("query", args[0], args[1], projectionGuard);
 
             if (assertProjection) projectionGuard();
 
-            const input = mapInput(call.input);
+            const input = projection(call.input);
 
             projectionGuard();
             args = [input, call.options as StoreOptions<unknown> | undefined];
@@ -2135,14 +2188,18 @@ function createMemberBinder(
 
           checkInput();
 
-          const options = snapshotQueryOptions(call.options, checkInput);
+          const projected =
+            projection === undefined
+              ? call
+              : projectPolicyCall(projection, call.input, call.options, checkInput);
+          const options = snapshotQueryOptions(projected.options, checkInput);
 
           checkInput();
 
           return createPreparedQueryView<unknown, unknown, unknown>(
             owner,
             graph,
-            (track) => prepareNativeQueryOperation(policy, call.input, track),
+            (track) => prepareNativeQueryOperation(policy, projected.input, track),
             (input, _receipt, progress, assertCurrent) => {
               const preparedArgs = [input, options] as const;
               const store = callQueryWithProgress(
@@ -2182,9 +2239,9 @@ function createMemberBinder(
       if (operations && !nativeQueryRegistration(declaration))
         operations.set(
           property,
-          (mapInput) =>
+          (projection) =>
             function (this: unknown, ...args: QueryArguments) {
-              return query(this, args, mapInput);
+              return query(this, args, projection);
             },
         );
 
@@ -2209,7 +2266,9 @@ function createMemberBinder(
 
       const policy = policies?.get(declaration);
 
-      const mutation = (mapInput?: InputProjection) => {
+      const mutation = (projection?: OperationProjection) => {
+        const projectsPolicyCall = policy !== undefined && projection !== undefined;
+
         if (assertRouteOpen) {
           owner.assertActive();
           assertRouteOpen();
@@ -2246,6 +2305,7 @@ function createMemberBinder(
                   latest !== record ||
                   owner.context !== record.context ||
                   record.resetReason !== undefined ||
+                  (projectsPolicyCall && !graph.active) ||
                   record.version !== graph.resetVersion.get()
                 )
                   throw record.resetReason ?? cancellationReason();
@@ -2258,7 +2318,7 @@ function createMemberBinder(
                 invocation.args[1],
                 assertAttempt,
               );
-              const options = call.options as MutationOptions | undefined;
+              let options = call.options as MutationOptions | undefined;
               const callerSignal = isNonArrayObject(options) ? options.abortSignal : undefined;
 
               assertAttempt();
@@ -2287,7 +2347,9 @@ function createMemberBinder(
                     ? { optimistic: options?.optimistic, abortSignal: linked.signal }
                     : options;
 
-                assertAttempt();
+                if (projectsPolicyCall) assertCurrent();
+                else assertAttempt();
+
                 const operation = (
                   member as (value: unknown, callOptions: unknown) => Promise<unknown>
                 )(input, operationOptions);
@@ -2297,17 +2359,28 @@ function createMemberBinder(
 
               try {
                 if (policy === undefined) {
-                  if (!mapInput) return dispatch(call.input).finally(linked.stop);
+                  if (!projection) return dispatch(call.input).finally(linked.stop);
+
+                  if (typeof projection !== "function")
+                    throw new TypeError("A call projection requires an operation policy");
 
                   assertCurrent();
-                  const input = mapInput(call.input);
+                  const input = projection(call.input);
 
                   assertCurrent();
                   return dispatch(input).finally(linked.stop);
                 }
 
                 assertCurrent();
-                const prepared = policy.prepare(call.input);
+
+                const projected =
+                  projection === undefined
+                    ? call
+                    : projectPolicyCall(projection, call.input, call.options, assertCurrent);
+
+                options = projected.options as MutationOptions | undefined;
+
+                const prepared = policy.prepare(projected.input);
                 const dispatchPrepared = (input: unknown): Promise<unknown> => {
                   assertCurrent();
                   return dispatch(input);
@@ -2444,7 +2517,7 @@ function createMemberBinder(
         return Object.freeze({ ...task, value, run });
       };
 
-      operations?.set(property, (mapInput) => () => mutation(mapInput));
+      operations?.set(property, (projection) => () => mutation(projection));
 
       if (!assertRouteOpen) defineApiMember(result, property, () => mutation());
     } else if (isStreamDefinition(declaration)) {

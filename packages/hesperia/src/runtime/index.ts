@@ -91,8 +91,10 @@ export {
   createRecordedAeoliaGraph,
   createRequestApiScope,
   markImportedApi,
+  markProjectedPolicyApi,
 } from "../data/api.ts";
 export type { RequestApiPair, RequestApiScope } from "../data/api.ts";
+export type { ValidationQueryView } from "../data/types.ts";
 export type { GeneratedAssetRoot, ResolvedGeneratedAssets } from "./generated-assets.ts";
 export type { ResolvedProgressivePolicyV1 } from "./progressive-policy.ts";
 export { readResolvedGeneratedAssets } from "./generated-assets.ts";
