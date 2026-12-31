@@ -52,6 +52,7 @@ import {
   enrollGraphQLNativeOptimismQuery,
 } from "../../packages/graphql/src/index.ts";
 import type { GraphQLResult, GraphQLResultError } from "../../packages/graphql/src/index.ts";
+import { replayDirectResult } from "../../packages/graphql/src/confirmed-fields.ts";
 import { withAeolia } from "hesperia/aeolia";
 import type { ImportedApi } from "hesperia/aeolia";
 import {
@@ -6328,6 +6329,46 @@ const bounded = async <T>(work: Promise<T>, step = "confirmation control"): Prom
   }
 };
 
+test("confirmed prediction replay reuses only the current envelope with no remaining field change", () => {
+  type Envelope = {
+    readonly data: { readonly state: { shade: string; revision: number } };
+    readonly extensions?: { readonly source: string };
+  };
+  const current: Envelope = {
+    data: Object.freeze({ state: Object.freeze({ shade: "red", revision: 102 }) }),
+  };
+  const coverage = { fields: new Map(), paths: [["data", "state", "shade"]] };
+  const predict = (base: Envelope, revision = base.data.state.revision): Envelope => ({
+    ...base,
+    data: { ...base.data, state: { shade: "blue", revision } },
+  });
+
+  expect(replayDirectResult(current, predict(current), coverage)).toBe(current);
+
+  const sameShade = { ...current, data: { ...current.data, state: { ...current.data.state } } };
+
+  expect(replayDirectResult(current, sameShade, coverage)).toBe(current);
+
+  const later = {
+    data: Object.freeze({ state: Object.freeze({ ...current.data.state }) }),
+  };
+
+  expect(replayDirectResult(later, predict(later), coverage)).toBe(later);
+  expect(later).not.toBe(current);
+
+  const remaining = replayDirectResult(current, predict(current, 103), coverage);
+
+  expect(remaining).not.toBe(current);
+  expect(remaining.data.state).toStrictEqual({ shade: "red", revision: 103 });
+
+  const withMetadata = { ...predict(current), extensions: { source: "predictor" } };
+
+  expect(replayDirectResult(current, withMetadata, coverage)).toStrictEqual({
+    ...current,
+    extensions: withMetadata.extensions,
+  });
+});
+
 test.each([
   "supplied",
   "copied",
@@ -6345,6 +6386,8 @@ test.each([
   "independent validation edit old resolves",
   "independent validation edit old rejects",
   "independent validation edit later Watch old rejects",
+  "independent validation edit after carrier retirement earlier Watch old rejects",
+  "independent validation edit after carrier retirement later Watch old rejects",
   "independent validation edit ready then old resolves",
   "independent validation edit ready then old rejects",
   "independent validation edit reentrant old rejects",
@@ -6522,7 +6565,10 @@ test.each([
     const variables = { gateId: "refresh-" + mode };
     const secondVariables = { gateId: variables.gateId + "-second" };
     let onCache: (() => void) | undefined;
-    const laterWatchEdit = mode === "independent validation edit later Watch old rejects";
+    const laterWatchEdit = mode.includes("later Watch");
+    const afterCarrierRetirement = mode.startsWith(
+      "independent validation edit after carrier retirement",
+    );
 
     // This mode uses the application Watch installed after the provider below.
     if (edit && !laterWatchEdit) {
@@ -6639,6 +6685,8 @@ test.each([
       oldRelease: Promise.withResolvers<void>(),
       newStarted: Promise.withResolvers<void>(),
       newRelease: Promise.withResolvers<void>(),
+      newCalls: 0,
+      firstNewCheck: undefined as { input: GraphQLResult<Read>; origin: Error } | undefined,
       outcomes: [] as Promise<[PromiseSettledResult<EditResult>]>[],
     });
     const firstChecks = makeEditChecks();
@@ -6653,6 +6701,23 @@ test.each([
       if (!independentEdit || (revision !== 2 && revision !== 102)) return undefined;
 
       if (revision === 102) {
+        if (afterCarrierRetirement) {
+          const first = checks.firstNewCheck;
+
+          checks.firstNewCheck ??= { input: value, origin: new Error("First 102 validation") };
+          expect(
+            ++checks.newCalls,
+            first
+              ? "Duplicate 102 validation. Same input: " +
+                  Object.is(first.input, value) +
+                  ", same data: " +
+                  Object.is(first.input.data, value.data) +
+                  "\n" +
+                  first.origin.stack
+              : undefined,
+          ).toBe(1);
+        }
+
         checks.newStarted.resolve();
         return checks.newRelease.promise.then(() => ({ value }));
       }
@@ -6717,12 +6782,19 @@ test.each([
           ? { ...current.state, shade: "blue", ...(partial ? { revision: -2 } : {}) }
           : { ...current.state, revision: -1 },
     });
+    const replaysAt102: { base: GraphQLResult<Read>; predicted: GraphQLResult<Read> }[] = [];
     const rawOptimistic = (
       current: GraphQLResult<Read> | undefined,
       change: Input,
     ): GraphQLResult<Read> => {
       if (!current?.data) throw new Error("The prediction needs the committed Query");
-      return { ...current, data: predict(current.data, change) };
+      const predicted = { ...current, data: predict(current.data, change) };
+
+      if (afterCarrierRetirement && change.id === input.id && current.data.state.revision === 102) {
+        replaysAt102.push({ base: current, predicted });
+      }
+
+      return predicted;
     };
     const source = client.mutation({
       name: "graphql.normalized.confirm",
@@ -7708,6 +7780,7 @@ test.each([
         if (edit) editReady = retainReadiness();
 
         let firstPublication: unknown;
+        let firstEditEnvelope: GraphQLResult<Read> | undefined;
         const boundaries = subscriberEdit ? ["raw-first", "raw-second"] : ["cache"];
         const beforeNested: { source: string }[] = [];
         const afterNested: { source: string }[] = [];
@@ -7734,7 +7807,11 @@ test.each([
 
           observeEditCallback = (source) => {
             if (!reentrantEdit) {
-              firstPublication ??= snapshot(source);
+              if (!firstPublication) {
+                firstPublication = snapshot(source);
+                firstEditEnvelope = raw.value.peek();
+              }
+
               return;
             }
 
@@ -7775,6 +7852,11 @@ test.each([
 
         if (independentEdit) {
           if (!secondView || !secondSeed) throw new Error("Missing the second checked consumer");
+
+          if (afterCarrierRetirement) {
+            for (const outcome of await bounded(settled, "mutation retirement before edit"))
+              if (outcome.status === "rejected") throw outcome.reason;
+          }
 
           await bounded(
             Promise.all([firstChecks.oldStarted.promise, secondChecks.oldStarted.promise]),
@@ -7871,6 +7953,26 @@ test.each([
             }
           };
 
+          if (afterCarrierRetirement) {
+            const committed = currentCommit();
+            const peerCommit = currentCommit(secondRaw);
+
+            expect(
+              replaysAt102.some(
+                ({ base, predicted }) =>
+                  base === committed &&
+                  predicted.data !== committed.data &&
+                  predicted.data?.state.shade === "blue" &&
+                  predicted.data.state.revision === 102,
+              ),
+            ).toBe(true);
+            expect(firstEditEnvelope).toBe(committed);
+            expect(raw.value.peek()).toBe(committed);
+            expect(firstChecks.firstNewCheck?.input).toBe(committed);
+            expect(firstChecks.firstNewCheck?.input.data).toBe(committed.data);
+            expect(secondChecks.firstNewCheck?.input).toBe(peerCommit);
+          }
+
           assertLatestPending();
           const oldAfterReady = mode.includes("ready then old");
           const finishNew = async () => {
@@ -7933,6 +8035,9 @@ test.each([
           expect((await readEditReady())?.data?.state).toStrictEqual(latest);
           expect(currentCommit().data?.state).toStrictEqual(latest);
           expect(currentCommit(secondRaw).data?.state).toStrictEqual(latest);
+
+          if (afterCarrierRetirement)
+            expect([firstChecks.newCalls, secondChecks.newCalls]).toStrictEqual([1, 1]);
 
           if (reentrantEdit) {
             expect(requests).toHaveLength(3);

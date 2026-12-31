@@ -81,6 +81,10 @@ interface Activation {
   visible?: VisibleSample | undefined;
   providerBase?: {
     readonly value: unknown;
+    readonly retainedEdit?: {
+      readonly input: unknown;
+      readonly isCurrent: () => boolean;
+    };
     readonly publication?: {
       readonly sequence: number;
       readonly input: unknown;
@@ -644,12 +648,15 @@ function validateCandidate(
     const write = () => {
       const current = (): boolean => eligible(resource, activation, sequence);
       const live = resource.store.progress.peek();
-      const execution = live.status === "active" ? live.execution : undefined;
+      const execution =
+        live.status === "active" && mapped.supersedesExecution === live.execution
+          ? live.execution
+          : undefined;
       const publication = publishObservedQueryValue(
         resource.store,
         value,
         () => current() && sameBase(),
-        mapped.supersedesExecution === execution ? execution : undefined,
+        execution,
       );
 
       if (!publication) {
@@ -662,6 +669,9 @@ function validateCandidate(
         if (resource.registration.observation?.watchSamples) {
           activation.providerBase = {
             value: mapped.value,
+            ...(execution !== undefined
+              ? { retainedEdit: { input: value, isCurrent: publication.isCurrent } }
+              : {}),
             ...(mapped.rawPublication && mapped.refreshPublication && !validated
               ? { publication: { sequence, input: value, isCurrent: publication.isCurrent } }
               : {}),
@@ -1881,6 +1891,14 @@ export function joinRegisteredRawWatch(
         retire();
         writers.delete(writer);
       };
+    },
+    retainedEdit(input: unknown): object | undefined {
+      const receipt = selected.activation?.providerBase?.retainedEdit;
+
+      if (!receipt || !Object.is(receipt.input, input)) return undefined;
+
+      joined.assertCaptureAuthority();
+      return receipt.isCurrent() ? receipt : undefined;
     },
     validatedValue(input: unknown): ValidatedRawWatchSample | undefined {
       joined.assertCaptureAuthority();

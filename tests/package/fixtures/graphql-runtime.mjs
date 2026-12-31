@@ -2598,8 +2598,17 @@ async function checkInstalledSynchronousOptimism() {
           assert.deepEqual(display(), expected);
           assert.deepEqual(readRaw()?.data?.state, expected);
           assert.deepEqual(second.source?.value.get()?.data?.state, expected);
-          assert.equal(view.status(), "validating");
-          assert.equal(second.status(), "validating");
+
+          for (const [index, target] of [view, second].entries()) {
+            const status = target.status();
+
+            if (status !== "validating")
+              throw new Error(
+                `Checked caller ${index} is ${status} while 102 is held (new validation calls: ${newerCalls.join(", ")})`,
+                { cause: target.error() },
+              );
+          }
+
           assert.equal(view.value(), undefined);
           assert.equal(second.value(), undefined);
           assert.equal(view.error(), undefined);
