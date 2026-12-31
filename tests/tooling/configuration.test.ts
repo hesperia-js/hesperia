@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { checkProject } from "../../packages/tooling/src/project.ts";
+import { checkProject } from "@hesperia/tooling/project-service";
 import {
   projectConfigurationSourceCapture,
   readConfiguration,

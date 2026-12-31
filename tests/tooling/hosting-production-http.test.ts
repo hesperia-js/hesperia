@@ -50,7 +50,19 @@ import {
   previewProject,
   type ProjectServer,
 } from "../../packages/tooling/src/server.ts";
+import {
+  developmentWorkerTest,
+  retireDevelopmentServer,
+  workerFixture,
+} from "./development-worker-case.ts";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
+
+const devTest = developmentWorkerTest(import.meta.path, test);
+
+const toolingEntry = import.meta.resolve("@hesperia/tooling");
+const workerServer: typeof import("../../packages/tooling/dist/server.js") = await import(
+  new URL("server.js", toolingEntry).href
+);
 
 const roots: string[] = [];
 
@@ -2091,7 +2103,11 @@ test("production captures public bytes through worker and in-process builds", as
       "export default function ObjectPage() { return <main>Dynamic route</main>; }\n",
     );
 
-    const build = await prepareBuild(root);
+    const projectApi =
+      project.format === "typescript"
+        ? await import("@hesperia/tooling")
+        : { prepareBuild, writeBuild };
+    const build = await projectApi.prepareBuild(root);
 
     expect(build.hosting.version).toBe(2);
 
@@ -2119,7 +2135,7 @@ test("production captures public bytes through worker and in-process builds", as
       await rm(join(root, "source-files"), { recursive: true, force: true });
     }
 
-    const output = await writeBuild(root, build);
+    const output = await projectApi.writeBuild(root, build);
 
     await rm(join(root, "src"), { recursive: true, force: true });
 
@@ -3307,6 +3323,117 @@ const developmentPublicCaseTimeoutMs =
     2 * developmentPublicLifecycleReserves) *
   developmentPublicOperationTimeoutMs;
 
+test("failed development readiness requires retirement before fixture removal", async () => {
+  const startup = new Error("readiness failed");
+  const retirement = new Error("stderr still open");
+  const steps: string[] = [];
+
+  for (const phase of ["setup", "launch", "retired", "unconfirmed"] as const) {
+    const fixture = workerFixture(phase, async (own) => {
+      if (phase === "launch") throw startup;
+
+      own(async () => {
+        steps.push(`close:${phase}`);
+
+        if (phase === "unconfirmed") throw retirement;
+      });
+
+      throw startup;
+    });
+
+    async function exercise() {
+      if (phase === "setup") throw startup;
+
+      await fixture.start();
+    }
+
+    async function remove() {
+      steps.push(`remove:${phase}`);
+    }
+
+    const failure = await fixture.run(exercise, remove).catch((error: unknown) => error);
+
+    if (phase === "setup" || phase === "retired") expect(failure).toBe(startup);
+    else {
+      if (!(failure instanceof AggregateError))
+        throw new Error("Lost startup or retirement failure", { cause: failure });
+
+      expect(failure.errors[0]).toBe(startup);
+
+      if (phase === "unconfirmed") expect(failure.errors[1]).toBe(retirement);
+      else expect(String(failure.errors[1])).toContain("shutdown handle");
+    }
+  }
+
+  expect(steps).toStrictEqual([
+    "remove:setup",
+    "close:retired",
+    "remove:retired",
+    "close:unconfirmed",
+  ]);
+});
+
+test("a pending event cancellation cannot block shutdown or lose either error", async () => {
+  const assertion = new Error("event mismatch");
+  const cancellation = new Error("event reader still active");
+  const steps: string[] = [];
+  const stopped = completion();
+  const fixture = workerFixture("events", async (own) => {
+    own(async () => {
+      steps.push("close");
+
+      stopped.resolve();
+    });
+
+    return new URL("http://localhost/");
+  });
+
+  async function exercise() {
+    await fixture.start();
+
+    throw assertion;
+  }
+
+  async function cancel() {
+    steps.push("cancel");
+
+    await stopped.promise;
+
+    throw cancellation;
+  }
+
+  async function release() {
+    steps.push("remove");
+  }
+
+  const failure = await fixture.run(exercise, release, cancel).catch((error: unknown) => error);
+
+  if (!(failure instanceof AggregateError))
+    throw new Error("Lost exercise or cancellation failure", { cause: failure });
+
+  expect(failure.errors[0]).toBe(assertion);
+  expect(failure.errors[1]).toBe(cancellation);
+  expect(steps).toStrictEqual(["cancel", "close"]);
+});
+
+test("event cancellation and shutdown report independent failures", async () => {
+  const cancellation = new Error("cancel failed");
+  const shutdown = new Error("close failed");
+  const failure = await retireDevelopmentServer(
+    () => {
+      throw cancellation;
+    },
+    async () => {
+      throw shutdown;
+    },
+  ).catch((error: unknown) => error);
+
+  if (!(failure instanceof AggregateError))
+    throw new Error("Lost cancellation or shutdown failure", { cause: failure });
+
+  expect(failure.errors).toStrictEqual([cancellation, shutdown]);
+});
+
 test("development preserves public HTML bytes while instrumenting the application document", async () => {
   const payload = new Uint8Array([
     ...new TextEncoder().encode(
@@ -3322,10 +3449,30 @@ test("development preserves public HTML bytes while instrumenting the applicatio
 
     await mkdir(publicRoot);
     await writeFile(join(publicRoot, "café #%.html"), payload);
-    const server = await devProject(root, { port: 0 });
 
-    try {
-      const document = await fetch(new URL("/shop/", server.url), {
+    const fixture = workerFixture(
+      root,
+      format === "json"
+        ? async (own) => {
+            const server = await devProject(root, { port: 0 });
+
+            own(() => server.close());
+
+            return server.url;
+          }
+        : undefined,
+    );
+
+    const index = roots.indexOf(root);
+
+    if (index < 0) throw new Error(`Missing public HTML fixture: ${root}`);
+
+    roots.splice(index, 1);
+
+    async function exercise() {
+      const base = await fixture.start();
+
+      const document = await fetch(new URL("/shop/", base), {
         signal: AbortSignal.timeout(10_000),
         headers: { accept: "text/html" },
       });
@@ -3337,7 +3484,7 @@ test("development preserves public HTML bytes while instrumenting the applicatio
       expect(shell).toContain('name="hesperia-development-events"');
       expect(shell).toContain('<script type="module" src="/shop/_hesperia/client.js"></script>');
 
-      const url = new URL("/shop/caf%C3%A9%20%23%25.html?request=one", server.url);
+      const url = new URL("/shop/caf%C3%A9%20%23%25.html?request=one", base);
       const head = await fetch(url, {
         method: "HEAD",
         signal: AbortSignal.timeout(10_000),
@@ -3359,16 +3506,22 @@ test("development preserves public HTML bytes while instrumenting the applicatio
       expect(response.headers.get("content-type")).toBe(head.headers.get("content-type"));
       expect(response.headers.get("content-length")).toBe(head.headers.get("content-length"));
 
-      const control = await fetch(new URL("/shop/hesperia-build.json", server.url), {
+      const control = await fetch(new URL("/shop/hesperia-build.json", base), {
         headers: { accept: "application/json" },
         signal: AbortSignal.timeout(10_000),
       });
 
       expect(control.status).toBe(404);
       await control.arrayBuffer();
-    } finally {
-      await server.close();
     }
+
+    async function release() {
+      await unlinkFrameworkPackages(root);
+
+      await rm(root, { recursive: true, force: true });
+    }
+
+    await fixture.run(exercise, release);
   }
 }, 120_000);
 
@@ -3413,7 +3566,9 @@ async function verifyDevelopmentPublicFiles(format: ConfigurationFormat): Promis
     // JSON preparation is joined by server.close(); generic teardown must not remove its live root.
     roots.splice(roots.indexOf(root), 1);
 
-    server = await devProject(root, {
+    const start = format === "typescript" ? workerServer.devProject : devProject;
+
+    server = await start(root, {
       port: 0,
       report: (message) => reports.push(message),
     });
@@ -3735,30 +3890,26 @@ async function verifyDevelopmentPublicFiles(format: ConfigurationFormat): Promis
     developmentPublicOperationTimeoutMs,
     `Development public-file ${format} close timed out`,
   );
-  let serverClosed = false;
+  let retired = false;
 
   try {
-    try {
-      await reader?.cancel();
-    } catch (error) {
-      failures.push(error);
-    }
+    if (server) {
+      const active = server;
 
-    try {
-      if (server !== undefined) {
-        await closeServer(`development-public-${format}`, server);
-        serverClosed = true;
-      }
-    } catch (error) {
-      failures.push(error);
+      await retireDevelopmentServer(
+        () => (reader ? withAbort(reader.cancel(), closeDeadline.signal) : undefined),
+        () => withAbort(closeServer(`development-public-${format}`, active), closeDeadline.signal),
+      );
+
+      retired = true;
     }
+  } catch (error) {
+    failures.push(error);
   } finally {
     closeDeadline.close();
   }
 
-  if (closeDeadline.signal.aborted) failures.push(closeDeadline.signal.reason);
-
-  if (serverClosed) {
+  if (retired) {
     if (failures.length === 0) {
       const captureDeadline = createDeadline(
         developmentPublicOperationTimeoutMs,
@@ -3766,7 +3917,11 @@ async function verifyDevelopmentPublicFiles(format: ConfigurationFormat): Promis
       );
 
       try {
-        const empty = await prepareBuild(root);
+        const projectApi =
+          format === "typescript"
+            ? await import("@hesperia/tooling")
+            : { prepareBuild, writeBuild };
+        const empty = await projectApi.prepareBuild(root);
 
         expect(empty.hosting.mode).toBe("production");
 
@@ -3774,7 +3929,7 @@ async function verifyDevelopmentPublicFiles(format: ConfigurationFormat): Promis
 
         expect("publicFiles" in empty).toBe(false);
 
-        const output = await writeBuild(root, empty);
+        const output = await projectApi.writeBuild(root, empty);
         const captured = await readBrowserStaticV4Capture(output, 1);
 
         expect("publicFiles" in captured.inventory).toBe(false);
@@ -3814,13 +3969,11 @@ async function verifyDevelopmentPublicFiles(format: ConfigurationFormat): Promis
   if (failures.length) throw failures[0];
 }
 
-test(
+devTest(
   "development updates public files through worker and in-process builds",
-  async () => {
-    for (const format of ["typescript", "json"] as const)
-      await verifyDevelopmentPublicFiles(format);
-  },
+  verifyDevelopmentPublicFiles,
   developmentPublicCaseTimeoutMs,
+  ["typescript", "json"],
 );
 
 async function withFixtureCleanup(
@@ -4140,7 +4293,9 @@ for (const [worker, completeRoute, managed] of [
   [false, true, true],
   [true, true, true],
 ] as const) {
-  test(
+  const register = managed && worker ? devTest : test;
+
+  register(
     (completeRoute
       ? "development recovers a route changed after an empty capture"
       : "development retains the last good route when the empty capture is current") +
@@ -4167,6 +4322,8 @@ export default function Page() {
       type Attempt = { readonly signal: AbortSignal | undefined; sawEmpty: boolean };
       let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
       let browserStarted: ReturnType<typeof chromium.launch> | undefined;
+      let browserClosed = false;
+      let readerClosed = false;
       let gate: ReturnType<typeof Bun.serve> | undefined;
       let preparationSpy: { mockRestore(): void } | undefined;
       let active: Attempt | undefined;
@@ -4185,6 +4342,33 @@ export default function Page() {
       let noticeFailure: string | undefined;
       const reports: string[] = [];
       const second = Buffer.from(pageSource("second"));
+
+      async function closeBrowser() {
+        if (browserStarted) browser ??= await withAbort(browserStarted, cleanup!.signal);
+        if (!browser) return;
+
+        await withAbort(browser.close(), cleanup!.signal);
+
+        browserClosed = true;
+      }
+
+      async function closeControl() {
+        const retirement = cleanup!.signal;
+
+        await retireDevelopmentServer(
+          () => (reader ? withAbort(reader.cancel(), retirement) : undefined),
+          async () => {
+            if (ready) server ??= await withAbort(ready, retirement);
+            if (!server) return;
+
+            await withAbort(server.close(), retirement);
+
+            closed = true;
+          },
+        );
+
+        readerClosed = true;
+      }
 
       await withFixtureCleanup(async () => {
         await withAbort(linkFrameworkPackages(root), signal);
@@ -4372,7 +4556,9 @@ export default function Page() {
         }
 
         const options = { port: 0, report: (message: string) => reports.push(message) };
-        const client = await import("../../packages/tooling/src/project-worker-client.ts");
+        const start = worker ? workerServer.devProject : devProject;
+        const client: typeof import("../../packages/tooling/dist/project-worker-client.js") =
+          await import(new URL("project-worker-client.js", toolingEntry).href);
 
         if (managed) {
           if (worker) {
@@ -4413,9 +4599,9 @@ export default function Page() {
             );
           }
 
-          ready = devProject(root, options);
+          ready = start(root, options);
         } else {
-          ready = devProject(root, options, (projectRoot, ownerSignal) =>
+          ready = start(root, options, (projectRoot, ownerSignal) =>
             observeAttempt(projectRoot, ownerSignal, () =>
               worker
                 ? client.buildInProjectProcess(projectRoot, true, ownerSignal)
@@ -4541,17 +4727,14 @@ export default function Page() {
           cleanup = createDeadline(15_000);
         },
         async () => {
-          if (browserStarted) browser ??= await withAbort(browserStarted, cleanup!.signal);
-          if (browser) await withAbort(browser.close(), cleanup!.signal);
-        },
-        async () => {
-          if (reader) await withAbort(reader.cancel(), cleanup!.signal);
-        },
-        async () => {
-          if (ready) server = await withAbort(ready, cleanup!.signal);
-          if (!server) return;
-          await withAbort(server.close(), cleanup!.signal);
-          closed = true;
+          const results = await Promise.allSettled([closeBrowser(), closeControl()]);
+          const errors: unknown[] = [];
+
+          for (const result of results) {
+            if (result.status === "rejected") errors.push(result.reason);
+          }
+
+          if (errors.length) throw new AggregateError(errors, "Browser or control cleanup failed");
         },
         () => {
           if (ready && !closed) throw new Error("Control closure was not verified");
@@ -4564,8 +4747,14 @@ export default function Page() {
           if (gate) await withAbort(Promise.resolve(gate.stop(true)), cleanup!.signal);
         },
         async () => {
-          if (!sampled || !closed)
-            throw new Error("Control fixture retained after incomplete sample or retirement");
+          if (
+            !sampled ||
+            !closed ||
+            !readerClosed ||
+            (browserStarted && !browserClosed) ||
+            cleanup!.signal.aborted
+          )
+            throw new Error(`Control fixture retained after incomplete retirement: ${root}`);
 
           await withAbort(unlinkFrameworkPackages(root), cleanup!.signal);
           await withAbort(rm(root, { recursive: true, force: true }), cleanup!.signal);
@@ -4697,38 +4886,41 @@ export default defineConfig({ target: { version: 1, runtime: "browser", profile:
       phase.signal,
     );
 
+    const tooling = await import("@hesperia/tooling");
     const starting = track(
-      devProject(
-        root,
-        {
-          port: 0,
-          report: (message) => {
-            if (message !== missingReport || !server || shutdown) return;
+      workerServer
+        .devProject(
+          root,
+          {
+            port: 0,
+            report: (message) => {
+              if (message !== missingReport || !server || shutdown) return;
 
-            signalWasLive = revisionSignal !== undefined && !revisionSignal.aborted;
-            closing = true;
-            beginClose();
-            signalAbortedDuringClose = revisionSignal?.aborted === true;
-            reportReached();
+              signalWasLive = revisionSignal !== undefined && !revisionSignal.aborted;
+              closing = true;
+              beginClose();
+              signalAbortedDuringClose = revisionSignal?.aborted === true;
+              reportReached();
+            },
           },
-        },
-        async (project, signal) => {
-          const build = await track(prepareBuild(project, true));
+          async (project, signal) => {
+            const build = await track(tooling.prepareBuild(project, true));
 
-          if (!builds.initial) builds.initial = build;
+            if (!builds.initial) builds.initial = build;
 
-          if (build.watch?.some((item) => item.kind === "directory" && item.dir === missing)) {
-            builds.changed = build;
-            revisionSignal = signal;
-          }
+            if (build.watch?.some((item) => item.kind === "directory" && item.dir === missing)) {
+              builds.changed = build;
+              revisionSignal = signal;
+            }
 
-          return build;
-        },
-      ).then((started) => {
-        startupSucceeded = true;
-        server = started;
-        return started;
-      }),
+            return build;
+          },
+        )
+        .then((started) => {
+          startupSucceeded = true;
+          server = started;
+          return started;
+        }),
     );
 
     server = await withAbort(starting, phase.signal);
@@ -4918,7 +5110,13 @@ test("public dependency replacement and rollback use the existing native watcher
       signal,
     );
 
-  try {
+  const index = roots.indexOf(root);
+
+  if (index < 0) throw new Error(`Missing public watcher fixture: ${root}`);
+
+  roots.splice(index, 1);
+
+  async function exercise() {
     server = await devProject(
       root,
       {
@@ -5225,16 +5423,38 @@ test("public dependency replacement and rollback use the existing native watcher
     watches.registration(root).notify("root-target.bin");
 
     await waitForPublicBytes(nextEvent, liveURL, finalChanged, signal);
-  } finally {
+  }
+
+  let retired = false;
+
+  async function retire() {
     releaseFailure.resolve();
     deadline.close();
 
-    await reader?.cancel().catch(() => undefined);
+    if (!server) throw new Error(`Public watcher startup unconfirmed: ${root}`);
+
+    const active = server;
+    const cleanup = createDeadline(240_000 - 210_000, "Public watcher cleanup timed out");
 
     try {
-      await closeServer("public-watch-order", server);
+      await retireDevelopmentServer(
+        () => (reader ? withAbort(reader.cancel(), cleanup.signal) : undefined),
+        () => withAbort(closeServer("public-watch-order", active), cleanup.signal),
+      );
+
+      retired = true;
     } finally {
-      watches.restore();
+      cleanup.close();
     }
   }
+
+  async function remove() {
+    if (!retired) return;
+
+    await unlinkFrameworkPackages(root);
+
+    await rm(root, { recursive: true, force: true });
+  }
+
+  await withFixtureCleanup(exercise, [retire, () => watches.restore(), remove]);
 }, 240_000);

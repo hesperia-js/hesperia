@@ -763,7 +763,10 @@ async function readTargetedBrowserCapture(output: string) {
   return capture;
 }
 
-const emittedToolingServer = resolve(import.meta.dir, "../../packages/tooling/dist/server.js");
+const emittedToolingServer = resolve(
+  import.meta.dir,
+  "../../packages/tooling/dist/development/server.js",
+);
 const nativeSsrFixture = resolve(import.meta.dir, "fixtures/applications/development-native-ssr");
 const nativeSsrFixtureFiles = [
   "hesperia.config.ts",
@@ -793,7 +796,7 @@ interface NativeLoadHolderObservation {
   readonly byteLength: number;
 }
 
-const nativeLoadHolderPreloadSource = String.raw`
+const nativeLoadHolderObserverSource = String.raw`
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, watch } from "node:fs";
 import { access, readFile, rename, writeFile } from "node:fs/promises";
@@ -901,6 +904,7 @@ Bun.plugin({
 
 function nativeLoadHolderServerHarnessSource(serverModuleURL: string): string {
   return String.raw`
+import "./native-load-holder-observer.mjs";
 import { randomUUID } from "node:crypto";
 import { watch } from "node:fs";
 import { access, rename, writeFile } from "node:fs/promises";
@@ -2032,34 +2036,31 @@ async function withNativeLoadHolderProjectServer(
   const root = await createNativeSsrProject(nativeSsrBunHonoTarget);
   const controlDirectory = await createNativeSsrControlDirectory();
   const stageRoot = join(controlDirectory, "native-load-staging");
-  const preloadPath = join(controlDirectory, "native-load-holder-preload.mjs");
+  const observerPath = join(controlDirectory, "native-load-holder-observer.mjs");
   const harnessPath = join(controlDirectory, "native-load-holder-server.mjs");
 
   await mkdir(stageRoot);
-  await writeFile(preloadPath, nativeLoadHolderPreloadSource);
+  await writeFile(observerPath, nativeLoadHolderObserverSource);
   await writeFile(
     harnessPath,
     nativeLoadHolderServerHarnessSource(pathToFileURL(emittedToolingServer).href),
   );
 
-  const child = Bun.spawn(
-    [process.execPath, "--conditions=development", "--preload", preloadPath, harnessPath],
-    {
-      cwd: root,
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-      env: {
-        ...Bun.env,
-        HESPERIA_NATIVE_SSR_CONTROL_DIRECTORY: controlDirectory,
-        HESPERIA_NATIVE_SSR_STAGE_ROOT: stageRoot,
-        TEMP: stageRoot,
-        TMP: stageRoot,
-        TMPDIR: stageRoot,
-        BUN_TMPDIR: stageRoot,
-      },
+  const child = Bun.spawn([process.execPath, "--conditions=development", harnessPath], {
+    cwd: root,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+    env: {
+      ...Bun.env,
+      HESPERIA_NATIVE_SSR_CONTROL_DIRECTORY: controlDirectory,
+      HESPERIA_NATIVE_SSR_STAGE_ROOT: stageRoot,
+      TEMP: stageRoot,
+      TMP: stageRoot,
+      TMPDIR: stageRoot,
+      BUN_TMPDIR: stageRoot,
     },
-  );
+  });
   const stdoutTask = new Response(child.stdout).text();
   const stderrTask = new Response(child.stderr).text();
   const readyPath = join(controlDirectory, "native-load-holder-server-ready.json");
@@ -2156,7 +2157,7 @@ async function withNativeLoadHolderProjectServer(
           !("byteLength" in value) ||
           typeof value.byteLength !== "number"
         )
-          throw new Error("The native load holder preload wrote an invalid bridge receipt");
+          throw new Error("The native load holder observer wrote an invalid bridge receipt");
 
         return value as NativeLoadHolderObservation;
       },

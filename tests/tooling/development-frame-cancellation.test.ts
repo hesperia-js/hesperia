@@ -13,7 +13,9 @@ test.each([
   ["chunk-complete", "a complete body chunk transfer serves the development document"],
   ["chunk-cancel", "owner cancellation after the body header preserves the exact reason"],
   ["chunk-disconnect", "peer disconnect during a body chunk remains visible after owner abort"],
+  ["chunk-invalid", "a body chunk with a malformed request identity fails admission"],
   ["chunk-wrong", "a body chunk with the wrong request identity is rejected"],
+  ["chunk-sequence", "a body chunk with the wrong sequence is rejected by the sealed row"],
   ["chunk-null", "a null body chunk is rejected by the frame decoder"],
   [
     "browser-preparation-cancel",
