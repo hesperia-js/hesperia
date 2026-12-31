@@ -14,8 +14,9 @@ import Structure, {
 
 export async function probeListCreator(wrappedFirst: boolean) {
   const native = Document.prototype.createElement;
+  const options = { is: "getter-emphasis" };
   const callbacks: string[] = [];
-  let supported = true;
+  let supported = false;
   let customized = false;
   let masked = false;
   let reads = 0;
@@ -35,19 +36,30 @@ export async function probeListCreator(wrappedFirst: boolean) {
   }
 
   try {
-    customElements.define("getter-emphasis", GetterEmphasis, { extends: "em" });
+    customElements.define(options.is, GetterEmphasis, { extends: "em" });
   } catch (error) {
     if (!(error instanceof DOMException && error.name === "NotSupportedError")) throw error;
+  }
 
-    supported = false;
+  // Registration can succeed even when element creation ignores the is option.
+  if (customElements.get(options.is) === GetterEmphasis) {
+    const probe: HTMLElement = Reflect.apply(native, document, ["em", options]);
+
+    try {
+      document.body.append(probe);
+      supported = probe instanceof GetterEmphasis;
+    } finally {
+      probe.remove();
+      callbacks.length = 0;
+    }
   }
 
   function wrapped(this: Document, tag: string) {
     receiver = this === document;
     wrapperCalls++;
-    const node: HTMLElement = Reflect.apply(native, this, [tag, { is: "getter-emphasis" }]);
+    const node: HTMLElement = Reflect.apply(native, this, [tag, options]);
 
-    customized = supported && node instanceof GetterEmphasis;
+    customized = node instanceof GetterEmphasis;
 
     if (customized) {
       node.removeAttribute("is");
