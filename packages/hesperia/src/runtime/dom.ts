@@ -2162,6 +2162,7 @@ export function moveNativeLayoutRange(
   parent: Node,
   before?: Node,
   isCurrent?: () => boolean,
+  keepAdjacent = false,
 ): void {
   range.owner.assertActive();
   const scheduler = range.owner.context.scheduler;
@@ -2194,14 +2195,32 @@ export function moveNativeLayoutRange(
       throw new RenderFault("native-range", "A native range destination has no creation document");
 
     withNativeRangeMoveFrame(range, () => {
-      const staging = document.createDocumentFragment();
+      // A held frame can project nodes from an earlier placement. Prove every
+      // live edge here, and leave nested range validation and rebasing below.
+      const adjacent =
+        keepAdjacent &&
+        before !== undefined &&
+        projection.length === 1 &&
+        range.segments.length === 1 &&
+        range.occurrence === "structure" &&
+        range.segments[0]!.parent === parent &&
+        nodes[0] === range.segments[0]!.start &&
+        nodes.at(-1) === range.segments[0]!.end &&
+        nodes.every(
+          (node, index) =>
+            node.parentNode === parent && node.nextSibling === (nodes[index + 1] ?? before),
+        );
+
+      if (keepAdjacent && !moveIsCurrent()) return;
+
+      const staging = adjacent ? undefined : document.createDocumentFragment();
 
       for (const node of nodes) {
-        staging.appendChild(node);
+        if (staging) staging.appendChild(node);
         if (!moveIsCurrent()) return;
       }
 
-      parent.insertBefore(staging, before ?? null);
+      if (staging) parent.insertBefore(staging, before ?? null);
       if (!moveIsCurrent()) return;
 
       const mutable = range as MutableNativeDOMRange;
@@ -2900,6 +2919,21 @@ function setAttribute(node: Element, name: string, value: unknown): void {
   else node.setAttribute(name, value === true ? "" : String(value));
 }
 
+// A customized built-in can retain its callbacks after losing both its "is"
+// attribute and its prototype. Record only ordinary creation without options.
+// This compares against the prototype method present at module initialization.
+const listCreator =
+  typeof globalThis.Element?.prototype.moveBefore === "function" &&
+  typeof globalThis.Element.prototype.getAnimations === "function"
+    ? globalThis.Document?.prototype.createElement
+    : undefined;
+const createdListElements = listCreator ? new WeakSet<Node>() : undefined;
+
+/** @internal Fresh list elements created here, excluding claimed and appended inputs. */
+export function isCreatedListElement(node: Node): boolean {
+  return createdListElements?.has(node) === true;
+}
+
 /**
  * Create the actual native element. Dynamic attributes are explicitly marked;
  * event callbacks remain callbacks and are released with their owner.
@@ -2942,10 +2976,23 @@ export function element(
     );
 
   const document = ownerCreationDocument(owner);
-  const node =
-    namespace !== undefined
-      ? document.createElementNS(namespace, tag)
-      : document.createElement(tag);
+  let node: Element;
+
+  if (namespace !== undefined) {
+    node = document.createElementNS(namespace, tag);
+  } else if (
+    (tag === "ul" || tag === "li" || tag === "em") &&
+    listCreator !== undefined &&
+    document === globalThis.document
+  ) {
+    const createElement = document.createElement;
+
+    node = Reflect.apply(createElement, document, [tag]);
+
+    if (createElement === listCreator) createdListElements?.add(node);
+  } else {
+    node = document.createElement(tag);
+  }
 
   owner.nodes.add(node);
 
