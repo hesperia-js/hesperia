@@ -92,6 +92,8 @@ Constructing a router installs shared tracking for direct `history.pushState()` 
 
 Hesperia records Back and Forward state in a capture listener on `window`. This covers the browser buttons and gestures as well as script-driven traversal. Generated startup installs tracking before loading the application configuration and shell. If you construct a router yourself, construct it before registering listeners that can move the URL.
 
+If your application calls `window.dispatchEvent()` with a `new PopStateEvent(...)`, let Hesperia’s listener run first whenever you reuse the event or change the URL during dispatch. An earlier listener can read the previous delivery’s state on reuse. If it changes the URL, a later listener can see a different value for the same delivery. Reading `event.state` before the change alone cannot prevent both cases.
+
 What matters is **which listener runs first**. The browser delivers `popstate` directly to `window`. On some browsers, an ordinary listener registered earlier on that same window runs before Hesperia’s capture listener. Omitting `capture: true` does not establish the order.
 
 For a listener that runs before Hesperia, **track first or read `event.state` first** in either of these cases:

@@ -82,6 +82,7 @@ interface Replacement extends EntryIdentity {
   readonly receiver: symbol;
   readonly firstUrl: string;
   readonly previousUrl: string;
+  readonly departed: EntryIdentity | undefined;
 }
 
 const windows = new WeakMap<Window, WindowRecord>();
@@ -90,13 +91,19 @@ const projectedHistory = new WeakSet<History>();
 const nativePopStateGetters = new WeakMap<() => unknown, () => unknown>();
 const popStateReceivers = new WeakMap<Window, symbol>();
 
+interface PendingReplacementRefusal {
+  readonly physical: object;
+  readonly candidate: EntryIdentity;
+  readonly departed: EntryIdentity;
+}
+
 // Only the physical object installed by a tracked replacement can attest
 // to earlier URLs. Keep two endpoints, never a chain of entries or payloads.
 const replacedUrls = new WeakMap<object, Replacement & { url: string }>();
 
-// A push in an earlier capture listener moves the live URL before delivery.
-// Key the departure by the native object alone. A refusal must also survive.
-const pushSources = new WeakMap<
+// An earlier listener can move the live URL before delivery. Key the departure
+// by the native object alone. A refusal must also survive.
+const departureSources = new WeakMap<
   object,
   { receiver: symbol; entry: (EntryIdentity & { url: string }) | undefined }
 >();
@@ -282,12 +289,13 @@ function replacementSource(target: Window, physical: unknown, entry: HistoryEntr
     position: entry.position,
     firstUrl: continues ? prior.firstUrl : entry.url,
     previousUrl: entry.url,
+    departed: continues ? prior.departed : undefined,
   };
 }
 
 // An earlier listener can replace the destination before our first read.
 // Validate the live entry and the event against their respective URLs.
-function replacedDestination(target: Window, physical: unknown): HistoryEntry | undefined {
+function replacedDestination(target: Window, physical: unknown): { state: unknown } | undefined {
   const history = target.history;
   const getter = historyStateGetters.get(history);
   const current: unknown = getter && Reflect.apply(getter, history, []);
@@ -299,6 +307,12 @@ function replacedDestination(target: Window, physical: unknown): HistoryEntry | 
   const after = readEnvelope(current, href, origin);
 
   if (!after || prior.url !== href || !sameEntry(prior, after)) return undefined;
+
+  if (prior.departed) {
+    const original = readEnvelope(physical, href, origin, false);
+
+    if (original && sameEntry(prior.departed, original)) return { state: physical };
+  }
 
   const before =
     readEnvelope(physical, prior.previousUrl, origin) ??
@@ -312,7 +326,7 @@ function replacedDestination(target: Window, physical: unknown): HistoryEntry | 
 function deliveryState(event: PopStateEvent, target: Window, physical: unknown): unknown {
   if (event.isTrusted && isNonNullObject(physical)) {
     const source =
-      event.currentTarget === target && event.target === target && pushSources.get(physical);
+      event.currentTarget === target && event.target === target && departureSources.get(physical);
 
     if (source) {
       const { entry, receiver } = source;
@@ -366,8 +380,8 @@ function currentEventGetter(window: Window): (() => unknown) | undefined {
   return name === "get event" || name === "event" ? get : undefined;
 }
 
-// A first native read after push need not share the departing History object.
-// Snapshot only while the live delivery and both native accessors agree.
+// Snapshot the live delivery before the write, while its native object or a
+// witnessed replacement still binds it to the current entry.
 function observeDepartingPopState(window: Window, get: () => unknown, physical: object): void {
   try {
     // Use the captured browser getter with its original Window. Application
@@ -387,8 +401,12 @@ function observeDepartingPopState(window: Window, get: () => unknown, physical: 
     const getter = nativeGetter(event, "state");
     const native = getter && nativePopStateGetters.get(getter);
 
-    if (native && Reflect.apply(native, event, []) === physical)
-      snapshotPopState(event, window, physical);
+    if (!native) return;
+
+    const delivered: unknown = Reflect.apply(native, event, []);
+
+    if (delivered === physical || replacedDestination(window, delivered))
+      snapshotPopState(event, window, delivered);
   } catch {
     // Observation must not change the result or exception of the History call.
   }
@@ -967,7 +985,11 @@ class SharedHistoryTracker {
     };
   }
 
-  #accept(expectedUrl: string, replacement?: Replacement): void {
+  #accept(
+    expectedUrl: string,
+    replacement?: Replacement,
+    refused?: PendingReplacementRefusal,
+  ): void {
     const currentUrl = this.#window.location.href;
     const physical = this.#getNativeState();
     let actual = readEnvelope(physical, currentUrl, this.#window.location.origin, false);
@@ -989,13 +1011,35 @@ class SharedHistoryTracker {
       ]);
     } else if (
       replacement &&
-      (replacement.firstUrl !== currentUrl || replacement.previousUrl !== currentUrl) &&
+      (replacement.departed ||
+        replacement.firstUrl !== currentUrl ||
+        replacement.previousUrl !== currentUrl) &&
       replacement.receiver === popStateReceivers.get(this.#window) &&
       sameEntry(replacement, actual) &&
       isNonNullObject(physical) &&
       this.#read(currentUrl, physical)
     ) {
       replacedUrls.set(physical, { ...replacement, url: currentUrl });
+    } else if (
+      refused &&
+      isNonNullObject(physical) &&
+      physical !== refused.physical &&
+      currentUrl === expectedUrl &&
+      sameEntry(refused.candidate, actual) &&
+      this.#read(currentUrl, physical)
+    ) {
+      // Later replacements can move back to the rejected record's URL.
+      // Carry its identity only while replacing this same live entry.
+      replacedUrls.set(physical, {
+        receiver: popStateReceivers.get(this.#window)!,
+        trackerId: actual.trackerId,
+        id: actual.id,
+        position: actual.position,
+        url: currentUrl,
+        firstUrl: currentUrl,
+        previousUrl: currentUrl,
+        departed: refused.departed,
+      });
     }
 
     this.#nextEntryId = Math.max(this.#nextEntryId, actual.id);
@@ -1024,17 +1068,20 @@ class SharedHistoryTracker {
     const resolveUrl = typeof url === "string" ? () => url : url;
     let candidate: HistoryEntry | undefined;
     let replacement: Replacement | undefined;
-    let rememberPush: (() => void) | undefined;
+    let refused: PendingReplacementRefusal | undefined;
+    let rememberDeparture: (() => void) | undefined;
 
     const getCandidate = () => {
       if (candidate) return candidate;
 
       const physical = this.#getNativeState();
-      const current = this.#read(this.#window.location.href, physical);
+      const { href, origin } = this.#window.location;
+      const current = this.#read(href, physical);
 
       if (disposition === "replace" && current)
         replacement = replacementSource(this.#window, physical, current);
-      else if (disposition === "push" && isNonNullObject(physical)) {
+
+      if (isNonNullObject(physical)) {
         if (this.#currentEvent)
           observeDepartingPopState(this.#window, this.#currentEvent, physical);
 
@@ -1046,12 +1093,27 @@ class SharedHistoryTracker {
           position: current.position,
         };
 
-        rememberPush = () => {
-          pushSources.set(physical, { receiver, entry });
+        rememberDeparture = () => {
+          departureSources.set(physical, { receiver, entry });
         };
       }
 
       candidate = this.#candidate(current, resolveUrl(), state, disposition);
+
+      if (disposition === "replace" && !current && isNonNullObject(physical)) {
+        const departed = readEnvelope(physical, href, origin, false);
+
+        if (departed) {
+          // A reload can resume an older allocation point while a later
+          // entry's untouched state still exists at a different URL.
+          if (sameEntry(departed, candidate)) candidate = { ...candidate, id: candidate.id + 1 };
+
+          const { trackerId, id, position } = departed;
+
+          refused = { physical, candidate, departed: { trackerId, id, position } };
+        }
+      }
+
       return candidate;
     };
 
@@ -1094,9 +1156,9 @@ class SharedHistoryTracker {
       accept: () => {
         const writtenUrl = wrapped.__hesperiaHistory.url;
 
-        rememberPush?.();
+        rememberDeparture?.();
 
-        this.#accept(writtenUrl, replacement);
+        this.#accept(writtenUrl, replacement, refused);
 
         return writtenUrl;
       },
