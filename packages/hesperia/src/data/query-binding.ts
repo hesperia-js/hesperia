@@ -1608,6 +1608,7 @@ export function prepareRegisteredRawQuery(
       },
       () => completion?.read(),
       rawWatch ? (input) => observation?.validatedValue(input) : undefined,
+      (input) => observation?.prepareSampleCheck(input),
     );
 
   if (rawWatch) {

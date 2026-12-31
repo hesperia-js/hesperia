@@ -64,6 +64,7 @@ interface Membership {
 }
 
 interface MembershipActivity {
+  checking?: { readonly receipt: object; pending: number };
   witness?: {
     readonly activation: Activation;
     readonly token: object;
@@ -78,7 +79,14 @@ interface NativeObservationOriginal {
 
 interface Activation {
   visible?: VisibleSample | undefined;
-  providerBase?: { readonly value: unknown };
+  providerBase?: {
+    readonly value: unknown;
+    readonly publication?: {
+      readonly sequence: number;
+      readonly input: unknown;
+      readonly isCurrent: () => boolean;
+    };
+  };
   partialBase?: { readonly value: unknown };
   stopped: boolean;
   stopAssigned: boolean;
@@ -426,6 +434,22 @@ function currentMember(resource: Resource, member: Membership): boolean {
   );
 }
 
+// A normalized refresh can reach a document on a different Graph. A newer
+// edit may replace that exact publication while its own check is outstanding.
+// This receipt describes Store currency only. It cannot settle an execution.
+function replacesPendingSample(resource: Resource, activation: Activation): boolean {
+  const receipt = activation.providerBase?.publication;
+
+  if (!receipt || receipt.sequence + 1 !== resource.sequence || !receipt.isCurrent()) return false;
+
+  for (const member of resource.members) {
+    if (member.activity?.checking?.receipt === receipt && currentMember(resource, member))
+      return true;
+  }
+
+  return false;
+}
+
 function eligible(resource: Resource, activation: Activation, sequence: number): boolean {
   if (!currentActivation(resource, activation, sequence)) return false;
 
@@ -596,6 +620,21 @@ function validateCandidate(
 
     validateCandidate(resource, activation, sequence, mapped, { base: live, value });
   };
+  const progress = mapped.supersedesExecution && resource.store.progress.peek();
+  const replacesRequest =
+    progress?.status === "active" && mapped.supersedesExecution === progress.execution;
+
+  // An application boundary and a live shared writer coordinate delivery.
+  // A replacement may also supersede an exact request or the prior checked
+  // publication. Only the selected Store can replace the request's value.
+  const coordinated =
+    checked &&
+    !pending &&
+    (mapped.rawPublication ||
+      resource.sharedWriters?.size ||
+      replacesRequest ||
+      replacesPendingSample(resource, activation)) &&
+    (!shared || sameObservedField(candidate, mapped.value));
   let deferred = false;
   const publish = (value: unknown, validated?: { readonly value: unknown }): void => {
     if (!eligible(resource, activation, sequence)) return;
@@ -604,7 +643,8 @@ function validateCandidate(
 
     const write = () => {
       const current = (): boolean => eligible(resource, activation, sequence);
-      const execution = resource.store.progress.peek().execution;
+      const live = resource.store.progress.peek();
+      const execution = live.status === "active" ? live.execution : undefined;
       const publication = publishObservedQueryValue(
         resource.store,
         value,
@@ -620,7 +660,12 @@ function validateCandidate(
 
       if (current() && publication.isLatestWrite()) {
         if (resource.registration.observation?.watchSamples) {
-          activation.providerBase = { value: mapped.value };
+          activation.providerBase = {
+            value: mapped.value,
+            ...(mapped.rawPublication && mapped.refreshPublication && !validated
+              ? { publication: { sequence, input: value, isCurrent: publication.isCurrent } }
+              : {}),
+          };
           delete activation.partialBase;
         }
 
@@ -641,18 +686,18 @@ function validateCandidate(
     const schedule =
       !deferred &&
       checked &&
-      (resource.sharedWriters?.size || mapped.rawPublication || mapped.supersedesExecution)
+      (resource.sharedWriters?.size || coordinated || mapped.supersedesExecution)
         ? batch
         : afterPropagation;
 
     scheduleRawPublication(resource, activation, sequence, write, schedule);
   };
 
-  // Only an adapter that supplies independently checked samples can opt into raw delivery.
-  const validateOutput =
-    checked && mapped.rawPublication
-      ? undefined
-      : (resource.raw.outputRegistration?.validateOutput ?? resource.registration.validateOutput);
+  // Validate the actual merged candidate before commitment. An ordinary edit
+  // also stays behind the schema unless this delivery requires raw agreement.
+  const validateOutput = coordinated
+    ? undefined
+    : (resource.raw.outputRegistration?.validateOutput ?? resource.registration.validateOutput);
 
   if (!eligible(resource, activation, sequence)) return;
 
@@ -1787,6 +1832,42 @@ export function joinRegisteredRawWatch(
 
   return {
     ...joined,
+    // Capture the exact refresh before invoking the schema. Only an async
+    // check attached to that same publication can admit a later replacement.
+    prepareSampleCheck(input: unknown) {
+      const activity = caller.activity;
+      const receipt = selected.activation?.providerBase?.publication;
+
+      if (!activity || !receipt || !Object.is(receipt.input, input)) return;
+
+      return {
+        start() {
+          if (
+            caller.activity !== activity ||
+            selected.activation?.providerBase?.publication !== receipt ||
+            receipt.sequence !== selected.sequence ||
+            !Object.is(receipt.input, store.value.peek()) ||
+            !receipt.isCurrent() ||
+            !currentMember(selected, caller)
+          )
+            return;
+
+          let check = activity.checking;
+
+          if (check?.receipt !== receipt) {
+            check = { receipt, pending: 0 };
+            activity.checking = check;
+          }
+
+          check.pending++;
+
+          return () => {
+            check.pending--;
+            if (check.pending === 0 && activity.checking === check) delete activity.checking;
+          };
+        },
+      };
+    },
     shareFieldsUntilRetirement(retire: () => void) {
       const writers = (selected.sharedWriters ??= new Set<object>());
       const writer = {};

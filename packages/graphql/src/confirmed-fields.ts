@@ -21,6 +21,7 @@ export interface CacheNotice<T> {
   readonly supersedesExecution?: object;
   readonly supplied: readonly Path[];
   readonly rawPublication?: true;
+  readonly refreshPublication?: true;
 }
 
 function own(value: unknown, name: string): unknown {
@@ -507,7 +508,7 @@ export function observeConfirmations<T>(
       if (pending?.waiting.delete(reader)) deliver(pending, diff, false, true);
       else deliver({ fields, waiting: new Set(), failures: [] }, diff, false, true);
     },
-    receive(diff: Cache.DiffResult<T>) {
+    receive(diff: Cache.DiffResult<T>, rawPublication = false) {
       if (stopped) return;
 
       // Apollo installs the Watch before its synchronous first delivery.
@@ -518,11 +519,17 @@ export function observeConfirmations<T>(
 
       if (pending?.waiting.delete(reader)) {
         try {
-          deliver(pending, diff, false);
+          deliver(pending, diff, false, rawPublication);
         } catch (cause) {
           pending.failures.push(cause);
         }
-      } else notify({ diff, supplied: [] });
+      } else {
+        notify({
+          diff,
+          supplied: [],
+          ...(rawPublication ? { rawPublication: true as const } : {}),
+        });
+      }
     },
     stop() {
       stopped = true;

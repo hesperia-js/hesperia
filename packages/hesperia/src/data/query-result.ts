@@ -81,6 +81,7 @@ export function createPreparedQueryResult<T, P>(
   retain: ValidationWorkTracker,
   completedResult: () => QueryCompletion<unknown> | undefined,
   observedValue?: (input: unknown) => { readonly value: T } | undefined,
+  prepareSampleCheck?: (input: unknown) => { start(): (() => void) | undefined } | undefined,
 ): PreparedQueryResult<T> {
   type State = QueryResultState<T>;
   type Observed = { readonly value: T } | undefined;
@@ -123,6 +124,7 @@ export function createPreparedQueryResult<T, P>(
 
     try {
       assertSample();
+      const sampleCheck = prepareSampleCheck?.(input);
       let delivery: Promise<void> | undefined;
       const validation = observeQueryValidation(schema, input, (original) =>
         retain(retireValidation(original, () => delivery)),
@@ -135,6 +137,7 @@ export function createPreparedQueryResult<T, P>(
         });
       }
 
+      const finishSampleCheck = sampleCheck?.start();
       const completion = new Promise<StandardSchemaV1.Result<T>>((resolve, reject) => {
         queueMicrotask(() => {
           try {
@@ -162,8 +165,14 @@ export function createPreparedQueryResult<T, P>(
 
       delivery = completion
         .then(
-          (value) => publish({ kind: "value", value: requireOperationValue(value, assertSample) }),
-          (reason: unknown) => publish({ kind: "failed", reason }),
+          (value) => {
+            finishSampleCheck?.();
+            publish({ kind: "value", value: requireOperationValue(value, assertSample) });
+          },
+          (reason: unknown) => {
+            finishSampleCheck?.();
+            publish({ kind: "failed", reason });
+          },
         )
         .catch((reason: unknown) => {
           if (attemptedDelivery && state.peek() !== validating) {

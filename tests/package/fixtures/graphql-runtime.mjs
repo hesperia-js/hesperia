@@ -1876,6 +1876,10 @@ async function checkInstalledSynchronousOptimism() {
     let secondApplication;
     /** @type {import("hesperia/runtime").MountedApplication | undefined} */
     let originalPeerApplication;
+    /** @type {import("hesperia/runtime").MountedApplication | undefined} */
+    let foreignApplication;
+    /** @type {(() => void) | undefined} */
+    let stopAdmissionProbe;
     let watching;
     /** @type {(() => void) | undefined} */
     let stopRaw;
@@ -1970,6 +1974,8 @@ async function checkInstalledSynchronousOptimism() {
       cache.writeQuery({ query, variables, data: seed });
 
       if (checkOrder) {
+        const peerDataApplication = createDataApplication();
+
         if (checkOrder === 3) {
           const originalPeerRoot = window.document.createElement("div");
 
@@ -1980,7 +1986,7 @@ async function checkInstalledSynchronousOptimism() {
             {},
             {
               dataBinding: {
-                application: createDataApplication(),
+                application: peerDataApplication,
                 security: () => ({ kind: "none" }),
               },
             },
@@ -1998,7 +2004,7 @@ async function checkInstalledSynchronousOptimism() {
           {},
           {
             dataBinding: {
-              application: createDataApplication(),
+              application: peerDataApplication,
               security: () => ({ kind: "none" }),
             },
           },
@@ -2025,6 +2031,75 @@ async function checkInstalledSynchronousOptimism() {
         stop();
         return value;
       };
+
+      if (checkOrder === 3) {
+        const originalPeer = binding.originalPeer?.source;
+        const peerStore = binding.second?.source;
+
+        if (!originalPeer || !peerStore) throw new Error("Missing admitted peer Stores");
+
+        assert.notEqual(originalPeer, peerStore);
+        assert.equal(originalPeer.value, peerStore.value);
+
+        const admitted = peerStore.value.get();
+
+        assert.deepEqual(admitted?.data, seed);
+        assert.deepEqual(committed(peerStore), seed.state);
+
+        // Keep the same Graph, key and security. Only the application is foreign.
+        const foreignRoot = window.document.createElement("div");
+        /** @type {{ view?: ReturnType<typeof secondImported.state> }} */
+        const foreign = {};
+        const Foreign = defineComponent((consumer) => {
+          const api = /** @type {typeof secondImported} */ (bindImported(consumer, secondImported));
+
+          foreign.view = api.state(variables);
+          return text(consumer, () => "");
+        });
+
+        let deliveries = 0;
+
+        stopAdmissionProbe = subscribe(peerStore.value, () => {
+          deliveries++;
+        });
+        const initialDeliveries = deliveries;
+
+        window.document.body.appendChild(foreignRoot);
+        foreignApplication = mount(
+          /** @type {Element} */ (/** @type {unknown} */ (foreignRoot)),
+          Foreign,
+          {},
+          {
+            dataBinding: {
+              application: createDataApplication(),
+              security: () => ({ kind: "none" }),
+            },
+          },
+        );
+        if (!foreign.view) throw new Error("Missing foreign Query consumer");
+
+        await assert.rejects(bounded(foreign.view.ready, "foreign Query admission"), {
+          name: "RenderFault",
+          kind: "query-environment-expired",
+          message: "The raw Query Store belongs to another Data partition",
+        });
+        assert.equal(foreign.view.source, undefined);
+
+        const closing = foreignApplication.dispose();
+
+        foreignApplication = undefined;
+        await bounded(closing, "foreign Query cleanup");
+
+        assert.equal(peerRequests, 0, "The denied application must not fetch");
+        assert.equal(deliveries, initialDeliveries, "Foreign admission must not publish");
+        assert.equal(binding.originalPeer?.source, originalPeer);
+        assert.equal(binding.second?.source, peerStore);
+        assert.equal(peerStore.value.get(), admitted);
+        assert.deepEqual(peerStore.value.get()?.data, seed);
+        assert.deepEqual(committed(peerStore), seed.state);
+        stopAdmissionProbe();
+        stopAdmissionProbe = undefined;
+      }
 
       // Exercise the packed contract against the actual mounted Store before
       // any writer starts. Each edit consumes a different publication witness.
@@ -2778,6 +2853,8 @@ async function checkInstalledSynchronousOptimism() {
         () => stopSecondBound?.(),
         () => stopCache?.(),
         () => stopOther?.(),
+        () => stopAdmissionProbe?.(),
+        () => foreignApplication?.dispose(),
         () => secondApplication?.dispose(),
         () => originalPeerApplication?.dispose(),
         () => application?.dispose(),
