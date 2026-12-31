@@ -373,7 +373,7 @@ function checkStaticLoaderTagTypes(context: Route.StaticLoadContext): void {
 
   // The declaration cannot distinguish this numeric push override from an ordinary mutable array.
   const nativePush = ["item"];
-  const overwrittenPush = Object.assign(["item"], { push: () => 1 });
+  const overwrittenPush = Object.assign(["item"], { push: (): number => 1 });
   const ordinaryWithSameType: typeof overwrittenPush = nativePush;
   const replacementWithArrayType: typeof nativePush = overwrittenPush;
   const requestArray: Route.LoadValue<typeof overwrittenPush> = ordinaryWithSameType;

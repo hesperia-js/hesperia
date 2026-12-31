@@ -5132,7 +5132,7 @@ function prepareRouteCheckingSelections(
         ancestry.every(
           (selection) =>
             selection?.modes.includes("request") &&
-            !selection.matchedPageRouteIds?.includes(page.routeId),
+            !selection?.matchedPageRouteIds?.includes(page.routeId),
         )
       )
         pageModesByFilename.set(filename, "request");
