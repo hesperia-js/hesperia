@@ -244,6 +244,7 @@ const capture = await readTargetedBuild(directory);
 assert.ok("deployment" in capture);
 assert.equal(capture.control.kind, "server");
 assert.equal(capture.control.productionTarget.descriptorIdentity, "hesperia.target/bun-hono/1");
+assert.ok("serverFiles" in capture.inventory, "Expected separately captured server assets");
 
 const closure = capture.inventory.serverFiles.get("closure-evidence.json");
 
