@@ -10,11 +10,13 @@ import {
   type ProductionTargetV1,
 } from "../../packages/hosting/src/index.ts";
 import {
+  classifyBrowserStaticPath,
   readCompletedBuildDirectory,
   readDevelopmentBuildRecord,
   readManagedBuildRecord,
   resolveProductionTarget,
   resolveCapturedDeployment,
+  snapshotBrowserStaticRouting,
   snapshotTargetedControl,
 } from "../../packages/hosting/src/internal/index.ts";
 import { readRetainedManagedBuild } from "../../packages/hosting/src/read-build.ts";
@@ -514,6 +516,56 @@ function browserRouting(publicFiles: string[] = []) {
     outcomes: { page: 200, missingPage: 404, missingManaged: 404 },
   };
 }
+
+test("captured literal pages preserve matcher identity, decoding and precedence", () => {
+  const docs = [
+    { kind: "static", value: "docs" },
+    { kind: "static", value: "item" },
+  ];
+  const pages = [
+    { id: "later", pattern: "/docs/item", segments: docs },
+    { id: "first", pattern: "/docs/item", segments: docs },
+    { id: "", pattern: "/", segments: [] },
+  ];
+  const policy = snapshotBrowserStaticRouting({ ...browserRouting(), pages });
+  const classify = (path: string, routing = policy) =>
+    classifyBrowserStaticPath(routing, new URL(`https://example.test/dashboard${path}`));
+  const page = { kind: "page", routeId: "first", status: 200 } as const;
+  const missing = { kind: "missing-page", status: 404 } as const;
+
+  expect(classify("/")).toStrictEqual({ kind: "page", routeId: "", status: 200 });
+  expect(classify("/docs/item?view=full")).toStrictEqual(page);
+  expect(classify("/docs/item/")).toStrictEqual(page);
+  expect(classify("/docs/%69tem")).toStrictEqual(page);
+  expect(classify("/docs/Item")).toStrictEqual(missing);
+  expect(classify("/docs/item//")).toStrictEqual(missing);
+  expect(classify("/docs%2Fitem")).toStrictEqual(missing);
+  expect(classify("/docs/%")).toStrictEqual(missing);
+
+  const mixed = snapshotBrowserStaticRouting({
+    ...browserRouting(),
+    pages: [
+      ...pages,
+      {
+        id: "optional",
+        pattern: "/docs/item/:part?",
+        segments: [...docs, { kind: "optional", value: "part" }],
+      },
+    ],
+  });
+
+  expect(classify("/docs/item", mixed)).toStrictEqual({ ...page, routeId: "optional" });
+
+  const slash = snapshotBrowserStaticRouting({
+    ...browserRouting(),
+    pages: [
+      { id: "slash", pattern: "/docs%2Fitem", segments: [{ kind: "static", value: "docs/item" }] },
+    ],
+  });
+
+  expect(classify("/docs/item", slash)).toStrictEqual(missing);
+  expect(classify("/docs%2Fitem", slash)).toStrictEqual({ ...page, routeId: "slash" });
+});
 
 test("a targeted browser capture serves its recorded route and drains on close", async () => {
   const root = await filesystem.mkdtemp(join(tmpdir(), "hesperia-targeted-host-"));
