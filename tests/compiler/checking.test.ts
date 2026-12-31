@@ -2262,6 +2262,109 @@ test("captures only a value default import for the selected static entries route
   }
 });
 
+test("only a top-level static result admits its checked payload as loader data", async () => {
+  const root = process.cwd();
+  const cases = [
+    ["value", 'tags.result({ value: "item", tags: ["payload"] }, ["item"])', "callable"],
+    ["terminal", "tags.result(new Response(), [])", "callable"],
+    [
+      "readonly",
+      'tags.result<{ value: string; tags: readonly string[] }>({ value: "item", tags: ["payload"] }, ["item"])',
+      "callable",
+    ],
+    ["plain", '({ value: "item", tags: ["payload"] })', "callable"],
+    ["mutable-array", 'tags.result(["item"], [])', "callable"],
+    ["readonly-array", 'tags.result<readonly string[]>(["item"], [])', "callable"],
+    ["response-item", "tags.result([new Response()], [])", "unproved"],
+    ["own-push", 'tags.result(Object.assign(["item"], { push: () => 1 }), [])', "unproved"],
+    [
+      "ordinary-item",
+      'tags.result({ label: "root:hello" }, ["root-dynamic", "shared"])',
+      "callable",
+    ],
+    ["array-symbol", 'tags.result({ tags: [Symbol("hidden")] }, [])', "unproved"],
+    [
+      "array-hidden-symbol",
+      'tags.result({ tags: [Symbol("hidden") as unknown as string] }, [])',
+      "unproved",
+    ],
+    ["nested", "tags.result({ bad: new Response() }, [])", "unproved"],
+    ["doubled", 'tags.result(tags.result("ordinary", []), [])', "unproved"],
+    ["promise", "tags.result(Promise.resolve(1), [])", "unproved"],
+    ["hidden", 'tags.result(Symbol("hidden") as unknown as string, [])', "unproved"],
+  ] as const;
+  const files = cases.map(([id, body, expected]) => {
+    const routeId = "/static-result-" + id;
+    const filename = resolve(root, "src/routes" + routeId + "/+route.ts");
+    const page = resolve(root, "src/routes" + routeId + "/+page.tsx");
+    const source = [
+      'import { route, type Route } from "hesperia/routing";',
+      "const load = ({ tags }: Route.StaticLoadContext<{}>) => " + body + ";",
+      "export default route({ load });",
+    ].join("\n");
+
+    return { routeId, filename, page, source, body, expected };
+  });
+  const session = await openCheckingProject(
+    files.flatMap(({ filename, source, page, routeId }) => [
+      { filename, source },
+      {
+        filename: page,
+        source: [
+          'import type { StaticPage } from "hesperia";',
+          'export default function Page(props: StaticPage.Props<"' + routeId + '", {}>) {',
+          "  return String(props.inputs);",
+          "}",
+        ].join("\n"),
+      },
+    ]),
+    {
+      root,
+      routeSelections: files.map(({ filename, routeId }) => ({
+        filename,
+        routeId,
+        pattern: routeId,
+        modes: ["static"],
+        matchedPageRouteIds: [routeId],
+      })),
+    },
+  );
+
+  try {
+    const project = checkedRouteModeResult(session, "static");
+    const errors: string[] = [];
+
+    if (!project) throw new Error("Missing selected static checking project");
+
+    for (const { filename, routeId, body, expected } of files) {
+      const result = await analyzeCheckedRouteLoadForMode(session, filename, "static");
+      const module = project.modules.find((item) => resolve(root, item.filename) === filename);
+
+      if (!module) throw new Error("Missing authored route in static mode: " + filename);
+
+      const diagnostics = module.diagnostics.filter((item) => item.severity === "error");
+
+      if (result.kind !== expected || (expected === "callable" && diagnostics.length > 0))
+        errors.push(
+          JSON.stringify({
+            routeId,
+            filename,
+            body,
+            expected,
+            actual: result.kind,
+            project: diagnostics.map(({ code, message }) => ({ code, message })),
+            loader:
+              result.kind === "unproved" ? result.diagnostics.map((item) => item.message) : [],
+          }),
+        );
+    }
+
+    expect(errors).toStrictEqual([]);
+  } finally {
+    await session.dispose();
+  }
+});
+
 test("checks request and static route modes in distinct native sessions without running entries", async () => {
   const root = process.cwd();
   const routeRoot = resolve(root, "src/routes/codex-static-mode-regression");
@@ -2589,6 +2692,165 @@ test("checks request and static route modes in distinct native sessions without 
     Reflect.deleteProperty(globalThis, counterKey);
     await session.dispose();
   }
+});
+
+test("configured checking reports loader and page types in their selected route modes", async () => {
+  const root = process.cwd();
+  const sharedId = "/codex-selected-route-checking";
+  const requestId = sharedId + "/request";
+  const inheritedId = requestId + "/child";
+  const staticId = sharedId + "/static/[slug]";
+  const sharedRoute = "src/routes" + sharedId + "/+route.ts";
+  const requestRoute = "src/routes" + requestId + "/+route.ts";
+  const staticRoute = "src/routes" + staticId + "/+route.ts";
+  const requestPage = "src/routes" + requestId + "/+page.tsx";
+  const inheritedPage = "src/routes" + inheritedId + "/+page.tsx";
+  const staticPage = "src/routes" + staticId + "/+page.tsx";
+
+  const result = await checkProjectModules(
+    [
+      {
+        filename: sharedRoute,
+        source: 'import { route } from "hesperia/routing"; export default route({});',
+      },
+      {
+        filename: requestRoute,
+        source: [
+          'import { route } from "hesperia/routing";',
+          'export default route<"' + requestId + '">({',
+          "  async load(context) {",
+          "    const request: Request = context.request;",
+          "    const search: string = context.querySearch;",
+          "    void context.tags;",
+          "    return { label: request.url + search };",
+          "  },",
+          "});",
+        ].join("\n"),
+      },
+      {
+        filename: requestPage,
+        source: [
+          'import type { Page } from "hesperia";',
+          'export default function PageView(props: Page.Props<"' +
+            requestId +
+            '", { tab?: string }>) {',
+          '  const label: string = props.routeData["' + requestId + '"]().label;',
+          "  const rejected: number = label;",
+          "  void rejected;",
+          '  return <span>{label}:{props.queryParams().get("tab")}</span>;',
+          "}",
+        ].join("\n"),
+      },
+      {
+        filename: inheritedPage,
+        source: [
+          'import type { Page } from "hesperia";',
+          'export default function ChildPage(props: Page.Props<"' + inheritedId + '">) {',
+          '  const label: string = props.routeData["' + requestId + '"]().label;',
+          "  const rejected: number = label;",
+          "  void rejected;",
+          "  return <span>{label}</span>;",
+          "}",
+        ].join("\n"),
+      },
+      {
+        filename: staticRoute,
+        source: [
+          'import { route } from "hesperia/routing";',
+          'export default route<"' + staticId + '">({',
+          '  entries: async () => [{ params: { slug: "item" }, search: {}, inputs: { locale: "en" } }] as const,',
+          "  async load(context) {",
+          "    const noRequest: undefined = context.request;",
+          "    void context.querySearch;",
+          '    context.tags.set(["early"]);',
+          "    await Promise.resolve();",
+          '    if (context.params.slug === "stop") return context.tags.result(new Response("stop"), []);',
+          '    return context.tags.result({ label: context.inputs.locale }, ["final"]);',
+          "  },",
+          "});",
+        ].join("\n"),
+      },
+      {
+        filename: staticPage,
+        source: [
+          'import type { StaticPage } from "hesperia";',
+          'export default function PageView(props: StaticPage.Props<"' +
+            staticId +
+            '", { locale: string }>) {',
+          '  const label: string = props.routeData["' + staticId + '"]().label;',
+          "  const rejected: number = label;",
+          "  void rejected;",
+          "  return <span>{label}:{props.inputs.locale}</span>;",
+          "}",
+        ].join("\n"),
+      },
+    ],
+    {
+      root,
+      routeSelections: [
+        {
+          filename: sharedRoute,
+          routeId: sharedId,
+          pattern: sharedId,
+          modes: ["request", "static"],
+          matchedPageRouteIds: [staticId],
+          matchedRequestPageRouteIds: [requestId, inheritedId],
+        },
+        {
+          filename: requestRoute,
+          routeId: requestId,
+          pattern: requestId,
+          modes: ["request"],
+          matchedRequestPageRouteIds: [requestId, inheritedId],
+        },
+        {
+          filename: staticRoute,
+          routeId: staticId,
+          pattern: staticId,
+          modes: ["static"],
+          matchedPageRouteIds: [staticId],
+        },
+      ],
+    },
+  );
+  const errors = result.modules.flatMap(({ filename, diagnostics }) =>
+    diagnostics
+      .filter((diagnostic) => diagnostic.severity === "error")
+      .map(({ code, message }) => ({ filename, code, message })),
+  );
+
+  if (errors.length !== 5)
+    throw new Error("Unexpected configured route diagnostics\n" + JSON.stringify(errors, null, 2));
+
+  expect(errors).toEqual(
+    expect.arrayContaining([
+      {
+        filename: requestRoute,
+        code: "TS2339",
+        message: "Property 'tags' does not exist on type 'LoadContext'.",
+      },
+      {
+        filename: staticRoute,
+        code: "TS2339",
+        message: expect.stringContaining("Property 'querySearch' does not exist on type"),
+      },
+      {
+        filename: requestPage,
+        code: "TS2322",
+        message: "Type 'string' is not assignable to type 'number'.",
+      },
+      {
+        filename: inheritedPage,
+        code: "TS2322",
+        message: "Type 'string' is not assignable to type 'number'.",
+      },
+      {
+        filename: staticPage,
+        code: "TS2322",
+        message: "Type 'string' is not assignable to type 'number'.",
+      },
+    ]),
+  );
 });
 
 test("native route inputs bind own declarations, schemas, importers, and session lifetime", async () => {

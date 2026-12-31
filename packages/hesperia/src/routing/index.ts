@@ -48,6 +48,13 @@ type PatternParams<S extends string> = string extends S
     ? SegmentParams<H> & PatternParams<T>
     : SegmentParams<S>;
 
+declare const staticLoadValue: unique symbol;
+
+// Object spread copies public keys in the inferred type, but cannot copy an invocation's identity.
+declare class StaticLoadIdentity {
+  private readonly invocation: never;
+}
+
 type CheckedStaticRouteConfiguration<
   Configuration,
   LoadInputs extends Route.StaticInputs,
@@ -61,7 +68,7 @@ type CheckedStaticRouteConfiguration<
           ] extends [never]
           ? unknown
           : [
-                Route.LoadValue<
+                Route.StaticLoadValue<
                   ReturnType<Extract<NonNullable<Loader>, Route.StaticLoad<LoadInputs>>>
                 >,
               ] extends [never]
@@ -321,27 +328,53 @@ export namespace Route {
   export type Load = (context: LoadContext) => unknown;
 
   /**
-   * Requestless context used when the compiler checks a selected SSG route.
-   * It has no live request query; canonical inputs are supplied separately.
-   * Shared route fields keep their ordinary types; the executor owns the cancellation signal.
-   * @typeParam Inputs - Declared static input contract across matched pages, including on-demand values.
+   * Opaque result created by the current static loader's `tags.result` method.
+   * Return it directly or through a promise to supply the value and final dynamic tags together.
+   * @typeParam Value - Page data or a terminal Response.
    */
+  export interface StaticLoadResult<Value> extends StaticLoadIdentity {
+    /** Preserves the payload type without exposing a readable field on the result. */
+    readonly [staticLoadValue]: Value;
+  }
+
+  /**
+   * Unwrap one resolved static loader result, leaving ordinary values intact.
+   * @typeParam Value - Resolved loader return type before terminal responses are excluded.
+   */
+  export type StaticLoadData<Value> = Value extends StaticLoadResult<infer Data> ? Data : Value;
+
   /** Invocation-bound dynamic tag contribution for one static route loader. */
   export interface StaticLoadTags {
     /**
-     * Replace this loader's contribution with captured, nonempty strings.
+     * Replace this loader's contribution synchronously, before the loader first returns.
      * An invalid array throws without changing the contribution.
      * @param values Exact tag strings for this loader.
      */
     set(values: readonly string[]): void;
     /**
-     * Replace this loader's contribution using its current immutable snapshot.
+     * Update this loader's immutable snapshot synchronously, before the loader first returns.
      * An invalid result throws without changing the contribution.
      * @param next Synchronous callback returning the next tag array.
      */
     update(next: (current: readonly string[]) => readonly string[]): void;
+    /**
+     * Pair a resolved value with a snapshot of this loader's final dynamic tags, even after an await.
+     * Only returning this result from the same loader replaces its contribution. An empty list clears it.
+     * @typeParam Value - Ordinary route data or a terminal Response.
+     * @param value The value to deliver unchanged to the route executor.
+     * @param finalTags Complete list of nonempty tag strings for this loader.
+     * @returns A frozen result belonging to this invocation.
+     * @throws TypeError synchronously if the list is invalid. Throws if the invocation has expired.
+     */
+    result<Value>(value: Value, finalTags: readonly string[]): StaticLoadResult<Value>;
   }
 
+  /**
+   * Requestless context used when the compiler checks a selected SSG route.
+   * It has no live request query; canonical inputs are supplied separately.
+   * Shared route fields keep their ordinary types; the executor owns the cancellation signal.
+   * @typeParam Inputs - Declared static input contract across matched pages, including on-demand values.
+   */
   export type StaticLoadContext<Inputs extends StaticInputs = StaticInputs> = Omit<
     LoadContext,
     "request" | "querySearch"
@@ -350,7 +383,7 @@ export namespace Route {
     readonly request: undefined;
     /** Declared static inputs accepted by matched pages; prebuild entries may cover a subset. */
     readonly inputs: Readonly<Inputs>;
-    /** This loader's dynamic tags. Writes are valid only during its active invocation. */
+    /** Use set and update before returning or suspending. Return final tags with result after await. */
     readonly tags: StaticLoadTags;
   };
 
@@ -412,7 +445,10 @@ export namespace Route {
                 : Value extends readonly (infer Entry)[]
                   ? IsAdmittedLoadValue<Entry, Seen | Value, false> extends true
                     ? IsEveryLoadObjectPropertyAdmitted<
-                        Omit<Value, keyof (readonly unknown[])>,
+                        Omit<
+                          Value,
+                          Value extends unknown[] ? keyof unknown[] : keyof (readonly unknown[])
+                        >,
                         Seen | Value
                       >
                     : false
@@ -446,8 +482,20 @@ export namespace Route {
   export type LoadValue<Value> =
     IsAdmittedLoadValue<Awaited<Value>, never, true> extends true ? Value : never;
 
-  type CheckedStaticLoader<Loader extends (...args: never[]) => unknown> =
-    IsAdmittedLoadValue<Awaited<ReturnType<Loader>>, never, true> extends true ? Loader : never;
+  /**
+   * Admit a static loader return using the payload of a top-level tagged result.
+   * @typeParam Value - The authored return type, including any promise and result wrapper.
+   */
+  export type StaticLoadValue<Value> =
+    IsAdmittedLoadValue<StaticLoadData<Awaited<Value>>, never, true> extends true ? Value : never;
+
+  type CheckedStaticLoader<Loader extends (...args: never[]) => unknown> = [
+    ReturnType<Loader>,
+  ] extends [never]
+    ? Loader
+    : [StaticLoadValue<ReturnType<Loader>>] extends [never]
+      ? never
+      : Loader;
 
   type CheckedLoader<Loader extends Load> =
     IsAdmittedLoadValue<Awaited<ReturnType<Loader>>, never, true> extends true ? Loader : never;

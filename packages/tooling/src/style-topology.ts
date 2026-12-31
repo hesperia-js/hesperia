@@ -46,6 +46,43 @@ export interface StyleTopology {
   }[];
 }
 
+/** Compare role entries after excluding empty, role-exclusive generated modules. */
+export function sameCloudflareRoleStyleEntries(
+  requestEntries: StyleTopology["entries"],
+  requestGenerated: ReadonlySet<string>,
+  staticProviderEntries: StyleTopology["entries"],
+  staticProviderGenerated: ReadonlySet<string>,
+): boolean {
+  const retainedEntries = (
+    entries: StyleTopology["entries"],
+    generated: ReadonlySet<string>,
+    peerEntries: StyleTopology["entries"],
+    peerGenerated: ReadonlySet<string>,
+  ): StyleTopology["entries"] => {
+    const peerIds = new Set([...peerGenerated, ...peerEntries.map(({ entryId }) => entryId)]);
+
+    return entries.filter(
+      ({ entryId, closure }) =>
+        closure.length !== 0 || !generated.has(entryId) || peerIds.has(entryId),
+    );
+  };
+
+  return isDeepStrictEqual(
+    retainedEntries(
+      requestEntries,
+      requestGenerated,
+      staticProviderEntries,
+      staticProviderGenerated,
+    ),
+    retainedEntries(
+      staticProviderEntries,
+      staticProviderGenerated,
+      requestEntries,
+      requestGenerated,
+    ),
+  );
+}
+
 type Event = { readonly position: number; readonly order: number } & (
   | {
       readonly kind: "style";

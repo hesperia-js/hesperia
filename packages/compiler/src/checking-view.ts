@@ -55,6 +55,8 @@ export interface RouteCheckingSelectionV1 {
   readonly modes: readonly RouteCheckingModeV1[];
   /** Scanner page IDs selected below this route for static loader input projection. */
   readonly matchedPageRouteIds?: readonly string[];
+  /** Scanner page IDs whose resolved request view uses this route in its ancestry. */
+  readonly matchedRequestPageRouteIds?: readonly string[];
 }
 
 /** @internal Deterministic checker-only alias name and completeness for authored page props. */

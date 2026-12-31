@@ -25,6 +25,8 @@ export interface RouteTableInput {
   readonly styleMetadata?: RouteStylePlan;
   /** Complete checked Host route-load identity population; no server modules are imported. */
   readonly routeLoadPrograms?: readonly RouteLoadProgram[];
+  /** Checked STATIC Pages served separately from the request route-load population. */
+  readonly requestStaticPageIds?: readonly string[];
   /** Private module namespace selected for this route table's actual compiler target. */
   readonly moduleSpecifierPrefix?: "hesperia-route-module:" | "hesperia-resume-route-module:";
   /** Original attempt and source identity for generator-owned native loader instrumentation. */
@@ -178,7 +180,11 @@ function generateRouteTable(input: RouteTableInput, checked?: RouteTableSource):
   const routeLoadPrograms =
     input.routeLoadPrograms === undefined
       ? undefined
-      : validateRouteLoadPrograms(input.manifest, input.routeLoadPrograms);
+      : validateRouteLoadPrograms(
+          input.manifest,
+          input.routeLoadPrograms,
+          input.requestStaticPageIds ?? [],
+        );
 
   const shiftSite = (site: RouteTableReferenceSite, offset: number): RouteTableReferenceSite => ({
     ...site,
@@ -531,6 +537,7 @@ function relativeAssetImport(path: string): string {
 function validateRouteLoadPrograms(
   manifest: RouteManifest,
   programs: readonly RouteLoadProgram[],
+  requestStaticPageIds: readonly string[],
 ): readonly RouteLoadProgram[] {
   if (!Array.isArray(programs))
     throw new TypeError("The checked route-load population must be an array");
@@ -577,6 +584,11 @@ function validateRouteLoadPrograms(
   }
 
   for (const node of nodes.values()) if (node.files.notFound) addExpected("not-found", node);
+
+  for (const routeId of requestStaticPageIds) {
+    if (!expected.delete(JSON.stringify(["page", routeId])))
+      throw new TypeError("The STATIC page roster repeats or invents a page view");
+  }
 
   if (programs.length !== expected.size)
     throw new TypeError("The route-load programs must cover every actual route view");

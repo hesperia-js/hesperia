@@ -3876,6 +3876,8 @@ interface RouteDataTypeAliases {
   readonly serverNodeSymbols: ReadonlySet<number>;
   readonly promiseSymbols: ReadonlySet<number>;
   readonly promiseLikeSymbols: ReadonlySet<number>;
+  readonly staticWrapperSymbols: ReadonlySet<number>;
+  readonly staticResultDeclarations: ReadonlySet<Node>;
 }
 
 interface RouteLoadAdmission {
@@ -4139,7 +4141,12 @@ async function routeLoaderReturnTypesAdmitted(
       message: "The native checker did not return the route loader signature's result type.",
     };
 
-  const aliases = await routeDataTypeAliasesForLoad(project, value, query);
+  const staticLoad =
+    routeLoadCapture?.complete === true &&
+    routeLoadCapture.generatedSource === value.sourceFile.text &&
+    routeLoadCapture.projections.length === 1 &&
+    routeLoadCapture.projections[0]?.routeMode === "static";
+  const aliases = await routeDataTypeAliasesForLoad(project, value, query, staticLoad);
 
   if (!aliases)
     return {
@@ -4587,6 +4594,7 @@ async function routeDataTypeAliasesForLoad(
   project: Project,
   value: NativeRouteLoadValue,
   query: NativeQuery,
+  staticLoad: boolean,
 ): Promise<RouteDataTypeAliases | undefined> {
   const generatedSymbol = await query(() =>
     project.checker.resolveName("__hesperia_route_data_response", SymbolFlags.Type),
@@ -4649,6 +4657,46 @@ async function routeDataTypeAliasesForLoad(
     if (!helper?.type || helper.type.getText(generated) !== expected) return undefined;
   }
 
+  const staticWrapperSymbols = new Set<number>();
+  const staticResultDeclarations = new Set<Node>();
+
+  if (staticLoad) {
+    const wrapper = uniqueAlias("__hesperia_route_data_static_wrapper");
+    const tags = uniqueAlias("__hesperia_route_data_static_tags");
+    const staticHelpers: Readonly<Record<string, string>> = {
+      __hesperia_route_data_static_value:
+        'Loader extends (...args: never[]) => infer Result ? Exclude<import("hesperia/routing").Route.StaticLoadData<Awaited<Result>>, Response> : never',
+      __hesperia_route_data_static_from_configuration:
+        "Configuration extends { readonly load: infer Loader } ? __hesperia_route_data_static_value<Loader> : never",
+      __hesperia_route_data_static_wrapper:
+        'import("hesperia/routing").Route.StaticLoadResult<unknown>',
+      __hesperia_route_data_static_tags: 'import("hesperia/routing").Route.StaticLoadTags',
+    };
+
+    for (const [name, expected] of Object.entries(staticHelpers))
+      if (uniqueAlias(name)?.type?.getText(generated) !== expected) return undefined;
+
+    const wrapperType = await query(() => project.checker.getTypeFromTypeNode(wrapper!.type!));
+    const tagsType = await query(() => project.checker.getTypeFromTypeNode(tags!.type!));
+
+    if (!wrapperType || !tagsType) return undefined;
+
+    for (const id of await routeDataTypeSymbolIds(project, wrapperType, query))
+      staticWrapperSymbols.add(id);
+
+    const result = await query(() => project.checker.getPropertyOfType(tagsType, "result"));
+
+    if (staticWrapperSymbols.size === 0 || !result) return undefined;
+
+    for (const declaration of result.declarations) {
+      const node = await query(() => declaration.resolve(project));
+
+      if (node) staticResultDeclarations.add(node);
+    }
+
+    if (staticResultDeclarations.size === 0) return undefined;
+  }
+
   const responseAlias = uniqueAlias("__hesperia_route_data_response")!;
   const serverNodeAlias = uniqueAlias("__hesperia_route_data_server_node")!;
   const promiseAlias = uniqueAlias("__hesperia_route_data_promise")!;
@@ -4683,7 +4731,10 @@ async function routeDataTypeAliasesForLoad(
   for (const sourceName of sourceNames) {
     const suffix = sourceName.slice("__hesperia_route_data_source_".length);
     const sourceAlias = uniqueAlias(sourceName);
-    const resultAlias = uniqueAlias("__hesperia_route_data_result_" + suffix);
+    const resultAlias = uniqueAlias(
+      (staticLoad ? "__hesperia_route_data_static_result_" : "__hesperia_route_data_result_") +
+        suffix,
+    );
     const returnAlias = uniqueAlias("__hesperia_route_data_return_" + suffix);
 
     if (
@@ -4693,7 +4744,11 @@ async function routeDataTypeAliasesForLoad(
       !sourceAlias.type.getText(generated).startsWith("typeof import(") ||
       !sourceAlias.type.getText(generated).endsWith(").default") ||
       resultAlias.type.getText(generated) !==
-        "__hesperia_route_data_from_configuration<" + sourceName + ">" ||
+        (staticLoad
+          ? "__hesperia_route_data_static_from_configuration<"
+          : "__hesperia_route_data_from_configuration<") +
+          sourceName +
+          ">" ||
       returnAlias.type.getText(generated) !==
         "__hesperia_route_data_return_from_configuration<" + sourceName + ">"
     )
@@ -4728,6 +4783,8 @@ async function routeDataTypeAliasesForLoad(
       serverNodeSymbols,
       promiseSymbols,
       promiseLikeSymbols,
+      staticWrapperSymbols,
+      staticResultDeclarations,
     });
   }
 
@@ -5225,6 +5282,56 @@ async function routeTransferExpressionAdmitted(
   }
 
   const current = unwrapRouteExpression(expression);
+
+  if (
+    topLevel &&
+    current.kind === SyntaxKind.CallExpression &&
+    (await routeDataTypeMatches(project, type, aliases.staticWrapperSymbols, query))
+  ) {
+    const call = current as CallExpressionNode;
+    const signature = await query(() => project.checker.getResolvedSignature(call));
+    const declaration = signature?.declaration
+      ? await query(() => signature.declaration!.resolve(project))
+      : undefined;
+
+    if (declaration && aliases.staticResultDeclarations.has(declaration)) {
+      const value = call.arguments?.[0];
+      const arguments_ = type.isTypeReference()
+        ? await query(() => project.checker.getTypeArguments(type))
+        : [];
+      const valueType = value
+        ? await query(() => project.checker.getTypeAtLocation(value))
+        : undefined;
+
+      if (
+        !value ||
+        !valueType ||
+        arguments_.length !== 1 ||
+        (await routeLoadTypeIsDynamic(arguments_[0]!, query)) ||
+        !(await query(() => project.checker.isTypeAssignableTo(valueType, arguments_[0]!)))
+      )
+        return false;
+
+      const valueAliases = { ...aliases, staticWrapperSymbols: new Set<number>() };
+
+      if (
+        !(await routeTransferExpressionAdmitted(
+          project,
+          value,
+          valueType,
+          true,
+          valueAliases,
+          query,
+          origins,
+          budget,
+        ))
+      )
+        return false;
+
+      origins.admittedTypes.push(type);
+      return true;
+    }
+  }
 
   if (
     origins.requireOperationOrigin &&
@@ -6472,6 +6579,7 @@ async function routeTransferArrayLiteralAdmitted(
         ["Array", "ReadonlyArray"],
         "lib.es5.d.ts",
         query,
+        { allowMergedDeclarations: true },
       ))
     )
       return false;
@@ -7141,6 +7249,27 @@ async function routeTransferTypeAdmitted(
   active.add(activeKey);
 
   try {
+    if (
+      topLevel &&
+      (await routeDataTypeMatches(project, type, aliases.staticWrapperSymbols, query))
+    ) {
+      if (!type.isTypeReference()) return false;
+
+      const arguments_ = await query(() => project.checker.getTypeArguments(type));
+
+      if (arguments_.length !== 1) return false;
+
+      return await routeTransferTypeAdmitted(
+        project,
+        arguments_[0]!,
+        true,
+        { ...aliases, staticWrapperSymbols: new Set<number>() },
+        query,
+        active,
+        budget,
+      );
+    }
+
     if (topLevel && (await routeDataTypeMatches(project, type, aliases.responseSymbols, query)))
       return true;
 
@@ -7299,6 +7428,7 @@ async function routeTransferTypeAdmittedActive(
         ["Array", "ReadonlyArray"],
         "lib.es5.d.ts",
         query,
+        { allowMergedDeclarations: true },
       ))
     )
       return false;

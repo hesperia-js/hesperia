@@ -165,9 +165,7 @@ export default route({
     const response = await fetch("https://example.com/api/product");
     const product = (await response.json()) as { id: string; categoryId: string };
 
-    tags.set([`product:${product.id}`]);
-    tags.update((current) => [...current, `category:${product.categoryId}`]);
-    return product;
+    return tags.result(product, [`product:${product.id}`, `category:${product.categoryId}`]);
   },
 });
 ```
@@ -182,9 +180,32 @@ With two type arguments, a configuration with a required loader must pass
 request loader checks. Static inputs may have a field named `load`, such
 as a string. The static page identity cannot contain a function.
 
-Each matched route contributes its literal tags to the generated page. Each loader owns a separate dynamic contribution. `set` replaces that loader's contribution, and `set([])` clears it. `update` receives a readonly snapshot of that loader's current dynamic tags and replaces them with its result. Neither operation removes literal tags or another route's contribution.
+Each matched route contributes its literal tags to the generated page. Each loader
+owns a separate dynamic contribution. In the example, the page receives the
+product as route data. The generated page keeps the literal `products` tag and
+both dynamic tags from the returned result.
 
-Tags must be nonempty strings. Hesperia keeps their exact spelling, including case and whitespace, and collapses duplicates in the final set. Each operation validates its complete input before changing the contribution. A generation with no declarations has an empty tag set. Cancellation or supersession revokes the loader's tag handle. Failed generation does not publish its tags.
+Call `tags.set(values)` or `tags.update(next)` during the synchronous part of
+`load`. `set` replaces this loader's contribution. `update` receives a readonly
+snapshot and replaces it with the array the callback returns. The handle closes
+as soon as the call returns or throws, even when it returns a pending promise.
+Writes after the first `await` and writes from detached callbacks throw.
+
+If your loader used to call `set` or `update` after an `await`, compute the final
+list in a local variable and return `tags.result(value, finalTags)`. The helper
+copies the list immediately. Only the result returned by that invocation
+replaces its contribution. Returning an empty list through `tags.result(value, [])`
+clears it. Returning an ordinary value keeps any synchronous contribution.
+Literal tags and other loaders' contributions survive either choice.
+
+A returned `Response` still ends the loader chain, including when paired with
+tags. An ordinary object with fields named `value` and `tags` is page data.
+
+Tags must be nonempty strings. Hesperia keeps their exact spelling, including
+case and whitespace, and collapses duplicates in the final set. Each operation
+validates its complete input before changing the contribution. A generation
+with no declarations has an empty tag set. Cancellation or supersession
+revokes the loader's tag handle. Failed generation does not publish its tags.
 
 Tag membership is explicit. Hesperia does not infer it from Aeolia reads or rendered markup, and browser activity does not alter the tags of an already generated output.
 

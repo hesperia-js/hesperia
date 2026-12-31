@@ -73,6 +73,12 @@ export interface StaticPageRouteContext<
 /** Internal brand retaining the author's page input for compiler analysis. */
 export type PagePropsBrand<P> = { readonly [pagePropsType]?: P };
 
+/** @internal Inputs supplied by a composition after removing framework-owned Page fields. */
+export type PageCompositionCallerInput<P> = Omit<
+  P,
+  "queryParams" | "routeData" | typeof pagePatternType
+>;
+
 type QueryNames<P> = P extends { readonly queryParams: infer Q } ? keyof Q & string : never;
 
 type PageInput<P> = {

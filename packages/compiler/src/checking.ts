@@ -4891,6 +4891,7 @@ interface RouteCheckingSelectionPopulation {
   readonly selections: readonly RouteCheckingSelectionV1[];
   readonly byFilename: ReadonlyMap<string, BoundRouteCheckingSelection>;
   readonly pagesByFilename: ReadonlyMap<string, ScannerPageForChecking>;
+  readonly pageModesByFilename: ReadonlyMap<string, RouteCheckingModeV1>;
   readonly hasStatic: boolean;
 }
 
@@ -5028,17 +5029,23 @@ function prepareRouteCheckingSelections(
       throw new Error("A route checking selection must contain unique request/static modes.");
 
     let matchedPageRouteIds = selection.matchedPageRouteIds;
+    const matchedRequestPageRouteIds = selection.matchedRequestPageRouteIds;
 
     if (matchedPageRouteIds !== undefined && !modes.includes("static"))
       throw new Error("Matched page route IDs require a static route checking mode.");
 
+    if (matchedRequestPageRouteIds !== undefined && !modes.includes("request"))
+      throw new Error("Matched request page route IDs require a request route checking mode.");
+
     if (matchedPageRouteIds === undefined && route.ownsPage && modes.includes("static"))
       matchedPageRouteIds = [route.routeId];
 
-    if (matchedPageRouteIds !== undefined) {
+    for (const pageRouteIds of [matchedPageRouteIds, matchedRequestPageRouteIds]) {
+      if (pageRouteIds === undefined) continue;
+
       const uniquePages = new Set<string>();
 
-      for (const pageRouteId of matchedPageRouteIds) {
+      for (const pageRouteId of pageRouteIds) {
         const ancestors = scannerPages.get(pageRouteId);
 
         if (!ancestors || !ancestors.includes(route.routeId))
@@ -5080,6 +5087,9 @@ function prepareRouteCheckingSelections(
       ...(matchedPageRouteIds !== undefined
         ? { matchedPageRouteIds: Object.freeze([...matchedPageRouteIds]) }
         : {}),
+      ...(matchedRequestPageRouteIds !== undefined
+        ? { matchedRequestPageRouteIds: Object.freeze([...matchedRequestPageRouteIds]) }
+        : {}),
     });
     byFilename.set(
       filename,
@@ -5087,20 +5097,65 @@ function prepareRouteCheckingSelections(
     );
   }
 
+  const pageModesByFilename = new Map<string, RouteCheckingModeV1>();
+
+  if (hasStatic) {
+    for (const [filename, page] of pagesByFilename) {
+      if (page.routeSources.length === 0) continue;
+
+      const ancestry = page.routeSources.map((route) => byFilename.get(route.filename));
+
+      if (
+        ancestry.every(
+          (selection) => selection?.matchedPageRouteIds?.includes(page.routeId) === true,
+        ) &&
+        !ancestry.some((selection) => selection?.matchedRequestPageRouteIds?.includes(page.routeId))
+      ) {
+        pageModesByFilename.set(filename, "static");
+
+        continue;
+      }
+
+      const ownsRequestAncestry = ancestry.every(
+        (selection) => selection?.matchedRequestPageRouteIds?.includes(page.routeId) === true,
+      );
+      const own = ancestry.at(-1);
+      // Older selections without request Page ownership can still select their own request Page.
+      const ownsLegacyRequestRoute =
+        own?.routeId === page.routeId &&
+        own.modes.length === 1 &&
+        own.modes[0] === "request" &&
+        own.matchedRequestPageRouteIds === undefined;
+
+      if (
+        (ownsRequestAncestry || ownsLegacyRequestRoute) &&
+        ancestry.every(
+          (selection) =>
+            selection?.modes.includes("request") &&
+            !selection?.matchedPageRouteIds?.includes(page.routeId),
+        )
+      )
+        pageModesByFilename.set(filename, "request");
+    }
+  }
+
   return Object.freeze({
     selections: Object.freeze(
-      [...byFilename.values()].map(({ filename, routeId, pattern, modes, matchedPageRouteIds }) =>
-        Object.freeze({
-          filename,
-          routeId,
-          pattern,
-          modes,
-          ...(matchedPageRouteIds ? { matchedPageRouteIds } : {}),
-        }),
+      [...byFilename.values()].map(
+        ({ filename, routeId, pattern, modes, matchedPageRouteIds, matchedRequestPageRouteIds }) =>
+          Object.freeze({
+            filename,
+            routeId,
+            pattern,
+            modes,
+            ...(matchedPageRouteIds ? { matchedPageRouteIds } : {}),
+            ...(matchedRequestPageRouteIds ? { matchedRequestPageRouteIds } : {}),
+          }),
       ),
     ),
     byFilename,
     pagesByFilename,
+    pageModesByFilename,
     hasStatic,
   });
 }
@@ -6813,12 +6868,21 @@ async function createCheckingSession(
 
     for (let index = 0; index < modules.length; index++) {
       const module = modules[index]!;
+      const modulePath = normalize(modulePaths[index]!);
       const document = { uri: fileNameToDocumentURI(modulePaths[index]!) };
+      const selectedRoute = routePopulation?.byFilename.get(modulePath);
+      const selectedPageMode = routePopulation?.pageModesByFilename.get(modulePath);
+
+      // The other Program checks these bodies with its selected route context.
+      const checkSemantics =
+        routeSessionMode === undefined ||
+        ((!selectedRoute || selectedRoute.modes.includes(routeSessionMode)) &&
+          (!selectedPageMode || selectedPageMode === routeSessionMode));
       const nativeDiagnostics = [
         ...(await project.program.getSyntacticDiagnostics(document)),
-        ...(await project.program.getSemanticDiagnostics(document)),
+        ...(checkSemantics ? await project.program.getSemanticDiagnostics(document) : []),
       ];
-      const view = views.get(normalize(modulePaths[index]!));
+      const view = views.get(modulePath);
       const routeLoadCapture = view ? checkingViewRouteLoadCapture(view) : undefined;
       const authoredRouteLoadCapture =
         routeLoadCapture?.authoredSource === module.source ? routeLoadCapture : undefined;
@@ -7160,7 +7224,14 @@ function snapshotProjectCheckingOptions(options: ProjectCheckingOptions): Projec
       ? {
           routeSelections: Object.freeze(
             options.routeSelections.map(
-              ({ filename, routeId, pattern, modes, matchedPageRouteIds }) =>
+              ({
+                filename,
+                routeId,
+                pattern,
+                modes,
+                matchedPageRouteIds,
+                matchedRequestPageRouteIds,
+              }) =>
                 Object.freeze({
                   filename,
                   routeId,
@@ -7168,6 +7239,9 @@ function snapshotProjectCheckingOptions(options: ProjectCheckingOptions): Projec
                   modes: Object.freeze([...modes]),
                   ...(matchedPageRouteIds
                     ? { matchedPageRouteIds: Object.freeze([...matchedPageRouteIds]) }
+                    : {}),
+                  ...(matchedRequestPageRouteIds
+                    ? { matchedRequestPageRouteIds: Object.freeze([...matchedRequestPageRouteIds]) }
                     : {}),
                 }),
             ),
