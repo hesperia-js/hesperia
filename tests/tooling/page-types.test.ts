@@ -76,13 +76,13 @@ test("a declaration temporary collision preserves the existing file", async () =
     'import crypto from "node:crypto";',
     'import { syncBuiltinESMExports } from "node:module";',
     'import { pathToFileURL } from "node:url";',
-    "const [modulePath, root, uuid] = process.argv.slice(1);",
+    "const [modulePath, root, uuid, path] = process.argv.slice(1);",
     "crypto.randomUUID = () => uuid;",
     "syncBuiltinESMExports();",
     'const builtin = await import("node:crypto");',
     "assert.equal(builtin.randomUUID(), uuid);",
     "const { writeProjectTypes } = await import(pathToFileURL(modulePath).href);",
-    'await assert.rejects(writeProjectTypes(root, new Map()), { code: "EEXIST" });',
+    'await assert.rejects(writeProjectTypes(root, new Map()), { code: "EEXIST", path });',
   ].join("\n");
   const child = Bun.spawn(
     [
@@ -93,6 +93,7 @@ test("a declaration temporary collision preserves the existing file", async () =
       resolve("packages/tooling/dist/page-types.js"),
       root,
       uuid,
+      temporary,
     ],
     { stdout: "pipe", stderr: "pipe" },
   );
