@@ -6344,6 +6344,7 @@ test.each([
   "independent validation owner retirement",
   "independent validation edit old resolves",
   "independent validation edit old rejects",
+  "independent validation edit later Watch old rejects",
   "independent validation edit ready then old resolves",
   "independent validation edit ready then old rejects",
   "independent validation edit reentrant old rejects",
@@ -6521,8 +6522,10 @@ test.each([
     const variables = { gateId: "refresh-" + mode };
     const secondVariables = { gateId: variables.gateId + "-second" };
     let onCache: (() => void) | undefined;
+    const laterWatchEdit = mode === "independent validation edit later Watch old rejects";
 
-    if (edit) {
+    // This mode uses the application Watch installed after the provider below.
+    if (edit && !laterWatchEdit) {
       subscriptions.push(
         cache.watch<Read, typeof variables>({
           query,
@@ -7850,6 +7853,7 @@ test.each([
             }
 
             assertPublication(firstPublication, latest);
+            if (laterWatchEdit) expect(firstPublication).toMatchObject({ source: "cache" });
           }
 
           await bounded(

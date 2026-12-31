@@ -990,10 +990,14 @@ export function createCacheObservation<TData, TVariables extends OperationVariab
                 previous = event;
                 prepared = undefined;
                 pending.delete(reader);
-                refreshedExecution = undefined;
 
-                if (outward) edit(event, true);
-                else primary.receive(event);
+                if (outward) {
+                  // Preserve the selected refresh identity until edit consumes it.
+                  edit(event, true);
+                } else {
+                  refreshedExecution = undefined;
+                  primary.receive(event);
+                }
               });
               return;
             }
