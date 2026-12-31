@@ -90,6 +90,7 @@ const historyStateGetters = new WeakMap<History, () => unknown>();
 const projectedHistory = new WeakSet<History>();
 const nativePopStateGetters = new WeakMap<() => unknown, () => unknown>();
 const popStateReceivers = new WeakMap<Window, symbol>();
+const receivePopState = Symbol.for("hesperia.popstate.receive.v2");
 
 interface PendingReplacementRefusal {
   readonly physical: object;
@@ -109,7 +110,7 @@ const departureSources = new WeakMap<
 >();
 const popStateDeliveries = new WeakMap<
   PopStateEvent,
-  { receiver: symbol; physical: unknown; state: unknown }
+  { receiver: symbol | WeakSet<Window>; physical: unknown; state: unknown }
 >();
 
 function readEnvelope(
@@ -246,8 +247,13 @@ function installPopStateGetter(prototype: object): void {
   if (!descriptor?.get || !descriptor.configurable || nativePopStateGetters.has(descriptor.get))
     return;
 
-  const native = descriptor.get;
+  Object.defineProperty(prototype, "state", {
+    ...descriptor,
+    get: projectedPopStateGetter(descriptor.get),
+  });
+}
 
+function projectedPopStateGetter(native: () => unknown): () => unknown {
   function get(this: PopStateEvent): unknown {
     const saved = popStateDeliveries.get(this);
     let target = this.currentTarget as Window | null;
@@ -256,7 +262,14 @@ function installPopStateGetter(prototype: object): void {
     // the persistent target for a trusted event with no delivery snapshot.
     if (!target && !saved && this.isTrusted) target = this.target as Window | null;
 
-    if (saved && (!target || saved.receiver === popStateReceivers.get(target))) return saved.state;
+    if (
+      saved &&
+      (!target ||
+        (typeof saved.receiver === "symbol"
+          ? saved.receiver === popStateReceivers.get(target)
+          : saved.receiver.has(target)))
+    )
+      return saved.state;
 
     const physical = Reflect.apply(native, this, []);
 
@@ -267,9 +280,17 @@ function installPopStateGetter(prototype: object): void {
     return snapshotPopState(this, target, physical);
   }
 
-  nativePopStateGetters.set(get, native);
+  // Independently loaded frames have separate registries. On redispatch the
+  // creating getter must retain the receiving Window's decision, even on refusal.
+  Object.defineProperty(get, receivePopState, {
+    value(event: PopStateEvent) {
+      if (!event.isTrusted && event.currentTarget)
+        snapshotPopState(event, event.currentTarget as Window, Reflect.apply(native, event, []));
+    },
+  });
 
-  Object.defineProperty(prototype, "state", { ...descriptor, get });
+  nativePopStateGetters.set(get, native);
+  return get;
 }
 
 function sameEntry(a: EntryIdentity, b: HistoryEntry): boolean {
@@ -350,7 +371,9 @@ function snapshotPopState(event: PopStateEvent, target: Window, physical: unknow
   const state = deliveryState(event, target, physical);
 
   // A refusal and a projected undefined are both complete snapshots.
-  popStateDeliveries.set(event, { receiver: popStateReceivers.get(target)!, physical, state });
+  const receiver = popStateReceivers.get(target) ?? new WeakSet([target]);
+
+  popStateDeliveries.set(event, { receiver, physical, state });
   return state;
 }
 
@@ -412,6 +435,24 @@ function observeDepartingPopState(window: Window, get: () => unknown, physical: 
   }
 }
 
+function isPopStateAccessor(event: PopStateEvent, getter: () => unknown): boolean {
+  let prototype = Object.getPrototypeOf(event) as object | null;
+
+  while (prototype) {
+    const state = Object.getOwnPropertyDescriptor(prototype, "state");
+
+    if (state)
+      return (
+        state.get === getter &&
+        Object.getOwnPropertyDescriptor(prototype, Symbol.toStringTag)?.value === "PopStateEvent"
+      );
+
+    prototype = Object.getPrototypeOf(prototype) as object | null;
+  }
+
+  return false;
+}
+
 function capturePopState(event: PopStateEvent): void {
   const target = event.currentTarget as Window;
   const previous = popStateDeliveries.get(event);
@@ -435,10 +476,41 @@ function capturePopState(event: PopStateEvent): void {
     return;
   }
 
-  const getter = nativeGetter(event, "state");
-  const native = getter && nativePopStateGetters.get(getter);
+  const getter = own?.get ?? nativeGetter(event, "state");
 
-  if (native) snapshotPopState(event, target, Reflect.apply(native, event, []));
+  if (!getter) return;
+
+  const native = nativePopStateGetters.get(getter);
+
+  if (native) {
+    snapshotPopState(event, target, Reflect.apply(native, event, []));
+    return;
+  }
+
+  if (event.isTrusted) return;
+
+  const receive: unknown = Object.getOwnPropertyDescriptor(getter, receivePopState)?.value;
+
+  if (typeof receive === "function") {
+    receive(event);
+    return;
+  }
+
+  // An untracked creator has no projection. Limit the fallback to this event
+  // and leave the other Window's prototype alone.
+  if (own || !Object.isExtensible(event) || !isPopStateAccessor(event, getter)) return;
+
+  const physical: unknown = Reflect.apply(getter, event, []);
+
+  if (!readEnvelope(physical, target.location.href, target.location.origin, false)) return;
+
+  Object.defineProperty(event, "state", {
+    configurable: true,
+    enumerable: true,
+    get: projectedPopStateGetter(getter),
+  });
+
+  snapshotPopState(event, target, physical);
 }
 
 interface StopObservation {

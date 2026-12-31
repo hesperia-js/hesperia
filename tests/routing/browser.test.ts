@@ -1402,6 +1402,252 @@ for (const engine of [chromium, firefox, webkit]) {
       }, 20_000);
     }
 
+    test(`${engine.name()} ${mode}: popstate reuse across independent applications`, async () => {
+      const browser = await engine.launch(browserLaunchOptions(engine.name()));
+
+      try {
+        const page = await browser.newPage();
+
+        type Application = Window &
+          typeof globalThis & {
+            routingFixture: { ready: boolean; router: Router };
+          };
+
+        if (mode === "legacy")
+          await page.addInitScript(() => {
+            Object.defineProperty(window, "navigation", { configurable: true, value: undefined });
+          });
+
+        await page.goto(`http://127.0.0.1:${server.port}/`);
+
+        await page.waitForFunction(() => (window as Application).routingFixture?.ready);
+
+        await page.locator("#route-focus").click();
+
+        const retained = await page.evaluateHandle(async () => {
+          const { router } = (window as Application).routingFixture;
+          const back: { event?: PopStateEvent; author?: unknown; active: boolean } = {
+            active: false,
+          };
+
+          history.pushState({ tab: "early" }, "", "/early");
+
+          history.pushState({ tab: "away" }, "", "/away");
+
+          await router.navigate(location.href, { history: "none" });
+
+          window.addEventListener(
+            "popstate",
+            (event) => {
+              back.event = event;
+              back.author = event.state;
+              back.active =
+                event.isTrusted &&
+                event.currentTarget === window &&
+                event.target === window &&
+                event.eventPhase === Event.AT_TARGET;
+            },
+            { capture: true, once: true },
+          );
+
+          history.back();
+
+          return back;
+        });
+
+        await page.waitForFunction(
+          ({ event }) =>
+            event?.currentTarget === null &&
+            event.eventPhase === Event.NONE &&
+            document.querySelector("main")?.textContent === "/early",
+          retained,
+        );
+
+        const peerFrame = await page.evaluateHandle(() => {
+          const frame = document.createElement("iframe");
+
+          frame.src = "/early";
+
+          document.body.append(frame);
+
+          return frame;
+        });
+
+        await page.waitForFunction(
+          (frame) => (frame.contentWindow as Application).routingFixture?.ready,
+          peerFrame,
+        );
+
+        const result = await retained.evaluate(({ event, active, author }, frame) => {
+          if (!event) throw new Error("Missing Back event");
+
+          const peer = frame.contentWindow as Application;
+          const local = (window as Application).routingFixture.router;
+          const remote = peer.routingFixture.router;
+          const blank = document.createElement("iframe");
+
+          document.body.append(blank);
+
+          const plain = blank.contentWindow as Window & typeof globalThis;
+          const get = Object.getOwnPropertyDescriptor(plain.PopStateEvent.prototype, "state")?.get;
+
+          if (!get || "routingFixture" in plain) throw new Error("Expected an untracked Window");
+
+          const raw = Reflect.apply(get, event, []) as { state: unknown };
+          const label = (value: unknown) =>
+            value === raw ? "physical" : value === raw.state ? "author" : "unexpected";
+          const move = (path: string) => {
+            peer.history.replaceState({ tab: "peer" }, "", path);
+
+            if (peer.location.href !== new URL(path, location.href).href)
+              throw new Error("Unexpected receiving URL");
+          };
+
+          const deliver = (target: Window, input: PopStateEvent, unread = false) => {
+            const during: string[] = [];
+            const receive = (incoming: PopStateEvent) => {
+              if (
+                incoming !== input ||
+                incoming.isTrusted ||
+                incoming.target !== target ||
+                incoming.currentTarget !== target ||
+                incoming.eventPhase !== Event.AT_TARGET
+              ) {
+                during.push("unexpected");
+                return;
+              }
+
+              during.push(unread ? "unread" : label(incoming.state));
+            };
+
+            target.addEventListener("popstate", receive, true);
+
+            const returned = target.dispatchEvent(input);
+
+            target.removeEventListener("popstate", receive, true);
+
+            if (!returned || input.currentTarget !== null || input.eventPhase !== Event.NONE)
+              throw new Error("Manual delivery did not finish");
+
+            // Move before the first application read of this delivery.
+            if (unread) move("/early");
+
+            return { during, saved: label(input.state) };
+          };
+
+          const exercise = (input: PopStateEvent, first: Window) => {
+            const match = deliver(first, input);
+
+            move("/early?peer=1");
+
+            const prior = label(input.state);
+            const unread = deliver(peer, input, true);
+            const again = deliver(peer, input);
+
+            move("/early?peer=1");
+
+            const mismatch = deliver(peer, input);
+            const repeat = deliver(peer, input);
+            const home = deliver(window, input);
+
+            move("/early");
+
+            return { match, prior, unread, again, mismatch, repeat, home };
+          };
+
+          try {
+            move("/early");
+
+            const control = new peer.PopStateEvent("popstate", { state: raw });
+            const fresh = new PopStateEvent("popstate", { state: raw });
+            const foreign = new plain.PopStateEvent("popstate", { state: raw });
+            const fixed = Object.preventExtensions(new PopStateEvent("popstate", { state: raw }));
+            const custom = new plain.PopStateEvent("popstate", { state: raw });
+            let reads = 0;
+
+            Object.setPrototypeOf(
+              custom,
+              Object.create(plain.PopStateEvent.prototype, {
+                state: {
+                  get() {
+                    reads++;
+                    return raw;
+                  },
+                },
+              }),
+            );
+
+            peer.dispatchEvent(custom);
+
+            const untouched = reads;
+
+            return {
+              independent: local.constructor !== remote.constructor,
+              back: { active, author, saved: event.state === author && author === raw.state, raw },
+              before: [label(control.state), label(fresh.state), label(foreign.state)],
+              control: deliver(peer, control),
+              retained: exercise(event, peer),
+              synthetic: exercise(fresh, peer),
+              untracked: exercise(foreign, window),
+              fixed: exercise(fixed, peer),
+              custom: deliver(peer, custom),
+              untouched,
+              reads,
+              shadowed: Object.hasOwn(custom, "state"),
+            };
+          } finally {
+            remote.dispose();
+
+            local.dispose();
+          }
+        }, peerFrame);
+
+        const author = { during: ["author"], saved: "author" };
+        const physical = { during: ["physical"], saved: "physical" };
+        const expected = {
+          match: author,
+          prior: "author",
+          unread: { during: ["unread"], saved: "physical" },
+          again: author,
+          mismatch: physical,
+          repeat: physical,
+          home: author,
+        };
+
+        expect(result.independent).toBe(true);
+
+        expect(result.back).toMatchObject({
+          active: true,
+          author: { tab: "early" },
+          saved: true,
+          raw: {
+            __hesperiaHistory: { version: 2, url: `http://127.0.0.1:${server.port}/early` },
+            state: { tab: "early" },
+          },
+        });
+
+        expect(result.before).toStrictEqual(["physical", "physical", "physical"]);
+
+        expect(result.control).toStrictEqual(author);
+
+        const { retained: back, synthetic, untracked } = result;
+
+        expect({ back, synthetic, untracked }).toStrictEqual({
+          back: expected,
+          synthetic: expected,
+          untracked: expected,
+        });
+
+        expect(result.fixed).toStrictEqual(expected);
+        expect(result.custom).toStrictEqual(physical);
+        expect(result.untouched).toBe(0);
+        expect(result.reads).toBe(2);
+        expect(result.shadowed).toBe(false);
+      } finally {
+        await browser.close();
+      }
+    }, 20_000);
+
     test(`${engine.name()} ${mode}: stopped popstate crosses two receivers`, async () => {
       const browser = await engine.launch(browserLaunchOptions(engine.name()));
 
