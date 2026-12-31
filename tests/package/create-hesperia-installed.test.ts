@@ -3175,6 +3175,15 @@ test("packed creator defaults to Elysia and builds a selectable no-host applicat
 
     await cp(application, targetlessApplication, { recursive: true });
 
+    const validationRoute = join(application, "src/routes/validation");
+
+    await mkdir(validationRoute, { recursive: true });
+
+    await copyFile(
+      join(creatorFixtures, "validation/+page.tsx"),
+      join(validationRoute, "+page.tsx"),
+    );
+
     await run(application, "install", "--ignore-scripts");
 
     const requireFromApplication = createRequire(appManifestPath);
