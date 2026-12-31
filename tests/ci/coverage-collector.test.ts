@@ -234,12 +234,24 @@ test("worker hits preserve fragment bytes and recheck live inputs before publica
   expect(await readFile(combined)).toEqual(await readFile(separate));
 
   const original = await readFile(filename, "utf8");
+  const changed = original.replace("17", "18");
 
-  await writeFile(filename, original.replace("17", "18"));
+  await writeFile(filename, changed);
 
   expect(() => createAndWriteWorkerCoverageHits(hits)).toThrow(
     "source contents do not match the authored source",
   );
+  expect(() =>
+    createAndWriteWorkerCoverageHits({
+      ...hits,
+      coverage: {
+        [filename]: {
+          ...record,
+          inputSourceMap: { ...record.inputSourceMap!, sourcesContent: [changed] },
+        },
+      },
+    }),
+  ).toThrow("Coverage source changed after capture");
 
   await writeFile(filename, original);
 
