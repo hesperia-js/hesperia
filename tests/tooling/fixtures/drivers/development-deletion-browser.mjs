@@ -9,6 +9,80 @@ import { startProcessDiagnostics } from "./process-diagnostics.mjs";
 
 /** @typedef {import("playwright").Browser} Browser */
 /** @typedef {import("playwright").Page} Page */
+/** @typedef {import("playwright").Response} BrowserResponse */
+
+/**
+ * Bind development authority to the served document. Mounting its authored shell can
+ * replace the initial head, so the metadata is read from the actual response.
+ * @param {Page} page
+ * @param {BrowserResponse | null} response
+ */
+async function navigationAuthority(page, response) {
+  assert.ok(response, "Expected the development navigation response");
+  assert.ok(response.ok(), "Expected the successful development navigation response");
+
+  const request = response.request();
+
+  assert.ok(request.isNavigationRequest());
+  assert.equal(request.frame(), page.mainFrame());
+
+  const metadata = await page.evaluate(
+    (html) => {
+      const template = document.createElement("template");
+
+      template.innerHTML = html;
+
+      /** @param {string} name */
+      function read(name) {
+        const matches = template.content.querySelectorAll('meta[name="' + name + '"]');
+
+        if (matches.length > 1) throw new Error("Duplicate development metadata: " + name);
+
+        return matches[0]?.getAttribute("content") ?? null;
+      }
+
+      return {
+        publication: read("hesperia-development-publication"),
+        events: read("hesperia-development-events"),
+        initialization: read("hesperia-development-initialization"),
+      };
+    },
+    await response.text(),
+  );
+
+  assert.ok(metadata.publication && metadata.events, "Expected development navigation metadata");
+
+  const publication = JSON.parse(metadata.publication);
+  const events = new URL(metadata.events, response.url());
+
+  assert.equal(events.origin, new URL(response.url()).origin);
+
+  if (metadata.initialization === null) {
+    assert.equal(events.searchParams.has("root"), false);
+
+    return { publication, events, control: null, protocol: "5" };
+  }
+
+  const initial = JSON.parse(metadata.initialization);
+  const control = new URL(initial.controlURL);
+
+  assert.equal(initial.kind, "compatible");
+  assert.deepEqual(initial.publication, publication);
+  assert.equal(new URL(initial.eventsURL).href, events.href);
+  assert.equal(typeof initial.root, "string");
+  assert.ok(initial.root);
+  assert.deepEqual(events.searchParams.getAll("root"), [initial.root]);
+
+  const expectedControl = new URL(events);
+
+  assert.ok(expectedControl.pathname.endsWith("/events"));
+
+  expectedControl.pathname = expectedControl.pathname.slice(0, -"/events".length) + "/control";
+
+  assert.equal(control.href, expectedControl.href);
+
+  return { publication, events, control, protocol: "6" };
+}
 
 const [
   playwrightModuleUrl,
@@ -113,23 +187,21 @@ if (driverMode === "reconnect-stream") {
       return key;
     };
 
-    await page.goto(applicationUrl, { timeout: 30_000 });
+    const initialDocument = await navigationAuthority(
+      page,
+      await page.goto(applicationUrl, { timeout: 30_000 }),
+    );
+
     await page.waitForSelector("#a", { timeout: 30_000 });
+
     const initial = await waitFrame((frame) => JSON.parse(frame.data)?.kind === "resynchronize");
     const start = JSON.parse(initial.data);
 
+    assert.equal(initialDocument.protocol, "5");
+    assert.equal(initialDocument.events.href, eventUrl.href);
     assert.equal(start.protocolVersion, 5);
     assert.equal(start.connection, connection(initial.requestId));
-    const documentPublication = () =>
-      page.evaluate(() =>
-        JSON.parse(
-          document
-            .querySelector('meta[name="hesperia-development-publication"]')
-            ?.getAttribute("content") ?? "null",
-        ),
-      );
-
-    assert.deepEqual(await documentPublication(), start.current);
+    assert.deepEqual(initialDocument.publication, start.current);
 
     const originalDocument = await page.evaluate(() => globalThis.documentIdentity);
 
@@ -281,7 +353,8 @@ if (driverMode === "reconnect-stream") {
     phase = "recovery";
     await receipt({ type: "current", publication: recovery.current, requestId: current.requestId });
 
-    await documentRequest;
+    const recoveredResponse = await (await documentRequest).response();
+
     let recoveredDocument = documents
       .slice(previousDocuments)
       .find((event) => event.timestamp > current.timestamp);
@@ -311,7 +384,12 @@ if (driverMode === "reconnect-stream") {
     assert.equal(after.origin, before.origin);
     assert.notEqual(after.identity, before.identity);
     assert.equal(after.count, "0");
-    assert.deepEqual(await documentPublication(), recovery.current);
+
+    const recoveredAuthority = await navigationAuthority(page, recoveredResponse);
+
+    assert.equal(recoveredAuthority.protocol, "5");
+    assert.equal(recoveredAuthority.events.href, eventUrl.href);
+    assert.deepEqual(recoveredAuthority.publication, recovery.current);
     assert.deepEqual(pageErrors, []);
     await receipt({ type: "recovered", publication: recovery.current, ...after });
     await browser.close();
@@ -799,7 +877,22 @@ try {
 
   beginPhase("01:route-step");
 
-  await page.goto(applicationUrl);
+  const eventEndpoint = new URL("/_hesperia/events", applicationUrl);
+  /** @type {{ current?: URL }} */
+  const subscription = {};
+
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+
+    if (
+      request.method() === "GET" &&
+      url.origin === eventEndpoint.origin &&
+      url.pathname === eventEndpoint.pathname
+    )
+      subscription.current = url;
+  });
+
+  const authority = await navigationAuthority(page, await page.goto(applicationUrl));
 
   completePhase();
 
@@ -811,16 +904,32 @@ try {
 
   beginPhase("03:route-step");
 
-  const oldStylesheet = await page.locator('link[rel="stylesheet"]').evaluateAll(
-    /** @param {HTMLLinkElement[]} links */
-    (links) => links.find((link) => link.href.includes("/_hesperia/assets/"))?.href,
-  );
+  const styleId = "css:src/routes/a/page.css";
+  const originalStyle = await page.locator("#a").evaluate((node, id) => {
+    const link = Array.from(document.head.querySelectorAll("link")).find(
+      (item) =>
+        item.dataset.hesperiaStyleId === id &&
+        item.sheet &&
+        (item.sheet.media.mediaText === "" || item.sheet.media.mediaText === "all"),
+    );
+
+    return {
+      color: getComputedStyle(node).color,
+      href: link?.href,
+      revision: link?.dataset.hesperiaStyleRevision,
+    };
+  }, styleId);
+  const oldStylesheet = originalStyle.href;
 
   completePhase();
 
   beginPhase("04:route-step");
 
   assert.ok(oldStylesheet);
+  assert.ok(originalStyle.revision);
+  assert.equal(new URL(oldStylesheet).origin, eventEndpoint.origin);
+  assert.ok(new URL(oldStylesheet).pathname.startsWith("/_hesperia/assets/"));
+  assert.equal(originalStyle.color, "rgb(20, 30, 40)");
 
   completePhase();
 
@@ -852,6 +961,45 @@ try {
 
   const revision = await page.evaluate(() => globalThis.styleRevisions);
 
+  const actualSubscription = subscription.current;
+
+  assert.ok(actualSubscription, "Expected a development subscription for the mounted document");
+
+  const connection = actualSubscription.searchParams.get("connection");
+
+  assert.ok(connection);
+
+  const expectedSubscription = new URL(authority.events);
+
+  expectedSubscription.searchParams.set("protocol", authority.protocol);
+  expectedSubscription.searchParams.set("connection", connection);
+
+  assert.equal(actualSubscription.href, expectedSubscription.href);
+
+  const installed = authority.control
+    ? page.waitForResponse(
+        (response) => {
+          const request = response.request();
+
+          if (request.method() !== "POST" || response.url() !== authority.control?.href)
+            return false;
+
+          const body = request.postDataJSON();
+
+          return (
+            body?.kind === "offer-result" &&
+            body.protocolVersion === 6 &&
+            body.connection === connection &&
+            body.root === authority.events.searchParams.get("root") &&
+            body.decision === "installed"
+          );
+        },
+        { timeout: 30_000 },
+      )
+    : undefined;
+
+  void installed?.catch(() => {});
+
   completePhase();
 
   beginPhase("10:style-write");
@@ -862,7 +1010,53 @@ try {
 
   beginPhase("11:style-revision");
 
-  await page.waitForFunction((previous) => globalThis.styleRevisions > previous, revision);
+  const replacement = page.waitForFunction(
+    ({ id, prior, legacy, revision }) => {
+      if (legacy && globalThis.styleRevisions <= revision) return false;
+
+      const links = Array.from(document.head.querySelectorAll("link")).filter(
+        (link) => link.dataset.hesperiaStyleId === id,
+      );
+
+      if (links.some((link) => link.dataset.hesperiaStyleRevision === prior)) return false;
+
+      return links.some(
+        (link) =>
+          /^[a-f0-9]{64}$/u.test(link.dataset.hesperiaStyleRevision ?? "") &&
+          link.sheet &&
+          Array.from(link.sheet.cssRules).some(
+            (rule) =>
+              rule instanceof CSSStyleRule &&
+              rule.selectorText === ".a" &&
+              rule.style.color === "rgb(50, 60, 70)",
+          ),
+      );
+    },
+    { id: styleId, prior: originalStyle.revision, legacy: !authority.control, revision },
+  );
+  const [, acknowledgement] = await Promise.all([replacement, installed]);
+
+  if (acknowledgement) {
+    assert.equal(acknowledgement.status(), 200);
+
+    const body = acknowledgement.request().postDataJSON();
+
+    assert.ok(body.offer);
+    assert.deepEqual(body.base, authority.publication);
+    assert.equal(body.candidate.epoch, body.base.epoch);
+    assert.equal(body.candidate.sequence, body.base.sequence + 1);
+    assert.notEqual(body.candidate.buildIdentity, body.base.buildIdentity);
+    assert.deepEqual(body.installedPublication, body.candidate);
+    assert.deepEqual(await acknowledgement.json(), {
+      protocolVersion: 6,
+      root: body.root,
+      connection,
+      acknowledgedSequence: body.sequence,
+    });
+  }
+
+  assert.equal(await page.evaluate(() => globalThis.documentIdentity), identity);
+  assert.equal(await page.locator("#count").textContent(), "1");
 
   completePhase();
 
