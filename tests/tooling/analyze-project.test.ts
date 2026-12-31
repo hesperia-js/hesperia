@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { originalPositionFor, TraceMap, type SourceMapInput } from "@jridgewell/trace-mapping";
+import { SyntaxKind, type Identifier, type Node } from "typescript/unstable/ast";
+import { analyzeConfiguredApp } from "../../packages/elysia/dist/app-analysis.js";
 import { EditorProject } from "../../packages/language-server/src/project.ts";
 import { postcss } from "../../packages/postcss/src/index.ts";
 import {
@@ -18,6 +20,7 @@ import type {
   PluginDiagnosticOrigin,
   PluginOrigin,
   PluginProjectDeclaration,
+  PluginProjectInput,
   PluginResolvedProjectDeclaration,
 } from "../../packages/tooling/src/plugins.ts";
 import {
@@ -368,6 +371,128 @@ export const app = new Elysia()
 
     expect(sources.some((source) => source.endsWith("/src/server-entry.ts"))).toBe(false);
   }
+});
+
+test("configured Elysia reuses only checker symbols for identical factory callees", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-elysia-factory-symbol-"));
+
+  roots.push(root);
+
+  await linkFrameworkPackages(root, { elysia: true, eden: true, elysiaAdapter: true });
+
+  const serverModule = join(root, "server.ts");
+  const clientModule = join(root, "client.ts");
+  const server = `import { Elysia } from "elysia";
+export const app = new Elysia().get("/checker-count", () => "ok");
+export const alt = new Elysia().get("/checker-count", () => "ok");
+`;
+  const binding = { serverModule, serverExport: "app" };
+  const failedLookup = new Error("factory symbol query failed");
+
+  await writeFile(serverModule, server);
+
+  const observe = async (input: PluginProjectInput, fail: boolean) => {
+    const reads = new Map<number, number>();
+    const checker = input.types.checker;
+    const observed = new Proxy(checker, {
+      get(target, key) {
+        if (key === "getSymbolAtLocation")
+          return async (node: Node) => {
+            if (
+              node.kind === SyntaxKind.Identifier &&
+              (node as Identifier).text === "factoryProbe" &&
+              (node.parent.kind === SyntaxKind.CallExpression ||
+                node.parent.kind === SyntaxKind.ParenthesizedExpression)
+            ) {
+              if (fail) throw failedLookup;
+
+              reads.set(node.pos, (reads.get(node.pos) ?? 0) + 1);
+            }
+
+            return target.getSymbolAtLocation(node);
+          };
+
+        const value: unknown = Reflect.get(target, key, target);
+
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const analysis = await analyzeConfiguredApp(
+      { ...input, types: { ...input.types, checker: observed } },
+      binding,
+    );
+    const counts = [...reads].sort(([left], [right]) => left - right).map(([, count]) => count);
+
+    return { analysis, counts };
+  };
+
+  const observations: string[] = [];
+
+  for (const appExport of ["app", "alt"]) {
+    const client = `import { treaty } from "@elysia/eden";
+import { withAeolia } from "@hesperia/elysia/client";
+type App = typeof import("./server").${appExport};
+const factoryProbe = withAeolia;
+const client = treaty<App>("http://127.0.0.1:1");
+export const first = factoryProbe(client);
+export const second = factoryProbe(client);
+export const wrapped = (factoryProbe)(client);
+`;
+    const runs: PromiseSettledResult<Awaited<ReturnType<typeof observe>>>[][] = [];
+
+    await writeFile(clientModule, client);
+
+    await checkSources(
+      new Map([
+        [serverModule, server],
+        [clientModule, client],
+      ]),
+      root,
+      {
+        allowUnsafeHTML: false,
+        mountURL: "/",
+        developmentRuntime: "bun",
+        channelDefaults: { sendTimeoutMs: 10000, maxPendingSends: 64 },
+        resolutionOverrides: { browser: {} },
+        plugins: [
+          {
+            name: "elysia-factory-symbol",
+            async analyzeProject(input) {
+              runs.push(await Promise.allSettled([observe(input, false), observe(input, true)]));
+
+              return {};
+            },
+          },
+        ],
+      },
+    );
+
+    expect(runs).toHaveLength(1);
+
+    const [completed, rejected] = runs[0]!;
+
+    if (rejected?.status !== "rejected") throw new Error("Expected the checker failure");
+
+    expect(rejected.reason).toBe(failedLookup);
+
+    if (completed?.status === "rejected") throw completed.reason;
+    if (!completed) throw new Error("Expected the independent Elysia analysis to complete");
+
+    const { analysis, counts } = completed.value;
+
+    observations.push(counts.join(","));
+
+    if (appExport === "app") {
+      expect(analysis.result.diagnostics).toBeUndefined();
+      expect(analysis.routes.map((route) => route.path)).toEqual(["/checker-count"]);
+    } else {
+      expect(analysis.result.diagnostics?.map((item) => item.message)).toEqual([
+        "The Eden client's App type does not resolve to the configured server export by TypeScript symbol identity.",
+      ]);
+    }
+  }
+
+  expect(observations.join(";")).toBe("1,1,2;1,1,1");
 });
 
 test("configured Elysia effects preserve selector identity and publish only selected browser captures", async () => {
