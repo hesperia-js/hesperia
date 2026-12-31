@@ -1858,6 +1858,11 @@ async function verifyCloudflareStaticAgeCapture(
   )
     throw new Error("The joint fixture must produce a Cloudflare Workerd server build");
 
+  expect(prepared.hosting.routeLoadPrograms).toStrictEqual([
+    { view: "page", routeId: "/early", actionRouteIds: ["/early"] },
+    { view: "page", routeId: "/early/child", actionRouteIds: ["/early"] },
+  ]);
+
   const closure = prepared.serverFiles.get("closure-evidence.json");
 
   if (!closure) throw new Error("The joint build omitted its closure evidence");

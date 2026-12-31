@@ -14879,6 +14879,13 @@ function createNativeBrowserSourcePopulation(input: {
   const resumeRoutesFilename = join(generatedRoot, "route-table-resume.ts");
   const configurationEntrypoint = join(input.root, "app.config.ts");
   const shellEntrypoint = join(input.root, "app.tsx");
+  const routeLoadInputs =
+    input.routeLoadProgramsSelected && input.primary.routeLoadPrograms !== undefined
+      ? {
+          routeLoadPrograms: input.primary.routeLoadPrograms,
+          requestStaticPageIds: input.primary.requestStaticSelections.map(({ routeId }) => routeId),
+        }
+      : {};
   const routeTable = createRouteTable({
     ...(input.routeGuards
       ? {
@@ -14898,9 +14905,7 @@ function createNativeBrowserSourcePopulation(input: {
     outputFilename: browserRoutesFilename,
     publicFilePaths: input.publicFilePaths,
     ...(input.routeStyleMetadata ? { styleMetadata: input.routeStyleMetadata } : {}),
-    ...(!input.routeLoadProgramsSelected || input.primary.routeLoadPrograms === undefined
-      ? {}
-      : { routeLoadPrograms: input.primary.routeLoadPrograms }),
+    ...routeLoadInputs,
   });
   const resumeRouteTable = createRouteTable({
     ...(input.routeGuards
@@ -14922,9 +14927,7 @@ function createNativeBrowserSourcePopulation(input: {
     publicFilePaths: input.publicFilePaths,
     moduleSpecifierPrefix: "hesperia-resume-route-module:",
     ...(input.routeStyleMetadata ? { styleMetadata: input.routeStyleMetadata } : {}),
-    ...(!input.routeLoadProgramsSelected || input.primary.routeLoadPrograms === undefined
-      ? {}
-      : { routeLoadPrograms: input.primary.routeLoadPrograms }),
+    ...routeLoadInputs,
   });
   const generated = new Map<string, NativeBrowserGeneratedModule>();
   const add = (

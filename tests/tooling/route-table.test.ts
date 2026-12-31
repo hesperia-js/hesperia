@@ -382,6 +382,86 @@ test("managed route projections authenticate guard loaders against the selected 
   expect(check([guard], table.code, "0315fa09-6337-4415-9f5e-072a7667d236")).toBeUndefined();
 });
 
+test("mixed route tables keep STATIC Pages and require exact request programs", async () => {
+  const root = resolve("mixed-route-table");
+  const routes = join(root, "src/routes");
+  const manifest = scanRouteFiles(
+    routes,
+    [
+      "+route.ts",
+      "early/+route.ts",
+      "early/+not-found.tsx",
+      "early/child/+page.tsx",
+      "plain/+page.tsx",
+      "static/present/+route.ts",
+      "static/present/+page.tsx",
+      "static/absent/+page.tsx",
+    ].map((path) => join(routes, path)),
+  );
+  const staticPageIds = ["/static/present", "/static/absent"];
+  const inherited = { view: "page", routeId: "/early/child", actionRouteIds: ["/early"] } as const;
+  const plain = { view: "page", routeId: "/plain", actionRouteIds: [] } as const;
+  const notFound = { view: "not-found", routeId: "/early", actionRouteIds: ["/early"] } as const;
+  const programs = [inherited, plain, notFound];
+  const emit = (
+    routeLoadPrograms: NonNullable<RouteTable["routeLoadPrograms"]>,
+    requestStaticPageIds: readonly string[] = staticPageIds,
+  ) => createRouteTable({ manifest, root, routeLoadPrograms, requestStaticPageIds });
+
+  for (const moduleSpecifierPrefix of [
+    "hesperia-route-module:",
+    "hesperia-resume-route-module:",
+  ] as const) {
+    const source = createRouteTable({
+      manifest,
+      root,
+      routeLoadPrograms: programs,
+      requestStaticPageIds: staticPageIds,
+      moduleSpecifierPrefix,
+    });
+    const tableModule = await import(
+      `data:text/javascript;base64,${Buffer.from(source.code).toString("base64")}`
+    );
+    const table = tableModule.default as RouteTable;
+
+    expect(table.routeLoadPrograms).toStrictEqual(programs);
+    expect(table.routes.map(({ id }) => id)).toStrictEqual(manifest.routes.map(({ id }) => id));
+
+    for (const id of staticPageIds) {
+      expect(
+        matchRoute(table as unknown as RouteManifest, new URL(id, "https://example.test"))?.leaf.id,
+      ).toBe(id);
+    }
+  }
+
+  expect(() => emit([plain, notFound])).toThrow("must cover every actual route view");
+  expect(() => emit([inherited, notFound])).toThrow("must cover every actual route view");
+  expect(() => emit([inherited, plain])).toThrow("must cover every actual route view");
+
+  const staticProgram = { view: "page", routeId: "/static/present", actionRouteIds: [] } as const;
+  const unknown = { ...staticProgram, routeId: "/unknown" };
+
+  expect(() => emit([...programs, staticProgram])).toThrow("must cover every actual route view");
+  expect(() => emit([staticProgram, plain, notFound])).toThrow("repeats or invents a route view");
+  expect(() => emit([inherited, plain, plain])).toThrow("repeats or invents a route view");
+  expect(() => emit([unknown, plain, notFound])).toThrow("repeats or invents a route view");
+  expect(() => emit(programs, [...staticPageIds, staticPageIds[0]!])).toThrow(
+    "STATIC page roster repeats or invents a page view",
+  );
+  expect(() => emit(programs, [...staticPageIds, "/unknown"])).toThrow(
+    "STATIC page roster repeats or invents a page view",
+  );
+  expect(() => emit(programs, [...staticPageIds, "/early"])).toThrow(
+    "STATIC page roster repeats or invents a page view",
+  );
+
+  for (const actionRouteIds of [["/static/present"], ["/early", "/"], ["/early", "/early"]]) {
+    expect(() => emit([{ ...inherited, actionRouteIds }, plain, notFound])).toThrow(
+      "action identities must follow their checked root-to-view order",
+    );
+  }
+});
+
 test("the generated route table preserves scanner ancestry and lazy role defaults", async () => {
   const root = "/project/src";
   const page = `${root}/routes/+page.tsx`;
