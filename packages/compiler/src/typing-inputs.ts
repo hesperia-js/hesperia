@@ -2629,7 +2629,14 @@ async function captureTypingInputEnvironmentOwned(
         ? {
             routeSelections: Object.freeze(
               options.routeSelections.map(
-                ({ filename, routeId, pattern, modes, matchedPageRouteIds }) =>
+                ({
+                  filename,
+                  routeId,
+                  pattern,
+                  modes,
+                  matchedPageRouteIds,
+                  matchedRequestPageRouteIds,
+                }) =>
                   Object.freeze({
                     filename,
                     routeId,
@@ -2637,6 +2644,13 @@ async function captureTypingInputEnvironmentOwned(
                     modes: Object.freeze([...modes]),
                     ...(matchedPageRouteIds
                       ? { matchedPageRouteIds: Object.freeze([...matchedPageRouteIds]) }
+                      : {}),
+                    ...(matchedRequestPageRouteIds
+                      ? {
+                          matchedRequestPageRouteIds: Object.freeze([
+                            ...matchedRequestPageRouteIds,
+                          ]),
+                        }
                       : {}),
                   }),
               ),

@@ -140,6 +140,7 @@ import {
   type CheckedRenderPair,
   type ConfiguredNativePageDispatch,
   type ConfiguredNativePageImport,
+  type RouteCheckingModeV1,
   type RouteCheckingSelectionV1,
   type RouteEntriesProjectionV1,
   type RouteInputsProjectionV1,
@@ -26690,8 +26691,9 @@ function prepareFilesystemPrimarySources(
       readonly filename: string;
       readonly routeId: string;
       readonly pattern: string;
-      readonly modes: Set<"request" | "static">;
+      readonly modes: Set<RouteCheckingModeV1>;
       readonly matchedPageRouteIds: Set<string>;
+      readonly matchedRequestPageRouteIds: Set<string>;
     }
   >();
   let routeLoadProgramsComplete = true;
@@ -26884,6 +26886,34 @@ function prepareFilesystemPrimarySources(
     readonly route: RouteManifest["root"];
     readonly static: boolean;
   }[] = [];
+  const recordRouteChecking = (
+    declarations: readonly RouteManifest["root"][],
+    mode: RouteCheckingModeV1,
+    pageRouteId?: string,
+  ): void => {
+    for (const declaration of declarations) {
+      const selection = routeCheckingSelections.get(declaration.id) ?? {
+        filename: declaration.files.route!,
+        routeId: declaration.id,
+        pattern: declaration.pattern,
+        modes: new Set<RouteCheckingModeV1>(),
+        matchedPageRouteIds: new Set<string>(),
+        matchedRequestPageRouteIds: new Set<string>(),
+      };
+
+      selection.modes.add(mode);
+
+      if (pageRouteId !== undefined) {
+        const pages =
+          mode === "static" ? selection.matchedPageRouteIds : selection.matchedRequestPageRouteIds;
+
+        pages.add(pageRouteId);
+      }
+
+      routeCheckingSelections.set(declaration.id, selection);
+    }
+  };
+
   const visit = (
     node: RouteManifest["root"],
     inherited: readonly SourcedRouteRenderPolicy[],
@@ -26985,30 +27015,12 @@ function prepareFilesystemPrimarySources(
 
             continue;
           }
-          for (const declaration of routeDeclarations) {
-            const filename = declaration.files.route!;
-            const existing = routeCheckingSelections.get(declaration.id);
-            const selection = existing ?? {
-              filename,
-              routeId: declaration.id,
-              pattern: declaration.pattern,
-              modes: new Set<"request" | "static">(),
-              matchedPageRouteIds: new Set<string>(),
-            };
-            selection.modes.add("static");
-            selection.matchedPageRouteIds.add(node.id);
-            routeCheckingSelections.set(declaration.id, selection);
-          }
+          recordRouteChecking(routeDeclarations, "static", node.id);
         } else {
           unsupportedNotFoundViews.push(node);
         }
         continue;
       }
-      if (
-        routeRole === "static-provider" &&
-        (result.kind !== "admissible-plan" || result.plan.producer !== "ssg")
-      )
-        continue;
       const browserOnlyPlan =
         mode !== "development" &&
         result.kind === "admissible-plan" &&
@@ -27016,6 +27028,20 @@ function prepareFilesystemPrimarySources(
         result.plan.activation === "mount" &&
         result.plan.delivery === "complete" &&
         result.plan.hydrationMismatch === "client-remount";
+
+      if (
+        routeRole === "static-provider" &&
+        (result.kind !== "admissible-plan" || result.plan.producer !== "ssg")
+      ) {
+        // The provider checks the same authored modules. Keep their request Page ownership.
+        if (
+          browserOnlyPlan ||
+          (result.kind === "admissible-plan" && result.plan.producer === "ssr")
+        )
+          recordRouteChecking(routeDeclarations, "request", node.id);
+
+        continue;
+      }
 
       if (
         view === "not-found" &&
@@ -27050,20 +27076,7 @@ function prepareFilesystemPrimarySources(
       if (browserOnlyPlan) {
         routeDataOnlyViews.push(Object.freeze({ view, routeId: node.id }));
 
-        for (const declaration of routeDeclarations) {
-          const filename = declaration.files.route!;
-          const existing = routeCheckingSelections.get(declaration.id);
-          const selection = existing ?? {
-            filename,
-            routeId: declaration.id,
-            pattern: declaration.pattern,
-            modes: new Set<"request" | "static">(),
-            matchedPageRouteIds: new Set<string>(),
-          };
-
-          selection.modes.add("request");
-          routeCheckingSelections.set(declaration.id, selection);
-        }
+        recordRouteChecking(routeDeclarations, "request", view === "page" ? node.id : undefined);
 
         continue;
       }
@@ -27074,24 +27087,7 @@ function prepareFilesystemPrimarySources(
       ) {
         const checkingMode = result.plan.producer === "ssg" ? "static" : "request";
 
-        for (const declaration of routeDeclarations) {
-          const filename = declaration.files.route!;
-          const existing = routeCheckingSelections.get(declaration.id);
-          const selection = existing ?? {
-            filename,
-            routeId: declaration.id,
-            pattern: declaration.pattern,
-            modes: new Set<"request" | "static">(),
-            matchedPageRouteIds: new Set<string>(),
-          };
-
-          selection.modes.add(checkingMode);
-
-          if (checkingMode === "static" && view === "page")
-            selection.matchedPageRouteIds.add(node.id);
-
-          routeCheckingSelections.set(declaration.id, selection);
-        }
+        recordRouteChecking(routeDeclarations, checkingMode, view === "page" ? node.id : undefined);
       }
 
       if (
@@ -27442,6 +27438,13 @@ function prepareFilesystemPrimarySources(
           modes: Object.freeze([...selection.modes]),
           ...(selection.modes.has("static")
             ? { matchedPageRouteIds: Object.freeze([...selection.matchedPageRouteIds]) }
+            : {}),
+          ...(selection.modes.has("request")
+            ? {
+                matchedRequestPageRouteIds: Object.freeze([
+                  ...selection.matchedRequestPageRouteIds,
+                ]),
+              }
             : {}),
         }),
       ),
@@ -28803,6 +28806,8 @@ async function configuredCompilation(
         if (modes.size === 0) modes.add("request");
 
         for (const mode of modes) {
+          if (filesystem?.routeRole === "static-provider" && mode !== "static") continue;
+
           const requestArtifacts =
             finalPopulation && mode === "request"
               ? filesystemPrimary.routeLoadArtifacts.filter(
@@ -28956,6 +28961,8 @@ async function configuredCompilation(
         );
 
         for (const mode of modes) {
+          if (filesystem?.routeRole === "static-provider" && mode !== "static") continue;
+
           const checked = await analyzeCheckedRouteInputs(
             rootSession,
             routeSource.sourceFilename,

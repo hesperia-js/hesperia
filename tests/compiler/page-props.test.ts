@@ -331,10 +331,12 @@ test("StaticPage.Props checks route strings and selected entry inputs as plain v
           "    search: { tab: 'intro' },",
           "    inputs: { locale: 'en' as const },",
           "  }] as const,",
-          "  load: async ({ request, inputs }) => {",
+          "  load: async ({ request, inputs, tags }) => {",
           "    const noRequest: undefined = request;",
           "    const locale: 'en' | 'pt' = inputs.locale;",
-          "    return { title: locale };",
+          "    if (locale === 'pt') return tags.result(new Response('moved'), []);",
+          '    const payload = { value: "item", tags: ["payload"] };',
+          "    return tags.result({ title: locale, kind: 'post' as const, payload }, ['latest']);",
           "  },",
           "});",
         ].join("\n"),
@@ -374,6 +376,14 @@ test("StaticPage.Props checks route strings and selected entry inputs as plain v
           "  const slug: string = props.params.slug;",
           "  const locale: 'en' | 'pt' = props.inputs.locale;",
           "  const title: string = props.routeData['/posts/[slug]']().title;",
+          "  const kind: 'post' = props.routeData['/posts/[slug]']().kind;",
+          "  const values: string[] = props.routeData['/posts/[slug]']().payload.tags;",
+          "  const value: string = props.routeData['/posts/[slug]']().payload.value;",
+          "  // @ts-expect-error The loader's payload array has string elements.",
+          "  const invalid: number[] = props.routeData['/posts/[slug]']().payload.tags;",
+          "  void [kind, value, values, invalid];",
+          "  // @ts-expect-error Page data contains the payload alone.",
+          "  props.routeData['/posts/[slug]']().tags;",
           "  // @ts-expect-error Static page inputs do not expose the live query accessor.",
           "  props.queryParams();",
           "  return <span>{slug}:{locale}:{title}</span>;",
@@ -2251,6 +2261,61 @@ test("native loader checks resolve inferred results and reject nested transfer h
       expected: "callable",
     },
     {
+      id: "native-mutable-array",
+      source: [
+        "import { route } from 'hesperia/routing';",
+        "export default route({ load: () => ({ value: 'item', tags: ['payload'] }) });",
+      ].join("\n"),
+      expected: "callable",
+    },
+    {
+      id: "native-readonly-array",
+      source: [
+        "import { route } from 'hesperia/routing';",
+        "export default route({ load: () => {",
+        "  const items: readonly string[] = ['item'];",
+        "  return { items };",
+        "} });",
+      ].join("\n"),
+      expected: "callable",
+    },
+    {
+      id: "native-array-own-push",
+      source: [
+        "import { route } from 'hesperia/routing';",
+        "export default route({ load: () => Object.assign(['item'], { push: () => 1 }) });",
+      ].join("\n"),
+      expected: "unproved",
+    },
+    {
+      id: "native-aliased-array-own-push",
+      source: [
+        "import { route } from 'hesperia/routing';",
+        "export default route({ load: () => {",
+        "  const items = Object.assign(['item'], { push: () => 1 });",
+        "  const alias = items;",
+        "  return { alias };",
+        "} });",
+      ].join("\n"),
+      expected: "unproved",
+    },
+    {
+      id: "native-array-symbol",
+      source: [
+        "import { route } from 'hesperia/routing';",
+        "export default route({ load: () => ({ tags: [Symbol('hidden')] }) });",
+      ].join("\n"),
+      expected: "unproved",
+    },
+    {
+      id: "native-array-hidden-symbol",
+      source: [
+        "import { route } from 'hesperia/routing';",
+        "export default route({ load: () => ({ tags: [Symbol('hidden') as unknown as string] }) });",
+      ].join("\n"),
+      expected: "unproved",
+    },
+    {
       id: "native-tuple-hidden-symbol",
       source: [
         "import { route } from 'hesperia/routing';",
@@ -2415,6 +2480,18 @@ test("native loader checks resolve inferred results and reject nested transfer h
   try {
     for (const item of cases) {
       const result = await analyzeCheckedRouteLoad(session, "src/routes/" + item.id + "/+route.ts");
+
+      if (item.id === "native-mutable-array") {
+        const authored = session.result.modules.find((module) =>
+          module.filename.endsWith("src/routes/native-mutable-array/+route.ts"),
+        );
+
+        if (!authored) throw new Error("Missing mutable array request loader");
+
+        const errors = authored.diagnostics.filter((diagnostic) => diagnostic.severity === "error");
+
+        expect(errors).toStrictEqual([]);
+      }
 
       if (result.kind !== item.expected) {
         const received = {

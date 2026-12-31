@@ -341,6 +341,81 @@ function checkExplicitRouteTypes(): void {
 void checkExplicitRouteTypes;
 
 function checkStaticLoaderTagTypes(context: Route.StaticLoadContext): void {
+  const product = { sku: "p1" } as const;
+  const tagged = context.tags.result(product, ["item"] as const);
+  const exact: Route.StaticLoadResult<typeof product> = tagged;
+
+  type Data = Route.StaticLoadData<Awaited<Promise<typeof tagged | Response | undefined>>>;
+  const data: Exclude<Data, Response | undefined> = product;
+  const sku: "p1" = data.sku;
+
+  void [exact, sku];
+
+  // @ts-expect-error ordinary page data cannot construct a static result
+  const lookalike: typeof tagged = { value: product, tags: ["item"] };
+  // @ts-expect-error copying a result loses its invocation identity
+  const copy: typeof tagged = { ...tagged };
+  const ordinary = { value: product, tags: ["ordinary"] };
+  const inferred: Route.StaticLoadData<typeof ordinary> = ordinary;
+  const requestPage: Route.LoadValue<typeof ordinary> = ordinary;
+  const final = context.tags.result(ordinary, ["item"]);
+  const staticPage: Route.StaticLoadValue<typeof final> = final;
+  const mutable: Route.StaticLoadData<typeof staticPage> = requestPage;
+
+  mutable.tags.push("more");
+
+  const snapshot: readonly string[] = ["payload"];
+  const valid: Route.LoadValue<typeof snapshot> = snapshot;
+  const taggedList = context.tags.result(snapshot, []);
+  const accepted: Route.StaticLoadValue<typeof taggedList> = taggedList;
+
+  void [valid, accepted];
+
+  // The declaration cannot distinguish this numeric push override from an ordinary mutable array.
+  const nativePush = ["item"];
+  const overwrittenPush = Object.assign(["item"], { push: () => 1 });
+  const ordinaryWithSameType: typeof overwrittenPush = nativePush;
+  const replacementWithArrayType: typeof nativePush = overwrittenPush;
+  const requestArray: Route.LoadValue<typeof overwrittenPush> = ordinaryWithSameType;
+  const taggedArray = context.tags.result(ordinaryWithSameType, []);
+  const staticArray: Route.StaticLoadValue<typeof taggedArray> = taggedArray;
+
+  void [replacementWithArrayType, requestArray, staticArray];
+
+  const badMember = Object.assign(["item"], { extra: Symbol("unsupported") });
+  const methodName = Object.assign(snapshot, { push: () => 1 });
+  const hidden = [Symbol("invalid")];
+  const staticBadMember = context.tags.result(badMember, []);
+  const staticMethod = context.tags.result(methodName, []);
+  const staticHidden = context.tags.result(hidden, []);
+
+  // @ts-expect-error a mutable array's additional own member still needs checking
+  const badRequest: Route.LoadValue<typeof badMember> = badMember;
+  // @ts-expect-error the static result cannot hide an unsupported own member
+  const badStatic: Route.StaticLoadValue<typeof staticBadMember> = staticBadMember;
+  // @ts-expect-error a readonly array has no built-in push method
+  const extraRequest: Route.LoadValue<typeof methodName> = methodName;
+  // @ts-expect-error own push remains visible to the static declaration guard
+  const extraStatic: Route.StaticLoadValue<typeof staticMethod> = staticMethod;
+  // @ts-expect-error array elements must be transferable request data
+  const itemRequest: Route.LoadValue<typeof hidden> = hidden;
+  // @ts-expect-error a static result cannot publish an unsupported element
+  const itemStatic: Route.StaticLoadValue<typeof staticHidden> = staticHidden;
+
+  void [badRequest, badStatic, extraRequest, extraStatic, itemRequest, itemStatic];
+
+  void [copy, inferred.value.sku];
+
+  // @ts-expect-error final tags must be strings
+  context.tags.result(product, [1]);
+  const unsupported = context.tags.result({ nested: new Response() }, []);
+  // @ts-expect-error an unsupported nested response cannot be returned through a static result
+  const invalid: Route.StaticLoadValue<typeof unsupported> = unsupported;
+  // @ts-expect-error a request loader cannot return a static result
+  const requestResult: Route.LoadValue<typeof tagged> = tagged;
+
+  void [lookalike, invalid, requestResult];
+
   context.tags.set(["item"]);
   context.tags.update((current) => {
     // @ts-expect-error updater snapshots are readonly

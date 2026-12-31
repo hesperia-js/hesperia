@@ -109,6 +109,12 @@ export async function executeMatchedRouteLoadProgram(
   );
 }
 
+// Identity keeps ordinary page data opaque, including objects with getters named value or tags.
+const staticLoadResults = new WeakMap<
+  object,
+  { readonly owner: object; readonly value: unknown; readonly tags: readonly string[] }
+>();
+
 /**
  * Run the already authenticated requestless static loaders in root-to-leaf order.
  * Each original callback is awaited and each ordinary result is validated before the next loader.
@@ -132,18 +138,22 @@ export async function executeMatchedStaticLoadProgram(
   const outcome = await executeMatchedLoadActions(
     program.actions,
     signal,
-    (action) => {
+    async (action) => {
       const load = action.load;
-      let open = true;
+      const owner = {};
+      let phase: "calling" | "pending" | "closed" = "calling";
       let contribution: readonly string[] = Object.freeze([]);
 
-      const assertWritable = (): void => {
-        if (!open || signal.aborted)
+      const active = (operation: "write" | "result"): boolean =>
+        phase !== "closed" && (operation === "result" || phase === "calling") && !signal.aborted;
+
+      const assertActive = (operation: "write" | "result"): void => {
+        if (!active(operation))
           throw new RenderFault("disposed", "Static loader tags are no longer writable");
 
         assertCurrent();
 
-        if (!open || signal.aborted)
+        if (!active(operation))
           throw new RenderFault("disposed", "Static loader tags are no longer writable");
       };
 
@@ -168,78 +178,61 @@ export async function executeMatchedStaticLoadProgram(
 
       const tags: Route.StaticLoadTags = Object.freeze({
         set(values: readonly string[]): void {
-          assertWritable();
+          assertActive("write");
           const next = capture(values);
 
-          assertWritable();
+          assertActive("write");
           contribution = next;
         },
         update(next: (current: readonly string[]) => readonly string[]): void {
-          assertWritable();
+          assertActive("write");
           const value = next(contribution);
 
-          assertWritable();
+          assertActive("write");
           const captured = capture(value);
 
-          assertWritable();
+          assertActive("write");
           contribution = captured;
+        },
+        result<Value>(value: Value, finalTags: readonly string[]): Route.StaticLoadResult<Value> {
+          assertActive("result");
+          const snapshot = capture(finalTags);
+
+          assertActive("result");
+          const result = Object.freeze(Object.create(null)) as Route.StaticLoadResult<Value>;
+
+          staticLoadResults.set(result, { owner, value, tags: snapshot });
+
+          return result;
         },
       });
       const loadContext: Route.StaticLoadContext = Object.freeze({ ...context, tags });
-      const close = (): void => {
-        open = false;
-        contributions.push(contribution);
-      };
 
-      assertWritable();
-
-      let result: unknown;
+      assertActive("write");
 
       try {
-        result = load(loadContext);
-      } catch (reason) {
-        open = false;
-        throw reason;
+        let returned: unknown;
+
+        try {
+          returned = load(loadContext);
+        } finally {
+          // Promise adoption can read an authored then getter. It must see the closed handle.
+          phase = "pending";
+        }
+
+        const value = await returned;
+        const result =
+          typeof value === "object" && value !== null ? staticLoadResults.get(value) : undefined;
+
+        if (result && result.owner !== owner)
+          throw new TypeError("A static loader result belongs to another invocation");
+
+        contributions.push(result ? result.tags : contribution);
+
+        return { value: result ? result.value : value };
+      } finally {
+        phase = "closed";
       }
-
-      open = false;
-
-      if ((typeof result !== "object" || result === null) && typeof result !== "function") {
-        close();
-        return { value: result };
-      }
-
-      let then: unknown;
-
-      try {
-        then = Reflect.get(result, "then");
-      } catch (reason) {
-        open = false;
-        throw reason;
-      }
-
-      if (typeof then !== "function") {
-        close();
-        return { value: result };
-      }
-
-      open = true;
-
-      return Promise.resolve({
-        // oxlint-disable-next-line unicorn/no-thenable -- Assimilate the captured method without reading the author's then property again.
-        then(resolve: (value: unknown) => void, reject: (reason: unknown) => void) {
-          return Reflect.apply(then, result, [resolve, reject]);
-        },
-      }).then(
-        (value) => {
-          close();
-          return { value };
-        },
-        (reason) => {
-          open = false;
-          throw reason;
-        },
-      );
     },
     validateResult,
     (boxed) => (boxed as { readonly value: unknown }).value,

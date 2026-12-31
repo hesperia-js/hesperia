@@ -100,6 +100,7 @@ export function pageDeclarationsForSnapshot(
   if (manifest) collectRouteChains(manifest.root, [], chains);
 
   const routeResultNames = new Map<RouteNode, string>();
+  const staticRouteResultNames = new Map<RouteNode, string>();
   const routeInputNames = new Map<RouteNode, string>();
   const routeEntryStateNames = new Map<RouteNode, string>();
   const pageInputNames = new Map<RouteNode, string>();
@@ -121,6 +122,7 @@ export function pageDeclarationsForSnapshot(
     const specifier = "./" + identity.replace(/\.ts$/u, "");
 
     routeResultNames.set(node, alias);
+    staticRouteResultNames.set(node, "__hesperia_route_data_static_result_" + suffix);
     routeInputNames.set(node, staticInputsAlias);
     routeEntryStateNames.set(node, staticEntryStateAlias);
     routeFiles.set(
@@ -149,6 +151,11 @@ export function pageDeclarationsForSnapshot(
         sourceAlias +
         ">;",
       "  type " + alias + " = __hesperia_route_data_from_configuration<" + sourceAlias + ">;",
+      "  type __hesperia_route_data_static_result_" +
+        suffix +
+        " = __hesperia_route_data_static_from_configuration<" +
+        sourceAlias +
+        ">;",
       "  type " +
         staticInputsAlias +
         " = __hesperia_static_inputs_from_configuration<" +
@@ -218,7 +225,7 @@ export function pageDeclarationsForSnapshot(
         staticPageRouteContext(
           node,
           chain,
-          routeResultNames,
+          staticRouteResultNames,
           routeInputNames,
           routeEntryStateNames,
         ) +
@@ -307,6 +314,10 @@ export function pageDeclarationsForSnapshot(
     "  type __hesperia_route_data_return_from_configuration<Configuration> = Configuration extends { readonly load: infer Loader } ? __hesperia_route_data_return<Loader> : never;",
     "  type __hesperia_route_data_value<Loader> = Loader extends (...args: never[]) => infer Result ? Exclude<Awaited<Result>, Response> : never;",
     "  type __hesperia_route_data_from_configuration<Configuration> = Configuration extends { readonly load: infer Loader } ? __hesperia_route_data_value<Loader> : never;",
+    '  type __hesperia_route_data_static_value<Loader> = Loader extends (...args: never[]) => infer Result ? Exclude<import("hesperia/routing").Route.StaticLoadData<Awaited<Result>>, Response> : never;',
+    "  type __hesperia_route_data_static_from_configuration<Configuration> = Configuration extends { readonly load: infer Loader } ? __hesperia_route_data_static_value<Loader> : never;",
+    '  type __hesperia_route_data_static_wrapper = import("hesperia/routing").Route.StaticLoadResult<unknown>;',
+    '  type __hesperia_route_data_static_tags = import("hesperia/routing").Route.StaticLoadTags;',
     "  type __hesperia_route_data_response = Response;",
     '  type __hesperia_route_data_server_node = import("hesperia/runtime").ServerNode;',
     "  type __hesperia_route_data_promise = Promise<unknown>;",

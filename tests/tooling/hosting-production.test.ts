@@ -460,6 +460,24 @@ test("standalone static entries retain requestless loader results and terminal r
 
   roots.push(root);
   await linkFrameworkPackages(root, { hosting: true });
+  await writeFile(
+    join(root, "tsconfig.json"),
+    JSON.stringify({
+      compilerOptions: {
+        lib: ["ESNext", "DOM"],
+        module: "ESNext",
+        moduleDetection: "force",
+        moduleResolution: "Bundler",
+        noUncheckedIndexedAccess: true,
+        skipLibCheck: true,
+        strict: true,
+        target: "ESNext",
+        typeRoots: [resolve(import.meta.dir, "../../node_modules/@types")],
+        types: ["node"],
+        verbatimModuleSyntax: true,
+      },
+    }),
+  );
   await mkdir(join(root, "src/routes/articles/[slug]"), { recursive: true });
   await writeFile(
     join(root, "hesperia.config.json"),
@@ -474,15 +492,28 @@ test("standalone static entries retain requestless loader results and terminal r
     [
       'import { route } from "hesperia/routing";',
       'import { appendFile } from "node:fs/promises";',
+      'import { appendFileSync } from "node:fs";',
       "export default route({",
       '  tags: ["root", "shared"],',
       "  async load(context) {",
       '    if (context.request !== undefined || Object.hasOwn(context, "querySearch")) throw new Error("static load received a request");',
-      '    context.tags.set(["root-dynamic", "shared"]);',
+      "    const savedTags = context.tags;",
+      '    savedTags.set(["discarded-root"]);',
       "    await appendFile(" +
         JSON.stringify(join(root, "loader-events.txt")) +
         ', "root:" + context.params.slug + "\\n");',
-      '    return { label: "root:" + context.params.slug };',
+      "    let denied = false;",
+      '    try { savedTags.set(["late-root"]); } catch { denied = true; }',
+      '    if (!denied) throw new Error("static tags remained writable after await");',
+      "    queueMicrotask(() => {",
+      "      let denied = false;",
+      '      try { savedTags.set(["detached-root"]); } catch { denied = true; }',
+      "      appendFileSync(" +
+        JSON.stringify(join(root, "loader-events.txt")) +
+        ', "detached:" + context.params.slug + ":" + denied + "\\n");',
+      "    });",
+      '    const payload = { value: "item", tags: ["payload"] };',
+      '    return savedTags.result({ label: "root:" + context.params.slug, payload }, ["root-dynamic", "shared"]);',
       "  },",
       "});",
       "",
@@ -513,9 +544,9 @@ test("standalone static entries retain requestless loader results and terminal r
       '      const headers = new Headers({ "content-type": "application/octet-stream", "x-static-terminal": "retained", vary: "X-Caller", "cache-control": "public, max-age=60" });',
       '      headers.append("set-cookie", "first=1; Path=/");',
       '      headers.append("set-cookie", "second=2; Path=/");',
-      '      return new Response(new Uint8Array([0, 255, 65]), { status: 403, statusText: "Forbidden Here", headers });',
+      '      return context.tags.result(new Response(new Uint8Array([0, 255, 65]), { status: 403, statusText: "Forbidden Here", headers }), []);',
       "    }",
-      '    return { label: "leaf:" + context.params.slug + ":" + context.inputs.locale };',
+      '    return context.tags.result({ label: "leaf:" + context.params.slug + ":" + context.inputs.locale }, []);',
       "  },",
       "});",
       "",
@@ -530,7 +561,7 @@ test("standalone static entries retain requestless loader results and terminal r
       "  const count = client.state(0);",
       '  const root = props.routeData["/"]();',
       '  const leaf = props.routeData["/articles/[slug]"]();',
-      '  return <main><output id="root-data">{root.label}</output><output id="leaf-data">{leaf.label}</output><button id="loaded-count" on:click={() => count.update((value) => value + 1)}>{count()}</button></main>;',
+      '  return <main><output id="root-data">{root.label}</output><output id="leaf-data">{leaf.label}</output><output id="ordinary-tags">{root.payload.value + ":" + root.payload.tags[0]}</output><button id="loaded-count" on:click={() => count.update((value) => value + 1)}>{count()}</button></main>;',
       "}",
       "",
     ].join("\n"),
@@ -576,13 +607,15 @@ test("standalone static entries retain requestless loader results and terminal r
 
   expect(body).toContain("root:hello");
   expect(body).toContain("leaf:hello:en");
+  expect(body).toContain("item:payload");
   const events = (await readFile(join(root, "loader-events.txt"), "utf8")).trim().split("\n");
 
-  expect(events).toHaveLength(4);
+  expect(events).toHaveLength(6);
 
   for (const slug of ["hello", "blocked"]) {
     expect(events.filter((event) => event === "root:" + slug)).toHaveLength(1);
     expect(events.filter((event) => event === "leaf:" + slug)).toHaveLength(1);
+    expect(events.filter((event) => event === "detached:" + slug + ":true")).toHaveLength(1);
     expect(events.indexOf("root:" + slug)).toBeLessThan(events.indexOf("leaf:" + slug));
   }
 
@@ -633,6 +666,7 @@ test("standalone static entries retain requestless loader results and terminal r
     );
     await page.locator("#loaded-count").click();
     await page.waitForFunction(() => document.querySelector("#loaded-count")?.textContent === "1");
+    expect(await page.locator("#ordinary-tags").textContent()).toBe("item:payload");
     expect(errors).toStrictEqual([]);
     expect((await readFile(join(root, "loader-events.txt"), "utf8")).trim().split("\n")).toEqual(
       events,
@@ -1735,9 +1769,24 @@ async function verifyCloudflareStaticAgeCapture(
     join(root, "src/routes/early/+route.ts"),
     [
       'import { route } from "hesperia/routing";',
-      "export default route({",
+      'export default route<"/early">({',
       '  render: { clientRender: "required", ssr: "required", stream: "forbidden", ssg: "forbidden", hydration: "required" },',
+      '  load: () => ({ label: "ok" }),',
       "});",
+      "",
+    ].join("\n"),
+  );
+  const inheritedPage = join(root, "src/routes/early/child/+page.tsx");
+
+  await mkdir(dirname(inheritedPage), { recursive: true });
+  await writeFile(
+    inheritedPage,
+    [
+      'import type { Page } from "hesperia";',
+      'export default function EarlyChild(props: Page.Props<"/early/child">) {',
+      '  const label: string = props.routeData["/early"]().label;',
+      "  return <main>{label}</main>;",
+      "}",
       "",
     ].join("\n"),
   );
@@ -1882,6 +1931,20 @@ async function verifyCloudflareStaticAgeCapture(
     ["/static/present", "absent"],
   ]);
   expect(role.requestStaticPageInputs).toStrictEqual(role.staticPageInputs);
+  const childSources = emission.originals.filter(
+    ({ filename }) => resolve(root, filename) === inheritedPage,
+  );
+
+  expect(
+    childSources.some(
+      ({ origin, namespace }) =>
+        origin === "compiler" && namespace.startsWith("hesperia-native-request-"),
+    ),
+  ).toBe(true);
+  expect(
+    childSources.some(({ namespace }) => namespace.startsWith("hesperia-native-static-")),
+  ).toBe(false);
+
   const routeDigest = "sha256-" + sha256(await readFile(routeFilename));
 
   expect(
