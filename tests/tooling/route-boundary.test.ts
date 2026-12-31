@@ -1,13 +1,13 @@
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, posix, resolve } from "node:path";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { dirname, join, posix, resolve } from "node:path";
 import {
   createTargetedHost,
   readTargetedBuild,
   type CapturedServerBuild,
 } from "../../packages/hosting/src/index.ts";
 import type { BrowserRouteGuardCaptureV1 } from "../../packages/hosting/src/native-closure-output.ts";
+import type { NativeFinalServerClosureV2 } from "../../packages/hosting/src/native-closure-record-data.ts";
 import { readCanonicalClosureEvidence } from "../../packages/hosting/src/native-closure-projection.ts";
 import { prepareBuild, writeBuild } from "../../packages/tooling/src/project.ts";
 import { captureRejection } from "./capture-rejection.ts";
@@ -330,11 +330,10 @@ async function withNativeProductionRouteBoundary(
   expectedLoaderValue: string,
   assertCapture: (capture: CapturedServerBuild) => Promise<void>,
 ): Promise<void> {
-  const root = await mkdtemp(join(tmpdir(), "hesperia-native-route-boundary-"));
+  const root = await projectRoot();
 
   try {
     await linkFrameworkPackages(root, { hosting: true });
-    await mkdir(join(root, "src/routes"), { recursive: true });
 
     await writeFile(
       join(root, "hesperia.config.json"),
@@ -402,6 +401,35 @@ export default function Page(props: HesperiaPage.Props) {
         projection: { producer: "ssr", delivery: "complete", activation: "hydrate" },
       },
     ]);
+
+    const evidence = captured.inventory.serverFiles.get("closure-evidence.json");
+
+    if (!evidence) throw new Error("The native route-boundary build has no closure evidence");
+
+    const closure = readCanonicalClosureEvidence(
+      new Uint8Array(await evidence.arrayBuffer()),
+      "The native route-boundary closure evidence is not canonical",
+    ) as { readonly targets: { readonly server: NativeFinalServerClosureV2 } };
+    const issuer = join(root, ".hesperia/generated/__hesperia_native_owner_v1.mts");
+    const owner = await realpath(join(root, "node_modules/hesperia/dist/runtime/native-owner.js"));
+    const ownerDigest =
+      "sha256-" + new Bun.CryptoHasher("sha256").update(await readFile(owner)).digest("hex");
+    const graph = closure.targets.server.checked.resolverGraph;
+
+    const edge = graph.edges.find(
+      ({ observed, result }) =>
+        resolve(root, observed.from) === issuer &&
+        result.kind === "resolved" &&
+        result.filename.replaceAll("\\", "/").endsWith("/native-owner.js"),
+    );
+
+    if (edge?.result.kind !== "resolved")
+      throw new Error("The generated entry has no checked native-owner import: " + issuer);
+
+    expect(edge.observed.specifier).toMatch(/^\.\.?\//u);
+    expect(await realpath(resolve(dirname(issuer), edge.observed.specifier))).toBe(owner);
+    expect(await realpath(resolve(root, edge.result.filename))).toBe(owner);
+    expect(edge.result.digest).toBe(ownerDigest);
 
     await assertCapture(captured.inventory);
 
