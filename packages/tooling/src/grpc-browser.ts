@@ -1,3 +1,4 @@
+import { realpathSync, statSync } from "node:fs";
 import { readFile, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -7,6 +8,7 @@ import { checkBrowserInputs, type DependencyInput, resolverInput } from "./graph
 import { isMissingFile, sourceKey } from "./utils.ts";
 
 const specifier = "@hesperia/grpc/browser-build";
+const grpc = "@hesperia/grpc";
 const protobuf = "@bufbuild/protobuf";
 const connect = "@connectrpc/connect";
 
@@ -106,7 +108,7 @@ export async function selectGrpcBrowserInputs(
 
   await checkEntry();
 
-  const adapterManifest = await packageManifest(entry, "@hesperia/grpc", "1.0.0-alpha.3");
+  const adapterManifest = await packageManifest(entry, grpc, "1.0.0-alpha.3");
   const connectManifest = await packageManifest(prepared.connectManifest, connect, "2.2.0");
   const protobufManifest = await packageManifest(prepared.protobufManifest, protobuf, "2.16.0");
 
@@ -148,11 +150,70 @@ export async function selectGrpcBrowserInputs(
   return Object.freeze({
     files,
     manifests: new Map<string, PackageOwner>([
-      ["@hesperia/grpc", adapterManifest],
+      [grpc, adapterManifest],
       [connect, connectManifest],
       [protobuf, protobufManifest],
     ]),
   });
+}
+
+function physicalDirectoryRelation(expected: string, captured: string): string {
+  const expectedDirectory = dirname(expected);
+  const capturedDirectory = dirname(captured);
+
+  try {
+    const left = statSync(expectedDirectory, { bigint: true });
+    const right = statSync(capturedDirectory, { bigint: true });
+
+    if (!left.isDirectory() || !right.isDirectory()) return "unavailable";
+
+    if (left.dev !== 0n && right.dev !== 0n && left.ino !== 0n && right.ino !== 0n)
+      return left.dev === right.dev && left.ino === right.ino ? "same" : "distinct";
+
+    if (realpathSync.native(expectedDirectory) === realpathSync.native(capturedDirectory))
+      return "same";
+  } catch {
+    return "unavailable";
+  }
+
+  return "unavailable";
+}
+
+function duplicateOwnerDiagnostic(
+  name: string,
+  expected: string,
+  manifest: string,
+  resolution: ModuleResolver,
+): string {
+  const directory = physicalDirectoryRelation(expected, manifest);
+  const filename = sourceKey(manifest);
+  const edge = resolution.capturedEdges.find(
+    (edge) =>
+      edge.outcome === "resolved" &&
+      edge.provenance.packageManifest !== undefined &&
+      sourceKey(edge.provenance.packageManifest) === filename,
+  );
+
+  if (!edge) return `directory=${directory} issuer=unobserved request=unobserved`;
+
+  const from = sourceKey(edge.from);
+  const marker = "/node_modules/";
+  const boundary = from.lastIndexOf(marker);
+  const packagePath = from.slice(boundary + marker.length);
+  const issuer =
+    boundary === -1
+      ? "non-package"
+      : ([grpc, connect, protobuf].find((peer) => packagePath.startsWith(peer + "/")) ??
+        "other-package");
+  let request = "other";
+
+  if (edge.specifier === name) request = "root";
+  else if (edge.specifier === protobuf + "/codegenv2") request = "codegenv2";
+  else if (edge.specifier === protobuf + "/wkt") request = "wkt";
+  else if (edge.specifier.startsWith(name + "/")) request = "other-subpath";
+  else if (edge.specifier.startsWith(".")) request = "relative";
+
+  return `directory=${directory} issuer=${issuer} request=${request}`;
 }
 
 /** Verify the captured bytes and actual package decisions, including issuer-relative requests. */
@@ -170,7 +231,13 @@ export function checkGrpcBrowserInputs(
     for (const [name, owner] of inputs.manifests) {
       if (filename !== sourceKey(owner.filename)) {
         if (manifest.packageName === name)
-          throw new TypeError("Duplicate gRPC browser package owner: " + name);
+          throw new TypeError(
+            "Duplicate gRPC browser package owner: " +
+              name +
+              " [" +
+              duplicateOwnerDiagnostic(name, owner.filename, manifest.filename, resolution) +
+              "]",
+          );
 
         continue;
       }

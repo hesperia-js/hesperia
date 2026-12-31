@@ -8,7 +8,7 @@ export default function Page() {
       <button
         id="persistent-exit"
         on:click={async () => {
-          await navigation.navigate("/").finished;
+          await navigation.navigate("/ended").finished;
         }}
       >
         Leave

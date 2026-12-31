@@ -1,9 +1,24 @@
 import assert from "node:assert/strict";
 import type { Browser, Route } from "playwright";
 
+interface ChannelActivity {
+  idlePolicy: "default" | "short";
+  starts: number;
+  stops: number;
+  openings: boolean[];
+  messages: string[];
+  aborted: boolean;
+  aborts: number;
+  pendingReads: number;
+  cleanupStarted: number;
+  cleanups: string[];
+  graphActive: boolean;
+}
+
 export async function verifyInstalledChannelResume(
   browser: Browser,
   origin: string,
+  idlePolicy: ChannelActivity["idlePolicy"],
 ): Promise<void> {
   const context = await browser.newContext({ serviceWorkers: "block" });
   const errors: Error[] = [];
@@ -23,7 +38,10 @@ export async function verifyInstalledChannelResume(
 
   try {
     await page.route("**/*", gate);
-    const response = await page.goto(origin, { waitUntil: "commit", timeout: 15_000 });
+    const entryURL = new URL(origin);
+
+    if (idlePolicy === "short") entryURL.searchParams.set("channel-idle", "short");
+    const response = await page.goto(entryURL.href, { waitUntil: "commit", timeout: 15_000 });
 
     assert.ok(response);
     assert.equal(response.status(), 200);
@@ -223,17 +241,85 @@ export async function verifyInstalledChannelResume(
         expected,
         { timeout: 15_000 },
       );
-      return JSON.parse((await page.locator("#channel-activity").textContent()) ?? "null") as {
-        starts: number;
-        stops: number;
-        openings: boolean[];
-        messages: string[];
-        aborted: boolean;
-      };
+      return JSON.parse(
+        (await page.locator("#channel-activity").textContent()) ?? "null",
+      ) as ChannelActivity;
+    };
+    const scopeState = () => page.locator("html").getAttribute("data-channel-scope");
+    const waitForCleanups = async (count: number): Promise<void> => {
+      await page.waitForFunction(
+        (count) => document.documentElement.dataset.channelViewCleanups === String(count),
+        count,
+        { timeout: 15_000 },
+      );
+    };
+    const listenForRetirement = async (): Promise<void> => {
+      await page.evaluate(() => {
+        const markers = document.documentElement.dataset;
+
+        for (const [event, marker] of [
+          ["channel-transport-stopped", "channelTransportStopped"],
+          ["channel-cleanup-started", "channelCleanupStarted"],
+          ["channel-response-drained", "channelResponseDrained"],
+        ] as const) {
+          delete markers[marker];
+          window.addEventListener(
+            event,
+            () => {
+              markers[marker] = "true";
+            },
+            { once: true },
+          );
+        }
+      });
+    };
+    const waitForReceipt = async (marker: string): Promise<void> => {
+      await page.waitForFunction(
+        (marker) => document.documentElement.dataset[marker] === "true",
+        marker,
+        { timeout: 15_000 },
+      );
+    };
+    const recordLifetime = (phase: string, current: ChannelActivity): void => {
+      console.info("installed Channel lifetime", {
+        phase,
+        idlePolicy: current.idlePolicy,
+        cleanups: current.cleanups,
+        pendingReads: current.pendingReads,
+        aborts: current.aborts,
+        stops: current.stops,
+        cleanupStarted: current.cleanupStarted,
+      });
+    };
+    const assertRunning = (current: ChannelActivity): void => {
+      assert.equal(current.aborts, 0);
+      assert.equal(current.pendingReads, 1, "The original transport must still be pulling");
+      assert.equal(current.cleanupStarted, 0);
+      assert.equal(current.graphActive, true);
+    };
+    const revokeScope = async (): Promise<void> => {
+      await page.evaluate(() => window.dispatchEvent(new Event("channel-revoke-scope")));
+      assert.equal(await scopeState(), "revoked");
+    };
+    const joinOriginal = async (messages: string[]): Promise<ChannelActivity> => {
+      await waitForReceipt("channelTransportStopped");
+      await waitForReceipt("channelResponseDrained");
+      const closed = await inspect({ starts: 1, stops: 1, messages });
+
+      recordLifetime("transport joined", closed);
+      assert.equal(closed.aborted, true);
+      assert.equal(closed.aborts, 1);
+      assert.equal(closed.pendingReads, 0);
+      assert.equal(closed.cleanupStarted, 1);
+      assert.equal(closed.graphActive, true);
+
+      return closed;
     };
     const initial = await inspect({ starts: 0, stops: 0, messages: [] });
 
     assert.equal(initial.starts, 0, "Page adoption opened the transport prematurely");
+    assert.equal(initial.idlePolicy, idlePolicy);
+    assert.equal(await scopeState(), "attached");
     await page.locator("#send-first").click();
     await page.waitForFunction(
       () => document.getElementById("outcome-first")?.textContent === "sent",
@@ -247,6 +333,7 @@ export async function verifyInstalledChannelResume(
     );
     await page.locator("#remove-first").click();
     await page.locator("#channel-first").waitFor({ state: "detached", timeout: 15_000 });
+    await waitForCleanups(1);
     await page.locator("#send-second").click();
     await page.waitForFunction(
       () => document.getElementById("outcome-second")?.textContent === "sent",
@@ -264,30 +351,53 @@ export async function verifyInstalledChannelResume(
     assert.deepEqual(live.openings, [true]);
     assert.deepEqual(live.messages, ["first", "second"]);
     assert.equal(live.stops, 0);
+    assert.deepEqual(live.cleanups, ["first"]);
+    assertRunning(live);
     assert.equal(
       await second.evaluate((node) => node === document.getElementById("channel-second")),
       true,
     );
-    await page.evaluate(() => {
-      window.addEventListener(
-        "channel-transport-stopped",
-        () => {
-          document.documentElement.dataset.channelTransportStopped = "true";
-        },
-        { once: true },
-      );
-    });
+    await listenForRetirement();
     await page.locator("#remove-second").click();
     await page.locator("#channel-second").waitFor({ state: "detached", timeout: 15_000 });
-    await page.waitForFunction(
-      () => document.documentElement.dataset.channelTransportStopped === "true",
-      null,
-      { timeout: 15_000 },
-    );
-    const closed = await inspect({ starts: 1, stops: 1, messages: ["first", "second"] });
+    await waitForCleanups(2);
+    const messages = ["first", "second"];
 
-    assert.equal(closed.stops, 1);
-    assert.equal(closed.starts, 1);
+    if (idlePolicy === "short") {
+      try {
+        await waitForReceipt("channelCleanupStarted");
+        const collecting = await inspect({ starts: 1, stops: 0, messages });
+
+        recordLifetime("idle cleanup held", collecting);
+        assert.deepEqual(collecting.cleanups, messages);
+        assert.equal(collecting.aborts, 1);
+        assert.equal(collecting.cleanupStarted, 1);
+        assert.equal(collecting.stops, 0);
+        assert.equal(collecting.graphActive, true);
+        assert.equal(await scopeState(), "attached");
+      } finally {
+        await page.evaluate(() => window.dispatchEvent(new Event("channel-release-cleanup")));
+      }
+
+      const collected = await joinOriginal(messages);
+
+      assert.deepEqual(collected.cleanups, messages);
+      assert.equal(await scopeState(), "attached");
+      assert.deepEqual(errors, []);
+
+      return;
+    }
+
+    const unobserved = await inspect({ starts: 1, stops: 0, messages });
+
+    recordLifetime("default after last view", unobserved);
+    assert.deepEqual(unobserved.cleanups, messages);
+    assert.equal(await scopeState(), "attached");
+    assertRunning(unobserved);
+    await revokeScope();
+    const closed = await joinOriginal(messages);
+
+    assert.deepEqual(closed.cleanups, messages);
 
     const persistent = await page.goto(new URL("/persistent", origin).href, {
       waitUntil: "commit",
@@ -362,31 +472,18 @@ export async function verifyInstalledChannelResume(
     assert.equal(navigated.stops, 0);
     assert.deepEqual(navigated.openings, [true]);
     assert.deepEqual(navigated.messages, ["layout", "first", "next", "layout"]);
-    await page.evaluate(() => {
-      window.addEventListener(
-        "channel-transport-stopped",
-        () => {
-          document.documentElement.dataset.channelTransportStopped = "true";
-        },
-        { once: true },
-      );
-    });
+    await listenForRetirement();
     await page.locator("#persistent-exit").click();
     await page.locator("#persistent-channel-shell").waitFor({ state: "detached", timeout: 15_000 });
-    await page.waitForFunction(
-      () => document.documentElement.dataset.channelTransportStopped === "true",
-      null,
-      { timeout: 15_000 },
-    );
-    assert.equal(new URL(page.url()).pathname, "/");
-    const exited = await inspect({
-      starts: 1,
-      stops: 1,
-      messages: ["layout", "first", "next", "layout"],
-    });
+    await page.locator("#channel-scope-exit").waitFor({ state: "visible", timeout: 15_000 });
+    assert.equal(new URL(page.url()).pathname, "/ended");
+    const exitMessages = ["layout", "first", "next", "layout"];
+    const beforeRevoke = await inspect({ starts: 1, stops: 0, messages: exitMessages });
 
-    assert.equal(exited.starts, 1);
-    assert.equal(exited.stops, 1);
+    assert.equal(await scopeState(), "attached");
+    assertRunning(beforeRevoke);
+    await revokeScope();
+    await joinOriginal(exitMessages);
     assert.deepEqual(errors, []);
   } finally {
     release();

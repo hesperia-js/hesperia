@@ -420,6 +420,29 @@ test("a second peer with the same name and version cannot own generated imports"
     expect(linked.resolve(issuer, request).kind).toBe("resolved");
     checkGrpcBrowserInputs(inputs, linked);
 
+    const withOwnerPath = (path: string) => {
+      const manifests = new Map(inputs.manifests);
+
+      manifests.set("@bufbuild/protobuf", { ...peer, filename: path });
+
+      return { ...inputs, manifests };
+    };
+    const sameDirectory = withOwnerPath(join(link, "package.json"));
+    const missingDirectory = withOwnerPath(join(root, "missing", "package.json"));
+
+    expect(() => checkGrpcBrowserInputs(sameDirectory, linked)).toThrow(
+      new TypeError(
+        "Duplicate gRPC browser package owner: @bufbuild/protobuf " +
+          "[directory=same issuer=non-package request=codegenv2]",
+      ),
+    );
+    expect(() => checkGrpcBrowserInputs(missingDirectory, linked)).toThrow(
+      new TypeError(
+        "Duplicate gRPC browser package owner: @bufbuild/protobuf " +
+          "[directory=unavailable issuer=non-package request=codegenv2]",
+      ),
+    );
+
     await fakeProtobuf(join(root, "nested/node_modules/@bufbuild/protobuf"), "2.16.0");
 
     const duplicate = new ModuleResolver(root, sources, "production");
@@ -427,7 +450,10 @@ test("a second peer with the same name and version cannot own generated imports"
     expect(duplicate.resolve(issuer, request).kind).toBe("resolved");
     expect(duplicate.resolve(nested, request).kind).toBe("resolved");
     expect(() => checkGrpcBrowserInputs(inputs, duplicate)).toThrow(
-      "Duplicate gRPC browser package owner",
+      new TypeError(
+        "Duplicate gRPC browser package owner: @bufbuild/protobuf " +
+          "[directory=distinct issuer=non-package request=codegenv2]",
+      ),
     );
   } finally {
     await rm(root, { recursive: true, force: true });

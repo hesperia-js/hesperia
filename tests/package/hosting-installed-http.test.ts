@@ -9488,9 +9488,10 @@ if (!anyAdmissionRequested) {
   );
 }
 
-async function runInstalledDataResume(mode: boolean | "channel") {
+async function runInstalledDataResume(mode: boolean | "channel" | "channel-idle") {
   const observed = mode === true;
-  const channel = mode === "channel";
+  const channelIdle = mode === "channel-idle";
+  const channel = mode === "channel" || channelIdle;
   const deadlineAt = Date.now() + 200_000;
   const workspace = await getInstalledWorkspace();
 
@@ -9519,7 +9520,9 @@ async function runInstalledDataResume(mode: boolean | "channel") {
   const application = join(
     workspace,
     channel
-      ? "external Native Channel resume app"
+      ? channelIdle
+        ? "external Native Channel idle resume app"
+        : "external Native Channel resume app"
       : observed
         ? "external Native observed Query app"
         : "external Native Query result app",
@@ -9579,8 +9582,10 @@ async function runInstalledDataResume(mode: boolean | "channel") {
     const persistent = join(application, "src", "routes", "persistent");
 
     await createTestDirectory(join(persistent, "next"));
+    await createTestDirectory(join(application, "src", "routes", "ended"));
 
     for (const file of [
+      "src/routes/ended/+page.tsx",
       "src/routes/persistent/+layout.tsx",
       "src/routes/persistent/panel.tsx",
       "src/routes/persistent/+page.tsx",
@@ -9631,7 +9636,7 @@ async function runInstalledDataResume(mode: boolean | "channel") {
       timeout: Math.max(1, Math.min(20_000, deadlineAt - Date.now())),
     });
     verification = channel
-      ? verifyInstalledChannelResume(browser, origin)
+      ? verifyInstalledChannelResume(browser, origin, channelIdle ? "short" : "default")
       : verifyInstalledQueryResult(browser, origin, observed);
     await waitForGuardedPromise(
       verification,
@@ -9735,6 +9740,11 @@ if (!anyAdmissionRequested) {
   test(
     "packed Bun Hono resumes a scoped Channel through its mounted Page",
     () => runInstalledDataResume("channel"),
+    240_000,
+  );
+  test(
+    "packed Bun Hono collects the last resumed Channel view under the configured idle policy",
+    () => runInstalledDataResume("channel-idle"),
     240_000,
   );
   test("packed Aeolia transfers scoped values and joins the original iterator", async () => {
