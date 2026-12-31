@@ -801,7 +801,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, watch } from "node:fs";
 import { access, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join, relative, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const controlDirectory = process.env.HESPERIA_NATIVE_SSR_CONTROL_DIRECTORY;
 const stageRootValue = process.env.HESPERIA_NATIVE_SSR_STAGE_ROOT;
@@ -872,42 +872,61 @@ async function waitForFile(path) {
   });
 }
 
-Bun.plugin({
-  name: "hesperia-native-load-holder-test",
-  setup(builder) {
-    builder.onLoad({ filter: /[.]mjs$/u }, async (args) => {
-      const filename = resolvedFilename(args.path);
+function stagePathPattern(path) {
+  return path
+    .replaceAll("\\", "/")
+    .split("/")
+    .map((part) => part.replace(/[.*+?^$(){}|[\]\\]/gu, "\\$&"))
+    .join("[/\\\\]");
+}
 
-      if (heldStageDirectory && filename === join(heldStageDirectory, "entry.mjs"))
-        await writeReceipt(entryStartedPath, { specifier: args.path, filename });
+const stagedModuleFilter = new RegExp(
+  "^(?:" +
+    stagePathPattern(stageRoot) +
+    "|" +
+    stagePathPattern(pathToFileURL(stageRoot).href) +
+    ")[/\\\\]hesperia-native-host-[^/\\\\]+[/\\\\](?:__hesperia_native_owner_v1|entry)[.]mjs$",
+  process.platform === "win32" ? "iu" : "u",
+);
 
-      if (held || !existsSync(armedPath) || !isStagedNativeBridge(filename)) return;
+export function installNativeLoadHolder() {
+  Bun.plugin({
+    name: "hesperia-native-load-holder-test",
+    setup(builder) {
+      builder.onLoad({ filter: stagedModuleFilter }, async (args) => {
+        const filename = resolvedFilename(args.path);
 
-      held = true;
-      heldStageDirectory = dirname(filename);
-      const bytes = await readFile(filename);
-      await writeReceipt(startedPath, {
-        specifier: args.path,
-        filename,
-        stageDirectory: heldStageDirectory,
-        sha256: createHash("sha256").update(bytes).digest("hex"),
-        byteLength: bytes.byteLength,
+        if (heldStageDirectory && filename === join(heldStageDirectory, "entry.mjs"))
+          await writeReceipt(entryStartedPath, { specifier: args.path, filename });
+
+        if (!held && existsSync(armedPath) && isStagedNativeBridge(filename)) {
+          held = true;
+          heldStageDirectory = dirname(filename);
+          const bytes = await readFile(filename);
+          await writeReceipt(startedPath, {
+            specifier: args.path,
+            filename,
+            stageDirectory: heldStageDirectory,
+            sha256: createHash("sha256").update(bytes).digest("hex"),
+            byteLength: bytes.byteLength,
+          });
+          await waitForFile(releasePath);
+          await writeReceipt(resumedPath, "released");
+        }
+
+        return { contents: await readFile(filename), loader: "js" };
       });
-      await waitForFile(releasePath);
-      await writeReceipt(resumedPath, "released");
-
-      return undefined;
-    });
-  },
-});
+    },
+  });
+}
 `;
 
 function nativeLoadHolderServerHarnessSource(serverModuleURL: string): string {
   return String.raw`
-import "./native-load-holder-observer.mjs";
+import { installNativeLoadHolder } from "./native-load-holder-observer.mjs";
+import { existsSync, watch } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { watch } from "node:fs";
-import { access, rename, writeFile } from "node:fs/promises";
+import { rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 const controlDirectory = process.env.HESPERIA_NATIVE_SSR_CONTROL_DIRECTORY;
@@ -916,6 +935,8 @@ if (!controlDirectory)
   throw new Error("The native load holder server is missing its control directory");
 
 const serverReadyPath = join(controlDirectory, "native-load-holder-server-ready.json");
+const bridgeArmedPath = join(controlDirectory, "native-load-holder-armed");
+const bridgeArmedAckPath = join(controlDirectory, "native-load-holder-armed-ack");
 const serverCloseRequestPath = join(controlDirectory, "native-load-holder-server-close-request");
 const serverCloseCalledPath = join(controlDirectory, "native-load-holder-server-close-called");
 const serverCloseProbePath = join(controlDirectory, "native-load-holder-server-close-probe");
@@ -930,35 +951,34 @@ async function writeReceipt(path, value) {
   await rename(temporaryPath, path);
 }
 
-async function waitForFile(path) {
-  try {
-    await access(path);
+async function waitForFile(path, alternative) {
+  const requestedPath = () => {
+    if (existsSync(path)) return path;
+    if (alternative && existsSync(alternative)) return alternative;
+  };
+  const current = requestedPath();
 
-    return;
-  } catch {}
+  if (current !== undefined) return current;
 
-  await new Promise((resolvePromise, rejectPromise) => {
+  return new Promise((resolvePromise, rejectPromise) => {
     let settled = false;
-    const watcher = watch(dirname(path), () => {
-      void access(path).then(
-        () => finish(),
-        () => undefined,
-      );
-    });
-    const finish = (error) => {
+    const inspect = () => {
+      const requested = requestedPath();
+
+      if (requested !== undefined) finish(undefined, requested);
+    };
+    const watcher = watch(dirname(path), inspect);
+    const finish = (error, requested) => {
       if (settled) return;
       settled = true;
       watcher.close();
 
-      if (error === undefined) resolvePromise();
+      if (error === undefined) resolvePromise(requested);
       else rejectPromise(error);
     };
 
     watcher.on("error", finish);
-    void access(path).then(
-      () => finish(),
-      () => undefined,
-    );
+    inspect();
   });
 }
 
@@ -980,11 +1000,19 @@ function describeError(error) {
 }
 
 async function startNativeSsrServer() {
+  console.error("Native load holder phase: importing emitted development server");
   const { devProject } = await import(${JSON.stringify(serverModuleURL)});
+  console.error("Native load holder phase: preparing initial server");
   const server = await devProject(process.cwd(), { port: 0 });
 
   await writeReceipt(serverReadyPath, { url: server.url.href });
-  await waitForFile(serverCloseRequestPath);
+  console.error("Native load holder phase: ready for revision A");
+  if ((await waitForFile(serverCloseRequestPath, bridgeArmedPath)) === bridgeArmedPath) {
+    installNativeLoadHolder();
+    await writeReceipt(bridgeArmedAckPath, "armed");
+    console.error("Native load holder phase: observer armed for revision B");
+    await waitForFile(serverCloseRequestPath);
+  }
 
   const closing = server.close();
   const closeOutcome = closing.then(
@@ -2074,11 +2102,13 @@ async function withNativeLoadHolderProjectServer(
   );
   const closeOutcomePath = join(controlDirectory, "native-load-holder-server-close-outcome.json");
   const bridgeArmedPath = join(controlDirectory, "native-load-holder-armed");
+  const bridgeArmedAckPath = join(controlDirectory, "native-load-holder-armed-ack");
   const bridgeStartedPath = join(controlDirectory, "native-load-holder-started.json");
   const bridgeReleasePath = join(controlDirectory, "native-load-holder-release");
   const bridgeResumedPath = join(controlDirectory, "native-load-holder-resumed");
   let bodyFailed = false;
   let bodyFailure: unknown;
+  let startupFailureReported = false;
 
   const writeOnce = async (path: string, contents: string): Promise<void> => {
     if (!existsSync(path)) await writeNativeSsrMarker(path, contents);
@@ -2105,13 +2135,15 @@ async function withNativeLoadHolderProjectServer(
     try {
       await waitForControlFile(readyPath);
     } catch (error) {
-      if (existsSync(failurePath))
+      if (existsSync(failurePath)) {
+        startupFailureReported = true;
         throw new Error(
           `Native load holder server failed to start: ${await readFile(failurePath, "utf8")}`,
           {
             cause: error,
           },
         );
+      }
 
       throw error;
     }
@@ -2134,6 +2166,7 @@ async function withNativeLoadHolderProjectServer(
       url: new URL(ready.url),
       async arm() {
         await writeOnce(bridgeArmedPath, "armed");
+        await waitForControlFile(bridgeArmedAckPath);
       },
       async waitForBridge() {
         await waitForControlFile(bridgeStartedPath);
@@ -2283,6 +2316,23 @@ async function withNativeLoadHolderProjectServer(
     );
   } catch (error) {
     cleanupFailures.push(error);
+  }
+
+  if (bodyFailed) {
+    const phases = output?.[1]
+      .split(/\r?\n/u)
+      .filter((line) => line.startsWith("Native load holder phase: "));
+
+    if (phases?.length) cleanupFailures.push(new Error(phases[phases.length - 1]));
+
+    if (!startupFailureReported && existsSync(failurePath))
+      try {
+        const lateFailure = (await readFile(failurePath, "utf8")).slice(0, 4_096);
+
+        cleanupFailures.push(new Error("Native load holder child reported: " + lateFailure));
+      } catch (error) {
+        cleanupFailures.push(error);
+      }
   }
 
   if (childExitCode !== expectedExitCode) {
