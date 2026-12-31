@@ -2817,6 +2817,8 @@ async function checkInstalledSynchronousOptimism() {
             assert.deepEqual(revisions, [expectedRevision, expectedRevision, expectedRevision]);
           }
         }
+
+        observed = { serverRevision: 2, latestRevision: 102, synchronous: true };
       } else {
         assert.deepEqual(
           display(),
@@ -2827,11 +2829,8 @@ async function checkInstalledSynchronousOptimism() {
         assert.ok(
           rawNotifications.every((value) => value?.shade !== "blue" || value.revision === -1),
         );
+        observed = { firstCallbackAgrees: true, siblingRetired: true, lateResultIgnored: true };
       }
-
-      observed = edit
-        ? { serverRevision: 2, latestRevision: 102, synchronous: true }
-        : { firstCallbackAgrees: true, siblingRetired: true, lateResultIgnored: true };
     } catch (cause) {
       failures.push(cause);
     } finally {
