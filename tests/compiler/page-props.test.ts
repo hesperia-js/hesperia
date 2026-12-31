@@ -1219,6 +1219,33 @@ test("explicit Page.Props checks its scanner pattern and live query keys", async
   expect(result.diagnostics).toStrictEqual([]);
 });
 
+test("filesystem composition preserves the request and STATIC Page caller contracts", async () => {
+  const source = [
+    'import type { Page, StaticPage } from "hesperia";',
+    'import type { renderFilesystemComposition } from "hesperia/runtime";',
+    "type Caller<Props> = ReturnType<Parameters<typeof renderFilesystemComposition<",
+    "  () => void, [], (props: Props) => void",
+    '>>[1]["page"]["props"]>;',
+    'const explicit: Caller<Page.Props<"/early/child", { tab?: string }>> = {};',
+    "type Custom = Caller<Page.Props<{ title: string; queryParams: { tab?: string } }>>;",
+    'const custom: Custom = { title: "item" };',
+    "// @ts-expect-error A composition must supply the authored title.",
+    "const missingTitle: Custom = {};",
+    'type Static = Caller<StaticPage.Props<"/catalog", { locale: string }>>;',
+    'const selected: Static = { inputs: { locale: "en" } };',
+    "// @ts-expect-error A STATIC composition still requires its resolved inputs.",
+    "const missingInputs: Static = {};",
+    "// @ts-expect-error The locale must match the authored input type.",
+    "const wrongInputs: Static = { inputs: { locale: 1 } };",
+    "void [explicit, custom, missingTitle, selected, missingInputs, wrongInputs];",
+  ].join("\n");
+  const result = await checkProjectModules([{ filename: "src/composition-props.ts", source }], {
+    root,
+  });
+
+  expect(result.diagnostics).toStrictEqual([]);
+});
+
 test("explicit Page.Props reports a scanner-pattern mismatch when props are unused", async () => {
   const source = [
     'import type { Page } from "hesperia";',

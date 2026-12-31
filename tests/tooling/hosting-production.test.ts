@@ -1771,6 +1771,7 @@ async function verifyCloudflareStaticAgeCapture(
       'import { route } from "hesperia/routing";',
       'export default route<"/early">({',
       '  render: { clientRender: "required", ssr: "required", stream: "forbidden", ssg: "forbidden", hydration: "required" },',
+      '  headers: { "x-hesperia-early": "inherited" },',
       '  load: () => ({ label: "ok" }),',
       "});",
       "",
@@ -1944,6 +1945,23 @@ async function verifyCloudflareStaticAgeCapture(
   expect(
     childSources.some(({ namespace }) => namespace.startsWith("hesperia-native-static-")),
   ).toBe(false);
+
+  const earlyRouteToken = sha256(new TextEncoder().encode("/early"));
+  const requestArtifactDirectory = join(root, ".hesperia", "generated", "route-request-artifacts");
+  const headerArtifact = join(requestArtifactDirectory, earlyRouteToken + ".ts");
+  const loaderArtifact = join(requestArtifactDirectory, "route-load-" + earlyRouteToken + ".ts");
+
+  for (const filename of [headerArtifact, loaderArtifact]) {
+    const origins = emission.originals.filter((item) => resolve(root, item.filename) === filename);
+
+    expect(origins).toHaveLength(1);
+    expect(origins[0]!.namespace.startsWith("hesperia-native-request-")).toBe(true);
+  }
+
+  const header = emission.originals.find((item) => resolve(root, item.filename) === headerArtifact);
+
+  expect(header?.code).toContain("x-hesperia-early");
+  expect(header?.code).toContain("inherited");
 
   const routeDigest = "sha256-" + sha256(await readFile(routeFilename));
 

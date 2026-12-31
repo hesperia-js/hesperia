@@ -315,6 +315,7 @@ import {
 import {
   buildStyleTopology,
   readStyleCompilationInputs,
+  sameCloudflareRoleStyleEntries,
   type StyleTopology,
   type StyleTopologyComparison,
 } from "./style-topology.ts";
@@ -23130,6 +23131,19 @@ interface FilesystemPrimarySources {
   >[];
 }
 
+function filesystemPrimaryModules(
+  primary: FilesystemPrimarySources,
+  entry: VirtualModule | undefined,
+): readonly VirtualModule[] {
+  return [
+    ...primary.compositions,
+    ...primary.requestArtifacts,
+    ...primary.routeEntriesArtifacts.map((artifact) => artifact.module),
+    ...primary.routeInputsArtifacts.map((artifact) => artifact.module),
+    ...(entry ? [entry] : []),
+  ];
+}
+
 function addFilesystemServerDescriptorModules(
   root: string,
   primary: FilesystemPrimarySources,
@@ -27744,13 +27758,7 @@ async function configuredCompilation(
     throw new ProjectError("The selected final Native request root has no generated source");
 
   const primaryCompositions = filesystemPrimary
-    ? [
-        ...filesystemPrimary.compositions,
-        ...filesystemPrimary.requestArtifacts,
-        ...filesystemPrimary.routeEntriesArtifacts.map((artifact) => artifact.module),
-        ...filesystemPrimary.routeInputsArtifacts.map((artifact) => artifact.module),
-        ...(nativeRequestRootSource ? [nativeRequestRootSource] : []),
-      ]
+    ? filesystemPrimaryModules(filesystemPrimary, nativeRequestRootSource)
     : [];
 
   for (const composition of primaryCompositions) {
@@ -31112,42 +31120,16 @@ function sameCloudflareRoleStylePopulation(
 
   const generatedEntryIds = (primary: FilesystemPrimarySources): ReadonlySet<string> =>
     new Set(
-      [...primary.compositions, primary.entryInputSource].map(({ filename }) =>
+      filesystemPrimaryModules(primary, primary.entryInputSource).map(({ filename }) =>
         relative(root, filename).replaceAll("\\", "/"),
       ),
     );
-  const retainedEntries = (
-    entries: StyleTopology["entries"],
-    generated: ReadonlySet<string>,
-    peerEntries: StyleTopology["entries"],
-    peerGenerated: ReadonlySet<string>,
-  ): StyleTopology["entries"] => {
-    const peerIds = new Set([...peerGenerated, ...peerEntries.map(({ entryId }) => entryId)]);
 
-    return entries.filter(
-      ({ entryId, closure }) =>
-        closure.length !== 0 || !generated.has(entryId) || peerIds.has(entryId),
-    );
-  };
-
-  const requestEntries = request.styleTopology.entries;
-  const staticProviderEntries = staticProvider.styleTopology.entries;
-  const requestGenerated = generatedEntryIds(request.filesystemPrimary);
-  const staticProviderGenerated = generatedEntryIds(staticProvider.filesystemPrimary);
-
-  return isDeepStrictEqual(
-    retainedEntries(
-      requestEntries,
-      requestGenerated,
-      staticProviderEntries,
-      staticProviderGenerated,
-    ),
-    retainedEntries(
-      staticProviderEntries,
-      staticProviderGenerated,
-      requestEntries,
-      requestGenerated,
-    ),
+  return sameCloudflareRoleStyleEntries(
+    request.styleTopology.entries,
+    generatedEntryIds(request.filesystemPrimary),
+    staticProvider.styleTopology.entries,
+    generatedEntryIds(staticProvider.filesystemPrimary),
   );
 }
 

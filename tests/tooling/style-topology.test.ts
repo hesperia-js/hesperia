@@ -5,7 +5,10 @@ import { join } from "node:path";
 import { compileProjectModules, ModuleResolver } from "@hesperia/compiler/tooling";
 import { bundleCssRoots } from "../../packages/tooling/src/css-bundling.ts";
 import { PluginPipeline } from "../../packages/tooling/src/plugin-pipeline.ts";
-import { buildStyleTopology } from "../../packages/tooling/src/style-topology.ts";
+import {
+  buildStyleTopology,
+  sameCloudflareRoleStyleEntries,
+} from "../../packages/tooling/src/style-topology.ts";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
 
 const roots: string[] = [];
@@ -16,6 +19,29 @@ afterEach(async () => {
 
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("Cloudflare style comparison omits only empty generated entries absent from the peer", () => {
+  const common = [{ entryId: "app.tsx", closure: ["css:app.css"] }];
+  const loader = {
+    entryId: ".hesperia/generated/route-request-artifacts/route-load.ts",
+    closure: [],
+  };
+  const generated = new Set([loader.entryId]);
+  const none = new Set<string>();
+  const request = [...common, loader];
+
+  expect(sameCloudflareRoleStyleEntries(request, generated, common, none)).toBe(true);
+
+  const styled = { ...loader, closure: ["css:route.css"] };
+
+  expect(sameCloudflareRoleStyleEntries([...common, styled], generated, common, none)).toBe(false);
+
+  const unowned = { ...loader, entryId: ".hesperia/generated/route-request-artifacts/other.ts" };
+
+  expect(sameCloudflareRoleStyleEntries([...common, unowned], generated, common, none)).toBe(false);
+  expect(sameCloudflareRoleStyleEntries(request, generated, common, generated)).toBe(false);
+  expect(sameCloudflareRoleStyleEntries(request, generated, request, none)).toBe(true);
 });
 
 test("static preload follows a captured ESM bridge while direct owners stay separate", async () => {

@@ -13,7 +13,7 @@ import {
 } from "./components.ts";
 import { routeDataForRole, routeNodeIsAncestorOrSelf } from "./route-data.ts";
 import type { MatchedRouteLoadValueV1 } from "./route-data.ts";
-import type { PagePropsBrand, StaticPagePropsBrand } from "./page.ts";
+import type { PageCompositionCallerInput, PagePropsBrand, StaticPagePropsBrand } from "./page.ts";
 import type { FilesystemResumeBootstrapPlanV3 } from "./filesystem-application.ts";
 import {
   assertServerExecutionOwner,
@@ -62,7 +62,7 @@ type DefinitionCallerProps<Definition extends Function> = Definition extends (
         ? CallerProps<{ readonly inputs: Readonly<Inputs> }>
         : keyof PagePropsBrand<unknown> extends keyof Body
           ? Body extends PagePropsBrand<infer Props>
-            ? CallerProps<Omit<Props, "queryParams" | "routeData">>
+            ? CallerProps<PageCompositionCallerInput<Props>>
             : never
           : keyof ComponentProps<unknown> extends keyof Body
             ? Body extends ComponentProps<infer Props>
