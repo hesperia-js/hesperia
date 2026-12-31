@@ -1643,6 +1643,127 @@ for (const engine of [chromium, firefox, webkit]) {
         expect(result.untouched).toBe(0);
         expect(result.reads).toBe(2);
         expect(result.shadowed).toBe(false);
+
+        const handoff = await peerFrame.evaluate(async (frame) => {
+          const peer = frame.contentWindow as Application;
+          const Local = (window as Application).routingFixture.router.constructor as typeof Router;
+          const Remote = peer.routingFixture.router.constructor as typeof Router;
+          const native = Object.getOwnPropertyDescriptor(peer.History.prototype, "state")?.get;
+          const push = peer.history.pushState;
+          const replace = peer.history.replaceState;
+          const stop = peer.PopStateEvent.prototype.stopImmediatePropagation;
+
+          if (!native) throw new Error("Missing native History.state getter");
+
+          const open = (Constructor: typeof Router) =>
+            new Constructor({
+              window: peer,
+
+              resolve() {
+                throw new Error("Unexpected route resolution");
+              },
+            });
+
+          const router = open(Local);
+          const tracked = peer.history.pushState;
+          const joined = open(Remote);
+          const shared = tracked !== push && peer.history.pushState === tracked;
+
+          joined.dispose();
+
+          const retained = peer.history.pushState === tracked;
+          const move = (path: string) => peer.history.replaceState({ tab: path }, "", path);
+
+          try {
+            move("/early");
+
+            const physical: unknown = Reflect.apply(native, peer.history, []);
+            const author = peer.history.state;
+            const first = new peer.PopStateEvent("popstate", { state: physical });
+            const second = new peer.PopStateEvent("popstate", { state: physical });
+
+            const deliver = (event: PopStateEvent, expected: unknown) => {
+              let observed = false;
+
+              peer.addEventListener(
+                "popstate",
+                (received) => {
+                  observed = received === event && received.state === expected;
+                },
+                { once: true, capture: true },
+              );
+
+              peer.dispatchEvent(event);
+
+              return observed && event.state === expected;
+            };
+
+            const match = deliver(first, author);
+
+            move("/other");
+
+            const refuse = deliver(first, physical);
+            const mismatch = deliver(second, physical);
+
+            move("/early");
+
+            const accept = deliver(second, author);
+
+            peer.history.pushState({ tab: "nested" }, "", "/nested");
+
+            const inner: unknown = Reflect.apply(native, peer.history, []);
+
+            peer.history.replaceState(inner, "", "/nested");
+            peer.history.pushState({ tab: "away" }, "", "/away");
+
+            const back = new Promise<PopStateEvent>((resolve) =>
+              peer.addEventListener("popstate", resolve, { once: true, capture: true }),
+            );
+
+            peer.history.back();
+
+            const incoming = await back;
+            const value: unknown = incoming.state;
+
+            router.dispose();
+
+            return {
+              shared,
+              retained,
+              wrapped: physical !== author,
+              deliveries: [match, refuse, mismatch, accept],
+              trusted: incoming.isTrusted,
+              url: peer.location.pathname,
+              current: peer.history.state,
+              value,
+              saved: incoming.state === value,
+              released:
+                peer.history.pushState === push &&
+                peer.history.replaceState === replace &&
+                peer.PopStateEvent.prototype.stopImmediatePropagation === stop,
+            };
+          } finally {
+            router.dispose();
+          }
+        });
+
+        const nested = {
+          __hesperiaHistory: { version: 2, url: `http://127.0.0.1:${server.port}/nested` },
+          state: { tab: "nested" },
+        };
+
+        expect(handoff).toMatchObject({
+          shared: true,
+          retained: true,
+          wrapped: true,
+          deliveries: [true, true, true, true],
+          trusted: true,
+          url: "/nested",
+          current: nested,
+          value: nested,
+          saved: true,
+          released: true,
+        });
       } finally {
         await browser.close();
       }

@@ -91,6 +91,7 @@ const projectedHistory = new WeakSet<History>();
 const nativePopStateGetters = new WeakMap<() => unknown, () => unknown>();
 const popStateReceivers = new WeakMap<Window, symbol>();
 const receivePopState = Symbol.for("hesperia.popstate.receive.v2");
+const acquireHistory = Symbol.for("hesperia.history.acquire.v2");
 
 interface PendingReplacementRefusal {
   readonly physical: object;
@@ -642,16 +643,19 @@ function installStateProjection(window: Window): () => unknown {
   }
 
   if (!projectedHistory.has(history)) {
-    Object.defineProperty(history, "state", {
-      configurable: true,
-      enumerable: false,
+    const get = () => {
+      const value = Reflect.apply(getNativeState!, history, []);
 
-      get() {
-        const value = Reflect.apply(getNativeState!, history, []);
+      return projectState(value, window.location.origin, window.location.href);
+    };
 
-        return projectState(value, window.location.origin, window.location.href);
-      },
+    // A later application can load its own copy of Router. Keep the event
+    // projection with the Window that installed it, even between leases.
+    Object.defineProperty(get, acquireHistory, {
+      value: (target: Window) => (target === window ? leaseHistoryTracker(window) : undefined),
     });
+
+    Object.defineProperty(history, "state", { configurable: true, enumerable: false, get });
 
     projectedHistory.add(history);
   }
@@ -679,8 +683,19 @@ function installStateProjection(window: Window): () => unknown {
  * and stopped-event observation still end with their final tracker lease.
  */
 export function installHistoryTracking(window: Window): HistoryTracker {
-  installStateProjection(window);
+  const get = Object.getOwnPropertyDescriptor(window.history, "state")?.get;
+  const acquire: unknown = get && Object.getOwnPropertyDescriptor(get, acquireHistory)?.value;
 
+  if (typeof acquire === "function") {
+    const lease = acquire(window) as HistoryTracker | undefined;
+
+    if (lease) return lease;
+  }
+
+  return leaseHistoryTracker(window);
+}
+
+function leaseHistoryTracker(window: Window): HistoryTracker {
   let record = windows.get(window);
 
   if (!record) {
