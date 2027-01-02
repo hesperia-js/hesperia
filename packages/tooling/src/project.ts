@@ -14768,6 +14768,29 @@ function assertServerOnlyDispatcher(
     throw new ProjectError("The generated request dispatcher changed its resume selection");
 }
 
+function serverRouteSourceKeys(primary: FilesystemPrimarySources): ReadonlySet<string> {
+  const loadSources = new Map(
+    primary.routeLoadArtifacts.map(({ routeId, sourceFilename }) => [
+      routeId,
+      sourceKey(sourceFilename),
+    ]),
+  );
+  const keys = new Set(loadSources.values());
+
+  for (const { module } of primary.routeLoadArtifacts) keys.add(sourceKey(module.filename));
+
+  for (const { routeId, sourceFilename, module } of [
+    ...primary.routeEntriesArtifacts,
+    ...primary.routeInputsArtifacts,
+  ]) {
+    const source = sourceKey(sourceFilename);
+
+    if (loadSources.get(routeId) === source) keys.add(sourceKey(module.filename));
+  }
+
+  return keys;
+}
+
 function createNativeBrowserSourcePopulation(input: {
   readonly browserStyleSelection: BrowserStyleRuntimeSelection;
   readonly routeGuards?: NativeRouteGuardPopulation;
@@ -14992,6 +15015,7 @@ function createNativeBrowserSourcePopulation(input: {
 
   if (serverOnlyDispatcher) assertServerOnlyDispatcher(serverOnlyDispatcher, paired);
 
+  const serverRoutes = serverRouteSourceKeys(input.primary);
   const resumeDescriptorModules = [...paired.resume.modules]
     .sort(([left], [right]) => left.localeCompare(right))
     .flatMap(([filename, result]) => {
@@ -15004,7 +15028,9 @@ function createNativeBrowserSourcePopulation(input: {
           "A resume declaration has no exact paired compiler module identity: " + filename,
         );
 
-      if (filename === serverOnlyDispatcher?.filename) return [];
+      const pickedServerRoute = serverRoutes.has(sourceKey(filename));
+
+      if (filename === serverOnlyDispatcher?.filename || pickedServerRoute) return [];
 
       return [{ filename, moduleId, exports: result.resumeExports }];
     });
@@ -15444,11 +15470,16 @@ async function bundleServerBrowserAssets(input: {
 
   const generatedByKind = (kind: NativeBrowserGeneratedModule["kind"]) =>
     [...generated.values()].find((item) => item.kind === kind);
+  const serverRoutes = serverRouteSourceKeys(input.primary);
   const resolveTarget = (
     filename: string,
     useResume: boolean,
   ): { readonly path: string; readonly namespace: string } => {
     const key = sourceKey(filename);
+
+    if (serverRoutes.has(key))
+      throw new ProjectError("The browser graph selected a server route source: " + filename);
+
     const selected = useResume ? resumeModules.get(key) : browserModules.get(key);
     const other = useResume ? browserModules.get(key) : resumeModules.get(key);
 
@@ -28973,7 +29004,10 @@ async function configuredCompilation(
               artifact.declarationSpan.start === declarations![0]!.span.start &&
               artifact.declarationSpan.end === declarations![0]!.span.end &&
               checked.kind === "declared" &&
-              checked.value.declarationOrigin.filename === routeSource.sourceFilename &&
+              (process.platform === "win32"
+                ? sourceKey(checked.value.declarationOrigin.filename) ===
+                  sourceKey(routeSource.sourceFilename)
+                : checked.value.declarationOrigin.filename === routeSource.sourceFilename) &&
               checked.value.declarationOrigin.span.start === declarations![0]!.span.start &&
               checked.value.declarationOrigin.span.end === declarations![0]!.span.end);
 

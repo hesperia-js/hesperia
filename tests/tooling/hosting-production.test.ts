@@ -15,6 +15,7 @@ import {
   mkdtemp,
   readFile,
   readdir,
+  realpath,
   rm,
   symlink,
   unlink,
@@ -39,6 +40,7 @@ import type {
   TargetedDeploymentCapturedBuildV4,
 } from "../../packages/hosting/src/index.ts";
 import type { WorkerdOutputRecordV1 } from "../../packages/hosting/src/internal/index.ts";
+import type { NativeFinalServerClosureV2 } from "../../packages/hosting/src/native-closure-record-data.ts";
 import {
   snapshotNativeSourceEmission,
   type GeneratedNativeArtifactV1,
@@ -91,6 +93,13 @@ function sha256(bytes: Uint8Array): string {
   return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
 }
 
+async function createNativeFixtureRoot(prefix: string): Promise<string> {
+  const parent = resolve(import.meta.dir, "../../.hesperia");
+
+  await mkdir(parent, { recursive: true });
+  return mkdtemp(join(parent, prefix));
+}
+
 test("one historical V1 capture serves root and nested HTTP hosts without changing its assets", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-hosting-production-"));
 
@@ -139,6 +148,21 @@ test("one historical V1 capture serves root and nested HTTP hosts without changi
   expect(Object.hasOwn(record.hosting, "publicFiles")).toBe(false);
 
   expect(record.hosting).toStrictEqual(build.hosting);
+
+  const preloads = build.files.get("/assets/browser-module-preloads.json");
+
+  if (!preloads) throw new Error("The historical capture has no browser module preload plan");
+
+  const preloadPlan = JSON.parse(await preloads.text()) as {
+    readonly version: number;
+    readonly imports: Readonly<Record<string, readonly string[]>>;
+  };
+
+  expect(preloadPlan.version).toBe(2);
+  expect(preloadPlan.imports.shell?.length).toBeGreaterThan(0);
+  expect(preloadPlan.imports.routes?.length).toBeGreaterThan(0);
+
+  const expectedImports = JSON.stringify(preloadPlan.imports);
 
   const stylesheetAssets = build.hosting.assets.filter((asset) =>
     asset.contentType.startsWith("text/css"),
@@ -224,8 +248,10 @@ test("one historical V1 capture serves root and nested HTTP hosts without changi
         credentials: "same-origin",
       });
 
-      expect(await wrapper.text()).toContain(
-        `await start(${JSON.stringify(fixture.mount || "/")}, ${expectedGeneratedAssets});`,
+      expect(wrapper.status).toBe(200);
+      expect(await wrapper.text()).toBe(
+        `import { start } from ${JSON.stringify("." + build.hosting.startupAsset)};\n` +
+          `await start(${JSON.stringify(fixture.mount || "/")}, ${expectedGeneratedAssets}, ${expectedImports});\n`,
       );
 
       for (const asset of build.hosting.assets) {
@@ -456,7 +482,7 @@ test("one historical V1 capture serves root and nested HTTP hosts without changi
 }, 45_000);
 
 test("standalone static entries retain requestless loader results and terminal responses", async () => {
-  const root = await mkdtemp(join(tmpdir(), "hesperia-static-load-"));
+  const root = await createNativeFixtureRoot("hesperia-static-load-");
 
   roots.push(root);
   await linkFrameworkPackages(root, { hosting: true });
@@ -655,7 +681,7 @@ function expectVaryDimensions(value: string | null): void {
 }
 
 test("a hydrated standalone SSG build selects bound variants and restores the live query reader", async () => {
-  const root = await mkdtemp(join(tmpdir(), "hesperia-hydrated-static-"));
+  const root = await createNativeFixtureRoot("hesperia-hydrated-static-");
 
   roots.push(root);
 
@@ -1377,7 +1403,7 @@ async function linkWorkerdProfile(root: string): Promise<void> {
 }
 
 async function createWorkerdProjectRoot(includeCloudflareProvider = false): Promise<string> {
-  const root = await mkdtemp(join(tmpdir(), "hesperia-workerd-compiler-owner-"));
+  const root = await createNativeFixtureRoot("hesperia-workerd-compiler-owner-");
 
   roots.push(root);
 
@@ -1812,6 +1838,8 @@ async function verifyCloudflareStaticAgeCapture(
 
   if (!closure) throw new Error("The joint build omitted its closure evidence");
   const evidence = JSON.parse(await closure.text()) as {
+    readonly targets: { readonly server: NativeFinalServerClosureV2 };
+    readonly staticProviderTargets: { readonly server: NativeFinalServerClosureV2 };
     readonly inputSelection: {
       readonly regenerationBuildCapture: unknown;
       readonly inputSelectionEvidence: { readonly regenerationBuildCapture: unknown };
@@ -1847,6 +1875,33 @@ async function verifyCloudflareStaticAgeCapture(
     "worker-request",
     "static-provider-input",
   ]);
+
+  const owner = await realpath(join(root, "node_modules/hesperia/dist/runtime/native-owner.js"));
+  const ownerDigest = "sha256-" + sha256(await readFile(owner));
+  const issuers = [
+    [evidence.targets.server, "__hesperia_native_owner_v1.mts"],
+    [evidence.staticProviderTargets.server, "static-provider-input-factory.ts"],
+    [evidence.staticProviderTargets.server, "static-provider-native-owner-v1.ts"],
+  ] as const;
+
+  for (const [target, filename] of issuers) {
+    const issuer = join(root, ".hesperia/generated", filename);
+    const graph = target.checked.resolverGraph;
+    const edge = graph.edges.find(
+      ({ observed, result }) =>
+        resolve(root, observed.from) === issuer &&
+        result.kind === "resolved" &&
+        result.filename.replaceAll("\\", "/").endsWith("/native-owner.js"),
+    );
+
+    if (edge?.result.kind !== "resolved")
+      throw new Error("The generated entry has no checked native-owner import: " + issuer);
+
+    expect(edge.observed.specifier).toMatch(/^\.\.?\//u);
+    expect(await realpath(resolve(dirname(issuer), edge.observed.specifier))).toBe(owner);
+    expect(await realpath(resolve(root, edge.result.filename))).toBe(owner);
+    expect(edge.result.digest).toBe(ownerDigest);
+  }
 
   for (const phase of [emission.census, emission.final]) {
     const rootRequests = phase.requests.filter((request) => !request.importer);
@@ -4076,7 +4131,7 @@ test("the emitted entry reports the first import failure while native drain join
   const { fileURLToPath, pathToFileURL } = await import("node:url");
   const { createFilesystemServerEntrySource } =
     await import("../../packages/tooling/src/server-composition.ts");
-  const root = await mkdtemp(join(tmpdir(), "hesperia-generated-import-retirement-"));
+  const root = await createNativeFixtureRoot("hesperia-generated-import-retirement-");
 
   roots.push(root);
 
