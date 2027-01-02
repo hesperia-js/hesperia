@@ -6,6 +6,7 @@ import {
   Owner,
   ResetRenderSuspension,
   RenderFault,
+  holdEffectCleanup,
   reportFault,
   resumeOwnerResources,
   runScheduledRenderContext,
@@ -44,6 +45,8 @@ export class Scheduler {
   private effectScheduled = false;
   private flushingDom = false;
   private flushingEffects = false;
+  private runningEffect: Work | undefined;
+  private finishEffectCleanup: ((cleanup: (() => void) | undefined) => void) | undefined;
 
   /** Create a scheduler for a single explicit root lifetime. */
   constructor(root: Owner) {
@@ -83,6 +86,12 @@ export class Scheduler {
     this.pendingEffects.add(task);
 
     owner.onCleanup(() => {
+      if (this.runningEffect === task) {
+        this.finishEffectCleanup = holdEffectCleanup(owner);
+
+        return;
+      }
+
       const cleanup = task.cleanup;
 
       task.cleanup = undefined;
@@ -506,12 +515,7 @@ export class Scheduler {
 
           task.initial = false;
 
-          const result = task.observer?.track(task.run);
-
-          if (typeof result === "function") task.cleanup = result as () => void;
-          else if (result && typeof result === "object" && "then" in result) {
-            throw new RenderFault("async-effect", "Effects must return synchronously");
-          }
+          this.runEffect(task);
         } catch (error) {
           reportFault(task.owner, error);
         }
@@ -532,6 +536,30 @@ export class Scheduler {
       if (this.hasRunnableEffects() || this.renders.size) this.requestEffects();
 
       this.finishIfSettled();
+    }
+  }
+
+  private runEffect(task: Work): void {
+    let result: unknown;
+
+    this.runningEffect = task;
+
+    try {
+      result = task.observer?.track(task.run);
+    } finally {
+      this.runningEffect = undefined;
+
+      const finish = this.finishEffectCleanup;
+
+      this.finishEffectCleanup = undefined;
+
+      if (finish) finish(typeof result === "function" ? (result as () => void) : undefined);
+    }
+
+    if (typeof result === "function") {
+      if (task.active) task.cleanup = result as () => void;
+    } else if (result && typeof result === "object" && "then" in result) {
+      throw new RenderFault("async-effect", "Effects must return synchronously");
     }
   }
 
