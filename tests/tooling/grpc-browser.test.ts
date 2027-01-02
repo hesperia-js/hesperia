@@ -26,7 +26,9 @@ import {
 import {
   checkGrpcBrowserInputs,
   selectGrpcBrowserInputs,
+  type GrpcBrowserInputs,
 } from "../../packages/tooling/src/grpc-browser.ts";
+import { sourceKey } from "../../packages/tooling/src/utils.ts";
 
 const application = resolve(
   import.meta.dir,
@@ -131,6 +133,55 @@ test("a generated service cannot redirect its browser Protobuf peer to an app sh
   expect(result.kind).toBe("resolved");
   if (result.kind === "resolved") expect(result.filename).toBe(shim);
   expect(() => checkGrpcBrowserInputs(inputs, redirected)).toThrow("request changed owner");
+});
+
+test("gRPC browser target diagnostics keep relative redirects rejected", async () => {
+  const scratch = await mkdtemp(join(tmpdir(), "hesperia-grpc-browser-target-"));
+
+  try {
+    const root = await realpath(scratch);
+    const issuer = join(root, "entry.js");
+    const filename = join(root, "registry.js");
+    const redirect = join(root, "redirect.js");
+    const request = "./registry.js";
+    const original = "export const value = 0;\n";
+    const browser = "export const value = 1;\n";
+    const body = 'export { value } from "./registry.js";\n';
+    const inputs: GrpcBrowserInputs = {
+      files: new Map([[sourceKey(filename), { filename, original, browser }]]),
+      manifests: new Map(),
+    };
+    const sources = new Map([[issuer, body]]);
+
+    await writeFile(issuer, body);
+    await writeFile(filename, original);
+    await writeFile(redirect, browser);
+    seedBrowserInputs(sources, inputs.files, "gRPC");
+
+    const normal = new ModuleResolver(root, sources, "production");
+
+    expect(normal.resolve(issuer, request)).toMatchObject({
+      kind: "resolved",
+      filename,
+      source: browser,
+    });
+    checkGrpcBrowserInputs(inputs, normal);
+
+    const redirected = new ModuleResolver(root, sources, "production", {
+      [request]: "./redirect.js",
+    });
+
+    expect(redirected.resolve(issuer, request)).toMatchObject({
+      kind: "resolved",
+      filename: redirect,
+      source: browser,
+    });
+    expect(() => checkGrpcBrowserInputs(inputs, redirected)).toThrow(
+      /^The gRPC browser dependency request changed target \[input=registry\.js issuer=non-package lookup=selected request=same-path target=distinct-(?:file|path) capture=browser resolution=override\]$/u,
+    );
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
 });
 
 test("gRPC browser preparation requires an absolute authored configuration", async () => {

@@ -9,6 +9,8 @@ import { createHonoBunNativeMiddleware } from "@hesperia/hosting/hono/bun";
 import { prepareBuild, writeBuild } from "@hesperia/tooling";
 import { Hono } from "hono";
 
+const startupStarted = performance.now();
+
 /** @param {string} message */
 function writeChannelDiagnostic(message) {
   try {
@@ -21,6 +23,13 @@ function writeChannelDiagnostic(message) {
 /** @param {string} event */
 function reportStartup(event) {
   writeChannelDiagnostic("Channel startup " + event);
+}
+
+/** @param {"create-host-start" | "create-host-complete" | "listener-ready"} checkpoint */
+function reportStartupTiming(checkpoint) {
+  const elapsedMs = Math.round(performance.now() - startupStarted);
+
+  reportStartup(`timing ${checkpoint} elapsedMs=${elapsedMs}`);
 }
 
 /**
@@ -417,7 +426,11 @@ for (const input of inputs.files) {
 
 reportStartup("phase create-host");
 
+reportStartupTiming("create-host-start");
 const resource = await createTargetedHost(capture).catch(failStartup);
+
+reportStartupTiming("create-host-complete");
+
 const failures = [];
 let listener;
 let ready = false;
@@ -440,6 +453,7 @@ try {
 
   process.stdout.write(JSON.stringify({ kind: "channel-resume-listener", origin }) + "\n");
   ready = true;
+  reportStartupTiming("listener-ready");
 
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
   let received = false;

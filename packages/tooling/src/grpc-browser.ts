@@ -11,6 +11,7 @@ const specifier = "@hesperia/grpc/browser-build";
 const grpc = "@hesperia/grpc";
 const protobuf = "@bufbuild/protobuf";
 const connect = "@connectrpc/connect";
+const protobufInputs = ["registry.js", "from-binary.js", "proto-int64.js"] as const;
 
 interface BrowserBuild {
   readonly name: typeof specifier;
@@ -121,7 +122,7 @@ export async function selectGrpcBrowserInputs(
     throw new TypeError("Changed gRPC browser package identity");
 
   const files = new Map<string, DependencyInput>();
-  const names = new Set(["registry.js", "from-binary.js", "proto-int64.js"]);
+  const names = new Set<string>(protobufInputs);
 
   for (const file of prepared.files) {
     if (
@@ -201,6 +202,38 @@ function sameWindowsPackageManifest(expected: string, captured: string): boolean
   }
 }
 
+function packageIssuer(filename: string): string {
+  const from = sourceKey(filename);
+  const marker = "/node_modules/";
+  const boundary = from.lastIndexOf(marker);
+
+  if (boundary === -1) return "non-package";
+
+  const packagePath = from.slice(boundary + marker.length);
+  const owner = [grpc, connect, protobuf].find((name) => packagePath.startsWith(name + "/"));
+
+  return owner ?? "other-package";
+}
+
+function targetRelation(expected: string, captured: string): string {
+  try {
+    const expectedPath = realpathSync.native(expected);
+    const capturedPath = realpathSync.native(captured);
+    const left = statSync(expectedPath, { bigint: true });
+    const right = statSync(capturedPath, { bigint: true });
+
+    if (!left.isFile() || !right.isFile()) return "unavailable";
+    if (expectedPath === capturedPath) return "same-path";
+
+    if (left.dev === 0n || right.dev === 0n || left.ino === 0n || right.ino === 0n)
+      return "distinct-path";
+
+    return left.dev === right.dev && left.ino === right.ino ? "same-file" : "distinct-file";
+  } catch {
+    return "unavailable";
+  }
+}
+
 function duplicateOwnerDiagnostic(
   name: string,
   expected: string,
@@ -218,15 +251,7 @@ function duplicateOwnerDiagnostic(
 
   if (!edge) return `directory=${directory} issuer=unobserved request=unobserved`;
 
-  const from = sourceKey(edge.from);
-  const marker = "/node_modules/";
-  const boundary = from.lastIndexOf(marker);
-  const packagePath = from.slice(boundary + marker.length);
-  const issuer =
-    boundary === -1
-      ? "non-package"
-      : ([grpc, connect, protobuf].find((peer) => packagePath.startsWith(peer + "/")) ??
-        "other-package");
+  const issuer = packageIssuer(edge.from);
   let request = "other";
 
   if (edge.specifier === name) request = "root";
@@ -358,11 +383,38 @@ export function checkGrpcBrowserInputs(
     }
 
     if (edge.specifier.startsWith(".")) {
-      const requestedFile = sourceKey(resolve(dirname(edge.from), edge.specifier));
-      const pinned = inputs.files.get(requestedFile) ?? aliasedPins.get(requestedFile);
+      const requestedPath = resolve(dirname(edge.from), edge.specifier);
+      const requestedFile = sourceKey(requestedPath);
+      const selected = inputs.files.get(requestedFile);
+      const pinned = selected ?? aliasedPins.get(requestedFile);
 
-      if (pinned && filename !== sourceKey(pinned.filename))
-        throw new TypeError("The gRPC browser dependency request changed target");
+      if (pinned && filename !== sourceKey(pinned.filename)) {
+        const input = protobufInputs.find((name) => name === basename(pinned.filename)) ?? "other";
+        const expected = pinned.physicalFilename ?? pinned.filename;
+        const actual = resolution.capturedSources.find(
+          (file) => file.filename === edge.resolvedFilename && file.digest === edge.resolvedDigest,
+        );
+        let capture = "unobserved";
+
+        if (actual) {
+          if (actual.source === pinned.browser) capture = "browser";
+          else if (actual.source === pinned.original) capture = "original";
+          else capture = "other";
+        }
+
+        const issuer = packageIssuer(edge.from);
+        const lookup = selected ? "selected" : "owner-alias";
+        const request = targetRelation(expected, requestedPath);
+        const target = targetRelation(expected, edge.resolvedFilename);
+        const route = edge.conditionPath[0];
+        const resolutionKind = route === "override" || route === "bun-require" ? route : "relative";
+
+        throw new TypeError(
+          "The gRPC browser dependency request changed target " +
+            `[input=${input} issuer=${issuer} lookup=${lookup} request=${request} ` +
+            `target=${target} capture=${capture} resolution=${resolutionKind}]`,
+        );
+      }
     }
   }
 }
