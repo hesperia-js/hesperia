@@ -35,6 +35,8 @@ let closing: Promise<void> | undefined;
 let shuttingDown = false;
 let startupFailed = false;
 let stopDevelopment: (() => void) | undefined;
+let observeDevelopmentJoin: (() => void) | undefined;
+let joinObservation: ReturnType<typeof setTimeout> | undefined;
 let signalShutdown: Promise<void> | undefined;
 const ownerPipeEnabled = process.env.HESPERIA_GOLDEN_OWNER_PIPE === "1";
 const traceEnabled =
@@ -89,8 +91,15 @@ function openOwnedDevelopmentListener(): Promise<URL> {
       ),
     startupInterrupted,
     traceStartup,
-    register(stop, resource) {
+    register(stop, resource, pendingJoin) {
       stopDevelopment = stop;
+      if (startupTraceOrigin !== undefined) {
+        observeDevelopmentJoin = () => {
+          const state = pendingJoin();
+
+          if (state) console.error(`[hesperia-golden-development-join] ${JSON.stringify(state)}`);
+        };
+      }
       fixtureResources.push({ label: "development", resource });
     },
     onReportedFailure() {
@@ -98,6 +107,8 @@ function openOwnedDevelopmentListener(): Promise<URL> {
     },
     onJoined() {
       stopDevelopment = undefined;
+      observeDevelopmentJoin = undefined;
+      clearTimeout(joinObservation);
     },
   });
 }
@@ -163,6 +174,20 @@ function requestShutdown(fromOwnerPipe: boolean): void {
   shuttingDown = true;
   if (signalShutdown) return;
   stopDevelopment?.();
+
+  if (observeDevelopmentJoin) {
+    // Sample once inside the existing grace period without keeping the server alive.
+    const observe = observeDevelopmentJoin;
+
+    joinObservation = setTimeout(() => {
+      try {
+        observe();
+      } catch {
+        // Preserve the original shutdown outcome.
+      }
+    }, 2500);
+    joinObservation.unref();
+  }
 
   signalShutdown = startupFinished
     .then(closeFixtureResources)
@@ -252,10 +277,12 @@ try {
     const component = await openNamedFixture("component-css");
     const checklist = await openNamedFixture("checklist");
 
-    return [component, checklist];
+    const bundle = await buildFixtureScripts();
+
+    return { fixtures: [component, checklist], bundle };
   }
 
-  async function openStylingFixtures() {
+  async function openStylingDevelopment() {
     assertStartupActive();
     traceStartup("optional-styling-development-listener", "begin");
 
@@ -264,14 +291,19 @@ try {
     assertStartupActive();
     traceStartup("optional-styling-development-listener", "complete");
 
-    const production = await openProductionFixture(
+    return development;
+  }
+
+  async function openPublicValuesAndStyling() {
+    const publicValues = await openNamedFixture("public-values");
+    const styling = await openProductionFixture(
       resolve(import.meta.dir, "fixtures/optional-styling"),
       "/optional-styling/production",
       "/optional-styling/production/_hesperia/",
       "optional-styling",
     );
 
-    return { development, production: production.host };
+    return { publicValues, styling: styling.host };
   }
 
   const startupFailures: unknown[] = [];
@@ -283,10 +315,11 @@ try {
     });
   }
 
-  // Separate project workers can overlap the serial in-process builds. Keep each root sequential.
+  // Checklist publication releases the in-process build lane. Keep the bundle in that same join.
+  // Observe development separately so a production failure can stop a pending listener.
   const startup = [
-    observeStartup(openStylingFixtures()),
-    observeStartup(openNamedFixture("public-values")),
+    observeStartup(openStylingDevelopment()),
+    observeStartup(openPublicValuesAndStyling()),
     observeStartup(openLocalFixtures()),
   ] as const;
   const stopFailedStartup = async (cause: unknown): Promise<never> => {
@@ -303,13 +336,13 @@ try {
 
     throw startupFailures.length === 1 ? startupFailures[0] : cause;
   };
-  const [styling, publicValues, localFixtures] =
-    await Promise.all(startup).catch(stopFailedStartup);
+  const [development, production, local] = await Promise.all(startup).catch(stopFailedStartup);
 
   assertStartupActive();
-  const fixtureHosts = [...localFixtures, publicValues];
-  const optionalStylingDevelopment = styling.development;
-  const optionalStylingProductionHost = styling.production;
+  const fixtureHosts = [...local.fixtures, production.publicValues];
+  const { scripts, mappedEntryPoints, aeoliaRoot } = local.bundle;
+  const optionalStylingDevelopment = development;
+  const optionalStylingProductionHost = production.styling;
   const componentCssFrame =
     '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Component CSS mount document</title></head><body><section id="first-target"></section><section id="second-target"></section><section id="control-target"></section></body></html>';
   const assetContentTypes: Readonly<Record<string, string>> = {
@@ -455,165 +488,170 @@ try {
     });
   }
 
-  const entrypoints = new Map([
-    [
-      "blob-attributes",
-      resolve(import.meta.dir, "fixtures/blob-attributes/blob-attributes.fixture.ts"),
-    ],
-    ["identity", resolve(import.meta.dir, "fixtures/native-identity/identity.fixture.ts")],
-    ["native-events", resolve(import.meta.dir, "fixtures/native-events/native-events.fixture.ts")],
-    [
-      "task-cancellation",
-      resolve(import.meta.dir, "fixtures/task-cancellation/task-cancellation.fixture.ts"),
-    ],
-    [
-      "embed-security",
-      resolve(import.meta.dir, "fixtures/embed-security/embed-security.fixture.ts"),
-    ],
-    ["lifecycle", resolve(import.meta.dir, "fixtures/lifecycle/lifecycle.fixture.ts")],
-  ]);
+  async function buildFixtureScripts() {
+    const entrypoints = new Map([
+      [
+        "blob-attributes",
+        resolve(import.meta.dir, "fixtures/blob-attributes/blob-attributes.fixture.ts"),
+      ],
+      ["identity", resolve(import.meta.dir, "fixtures/native-identity/identity.fixture.ts")],
+      [
+        "native-events",
+        resolve(import.meta.dir, "fixtures/native-events/native-events.fixture.ts"),
+      ],
+      [
+        "task-cancellation",
+        resolve(import.meta.dir, "fixtures/task-cancellation/task-cancellation.fixture.ts"),
+      ],
+      [
+        "embed-security",
+        resolve(import.meta.dir, "fixtures/embed-security/embed-security.fixture.ts"),
+      ],
+      ["lifecycle", resolve(import.meta.dir, "fixtures/lifecycle/lifecycle.fixture.ts")],
+    ]);
 
-  async function compileFixtures(modules: VirtualModule[]) {
-    assertStartupActive();
-    const results = new Map<string, CompileResult>();
-    const session = await openCheckingProject(modules);
-
-    try {
+    async function compileFixtures(modules: VirtualModule[]) {
       assertStartupActive();
+      const results = new Map<string, CompileResult>();
+      const session = await openCheckingProject(modules);
 
-      for (const { filename } of modules) {
-        const analysis = session.analyses.get(filename);
+      try {
+        assertStartupActive();
 
-        if (!analysis) throw new Error(`Golden TSX input was not analyzed: ${filename}`);
+        for (const { filename } of modules) {
+          const analysis = session.analyses.get(filename);
 
-        results.set(
-          filename,
-          emitAnalysis(analysis, {
+          if (!analysis) throw new Error(`Golden TSX input was not analyzed: ${filename}`);
+
+          results.set(
             filename,
-            allowUnsafeEmbed: filename.toLowerCase().endsWith("embedsecurity.tsx"),
-          }),
-        );
+            emitAnalysis(analysis, {
+              filename,
+              allowUnsafeEmbed: filename.toLowerCase().endsWith("embedsecurity.tsx"),
+            }),
+          );
+        }
+
+        return results;
+      } finally {
+        await session.dispose();
+      }
+    }
+
+    assertStartupActive();
+
+    traceStartup("fixture-bundle", "begin");
+
+    const built = await Bun.build({
+      entrypoints: [...entrypoints.values()],
+      target: "browser",
+      format: "esm",
+      metafile: true,
+      sourcemap: "inline",
+      plugins: [
+        {
+          name: "hesperia-golden-tsx",
+
+          setup(builder) {
+            type Batch = { modules: VirtualModule[]; results?: ReturnType<typeof compileFixtures> };
+            let pending: Batch = { modules: [] };
+
+            builder.onLoad({ filter: /\.tsx$/u }, async ({ path, defer }) => {
+              const source = await Bun.file(path).text();
+              const batch = pending;
+
+              // Let Bun collect the other TSX imports before opening the checker.
+              batch.modules.push({ filename: path, source });
+              await defer();
+
+              // Imports discovered in emitted TSX belong to a later checking session.
+              if (!batch.results) {
+                pending = { modules: [] };
+                batch.results = compileFixtures(batch.modules);
+              }
+
+              const result = (await batch.results).get(path);
+
+              if (!result) throw new Error(`Golden TSX input was not emitted: ${path}`);
+
+              const errors = result.diagnostics.filter(({ severity }) => severity === "error");
+
+              if (errors.length > 0) {
+                throw new Error(errors.map(({ message }) => `${path}: ${message}`).join("\n"));
+              }
+
+              return { contents: result.code, loader: "js" };
+            });
+          },
+        },
+      ],
+    });
+
+    if (!built.success) {
+      throw new AggregateError(built.logs, "Golden application compilation failed");
+    }
+
+    if (!built.metafile) throw new Error("Bun did not return golden build metadata");
+
+    traceStartup("fixture-bundle", "complete");
+
+    assertStartupActive();
+
+    traceStartup("bundle-identity", "begin");
+
+    const scripts = new Map<string, string>();
+    const expectedEntryPoints = new Map(
+      await Promise.all(
+        [...entrypoints].map(async ([name, path]) => [await realpath(path), name] as const),
+      ),
+    );
+    const mappedEntryPoints = new Set<string>();
+
+    for (const artifact of built.outputs) {
+      if (artifact.kind !== "entry-point") continue;
+
+      const outputMetadata =
+        built.metafile.outputs[artifact.path] ??
+        Object.entries(built.metafile.outputs).find(
+          ([path]) => resolve(import.meta.dir, path) === resolve(import.meta.dir, artifact.path),
+        )?.[1];
+
+      if (!outputMetadata?.entryPoint) {
+        throw new Error(`Bun emitted ${artifact.path} without entrypoint metadata`);
       }
 
-      return results;
-    } finally {
-      await session.dispose();
-    }
-  }
+      const emittedEntryPoint = await realpath(resolve(import.meta.dir, outputMetadata.entryPoint));
+      const name = expectedEntryPoints.get(emittedEntryPoint);
 
-  assertStartupActive();
+      if (!name)
+        throw new Error(`Bun emitted an unrecognized golden entrypoint: ${emittedEntryPoint}`);
 
-  traceStartup("fixture-bundle", "begin");
+      if (mappedEntryPoints.has(name))
+        throw new Error(`Bun emitted golden entry ${name} more than once`);
 
-  const built = await Bun.build({
-    entrypoints: [...entrypoints.values()],
-    target: "browser",
-    format: "esm",
-    metafile: true,
-    sourcemap: "inline",
-    plugins: [
-      {
-        name: "hesperia-golden-tsx",
+      mappedEntryPoints.add(name);
 
-        setup(builder) {
-          type Batch = { modules: VirtualModule[]; results?: ReturnType<typeof compileFixtures> };
-          let pending: Batch = { modules: [] };
-
-          builder.onLoad({ filter: /\.tsx$/u }, async ({ path, defer }) => {
-            const source = await Bun.file(path).text();
-            const batch = pending;
-
-            // Let Bun collect the other TSX imports before opening the checker.
-            batch.modules.push({ filename: path, source });
-            await defer();
-
-            // Imports discovered in emitted TSX belong to a later checking session.
-            if (!batch.results) {
-              pending = { modules: [] };
-              batch.results = compileFixtures(batch.modules);
-            }
-
-            const result = (await batch.results).get(path);
-
-            if (!result) throw new Error(`Golden TSX input was not emitted: ${path}`);
-
-            const errors = result.diagnostics.filter(({ severity }) => severity === "error");
-
-            if (errors.length > 0) {
-              throw new Error(errors.map(({ message }) => `${path}: ${message}`).join("\n"));
-            }
-
-            return { contents: result.code, loader: "js" };
-          });
-        },
-      },
-    ],
-  });
-
-  if (!built.success) {
-    throw new AggregateError(built.logs, "Golden application compilation failed");
-  }
-
-  if (!built.metafile) throw new Error("Bun did not return golden build metadata");
-
-  traceStartup("fixture-bundle", "complete");
-
-  traceStartup("bundle-identity", "begin");
-
-  const scripts = new Map<string, string>();
-  const expectedEntryPoints = new Map(
-    await Promise.all(
-      [...entrypoints].map(async ([name, path]) => [await realpath(path), name] as const),
-    ),
-  );
-  const mappedEntryPoints = new Set<string>();
-
-  for (const artifact of built.outputs) {
-    if (artifact.kind !== "entry-point") continue;
-
-    const outputMetadata =
-      built.metafile.outputs[artifact.path] ??
-      Object.entries(built.metafile.outputs).find(
-        ([path]) => resolve(import.meta.dir, path) === resolve(import.meta.dir, artifact.path),
-      )?.[1];
-
-    if (!outputMetadata?.entryPoint) {
-      throw new Error(`Bun emitted ${artifact.path} without entrypoint metadata`);
+      scripts.set(`/${name}.js`, await artifact.text());
     }
 
-    const emittedEntryPoint = await realpath(resolve(import.meta.dir, outputMetadata.entryPoint));
-    const name = expectedEntryPoints.get(emittedEntryPoint);
+    for (const name of entrypoints.keys()) {
+      if (!mappedEntryPoints.has(name))
+        throw new Error(`Golden application entry ${name} produced no browser bundle`);
+    }
 
-    if (!name)
-      throw new Error(`Bun emitted an unrecognized golden entrypoint: ${emittedEntryPoint}`);
+    const aeoliaRoot = await realpath(resolve(import.meta.dir, "..", "node_modules", "aeolia"));
 
-    if (mappedEntryPoints.has(name))
-      throw new Error(`Bun emitted golden entry ${name} more than once`);
+    await verifyAeoliaInputs(
+      Object.keys(built.metafile.inputs).map((path) => resolve(import.meta.dir, path)),
+      aeoliaRoot,
+    );
 
-    mappedEntryPoints.add(name);
+    assertStartupActive();
 
-    scripts.set(`/${name}.js`, await artifact.text());
+    traceStartup("bundle-identity", "complete");
+
+    return { scripts, mappedEntryPoints, aeoliaRoot };
   }
-
-  for (const name of entrypoints.keys()) {
-    if (!mappedEntryPoints.has(name))
-      throw new Error(`Golden application entry ${name} produced no browser bundle`);
-  }
-
-  const aeoliaRoot = await realpath(resolve(import.meta.dir, "..", "node_modules", "aeolia"));
-
-  await verifyAeoliaInputs(
-    Object.keys(built.metafile.inputs).map((path) => resolve(import.meta.dir, path)),
-    aeoliaRoot,
-  );
-
-  console.log(
-    `[hesperia-golden] entrypoint output mapping verified: ${[...mappedEntryPoints].join(", ")}`,
-  );
-
-  console.log(`[hesperia-golden] Aeolia inputs share one emitted package root: ${aeoliaRoot}`);
-
-  traceStartup("bundle-identity", "complete");
 
   const embedChild =
     '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Controlled embed child</title></head><body><script>const caseId = new URLSearchParams(location.search).get("case") ?? "missing"; document.documentElement.dataset.embedScriptRan = "true"; let parentAccess = "denied"; try { parent.document.documentElement.dataset.embedChildAccess = caseId; parentAccess = "allowed"; } catch {} parent.postMessage({ type: "hesperia-embed-child", caseId, childOrigin: location.origin, parentAccess }, "*");</script></body></html>';
@@ -647,6 +685,12 @@ try {
   ]);
 
   assertStartupActive();
+
+  console.log(
+    `[hesperia-golden] entrypoint output mapping verified: ${[...mappedEntryPoints].join(", ")}`,
+  );
+
+  console.log(`[hesperia-golden] Aeolia inputs share one emitted package root: ${aeoliaRoot}`);
 
   traceStartup("listener", "begin");
 

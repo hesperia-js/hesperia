@@ -1,10 +1,59 @@
+import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
-import { open, readFile, rename, unlink } from "node:fs/promises";
+import type { BigIntStats } from "node:fs";
+import { lstat, open, readFile, rename, unlink } from "node:fs/promises";
 import { resolve } from "node:path";
 import { generatePageDeclarations, PAGE_DECLARATION_MARKER } from "@hesperia/compiler/tooling";
 import type { ProjectConfiguration } from "./configuration.ts";
 import { projectPublicValues } from "./public-values.ts";
 import { isMissingFile } from "./utils.ts";
+
+function sameDeclarationFile(before: BigIntStats, current: BigIntStats): boolean {
+  return (
+    current.isFile() &&
+    current.nlink === 1n &&
+    before.dev === current.dev &&
+    before.ino === current.ino &&
+    before.size === current.size &&
+    before.mtimeNs === current.mtimeNs &&
+    before.ctimeNs === current.ctimeNs
+  );
+}
+
+async function matchesPublishedDeclaration(filename: string, source: string): Promise<boolean> {
+  const expected = Buffer.from(source, "utf8");
+
+  try {
+    const before = await lstat(filename, { bigint: true });
+
+    if (
+      !before.isFile() ||
+      before.nlink !== 1n ||
+      before.ino <= 0n ||
+      before.size !== BigInt(expected.byteLength)
+    )
+      return false;
+
+    const handle = await open(filename, "r");
+
+    try {
+      if (!sameDeclarationFile(before, await handle.stat({ bigint: true }))) return false;
+
+      const current = await handle.readFile();
+
+      return (
+        current.equals(expected) &&
+        sameDeclarationFile(before, await handle.stat({ bigint: true })) &&
+        sameDeclarationFile(before, await lstat(filename, { bigint: true }))
+      );
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    // A failed readback cannot establish that publication already succeeded.
+    return false;
+  }
+}
 
 /**
  * Publish the root route declaration from the same source snapshot used for checking.
@@ -55,6 +104,7 @@ export async function writeProjectTypes(
   const failures: unknown[] = [];
   let closed = false;
   let renamed = false;
+  let renameFailed = false;
 
   try {
     await handle.writeFile(source);
@@ -74,6 +124,7 @@ export async function writeProjectTypes(
       await rename(temporary, filename);
       renamed = true;
     } catch (error) {
+      renameFailed = true;
       failures.push(error);
     }
   }
@@ -86,7 +137,23 @@ export async function writeProjectTypes(
     }
   }
 
-  if (failures.length === 1) throw failures[0];
+  if (failures.length === 1) {
+    const [failure] = failures;
+
+    // An equal publication can win the Windows rename while our staged file is closed.
+    if (
+      renameFailed &&
+      process.platform === "win32" &&
+      typeof failure === "object" &&
+      failure !== null &&
+      "code" in failure &&
+      failure.code === "EPERM" &&
+      (await matchesPublishedDeclaration(filename, source))
+    )
+      return filename;
+
+    throw failure;
+  }
 
   if (failures.length > 1)
     throw new AggregateError(failures, "Declaration write, close, or cleanup failed");

@@ -200,7 +200,9 @@ async function checkDevelopmentWorker(
     | "watch-exit"
     | "watch-reject"
     | "host"
-    | "finalization",
+    | "finalization"
+    | "close-stale-preparation"
+    | "close-host-failure",
 ) {
   const child = Bun.spawn(
     [
@@ -249,6 +251,14 @@ test("managed worker keeps the Host failure when the cancelled child retires", a
 
 test("managed worker propagates the original rejection of incomplete finalization data", async () => {
   await checkDevelopmentWorker("finalization");
+}, 90_000);
+
+test("development close joins a stale worker Host preparation without treating it as a failure", async () => {
+  await checkDevelopmentWorker("close-stale-preparation");
+}, 90_000);
+
+test("development close preserves an independent Host failure after worker cancellation", async () => {
+  await checkDevelopmentWorker("close-host-failure");
 }, 90_000);
 
 test("managed development rejects changed initializer and preload ownership", async () => {

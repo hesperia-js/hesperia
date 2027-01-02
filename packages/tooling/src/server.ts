@@ -5,6 +5,7 @@ import {
   realpathSync,
   statSync,
   watch,
+  writeSync,
   type FSWatcher,
 } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -633,6 +634,74 @@ async function sameDevelopmentBuildSourceCapture(
   return true;
 }
 
+// Only the owned Golden child runs this development entry against this fixture.
+interface GoldenStartupTrace {
+  count: number;
+  boundaries: number;
+  retirements: number;
+  startedAt: number;
+  admitted: boolean;
+  isClosing?: () => boolean;
+}
+
+function goldenStartupTrace(root: string): GoldenStartupTrace | undefined {
+  if (
+    !root.endsWith(`${sep}golden${sep}fixtures${sep}optional-styling`) ||
+    process.env.HESPERIA_GOLDEN_OWNER_PIPE !== "1"
+  )
+    return undefined;
+
+  const enabled =
+    process.env.HESPERIA_GOLDEN_STARTUP_TRACE === "1" ||
+    (process.env.HESPERIA_GOLDEN_STARTUP_TRACE === undefined &&
+      process.env.GITHUB_ACTIONS === "true" &&
+      Boolean(process.env.GOLDEN_PROJECT));
+
+  if (!enabled) return undefined;
+
+  const golden = dirname(dirname(root));
+
+  if (
+    process.argv[1] !== join(golden, "optional-styling-development.ts") ||
+    import.meta.dir !== join(dirname(golden), "packages", "tooling", "dist", "development")
+  )
+    return undefined;
+
+  return { count: 0, boundaries: 0, retirements: 0, startedAt: performance.now(), admitted: false };
+}
+
+function traceGoldenWorker(
+  startup: GoldenStartupTrace | undefined,
+  attempt: number,
+  phase: string,
+  detail?: Readonly<Record<string, unknown>>,
+  lane: "startup" | "boundary" | "retirement" = "startup",
+): void {
+  if (!startup || (startup.admitted && lane !== "retirement")) return;
+
+  if (lane === "startup" && startup.count - startup.boundaries - startup.retirements >= 4) return;
+  if (lane === "boundary" && startup.boundaries >= 2) return;
+  // Keep two retirement records available for listener close.
+  if (lane === "retirement" && startup.retirements >= (detail?.closing === true ? 4 : 2)) return;
+
+  try {
+    if (lane === "boundary") startup.boundaries++;
+    if (lane === "retirement") startup.retirements++;
+    const record = {
+      pid: process.pid,
+      sequence: ++startup.count,
+      elapsedMs: Math.round(performance.now() - startup.startedAt),
+      attempt,
+      phase,
+      ...detail,
+    };
+
+    writeSync(2, "[hesperia-golden-development-worker] " + JSON.stringify(record) + "\n");
+  } catch {
+    // An unavailable diagnostic sink must not alter worker ownership or cleanup.
+  }
+}
+
 async function prepareDevelopmentRevision(
   root: string,
   signal?: AbortSignal,
@@ -643,6 +712,7 @@ async function prepareDevelopmentRevision(
     signal?: AbortSignal,
   ) => Promise<DevelopmentBrowserPreparedOutput>,
   joinManagedBrowserPreparation?: (requestId: string) => Promise<unknown[]>,
+  startup?: GoldenStartupTrace,
 ): Promise<PreparedDevelopmentRevision> {
   const requestId = randomUUID();
 
@@ -883,6 +953,10 @@ async function prepareDevelopmentRevision(
   if (existsSync(join(root, "hesperia.config.ts"))) {
     const worker = await import("./project-worker-client.ts");
     let result: Awaited<ReturnType<typeof worker.runDevelopmentProjectWorker>>;
+    const attempt = startup ? (usedAssetAttemptIds?.size ?? 0) : 0;
+    let prepared: DevelopmentBrowserPreparedInput | undefined;
+
+    if (startup) traceGoldenWorker(startup, attempt, signal ? "watch" : "initial");
 
     try {
       result = await worker.runDevelopmentProjectWorker(
@@ -891,7 +965,44 @@ async function prepareDevelopmentRevision(
         continueWithSelection,
         signal,
         watchOwner.enroll,
-        prepareManagedBrowser ? (input) => prepareManagedBrowser(input, signal) : undefined,
+        prepareManagedBrowser
+          ? (input) => {
+              if (startup && !startup.admitted) {
+                prepared = input;
+                const owned = input.requestId === requestId && input.signal !== undefined;
+
+                traceGoldenWorker(startup, attempt, owned ? "browser-budget" : "unmatched");
+              }
+
+              return prepareManagedBrowser(input, signal);
+            }
+          : undefined,
+        undefined,
+        undefined,
+        startup
+          ? (event) => {
+              const { phase, ...observation } = event;
+              const closing = startup.isClosing?.() === true;
+
+              if (event.phase === "worker-stop" || event.phase === "worker-joined") {
+                if (
+                  closing ||
+                  event.phase === "worker-stop" ||
+                  event.stop !== null ||
+                  event.exitCode !== 0
+                )
+                  traceGoldenWorker(
+                    startup,
+                    attempt,
+                    phase,
+                    { ...observation, scheduler: signal ? "watch" : "initial", closing },
+                    "retirement",
+                  );
+              } else if (!signal) {
+                traceGoldenWorker(startup, attempt, phase, observation, "boundary");
+              }
+            }
+          : undefined,
       );
     } catch (error) {
       workerLease = worker.takeDevelopmentProjectWorkerLease(error);
@@ -991,11 +1102,24 @@ async function prepareDevelopmentRevision(
             "The unproved managed browser result lost its exact captured source inputs",
           );
 
-        const ordinaryBuild = await worker.buildInProjectProcess(
-          root,
-          true,
-          managedBrowserFinalization.budget.signal,
-        );
+        const budgetSignal = managedBrowserFinalization.budget.signal;
+
+        if (startup && !startup.admitted) {
+          const matched =
+            result.kind === "browser-worker-finalized" &&
+            result.requestId === requestId &&
+            prepared?.requestId === requestId &&
+            prepared === managedBrowserHostStages.get(result.build)?.input &&
+            prepared.signal === budgetSignal;
+
+          traceGoldenWorker(startup, attempt, matched ? "unproved-fallback" : "unmatched", {
+            reasons: matched ? managedBrowserReceipt.legacyResult.reasons.slice(0, 11) : undefined,
+          });
+        }
+
+        const ordinaryBuild = await worker.buildInProjectProcess(root, true, budgetSignal);
+
+        if (startup) traceGoldenWorker(startup, attempt, "fallback-returned");
 
         managedBrowserFinalization.budget.signal.throwIfAborted();
 
@@ -1821,7 +1945,8 @@ export async function devProject(
     string,
     Set<
       Promise<
-        { readonly kind: "fulfilled" } | { readonly kind: "rejected"; readonly cause: unknown }
+        | { readonly kind: "fulfilled" | "cancelled" }
+        | { readonly kind: "rejected"; readonly cause: unknown }
       >
     >
   >();
@@ -1985,10 +2110,21 @@ export async function devProject(
     input: DevelopmentBrowserPreparedInput,
     operationSignal?: AbortSignal,
   ): Promise<DevelopmentBrowserPreparedOutput> => {
+    const ownerCancellation = {};
+    const throwIfOwnerCancelled = (): void => {
+      if (
+        operationSignal?.aborted &&
+        input.signal?.aborted &&
+        Object.is(input.signal.reason, operationSignal.reason)
+      )
+        throw ownerCancellation;
+    };
     const task = (async (): Promise<DevelopmentBrowserPreparedOutput> => {
       const worker = await import("./project-worker-client.ts");
       const signal = input.signal ?? operationSignal;
+
       const assertCurrent = (): void => {
+        throwIfOwnerCancelled();
         signal?.throwIfAborted();
 
         if (worker.readDevelopmentWorkerBrowserPreparation(input.build) !== input)
@@ -2010,6 +2146,10 @@ export async function devProject(
         requestId: input.requestId,
         sourceProjectPolicy: workerUpdate?.capture.staticProjectPolicy,
         readCurrentPreparation: () => {
+          // Hosting calls again after awaiting asset validation. Keep owner cancellation
+          // distinct from a live preparation whose worker ownership was genuinely lost.
+          throwIfOwnerCancelled();
+
           const current = worker.readDevelopmentWorkerBrowserPreparation(input.build);
 
           return current === workerInput ? current.preparation : undefined;
@@ -2029,12 +2169,19 @@ export async function devProject(
     tasks.add(
       task.then(
         () => Object.freeze({ kind: "fulfilled" as const }),
-        (cause) => Object.freeze({ kind: "rejected" as const, cause }),
+        (cause) =>
+          cause === ownerCancellation
+            ? Object.freeze({ kind: "cancelled" as const })
+            : Object.freeze({ kind: "rejected" as const, cause }),
       ),
     );
     managedBrowserPreparationTasks.set(input.requestId, tasks);
 
-    return task;
+    return task.catch((cause: unknown) => {
+      if (cause === ownerCancellation) operationSignal?.throwIfAborted();
+
+      throw cause;
+    });
   };
 
   const finalizeLocalManagedBrowserRevision = async (
@@ -2149,6 +2296,7 @@ export async function devProject(
   let workerUpdateReader: WorkerUpdateReader | undefined;
   let preparedBrowserLease: DevelopmentSsrAttemptLease | undefined;
   const usedAssetAttemptIds = new Set<string>();
+  const startup = prepareRevision ? undefined : goldenStartupTrace(root);
   const prepare = async (signal?: AbortSignal): Promise<BrowserBuild> => {
     if (prepareRevision) {
       workerUpdateReader = undefined;
@@ -2165,6 +2313,7 @@ export async function devProject(
       usedAssetAttemptIds,
       prepareManagedBrowser,
       settleManagedBrowserPreparationTasks,
+      startup,
     );
 
     if (revision.kind !== "browser") {
@@ -2204,6 +2353,7 @@ export async function devProject(
         usedAssetAttemptIds,
         prepareManagedBrowser,
         settleManagedBrowserPreparationTasks,
+        startup,
       );
 
       if (initial.kind === "browser") {
@@ -2329,6 +2479,9 @@ export async function devProject(
     managedBrowserMainReceipts.get(build),
   );
   let closed = false;
+
+  if (startup) startup.isClosing = () => closed;
+
   let pending = false;
   let building: Promise<void> | undefined;
   let buildAbort: AbortController | undefined;
@@ -5111,6 +5264,8 @@ export async function devProject(
           cause: error,
         });
   }
+
+  if (startup) startup.admitted = true;
 
   return {
     url: runningServer.url,

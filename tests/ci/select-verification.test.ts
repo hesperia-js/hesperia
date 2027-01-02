@@ -175,27 +175,32 @@ test.each([
       default: "./dist/server.js",
     },
   },
-  { name: "a changed projector dependency", alteredProjector: true },
+  {
+    name: "a changed projector dependency",
+    alteredProjector: "scripts/assertion-specialization.ts",
+  },
+  { name: "changed build-profile bytes", alteredProjector: "scripts/build-profiles.ts" },
 ])("checks tracked profile ownership for $name", async (scenario) => {
   await withRepo(async (repo) => {
     const workspace = resolve(import.meta.dir, "../..");
-    const projector = "scripts/assertion-specialization.ts";
 
     for (const path of [
       "scripts/build-packages.ts",
       "scripts/build-profiles.ts",
-      projector,
+      "scripts/assertion-specialization.ts",
       "scripts/neutral-main-import.ts",
       "scripts/staged-private-types.ts",
       "packages/create-hesperia/scripts/build-creator.ts",
     ]) {
       const authored = await readFile(join(workspace, path), "utf8");
       const contents =
-        path === projector && scenario.alteredProjector
-          ? authored.replace('"__HESPERIA_DEV__"', '"__CHANGED_DEVELOPMENT_IDENTIFIER__"')
-          : authored;
+        path !== scenario.alteredProjector
+          ? authored
+          : path === "scripts/assertion-specialization.ts"
+            ? authored.replace('"__HESPERIA_DEV__"', '"__CHANGED_DEVELOPMENT_IDENTIFIER__"')
+            : `${authored}\n// changed build-profile bytes\n`;
 
-      if (path === projector && scenario.alteredProjector) expect(contents).not.toBe(authored);
+      if (path === scenario.alteredProjector) expect(contents).not.toBe(authored);
 
       await put(repo, path, contents);
     }

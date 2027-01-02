@@ -50,6 +50,7 @@ const state = {
 };
 
 const failureSummaries = new WeakMap();
+const joinObservations = new WeakMap();
 
 function annotateFailure(error, summary) {
   failureSummaries.set(error, summary);
@@ -324,6 +325,69 @@ function fallbackSummary(fallback) {
   return fallback.error === undefined ? "group:sent" : "group:failed";
 }
 
+export function streamJoinObservation(stream) {
+  try {
+    if (!stream) return "unavailable";
+
+    const ended = stream.readableEnded;
+    const closed = stream.closed;
+
+    if (typeof ended !== "boolean" || typeof closed !== "boolean") return "unavailable";
+    if (ended) return closed ? "ended-closed" : "ended";
+
+    return closed ? "closed" : "pending";
+  } catch {
+    return "unavailable";
+  }
+}
+
+function captureMissedJoin(child) {
+  try {
+    const trace = process.env.HESPERIA_GOLDEN_STARTUP_TRACE;
+
+    if (
+      trace !== "1" &&
+      !(trace === undefined && process.env.GITHUB_ACTIONS === "true" && process.env.GOLDEN_PROJECT)
+    )
+      return undefined;
+
+    return {
+      exit: state.childExit ? "observed" : "unobserved",
+      close: state.closeResult ? "observed" : "unobserved",
+      stdout: streamJoinObservation(child.stdout),
+      stderr: streamJoinObservation(child.stderr),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+export function withJoinObservation(message, observation, limit) {
+  try {
+    if (!observation) return message;
+
+    const states = ["unavailable", "ended", "ended-closed", "closed", "pending"];
+    const stdout = "UEBCP"[states.indexOf(observation.stdout)];
+    const stderr = "UEBCP"[states.indexOf(observation.stderr)];
+
+    if (!stdout || !stderr || message.length + 3 >= limit) return message;
+
+    return message + "~" + stdout + stderr;
+  } catch {
+    return message;
+  }
+}
+
+function rememberJoinObservation(error, observation) {
+  if (!observation) return;
+
+  try {
+    joinObservations.set(error, observation);
+  } catch {
+    // Observation must never replace the original shutdown failure.
+  }
+}
+
 function forceOriginalChildTree() {
   const child = state.child;
 
@@ -393,6 +457,7 @@ async function performShutdown() {
   }
 
   const snapshot = shutdownSnapshot(child);
+  const observation = captureMissedJoin(child);
   const fallback = forceOriginalChildTree();
   const receipt = `${snapshot} via=${fallbackSummary(fallback)}`;
 
@@ -408,15 +473,25 @@ async function performShutdown() {
       ? "Golden startup cleanup required force"
       : `Golden server exited after forced process-tree cleanup: code=${closeResult.code}, signal=${closeResult.signal}`;
 
-    throw annotateFailure(
-      new AggregateError([timeout, fallback], `${message} [cleanup=${summary}]`),
+    const failure = annotateFailure(
+      new AggregateError(
+        [timeout, fallback],
+        withJoinObservation(
+          `${message} [cleanup=${summary}]`,
+          state.startupFailure ? undefined : observation,
+          200,
+        ),
+      ),
       summary,
     );
+
+    rememberJoinObservation(failure, observation);
+    throw failure;
   }
 
   const summary = `unjoined force=${force} ${receipt}`;
 
-  throw annotateFailure(
+  const failure = annotateFailure(
     new AggregateError(
       [
         timeout,
@@ -425,10 +500,17 @@ async function performShutdown() {
           "The original Golden process and its stdio streams did not close after forced cleanup",
         ),
       ],
-      `Golden shutdown failed to retire the original process [cleanup=${summary}]`,
+      withJoinObservation(
+        `Golden shutdown failed to retire the original process [cleanup=${summary}]`,
+        state.startupFailure ? undefined : observation,
+        200,
+      ),
     ),
     summary,
   );
+
+  rememberJoinObservation(failure, observation);
+  throw failure;
 }
 
 function stopOriginalChild() {
@@ -572,10 +654,16 @@ export function failGoldenSetup(cause) {
       const setup = failureSummaries.get(cause) ?? "unknown";
       const cleanup = failureSummaries.get(cleanupError) ?? "unknown";
 
-      throw new AggregateError(
+      const failure = new AggregateError(
         [cause, cleanupError],
-        `Golden global setup failed and its server did not retire cleanly [setup=${setup}; cleanup=${cleanup}]`,
+        withJoinObservation(
+          `Golden global setup failed and its server did not retire cleanly [setup=${setup}; cleanup=${cleanup}]`,
+          joinObservations.get(cleanupError),
+          256,
+        ),
       );
+
+      throw failure;
     },
   );
 }

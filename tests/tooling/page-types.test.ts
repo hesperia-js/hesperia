@@ -71,28 +71,83 @@ test("a declaration temporary collision preserves the existing file", async () =
 
   await writeFile(temporary, foreign);
 
-  const script = [
-    'import assert from "node:assert/strict";',
-    'import crypto from "node:crypto";',
-    'import { syncBuiltinESMExports } from "node:module";',
-    'import { pathToFileURL } from "node:url";',
-    "const [modulePath, root, uuid] = process.argv.slice(1);",
-    "crypto.randomUUID = () => uuid;",
-    "syncBuiltinESMExports();",
-    'const builtin = await import("node:crypto");',
-    "assert.equal(builtin.randomUUID(), uuid);",
-    "const { writeProjectTypes } = await import(pathToFileURL(modulePath).href);",
-    'await assert.rejects(writeProjectTypes(root, new Map()), { code: "EEXIST" });',
-  ].join("\n");
+  const script = String.raw`
+const [uuid, path] = args;
+const writeProjectTypes = await loadEmittedWriter(
+  'import { randomUUID } from "node:crypto";',
+  'const { randomUUID } = globalThis[Symbol.for("hesperia.emitted-declaration-writer-probe")];',
+  { randomUUID: () => uuid },
+);
+await assert.rejects(writeProjectTypes(root, new Map()), { code: "EEXIST", path });
+`;
+
+  await runEmittedWriterProbe(root, script, [uuid, temporary], "Declaration collision");
+
+  expect(await readFile(temporary, "utf8")).toBe(foreign);
+  expect(await readdir(root)).not.toContain("hesperia.d.ts");
+}, 30_000);
+
+const emittedWriterPrelude = String.raw`
+import assert from "node:assert/strict";
+import { readFile, writeFile } from "node:fs/promises";
+import { dirname, isAbsolute, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const [modulePath, root, ...args] = process.argv.slice(2);
+
+function replaceOnce(source, original, replacement) {
+  assert.equal(source.split(original).length, 2, "An emitted writer import changed");
+  return source.replace(original, replacement);
+}
+
+async function loadEmittedWriter(originalImport, probeImport, hooks) {
+  const emitted = resolve(modulePath);
+  const original = await readFile(emitted, "utf8");
+  let source = replaceOnce(original, originalImport, probeImport);
+
+  // Resolve the real dependencies from the original module's directory, before relocation.
+  for (const specifier of ["@hesperia/compiler/tooling", "./public-values.js", "./utils.js"]) {
+    const dependency = Bun.resolveSync(specifier, dirname(emitted));
+    assert.ok(isAbsolute(dependency), "An emitted dependency resolved outside the file loader");
+    source = replaceOnce(
+      source,
+      "from " + JSON.stringify(specifier) + ";",
+      "from " + JSON.stringify(pathToFileURL(dependency).href) + ";",
+    );
+  }
+
+  const copy = resolve(root, "writer-under-test.mjs");
+  await writeFile(copy, source, { flag: "wx" });
+  const key = Symbol.for("hesperia.emitted-declaration-writer-probe");
+  globalThis[key] = hooks;
+  try {
+    const { writeProjectTypes } = await import(pathToFileURL(copy).href);
+    return writeProjectTypes;
+  } finally {
+    delete globalThis[key];
+  }
+}
+`;
+
+async function runEmittedWriterProbe(
+  root: string,
+  script: string,
+  args: readonly string[],
+  label: string,
+): Promise<void> {
+  const entry = join(root, "writer-probe.mjs");
+
+  await writeFile(entry, emittedWriterPrelude + script, { flag: "wx" });
+
   const child = Bun.spawn(
     [
-      "node",
-      "--input-type=module",
-      "--eval",
-      script,
+      process.execPath,
+      "--no-env-file",
+      "--no-install",
+      entry,
       resolve("packages/tooling/dist/page-types.js"),
       root,
-      uuid,
+      ...args,
     ],
     { stdout: "pipe", stderr: "pipe" },
   );
@@ -117,10 +172,7 @@ test("a declaration temporary collision preserves the existing file", async () =
     await Promise.race([
       joined,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error("Declaration collision child timed out")),
-          20_000,
-        );
+        timer = setTimeout(() => reject(new Error(label + " child timed out")), 20_000);
       }),
     ]);
   } catch (error) {
@@ -145,8 +197,7 @@ test("a declaration temporary collision preserves the existing file", async () =
 
   if (failures.length === 1) throw failures[0];
 
-  if (failures.length > 1)
-    throw new AggregateError(failures, "Declaration collision child cleanup failed");
+  if (failures.length > 1) throw new AggregateError(failures, label + " child cleanup failed");
 
   const [exitResult, stdoutResult, stderrResult] = results;
 
@@ -155,19 +206,131 @@ test("a declaration temporary collision preserves the existing file", async () =
     stdoutResult.status !== "fulfilled" ||
     stderrResult.status !== "fulfilled"
   )
-    throw new Error("Declaration collision child did not settle successfully");
+    throw new Error(label + " child did not settle successfully");
 
   if (exitResult.value !== 0)
     throw new Error(
-      "Declaration collision child failed: " +
-        exitResult.value +
-        "\n" +
-        stdoutResult.value +
-        stderrResult.value,
+      label + " child failed: " + exitResult.value + "\n" + stdoutResult.value + stderrResult.value,
     );
+}
 
-  expect(await readFile(temporary, "utf8")).toBe(foreign);
-  expect(await readdir(root)).not.toContain("hesperia.d.ts");
+test("the emitted writer only converges on an equal Windows publication", async () => {
+  const root = await project();
+  const script = String.raw`
+import fs from "node:fs/promises";
+import { join } from "node:path";
+
+const { open, rename, unlink } = fs;
+const windows = process.platform === "win32";
+const config = { public: { releaseChannel: "preview" } };
+let target;
+let mode = "ordinary";
+let temporary;
+let expected;
+let winner;
+let refused;
+const cleanupFailure = Object.assign(new Error("injected cleanup refusal"), { code: "EACCES" });
+
+const probeRename = async (staged, destination) => {
+  assert.equal(destination, target);
+  assert.equal(temporary, undefined, "a declaration rename was retried");
+  temporary = staged;
+  const body = await fs.readFile(staged);
+  if (mode === "ordinary") {
+    expected = body;
+    return rename(staged, destination);
+  }
+  assert.deepEqual(body, expected);
+  if (mode !== "absent") {
+    let published = expected;
+    if (mode === "different-public") {
+      const different = expected.toString("utf8").replace("export const releaseChannel:", "export const privateChannel:");
+      published = Buffer.from(different);
+      assert.equal(published.byteLength, expected.byteLength);
+      assert.notDeepEqual(published, expected);
+    }
+    if (mode === "authored") published = Buffer.from("export interface Authored {}\n");
+
+    const peer = join(root, mode, "peer");
+    await fs.writeFile(peer, published, { flag: "wx" });
+    if (mode === "hardlink") await fs.link(peer, destination);
+    else if (mode === "symlink") await fs.symlink(peer, destination, "file");
+    else await rename(peer, destination);
+    winner = await fs.stat(destination, { bigint: true });
+  }
+  throw refused;
+};
+const probeOpen = async (path, ...options) => {
+  if (mode === "unreadable" && path === target)
+    throw Object.assign(new Error("injected destination read refusal"), { code: "EACCES" });
+  return open(path, ...options);
+};
+const probeUnlink = async (path) => {
+  if (mode === "cleanup-failed" && path === temporary) throw cleanupFailure;
+  return unlink(path);
+};
+const writeProjectTypes = await loadEmittedWriter(
+  'import { lstat, open, readFile, rename, unlink } from "node:fs/promises";',
+  'import { lstat, readFile } from "node:fs/promises";\n' +
+    'const { open, rename, unlink } = globalThis[Symbol.for("hesperia.emitted-declaration-writer-probe")];',
+  { open: probeOpen, rename: probeRename, unlink: probeUnlink },
+);
+const modes = [
+  "ordinary", "equal", "different-public", "authored", "unrelated-error",
+  "absent", "unreadable", "hardlink", "cleanup-failed",
+];
+if (!windows) modes.push("symlink");
+
+for (mode of modes) {
+  const directory = join(root, mode);
+  await fs.mkdir(directory);
+  target = join(directory, "hesperia.d.ts");
+  temporary = undefined;
+  winner = undefined;
+  refused = Object.assign(new Error("injected rename refusal"), {
+    code: mode === "unrelated-error" ? "EIO" : "EPERM",
+  });
+  const pending = writeProjectTypes(directory, new Map(), config);
+  if (mode === "ordinary" || (mode === "equal" && windows)) {
+    assert.equal(await pending, target);
+    assert.match(expected.toString("utf8"), /export const releaseChannel:/u);
+  } else if (mode === "cleanup-failed") {
+    await assert.rejects(pending, (error) => {
+      assert.ok(error instanceof AggregateError);
+      assert.deepEqual(error.errors, [refused, cleanupFailure]);
+      return true;
+    });
+  } else {
+    await assert.rejects(pending, (error) => error === refused);
+  }
+
+  assert.ok(temporary, "the intended rename was never attempted");
+  if (mode === "cleanup-failed") {
+    assert.deepEqual(await fs.readFile(temporary), expected);
+  } else {
+    await assert.rejects(fs.lstat(temporary), { code: "ENOENT" });
+  }
+  if (mode === "absent") {
+    await assert.rejects(fs.lstat(target), { code: "ENOENT" });
+    continue;
+  }
+  if (winner) {
+    const after = await fs.stat(target, { bigint: true });
+    assert.deepEqual([after.dev, after.ino, after.mtimeNs], [winner.dev, winner.ino, winner.mtimeNs]);
+  }
+  const published = await fs.readFile(target);
+  if (mode === "different-public") {
+    assert.match(published.toString("utf8"), /export const privateChannel:/u);
+    assert.notDeepEqual(published, expected);
+  } else if (mode === "authored") {
+    assert.equal(published.toString("utf8"), "export interface Authored {}\n");
+  } else {
+    assert.deepEqual(published, expected);
+  }
+}
+`;
+
+  await runEmittedWriterProbe(root, script, [], "Declaration rename");
 }, 30_000);
 
 test("generated declarations never replace an authored root declaration", async () => {

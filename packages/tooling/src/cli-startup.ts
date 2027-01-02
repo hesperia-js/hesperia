@@ -929,9 +929,25 @@ export interface DevelopmentProjectWorkerIpcV1 {
   frameStateAfter(completed: number): "pending" | "received" | "closed" | "failed";
 }
 
+interface ProjectWorkerProcess {
+  readonly pid: number;
+  readonly stdin: {
+    write(chunk: string): number | Promise<number>;
+    flush(): number | Promise<number>;
+    end(): number | Promise<number>;
+  };
+  readonly stdout: ReadableStream<Uint8Array<ArrayBuffer>>;
+  readonly stderr: ReadableStream<Uint8Array<ArrayBuffer>>;
+  readonly exited: Promise<number>;
+  readonly exitCode: number | null;
+  readonly signalCode: string | null;
+  readonly killed: boolean;
+  kill(): void;
+}
+
 /** @internal Original subprocess identity and its sole inbound/outbound IPC owner. */
 export interface DevelopmentProjectWorkerLaunchV1 {
-  readonly child: ReturnType<typeof spawnFixedProjectWorker>;
+  readonly child: ProjectWorkerProcess;
   readonly ipc: DevelopmentProjectWorkerIpcV1;
 }
 
@@ -948,10 +964,7 @@ export interface ProjectWorkerLauncher {
    *   abort handling and retirement.
    * @throws If admission fails or the signal is aborted before the subprocess is created.
    */
-  spawn(
-    projectRoot: string,
-    signal?: AbortSignal,
-  ): Promise<ReturnType<typeof spawnFixedProjectWorker>>;
+  spawn(projectRoot: string, signal?: AbortSignal): Promise<ProjectWorkerProcess>;
 
   /**
    * Start the same selected Bun worker with its private IPC path enabled.
@@ -960,12 +973,14 @@ export interface ProjectWorkerLauncher {
    * @param projectRoot - Project directory used as the worker cwd and automatic-config location.
    * @param signal - Optional cancellation signal checked before launch; this method installs no
    *   listener.
+   * @param observeIpcStop - Optional observation immediately before the queue-failure stop request.
    * @returns The actual Bun subprocess and its private IPC dispatcher.
    * @throws If admission fails or the signal is aborted before the subprocess is created.
    */
   spawnDevelopment(
     projectRoot: string,
     signal?: AbortSignal,
+    observeIpcStop?: (pid: number) => void,
   ): Promise<DevelopmentProjectWorkerLaunchV1>;
 }
 
@@ -1041,7 +1056,11 @@ export async function createProjectWorkerLauncher(
         snapshot.environment,
       );
     },
-    async spawnDevelopment(projectRoot: string, signal?: AbortSignal) {
+    async spawnDevelopment(
+      projectRoot: string,
+      signal?: AbortSignal,
+      observeIpcStop?: (pid: number) => void,
+    ) {
       signal?.throwIfAborted();
 
       const workerCwd = resolve(snapshot.cwd, projectRoot);
@@ -1089,6 +1108,15 @@ export async function createProjectWorkerLauncher(
           error === undefined
             ? new Error("Development worker IPC failed without an error cause")
             : error;
+
+        if (observeIpcStop && child) {
+          try {
+            observeIpcStop(child.pid);
+          } catch {
+            // The observer cannot replace the transport failure or the original stop.
+          }
+        }
+
         let failure = originalFailure;
 
         try {

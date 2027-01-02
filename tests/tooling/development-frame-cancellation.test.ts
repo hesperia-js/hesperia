@@ -13,8 +13,10 @@ test.each([
   ["chunk-complete", "a complete body chunk transfer serves the development document"],
   ["chunk-cancel", "owner cancellation after the body header preserves the exact reason"],
   ["chunk-disconnect", "peer disconnect during a body chunk remains visible after owner abort"],
-  ["chunk-wrong", "a body chunk with the wrong request identity is rejected"],
+  ["chunk-wrong", "a body chunk with a valid foreign request identity is rejected"],
+  ["chunk-invalid-request", "a body chunk with a malformed request identity is rejected"],
   ["chunk-null", "a null body chunk is rejected by the frame decoder"],
+  ["chunk-row", "a body chunk with the wrong body ID is rejected by the frame decoder"],
   [
     "browser-preparation-cancel",
     "owner cancellation retires the exact worker during browser preparation",
@@ -25,6 +27,14 @@ test.each([
   ],
   ["cancel", "owner cancellation between the frame and body preserves the exact reason"],
   ["watch-cancel", "owner cancellation after an acknowledged watch preserves the exact reason"],
+  [
+    "watch-frame-cancel",
+    "owner cancellation before the frame after an acknowledged watch preserves the exact reason",
+  ],
+  [
+    "watch-frame-disconnect",
+    "a preclosed channel after an acknowledged watch preserves the missing-frame failure",
+  ],
   ["malformed", "a wrong body after an acknowledged watch survives owner cancellation"],
   ["exit", "an unowned worker exit before the first body remains a failure"],
   ["disconnect", "a disconnected worker fails even when the owner subsequently aborts"],

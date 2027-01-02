@@ -379,6 +379,112 @@ test("a changed reviewed reader invalidates its clean fixture-only input contrac
   }
 });
 
+test("the Golden fixture readers accept their reviewed domain and refuse stale inputs", async () => {
+  const repo = await mkdtemp(join(tmpdir(), "hesperia-golden-optional-styling-reader-"));
+  const reader = "golden/server.ts";
+  const writer = "packages/tooling/src/page-types.ts";
+  const fixture = "golden/fixtures/optional-styling/src/extra-utility.ts";
+  const outside = "golden/fixtures/unreviewed/extra-utility.ts";
+  const catalogPath = "golden/catalog.json";
+  const graphPath = "golden/dependency-graph.json";
+
+  try {
+    fixtureGit(repo, "init", "--quiet");
+    const sources = new Map([
+      [reader, await Bun.file(new URL("../../golden/server.ts", import.meta.url)).text()],
+      [
+        writer,
+        await Bun.file(new URL("../../packages/tooling/src/page-types.ts", import.meta.url)).text(),
+      ],
+    ]);
+
+    for (const [path, source] of sources) await fixtureFile(repo, path, source);
+
+    // Model the real catalog-owned project module's static edge to the emitted declaration writer.
+    await fixtureFile(
+      repo,
+      "packages/tooling/src/project.ts",
+      'export { writeProjectTypes } from "./page-types.ts";\n',
+    );
+    await fixtureFile(
+      repo,
+      catalogPath,
+      await Bun.file(new URL("../../golden/catalog.json", import.meta.url)).text(),
+    );
+    await fixtureFile(repo, graphPath, JSON.stringify({ version: 1, nodes: [], dependencies: [] }));
+
+    const initial = fixtureCommit(repo);
+    const select = (base: string, head: string) =>
+      selectGoldenCases({ repoPath: repo, base, head, catalogPath, graphPath });
+    const staleReason = (side: "base" | "head", path: string) =>
+      `golden input reader contract is stale in ${side}: ${path}`;
+
+    await fixtureFile(repo, fixture, 'export const utility = "px-7";\n');
+
+    const validHead = fixtureCommit(repo);
+    const valid = select(initial, validHead);
+    const mapped =
+      `changed input ${fixture} belongs to reviewed fixture domain optional-styling ` +
+      "and its complete suite tests/optional-styling.spec.ts";
+
+    // The real reader can still have other graph fallback reasons in this small repository.
+    for (const path of sources.keys()) {
+      expect(valid.fallbackReasons).not.toContain(staleReason("base", path));
+      expect(valid.fallbackReasons).not.toContain(staleReason("head", path));
+    }
+
+    const mappedCases = valid.selectedCases
+      .filter((item) => item.reasons.includes(mapped))
+      .map((item) => item.id);
+
+    expect(mappedCases).toStrictEqual([
+      "optional-styling-development-output",
+      "optional-styling-production-output",
+    ]);
+
+    for (const [path, source] of sources)
+      await fixtureFile(repo, path, source + "\n// An unreviewed reader revision.\n");
+
+    const stale = fixtureCommit(repo);
+    const changed = select(validHead, stale);
+
+    expect(changed.fullSuite).toBe(true);
+
+    for (const [path, source] of sources) {
+      expect(changed.fallbackReasons).toContain(staleReason("head", path));
+      expect(changed.fallbackReasons).not.toContain(staleReason("base", path));
+      await fixtureFile(repo, path, source);
+    }
+
+    const restored = fixtureCommit(repo);
+    const repaired = select(stale, restored);
+
+    expect(repaired.fullSuite).toBe(true);
+
+    for (const path of sources.keys()) {
+      expect(repaired.fallbackReasons).toContain(staleReason("base", path));
+      expect(repaired.fallbackReasons).not.toContain(staleReason("head", path));
+    }
+
+    await fixtureFile(repo, outside, 'export const utility = "px-7";\n');
+
+    const unowned = select(restored, fixtureCommit(repo));
+
+    expect(unowned.fullSuite).toBe(true);
+
+    for (const path of sources.keys()) {
+      expect(unowned.fallbackReasons).not.toContain(staleReason("base", path));
+      expect(unowned.fallbackReasons).not.toContain(staleReason("head", path));
+    }
+
+    expect(unowned.fallbackReasons).toContain(
+      `opaque golden readers require full verification outside reviewed fixture input domains: ${outside}`,
+    );
+  } finally {
+    await rm(repo, { recursive: true, force: true });
+  }
+});
+
 test.each([
   {
     name: "dynamic import",
