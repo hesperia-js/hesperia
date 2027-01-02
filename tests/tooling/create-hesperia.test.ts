@@ -472,10 +472,13 @@ function hasPublicCreatorRetirement(stdout: string): boolean {
   }
 }
 
-function creatorLocalInstallerPreloadSource(): string {
+function creatorLocalInstallerPreloadSource(observeConptyInterrupt = false): string {
   return [
     'import { readFileSync, writeFileSync } from "node:fs";',
-    'import { join } from "node:path";',
+    observeConptyInterrupt
+      ? 'import { dirname, isAbsolute, join, resolve } from "node:path";'
+      : 'import { join } from "node:path";',
+    ...(observeConptyInterrupt ? creatorConptyInterruptPreload() : []),
     "const originalSpawn = Bun.spawn;",
     "Bun.spawn = (command, options = {}) => {",
     '  if (Array.isArray(command) && command[0] === process.execPath && command[1] === "install") {',
@@ -495,10 +498,89 @@ function creatorLocalInstallerPreloadSource(): string {
     '    manifest.scripts = { ...manifest.scripts, postinstall: installExecutable + " postinstall.mjs" };',
     '    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\\n");',
     '    writeFileSync(join(options.cwd, "postinstall.mjs"), postinstallSource);',
+    ...(observeConptyInterrupt
+      ? [
+          "    const child = originalSpawn(command, options);",
+          "    if (observeInterrupt && command.length === 2 && options.cwd === destination) {",
+          "      installerPid = child.pid;",
+          "      installerSpawns += 1;",
+          "      callbackExit.installerSpawns = installerSpawns;",
+          "      callbackExit.installerPid = installerPid;",
+          "      if (installerSpawns > 1) invalidateInterrupt();",
+          "      else {",
+          '        try { writeFileSync(ready + ".cli-interrupt-armed", JSON.stringify({',
+          "          nonce, pid: process.pid, parentPid: process.ppid, installerPid,",
+          '        }), { flag: "wx" }); } catch {}',
+          "      }",
+          "    }",
+          "    return child;",
+        ]
+      : []),
     "  }",
     "  return originalSpawn(command, options);",
     "};",
   ].join("\n");
+}
+
+function creatorConptyInterruptPreload(): string[] {
+  return [
+    "const nonce = process.env.HESPERIA_CREATOR_TEST_CONPTY_NONCE;",
+    "const ready = process.env.HESPERIA_CREATOR_TEST_READY_PATH;",
+    "const [,, destination, hostFlag, host, jsonFlag] = process.argv;",
+    'const observeInterrupt = process.platform === "win32" &&',
+    '  typeof nonce === "string" && /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(nonce) &&',
+    '  typeof destination === "string" && isAbsolute(destination) &&',
+    '  ready === join(dirname(destination), "postinstall-ready") &&',
+    "  process.argv.length === 6 &&",
+    '  hostFlag === "--host" && host === "elysia" && jsonFlag === "--json" &&',
+    '  resolve(process.argv[1] || "") === ' + JSON.stringify(creator) + ";",
+    "let installerPid;",
+    "let installerSpawns = 0;",
+    "let matchedAborts = 0;",
+    'const callbackExit = { nonce, installerSpawns: 0, installerPid: 0, write: "unobserved" };',
+    "function invalidateInterrupt() {",
+    '  try { writeFileSync(ready + ".cli-interrupt-invalid", "", { flag: "wx" }); } catch {}',
+    "}",
+    "if (observeInterrupt) {",
+    "  try {",
+    '    Object.defineProperty(globalThis, Symbol.for("hesperia.creator.callback-exit"), {',
+    "      value: callbackExit,",
+    "    });",
+    "  } catch {}",
+    "  const originalAbort = AbortController.prototype.abort;",
+    "  AbortController.prototype.abort = function (...args) {",
+    "    const result = Reflect.apply(originalAbort, this, args);",
+    "    try {",
+    "      const reason = args[0];",
+    '      if (installerSpawns === 1 && reason instanceof Error && reason.name === "SIGINT" &&',
+    '          reason.message === "Creation cancelled." && this.signal.reason === reason) {',
+    "        matchedAborts += 1;",
+    "        if (matchedAborts > 1) {",
+    '          callbackExit.write = "unknown";',
+    "          invalidateInterrupt();",
+    "        } else {",
+    "          const payload = JSON.stringify({",
+    '            nonce, pid: process.pid, parentPid: process.ppid, installerPid, signal: "SIGINT",',
+    "          });",
+    '          callbackExit.write = "write-threw";',
+    '          writeFileSync(ready + ".cli-interrupt", payload, { flag: "wx" });',
+    '          callbackExit.write = "write-succeeded";',
+    "        }",
+    "      } else {",
+    "        try {",
+    '          if (installerSpawns === 1 && callbackExit.write === "unobserved" &&',
+    '              reason instanceof Error && reason.name === "SIGINT" &&',
+    '              reason.message === "Creation cancelled.") callbackExit.write = "predicate-refused";',
+    "        } catch {}",
+    "      }",
+    "    } catch {",
+    "      // The actual abort has already run. Refuse incomplete or duplicate evidence.",
+    "      invalidateInterrupt();",
+    "    }",
+    "    return result;",
+    "  };",
+    "}",
+  ];
 }
 
 function creatorReadySignalPreloadSource(): string {
@@ -872,16 +954,50 @@ test("cancels an explicit Elysia JSON install after the local postinstall starts
       const preload = join(root, "creator-json-cancel-preload.mjs");
       const useWindowsConpty = process.platform === "win32";
       const postinstallSource = [
-        'import { writeFileSync, writeSync } from "node:fs";',
+        useWindowsConpty
+          ? 'import { readFileSync, writeFileSync, writeSync } from "node:fs";'
+          : 'import { writeFileSync, writeSync } from "node:fs";',
         'writeSync(1, "HESPERIA_JSON_CANCEL_STDOUT\\n");',
         'writeSync(2, "HESPERIA_JSON_CANCEL_STDERR\\n");',
         'writeFileSync(process.env.HESPERIA_CREATOR_TEST_READY_PATH, "ready");',
-        "setTimeout(() => process.exit(9), 8_000);",
+        "setTimeout(() => {",
+        ...(useWindowsConpty
+          ? [
+              "  const ready = process.env.HESPERIA_CREATOR_TEST_READY_PATH;",
+              '  let fallback = "fired";',
+              "  try {",
+              '    if (readFileSync(ready + ".etx", "utf8") === "one") fallback = "saw-etx";',
+              "  } catch {",
+              "    // The timer fired, but the order is unknown.",
+              "  }",
+              "  try {",
+              '    writeFileSync(ready + ".fallback", fallback, { flag: "wx" });',
+              "  } catch {",
+              "    // Keep the original exit even if the observation cannot be recorded.",
+              "  }",
+              '  if (fallback === "saw-etx" && process.env.HESPERIA_CREATOR_TEST_CONPTY_NONCE) {',
+              "    try {",
+              '      const marker = readFileSync(ready + ".cli-interrupt", "utf8");',
+              "      if (marker.length <= 512) {",
+              "        const sample = JSON.parse(marker);",
+              '        if (sample?.signal === "SIGINT" &&',
+              "            sample.nonce === process.env.HESPERIA_CREATOR_TEST_CONPTY_NONCE) {",
+              '          writeFileSync(ready + ".fallback-interrupt", marker, { flag: "wx" });',
+              "        }",
+              "      }",
+              "    } catch {",
+              "      // A read or write failure supplies no ordering evidence.",
+              "    }",
+              "  }",
+            ]
+          : []),
+        "  process.exit(9);",
+        "}, 8_000);",
       ].join("\n");
 
       await writeFile(
         preload,
-        creatorLocalInstallerPreloadSource() +
+        creatorLocalInstallerPreloadSource(useWindowsConpty) +
           (useWindowsConpty ? "" : "\n" + creatorReadySignalPreloadSource()),
       );
 

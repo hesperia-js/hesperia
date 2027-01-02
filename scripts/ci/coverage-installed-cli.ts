@@ -36,6 +36,14 @@ interface ConfiguredPluginBuildAdapterInput {
   readonly args: readonly string[];
 }
 
+export type CreatorCliSettlement =
+  | "natural-130"
+  | "natural-1"
+  | "natural-other"
+  | "signal-int"
+  | "signal-other"
+  | "rejected";
+
 interface CreatorCliAdapterInput {
   readonly cwd: string;
   readonly execPath: string;
@@ -43,6 +51,9 @@ interface CreatorCliAdapterInput {
   readonly args: readonly string[];
   readonly preload?: string;
   readonly env: Record<string, string | undefined>;
+  readonly stdin?: "inherit";
+  readonly wrapperNonce?: string;
+  readonly onCreatorCliSettled?: (settlement: CreatorCliSettlement) => void;
 }
 
 interface CreatorCaptureProfileSource {
@@ -98,7 +109,25 @@ const creatorCaptureErrorStages = [
 
 type CreatorCaptureErrorStage = (typeof creatorCaptureErrorStages)[number];
 
+const creatorSourceSetReasons = ["unexpected", "missing", "duplicate", "identity"] as const;
+
+type CreatorSourceSetReason = (typeof creatorSourceSetReasons)[number];
+
+type CreatorCallbackExitVerdict =
+  | "hook-unobserved"
+  | "predicate-refused"
+  | "write-succeeded"
+  | "write-threw"
+  | "unknown";
+
+interface CreatorCallbackExit {
+  readonly nonce: string;
+  readonly installerPid: number;
+  readonly verdict: CreatorCallbackExitVerdict;
+}
+
 interface CreatorChildReceipt {
+  readonly callbackExit?: CreatorCallbackExit;
   readonly format: "hesperia-creator-cli-capture";
   readonly version: 1;
   readonly runId: string;
@@ -115,6 +144,8 @@ interface CreatorChildReceipt {
   readonly naturalExitCode: number;
   readonly capturedSources: readonly string[];
   readonly captureErrors: readonly string[];
+  readonly sourceSetReason?: CreatorSourceSetReason;
+  readonly sourceSetIndex?: number;
   readonly hitArtifactPath?: string;
   readonly hitArtifactSha256?: string;
 }
@@ -271,11 +302,13 @@ const creatorCliSources = [
 
 export const creatorCliCaptureCounts = {
   preflight: 12,
-  // Windows runs the cancellation control under the existing independent ConPTY wrapper.
-  admitted: process.platform === "win32" ? 6 : 7,
+  admitted: 7,
 } as const;
+// ConPTY imports the adapter in its own process for just the cancellation command.
 const creatorParentInvocationLimit =
-  creatorCliCaptureCounts.preflight + creatorCliCaptureCounts.admitted;
+  creatorCliCaptureCounts.preflight +
+  creatorCliCaptureCounts.admitted -
+  Number(process.platform === "win32");
 let creatorParentInvocationCount = 0;
 const configuredPluginBuildChildMarker = "HESPERIA_COVERAGE_CONFIGURED_PLUGIN_BUILD_CHILD";
 const configuredPluginBuildChildConfig = "HESPERIA_COVERAGE_CONFIGURED_PLUGIN_BUILD_CONFIG";
@@ -1129,7 +1162,7 @@ function validateCreatorChildReceipt(
   profile: CreatorCaptureProfile,
   childPid: number,
   status: number,
-): asserts value is CreatorChildReceipt {
+): asserts value is CreatorChildReceipt & { readonly hitArtifactPath: string } {
   function invalid(field: string, detail = ""): never {
     throw new Error(
       "Creator CLI child capture receipt is missing, malformed, or stale (" + field + ")" + detail,
@@ -1173,7 +1206,24 @@ function validateCreatorChildReceipt(
         ? " [stage=" + stage + "]"
         : "";
 
-    invalid("captureErrors", detail);
+    const reason = value.sourceSetReason;
+    const index = value.sourceSetIndex;
+    const invocation = /^creator-cli-([1-9]|1[0-9])-[a-f0-9-]{36}$/u.exec(
+      configuration.invocationId,
+    )?.[1];
+    const sourceSetDetail =
+      stage === "source-set" &&
+      invocation !== undefined &&
+      typeof reason === "string" &&
+      creatorSourceSetReasons.some((candidate) => candidate === reason) &&
+      typeof index === "number" &&
+      Number.isInteger(index) &&
+      index >= 0 &&
+      index < profile.sources.length
+        ? ` [source-set invocation=${invocation} command=${configuration.expectedCommand} sourceIndex=${index} reason=${reason}]`
+        : "";
+
+    invalid("captureErrors", detail + sourceSetDetail);
   }
 
   if (typeof value.hitArtifactPath !== "string") invalid("hitArtifactPath");
@@ -1217,7 +1267,35 @@ function validateCreatorChildReceipt(
   }
 }
 
+/** @internal Report only a bounded category without changing the child outcome. */
+export function reportCreatorCliSettlement(
+  onSettled: (settlement: CreatorCliSettlement) => void,
+  outcome:
+    | { readonly status: "rejected" }
+    | { readonly status: "fulfilled"; readonly code: number; readonly signalCode: string | null },
+): void {
+  const settlement =
+    outcome.status === "rejected"
+      ? "rejected"
+      : outcome.signalCode !== null
+        ? outcome.signalCode === "SIGINT"
+          ? "signal-int"
+          : "signal-other"
+        : outcome.code === 130
+          ? "natural-130"
+          : outcome.code === 1
+            ? "natural-1"
+            : "natural-other";
+
+  try {
+    onSettled(settlement);
+  } catch {
+    // A diagnostic observer must not replace the original child outcome.
+  }
+}
+
 export async function runCreatorCli(input: CreatorCliAdapterInput): Promise<{
+  readonly checkedInvocation?: string;
   readonly exitCode: number;
   readonly stdout: string;
   readonly stderr: string;
@@ -1231,6 +1309,7 @@ export async function runCreatorCli(input: CreatorCliAdapterInput): Promise<{
   }
 
   creatorParentInvocationCount += 1;
+  const ordinal = creatorParentInvocationCount;
 
   if (canonicalPath(input.execPath) !== canonicalPath(process.execPath)) {
     throw new Error("Creator CLI owner supplied an unexpected executable");
@@ -1254,7 +1333,7 @@ export async function runCreatorCli(input: CreatorCliAdapterInput): Promise<{
     preflight.kind === "run" ? "admitted" : preflight.kind === "invalid" ? "refused" : "metadata";
   const expectedEntryRealPath = realpathSync(expectedEntryPath);
   const expectedCwd = resolve(input.cwd);
-  const invocationId = `creator-cli-${creatorParentInvocationCount}-${randomUUID()}`;
+  const invocationId = `creator-cli-${ordinal}-${randomUUID()}`;
   const contextId = invocationId;
   const receiptDirectory = mkdtempSync(join(tmpdir(), "hesperia-creator-cli-"));
   const receiptPath = join(receiptDirectory, "child-receipt.json");
@@ -1308,6 +1387,7 @@ export async function runCreatorCli(input: CreatorCliAdapterInput): Promise<{
     const child = Bun.spawn(spawnArgs, {
       cwd: expectedCwd,
       env: childEnvironment,
+      ...(input.stdin === "inherit" ? { stdin: "inherit" } : {}),
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -1315,7 +1395,24 @@ export async function runCreatorCli(input: CreatorCliAdapterInput): Promise<{
       new Response(child.stdout).text(),
       new Response(child.stderr).text(),
     ]);
-    const status = await child.exited;
+    let status: number;
+
+    try {
+      status = await child.exited;
+    } catch (error) {
+      if (input.onCreatorCliSettled)
+        reportCreatorCliSettlement(input.onCreatorCliSettled, { status: "rejected" });
+
+      throw error;
+    }
+
+    if (input.onCreatorCliSettled)
+      reportCreatorCliSettlement(input.onCreatorCliSettled, {
+        status: "fulfilled",
+        code: status,
+        signalCode: child.signalCode,
+      });
+
     const [stdoutResult, stderrResult] = await streamsPromise;
 
     if (child.signalCode !== null) {
@@ -1342,7 +1439,55 @@ export async function runCreatorCli(input: CreatorCliAdapterInput): Promise<{
 
       validateCreatorChildReceipt(receipt, configuration, profile, child.pid, status);
 
-      return { exitCode: status, stdout, stderr };
+      // Preserve the checked spawn edge before the private child receipt is retired.
+      const inherited = input.stdin === "inherit";
+      const exitProbe = receipt.callbackExit;
+      const callbackExit =
+        process.platform === "win32" &&
+        inherited &&
+        expectedCommand === "admitted" &&
+        input.wrapperNonce !== undefined &&
+        isRecord(exitProbe) &&
+        Object.keys(exitProbe).length === 3 &&
+        exitProbe.nonce === input.wrapperNonce &&
+        Number.isSafeInteger(exitProbe.installerPid) &&
+        exitProbe.installerPid > 0 &&
+        (exitProbe.verdict === "hook-unobserved" ||
+          exitProbe.verdict === "predicate-refused" ||
+          exitProbe.verdict === "write-succeeded" ||
+          exitProbe.verdict === "write-threw" ||
+          exitProbe.verdict === "unknown")
+          ? {
+              nonce: input.wrapperNonce,
+              installerPid: exitProbe.installerPid,
+              verdict: exitProbe.verdict,
+            }
+          : undefined;
+      const scope = dirname(configuration.profilePath);
+      const call = {
+        runId: profile.runId,
+        invocationId,
+        parentPid: receipt.parentPid,
+        childPid: receipt.pid,
+        command: expectedCommand,
+        inherited,
+        ...(input.wrapperNonce === undefined ? {} : { wrapperNonce: input.wrapperNonce }),
+        ...(callbackExit === undefined ? {} : { callbackExit }),
+        exitCode: receipt.naturalExitCode,
+        fragment: basename(receipt.hitArtifactPath),
+        sha256: receipt.hitArtifactSha256,
+      };
+
+      writeFileSync(join(scope, "creator-parents", invocationId + ".json"), JSON.stringify(call), {
+        flag: "wx",
+      });
+
+      return {
+        exitCode: status,
+        stdout,
+        stderr,
+        ...(inherited ? { checkedInvocation: invocationId } : {}),
+      };
     } catch (error) {
       throw new Error(
         `Creator CLI coverage failed after natural child exit ${status}: ${error instanceof Error ? error.message : String(error)}\n${stdout}\n${stderr}`,
@@ -1830,6 +1975,53 @@ function creatorChildConfiguration(): CreatorChildConfiguration | undefined {
   }
 }
 
+/** @internal Read the exact authored SIGINT callback, independently of the fixture write. */
+export function classifyCreatorCallbackExit(
+  cli: Pick<CoverageFile, "f" | "fnMap" | "inputSourceMap">,
+  snapshot: unknown,
+  nonce: string | undefined,
+): CreatorCallbackExit | undefined {
+  if (
+    !nonce ||
+    !/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(nonce) ||
+    !isRecord(snapshot) ||
+    Object.keys(snapshot).length !== 4 ||
+    snapshot.nonce !== nonce ||
+    snapshot.installerSpawns !== 1 ||
+    typeof snapshot.installerPid !== "number" ||
+    !Number.isSafeInteger(snapshot.installerPid) ||
+    snapshot.installerPid <= 0
+  ) {
+    return undefined;
+  }
+
+  const source = cli.inputSourceMap?.sourcesContent?.[0]?.split("\n")[225];
+  const callbacks = Object.entries(cli.fnMap).filter(
+    ([, callback]) =>
+      callback.loc.start.line === 226 &&
+      callback.loc.start.column === 34 &&
+      callback.loc.end?.line === 226 &&
+      callback.loc.end.column === 48,
+  );
+  const hits = callbacks.length === 1 ? cli.f[callbacks[0]![0]] : undefined;
+  let verdict: CreatorCallbackExitVerdict = "unknown";
+
+  if (source === '  const onInterrupt = (): void => stop("SIGINT");') {
+    if (hits === 0 && snapshot.write === "unobserved") verdict = "hook-unobserved";
+
+    if (
+      hits === 1 &&
+      (snapshot.write === "predicate-refused" ||
+        snapshot.write === "write-succeeded" ||
+        snapshot.write === "write-threw")
+    ) {
+      verdict = snapshot.write;
+    }
+  }
+
+  return { nonce, installerPid: snapshot.installerPid, verdict };
+}
+
 function installCreatorChildCapture(): void {
   const configuration = creatorChildConfiguration();
   const state: CreatorCaptureState = {
@@ -1840,6 +2032,8 @@ function installCreatorChildCapture(): void {
 
   let captureErrorStage: CreatorCaptureErrorStage = "profile";
   let firstCaptureErrorStage: CreatorCaptureErrorStage | undefined;
+  let sourceSetReason: CreatorSourceSetReason | undefined;
+  let sourceSetIndex: number | undefined;
 
   function recordCaptureError(error: unknown): void {
     firstCaptureErrorStage ??= captureErrorStage;
@@ -1884,6 +2078,7 @@ function installCreatorChildCapture(): void {
 
     let hitArtifactPath: string | undefined;
     let hitArtifactSha256: string | undefined;
+    let callbackExit: CreatorCallbackExit | undefined;
 
     if (state.errors.length === 0 && state.profile) {
       try {
@@ -1903,7 +2098,7 @@ function installCreatorChildCapture(): void {
         );
         const expectedPaths = new Set(expectedSources.map(({ path }) => canonicalPath(path)));
 
-        for (const prepared of state.profile.sources) {
+        for (const [index, prepared] of state.profile.sources.entries()) {
           captureErrorStage = "source-set";
           const expectedPath = canonicalPath(prepared.path);
           const records = Object.entries(raw).filter(
@@ -1912,8 +2107,11 @@ function installCreatorChildCapture(): void {
           );
 
           if (!expectedPaths.has(expectedPath)) {
-            if (records.length !== 0)
+            if (records.length !== 0) {
+              sourceSetReason = "unexpected";
+              sourceSetIndex = index;
               throw new Error(`Creator CLI preflight unexpectedly reached ${prepared.source}`);
+            }
 
             continue;
           }
@@ -1926,6 +2124,9 @@ function installCreatorChildCapture(): void {
             canonicalPath(record[0]) !== expectedPath ||
             canonicalPath(record[1].path) !== expectedPath
           ) {
+            sourceSetReason =
+              records.length === 0 ? "missing" : records.length > 1 ? "duplicate" : "identity";
+            sourceSetIndex = index;
             throw new Error(
               `Creator CLI child omitted, duplicated, or misidentified ${prepared.source}`,
             );
@@ -1980,6 +2181,22 @@ function installCreatorChildCapture(): void {
           sourcePopulation: state.profile.sourcePopulation,
         });
         hitArtifactSha256 = sha256(readFileSync(hitArtifactPath));
+
+        if (process.platform === "win32" && configuration.expectedCommand === "admitted") {
+          const cli = captured.get(canonicalPath(configuration.expectedEntryPath));
+
+          if (cli) {
+            try {
+              callbackExit = classifyCreatorCallbackExit(
+                cli,
+                Reflect.get(globalThis, Symbol.for("hesperia.creator.callback-exit")),
+                process.env.HESPERIA_CREATOR_TEST_CONPTY_NONCE,
+              );
+            } catch {
+              // An unreadable diagnostic must leave the checked child receipt usable.
+            }
+          }
+        }
       } catch (error) {
         recordCaptureError(error);
       }
@@ -2001,9 +2218,13 @@ function installCreatorChildCapture(): void {
         processArgv: [...process.argv],
         bunArgv: [...Bun.argv],
         naturalExitCode,
+        ...(callbackExit === undefined ? {} : { callbackExit }),
         capturedSources: [...state.capturedSources].sort(),
         captureErrors: [...state.errors],
         ...(firstCaptureErrorStage ? { captureErrorStage: firstCaptureErrorStage } : {}),
+        ...(sourceSetReason === undefined || sourceSetIndex === undefined
+          ? {}
+          : { sourceSetReason, sourceSetIndex }),
         ...(hitArtifactPath ? { hitArtifactPath } : {}),
         ...(hitArtifactSha256 ? { hitArtifactSha256 } : {}),
       };

@@ -2125,17 +2125,114 @@ function readCreatorJson(output: string, terminal = false): Record<string, unkno
   return parsed as Record<string, unknown>;
 }
 
+interface PosixCreatorObservation {
+  readonly path: string;
+  readonly nonce: string;
+}
+
+async function readPosixCreatorObservation(observation: PosixCreatorObservation, cliPid: number) {
+  try {
+    const info = await lstat(observation.path);
+
+    if (!info.isFile() || info.nlink !== 1 || info.size > 2048) return { receipt: "invalid" };
+
+    const value: unknown = JSON.parse(await readFile(observation.path, "utf8"));
+
+    if (!value || typeof value !== "object" || Array.isArray(value)) return { receipt: "invalid" };
+
+    const row = value as Record<string, unknown>;
+
+    if (
+      row.nonce !== observation.nonce ||
+      row.cliPid !== cliPid ||
+      (row.installerPid !== null &&
+        (typeof row.installerPid !== "number" ||
+          !Number.isSafeInteger(row.installerPid) ||
+          row.installerPid < 1 ||
+          row.installerPid === cliPid)) ||
+      (row.callback !== null && row.callback !== "SIGINT" && row.callback !== "SIGTERM") ||
+      (row.installerAtCallback !== null &&
+        ((row.installerAtCallback !== "settled" && row.installerAtCallback !== "unsettled") ||
+          row.callback === null ||
+          row.installerPid === null)) ||
+      (row.installerExit !== null && !Number.isSafeInteger(row.installerExit)) ||
+      ![null, "SIGINT", "SIGTERM", "SIGKILL", "other"].some(
+        (signal) => signal === row.installerSignal,
+      ) ||
+      (row.installerPid === null && (row.installerExit !== null || row.installerSignal !== null))
+    ) {
+      return { receipt: "invalid" };
+    }
+
+    return {
+      receipt: "matched",
+      cliPid,
+      installerPid: row.installerPid,
+      callback: row.callback,
+      installerAtCallback: row.installerAtCallback,
+      installerExit: row.installerExit,
+      installerSignal: row.installerSignal,
+    };
+  } catch (error) {
+    const missing = error instanceof Error && "code" in error && error.code === "ENOENT";
+
+    return { receipt: missing ? "missing" : "invalid" };
+  }
+}
+
+function posixCreatorFailure(result: Record<string, unknown>) {
+  const { message, retirement, cleanup } = result;
+  const installerExit =
+    typeof message === "string"
+      ? /^Dependency installation failed with exit code (-?[0-9]{1,3})\.$/u.exec(message)?.[1]
+      : undefined;
+  let failure = "other";
+
+  if (installerExit !== undefined) {
+    failure = "installer-exit";
+  } else if (
+    message === "Bun install exited, but captured output did not reach EOF within five seconds."
+  ) {
+    failure = "output-drain";
+  } else if (message === "Captured installer output was not fully delivered.") {
+    failure = "output-delivery";
+  } else if (
+    typeof message === "string" &&
+    message.startsWith("Creator operation retirement failed:")
+  ) {
+    failure = "operation-retirement";
+  }
+
+  const cleanupStatus =
+    cleanup && typeof cleanup === "object" && "status" in cleanup ? cleanup.status : undefined;
+
+  return {
+    failure,
+    ...(installerExit === undefined ? {} : { reportedInstallerExit: Number(installerExit) }),
+    retirement:
+      retirement === "not-started" || retirement === "complete" || retirement === "incomplete"
+        ? retirement
+        : "unknown",
+    cleanup:
+      cleanupStatus === "not-needed" || cleanupStatus === "complete" || cleanupStatus === "retained"
+        ? cleanupStatus
+        : "unknown",
+  };
+}
+
 async function cancelInstalledCreatorJson(
   cwd: string,
   entry: string,
   destination: string,
   env: Record<string, string | undefined>,
   installerStarted: Promise<void>,
+  observation?: PosixCreatorObservation,
 ): Promise<{
   readonly exitCode: number;
   readonly output: string;
   readonly interruptBytes: number;
   readonly terminalExitObserved: boolean;
+  readonly cliPid: number;
 }> {
   const decoder = new TextDecoder();
   let output = "";
@@ -2153,10 +2250,24 @@ async function cancelInstalledCreatorJson(
   const outputClosed = new Promise<void>((resolve) => {
     finishOutput = resolve;
   });
-  const command = [process.execPath, entry, destination, "--json", "--host", "none"];
+  const command = [
+    process.execPath,
+    ...(observation ? ["--preload", join(import.meta.dir, "creator-posix-observer.mjs")] : []),
+    entry,
+    destination,
+    "--json",
+    "--host",
+    "none",
+  ];
   const child = Bun.spawn(command, {
     cwd,
-    env,
+    env: observation
+      ? {
+          ...env,
+          HESPERIA_TEST_CREATOR_POSIX_RECEIPT: observation.path,
+          HESPERIA_TEST_CREATOR_POSIX_NONCE: observation.nonce,
+        }
+      : env,
     terminal: {
       cols: 100,
       rows: 30,
@@ -2213,6 +2324,7 @@ async function cancelInstalledCreatorJson(
       output: normalizeTerminalOutput(output),
       interruptBytes,
       terminalExitObserved,
+      cliPid: child.pid,
     };
   } catch (error) {
     console.error(
@@ -2541,6 +2653,14 @@ test("packed creator retires its blocked JSON installer after an actual interrup
       blockRegistry = true;
       workspaceRemovable = false;
       const creatorEntry = join(driver, "node_modules/create-hesperia/dist/cli.js");
+      const posixObservation =
+        process.platform === "linux"
+          ? {
+              path: join(workspace, "creator-posix-observation.json"),
+              nonce: crypto.randomUUID(),
+            }
+          : undefined;
+      let posixTerminal: Awaited<ReturnType<typeof cancelInstalledCreatorJson>> | undefined;
       let cancelled: {
         readonly exitCode: number;
         readonly output: string;
@@ -2577,10 +2697,12 @@ test("packed creator retires its blocked JSON installer after an actual interrup
             BUN_INSTALL_CACHE_DIR: join(workspace, "json-cancel-cache"),
           },
           installerStarted,
+          posixObservation,
         );
 
         expect(terminal.interruptBytes).toBe(1);
         expect(terminal.terminalExitObserved).toBe(true);
+        posixTerminal = terminal;
         cancelled = { ...terminal, jsonOutput: terminal.output, mergedTerminal: true };
       }
 
@@ -2597,6 +2719,17 @@ test("packed creator retires its blocked JSON installer after an actual interrup
           status: knownStatus ? status : "unknown",
           reportedInstallation: Object.hasOwn(cancelledResult, "installation"),
           reportedInstaller: Object.hasOwn(cancelledResult, "installer"),
+          ...(posixObservation && posixTerminal
+            ? {
+                ...posixCreatorFailure(cancelledResult),
+                interruptBytes: posixTerminal.interruptBytes,
+                terminalExitObserved: posixTerminal.terminalExitObserved,
+                observation: await readPosixCreatorObservation(
+                  posixObservation,
+                  posixTerminal.cliPid,
+                ),
+              }
+            : {}),
         });
       }
 

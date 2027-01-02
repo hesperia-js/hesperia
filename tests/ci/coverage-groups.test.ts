@@ -25,6 +25,12 @@ import {
   writeCoverageGroup,
 } from "../../scripts/ci/coverage-group-artifacts.ts";
 import { ordinaryCoverageProgress } from "../../scripts/ci/run-final-coverage.ts";
+import { classifyCreatorCallbackExit } from "../../scripts/ci/coverage-installed-cli.ts";
+import {
+  classifyCreatorCliExitProbe,
+  classifyCreatorCliInterrupt,
+  classifyCreatorCliProbe,
+} from "../tooling/create-hesperia-conpty-helper.ts";
 
 const temporaryRoots: string[] = [];
 const execution = { revision: "a".repeat(40), runId: "12345", attempt: "1" };
@@ -358,8 +364,17 @@ interface ObservedProgress {
     | "file-end"
     | "creator-refusal"
     | "routing-phase";
+  readonly creatorCancellation?: string;
+  readonly creatorArmProbe?: string;
+  readonly creatorCallbackExit?: string;
   readonly creatorReceiptField?: string;
   readonly creatorCaptureStage?: string;
+  readonly creatorSourceSet?: {
+    invocation: number;
+    command: string;
+    sourceIndex: number;
+    reason: string;
+  };
   readonly routingPhase?: string;
   readonly file: string;
   readonly frames?: readonly string[];
@@ -581,8 +596,823 @@ test("ordinary progress attaches only a recognized stage to the first Creator ca
   ]);
 });
 
+test("Creator ConPTY interrupt evidence binds the checked CLI and fallback sample", () => {
+  const nonce = "527de90a-b2c6-447d-8180-9ea929dac5d3";
+  const invocation = "creator-cli-1-ac194038-ff37-4b97-80b8-a1c97f112183";
+  const parent = {
+    invocationId: invocation,
+    wrapperNonce: nonce,
+    runId: "12345",
+    parentPid: 10,
+    childPid: 20,
+    command: "admitted",
+    inherited: true,
+    exitCode: 1,
+  };
+  const callback = { nonce, parentPid: 10, pid: 20, installerPid: 30, signal: "SIGINT" };
+  const input = {
+    invocation,
+    nonce,
+    runId: "12345",
+    wrapperPid: 10,
+    exitCode: 1,
+    fallback: "saw-etx",
+    parent,
+    callback,
+    sample: { ...callback },
+    ambiguous: false,
+  };
+
+  expect(classifyCreatorCliInterrupt(input)).toBe("before-fallback-exit");
+  expect(classifyCreatorCliInterrupt({ ...input, sample: undefined })).toBe(
+    "observed-order-unknown",
+  );
+
+  for (const refusal of [
+    { callback: undefined, sample: undefined },
+    { callback: null },
+    { callback: { ...callback, signal: "SIGTERM" } },
+    { callback: { ...callback, nonce: invocation } },
+    { callback: { ...callback, pid: 21 } },
+    { callback: { ...callback, parentPid: 11 } },
+    { callback: { ...callback, installerPid: 20 } },
+    { callback: { ...callback, raw: "unapproved" } },
+    { parent: { ...parent, invocationId: nonce } },
+    { parent: { ...parent, runId: "54321" } },
+    { parent: { ...parent, command: "metadata" } },
+    { parent: { ...parent, inherited: false } },
+    { parent: { ...parent, exitCode: 130 } },
+    { parent: { ...parent, parentPid: 11 } },
+    { sample: null },
+    { sample: { ...callback, installerPid: 31 } },
+    { sample: { ...callback, pid: 21 } },
+    { sample: { ...callback, nonce: invocation } },
+    { ambiguous: true },
+    { fallback: "fired" },
+  ]) {
+    expect(classifyCreatorCliInterrupt({ ...input, ...refusal })).toBe("unknown");
+  }
+
+  const arm = { nonce, parentPid: 10, pid: 20, installerPid: 30 };
+  const loc = { start: { line: 226, column: 34 }, end: { line: 226, column: 48 } };
+  const cli = {
+    f: { "14": 1 },
+    fnMap: { "14": { name: "(anonymous_14)", decl: loc, loc } },
+    inputSourceMap: {
+      version: 3,
+      sources: ["cli.ts"],
+      names: [],
+      mappings: "",
+      sourcesContent: ["\n".repeat(225) + '  const onInterrupt = (): void => stop("SIGINT");'],
+    },
+  };
+  const snapshot = { nonce, installerSpawns: 1, installerPid: 30, write: "write-threw" };
+  const checkedExitParent = {
+    ...parent,
+    fragment: `12345-bun-tests-${invocation}-hits-20-0-cb01b8bb.json`,
+    sha256: "a".repeat(64),
+  };
+
+  for (const verdict of ["write-succeeded", "write-threw", "predicate-refused"] as const) {
+    const observed = classifyCreatorCallbackExit(cli, { ...snapshot, write: verdict }, nonce);
+
+    expect(observed).toEqual({ nonce, installerPid: 30, verdict });
+    expect(
+      classifyCreatorCliExitProbe({
+        ...input,
+        arm,
+        parent: { ...checkedExitParent, callbackExit: observed },
+        ambiguous: verdict === "write-threw",
+      }),
+    ).toBe(verdict);
+  }
+
+  expect(
+    classifyCreatorCallbackExit(
+      { ...cli, f: { "14": 0 } },
+      { ...snapshot, write: "unobserved" },
+      nonce,
+    ),
+  ).toEqual({ nonce, installerPid: 30, verdict: "hook-unobserved" });
+  expect(
+    classifyCreatorCallbackExit(cli, { ...snapshot, write: "unobserved" }, nonce)?.verdict,
+  ).toBe("unknown");
+  expect(classifyCreatorCallbackExit({ ...cli, f: { "14": 0 } }, snapshot, nonce)?.verdict).toBe(
+    "unknown",
+  );
+  expect(classifyCreatorCallbackExit({ ...cli, fnMap: {} }, snapshot, nonce)?.verdict).toBe(
+    "unknown",
+  );
+  expect(
+    classifyCreatorCallbackExit(cli, { ...snapshot, installerSpawns: 2 }, nonce),
+  ).toBeUndefined();
+  expect(
+    classifyCreatorCallbackExit(cli, { ...snapshot, nonce: invocation }, nonce),
+  ).toBeUndefined();
+
+  for (const end of [undefined, null, { line: 227, column: 48 }, { line: 226, column: 49 }]) {
+    const callback = {
+      ...cli.fnMap["14"],
+      loc: { start: loc.start, ...(end === undefined ? {} : { end }) },
+    };
+    const result = classifyCreatorCallbackExit(
+      { ...cli, fnMap: { "14": callback } },
+      snapshot,
+      nonce,
+    );
+
+    expect(result).toEqual({ nonce, installerPid: 30, verdict: "unknown" });
+  }
+
+  const exitEvidence = { nonce, installerPid: 30, verdict: "write-threw" };
+
+  expect(
+    classifyCreatorCliExitProbe({
+      ...input,
+      arm,
+      parent: { ...parent, callbackExit: exitEvidence },
+    }),
+  ).toBe("unknown");
+
+  for (const bad of [
+    {},
+    { ...exitEvidence, nonce: invocation },
+    { ...exitEvidence, installerPid: 31 },
+    { ...exitEvidence, raw: "unapproved" },
+  ]) {
+    expect(
+      classifyCreatorCliExitProbe({
+        ...input,
+        arm,
+        parent: { ...checkedExitParent, callbackExit: bad },
+      }),
+    ).toBe("unknown");
+  }
+
+  expect(
+    classifyCreatorCliExitProbe({
+      ...input,
+      arm,
+      parent: { ...checkedExitParent, childPid: 21, callbackExit: exitEvidence },
+    }),
+  ).toBe("unknown");
+  const armed = { ...input, arm };
+
+  expect(classifyCreatorCliProbe(armed)).toEqual({
+    interrupt: "before-fallback-exit",
+    probe: "armed-matched",
+  });
+  expect(classifyCreatorCliProbe({ ...armed, sample: undefined })).toEqual({
+    interrupt: "observed-order-unknown",
+    probe: "armed-matched",
+  });
+
+  const missing = { ...armed, callback: undefined, sample: undefined };
+
+  expect(classifyCreatorCliProbe(missing)).toEqual({
+    interrupt: "unknown",
+    probe: "armed-missing",
+  });
+
+  for (const badArm of [
+    undefined,
+    null,
+    { ...arm, nonce: invocation },
+    { ...arm, pid: 21 },
+    { ...arm, parentPid: 11 },
+    { ...arm, installerPid: 20 },
+    { ...arm, raw: "unapproved" },
+  ]) {
+    expect(classifyCreatorCliProbe({ ...missing, arm: badArm })).toEqual({
+      interrupt: "unknown",
+      probe: "arm-unconfirmed",
+    });
+  }
+
+  for (const refused of [
+    { callback: null, sample: undefined },
+    { callback: undefined },
+    { arm: { ...arm, installerPid: 31 } },
+    { callback: { ...callback, nonce: invocation } },
+    { sample: { ...callback, pid: 21 } },
+  ]) {
+    expect(classifyCreatorCliProbe({ ...armed, ...refused })).toEqual({
+      interrupt: "unknown",
+      probe: "armed-rejected",
+    });
+  }
+
+  for (const refused of [
+    { ambiguous: true },
+    { parent: undefined },
+    { parent: { ...parent, exitCode: 130 } },
+  ]) {
+    expect(classifyCreatorCliProbe({ ...armed, ...refused })).toEqual({
+      interrupt: "unknown",
+      probe: "unknown",
+    });
+  }
+});
+
+function creatorCancellationFixture() {
+  const creator = "tests/tooling/create-hesperia.test.ts";
+  const title = "cancels an explicit Elysia JSON install after the local postinstall starts";
+  const fields =
+    "readyAttempt=1 etx=one watchError=0 deadline=0 receipt=match signal=seen result=1 failure=0 " +
+    "cli=1 cliSettlement=natural-1 out=1 err=1 wrapper=ok terminal=ok closed=1 handle=1 closeError=0 finish=1 errors=0";
+  const marker = "HESPERIA_CREATOR_CANCEL_V1 " + fields + "\r\n";
+  const start = "::group::" + creator + ":\n" + "(pass) prior\n".repeat(8);
+  const failure = "(fail) " + title + " [8517.83ms]\n";
+
+  return { creator, fields, marker, start, failure };
+}
+
+test("ordinary progress pairs a bounded Creator cancellation observation with its failure", async () => {
+  const { creator, fields, marker, start, failure } = creatorCancellationFixture();
+  const encoder = new TextEncoder();
+  const { observe, observations } = collectOrdinaryProgress([creator]);
+  const bytes = encoder.encode(
+    start + marker + failure + "::endgroup::\n" + start + marker + failure + "::endgroup::\n",
+  );
+
+  expect(await readObservedBytes((stream) => observe(stream, "stderr"), bytes, 1)).toEqual(bytes);
+  expect(observations().filter((row) => row.ordinaryCoverageProgress === "failure")).toEqual(
+    Array.from({ length: 2 }, () => ({
+      ordinaryCoverageProgress: "failure",
+      file: creator,
+      observed: 9,
+      last: failure.trim(),
+      creatorCancellation: fields,
+    })),
+  );
+
+  const details = "signals=0 outcome=install-9 retirement=complete fallback=saw-etx";
+  const extended = marker
+    .replace("HESPERIA_CREATOR_CANCEL_V1", "HESPERIA_CREATOR_CANCEL_V2")
+    .replace("signal=seen", "signal=none")
+    .replace("errors=0", "errors=1 " + details);
+
+  const unclassified = extended.replace(
+    details,
+    "signals=0 outcome=unknown retirement=unknown fallback=unknown",
+  );
+  const refused = unclassified
+    .replace("result=1 failure=0 cli=1 ", "result=0 failure=1 cli=absent ")
+    .replace("out=1 err=1 wrapper=ok terminal=ok", "out=0 err=0 wrapper=other terminal=other")
+    .replace("finish=1 errors=1", "finish=0 errors=5");
+  const timedOut = unclassified
+    .replace("readyAttempt=1 etx=one", "readyAttempt=0 etx=absent")
+    .replace("deadline=0", "deadline=1")
+    .replace("errors=1", "errors=3")
+    .replace("fallback=unknown", "fallback=fired");
+  const noReceipt = timedOut
+    .replace("receipt=match signal=none", "receipt=absent signal=missing")
+    .replace(
+      "result=1 failure=0 cli=1 cliSettlement=natural-1",
+      "result=0 failure=0 cli=absent cliSettlement=unavailable",
+    )
+    .replace("out=1 err=1", "out=0 err=0")
+    .replace("signals=0", "signals=unknown");
+
+  for (const example of [
+    extended,
+    extended.replace("install-9", "install-1").replace("saw-etx", "fired"),
+    extended
+      .replace("signal=none", "signal=seen")
+      .replace("signals=0", "signals=1")
+      .replace("install-9", "install-other")
+      .replace("retirement=complete", "retirement=incomplete"),
+    extended.replace("install-9", "failed").replace("saw-etx", "unknown"),
+    extended
+      .replace("cli=1 cliSettlement=natural-1", "cli=130 cliSettlement=natural-130")
+      .replace("install-9", "cancelled"),
+    unclassified,
+    unclassified.replace("cli=1 cliSettlement=natural-1", "cli=130 cliSettlement=natural-130"),
+    unclassified.replace("cli=1 cliSettlement=natural-1", "cli=other cliSettlement=natural-other"),
+    unclassified.replace("natural-1", "direct-unobserved"),
+    refused,
+    refused.replace("natural-1", "natural-130"),
+    refused.replace("natural-1", "natural-other"),
+    refused.replace("natural-1", "signal-int"),
+    refused.replace("natural-1", "signal-other"),
+    refused.replace("natural-1", "rejected"),
+    refused.replace("natural-1", "unavailable"),
+    refused.replace("natural-1", "direct-unobserved"),
+    timedOut,
+    noReceipt,
+    noReceipt.replace("receipt=absent", "receipt=foreign"),
+    extended.replace("fallback=saw-etx", "fallback=unknown"),
+  ]) {
+    const control = collectOrdinaryProgress([creator]);
+    const input = encoder.encode(start + example + failure);
+
+    expect(
+      await readObservedBytes((stream) => control.observe(stream, "stderr"), input, 1),
+    ).toEqual(input);
+    expect(
+      control.observations().find((row) => row.ordinaryCoverageProgress === "failure")
+        ?.creatorCancellation,
+    ).toBe(example.trim().slice("HESPERIA_CREATOR_CANCEL_V2 ".length));
+  }
+
+  const v3 = (record: string, consoleInput: string) =>
+    record
+      .replace("HESPERIA_CREATOR_CANCEL_V2", "HESPERIA_CREATOR_CANCEL_V3")
+      .replace("\r\n", " consoleInput=" + consoleInput + "\r\n");
+
+  for (const example of [
+    v3(extended, "processed"),
+    v3(extended, "unprocessed"),
+    v3(refused, "absent"),
+    v3(refused, "unknown"),
+    v3(noReceipt, "unknown"),
+    v3(noReceipt.replace("receipt=absent", "receipt=foreign"), "unknown"),
+  ]) {
+    const control = collectOrdinaryProgress([creator]);
+    const input = encoder.encode(start + example + failure);
+
+    expect(
+      await readObservedBytes((stream) => control.observe(stream, "stderr"), input, 1),
+    ).toEqual(input);
+    expect(
+      control.observations().find((row) => row.ordinaryCoverageProgress === "failure")
+        ?.creatorCancellation,
+    ).toBe(example.trim().slice("HESPERIA_CREATOR_CANCEL_V3 ".length));
+  }
+
+  const v4 = (record: string, cliInterrupt: string) =>
+    v3(record, "processed")
+      .replace("HESPERIA_CREATOR_CANCEL_V3", "HESPERIA_CREATOR_CANCEL_V4")
+      .replace("\r\n", " cliInterrupt=" + cliInterrupt + "\r\n");
+
+  for (const example of [
+    v4(extended, "before-fallback-exit"),
+    v4(unclassified, "observed-order-unknown"),
+    v4(refused, "unknown"),
+    v4(noReceipt, "unknown").replace("consoleInput=processed", "consoleInput=unknown"),
+  ]) {
+    const control = collectOrdinaryProgress([creator]);
+    const input = encoder.encode(start + example + failure);
+
+    expect(
+      await readObservedBytes((stream) => control.observe(stream, "stderr"), input, 1),
+    ).toEqual(input);
+    expect(
+      control.observations().find((row) => row.ordinaryCoverageProgress === "failure")
+        ?.creatorCancellation,
+    ).toBe(example.trim().slice("HESPERIA_CREATOR_CANCEL_V4 ".length));
+  }
+
+  const probeLine = (state: string) => "HESPERIA_CREATOR_ARM_PROBE " + state + "\r\n";
+  const unknownV4 = v4(extended, "unknown");
+  const matchedV4 = v4(extended, "before-fallback-exit");
+  const otherFile = start.replace(creator, "other.test.ts");
+
+  for (const [v4Line, state] of [
+    [unknownV4, "arm-unconfirmed"],
+    [unknownV4, "armed-missing"],
+    [unknownV4, "armed-rejected"],
+    [matchedV4, "armed-matched"],
+  ] as const) {
+    const control = collectOrdinaryProgress([creator]);
+    const input = encoder.encode(start + v4Line + probeLine(state) + failure);
+
+    expect(
+      await readObservedBytes((stream) => control.observe(stream, "stderr"), input, 1),
+    ).toEqual(input);
+    expect(
+      control.observations().find((row) => row.ordinaryCoverageProgress === "failure"),
+    ).toMatchObject({
+      creatorCancellation: v4Line.trim().slice("HESPERIA_CREATOR_CANCEL_V4 ".length),
+      creatorArmProbe: state,
+    });
+  }
+
+  for (const [v4Line, probe, channel, scope, terminal] of [
+    [unknownV4, probeLine("armed-matched"), "stderr", start, failure],
+    [matchedV4, probeLine("armed-missing"), "stderr", start, failure],
+    [unknownV4, probeLine("unapproved/raw"), "stderr", start, failure],
+    [unknownV4, probeLine("armed-missing").repeat(2), "stderr", start, failure],
+    [unknownV4, "unrelated\n" + probeLine("armed-missing"), "stderr", start, failure],
+    [unknownV4, probeLine("armed-missing"), "stdout", start, failure],
+    [unknownV4, probeLine("armed-missing"), "stderr", otherFile, failure],
+    [unknownV4, probeLine("armed-missing"), "stderr", start, "(fail) wrong title\n"],
+    [unknownV4, probeLine("armed-missing"), "stderr", start + "(pass) extra\n", failure],
+    [v4(refused, "unknown"), probeLine("armed-missing"), "stderr", start, failure],
+    [extended, probeLine("armed-missing"), "stderr", start, failure],
+  ] as const) {
+    const control = collectOrdinaryProgress([creator]);
+    const input = encoder.encode(scope + v4Line + probe + terminal);
+
+    expect(await readObservedBytes((stream) => control.observe(stream, channel), input, 1)).toEqual(
+      input,
+    );
+    expect(control.observations().some((row) => row.creatorArmProbe !== undefined)).toBe(false);
+
+    if (scope === start && channel === "stderr" && terminal === failure) {
+      const fields = v4Line.trim().replace(/^HESPERIA_CREATOR_CANCEL_V[24] /u, "");
+
+      expect(
+        control.observations().find((row) => row.ordinaryCoverageProgress === "failure")
+          ?.creatorCancellation,
+      ).toBe(fields);
+    }
+  }
+
+  for (const [v4Line, suffix, expected] of [
+    [unknownV4, "hook-unobserved", "hook-unobserved"],
+    [unknownV4, "predicate-refused", "predicate-refused"],
+    [unknownV4, "write-threw", "write-threw"],
+    [unknownV4, "write-succeeded", "write-succeeded"],
+    [unknownV4, "unknown", "unknown"],
+    [unknownV4, "exit-unavailable", "exit-unavailable"],
+    [matchedV4, "write-threw", undefined],
+    [unknownV4, "write-threw exit=write-succeeded", undefined],
+    [unknownV4, "unapproved/path", undefined],
+  ] as const) {
+    const control = collectOrdinaryProgress([creator]);
+    const arm = v4Line === matchedV4 ? "armed-matched" : "armed-missing";
+    const evidence = probeLine(arm).replace("\r\n", " exit=" + suffix + "\r\n");
+    const input = encoder.encode(start + v4Line + evidence + failure);
+
+    expect(
+      await readObservedBytes((stream) => control.observe(stream, "stderr"), input, 1),
+    ).toEqual(input);
+
+    const row = control.observations().find((item) => item.ordinaryCoverageProgress === "failure");
+
+    expect(row?.creatorCallbackExit).toBe(expected);
+    expect(row?.creatorCancellation).toBe(
+      v4Line.trim().slice("HESPERIA_CREATOR_CANCEL_V4 ".length),
+    );
+  }
+
+  const callbackLine = probeLine("armed-missing").replace("\r\n", " exit=write-threw\r\n");
+
+  for (const [source, channel] of [
+    [start + unknownV4 + callbackLine + failure, "stdout"],
+    [start + unknownV4 + callbackLine + "(fail) wrong title\n", "stderr"],
+    [start + unknownV4 + callbackLine.repeat(2) + failure, "stderr"],
+  ] as const) {
+    const control = collectOrdinaryProgress([creator]);
+    const input = encoder.encode(source);
+
+    expect(await readObservedBytes((stream) => control.observe(stream, channel), input, 1)).toEqual(
+      input,
+    );
+    expect(control.observations().some((row) => row.creatorCallbackExit !== undefined)).toBe(false);
+  }
+
+  const foreign = marker
+    .replace(
+      "receipt=match signal=seen result=1 failure=0 cli=1 cliSettlement=natural-1 out=1 err=1",
+      "receipt=foreign signal=missing result=0 failure=0 cli=absent cliSettlement=unavailable out=0 err=0",
+    )
+    .replace("errors=0", "errors=2");
+
+  const foreignControl = collectOrdinaryProgress([creator]);
+  const foreignInput = encoder.encode(start + foreign + failure);
+
+  await readObservedBytes((stream) => foreignControl.observe(stream, "stderr"), foreignInput, 17);
+  expect(
+    foreignControl.observations().find((row) => row.ordinaryCoverageProgress === "failure")
+      ?.creatorCancellation,
+  ).toBe(foreign.trim().slice("HESPERIA_CREATOR_CANCEL_V1 ".length));
+
+  for (const [from, to] of [
+    ["signal=missing", "signal=seen"],
+    ["result=0", "result=1"],
+    ["failure=0", "failure=1"],
+    ["cli=absent", "cli=1"],
+    ["cliSettlement=unavailable", "cliSettlement=natural-1"],
+    ["out=0", "out=1"],
+    ["err=0", "err=1"],
+  ] as const) {
+    const control = collectOrdinaryProgress([creator]);
+    const input = encoder.encode(start + foreign.replace(from, to) + failure);
+
+    await readObservedBytes((stream) => control.observe(stream, "stderr"), input, 17);
+    expect(control.observations().some((row) => row.creatorCancellation !== undefined)).toBe(false);
+  }
+
+  for (const body of [
+    start + v4(extended, "unknown cliInterrupt=before-fallback-exit") + failure,
+    start + v4(extended, "secret") + failure,
+    start + v4(extended, "unknown").replace(" consoleInput=processed", "") + failure,
+    start + v4(extended, "unknown").replace(" cliInterrupt=unknown", "") + failure,
+    start + v4(extended, "unknown").replace("CANCEL_V4", "CANCEL_V3") + failure,
+    start +
+      v4(extended, "before-fallback-exit").replace("fallback=saw-etx", "fallback=fired") +
+      failure,
+    start +
+      v4(extended, "observed-order-unknown").replace("natural-1", "direct-unobserved") +
+      failure,
+    start +
+      v4(noReceipt, "before-fallback-exit").replace(
+        "consoleInput=processed",
+        "consoleInput=unknown",
+      ) +
+      failure,
+    start +
+      v4(noReceipt, "observed-order-unknown")
+        .replace("receipt=absent", "receipt=foreign")
+        .replace("consoleInput=processed", "consoleInput=unknown") +
+      failure,
+    start + v4(refused, "observed-order-unknown") + failure,
+    start + v4(extended, "unknown") + v4(extended, "before-fallback-exit") + failure,
+    start + v4(extended, "before-fallback-exit") + failure.replace("starts", "starts early"),
+    start.replace(creator, ordinaryTestPath) + v4(extended, "before-fallback-exit") + failure,
+    start + "(pass) unexpected\n" + v4(extended, "before-fallback-exit") + failure,
+    start + v3(extended, "arbitrary") + failure,
+    start + v3(extended, "processed consoleInput=unknown") + failure,
+    start + v3(extended, "processed").replace(" consoleInput=processed", "") + failure,
+    start + v3(extended, "processed").replace("CANCEL_V3", "CANCEL_V2") + failure,
+    start + v3(noReceipt, "processed") + failure,
+    start + v3(noReceipt.replace("receipt=absent", "receipt=foreign"), "unprocessed") + failure,
+    start + v3(extended, "processed") + failure.replace("starts", "starts early"),
+    start.replace(creator, ordinaryTestPath) + v3(extended, "processed") + failure,
+    start + unclassified.replace("cli=1 ", "cli=130 ") + failure,
+    start + unclassified.replace("natural-1", "natural-130") + failure,
+    start + unclassified.replace("natural-1", "natural-other") + failure,
+    start + unclassified.replace("natural-1", "signal-int") + failure,
+    start + unclassified.replace("natural-1", "signal-other") + failure,
+    start + unclassified.replace("natural-1", "rejected") + failure,
+    start + unclassified.replace("natural-1", "unavailable") + failure,
+    start + unclassified.replace("result=1", "result=0") + failure,
+    start + unclassified.replace("failure=0", "failure=1") + failure,
+    start + refused.replace("failure=1", "failure=0") + failure,
+    start + refused.replace("cli=absent", "cli=1") + failure,
+    start + refused.replace("out=0", "out=1") + failure,
+    start + refused.replace("err=0", "err=1") + failure,
+    start + noReceipt.replace("receipt=absent", "receipt=match") + failure,
+    start + timedOut.replace("fallback=fired", "fallback=saw-etx") + failure,
+    start + extended + extended + failure,
+    start + extended.replace("HESPERIA_CREATOR_CANCEL_V2", "HESPERIA_CREATOR_CANCEL_V1") + failure,
+    start + marker.replace("HESPERIA_CREATOR_CANCEL_V1", "HESPERIA_CREATOR_CANCEL_V2") + failure,
+    start + extended.replace("signals=0", "signals=unknown") + failure,
+    start + extended.replace("signal=none", "signal=seen") + failure,
+    start + extended + marker + failure,
+    start + extended.replace("signals=0", "signals=100") + failure,
+    start + extended.replace("install-9", "install-99") + failure,
+    start + extended.replace("retirement=complete", "retirement=secret") + failure,
+    start + extended.replace("receipt=match", "receipt=foreign") + failure,
+    start + extended.replace("receipt=match", "receipt=absent") + failure,
+    start + extended.replace("failure=0", "failure=1") + failure,
+    start + extended + failure.replace("(fail)", "(pass)"),
+    start + extended + failure.replace("starts", "starts early"),
+    start + extended.replace("signals=0", "signals=1") + failure,
+    start + extended.replace("cliSettlement=natural-1", "cliSettlement=natural-130") + failure,
+    start + extended.replace("cliSettlement=natural-1", "cliSettlement=signal-int") + failure,
+    start + extended.replace("cli=1", "cli=130") + failure,
+    start + extended.replace("readyAttempt=1", "readyAttempt=0") + failure,
+    start + extended.replace("outcome=install-9", "outcome=unknown") + failure,
+    start + extended.replace("fallback=saw-etx", "fallback=before") + failure,
+    start + extended.replace("etx=one", "etx=short") + failure,
+    start + extended.replace("outcome=install-9", "outcome=cancelled") + failure,
+    start + extended.replace("retirement=complete", "retirement=unknown") + failure,
+    start + extended.replace("outcome=install-9", "outcome=secret") + failure,
+    start + extended.replace("result=1", "result=0") + failure,
+    start + extended.replace("errors=1", "errors=1 secret") + failure,
+    start + marker + marker + failure,
+    start + marker + failure.replace("(fail)", "(pass)") + failure,
+    start + marker + failure.replace("(fail)", "(skip)") + failure,
+    start + marker.trim() + " secret\n" + failure,
+    start + marker.replace("cliSettlement=natural-1", "cliSettlement=unknown") + failure,
+    start + marker.replace("receipt=match", "receipt=foreign") + failure,
+    start + marker.replace("receipt=match", "receipt=absent") + failure,
+    start + marker.replace("cliSettlement=natural-1", "cliSettlement=secret") + failure,
+    start + marker + "x".repeat(1025) + "\n" + failure,
+    start + marker + "(fail) unrelated\n" + failure,
+    start + marker + "::endgroup::\n" + start + failure,
+    start + marker + "(pass) prior\n" + failure,
+    start + failure,
+    start + marker + failure.replace("starts", "starts early"),
+    start + marker + failure.replace("(fail)", "(pass)"),
+    start.replace(creator, ordinaryTestPath) + marker + failure,
+  ]) {
+    const control = collectOrdinaryProgress([creator, ordinaryTestPath]);
+    const input = encoder.encode(body);
+
+    expect(
+      await readObservedBytes((stream) => control.observe(stream, "stderr"), input, 17),
+    ).toEqual(input);
+    expect(control.observations().some((row) => row.creatorCancellation !== undefined)).toBe(false);
+  }
+
+  for (const width of [0, 8]) {
+    const stale = collectOrdinaryProgress([creator]);
+    const previous = start.slice(0, -"(pass) prior\n".length);
+
+    const header = "::group::" + "x".repeat(1100) + ":\n";
+    const before = encoder.encode(previous + header.slice(0, width));
+    const rest = encoder.encode(header.slice(width) + "(pass) prior\n" + marker + failure);
+    const stream = new ReadableStream<Uint8Array<ArrayBuffer>>({
+      start(controller) {
+        controller.enqueue(before);
+        controller.enqueue(rest);
+        controller.close();
+      },
+    });
+
+    await new Response(stale.observe(stream, "stderr")).arrayBuffer();
+    expect(stale.observations().some((row) => row.creatorCancellation !== undefined)).toBe(false);
+  }
+
+  for (const input of [
+    bytes,
+    encoder.encode(start + v3(extended, "processed") + failure),
+    encoder.encode(start + v4(extended, "before-fallback-exit") + failure),
+  ]) {
+    const wrongStream = collectOrdinaryProgress([creator]);
+
+    expect(
+      await readObservedBytes((stream) => wrongStream.observe(stream, "stdout"), input, 17),
+    ).toEqual(input);
+    expect(wrongStream.observations().some((row) => row.creatorCancellation !== undefined)).toBe(
+      false,
+    );
+  }
+
+  const split = collectOrdinaryProgress([creator]);
+
+  await readObservedBytes(
+    (stream) => split.observe(stream, "stderr"),
+    encoder.encode(start + marker),
+    5,
+  );
+  await readObservedBytes(
+    (stream) => split.observe(stream, "stderr"),
+    encoder.encode(start + failure),
+    3,
+  );
+
+  expect(split.observations().some((row) => row.creatorCancellation !== undefined)).toBe(false);
+});
+
+test("ordinary progress projects only bounded Creator source-set diagnostics", async () => {
+  const creator = "tests/tooling/create-hesperia.test.ts";
+  const encoder = new TextEncoder();
+  const error =
+    "error: Creator CLI coverage failed after natural child exit 0: Creator CLI child capture receipt is missing, malformed, or stale";
+  const valid = [
+    ["metadata", 0, "unexpected"],
+    ["refused", 1, "missing"],
+    ["admitted", 2, "duplicate"],
+    ["admitted", 3, "identity"],
+    ["admitted", 4, "missing"],
+  ] as const;
+
+  for (const [command, sourceIndex, reason] of valid) {
+    const { observe, observations } = collectOrdinaryProgress([creator]);
+    const input = encoder.encode(
+      `::group::${creator}:\n${error} (captureErrors) [stage=source-set] [source-set invocation=1 command=${command} sourceIndex=${sourceIndex} reason=${reason}]\n(fail) original failure\n::endgroup::\n`,
+    );
+
+    expect(await readObservedBytes(observe, input, 1)).toEqual(input);
+    expect(
+      observations().filter((row) => row.ordinaryCoverageProgress === "creator-refusal"),
+    ).toEqual([
+      {
+        ordinaryCoverageProgress: "creator-refusal",
+        file: creator,
+        observed: 0,
+        creatorReceiptField: "captureErrors",
+        creatorCaptureStage: "source-set",
+        creatorSourceSet: { invocation: 1, command, sourceIndex, reason },
+      },
+    ]);
+    expect(observations().filter((row) => row.ordinaryCoverageProgress === "failure")).toHaveLength(
+      1,
+    );
+  }
+
+  const invalid = [
+    "[source-set invocation=0 command=admitted sourceIndex=1 reason=missing]",
+    "[source-set invocation=20 command=admitted sourceIndex=1 reason=missing]",
+    "[source-set invocation=1 command=admitted sourceIndex=5 reason=missing]",
+    "[source-set invocation=1 command=other sourceIndex=1 reason=missing]",
+    "[source-set invocation=1 command=admitted sourceIndex=1 reason=other]",
+    "[source-set invocation=1 command=admitted sourceIndex=1 reason=missing] extra",
+    "[source-set invocation=1 command=admitted sourceIndex=1 reason=missing] [source-set invocation=1 command=admitted sourceIndex=1 reason=missing]",
+  ];
+
+  for (const suffix of invalid) {
+    const { observe, observations } = collectOrdinaryProgress([creator]);
+    const input = encoder.encode(
+      `::group::${creator}:\n${error} (captureErrors) [stage=source-set] ${suffix}\n` +
+        `${error} (captureErrors) [stage=source-set]\n::endgroup::\n`,
+    );
+
+    expect(await readObservedBytes(observe, input, 17)).toEqual(input);
+    expect(
+      observations().filter((row) => row.ordinaryCoverageProgress === "creator-refusal"),
+    ).toEqual([
+      {
+        ordinaryCoverageProgress: "creator-refusal",
+        file: creator,
+        observed: 0,
+        creatorReceiptField: "captureErrors",
+        creatorCaptureStage: "source-set",
+      },
+    ]);
+  }
+
+  const { observe, observations } = collectOrdinaryProgress([ordinaryTestPath, creator]);
+  const suffix = "[source-set invocation=1 command=admitted sourceIndex=2 reason=missing]";
+  const first = encoder.encode(
+    `::group::${ordinaryTestPath}:\n${error} (captureErrors) [stage=source-set] ${suffix}\n::endgroup::\n` +
+      `::group::${creator}:\n${error} (cwd) [stage=source-set] ${suffix}\n` +
+      `${error} (captureErrors) [stage=source-hits] ${suffix}\n` +
+      `${error} (captureErrors) [stage=source-set]\n::endgroup::\n`,
+  );
+  const second = encoder.encode(
+    `##[group]${creator}:\n${error} (captureErrors) [stage=source-set] ${suffix}\n##[endgroup]\n`,
+  );
+
+  expect(await readObservedBytes(observe, first, 1)).toEqual(first);
+  expect(await readObservedBytes(observe, second, 17)).toEqual(second);
+  expect(
+    observations().filter((row) => row.ordinaryCoverageProgress === "creator-refusal"),
+  ).toEqual([
+    {
+      ordinaryCoverageProgress: "creator-refusal",
+      file: creator,
+      observed: 0,
+      creatorReceiptField: "captureErrors",
+      creatorCaptureStage: "source-set",
+    },
+  ]);
+});
+
 const routingFlowsTestPath = "tests/tooling/routing-public-flows.test.ts";
 const routingFlowsMarker = "HESPERIA_ROUTING_PUBLIC_FLOWS_V1 ";
+
+test("a routing milestone can exhaust the shared budget before a Creator failure", async () => {
+  const { creator, fields, start, marker, failure } = creatorCancellationFixture();
+  const encoder = new TextEncoder();
+  const close = "::endgroup::\n";
+  const setup = routingFlowsMarker + "setup-start\n";
+  const build = routingFlowsMarker + "build-start\n";
+
+  for (const atCap of [false, true]) {
+    const rows: Record<string, unknown>[] = [];
+    const observe = ordinaryCoverageProgress(
+      [ordinaryTestPath, routingFlowsTestPath, creator],
+      (bytes) => {
+        rows.push(JSON.parse(Buffer.from(bytes).toString("utf8")));
+
+        return bytes.length;
+      },
+    );
+    const stdout = new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>();
+    const stderr = new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>();
+    const stdoutWriter = stdout.writable.getWriter();
+    const stderrWriter = stderr.writable.getWriter();
+    const receivedStdout = new Response(observe(stdout.readable, "stdout")).arrayBuffer();
+    const receivedStderr = new Response(observe(stderr.readable, "stderr")).arrayBuffer();
+    const group = `::group::${ordinaryTestPath}:\n${close}`;
+    const routing = `::group::${routingFlowsTestPath}:\n${setup}`;
+    const stdoutStart = group.repeat(atCap ? 127 : 126) + routing;
+    const stderrStart = group.repeat(127) + start + marker;
+    const stderrEnd = failure + close;
+
+    try {
+      await stdoutWriter.write(encoder.encode(stdoutStart));
+      await stderrWriter.write(encoder.encode(stderrStart));
+      expect(rows).toHaveLength(atCap ? 511 : 509);
+      await stdoutWriter.write(encoder.encode(build));
+      expect(rows).toHaveLength(atCap ? 512 : 510);
+      expect(rows.at(-1)).toMatchObject({
+        ordinaryCoverageProgress: "routing-phase",
+        file: routingFlowsTestPath,
+        routingPhase: "build-start",
+      });
+      await stderrWriter.write(encoder.encode(stderrEnd));
+      await stdoutWriter.write(encoder.encode(close));
+    } finally {
+      await Promise.all([stdoutWriter.close(), stderrWriter.close()]);
+    }
+
+    expect(new Uint8Array(await receivedStdout)).toEqual(
+      encoder.encode(stdoutStart + build + close),
+    );
+    expect(new Uint8Array(await receivedStderr)).toEqual(encoder.encode(stderrStart + stderrEnd));
+    expect(rows).toHaveLength(512);
+    expect(rows.filter((row) => row.ordinaryCoverageProgress === "failure")).toEqual(
+      atCap
+        ? []
+        : [
+            {
+              ordinaryCoverageProgress: "failure",
+              file: creator,
+              observed: 9,
+              last: failure.trim(),
+              creatorCancellation: fields,
+            },
+          ],
+    );
+  }
+});
 
 test("ordinary progress streams only ordered routing milestones from the selected file", async () => {
   const { observe, observations } = collectOrdinaryProgress([
