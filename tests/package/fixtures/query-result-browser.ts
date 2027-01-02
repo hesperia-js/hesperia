@@ -1283,9 +1283,7 @@ async function verifyPageQueryRestore(browser: Browser, origin: string): Promise
     await page.locator("#page-query-stop").click({ timeout: 15_000 });
     await page.locator("#page-query-owner").waitFor({ state: "detached", timeout: 15_000 });
     await page.locator("#page-query-final").click({ timeout: 15_000 });
-    const retired = JSON.parse(
-      (await page.locator("#page-query-prepared").textContent()) ?? "null",
-    );
+    const retired = JSON.parse((await page.locator("#page-query-retired").textContent()) ?? "null");
 
     assert.equal(retired.mounts, 1);
     assert.equal(retired.cleanups, 1);

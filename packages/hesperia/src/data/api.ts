@@ -1,9 +1,11 @@
 import type { Contract, Graph, GraphOptions, OperationDefinition, OperationTree } from "aeolia";
 import {
+  assertDormantOwnerBoundMutationTask,
   createContractApi,
   createProviderBinding,
   type BindOperation,
   resolveOwnerBoundChannelApiMember,
+  resolveOwnerBoundMutationApiMember,
   resolveOwnerBoundPositionedFeedApiMember,
   resolveOwnerBoundQueryApiMember,
   type HesperiaContractApi,
@@ -762,6 +764,92 @@ export function bindImported(
   adaptedNamespaces.set(owner, namespaces);
 
   return bindValue(owner, value, cache, namespaces, mode);
+}
+
+/**
+ * Resolve the authentic Mutation member of a direct adapted import. The checked
+ * occurrence is owned by the caller and never selects a member from wire data.
+ * @internal
+ */
+export function resolveProjectorFreeImportedMutationMember(
+  owner: Owner<RuntimeServices>,
+  rawImportedMarker: unknown,
+  literalMemberName: string,
+):
+  | {
+      construct(registerRelease?: import("./task.ts").TaskReleaseRegistrar): unknown;
+      assertDormant(task: unknown): void;
+    }
+  | undefined {
+  owner.assertActive();
+
+  if (
+    !isDocumentOwner(owner) ||
+    !isObjectLike(rawImportedMarker) ||
+    typeof literalMemberName !== "string" ||
+    literalMemberName.length === 0
+  )
+    return undefined;
+
+  const adapted = adaptedApis.get(rawImportedMarker);
+
+  if (!adapted || adapted.project !== undefined) return undefined;
+
+  const context = owner.context;
+  const requestScope = context.target === "server" ? context.requestApiScope : undefined;
+  const requestRecord =
+    requestScope === undefined ? undefined : physicalRequestApiScopes.get(requestScope);
+
+  if (context.target === "server" && (!requestRecord || requestRecord.rootSignal.aborted))
+    return undefined;
+
+  const boundApi = bindImported(owner, rawImportedMarker);
+  const member = resolveOwnerBoundMutationApiMember(owner, boundApi, literalMemberName);
+
+  if (!member || adaptedApiGraphs.get(member.receiver) !== member.graph || !member.graph.active)
+    return undefined;
+
+  const version = member.graph.resetVersion.peek();
+
+  const recheck = (): void => {
+    owner.assertActive();
+
+    if (
+      owner.signal.aborted ||
+      owner.context !== context ||
+      !member.graph.active ||
+      member.graph.resetVersion.peek() !== version ||
+      adaptedApis.get(rawImportedMarker) !== adapted ||
+      ownerCaches.get(owner)?.get(rawImportedMarker) !== member.receiver ||
+      adaptedApiGraphs.get(member.receiver) !== member.graph ||
+      (requestScope !== undefined &&
+        (context.requestApiScope !== requestScope ||
+          physicalRequestApiScopes.get(requestScope) !== requestRecord ||
+          requestRecord?.rootSignal.aborted)) ||
+      resolveOwnerBoundMutationApiMember(owner, boundApi, literalMemberName) !== member
+    )
+      throw new TypeError("The projector-free Mutation member source changed");
+  };
+
+  const assertDormant = (task: unknown): void => {
+    recheck();
+    assertDormantOwnerBoundMutationTask(member, task);
+  };
+
+  return Object.freeze({
+    construct(registerRelease) {
+      recheck();
+
+      const task = registerRelease
+        ? member.constructPrepared(registerRelease)
+        : Reflect.apply(member.apiMember, member.receiver, []);
+
+      assertDormant(task);
+
+      return task;
+    },
+    assertDormant,
+  });
 }
 
 /**

@@ -9575,6 +9575,10 @@ async function runInstalledDataResume(mode: boolean | "channel", replayGraphActi
     const localPage = join(application, local, "+page.tsx");
 
     await createTestDirectory(join(application, local));
+    await copyTestFile(
+      join(fixture, "src", "CachedQuery.tsx"),
+      join(application, "src", "CachedQuery.tsx"),
+    );
     await copyTestFile(join(fixture, "local-api.ts"), join(application, "local-api.ts"));
     await copyTestFile(join(fixture, local, "+page.tsx"), localPage);
 

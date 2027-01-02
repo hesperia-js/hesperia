@@ -1075,7 +1075,10 @@ export function prepareGeneratedModule(
 
     if (
       options.renderTarget === "resume" &&
-      (component.continuations.some((item) => item.sourceFactories.length) ||
+      (component.continuations.some(
+        (item) =>
+          item.sourceFactories.length || item.captures.some((capture) => capture.mutationTask),
+      ) ||
         component.metadataCapturePlans.size > 0)
     )
       resumePrepareNames.set(
@@ -3700,6 +3703,26 @@ function captureRender(
   );
 }
 
+function mutationTaskCaptureOperands(
+  capture: RenderCapture,
+  span: SourceSpan,
+  options: IndexedGeneratedOptions,
+): GeneratedNode[] {
+  const task = capture.mutationTask!;
+  const marker = options.clientBindings.get(task.importedBindingId);
+
+  if (marker?.kind !== "import" || marker.mode !== "direct")
+    throw new TypeError("A checked Mutation capture has no direct imported API");
+
+  return [
+    literal(capture.id, span, options.source),
+    literal(task.componentId, span, options.source),
+    literal(task.useId, span, options.source),
+    identifier(marker.local, span, options.source),
+    literal(task.memberName, span, options.source),
+  ];
+}
+
 function captureValues(
   captures: readonly RenderCapture[],
   span: SourceSpan,
@@ -3707,6 +3730,19 @@ function captureValues(
   continuation?: AnalyzedRenderContinuation,
 ): GeneratedNode {
   const values: GeneratedNode[] = captures.map((capture) => {
+    if (capture.mutationTask)
+      return call(
+        optionsRuntime(options),
+        "captureDormantMutationTask",
+        [
+          runtimeOwner(options, span),
+          ...mutationTaskCaptureOperands(capture, span, options),
+          identifier(options.bindingAliases?.get(capture.id) ?? capture.name, span, options.source),
+        ],
+        span,
+        options.source,
+      );
+
     if (
       (capture.sourceUseAlias === "awaited" ||
         capture.sourceUseAlias === "base-feed" ||
@@ -15857,7 +15893,11 @@ function generateResumePreparation(
     ];
   };
   const cases = component.continuations
-    .filter((continuation) => continuation.sourceFactories.length > 0)
+    .filter(
+      (continuation) =>
+        continuation.sourceFactories.length > 0 ||
+        continuation.captures.some((capture) => capture.mutationTask),
+    )
     .map((continuation) => {
       const aliases = new Map(options.bindingAliases ?? []);
       const factoryIds = new Set(continuation.sourceFactories.map((factory) => factory.use.id));
@@ -16310,6 +16350,27 @@ function generateResumePreparation(
         );
       } else {
         for (const group of groups) statements.push(...group.body);
+      }
+
+      for (const capture of continuation.captures) {
+        if (!capture.mutationTask) continue;
+
+        statements.push(
+          step(
+            call(
+              optionsRuntime(options),
+              "prepareDormantMutationTask",
+              [
+                owner,
+                record,
+                preparedRecord,
+                ...mutationTaskCaptureOperands(capture, span, options),
+              ],
+              span,
+              options.source,
+            ),
+          ),
+        );
       }
 
       return {

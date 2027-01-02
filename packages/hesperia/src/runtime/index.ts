@@ -215,6 +215,8 @@ export type { Binding, WritableBinding } from "./binding.ts";
 export {
   acquireServerRenderSessionLifetime,
   captureComponent,
+  captureDormantMutationTask,
+  prepareDormantMutationTask,
   captureFilesystemResume,
   createFilesystemProgressiveCapture,
   createServerRenderSession,
