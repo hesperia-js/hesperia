@@ -12,8 +12,8 @@ import {
   sep,
   win32,
 } from "node:path";
-import { randomUUID } from "node:crypto";
-import { isDeepStrictEqual } from "node:util";
+import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual, types } from "node:util";
 import {
   snapshotPrepareBuildOptions,
   snapshotCloudflareAdapterBuildInput,
@@ -9678,7 +9678,7 @@ async function prepareServerBuildLocal(
     };
     const needsResumeChecking = adapter
       ? !staticRoleSelected
-      : !development && sourcePopulationInput.resumePlans.length > 0;
+      : sourcePopulationInput.resumePlans.length > 0;
     const resumePair = needsResumeChecking
       ? await checkedPairForCompositions(configured, primary)
       : undefined;
@@ -9918,7 +9918,14 @@ async function prepareServerBuildLocal(
         )
       : undefined;
 
+    const developmentCheckingFiles = developmentContinuation
+      ? await developmentFrameworkCheckingFiles(
+          developmentContinuation.frameworkRoles,
+          developmentContinuation.frameworkManifests,
+        )
+      : undefined;
     const finalPopulation: FilesystemGeneratedPopulation = Object.freeze({
+      ...(developmentCheckingFiles?.length ? { developmentCheckingFiles } : {}),
       modules: Object.freeze([...finalModules.values()]),
       ...(requestImportRoots ? { requestImportRoots } : {}),
       ...(requestImportRoots && requestImportNativeOwner
@@ -20111,8 +20118,7 @@ function isDevelopmentJsonObject(value: DevelopmentJsonValueV1): value is Develo
 function developmentNativePolicyProjection(
   policy: DevelopmentNativeTargetPolicyV1,
 ): DevelopmentSsrNativePolicyProjectionV1 {
-  const base = {
-    version: policy.version,
+  const details = {
     runtimeVersion: policy.runtimeVersion,
     conditions: Object.freeze([...policy.conditions]),
     externalModules: Object.freeze([...policy.externalModules]),
@@ -20124,7 +20130,7 @@ function developmentNativePolicyProjection(
       throw new ProjectError("The development Node target descriptor and native ABI do not match");
 
     return Object.freeze({
-      ...base,
+      version: policy.version,
       binding: Object.freeze({
         version: policy.binding.version,
         declaration: Object.freeze({ ...policy.binding.declaration }),
@@ -20132,6 +20138,7 @@ function developmentNativePolicyProjection(
         descriptorRevision: policy.binding.descriptorRevision,
       }),
       moduleABI: policy.moduleABI,
+      ...details,
     });
   }
 
@@ -20140,7 +20147,7 @@ function developmentNativePolicyProjection(
       throw new ProjectError("The development Bun target descriptor and native ABI do not match");
 
     return Object.freeze({
-      ...base,
+      version: policy.version,
       binding: Object.freeze({
         version: policy.binding.version,
         declaration: Object.freeze({ ...policy.binding.declaration }),
@@ -20148,6 +20155,7 @@ function developmentNativePolicyProjection(
         descriptorRevision: policy.binding.descriptorRevision,
       }),
       moduleABI: policy.moduleABI,
+      ...details,
     });
   }
 
@@ -20156,7 +20164,7 @@ function developmentNativePolicyProjection(
       throw new ProjectError("The development Bun target descriptor and native ABI do not match");
 
     return Object.freeze({
-      ...base,
+      version: policy.version,
       binding: Object.freeze({
         version: policy.binding.version,
         declaration: Object.freeze({ ...policy.binding.declaration }),
@@ -20164,6 +20172,7 @@ function developmentNativePolicyProjection(
         descriptorRevision: policy.binding.descriptorRevision,
       }),
       moduleABI: policy.moduleABI,
+      ...details,
     });
   }
 
@@ -20172,7 +20181,7 @@ function developmentNativePolicyProjection(
       throw new ProjectError("The development Bun target descriptor and native ABI do not match");
 
     return Object.freeze({
-      ...base,
+      version: policy.version,
       binding: Object.freeze({
         version: policy.binding.version,
         declaration: Object.freeze({ ...policy.binding.declaration }),
@@ -20180,6 +20189,7 @@ function developmentNativePolicyProjection(
         descriptorRevision: policy.binding.descriptorRevision,
       }),
       moduleABI: policy.moduleABI,
+      ...details,
     });
   }
 
@@ -20327,7 +20337,10 @@ export function validateDevelopmentSsrInputCutResolverGraphs(
     serverFields.get("mode"),
     "development SSR native resolver mode",
   );
-  const expectedPolicy = developmentNativePolicyProjection(nativePolicy);
+  const expectedPolicy = developmentJsonObject(
+    developmentNativePolicyProjection(nativePolicy),
+    "development SSR expected native policy",
+  );
 
   if (browserTarget !== "browser" || serverTarget !== "server")
     throw new ProjectError(
@@ -20472,32 +20485,53 @@ export function developmentFrameworkRoleFilenamesFromInputCut(
   )
     throw new ProjectError("The development SSR framework role composition must be a record");
 
+  const compositionLabel = "development SSR framework role composition";
+  const optionalFields = ["loading", "view", "errors"].filter((key) =>
+    Object.hasOwn(compositionValue, key),
+  );
   const compositionFields = developmentExactFields(
     compositionValue,
-    Object.hasOwn(compositionValue, "loading")
-      ? [
-          "filename",
-          "source",
-          "sourceDigest",
-          "bytes",
-          "routeId",
-          "application",
-          "layouts",
-          "page",
-          "loading",
-        ]
-      : [
-          "filename",
-          "source",
-          "sourceDigest",
-          "bytes",
-          "routeId",
-          "application",
-          "layouts",
-          "page",
-        ],
-    "development SSR framework role composition",
+    [
+      "filename",
+      "source",
+      "sourceDigest",
+      "bytes",
+      "routeId",
+      "application",
+      "layouts",
+      "page",
+      ...optionalFields,
+    ],
+    compositionLabel,
   );
+  const view = compositionFields.get("view");
+
+  if (compositionFields.has("view") && view !== "page" && view !== "not-found")
+    throw new ProjectError(compositionLabel + ".view must be a page or not-found view");
+
+  if (compositionFields.has("errors")) {
+    const errors = compositionFields.get("errors");
+
+    if (!Array.isArray(errors))
+      throw new ProjectError(compositionLabel + ".errors must be an array");
+
+    for (const [index, error] of errors.entries()) {
+      const label = compositionLabel + ".errors[" + index + "]";
+      const keys = ["routeNodeId", "filename"];
+
+      if (typeof error === "object" && error !== null && Object.hasOwn(error, "styleCompositionId"))
+        keys.push("styleCompositionId");
+
+      const fields = developmentExactFields(error, keys, label);
+
+      developmentFrameString(fields.get("routeNodeId"), label + ".routeNodeId");
+      developmentFrameString(fields.get("filename"), label + ".filename");
+
+      if (fields.has("styleCompositionId"))
+        developmentFrameString(fields.get("styleCompositionId"), label + ".styleCompositionId");
+    }
+  }
+
   const rawImporter = developmentFrameString(
     compositionFields.get("filename"),
     "development SSR framework role composition filename",
@@ -20647,7 +20681,10 @@ function developmentSsrGraphResolvedImport(
 
 function developmentGraphPackageCapture(
   filename: string,
-  manifests: ReturnType<typeof readDevelopmentNativeResolverGraphV2>["manifests"],
+  manifests: readonly {
+    readonly filename: string;
+    readonly packageName?: string;
+  }[],
 ): { readonly packageName: string; readonly root: string } {
   const key = sourceKey(filename);
   const candidates = manifests
@@ -20677,6 +20714,62 @@ function developmentGraphPackageCapture(
     );
 
   return Object.freeze({ packageName: manifest.packageName, root: packageRoot });
+}
+
+/** Retain common package types for the exact development-only framework imports. @internal */
+export async function developmentFrameworkCheckingFiles(
+  roles: DevelopmentSsrFrameworkRolesV1,
+  manifests: readonly Pick<
+    DevelopmentSsrFrameworkManifestSelectionV1,
+    "filename" | "packageName"
+  >[],
+): Promise<readonly VirtualModule[]> {
+  const files: VirtualModule[] = [];
+
+  for (const filename of Object.values(roles)) {
+    const { root } = developmentGraphPackageCapture(filename, manifests);
+    const profilePath = relative(join(root, "dist", "development"), filename);
+
+    if (
+      !profilePath.endsWith(".js") ||
+      isAbsolute(profilePath) ||
+      profilePath.startsWith(".." + sep)
+    )
+      continue;
+
+    const declaration = filename.replace(/\.js$/u, ".d.ts");
+    const installed = await lstat(declaration).catch((error: unknown) => {
+      if (isMissingFile(error)) return undefined;
+      throw error;
+    });
+
+    if (installed) {
+      if (!installed.isFile() || sourceKey(await realpath(declaration)) !== sourceKey(declaration))
+        throw new ProjectError(
+          "The installed framework declaration is not a package file: " + declaration,
+        );
+
+      continue;
+    }
+
+    const common = join(root, "dist", profilePath.replace(/\.js$/u, ".d.ts"));
+    const commonInfo = await lstat(common);
+
+    if (!commonInfo.isFile() || sourceKey(await realpath(common)) !== sourceKey(common))
+      throw new ProjectError("The development framework declaration left its package: " + common);
+
+    const request = relative(dirname(declaration), common.replace(/\.d\.ts$/u, ".js")).replaceAll(
+      "\\",
+      "/",
+    );
+
+    files.push({
+      filename: declaration,
+      source: "export * from " + JSON.stringify(request) + ";\n",
+    });
+  }
+
+  return files;
 }
 
 /** @internal Validate and narrow one structured-clone-safe pre-emission input cut. */
@@ -21203,15 +21296,95 @@ function developmentCapturedFrameworkRows(
   });
 }
 
-async function developmentModuleNamespace(moduleURL: string, label: string): Promise<object> {
+async function assertDevelopmentRuntimeSource(source: DevelopmentSsrFrameworkSourceSelectionV1) {
+  const runtimeURL = new URL(import.meta.resolve("hesperia/runtime"));
+
+  if (runtimeURL.protocol !== "file:" || runtimeURL.search || runtimeURL.hash)
+    throw new ProjectError("The executing Tooling Runtime route is not a plain file URL");
+
+  const runtimeFilename = await realpath(fileURLToPath(runtimeURL));
+
+  if (
+    source.packageName !== "hesperia" ||
+    developmentCanonicalFileURL(source.moduleURL, source.filename, "development Runtime URL") !==
+      pathToFileURL(source.filename).href ||
+    (await realpath(source.filename)) !== runtimeFilename ||
+    createHash("sha256")
+      .update(await readFile(runtimeFilename))
+      .digest("hex") !== source.sha256
+  )
+    throw new ProjectError(
+      "Development SSR Runtime source is not the executing Tooling package entry",
+    );
+
+  return runtimeFilename;
+}
+
+async function assertDevelopmentRuntimeLeafSource(
+  role: "Owner" | "native-owner",
+  source: DevelopmentSsrFrameworkSourceSelectionV1,
+  runtimeFilename: string,
+  graph: ReturnType<typeof readDevelopmentNativeResolverGraphV2>,
+) {
+  const runtime = graph.sources.find(
+    (row) => sourceKey(row.filename) === sourceKey(runtimeFilename),
+  );
+  const specifier =
+    runtime &&
+    (role === "Owner"
+      ? namedReExportSpecifier(runtime.source, runtime.filename, ["Owner", "RenderFault"])
+      : nativeReExportSpecifier(runtime.source, runtime.filename, "createNativeModuleRuntime"));
+
+  if (!runtime || specifier !== (role === "Owner" ? "./owner.js" : "./native-owner.js"))
+    throw new ProjectError(
+      `Development SSR Runtime does not re-export the canonical ${role} bindings`,
+    );
+
+  const leaf = developmentSsrGraphResolvedImport(
+    graph,
+    runtime.filename,
+    specifier,
+    `Hesperia ${role}`,
+  );
+  const leafURL = new URL(specifier, pathToFileURL(runtimeFilename)).href;
+  const leafFilename = fileURLToPath(leafURL);
+
+  if (
+    source.packageName !== "hesperia" ||
+    source.filename !== leafFilename ||
+    source.moduleURL !== leafURL ||
+    sourceKey(leaf.filename) !== sourceKey(source.filename) ||
+    leaf.digest !== "sha256-" + source.sha256 ||
+    (await realpath(source.filename)) !== leafFilename ||
+    createHash("sha256")
+      .update(await readFile(leafFilename))
+      .digest("hex") !== source.sha256
+  )
+    throw new ProjectError(
+      `Development SSR ${role} source is not the captured Tooling package leaf`,
+    );
+}
+
+async function developmentModuleNamespace(
+  moduleURL: string,
+  label: string,
+  isRuntime: boolean,
+): Promise<object> {
   const namespace: unknown = await import(moduleURL);
+  const tag = types.isModuleNamespaceObject?.(namespace)
+    ? Object.getOwnPropertyDescriptor(namespace, Symbol.toStringTag)
+    : undefined;
 
   if (
     namespace === null ||
     typeof namespace !== "object" ||
     Array.isArray(namespace) ||
-    Object.getPrototypeOf(namespace) !== null ||
-    Object.isExtensible(namespace)
+    Object.isExtensible(namespace) ||
+    tag?.value !== "Module" ||
+    tag.writable !== false ||
+    tag.enumerable !== false ||
+    tag.configurable !== false ||
+    (isRuntime && namespace !== activeToolingRuntime)
   )
     throw new ProjectError(
       `The selected ${label} module did not produce its canonical live namespace`,
@@ -21361,16 +21534,20 @@ export async function issueDevelopmentSsrSelection(input: {
     frameworkRoles,
   );
   const namespaceByFilename = new Map<string, object>();
-  const roleFilenames = Object.values(frameworkRoles).map((filename) =>
-    developmentCanonicalInputFilename(root, filename),
+  const roleFilenames = Object.entries(frameworkRoles).map(
+    ([role, filename]) => [role, developmentCanonicalInputFilename(root, filename)] as const,
   );
 
-  if (new Set(roleFilenames.map(sourceKey)).size !== roleFilenames.length)
+  if (
+    new Set(roleFilenames.map(([, filename]) => sourceKey(filename))).size !== roleFilenames.length
+  )
     throw new ProjectError(
       "The six development framework roles do not select six distinct module URLs",
     );
 
-  for (const filename of roleFilenames) {
+  let runtimeFilename: string | undefined;
+
+  for (const [role, filename] of roleFilenames) {
     const selected = [...selectedRows.sources.values()].find(
       (row) => sourceKey(row.filename) === sourceKey(filename),
     );
@@ -21380,10 +21557,40 @@ export async function issueDevelopmentSsrSelection(input: {
         `The main-issued framework role is outside the selected package capture: ${filename}`,
       );
 
-    namespaceByFilename.set(
-      selected.filename,
-      await developmentModuleNamespace(selected.moduleURL, filename),
+    if (role === "runtime") runtimeFilename = await assertDevelopmentRuntimeSource(selected);
+    if (role === "owner" || role === "nativeOwner") {
+      if (runtimeFilename === undefined)
+        throw new ProjectError(
+          "Development SSR Runtime leaf has no verified Tooling Runtime entry",
+        );
+
+      await assertDevelopmentRuntimeLeafSource(
+        role === "owner" ? "Owner" : "native-owner",
+        selected,
+        runtimeFilename,
+        resolverGraphs.server,
+      );
+    }
+
+    const namespace = await developmentModuleNamespace(
+      selected.moduleURL,
+      filename,
+      role === "runtime",
     );
+
+    if (role === "owner") {
+      for (const name of ["Owner", "RenderFault"]) {
+        if (
+          developmentNamespaceFunction(namespace, name, "Hesperia Owner") !==
+          developmentNamespaceFunction(activeToolingRuntime, name, "active Tooling Runtime")
+        )
+          throw new ProjectError(
+            "Development SSR Owner exports do not match the executing Tooling Runtime",
+          );
+      }
+    }
+
+    namespaceByFilename.set(selected.filename, namespace);
   }
 
   const frameworkSource = (filename: string) => {
@@ -24878,6 +25085,7 @@ type ConfiguredNativeContinuation = ReturnType<ConfiguredNativeDiscovery["seal"]
 
 interface FilesystemGeneratedPopulation {
   readonly modules: readonly VirtualModule[];
+  readonly developmentCheckingFiles?: readonly VirtualModule[];
   readonly requestImportBootstrap?: {
     readonly entry: VirtualModule;
     readonly bridge: VirtualModule;
@@ -27865,6 +28073,20 @@ async function configuredCompilation(
       source: declaration.code,
     })),
   );
+
+  for (const declaration of finalPopulation?.developmentCheckingFiles ?? []) {
+    const key = sourceKey(declaration.filename);
+
+    if (
+      [...sources.keys()].some((filename) => sourceKey(filename) === key) ||
+      checkingRoots.some((module) => sourceKey(module.filename) === key) ||
+      additionalFiles.some((module) => sourceKey(module.filename) === key)
+    )
+      throw new ProjectError("A development framework declaration collides with a checking input");
+
+    // These declarations belong to the TypeScript view only, never the runtime resolver.
+    additionalFiles.push(declaration);
+  }
 
   const publicProjection =
     configuration.public === undefined ? undefined : projectPublicValues(configuration.public);

@@ -763,7 +763,10 @@ async function readTargetedBrowserCapture(output: string) {
   return capture;
 }
 
-const emittedToolingServer = resolve(import.meta.dir, "../../packages/tooling/dist/server.js");
+const emittedToolingServer = resolve(
+  import.meta.dir,
+  "../../packages/tooling/dist/development/server.js",
+);
 const nativeSsrFixture = resolve(import.meta.dir, "fixtures/applications/development-native-ssr");
 const nativeSsrFixtureFiles = [
   "hesperia.config.ts",
@@ -793,12 +796,12 @@ interface NativeLoadHolderObservation {
   readonly byteLength: number;
 }
 
-const nativeLoadHolderPreloadSource = String.raw`
+const nativeLoadHolderObserverSource = String.raw`
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, watch } from "node:fs";
 import { access, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join, relative, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const controlDirectory = process.env.HESPERIA_NATIVE_SSR_CONTROL_DIRECTORY;
 const stageRootValue = process.env.HESPERIA_NATIVE_SSR_STAGE_ROOT;
@@ -869,41 +872,61 @@ async function waitForFile(path) {
   });
 }
 
-Bun.plugin({
-  name: "hesperia-native-load-holder-test",
-  setup(builder) {
-    builder.onLoad({ filter: /[.]mjs$/u }, async (args) => {
-      const filename = resolvedFilename(args.path);
+function stagePathPattern(path) {
+  return path
+    .replaceAll("\\", "/")
+    .split("/")
+    .map((part) => part.replace(/[.*+?^$(){}|[\]\\]/gu, "\\$&"))
+    .join("[/\\\\]");
+}
 
-      if (heldStageDirectory && filename === join(heldStageDirectory, "entry.mjs"))
-        await writeReceipt(entryStartedPath, { specifier: args.path, filename });
+const stagedModuleFilter = new RegExp(
+  "^(?:" +
+    stagePathPattern(stageRoot) +
+    "|" +
+    stagePathPattern(pathToFileURL(stageRoot).href) +
+    ")[/\\\\]hesperia-native-host-[^/\\\\]+[/\\\\](?:__hesperia_native_owner_v1|entry)[.]mjs$",
+  process.platform === "win32" ? "iu" : "u",
+);
 
-      if (held || !existsSync(armedPath) || !isStagedNativeBridge(filename)) return;
+export function installNativeLoadHolder() {
+  Bun.plugin({
+    name: "hesperia-native-load-holder-test",
+    setup(builder) {
+      builder.onLoad({ filter: stagedModuleFilter }, async (args) => {
+        const filename = resolvedFilename(args.path);
 
-      held = true;
-      heldStageDirectory = dirname(filename);
-      const bytes = await readFile(filename);
-      await writeReceipt(startedPath, {
-        specifier: args.path,
-        filename,
-        stageDirectory: heldStageDirectory,
-        sha256: createHash("sha256").update(bytes).digest("hex"),
-        byteLength: bytes.byteLength,
+        if (heldStageDirectory && filename === join(heldStageDirectory, "entry.mjs"))
+          await writeReceipt(entryStartedPath, { specifier: args.path, filename });
+
+        if (!held && existsSync(armedPath) && isStagedNativeBridge(filename)) {
+          held = true;
+          heldStageDirectory = dirname(filename);
+          const bytes = await readFile(filename);
+          await writeReceipt(startedPath, {
+            specifier: args.path,
+            filename,
+            stageDirectory: heldStageDirectory,
+            sha256: createHash("sha256").update(bytes).digest("hex"),
+            byteLength: bytes.byteLength,
+          });
+          await waitForFile(releasePath);
+          await writeReceipt(resumedPath, "released");
+        }
+
+        return { contents: await readFile(filename), loader: "js" };
       });
-      await waitForFile(releasePath);
-      await writeReceipt(resumedPath, "released");
-
-      return undefined;
-    });
-  },
-});
+    },
+  });
+}
 `;
 
 function nativeLoadHolderServerHarnessSource(serverModuleURL: string): string {
   return String.raw`
+import { installNativeLoadHolder } from "./native-load-holder-observer.mjs";
+import { existsSync, watch } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { watch } from "node:fs";
-import { access, rename, writeFile } from "node:fs/promises";
+import { rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 const controlDirectory = process.env.HESPERIA_NATIVE_SSR_CONTROL_DIRECTORY;
@@ -912,6 +935,8 @@ if (!controlDirectory)
   throw new Error("The native load holder server is missing its control directory");
 
 const serverReadyPath = join(controlDirectory, "native-load-holder-server-ready.json");
+const bridgeArmedPath = join(controlDirectory, "native-load-holder-armed");
+const bridgeArmedAckPath = join(controlDirectory, "native-load-holder-armed-ack");
 const serverCloseRequestPath = join(controlDirectory, "native-load-holder-server-close-request");
 const serverCloseCalledPath = join(controlDirectory, "native-load-holder-server-close-called");
 const serverCloseProbePath = join(controlDirectory, "native-load-holder-server-close-probe");
@@ -926,35 +951,34 @@ async function writeReceipt(path, value) {
   await rename(temporaryPath, path);
 }
 
-async function waitForFile(path) {
-  try {
-    await access(path);
+async function waitForFile(path, alternative) {
+  const requestedPath = () => {
+    if (existsSync(path)) return path;
+    if (alternative && existsSync(alternative)) return alternative;
+  };
+  const current = requestedPath();
 
-    return;
-  } catch {}
+  if (current !== undefined) return current;
 
-  await new Promise((resolvePromise, rejectPromise) => {
+  return new Promise((resolvePromise, rejectPromise) => {
     let settled = false;
-    const watcher = watch(dirname(path), () => {
-      void access(path).then(
-        () => finish(),
-        () => undefined,
-      );
-    });
-    const finish = (error) => {
+    const inspect = () => {
+      const requested = requestedPath();
+
+      if (requested !== undefined) finish(undefined, requested);
+    };
+    const watcher = watch(dirname(path), inspect);
+    const finish = (error, requested) => {
       if (settled) return;
       settled = true;
       watcher.close();
 
-      if (error === undefined) resolvePromise();
+      if (error === undefined) resolvePromise(requested);
       else rejectPromise(error);
     };
 
     watcher.on("error", finish);
-    void access(path).then(
-      () => finish(),
-      () => undefined,
-    );
+    inspect();
   });
 }
 
@@ -976,11 +1000,19 @@ function describeError(error) {
 }
 
 async function startNativeSsrServer() {
+  console.error("Native load holder phase: importing emitted development server");
   const { devProject } = await import(${JSON.stringify(serverModuleURL)});
+  console.error("Native load holder phase: preparing initial server");
   const server = await devProject(process.cwd(), { port: 0 });
 
   await writeReceipt(serverReadyPath, { url: server.url.href });
-  await waitForFile(serverCloseRequestPath);
+  console.error("Native load holder phase: ready for revision A");
+  if ((await waitForFile(serverCloseRequestPath, bridgeArmedPath)) === bridgeArmedPath) {
+    installNativeLoadHolder();
+    await writeReceipt(bridgeArmedAckPath, "armed");
+    console.error("Native load holder phase: observer armed for revision B");
+    await waitForFile(serverCloseRequestPath);
+  }
 
   const closing = server.close();
   const closeOutcome = closing.then(
@@ -2032,34 +2064,31 @@ async function withNativeLoadHolderProjectServer(
   const root = await createNativeSsrProject(nativeSsrBunHonoTarget);
   const controlDirectory = await createNativeSsrControlDirectory();
   const stageRoot = join(controlDirectory, "native-load-staging");
-  const preloadPath = join(controlDirectory, "native-load-holder-preload.mjs");
+  const observerPath = join(controlDirectory, "native-load-holder-observer.mjs");
   const harnessPath = join(controlDirectory, "native-load-holder-server.mjs");
 
   await mkdir(stageRoot);
-  await writeFile(preloadPath, nativeLoadHolderPreloadSource);
+  await writeFile(observerPath, nativeLoadHolderObserverSource);
   await writeFile(
     harnessPath,
     nativeLoadHolderServerHarnessSource(pathToFileURL(emittedToolingServer).href),
   );
 
-  const child = Bun.spawn(
-    [process.execPath, "--conditions=development", "--preload", preloadPath, harnessPath],
-    {
-      cwd: root,
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-      env: {
-        ...Bun.env,
-        HESPERIA_NATIVE_SSR_CONTROL_DIRECTORY: controlDirectory,
-        HESPERIA_NATIVE_SSR_STAGE_ROOT: stageRoot,
-        TEMP: stageRoot,
-        TMP: stageRoot,
-        TMPDIR: stageRoot,
-        BUN_TMPDIR: stageRoot,
-      },
+  const child = Bun.spawn([process.execPath, "--conditions=development", harnessPath], {
+    cwd: root,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+    env: {
+      ...Bun.env,
+      HESPERIA_NATIVE_SSR_CONTROL_DIRECTORY: controlDirectory,
+      HESPERIA_NATIVE_SSR_STAGE_ROOT: stageRoot,
+      TEMP: stageRoot,
+      TMP: stageRoot,
+      TMPDIR: stageRoot,
+      BUN_TMPDIR: stageRoot,
     },
-  );
+  });
   const stdoutTask = new Response(child.stdout).text();
   const stderrTask = new Response(child.stderr).text();
   const readyPath = join(controlDirectory, "native-load-holder-server-ready.json");
@@ -2073,11 +2102,13 @@ async function withNativeLoadHolderProjectServer(
   );
   const closeOutcomePath = join(controlDirectory, "native-load-holder-server-close-outcome.json");
   const bridgeArmedPath = join(controlDirectory, "native-load-holder-armed");
+  const bridgeArmedAckPath = join(controlDirectory, "native-load-holder-armed-ack");
   const bridgeStartedPath = join(controlDirectory, "native-load-holder-started.json");
   const bridgeReleasePath = join(controlDirectory, "native-load-holder-release");
   const bridgeResumedPath = join(controlDirectory, "native-load-holder-resumed");
   let bodyFailed = false;
   let bodyFailure: unknown;
+  let startupFailureReported = false;
 
   const writeOnce = async (path: string, contents: string): Promise<void> => {
     if (!existsSync(path)) await writeNativeSsrMarker(path, contents);
@@ -2104,13 +2135,15 @@ async function withNativeLoadHolderProjectServer(
     try {
       await waitForControlFile(readyPath);
     } catch (error) {
-      if (existsSync(failurePath))
+      if (existsSync(failurePath)) {
+        startupFailureReported = true;
         throw new Error(
           `Native load holder server failed to start: ${await readFile(failurePath, "utf8")}`,
           {
             cause: error,
           },
         );
+      }
 
       throw error;
     }
@@ -2133,6 +2166,7 @@ async function withNativeLoadHolderProjectServer(
       url: new URL(ready.url),
       async arm() {
         await writeOnce(bridgeArmedPath, "armed");
+        await waitForControlFile(bridgeArmedAckPath);
       },
       async waitForBridge() {
         await waitForControlFile(bridgeStartedPath);
@@ -2156,7 +2190,7 @@ async function withNativeLoadHolderProjectServer(
           !("byteLength" in value) ||
           typeof value.byteLength !== "number"
         )
-          throw new Error("The native load holder preload wrote an invalid bridge receipt");
+          throw new Error("The native load holder observer wrote an invalid bridge receipt");
 
         return value as NativeLoadHolderObservation;
       },
@@ -2282,6 +2316,23 @@ async function withNativeLoadHolderProjectServer(
     );
   } catch (error) {
     cleanupFailures.push(error);
+  }
+
+  if (bodyFailed) {
+    const phases = output?.[1]
+      .split(/\r?\n/u)
+      .filter((line) => line.startsWith("Native load holder phase: "));
+
+    if (phases?.length) cleanupFailures.push(new Error(phases[phases.length - 1]));
+
+    if (!startupFailureReported && existsSync(failurePath))
+      try {
+        const lateFailure = (await readFile(failurePath, "utf8")).slice(0, 4_096);
+
+        cleanupFailures.push(new Error("Native load holder child reported: " + lateFailure));
+      } catch (error) {
+        cleanupFailures.push(error);
+      }
   }
 
   if (childExitCode !== expectedExitCode) {
@@ -7302,6 +7353,306 @@ export default function Page() { return <main>{value.join(",")}</main>; }`;
       expect(await fetchNativeSsrHtml(url)).toContain("NATIVE_SSR_REVISION_B");
     });
   }, 90_000);
+
+  test("development SSR accepts the captured native policy and refuses changed or misordered policy", async () => {
+    const signal = AbortSignal.timeout(45_000);
+    const root = await createNativeSsrProject(nativeSsrBunHonoTarget);
+    const control = await createNativeSsrControlDirectory();
+    const harness = join(control, "native-policy.mjs");
+    const receipt = join(control, "native-policy-receipt.json");
+    const toolingModule = pathToFileURL(
+      resolve(import.meta.dir, "../../packages/tooling/src/project.ts"),
+    );
+    const hostingModule = pathToFileURL(
+      resolve(import.meta.dir, "../../packages/hosting/src/internal/index.ts"),
+    );
+    const runtimeReferenceModule = pathToFileURL(
+      resolve(import.meta.dir, "../../packages/hosting/src/development-runtime-reference.ts"),
+    );
+
+    await writeFile(
+      join(root, "src/routes/+error.tsx"),
+      "export default function RootError() { return <main>Root error</main>; }",
+    );
+    await writeFile(
+      harness,
+      `import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { writeFile } from "node:fs/promises";
+import {
+  developmentFrameworkRoleFilenamesFromInputCut,
+  prepareDevelopmentProjectLocal,
+  validateDevelopmentSsrInputCutResolverGraphs,
+} from ${JSON.stringify(toolingModule.href)};
+import { resolveDevelopmentNativeTargetPolicy } from ${JSON.stringify(hostingModule.href)};
+import {
+  assertDevelopmentRuntimeLeafBindings,
+  assertDevelopmentRuntimeLeafNamespace,
+  assertDevelopmentRuntimeLeafReference,
+  assertDevelopmentRuntimeReference,
+} from ${JSON.stringify(runtimeReferenceModule.href)};
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const root = process.cwd();
+const expectedPolicy = resolveDevelopmentNativeTargetPolicy(${JSON.stringify(nativeSsrBunHonoTarget)});
+const completed = new Error("Native resolver policy checks completed");
+const assertDevelopmentOwnerReference = (reference, source) =>
+  assertDevelopmentRuntimeLeafReference("Owner", reference, source);
+
+await assert.rejects(
+  prepareDevelopmentProjectLocal(root, {
+    requestId: randomUUID(),
+    async continueWithSelection({ inputCut }) {
+      const { browser, server } = validateDevelopmentSsrInputCutResolverGraphs(root, inputCut, expectedPolicy);
+      const policy = inputCut.resolvers.server.nativePolicy;
+
+      assert.equal(browser.mode, "development");
+      assert.equal(server.mode, "development");
+      assert.deepEqual(server.policy, policy);
+      assert.deepEqual(Object.keys(policy), [
+        "version", "binding", "moduleABI", "runtimeVersion", "conditions", "externalModules", "provenance",
+      ]);
+      assert.ok(policy.externalModules.includes("bun"));
+
+      const [composition, ...otherCompositions] = inputCut.routes.compositions;
+
+      assert.equal(composition.view, "page");
+      assert.equal(composition.errors.length, 1);
+      assert.equal(composition.errors[0].routeNodeId, "/");
+      assert.equal(composition.errors[0].filename, "src/routes/+error.tsx");
+      const roles = developmentFrameworkRoleFilenamesFromInputCut(root, inputCut, server);
+      const sourceFor = (selected) => {
+        const filename = resolve(root, selected);
+        const captured = server.sources.find((source) => resolve(root, source.filename) === filename);
+        assert.ok(captured);
+        return {
+          filename,
+          moduleURL: pathToFileURL(filename).href,
+          packageName: "hesperia",
+          bytes: new Blob([captured.source]),
+          sha256: captured.digest.slice("sha256-".length),
+        };
+      };
+      const runtimeSource = sourceFor(roles.runtime);
+      const ownerSource = sourceFor(roles.owner);
+      const runtimeNamespace = await import(runtimeSource.moduleURL);
+      const ownerNamespace = await import(ownerSource.moduleURL);
+
+      assertDevelopmentRuntimeReference(
+        { filename: runtimeSource.filename, moduleURL: runtimeSource.moduleURL, namespace: runtimeNamespace },
+        runtimeSource,
+      );
+      assert.throws(
+        () => assertDevelopmentRuntimeReference(
+          { filename: ownerSource.filename, moduleURL: ownerSource.moduleURL, namespace: runtimeNamespace },
+          ownerSource,
+        ),
+        { name: "TypeError", message: "Development SSR Runtime source is not the executing Hosting package entry" },
+      );
+      assert.throws(
+        () => assertDevelopmentRuntimeReference(
+          { filename: runtimeSource.filename, moduleURL: runtimeSource.moduleURL, namespace: ownerNamespace },
+          runtimeSource,
+        ),
+        { name: "TypeError", message: "Development SSR Runtime reference is not the exact live Hosting namespace" },
+      );
+
+      const ownerReference = {
+        filename: ownerSource.filename, moduleURL: ownerSource.moduleURL, namespace: ownerNamespace,
+      };
+      await assertDevelopmentOwnerReference(ownerReference, ownerSource);
+
+      const copiedOwner = Object.freeze(
+        Object.defineProperties({}, Object.getOwnPropertyDescriptors(ownerNamespace)),
+      );
+      await assert.rejects(
+        assertDevelopmentOwnerReference({ ...ownerReference, namespace: copiedOwner }, ownerSource),
+        { name: "TypeError", message: "Development SSR Owner reference is not the exact live Hosting namespace" },
+      );
+
+      const alternateOwnerPath = resolve(import.meta.dir, "alternate-owner.mjs");
+      await writeFile(
+        alternateOwnerPath,
+        "export { Owner, RenderFault } from " + JSON.stringify(ownerSource.moduleURL) + ";",
+        { flag: "wx" },
+      );
+      const alternateOwner = await import(pathToFileURL(alternateOwnerPath).href);
+      assert.notEqual(alternateOwner, ownerNamespace);
+      assert.equal(alternateOwner.Owner, ownerNamespace.Owner);
+      assert.equal(alternateOwner.RenderFault, ownerNamespace.RenderFault);
+      await assert.rejects(
+        assertDevelopmentOwnerReference({ ...ownerReference, namespace: alternateOwner }, ownerSource),
+        { name: "TypeError", message: "Development SSR Owner reference is not the exact live Hosting namespace" },
+      );
+      await assert.rejects(
+        assertDevelopmentOwnerReference(
+          { filename: runtimeSource.filename, moduleURL: runtimeSource.moduleURL, namespace: ownerNamespace },
+          runtimeSource,
+        ),
+        { name: "TypeError", message: "Development SSR Owner source is not the executing Hosting package leaf" },
+      );
+
+      const nativeOwnerSource = sourceFor(roles.nativeOwner);
+      const nativeOwnerNamespace = await import(nativeOwnerSource.moduleURL);
+      const nativeOwnerReference = {
+        filename: nativeOwnerSource.filename,
+        moduleURL: nativeOwnerSource.moduleURL,
+        namespace: nativeOwnerNamespace,
+      };
+
+      assertDevelopmentRuntimeLeafNamespace(nativeOwnerNamespace, "native-owner");
+      await assertDevelopmentRuntimeLeafReference("native-owner", nativeOwnerReference, nativeOwnerSource);
+      assert.throws(
+        () => assertDevelopmentRuntimeLeafNamespace(
+          Object.freeze(Object.defineProperties({}, Object.getOwnPropertyDescriptors(nativeOwnerNamespace))),
+          "native-owner",
+        ),
+        { name: "TypeError", message: "Development SSR native-owner reference must retain a live module namespace" },
+      );
+
+      const foreignFactoryPath = resolve(import.meta.dir, "foreign-native-factory.mjs");
+      await writeFile(
+        foreignFactoryPath,
+        "export function createNativeModuleRuntime() {} export { createNativeModuleEntryBridge } from " +
+          JSON.stringify(nativeOwnerSource.moduleURL) + ";",
+        { flag: "wx" },
+      );
+      const foreignFactory = await import(pathToFileURL(foreignFactoryPath).href);
+
+      assertDevelopmentRuntimeLeafNamespace(foreignFactory, "native-owner");
+      assert.notEqual(foreignFactory.createNativeModuleRuntime, nativeOwnerNamespace.createNativeModuleRuntime);
+      assert.equal(foreignFactory.createNativeModuleEntryBridge, nativeOwnerNamespace.createNativeModuleEntryBridge);
+      assert.throws(
+        () => assertDevelopmentRuntimeLeafBindings(foreignFactory, "native-owner"),
+        { name: "TypeError", message: "Development SSR native-owner exports do not match the executing Hosting Runtime" },
+      );
+      await assert.rejects(
+        assertDevelopmentRuntimeLeafReference("Owner", nativeOwnerReference, nativeOwnerSource),
+        { name: "TypeError", message: "Development SSR Owner source is not the executing Hosting package leaf" },
+      );
+
+      const withComposition = (selected) => ({
+        ...inputCut,
+        routes: { ...inputCut.routes, compositions: [selected, ...otherCompositions] },
+      });
+
+      assert.throws(
+        () => developmentFrameworkRoleFilenamesFromInputCut(
+          root, withComposition({ ...composition, unknownField: true }), server,
+        ),
+        { name: "ProjectError", message: "development SSR framework role composition has unknown or missing fields" },
+      );
+      assert.throws(
+        () => developmentFrameworkRoleFilenamesFromInputCut(
+          root,
+          withComposition({
+            ...composition,
+            errors: [{ ...composition.errors[0], routeNodeId: 0 }],
+          }),
+          server,
+        ),
+        { name: "ProjectError", message: "development SSR framework role composition.errors[0].routeNodeId must be a nonempty string" },
+      );
+
+      const withPolicy = (nativePolicy) => ({
+        ...inputCut,
+        resolvers: {
+          ...inputCut.resolvers,
+          server: { ...inputCut.resolvers.server, nativePolicy },
+        },
+      });
+      const externalModules = policy.externalModules.filter((name) => name !== "bun");
+
+      assert.equal(externalModules.includes("bun"), false);
+      assert.throws(
+        () => validateDevelopmentSsrInputCutResolverGraphs(
+          root, withPolicy({ ...policy, externalModules }), expectedPolicy,
+        ),
+        { name: "ProjectError", message: "The development SSR native resolver cut differs from the actual captured native policy" },
+      );
+
+      const { runtimeVersion, ...policyFields } = policy;
+      const reordered = { runtimeVersion, ...policyFields };
+
+      assert.deepEqual(reordered, policy);
+      assert.equal(Object.keys(reordered)[0], "runtimeVersion");
+      assert.throws(
+        () => validateDevelopmentSsrInputCutResolverGraphs(root, withPolicy(reordered), expectedPolicy),
+        { name: "TypeError", message: "development native resolver cut.policy has unexpected, missing or misordered own fields" },
+      );
+
+      return Promise.reject(completed);
+    },
+  }),
+  { name: "ProjectError", message: completed.message },
+);
+
+await writeFile(
+  ${JSON.stringify(receipt)},
+  JSON.stringify([
+    "captured-cut-accepted",
+    "composition-accepted",
+    "runtime-entry-accepted",
+    "wrong-runtime-source-refused",
+    "unequal-runtime-namespace-refused",
+    "canonical-owner-accepted",
+    "copied-owner-refused",
+    "same-exports-owner-refused",
+    "wrong-owner-source-refused",
+    "canonical-native-owner-accepted",
+    "copied-native-owner-refused",
+    "wrong-native-owner-binding-refused",
+    "wrong-runtime-leaf-role-refused",
+    "unknown-composition-field-refused",
+    "malformed-error-role-refused",
+    "missing-bun-refused",
+    "misordered-policy-refused",
+  ]),
+  { flag: "wx" },
+);
+`,
+    );
+    signal.throwIfAborted();
+
+    const child = Bun.spawn([process.execPath, "--conditions=development", harness], {
+      cwd: root,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      signal,
+    });
+    const [code, stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
+
+    if (code !== 0)
+      throw new Error(
+        "Native resolver policy fixture exited with code " + code + "\n" + stdout + stderr,
+      );
+
+    expect(JSON.parse(await readFile(receipt, "utf8"))).toEqual([
+      "captured-cut-accepted",
+      "composition-accepted",
+      "runtime-entry-accepted",
+      "wrong-runtime-source-refused",
+      "unequal-runtime-namespace-refused",
+      "canonical-owner-accepted",
+      "copied-owner-refused",
+      "same-exports-owner-refused",
+      "wrong-owner-source-refused",
+      "canonical-native-owner-accepted",
+      "copied-native-owner-refused",
+      "wrong-native-owner-binding-refused",
+      "wrong-runtime-leaf-role-refused",
+      "unknown-composition-field-refused",
+      "malformed-error-role-refused",
+      "missing-bun-refused",
+      "misordered-policy-refused",
+    ]);
+  });
 
   test("ProjectServer.close joins a held bridge before the staged entry import", async () => {
     await withNativeLoadHolderProjectServer(

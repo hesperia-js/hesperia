@@ -1,3 +1,4 @@
+import { importDevelopmentDefinitions } from "#hesperia-development-definitions";
 import { resolveAppConfiguration } from "../application.ts";
 import { installHistoryTracking } from "../routing/history.ts";
 import { createRouteHost } from "../routing/route-host.ts";
@@ -1392,7 +1393,7 @@ export async function bootstrapDevelopmentApplication<Runtime extends object>(
         let original: Promise<unknown>;
 
         try {
-          original = import(definitionsURL.href);
+          original = importDevelopmentDefinitions(definitionsURL);
         } catch (cause) {
           try {
             moduleUsePort.threw(ticket, cause);

@@ -17,8 +17,9 @@ import { PluginPipeline } from "../../packages/tooling/src/plugin-pipeline.ts";
 import { bundleCssRoots, CssBundleError } from "../../packages/tooling/src/css-bundling.ts";
 import { decodeDevelopmentAuthorityEventTextV5 } from "../../packages/hesperia/src/runtime/update-protocol.ts";
 import { stylex } from "../../packages/stylex/src/index.ts";
-import { checkSources, prepareBuild } from "../../packages/tooling/src/project.ts";
-import { devProject } from "../../packages/tooling/src/server.ts";
+import { prepareBuild } from "@hesperia/tooling/project-service";
+import { checkSources } from "../../packages/tooling/src/project.ts";
+import { developmentRetirementMs, workerFixture } from "./development-worker-case.ts";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
 
 const roots: string[] = [];
@@ -78,6 +79,10 @@ test("StyleX rebases aliased static URLs before hashing and bundles both contrib
   const plugin = stylex();
 
   const pipeline = new PluginPipeline([plugin]);
+
+  await pipeline.pinSource(alphaFile, alphaSource);
+
+  await pipeline.pinSource(betaFile, betaSource);
 
   const authoredSources = new Map([
     [alphaFile, { filename: alphaFile, authored: alphaSource, current: alphaSource }],
@@ -169,7 +174,13 @@ test("StyleX rebases aliased static URLs before hashing and bundles both contrib
 
   expect(pipeline.watch).toContainEqual({ kind: "file", file: betaImage });
 
-  expect(pipeline.capturedFiles).toHaveLength(0);
+  expect(pipeline.capturedFiles.map((file) => file.filename)).toStrictEqual([alphaFile, betaFile]);
+
+  for (const file of pipeline.capturedFiles) {
+    expect(new Uint8Array(await file.blob.arrayBuffer())).toStrictEqual(
+      new TextEncoder().encode(authoredSources.get(file.filename)!.authored),
+    );
+  }
 
   const padding = css.indexOf(".x1i3ajwb");
 
@@ -252,6 +263,8 @@ export const styles = stylex.create({ root: { backgroundImage: 'url("./gone.svg"
 `;
 
   const pipeline = new PluginPipeline([stylex()]);
+
+  await pipeline.pinSource(filename, source);
 
   const transformed = await pipeline.transformSources(
     new Map([[filename, { filename, authored: source, current: source }]]),
@@ -390,11 +403,13 @@ test("a StyleX image-only development edit publishes a CSS revision", async () =
 
   const asset = join(root, "src", "cards", "images", "icon.svg");
 
-  let server: Awaited<ReturnType<typeof devProject>> | undefined;
+  const signal = AbortSignal.timeout(90_000 - developmentRetirementMs);
+
+  const fixture = workerFixture(root);
 
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 
-  try {
+  async function exercise() {
     await linkFrameworkPackages(root);
 
     await linkStylexPackages(root);
@@ -435,15 +450,16 @@ test("a StyleX image-only development edit publishes a CSS revision", async () =
 
     expect(initialCss).toBeDefined();
 
-    server = await devProject(root, { port: 0 }).catch((error: unknown) => {
+    const url = await fixture.start().catch((error: unknown) => {
       if (typeof error === "object" && error !== null && "diagnostics" in error)
-        throw new Error(JSON.stringify(error.diagnostics));
+        throw new Error(JSON.stringify(error.diagnostics), { cause: error });
 
       throw error;
     });
 
     const events = await fetch(
-      new URL(`/_hesperia/events?protocol=5&connection=${randomUUID()}`, server.url),
+      new URL(`/_hesperia/events?protocol=5&connection=${randomUUID()}`, url),
+      { signal },
     );
 
     reader = events.body!.getReader();
@@ -489,26 +505,26 @@ test("a StyleX image-only development edit publishes a CSS revision", async () =
 
     expect(nextAsset!.revision).not.toBe(initialAsset!.revision);
 
-    const response = await fetch(
-      new URL(`/_hesperia/assets/${basename(nextAsset!.path)}`, server.url),
-    );
+    const response = await fetch(new URL(`/_hesperia/assets/${basename(nextAsset!.path)}`, url), {
+      signal,
+    });
 
     expect(response.status).toBe(200);
 
     const nextCss = await response.text();
 
     expect(nextCss).not.toBe(initialCss);
-  } finally {
-    await reader?.cancel().catch(() => undefined);
+  }
 
-    await server?.close();
-
+  async function release() {
     await unlinkStylexPackages(root);
 
     await unlinkFrameworkPackages(root);
 
     await rm(root, { recursive: true, force: true });
   }
+
+  await fixture.run(exercise, release, () => reader?.cancel());
 }, 90_000);
 
 test("a StyleX asset also imported as text keeps an executable reload", async () => {
@@ -516,11 +532,13 @@ test("a StyleX asset also imported as text keeps an executable reload", async ()
 
   const asset = join(root, "src", "cards", "images", "icon.svg");
 
-  let server: Awaited<ReturnType<typeof devProject>> | undefined;
+  const signal = AbortSignal.timeout(90_000 - developmentRetirementMs);
+
+  const fixture = workerFixture(root);
 
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 
-  try {
+  async function exercise() {
     await linkFrameworkPackages(root);
 
     await linkStylexPackages(root);
@@ -533,10 +551,11 @@ test("a StyleX asset also imported as text keeps an executable reload", async ()
 
     await copyDevelopmentFixtures(root, "dual-use");
 
-    server = await devProject(root, { port: 0 });
+    const url = await fixture.start();
 
     const events = await fetch(
-      new URL(`/_hesperia/events?protocol=5&connection=${randomUUID()}`, server.url),
+      new URL(`/_hesperia/events?protocol=5&connection=${randomUUID()}`, url),
+      { signal },
     );
 
     reader = events.body!.getReader();
@@ -577,17 +596,17 @@ test("a StyleX asset also imported as text keeps an executable reload", async ()
     }
 
     expect(reloaded).toBe(true);
-  } finally {
-    await reader?.cancel().catch(() => undefined);
+  }
 
-    await server?.close();
-
+  async function release() {
     await unlinkStylexPackages(root);
 
     await unlinkFrameworkPackages(root);
 
     await rm(root, { recursive: true, force: true });
   }
+
+  await fixture.run(exercise, release, () => reader?.cancel());
 }, 90_000);
 
 test("relative prior source-map names keep StyleX asset provenance on an absolute authored file", async () => {
@@ -622,6 +641,8 @@ const styles = stylex.create({
     },
     stylex(),
   ]);
+
+  await pipeline.pinSource(filename, source);
 
   const transformed = await pipeline.transformSources(
     new Map([[filename, { filename, authored: source, current: source }]]),

@@ -87,6 +87,7 @@ import type {
 import {
   analyzeManagedFinalBytes,
   analyzeManagedPhysicalRuntimeClosure,
+  matchesMappedDevelopmentDefinitionsEdge,
   readFinalManagedNativeUseFactoryScope,
   readFinalManagedNativeUseReservations,
   readFinalManagedFunctionCreations,
@@ -3506,8 +3507,8 @@ export function matchesMappedBootstrapEdge(
   );
 }
 
-// A standalone startup selects the public Runtime, whose relative bootstrap
-// must be an actual contributor to the physical loader's own mapped artifact.
+// The startup selects the public Runtime and its relative bootstrap. The loader
+// has its own mapped source and must come from that bootstrap's browser import.
 function physicalLoaderRow(
   closure: RuntimeEntryClosure,
   rows: readonly ManagedWorkerPreparedSourceRow[],
@@ -3526,8 +3527,9 @@ function physicalLoaderRow(
     bootstrap.exportName !== "bootstrapDevelopmentApplication" ||
     (bootstrap.requestSpecifier !== "./application.js" &&
       bootstrap.requestSpecifier !== "./application.ts") ||
-    bootstrap.resolvedFilename !== source.filename ||
-    bootstrap.resolvedDigest !== source.sourceDigest
+    !closure.modules.some((entry) =>
+      entry.sources.some((mapped) => matchesMappedBootstrapEdge(bootstrap, mapped)),
+    )
   )
     return undefined;
 
@@ -3547,7 +3549,10 @@ function physicalLoaderRow(
   )
     return undefined;
 
-  if (!matchesMappedBootstrapEdge(bootstrap, mapped)) return undefined;
+  if (
+    !matchesMappedDevelopmentDefinitionsEdge(bootstrap.resolvedFilename, packageSelection, mapped)
+  )
+    return undefined;
 
   const matches = rows.filter(
     (row) => normalizeFilename(row.filename) === normalizeFilename(source.filename),

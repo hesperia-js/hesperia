@@ -59,13 +59,48 @@ function interruptChunk() {
 
   if (mode === "chunk-disconnect") {
     sender.disconnect();
-  } else if (mode === "chunk-wrong") {
-    ipc({ ...message, requestId: String(message.requestId) + "-wrong" }, sender);
+  } else if (mode === "chunk-invalid" || mode === "chunk-wrong" || mode === "chunk-sequence") {
+    if (mode === "chunk-invalid") {
+      ipc({ ...message, requestId: String(message.requestId) + "-wrong" }, sender);
+    } else if (mode === "chunk-wrong") {
+      // Change one digit outside the version and variant fields of the original UUID.
+      const foreign = (requestId.startsWith("0") ? "1" : "0") + requestId.slice(1);
+
+      ipc({ ...message, requestId: foreign }, sender);
+    } else {
+      ipc({ ...message, sequence: 1 }, sender);
+    }
+
     events.push("wrong-chunk");
   } else {
     assert.equal(mode, "chunk-cancel");
     abortOwner();
   }
+}
+
+function assertOwnerFailure(failure: unknown, phase: "seal" | "chunk" | "browser-preparation") {
+  if (failure instanceof AggregateError) {
+    const describe = (error: unknown, depth: number): string => {
+      if (error === reason) return "owner";
+      if (!(error instanceof Error)) return typeof error;
+
+      const cause = error.cause === reason ? "owner" : "other";
+
+      if (error instanceof AggregateError) {
+        const entries: readonly unknown[] = error.errors;
+        const children =
+          depth < 2 ? entries.slice(0, 3).map((item) => describe(item, depth + 1)) : [];
+
+        return `AggregateError(cause=${cause},count=${entries.length},[${children.join(",")}])`;
+      }
+
+      return `${error instanceof TypeError ? "TypeError" : "Error"}(cause=${cause})`;
+    };
+
+    console.error(`Owner cancellation at ${phase}: ${describe(failure, 0)}`);
+  }
+
+  assert.equal(failure, reason);
 }
 
 function abortOwner() {
@@ -297,7 +332,7 @@ async function checkTransfer() {
         : ["header", "body", "seal", "disconnect", "abort"],
     );
 
-    if (mode === "seal-cancel") assert.equal(failure, reason);
+    if (mode === "seal-cancel") assertOwnerFailure(failure, "seal");
     else {
       assert.ok(failure instanceof AggregateError);
       assert.equal(failure.errors[0], reason);
@@ -316,7 +351,7 @@ async function checkTransfer() {
   if (mode === "chunk-cancel") {
     assert.deepEqual(events, ["header", "body", "chunk", "abort", "disconnect"]);
     assert.equal(controller.signal.reason, reason);
-    assert.equal(failure, reason);
+    assertOwnerFailure(failure, "chunk");
     return;
   }
 
@@ -330,13 +365,19 @@ async function checkTransfer() {
     return;
   }
 
-  if (mode === "chunk-wrong") {
+  if (mode === "chunk-invalid" || mode === "chunk-wrong" || mode === "chunk-sequence") {
+    assert.equal(pendingObserved, true);
+    assert.equal(heldChunk, undefined);
     assert.deepEqual(events, ["header", "body", "chunk", "wrong-chunk", "disconnect"]);
     assert.equal(controller.signal.aborted, false);
     assert.ok(failure instanceof TypeError);
     assert.equal(
       failure.message,
-      "Development IPC body chunk crossed its sealed row or exceeded its bound",
+      mode === "chunk-invalid"
+        ? "Development worker IPC message has an invalid request identity"
+        : mode === "chunk-wrong"
+          ? "Development worker IPC message crossed its retained request identity"
+          : "Development IPC body chunk crossed its sealed row or exceeded its bound",
     );
     return;
   }
@@ -452,7 +493,7 @@ async function checkBrowserPreparationCancel() {
         ),
       );
     } else {
-      assert.equal(failure, reason);
+      assertOwnerFailure(failure, "browser-preparation");
     }
 
     assert.ok(worker);

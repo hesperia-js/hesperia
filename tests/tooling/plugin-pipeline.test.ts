@@ -14,6 +14,43 @@ afterEach(async () => {
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
 });
 
+test("source transforms require a capture and refuse a changed pin in the same revision", async () => {
+  const root = join(tmpdir(), "hesperia-pin-control");
+  const filename = join(root, "app.ts");
+  const authored = "export const value = 1;";
+  const inputs = new Map([[filename, { filename, authored, current: authored }]]);
+  const calls: string[] = [];
+  const pipeline = new PluginPipeline([
+    {
+      name: "observe-source",
+
+      transformSource(input) {
+        calls.push(input.authored);
+
+        return undefined;
+      },
+    },
+  ]);
+
+  await expect(pipeline.transformSources(inputs, root)).rejects.toThrow(
+    `Plugin source was not captured before transformation: ${filename}`,
+  );
+
+  expect(calls).toStrictEqual([]);
+
+  await pipeline.pinSource(filename, authored);
+
+  await expect(pipeline.pinSource(filename, "export const value = 2;")).rejects.toThrow(
+    `Captured project source changed during this revision: ${filename}`,
+  );
+
+  expect(await pipeline.capturedFiles[0]!.blob.text()).toBe(authored);
+
+  await pipeline.transformSources(inputs, root);
+
+  expect(calls).toStrictEqual([authored]);
+});
+
 test("custom import handlers share captured Blob bytes but retain each importer's context", async () => {
   const root = await mkdtemp(join(tmpdir(), "hesperia-plugin-"));
 
@@ -60,6 +97,11 @@ test("custom import handlers share captured Blob bytes but retain each importer'
   };
   const pipeline = new PluginPipeline([plugin]);
   const authored = `import palette from "./palette.dat" with { type: "palette" };\nexport const value = palette;`;
+
+  await pipeline.pinSource(first, authored);
+
+  await pipeline.pinSource(second, authored);
+
   const result = await pipeline.prepareImports(
     new Map([
       [first, authored],
@@ -177,6 +219,9 @@ test("source and CSS stages retain plugin-specific data and ordered maps", async
     },
   };
   const pipeline = new PluginPipeline([first, second]);
+
+  await pipeline.pinSource(filename, authored);
+
   const sources = await pipeline.transformSources(
     new Map([
       [
@@ -342,6 +387,9 @@ test("multi-source JavaScript maps compose only the exact current input through 
   const authored = "export const authoredValue = 1;";
   const vendorSource = "export const vendorValue = 2;";
   const pipeline = new PluginPipeline(mappedSourceStages(filename, vendor, vendorSource));
+
+  await pipeline.pinSource(filename, authored);
+
   const transformed = await pipeline.transformSources(
     new Map([[filename, { filename, authored, current: authored }]]),
     root,
@@ -428,6 +476,9 @@ test("a multi-source map without the current-input edge stays attached to its ve
       },
     },
   ]);
+
+  await pipeline.pinSource(filename, authored);
+
   const transformed = await pipeline.transformSources(
     new Map([[filename, { filename, authored, current: authored }]]),
     root,
@@ -484,6 +535,9 @@ test("same-basename map entries in another directory do not compose to the curre
       },
     },
   ]);
+
+  await pipeline.pinSource(filename, authored);
+
   const transformed = await pipeline.transformSources(
     new Map([[filename, { filename, authored, current: authored }]]),
     root,
@@ -541,6 +595,9 @@ if (process.platform === "linux") {
         },
       },
     ]);
+
+    await pipeline.pinSource(filename, authored);
+
     const transformed = await pipeline.transformSources(
       new Map([[filename, { filename, authored, current: authored }]]),
       root,
@@ -605,6 +662,9 @@ if (process.platform === "win32") {
         },
       },
     ]);
+
+    await pipeline.pinSource(filename, authored);
+
     const transformed = await pipeline.transformSources(
       new Map([[filename, { filename, authored, current: authored }]]),
       root,
@@ -823,6 +883,9 @@ test("ordered source and CSS maps compose to the authored file", async () => {
     },
   };
   const pipeline = new PluginPipeline([add("one"), add("two"), generator]);
+
+  await pipeline.pinSource(filename, authored);
+
   const transformed = await pipeline.transformSources(
     new Map([[filename, { filename, authored, current: authored }]]),
     root,

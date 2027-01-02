@@ -3,19 +3,22 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { devProject } from "../../packages/tooling/src/server.ts";
+import { runDevelopmentProjectWorker } from "../../packages/tooling/src/project-worker-client.ts";
+import { developmentRetirementMs, workerFixture } from "./development-worker-case.ts";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
 
 test.each(["source", "project"] as const)(
   "%s hook watched-file deletion retains declared ownership",
   async (scope) => {
+    const signal = AbortSignal.timeout(25_000 - developmentRetirementMs);
+
     const root = await mkdtemp(join(tmpdir(), "hesperia-dev-watch-deletion-"));
 
-    let server: Awaited<ReturnType<typeof devProject>> | undefined;
+    const fixture = workerFixture(root);
 
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 
-    try {
+    async function exercise() {
       await linkFrameworkPackages(root);
 
       for (const name of ["a", "b"]) {
@@ -49,11 +52,14 @@ test.each(["source", "project"] as const)(
         `import { defineConfig } from "@hesperia/tooling"; const watched = ${JSON.stringify(watched)}; export default defineConfig({ plugins: [{ name: "watch-fixture", ${hook} }] });`,
       );
 
-      server = await devProject(root, { port: 0 });
+      const url = await fixture.start();
 
-      reader = (
-        await fetch(new URL(`/_hesperia/events?protocol=5&connection=${randomUUID()}`, server.url))
-      ).body!.getReader();
+      const events = await fetch(
+        new URL(`/_hesperia/events?protocol=5&connection=${randomUUID()}`, url),
+        { signal },
+      );
+
+      reader = events.body!.getReader();
 
       await reader.read();
 
@@ -86,15 +92,39 @@ test.each(["source", "project"] as const)(
 
         expect(removal.routeIds[0]).toContain("a");
       }
-    } finally {
-      await reader?.cancel().catch(() => undefined);
+    }
 
-      await server?.close();
-
+    async function release() {
       await unlinkFrameworkPackages(root);
 
       await rm(root, { recursive: true, force: true });
     }
+
+    await fixture.run(exercise, release, () => reader?.cancel());
   },
   25_000,
 );
+
+test("a source client cannot launch the selected emitted development worker", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hesperia-dev-watch-admission-"));
+  const controller = new AbortController();
+
+  try {
+    await expect(
+      runDevelopmentProjectWorker(
+        root,
+        randomUUID(),
+        async () => {
+          throw new Error("Unexpected SSR preparation");
+        },
+        controller.signal,
+      ),
+    ).rejects.toThrow(
+      "Project worker admission failed: The project worker profile differs from the evaluated " +
+        "client module.",
+    );
+  } finally {
+    controller.abort();
+    await rm(root, { recursive: true, force: true });
+  }
+});

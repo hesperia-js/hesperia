@@ -28,10 +28,9 @@ import {
   prepareBuild,
   prepareBuildLocal,
   preparePluginEditorWire,
-  hydratePluginEditor,
   type PreparedBuild,
 } from "../../packages/tooling/src/project.ts";
-import { editorInProjectProcess } from "../../packages/tooling/src/project-worker-client.ts";
+import { editorInProjectProcess, hydratePluginEditor } from "@hesperia/tooling/project-service";
 import { linkFrameworkPackages, unlinkFrameworkPackages } from "./fixture-dependencies.ts";
 
 const roots: string[] = [];

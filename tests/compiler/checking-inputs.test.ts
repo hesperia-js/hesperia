@@ -13,7 +13,9 @@ import { tmpdir } from "node:os";
 import { fileNameToDocumentURI } from "typescript/unstable/async";
 import {
   analyzeBrowserCapabilities,
+  matchesMappedDevelopmentDefinitionsEdge,
   readAuthoredStartupUseSite,
+  readFinalManagedImportExpressionSites,
   readFinalManagedNativeProducerUseSite,
 } from "../../packages/compiler/src/capability-analysis.ts";
 import {
@@ -54,6 +56,7 @@ import {
 } from "../../packages/compiler/src/module-resolution.ts";
 import { generatePageDeclarations } from "../../packages/compiler/src/page-types.ts";
 import { emitCheckingSession } from "../../packages/compiler/src/project-compilation.ts";
+import { resumeCheckingDeclaration } from "../../packages/compiler/src/render-emission.ts";
 import {
   captureStructuralEvidence,
   createStructuralTypeCapture,
@@ -834,6 +837,77 @@ export function Page(props: Component.Props<{ title: string; serial: bigint }>) 
   }
 });
 
+test("generated resume imports require declarations from the actual checked pair", async () => {
+  const root = join(import.meta.dir, "../..");
+  const filename = "resume-checking-paired-view.tsx";
+  const session = await openCheckingProject(
+    [{ filename, source: "export function Page() { return <main>Resume</main>; }" }],
+    { root },
+  );
+
+  try {
+    const runtime = "hesperia/runtime";
+    const renderIdentity = "resume-checking-paired-view";
+    const server = emitCheckingSession(session, { renderTarget: "server", renderIdentity });
+    const resume = emitCheckingSession(session, { renderTarget: "resume", renderIdentity });
+    const selected = resume.modules.get(filename);
+    const serverResult = server.modules.get(filename);
+    const moduleId = selected?.renderPlan?.moduleId;
+    const names = selected?.resumeExports;
+
+    if (!selected || !serverResult || !moduleId || !names?.definitions)
+      throw new Error("The checked pair did not emit its resume descriptor and definition exports");
+
+    expect(server.checking.diagnostics).toEqual([]);
+    expect(resume.checking.diagnostics).toEqual([]);
+
+    const declaration = resumeCheckingDeclaration(
+      server,
+      resume,
+      filename,
+      moduleId,
+      selected,
+      runtime,
+    );
+
+    if (!declaration) throw new Error("The checked resume result did not issue its declaration");
+
+    expect(declaration).toContain("export declare const " + names.descriptors + ":");
+    expect(declaration).toContain("export declare const " + names.definitions + ":");
+    expect(
+      resumeCheckingDeclaration(server, resume, filename, moduleId, serverResult, runtime),
+    ).toBeUndefined();
+
+    const consumer = {
+      filename: "resume-checking-bound-consumer.mts",
+      source: [
+        'const selected = await import("./resume-checking-bound-exports.mjs");',
+        "export const descriptors = [...selected[" + JSON.stringify(names.descriptors) + "]];",
+        "export const definitions = [...selected[" + JSON.stringify(names.definitions) + "]];",
+      ].join("\n"),
+    };
+    const checking = {
+      root,
+      additionalFiles: [{ filename: "resume-checking-bound-exports.d.mts", source: declaration }],
+    };
+
+    expect((await checkProjectModules([consumer], checking)).diagnostics).toEqual([]);
+    const mismatched = await checkProjectModules(
+      [
+        {
+          ...consumer,
+          source: consumer.source + '\nexport const wrong = selected["unissuedResumeExport"];',
+        },
+      ],
+      checking,
+    );
+
+    expect(mismatched.diagnostics.map(({ code }) => code)).toEqual(["TS7053"]);
+  } finally {
+    await session.dispose();
+  }
+});
+
 test("managed loader selection requires a unique original Runtime bootstrap edge", () => {
   const root = join(import.meta.dir, "../..");
   const filename = join(root, ".hesperia/generated/startup.js");
@@ -875,6 +949,99 @@ test("managed loader selection requires a unique original Runtime bootstrap edge
       incomingEdges: [...incomingEdges, ...incomingEdges],
     }),
   ).toBe(false);
+});
+
+test("the managed definitions import selects the captured browser leaf from the full Runtime", () => {
+  const root = join(import.meta.dir, "../..");
+  const filename = join(root, ".hesperia/generated/startup.js");
+  const sources = new Map([
+    [filename, 'import * as Runtime from "hesperia/runtime"; export { Runtime };'],
+  ]);
+  const request = "#hesperia-development-definitions";
+  const browser = new ModuleResolver(root, sources, "development");
+  const native = new ModuleResolver(root, sources, "development", {}, new Map(), [
+    "node",
+    "import",
+    "development",
+    "default",
+  ]);
+  const browserEntry = browser.resolve(filename, "hesperia/runtime");
+  const nativeEntry = native.resolve(filename, "hesperia/runtime");
+
+  if (browserEntry.kind !== "resolved" || nativeEntry.kind !== "resolved")
+    throw new Error("Missing the full development Runtime entry");
+
+  expect(nativeEntry.filename).toBe(browserEntry.filename);
+  expect(nativeEntry.digest).toBe(browserEntry.digest);
+
+  const app = browser.resolve(browserEntry.filename, "./application.js");
+  const nativeApp = native.resolve(nativeEntry.filename, "./application.js");
+
+  if (app.kind !== "resolved") throw new Error("Missing the browser Runtime application");
+  if (nativeApp.kind !== "resolved") throw new Error("Missing the native Runtime application");
+
+  expect(nativeApp.filename).toBe(app.filename);
+  expect(nativeApp.digest).toBe(app.digest);
+
+  const browserLoader = browser.resolve(app.filename, request);
+  const nativeLoader = native.resolve(nativeApp.filename, request);
+
+  if (browserLoader.kind !== "resolved")
+    throw new Error("Browser definitions did not resolve from the captured application", {
+      cause: browserLoader,
+    });
+
+  if (nativeLoader.kind !== "resolved")
+    throw new Error("Native definitions did not resolve from the captured application", {
+      cause: nativeLoader,
+    });
+
+  const edge = browser.capturedRequestEdge(app.filename, request);
+  const nativeEdge = native.capturedRequestEdge(nativeApp.filename, request);
+  const manifest = browser.capturedManifests.find(
+    (row) => row.filename === browserEntry.provenance.packageManifest,
+  );
+
+  if (edge?.outcome !== "resolved") throw new Error("Missing the browser definitions edge");
+  if (nativeEdge?.outcome !== "resolved") throw new Error("Missing the native definitions edge");
+  if (!manifest) throw new Error("Missing the captured browser Runtime package manifest");
+
+  expect(nativeEdge.from).toBe(nativeApp.filename);
+  expect(nativeEdge.resolvedFilename).toBe(nativeLoader.filename);
+  expect(nativeEdge.resolvedDigest).toBe(nativeLoader.digest);
+
+  const selection = {
+    packageManifest: manifest.filename,
+    packageManifestDigest: manifest.digest,
+    effectiveConditions: browser.activeConditions,
+  };
+  const mapped = {
+    filename: browserLoader.filename,
+    digest: browserLoader.digest,
+    incomingEdges: [edge],
+  };
+  const selectsLeaf = (candidate: typeof mapped) =>
+    matchesMappedDevelopmentDefinitionsEdge(app.filename, selection, candidate);
+
+  expect(selectsLeaf(mapped)).toBe(true);
+  expect(selectsLeaf({ ...mapped, incomingEdges: [] })).toBe(false);
+  expect(selectsLeaf({ ...mapped, incomingEdges: [edge, edge] })).toBe(false);
+  expect(selectsLeaf({ ...mapped, incomingEdges: [{ ...edge, from: filename }] })).toBe(false);
+  expect(
+    selectsLeaf({
+      filename: nativeLoader.filename,
+      digest: nativeLoader.digest,
+      incomingEdges: [nativeEdge],
+    }),
+  ).toBe(false);
+
+  expect(readFinalManagedImportExpressionSites(app.filename, app.source)).toStrictEqual([]);
+  expect(
+    readFinalManagedImportExpressionSites(nativeLoader.filename, nativeLoader.source),
+  ).toStrictEqual([]);
+  expect(
+    readFinalManagedImportExpressionSites(browserLoader.filename, browserLoader.source),
+  ).toHaveLength(1);
 });
 
 test("managed final-byte selection retains its exact result and entry coordinates", () => {
